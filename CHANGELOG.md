@@ -5,6 +5,11 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+## v0.2.1 - 2026-11-28
+
+- Fix Windows HIP compilation with ROCm 7.2 in the FP4 attention and sparse-page kernels. Thanks to @SergioSV96 for the fix.
+- Include the long-context MTP preset for the RX 7900 XTX.
+
 ## v0.2.0 - 2026-11-28
 
 - **Native Windows (MSVC + CUDA)** builds, and a 3-tier VRAM / pinned RAM / Direct-I/O disk expert store for 12 GB
