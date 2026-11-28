@@ -3,7 +3,7 @@
   <img src="assets/tintero-wordmark.png" alt="Tintero" width="300">
 </picture></h1>
 
-Tintero is a local inference server for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) supporting **AMD (HIP)** and **NVIDIA (CUDA)** GPUs on Linux and native **Windows (MSVC + CUDA)**. On **24 GB+ VRAM** cards it keeps the full quantized model resident with FP8/FP4 KV context scaling; on **12 GB** cards it runs with profile-warmed VRAM expert caching and a 3-tier **VRAM -> pinned RAM -> parallel Direct-I/O disk** store. Optional zero-retraining runtime abliteration (`IK2_ABLATE_MODE=on`) is included.
+Tintero is a local inference server for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) supporting **AMD (HIP)** and **NVIDIA (CUDA)** GPUs on Linux and native **Windows** (MSVC with CUDA, or HIP on ROCm 7.2 for `gfx1100`). On **24 GB+ VRAM** cards it keeps the full quantized model resident with FP8/FP4 KV context scaling; on **12 GB** cards it runs with profile-warmed VRAM expert caching and a 3-tier **VRAM -> pinned RAM -> parallel Direct-I/O disk** store. Optional zero-retraining runtime abliteration (`IK2_ABLATE_MODE=on`) is included.
 
 ### Tested hardware
 
@@ -21,7 +21,10 @@ Both backends support continuous batching, FP8/FP4-global KV cache, sparse long-
 
 ## Quick start
 
-You need Linux, Docker Engine 25+, Docker Compose 2.30+, and a GPU with **24 GB+ VRAM**. Install the NVIDIA Container Toolkit for CUDA or the ROCm drivers for AMD. The `IQ4_NL` download is about 18 GB. Install the Hugging Face CLI (`hf`) to download it.
+The Docker steps below are for Linux with a **24 GB+** GPU, which holds the whole model in VRAM. You need Docker Engine 25+, Docker Compose 2.30+, and the NVIDIA Container Toolkit for CUDA or the ROCm drivers for AMD. The `IQ4_NL` download is about 18 GB. Install the Hugging Face CLI (`hf`) to download it.
+
+- **12 GB NVIDIA card:** use the [`cuda-12gb-tiered.json`](docs/PRESETS.md#12-gb-cuda-cards) preset. It keeps the hottest experts in VRAM and the rest in pinned host RAM, so plan on 32 GB of system RAM. It was measured at 25–29 tok/s decode on an RTX 4070 under native Windows 10; on Linux, set `TINTERO_CONFIG=docs/inkling2-mini/cuda-12gb-tiered.json` with the steps below or a source build (not measured on Linux yet). The tiered store needs CUDA, so 12 GB AMD cards are not supported.
+- **Windows:** there is no Docker route. Build from source with MSVC and CUDA, as described under *Without Docker* below.
 
 **1. Clone Tintero and download the model.**
 
@@ -42,7 +45,7 @@ docker compose --profile cuda up --build --wait
 docker compose --profile hip up --build --wait
 ```
 
-Compose builds from this checkout. To run the prebuilt `v0.2.0` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
+Compose builds from this checkout. To run the prebuilt `v0.2.1` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
 
 On first start, Tintero exports the tokenizer from the GGUF into a Docker volume and reuses it on restart. An existing complete export in `ik2/tokenizer` takes precedence. Both the model and the existing tokenizer are mounted read-only. Compose waits for the engine to load the model before reporting the container healthy. Send the API request in step 3 when the command returns. If startup fails, use `docker compose logs cuda` or `docker compose logs hip`.
 
@@ -88,13 +91,15 @@ cmake --build build --target tintero ik2_kernels_test -j4
 ./build/ik2_kernels_test
 ```
 
-Windows (MSVC + CUDA, tested with Visual Studio 2022 BuildTools and CUDA 13.1 on RTX 4070 12 GB — run each line in *Developer PowerShell for VS*):
+Windows (MSVC + CUDA, tested with Visual Studio 2022 Build Tools and CUDA 13.1 on an RTX 4070 12 GB — run each line in *Developer PowerShell for VS*):
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --target tintero ik2_kernels_test ik2_host_store_test ik2_served_policy_test -j4
 ctest --test-dir build --output-on-failure
 ```
+
+Windows HIP (ROCm 7.2, `gfx1100`) builds with the HIP options above, pointed at your ROCm install's `clang++`. A contributor built it and ran it on an RX 7900 XTX; it is not part of CI.
 
 On Windows, create the Python virtual environment with `python -m venv .venv`, activate it with `.\.venv\Scripts\Activate.ps1`, install `docker/requirements.txt` and `huggingface_hub`, download the GGUF, export the tokenizer, and start a preset (for example `docs/inkling2-mini/cuda-12gb-tiered.json` on a 12 GB card).
 
@@ -127,7 +132,7 @@ If you set an API key, add it as a Bearer token. See [authentication](docs/API.m
 
 ## Configuration and docs
 
-- [Hardware presets](docs/PRESETS.md) list ready-to-run configs for 24 GB CUDA cards, 80 GB GPUs, DGX Spark GB10, and RX 7900 XTX.
+- [Hardware presets](docs/PRESETS.md) list ready-to-run configs for 12 GB and 24 GB CUDA cards, 80 GB GPUs, DGX Spark GB10, and RX 7900 XTX.
 - [HTTP API](docs/API.md) covers authentication, binding beyond loopback, readiness, chat, Responses, Anthropic Messages, metrics and MCP.
 - [Speed benchmark](docs/BENCHMARK.md) explains how to measure prefill and decode throughput and submit a speed report.
 - [Runtime settings](docs/SETTINGS.md) cover context size, KV precision (`fp8` / `fp4-global`), concurrent batching, speculative decoding, and runtime abliteration (`IK2_ABLATE*`).
