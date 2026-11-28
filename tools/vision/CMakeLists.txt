@@ -1,8 +1,8 @@
-# maya-vision is the optional image encoder for Tintero. It uses llama.cpp's mtmd library.
+# tintero-vision is the optional image encoder for Tintero. It uses llama.cpp's mtmd library.
 #
 #   cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp
 #         [-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native]
-#   cmake --build build-vision --target maya-vision
+#   cmake --build build-vision --target tintero-vision
 cmake_minimum_required(VERSION 3.21)
 project(strata_vision C CXX)
 
@@ -87,7 +87,7 @@ endif()
 if(MSVC AND TARGET ggml-cuda)
   target_compile_options(ggml-cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
 endif()
-# float32 sums for the encoder's matmuls and attention on the GPU (ggml_vision_precision.py): on maya-vision's own
+# float32 sums for the encoder's matmuls and attention on the GPU (ggml_vision_precision.py): on tintero-vision's own
 # ggml only - the engines compile the same ggml files without it
 foreach(_t ggml-cuda ggml-hip)
   if(TARGET ${_t})
@@ -95,10 +95,10 @@ foreach(_t ggml-cuda ggml-hip)
   endif()
 endforeach()
 
-add_executable(maya-vision strata_vision.cpp)
+add_executable(tintero-vision strata_vision.cpp)
 if(MSVC)
-  target_compile_options(maya-vision PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+  target_compile_options(tintero-vision PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 endif()
-target_link_libraries(maya-vision PRIVATE mtmd llama)
-target_compile_features(maya-vision PRIVATE cxx_std_17)
-set_target_properties(maya-vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+target_link_libraries(tintero-vision PRIVATE mtmd llama)
+target_compile_features(tintero-vision PRIVATE cxx_std_17)
+set_target_properties(tintero-vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

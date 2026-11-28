@@ -24,12 +24,12 @@ Set `CMAKE_CUDA_ARCHITECTURES` for the deployment GPU. Tintero accepts 80, 86, 8
 
 ### 2. Build the image encoder (optional)
 
-Images go through `maya-vision`, a small program built on llama.cpp's `mtmd` library. Upstream llama.cpp has the Inkling 2 image tower since tag `b12590`.
+Images go through `tintero-vision`, a small program built on llama.cpp's `mtmd` library. Upstream llama.cpp has the Inkling 2 image tower since tag `b12590`.
 
 ```bash
 git clone --depth 1 -b b12590 https://github.com/ggml-org/llama.cpp third_party/llama.cpp-b12590
 cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp-b12590
-cmake --build build-vision -j 24 --target maya-vision
+cmake --build build-vision -j 24 --target tintero-vision
 ```
 
 This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` and use the `ik2-mini-gpu-vision.json` config: the encoder then holds 1.3 GiB of VRAM and the context drops to 262,144.

@@ -19,7 +19,7 @@
  "tokenizer": "ik2/tokenizer",
  "model_name": "inkling-2-mini",
  "vision": {
-  "exe": "build-vision/bin/maya-vision",
+  "exe": "build-vision/bin/tintero-vision",
   "mmproj": "models/mmproj-BF16.gguf",
   "model": "models/Inkling-2-Mini-UD-Q4_K_XL.gguf",
   "gpu": false,

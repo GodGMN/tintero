@@ -201,7 +201,7 @@ as an option); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 co
 ## 7. Next
 
 1. Setup in `maya.py` (download, the RAM / VRAM check, the run config), as Hy4-Flash has.
-2. Several requests at once; the vision tower inside the engine (pictures work through `maya-vision`: section 8).
+2. Several requests at once; the vision tower inside the engine (pictures work through `tintero-vision`: section 8).
 3. A Maya quant of the experts in the shape of DeepSeek XS (section 5), for 160 GB of host memory.
 
 ## 8. Inkling-2-Mini: the looped model, whole on one 24 GB card
@@ -275,7 +275,7 @@ from the FP16 logits whichever kernels read it (KL 1.9e-3 on the tensor cores, 2
 tokens; FP16 on the tensor cores 2.2e-5) - but any two FP8 runs part within a few tokens: a difference of 1e-5
 flips codes of a 3-bit mantissa.
 
-**Pictures** go through `tools/vision`'s `maya-vision` built against a llama.cpp that has the Inkling 2 tower
+**Pictures** go through `tools/vision`'s `tintero-vision` built against a llama.cpp that has the Inkling 2 tower
 (`PROJECTOR_TYPE_INKLING2V`) and unsloth's `mmproj-BF16.gguf`: the server sends the encoder's rows with the request
 (`GENI`), the engine puts them in place of the image tokens (`--image-token`, 200054) without the embedding's norm.
 640 x 448 is 192 tokens and 22 ms.

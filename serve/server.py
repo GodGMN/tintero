@@ -1879,7 +1879,7 @@ class Vision:
         if cfg.get("no_flash_attn"):   # GLM-5.3's encoder on a GPU: full-precision attention (cosine 0.9997 vs 0.999)
             args.append("--no-flash-attn")
         self.args, self.log, self.env = args, log, env
-        self.dir = Path(tempfile.mkdtemp(prefix="maya-vision-"))
+        self.dir = Path(tempfile.mkdtemp(prefix="tintero-vision-"))
         self.proc = None
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
@@ -3296,7 +3296,7 @@ class Service:
                 # Inkling 2: tintero has no vision tower of its own (the GGUF leaves it out); with a "vision" entry in
                 # the config the image encoder (maya-vision and unsloth's mmproj) reads the pictures
                 raise ValueError(f"{self.model} on tintero reads text only without the image encoder (a \"vision\" "
-                                 "entry in its config: maya-vision and the model's mmproj file), so it cannot read "
+                                 "entry in its config: tintero-vision and the model's mmproj file), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
             if inkling and any(kind == "video" for kind, _ in media):
