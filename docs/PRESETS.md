@@ -6,6 +6,7 @@ Choose a JSON file from `docs/inkling2-mini/`.
 | --- | --- | --- | --- | --- | ---: |
 | RX 7900 XTX (`gfx1100`) | Single conversation | `ik2-mini-gfx1100.json` | IQ4_NL | FP8 | 393,216 |
 | RX 7900 XTX (`gfx1100`) | Coding in one conversation, MTP drafter | `ik2-mini-gfx1100-mtp.json` | IQ4_NL | FP8 | 262,144 |
+| RX 7900 XTX (`gfx1100`) | Long coding conversation, MTP drafter | `ik2-mini-gfx1100-mtp-long.json` | IQ4_NL | FP4 global | 524,288 |
 | Strix Halo (`gfx1151`, experimental) | Long context on unified RAM | `strix-halo-gfx1151.json` | IQ4_NL | Paged FP4 | 524,288 |
 | RTX 4070 / 12 GB CUDA card | Single conversation (tiered VRAM / RAM / disk) | `cuda-12gb-tiered.json` | IQ4_NL | FP4 global | 32,768 |
 | RTX 3090, 4090 or 5090 with 24 GB+ | Long chat on one card | `cuda-24gb-fp4.json` | IQ4_NL | FP4 global | 262,144 |
@@ -66,7 +67,17 @@ This sweep ran stock IQ4_NL and the official `mtp.safetensors` on ROCm 7.2.1 wit
 
 These rows use the adaptive controller. With `IK2_DRAFT_ADAPT=0`, every width was within 3% of its adaptive result. At width 8 the five prompts decoded at 182–248 tok/s, against 98–116 without the drafter. Most drafted answers differed from the plain greedy answers, so this sweep measures speed, not answer quality. Prose was not part of the sweep. An earlier single 257-token story slowed from 116 to 89 tok/s with the drafter, which is why the general preset stays plain.
 
-`ik2-mini-gfx1100-mtp.json` applies width 8 at 262,144 positions with a 65,536-position drafter cache, using 23.8 GB of VRAM after loading. At that reservation it decoded the new-code, 17K-token agent and edit prompts at 205, 207 and 227 tok/s. The drafter does not fit beside the 393,216-position reservation of the general preset.
+`ik2-mini-gfx1100-mtp.json` applies width 8 at 262,144 positions with a 65,536-position drafter cache, using 23.8 GB of VRAM after loading. At that reservation it decoded the new-code, 17K-token agent and edit prompts at 205, 207 and 227 tok/s. The drafter does not fit beside the 393,216-position FP8 reservation of the general preset.
+
+`ik2-mini-gfx1100-mtp-long.json` stores global keys and values in FP4 (`IK2_KV=fp4-global`) and reserves 524,288 positions with the same drafter settings. It used 24.3 GB after loading. With FP4 global KV and the drafter, 589,824 positions also loaded and used 24.9 GB. Both 655,360 and 786,432 positions failed at startup for lack of VRAM. The table gives single runs on the 524,288-position configuration, with and without `--draft`.
+
+| Input tokens | Prefill (tok/s) | Decode without drafter (tok/s) | Decode at width 8 (tok/s) |
+| ---: | ---: | ---: | ---: |
+| 66 | — | 115.6 | 173.9 |
+| 17,314 | 3,000–3,077 | 98.0 | 197.1 |
+| 300,595 | 1,089–1,096 | 33.2 | 58.5 |
+
+The 300,595-token input held source and documentation from this repository, followed by a request for a Python log parser with tests. Its prefill took about 275 s in each mode. FP4 global KV changes outputs more than FP8, and its effect on coding quality was not measured.
 
 ### RTX 4070 12 GB (Windows 10, CUDA 13.1)
 
@@ -91,13 +102,13 @@ python3 tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-IQ4_NL.gguf \
   --out ik2 --chat-template tools/ik2/chat_template.jinja
 ```
 
-The single-user DGX Spark preset and the RX 7900 XTX coding preset use adaptive MTP. Download the drafter beside the GGUF before starting either preset.
+The single-user DGX Spark preset and both RX 7900 XTX coding presets use adaptive MTP. Download the drafter beside the GGUF before starting any of them.
 
 ```sh
 hf download thinkingmachines/Inkling-2-Mini mtp.safetensors --local-dir models
 ```
 
-The default verification window has room for the current token and up to four guesses. The RX 7900 XTX coding preset raises it to eight positions with `IK2_DRAFT_WIDTH=8`. Set `IK2_DRAFT_WIDTH` (2–8) to change the maximum window. For plain decoding, use a copy of the preset with `--draft` and its filename removed from `args`.
+The default verification window has room for the current token and up to four guesses. The RX 7900 XTX coding presets raise it to eight positions with `IK2_DRAFT_WIDTH=8`. Set `IK2_DRAFT_WIDTH` (2–8) to change the maximum window. For plain decoding, use a copy of the preset with `--draft` and its filename removed from `args`.
 
 For CUDA containers, mount both directories under `/opt/tintero`.
 
