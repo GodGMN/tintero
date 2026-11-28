@@ -42,7 +42,7 @@ docker compose --profile cuda up --build --wait
 docker compose --profile hip up --build --wait
 ```
 
-Compose builds from this checkout. For prebuilt `v0.1.0` images, use the manual tokenizer export and Docker commands in [the v0.1.0 image instructions](https://github.com/GodGMN/tintero/blob/646baf534af4bf2285a0ff72cb39d014fd912a02/README.md#quick-start).
+Compose builds from this checkout. To run the prebuilt `v0.2.0` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
 
 On first start, Tintero exports the tokenizer from the GGUF into a Docker volume and reuses it on restart. An existing complete export in `ik2/tokenizer` takes precedence. Both the model and the existing tokenizer are mounted read-only. Compose waits for the engine to load the model before reporting the container healthy. Send the API request in step 3 when the command returns. If startup fails, use `docker compose logs cuda` or `docker compose logs hip`.
 

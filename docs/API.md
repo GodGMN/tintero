@@ -131,7 +131,7 @@ curl -fsS "$BASE/health"
 ```
 
 ```json
-{"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.1.0",
+{"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.2.0",
  "api_key": true, "images": false, "videos": false, "unloaded": false, "mcp_tools": false,
  "defaults": {}, "history_thinking": true, "ablate": {"available": false, "default": false}}
 ```

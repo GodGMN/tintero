@@ -105,10 +105,10 @@ For CUDA containers, mount both directories under `/opt/tintero`.
 docker run --rm --gpus all -p 127.0.0.1:8080:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" -v "$PWD/ik2:/opt/tintero/ik2:ro" \
   -e TINTERO_CONFIG=docs/inkling2-mini/dgx-spark-quality.json \
-  ghcr.io/godgmn/tintero:v0.1.0-cuda
+  ghcr.io/godgmn/tintero:v0.2.0-cuda
 ```
 
-The HIP image uses `v0.1.0-hip-gfx1100` and defaults to the RX 7900 XTX preset. Pass `--device=/dev/kfd --device=/dev/dri` for ROCm. Set `TINTERO_MODEL` to override the GGUF path inside the container. Explicit `IK2_*` environment settings override preset values. The server listens on `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`).
+The HIP image uses `v0.2.0-hip-gfx1100` and defaults to the RX 7900 XTX preset. Pass `--device=/dev/kfd --device=/dev/dri` for ROCm. Set `TINTERO_MODEL` to override the GGUF path inside the container. Explicit `IK2_*` environment settings override preset values. The server listens on `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`).
 
 For a release tarball, extract it into an empty directory on Ubuntu 24.04 with the matching CUDA 13.1 or ROCm 7.2 runtime libraries. From that directory, activate a Python virtual environment, run `pip install -r requirements.txt`, export the tokenizer, and start the server.
 
@@ -118,7 +118,7 @@ TINTERO_CONFIG=docs/inkling2-mini/cuda-24gb-fp4.json TINTERO_HOST=127.0.0.1 ./en
 
 ## Source-only presets
 
-Run these examples from a checkout containing the preset, with the Python environment and build tools listed in the [Quick start](../README.md#quick-start). The published v0.1.0 images and tarballs predate both presets.
+Run these examples from a checkout containing the preset, with the Python environment and build tools listed in the [Quick start](../README.md#quick-start).
 
 ### DGX Spark DFlash2
 
