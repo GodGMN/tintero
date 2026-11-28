@@ -5,12 +5,26 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+## v0.2.0 - 2026-11-28
+
+- **Native Windows (MSVC + CUDA)** builds, and a 3-tier VRAM / pinned RAM / Direct-I/O disk expert store for 12 GB
+  cards. New preset `cuda-12gb-tiered.json`.
+- **GPU-served experts** (`IK2_GPU_SERVED=1`): the CUDA token graph copies a missing expert from pinned RAM and reuses
+  it on later passes. Expert usage profiles persist across sessions, and the expert cache sizes itself from the free
+  VRAM budget (`--cache-gb`, `--vram-gb`).
+- **DFlash2 speculative drafting** on CUDA and HIP through `--draft`, with the `dgx-spark-dflash2.json` preset.
+- **Adaptive MTP** for single-user DGX Spark coding (`dgx-spark-quality.json`), and an RX 7900 XTX coding preset with
+  an eight-position verification window (`ik2-mini-gfx1100-mtp.json`, `IK2_DRAFT_WIDTH=8`). New Strix Halo preset
+  `strix-halo-gfx1151.json`.
+- **Radeon:** packed FP4 attention is batched across decode rows.
+- **Lower host RAM:** the resident GGUF mmap is released after the VRAM upload.
+- **Hard `thinking_budget`** for Inkling-2-Mini in the server.
+- **Docker:** Compose quick start, tokenizer export on first start, and a readiness health check.
 - **Fix: About > Updates in installed copies.** A Docker image or release tarball has no `.git`, so the update check
-  fell back to a different project's releases, with that project's version number and user agent. It now asks
-  `GodGMN/tintero` with the user agent `tintero/<version>`, and `VERSION` is `0.1.0`, the number of the published
-  release. A git checkout still asks its own `origin`, so a fork checks its own releases.
-- **`TINTERO_UPDATE_CHECK=0` turns the update check off**, as `MAYA_UPDATE_CHECK=0` does. If both are set,
-  `TINTERO_UPDATE_CHECK` decides.
+  fell back to a different project's releases. It now asks `GodGMN/tintero` with the user agent `tintero/<version>`. A
+  git checkout still asks its own `origin`, so a fork checks its own releases. `TINTERO_UPDATE_CHECK=0` turns the
+  check off, as `MAYA_UPDATE_CHECK=0` does; if both are set, `TINTERO_UPDATE_CHECK` decides.
+- The native engine and GPU kernels are split into separate sources by subsystem.
 
 ## v0.1.0 - 2026-11-27
 
