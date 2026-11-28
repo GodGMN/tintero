@@ -19,6 +19,21 @@ See [preset measurements](docs/PRESETS.md#measurements) for context reservations
 
 Both backends support continuous batching, FP8/FP4-global KV cache, sparse long-context decode, graphed MTP speculative decoding, and runtime abliteration. CUDA covers `sm_80` through `sm_121a` (Ampere through Blackwell, x86_64 and ARM64). See [presets](docs/PRESETS.md) and [settings](docs/SETTINGS.md).
 
+### Other GPUs
+
+Running Tintero on a GPU that isn't listed above? Ask your coding agent to make it work on your machine and send us a PR. We'll happily merge it and credit you.
+
+### Our GGUF builds
+
+For llama.cpp, LM Studio or Ollama, we publish ready-to-run GGUFs of [Inkling-2-Mini-Cyber](https://huggingface.co/sergiogmn/Inkling-2-Mini-Cyber-GGUF), our cybersecurity fine-tune:
+
+| VRAM | File |
+|---|---|
+| 16 GB | `Inkling-2-Mini-Cyber-AP-Q3_K_XL.gguf` (13.6 GB) |
+| 24 GB | `Inkling-2-Mini-Cyber-IQ4_NL.gguf` (17.6 GB) |
+| 32 GB | `Inkling-2-Mini-Cyber-Q6_K.gguf` (24.7 GB) |
+| 48 GB+ | `Inkling-2-Mini-Cyber-Q8_0.gguf` (27.8 GB) |
+
 ## Quick start
 
 The Docker steps below are for Linux with a **24 GB+** GPU, which holds the whole model in VRAM. You need Docker Engine 25+, Docker Compose 2.30+, and the NVIDIA Container Toolkit for CUDA or the ROCm drivers for AMD. The `IQ4_NL` download is about 18 GB. Install the Hugging Face CLI (`hf`) to download it.
