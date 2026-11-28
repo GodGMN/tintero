@@ -1,7 +1,7 @@
 name: inkling-2-mini
 services:
   llama:
-    image: hyperion/tintero:gfx1100-service-r7
+    image: hyperion/tintero:gfx1100-service-r8
     container_name: inkling-2-mini
     restart: unless-stopped
     mem_limit: 10g
