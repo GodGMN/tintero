@@ -17,6 +17,21 @@ Tintero is a local Linux inference server for [Inkling-2-Mini](https://huggingfa
 > [!NOTE]
 > The RX 7900 XTX (`gfx1100`) is currently the most heavily tuned backend (RDNA3 decode kernels, `IK2_BATCH` continuous batching, sparse long-context decode, and the r6 Docker image). NVIDIA CUDA (`sm_80+`, Linux x86_64 & ARM64) passes the full `ik2_kernels_test` suite and runs full-resident inference + runtime abliteration single-stream today, with CUDA decode tuning and `IK2_BATCH` parity planned next.
 
+### Other GPUs
+
+Running Tintero on a GPU that isn't listed above? Ask your coding agent to make it work on your machine and send us a PR. We'll happily merge it and credit you.
+
+### Our GGUF builds
+
+For llama.cpp, LM Studio or Ollama, we publish ready-to-run GGUFs of [Inkling-2-Mini-Cyber](https://huggingface.co/sergiogmn/Inkling-2-Mini-Cyber-GGUF), our cybersecurity fine-tune:
+
+| VRAM | File |
+|---|---|
+| 16 GB | `Inkling-2-Mini-Cyber-AP-Q3_K_XL.gguf` (13.6 GB) |
+| 24 GB | `Inkling-2-Mini-Cyber-IQ4_NL.gguf` (17.6 GB) |
+| 32 GB | `Inkling-2-Mini-Cyber-Q6_K.gguf` (24.7 GB) |
+| 48 GB+ | `Inkling-2-Mini-Cyber-Q8_0.gguf` (27.8 GB) |
+
 ## Quick start
 
 > [!TIP]
