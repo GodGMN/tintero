@@ -26,11 +26,22 @@ FastGraph g_fgraph[2][4]; // by OutMode
 HostExpertPlan host_plan;
 
 void prepare_host_experts(Model& model, size_t bytes_needed, int depth) {
-#if defined(IK2_HOST_AVX2) && !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
+#ifdef IK2_HOST_AVX2
     static int threads = getenv("IK2_DEEP_CPU_THREADS") ? std::max(0, atoi(getenv("IK2_DEEP_CPU_THREADS"))) : 0;
-    if (!threads || !__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") ||
-        !__builtin_cpu_supports("f16c"))
-        return;
+    if (!threads) return;
+#ifdef _MSC_VER
+    int cpu1[4] = {}, cpu7[4] = {};
+    __cpuid(cpu1, 1);
+    __cpuidex(cpu7, 7, 0);
+    const bool has_avx2 = (cpu7[1] & (1 << 5)) != 0;
+    const bool has_fma = (cpu1[2] & (1 << 12)) != 0;
+    const bool has_f16c = (cpu1[2] & (1 << 29)) != 0;
+    if (!has_avx2 || !has_fma || !has_f16c) return;
+#elif defined(__GNUC__) || defined(__clang__)
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) return;
+#else
+    return;
+#endif
     if (model.c.C % 64 || model.c.F % 64) return;
     const int limit = getenv("IK2_DEEP_CPU_MIN") ? std::max(0, atoi(getenv("IK2_DEEP_CPU_MIN"))) : 524288;
     host_plan.forced = getenv("IK2_DEEP_CPU_TEST") && atoi(getenv("IK2_DEEP_CPU_TEST"));

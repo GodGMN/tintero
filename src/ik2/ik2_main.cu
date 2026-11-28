@@ -105,6 +105,20 @@ uint64_t g_n_cpu = 0, g_n_wait = 0;
 bool g_cpu_lazy = true;   // IK2_CPU_LAZY=0: a CPU-computed expert is not copied in afterwards (the link carries less)
 cudaEvent_t g_ring[kRing];                   // a lazy batch's end on the copy stream, by sequence number
 uint64_t g_seq_next = 1, g_seq_done = 0;
+// 3-tier host RAM + Direct-I/O disk expert store (active when host RAM budget < total expert bytes).
+ik2::tier::HostExpertStore g_host_store;
+cudaEvent_t g_host_fence_ev[kHostFenceRing] = {};
+uint64_t g_host_fence_ev_seq[kHostFenceRing] = {};
+uint64_t g_host_fence_seq = 1;
+
+void wait_host_fence(uint64_t seq) {
+    if (seq == 0) return;
+    const int slot = (int)(seq % kHostFenceRing);
+    if (g_host_fence_ev_seq[slot] == seq && g_host_fence_ev[slot]) {
+        CU(cudaEventSynchronize(g_host_fence_ev[slot]));
+        g_host_fence_ev_seq[slot] = 0;
+    }
+}
 void lazy_poll() {
     while (g_seq_done + 1 < g_seq_next && cudaEventQuery(g_ring[(g_seq_done + 1) % kRing]) == cudaSuccess) ++g_seq_done;
 }
@@ -641,11 +655,10 @@ struct Pinned {
 void read_into_strided(const std::string& path, uint64_t off, int n_exp, size_t exp_bytes, size_t dst_stride,
                        uint8_t* dst) {
 #ifdef _WIN32
-    std::ifstream input(path, std::ios::binary);
-    if (!input.seekg(off)) die("cannot seek in " + path);
+    ik2::tier::DirectFile df;
+    df.open(path, !(getenv("IK2_DIRECT_IO") && !std::atoi(getenv("IK2_DIRECT_IO"))));
     for (int e = 0; e < n_exp; ++e)
-        if (!input.read(reinterpret_cast<char*>(dst + size_t(e) * dst_stride), exp_bytes))
-            die("read failed: " + path);
+        df.pread_exact(off + (uint64_t)e * exp_bytes, exp_bytes, dst + (size_t)e * dst_stride);
 #else
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) die("cannot open " + path);
@@ -817,7 +830,8 @@ int main(int argc, char** argv) {
     int cache_slots = getenv("IK2_CACHE_SLOTS") ? std::atoi(getenv("IK2_CACHE_SLOTS")) : 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
-    size_t cache_limit = SIZE_MAX, vram_limit = SIZE_MAX;
+    size_t cache_limit = SIZE_MAX, vram_limit = SIZE_MAX, ram_limit = SIZE_MAX;
+    bool ram_limit_set = false;
     auto free_for_budget = [&](size_t actual_free) {
         if (vram_limit == SIZE_MAX) return actual_free;
         const size_t charged = std::min(device_allocated, vram_limit);
@@ -829,6 +843,16 @@ int main(int argc, char** argv) {
         if (*end || !(bytes >= 1 && bytes < double(SIZE_MAX))) die("invalid GiB budget: " + value);
         return size_t(bytes);
     };
+    auto gib_or_zero = [](const std::string& value) {
+        char* end = nullptr;
+        const double bytes = std::strtod(value.c_str(), &end) * 1073741824.0;
+        if (*end || !(bytes >= 0 && bytes < double(SIZE_MAX))) die("invalid GiB budget: " + value);
+        return size_t(bytes);
+    };
+    if (const char* env_ram = getenv("IK2_RAM_GB"); env_ram && *env_ram) {
+        ram_limit = gib_or_zero(env_ram);
+        ram_limit_set = true;
+    }
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -851,6 +875,7 @@ int main(int argc, char** argv) {
         else if (a == "--cache-slots") cache_slots = std::atoi(next().c_str());
         else if (a == "--cache-gb") cache_limit = gib(next());
         else if (a == "--vram-gb") vram_limit = gib(next());
+        else if (a == "--ram-gb") ram_limit = gib_or_zero(next()), ram_limit_set = true;
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--gpus") n_gpu = std::atoi(next().c_str());
         else if (a == "--draft") draft_path = next();
@@ -1143,6 +1168,7 @@ int main(int argc, char** argv) {
     use_dev(0);
     g_overlap = !getenv("IK2_OVERLAP") || std::atoi(getenv("IK2_OVERLAP"));
     for (auto& e : g_ring) CU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    for (auto& e : g_host_fence_ev) CU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     // (off by default: on an RTX PRO 6000 node's Xeon 6737P an NVFP4 expert takes 0.73 ms on 7 threads against 0.33 ms
     //  over PCIe, and the lane measured 16.4 against 16.8 tok/s - IK2_CPU=1 to try it)
     if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")) && ik2::cpu::available() && threads > 1 && n_gpu == 1)
@@ -1200,6 +1226,15 @@ int main(int argc, char** argv) {
         // With resident-only loading the actual post-workspace budget decides how many experts fit.
         const size_t reserve = resident_only ? size_t{256} << 20 : size_t{3} << 29;
         const bool fits = exp_b + dense_b + kv_b + reserve <= fr0 && exp_b <= cache_limit;
+        const auto ram_info = ik2::tier::query_host_ram();
+        const size_t auto_ram_budget = ik2::tier::default_host_ram_budget(ram_info);
+        const size_t eff_ram_budget = ram_limit_set ? ram_limit : auto_ram_budget;
+        const bool force_tier_store = getenv("IK2_TIER_STORE") && std::atoi(getenv("IK2_TIER_STORE"));
+        if (gpu_served && !fits && (eff_ram_budget < exp_b || force_tier_store)) {
+            std::printf("host RAM budget %.1f GiB < %.1f GiB experts: switching from GPU-served decode to 3-tier VRAM / RAM / disk cache\n",
+                        eff_ram_budget / 1073741824.0, exp_b / 1073741824.0);
+            gpu_served = false;
+        }
         if ((fits || gpu_served) && !getenv("IK2_DENSE")) g_dense_q8 = true;
         g_fast_want = (fits || gpu_served) && g_dense_q8 && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")));
         if (gpu_served && !g_fast_want) die("IK2_GPU_SERVED requires planar dense weights and fast decode");
@@ -1208,7 +1243,10 @@ int main(int argc, char** argv) {
         g_managed_experts = !gpu_served && g_fast_want && g_kv_managed && getenv("IK2_TIER") && atoi(getenv("IK2_TIER"));
         std::printf("experts %.1f GiB, dense weights %.1f GiB as blocks, K / V cache %.1f GiB, %.1f GiB free: %s\n",
                     exp_b / 1073741824.0, dense_b / 1073741824.0, kv_b / 1073741824.0, fr0 / 1073741824.0,
-                    fits ? "every expert stays in VRAM" : "the experts in host memory, a cache of them in VRAM");
+                    fits ? "every expert stays in VRAM"
+                         : (eff_ram_budget < exp_b || force_tier_store
+                                ? "3-tier VRAM / RAM / disk expert cache"
+                                : "the experts in host memory, a cache of them in VRAM"));
     }
 
     // the dense weights
@@ -1522,7 +1560,57 @@ int main(int argc, char** argv) {
     //  for the other models)
     const bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want && !gpu_served;
     if (gpu_served && host_mmap) die("IK2_GPU_SERVED requires IK2_HOST=pinned");
-    if (host_mmap) {
+    const auto host_ram_info = ik2::tier::query_host_ram();
+    const size_t host_ram_budget = ram_limit_set ? ram_limit : ik2::tier::default_host_ram_budget(host_ram_info);
+    const bool force_tier_store = getenv("IK2_TIER_STORE") && std::atoi(getenv("IK2_TIER_STORE"));
+    const bool use_host_store = !host_mmap && !gpu_served && !g_pool && !dual() &&
+                                (host_ram_budget < host_total || force_tier_store);
+    if (use_host_store) {
+        std::vector<ik2::tier::DiskExpertLoc> disk_locs((size_t)c.n_layer * c.E);
+        for (int l = 0; l < c.n_layer; ++l) {
+            Layer& Ly = M.L[l];
+            const size_t slot_bytes = Ly.eb[0] + Ly.eb[1] + Ly.eb[2];
+            Ly.host_contig = true;
+            Ly.slot_bytes = slot_bytes;
+            Ly.stride[0] = Ly.stride[1] = Ly.stride[2] = slot_bytes;
+        }
+        for (const auto& J : exp_jobs) {
+            const Layer& Ly = M.L[J.l];
+            const int fi = S.file_of(J.name);
+            const uint64_t base_off = S.file_offset(J.name);
+            const size_t per = tensor_bytes(*S.info(J.name)) / c.E;
+            for (int e = 0; e < c.E; ++e) {
+                auto& d = disk_locs[(size_t)J.l * c.E + e];
+                size_t role_off = 0;
+                for (size_t i = 0; i < J.roles.size(); ++i) {
+                    const int r = J.roles[i];
+                    d.file_idx[r] = fi;
+                    d.off[r] = base_off + (uint64_t)e * per + role_off;
+                    d.bytes[r] = Ly.eb[r];
+                    role_off += Ly.eb[r];
+                }
+            }
+        }
+        const bool prefer_direct = !(getenv("IK2_DIRECT_IO") && !std::atoi(getenv("IK2_DIRECT_IO")));
+        const int io_threads = std::max(1, std::min(threads, 8));
+        auto alloc_pinned = [](size_t bytes) -> uint8_t* {
+            void* p = nullptr;
+            CU(cudaHostAlloc(&p, bytes, cudaHostAllocPortable));
+            return static_cast<uint8_t*>(p);
+        };
+        auto free_pinned = [](uint8_t* p) {
+            if (p) CU(cudaFreeHost(p));
+        };
+        g_host_store.init(S.paths, c.n_layer, c.E, std::move(disk_locs), host_ram_budget, io_threads, prefer_direct,
+                          alloc_pinned, free_pinned, wait_host_fence, 32);
+        bool any_direct = false;
+        for (const auto& f : g_host_store.files) any_direct = any_direct || f.is_direct();
+        std::printf("experts 3-tier host store: %.1f GiB pinned RAM cache (%d slots of %d experts, budget %.1f GiB of %.1f GiB avail), disk direct I/O %s (%d threads)\n",
+                    g_host_store.total_ram_bytes() / 1073741824.0, g_host_store.total_ram_slots(), c.n_layer * c.E,
+                    host_ram_budget / 1073741824.0, host_ram_info.avail / 1073741824.0,
+                    any_direct ? "on" : "fallback", io_threads);
+        std::fflush(stdout);
+    } else if (host_mmap) {
         if (g_pool) die("IK2_HOST=mmap with the CPU lane");
         for (const auto& J : exp_jobs) {
             Layer& Ly = M.L[J.l];
@@ -1954,10 +2042,27 @@ int main(int argc, char** argv) {
     }
     ExpertCache& EC = g_dev[d].EC;
     CU(cudaMemGetInfo(&fr, &tot));
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    {
+        // On Windows WDDM, cudaMemGetInfo can omit VRAM held by other desktop processes (browser, DWM, etc.),
+        // which would silently spill allocations into Shared GPU Memory. Clamp to NVML's real physical free VRAM.
+        char pci_id[64] = {};
+        if (cudaDeviceGetPCIBusId(pci_id, sizeof(pci_id), d) != cudaSuccess) pci_id[0] = '\0';
+        const size_t nvml_free = ik2::tier::query_win32_nvml_free_vram(pci_id, (unsigned int)d);
+        if (nvml_free > 0 && nvml_free < fr) fr = nvml_free;
+    }
+#endif
     fr = free_for_budget(fr);
-    // (what is left free: 2 GiB beside a cache that streams experts in and out; a quarter of one when every expert
-    //  stays in VRAM - nothing more is allocated but a token's graph)
-    const size_t room = g_fast_want ? (size_t) 256 << 20 : (size_t) 2 << 30;
+    // (what is left free: adaptive headroom beside a cache that streams experts in and out, 512 MiB-2 GiB so
+    //  12 GB cards keep more room for experts; on Windows WDDM, GPU-served mode also keeps >= 1 GiB of real
+    //  physical VRAM free so the compositor/browser never triggers silent eviction into Shared GPU Memory)
+    const size_t stream_room = std::min<size_t>(size_t{2} << 30, std::max<size_t>(size_t{512} << 20, tot / 16));
+#ifdef _WIN32
+    const size_t served_room = std::max<size_t>(stream_room, size_t{1024} << 20);
+#else
+    const size_t served_room = stream_room;
+#endif
+    const size_t room = gpu_served ? served_room : (g_fast_want ? (size_t) 256 << 20 : stream_room);
     const size_t budget = std::min(cache_limit, fr > room ? fr - room : (size_t) 0);
     EC.tp = g_tp ? d : -1;
     size_t prefill_budget = budget;
@@ -1975,6 +2080,7 @@ int main(int argc, char** argv) {
         std::printf("  pool %zu: %d slots of %.1f MiB (%.1f GiB, %d layers)\n", p, EC.pools[p].n_slots,
                     EC.pools[p].slot_bytes / 1048576.0,
                     (double) EC.pools[p].n_slots * EC.pools[p].slot_bytes / 1073741824.0, EC.pools[p].n_layers);
+    bool vram_backed_surplus_ram = false;
     if ((!counts.empty() && (!g_fast_want || warm)) || g_ep) {
         // Expert-parallel prefetch starts with uniform popularity on a cold run.
         std::vector<uint64_t> uniform;
@@ -1993,12 +2099,42 @@ int main(int argc, char** argv) {
             // start from the oldest take the least picked
             std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
             const int k = std::min((int) idx.size(), EC.pools[p].n_active);
-            for (int i = k - 1; i >= 0; --i) {
-                const int l = idx[i] / c.E, e = idx[i] % c.E;
-                EC.get(M.L[l], l, e, EC.tick, g_cs, nullptr, true, true);
-                if (!counts.empty())
-                    EC.pools[p].freq[EC.loc[idx[i]]] = std::min<uint64_t>(2, cnt[idx[i]]);
-                ++n;
+            if (g_host_store.active && d == 0) {
+                std::vector<std::pair<int, int>> warm_items;
+                std::vector<uint8_t*> warm_dsts;
+                warm_items.reserve(k);
+                warm_dsts.reserve(k);
+                for (int i = k - 1; i >= 0; --i) {
+                    const int l = idx[i] / c.E, e = idx[i] % c.E;
+                    uint8_t* dst = EC.get(M.L[l], l, e, EC.tick, g_cs, nullptr, false, true);
+                    if (!counts.empty())
+                        EC.pools[p].freq[EC.loc[idx[i]]] = std::min<uint64_t>(2, cnt[idx[i]]);
+                    warm_items.push_back({l, e});
+                    warm_dsts.push_back(dst);
+                    ++n;
+                }
+                // warm_items[0 .. surplus-1] are the least-hot VRAM experts (evicted first on pressure).
+                // Back them into surplus RAM slots right from the disk bounce buffer at zero extra disk I/O!
+                const int surplus = warm_items.empty()
+                                        ? 0
+                                        : g_host_store.surplus_ram_slots_for_layer(warm_items[0].first, k);
+                if (surplus > 0) vram_backed_surplus_ram = true;
+                g_host_store.stream_from_disk(
+                    warm_items,
+                    [&](int i, const uint8_t* hp, size_t bytes) {
+                        CU(cudaMemcpyAsync(warm_dsts[i], hp, bytes, cudaMemcpyHostToDevice, g_cs));
+                        EC.bytes_up += bytes;
+                        if (i < surplus) g_host_store.insert_free_ram(warm_items[i].first, warm_items[i].second, hp, 1);
+                    },
+                    [&]() { CU(cudaStreamSynchronize(g_cs)); });
+            } else {
+                for (int i = k - 1; i >= 0; --i) {
+                    const int l = idx[i] / c.E, e = idx[i] % c.E;
+                    EC.get(M.L[l], l, e, EC.tick, g_cs, nullptr, true, true);
+                    if (!counts.empty())
+                        EC.pools[p].freq[EC.loc[idx[i]]] = std::min<uint64_t>(2, cnt[idx[i]]);
+                    ++n;
+                }
             }
         }
         CU(cudaStreamSynchronize(g_cs));
@@ -2019,6 +2155,14 @@ int main(int argc, char** argv) {
                     now() - tw);
         EC.misses = m0, EC.bytes_up = b0;
     }
+    if (g_host_store.active && d == 0) {
+        const double twr = now();
+        const auto wr =
+            g_host_store.warm_ram(counts, [&](int l, int e) { return EC.has(l, e); }, vram_backed_surplus_ram);
+        std::printf("warm RAM tier: %d experts (%.1f GiB) loaded in %.1f s\n", wr.loaded,
+                    wr.bytes / 1073741824.0, now() - twr);
+        std::fflush(stdout);
+    }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
         bool all = !EC.pools.empty(), raw = blocks(M.out_w);
@@ -2027,7 +2171,19 @@ int main(int argc, char** argv) {
             raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
         if (gpu_served) {
             if (!raw) die("GPU-served expert decode requires dense block weights");
-            served.init(M, budget - EC.total_bytes());
+            if (W.use.empty() && counts.size() == (size_t)c.n_layer * c.E) {
+                W.use.assign((size_t)c.n_layer * c.E, 0), W.use_tot.assign(c.n_layer, 0);
+                for (int l = 0; l < c.n_layer; ++l) {
+                    long double sum = 0;
+                    for (int e = 0; e < c.E; ++e) sum += counts[(size_t)l * c.E + e];
+                    if (sum <= 0) continue;
+                    for (int e = 0; e < c.E; ++e) {
+                        W.use[(size_t)l * c.E + e] = (uint32_t)(100000.0L * counts[(size_t)l * c.E + e] / sum + 0.5L);
+                        W.use_tot[l] += W.use[(size_t)l * c.E + e];
+                    }
+                }
+            }
+            served.init(M, budget - EC.total_bytes(), counts);
             g_fast = true;
         } else if (all && raw) {
             const double tw = now();
@@ -2232,6 +2388,15 @@ int main(int argc, char** argv) {
         if (eos_ids.empty()) {
             if (const auto* e = S.get("tokenizer.ggml.eos_token_id")) eos_ids.push_back((int) e->u);
             eos_ids.push_back(199999);   // (Inkling 2's <|endoftext|>)
+        }
+        std::vector<uint8_t> embd_owned;
+        if (g_fast && host_mmap && !g_managed_experts) {
+            const size_t embd_bytes = (size_t) c.n_vocab * (c.C / k::block_values(M.embd_type)) * k::block_bytes(M.embd_type);
+            embd_owned.assign(M.embd, M.embd + embd_bytes);
+            M.embd = embd_owned.data();
+            for (auto& Ly : M.L) Ly.host[0] = Ly.host[1] = Ly.host[2] = nullptr;
+            S.by_name.clear();
+            S.files.clear();
         }
         if (batch_width > 1) {
             serve_sequences(M, batch_width, ctx, chunk, image_token, eos_ids, drafter, draft_head);
@@ -2903,7 +3068,10 @@ int main(int argc, char** argv) {
     std::vector<int> out;
     const double tg = now();
     const uint64_t h0 = (uint64_t) ec_sum([](ExpertCache& e) { return e.hits; }),
-                   m0 = (uint64_t) ec_sum([](ExpertCache& e) { return e.misses; });
+                   m0 = (uint64_t) ec_sum([](ExpertCache& e) { return e.misses; }),
+                   rh0 = g_host_store.ram_hits,
+                   dh0 = g_host_store.disk_hits,
+                   db0 = g_host_store.disk_bytes;
     int n_steps = 0;
     const int verify_check = getenv("IK2_VERIFY_CHECK") ? std::atoi(getenv("IK2_VERIFY_CHECK")) : 0;
     const int block_check = getenv("IK2_BLOCK_CHECK") ? std::atoi(getenv("IK2_BLOCK_CHECK")) : 0;
@@ -3156,19 +3324,39 @@ int main(int argc, char** argv) {
     if (g_prof)
         std::printf("profile (all calls): attention %.2f s, router %.2f s, uploads %.2f s, experts %.2f s, rest %.2f s\n",
                     g_pf.attn, g_pf.route, g_pf.upload, g_pf.experts, g_pf.rest);
-    if (out.size() > 1)
+    if (out.size() > 1) {
+        const uint64_t gh = (uint64_t)(ec_sum([](ExpertCache& e) { return e.hits; }) - h0);
+        const uint64_t gm = (uint64_t)(ec_sum([](ExpertCache& e) { return e.misses; }) - m0);
         std::printf("generation: %d tokens in %.2f s (%.2f tok/s); cache %llu hits, %llu misses in it\n",
-                    (int) out.size() - 1, gen_s, (out.size() - 1) / gen_s, (unsigned long long) (ec_sum([](ExpertCache& e) { return e.hits; }) - h0),
-                    (unsigned long long) (ec_sum([](ExpertCache& e) { return e.misses; }) - m0));
-    if (gpu_served)
-        std::printf("GPU-served expert misses=%llu copies=%llu reserve_refills=%llu loop_reuses=%llu\n",
-                    (unsigned long long)served.misses, (unsigned long long)served.copies, (unsigned long long)served.refills,
-                    (unsigned long long)served.loop_reuses);
+                    (int) out.size() - 1, gen_s, (out.size() - 1) / gen_s, (unsigned long long) gh,
+                    (unsigned long long) gm);
+        if (g_host_store.active) {
+            const uint64_t gr = g_host_store.ram_hits - rh0;
+            const uint64_t gd = g_host_store.disk_hits - dh0;
+            const uint64_t gdb = g_host_store.disk_bytes - db0;
+            const double tot_p = std::max(1.0, double(gh + gr + gd));
+            std::printf("tiers (decode): vram %llu (%.1f%%), ram %llu (%.1f%%), disk %llu (%.1f%%, %.1f MiB)\n",
+                        (unsigned long long)gh, 100.0 * gh / tot_p, (unsigned long long)gr, 100.0 * gr / tot_p,
+                        (unsigned long long)gd, 100.0 * gd / tot_p, gdb / 1048576.0);
+        } else if (!g_fast && (gh + gm > 0)) {
+            const double tot_p = std::max(1.0, double(gh + gm));
+            std::printf("tiers (decode): vram %llu (%.1f%%), ram %llu (%.1f%%), disk 0 (0.0%%)\n",
+                        (unsigned long long)gh, 100.0 * gh / tot_p, (unsigned long long)gm, 100.0 * gm / tot_p);
+        }
+    }
+    if (gpu_served) {
+        const double tot_s = std::max(1.0, double(served.hits + served.misses));
+        std::printf("GPU-served experts: vram_hits=%llu (%.1f%%) misses=%llu copies=%llu reserve_refills=%llu loop_reuses=%llu\n",
+                    (unsigned long long)served.hits, 100.0 * served.hits / tot_s,
+                    (unsigned long long)served.misses, (unsigned long long)served.copies,
+                    (unsigned long long)served.refills, (unsigned long long)served.loop_reuses);
+    }
     std::printf("generated:");
     for (int t : out) std::printf(" %d", t);
     std::printf("\n");
     std::fflush(stdout);
     if (g_trace) std::fclose(g_trace);
     pop_dump();
+    g_host_store.release();
     return 0;
 }

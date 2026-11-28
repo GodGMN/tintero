@@ -2,6 +2,7 @@
 
 // Private host state and operations shared by startup, prefill and resident decode.
 
+#include "ik2_host_store.hpp"
 #include "ik2_usage.hpp"
 #include "ik2_cpu.hpp"
 #include "ik2_cpu_deep.hpp"
@@ -12,6 +13,9 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -225,6 +229,12 @@ constexpr int kRing = 256;
 
 extern cudaEvent_t g_ring[kRing];
 extern uint64_t g_seq_next, g_seq_done;
+extern ik2::tier::HostExpertStore g_host_store;
+constexpr int kHostFenceRing = 64;
+extern cudaEvent_t g_host_fence_ev[kHostFenceRing];
+extern uint64_t g_host_fence_ev_seq[kHostFenceRing];
+extern uint64_t g_host_fence_seq;
+void wait_host_fence(uint64_t seq);
 extern bool g_prof;
 extern bool g_mv;
 extern unsigned long long* g_pop_device;
@@ -624,7 +634,7 @@ struct ExpertCache {
         loc[idx] = best;
         last_handle = (p << 20) | best;
         uint8_t* dst = P.data + (size_t) best * P.slot_bytes;
-        if (copy) copy_in(Ly, e, dst, st);
+        if (copy) copy_in(Ly, l, e, dst, st);
         return dst;
     }
     static void unlink(Pool& P, int s) {
@@ -690,6 +700,37 @@ struct ExpertCache {
             off += Ly.eb[r];
             bytes_up += Ly.eb[r];
         }
+    }
+    void copy_in_batch(const Layer& Ly, int l, const int* exps, uint8_t* const* dsts, int n, cudaStream_t st) {
+        if (n <= 0) return;
+        if (g_host_store.active && tp < 0) {
+            const int chunk_max = g_host_store.pool_needs_stage(l, n) ? std::max(1, g_host_store.max_stage_batch()) : n;
+            for (int base = 0; base < n; base += chunk_max) {
+                const int m = std::min(chunk_max, n - base);
+                std::vector<ik2::tier::HostExpertStore::BatchItem> items(m);
+                for (int i = 0; i < m; ++i) items[i] = {l, exps[base + i]};
+                const uint64_t fseq = g_host_fence_seq++;
+                const int slot = (int)(fseq % kHostFenceRing);
+                if (g_host_fence_ev_seq[slot] != 0) wait_host_fence(g_host_fence_ev_seq[slot]);
+                const bool used_stage =
+                    g_host_store.fetch_batch(items.data(), m, fseq, [&](int i, const uint8_t* hp, size_t bytes) {
+                        CU(cudaMemcpyAsync(dsts[base + i], hp, bytes, cudaMemcpyHostToDevice, st));
+                        bytes_up += bytes;
+                    });
+                CU(cudaEventRecord(g_host_fence_ev[slot], st));
+                g_host_fence_ev_seq[slot] = fseq;
+                if (used_stage) wait_host_fence(fseq);
+            }
+            return;
+        }
+        for (int i = 0; i < n; ++i) copy_in(Ly, exps[i], dsts[i], st);
+    }
+    void copy_in(const Layer& Ly, int l, int e, uint8_t* dst, cudaStream_t st) {
+        if (g_host_store.active && tp < 0) {
+            copy_in_batch(Ly, l, &e, &dst, 1, st);
+            return;
+        }
+        copy_in(Ly, e, dst, st);
     }
 };
 

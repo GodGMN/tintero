@@ -420,6 +420,15 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
     const double thr = getenv("IK2_PF_P") ? std::atof(getenv("IK2_PF_P")) : 0.999;
     const double picks = (double) T * M.c.K;
     int n = 0;
+    int pf_exps[Work::kMissBatch];
+    uint8_t* pf_dsts[Work::kMissBatch];
+    int pf_cnt = 0;
+    auto flush_pf = [&]() {
+        if (pf_cnt <= 0) return;
+        EC.copy_in_batch(Ly, l, pf_exps, pf_dsts, pf_cnt, g_cs);
+        CU(cudaEventRecord(W.pf_evs[pr][(n - 1) / Work::kMissBatch], g_cs));
+        pf_cnt = 0;
+    };
     for (int e = 0; e < E; ++e) {
         if (EC.has(l, e) || (own >= 0 && ep_owner(l, e) != own)) continue;
         if (known) {
@@ -427,11 +436,13 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
             if (1.0 - std::pow(1.0 - pe, picks) < thr) continue;
         }
         uint8_t* dst = EC.get(Ly, l, e, t, g_cs, nullptr, false, true);
-        EC.copy_in(Ly, e, dst, g_cs);
+        pf_exps[pf_cnt] = e;
+        pf_dsts[pf_cnt] = dst;
+        ++pf_cnt;
         W.pf_bs[pr][e] = n / Work::kMissBatch;
-        if (++n % Work::kMissBatch == 0) CU(cudaEventRecord(W.pf_evs[pr][n / Work::kMissBatch - 1], g_cs));
+        if (++n % Work::kMissBatch == 0) flush_pf();
     }
-    if (n % Work::kMissBatch) CU(cudaEventRecord(W.pf_evs[pr][n / Work::kMissBatch], g_cs));
+    flush_pf();
     W.pf_layers[pr] = l;
 }
 
@@ -531,10 +542,15 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         const int n_batches = (n_miss + Work::kMissBatch - 1) / Work::kMissBatch;
         for (int b = 0; b < n_batches; ++b) {
             const int b0 = b * Work::kMissBatch, b1 = std::min(n_miss, b0 + Work::kMissBatch);
-            for (int m = b0; m < b1; ++m) {
-                const int e = X.miss_exps[m];
-                XC.copy_in(Ly, e, X.slot_ptrs[e], cst);
+            int bexps[Work::kMissBatch];
+            uint8_t* bdsts[Work::kMissBatch];
+            const int nb_cur = b1 - b0;
+            for (int m = 0; m < nb_cur; ++m) {
+                const int e = X.miss_exps[b0 + m];
+                bexps[m] = e;
+                bdsts[m] = X.slot_ptrs[e];
             }
+            XC.copy_in_batch(Ly, l, bexps, bdsts, nb_cur, cst);
             if (cst != g_s) CU(cudaEventRecord(X.miss_ev[b], cst));
         }
         XC.t_up += now() - tu;
@@ -1375,9 +1391,15 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             }
             int nh = 0, nw = 0;
             for (int i = 0; i < S; ++i) nh += late[i] == 0, nw += late[i] == 1;
-            for (int ui = 0; ui < n_urgent; ++ui) {
-                const int i = urgent[ui];
-                EC.copy_in(Ly, top[i], (uint8_t*) where[i], cst);
+            if (n_urgent > 0) {
+                int uexps[64];
+                uint8_t* udsts[64];
+                for (int ui = 0; ui < n_urgent; ++ui) {
+                    const int i = urgent[ui];
+                    uexps[ui] = top[i];
+                    udsts[ui] = (uint8_t*)where[i];
+                }
+                EC.copy_in_batch(Ly, l, uexps, udsts, n_urgent, cst);
             }
             if (nw && cst != g_s) CU(cudaEventRecord(g_ev, g_cs));
             if (n_lazy > 0) {
@@ -1386,11 +1408,15 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     CU(cudaStreamSynchronize(g_cs));
                     g_seq_done = seq - 1;
                 }
+                int lexps[64];
+                uint8_t* ldsts[64];
                 for (int li = 0; li < n_lazy; ++li) {
                     const int i = lazy[li];
-                    EC.copy_in(Ly, top[i], (uint8_t*) where[i], g_cs);
+                    lexps[li] = top[i];
+                    ldsts[li] = (uint8_t*)where[i];
                     EC.slot_sseq(slot_of[i]) = seq;
                 }
+                EC.copy_in_batch(Ly, l, lexps, ldsts, n_lazy, g_cs);
                 CU(cudaEventRecord(g_ring[seq % kRing], g_cs));
             }
             const int ps = W.pack_slot;
