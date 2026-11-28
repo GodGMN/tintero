@@ -81,7 +81,7 @@ def main():
     parser.add_argument("--gen", type=int, default=129, help="includes the first token predicted by prefill")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--chunk", type=int, default=128)
-    parser.add_argument("--ctx", type=int, help="reserve at least this many context positions in Maya")
+    parser.add_argument("--ctx", type=int, help="reserve at least this many context positions in Tintero")
     parser.add_argument("--temperature", type=float, default=0, help="zero selects greedy decode")
     parser.add_argument("--top-p", type=float, default=1, help="nucleus probability for sampled decode")
     parser.add_argument("--report", action="store_true", help="print a Markdown table for a Tintero speed report")

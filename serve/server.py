@@ -1,7 +1,7 @@
 """serve/server.py - plan v0.3 P8: OpenAI and Anthropic endpoints over any engine that maps token ids to tokens.
 
     python -m serve.server --engine mock --port 8095            (a scripted engine, for clients and tests)
-    python -m serve.server --engine maya --config maya.json --port 8080   (the real engine, resident)
+    python -m serve.server --engine tintero --config tintero.json --port 8080   (the real engine, resident)
 
 OpenAI Chat Completions and Responses, Anthropic Messages, model discovery, tokenization,
 health and metrics. Optional MCP tools and an external vision encoder use the server config.
@@ -115,10 +115,10 @@ def wait_gpu_release(pid: int, timeout: float = 60.0):
             return
         if pid not in pids:
             if time.time() - t0 > 1:
-                print(f"[maya] the GPUs freed the engine's memory in {time.time() - t0:.0f} s", flush=True)
+                print(f"[tintero] the GPUs freed the engine's memory in {time.time() - t0:.0f} s", flush=True)
             return
         time.sleep(0.5)
-    print(f"[maya] the GPUs still list the old engine after {timeout:.0f} s; starting anyway", flush=True)
+    print(f"[tintero] the GPUs still list the old engine after {timeout:.0f} s; starting anyway", flush=True)
 
 
 def nvml_pids(pid: int | None, listed: set) -> set:
@@ -241,7 +241,7 @@ class FairLock:
         with self._cv:
             n = max(1, int(n))
             if n != self.capacity:
-                print(f"[maya] the engine's places: {self.capacity} -> {n} ({self._used} in use)", flush=True)
+                print(f"[tintero] the engine's places: {self.capacity} -> {n} ({self._used} in use)", flush=True)
             self.capacity = n
             # A place held for "all of them" was sized by the old capacity: a smaller engine cannot hold more than it
             # has, or the FIFO would stay jammed (waiting for a place that is never free) - the releases that follow
@@ -340,7 +340,7 @@ class FairLock:
                 # A capacity that shrank under a "all places" holder (the engine restarted with fewer conversations)
                 # gives back what it has: raising here would leave the place held for ever - and the next release
                 # would too, with every request behind it waiting for a place that never comes.
-                print(f"[maya] a place was given back that is not held ({k} of {self._used} in use, capacity "
+                print(f"[tintero] a place was given back that is not held ({k} of {self._used} in use, capacity "
                       f"{self.capacity}): the engine's conversations changed while it ran", flush=True)
                 k = self._used
             self._used -= k
@@ -902,7 +902,7 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             last = time.time()
             print(text, flush=True)
 
-    say("weights", "[maya] starting the engine: reading the model's weights ...")
+    say("weights", "[tintero] starting the engine: reading the model's weights ...")
     pos = offset
     while not done.wait(0.5):
         try:
@@ -916,22 +916,22 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             pos += cut
             for line in chunk[:cut].decode("utf-8", "replace").splitlines():
                 if "PLE on" in line or "expert arena:" in line:
-                    say("arena", f"[maya] loading the experts into RAM ({size}) and locking part of them for the GPU.\n"
+                    say("arena", f"[tintero] loading the experts into RAM ({size}) and locking part of them for the GPU.\n"
                                  "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
                                  "         Please wait and don't close this window; the browser opens when it is ready.")
                 elif " loaded " in line and "GiB at" in line:
-                    say("loaded", "[maya] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
+                    say("loaded", "[tintero] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
                         f" ({time.time() - t0:.0f} s so far)")
                 elif "expert cache " in line and " slots, " in line and "auto" not in line:
                     n = line.split("expert cache ", 1)[1].split(";")[0].replace(" slots,", " experts,").strip()
-                    say("cache", f"[maya] filling the GPU's expert cache ({n}) ...")
+                    say("cache", f"[tintero] filling the GPU's expert cache ({n}) ...")
                 elif "session is up" in line:
-                    say("up", "[maya] almost ready ...")
+                    say("up", "[tintero] almost ready ...")
                 elif "WARNING - " in line:   # the engine's own (e.g. Windows' commit limit capping the RAM tier)
-                    print("[maya] WARNING: " + line.split("WARNING - ", 1)[1].strip(), flush=True)
+                    print("[tintero] WARNING: " + line.split("WARNING - ", 1)[1].strip(), flush=True)
         if time.time() - last > heartbeat:
             last = time.time()
-            print(f"[maya] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
+            print(f"[tintero] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
 class StrataEngine:
@@ -983,7 +983,7 @@ class StrataEngine:
             self.info["version"] = None
         for line in self.proc.stdout:
             if line.startswith("NOTE "):
-                print("[maya] " + line[5:].strip(), flush=True)
+                print("[tintero] " + line[5:].strip(), flush=True)
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
@@ -1076,7 +1076,7 @@ class StrataEngine:
             # is out - taken as ended now, so the next request, even one already waiting, starts a fresh engine
             # instead of writing to this one while it exits
             if line.startswith("END "):
-                print("[maya] " + line[4:].strip(), flush=True)
+                print("[tintero] " + line[4:].strip(), flush=True)
                 m = END_REASON.search(line)             # (its reason goes into the request's error: EngineFault)
                 self.end_reason = m.group(1).strip() if m else ""
                 self.ended = True
@@ -1118,7 +1118,7 @@ class StrataEngine:
             self._parse_stat(line)
             return True
         if line.startswith("NOTE "):
-            print("[maya] " + line[5:].strip(), flush=True)
+            print("[tintero] " + line[5:].strip(), flush=True)
             return True
         return False
 
@@ -1136,12 +1136,12 @@ class StrataEngine:
         for line in reversed(tail.splitlines()):
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
-                        "line: " + line.strip() + " - please report it at github.com/mw00/project-maya/issues.")
+                        "line: " + line.strip() + " - please report it at github.com/GodGMN/tintero/issues.")
             if "a GPU's state is unknown" in line:
                 return ("The engine stopped itself because a GPU took a fault inside a kernel (an illegal address or "
                         "the like), after which that GPU's state is lost; a fresh engine starts with the next request. "
                         "Its log line: " + line.strip() + " - the lines above it name the GPU and the error; please "
-                        "report it at github.com/mw00/project-maya/issues.")
+                        "report it at github.com/GodGMN/tintero/issues.")
         rc = getattr(getattr(self, "proc", None), "returncode", None)
         if rc in (-2, -15):   # (#539: read as a lack of RAM)
             return ("A signal from outside ended it (SIGINT or SIGTERM: Ctrl+C, kill, a service manager), not a lack "
@@ -1152,7 +1152,7 @@ class StrataEngine:
             return ("The engine aborted (SIGABRT): a check inside it or inside a library it calls (the GPU's runtime) "
                     "failed - not a lack of RAM; a fresh engine starts with the next request. "
                     + (f"Its log line: {hit[:600]} - please" if hit else "The lines above in its log name it; please")
-                    + " report it at github.com/mw00/project-maya/issues.")
+                    + " report it at github.com/GodGMN/tintero/issues.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -1196,7 +1196,7 @@ class StrataEngine:
 
     def _end(self, why: str):
         """End a stuck engine now; the next request starts it again (Service.run)."""
-        print(f"[maya] {why}", flush=True)
+        print(f"[tintero] {why}", flush=True)
         self.ended = True
         try:
             self.proc.kill()
@@ -1544,7 +1544,7 @@ class StrataEngine:
                 elif line.startswith("STAT "):
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
-                    print("[maya] " + line[5:].strip(), flush=True)
+                    print("[tintero] " + line[5:].strip(), flush=True)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
@@ -1578,7 +1578,7 @@ class StrataEngine:
                     # (looked at on every line too: a prompt's progress lines go on while its chunk is read)
                     if not said and time.monotonic() - t0 >= DRAIN_S:
                         said = True
-                        print(f"[maya] stopped, and the engine has not said the request ended after {DRAIN_S:.0f} s "
+                        print(f"[tintero] stopped, and the engine has not said the request ended after {DRAIN_S:.0f} s "
                               "(MAYA_DRAIN_S) - it is still working on it (a long prompt is stopped between its "
                               "chunks); waiting for it", flush=True)
                     if quiet:
@@ -1601,7 +1601,7 @@ class StrataEngine:
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         if said:
-                            print(f"[maya] the stopped request ended after {heard - t0:.0f} s", flush=True)
+                            print(f"[tintero] the stopped request ended after {heard - t0:.0f} s", flush=True)
                         break
 
     # How long, after an ERR, the reader waits for the DONE that may follow it: maya-ds4 and maya-mm3 print one right
@@ -1626,7 +1626,7 @@ class StrataEngine:
             if line.startswith("STAT "):
                 self._parse_stat(line)
             elif line.startswith("NOTE "):
-                print("[maya] " + line[5:].strip(), flush=True)
+                print("[tintero] " + line[5:].strip(), flush=True)
             else:
                 return                                  # (not this request's end: dropped, as before)
 
@@ -1717,7 +1717,7 @@ class StrataEngine:
                     if REQUEST_QUIET_S > 0 and quiet >= REQUEST_QUIET_S:
                         # The engine is alive (the other requests' lines reach them), so silence for this rid is this
                         # request's loss: end it here rather than hold the FIFO place for a line that is not coming.
-                        print(f"[maya] request {rid}: the engine has said nothing of it for {quiet:.0f} s - stopping it "
+                        print(f"[tintero] request {rid}: the engine has said nothing of it for {quiet:.0f} s - stopping it "
                               f"and giving its place in the queue back (MAYA_REQUEST_QUIET_S={REQUEST_QUIET_S:.0f})",
                               flush=True)
                         try:
@@ -1780,7 +1780,7 @@ class StrataEngine:
                     try:
                         line = q.get(timeout=max(0.05, end - time.monotonic()))
                     except queue.Empty:
-                        print(f"[maya] request {rid}: stopped, and the engine did not say it had ended within "
+                        print(f"[tintero] request {rid}: stopped, and the engine did not say it had ended within "
                               f"{DRAIN_S:.0f} s (MAYA_DRAIN_S) - going on; the engine may still be writing it",
                               flush=True)
                         break
@@ -1853,10 +1853,10 @@ class StrataEngine:
                 if not line:
                     break
                 if line.startswith("NOTE "):
-                    print("[maya] " + line[5:].strip(), flush=True)
+                    print("[tintero] " + line[5:].strip(), flush=True)
             self.proc.wait(timeout=max(0.1, end - time.monotonic()))
         except Exception:
-            print(f"[maya] the engine did not end within {wait:.0f} s: stopped", flush=True)
+            print(f"[tintero] the engine did not end within {wait:.0f} s: stopped", flush=True)
             self.proc.kill()
 
 
@@ -1899,7 +1899,7 @@ class Vision:
         if source.startswith("data:"):
             return base64.b64decode(source.split(",", 1)[1])
         if source.startswith(("http://", "https://")):
-            req = urllib.request.Request(source, headers={"User-Agent": "maya"})
+            req = urllib.request.Request(source, headers={"User-Agent": "tintero"})
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.read()
         path = source[7:] if source.startswith("file://") else source
@@ -1989,10 +1989,10 @@ class Vision:
         import shutil
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
             raise ValueError("videos need ffmpeg and ffprobe on this PC (Linux: sudo apt install ffmpeg; Windows: winget "
-                             "install Gyan.FFmpeg; macOS: brew install ffmpeg), then restart Maya")
+                             "install Gyan.FFmpeg; macOS: brew install ffmpeg), then restart Tintero")
         data = self.load(source)
         if self.video_container(data) is None:
-            raise ValueError("this video's format is not one Maya reads: send MP4, MOV, WebM, MKV or AVI")
+            raise ValueError("this video's format is not one Tintero reads: send MP4, MOV, WebM, MKV or AVI")
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if key in self.cache:
@@ -2005,7 +2005,7 @@ class Vision:
             if seconds is not None and seconds * self.VIDEO_FPS > limit:
                 vid.unlink(missing_ok=True)
                 raise ValueError(f"the video is {seconds:.0f} s long: {seconds * self.VIDEO_FPS:.0f} frames at "
-                                 f"{self.VIDEO_FPS:g} a second, more than the {limit} Maya reads (MAYA_VIDEO_MAX_FRAMES "
+                                 f"{self.VIDEO_FPS:g} a second, more than the {limit} Tintero reads (MAYA_VIDEO_MAX_FRAMES "
                                  f"sets it; every frame takes an image's share of the context)")
             if self.proc is None:
                 self._start()
@@ -2084,7 +2084,7 @@ def engine_args(cfg: dict) -> list[str]:
         cap = int(str(cap).strip())
         for i, a in enumerate(args):
             if a == "--parallel" and i + 1 < len(args) and args[i + 1].isdigit() and int(args[i + 1]) > cap:
-                print("[maya] --parallel %s capped to %d (MAYA_PAR_MAX): the requests beyond it wait in the "
+                print("[tintero] --parallel %s capped to %d (MAYA_PAR_MAX): the requests beyond it wait in the "
                       "queue instead of starving the others" % (args[i + 1], cap), flush=True)
                 args[i + 1] = str(cap)
     return args
@@ -2153,7 +2153,7 @@ def turn_mark(name: str) -> None:
 def turn_print(n=None) -> None:
     if TURN_TRACE and TURN:
         t0 = TURN.get("http", min(TURN.values()))
-        print("[maya] trace n=%s " % n + " ".join(f"{k}={v - t0:.1f}" for k, v in sorted(TURN.items(), key=lambda x: x[1])) +
+        print("[tintero] trace n=%s " % n + " ".join(f"{k}={v - t0:.1f}" for k, v in sorted(TURN.items(), key=lambda x: x[1])) +
               f" t0={t0:.1f}", flush=True)
         TURN.clear()
 
@@ -2550,7 +2550,7 @@ class Service:
             missing = {INK_THINK, INK_TEXT, INK_CALL, INK_END, INK_MODEL} - self.inkling_marks.keys()
             self.native_inkling_guard = not missing
             if missing:
-                print("[maya] using the generic loop guard because this tokenizer splits " + ", ".join(sorted(missing)),
+                print("[tintero] using the generic loop guard because this tokenizer splits " + ", ".join(sorted(missing)),
                       flush=True)
         # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a pack
         # tokenizer that names its "eos" (DeepSeek's, MiniMax's: their engines' --eos default) ends there only; the
@@ -2579,7 +2579,7 @@ class Service:
             raise ValueError("thinking_budget must be a non-negative integer")
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
         if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
-            raise ValueError("logit_bias: this engine does not apply token biases - update Maya (./maya.sh --setup)")
+            raise ValueError("logit_bias: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
         # ablate (Maya's refusal ablation, the same name on every API): true / false; true needs an engine that loaded a
         # direction (INFO ablate=1) - else the answer would come back unchanged, which a client could not tell
         ablate = req.get("ablate")
@@ -2601,7 +2601,7 @@ class Service:
             if limit <= 0:
                 raise ValueError("ignore_eos: needs max_tokens (the answer would run until the context is full)")
             if (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
-                raise ValueError("ignore_eos: this engine does not apply token biases - update Maya (./maya.sh --setup)")
+                raise ValueError("ignore_eos: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
             bias = {**bias, **{t: -100.0 for t in sorted(self.stop_ids | self.eos_ids)}}
         if "logit_bias" in req or ignore:
             req["logit_bias"] = bias
@@ -2613,7 +2613,7 @@ class Service:
         top = (getattr(self.engine, "info", None) or {}).get("logprobs")
         if n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
-                             "engine does - update Maya (./maya.sh --setup) if it is that one)")
+                             "engine does - update Tintero (git pull, then rebuild the engine) if it is that one)")
 
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
@@ -2647,7 +2647,7 @@ class Service:
                     full = self.tok.encode(prompt, parse_special=True)
                 if full != ids:
                     raise RuntimeError("MAYA_PROMPT_MEMO: the ids differ from the whole prompt's")
-                print(f"[maya] prompt memo verified: {len(ids)} ids", flush=True)
+                print(f"[tintero] prompt memo verified: {len(ids)} ids", flush=True)
             return ids
         if not changed:
             return self.tok.encode(prompt + suffix, parse_special=True)
@@ -2688,7 +2688,7 @@ class Service:
                 if part is not None and hasattr(part, "close"):
                     part.close()
             except Exception as e:  # noqa: BLE001 - ending anyway
-                print(f"[maya] stopping {type(part).__name__}: {e}", flush=True)
+                print(f"[tintero] stopping {type(part).__name__}: {e}", flush=True)
 
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
@@ -2700,10 +2700,10 @@ class Service:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
             if self.unloaded:
-                print("[maya] loading the model again after an idle unload (a minute or so) ...", flush=True)
+                print("[tintero] loading the model again after an idle unload (a minute or so) ...", flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
-                print(f"[maya] the engine had stopped (exit code {code}); starting it again "
+                print(f"[tintero] the engine had stopped (exit code {code}); starting it again "
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.unloaded = False
@@ -2712,7 +2712,7 @@ class Service:
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
-            print("[maya] the engine is running again", flush=True)
+            print("[tintero] the engine is running again", flush=True)
 
     def unload(self, idle_for: float | None = None) -> str:
         """End the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, a context
@@ -2739,7 +2739,7 @@ class Service:
             if pid is not None:
                 wait_gpu_release(pid)
             self.unloaded = True
-            print(f"[maya] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''} (GPU memory and the "
+            print(f"[tintero] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''} (GPU memory and the "
                   "RAM tier given back); the next request loads it again", flush=True)
             return "unloaded"
         finally:
@@ -2753,7 +2753,7 @@ class Service:
         if not hasattr(self.engine, "close"):
             return
         if self.idle_unload_s:
-            print(f"[maya] the model unloads after {self.idle_unload_s:g} s without requests", flush=True)
+            print(f"[tintero] the model unloads after {self.idle_unload_s:g} s without requests", flush=True)
 
         def loop():
             while True:
@@ -2765,7 +2765,7 @@ class Service:
                 try:
                     self.unload(idle_for=limit)
                 except Exception as e:  # noqa: BLE001 - tried again at the next turn; the thread keeps running
-                    print(f"[maya] idle unload: {e}", flush=True)
+                    print(f"[tintero] idle unload: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
     def reloading(self) -> bool:
@@ -2833,7 +2833,7 @@ class Service:
         with self.fifo:                                  # the request in flight finishes first
             with self.status_lock:
                 self.reload["state"] = "running"
-            print(f"[maya] reloading the model with a {n}-token context (was {old}) ...", flush=True)
+            print(f"[tintero] reloading the model with a {n}-token context (was {old}) ...", flush=True)
             err = None
             t0 = time.time()
             # Inkling reports per-conversation capacity in READY and takes the sum across caches in --max-context.
@@ -2844,7 +2844,7 @@ class Service:
                 self.engine.load_s = round(time.time() - t0, 1)
             except Exception as e:  # noqa: BLE001 - any failed start: put the old context back
                 err = f"the engine did not start with a {n}-token context ({e})"
-                print(f"[maya] {err}; starting it again with {old} ...", flush=True)
+                print(f"[tintero] {err}; starting it again with {old} ...", flush=True)
                 try:
                     self._restart_with(old, cache_slots)
                 except Exception as e2:  # noqa: BLE001
@@ -2854,7 +2854,7 @@ class Service:
                 self.fifo.set_capacity(places)
             if err is None:
                 self._save_context(n * cache_slots)
-                print(f"[maya] the model runs with a {n}-token context now", flush=True)
+                print(f"[tintero] the model runs with a {n}-token context now", flush=True)
             with self.status_lock:
                 self.reload.update(state="failed" if err else "done", error=err, ended=time.time(),
                                    context=self.engine.max_context)
@@ -2877,7 +2877,7 @@ class Service:
                 tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
                 os.replace(tmp, p)
         except (OSError, ValueError) as e:
-            print(f"[maya] could not save the new context in {self.config_path}: {e}", flush=True)
+            print(f"[tintero] could not save the new context in {self.config_path}: {e}", flush=True)
 
     def supports_thinking_budget(self) -> bool:
         return self.think_end_id is not None or getattr(self, "native_inkling_guard", False)
@@ -2917,7 +2917,7 @@ class Service:
                 os.replace(tmp, p)
             self.think_budget = n
             self.think_budget_max = 0
-        print(f"[maya] thinking budget: {n or 'no limit'}" + (" (saved)" if saved else ""), flush=True)
+        print(f"[tintero] thinking budget: {n or 'no limit'}" + (" (saved)" if saved else ""), flush=True)
         return {"budget": n, "supported": True, "saved": saved}
 
     def start_telemetry(self):
@@ -2964,7 +2964,7 @@ class Service:
                     active = self.active
                 doing = (f"a request is running ({s.get('phase') or 'working'}, {s.get('generated')} tokens so far)"
                          if s.get("busy") else "nothing is running")
-                print(f"[maya] WARNING: {waiting} request(s) have waited for the engine for up to {oldest:.0f} s and "
+                print(f"[tintero] WARNING: {waiting} request(s) have waited for the engine for up to {oldest:.0f} s and "
                       f"{doing}; {self.fifo.held_by()}, {active} request(s) counted active. A request that holds the "
                       f"engine and waits on it for ever stops every request behind it - MAYA_REQUEST_QUIET_S / "
                       f"MAYA_DRAIN_S bound those waits, so this line is what a wedged FIFO would look like. "
@@ -3191,7 +3191,7 @@ class Service:
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
         return {
-            "service": "maya", "model": self.model,
+            "service": "tintero", "model": self.model,
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -3446,7 +3446,7 @@ class Service:
         whole body in the server window (#613)."""
         while parser.malformed:
             body = parser.malformed.pop(0)
-            print(f"[maya] a malformed tool call, sent on as written instead of failing the answer "
+            print(f"[tintero] a malformed tool call, sent on as written instead of failing the answer "
                   f"({len(body)} characters): {body!r}", flush=True)
 
     def _note(self, n, evs, stat):
@@ -3481,10 +3481,10 @@ class Service:
         if r is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
-            print(f"[maya] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
+            print(f"[tintero] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(1e-6, now - r.first_token)
-            print(f"[maya] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
+            print(f"[tintero] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
                   f"{el:.0f} s", flush=True)
         return now
 
@@ -3625,7 +3625,7 @@ class Service:
         try:
             return self._as_written_ids(new)
         except Exception as e:  # noqa: BLE001
-            print(f"[maya] the history's own ids were not used ({type(e).__name__}: {e})", flush=True)
+            print(f"[tintero] the history's own ids were not used ({type(e).__name__}: {e})", flush=True)
             return new
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
@@ -3688,7 +3688,7 @@ class Service:
                 p = self.template.render(head, tools=tools, **{**kwargs, "add_generation_prompt": False})
                 f = self.template.render(head + tail, tools=tools, **kwargs)
             except Exception as e:                  # (a template that wants more than this: notes only)
-                print(f"[maya] loop guard: cannot block `{rep.name}` with this template ({e})", flush=True)
+                print(f"[tintero] loop guard: cannot block `{rep.name}` with this template ({e})", flush=True)
                 return None
             if kwargs.get("enable_thinking") is False and f.endswith("<think>"):
                 f += "</think>"                     # (as render_ids)
@@ -3734,7 +3734,7 @@ class Service:
         c = loop_guard.collapse(messages)
         if c is None:
             return messages
-        print(f"[maya] loop guard: the conversation repeats itself - left out of the prompt: {c.paragraphs} pieces "
+        print(f"[tintero] loop guard: the conversation repeats itself - left out of the prompt: {c.paragraphs} pieces "
               f"of the model's own text it had written before, {c.rounds} tool rounds that repeat earlier ones",
               flush=True)
         with self.status_lock:
@@ -3742,13 +3742,13 @@ class Service:
         return c.messages
 
     def _kept_going(self, kept, text):
-        print(f"[maya] loop guard: the model would end its turn with nothing ({' '.join(text.split())[:80]!r}): "
+        print(f"[tintero] loop guard: the model would end its turn with nothing ({' '.join(text.split())[:80]!r}): "
               f"kept going ({kept}. time in this answer)", flush=True)
         with self.status_lock:
             self.loop_guard_counts["kept_going"] += 1
 
     def _tool_blocked(self, rep, tries):
-        print(f"[maya] loop guard: `{rep.name}` again after {loop_guard.TOOL_NUDGES} notes ({rep.times} runs, the same "
+        print(f"[tintero] loop guard: `{rep.name}` again after {loop_guard.TOOL_NUDGES} notes ({rep.times} runs, the same "
               f"result): blocked ({tries}. time in this answer), not run - a note, the thinking steered away and on",
               flush=True)
         with self.status_lock:
@@ -3763,7 +3763,7 @@ class Service:
         rep = loop_guard.tool_repeat(messages)
         if rep is None:
             return messages
-        print(f"[maya] loop guard: `{rep.name}` {rep.times} times with the same arguments and result: a note after it",
+        print(f"[tintero] loop guard: `{rep.name}` {rep.times} times with the same arguments and result: a note after it",
               flush=True)
         with self.status_lock:
             self.loop_guard_counts["tool_repeats"] += 1
@@ -3771,7 +3771,7 @@ class Service:
 
     def _loop_noted(self, act, written: int):
         """A loop the guard broke: a line in the server window, and the Monitor's count."""
-        print(f"[maya] loop guard: {act.describe()}"
+        print(f"[tintero] loop guard: {act.describe()}"
               f"{' (now ' + format(written, ',') + ' tokens)' if act.kind != loop_guard.STOP else ''}", flush=True)
         with self.status_lock:
             c = self.loop_guard_counts
@@ -3891,7 +3891,7 @@ class Service:
                 yield think_end
                 if guard is not None:
                     guard.thinking_closed(produced)
-                print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
+                print(f"[tintero] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
                       f"{later} tokens later; answering", flush=True)
                 if cancel.is_set() or self.stopping:
                     break
@@ -3929,7 +3929,7 @@ class Service:
             waiting = self.fifo.waiting()
             place = self.fifo.yield_place(units=1)      # in line, and the place free, in one step: behind whoever waits now
             hold[0] = False
-            print(f"[maya] fair slice: {len(produced)} tokens written, the engine goes to the next request "
+            print(f"[tintero] fair slice: {len(produced)} tokens written, the engine goes to the next request "
                   f"({waiting} waiting); this one continues after it", flush=True)
             try:
                 while not self.fifo.wait_turn(place, timeout=0.1):
@@ -3952,7 +3952,7 @@ class Service:
             if self.stopping or cancel.is_set():
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
-                print("[maya] the engine had stopped; starting it again (a minute or two) ...", flush=True)
+                print("[tintero] the engine had stopped; starting it again (a minute or two) ...", flush=True)
                 self.engine.restart()
             cur, left = list(ids) + produced, max_new - len(produced)
             smp = self._resumed_sampling(sampling, produced)   # (the thinking budget counts from where it got to)
@@ -4054,7 +4054,7 @@ class Service:
                     queued = False
                 waited = time.monotonic() - asked
                 if waited >= QUEUE_LOG_S:               # a long wait is worth a line: it is what a wedged FIFO looked like
-                    print(f"[maya] this request waited {waited:.0f} s for the engine "
+                    print(f"[tintero] this request waited {waited:.0f} s for the engine "
                           f"({self.fifo.waiting()} request(s) behind it)", flush=True)
                 if cancel.is_set():
                     yield "done", {"finish": "cancel", "completion_tokens": 0}
@@ -4159,7 +4159,7 @@ class Service:
                             if again or got or NONFINITE not in str(e):
                                 raise
                             del calls[first_call:]
-                            print(f"[maya] the engine's numbers went non-finite before the answer started ({e}): "
+                            print(f"[tintero] the engine's numbers went non-finite before the answer started ({e}): "
                                   "running the request again from token 0", flush=True)
                         finally:
                             sliced.close()
@@ -4226,7 +4226,7 @@ class Service:
                         if end_think:
                             in_think = False
                             if think_budget > 0 and n == think_budget + 1:
-                                print(f"[maya] thinking reached its budget ({think_budget} tokens"
+                                print(f"[tintero] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
                         text, stopped = detok.push(t), False
@@ -4245,7 +4245,7 @@ class Service:
                                 finish = "stop"
                                 break
                             think_restarts += 1
-                            print(f"[maya] thinking: an end-of-turn marker inside it is a quote - going on with the "
+                            print(f"[tintero] thinking: an end-of-turn marker inside it is a quote - going on with the "
                                   f"thinking ({think_restarts}. of {THINK_RESTARTS})", flush=True)
                             ids_k, thinks = think_resume
                             steer = self.tok.encode(loop_guard.keep_steer(think_restarts)) if thinks else []
@@ -4376,14 +4376,14 @@ class Service:
                     finish = "error"
                     if e.restarts:
                         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
-                        print(f"[maya] {e}. {note} The next request starts the engine again.", flush=True)
+                        print(f"[tintero] {e}. {note} The next request starts the engine again.", flush=True)
                     else:
-                        print(f"[maya] {e}. The answer ends there as an error, not as its length.", flush=True)
+                        print(f"[tintero] {e}. The answer ends there as an error, not as its length.", flush=True)
                     raise
                 except EngineDied as e:
                     finish = "error"
                     note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
-                    print(f"[maya] {e}. {note} The next request starts the engine again."
+                    print(f"[tintero] {e}. {note} The next request starts the engine again."
                           f"{' Its log: ' + self.engine.log_path if getattr(self.engine, 'log_path', None) else ''}",
                           flush=True)
                     raise
@@ -4393,7 +4393,7 @@ class Service:
                         # dropped the conversation's state, so the next turn reads it from token 0.  It is the
                         # engine's error, not the answer's length (#827): every API reports it as its error
                         finish = "error"
-                        print(f"[maya] the engine's numbers went non-finite after {n} tokens ({e}): the answer ends "
+                        print(f"[tintero] the engine's numbers went non-finite after {n} tokens ({e}): the answer ends "
                               "there, as an error", flush=True)
                         yield from flush()
                         if held:
@@ -4405,9 +4405,9 @@ class Service:
                                           "was cut there (not the token limit)") from e
                     else:
                         finish = "error"
-                        print(f"[maya] the engine reported an error: {e}", flush=True)
+                        print(f"[tintero] the engine reported an error: {e}", flush=True)
                         if getattr(e, "body", None):                    # (a malformed tool call: the whole of it, #613)
-                            print(f"[maya] the malformed tool call, whole ({len(e.body)} characters): {e.body!r}", flush=True)
+                            print(f"[tintero] the malformed tool call, whole ({len(e.body)} characters): {e.body!r}", flush=True)
                         raise
                 finally:
                     gen.close()                         # STOP+drain to THIS request's DONE while still holding the
@@ -4466,10 +4466,10 @@ class Service:
                     rate = last["generated"] / (last["decode_ms"] / 1000) if n and last.get("generated") and \
                         last.get("decode_ms") else (n - 1) / (now - ft) if ft and n > 1 and now > ft else 0.0
                     hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
-                    print(f"[maya] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
+                    print(f"[tintero] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
                           f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
                     if os.environ.get("MAYA_DEBUG") and raw_ids:
-                        print(f"[maya] raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                        print(f"[tintero] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                 if queued:                              # never started (a cancel, an error while waiting): not waiting now
                     self.status["queued"] -= 1
                 if hold[1]:
@@ -4549,7 +4549,7 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
     if isinstance(body, list):
         body = " ".join(p.get("text", "") for p in body if isinstance(p, dict))
     preview = (str(body or "")[:80]).replace("\n", " ")
-    print(f"[maya] req {api}: msgs={len(messages)} tools={len(tools or [])} "
+    print(f"[tintero] req {api}: msgs={len(messages)} tools={len(tools or [])} "
           f"max_tokens_raw={req.get('max_tokens')!r}/{req.get('max_completion_tokens')!r} "
           f"max_new={max_new} thinking={thinking} stream={bool(req.get('stream'))} "
           f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{preview!r}", flush=True)
@@ -4628,7 +4628,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             if "r" not in box:
                 break
             r = box["r"]
-            print(f"[maya] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
+            print(f"[tintero] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
                   f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
             results.append(r["text"])
             yield "mcp", {"event": "result", "id": c.id, **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
@@ -5399,7 +5399,7 @@ def make_handler(svc: Service):
         def _fail(self, code, kind, message):
             """An error as JSON, while nothing was sent; once an answer has begun (a stream), only the log has it."""
             if self.answer_started:
-                print(f"[maya] request failed mid-answer: {message}", file=sys.stderr, flush=True)
+                print(f"[tintero] request failed mid-answer: {message}", file=sys.stderr, flush=True)
                 self.close_connection = True
                 return
             self._json(code, {"error": {"type": kind, "message": message}})
@@ -5449,7 +5449,7 @@ def make_handler(svc: Service):
                     return
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and (svc.reloading() or svc.updater.busy()):
                     # a context change is reloading the model, or Maya is updating: say so, and when to try again
-                    why = ("Project Maya is updating and starts again in a few minutes" if svc.updater.busy() else
+                    why = ("Tintero is updating and starts again in a few minutes" if svc.updater.busy() else
                            "the model is reloading with a new context size; try again in a minute")
                     body = json.dumps({"error": {"type": "overloaded_error", "message": why}}).encode()
                     self.send_response(503)
@@ -5804,7 +5804,7 @@ def warn_tight_ram(arena_mib) -> None:
         return
     left = total / 2**30 - arena_mib / 1024
     if left < 6:
-        print(f"[maya] WARNING: RAM is tight - the model's experts take {arena_mib / 1024:.1f} GB of this PC's "
+        print(f"[tintero] WARNING: RAM is tight - the model's experts take {arena_mib / 1024:.1f} GB of this PC's "
               f"{total / 2**30:.0f} GB, leaving {left:.1f} GB for everything else. "
               + ("Linux may stop the engine in the middle of an answer. " if os.name != "nt" else
                  "Windows will slow down (paging to disk). ")
@@ -5905,7 +5905,7 @@ def checked_config_effort(cfg: dict, template, maya: bool) -> dict:
         try:
             cfg = dict(cfg, reasoning_effort=config_effort(cfg["reasoning_effort"], template.deepseek))
         except ValueError as e:
-            raise SystemExit(f"[maya] config reasoning_effort: {e}")
+            raise SystemExit(f"[tintero] config reasoning_effort: {e}")
     return cfg
 
 
@@ -5923,53 +5923,53 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "temperature":
             if not number or value < 0:
-                raise SystemExit(f"[maya] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
+                raise SystemExit(f"[tintero] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
             out[key] = float(value)
         elif key == "top_p":
             if not number or not 0 < value <= 1:
-                raise SystemExit(f"[maya] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
+                raise SystemExit(f"[tintero] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
             out[key] = float(value)
         elif key == "min_p":
             if not number or not 0 <= value <= 1:
-                raise SystemExit(f"[maya] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
+                raise SystemExit(f"[tintero] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
             if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[maya] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+                raise SystemExit(f"[tintero] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
-                raise SystemExit(f"[maya] config sampling.presence_penalty={value!r}: expected a number >= 0")
+                raise SystemExit(f"[tintero] config sampling.presence_penalty={value!r}: expected a number >= 0")
             out[key] = float(value)
         elif key == "frequency_penalty":
             if not number or value < 0:
-                raise SystemExit(f"[maya] config sampling.frequency_penalty={value!r}: expected a number >= 0")
+                raise SystemExit(f"[tintero] config sampling.frequency_penalty={value!r}: expected a number >= 0")
             out[key] = float(value)
         elif key == "repetition_penalty":
             if not number or value <= 0:
-                raise SystemExit(f"[maya] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
+                raise SystemExit(f"[tintero] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
             out[key] = float(value)
         elif key == "penalty_last_n":
             if not number or value != int(value) or value < -1:
-                raise SystemExit(f"[maya] config sampling.penalty_last_n={value!r}: expected an integer >= -1 (0 = no "
+                raise SystemExit(f"[tintero] config sampling.penalty_last_n={value!r}: expected an integer >= -1 (0 = no "
                                  "penalties, -1 = the whole context)")
             out[key] = int(value)
         elif key == "seed":
             if not number or value != int(value) or value <= 0:
-                raise SystemExit(f"[maya] config sampling.seed={value!r}: expected a positive integer")
+                raise SystemExit(f"[tintero] config sampling.seed={value!r}: expected a positive integer")
             out[key] = int(value)
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool):
-                raise SystemExit(f"[maya] config sampling.experimental_speed_projection={value!r}: expected true or "
+                raise SystemExit(f"[tintero] config sampling.experimental_speed_projection={value!r}: expected true or "
                                  "false (the default for requests that leave it out, when the engine has the vector)")
             out[key] = value
         elif key == "ablate":   # (the Models page's refusal-ablation default: requests without `ablate` take it)
             if not isinstance(value, bool):
-                raise SystemExit(f"[maya] config sampling.ablate={value!r}: expected true or false (the refusal "
+                raise SystemExit(f"[tintero] config sampling.ablate={value!r}: expected true or false (the refusal "
                                  "ablation default for requests that leave it out, when the model has a direction)")
             out[key] = value
         else:
-            print(f"[maya] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
+            print(f"[tintero] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
 
 
@@ -5977,7 +5977,7 @@ def request_stop(stop: threading.Event, why: str) -> None:
     """The server's stop, once: main() wraps up the request in progress and ends the engine."""
     if not stop.is_set():
         stop.set()
-        print(f"[maya] stopping ({why}): the engine ends", flush=True)
+        print(f"[tintero] stopping ({why}): the engine ends", flush=True)
 
 
 def wait_for_stop(stop: threading.Event, step: float = 0.5) -> None:
@@ -6011,7 +6011,7 @@ def stop_signals(stop: threading.Event) -> None:
 
 
 def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
-    """--parent-pipe: stdin is a pipe from the program that started the server (maya.py), which writes nothing and
+    """--parent-pipe: stdin is a pipe from the program that started the server (tintero.py), which writes nothing and
     holds it open while it runs.  Its end - however that program ended: a crash, SIGKILL, Task Manager - closes it,
     and the EOF stops the server (`stop(why)`) as Ctrl+C does.  On POSIX a new parent process does too (the parent
     ended and init or a subreaper took the server).  Both watch from threads of their own."""
@@ -6088,7 +6088,7 @@ class ServerLogTee:
 
 
 class StampedStdout:
-    """stdout with a local `HH:MM:SS ` before each of this server's own lines (`[maya] ...`, #783); the engine's lines and
+    """stdout with a local `HH:MM:SS ` before each of this server's own lines (`[tintero] ...`, #783); the engine's lines and
     any other text pass through as they are.  A line is stamped when it starts, whatever pieces print() writes it in."""
 
     def __init__(self, stream):
@@ -6098,7 +6098,7 @@ class StampedStdout:
         with self.lock:
             out = []
             for seg in text.splitlines(keepends=True):
-                if self.at_start and seg.startswith("[maya]"):
+                if self.at_start and seg.startswith("[tintero]"):
                     out.append(time.strftime("%H:%M:%S "))
                 out.append(seg)
                 self.at_start = seg.endswith(chr(10)) or seg.endswith(chr(13))
@@ -6111,7 +6111,7 @@ class StampedStdout:
 
 
 def tee_server_log(path: str) -> None:
-    """This server's own lines (`[maya] ...`) go to `path` as well as this terminal (MAYA_SERVER_LOG=0: terminal
+    """This server's own lines (`[tintero] ...`) go to `path` as well as this terminal (MAYA_SERVER_LOG=0: terminal
     only).  The engine's stderr is already appended there, so the file tells both sides of a request."""
     path = os.path.abspath(path)
     if not path or isinstance(sys.stdout, ServerLogTee):
@@ -6119,16 +6119,16 @@ def tee_server_log(path: str) -> None:
     try:
         handle = open(path, "a", encoding="utf-8", buffering=1)
     except OSError as e:
-        print(f"[maya] this server's lines cannot also go to {path} ({e}): they stay on this terminal", flush=True)
+        print(f"[tintero] this server's lines cannot also go to {path} ({e}): they stay on this terminal", flush=True)
         return
-    print(f"[maya] this server's lines go to {path} too", flush=True)
+    print(f"[tintero] this server's lines go to {path} too", flush=True)
     sys.stdout = ServerLogTee(sys.stdout, handle)
 
 
 def main(argv=None) -> int:
     maya_names.alias_env(os.environ)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", choices=["mock", "maya", "strata"], default="mock")   # (strata: the old name, kept for older scripts)
+    ap.add_argument("--engine", choices=["mock", "tintero", "maya", "strata"], default="mock")   # (maya, strata: older names, kept for older scripts)
     ap.add_argument("--config", help="engine config JSON (exe, args, cwd, tokenizer, model_name)")
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
@@ -6154,19 +6154,19 @@ def main(argv=None) -> int:
                                          "{...}}); clients can opt in with strata_mcp (also \"mcp_servers\" in "
                                          "the config)")
     ap.add_argument("--parent-pipe", action="store_true",
-                    help="stdin is a pipe from the program that started this server (maya.py), open while it runs: "
+                    help="stdin is a pipe from the program that started this server (tintero.py), open while it runs: "
                          "when it closes - that program ended, however it ended - the server stops as on Ctrl+C "
                          "(on Linux also when its parent process ends)")
     a = ap.parse_args(argv)
-    if a.engine == "strata":
-        a.engine = "maya"
+    if a.engine in ("maya", "strata"):
+        a.engine = "tintero"
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
     apply_server_env(cfg)
-    if a.engine == "maya" and not cfg:
-        ap.error("--engine maya needs --config")
+    if a.engine == "tintero" and not cfg:
+        ap.error("--engine tintero needs --config")
     if a.port is None:
         a.port = cfg.get("port", 8095)
-    if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [maya] line, in the log too)
+    if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [tintero] line, in the log too)
         sys.stdout = StampedStdout(sys.stdout)
     # the server's own lines go to the run's log as well (the engine writes its stderr there): a run whose terminal
     # was closed leaves the record a stuck queue needs (MAYA_SERVER_LOG=0 keeps them on the terminal only)
@@ -6181,7 +6181,7 @@ def main(argv=None) -> int:
     try:                                                # before the minutes of loading: is the port free?
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError:
-        ap.error(f"port {a.port} is already in use - is Maya (or another server) already running? "
+        ap.error(f"port {a.port} is already in use - is Tintero (or another server) already running? "
                  f"Close it, or start this one with a different --port")
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
@@ -6191,15 +6191,15 @@ def main(argv=None) -> int:
     globals()["TURN_TRACE"] = os.environ.get("MAYA_TURN_TRACE", "") not in ("", "0")
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer) if a.tokenizer else None
-    if a.engine == "maya" and (tpath is None or not (tpath / "vocab.json").is_file()):
+    if a.engine == "tintero" and (tpath is None or not (tpath / "vocab.json").is_file()):
         ap.error("the model's tokenizer is missing; export it and set tokenizer in the config")
     if tpath is not None and (tpath / "vocab.json").is_file():
         import strata_tokenizer as ST
         tok = ST.Tokenizer.from_dir(tpath)
     template = ChatTemplate(chat_template_path(tpath) if tpath is not None else ROOT / "serve/chat_template.jinja")
-    cfg = checked_config_effort(cfg, template, a.engine == "maya")
+    cfg = checked_config_effort(cfg, template, a.engine == "tintero")
     hub = hub_from_config(cfg, a.mcp_config)
-    if a.engine == "maya":
+    if a.engine == "tintero":
         vision = None
         env = child_env(cfg)
         sampling_defaults = sampling_defaults_from_config(cfg)
@@ -6209,7 +6209,7 @@ def main(argv=None) -> int:
             sampling_defaults = {**sampling_defaults, "ablate": True}
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
-            print(f"[maya] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
+            print(f"[tintero] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                   flush=True)
         vcfg = cfg.get("vision") or None
         vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
@@ -6221,7 +6221,7 @@ def main(argv=None) -> int:
             vision = Vision(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1:
-            print(f"[maya] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
+            print(f"[tintero] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
         t0 = time.time()
         exe = cfg["exe"]
         if os.name == "nt":
@@ -6238,12 +6238,12 @@ def main(argv=None) -> int:
             "Thinking about it.</think>\n\nHello from the mock engine."],
             tok_s=float(os.environ.get("MAYA_MOCK_TOK_S") or 0) or None), None, {}
     svc = Service(engine, tok, template,
-                  model_name=cfg.get("model_name", "inkling-2-mini" if a.engine == "maya" else "mock"), vision=vision,
+                  model_name=cfg.get("model_name", "inkling-2-mini" if a.engine == "tintero" else "mock"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
         svc.fifo.set_capacity(engine.multi)
-        print(f"[maya] {engine.multi} conversations at once (--parallel)", flush=True)
+        print(f"[tintero] {engine.multi} conversations at once (--parallel)", flush=True)
     if cfg.get("reasoning_effort") or (svc.template.deepseek and cfg.get("reasoning_effort") is not None):
         svc.default_effort = cfg["reasoning_effort"]    # (checked before the load: checked_config_effort)
         # (#363: DeepSeek's 1..100 budget is a level of its own - it was shown as "none")
@@ -6255,7 +6255,7 @@ def main(argv=None) -> int:
             level = QWEN_EFFORT.get(level, level)
         if getattr(svc.template, "hy4", False):               # (Hy4-flash: the level it runs at, none / high)
             level = svc.template.effort_shown(svc.default_effort) or level
-        print(f"[maya] thinking level when a request names none: {level}"
+        print(f"[tintero] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",
               flush=True)
     if svc.native_inkling_guard:
@@ -6264,20 +6264,20 @@ def main(argv=None) -> int:
         svc.think_budget = int(cfg.get("thinking_budget", 32768) or 0)
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
     if svc.think_budget:
-        print(f"[maya] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
+        print(f"[tintero] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
     if svc.model_management:
-        print("[maya] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
+        print("[tintero] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (MAYA_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
-        print("[maya] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
+        print("[tintero] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "")
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:
         raise SystemExit(f"config: {e}")
     if svc.cors_origins:
-        print("[maya] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
+        print("[tintero] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     svc.backend = cfg.get("backend")                    # the Monitor's GPU reader: sysfs on AMD/HIP, NVML otherwise
@@ -6287,7 +6287,7 @@ def main(argv=None) -> int:
     if a.config:
         svc.config_path = str(Path(a.config).resolve())
     args = cfg.get("args") or []
-    if a.engine == "maya" and "--model" in args[:-1]:
+    if a.engine == "tintero" and "--model" in args[:-1]:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(gguf)), daemon=True).start()
     if a.config:                                        # the Chat settings shared with other apps, from last time
@@ -6295,14 +6295,14 @@ def main(argv=None) -> int:
         try:
             svc.shared = clean_shared_defaults(json.loads(shared_path.read_text(encoding="utf-8")))
             if svc.shared:
-                print("[maya] other apps use the Chat settings: " +
+                print("[tintero] other apps use the Chat settings: " +
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
         except (OSError, ValueError):
             svc.shared = {}
     if hub is not None:
         import atexit
         svc.mcp = hub
-        print(f"[maya] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for requests that opt in: "
+        print(f"[tintero] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for requests that opt in: "
               f"{', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
@@ -6325,11 +6325,11 @@ def main(argv=None) -> int:
                   "to the config (clients send it as their API key)", flush=True)
         if os.name == "nt":
             print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "
-                  "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Maya " + str(a.port) + "\" "
+                  "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Tintero " + str(a.port) + "\" "
                   "-Direction Inbound -Protocol TCP -LocalPort " + str(a.port) + " -Action Allow -Profile Private\n"
                   "       (and set this network to Private in Windows' network settings)", flush=True)
     # SIGTERM (llama-swap's cmdStop, systemd), SIGHUP (the terminal closed), Ctrl+C, Windows' Ctrl+Break and - with
-    # --parent-pipe - the end of maya.py (watch_parent) end the server alike: the engine gets QUIT and time to keep its
+    # --parent-pipe - the end of tintero.py (watch_parent) end the server alike: the engine gets QUIT and time to keep its
     # conversation.  A second signal while that runs (systemd signals the whole group, then the supervisor again) is
     # ignored instead of cutting it short - except a second Ctrl+C, which ends the server at once (the engine then ends
     # when its input closes).
@@ -6349,14 +6349,14 @@ def main(argv=None) -> int:
         svc.stopping = True
         wrap_s = float(os.environ.get("MAYA_ENGINE_WRAP_S", "40") or 0)
         if wrap_s > 0 and hasattr(engine, "wrap") and svc.status.get("busy"):
-            print(f"[maya] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",
+            print(f"[tintero] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",
                   flush=True)
             engine.wrap()
             if svc.fifo.acquire(timeout=wrap_s):
                 svc.fifo.release()
-                print("[maya] stopping: the request in progress finished", flush=True)
+                print("[tintero] stopping: the request in progress finished", flush=True)
             else:
-                print(f"[maya] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
+                print(f"[tintero] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
                 engine.stop()
                 # the cut request ends at its next step (DONE, or an error if the engine died): only then QUIT, so its
                 # last lines are read by the request and not by close()
@@ -6369,7 +6369,7 @@ def main(argv=None) -> int:
         if hub is not None:
             hub.close()
     except KeyboardInterrupt:                          # a second Ctrl+C: at once
-        print("[maya] stopped at once: the engine ends as its input closes", flush=True)
+        print("[tintero] stopped at once: the engine ends as its input closes", flush=True)
         return 130
     return 0
 

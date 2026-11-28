@@ -196,7 +196,7 @@ class PackageSettings(unittest.TestCase):
                         cwd=tmp, env=env, capture_output=True, text=True, timeout=5, check=True,
                     )
                     self.assertEqual(result.stdout.splitlines(), [
-                        "serve/server.py", "--engine", "maya", "--config", expected, "--port", "19095",
+                        "serve/server.py", "--engine", "tintero", "--config", expected, "--port", "19095",
                     ])
 
 

@@ -90,7 +90,7 @@ class _Reader:
                 except (OSError, ValueError) as e:
                     if self.proc is None:             # (it could not be started at all)
                         self.off = True
-                        self._say(f"[maya] the GPU readings are off: their NVML reader did not start ({e})")
+                        self._say(f"[tintero] the GPU readings are off: their NVML reader did not start ({e})")
                         return None
                     # (it ended between two requests - with no call open: how it ended says why)
                     rep, culprit, why = None, None, f"its pipe broke ({e}): it had ended, {_ended(self._exit_code())}"
@@ -119,7 +119,7 @@ class _Reader:
             if len(self.errors) < self.MAX_ERRORS:
                 self.errors.append(e)
             where = "" if e.get("gpu") is None else f" on GPU {e['gpu']}" + (f" ({e['name']})" if e.get("name") else "")
-            self._say(f"[maya] a GPU reading failed{where}: {e.get('reading')} - {e.get('error')} - left out, the "
+            self._say(f"[tintero] a GPU reading failed{where}: {e.get('reading')} - {e.get('error')} - left out, the "
                       "other readings go on")
 
     def _exit_code(self):
@@ -216,13 +216,13 @@ class _Reader:
             self.skip.add(culprit)
         if self.crashes >= self.MAX_CRASHES:
             self.off = True
-            self._say(f"[maya] the GPU readings are off: their NVML reader crashed {self.crashes} times ({why}) - the "
+            self._say(f"[tintero] the GPU readings are off: their NVML reader crashed {self.crashes} times ({why}) - the "
                       "server goes on without them")
         elif culprit:
-            self._say(f"[maya] the GPU readings' NVML call {culprit} crashed their reader ({why}): that reading is "
+            self._say(f"[tintero] the GPU readings' NVML call {culprit} crashed their reader ({why}): that reading is "
                       "left out from now on - the server goes on")
         else:
-            self._say(f"[maya] the GPU readings' NVML reader stopped ({why}); starting it again")
+            self._say(f"[tintero] the GPU readings' NVML reader stopped ({why}); starting it again")
 
 
 def _ended(code) -> str:
@@ -1089,7 +1089,7 @@ def readings_report(reader: _Reader | None = None) -> str:
                      (f"; not given: {', '.join(missing)}" if missing else "") +
                      (f"; FAILED: {'; '.join(failed)}" if failed else ""))
     lines += [f"{e.get('reading')}: {e.get('error')}" for e in r.errors if e.get("gpu") is None]
-    lines += [n.replace("[maya] ", "") for n in r.notes if "a GPU reading failed" not in n]
+    lines += [n.replace("[tintero] ", "") for n in r.notes if "a GPU reading failed" not in n]
     if r.skip:
         lines.append("left out by the reader (crashed or hung it): " + ", ".join(sorted(r.skip)))
     return "\n".join(lines) or "the reader gave no GPU"

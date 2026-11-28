@@ -117,7 +117,7 @@ def resolve_tokenizer(cfg, config, args, model_index, tokenizer_path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--config", type=Path, default=Path(sys.argv[1]))
-    parser.add_argument("--engine", default="maya")
+    parser.add_argument("--engine", default="tintero")
     parser.add_argument("--tokenizer", type=Path)
     options, _ = parser.parse_known_args(sys.argv[2:])
     try:

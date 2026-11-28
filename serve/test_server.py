@@ -36,24 +36,24 @@ class RecordingEngine(MockEngine):
 
 
 class StampedLog(unittest.TestCase):
-    """#783: a time before each of the server's own `[maya]` lines; the engine's lines and other text are untouched."""
+    """#783: a time before each of the server's own `[tintero]` lines; the engine's lines and other text are untouched."""
 
-    def test_only_maya_lines_get_a_time(self):
+    def test_only_tintero_lines_get_a_time(self):
         import io
         import re
         from serve.server import StampedStdout
         buf = io.StringIO()
         out = StampedStdout(buf)
-        print("[maya] request 1 done", file=out)
-        print("[maya] in", "pieces", end="", file=out)
+        print("[tintero] request 1 done", file=out)
+        print("[tintero] in", "pieces", end="", file=out)
         print(" - one line", file=out)
         print("maya ds4 serve: request 926: prompt 100 tokens", file=out)
-        print("  [maya] indented is not stamped", file=out)
+        print("  [tintero] indented is not stamped", file=out)
         lines = buf.getvalue().splitlines()
         stamp = r"\d\d:\d\d:\d\d "
-        self.assertRegex(lines[0], "^" + stamp + r"\[maya\] request 1 done$")
-        self.assertRegex(lines[1], "^" + stamp + r"\[maya\] in pieces - one line$")
-        self.assertEqual(lines[2:], ["maya ds4 serve: request 926: prompt 100 tokens", "  [maya] indented is not stamped"])
+        self.assertRegex(lines[0], "^" + stamp + r"\[tintero\] request 1 done$")
+        self.assertRegex(lines[1], "^" + stamp + r"\[tintero\] in pieces - one line$")
+        self.assertEqual(lines[2:], ["maya ds4 serve: request 926: prompt 100 tokens", "  [tintero] indented is not stamped"])
         self.assertEqual(len(re.findall(stamp, buf.getvalue())), 2)
 
 
@@ -2883,9 +2883,9 @@ class EngineEndTests(unittest.TestCase):
         # #1007: a libstdc++ bounds check failed (SIGABRT, exit -6) and the note said RAM
         line = ("/usr/include/c++/16.1.1/bits/stl_vector.h:1253: std::vector<_Tp, _Alloc>::reference std::vector<_Tp, "
                 "_Alloc>::operator[](size_type) [with _Tp = long unsigned int]: Assertion '__n < this->size()' failed.")
-        n = self.note("[maya] done: 86 tokens in 30 s (3.4 tok/s) (stop, cancel=False)\n"
-                      "[maya] reading the prompt: 90,890 tokens, 10 s so far\n" + line + "\n"
-                      "[maya] reading the prompt: 90,890 tokens, 20 s so far\n", returncode=-6)
+        n = self.note("[tintero] done: 86 tokens in 30 s (3.4 tok/s) (stop, cancel=False)\n"
+                      "[tintero] reading the prompt: 90,890 tokens, 10 s so far\n" + line + "\n"
+                      "[tintero] reading the prompt: 90,890 tokens, 20 s so far\n", returncode=-6)
         self.assertIn("aborted (SIGABRT)", n)
         self.assertIn("Its log line: " + line, n)
         self.assertNotIn("out of RAM", n)

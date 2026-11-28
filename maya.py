@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Start the native Tintero server with an existing JSON config."""
+"""Old name of tintero.py, kept for existing scripts and links."""
 
-import sys
+import runpy
+from pathlib import Path
 
-from serve.server import main
-
-
-if __name__ == "__main__":
-    sys.exit(main(["--engine", "maya", *sys.argv[1:]]))
+runpy.run_path(str(Path(__file__).with_name("tintero.py")), run_name="__main__")

@@ -130,7 +130,7 @@ cmake --build build --target tintero -j4
 hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf --local-dir models
 hf download incoai/Inkling-2-Mini-DFlash2 model.safetensors --local-dir models/dflash2
 python3 tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q4_K_XL.gguf --out ik2 --chat-template tools/ik2/chat_template.jinja
-python3 serve/server.py --engine maya --config docs/inkling2-mini/dgx-spark-dflash2.json --host 127.0.0.1 --port 8085
+python3 serve/server.py --engine tintero --config docs/inkling2-mini/dgx-spark-dflash2.json --host 127.0.0.1 --port 8085
 ```
 
 ### 12 GB CUDA cards (Linux or Windows)
@@ -141,7 +141,7 @@ python3 serve/server.py --engine maya --config docs/inkling2-mini/dgx-spark-dfla
 # Windows (Developer PowerShell for VS)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --target tintero -j4
-python serve\server.py --engine maya --config docs\inkling2-mini\cuda-12gb-tiered.json --host 127.0.0.1 --port 8085
+python serve\server.py --engine tintero --config docs\inkling2-mini\cuda-12gb-tiered.json --host 127.0.0.1 --port 8085
 ```
 
 ### Strix Halo (experimental)
@@ -153,5 +153,5 @@ cmake -S . -B build-ik2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=
 cmake --build build-ik2 --target tintero -j4
 hf download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-IQ4_NL.gguf --local-dir models
 python3 tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-IQ4_NL.gguf --out ik2 --chat-template tools/ik2/chat_template.jinja
-python3 serve/server.py --engine maya --config docs/inkling2-mini/strix-halo-gfx1151.json --host 127.0.0.1 --port 8085
+python3 serve/server.py --engine tintero --config docs/inkling2-mini/strix-halo-gfx1151.json --host 127.0.0.1 --port 8085
 ```

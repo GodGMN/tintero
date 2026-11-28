@@ -48,7 +48,7 @@ The second command fetches the drafter, `mtp.safetensors` (0.6 GB) from Thinking
 ### 4. Run
 
 ```bash
-python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini.json --host 127.0.0.1 --port 18000
+python serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini.json --host 127.0.0.1 --port 18000
 ```
 
 The paths in the config are relative to the checkout, so start the server from there. It is ready in about 10 s.
@@ -78,7 +78,7 @@ Download the GGUF in your chosen [preset](PRESETS.md) and export its tokenizer a
 
 ```bat
 .venv\Scripts\python.exe tools\strata_tokenizer.py --gguf models\Inkling-2-Mini-IQ4_NL.gguf --out ik2 --chat-template tools\ik2\chat_template.jinja
-START-MAYA.bat --config docs\inkling2-mini\cuda-24gb-fp4.json --port 8085
+START-TINTERO.bat --config docs\inkling2-mini\cuda-24gb-fp4.json --port 8085
 ```
 
 The launcher starts the API with the specified config. It resolves the preset's `build/tintero` to `build/tintero.exe` on Windows. For a different build or model location, set the `exe`, `args` and `tokenizer` paths in your copy of the preset.
