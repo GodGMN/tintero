@@ -2564,7 +2564,7 @@ int main(int argc, char** argv) {
             return true;
         };
         std::string line;
-        std::mt19937_64 rng(1234);
+        std::mt19937_64 rng(serve_base_seed());
         // speculative decoding (--draft, the resident path): the controller decides each step; IK2_DRAFT_WIDTH the
         // widest window, IK2_DRAFT_ADAPT=0 always that wide
         SpecCtl sctl;

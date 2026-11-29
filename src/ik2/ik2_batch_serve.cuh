@@ -1,3 +1,11 @@
+// Base seed for requests without their own `seed`: fresh each start, so a restart does not replay the same
+// samples. IK2_SEED=N pins it for reproducible runs.
+inline uint64_t serve_base_seed() {
+    if (const char* env = getenv("IK2_SEED"); env && *env) return std::strtoull(env, nullptr, 10);
+    std::random_device rd;
+    return (uint64_t(rd()) << 32 ^ rd()) ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+}
+
 // One line from the Maya frontend owns one slot until DONE. Only the scheduler touches GPU state.
 struct BatchRequest {
     int rid = 0, limit = 0, generated = 0, pos = 0, token = 0;
@@ -139,7 +147,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         if (std::find(r.stops.begin(), r.stops.end(), token) != r.stops.end()) finish(s, "stop");
         else if (r.generated == r.limit) finish(s, "length");
     };
-    std::mt19937_64 seeds(1234);
+    std::mt19937_64 seeds(serve_base_seed());
     auto admit = [&](std::istringstream& in, bool image) {
         auto request = std::make_unique<BatchRequest>();
         BatchRequest& r = *request;
