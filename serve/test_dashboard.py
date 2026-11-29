@@ -96,7 +96,7 @@ class Dashboard(unittest.TestCase):
         slots = 2
         self.cfg.write_text(json.dumps({"exe": "tintero", "args": ["--max-context", "65536", "--cache-slots", "2"]}))
         self.engine.info.update(engine_kind="ik2", cache_slots=slots)
-        self.engine.stop = lambda: None
+        self.engine.shutdown = lambda: None
         self.engine.restart = lambda: None
 
         def apply_total(total):
@@ -302,6 +302,26 @@ class ContextCost(unittest.TestCase):
             eng.log_path, eng.info = str(log), {}
             eng._context_cost(log.read_text().index("this start"))
             self.assertEqual((eng.info["kv_ctx"], eng.info["kv_gb"]), (32768, 1.31))
+
+    def test_context_reload_quits_the_engine_and_waits(self):
+        # A reload ends the engine with QUIT and waits for it to exit before restarting it with the new context:
+        # no STOP (that only cuts a request), no kill of an engine still running.
+        from types import SimpleNamespace
+        from unittest import mock
+        written, waits, calls = [], [], []
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.can_stop, eng.multi = True, False
+        eng.spawn = ("strata", ["--max-context", "32768"], None, None, None)
+        eng.proc = SimpleNamespace(pid=4242, stdin=SimpleNamespace(write=written.append, flush=lambda: None),
+                                   wait=lambda timeout=None: waits.append(timeout) or 0,
+                                   kill=lambda: calls.append("kill"))
+        eng.restart = lambda: calls.append(("restart", list(written), list(waits)))
+        with mock.patch("serve.server.wait_gpu_release", lambda pid: calls.append(("gpu", pid))):
+            Service._restart_with(SimpleNamespace(engine=eng), 65536, 2)
+        self.assertEqual(written, ["QUIT\n"])
+        self.assertEqual(calls, [("gpu", 4242), ("restart", ["QUIT\n"], [60.0])])
+        self.assertEqual(eng.spawn[1], ["--max-context", "131072"])
+        self.assertTrue(eng.ended)
 
     def test_set_context_rewrites_the_command(self):
         eng = StrataEngine.__new__(StrataEngine)

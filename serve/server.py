@@ -1047,7 +1047,7 @@ class StrataEngine:
             args += ["--max-context", str(int(n))]
         self.spawn = (exe, args, cwd, log, env)
 
-    def stop(self, timeout: float = 60.0):
+    def shutdown(self, timeout: float = 60.0):
         """Ask the engine to end (QUIT: it frees its GPU memory itself), and end it if it does not in time - then wait
         until the GPUs have that memory back."""
         try:
@@ -2825,7 +2825,7 @@ class Service:
 
     def _restart_with(self, n: int, cache_slots: int):
         if hasattr(self.engine, "set_context"):
-            self.engine.stop()
+            self.engine.shutdown()
             self.engine.set_context(n * cache_slots)
             self.engine.restart()
         else:                                            # the mock engine: nothing to start
