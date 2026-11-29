@@ -970,6 +970,7 @@ class StrataEngine:
         self.max_context = 0
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_pause = False           # ... and PAUSE: a STOP that keeps the state with what was written (fair slices)
+        self.can_wrap = False            # ... and WRAP: a request still thinking closes it and answers (shutdown)
         self.multi = 0                   # READY ... multi=<n>: n conversations at once (requests tagged rid=<id>)
         self._routes: dict[int, queue.Queue] = {}       # rid -> its lines (multi)
         self._routes_lock = threading.Lock()
@@ -1001,6 +1002,7 @@ class StrataEngine:
                 self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
                 self.can_pause = "pause" in f[2:]
+                self.can_wrap = "wrap" in f[2:]
                 self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
                 break
         loading.set()
@@ -6128,6 +6130,29 @@ def tee_server_log(path: str) -> None:
     sys.stdout = ServerLogTee(sys.stdout, handle)
 
 
+def wrap_up(svc, engine):
+    """The server is stopping with a request in progress: an engine that offers WRAP (READY ... wrap) closes its
+    thinking and answers, for up to MAYA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn
+    ends; past that it is cut. An engine without WRAP gets nothing here: close() stops the request at once.
+    Requests still queued are refused (svc.stopping)."""
+    wrap_s = float(os.environ.get("MAYA_ENGINE_WRAP_S", "40") or 0)
+    if not (wrap_s > 0 and getattr(engine, "can_wrap", False) and svc.status.get("busy")):
+        return
+    print(f"[maya] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",
+          flush=True)
+    engine.wrap()
+    if svc.fifo.acquire(timeout=wrap_s):
+        svc.fifo.release()
+        print("[maya] stopping: the request in progress finished", flush=True)
+    else:
+        print(f"[maya] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
+        engine.stop()
+        # the cut request ends at its next step (DONE, or an error if the engine died): only then QUIT, so its
+        # last lines are read by the request and not by close()
+        with svc.fifo:
+            pass
+
+
 def main(argv=None) -> int:
     maya_names.alias_env(os.environ)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -6346,25 +6371,8 @@ def main(argv=None) -> int:
         request_stop(stop, "Ctrl+C")
     try:
         httpd.shutdown()
-        # a request in progress is wrapped up, not dropped: its thinking is closed and it answers, for up to
-        # MAYA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn ends; past that it is cut.
-        # Requests still queued are refused. Then the engine ends (and keeps its conversation).
         svc.stopping = True
-        wrap_s = float(os.environ.get("MAYA_ENGINE_WRAP_S", "40") or 0)
-        if wrap_s > 0 and hasattr(engine, "wrap") and svc.status.get("busy"):
-            print(f"[maya] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",
-                  flush=True)
-            engine.wrap()
-            if svc.fifo.acquire(timeout=wrap_s):
-                svc.fifo.release()
-                print("[maya] stopping: the request in progress finished", flush=True)
-            else:
-                print(f"[maya] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
-                engine.stop()
-                # the cut request ends at its next step (DONE, or an error if the engine died): only then QUIT, so its
-                # last lines are read by the request and not by close()
-                with svc.fifo:
-                    pass
+        wrap_up(svc, engine)
         if hasattr(engine, "close"):
             engine.close()
         if vision:

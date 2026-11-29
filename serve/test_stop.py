@@ -208,6 +208,46 @@ class WatchParent(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 2.0)
 
 
+class WrapUp(unittest.TestCase):
+    """Shutdown with a request in progress: WRAP and its wait only for an engine whose READY offers it."""
+
+    class Engine:
+        def __init__(self, ready):
+            self.sent = []
+            self.can_wrap = "wrap" in ready.split()[2:]
+
+        def wrap(self):
+            self.sent.append("WRAP")
+
+        def stop(self):
+            self.sent.append("STOP")
+
+    def busy_svc(self):
+        fifo = threading.Lock()
+        fifo.acquire()                                  # (a request holds the engine and never finishes)
+        return SimpleNamespace(status={"busy": True}, fifo=fifo)
+
+    def test_engine_without_wrap_is_not_waited_for(self):
+        engine = self.Engine("READY 4096 stop")         # (tintero's CUDA and Metal engines)
+        t0 = time.monotonic()
+        SV.wrap_up(self.busy_svc(), engine)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(engine.sent, [])
+
+    def test_engine_with_wrap_gets_it_and_is_cut_after_the_wait(self):
+        engine = self.Engine("READY 4096 stop wrap")
+        svc = self.busy_svc()
+        threading.Timer(0.6, svc.fifo.release).start()   # (the cut request ends at its next step)
+        old = os.environ.get("MAYA_ENGINE_WRAP_S")
+        os.environ["MAYA_ENGINE_WRAP_S"] = "0.3"
+        self.addCleanup(lambda: os.environ.pop("MAYA_ENGINE_WRAP_S") if old is None
+                        else os.environ.__setitem__("MAYA_ENGINE_WRAP_S", old))
+        t0 = time.monotonic()
+        SV.wrap_up(svc, engine)
+        self.assertGreaterEqual(time.monotonic() - t0, 0.3)
+        self.assertEqual(engine.sent, ["WRAP", "STOP"])
+
+
 @unittest.skipIf(psutil is None, "psutil is not installed")
 class ServerStops(unittest.TestCase):
     """The real server with the fake engine: each way of stopping it ends it and its engine, after QUIT."""
