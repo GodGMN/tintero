@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from ik2_coding import problems
-from ik2_image_answers import setup_screenshots
+from ik2_image_answers import progress_screenshots
 
 
 def completion(url, messages, limit, effort, model="inkling-2-mini"):
@@ -69,7 +69,7 @@ def main():
     parser.add_argument("--code", type=Path, help="repeat four HumanEval+ tasks on the long histories")
     parser.add_argument("--reasoning-effort", choices=("none", "medium"), default="none",
                         help="allow 4,096 output tokens per request with medium reasoning")
-    parser.add_argument("--screenshots", action="store_true", help="finish each archive with a setup screenshot")
+    parser.add_argument("--screenshots", action="store_true", help="finish each archive with a generated progress screenshot")
     parser.add_argument("--screenshot-effort", choices=("none", "medium"), default="none",
                         help="reasoning effort for the screenshot; match the text turns to reuse their prefix")
     parser.add_argument("--serial", action="store_true", help="finish one archive before starting the next")
@@ -126,7 +126,7 @@ def main():
             result = followup(prompt, limit, args.reasoning_effort)
             yield dict(case="code", chat=i, task_id=q["task_id"], **result)
         if args.screenshots:
-            fixtures = setup_screenshots()
+            fixtures = progress_screenshots()
             _, picture, question, expected = fixtures[i % len(fixtures)]
             data = base64.b64encode(picture).decode()
             content = [dict(type="image_url", image_url=dict(url="data:image/png;base64," + data)),
