@@ -816,24 +816,12 @@ class RequestChecks(unittest.TestCase):
             svc.check_request({"logit_bias": {"65": 1}})
         svc.check_request({"logit_bias": {}})      # none asked for: fine anywhere
 
-    def test_ablate(self):
-        """`ablate` (Maya's refusal ablation, one name on every API): true / false; true needs an engine with a
-        direction loaded (INFO ablate=1); the GEN key goes only when on, so a line without it is the line as before."""
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.check_request({"ablate": False})       # off: fine anywhere
-        with self.assertRaises(ValueError):
-            svc.check_request({"ablate": True})    # no direction loaded: refused, not ignored
-        with self.assertRaises(ValueError):
-            svc.check_request({"ablate": "yes"})
-        svc.engine.info = {**svc.engine.info, "ablate": 1}
-        svc.check_request({"ablate": True})
-        self.assertEqual(svc.ablate_state(), {"available": True, "default": False, "why": ""})
-        self.assertIn("ablate=1", StrataEngine.sampling_keys({"temperature": 0, "ablate": True}).split())
-        self.assertIn("ablate=1", StrataEngine.sampling_keys({"temperature": 0.7, "ablate": True}).split())
-        for s in ({"temperature": 0}, {"temperature": 0, "ablate": False}, {"temperature": 0.7, "ablate": False}):
-            self.assertEqual(StrataEngine.sampling_keys(s), StrataEngine.sampling_keys(
-                {k: v for k, v in s.items() if k != "ablate"}))
+    def test_ablate_is_absent_from_gen_keys(self):
+        for temp in (0, 0.7):
+            sampling = {"temperature": temp}
+            for ablate in (True, False):
+                self.assertEqual(StrataEngine.sampling_keys({**sampling, "ablate": ablate}),
+                                 StrataEngine.sampling_keys(sampling))
 
     def test_ignore_eos(self):
         """ignore_eos bans every token that ends an answer through the logit bias (a client's other biases kept), needs
@@ -1718,6 +1706,24 @@ class SharedSettings(unittest.TestCase):
 
     def tearDown(self):
         self.svc.shared = {}
+
+    def test_ablate_follows_engine_info(self):
+        with unittest.mock.patch.dict(self.engine.info, {"ablate": 1}):
+            with urllib.request.urlopen(self.base + "/health", timeout=10) as resp:
+                self.assertEqual(json.load(resp)["ablate"], {"available": True, "default": True, "why": ""})
+            self.assertEqual(self.chat(ablate=True)[0], 200)
+            self.assertEqual(self.chat()[0], 200)
+            status, body = self.chat(ablate=False)
+            self.assertEqual(status, 400)
+            self.assertIn("IK2_ABLATE_MODE", body["error"]["message"])
+
+        with urllib.request.urlopen(self.base + "/health", timeout=10) as resp:
+            self.assertFalse(json.load(resp)["ablate"]["available"])
+        self.assertEqual(self.chat(ablate=False)[0], 200)
+        status, body = self.chat(ablate=True)
+        self.assertEqual(status, 400)
+        self.assertIn("no refusal direction loaded", body["error"]["message"])
+        self.assertEqual(self.chat(ablate="yes")[0], 400)
 
     def test_other_apps_get_the_chat_settings(self):
         d = {"temperature": 0.3, "top_p": 0.9, "top_k": 10, "min_p": 0.05, "seed": 7, "max_tokens": 77,
