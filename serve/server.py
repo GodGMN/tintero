@@ -2065,11 +2065,11 @@ def gpu_list(cfg: dict) -> list[int]:
 
 
 def engine_args(cfg: dict) -> list[str]:
-    """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
-    config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
+    """Use the selected GPU count unless the config supplies an explicit engine count."""
     args = list(cfg["args"])
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
-        args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
+    gpu_count = len(gpu_list(cfg))
+    if gpu_count > 1 and "--gpus" not in args:
+        args += ["--gpus", str(gpu_count)]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
     # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third
     # conversation leaves nothing and the first prompt fails with "the prompt path's room ... out of memory"
@@ -6221,7 +6221,7 @@ def main(argv=None) -> int:
             vision = Vision(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1:
-            print(f"[maya] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
+            print(f"[maya] visible GPUs {gpu_list(cfg)}", flush=True)
         t0 = time.time()
         exe = cfg["exe"]
         if os.name == "nt":
