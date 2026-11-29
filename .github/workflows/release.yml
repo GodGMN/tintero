@@ -26,6 +26,7 @@ jobs:
       ref: ${{ steps.release.outputs.ref }}
       tag: ${{ steps.release.outputs.tag }}
       publish: ${{ steps.release.outputs.publish }}
+      metal: ${{ steps.backends.outputs.metal }}
     steps:
       - id: release
         env:
@@ -47,6 +48,25 @@ jobs:
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release.outputs.ref }}
+          sparse-checkout: cmake
+      - id: backends
+        name: Check whether this revision includes Metal
+        run: |
+          if [[ -f cmake/metal.cmake ]]; then metal=true; else metal=false; fi
+          echo "metal=$metal" >> "$GITHUB_OUTPUT"
+
+  metal:
+    needs: prepare
+    if: needs.prepare.outputs.metal == 'true'
+    uses: ./.github/workflows/metal-package.yml
+    permissions:
+      contents: read
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+      tag: ${{ needs.prepare.outputs.tag }}
 
   build:
     needs: prepare
@@ -101,7 +121,10 @@ jobs:
           path: dist/
 
   release:
-    needs: [prepare, build]
+    needs: [prepare, build, metal]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' &&
+      (needs.metal.result == 'success' || needs.prepare.outputs.metal == 'false')
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
