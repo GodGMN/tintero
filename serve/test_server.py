@@ -641,17 +641,16 @@ class ClientShapes(unittest.TestCase):
 
 
 class SamplingKeys(unittest.TestCase):
-    """The GEN line's sampling keys: top_k 0 ("off") or wider than the engine's 64 get the widest list, 64 (they used
-    to fall back to the engine default 20); a penalty always carries its window."""
+    """The GEN line's sampling keys: top_k goes as asked up to tintero's TOP_K_MAX candidates (0 = no cut, wider = all
+    of them); a penalty always carries its window."""
 
     def keys(self, **sampling):
         return StrataEngine.sampling_keys(sampling).split()
 
     def test_top_k(self):
         self.assertIn("top_k=10", self.keys(temperature=0.7, top_k=10))
-        self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=64))
-        self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=0))
-        self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=100))
+        for tk, sent in ((0, 0), (64, 64), (65, 65), (1000, 1000), (1001, 1000)):
+            self.assertIn(f"top_k={sent}", self.keys(temperature=0.7, top_k=tk), tk)
         for bad in (-1, True, 2.5, "20"):
             self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)
 
@@ -759,6 +758,21 @@ class RequestChecks(unittest.TestCase):
             with self.assertRaises(ValueError) as cm:
                 check_request_sampling(dict(bad))
             self.assertTrue(str(cm.exception).startswith(field + ":"), cm.exception)
+
+    def test_top_k_range(self):
+        """top_k as tintero takes it: 0..TOP_K_MAX in the Chat's shared settings and the run config (a request's own
+        top_k is only type-checked: a wider one goes to the engine as TOP_K_MAX, SamplingKeys)."""
+        from serve.server import TOP_K_MAX, clean_shared_defaults, sampling_defaults_from_config
+        self.assertEqual(TOP_K_MAX, 1000)
+        for tk in (0, 64, 65, 1000):
+            self.assertEqual(clean_shared_defaults({"top_k": tk})["top_k"], tk)
+            self.assertEqual(sampling_defaults_from_config({"sampling": {"top_k": tk}})["top_k"], tk)
+        for tk in (1001, -1):
+            with self.assertRaises(ValueError) as cm:
+                clean_shared_defaults({"top_k": tk})
+            self.assertEqual(str(cm.exception), "top_k: an integer 0..1000")
+            with self.assertRaises(SystemExit):
+                sampling_defaults_from_config({"sampling": {"top_k": tk}})
 
     def test_llama_cpp_names(self):
         from serve.server import check_request_sampling
@@ -1719,9 +1733,9 @@ class SharedSettings(unittest.TestCase):
             self.assertEqual(code, 200)
             got = self.engine.last_sampling
             self.assertEqual((got["top_k"], got["min_p"]), (0, 0))
-            keys = StrataEngine.sampling_keys(got)            # (the engine's GEN line: no min-p, top-k's widest)
+            keys = StrataEngine.sampling_keys(got)            # (the engine's GEN line: no min-p, no top-k cut)
             self.assertNotIn("min_p=", keys)
-            self.assertIn("top_k=64", keys)
+            self.assertIn("top_k=0", keys.split())
             with urllib.request.urlopen(self.base + "/health", timeout=30) as resp:
                 self.assertEqual(json.loads(resp.read())["defaults"]["min_p"], 0.02)
         finally:

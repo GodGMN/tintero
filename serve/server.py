@@ -691,6 +691,10 @@ def client_stop_strings(req: dict | None) -> list[str]:
 # a request's penalty_last_n / repeat_last_n of -1 (llama.cpp's "the whole context") asks for this
 PENALTY_WINDOW_MAX = 4096
 
+# top_k at most: tintero's sampler looks at its kCandK = 1000 largest logits (src/ik2/ik2_engine_internal.cuh) and cuts a
+# wider top_k there; 0 is no top-k cut, all of them
+TOP_K_MAX = 1000
+
 # a request's sampling fields and their JSON type (True: an integer); llama.cpp's names for two of them
 SAMPLING_TYPES = (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                   ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
@@ -702,7 +706,7 @@ def check_request_sampling(req: dict) -> None:
     Some clients send numbers as strings ("temperature": "0.7"): read and used.  A value that cannot be read as its
     type ("temperature": "warm", "top_k": 40.5, "seed": true) is refused - before, it replaced the configured default
     and the engine line left it out, so the answer was silently greedy.  Ranges behave as before (a temperature <= 0 is
-    greedy, top_k 0 or above 64 the widest list, a seed <= 0 none) and an absent or null field is not checked.
+    greedy, top_k 0 no cut, a seed <= 0 none) and an absent or null field is not checked.
     llama.cpp's repeat_penalty / repeat_last_n are taken as repetition_penalty / penalty_last_n (those win); the window
     means what it means there (penalty_keys): 0 = no penalties, -1 = the whole context, below -1 refused."""
     if not isinstance(req, dict):
@@ -1375,8 +1379,7 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            keys += f" top_k={min(tk, TOP_K_MAX)}"           # (0: no top-k cut)
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -5867,8 +5870,8 @@ def clean_shared_defaults(d) -> dict:
             if not number or not 0 <= value < 1:
                 raise ValueError("min_p: 0 <= min_p < 1")
         elif key == "top_k":
-            if not number or value != int(value) or not 0 <= value <= 64:   # (0: no top-k cut - the page's "off")
-                raise ValueError("top_k: an integer 0..64")
+            if not number or value != int(value) or not 0 <= value <= TOP_K_MAX:   # (0: no top-k cut - the page's "off")
+                raise ValueError(f"top_k: an integer 0..{TOP_K_MAX}")
             value = int(value)
         elif key in ("seed", "max_tokens"):
             if not number or value != int(value) or value <= 0:
@@ -5934,8 +5937,8 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[maya] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[maya] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            if not number or value != int(value) or not 0 <= value <= TOP_K_MAX:
+                raise SystemExit(f"[maya] config sampling.top_k={value!r}: expected an integer 0..{TOP_K_MAX} (0 = no cut)")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
