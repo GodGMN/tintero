@@ -3,7 +3,7 @@
   <img src="assets/tintero-wordmark.png" alt="Tintero" width="300">
 </picture></h1>
 
-Tintero is a local inference server for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) supporting **AMD (HIP)** and **NVIDIA (CUDA)** GPUs on Linux and native **Windows** (MSVC with CUDA, or HIP on ROCm 7.2 for `gfx1100`). On **24 GB+ VRAM** cards it keeps the full quantized model resident with FP8/FP4 KV context scaling; on **12 GB** cards it runs with profile-warmed VRAM expert caching and a 3-tier **VRAM -> pinned RAM -> parallel Direct-I/O disk** store. Optional zero-retraining runtime abliteration (`IK2_ABLATE_MODE=on`) is included.
+Tintero is a local inference server for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) supporting **AMD (HIP)** and **NVIDIA (CUDA)** GPUs on Linux and native **Windows** (MSVC with CUDA, or HIP on ROCm 7.2 for `gfx1100`), and [**Apple Silicon (Metal)**](docs/METAL.md) on macOS. On **24 GB+ VRAM** cards the CUDA and HIP engines keep the full quantized model resident with FP8/FP4 KV context scaling; on **12 GB** CUDA cards the engine runs with profile-warmed VRAM expert caching and a 3-tier **VRAM -> pinned RAM -> parallel Direct-I/O disk** store. Optional zero-retraining runtime abliteration (`IK2_ABLATE_MODE=on`) is included on CUDA and HIP.
 
 ### Tested hardware
 
@@ -17,7 +17,7 @@ Tintero is a local inference server for [Inkling-2-Mini](https://huggingface.co/
 
 See [preset measurements](docs/PRESETS.md#measurements) for context reservations, workload sizes, timing intervals and historical comparisons. The [source-build examples](docs/PRESETS.md#source-only-presets) cover DFlash2 on Spark and the experimental Strix Halo target.
 
-Both backends support continuous batching, FP8/FP4-global KV cache, sparse long-context decode, graphed MTP speculative decoding, and runtime abliteration. CUDA covers `sm_80` through `sm_121a` (Ampere through Blackwell, x86_64 and ARM64). See [presets](docs/PRESETS.md) and [settings](docs/SETTINGS.md).
+CUDA and HIP support continuous batching, FP8/FP4-global KV cache, sparse long-context decode, graphed MTP speculative decoding, and runtime abliteration. CUDA covers `sm_80` through `sm_121a` (Ampere through Blackwell, x86_64 and ARM64). See [presets](docs/PRESETS.md) and [settings](docs/SETTINGS.md).
 
 ### Other GPUs
 
@@ -39,6 +39,7 @@ For llama.cpp, LM Studio or Ollama, we publish ready-to-run GGUFs of [Inkling-2-
 The Docker steps below are for Linux with a **24 GB+** GPU, which holds the whole model in VRAM. You need Docker Engine 25+, Docker Compose 2.30+, and the NVIDIA Container Toolkit for CUDA or the ROCm drivers for AMD. The `IQ4_NL` download is about 18 GB. Install the Hugging Face CLI (`hf`) to download it.
 
 - **12 GB NVIDIA card:** use the [`cuda-12gb-tiered.json`](docs/PRESETS.md#12-gb-cuda-cards) preset. It keeps the hottest experts in VRAM and the rest in pinned host RAM, so plan on 32 GB of system RAM. It was measured at 25–29 tok/s decode on an RTX 4070 under native Windows 10; on Linux, set `TINTERO_CONFIG=docs/inkling2-mini/cuda-12gb-tiered.json` with the steps below or a source build (not measured on Linux yet). The tiered store needs CUDA, so 12 GB AMD cards are not supported.
+- **Apple Silicon:** follow the [native Metal build](docs/METAL.md).
 - **Windows:** there is no Docker route. Build from source with MSVC and CUDA, as described under *Without Docker* below.
 
 **1. Clone Tintero and download the model.**

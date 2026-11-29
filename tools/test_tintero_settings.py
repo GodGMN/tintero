@@ -29,10 +29,12 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def request(port, path, *, key=None, body=None):
+def request(port, path, *, key=None, body=None, content_length=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
     try:
         headers = {"Authorization": f"Bearer {key}"} if key else {}
+        if content_length is not None:
+            headers["Content-Length"] = str(content_length)
         conn.request("GET" if body is None else "POST", path, body, headers)
         response = conn.getresponse()
         return response.status, json.loads(response.read())
@@ -125,7 +127,9 @@ class ServerSettings(unittest.TestCase):
         body = b" " * (1 << 20) + b"{"
         for label, env, config_env, expected in cases:
             with self.subTest(case=label), self.server(env, {"env": config_env}) as port:
-                self.assertEqual(request(port, "/v1/chat/completions", body=body)[0], expected)
+                # The server rejects oversized Content-Length headers before reading a body.
+                payload = {"body": b"", "content_length": len(body)} if expected == 413 else {"body": body}
+                self.assertEqual(request(port, "/v1/chat/completions", **payload)[0], expected)
 
     def test_update_check_with_conflicting_json_keys(self):
         env = {"HTTPS_PROXY": "http://127.0.0.1:1", "https_proxy": "http://127.0.0.1:1", "NO_PROXY": "", "no_proxy": ""}
@@ -160,6 +164,8 @@ class BuildSettings(unittest.TestCase):
             ("legacy", ["-DMAYA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=ON"], 1),
             ("public HIP", ["-DTINTERO_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=ON"], 1),
             ("public CUDA", ["-DTINTERO_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=ON"], 1),
+            ("public Metal", ["-DTINTERO_ENABLE_METAL=ON", "-DSTRATA_ENABLE_HIP=ON"], 1),
+            ("legacy Metal", ["-DMAYA_ENABLE_METAL=ON", "-DSTRATA_ENABLE_CUDA=ON"], 1),
             ("conflict", ["-DTINTERO_ENABLE_HIP=OFF", "-DMAYA_ENABLE_HIP=ON"], 0),
             ("empty", ["-DTINTERO_ENABLE_HIP=", "-DMAYA_ENABLE_HIP=ON"], 0),
         ]

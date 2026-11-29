@@ -2850,7 +2850,8 @@ class NoDelayStreaming(unittest.TestCase):
             handler.end_headers = lambda *a, **k: None
             self.assertEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
             handler._sse()
-            self.assertEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 1)
+            # macOS returns the option's flag bit (4) when enabled.
+            self.assertNotEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
         finally:
             conn.close(), client.close(), listener.close()
 

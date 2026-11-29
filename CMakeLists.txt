@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(tintero LANGUAGES CXX)
 
-foreach(option ENABLE_HIP ENABLE_CUDA BUILD_TESTS)
+foreach(option ENABLE_HIP ENABLE_CUDA ENABLE_METAL BUILD_TESTS)
   if(DEFINED TINTERO_${option})
     set(STRATA_${option} "${TINTERO_${option}}")
   elseif(DEFINED MAYA_${option})
@@ -10,12 +10,14 @@ foreach(option ENABLE_HIP ENABLE_CUDA BUILD_TESTS)
 endforeach()
 option(STRATA_ENABLE_HIP "Build for AMD RDNA 3 and 3.5" OFF)
 option(STRATA_ENABLE_CUDA "Build for NVIDIA Ampere or newer" OFF)
+option(STRATA_ENABLE_METAL "Build for Apple Silicon with Metal" OFF)
 option(BUILD_TESTING "Build numerical reference tests" ON)
 option(STRATA_BUILD_TESTS "Build numerical reference tests" ${BUILD_TESTING})
 
-if(STRATA_ENABLE_HIP AND STRATA_ENABLE_CUDA)
+if((STRATA_ENABLE_HIP AND STRATA_ENABLE_CUDA) OR
+   (STRATA_ENABLE_METAL AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)))
   message(FATAL_ERROR "Select one GPU backend per build directory")
-elseif(NOT STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA)
+elseif(NOT STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_METAL)
   return()
 endif()
 
@@ -28,6 +30,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>")
 endif()
 find_package(Threads REQUIRED)
+
+if(STRATA_ENABLE_METAL)
+  include(cmake/metal.cmake)
+  return()
+endif()
 
 set(ik2_kernel_sources
   src/ik2/ik2_kernels.cu
