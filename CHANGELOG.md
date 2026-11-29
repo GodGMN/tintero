@@ -5,6 +5,13 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+## v0.3.0 - 2026-11-29
+
+- Add experimental Apple Silicon support through Metal. [@JoseCarlosGarcia95](https://github.com/JoseCarlosGarcia95) contributed the backend and tested streaming and non-streaming chat on a 24 GB M5. The [Metal guide](docs/METAL.md) covers the preset and the prebuilt macOS 15+ arm64 archive.
+- Cancel active Metal generation and discard queued requests on shutdown. The server now waits for a final answer only when the engine advertises `WRAP`, and context reloads wait for the old engine to exit.
+- Forward the visible GPU count to the engine in multi-GPU configurations. The server accepts `top_k` up to 1,000 and preserves `0` for no additional cutoff.
+- CUDA and HIP choose a fresh default sampling seed at engine startup. Set `IK2_SEED` for a repeatable base seed or pass a seed with a request.
+
 ## v0.2.1 - 2026-11-28
 
 - Fix Windows HIP compilation with ROCm 7.2 in the FP4 attention and sparse-page kernels. Thanks to @SergioSV96 for the fix.
