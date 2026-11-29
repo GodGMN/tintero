@@ -4,14 +4,32 @@ Tintero's Metal engine uses llama.cpp for the model graph and GPU kernels. The
 regular Tintero server handles chat templates, streaming, and the OpenAI and
 Anthropic APIs.
 
-Build natively on an Apple Silicon Mac with the Xcode Command Line Tools,
-CMake 3.24+, Ninja, Git, and Python 3.10+. The preset uses an 8,192-token
+The preset uses an 8,192-token
 context and a 13.6 GB GGUF. It was tested on an Apple M5 with 24 GB of unified
 memory, with both streaming and non-streaming chat requests.
 
-## Build and run
+## Use a release archive
 
-From the Tintero checkout:
+On Apple Silicon with macOS 15 or newer, choose a [release](https://github.com/GodGMN/tintero/releases)
+that includes a `macos-arm64-metal.tar.gz` archive. Download the archive and
+`SHA256SUMS.txt` into an empty directory. From that directory, verify and extract it:
+
+```sh
+set -- tintero-*-macos-arm64-metal.tar.gz
+archive=$1
+awk -v file="$archive" '$2 == file {print; found=1} END {exit !found}' SHA256SUMS.txt > metal.sha256 &&
+  shasum -a 256 -c metal.sha256 &&
+  tar -xzf "$archive"
+cd "${archive%.tar.gz}"
+./build-metal/tintero --help
+```
+
+Continue with [Run the server](#run-the-server) from the extracted directory.
+
+## Build from source
+
+From the Tintero checkout on an Apple Silicon Mac with the Xcode Command Line Tools,
+CMake 3.24+, Ninja and Git:
 
 ```sh
 git clone --depth 1 --branch v1.1.0 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
@@ -22,6 +40,10 @@ cmake --build build-metal --target tintero --parallel
 Use `-DLLAMA_DIR=/path/to/llama.cpp` to point to an existing `v1.1.0` checkout.
 This release includes the [Inkling loop fix](https://github.com/ggml-org/llama.cpp/pull/32704).
 The executable embeds the shader sources and compiles them through Metal at runtime.
+
+## Run the server
+
+From the extracted directory or source checkout, use Python 3.10+:
 
 ```sh
 python3 -m venv .venv

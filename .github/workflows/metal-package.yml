@@ -1,0 +1,86 @@
+name: Metal release archive
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/metal-package.yml
+      - .github/workflows/release.yml
+
+permissions:
+  contents: read
+
+env:
+  STEM: tintero-${{ inputs.tag || github.sha }}-macos-arm64-metal
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Check out the pinned llama.cpp source
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 171527522610996f5f0acf12334e185156ca8f44 # v1.1.0
+          path: third_party/llama.cpp
+          persist-credentials: false
+      - name: Build the release engine
+        run: |
+          cmake -S . -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DTINTERO_ENABLE_METAL=ON -DGGML_NATIVE=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+          cmake --build build-metal --target tintero --parallel 3
+      - name: Archive the engine and server
+        run: |
+          bundle="$RUNNER_TEMP/$STEM"
+          mkdir -p "$bundle/build-metal" "$bundle/licenses/llama.cpp"
+          git archive HEAD VERSION 'LICENSE*' maya.py maya.sh serve \
+            ':!serve/test_*' ':!serve/fixtures' docker/requirements.txt \
+            tools/strata_tokenizer.py tools/gguf_reader.py tools/maya_names.py \
+            tools/ik2/chat_template.jinja docs/METAL.md \
+            docs/inkling2-mini/metal-apple-silicon.json tests/ik2_metal_smoke.py | tar -x -C "$bundle"
+          cp build-metal/tintero "$bundle/build-metal/"
+          cp third_party/llama.cpp/LICENSE "$bundle/licenses/llama.cpp/"
+          cp -R third_party/llama.cpp/licenses "$bundle/licenses/llama.cpp/"
+          COPYFILE_DISABLE=1 tar -czf "$STEM.tar.gz" -C "$RUNNER_TEMP" "$STEM"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-arm64
+          path: ${{ env.STEM }}.tar.gz
+          if-no-files-found: error
+
+  verify:
+    needs: package
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: metal-arm64
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run the unpacked engine and server launcher
+        shell: bash
+        run: |
+          tar -xzf "$STEM.tar.gz"
+          cd "$STEM"
+          engine=$(python3 -c 'import json; print(json.load(open("docs/inkling2-mini/metal-apple-silicon.json"))["exe"])')
+          lipo -verify_arch arm64 "$engine"
+          otool -L "$engine" | awk 'NR > 1 && $1 !~ /^\/(System\/Library|usr\/lib)\// {print "Unexpected library:", $1; bad=1} END {exit bad}'
+          "./$engine" --help | grep '^usage: tintero --serve --model'
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --quiet -r docker/requirements.txt
+          .venv/bin/python tools/strata_tokenizer.py --help
+          ./maya.sh --help
