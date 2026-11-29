@@ -1,5 +1,7 @@
 // Inkling-2-Mini on Apple Silicon, using libllama's graph and Metal kernels.
 // Keep the token protocol used by serve/server.py's StrataEngine.
+#include "ik2_metal_dispatch.h"
+
 #include <ggml-metal.h>
 #include <llama-cpp.h>
 
@@ -8,21 +10,16 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
-#include <deque>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -305,46 +302,6 @@ private:
     std::vector<llama_token> history_;
 };
 
-void serve(Engine& engine) {
-    struct Command {
-        std::string line;
-        std::shared_ptr<std::atomic_bool> stop;
-    };
-    std::deque<Command> pending;
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool closed = false;
-    engine.ready();
-    std::thread reader([&] {
-        std::shared_ptr<std::atomic_bool> last_stop;
-        std::string line;
-        while (std::getline(std::cin, line) && line != "QUIT") {
-            if (line == "STOP") {
-                if (last_stop) last_stop->store(true);
-            } else if (!line.empty() && line != "WRAP") {
-                // STOP belongs to the preceding request even if it arrived before inference started.
-                last_stop = std::make_shared<std::atomic_bool>(false);
-                std::lock_guard lock(mutex);
-                pending.push_back({std::move(line), last_stop});
-                changed.notify_one();
-            }
-        }
-        std::lock_guard lock(mutex);
-        closed = true;
-        changed.notify_one();
-    });
-    for (;;) {
-        std::unique_lock lock(mutex);
-        changed.wait(lock, [&] { return closed || !pending.empty(); });
-        if (pending.empty()) break;
-        auto command = std::move(pending.front());
-        pending.pop_front();
-        lock.unlock();
-        engine.respond(command.line, *command.stop);
-    }
-    reader.join();
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -362,7 +319,7 @@ int main(int argc, char** argv) {
                 if (level == GGML_LOG_LEVEL_ERROR) backend_error.store(true);
                 std::fputs(text, stderr);
             }, nullptr);
-            serve(engine);
+            ik2_metal::serve(engine, std::cin);
         }
         llama_backend_free();
         return 0;
