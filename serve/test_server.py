@@ -901,6 +901,19 @@ class PrometheusMetrics(unittest.TestCase):
 class GpuChoice(unittest.TestCase):
     """Issue #51: the config's \"gpu\" reaches the engine as CUDA_VISIBLE_DEVICES, numbered like nvidia-smi."""
 
+    def test_two_gpu_launch(self):
+        from serve.server import child_env, engine_args
+
+        cfg = {"gpu": [2, 0], "layer_split": "18", "args": ["--serve"]}
+        self.assertEqual(engine_args(cfg), ["--serve", "--gpus", "2"])
+        self.assertEqual(child_env(cfg)["CUDA_VISIBLE_DEVICES"], "2,0")
+
+    def test_explicit_gpu_count(self):
+        from serve.server import engine_args
+
+        cfg = {"gpu": [2, 0], "args": ["--serve", "--gpus", "1"]}
+        self.assertEqual(engine_args(cfg), ["--serve", "--gpus", "1"])
+
     def test_env(self):
         from serve.server import child_env
         env = child_env({"gpu": 1})
