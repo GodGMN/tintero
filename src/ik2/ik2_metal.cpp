@@ -1,0 +1,373 @@
+// Inkling-2-Mini on Apple Silicon, using libllama's graph and Metal kernels.
+// Keep the token protocol used by serve/server.py's StrataEngine.
+#include <ggml-metal.h>
+#include <llama-cpp.h>
+
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr const char* usage =
+    "usage: tintero --serve --model FIRST.gguf [--max-context 8192] [--chunk 128] [--threads N]";
+
+std::atomic_bool backend_error{false};
+
+struct Options {
+    std::string model;
+    int context = 8192;
+    int chunk = 128;
+    int threads = 0;
+};
+
+template <typename Int = int>
+Int integer(std::string_view text, std::string_view field, Int minimum = 0) {
+    Int value = 0;
+    if (!text.empty()) {
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, value);
+        if (result.ec == std::errc{} && result.ptr == end && value >= minimum) return value;
+    }
+    throw std::runtime_error("invalid " + std::string(field));
+}
+
+float number(const std::string& text, const std::string& field) {
+    char* end = nullptr;
+    const float value = std::strtof(text.c_str(), &end);
+    if (end != text.c_str() && end == text.c_str() + text.size() && std::isfinite(value)) return value;
+    throw std::runtime_error("invalid " + field);
+}
+
+Options parse_options(int argc, char** argv) {
+    Options options;
+    bool serve = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view flag = argv[i];
+        if (flag == "--serve") {
+            serve = true;
+            continue;
+        }
+        if (flag != "--model" && flag != "--max-context" && flag != "--ctx" && flag != "--chunk" && flag != "--threads")
+            throw std::runtime_error("unsupported Metal option: " + std::string(flag));
+        if (++i == argc) throw std::runtime_error("missing value for " + std::string(flag));
+        if (flag == "--model") options.model = argv[i];
+        else if (flag == "--max-context" || flag == "--ctx") options.context = integer(argv[i], flag, 1);
+        else if (flag == "--chunk") options.chunk = integer(argv[i], flag, 1);
+        else if (flag == "--threads") options.threads = integer(argv[i], flag, 1);
+    }
+    if (!serve || options.model.empty()) throw std::runtime_error(usage);
+    return options;
+}
+
+template <typename Visit>
+void for_each_csv(std::string_view text, Visit visit) {
+    for (;;) {
+        const auto comma = text.find(',');
+        visit(text.substr(0, comma));
+        if (comma == std::string_view::npos) return;
+        text.remove_prefix(comma + 1);
+    }
+}
+
+struct Request {
+    int max_new = 0;
+    std::vector<llama_token> tokens, stops;
+    float temperature = 0, top_p = 1, min_p = 0;
+    float repeat = 1, frequency = 0, presence = 0;
+    int top_k = 64, penalty_last_n = 64;
+    uint32_t seed = LLAMA_DEFAULT_SEED;
+};
+
+llama_token token_id(std::string_view text, int vocab_size) {
+    const auto token = integer<llama_token>(text, "token ID");
+    if (token >= vocab_size) throw std::runtime_error("token ID is outside the model vocabulary");
+    return token;
+}
+
+Request parse_request(const std::string& line, int context, int vocab_size) {
+    std::istringstream in(line);
+    std::string cmd, max_new;
+    in >> cmd >> max_new;
+    if (cmd == "GENI") throw std::runtime_error("the Metal backend currently accepts only text");
+    if (cmd != "GEN") throw std::runtime_error("unknown engine command");
+    Request request;
+    request.max_new = integer(max_new, "max_tokens");
+    std::string word;
+    while (in >> word) {
+        const auto equal = word.find('=');
+        if (equal == std::string::npos) {
+            for_each_csv(word, [&](auto text) { request.tokens.push_back(token_id(text, vocab_size)); });
+            if (in >> word) throw std::runtime_error("unexpected field after prompt tokens");
+            break;
+        }
+        const auto key = word.substr(0, equal);
+        const auto value = word.substr(equal + 1);
+        if (key == "temperature") request.temperature = number(value, key);
+        else if (key == "top_p") request.top_p = number(value, key);
+        else if (key == "min_p") request.min_p = number(value, key);
+        else if (key == "top_k") request.top_k = integer(value, key);
+        else if (key == "penalty_last_n") request.penalty_last_n = integer(value, key);
+        else if (key == "penalty_repeat") request.repeat = number(value, key);
+        else if (key == "penalty_freq") request.frequency = number(value, key);
+        else if (key == "penalty_present") request.presence = number(value, key);
+        else if (key == "seed") {
+            const auto seed = integer<uint64_t>(value, key);
+            request.seed = uint32_t(seed ^ (seed >> 32));
+            if (request.seed == LLAMA_DEFAULT_SEED) --request.seed;
+        } else if (key == "stop_token") {
+            request.stops.push_back(token_id(value, vocab_size));
+        }
+    }
+    if (request.tokens.empty()) throw std::runtime_error("an empty prompt");
+    if (request.max_new > context || request.tokens.size() > size_t(context - request.max_new))
+        throw std::runtime_error("the prompt and max_tokens pass the context (" + std::to_string(context) + ")");
+    if (request.temperature < 0 || request.top_p < 0 || request.top_p > 1 ||
+        request.min_p < 0 || request.min_p > 1 || request.repeat <= 0)
+        throw std::runtime_error("invalid sampling parameters");
+    return request;
+}
+
+llama_sampler_ptr make_sampler(const Request& request, int vocab_size) {
+    llama_sampler_ptr sampler(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    auto add = [&](llama_sampler* step) { llama_sampler_chain_add(sampler.get(), step); };
+    if (request.penalty_last_n && (request.repeat != 1 || request.frequency != 0 || request.presence != 0)) {
+        const int window = std::min(request.penalty_last_n, int(request.tokens.size()) + request.max_new);
+        add(llama_sampler_init_penalties(vocab_size, window, request.repeat, request.frequency, request.presence));
+        for (const auto token : std::span(request.tokens).last(std::min(size_t(window), request.tokens.size())))
+            llama_sampler_accept(sampler.get(), token);
+    }
+    if (request.temperature > 0) {
+        add(llama_sampler_init_top_k(request.top_k == 0 ? 64 : std::min(request.top_k, 64)));
+        add(llama_sampler_init_temp(request.temperature));
+        add(llama_sampler_init_top_p(request.top_p, 1));
+        add(llama_sampler_init_min_p(request.min_p, 1));
+        add(llama_sampler_init_dist(request.seed));
+    } else {
+        add(llama_sampler_init_greedy());
+    }
+    return sampler;
+}
+
+using Clock = std::chrono::steady_clock;
+
+double elapsed_ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+class Engine {
+public:
+    explicit Engine(const Options& options) {
+        const auto metal = ggml_backend_metal_reg();
+        if (ggml_backend_reg_dev_count(metal) == 0)
+            throw std::runtime_error("no Metal GPU available");
+        ggml_backend_dev_t devices[] = {ggml_backend_reg_dev_get(metal, 0), nullptr};
+        auto model_params = llama_model_default_params();
+        model_params.devices = devices;
+        model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
+        model_params.n_gpu_layers = -1;
+        model_.reset(llama_model_load_from_file(options.model.c_str(), model_params));
+        if (!model_) throw std::runtime_error("could not load GGUF: " + options.model);
+
+        char arch[32]{};
+        llama_model_meta_val_str(model_.get(), "general.architecture", arch, sizeof(arch));
+        if (std::string_view(arch) != "inkling2_loop" && std::string_view(arch) != "inkling2")
+            throw std::runtime_error("expected an Inkling-2 GGUF");
+        vocab_ = llama_model_get_vocab(model_.get());
+        vocab_size_ = llama_vocab_n_tokens(vocab_);
+
+        auto ctx_params = llama_context_default_params();
+        ctx_params.n_ctx = options.context;
+        ctx_params.n_batch = ctx_params.n_ubatch = std::min(options.chunk, options.context);
+        if (options.threads) ctx_params.n_threads = ctx_params.n_threads_batch = options.threads;
+        // Inkling attention adds a learned relative-position bias to the scores.
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        ctx_.reset(llama_init_from_model(model_.get(), ctx_params));
+        if (!ctx_) throw std::runtime_error("could not create a Metal inference context; try a smaller --max-context");
+        memory_ = llama_get_memory(ctx_.get());
+        context_ = int(std::min(uint32_t(options.context), llama_n_ctx_seq(ctx_.get())));
+        chunk_ = std::min(ctx_params.n_batch, llama_n_batch(ctx_.get()));
+        batch_.reset(llama_batch_ext_init(ctx_.get()));
+        history_.reserve(context_);
+    }
+
+    void ready() const {
+        std::printf("INFO engine=ik2-metal engine_kind=ik2 model=Inkling-2 backend=metal kv=f16 ctx=%d gpus=1 cache_slots=1\n"
+                    "READY %d stop\n", context_, context_);
+        std::fflush(stdout);
+    }
+
+    void respond(const std::string& line, const std::atomic_bool& stop) {
+        try {
+            generate(parse_request(line, context_, vocab_size_), stop);
+        } catch (const std::exception& error) {
+            std::printf("ERR %s\nDONE 0 0 0 0 cancel 0 0 0\n", error.what());
+            std::fflush(stdout);
+        }
+    }
+
+private:
+    void clear_history() {
+        llama_memory_clear(memory_, false);
+        history_.clear();
+    }
+
+    bool evaluate(std::span<const llama_token> tokens) {
+        llama_batch_ext_clear(batch_.get());
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            const llama_pos pos = llama_pos(history_.size() + i);
+            const auto idx = llama_batch_ext_add_token(batch_.get(), 0, tokens[i]);
+            if (idx < 0 || !llama_batch_ext_set_pos(batch_.get(), idx, &pos) ||
+                !llama_batch_ext_set_output_logits(batch_.get(), idx, i + 1 == tokens.size()))
+                throw std::runtime_error("could not prepare a batch for Metal");
+        }
+        const auto status = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+        llama_synchronize(ctx_.get());
+        if (status != 0 || backend_error.load()) {
+            std::fprintf(stderr, "tintero Metal: inference failed (libllama status %d)\n", status);
+            return false;
+        }
+        history_.insert(history_.end(), tokens.begin(), tokens.end());
+        return true;
+    }
+
+    void generate(const Request& request, const std::atomic_bool& stop) {
+        const std::span<const llama_token> prompt(request.tokens);
+        // The recurrent short-conv state cannot rewind to an arbitrary prefix.
+        if (history_.size() > prompt.size() || !std::equal(history_.begin(), history_.end(), prompt.begin()))
+            clear_history();
+        const auto reused = history_.size();
+        const auto prefill_start = Clock::now();
+        bool healthy = true;
+        while (history_.size() < prompt.size() && !stop.load()) {
+            const auto pos = history_.size();
+            healthy = evaluate(prompt.subspan(pos, std::min(size_t(chunk_), prompt.size() - pos)));
+            if (!healthy) break;
+            const auto ms = elapsed_ms(prefill_start);
+            std::printf("PP %zu %zu %.3f %.2f %zu\n", history_.size(), prompt.size(), ms,
+                        1000.0 * (history_.size() - reused) / std::max(ms, 0.001), reused);
+            std::fflush(stdout);
+        }
+
+        const auto prefill_ms = elapsed_ms(prefill_start);
+        const auto decode_start = Clock::now();
+        const char* finish = "length";
+        int generated = 0;
+        if (healthy && request.max_new && !stop.load()) {
+            auto sampler = make_sampler(request, vocab_size_);
+            while (generated < request.max_new && !stop.load()) {
+                const auto token = llama_sampler_sample(sampler.get(), ctx_.get(), -1);
+                ++generated;
+                std::printf("T %d\n", token);
+                std::fflush(stdout);
+                if (llama_vocab_is_eog(vocab_, token) ||
+                    std::find(request.stops.begin(), request.stops.end(), token) != request.stops.end()) {
+                    finish = "stop";
+                    break;
+                }
+                if (generated == request.max_new || stop.load()) break;
+                healthy = evaluate(std::span(&token, 1));
+                if (!healthy) break;
+            }
+        }
+        if (!healthy)
+            std::puts("END a GPU's state is unknown after this request (Metal inference failed) - the engine ends (exit 3)");
+        std::printf("DONE %d %zu %.3f %.3f %s 0 0 %zu\n", generated, prompt.size(), prefill_ms,
+                    elapsed_ms(decode_start), !healthy || stop.load() ? "cancel" : finish, reused);
+        std::fflush(stdout);
+        if (!healthy) std::_Exit(3);  // the server starts a fresh GPU context on the next request
+    }
+
+    llama_model_ptr model_;
+    llama_context_ptr ctx_;
+    llama_batch_ext_ptr batch_;
+    llama_memory_t memory_ = nullptr;
+    const llama_vocab* vocab_ = nullptr;
+    int context_ = 0, chunk_ = 0, vocab_size_ = 0;
+    std::vector<llama_token> history_;
+};
+
+void serve(Engine& engine) {
+    struct Command {
+        std::string line;
+        std::shared_ptr<std::atomic_bool> stop;
+    };
+    std::deque<Command> pending;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool closed = false;
+    engine.ready();
+    std::thread reader([&] {
+        std::shared_ptr<std::atomic_bool> last_stop;
+        std::string line;
+        while (std::getline(std::cin, line) && line != "QUIT") {
+            if (line == "STOP") {
+                if (last_stop) last_stop->store(true);
+            } else if (!line.empty() && line != "WRAP") {
+                // STOP belongs to the preceding request even if it arrived before inference started.
+                last_stop = std::make_shared<std::atomic_bool>(false);
+                std::lock_guard lock(mutex);
+                pending.push_back({std::move(line), last_stop});
+                changed.notify_one();
+            }
+        }
+        std::lock_guard lock(mutex);
+        closed = true;
+        changed.notify_one();
+    });
+    for (;;) {
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [&] { return closed || !pending.empty(); });
+        if (pending.empty()) break;
+        auto command = std::move(pending.front());
+        pending.pop_front();
+        lock.unlock();
+        engine.respond(command.line, *command.stop);
+    }
+    reader.join();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::puts(usage);
+        return 0;
+    }
+    try {
+        const auto options = parse_options(argc, argv);
+        llama_backend_init();
+        {
+            Engine engine(options);
+            // Metal command-buffer failures during synchronization are reported only through the logger.
+            llama_log_set([](ggml_log_level level, const char* text, void*) {
+                if (level == GGML_LOG_LEVEL_ERROR) backend_error.store(true);
+                std::fputs(text, stderr);
+            }, nullptr);
+            serve(engine);
+        }
+        llama_backend_free();
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "tintero Metal: %s\n", error.what());
+        return 1;
+    }
+}

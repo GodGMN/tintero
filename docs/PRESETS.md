@@ -15,6 +15,7 @@ Choose a JSON file from `docs/inkling2-mini/`.
 | DGX Spark GB10, 121 GiB | Coding with DFlash2 (1–8 streams) | `dgx-spark-dflash2.json` | UD-Q4_K_XL | FP8 | 262,144 total (32,768 per slot) |
 | DGX Spark GB10, 121 GiB | 32 concurrent streams | `dgx-spark-batched-nvfp4.json` | UD-Q4_K_XL | FP8 | 131,072 total (4,096 per stream) |
 | DGX Spark GB10, 121 GiB | One very long conversation | `dgx-spark-longctx-fp4.json` | IQ4_NL | FP4 global | 1,048,576 |
+| Apple Silicon, 24 GB unified memory | Single text conversation | [`metal-apple-silicon.json`](inkling2-mini/metal-apple-silicon.json) | UD-Q3_K_XL | FP16 | 8,192 |
 
 Context budgets are configured reservations. All four Spark presets started on GB10 and answered a short HTTP request. The 1,048,576-position preset was tested for startup and short generation. Strix Halo is a source-build target. Its 524,288-position setting has no device capacity or throughput measurement.
 
