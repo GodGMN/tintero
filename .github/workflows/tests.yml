@@ -25,6 +25,10 @@ jobs:
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
       - name: Configure without a GPU SDK
         run: cmake -S . -B build-check -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF
+      - name: Metal command dispatch with fake generation
+        run: |
+          c++ -std=c++20 -pthread -Isrc/ik2 tests/ik2_metal_dispatch_fixture.cpp -o build-check/ik2_metal_dispatch_fixture
+          "$RUNNER_TEMP/venv/bin/python" tests/ik2_metal_dispatch_test.py build-check/ik2_metal_dispatch_fixture -v
       - name: Server tests
         run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s serve -p "test_*.py" -t .'
       - name: Tools tests
