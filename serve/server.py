@@ -1451,14 +1451,7 @@ class StrataEngine:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
         on = sampling.get("experimental_speed_projection")
-        return (f" cvec={int(on)}" if isinstance(on, bool) else "") + StrataEngine.ablate_key(sampling)
-
-    @staticmethod
-    def ablate_key(sampling: dict) -> str:
-        """`ablate=1`: this request projects the model's refusal direction out (the request's `ablate`, else the
-        Models page's default for the model, else the Chat's; the engine loaded the direction with --ablate-default off,
-        so a line without the key is the line - and the answer - as before).  An engine without a direction ignores it."""
-        return " ablate=1" if sampling.get("ablate") is True else ""
+        return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -2565,10 +2558,9 @@ class Service:
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
 
     def ablate_state(self) -> dict:
-        """Refusal ablation as /health and /props tell it: whether the engine loaded a direction (INFO ablate=1), the
-        default for requests that leave `ablate` out (the Models page's), and why it is not there."""
+        """Tintero applies a loaded direction to every request."""
         loaded = (getattr(self.engine, "info", None) or {}).get("ablate") == 1
-        return {"available": loaded, "default": loaded and self.sampling_defaults.get("ablate") is True,
+        return {"available": loaded, "default": loaded,
                 "why": "" if loaded else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
 
@@ -2583,12 +2575,12 @@ class Service:
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
         if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
             raise ValueError("logit_bias: this engine does not apply token biases - update Maya (./maya.sh --setup)")
-        # ablate (Maya's refusal ablation, the same name on every API): true / false; true needs an engine that loaded a
-        # direction (INFO ablate=1) - else the answer would come back unchanged, which a client could not tell
         ablate = req.get("ablate")
         if ablate is not None and not isinstance(ablate, bool):
             raise ValueError("ablate: true or false")
-        if ablate is True and (getattr(self.engine, "info", None) or {}).get("ablate") != 1:
+        if ablate is False and self.ablate_state()["available"]:
+            raise ValueError("ablate: ablation is set at engine start. Restart with IK2_ABLATE_MODE=off to disable it.")
+        if ablate is True and not self.ablate_state()["available"]:
             raise ValueError("ablate: this model has no refusal direction loaded (the Models page: a direction file "
                              "for it, and the switch on)")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
