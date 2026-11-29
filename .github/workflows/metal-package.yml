@@ -77,7 +77,7 @@ jobs:
           tar -xzf "$STEM.tar.gz"
           cd "$STEM"
           engine=$(python3 -c 'import json; print(json.load(open("docs/inkling2-mini/metal-apple-silicon.json"))["exe"])')
-          lipo -verify_arch arm64 "$engine"
+          lipo "$engine" -verify_arch arm64
           otool -L "$engine" | awk 'NR > 1 && $1 !~ /^\/(System\/Library|usr\/lib)\// {print "Unexpected library:", $1; bad=1} END {exit bad}'
           "./$engine" --help | grep '^usage: tintero --serve --model'
           python3 -m venv .venv
