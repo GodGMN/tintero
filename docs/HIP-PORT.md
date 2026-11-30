@@ -122,7 +122,7 @@ The tokenizer is written to `ik2/tokenizer`. The preset in `docs/inkling2-mini/i
 Run the server from the repository root so the preset's relative paths resolve:
 
 ```sh
-python3 serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini-gfx1100.json \
+python3 serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini-gfx1100.json \
   --host 127.0.0.1 --port 18085
 ```
 
@@ -155,7 +155,7 @@ args[args.index("--max-context") + 1] = "393216"
 config["env"]["IK2_CACHE_SLOTS"] = "2"
 Path("ik2-two-slots.json").write_text(json.dumps(config, indent=2) + "\n")
 PY
-python3 serve/server.py --engine maya --config ik2-two-slots.json --host 127.0.0.1 --port 18085
+python3 serve/server.py --engine tintero --config ik2-two-slots.json --host 127.0.0.1 --port 18085
 ```
 
 That gives two 196,608-token conversations. Three or four slots divide the same 393,216 positions evenly. Changing the slot count or the cache profile discards the previous resident caches; check `cache_slots`, `max_context` and `images` on `/health` after a reload.
@@ -185,7 +185,7 @@ args[args.index("--chunk") + 1] = "256"
 config["env"]["IK2_BATCH"] = "32"
 Path("ik2-batch.json").write_text(json.dumps(config, indent=2) + "\n")
 PY
-python3 serve/server.py --engine maya --config ik2-batch.json --host 127.0.0.1 --port 8088
+python3 serve/server.py --engine tintero --config ik2-batch.json --host 127.0.0.1 --port 8088
 ```
 
 The engine advertises `READY 4096 stop multi=32`. The HTTP server queues excess requests. Between decode steps the engine reads at most one prefill chunk, then predicts one token for every ready request. Each sequence keeps its own sampler, position, KV and convolution histories for all 48 visits. Completed and cancelled requests release their slot. Follow-up turns read their full prompt. Leave `IK2_BATCH` unset or set it to 1 for the single-request decoder with prefix reuse.

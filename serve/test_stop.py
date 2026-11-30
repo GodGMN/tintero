@@ -25,7 +25,7 @@ try:
 except ImportError:                                     # (the CI's and setup's environments have it)
     psutil = None
 try:
-    import regex  # noqa: F401  (the GLM tokenizer's, which --engine maya loads: else the mock engine, no process)
+    import regex  # noqa: F401  (the GLM tokenizer's, which --engine tintero loads: else the mock engine, no process)
     FAKE_ENGINE = True
 except ImportError:
     FAKE_ENGINE = False
@@ -62,7 +62,7 @@ def fake_config(d: Path) -> Path:
 
 
 def server_cmd(cfg: Path, port: int) -> list:
-    engine = ["--engine", "maya", "--config", str(cfg)] if FAKE_ENGINE else ["--engine", "mock"]
+    engine = ["--engine", "tintero", "--config", str(cfg)] if FAKE_ENGINE else ["--engine", "mock"]
     return [sys.executable, str(ROOT / "serve" / "server.py"), *engine, "--port", str(port)]
 
 
@@ -280,13 +280,21 @@ class ServerStops(unittest.TestCase):
         self.assertIn(f"[maya] stopping ({why}): the engine ends", out)
         self.assertEqual(gone(self.engine), [], "the engine outlived the server")
 
-    @unittest.skipUnless(FAKE_ENGINE, "the tokenizer's regex module")
-    def test_old_engine_name(self):
-        """--engine strata (the old name, in older run scripts) starts the configured engine, not the mock one."""
+    def old_engine_name(self, old: str):
         cmd = server_cmd(self.cfg, free_port())
-        cmd[cmd.index("maya")] = "strata"
+        cmd[cmd.index("tintero")] = old
         self.serve(cmd, stdin=subprocess.DEVNULL)
-        self.assertTrue(self.engine, "no engine process: --engine strata ran the mock engine")
+        self.assertTrue(self.engine, f"no engine process: --engine {old} ran the mock engine")
+
+    @unittest.skipUnless(FAKE_ENGINE, "the tokenizer's regex module")
+    def test_old_engine_name_maya(self):
+        """--engine maya (the old name, in older run scripts and images) starts the configured engine."""
+        self.old_engine_name("maya")
+
+    @unittest.skipUnless(FAKE_ENGINE, "the tokenizer's regex module")
+    def test_old_engine_name_strata(self):
+        """--engine strata (an older name still) starts the configured engine, not the mock one."""
+        self.old_engine_name("strata")
 
     def test_parent_pipe_closed(self):
         p = self.start(["--parent-pipe"], stdin=subprocess.PIPE)

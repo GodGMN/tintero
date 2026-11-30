@@ -5,6 +5,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- The server's engine is `--engine tintero`. `--engine maya` and `--engine strata` still work as aliases, so existing scripts and images keep starting the real engine.
+
 ## v0.3.0 - 2026-11-29
 
 - Add experimental Apple Silicon support through Metal. [@JoseCarlosGarcia95](https://github.com/JoseCarlosGarcia95) contributed the backend and tested streaming and non-streaming chat on a 24 GB M5. The [Metal guide](docs/METAL.md) covers the preset and the prebuilt macOS 15+ arm64 archive.

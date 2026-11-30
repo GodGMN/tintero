@@ -48,7 +48,7 @@ The second command fetches the drafter, `mtp.safetensors` (0.6 GB) from Thinking
 ### 4. Run
 
 ```bash
-python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini.json --host 127.0.0.1 --port 18000
+python serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini.json --host 127.0.0.1 --port 18000
 ```
 
 The paths in the config are relative to the checkout, so start the server from there. It is ready in about 10 s.

@@ -167,7 +167,7 @@ To run it (no setup in `maya.py` yet):
     {"exe": "build/tintero", "args": ["--model", "Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf",
      "--max-context", "65536", "--cache-gb", "200"], "tokenizer": "ik2/tokenizer", "model_name": "inkling-2-small"}
     EOF
-    python serve/server.py --engine maya --config ik2.json
+    python serve/server.py --engine tintero --config ik2.json
 
 ### 6.1 Measured
 
@@ -304,7 +304,7 @@ To run it (one GPU): [INKLING2-MINI.md](INKLING2-MINI.md) is the step by step gu
 
     python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q4_K_XL.gguf --out ik2 \
         --chat-template tools/ik2/chat_template.jinja --check
-    python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini.json
+    python serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini.json
 
 The default config keeps every expert in VRAM with a context of 344,064 and the image encoder on the CPU. The
 1,048,576-token profile of the sections below needs `IK2_KV_MANAGED=1`, `IK2_TIER=1`, `IK2_STAGE_COLD=1` and

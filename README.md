@@ -128,7 +128,7 @@ python -m pip install -r docker/requirements.txt huggingface_hub
 hf download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-IQ4_NL.gguf --local-dir models
 python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-IQ4_NL.gguf \
   --out ik2 --chat-template tools/ik2/chat_template.jinja
-python serve/server.py --engine maya --config docs/inkling2-mini/cuda-24gb-fp4.json \
+python serve/server.py --engine tintero --config docs/inkling2-mini/cuda-24gb-fp4.json \
   --host 127.0.0.1 --port 8085
 ```
 

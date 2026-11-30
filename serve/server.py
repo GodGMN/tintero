@@ -1,7 +1,7 @@
 """serve/server.py - plan v0.3 P8: OpenAI and Anthropic endpoints over any engine that maps token ids to tokens.
 
     python -m serve.server --engine mock --port 8095            (a scripted engine, for clients and tests)
-    python -m serve.server --engine maya --config maya.json --port 8080   (the real engine, resident)
+    python -m serve.server --engine tintero --config ik2.json --port 8080   (the real engine, resident)
 
 OpenAI Chat Completions and Responses, Anthropic Messages, model discovery, tokenization,
 health and metrics. Optional MCP tools and an external vision encoder use the server config.
@@ -6148,7 +6148,7 @@ def wrap_up(svc, engine):
 def main(argv=None) -> int:
     maya_names.alias_env(os.environ)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", choices=["mock", "maya", "strata"], default="mock")   # (strata: the old name, kept for older scripts)
+    ap.add_argument("--engine", choices=["mock", "tintero", "maya", "strata"], default="mock")   # (maya, strata: old names, kept for older scripts and images)
     ap.add_argument("--config", help="engine config JSON (exe, args, cwd, tokenizer, model_name)")
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
@@ -6178,12 +6178,12 @@ def main(argv=None) -> int:
                          "when it closes - that program ended, however it ended - the server stops as on Ctrl+C "
                          "(on Linux also when its parent process ends)")
     a = ap.parse_args(argv)
-    if a.engine == "strata":
-        a.engine = "maya"
+    if a.engine in ("maya", "strata"):
+        a.engine = "tintero"
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
     apply_server_env(cfg)
-    if a.engine == "maya" and not cfg:
-        ap.error("--engine maya needs --config")
+    if a.engine == "tintero" and not cfg:
+        ap.error("--engine tintero needs --config")
     if a.port is None:
         a.port = cfg.get("port", 8095)
     if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [maya] line, in the log too)
@@ -6211,15 +6211,15 @@ def main(argv=None) -> int:
     globals()["TURN_TRACE"] = os.environ.get("MAYA_TURN_TRACE", "") not in ("", "0")
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer) if a.tokenizer else None
-    if a.engine == "maya" and (tpath is None or not (tpath / "vocab.json").is_file()):
+    if a.engine == "tintero" and (tpath is None or not (tpath / "vocab.json").is_file()):
         ap.error("the model's tokenizer is missing; export it and set tokenizer in the config")
     if tpath is not None and (tpath / "vocab.json").is_file():
         import strata_tokenizer as ST
         tok = ST.Tokenizer.from_dir(tpath)
     template = ChatTemplate(chat_template_path(tpath) if tpath is not None else ROOT / "serve/chat_template.jinja")
-    cfg = checked_config_effort(cfg, template, a.engine == "maya")
+    cfg = checked_config_effort(cfg, template, a.engine == "tintero")
     hub = hub_from_config(cfg, a.mcp_config)
-    if a.engine == "maya":
+    if a.engine == "tintero":
         vision = None
         env = child_env(cfg)
         sampling_defaults = sampling_defaults_from_config(cfg)
@@ -6258,7 +6258,7 @@ def main(argv=None) -> int:
             "Thinking about it.</think>\n\nHello from the mock engine."],
             tok_s=float(os.environ.get("MAYA_MOCK_TOK_S") or 0) or None), None, {}
     svc = Service(engine, tok, template,
-                  model_name=cfg.get("model_name", "inkling-2-mini" if a.engine == "maya" else "mock"), vision=vision,
+                  model_name=cfg.get("model_name", "inkling-2-mini" if a.engine == "tintero" else "mock"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
@@ -6307,7 +6307,7 @@ def main(argv=None) -> int:
     if a.config:
         svc.config_path = str(Path(a.config).resolve())
     args = cfg.get("args") or []
-    if a.engine == "maya" and "--model" in args[:-1]:
+    if a.engine == "tintero" and "--model" in args[:-1]:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(gguf)), daemon=True).start()
     if a.config:                                        # the Chat settings shared with other apps, from last time

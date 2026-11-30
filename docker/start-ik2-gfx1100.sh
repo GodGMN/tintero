@@ -35,4 +35,4 @@ case "${IK2_ABLATE_MODE:-off}" in
 esac
 
 preset_override=${TINTERO_IK2_PRESET-${MAYA_IK2_PRESET-}}
-exec python3 serve/server.py --engine maya --config "${preset_override:-$preset}" "$@"
+exec python3 serve/server.py --engine tintero --config "${preset_override:-$preset}" "$@"
