@@ -131,7 +131,7 @@ class DockerignoreTests(unittest.TestCase):
     def test_other_tools_still_ship(self):
         patterns = dockerignore_patterns()
         for rel in ["tools/ik2_bench.py", "tools/ablate_fit.py", "tools/test_ablate_fit.py", "tools/gguf_reader.py",
-                    "serve/server.py", "maya.py"]:
+                    "serve/server.py", "tintero.py", "maya.py"]:
             self.assertFalse(docker_ignored(rel, patterns), rel)
 
     def test_tests_of_unshipped_code_stay_out(self):

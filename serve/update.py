@@ -3,8 +3,8 @@
 The check asks GitHub for the latest release of the repository this folder was cloned from (git's origin; else
 GodGMN/tintero, which is what a Docker image or a release tarball has: no .git) - only when the dashboard asks, at
 most every six hours (TINTERO_UPDATE_CHECK=0 or MAYA_UPDATE_CHECK=0 turns it off).
-Updating fast-forwards the git checkout to that release's tag, then the server ends with UPDATE_EXIT: maya.sh /
-START-MAYA.bat (maya.py) start Maya again, which compiles what changed in the engine and loads the model.  A folder
+Updating fast-forwards the git checkout to that release's tag, then the server ends with UPDATE_EXIT: tintero.sh /
+START-TINTERO.bat (tintero.py) start Tintero again, which compiles what changed in the engine and loads the model.  A folder
 that can't do that (no git, local changes, a server started some other way) gets the reason and the steps by hand."""
 import json
 import os
@@ -18,9 +18,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "GodGMN/tintero"           # the releases of installs that are not a git checkout
 UPDATE_CHECK_ENV = ("TINTERO_UPDATE_CHECK", "MAYA_UPDATE_CHECK")   # the first one set decides; "0" turns the check off
-UPDATE_EXIT = 75                    # the server's exit code that tells maya.py: updated, start again (EX_TEMPFAIL)
+UPDATE_EXIT = 75                    # the server's exit code that tells tintero.py: updated, start again (EX_TEMPFAIL)
 RESTART_EXIT = 76                   # ... the dashboard saved a new port: start again with the saved config
-SUPERVISED = "MAYA_RESTART_ON_UPDATE"   # set by maya.py for the server it starts: it starts it again after an update
+SUPERVISED = "MAYA_RESTART_ON_UPDATE"   # set by tintero.py for the server it starts: it starts it again after an update
 CHECK_EVERY = 6 * 3600
 RETRY_AFTER = 10 * 60               # GitHub not reached: ask again after this
 TAG = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
@@ -113,7 +113,7 @@ class Updater:
     def blocker(self) -> str | None:
         """Why this install can't update itself from the page (None: it can)."""
         if not os.environ.get(SUPERVISED):
-            return "this server was not started by ./setup.sh or START-MAYA.bat, which start it again after an update"
+            return "this server was not started by ./tintero.sh or START-TINTERO.bat, which start it again after an update"
         if not (self.root / ".git").exists():
             return "this folder is not a git checkout (it was downloaded as an archive)"
         try:
@@ -133,7 +133,7 @@ class Updater:
         return {"current": self.current, "enabled": self.enabled(), "latest": self.latest, "newer": newer,
                 "checked": self.checked or None, "error": self.error, "can_update": newer and why is None,
                 "blocker": why, "state": state,
-                "by_hand": ("git pull, then start Maya again (./setup.sh or START-MAYA.bat)" if (self.root / ".git").exists()
+                "by_hand": ("git pull, then start Tintero again (./tintero.sh or START-TINTERO.bat)" if (self.root / ".git").exists()
                             else "download the new release from GitHub into a new folder")}
 
     def busy(self) -> bool:
@@ -147,7 +147,7 @@ class Updater:
                 raise ValueError("this is the latest version")
             why = self.blocker()
             if why:
-                raise ValueError(f"Maya can't update itself here: {why}")
+                raise ValueError(f"Tintero can't update itself here: {why}")
             if self.busy():
                 raise ValueError("an update is already running")
             self.state = {"state": "updating", "to": self.latest["version"], "started": time.time(), "error": None}
@@ -157,7 +157,7 @@ class Updater:
 
     def _update(self, svc, tag: str):
         with svc.fifo:                                  # the request in flight finishes first
-            print(f"[maya] updating Tintero to {tag} ...", flush=True)
+            print(f"[tintero] updating Tintero to {tag} ...", flush=True)
             before = None
             try:
                 before = git(self.root, "rev-parse", "HEAD", timeout=20).stdout.strip()
@@ -170,10 +170,10 @@ class Updater:
                                        "update it by hand: git pull")
             except (OSError, subprocess.SubprocessError, RuntimeError) as e:
                 err = str(e)
-                print(f"[maya] the update did not happen: {err}", flush=True)
+                print(f"[tintero] the update did not happen: {err}", flush=True)
                 self.state.update(state="failed", error=err, ended=time.time())
                 return
-            print(f"[maya] updated the files {before[:9] if before else ''} -> {tag}; Maya starts again (maya.py "
+            print(f"[tintero] updated the files {before[:9] if before else ''} -> {tag}; Tintero starts again (tintero.py "
                   "compiles what changed in the engine, then loads the model) ...", flush=True)
             svc.close_for_restart()
             os._exit(UPDATE_EXIT)

@@ -9,12 +9,12 @@
 
 ## Tested on
 
-<!-- GPUs (model, VRAM), CPU, RAM, OS, Maya version or commit, model and quant. -->
+<!-- GPUs (model, VRAM), CPU, RAM, OS, Tintero version or commit, model and quant. -->
 
 ## Speed (if this is a speed change)
 
 <!-- `--bench` before and after on the same machine, same model and settings: decode and prefill tokens/s.
-     Attach `maya-report.txt` if you can. Say what you measured and what you didn't. -->
+     Say what you measured and what you didn't. -->
 
 ## Checks
 

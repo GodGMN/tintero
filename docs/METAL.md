@@ -52,7 +52,7 @@ python -m pip install -r docker/requirements.txt huggingface_hub
 hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q3_K_XL.gguf --local-dir models
 python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q3_K_XL.gguf \
   --out ik2 --chat-template tools/ik2/chat_template.jinja
-./maya.sh --config docs/inkling2-mini/metal-apple-silicon.json --host 127.0.0.1 --port 8085
+./tintero.sh --config docs/inkling2-mini/metal-apple-silicon.json --host 127.0.0.1 --port 8085
 ```
 
 Once the server reports it is ready:

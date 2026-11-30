@@ -52,7 +52,7 @@ Use the environment variable or config to keep the key out of the process list.
 
 ```sh
 TINTERO_API_KEY=your-key docker compose --profile cuda up --build --wait
-TINTERO_API_KEY=your-key python3 serve/server.py --engine maya --config docs/inkling2-mini/cuda-24gb-fp4.json
+TINTERO_API_KEY=your-key python3 serve/server.py --engine tintero --config docs/inkling2-mini/cuda-24gb-fp4.json
 ```
 
 Several keys: separate them with commas (`k1,k2`), or use a list in the config
