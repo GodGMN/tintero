@@ -127,8 +127,16 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
                 tile_key = key & ((1 << slab_shift) - 1);
             }
         }
+        const int base_slot = (ring && !slab_shift) ? (tile_key % ring) : tile_key;
+        auto tile_row_offset = [&](int dt) -> size_t {
+            if constexpr (Packed)
+                if (packed_pages) return kv_page_head(tile_key + dt, kv_head, Hkv) * 128;
+            int s = base_slot + dt;
+            if (ring && s >= ring) s -= ring;
+            return ((size_t)s * Hkv + kv_head) * 128;
+        };
         const int key_l = key + l;
-        const size_t off = row_offset(tile_key + l);
+        const size_t off = tile_row_offset(l);
         const size_t page = Paged ? kv_page_base(tile_key, kv_head, Hkv) : 0;
         AttnFloat8 dot = {};
         if constexpr (StageKV) {
@@ -137,7 +145,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
             for (int f = threadIdx.x; f < 128; f += Waves * 32) {
                 const int t = f >> 3, d = f & 7, kp = key + t;
                 const size_t src = Paged ? page + t * 128 + d * 16 :
-                    row_offset(tile_key + t) + d * 16;
+                    tile_row_offset(t) + d * 16;
                 AttnHalf16 k = {};
                 if (kp < end) k = fragment(kc_tile, src);
                 keys[t][d] = k;

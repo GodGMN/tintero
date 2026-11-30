@@ -60,6 +60,7 @@ struct Drafter {
         float *hidden_norm, *dynamic;
         Draws *draws, *host_draws;
         DraftMass *mass, *host_mass;
+        float *conf = nullptr, *host_conf = nullptr;
         bool sample;
         int *parts, *ids;
         const uint16_t* head = nullptr;
@@ -432,8 +433,10 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         auto& flash = *d->flash;
         flash.draws = dalloc<Draws>(slots);
         flash.mass = dalloc<DraftMass>(slots * (kBlock - 1));
+        flash.conf = dalloc<float>(slots * (kBlock - 1));
         cu(cudaHostAlloc(&flash.host_draws, slots*sizeof(Draws), cudaHostAllocDefault), "draft draws");
         cu(cudaHostAlloc(&flash.host_mass, slots*(kBlock-1)*sizeof(DraftMass), cudaHostAllocDefault), "draft probabilities");
+        cu(cudaHostAlloc(&flash.host_conf, slots*(kBlock-1)*sizeof(float), cudaHostAllocDefault), "draft confidence");
         flash.fc = projection(d, st_bf16(f, "fc.weight", {C, 4 * C}), 4 * C);
         flash.hidden_norm = up32(d, st_bf16(f, "hidden_norm.weight", {C}));
         flash.selector = projection(d, st_bf16(f, "candidate_selector.hidden_projection.weight", {R, C}), C);
@@ -508,6 +511,7 @@ void select_slot(Drafter* d, int slot) {
 }
 
 bool probabilistic(const Drafter* d) { return d && d->flash && d->flash->sample; }
+bool is_dflash2(const Drafter* d) { return d && d->flash != nullptr; }
 
 float* dflash2_mask(Drafter* d) { return d->flash ? d->mask : nullptr; }
 
@@ -681,7 +685,7 @@ static void dspark_block(Drafter* d, int proposals, int P, const uint16_t* lm_f1
 }
 
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
-             int* out, int proposals, const Draws* draws, DraftMass* mass) {
+             int* out, int proposals, const Draws* draws, DraftMass* mass, float* conf) {
     if (draws) *d->flash->host_draws = *draws;
     const int C = d->C, T = kBlock;
     if (d->flash && (n_vocab != df2::vocab || n_rows < n_vocab || anchor < 0 || anchor >= n_vocab))
@@ -709,6 +713,7 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
             cu(cudaGraphLaunch(G.exec, d->s), "pgraph launch");
             cu(cudaStreamSynchronize(d->s), "propose");
             if (mass) std::copy_n(d->flash->host_mass, proposals, mass);
+            if (conf && d->flash) std::copy_n(d->flash->host_conf, proposals, conf);
             std::memcpy(out, d->h_out, proposals * sizeof(int));
             return;
         }
@@ -732,8 +737,11 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
         cu(cudaMemcpyAsync(f.draws, f.host_draws, sizeof(Draws), cudaMemcpyHostToDevice, d->s), "draws");
         df2::block(d, proposals, 1, nullptr, true);
         cu(cudaMemcpyAsync(f.host_mass, f.mass, proposals*sizeof(DraftMass), cudaMemcpyDeviceToHost, d->s), "mass");
-    } else if (d->flash) df2::block(d, proposals);
-    else dspark_block(d, proposals, P, lm_f16, n_rows, n_vocab, splits);
+        cu(cudaMemcpyAsync(f.host_conf, f.conf, proposals*sizeof(float), cudaMemcpyDeviceToHost, d->s), "conf");
+    } else if (d->flash) {
+        df2::block(d, proposals);
+        cu(cudaMemcpyAsync(d->flash->host_conf, d->flash->conf, proposals*sizeof(float), cudaMemcpyDeviceToHost, d->s), "conf");
+    } else dspark_block(d, proposals, P, lm_f16, n_rows, n_vocab, splits);
     cu(cudaMemcpyAsync(d->h_out, d->toks + 1, proposals * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
     if (capture) {
         cu(cudaStreamEndCapture(d->s, &capture->graph), "pgraph end");
@@ -742,6 +750,7 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     }
     cu(cudaStreamSynchronize(d->s), "propose");
     if (mass) std::copy_n(d->flash->host_mass, proposals, mass);
+    if (conf && d->flash) std::copy_n(d->flash->host_conf, proposals, conf);
     std::memcpy(out, d->h_out, proposals * sizeof(int));
 }
 

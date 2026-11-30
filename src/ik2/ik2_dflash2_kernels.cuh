@@ -363,7 +363,7 @@ __device__ inline int sample_candidate(const float* scores, const int* ids, int 
 template<bool Sample = false>
 static __global__ void walk(const float* logits, int stride, const int* ids, const float* hidden,
                             const uint16_t* pred, const uint16_t* succ, int rows, int* tokens,
-                            const Draws* draws = nullptr, DraftMass* mass = nullptr) {
+                            const Draws* draws = nullptr, DraftMass* mass = nullptr, float* conf = nullptr) {
     logits += size_t(blockIdx.x) * rows * stride;
     ids += blockIdx.x * rows * top;
     hidden += blockIdx.x * rows * rank;
@@ -386,9 +386,23 @@ static __global__ void walk(const float* logits, int stride, const int* ids, con
             if constexpr (Sample) {
                 const auto& draw = draws[blockIdx.x];
                 if (draw.temperature > 0) {
+                    const int peak = winner;
                     winner = sample_candidate(scores, ids + r*top, winner, draw.temperature, draw.uniform[r],
                                               mass + blockIdx.x*rows + r);
+                    // Peak probability of q_r depends only on tokens[0..r], never on the sampled winner,
+                    // keeping dynamic verify-width selection 100% unbiased under stochastic verification.
+                    if (conf) conf[blockIdx.x * rows + r] = (float) mass[blockIdx.x*rows + r].probabilities[peak];
+                } else if (conf) {
+                    float den = 0.f;
+                    const float wscore = scores[winner];
+                    for (int i = 0; i < top; ++i) den += expf(scores[i] - wscore);
+                    conf[blockIdx.x * rows + r] = den > 0.f ? (1.f / den) : 0.f;
                 }
+            } else if (conf) {
+                float den = 0.f;
+                const float wscore = scores[winner];
+                for (int i = 0; i < top; ++i) den += expf(scores[i] - wscore);
+                conf[blockIdx.x * rows + r] = den > 0.f ? (1.f / den) : 0.f;
             }
             tokens[r+1] = ids[r * top + winner];
         }

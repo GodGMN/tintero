@@ -2863,7 +2863,7 @@ static void attn_block_impl(const uint16_t* q16, const float* r, int r_ld, const
                         layout.slab_shift, layout.k_slabs, layout.v_slabs);
             }
             check("rdna3 sparse block attention");
-            static const bool shared = getenv("IK2_SHARED_COMBINE") && atoi(getenv("IK2_SHARED_COMBINE"));
+            static const bool shared = !getenv("IK2_SHARED_COMBINE") || atoi(getenv("IK2_SHARED_COMBINE"));
             if (shared)
                 rdna3_combine_splits<<<dim3(H, T), 128, splits * sizeof(float2), s>>>(
                     sink, scratch, splits, v_inv, out, gate, out16, gate_ld);
@@ -2901,7 +2901,7 @@ static void attn_block_impl(const uint16_t* q16, const float* r, int r_ld, const
         scratch, T, H * 128, nullptr, r_ld, nullptr, false,
         layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("rdna3 block attention");
-    static const bool shared = getenv("IK2_SHARED_COMBINE") && atoi(getenv("IK2_SHARED_COMBINE"));
+    static const bool shared = !getenv("IK2_SHARED_COMBINE") || atoi(getenv("IK2_SHARED_COMBINE"));
     if (shared && n_split >= 16 && n_split <= 1024)
         rdna3_combine_splits<<<dim3(H, T), 128, n_split * sizeof(float2), s>>>(
             sink, scratch, n_split, v_inv, out, gate, out16, gate_ld);

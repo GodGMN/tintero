@@ -2782,7 +2782,12 @@ int main(int argc, char** argv) {
         // widest window, IK2_DRAFT_ADAPT=0 always that wide
         SpecCtl sctl;
         const bool spec_on = drafter && g_fast && g_block;
-        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : 5;
+#ifdef STRATA_USE_HIP
+        const int def_wmax = kBlockMax;
+#else
+        const int def_wmax = 5;
+#endif
+        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         while (next_line(line)) {
             std::istringstream in(line);
@@ -3074,6 +3079,10 @@ int main(int argc, char** argv) {
             const RowSampler suffix_sample = temp > 0 ? RowSampler(pick) : RowSampler{};
             int suffix_at = 0;
             SuffixStats suffix_stats;
+            if (spec_on) {
+                sctl.reset_request(temp > 0);
+                if (sctl.suffix_on) sctl.suffix.sync(hist.data(), hist.size(), /*verify_prefix=*/true);
+            }
             size_t next_placement = hist.size() + kPlacementInterval;
             for (int i = 0; i < max_new; ++i) {
                 if (g_managed_experts && hist.size() >= next_placement) {
@@ -3124,16 +3133,14 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
-                const int B = spec_on ? sctl.choose(std::min(max_new - i - 1, ctx - (int) hist.size())) : 1;
+                const int room = std::min(max_new - i - 1, ctx - (int) hist.size());
+                const int B = spec_on ? sctl.choose(room) : 1;
                 if (B >= 2) {
-                    ensure_kv_slabs(M, (int)hist.size() + B);
+                    ensure_kv_slabs(M, (int)hist.size() + std::min(sctl.wmax, room));
                     SampleCfg sc;
                     sc.temp = temp, sc.top_p = top_p, sc.top_k = top_k, sc.rng = &rng;
                     std::vector<int> next;
-                    const double ts = now();
-                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next);
-                    CU(cudaStreamSynchronize(g_s));
-                    sctl.took_spec(B, (int) next.size() - 1, now() - ts);
+                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next, &sctl, &hist, room);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
@@ -3179,13 +3186,16 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals\n",
                              suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
             if (spec_on && getenv("IK2_STATS"))
-                std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; win %.1f ms (2..6: %.1f %.1f %.1f %.1f %.1f), plain %.1f ms\n",
+                std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..8: %.1f %.1f %.1f %.1f %.1f %.1f %.1f), plain %.1f ms\n",
                              (unsigned long long) sctl.steps, (unsigned long long) sctl.accepted,
                              (unsigned long long) sctl.drafted,
                              sctl.steps ? 1.0 + (double) sctl.accepted / sctl.steps : 0.0,
                              (unsigned long long) sctl.plain,
+                             (unsigned long long) sctl.suf_steps, (unsigned long long) sctl.suf_skip,
+                             (unsigned long long) sctl.suf_accepted, (unsigned long long) sctl.suf_drafted,
                              sctl.c[std::min(sctl.wmax, kBlockMax)] * 1e3,
-                             sctl.c[2] * 1e3, sctl.c[3] * 1e3, sctl.c[4] * 1e3, sctl.c[5] * 1e3, sctl.c[6] * 1e3,
+                             sctl.c[2] * 1e3, sctl.c[3] * 1e3, sctl.c[4] * 1e3, sctl.c[5] * 1e3,
+                             sctl.c[6] * 1e3, sctl.c[7] * 1e3, sctl.c[8] * 1e3,
                              sctl.c_plain * 1e3);
             if (serve_maya)
                 std::printf("DONE %d %zu %.1f %.1f %s %d %d %d\n", n_out, ids.size(), (t1 - t0) * 1e3,
@@ -3372,8 +3382,15 @@ int main(int argc, char** argv) {
     SpecCtl ctl;
     if (drafter && g_fast && g_block) {
         // (the resident path: the controller picks plain tokens or a window; greedy, as the CLI's generation is)
-        ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : 5;
+#ifdef STRATA_USE_HIP
+        const int def_wmax = kBlockMax;
+#else
+        const int def_wmax = 5;
+#endif
+        ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
         ctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
+        std::vector<int> spec_hist = prompt;
+        if (ctl.suffix_on) ctl.suffix.sync(spec_hist.data(), spec_hist.size(), /*verify_prefix=*/true);
         int anchor = first_best, P = (int) prompt.size();
         out.push_back(anchor);
         const SampleCfg sc;
@@ -3381,9 +3398,9 @@ int main(int argc, char** argv) {
         while ((int) out.size() < gen && P < ctx) {
             const int room = std::min(gen - (int) out.size(), ctx - P);
             const int B = ctl.choose(room);
-            ensure_kv_slabs(M, P + std::max(1, B));
-            const double ts = now();
+            ensure_kv_slabs(M, P + std::max(1, B >= 2 ? std::min(ctl.wmax, room) : 1));
             if (B < 2) {
+                const double ts = now();
                 std::vector<float> lo;
                 std::vector<int> ag;
                 forward(M, &anchor, 1, P, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
@@ -3391,17 +3408,30 @@ int main(int argc, char** argv) {
                 ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
                 CU(cudaStreamSynchronize(g_s));
                 ctl.took_plain(now() - ts);
+                spec_hist.push_back(anchor);
                 anchor = ag[0], P += 1;
                 out.push_back(anchor);
                 continue;
             }
-            spec_step(M, drafter, anchor, P, B, sc, std::vector<int>{}, next);
-            CU(cudaStreamSynchronize(g_s));
-            ctl.took_spec(B, (int) next.size() - 1, now() - ts);
+            spec_step(M, drafter, anchor, P, B, sc, std::vector<int>{}, next, &ctl, &spec_hist, room);
+            spec_hist.push_back(anchor);
+            for (size_t j = 0; j + 1 < next.size(); ++j) spec_hist.push_back(next[j]);
             for (int j = 0; j < (int) next.size() && (int) out.size() < gen; ++j) out.push_back(next[j]);
             P += (int) next.size();
             anchor = next.back();
         }
+        if (getenv("IK2_STATS"))
+            std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..8: %.1f %.1f %.1f %.1f %.1f %.1f %.1f), plain %.1f ms\n",
+                         (unsigned long long) ctl.steps, (unsigned long long) ctl.accepted,
+                         (unsigned long long) ctl.drafted,
+                         ctl.steps ? 1.0 + (double) ctl.accepted / ctl.steps : 0.0,
+                         (unsigned long long) ctl.plain,
+                         (unsigned long long) ctl.suf_steps, (unsigned long long) ctl.suf_skip,
+                         (unsigned long long) ctl.suf_accepted, (unsigned long long) ctl.suf_drafted,
+                         ctl.c[std::min(ctl.wmax, kBlockMax)] * 1e3,
+                         ctl.c[2] * 1e3, ctl.c[3] * 1e3, ctl.c[4] * 1e3, ctl.c[5] * 1e3,
+                         ctl.c[6] * 1e3, ctl.c[7] * 1e3, ctl.c[8] * 1e3,
+                         ctl.c_plain * 1e3);
         for (size_t j = 0; j < out.size(); ++j) std::printf("%d%s", out[j], j + 1 < out.size() ? "," : "\n");
     } else if (drafter) {
         // draft 7 after the anchor, verify the 8 in one call, keep the agreeing prefix and the target's next token
