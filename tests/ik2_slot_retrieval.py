@@ -6,7 +6,7 @@ import random
 from urllib.request import urlopen
 
 from ik2_chat_growth import archive, ask, post
-from ik2_image_answers import png, setup_screenshots
+from ik2_image_answers import png, progress_screenshots
 
 
 def make_chat(url, depth, index):
@@ -50,7 +50,7 @@ def main():
                                                                    dict(role="user", content="Hi")]))
     evict()
     colors = [("red", (236, 24, 24)), ("blue", (16, 40, 236)), ("green", (16, 165, 46)), ("yellow", (225, 225, 16))]
-    screenshots = setup_screenshots() if args.screenshots else []
+    screenshots = progress_screenshots() if args.screenshots else []
 
     def turns(i):
         messages, codes = make_chat(args.url, args.depth, i)

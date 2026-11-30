@@ -75,10 +75,10 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("directions/v21-pc4.f32", runtime)
 
     def test_service_image_reads_the_runtime_asset(self):
-        # docker/start-ik2-gfx1100.sh opens /opt/maya/ablate/v21-pc4.f32; package-ik2-gfx1100.sh fills ablate/ from directions/
+        # docker/start-ik2-gfx1100.sh opens /opt/tintero/ablate/v21-pc4.f32; package-ik2-gfx1100.sh fills ablate/ from directions/
         start = (ROOT / "docker" / "start-ik2-gfx1100.sh").read_text()
         package = (ROOT / "docker" / "package-ik2-gfx1100.sh").read_text()
-        self.assertIn("/opt/maya/ablate/v21-pc4.f32", start)
+        self.assertIn("/opt/tintero/ablate/v21-pc4.f32", start)
         self.assertIn('"$root/tools/ik2_ablate/directions/."', package)
         self.assertIn('"$context/ablate/"', package)
 

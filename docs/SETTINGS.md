@@ -180,7 +180,7 @@ with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completi
 ## Inkling-2-Small
 
 thinkingmachines' [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) on
-its own engine, `tintero` (`src/ik2`; CUDA on Linux, Ampere on), from unsloth's GGUFs
+the `tintero` engine (`src/ik2`; CUDA on Linux, Ampere on), from unsloth's GGUFs
 ([unsloth/Inkling-2-Small-GGUF](https://huggingface.co/unsloth/Inkling-2-Small-GGUF): UD-Q4_K_XL, UD-Q3_K_XL) read in
 place. The routed experts sit in pinned host memory (~323 GiB for UD-Q4_K_XL, ~260 GiB for UD-Q3_K_XL) with a cache of
 them in VRAM. It serves one text request at a time. See [Inkling-2-Small](INKLING2.md#6-phase-2-the-engine-tintero) for the
@@ -205,6 +205,7 @@ Engine flags: `--max-context N` (262144), `--cache-gb N` (optional expert-cache 
 | --- | --- | --- |
 | `IK2_FUSED_ROUTER` | `0` | HIP only. Fuse FP16 router projection, biased sigmoid top-8 selection and weight normalization for 128 experts and 16–64 batched rows. Single-token decode keeps the wider `mv_f16` + `route_token` path. |
 | `IK2_KV` | `f16` | `fp8`: the KV cache in FP8 E4M3, half the bytes (the full layers' 32 KB a token -> 16 KB); against the reference it changed 5 of 48 top-1 tokens where FP16 changed none (docs/INKLING2.md 6.1). On CUDA (SM 80 and newer) and HIP (RDNA 3/3.5, including gfx1100 and gfx1151), `fp4-global` stores global keys and values in E2M1 blocks and keeps sliding layers in E4M3. Each 128-channel global head uses 72 bytes for K and 72 for V, including scales. On HIP, `fp4` also packs the sliding-window ring in E2M1. Both modes require 128-wide heads and dense attention. HIP accepts `IK2_PAGED_KV=1` for 16-token global pages. |
+| `IK2_SEED` | random each start | Base seed for sampled requests that send no `seed`. Unset, each engine start draws a fresh one, so a restart does not repeat earlier samples. A request's own `seed` always reproduces. |
 | `IK2_WARM` | model profile | Read expert counts from this file at startup. An empty value starts cold. |
 | `IK2_POP_OUT` | model profile | Save the updated counts here on clean shutdown. An empty value disables saving. The resident decoder normally counts on the GPU. An explicit output path selects the existing host profiling path. |
 | `IK2_EP` | off | `1` with `--gpus 2`: expert parallel - each layer's experts dealt to both GPUs by how often they are picked, each GPU its own cache and link; attention and the KV cache on GPU 0. Decode 22 -> 42 tok/s on two RTX PRO 6000s. Off, `--gpus 2` splits the layers |

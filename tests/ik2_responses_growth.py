@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.request import urlopen
 
 from ik2_chat_growth import archive, post
-from ik2_image_answers import setup_screenshots
+from ik2_image_answers import progress_screenshots
 
 
 def run(url, depths, serial, repeat_cold, save_controls):
@@ -88,7 +88,7 @@ def run(url, depths, serial, repeat_cold, save_controls):
             raise ValueError(f"chat {chat}: sampling lost its prefix")
         yield
 
-        _, picture, question, expected_image = setup_screenshots()[chat]
+        _, picture, question, expected_image = progress_screenshots()[chat]
         image = "data:image/png;base64," + base64.b64encode(picture).decode()
         content = [dict(type="input_image", image_url=image), dict(type="input_text", text=question)]
         _, screenshot = send(chat, "screenshot", [dict(role="user", content=content)], sample_reply["id"])

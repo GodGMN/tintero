@@ -1,0 +1,48 @@
+name: Metal
+
+on:
+  pull_request:
+    paths: &metal_paths
+      - .github/workflows/metal.yml
+      - CMakeLists.txt
+      - 'cmake/**'
+      - 'src/ik2/*metal*'
+      - 'src/ik2/*protocol*'
+      - 'tests/*metal*'
+      - docs/METAL.md
+      - docs/inkling2-mini/metal-apple-silicon.json
+      - tintero.py
+      - tintero.sh
+      - maya.py
+      - maya.sh
+  push:
+    branches: [main]
+    paths: *metal_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  metal-arm64:
+    name: Build and smoke-test tintero (arm64)
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      LLAMA_COMMIT: 171527522610996f5f0acf12334e185156ca8f44 # v1.1.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out llama.cpp v1.1.0
+        run: |
+          git clone --depth 1 --branch v1.1.0 https://github.com/ggml-org/llama.cpp.git "$RUNNER_TEMP/llama.cpp"
+          test "$(git -C "$RUNNER_TEMP/llama.cpp" rev-parse HEAD)" = "$LLAMA_COMMIT"
+      - name: Build the Metal engine
+        run: |
+          test "$(uname -m)" = arm64
+          cmake -S . -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DTINTERO_ENABLE_METAL=ON -DLLAMA_DIR="$RUNNER_TEMP/llama.cpp"
+          cmake --build build-metal --target tintero --parallel 3
+      - name: Run tintero --help
+        shell: bash
+        run: |
+          ./build-metal/tintero --help | grep "^usage: tintero --serve --model"

@@ -22,14 +22,14 @@ fi
 mkdir "$context/vision"
 if [ "$#" -ge 4 ]; then
     test -x "$4"
-    cp "$4" "$context/vision/maya-vision-cpu"
+    cp "$4" "$context/vision/tintero-vision-cpu"
     if [ "$#" -ge 5 ]; then
         test -x "$5"
-        cp "$5" "$context/vision/maya-vision-hip"
+        cp "$5" "$context/vision/tintero-vision-hip"
     fi
     if [ "$#" -eq 6 ]; then
         test -x "$6"
-        cp "$6" "$context/vision/maya-vision-hip-host"
+        cp "$6" "$context/vision/tintero-vision-hip-host"
     fi
     python3 - "$context" <<'PYCONFIG'
 import json
@@ -40,7 +40,7 @@ directory = Path(sys.argv[1])
 default = directory / "ik2-mini-gfx1100.json"
 cfg = json.loads(default.read_text())
 (directory / "ik2-mini-gfx1100-text.json").write_text(default.read_text())
-cfg["vision"] = dict(exe="vision/maya-vision-cpu", model=cfg["args"][1], mmproj="models/mmproj-F16.gguf",
+cfg["vision"] = dict(exe="vision/tintero-vision-cpu", model=cfg["args"][1], mmproj="models/mmproj-F16.gguf",
                      threads=4, max_tokens=1024, gpu=False, resident=True)
 default.write_text(json.dumps(cfg, indent=2) + "\n")
 
@@ -50,9 +50,9 @@ def gpu_preset(exe, name, chunk):
         cfg["args"][cfg["args"].index("--chunk") + 1] = str(chunk)
         (directory / name).write_text(json.dumps(cfg, indent=2) + "\n")
 
-gpu_preset("vision/maya-vision-hip", "ik2-mini-gfx1100-hip-vision.json", 256)
-gpu_preset("vision/maya-vision-hip-host", "ik2-mini-gfx1100-hip-host-vision.json", 1024)
-gpu_preset("vision/maya-vision-hip-host", "ik2-mini-gfx1100-hip-host-vision-512.json", 512)
+gpu_preset("vision/tintero-vision-hip", "ik2-mini-gfx1100-hip-vision.json", 256)
+gpu_preset("vision/tintero-vision-hip-host", "ik2-mini-gfx1100-hip-host-vision.json", 1024)
+gpu_preset("vision/tintero-vision-hip-host", "ik2-mini-gfx1100-hip-host-vision-512.json", 512)
 host_vision = directory / "ik2-mini-gfx1100-hip-host-vision-512.json"
 if host_vision.is_file():
     for slots, per_slot in [(2, 360448), (4, 176128)]:

@@ -12,8 +12,8 @@ BASE=http://127.0.0.1:8085
 KEY=your-key   # leave out the Authorization header when the server has no key
 ```
 
-Text generation requires a loaded model. The [quick start](../README.md#quick-start) uses a
-24 GB GPU. The HTTP server can continue answering status requests after a model unload.
+Text generation requires a loaded model. The [quick start](../README.md#quick-start) covers
+24 GB+ GPUs and the 12 GB CUDA preset. The HTTP server can continue answering status requests after a model unload.
 To exercise the API with canned responses, run
 `python3 serve/server.py --engine mock --port 8085`.
 
@@ -131,7 +131,7 @@ curl -fsS "$BASE/health"
 ```
 
 ```json
-{"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.1.0",
+{"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.2.0",
  "api_key": true, "images": false, "videos": false, "unloaded": false, "mcp_tools": false,
  "defaults": {}, "history_thinking": true, "ablate": {"available": false, "default": false}}
 ```

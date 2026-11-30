@@ -691,6 +691,10 @@ def client_stop_strings(req: dict | None) -> list[str]:
 # a request's penalty_last_n / repeat_last_n of -1 (llama.cpp's "the whole context") asks for this
 PENALTY_WINDOW_MAX = 4096
 
+# top_k at most: tintero's sampler looks at its kCandK = 1000 largest logits (src/ik2/ik2_engine_internal.cuh) and cuts a
+# wider top_k there; 0 is no top-k cut, all of them
+TOP_K_MAX = 1000
+
 # a request's sampling fields and their JSON type (True: an integer); llama.cpp's names for two of them
 SAMPLING_TYPES = (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                   ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
@@ -702,7 +706,7 @@ def check_request_sampling(req: dict) -> None:
     Some clients send numbers as strings ("temperature": "0.7"): read and used.  A value that cannot be read as its
     type ("temperature": "warm", "top_k": 40.5, "seed": true) is refused - before, it replaced the configured default
     and the engine line left it out, so the answer was silently greedy.  Ranges behave as before (a temperature <= 0 is
-    greedy, top_k 0 or above 64 the widest list, a seed <= 0 none) and an absent or null field is not checked.
+    greedy, top_k 0 no cut, a seed <= 0 none) and an absent or null field is not checked.
     llama.cpp's repeat_penalty / repeat_last_n are taken as repetition_penalty / penalty_last_n (those win); the window
     means what it means there (penalty_keys): 0 = no penalties, -1 = the whole context, below -1 refused."""
     if not isinstance(req, dict):
@@ -966,6 +970,7 @@ class StrataEngine:
         self.max_context = 0
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_pause = False           # ... and PAUSE: a STOP that keeps the state with what was written (fair slices)
+        self.can_wrap = False            # ... and WRAP: a request still thinking closes it and answers (shutdown)
         self.multi = 0                   # READY ... multi=<n>: n conversations at once (requests tagged rid=<id>)
         self._routes: dict[int, queue.Queue] = {}       # rid -> its lines (multi)
         self._routes_lock = threading.Lock()
@@ -997,6 +1002,7 @@ class StrataEngine:
                 self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
                 self.can_pause = "pause" in f[2:]
+                self.can_wrap = "wrap" in f[2:]
                 self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
                 break
         loading.set()
@@ -1043,7 +1049,7 @@ class StrataEngine:
             args += ["--max-context", str(int(n))]
         self.spawn = (exe, args, cwd, log, env)
 
-    def stop(self, timeout: float = 60.0):
+    def shutdown(self, timeout: float = 60.0):
         """Ask the engine to end (QUIT: it frees its GPU memory itself), and end it if it does not in time - then wait
         until the GPUs have that memory back."""
         try:
@@ -1375,8 +1381,7 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            keys += f" top_k={min(tk, TOP_K_MAX)}"           # (0: no top-k cut)
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -1448,14 +1453,7 @@ class StrataEngine:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
         on = sampling.get("experimental_speed_projection")
-        return (f" cvec={int(on)}" if isinstance(on, bool) else "") + StrataEngine.ablate_key(sampling)
-
-    @staticmethod
-    def ablate_key(sampling: dict) -> str:
-        """`ablate=1`: this request projects the model's refusal direction out (the request's `ablate`, else the
-        Models page's default for the model, else the Chat's; the engine loaded the direction with --ablate-default off,
-        so a line without the key is the line - and the answer - as before).  An engine without a direction ignores it."""
-        return " ablate=1" if sampling.get("ablate") is True else ""
+        return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -1879,7 +1877,7 @@ class Vision:
         if cfg.get("no_flash_attn"):   # GLM-5.3's encoder on a GPU: full-precision attention (cosine 0.9997 vs 0.999)
             args.append("--no-flash-attn")
         self.args, self.log, self.env = args, log, env
-        self.dir = Path(tempfile.mkdtemp(prefix="maya-vision-"))
+        self.dir = Path(tempfile.mkdtemp(prefix="tintero-vision-"))
         self.proc = None
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
@@ -2065,11 +2063,11 @@ def gpu_list(cfg: dict) -> list[int]:
 
 
 def engine_args(cfg: dict) -> list[str]:
-    """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
-    config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
+    """Use the selected GPU count unless the config supplies an explicit engine count."""
     args = list(cfg["args"])
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
-        args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
+    gpu_count = len(gpu_list(cfg))
+    if gpu_count > 1 and "--gpus" not in args:
+        args += ["--gpus", str(gpu_count)]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
     # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third
     # conversation leaves nothing and the first prompt fails with "the prompt path's room ... out of memory"
@@ -2562,10 +2560,9 @@ class Service:
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
 
     def ablate_state(self) -> dict:
-        """Refusal ablation as /health and /props tell it: whether the engine loaded a direction (INFO ablate=1), the
-        default for requests that leave `ablate` out (the Models page's), and why it is not there."""
+        """Tintero applies a loaded direction to every request."""
         loaded = (getattr(self.engine, "info", None) or {}).get("ablate") == 1
-        return {"available": loaded, "default": loaded and self.sampling_defaults.get("ablate") is True,
+        return {"available": loaded, "default": loaded,
                 "why": "" if loaded else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
 
@@ -2580,12 +2577,12 @@ class Service:
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
         if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
             raise ValueError("logit_bias: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
-        # ablate (Maya's refusal ablation, the same name on every API): true / false; true needs an engine that loaded a
-        # direction (INFO ablate=1) - else the answer would come back unchanged, which a client could not tell
         ablate = req.get("ablate")
         if ablate is not None and not isinstance(ablate, bool):
             raise ValueError("ablate: true or false")
-        if ablate is True and (getattr(self.engine, "info", None) or {}).get("ablate") != 1:
+        if ablate is False and self.ablate_state()["available"]:
+            raise ValueError("ablate: ablation is set at engine start. Restart with IK2_ABLATE_MODE=off to disable it.")
+        if ablate is True and not self.ablate_state()["available"]:
             raise ValueError("ablate: this model has no refusal direction loaded (the Models page: a direction file "
                              "for it, and the switch on)")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
@@ -2822,7 +2819,7 @@ class Service:
 
     def _restart_with(self, n: int, cache_slots: int):
         if hasattr(self.engine, "set_context"):
-            self.engine.stop()
+            self.engine.shutdown()
             self.engine.set_context(n * cache_slots)
             self.engine.restart()
         else:                                            # the mock engine: nothing to start
@@ -3296,7 +3293,7 @@ class Service:
                 # Inkling 2: tintero has no vision tower of its own (the GGUF leaves it out); with a "vision" entry in
                 # the config the image encoder (maya-vision and unsloth's mmproj) reads the pictures
                 raise ValueError(f"{self.model} on tintero reads text only without the image encoder (a \"vision\" "
-                                 "entry in its config: maya-vision and the model's mmproj file), so it cannot read "
+                                 "entry in its config: tintero-vision and the model's mmproj file), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
             if inkling and any(kind == "video" for kind, _ in media):
@@ -5867,8 +5864,8 @@ def clean_shared_defaults(d) -> dict:
             if not number or not 0 <= value < 1:
                 raise ValueError("min_p: 0 <= min_p < 1")
         elif key == "top_k":
-            if not number or value != int(value) or not 0 <= value <= 64:   # (0: no top-k cut - the page's "off")
-                raise ValueError("top_k: an integer 0..64")
+            if not number or value != int(value) or not 0 <= value <= TOP_K_MAX:   # (0: no top-k cut - the page's "off")
+                raise ValueError(f"top_k: an integer 0..{TOP_K_MAX}")
             value = int(value)
         elif key in ("seed", "max_tokens"):
             if not number or value != int(value) or value <= 0:
@@ -5934,8 +5931,8 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[tintero] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[tintero] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            if not number or value != int(value) or not 0 <= value <= TOP_K_MAX:
+                raise SystemExit(f"[tintero] config sampling.top_k={value!r}: expected an integer 0..{TOP_K_MAX} (0 = no cut)")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
@@ -6125,6 +6122,29 @@ def tee_server_log(path: str) -> None:
     sys.stdout = ServerLogTee(sys.stdout, handle)
 
 
+def wrap_up(svc, engine):
+    """The server is stopping with a request in progress: an engine that offers WRAP (READY ... wrap) closes its
+    thinking and answers, for up to MAYA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn
+    ends; past that it is cut. An engine without WRAP gets nothing here: close() stops the request at once.
+    Requests still queued are refused (svc.stopping)."""
+    wrap_s = float(os.environ.get("MAYA_ENGINE_WRAP_S", "40") or 0)
+    if not (wrap_s > 0 and getattr(engine, "can_wrap", False) and svc.status.get("busy")):
+        return
+    print(f"[tintero] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",
+          flush=True)
+    engine.wrap()
+    if svc.fifo.acquire(timeout=wrap_s):
+        svc.fifo.release()
+        print("[tintero] stopping: the request in progress finished", flush=True)
+    else:
+        print(f"[tintero] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
+        engine.stop()
+        # the cut request ends at its next step (DONE, or an error if the engine died): only then QUIT, so its
+        # last lines are read by the request and not by close()
+        with svc.fifo:
+            pass
+
+
 def main(argv=None) -> int:
     maya_names.alias_env(os.environ)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -6221,7 +6241,7 @@ def main(argv=None) -> int:
             vision = Vision(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1:
-            print(f"[tintero] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
+            print(f"[tintero] visible GPUs {gpu_list(cfg)}", flush=True)
         t0 = time.time()
         exe = cfg["exe"]
         if os.name == "nt":
@@ -6343,25 +6363,8 @@ def main(argv=None) -> int:
         request_stop(stop, "Ctrl+C")
     try:
         httpd.shutdown()
-        # a request in progress is wrapped up, not dropped: its thinking is closed and it answers, for up to
-        # MAYA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn ends; past that it is cut.
-        # Requests still queued are refused. Then the engine ends (and keeps its conversation).
         svc.stopping = True
-        wrap_s = float(os.environ.get("MAYA_ENGINE_WRAP_S", "40") or 0)
-        if wrap_s > 0 and hasattr(engine, "wrap") and svc.status.get("busy"):
-            print(f"[tintero] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",
-                  flush=True)
-            engine.wrap()
-            if svc.fifo.acquire(timeout=wrap_s):
-                svc.fifo.release()
-                print("[tintero] stopping: the request in progress finished", flush=True)
-            else:
-                print(f"[tintero] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
-                engine.stop()
-                # the cut request ends at its next step (DONE, or an error if the engine died): only then QUIT, so its
-                # last lines are read by the request and not by close()
-                with svc.fifo:
-                    pass
+        wrap_up(svc, engine)
         if hasattr(engine, "close"):
             engine.close()
         if vision:

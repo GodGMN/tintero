@@ -641,17 +641,16 @@ class ClientShapes(unittest.TestCase):
 
 
 class SamplingKeys(unittest.TestCase):
-    """The GEN line's sampling keys: top_k 0 ("off") or wider than the engine's 64 get the widest list, 64 (they used
-    to fall back to the engine default 20); a penalty always carries its window."""
+    """The GEN line's sampling keys: top_k goes as asked up to tintero's TOP_K_MAX candidates (0 = no cut, wider = all
+    of them); a penalty always carries its window."""
 
     def keys(self, **sampling):
         return StrataEngine.sampling_keys(sampling).split()
 
     def test_top_k(self):
         self.assertIn("top_k=10", self.keys(temperature=0.7, top_k=10))
-        self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=64))
-        self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=0))
-        self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=100))
+        for tk, sent in ((0, 0), (64, 64), (65, 65), (1000, 1000), (1001, 1000)):
+            self.assertIn(f"top_k={sent}", self.keys(temperature=0.7, top_k=tk), tk)
         for bad in (-1, True, 2.5, "20"):
             self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)
 
@@ -760,6 +759,21 @@ class RequestChecks(unittest.TestCase):
                 check_request_sampling(dict(bad))
             self.assertTrue(str(cm.exception).startswith(field + ":"), cm.exception)
 
+    def test_top_k_range(self):
+        """top_k as tintero takes it: 0..TOP_K_MAX in the Chat's shared settings and the run config (a request's own
+        top_k is only type-checked: a wider one goes to the engine as TOP_K_MAX, SamplingKeys)."""
+        from serve.server import TOP_K_MAX, clean_shared_defaults, sampling_defaults_from_config
+        self.assertEqual(TOP_K_MAX, 1000)
+        for tk in (0, 64, 65, 1000):
+            self.assertEqual(clean_shared_defaults({"top_k": tk})["top_k"], tk)
+            self.assertEqual(sampling_defaults_from_config({"sampling": {"top_k": tk}})["top_k"], tk)
+        for tk in (1001, -1):
+            with self.assertRaises(ValueError) as cm:
+                clean_shared_defaults({"top_k": tk})
+            self.assertEqual(str(cm.exception), "top_k: an integer 0..1000")
+            with self.assertRaises(SystemExit):
+                sampling_defaults_from_config({"sampling": {"top_k": tk}})
+
     def test_llama_cpp_names(self):
         from serve.server import check_request_sampling
         req = {"repeat_penalty": 1.1, "repeat_last_n": 128}
@@ -802,24 +816,12 @@ class RequestChecks(unittest.TestCase):
             svc.check_request({"logit_bias": {"65": 1}})
         svc.check_request({"logit_bias": {}})      # none asked for: fine anywhere
 
-    def test_ablate(self):
-        """`ablate` (Maya's refusal ablation, one name on every API): true / false; true needs an engine with a
-        direction loaded (INFO ablate=1); the GEN key goes only when on, so a line without it is the line as before."""
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.check_request({"ablate": False})       # off: fine anywhere
-        with self.assertRaises(ValueError):
-            svc.check_request({"ablate": True})    # no direction loaded: refused, not ignored
-        with self.assertRaises(ValueError):
-            svc.check_request({"ablate": "yes"})
-        svc.engine.info = {**svc.engine.info, "ablate": 1}
-        svc.check_request({"ablate": True})
-        self.assertEqual(svc.ablate_state(), {"available": True, "default": False, "why": ""})
-        self.assertIn("ablate=1", StrataEngine.sampling_keys({"temperature": 0, "ablate": True}).split())
-        self.assertIn("ablate=1", StrataEngine.sampling_keys({"temperature": 0.7, "ablate": True}).split())
-        for s in ({"temperature": 0}, {"temperature": 0, "ablate": False}, {"temperature": 0.7, "ablate": False}):
-            self.assertEqual(StrataEngine.sampling_keys(s), StrataEngine.sampling_keys(
-                {k: v for k, v in s.items() if k != "ablate"}))
+    def test_ablate_is_absent_from_gen_keys(self):
+        for temp in (0, 0.7):
+            sampling = {"temperature": temp}
+            for ablate in (True, False):
+                self.assertEqual(StrataEngine.sampling_keys({**sampling, "ablate": ablate}),
+                                 StrataEngine.sampling_keys(sampling))
 
     def test_ignore_eos(self):
         """ignore_eos bans every token that ends an answer through the logit bias (a client's other biases kept), needs
@@ -900,6 +902,19 @@ class PrometheusMetrics(unittest.TestCase):
 
 class GpuChoice(unittest.TestCase):
     """Issue #51: the config's \"gpu\" reaches the engine as CUDA_VISIBLE_DEVICES, numbered like nvidia-smi."""
+
+    def test_two_gpu_launch(self):
+        from serve.server import child_env, engine_args
+
+        cfg = {"gpu": [2, 0], "layer_split": "18", "args": ["--serve"]}
+        self.assertEqual(engine_args(cfg), ["--serve", "--gpus", "2"])
+        self.assertEqual(child_env(cfg)["CUDA_VISIBLE_DEVICES"], "2,0")
+
+    def test_explicit_gpu_count(self):
+        from serve.server import engine_args
+
+        cfg = {"gpu": [2, 0], "args": ["--serve", "--gpus", "1"]}
+        self.assertEqual(engine_args(cfg), ["--serve", "--gpus", "1"])
 
     def test_env(self):
         from serve.server import child_env
@@ -1692,6 +1707,24 @@ class SharedSettings(unittest.TestCase):
     def tearDown(self):
         self.svc.shared = {}
 
+    def test_ablate_follows_engine_info(self):
+        with unittest.mock.patch.dict(self.engine.info, {"ablate": 1}):
+            with urllib.request.urlopen(self.base + "/health", timeout=10) as resp:
+                self.assertEqual(json.load(resp)["ablate"], {"available": True, "default": True, "why": ""})
+            self.assertEqual(self.chat(ablate=True)[0], 200)
+            self.assertEqual(self.chat()[0], 200)
+            status, body = self.chat(ablate=False)
+            self.assertEqual(status, 400)
+            self.assertIn("IK2_ABLATE_MODE", body["error"]["message"])
+
+        with urllib.request.urlopen(self.base + "/health", timeout=10) as resp:
+            self.assertFalse(json.load(resp)["ablate"]["available"])
+        self.assertEqual(self.chat(ablate=False)[0], 200)
+        status, body = self.chat(ablate=True)
+        self.assertEqual(status, 400)
+        self.assertIn("no refusal direction loaded", body["error"]["message"])
+        self.assertEqual(self.chat(ablate="yes")[0], 400)
+
     def test_other_apps_get_the_chat_settings(self):
         d = {"temperature": 0.3, "top_p": 0.9, "top_k": 10, "min_p": 0.05, "seed": 7, "max_tokens": 77,
              "reasoning_effort": "low", "experimental_speed_projection": False}
@@ -1719,9 +1752,9 @@ class SharedSettings(unittest.TestCase):
             self.assertEqual(code, 200)
             got = self.engine.last_sampling
             self.assertEqual((got["top_k"], got["min_p"]), (0, 0))
-            keys = StrataEngine.sampling_keys(got)            # (the engine's GEN line: no min-p, top-k's widest)
+            keys = StrataEngine.sampling_keys(got)            # (the engine's GEN line: no min-p, no top-k cut)
             self.assertNotIn("min_p=", keys)
-            self.assertIn("top_k=64", keys)
+            self.assertIn("top_k=0", keys.split())
             with urllib.request.urlopen(self.base + "/health", timeout=30) as resp:
                 self.assertEqual(json.loads(resp.read())["defaults"]["min_p"], 0.02)
         finally:
@@ -2850,7 +2883,8 @@ class NoDelayStreaming(unittest.TestCase):
             handler.end_headers = lambda *a, **k: None
             self.assertEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
             handler._sse()
-            self.assertEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 1)
+            # macOS returns the option's flag bit (4) when enabled.
+            self.assertNotEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
         finally:
             conn.close(), client.close(), listener.close()
 

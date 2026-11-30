@@ -2,7 +2,8 @@
 
 ## Build and run
 
-- [RX 7900 XTX quick start](../README.md#quick-start)
+- [Quick start](../README.md#quick-start) (Docker on Linux, 24 GB+ GPUs)
+- [12 GB CUDA cards](PRESETS.md#12-gb-cuda-cards) and [native Windows builds](../README.md#quick-start) (source build, under *Without Docker*)
 - [Build the HIP engine and tests](HIP-PORT.md#build-the-hip-engine)
 - [Export the tokenizer and start the API server](HIP-PORT.md#serve-the-iq4_nl-model-on-gfx1100)
 - [Upstream RTX 3090 build and model files](INKLING2-MINI.md)

@@ -6,14 +6,16 @@ Choose a JSON file from `docs/inkling2-mini/`.
 | --- | --- | --- | --- | --- | ---: |
 | RX 7900 XTX (`gfx1100`) | Single conversation | `ik2-mini-gfx1100.json` | IQ4_NL | FP8 | 393,216 |
 | RX 7900 XTX (`gfx1100`) | Coding in one conversation, MTP drafter | `ik2-mini-gfx1100-mtp.json` | IQ4_NL | FP8 | 262,144 |
+| RX 7900 XTX (`gfx1100`) | Long coding conversation, MTP drafter | `ik2-mini-gfx1100-mtp-long.json` | IQ4_NL | FP4 global | 524,288 |
 | Strix Halo (`gfx1151`, experimental) | Long context on unified RAM | `strix-halo-gfx1151.json` | IQ4_NL | Paged FP4 | 524,288 |
-| RTX 4070 / 12 GB CUDA card | Single conversation (tiered VRAM / RAM / disk) | `cuda-12gb-tiered.json` | IQ4_NL | FP4 global | 32,768 |
+| RTX 4070 / 12 GB CUDA card, 32 GB system RAM | Single conversation (tiered VRAM / RAM / disk) | `cuda-12gb-tiered.json` | IQ4_NL | FP4 global | 32,768 |
 | RTX 3090, 4090 or 5090 with 24 GB+ | Long chat on one card | `cuda-24gb-fp4.json` | IQ4_NL | FP4 global | 262,144 |
 | A100 or H100 with 80 GB | Long chat with FP8 KV | `cuda-80gb.json` | IQ4_NL | FP8 | 393,216 |
 | DGX Spark GB10, 121 GiB | Single user | `dgx-spark-quality.json` | IQ4_NL | FP8 | 262,144 |
 | DGX Spark GB10, 121 GiB | Coding with DFlash2 (1–8 streams) | `dgx-spark-dflash2.json` | UD-Q4_K_XL | FP8 | 262,144 total (32,768 per slot) |
 | DGX Spark GB10, 121 GiB | 32 concurrent streams | `dgx-spark-batched-nvfp4.json` | UD-Q4_K_XL | FP8 | 131,072 total (4,096 per stream) |
 | DGX Spark GB10, 121 GiB | One very long conversation | `dgx-spark-longctx-fp4.json` | IQ4_NL | FP4 global | 1,048,576 |
+| Apple Silicon, 24 GB unified memory | Single text conversation | [`metal-apple-silicon.json`](inkling2-mini/metal-apple-silicon.json) | UD-Q3_K_XL | FP16 | 8,192 |
 
 Context budgets are configured reservations. All four Spark presets started on GB10 and answered a short HTTP request. The 1,048,576-position preset was tested for startup and short generation. Strix Halo is a source-build target. Its 524,288-position setting has no device capacity or throughput measurement.
 
@@ -66,7 +68,17 @@ This sweep ran stock IQ4_NL and the official `mtp.safetensors` on ROCm 7.2.1 wit
 
 These rows use the adaptive controller. With `IK2_DRAFT_ADAPT=0`, every width was within 3% of its adaptive result. At width 8 the five prompts decoded at 182–248 tok/s, against 98–116 without the drafter. Most drafted answers differed from the plain greedy answers, so this sweep measures speed, not answer quality. Prose was not part of the sweep. An earlier single 257-token story slowed from 116 to 89 tok/s with the drafter, which is why the general preset stays plain.
 
-`ik2-mini-gfx1100-mtp.json` applies width 8 at 262,144 positions with a 65,536-position drafter cache, using 23.8 GB of VRAM after loading. At that reservation it decoded the new-code, 17K-token agent and edit prompts at 205, 207 and 227 tok/s. The drafter does not fit beside the 393,216-position reservation of the general preset.
+`ik2-mini-gfx1100-mtp.json` applies width 8 at 262,144 positions with a 65,536-position drafter cache, using 23.8 GB of VRAM after loading. At that reservation it decoded the new-code, 17K-token agent and edit prompts at 205, 207 and 227 tok/s. The drafter does not fit beside the 393,216-position FP8 reservation of the general preset.
+
+`ik2-mini-gfx1100-mtp-long.json` stores global keys and values in FP4 (`IK2_KV=fp4-global`) and reserves 524,288 positions with the same drafter settings. It used 24.3 GB after loading. With FP4 global KV and the drafter, 589,824 positions also loaded and used 24.9 GB. Both 655,360 and 786,432 positions failed at startup for lack of VRAM. The table gives single runs on the 524,288-position configuration, with and without `--draft`.
+
+| Input tokens | Prefill (tok/s) | Decode without drafter (tok/s) | Decode at width 8 (tok/s) |
+| ---: | ---: | ---: | ---: |
+| 66 | — | 115.6 | 173.9 |
+| 17,314 | 3,000–3,077 | 98.0 | 197.1 |
+| 300,595 | 1,089–1,096 | 33.2 | 58.5 |
+
+The 300,595-token input held source and documentation from this repository, followed by a request for a Python log parser with tests. Its prefill took about 275 s in each mode. FP4 global KV changes outputs more than FP8, and its effect on coding quality was not measured.
 
 ### RTX 4070 12 GB (Windows 10, CUDA 13.1)
 
@@ -91,13 +103,13 @@ python3 tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-IQ4_NL.gguf \
   --out ik2 --chat-template tools/ik2/chat_template.jinja
 ```
 
-The single-user DGX Spark preset and the RX 7900 XTX coding preset use adaptive MTP. Download the drafter beside the GGUF before starting either preset.
+The single-user DGX Spark preset and both RX 7900 XTX coding presets use adaptive MTP. Download the drafter beside the GGUF before starting any of them.
 
 ```sh
 hf download thinkingmachines/Inkling-2-Mini mtp.safetensors --local-dir models
 ```
 
-The default verification window has room for the current token and up to four guesses. The RX 7900 XTX coding preset raises it to eight positions with `IK2_DRAFT_WIDTH=8`. Set `IK2_DRAFT_WIDTH` (2–8) to change the maximum window. For plain decoding, use a copy of the preset with `--draft` and its filename removed from `args`.
+The default verification window has room for the current token and up to four guesses. The RX 7900 XTX coding presets raise it to eight positions with `IK2_DRAFT_WIDTH=8`. Set `IK2_DRAFT_WIDTH` (2–8) to change the maximum window. For plain decoding, use a copy of the preset with `--draft` and its filename removed from `args`.
 
 For CUDA containers, mount both directories under `/opt/tintero`.
 
@@ -105,10 +117,10 @@ For CUDA containers, mount both directories under `/opt/tintero`.
 docker run --rm --gpus all -p 127.0.0.1:8080:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" -v "$PWD/ik2:/opt/tintero/ik2:ro" \
   -e TINTERO_CONFIG=docs/inkling2-mini/dgx-spark-quality.json \
-  ghcr.io/godgmn/tintero:v0.1.0-cuda
+  ghcr.io/godgmn/tintero:v0.2.1-cuda
 ```
 
-The HIP image uses `v0.1.0-hip-gfx1100` and defaults to the RX 7900 XTX preset. Pass `--device=/dev/kfd --device=/dev/dri` for ROCm. Set `TINTERO_MODEL` to override the GGUF path inside the container. Explicit `IK2_*` environment settings override preset values. The server listens on `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`).
+The HIP image uses `v0.2.1-hip-gfx1100` and defaults to the RX 7900 XTX preset. Pass `--device=/dev/kfd --device=/dev/dri` for ROCm. Set `TINTERO_MODEL` to override the GGUF path inside the container. Explicit `IK2_*` environment settings override preset values. The server listens on `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`).
 
 For a release tarball, extract it into an empty directory on Ubuntu 24.04 with the matching CUDA 13.1 or ROCm 7.2 runtime libraries. From that directory, activate a Python virtual environment, run `pip install -r requirements.txt`, export the tokenizer, and start the server.
 
@@ -118,7 +130,7 @@ TINTERO_CONFIG=docs/inkling2-mini/cuda-24gb-fp4.json TINTERO_HOST=127.0.0.1 ./en
 
 ## Source-only presets
 
-Run these examples from a checkout containing the preset, with the Python environment and build tools listed in the [Quick start](../README.md#quick-start). The published v0.1.0 images and tarballs predate both presets.
+Run these examples from a checkout containing the preset, with the Python environment and build tools listed in the [Quick start](../README.md#quick-start).
 
 ### DGX Spark DFlash2
 
@@ -133,9 +145,11 @@ python3 tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q4_K_XL.gguf -
 python3 serve/server.py --engine tintero --config docs/inkling2-mini/dgx-spark-dflash2.json --host 127.0.0.1 --port 8085
 ```
 
-### 12 GB CUDA cards (Linux or Windows)
+### 12 GB CUDA cards
 
-`docs/inkling2-mini/cuda-12gb-tiered.json` enables `IK2_KV=fp4-global` and `IK2_GPU_SERVED=1` with a 32,768-token context. On hosts with enough free RAM for the 14.7 GiB expert footprint (e.g. 32 GB RAM), cold experts stay pinned in host memory and hot VRAM slots warm from the saved expert profile. On tighter-RAM hosts (or when `--ram-gb N` / `IK2_RAM_GB=N` is set), the engine automatically falls back to the 3-tier VRAM / pinned RAM / Direct-I/O disk store.
+`docs/inkling2-mini/cuda-12gb-tiered.json` enables `IK2_KV=fp4-global` and `IK2_GPU_SERVED=1` with a 32,768-token context. On hosts with enough free RAM for the 14.7 GiB expert footprint (e.g. 32 GB RAM), cold experts stay pinned in host memory and hot VRAM slots warm from the saved expert profile. On tighter-RAM hosts (or when `--ram-gb N` / `IK2_RAM_GB=N` is set), the engine automatically falls back to the 3-tier VRAM / pinned RAM / Direct-I/O disk store. `IK2_GPU_SERVED` requires CUDA, so this preset does not run on HIP.
+
+The [measurements](#rtx-4070-12-gb-windows-10-cuda-131) come from native Windows 10. The preset is also in the CUDA image and runs from a Linux source build (`TINTERO_CONFIG=docs/inkling2-mini/cuda-12gb-tiered.json`), but it has not been measured on Linux.
 
 ```powershell
 # Windows (Developer PowerShell for VS)
