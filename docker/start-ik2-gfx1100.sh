@@ -17,10 +17,10 @@ case "${IK2_ABLATE_MODE:-off}" in
     ""|0|off|false|none) ;;
     1|on|true|cyber|v21-pc4-kn)
         if [ -z "${IK2_ABLATE:-}" ]; then
-            if [ -r /opt/maya/models/v21-pc4.f32 ]; then
-                IK2_ABLATE=/opt/maya/models/v21-pc4.f32
+            if [ -r /opt/tintero/models/v21-pc4.f32 ]; then
+                IK2_ABLATE=/opt/tintero/models/v21-pc4.f32
             else
-                IK2_ABLATE=/opt/maya/ablate/v21-pc4.f32
+                IK2_ABLATE=/opt/tintero/ablate/v21-pc4.f32
             fi
         fi
         export IK2_ABLATE

@@ -1,4 +1,4 @@
-"""Compare maya-vision SVE image embeddings against a reference encoder."""
+"""Compare tintero-vision SVE image embeddings against a reference encoder."""
 import argparse
 import json
 from pathlib import Path
