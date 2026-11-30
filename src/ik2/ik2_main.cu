@@ -818,6 +818,140 @@ void abl(float* y, int T, int C, int kind) {
 
 Cand g_cand;
 
+int g_kv_slabs_cur = 0;
+int g_kv_slabs_max = 0;
+std::vector<uint8_t*> g_kv_slab_blocks;   // one contiguous block per slab across all global visits
+
+void ensure_kv_slabs(Model& M, int need_tokens) {
+    if (!g_kv_slabs_max) return;
+    const int want = std::min(g_kv_slabs_max, std::max(1, (need_tokens + k::kKvSlabTokens - 1) / k::kKvSlabTokens));
+    if (want <= g_kv_slabs_cur) return;
+    size_t per_slab_total = 0;
+    for (const auto& Vi : M.V) {
+        if (Vi.kv_slab_shift <= 0) continue;
+        const size_t aligned = (Vi.kv_slab_bytes + 255) & ~size_t(255);
+        per_slab_total += aligned * 2;
+    }
+    const int add_slabs = want - g_kv_slabs_cur;
+    const size_t delta_bytes = (size_t)add_slabs * per_slab_total;
+    if (!delta_bytes) {
+        g_kv_slabs_cur = want;
+        return;
+    }
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    {
+        const auto dxgi = ik2::tier::query_win32_dxgi_vram(0x1002u);
+        if (dxgi.budget > 0 && dxgi.avail < delta_bytes + (512ULL << 20)) {
+            std::fprintf(stderr,
+                         "tintero: [vram-guard] WARNING: DXGI free VRAM %.0f MiB is tight before growing KV by %.0f MiB "
+                         "(local %.2f/%.2f GiB) - WDDM shared-memory spill risk\n",
+                         dxgi.avail / 1048576.0, delta_bytes / 1048576.0, dxgi.usage / 1073741824.0,
+                         dxgi.budget / 1073741824.0);
+        }
+    }
+#endif
+    use_dev(0);
+    if ((int)g_kv_slab_blocks.size() < g_kv_slabs_max) g_kv_slab_blocks.resize(g_kv_slabs_max, nullptr);
+    const int prev_slabs = g_kv_slabs_cur;
+    for (int s = prev_slabs; s < want; ++s) {
+        uint8_t* block = nullptr;
+        CU(cudaMalloc(&block, per_slab_total));
+        g_kv_slab_blocks[s] = block;
+        device_allocated += per_slab_total;
+        size_t off = 0;
+        for (auto& Vi : M.V) {
+            if (Vi.kv_slab_shift <= 0 || s >= Vi.kv_slabs_max) continue;
+            const size_t aligned = (Vi.kv_slab_bytes + 255) & ~size_t(255);
+            Vi.kc8_slabs_h[s] = block + off;
+            off += aligned;
+            Vi.vc8_slabs_h[s] = block + off;
+            off += aligned;
+        }
+    }
+    for (auto& Vi : M.V) {
+        if (Vi.kv_slab_shift <= 0) continue;
+        const int target = std::min(want, Vi.kv_slabs_max);
+        if (target <= Vi.kv_slabs_alloc) continue;
+        const int added = target - Vi.kv_slabs_alloc;
+        CU(cudaMemcpyAsync(Vi.kc8_slabs_d + Vi.kv_slabs_alloc, Vi.kc8_slabs_h.data() + Vi.kv_slabs_alloc,
+                           (size_t)added * sizeof(uint8_t*), cudaMemcpyHostToDevice, g_s));
+        CU(cudaMemcpyAsync(Vi.vc8_slabs_d + Vi.kv_slabs_alloc, Vi.vc8_slabs_h.data() + Vi.kv_slabs_alloc,
+                           (size_t)added * sizeof(uint8_t*), cudaMemcpyHostToDevice, g_s));
+        Vi.kv_slabs_alloc = target;
+    }
+    for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+    g_kv_slabs_cur = want;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    {
+        const auto dxgi = ik2::tier::query_win32_dxgi_vram(0x1002u);
+        if (dxgi.budget > 0) {
+            std::fprintf(stderr,
+                         "tintero: [kv-slabs] grew to %d/%d slabs (<=%d tok, +%.0f MiB; DXGI %.2f/%.2f GiB, %.0f MiB free)\n",
+                         g_kv_slabs_cur, g_kv_slabs_max, g_kv_slabs_cur * k::kKvSlabTokens, delta_bytes / 1048576.0,
+                         dxgi.usage / 1073741824.0, dxgi.budget / 1073741824.0, dxgi.avail / 1048576.0);
+        } else {
+            std::fprintf(stderr, "tintero: [kv-slabs] grew to %d/%d slabs (<=%d tok, +%.0f MiB)\n",
+                         g_kv_slabs_cur, g_kv_slabs_max, g_kv_slabs_cur * k::kKvSlabTokens, delta_bytes / 1048576.0);
+        }
+    }
+#else
+    std::fprintf(stderr, "tintero: [kv-slabs] grew to %d/%d slabs (<=%d tok, +%.0f MiB)\n",
+                 g_kv_slabs_cur, g_kv_slabs_max, g_kv_slabs_cur * k::kKvSlabTokens, delta_bytes / 1048576.0);
+#endif
+}
+
+void shrink_kv_slabs(Model& M, int keep_slabs = 1) {
+    if (!g_kv_slabs_max) return;
+    keep_slabs = std::clamp(keep_slabs, 1, g_kv_slabs_max);
+    if (g_kv_slabs_cur <= keep_slabs) return;
+    for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+    size_t per_slab_total = 0;
+    for (const auto& Vi : M.V) {
+        if (Vi.kv_slab_shift <= 0) continue;
+        const size_t aligned = (Vi.kv_slab_bytes + 255) & ~size_t(255);
+        per_slab_total += aligned * 2;
+    }
+    use_dev(0);
+    size_t freed_bytes = 0;
+    for (int s = keep_slabs; s < g_kv_slabs_cur; ++s) {
+        if (s < (int)g_kv_slab_blocks.size() && g_kv_slab_blocks[s]) {
+            CU(cudaFree(g_kv_slab_blocks[s]));
+            g_kv_slab_blocks[s] = nullptr;
+            freed_bytes += per_slab_total;
+        }
+    }
+    for (auto& Vi : M.V) {
+        if (Vi.kv_slab_shift <= 0 || Vi.kv_slabs_alloc <= keep_slabs) continue;
+        const int dropped = Vi.kv_slabs_alloc - keep_slabs;
+        for (int s = keep_slabs; s < Vi.kv_slabs_alloc; ++s) {
+            Vi.kc8_slabs_h[s] = nullptr;
+            Vi.vc8_slabs_h[s] = nullptr;
+        }
+        CU(cudaMemset(Vi.kc8_slabs_d + keep_slabs, 0, (size_t)dropped * sizeof(uint8_t*)));
+        CU(cudaMemset(Vi.vc8_slabs_d + keep_slabs, 0, (size_t)dropped * sizeof(uint8_t*)));
+        Vi.kv_slabs_alloc = keep_slabs;
+    }
+    device_allocated = device_allocated > freed_bytes ? device_allocated - freed_bytes : 0;
+    g_kv_slabs_cur = keep_slabs;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    {
+        const auto dxgi = ik2::tier::query_win32_dxgi_vram(0x1002u);
+        if (dxgi.budget > 0) {
+            std::fprintf(stderr,
+                         "tintero: [kv-slabs] reset freed %.0f MiB (kept %d/%d slabs; DXGI %.2f/%.2f GiB, %.0f MiB free)\n",
+                         freed_bytes / 1048576.0, g_kv_slabs_cur, g_kv_slabs_max,
+                         dxgi.usage / 1073741824.0, dxgi.budget / 1073741824.0, dxgi.avail / 1048576.0);
+        } else {
+            std::fprintf(stderr, "tintero: [kv-slabs] reset freed %.0f MiB (kept %d/%d slabs)\n",
+                         freed_bytes / 1048576.0, g_kv_slabs_cur, g_kv_slabs_max);
+        }
+    }
+#else
+    std::fprintf(stderr, "tintero: [kv-slabs] reset freed %.0f MiB (kept %d/%d slabs)\n",
+                 freed_bytes / 1048576.0, g_kv_slabs_cur, g_kv_slabs_max);
+#endif
+}
+
 #include "ik2_batch_serve.cuh"
 
 }  // namespace ik2::engine
@@ -944,8 +1078,13 @@ int main(int argc, char** argv) {
         g_sparse_decode = std::string(v) == "1";
     }
     if (g_sparse_decode) {
+#ifdef STRATA_USE_HIP
+        if (batch_width != 1 || (getenv("IK2_SUFFIX") && atoi(getenv("IK2_SUFFIX"))))
+            die("IK2_SPARSE_DECODE on HIP requires single-stream decode without suffix speculation");
+#else
         if (batch_width != 1 || !draft_path.empty() || (getenv("IK2_SUFFIX") && atoi(getenv("IK2_SUFFIX"))))
             die("IK2_SPARSE_DECODE requires single-stream decode without speculation");
+#endif
     }
     if (batch_width < 1 || batch_width > 32) die("IK2_BATCH must be between 1 and 32");
     const bool batch_draft = batch_width > 1 && !draft_path.empty();
@@ -1206,6 +1345,13 @@ int main(int argc, char** argv) {
         g_kv_managed = true;
         std::printf("global KV: on-demand managed pages, sliding KV in VRAM\n");
     }
+    const bool use_kv_slabs =
+#ifdef STRATA_USE_HIP
+        n_gpu == 1 && cache_slots == 1 && batch_width == 1 && byte_cache(false) && !g_kv_managed &&
+        ctx > k::kKvSlabTokens && (!getenv("IK2_KV_SLABS") || atoi(getenv("IK2_KV_SLABS")));
+#else
+        false;
+#endif
     if (n_gpu == 1 && !g_pool) {
         size_t exp_b = 0, dense_b = 0, kv_b = 0;
         for (const auto& kv : S.by_name) {
@@ -1215,13 +1361,27 @@ int main(int argc, char** argv) {
             else if (t.name != "token_embd.weight") dense_b += tensor_bytes(t);
         }
         for (int l = 0; l < c.n_layer; ++l) {
-            const size_t cap = c.sliding[l] ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : (size_t) ctx;
+            const size_t cap = c.sliding[l]
+                                   ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock))
+                                   : (size_t) (use_kv_slabs ? k::kKvSlabTokens : ctx);
             if (!g_kv_managed || c.sliding[l])
                 kv_b += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * kv_row_bytes(c.KV * c.D, c.sliding[l]) * 2;
         }
         kv_b *= (size_t)cache_slots;
         size_t fr0 = 0, tot0 = 0;
         CU(cudaMemGetInfo(&fr0, &tot0));
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        {
+            const bool dxgi_clamp = !getenv("IK2_DXGI_CLAMP") || atoi(getenv("IK2_DXGI_CLAMP"));
+            const auto dxgi = ik2::tier::query_win32_dxgi_vram(0x1002u);
+            if (dxgi.budget > 0) {
+                std::printf("DXGI VRAM: budget %.2f GiB, process %.2f GiB, %.2f GiB free (dedicated %.1f GiB)\n",
+                            dxgi.budget / 1073741824.0, dxgi.usage / 1073741824.0, dxgi.avail / 1073741824.0,
+                            dxgi.dedicated / 1073741824.0);
+                if (dxgi_clamp && dxgi.avail < fr0) fr0 = dxgi.avail;
+            }
+        }
+#endif
         fr0 = std::min(fr0, vram_limit);
         // With resident-only loading the actual post-workspace budget decides how many experts fit.
         const size_t reserve = resident_only ? size_t{256} << 20 : size_t{3} << 29;
@@ -1482,8 +1642,13 @@ int main(int argc, char** argv) {
     }
     // Each visit owns its KV. Sliding layers use ring buffers in both CLI and server mode.
     const bool paged_kv = getenv("IK2_PAGED_KV") && atoi(getenv("IK2_PAGED_KV"));
+#ifdef STRATA_USE_HIP
+    if (g_sparse_decode && (!byte_cache(false) || (paged_kv && !packed_cache(false)) || c.D != 128 || g_attn_mma != 3))
+        die("IK2_SPARSE_DECODE on HIP requires quantized global KV (fp8/fp4/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
+#else
     if (g_sparse_decode && (paged_kv || g_kv_precision != KVPrecision::fp8 || c.D != 128 || g_attn_mma != 3))
         die("IK2_SPARSE_DECODE requires token-major IK2_KV=fp8 and IK2_ATTN_MMA=3 with 128-wide heads");
+#endif
     if (packed_cache(false) && c.D != 128)
         die("FP4 KV requires 128-wide heads");
 #ifdef STRATA_USE_HIP
@@ -1503,9 +1668,30 @@ int main(int argc, char** argv) {
         use_dev(Ly.dev);
         Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : ctx;
         if (byte_cache(Ly.sliding)) {
-            const size_t slots = Ly.paged_kv ? ((size_t)Vi.kv_cap + 15) / 16 * 16 : Vi.kv_cap;
-            Vi.kc8 = kv_alloc<uint8_t>(batch_width * slots * kv_row_bytes(KD, Ly.sliding), Ly.sliding);
-            Vi.vc8 = kv_alloc<uint8_t>(batch_width * slots * kv_row_bytes(KD, Ly.sliding), Ly.sliding);
+            if (use_kv_slabs && !Ly.sliding) {
+                Vi.kv_slab_shift = k::kKvSlabShift;
+                Vi.kv_slabs_max = (Vi.kv_cap + k::kKvSlabTokens - 1) / k::kKvSlabTokens;
+                Vi.kv_slab_bytes = (size_t)k::kKvSlabTokens * kv_row_bytes(KD, false);
+                Vi.kc8_slabs_h.assign(Vi.kv_slabs_max, nullptr);
+                Vi.vc8_slabs_h.assign(Vi.kv_slabs_max, nullptr);
+                Vi.kc8_slabs_d = dalloc<uint8_t*>(Vi.kv_slabs_max);
+                Vi.vc8_slabs_d = dalloc<uint8_t*>(Vi.kv_slabs_max);
+                CU(cudaMemset(Vi.kc8_slabs_d, 0, (size_t)Vi.kv_slabs_max * sizeof(uint8_t*)));
+                CU(cudaMemset(Vi.vc8_slabs_d, 0, (size_t)Vi.kv_slabs_max * sizeof(uint8_t*)));
+                Vi.kc8_slabs_h[0] = kv_alloc<uint8_t>(Vi.kv_slab_bytes, false);
+                Vi.vc8_slabs_h[0] = kv_alloc<uint8_t>(Vi.kv_slab_bytes, false);
+                CU(cudaMemcpy(Vi.kc8_slabs_d, &Vi.kc8_slabs_h[0], sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                CU(cudaMemcpy(Vi.vc8_slabs_d, &Vi.vc8_slabs_h[0], sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                Vi.kv_slabs_alloc = 1;
+                Vi.kc8 = Vi.kc8_slabs_h[0];
+                Vi.vc8 = Vi.vc8_slabs_h[0];
+                g_kv_slabs_cur = 1;
+                g_kv_slabs_max = std::max(g_kv_slabs_max, Vi.kv_slabs_max);
+            } else {
+                const size_t slots = Ly.paged_kv ? ((size_t)Vi.kv_cap + 15) / 16 * 16 : Vi.kv_cap;
+                Vi.kc8 = kv_alloc<uint8_t>(batch_width * slots * kv_row_bytes(KD, Ly.sliding), Ly.sliding);
+                Vi.vc8 = kv_alloc<uint8_t>(batch_width * slots * kv_row_bytes(KD, Ly.sliding), Ly.sliding);
+            }
         } else {
             Vi.kc = kv_alloc<uint16_t>((size_t)batch_width * Vi.kv_cap * KD, Ly.sliding);
             Vi.vc = kv_alloc<uint16_t>((size_t)batch_width * Vi.kv_cap * KD, Ly.sliding);
@@ -1533,11 +1719,21 @@ int main(int argc, char** argv) {
     if (!k::block_values(M.embd_type)) die("token_embd's type");
     if (g_stage) { CU(cudaFree(g_stage)); g_stage = nullptr; g_stage_bytes = 0; }
     {
-        size_t kv_bytes = 0;
-        for (const auto& Vi : M.V) kv_bytes += (size_t) Vi.kv_cap * kv_row_bytes(KD, M.L[Vi.l].sliding) * 2;
-        std::printf("kv cache: %s%s (%.2f GiB across %d layer%s)\n", kv_format_name(),
-                    paged_kv ? ", 16-token global pages" : "",
-                    kv_bytes / 1073741824.0, c.n_visit, c.n_pass > 1 ? " visits" : "s");
+        size_t kv_bytes_max = 0, kv_bytes_init = 0;
+        for (const auto& Vi : M.V) {
+            const size_t row_b = kv_row_bytes(KD, M.L[Vi.l].sliding) * 2;
+            kv_bytes_max += (size_t) Vi.kv_cap * row_b;
+            kv_bytes_init += Vi.kv_slab_shift > 0 ? Vi.kv_slab_bytes * 2 : (size_t) Vi.kv_cap * row_b;
+        }
+        if (use_kv_slabs)
+            std::printf("kv cache: %s%s, 32k on-demand slabs (%.2f GiB initial / %.2f GiB max across %d layer%s)\n",
+                        kv_format_name(), paged_kv ? ", 16-token global pages" : "",
+                        kv_bytes_init / 1073741824.0, kv_bytes_max / 1073741824.0, c.n_visit,
+                        c.n_pass > 1 ? " visits" : "s");
+        else
+            std::printf("kv cache: %s%s (%.2f GiB across %d layer%s)\n", kv_format_name(),
+                        paged_kv ? ", 16-token global pages" : "",
+                        kv_bytes_max / 1073741824.0, c.n_visit, c.n_pass > 1 ? " visits" : "s");
         std::fflush(stdout);
     }
     size_t fr = 0, tot = 0;
@@ -1909,7 +2105,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_USE_HIP
     if (flash_only && g_fast_want) {
         const size_t flash = std::min<size_t>(Tm, Work::kRelbRows) * c.H * 130 * 16;
-        const size_t short_attention = size_t{8} * c.H * 130 * 128;
+        const size_t short_attention = std::max(size_t{8} * c.H * 130 * 128, (size_t)kBlockMax * c.H * 130 * 256);
         const size_t expert = (S8 * std::max<size_t>(C, c.F) * sizeof(uint16_t) + sizeof(float) - 1) / sizeof(float);
         W.lg_cap = std::max({flash, short_attention, expert});
     }
@@ -2050,6 +2246,21 @@ int main(int argc, char** argv) {
         if (cudaDeviceGetPCIBusId(pci_id, sizeof(pci_id), d) != cudaSuccess) pci_id[0] = '\0';
         const size_t nvml_free = ik2::tier::query_win32_nvml_free_vram(pci_id, (unsigned int)d);
         if (nvml_free > 0 && nvml_free < fr) fr = nvml_free;
+    }
+#elif defined(_WIN32) && defined(STRATA_USE_HIP)
+    {
+        // On Windows WDDM, hipMemGetInfo can omit VRAM held by desktop apps (dwm.exe, browsers).
+        // Clamp expert-cache sizing to DXGI's local VRAM budget headroom unless IK2_DXGI_CLAMP=0.
+        const bool dxgi_clamp = !getenv("IK2_DXGI_CLAMP") || atoi(getenv("IK2_DXGI_CLAMP"));
+        const auto dxgi = ik2::tier::query_win32_dxgi_vram(0x1002u);
+        if (dxgi_clamp && dxgi.budget > 0 && dxgi.avail < fr) {
+            std::fprintf(stderr,
+                         "tintero: [vram-guard] clamping HIP free VRAM %.2f GiB -> DXGI local avail %.2f GiB "
+                         "(local %.2f/%.2f GiB)\n",
+                         fr / 1073741824.0, dxgi.avail / 1073741824.0, dxgi.usage / 1073741824.0,
+                         dxgi.budget / 1073741824.0);
+            fr = dxgi.avail;
+        }
     }
 #endif
     fr = free_for_budget(fr);
@@ -2503,6 +2714,7 @@ int main(int argc, char** argv) {
             slot.hist_sig.clear();
             slot.last.clear();
             slot.used = 0;
+            shrink_kv_slabs(M, 1);
         };
         auto parse_ints = [](const std::string& t) {
             std::vector<int> v;
@@ -2708,6 +2920,7 @@ int main(int argc, char** argv) {
                     if (hist_sig.size() > (size_t) sp) hist_sig.resize(sp);
                     last.clear();
                     L = sp;
+                    shrink_kv_slabs(M, std::max(1, (std::max(sp, (int)ids.size()) + k::kKvSlabTokens - 1) / k::kKvSlabTokens));
                 } else {
                     reset(slot), L = 0;
                 }
@@ -2731,6 +2944,7 @@ int main(int argc, char** argv) {
                             break;
                         }
                         const int n = (int) std::min<size_t>(T_pass, ids.size() - p0);
+                        ensure_kv_slabs(M, (int)(p0 + n));
                         const bool last_c = p0 + n == ids.size();
                         std::vector<float> lo;
                         forward_prefill_sup(M, ids.data() + p0, n, (int) p0, sub_chunk,
@@ -2752,6 +2966,7 @@ int main(int argc, char** argv) {
                         }
                         const int n = (int) std::min<size_t>(chunk, ids.size() - p0);
                         const bool last_c = p0 + n == ids.size();
+                        ensure_kv_slabs(M, last_c && max_new > 1 ? std::min(ctx, (int)ids.size() + std::min(max_new - 1, kBlockMax)) : (int)(p0 + n));
                         std::vector<float> lo;
                         forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                                 std::string(), lo, nullptr, t_exp);
@@ -2883,6 +3098,7 @@ int main(int argc, char** argv) {
                 }
                 if (i + 1 == max_new) break;
                 if (suffix_window && i >= suffix_at) {
+                    ensure_kv_slabs(M, (int)hist.size() + suffix_window + 1);
                     std::vector<int> next;
                     const int n =
                         verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample);
@@ -2910,6 +3126,7 @@ int main(int argc, char** argv) {
                 }
                 const int B = spec_on ? sctl.choose(std::min(max_new - i - 1, ctx - (int) hist.size())) : 1;
                 if (B >= 2) {
+                    ensure_kv_slabs(M, (int)hist.size() + B);
                     SampleCfg sc;
                     sc.temp = temp, sc.top_p = top_p, sc.top_k = top_k, sc.rng = &rng;
                     std::vector<int> next;
@@ -2935,6 +3152,7 @@ int main(int argc, char** argv) {
                     }
                     continue;
                 }
+                ensure_kv_slabs(M, (int)hist.size() + 1);
                 const double tp0 = now();
                 if (temp <= 0) {
                     std::vector<float> lo;
@@ -3003,6 +3221,7 @@ int main(int argc, char** argv) {
         if (T_pass != T_sup) std::printf("prefill passes of %d tokens (scratch lent by the expert cache)\n", T_pass);
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += T_pass) {
             const int n = std::min(T_pass, (int) prompt.size() - p0);
+            ensure_kv_slabs(M, p0 + n);
             const bool last = p0 + n == (int) prompt.size();
             const OutMode om = (last && gen > 0) ? OutMode::kArgmax : OutMode::kNone;
             std::vector<float> lo;
@@ -3014,6 +3233,7 @@ int main(int argc, char** argv) {
     } else {
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += chunk) {
             const int n = std::min(chunk, (int) prompt.size() - p0);
+            ensure_kv_slabs(M, p0 + n);
             const bool last = p0 + n == (int) prompt.size();
             const OutMode om = all_rows ? OutMode::kLogits : (!last ? OutMode::kNone : ((gen > 0 || drafter) ? OutMode::kArgmax : OutMode::kNone));
             std::vector<float> lo;
@@ -3111,6 +3331,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         if (i + 1 == gen) break;
         if (use_suffix) {
+            ensure_kv_slabs(M, (int)suffix_hist.size() + suffix_window + 1);
             std::vector<int> next;
             const int n =
                 i < suffix_at ? 0 : verify_suffix(M, suffix_hist, tok, gen - i - 1, {}, next, t_exp, suffix_stats);
@@ -3127,6 +3348,7 @@ int main(int argc, char** argv) {
                 continue;
             }
         }
+        ensure_kv_slabs(M, (int)prompt.size() + i + 1);
         std::vector<int> ag;
         if (lo) logits.clear();
         forward(M, &tok, 1, (int) prompt.size() + i, false, lo ? OutMode::kLogits : OutMode::kArgmax, std::string(),
@@ -3159,6 +3381,7 @@ int main(int argc, char** argv) {
         while ((int) out.size() < gen && P < ctx) {
             const int room = std::min(gen - (int) out.size(), ctx - P);
             const int B = ctl.choose(room);
+            ensure_kv_slabs(M, P + std::max(1, B));
             const double ts = now();
             if (B < 2) {
                 std::vector<float> lo;
@@ -3192,6 +3415,7 @@ int main(int argc, char** argv) {
         const bool margin_check = getenv("IK2_MARGIN") != nullptr;
         while ((int) out.size() < gen && P < ctx) {
             const int B = std::min(width, ctx - P);
+            ensure_kv_slabs(M, P + B);
             const double t0 = now();
             embed_row(M, anchor, raw, anchor_h);
             int dr[ik2::draft::kBlock - 1];

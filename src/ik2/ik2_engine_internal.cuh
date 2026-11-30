@@ -170,8 +170,13 @@ struct Layer {
     int kv_cap = 0;
     bool paged_kv = false;
     bool fp4_kv = false;
+    int kv_slab_shift = 0;
+    uint8_t* const* kc8_slabs = nullptr;
+    uint8_t* const* vc8_slabs = nullptr;
     k::Fp8KvLayout fp8_layout() const {
 #ifdef STRATA_USE_HIP
+        if (kv_slab_shift > 0 && kc8_slabs && vc8_slabs)
+            return k::Fp8KvLayout::global_slabs(paged_kv, fp4_kv, kv_slab_shift, kc8_slabs, vc8_slabs);
         if (paged_kv) return k::Fp8KvLayout::global_pages(fp4_kv);
         if (fp4_kv && sliding) return k::Fp8KvLayout::fp4_ring(kv_cap);
 #endif
@@ -191,6 +196,13 @@ struct Visit {
     uint16_t *kc = nullptr, *vc = nullptr;
     uint8_t *kc8 = nullptr, *vc8 = nullptr;
     int kv_cap = 0;
+    int kv_slab_shift = 0;
+    int kv_slabs_max = 0;
+    int kv_slabs_alloc = 0;
+    size_t kv_slab_bytes = 0;
+    std::vector<uint8_t*> kc8_slabs_h, vc8_slabs_h;
+    uint8_t** kc8_slabs_d = nullptr;
+    uint8_t** vc8_slabs_d = nullptr;
     float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
     float *rec_old[4] = {}, *rec_x[4] = {};
 };
@@ -210,6 +222,7 @@ inline Layer& bind_visit(Model& M, int v) {
     const Visit& Vi = M.V[v];
     Layer& Ly = M.L[Vi.l];
     Ly.kc = Vi.kc, Ly.vc = Vi.vc, Ly.kc8 = Vi.kc8, Ly.vc8 = Vi.vc8, Ly.kv_cap = Vi.kv_cap;
+    Ly.kv_slab_shift = Vi.kv_slab_shift, Ly.kc8_slabs = Vi.kc8_slabs_d, Ly.vc8_slabs = Vi.vc8_slabs_d;
     Ly.h_k = Vi.h_k, Ly.h_v = Vi.h_v, Ly.h_attn = Vi.h_attn, Ly.h_mlp = Vi.h_mlp;
     for (int i = 0; i < 4; ++i) Ly.rec_old[i] = Vi.rec_old[i], Ly.rec_x[i] = Vi.rec_x[i];
     return Ly;

@@ -164,7 +164,7 @@ void decode_attention(const Config& c, const Layer& Ly, int attention_bucket, fl
                              c.qk_clip, c.rel_clip, c.eps, pos, !Ly.sliding, c.alpha, c.n_floor, Ly.fp8_layout(),
                              k_scale, v_scale, q16, g_s, sink_after_projection, xq, C, sink);
         if (sparse_pages && !Ly.sliding) {
-            k::sparse_decode(q16, r_p, sink, Ly.kc8, Ly.vc8, c.H, c.KV, pos, qk_scale / k_scale,
+            k::sparse_decode(q16, r_p, sink, Ly.kc8, Ly.vc8, Ly.fp8_layout(), c.H, c.KV, pos, qk_scale / k_scale,
                              1.f / v_scale, Ly.rel_proj, c.d_rel, extent, sparse_pages, lg, o, gate_p, x16, g_s);
             return;
         }
@@ -520,7 +520,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
 // window's queries, the convs' histories and inputs kept for a rollback - and its launches replayed as one CUDA graph
 // a window size.  The dense products are the tensor cores' (q8_tile, the prompt path's arithmetic).
 BlockBufs g_blk;
-FastGraph g_bgraph[kBlockMax + 1][4][3];   // by window size, OutMode, and attention depth bucket
+FastGraph g_bgraph[kBlockMax + 1][4][7];   // by window size, OutMode, and attention depth bucket (6 = sparse)
 
 void block_init(Model& M) {
     if (g_blk.ready) return;
@@ -807,7 +807,20 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             const int window = Ly.sliding ? c.window : (1 << 30);
             const int ring = Ly.sliding ? Ly.kv_cap : 0;
             const int ns_full = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
+#ifdef STRATA_USE_HIP
+            int ns = ns_full;
+            const bool sparse_blk = attn_bkt == 6 && !Ly.sliding && W.sparse_pages != nullptr;
+            if (Ly.sliding) {
+                ns = attn_bkt == 0 ? std::min(ns_full, 2) : (attn_bkt == 1 ? std::min(ns_full, 8) : ns_full);
+            } else if (!sparse_blk) {
+                const int hip_splits[6] = {2, 8, std::max(ns_full, 32), 64, 128, 256};
+                const int max_splits = std::max(1, (int)(W.lg_cap / ((size_t)T * c.H * 130)));
+                ns = std::min(hip_splits[std::min(attn_bkt, 5)], max_splits);
+            }
+#else
+            const bool sparse_blk = false;
             const int ns = attn_bkt == 0 ? std::min(ns_full, 2) : (attn_bkt == 1 ? std::min(ns_full, 8) : ns_full);
+#endif
             uint16_t* q16 = W.x16;
             if (Ly.kc8) {
                 k::prep_qkv_r_fp8_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, r_ld, Ly.r_clip, T, c.H,
@@ -815,7 +828,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                                         c.n_floor, Ly.fp8_layout(), k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink);
                 k::attn_block_fp8(q16, r_p, r_ld, W.sink, Ly.kc8, Ly.vc8, Ly.fp8_layout(), c.H, c.KV, W.pos, T, ns, qk_scale / k_scale,
                                   1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16,
-                                  g_s);
+                                  g_s, sparse_blk ? W.sparse_pages : nullptr);
             } else {
                 k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T, c.H,
                                         c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
@@ -1013,7 +1026,13 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, c.C, g_blk.emb_h + (size_t) t * c.C);
         g_blk.pos_h[t] = pos0 + t;
     }
+#ifdef STRATA_USE_HIP
+    const int p_end = pos0 + T;
+    const int attn_bkt = (g_sparse_decode && pos0 >= 32768) ? 6
+                       : (p_end < 256 ? 0 : (p_end < 1024 ? 1 : (p_end < 16384 ? 2 : (p_end < 65536 ? 3 : (p_end < 131072 ? 4 : 5)))));
+#else
     const int attn_bkt = (pos0 + T) < 256 ? 0 : ((pos0 + T) < 1024 ? 1 : 2);
+#endif
     SequenceRows rows;
     if (g_blk.zero_slots) {
         rows.window = T;
