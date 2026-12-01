@@ -4138,6 +4138,104 @@ void test_draft_attn_online() {
 }
 
 #ifdef STRATA_USE_HIP
+// Replay a compact verify batch after the router changes its picks. The reference
+// builds one blob pointer per pick on the host, independent of the grouped maps.
+void test_rdna3_verify(int T, int gate, int up, int down) {
+    constexpr int K = 8, E = 16, C = 256, F = 256;
+    const int S = T * K, groups = k::group_route_capacity(S, E);
+    const int members = groups * k::kGroupMax;
+    std::vector<uint8_t> pool;
+    const int types[] = {gate, up, down};
+    size_t offsets[3], stride = 0;
+    for (int e = 0; e < E; ++e) {
+        const size_t start = pool.size();
+        for (int m = 0; m < 3; ++m) {
+            const int type = types[m];
+            offsets[m] = pool.size() - start;
+            auto matrix = rand_blocks(type, C * F);
+            // Bound the weight scales so all projections stay finite.
+            for (size_t j = 0; j < matrix.size(); j += k::block_bytes(type)) {
+                if (type == k::kNVFP4) std::fill_n(matrix.data() + j, 4, uint8_t(0x20));
+                else {
+                    const uint16_t scale = f2h_host(type == k::kQ6_K ? 1.f / 4096 : 1.f / 256);
+                    std::memcpy(matrix.data() + j + (type == k::kQ6_K ? 208 : 0), &scale, 2);
+                }
+            }
+            pool.insert(pool.end(), matrix.begin(), matrix.end());
+        }
+        stride = pool.size() - start;
+    }
+    auto* data = dev(pool);
+    std::vector<const uint8_t*> table(E);
+    for (int e = 0; e < E; ++e) table[e] = data + e * stride;
+    auto **tab = dev(table), **blobs = dev_n<const uint8_t*>(S);
+    auto *top = dev_n<int>(S), *n = dev_n<int>(S), *tok = dev_n<int>(members), *row = dev_n<int>(members);
+    auto scales = fvec(E), weights_in = fvec(S);
+    auto *sc = dev(scales), *w = dev(weights_in), *sg = dev_n<float>(S), *su = dev_n<float>(S);
+    auto* wt = dev_n<float>(S);
+    auto* inv = dev_n<int>(S);
+    // A single, different nonzero channel in each row makes gate/up exactly
+    // representable before SwiGLU, even when the grouped kernel consumes FP16.
+    std::vector<float> input(T * C);
+    for (int t = 0; t < T; ++t) input[t*C + (13*t)%C] = (1 + t%7) * .25f;
+    auto* x = dev(input);
+    auto *x16 = dev_n<uint16_t>(T*C), *h = dev_n<uint16_t>(S*F), *href = dev_n<uint16_t>(S*F);
+    auto *y = dev_n<float>(S*C), *yref = dev_n<float>(S*C), *out = dev_n<float>(T*C);
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CU(cudaStreamCreate(&stream));
+    k::to_f16(x, T*C, x16, stream);
+    CU(cudaStreamSynchronize(stream));
+    CU(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    k::group_route(top, w, S, K, tab, sc, nullptr, sc, blobs, n, tok, row, sg, su, wt, inv, stream);
+    k::rdna3_verify_experts(blobs, n, tok, row, groups, T, gate, up, down, offsets[1], offsets[2],
+                            C, F, x, x16, sg, su, 12, 19, h, y, stream);
+    k::moe_combine_f32(y, inv, wt, T, K, C, out, false, stream);
+    CU(cudaStreamEndCapture(stream, &graph));
+    CU(cudaGraphInstantiate(&exec, graph, 0));
+    for (bool skew : {false, true}) {
+        std::vector<int> picks(S), tokens(S);
+        std::vector<const uint8_t*> per_pick(S);
+        std::vector<float> gate_scales(S);
+        for (int i = 0; i < S; ++i) {
+            tokens[i] = i / K;
+            picks[i] = (i % K + (skew ? (tokens[i] == 0 ? K : 0) : tokens[i])) % E;
+            per_pick[i] = table[picks[i]];
+            gate_scales[i] = scales[picks[i]];
+        }
+        CU(cudaMemcpy(top, picks.data(), S*sizeof(int), cudaMemcpyHostToDevice));
+        CU(cudaMemsetAsync(h, 0xff, S*F*sizeof(*h), stream));
+        CU(cudaMemsetAsync(y, 0xff, S*C*sizeof(*y), stream));
+        CU(cudaGraphLaunch(exec, stream));
+        CU(cudaStreamSynchronize(stream));
+        auto** refs = dev(per_pick);
+        auto* rt = dev(tokens);
+        auto* gs = dev(gate_scales);
+        k::experts_gate_up_swiglu(refs, rt, S, gate, up, offsets[1], x, C, F, gs, nullptr, 12, 19, href, stream);
+        k::experts_down(refs, S, down, offsets[2], href, C, F, yref, stream);
+        CU(cudaStreamSynchronize(stream));
+        expect_true("RDNA3 routed verify hidden rows", host(h, S*F) == host(href, S*F));
+        const auto reference = host(yref, S*C);
+        std::vector<double> combined(T*C, 0);
+        for (int i = 0; i < S; ++i)
+            for (int c = 0; c < C; ++c)
+                combined[tokens[i]*C+c] += double(weights_in[i] * scales[picks[i]]) * reference[i*C+c];
+        expect("RDNA3 routed verify down rows", host(y, S*C), {reference.begin(), reference.end()}, 1e-4, 1e-5);
+        expect("RDNA3 routed verify combine", host(out, T*C), combined, 1e-4, 1e-5);
+        release({refs, rt, gs});
+    }
+    CU(cudaGraphExecDestroy(exec)); CU(cudaGraphDestroy(graph)); CU(cudaStreamDestroy(stream));
+    release({data, tab, blobs, top, n, tok, row, sc, w, sg, su, wt, inv, x, x16, h, href, y, yref, out});
+}
+
+void test_rdna3_batch_verify() {
+    // Includes three active slots at draft width seven and the maximum eight by eight batch.
+    for (int T : {8, 9, 21, 64})
+        for (int type : {k::kIQ4_NL, k::kQ8_0, k::kNVFP4}) test_rdna3_verify(T, type, type, type);
+    test_rdna3_verify(21, k::kQ8_0, k::kIQ4_NL, k::kQ6_K);
+}
+
 void test_rdna3_speculative_kernels() {
     // 1. Grouped block-verify experts across NVFP4, Q8_0, and IQ4_NL at T=5 (group sizes 1, 2, 3, 5)
     constexpr int C = 256, F = 128, E = 4, T = 5, K = 4, S = T * K;
@@ -4592,6 +4690,11 @@ int main(int argc, char** argv) {
     CU(cudaGetDeviceProperties(&p, 0));
 #ifdef STRATA_USE_HIP
     std::printf("ik2_kernels_test on %s (%s)\n", p.name, p.gcnArchName);
+    if (argc == 2 && !std::strcmp(argv[1], "--batch-verify")) {
+        test_window_rollback();
+        test_rdna3_batch_verify();
+        return g_fail ? 1 : 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--fp4-batch")) {
         for (int depth : {256, 2048})
             for (int rows_per_slot : {1, 4}) test_sequence_attention(depth, rows_per_slot, true);

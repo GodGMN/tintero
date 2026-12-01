@@ -870,26 +870,13 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
         }
         if (g_pop_device) k::count_routes(rtop, S, device_counts(l), g_s);
 #ifdef STRATA_USE_HIP
-        if (!rows && buf.n && buf.row && S <= 64) {
+        if (buf.n && buf.row && S <= (rows ? k::kGroupRouteSlots : 64)) {
             k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
                            buf.tok, buf.row, buf.sg, buf.su, buf.wt, buf.inv, g_s);
-            const bool rdna_gu = Ly.ty[0] == Ly.ty[1] &&
-                                 ((Ly.ty[0] == k::kNVFP4 && C % 64 == 0 && ((uintptr_t)W.x16 & 15) == 0) ||
-                                  ((Ly.ty[0] == k::kQ8_0 || Ly.ty[0] == k::kIQ4_NL) && C % 32 == 0 && ((uintptr_t)W.x16 & 7) == 0));
-            if (rdna_gu)
-                k::rdna3_experts_block_gu(Ly.ty[0], buf.blob, buf.n, buf.tok, buf.row, S, T, Ly.eb[0], C, c.F,
-                                          W.x16, buf.sg, buf.su, c.gate_cap, c.up_cap, W.h16, g_s);
-            else
-                k::experts_gate_up_swiglu_g(buf.blob, buf.n, buf.tok, buf.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq,
-                                            C, c.F, buf.sg, buf.su, c.gate_cap, c.up_cap, W.h16, g_s);
-            const bool rdna_dn = ((Ly.ty[2] == k::kNVFP4 && c.F % 64 == 0 && ((uintptr_t)W.h16 & 15) == 0) ||
-                                  ((Ly.ty[2] == k::kQ8_0 || Ly.ty[2] == k::kIQ4_NL) && c.F % 32 == 0 && ((uintptr_t)W.h16 & 7) == 0));
-            if (rdna_dn)
-                k::rdna3_experts_block_down(Ly.ty[2], buf.blob, buf.n, buf.row, S, T, Ly.eb[0] + Ly.eb[1], C, c.F,
-                                            W.h16, W.y32, g_s);
-            else
-                k::experts_down_g(buf.blob, buf.n, buf.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32,
-                                  g_s);
+            const int groups = rows ? k::group_route_capacity(S, c.E) : S;
+            k::rdna3_verify_experts(buf.blob, buf.n, buf.tok, buf.row, groups, T,
+                                    Ly.ty[0], Ly.ty[1], Ly.ty[2], Ly.eb[0], Ly.eb[0] + Ly.eb[1], C, c.F,
+                                    W.xq, W.x16, buf.sg, buf.su, c.gate_cap, c.up_cap, W.h16, W.y32, g_s);
 #else
         if (rows && rows->native_fp4 && blackwell_verify_enabled() &&
             k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F)) {
@@ -905,9 +892,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
         } else if (!rows || (buf.row && S <= k::kGroupRouteSlots)) {
             k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
                            buf.tok, buf.row, buf.sg, buf.su, buf.wt, buf.inv, g_s);
-            // Each distinct expert needs one pick, and each additional chunk needs eight.
-            const int distinct = std::min(c.E, S);
-            const int groups = rows ? distinct + (S - distinct) / k::kGroupMax : S;
+            const int groups = rows ? k::group_route_capacity(S, c.E) : S;
             if (rows && rows->window && Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 &&
                 Ly.ty[2] == k::kQ8_0 && !rows->native_fp4) {
                 k::experts_q8_verify(buf.blob, buf.n, buf.tok, buf.row, groups, T, Ly.eb[0], Ly.eb[0] + Ly.eb[1],

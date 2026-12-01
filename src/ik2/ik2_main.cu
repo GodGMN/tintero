@@ -1951,15 +1951,19 @@ int main(int argc, char** argv) {
     W.sg = work_alloc<float>(S_buf), W.su = work_alloc<float>(S_buf), W.wt = work_alloc<float>(S_buf);
     W.gidx = work_alloc<int>(S_buf), W.inv = work_alloc<int>(S_buf);
     size_t token_entries = S8;
-#ifndef STRATA_USE_HIP
     const char* group_moe = getenv("IK2_BATCH_GROUP_MOE");
-    if (batch_draft || (batch_width > 1 && group_moe && std::atoi(group_moe))) {
+#ifdef STRATA_USE_HIP
+    const bool group_batch = batch_draft && group_moe && std::atoi(group_moe);
+#else
+    const bool group_batch = batch_draft || (batch_width > 1 && group_moe && std::atoi(group_moe));
+#endif
+    if (group_batch) {
         W.batch_group_mma = group_moe && std::atoi(group_moe) == 2;
-        const size_t entries = size_t(std::min(batch_rows * c.K, k::kGroupRouteSlots)) * k::kGroupMax;
+        const int slots = std::min(batch_rows * c.K, k::kGroupRouteSlots);
+        const size_t entries = size_t(k::group_route_capacity(slots, c.E)) * k::kGroupMax;
         token_entries = std::max(token_entries, entries);
         W.batch_group_row = work_alloc<int>(entries);
     }
-#endif
     W.blob = work_alloc<const uint8_t*>(S8), W.tok = work_alloc<int>(token_entries);
     for (int i = 0; i < Work::kPackRing; ++i) {
         CU(cudaHostAlloc(&W.pack_h[i], 8192, cudaHostAllocPortable));

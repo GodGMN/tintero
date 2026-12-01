@@ -39,7 +39,7 @@ def prompts(tokenizer):
 
 
 def run(args, engine, ids, width, concurrency, env, cancel_first=False, mixed=False,
-        draft=None, stop_token=None, timed=False, cancel_queued=False):
+        draft=None, stop_token=None, timed=False, cancel_queued=False, limits=None):
     cmd = [engine, "--serve", "--model", args.model, "--max-context", str(args.ctx * width),
            "--chunk", str(args.chunk)]
     if draft:
@@ -79,7 +79,7 @@ def run(args, engine, ids, width, concurrency, env, cancel_first=False, mixed=Fa
                     sampling = f"temperature=0.7 top_p=0.9 top_k=20 seed={17 + i}" if mixed and i % 2 else "temperature=0"
                     if i == 0 and stop_token is not None:
                         sampling += f" stop_token={stop_token}"
-                    limit = 8 + 3 * i if mixed else args.tokens
+                    limit = limits[i] if limits else (8 + 3 * i if mixed else args.tokens)
                     send(f"GEN {limit} {sampling}{tag} " + ",".join(map(str, ids[i])))
 
             start = perf_counter()
@@ -158,10 +158,16 @@ def main():
         concurrency = args.concurrency or width
         if not args.draft or not 1 <= concurrency <= width <= 8 or len(ids) < concurrency:
             parser.error("--benchmark needs --draft and 1 <= concurrency <= width <= 8 with enough prompts")
-        run(args, args.baseline, ids, width, concurrency, env, timed=True)
-        if concurrency == 1:
-            run(args, args.baseline, ids, 1, 1, env, draft=args.draft, timed=True)
-        run(args, args.engine, ids, width, concurrency, env, draft=args.draft, timed=True)
+        cases = [(width, None), (width, args.draft)]
+        if concurrency == 1 and width > 1:
+            cases.append((1, args.draft))
+        for test_width, draft in cases:
+            before = run(args, args.baseline, ids, test_width, concurrency, env, draft=draft, timed=True)
+            after = run(args, args.engine, ids, test_width, concurrency, env, draft=draft, timed=True)
+            mismatches = [i for i, (a, b) in enumerate(zip(before, after)) if a != b]
+            print(json.dumps(dict(width=test_width, speculative=bool(draft), greedy_mismatches=mismatches)), flush=True)
+            if mismatches or any(len(tokens) != args.tokens for tokens in after):
+                raise SystemExit("unmatched tokens in throughput comparison")
         return
     if args.draft:
         if len(ids) < 8 or args.tokens < 16:
@@ -174,6 +180,10 @@ def main():
             mismatched = [i for i, (a, b) in enumerate(zip(actual, reference)) if a != b]
             print(json.dumps(dict(width=width, greedy_mismatches=mismatched)), flush=True)
             failed |= bool(mismatched)
+        # Finish slots 0 and 2 early. Slots 1 and 3 continue in compact verify rows.
+        limits = [5, args.tokens, 9, args.tokens]
+        partial = run(args, args.engine, ids[:4], 4, 4, env, limits=limits, draft=args.draft)
+        assert partial == [tokens[:limit] for tokens, limit in zip(reference, limits)], "partial verify batch changed tokens"
         sample = ids[:8]
         expected = run(args, args.baseline, sample, 1, 1, env, mixed=True)
         assert run(args, args.engine, sample, 4, 4, env, mixed=True, draft=args.draft) == expected

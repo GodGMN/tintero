@@ -1042,6 +1042,26 @@ void rdna3_nvfp4_token_down(const uint8_t* const* blob, int S, size_t off_down, 
     check_launch("rdna3_nvfp4_token_down");
 }
 
+// tok indexes the compact activation batch. row indexes the original router picks
+// in h and y. Physical sequence slots only index attention and convolution state.
+void rdna3_verify_experts(const uint8_t* const* blob, const int* n, const int* tok, const int* row,
+                          int groups, int T, int gate, int up, int down, size_t up_offset, size_t down_offset,
+                          int C, int F, const float* x, const uint16_t* x16, const float* sg, const float* su,
+                          float gcap, float ucap, uint16_t* h, float* y, cudaStream_t stream) {
+    auto fits = [](int type, int width, const uint16_t* input) {
+        if (type == kNVFP4) return width % 64 == 0 && ((uintptr_t)input & 15) == 0;
+        return (type == kQ8_0 || type == kIQ4_NL) && width % 32 == 0 && ((uintptr_t)input & 7) == 0;
+    };
+    if (gate == up && fits(gate, C, x16))
+        rdna3_experts_block_gu(gate, blob, n, tok, row, groups, T, up_offset, C, F, x16, sg, su, gcap, ucap, h, stream);
+    else
+        experts_gate_up_swiglu_g(blob, n, tok, row, groups, gate, up, up_offset, x, C, F, sg, su, gcap, ucap, h, stream);
+    if (fits(down, F, h))
+        rdna3_experts_block_down(down, blob, n, row, groups, T, down_offset, C, F, h, y, stream);
+    else
+        experts_down_g(blob, n, row, groups, down, down_offset, h, C, F, y, stream);
+}
+
 void rdna3_experts_block_gu(int type, const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G,
                             int T, size_t off_up, int C, int F, const uint16_t* x16, const float* sg, const float* su,
                             float gcap, float ucap, uint16_t* h, cudaStream_t s) {

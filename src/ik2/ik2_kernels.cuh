@@ -239,6 +239,11 @@ void mv_blocks(int type, const uint8_t* W, int N, int K, const float* x, float* 
 /// down, input h) rows row[g * 8 + j] - its blocks read once for all of them.
 constexpr int kGroupMax = 8;
 constexpr int kGroupRouteSlots = 512;
+/// Each distinct expert needs one pick. Each additional group needs kGroupMax more picks.
+constexpr int group_route_capacity(int slots, int experts) {
+    const int distinct = slots < experts ? slots : experts;
+    return distinct + (slots - distinct) / kGroupMax;
+}
 void experts_gate_up_g(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int ty_gate,
                        int ty_up, size_t eb0, const float* x, int C, int F, float* gu, cudaStream_t s);
 void enable_grouped_tensor_products(bool enabled);
@@ -515,6 +520,10 @@ void rdna3_nvfp4_token_gu(const uint8_t* const* blob, const int* tok, int S, siz
 void rdna3_nvfp4_token_down(const uint8_t* const* blob, int S, size_t off_down, const uint16_t* h, int C, int F,
                             float* y, cudaStream_t s);
 /// Native RDNA3 grouped block experts (NVFP4 / Q8_0 / IQ4_NL) for speculative verification windows (<= 8 tokens/group).
+void rdna3_verify_experts(const uint8_t* const* blob, const int* n, const int* tok, const int* row,
+                          int groups, int T, int gate, int up, int down, size_t up_offset, size_t down_offset,
+                          int C, int F, const float* x, const uint16_t* x16, const float* sg, const float* su,
+                          float gcap, float ucap, uint16_t* h, float* y, cudaStream_t stream);
 void rdna3_experts_block_gu(int type, const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G,
                             int T, size_t off_up, int C, int F, const uint16_t* x16, const float* sg, const float* su,
                             float gcap, float ucap, uint16_t* h, cudaStream_t s);
@@ -573,7 +582,7 @@ void mv_f16_rows(const uint16_t* W, int N, int K, const float* x, int x_ld, int 
 /// x [T][C] as two FP16 limbs a token: out [T][2][C] (hi, lo).
 void f16_limbs_rows(const float* x, int T, int C, uint16_t* out, cudaStream_t s);
 /// route()'s picks of a window (S = T K <= kGroupRouteSlots slots) grouped by expert on the device: blob [S], n [S] (0 past the
-/// last group, at most kGroupMax members per group), tok / row [S][kGroupMax], and a slot's sg, su, wt (down's scale folded) and inv (the slot).
+/// last group, at most kGroupMax members per group), tok / row [group_route_capacity(S, E)][kGroupMax], and a slot's sg, su, wt (down's scale folded) and inv (the slot).
 void group_route(const int* top, const float* w, int S, int K, const uint8_t* const* tab, const float* sg_t,
                  const float* su_t, const float* sd_t, const uint8_t** blob, int* n, int* tok, int* row, float* sg,
                  float* su, float* wt, int* inv, cudaStream_t s);
