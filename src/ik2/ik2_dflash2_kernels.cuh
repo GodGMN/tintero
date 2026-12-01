@@ -160,6 +160,70 @@ static __global__ void quantize_rows(const uint16_t* input, int k, uint8_t* pack
 }
 
 #ifdef STRATA_USE_HIP
+// Fast 8-weight/lane coalesced backbone GEMM for rows == 8 (standard DFlash2 block):
+// 1 wave/row (4 waves/block -> 256..3456 blocks saturating all 96 CUs), 64-bit/32-bit coalesced weight loads,
+// 128-bit x loads, v_perm_b32 bias-subtract unpack, and hardware v_dot2_f32_f16 (0 LDS, 0 barriers).
+template<int Bits>
+static __global__ void project_quant_mv8(const uint8_t* __restrict__ weights, const float* __restrict__ scales,
+                                         const uint16_t* __restrict__ x, int n, int k, float* __restrict__ y, int ld) {
+    using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+    constexpr int warps = 4;
+    const int row = blockIdx.x * warps + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= n) return;
+    constexpr _Float16 kSub = Bits == 8 ? (_Float16)1152 : (_Float16)1032;
+    const int n_it = k >> 8;
+    float acc[8] = {};
+#pragma unroll 1
+    for (int it = 0; it < n_it; ++it) {
+        const int off8 = it * 32 + lane;
+        uint32_t p03, p47;
+        if constexpr (Bits == 8) {
+            const uint2 w = reinterpret_cast<const uint2*>(weights + (size_t)row * k)[off8];
+            p03 = w.x;
+            p47 = w.y;
+        } else {
+            const uint32_t w = reinterpret_cast<const uint32_t*>(weights + (size_t)row * (k >> 1))[off8];
+            const uint32_t lo = w & 0x0F0F0F0Fu;
+            const uint32_t hi = (w >> 4) & 0x0F0F0F0Fu;
+            p03 = __builtin_amdgcn_perm(hi, lo, 0x05010400u);
+            p47 = __builtin_amdgcn_perm(hi, lo, 0x07030602u);
+        }
+        const Half2 w01 = __builtin_bit_cast(Half2, __builtin_amdgcn_perm(0x64646464u, p03, 0x04010400u)) - kSub;
+        const Half2 w23 = __builtin_bit_cast(Half2, __builtin_amdgcn_perm(0x64646464u, p03, 0x04030402u)) - kSub;
+        const Half2 w45 = __builtin_bit_cast(Half2, __builtin_amdgcn_perm(0x64646464u, p47, 0x04010400u)) - kSub;
+        const Half2 w67 = __builtin_bit_cast(Half2, __builtin_amdgcn_perm(0x64646464u, p47, 0x04030402u)) - kSub;
+        const size_t xoff = (size_t)off8 * 8;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint4 xh = *reinterpret_cast<const uint4*>(x + (size_t)t * k + xoff);
+            float a = acc[t];
+#if __has_builtin(__builtin_amdgcn_fdot2)
+            a = __builtin_amdgcn_fdot2(w01, __builtin_bit_cast(Half2, xh.x), a, false);
+            a = __builtin_amdgcn_fdot2(w23, __builtin_bit_cast(Half2, xh.y), a, false);
+            a = __builtin_amdgcn_fdot2(w45, __builtin_bit_cast(Half2, xh.z), a, false);
+            a = __builtin_amdgcn_fdot2(w67, __builtin_bit_cast(Half2, xh.w), a, false);
+#else
+            const Half2 x01 = __builtin_bit_cast(Half2, xh.x), x23 = __builtin_bit_cast(Half2, xh.y);
+            const Half2 x45 = __builtin_bit_cast(Half2, xh.z), x67 = __builtin_bit_cast(Half2, xh.w);
+            a = fmaf((float)w01[0], (float)x01[0], fmaf((float)w01[1], (float)x01[1], a));
+            a = fmaf((float)w23[0], (float)x23[0], fmaf((float)w23[1], (float)x23[1], a));
+            a = fmaf((float)w45[0], (float)x45[0], fmaf((float)w45[1], (float)x45[1], a));
+            a = fmaf((float)w67[0], (float)x67[0], fmaf((float)w67[1], (float)x67[1], a));
+#endif
+            acc[t] = a;
+        }
+    }
+    const float sc = scales[row];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        float s = acc[t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
+        if (lane == 0) y[(size_t)t * ld + row] = s * sc;
+    }
+}
+
 template<int Bits>
 static __global__ void project_quant(const uint8_t* weights, const float* scales, const uint16_t* x,
                                      int n, int k, int rows, float* y, int ld) {

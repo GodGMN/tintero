@@ -266,8 +266,15 @@ void project_backbone(Drafter* d, Backbone w, int n, int kdim, const uint16_t* x
     if (d->bits == 8) df2::project_rows<false, 8>(w.data, x, n, kdim, rows, y, ld, d->s, w.scales);
     else df2::project_rows<false, 4>(w.data, x, n, kdim, rows, y, ld, d->s, w.scales);
 #else
-    dim3 grid((n+63)/64, (rows+15)/16);
     auto* weights = reinterpret_cast<const uint8_t*>(w.data);
+    static const bool df2_mv8 = !getenv("IK2_DF2_MV8") || atoi(getenv("IK2_DF2_MV8"));
+    if (df2_mv8 && rows == 8 && kdim % 256 == 0 && ((uintptr_t)weights & 7) == 0 && ((uintptr_t)x & 15) == 0) {
+        const unsigned blocks = (unsigned)((n + 3) / 4);
+        if (d->bits == 8) df2::project_quant_mv8<8><<<blocks, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, y, ld);
+        else df2::project_quant_mv8<4><<<blocks, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, y, ld);
+        return;
+    }
+    dim3 grid((n + 63) / 64, (rows + 15) / 16);
     if (d->bits == 8) df2::project_quant<8><<<grid, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, rows, y, ld);
     else df2::project_quant<4><<<grid, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, rows, y, ld);
 #endif

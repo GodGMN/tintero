@@ -449,6 +449,87 @@ __device__ __forceinline__ float dot4_f4(float4 a, float4 b) {
     return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
 }
 
+// Fast 8-weight/lane planar Q8 small-T kernel using 64-bit weight loads, 128-bit x loads, and v_dot2_f32_f16.
+template <int TFixed>
+__global__ void rdna3_q8_mv_rows_fdot2(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales, int N, int K,
+                                       const uint16_t* __restrict__ input, float* __restrict__ output, int ld) {
+    constexpr int warps = 4;
+    const int row = blockIdx.x * warps + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N) return;
+    const uint2* qr = reinterpret_cast<const uint2*>(q + (size_t)row * K);
+    const uint16_t* dr = scales + (size_t)row * (K >> 5);
+    float acc[TFixed] = {};
+    const int n_it = K >> 8;
+#pragma unroll 1
+    for (int it = 0; it < n_it; ++it) {
+        const int off8 = it * 32 + lane;
+        const uint2 w = qr[off8];
+        const _Float16 dv = __builtin_bit_cast(_Float16, dr[it * 8 + (lane >> 2)]);
+        const uint32_t w01 = scaled_byte_pair<false>(w.x, dv);
+        const uint32_t w23 = scaled_byte_pair<true>(w.x, dv);
+        const uint32_t w45 = scaled_byte_pair<false>(w.y, dv);
+        const uint32_t w67 = scaled_byte_pair<true>(w.y, dv);
+        const size_t xoff = (size_t)off8 * 8;
+#pragma unroll
+        for (int t = 0; t < TFixed; ++t) {
+            const uint4 xh = *reinterpret_cast<const uint4*>(input + (size_t)t * K + xoff);
+            float a = acc[t];
+            a = fdot2_u32(w01, xh.x, a);
+            a = fdot2_u32(w23, xh.y, a);
+            a = fdot2_u32(w45, xh.z, a);
+            a = fdot2_u32(w67, xh.w, a);
+            acc[t] = a;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TFixed; ++t) {
+        const float s = wsum32(acc[t]);
+        if (lane == 0) output[(size_t)t * ld + row] = s;
+    }
+}
+
+template <int TFixed>
+__global__ void rdna3_q8_mv_rows_sep_fdot2(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales, int N, int K,
+                                           int HD, int KD, const uint16_t* __restrict__ xq, const uint16_t* __restrict__ xk,
+                                           const uint16_t* __restrict__ xv, float* __restrict__ output, int ld) {
+    constexpr int warps = 4;
+    const int row = blockIdx.x * warps + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N) return;
+    const uint16_t* input = (row < HD || row >= HD + 2 * KD) ? xq : (row < HD + KD ? xk : xv);
+    const uint2* qr = reinterpret_cast<const uint2*>(q + (size_t)row * K);
+    const uint16_t* dr = scales + (size_t)row * (K >> 5);
+    float acc[TFixed] = {};
+    const int n_it = K >> 8;
+#pragma unroll 1
+    for (int it = 0; it < n_it; ++it) {
+        const int off8 = it * 32 + lane;
+        const uint2 w = qr[off8];
+        const _Float16 dv = __builtin_bit_cast(_Float16, dr[it * 8 + (lane >> 2)]);
+        const uint32_t w01 = scaled_byte_pair<false>(w.x, dv);
+        const uint32_t w23 = scaled_byte_pair<true>(w.x, dv);
+        const uint32_t w45 = scaled_byte_pair<false>(w.y, dv);
+        const uint32_t w67 = scaled_byte_pair<true>(w.y, dv);
+        const size_t xoff = (size_t)off8 * 8;
+#pragma unroll
+        for (int t = 0; t < TFixed; ++t) {
+            const uint4 xh = *reinterpret_cast<const uint4*>(input + (size_t)t * K + xoff);
+            float a = acc[t];
+            a = fdot2_u32(w01, xh.x, a);
+            a = fdot2_u32(w23, xh.y, a);
+            a = fdot2_u32(w45, xh.z, a);
+            a = fdot2_u32(w67, xh.w, a);
+            acc[t] = a;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TFixed; ++t) {
+        const float s = wsum32(acc[t]);
+        if (lane == 0) output[(size_t)t * ld + row] = s;
+    }
+}
+
 // Coalesced small-T planar Q8 matrix product: 1 wave per output row, 128-byte coalesced weight reads,
 // exact FP32 scale & FMA (matches single-token decode numerics) with low VGPR count (~28-38 VGPRs).
 template <int TFixed>
@@ -664,8 +745,169 @@ __global__ void rdna3_nvfp4_down_kernel(const uint8_t* const* __restrict__ blob,
 }
 
 // Grouped block-verify NVFP4 gate/up + SwiGLU:
-// Separate __global__ per MaxT (2..8), FP16 activations via v_dot2_f32_f16, sequential gate/up decode,
-// SGPR tok_g indexing -> ~36-44 VGPRs, 0 spills, high CU occupancy!
+// 2 output rows per wave (16 lanes/row -> nsub=C/16=144 divides cleanly into 9 exact iterations, 0 idle lanes!),
+// hoisted SGPR tok/row indices, and single x16 load shared between gate and up (halves activation memory traffic).
+template <int MaxT>
+__global__ void rdna3_block_gu_nvfp4_w16_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
+                                                const int* __restrict__ tok, const int* __restrict__ row, size_t off_up,
+                                                int C, int F, const uint16_t* __restrict__ x16, const float* __restrict__ sg,
+                                                const float* __restrict__ su, float gcap, float ucap,
+                                                uint16_t* __restrict__ h) {
+    constexpr int warps = 4;
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int sub_lane = lane & 15;
+    const int r = blockIdx.x * (warps * 2) + wave * 2 + (lane >> 4);
+    if (r >= F) return;
+    const uint8_t* bl = blob[g];
+    const int* tok_g = tok + g * kGroupMax;
+    const int* row_g = row + g * kGroupMax;
+    int tg[MaxT], rg[MaxT];
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) {
+        tg[t] = t < ng ? tok_g[t] : 0;
+        rg[t] = t < ng ? row_g[t] : 0;
+    }
+    const size_t rb = (size_t)(C / 64) * 36;
+    const uint8_t* wg = bl + (size_t)r * rb;
+    const uint8_t* wu = wg + off_up;
+    float ag[MaxT] = {}, au[MaxT] = {};
+    const int nsub = C / 16;
+#pragma unroll 1
+    for (int sb = sub_lane; sb < nsub; sb += 16) {
+        const size_t blk_off = (size_t)(sb >> 2) * 36;
+        const int sub = sb & 3;
+        const int koff = sb * 16;
+        const uint8_t* bg = wg + blk_off;
+        const _Float16 dg = nv_scale((uint8_t)(*(const uint32_t*)bg >> (8 * sub)));
+        const uint32_t g0 = *(const uint32_t*)(bg + 4 + sub * 8);
+        const uint32_t g1 = *(const uint32_t*)(bg + 8 + sub * 8);
+        const uint8_t* bu = wu + blk_off;
+        const _Float16 du = nv_scale((uint8_t)(*(const uint32_t*)bu >> (8 * sub)));
+        const uint32_t u0 = *(const uint32_t*)(bu + 4 + sub * 8);
+        const uint32_t u1 = *(const uint32_t*)(bu + 8 + sub * 8);
+        {
+            const uint2 gw01 = nv_four_halves(g0, dg);
+            const uint2 gw23 = nv_four_halves(g1, dg);
+            const uint2 uw01 = nv_four_halves(u0, du);
+            const uint2 uw23 = nv_four_halves(u1, du);
+#pragma unroll
+            for (int t = 0; t < MaxT; ++t) {
+                if (t >= ng) break;
+                const uint4 x0 = *(const uint4*)(x16 + (size_t)tg[t] * C + koff);
+                float a = ag[t];
+                a = fdot2_u32(gw01.x, x0.x, a); a = fdot2_u32(gw01.y, x0.y, a);
+                a = fdot2_u32(gw23.x, x0.z, a); a = fdot2_u32(gw23.y, x0.w, a);
+                ag[t] = a;
+                float b = au[t];
+                b = fdot2_u32(uw01.x, x0.x, b); b = fdot2_u32(uw01.y, x0.y, b);
+                b = fdot2_u32(uw23.x, x0.z, b); b = fdot2_u32(uw23.y, x0.w, b);
+                au[t] = b;
+            }
+        }
+        {
+            const uint2 gw45 = nv_four_halves(g0 >> 4, dg);
+            const uint2 gw67 = nv_four_halves(g1 >> 4, dg);
+            const uint2 uw45 = nv_four_halves(u0 >> 4, du);
+            const uint2 uw67 = nv_four_halves(u1 >> 4, du);
+#pragma unroll
+            for (int t = 0; t < MaxT; ++t) {
+                if (t >= ng) break;
+                const uint4 x1 = *(const uint4*)(x16 + (size_t)tg[t] * C + koff + 8);
+                float a = ag[t];
+                a = fdot2_u32(gw45.x, x1.x, a); a = fdot2_u32(gw45.y, x1.y, a);
+                a = fdot2_u32(gw67.x, x1.z, a); a = fdot2_u32(gw67.y, x1.w, a);
+                ag[t] = a;
+                float b = au[t];
+                b = fdot2_u32(uw45.x, x1.x, b); b = fdot2_u32(uw45.y, x1.y, b);
+                b = fdot2_u32(uw67.x, x1.z, b); b = fdot2_u32(uw67.y, x1.w, b);
+                au[t] = b;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) {
+        if (t >= ng) break;
+        float vg = ag[t], vu = au[t];
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+            vg += __shfl_xor(vg, o, 16);
+            vu += __shfl_xor(vu, o, 16);
+        }
+        if (sub_lane == 0) {
+            const int slot = rg[t];
+            const float g_val = vg * (sg ? sg[slot] : 1.0f);
+            const float u_val = vu * (su ? su[slot] : 1.0f);
+            const float v = gcap * tanhf(g_val / gcap) * (1.f / (1.f + expf(-g_val))) * ucap * tanhf(u_val / ucap);
+            h[(size_t)slot * F + r] = __builtin_bit_cast(uint16_t, (_Float16)v);
+        }
+    }
+}
+
+// Grouped block-verify NVFP4 down projection:
+// 4 output rows per wave (8 lanes/row -> nsub=F/16=72 divides cleanly into 9 exact iterations, 0 idle lanes,
+// 4x fewer workgroups, 4x L1 reuse of h across the 4 rows in a wave, 3-step reduction).
+template <int MaxT>
+__global__ void rdna3_block_down_nvfp4_w8_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
+                                                 const int* __restrict__ row, size_t off_down, int C, int F,
+                                                 const uint16_t* __restrict__ h, float* __restrict__ y) {
+    constexpr int warps = 4;
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int sub_lane = lane & 7;
+    const int r = blockIdx.x * (warps * 4) + wave * 4 + (lane >> 3);
+    if (r >= C) return;
+    const uint8_t* w = blob[g] + off_down;
+    const int* row_g = row + g * kGroupMax;
+    int rg[MaxT];
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) rg[t] = t < ng ? row_g[t] : 0;
+    const size_t rb = (size_t)(F / 64) * 36;
+    const uint8_t* wr = w + (size_t)r * rb;
+    float acc[MaxT] = {};
+    const int nsub = F / 16;
+#pragma unroll 1
+    for (int sb = sub_lane; sb < nsub; sb += 8) {
+        const uint8_t* b = wr + (size_t)(sb >> 2) * 36;
+        const int sub = sb & 3;
+        const int koff = sb * 16;
+        const _Float16 sc = nv_scale((uint8_t)(*(const uint32_t*)b >> (8 * sub)));
+        const uint32_t q0 = *(const uint32_t*)(b + 4 + sub * 8);
+        const uint32_t q1 = *(const uint32_t*)(b + 8 + sub * 8);
+        const uint2 w01 = nv_four_halves(q0, sc);
+        const uint2 w23 = nv_four_halves(q1, sc);
+        const uint2 w45 = nv_four_halves(q0 >> 4, sc);
+        const uint2 w67 = nv_four_halves(q1 >> 4, sc);
+#pragma unroll
+        for (int t = 0; t < MaxT; ++t) {
+            if (t >= ng) break;
+            const uint16_t* hp = h + (size_t)rg[t] * F + koff;
+            const uint4 x0 = *(const uint4*)(hp + 0);
+            const uint4 x1 = *(const uint4*)(hp + 8);
+            float a = acc[t];
+            a = fdot2_u32(w01.x, x0.x, a); a = fdot2_u32(w01.y, x0.y, a);
+            a = fdot2_u32(w23.x, x0.z, a); a = fdot2_u32(w23.y, x0.w, a);
+            a = fdot2_u32(w45.x, x1.x, a); a = fdot2_u32(w45.y, x1.y, a);
+            a = fdot2_u32(w67.x, x1.z, a); a = fdot2_u32(w67.y, x1.w, a);
+            acc[t] = a;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) {
+        if (t >= ng) break;
+        float v = acc[t];
+        v += __shfl_xor(v, 4, 8);
+        v += __shfl_xor(v, 2, 8);
+        v += __shfl_xor(v, 1, 8);
+        if (sub_lane == 0) y[(size_t)rg[t] * C + r] = v;
+    }
+}
+
+// Grouped block-verify NVFP4 gate/up + SwiGLU (32-lane fallback for non-256-multiple C).
 template <int MaxT>
 __global__ void rdna3_block_gu_nvfp4_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
                                             const int* __restrict__ tok, const int* __restrict__ row, size_t off_up,
@@ -973,6 +1215,22 @@ void rdna3_planar_gemm(const int8_t* weights, const uint16_t* scales, int N, int
 void q8_tile(const int8_t* q, const uint16_t* scales, int N, int K, const uint16_t* input, int T,
              float* output, int ld, cudaStream_t stream) {
     static const bool use_mv = !getenv("IK2_Q8_TILE_MV") || atoi(getenv("IK2_Q8_TILE_MV"));
+    static const bool use_fdot2 = !getenv("IK2_Q8_FDOT2") || atoi(getenv("IK2_Q8_FDOT2"));
+    if (use_mv && use_fdot2 && T >= 1 && T <= 8 && K % 256 == 0 && ((uintptr_t)q & 7) == 0 && ((uintptr_t)input & 15) == 0) {
+        const unsigned blocks = (unsigned)((N + 3) / 4);
+        switch (T) {
+            case 1: rdna3_q8_mv_rows_fdot2<1><<<blocks, 128, 0, stream>>>(q, scales, N, K, input, output, ld); break;
+            case 2: rdna3_q8_mv_rows_fdot2<2><<<blocks, 128, 0, stream>>>(q, scales, N, K, input, output, ld); break;
+            case 3: rdna3_q8_mv_rows_fdot2<3><<<blocks, 128, 0, stream>>>(q, scales, N, K, input, output, ld); break;
+            case 4: rdna3_q8_mv_rows_fdot2<4><<<blocks, 128, 0, stream>>>(q, scales, N, K, input, output, ld); break;
+            case 5: rdna3_q8_mv_rows_fdot2<5><<<blocks, 128, 0, stream>>>(q, scales, N, K, input, output, ld); break;
+            case 6: rdna3_q8_mv_rows_fdot2<6><<<blocks, 128, 0, stream>>>(q, scales, N, K, input, output, ld); break;
+            case 7: rdna3_q8_mv_rows_fdot2<7><<<blocks, 128, 0, stream>>>(q, scales, N, K, input, output, ld); break;
+            case 8: rdna3_q8_mv_rows_fdot2<8><<<blocks, 128, 0, stream>>>(q, scales, N, K, input, output, ld); break;
+        }
+        check_launch("rdna3_q8_mv_rows_fdot2");
+        return;
+    }
     if (use_mv && T >= 1 && T <= 8 && K % 128 == 0 && ((uintptr_t)q & 3) == 0 && ((uintptr_t)input & 7) == 0) {
         const unsigned blocks = (unsigned)((N + 3) / 4);
         switch (T) {
@@ -1010,7 +1268,23 @@ void rdna3_bf16_gemm(const uint16_t* W, int N, int K, const uint16_t* X, int T, 
 
 void rdna3_q8_tile_qkv_sep(const int8_t* q, const uint16_t* scales, int N, int K, int HD, int KD, const uint16_t* xq,
                            const uint16_t* xk, const uint16_t* xv, int T, float* y, int ldy, cudaStream_t stream) {
+    static const bool use_fdot2 = !getenv("IK2_Q8_FDOT2") || atoi(getenv("IK2_Q8_FDOT2"));
     const unsigned blocks = (unsigned)((N + 3) / 4);
+    if (use_fdot2 && K % 256 == 0 && ((uintptr_t)q & 7) == 0 &&
+        ((uintptr_t)xq & 15) == 0 && ((uintptr_t)xk & 15) == 0 && ((uintptr_t)xv & 15) == 0) {
+        switch (T) {
+            case 1: rdna3_q8_mv_rows_sep_fdot2<1><<<blocks, 128, 0, stream>>>(q, scales, N, K, HD, KD, xq, xk, xv, y, ldy); break;
+            case 2: rdna3_q8_mv_rows_sep_fdot2<2><<<blocks, 128, 0, stream>>>(q, scales, N, K, HD, KD, xq, xk, xv, y, ldy); break;
+            case 3: rdna3_q8_mv_rows_sep_fdot2<3><<<blocks, 128, 0, stream>>>(q, scales, N, K, HD, KD, xq, xk, xv, y, ldy); break;
+            case 4: rdna3_q8_mv_rows_sep_fdot2<4><<<blocks, 128, 0, stream>>>(q, scales, N, K, HD, KD, xq, xk, xv, y, ldy); break;
+            case 5: rdna3_q8_mv_rows_sep_fdot2<5><<<blocks, 128, 0, stream>>>(q, scales, N, K, HD, KD, xq, xk, xv, y, ldy); break;
+            case 6: rdna3_q8_mv_rows_sep_fdot2<6><<<blocks, 128, 0, stream>>>(q, scales, N, K, HD, KD, xq, xk, xv, y, ldy); break;
+            case 7: rdna3_q8_mv_rows_sep_fdot2<7><<<blocks, 128, 0, stream>>>(q, scales, N, K, HD, KD, xq, xk, xv, y, ldy); break;
+            case 8: rdna3_q8_mv_rows_sep_fdot2<8><<<blocks, 128, 0, stream>>>(q, scales, N, K, HD, KD, xq, xk, xv, y, ldy); break;
+        }
+        check_launch("rdna3_q8_tile_qkv_sep_fdot2");
+        return;
+    }
     switch (T) {
         case 1: rdna3_q8_mv_rows_sep<1><<<blocks, 128, 0, stream>>>(q, scales, N, K, HD, KD, xq, xk, xv, y, ldy); break;
         case 2: rdna3_q8_mv_rows_sep<2><<<blocks, 128, 0, stream>>>(q, scales, N, K, HD, KD, xq, xk, xv, y, ldy); break;
@@ -1049,15 +1323,30 @@ void rdna3_experts_block_gu(int type, const uint8_t* const* blob, const int* n, 
     const dim3 g((unsigned)((F + 3) / 4), (unsigned)G);
     const int mt = T < 1 ? 1 : (T > kGroupMax ? kGroupMax : T);
     if (type == kNVFP4) {
-        switch (mt) {
-            case 1: rdna3_block_gu_nvfp4_kernel<1><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
-            case 2: rdna3_block_gu_nvfp4_kernel<2><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
-            case 3: rdna3_block_gu_nvfp4_kernel<3><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
-            case 4: rdna3_block_gu_nvfp4_kernel<4><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
-            case 5: rdna3_block_gu_nvfp4_kernel<5><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
-            case 6: rdna3_block_gu_nvfp4_kernel<6><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
-            case 7: rdna3_block_gu_nvfp4_kernel<7><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
-            default: rdna3_block_gu_nvfp4_kernel<8><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+        static const bool use_sub = !getenv("IK2_NVFP4_SUB") || atoi(getenv("IK2_NVFP4_SUB"));
+        if (use_sub && C % 256 == 0) {
+            const dim3 g16((unsigned)((F + 7) / 8), (unsigned)G);
+            switch (mt) {
+                case 1: rdna3_block_gu_nvfp4_w16_kernel<1><<<g16, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 2: rdna3_block_gu_nvfp4_w16_kernel<2><<<g16, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 3: rdna3_block_gu_nvfp4_w16_kernel<3><<<g16, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 4: rdna3_block_gu_nvfp4_w16_kernel<4><<<g16, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 5: rdna3_block_gu_nvfp4_w16_kernel<5><<<g16, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 6: rdna3_block_gu_nvfp4_w16_kernel<6><<<g16, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 7: rdna3_block_gu_nvfp4_w16_kernel<7><<<g16, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                default: rdna3_block_gu_nvfp4_w16_kernel<8><<<g16, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+            }
+        } else {
+            switch (mt) {
+                case 1: rdna3_block_gu_nvfp4_kernel<1><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 2: rdna3_block_gu_nvfp4_kernel<2><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 3: rdna3_block_gu_nvfp4_kernel<3><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 4: rdna3_block_gu_nvfp4_kernel<4><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 5: rdna3_block_gu_nvfp4_kernel<5><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 6: rdna3_block_gu_nvfp4_kernel<6><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                case 7: rdna3_block_gu_nvfp4_kernel<7><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+                default: rdna3_block_gu_nvfp4_kernel<8><<<g, 128, 0, s>>>(blob, n, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h); break;
+            }
         }
     } else if (type == kQ8_0) {
         switch (mt) {
@@ -1091,15 +1380,30 @@ void rdna3_experts_block_down(int type, const uint8_t* const* blob, const int* n
     const dim3 g((unsigned)((C + 3) / 4), (unsigned)G);
     const int mt = T < 1 ? 1 : (T > kGroupMax ? kGroupMax : T);
     if (type == kNVFP4) {
-        switch (mt) {
-            case 1: rdna3_block_down_nvfp4_kernel<1><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
-            case 2: rdna3_block_down_nvfp4_kernel<2><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
-            case 3: rdna3_block_down_nvfp4_kernel<3><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
-            case 4: rdna3_block_down_nvfp4_kernel<4><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
-            case 5: rdna3_block_down_nvfp4_kernel<5><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
-            case 6: rdna3_block_down_nvfp4_kernel<6><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
-            case 7: rdna3_block_down_nvfp4_kernel<7><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
-            default: rdna3_block_down_nvfp4_kernel<8><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+        static const bool use_sub = !getenv("IK2_NVFP4_SUB") || atoi(getenv("IK2_NVFP4_SUB"));
+        if (use_sub && F % 128 == 0) {
+            const dim3 g8((unsigned)((C + 15) / 16), (unsigned)G);
+            switch (mt) {
+                case 1: rdna3_block_down_nvfp4_w8_kernel<1><<<g8, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 2: rdna3_block_down_nvfp4_w8_kernel<2><<<g8, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 3: rdna3_block_down_nvfp4_w8_kernel<3><<<g8, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 4: rdna3_block_down_nvfp4_w8_kernel<4><<<g8, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 5: rdna3_block_down_nvfp4_w8_kernel<5><<<g8, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 6: rdna3_block_down_nvfp4_w8_kernel<6><<<g8, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 7: rdna3_block_down_nvfp4_w8_kernel<7><<<g8, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                default: rdna3_block_down_nvfp4_w8_kernel<8><<<g8, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+            }
+        } else {
+            switch (mt) {
+                case 1: rdna3_block_down_nvfp4_kernel<1><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 2: rdna3_block_down_nvfp4_kernel<2><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 3: rdna3_block_down_nvfp4_kernel<3><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 4: rdna3_block_down_nvfp4_kernel<4><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 5: rdna3_block_down_nvfp4_kernel<5><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 6: rdna3_block_down_nvfp4_kernel<6><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                case 7: rdna3_block_down_nvfp4_kernel<7><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+                default: rdna3_block_down_nvfp4_kernel<8><<<g, 128, 0, s>>>(blob, n, row, off_down, C, F, h, y); break;
+            }
         }
     } else if (type == kQ8_0) {
         switch (mt) {
