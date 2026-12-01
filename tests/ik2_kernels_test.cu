@@ -4213,15 +4213,29 @@ void test_rdna3_verify(int T, int gate, int up, int down) {
         auto* rt = dev(tokens);
         auto* gs = dev(gate_scales);
         k::experts_gate_up_swiglu(refs, rt, S, gate, up, offsets[1], x, C, F, gs, nullptr, 12, 19, href, stream);
-        k::experts_down(refs, S, down, offsets[2], href, C, F, yref, stream);
+        // Isolate down-projection error from the gate's final FP16 rounding.
+        k::experts_down(refs, S, down, offsets[2], h, C, F, yref, stream);
         CU(cudaStreamSynchronize(stream));
-        expect_true("RDNA3 routed verify hidden rows", host(h, S*F) == host(href, S*F));
+        const auto actual = host(h, S*F), expected = host(href, S*F);
+        auto ordered_half = [](uint16_t bits) { return bits & 0x8000 ? -int(bits & 0x7fff) : int(bits); };
+        bool adjacent = true;
+        for (size_t j = 0; j < actual.size(); ++j) {
+            if ((actual[j] & 0x7fff) >= 0x7c00 || (expected[j] & 0x7fff) >= 0x7c00 ||
+                std::abs(ordered_half(actual[j]) - ordered_half(expected[j])) > 1) {
+                adjacent = false;
+                break;
+            }
+        }
+        expect_true("RDNA3 routed verify hidden rows (1 FP16 ULP)", adjacent);
+        const auto down_reference = host(yref, S*C);
+        expect("RDNA3 routed verify down rows", host(y, S*C), {down_reference.begin(), down_reference.end()},
+               1e-4, 1e-5);
+        k::experts_down(refs, S, down, offsets[2], href, C, F, yref, stream);
         const auto reference = host(yref, S*C);
         std::vector<double> combined(T*C, 0);
         for (int i = 0; i < S; ++i)
             for (int c = 0; c < C; ++c)
                 combined[tokens[i]*C+c] += double(weights_in[i] * scales[picks[i]]) * reference[i*C+c];
-        expect("RDNA3 routed verify down rows", host(y, S*C), {reference.begin(), reference.end()}, 1e-4, 1e-5);
         expect("RDNA3 routed verify combine", host(out, T*C), combined, 1e-4, 1e-5);
         release({refs, rt, gs});
     }
