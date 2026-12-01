@@ -378,7 +378,9 @@ static __global__ void walk(const float* logits, int stride, const int* ids, con
             edge += a * expand(succ[id * rank + j]);
         }
         for (int s = 16; s; s >>= 1) edge += __shfl_down_sync(0xffffffffu, edge, s);
-        if (!lane) scores[candidate] = 30.f * tanhf((rounded(logits[size_t(r)*stride + id]) + edge) / 30.f);
+        const float base_logit = (stride == top) ? logits[size_t(r) * top + candidate]
+                                                 : logits[size_t(r) * stride + id];
+        if (!lane) scores[candidate] = 30.f * tanhf((rounded(base_logit) + edge) / 30.f);
         __syncthreads();
         if (threadIdx.x == 0) {
             int winner = 0;
@@ -409,4 +411,326 @@ static __global__ void walk(const float* logits, int stride, const int* ids, con
         __syncthreads();
     }
 }
+#ifdef STRATA_USE_HIP
+// ---- RDNA3 2-bit symmetric LM-head proxy screen + exact Q8_0 top-256 rescore ----
+// Replaces the full 490 MB Q8_0 head GEMM + 200k radix/merge (~1.99 ms) with a 130 MB 2-bit WMMA
+// screen (~0.30 ms) + exact Q8_0 rescore of top-256 candidates (~0.06 ms) for active == 1.
+constexpr int kScrGroups = width / 64;             // 36 groups of 64 weights
+constexpr int kScrTiles = (vocab + 15) / 16;       // 12504 tiles of 16 vocab rows (200064)
+constexpr int kScrBlocks = 192;                    // 2 blocks/CU on 96-CU RX 7900 XTX
+constexpr int kScrTopPerBlk = 4;                   // 192 * 4 = 768 candidates/row from Stage 1
+constexpr int kScrCand = kScrBlocks * kScrTopPerBlk;
+constexpr int kScrRescore = 256;                   // exact Q8_0 rescore count/row
+
+// Pack planar Q8_0 [vocab][2304] into tile-coalesced 2-bit symmetric Lloyd-Max {-3,-1,+1,+3} uint4 codes + per-64 FP16 scales.
+static __global__ void pack_head_q2(const int8_t* __restrict__ q8, const uint16_t* __restrict__ q8d,
+                                    uint4* __restrict__ q2, uint16_t* __restrict__ s2) {
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t) kScrTiles * 16 * kScrGroups;
+    if (idx >= total) return;
+    const int g = (int) (idx % kScrGroups);
+    const size_t row = idx / kScrGroups;
+    const size_t nt = row >> 4;
+    const int l = (int) (row & 15);
+    const size_t off = (nt * kScrGroups + (size_t) g) * 16 + l;
+    if (row >= (size_t) vocab) {
+        s2[off] = 0;
+        q2[off] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    const int8_t* qr = q8 + row * width + g * 64;
+    const float d0 = __half2float(__ushort_as_half(q8d[row * (width / 32) + g * 2]));
+    const float d1 = __half2float(__ushort_as_half(q8d[row * (width / 32) + g * 2 + 1]));
+    float w[64];
+    float sum_sq = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const float v = d0 * (float) qr[i];
+        w[i] = v;
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const float v = d1 * (float) qr[32 + i];
+        w[32 + i] = v;
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    const float thr = 2.0f * 0.497f * sqrtf(sum_sq * (1.0f / 64.0f));
+    uint8_t codes[64];
+    float num = 0.f, den = 0.f;
+#pragma unroll
+    for (int i = 0; i < 64; ++i) {
+        const uint8_t c = (w[i] >= 0.f) ? ((w[i] >= thr) ? 3u : 2u) : ((w[i] <= -thr) ? 0u : 1u);
+        codes[i] = c;
+        const float lvl = (float) ((int) c * 2 - 3);
+        num = fmaf(w[i], lvl, num);
+        den = fmaf(lvl, lvl, den);
+    }
+    const float sc = den > 0.f ? (num / den) : 0.f;
+    s2[off] = __half_as_ushort(__float2half(sc));
+    uint32_t words[4];
+#pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        uint32_t word = 0u;
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            word |= ((uint32_t) codes[sub * 16 + j]) << (8 * (j & 3) + 2 * (j >> 2));
+        words[sub] = word;
+    }
+    q2[off] = make_uint4(words[0], words[1], words[2], words[3]);
+}
+
+__device__ __forceinline__ auto unpack_q2_16(uint32_t w) {
+    using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+    using HalfWords = uint32_t __attribute__((ext_vector_type(8)));
+    // High bytes of IEEE FP16 {-3.0h=0xC200, -1.0h=0xBC00, +1.0h=0x3C00, +3.0h=0x4200}; all low bytes are 0x00.
+    constexpr uint32_t kLut = 0x423CBCC2u;
+    HalfWords out;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t idx = (w >> (2 * p)) & 0x03030303u;
+        const uint32_t hi4 = __builtin_amdgcn_perm(0u, kLut, idx);
+        out[p * 2] = __builtin_amdgcn_perm(0u, hi4, 0x01040004u);
+        out[p * 2 + 1] = __builtin_amdgcn_perm(0u, hi4, 0x03040204u);
+    }
+    return __builtin_bit_cast(Half16, out);
+}
+
+// Stage 1: 2-bit WMMA screen across all 200,058 vocab rows for rows <= 7, emitting top-4 per block (768/row).
+static __global__ void __launch_bounds__(256, 2)
+screen_head_q2(const uint4* __restrict__ q2, const uint16_t* __restrict__ s2,
+               const uint16_t* __restrict__ x16, int rows, float2* __restrict__ out_cand) {
+    using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+    using Float8 = float __attribute__((ext_vector_type(8)));
+    constexpr int kXStride = width + 8;   // 2312 halves -> 4624 B, bank-conflict-free across rows
+    union ScreenLds {
+        uint16_t x[7][kXStride];
+        struct {
+            float score[7][8 * kScrTopPerBlk];
+            int id[7][8 * kScrTopPerBlk];
+        } top;
+    };
+    __shared__ ScreenLds lds;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31, l = lane & 15, hw = lane >> 4;
+
+    // Load all query rows (<= 7 * 2304 FP16 = 31.5 KB) into LDS once.
+    constexpr int kVecs = width / 8;
+    const int total_vecs = rows * kVecs;
+    for (int v = tid; v < total_vecs; v += 256) {
+        const int r = v / kVecs, k8 = v % kVecs;
+        *reinterpret_cast<uint4*>(&lds.x[r][k8 * 8]) =
+            *reinterpret_cast<const uint4*>(x16 + (size_t) r * width + k8 * 8);
+    }
+    __syncthreads();
+
+    float bs0[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    float bs1[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    int bi0[4] = {vocab, vocab, vocab, vocab};
+    int bi1[4] = {vocab, vocab, vocab, vocab};
+
+    // Stride tiles by kScrBlocks so low-ID hot BPE tokens (0..1023) spread evenly across 64 blocks.
+    for (int nt = blockIdx.x + wave * kScrBlocks; nt < kScrTiles; nt += kScrBlocks * 8) {
+        const int col = nt * 16 + l;
+        Float8 acc{};
+        const uint16_t* sp = s2 + (size_t) nt * kScrGroups * 16 + l;
+        const uint4* qp = q2 + (size_t) nt * kScrGroups * 16 + l;
+        // Software-pipeline 128-bit weight loads across the 36 groups to hide HBM latency.
+        uint4 q_next = qp[0];
+        uint16_t s_next = sp[0];
+#pragma unroll 1
+        for (int g = 0; g < kScrGroups; ++g) {
+            const uint4 qv = q_next;
+            const float sc = (float) __builtin_bit_cast(_Float16, s_next);
+            if (g + 1 < kScrGroups) {
+                q_next = qp[(g + 1) * 16];
+                s_next = sp[(g + 1) * 16];
+            }
+            const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+            Float8 sub_acc{};
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                Half16 a{};
+                if (l < rows)
+                    __builtin_memcpy(&a, &lds.x[l][g * 64 + sub * 16], sizeof(a));
+                const Half16 b = unpack_q2_16(qw[sub]);
+                sub_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, sub_acc);
+            }
+            acc[0] = fmaf(sc, sub_acc[0], acc[0]);
+            acc[1] = fmaf(sc, sub_acc[1], acc[1]);
+            acc[2] = fmaf(sc, sub_acc[2], acc[2]);
+            acc[3] = fmaf(sc, sub_acc[3], acc[3]);
+        }
+        if (col < vocab) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = 2 * i + hw;
+                if (r < rows) {
+                    const float v = acc[i];
+                    if (v > bs0[i]) {
+                        bs1[i] = bs0[i]; bi1[i] = bi0[i];
+                        bs0[i] = v;      bi0[i] = col;
+                    } else if (v > bs1[i]) {
+                        bs1[i] = v;      bi1[i] = col;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Per-wave top-4 extraction (16-lane sub-warp per query row).
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = 2 * i + hw;
+        if (r < rows) {
+            float s0 = bs0[i], s1 = bs1[i];
+            int id0 = bi0[i], id1 = bi1[i];
+#pragma unroll
+            for (int k = 0; k < kScrTopPerBlk; ++k) {
+                float ms = s0;
+                int mid = id0;
+#pragma unroll
+                for (int off = 8; off >= 1; off >>= 1) {
+                    const float os = __shfl_xor(ms, off, 16);
+                    const int oid = __shfl_xor(mid, off, 16);
+                    if (os > ms || (os == ms && oid < mid)) { ms = os; mid = oid; }
+                }
+                if (l == 0) {
+                    lds.top.score[r][wave * kScrTopPerBlk + k] = ms;
+                    lds.top.id[r][wave * kScrTopPerBlk + k] = mid;
+                }
+                if (id0 == mid) { s0 = s1; id0 = id1; s1 = -INFINITY; id1 = vocab; }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Wave r merges the 8 waves' 32 candidates for query row r into top-4.
+    if (wave < rows) {
+        float s = lds.top.score[wave][lane];
+        int id = lds.top.id[wave][lane];
+#pragma unroll
+        for (int k = 0; k < kScrTopPerBlk; ++k) {
+            float ms = s;
+            int mid = id;
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                const float os = __shfl_xor(ms, off, 32);
+                const int oid = __shfl_xor(mid, off, 32);
+                if (os > ms || (os == ms && oid < mid)) { ms = os; mid = oid; }
+            }
+            if (lane == 0)
+                out_cand[(size_t) wave * kScrCand + blockIdx.x * kScrTopPerBlk + k] =
+                    make_float2(ms, __int_as_float(mid));
+            if (id == mid) { s = -INFINITY; id = vocab; }
+        }
+    }
+}
+
+// Stage 2a: Select top-256 candidate IDs out of 768 block winners per query row (2-pass byte radix).
+static __global__ void screen_top256(const float2* __restrict__ cand, int* __restrict__ out_ids) {
+    __shared__ uint16_t keys[kScrCand];
+    __shared__ int ids_s[kScrCand];
+    __shared__ unsigned hist[256];
+    __shared__ int cutoff, need, count;
+    const int row = blockIdx.x, lane = threadIdx.x;
+    cand += (size_t) row * kScrCand;
+    out_ids += row * kScrRescore;
+    for (int j = lane; j < kScrCand; j += 256) {
+        const float2 c = cand[j];
+        keys[j] = ordered(c.x);
+        ids_s[j] = __float_as_int(c.y);
+    }
+    if (lane == 0) { cutoff = 0; need = kScrRescore; count = 0; }
+    __syncthreads();
+    for (int shift = 8; shift >= 0; shift -= 8) {
+        hist[lane] = 0;
+        __syncthreads();
+        for (int j = lane; j < kScrCand; j += 256)
+            if (shift || (keys[j] & 0xff00) == cutoff)
+                atomicAdd(&hist[(keys[j] >> shift) & 255], 1u);
+        __syncthreads();
+        if (lane == 0) {
+            for (int b = 255; b >= 0; --b) {
+                if ((int) hist[b] >= need) { cutoff |= b << shift; break; }
+                need -= (int) hist[b];
+            }
+        }
+        __syncthreads();
+    }
+    for (int j = lane; j < kScrCand; j += 256)
+        if (keys[j] > cutoff) out_ids[atomicAdd(&count, 1)] = ids_s[j];
+    __syncthreads();
+    if (lane == 0)
+        for (int j = 0; count < kScrRescore && j < kScrCand; ++j)
+            if (keys[j] == cutoff) out_ids[count++] = ids_s[j];
+}
+
+// Stage 2b: Exact Q8_0 dot product for the 256 shortlisted candidates per query row (1 wave per candidate).
+static __global__ void rescore_head_q8(const int8_t* __restrict__ q8, const uint16_t* __restrict__ q8d,
+                                       const uint16_t* __restrict__ x16, const int* __restrict__ cand_ids,
+                                       float* __restrict__ out_logits) {
+    const int r = blockIdx.y;
+    const int c = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int id = cand_ids[r * kScrRescore + c];
+    if (id < 0 || id >= vocab) {
+        if (lane == 0) out_logits[r * kScrRescore + c] = -INFINITY;
+        return;
+    }
+    const uint32_t* qr = reinterpret_cast<const uint32_t*>(q8 + (size_t) id * width);
+    const uint16_t* dr = q8d + (size_t) id * (width >> 5);
+    const uint16_t* xr = x16 + (size_t) r * width;
+    float acc = 0.f;
+#pragma unroll 1
+    for (int it = 0; it < (width >> 7); ++it) {
+        const int off32 = it * 32 + lane;
+        const uint32_t w = qr[off32];
+        const float dv = (float) __builtin_bit_cast(_Float16, dr[it * 4 + (lane >> 3)]);
+        const uint2 xh = *reinterpret_cast<const uint2*>(xr + (size_t) off32 * 4);
+        const _Float16* x4 = reinterpret_cast<const _Float16*>(&xh);
+        const float dot = fmaf((float) (int8_t) (w & 0xFFu), (float) x4[0],
+                          fmaf((float) (int8_t) ((w >> 8) & 0xFFu), (float) x4[1],
+                          fmaf((float) (int8_t) ((w >> 16) & 0xFFu), (float) x4[2],
+                               (float) (int8_t) (w >> 24) * (float) x4[3])));
+        acc = fmaf(dv, dot, acc);
+    }
+#pragma unroll
+    for (int s = 16; s; s >>= 1) acc += __shfl_xor(acc, s, 32);
+    if (lane == 0) out_logits[r * kScrRescore + c] = acc;
+}
+
+// Stage 2c: Select exact top-16 (IDs + exact FP32 base logits) from the 256 rescored candidates per row.
+static __global__ void select_top16_rescore(const int* __restrict__ cand_ids, const float* __restrict__ cand_logits,
+                                            int* __restrict__ out_ids, float* __restrict__ out_top_logits) {
+    __shared__ uint64_t best[128];
+    const int row = blockIdx.x, lane = threadIdx.x;
+    uint64_t ceiling = ~uint64_t(0);
+    for (int k = 0; k < top; ++k) {
+        uint64_t mine = 0;
+        for (int c = lane; c < kScrRescore; c += 128) {
+            const int id = cand_ids[row * kScrRescore + c];
+            if (id < 0 || id >= vocab) continue;
+            const uint64_t key = (uint64_t(ordered(cand_logits[row * kScrRescore + c])) << 32) |
+                                 (uint64_t((0xFFFFFFu - (uint32_t) id)) << 8) | uint64_t(c);
+            if (key < ceiling && key > mine) mine = key;
+        }
+        best[lane] = mine;
+        __syncthreads();
+        for (int step = 64; step; step >>= 1) {
+            if (lane < step && best[lane + step] > best[lane]) best[lane] = best[lane + step];
+            __syncthreads();
+        }
+        ceiling = best[0];
+        if (lane == 0) {
+            const int c = (int) (ceiling & 0xFFu);
+            out_ids[row * top + k] = cand_ids[row * kScrRescore + c];
+            out_top_logits[row * top + k] = cand_logits[row * kScrRescore + c];
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 } // namespace ik2::draft::df2

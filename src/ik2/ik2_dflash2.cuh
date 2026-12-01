@@ -113,23 +113,41 @@ void block(Drafter* d, int proposals, int active = 1, const int* slots = nullptr
     gemm_bf(d, f.selector, rank, width, d->hb, rows, d->proj, rank);
     k::to_f16(hidden, rows * width, (uint16_t*)d->x16, d->s);
     if (ev_prof) de.lap(d->s, de.bb);
-    if (d->head_q8) {
 #ifdef STRATA_USE_HIP
-        // Use the same WMMA reduction for the head at every active width.
-        k::rdna3_planar_gemm(d->head_q8, d->head_q8d, vocab, width, (const uint16_t*)d->x16, rows, d->base, vocab, d->s);
-#else
-        k::q8_tile(d->head_q8, d->head_q8d, vocab, width, (const uint16_t*)d->x16, rows, d->base, vocab, d->s);
+    if (d->head_q8 && f.scr_q2 && active == 1 && rows <= kBlock - 1) {
+        screen_head_q2<<<kScrBlocks, 256, 0, d->s>>>(f.scr_q2, f.scr_s2, (const uint16_t*) d->x16, rows, f.scr_cand);
+        screen_top256<<<rows, 256, 0, d->s>>>(f.scr_cand, f.scr_ids);
+        rescore_head_q8<<<dim3(kScrRescore / 4, rows), 128, 0, d->s>>>(d->head_q8, d->head_q8d, (const uint16_t*) d->x16,
+                                                                       f.scr_ids, f.scr_logits);
+        if (ev_prof) de.lap(d->s, de.head);
+        select_top16_rescore<<<rows, 128, 0, d->s>>>(f.scr_ids, f.scr_logits, f.ids, f.top_logits);
+        if (sample)
+            walk<true><<<1, top * 32, 0, d->s>>>(f.top_logits, top, f.ids, d->proj, f.pred, f.succ, proposals,
+                                                 d->toks, f.draws, f.mass, f.conf);
+        else
+            walk<<<1, top * 32, 0, d->s>>>(f.top_logits, top, f.ids, d->proj, f.pred, f.succ, proposals, d->toks,
+                                           nullptr, nullptr, f.conf);
+    } else
 #endif
-    } else gemm_h(d, f.head, vocab, width, d->x16, rows, d->base, vocab);
-    if (ev_prof) de.lap(d->s, de.head);
-    radix_parts<<<dim3(parts, rows), 256, 0, d->s>>>(d->base, vocab, f.parts);
-    merge_parts<<<rows, 128, 0, d->s>>>(d->base, vocab, f.parts, f.ids);
-    if (sample)
-        walk<true><<<active, top * 32, 0, d->s>>>(d->base, vocab, f.ids, d->proj, f.pred, f.succ, proposals,
-                                                  d->toks, f.draws, f.mass, f.conf);
-    else
-        walk<<<active, top * 32, 0, d->s>>>(d->base, vocab, f.ids, d->proj, f.pred, f.succ, proposals, d->toks,
-                                            nullptr, nullptr, f.conf);
+    {
+        if (d->head_q8) {
+#ifdef STRATA_USE_HIP
+            // Use the same WMMA reduction for the head at every active width.
+            k::rdna3_planar_gemm(d->head_q8, d->head_q8d, vocab, width, (const uint16_t*)d->x16, rows, d->base, vocab, d->s);
+#else
+            k::q8_tile(d->head_q8, d->head_q8d, vocab, width, (const uint16_t*)d->x16, rows, d->base, vocab, d->s);
+#endif
+        } else gemm_h(d, f.head, vocab, width, d->x16, rows, d->base, vocab);
+        if (ev_prof) de.lap(d->s, de.head);
+        radix_parts<<<dim3(parts, rows), 256, 0, d->s>>>(d->base, vocab, f.parts);
+        merge_parts<<<rows, 128, 0, d->s>>>(d->base, vocab, f.parts, f.ids);
+        if (sample)
+            walk<true><<<active, top * 32, 0, d->s>>>(d->base, vocab, f.ids, d->proj, f.pred, f.succ, proposals,
+                                                      d->toks, f.draws, f.mass, f.conf);
+        else
+            walk<<<active, top * 32, 0, d->s>>>(d->base, vocab, f.ids, d->proj, f.pred, f.succ, proposals, d->toks,
+                                                nullptr, nullptr, f.conf);
+    }
     if (ev_prof) {
         de.lap(d->s, de.sel);
         if (++de.n % 10 == 0) {

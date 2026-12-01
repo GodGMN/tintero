@@ -61,6 +61,14 @@ struct Drafter {
         Draws *draws, *host_draws;
         DraftMass *mass, *host_mass;
         float *conf = nullptr, *host_conf = nullptr;
+#ifdef STRATA_USE_HIP
+        uint4* scr_q2 = nullptr;         // 2-bit symmetric proxy [kScrTiles][36][16] uint4 (115.2 MB)
+        uint16_t* scr_s2 = nullptr;      // per-64 FP16 scales [kScrTiles][36][16] (14.4 MB)
+        float2* scr_cand = nullptr;      // Stage 1 block winners [7][kScrCand]
+        int* scr_ids = nullptr;          // Stage 2a top-256 IDs [7][kScrRescore]
+        float* scr_logits = nullptr;     // Stage 2b exact Q8_0 logits [7][kScrRescore]
+        float* top_logits = nullptr;     // Stage 2c exact top-16 logits [7][16]
+#endif
         bool sample;
         int *parts, *ids;
         const uint16_t* head = nullptr;
@@ -818,6 +826,25 @@ std::vector<CacheSpan> cache_spans(const Drafter* d) {
 }
 
 size_t bytes(const Drafter* d) { return d->vram; }
-void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) { d->head_q8 = q8, d->head_q8d = q8d; }
+void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
+    d->head_q8 = q8, d->head_q8d = q8d;
+#ifdef STRATA_USE_HIP
+    static const bool use_screen = !getenv("IK2_DF2_SCREEN") || atoi(getenv("IK2_DF2_SCREEN"));
+    if (use_screen && d->flash && q8 && q8d && !d->flash->scr_q2 && d->C == df2::width && d->n_rows >= df2::vocab) {
+        auto& f = *d->flash;
+        const size_t n_q2 = (size_t) df2::kScrTiles * df2::kScrGroups * 16;
+        const size_t n_s2 = (size_t) df2::kScrTiles * df2::kScrGroups * 16;
+        f.scr_q2 = dalloc<uint4>(n_q2);
+        f.scr_s2 = dalloc<uint16_t>(n_s2);
+        f.scr_cand = dalloc<float2>((size_t) (kBlock - 1) * df2::kScrCand);
+        f.scr_ids = dalloc<int>((size_t) (kBlock - 1) * df2::kScrRescore);
+        f.scr_logits = dalloc<float>((size_t) (kBlock - 1) * df2::kScrRescore);
+        f.top_logits = dalloc<float>((size_t) (kBlock - 1) * df2::top);
+        d->vram += n_q2 * sizeof(uint4) + n_s2 * sizeof(uint16_t);
+        const size_t total = (size_t) df2::kScrTiles * 16 * df2::kScrGroups;
+        df2::pack_head_q2<<<(unsigned) ((total + 255) / 256), 256, 0, d->s>>>(q8, q8d, f.scr_q2, f.scr_s2);
+    }
+#endif
+}
 
 }  // namespace ik2::draft
