@@ -51,28 +51,6 @@ void conv_output(Drafter* d, DLayer::Conv weights, int T) {
 }
 
 void block(Drafter* d, int proposals, int active = 1, const int* slots = nullptr, bool sample = false) {
-    static const bool win_prof = std::getenv("IK2_WIN_PROF") && std::atoi(std::getenv("IK2_WIN_PROF"));
-    static const bool draft_graph = !std::getenv("IK2_DRAFT_GRAPH") || std::atoi(std::getenv("IK2_DRAFT_GRAPH"));
-    const bool ev_prof = win_prof && !draft_graph && active == 1;
-    struct DfEv {
-        cudaEvent_t a = nullptr, b = nullptr;
-        double bb = 0, head = 0, sel = 0;
-        int n = 0;
-        void mark(cudaStream_t s) {
-            if (!a) { cudaEventCreate(&a); cudaEventCreate(&b); }
-            cudaEventRecord(a, s);
-        }
-        void lap(cudaStream_t s, double& dst) {
-            cudaEventRecord(b, s);
-            cudaEventSynchronize(b);
-            float ms = 0;
-            cudaEventElapsedTime(&ms, a, b);
-            dst += ms;
-            std::swap(a, b);
-        }
-    };
-    static DfEv de;
-    if (ev_prof) de.mark(d->s);
     auto& f = *d->flash;
     const int T = active * kBlock;
     const int rows = active * proposals;
@@ -112,14 +90,12 @@ void block(Drafter* d, int proposals, int active = 1, const int* slots = nullptr
     k::to_bf16(hidden, rows * width, d->hb, d->s);
     gemm_bf(d, f.selector, rank, width, d->hb, rows, d->proj, rank);
     k::to_f16(hidden, rows * width, (uint16_t*)d->x16, d->s);
-    if (ev_prof) de.lap(d->s, de.bb);
 #ifdef STRATA_USE_HIP
     if (d->head_q8 && f.scr_q2 && active == 1 && rows <= kBlock - 1) {
         screen_head_q2<<<kScrBlocks, 256, 0, d->s>>>(f.scr_q2, f.scr_s2, (const uint16_t*) d->x16, rows, f.scr_cand);
         screen_top256<<<rows, 256, 0, d->s>>>(f.scr_cand, f.scr_ids);
         rescore_head_q8<<<dim3(kScrRescore / 4, rows), 128, 0, d->s>>>(d->head_q8, d->head_q8d, (const uint16_t*) d->x16,
                                                                        f.scr_ids, f.scr_logits);
-        if (ev_prof) de.lap(d->s, de.head);
         select_top16_rescore<<<rows, 128, 0, d->s>>>(f.scr_ids, f.scr_logits, f.ids, f.top_logits);
         if (sample)
             walk<true><<<1, top * 32, 0, d->s>>>(f.top_logits, top, f.ids, d->proj, f.pred, f.succ, proposals,
@@ -138,7 +114,6 @@ void block(Drafter* d, int proposals, int active = 1, const int* slots = nullptr
             k::q8_tile(d->head_q8, d->head_q8d, vocab, width, (const uint16_t*)d->x16, rows, d->base, vocab, d->s);
 #endif
         } else gemm_h(d, f.head, vocab, width, d->x16, rows, d->base, vocab);
-        if (ev_prof) de.lap(d->s, de.head);
         radix_parts<<<dim3(parts, rows), 256, 0, d->s>>>(d->base, vocab, f.parts);
         merge_parts<<<rows, 128, 0, d->s>>>(d->base, vocab, f.parts, f.ids);
         if (sample)
@@ -147,14 +122,6 @@ void block(Drafter* d, int proposals, int active = 1, const int* slots = nullptr
         else
             walk<<<active, top * 32, 0, d->s>>>(d->base, vocab, f.ids, d->proj, f.pred, f.succ, proposals, d->toks,
                                                 nullptr, nullptr, f.conf);
-    }
-    if (ev_prof) {
-        de.lap(d->s, de.sel);
-        if (++de.n % 10 == 0) {
-            const double dn = de.n;
-            std::fprintf(stderr, "[df2-prof proposals=%d n=%d] GPU total=%.2f ms | backbone=%.2f head_gemm=%.2f radix_walk=%.2f\n",
-                         proposals, de.n, (de.bb + de.head + de.sel)/dn, de.bb/dn, de.head/dn, de.sel/dn);
-        }
     }
 }
 } // namespace

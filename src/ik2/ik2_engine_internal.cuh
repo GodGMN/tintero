@@ -946,8 +946,9 @@ struct SampleCfg {   // temp <= 0: greedy
 
 using ik2::draft::sample_from;
 
-// Fast O(1) trigram + 8-gram rolling suffix index (ported from Basalt's SuffixDrafter) for simultaneous
-// context-copy drafting alongside DFlash2. Allocates lazily so unused instances hold zero heap memory.
+// Fast O(1) trigram + 8-gram rolling suffix index (adapted from Basalt's SuffixDrafter,
+// https://github.com/jesdga95/basalt, MIT License) for simultaneous context-copy drafting
+// alongside DFlash2. Allocates lazily so unused instances hold zero heap memory.
 struct SuffixIndex {
     static constexpr int kMinMatch = 3;
     static constexpr int kLongOrder = 8;
@@ -1114,9 +1115,10 @@ struct SuffixIndex {
 
 // Speculative decoding policy:
 //   * Legacy acceptance-rate mode (DSpark / batch serve): expected tokens (1 - a^B)/(1 - a) over measured window time.
-//   * Calibrated confidence-guided DraftPolicy (DFlash2, ported from Basalt): per-draft calibrated confidence bins
-//     choose the optimal verify width B in [2..wmax] per step, with depth-tracking cost scale (scale_ * base_[t])
-//     and simultaneous O(1) context suffix lookup (fast-skipping DFlash2 on strong >=6-token matches).
+//   * Calibrated confidence-guided DraftPolicy (DFlash2, adapted from Basalt's DraftPolicy,
+//     https://github.com/jesdga95/basalt, MIT License): per-draft calibrated confidence bins choose the optimal verify
+//     width B in [2..wmax] per step, with depth-tracking cost scale (scale_ * base_[t]) and simultaneous O(1) context
+//     suffix lookup (fast-skipping DFlash2 on strong >=6-token matches).
 struct SpecCtl {
     static constexpr int kChanceBins = 9;
     static constexpr int kBuckets = 4;
