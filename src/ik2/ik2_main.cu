@@ -198,21 +198,53 @@ struct SlotStorage {
     std::vector<uint8_t*> parked;
     uint8_t* scratch = nullptr;
     static constexpr size_t tile = 4 << 20;
+    bool host_park = false;   // IK2_SLOT_PARK_MIB: the parked caches live in pinned host RAM, not in VRAM
 
     void add(void* ptr, size_t rows, size_t stride, size_t page = 1) {
         regions.push_back({static_cast<uint8_t*>(ptr), (rows + page - 1) / page * page, stride, page});
     }
-    void allocate(int slots) {
+    void allocate(int slots, size_t park_mib = 0) {
         size_t bytes = 0;
         for (const Region& r : regions) bytes += r.rows * r.stride;
-        parked.resize(slots);
-        for (int i = 1; i < slots; ++i) parked[i] = dalloc<uint8_t>(bytes);
-        scratch = dalloc<uint8_t>(tile);
-        std::fprintf(stderr, "conversation slots: %d, %.1f MiB per cache, %.1f MiB for exchanges\n",
-                     slots, bytes / 1048576., tile / 1048576.);
+        parked.assign(slots, nullptr);
+        // VRAM parking needs slots - 1 spare caches: the active slot's live copy already sits in VRAM. Pinned host
+        // parking keeps every slot's cache in host RAM, the active one included, so parked[i] is slot i's rows
+        // throughout and exchange() / preserve() copy the live rows straight out to it and back over PCIe.
+        const size_t host_want = bytes * (size_t) slots;
+        host_park = park_mib > 0 && host_want <= park_mib * size_t{1048576};
+        if (park_mib > 0 && !host_park && slots > 1)
+            die("conversation slot park: " + std::to_string((host_want >> 20) + 1) + " MiB for " + std::to_string(slots) +
+                " pinned host caches, IK2_SLOT_PARK_MIB is " + std::to_string(park_mib));
+        for (int i = host_park ? 0 : 1; i < slots; ++i) {
+            if (host_park) CU(cudaHostAlloc(reinterpret_cast<void**>(&parked[i]), bytes, cudaHostAllocPortable));
+            else parked[i] = dalloc<uint8_t>(bytes);
+        }
+        if (!host_park) scratch = dalloc<uint8_t>(tile);
+        if (host_park)
+            std::fprintf(stderr, "conversation slots: %d, %.1f MiB per cache, %.1f MiB pinned host RAM\n",
+                         slots, bytes / 1048576., bytes * slots / 1048576.);
+        else
+            std::fprintf(stderr, "conversation slots: %d, %.1f MiB per cache, %.1f MiB for exchanges\n",
+                         slots, bytes / 1048576., tile / 1048576.);
     }
     void exchange(int from, int to, size_t outgoing, size_t incoming) {
         uint8_t* stored = parked[to];
+        if (host_park) {
+            // The active slot's live rows go out to its own pinned slab over PCIe and the incoming slot's come back
+            // the same way.  No swap, because every slot owns a slab and parked[i] is slot i's rows throughout (the
+            // VRAM path reaches that same invariant by moving its slots - 1 slabs).
+            uint8_t* saved = parked[from];
+            size_t off = 0;
+            for (const Region& r : regions) {
+                const size_t a = r.bytes(outgoing), b = r.bytes(incoming);
+                if (a) CU(cudaMemcpyAsync(saved + off, r.active, a, cudaMemcpyDeviceToHost, g_s));
+                if (b) CU(cudaMemcpyAsync(r.active, stored + off, b, cudaMemcpyHostToDevice, g_s));
+                if (!incoming && r.rows == 1) CU(cudaMemsetAsync(r.active, 0, r.stride, g_s));
+                off += r.rows * r.stride;
+            }
+            CU(cudaStreamSynchronize(g_s));
+            return;
+        }
         auto copy = [](uint8_t* dst, const uint8_t* src, size_t n) {
             CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToDevice, g_s));
         };
@@ -235,14 +267,17 @@ struct SlotStorage {
     }
     // Fork the active history in place. The victim's backing allocation now holds the original.
     void preserve(int from, int to, size_t length) {
-        uint8_t* dst = parked[to];
+        // The rows go to the fork's new home: on the host path the slab of the slot that gives up the active cache
+        // (from) - it is the one that becomes parked - and on the VRAM path parked[to], which the swap below then
+        // moves onto from's index. (The receiving slot's own slab turns stale; its next park overwrites it.)
+        uint8_t* dst = host_park ? parked[from] : parked[to];
         for (const Region& r : regions) {
             const size_t n = r.bytes(length);
-            if (n) CU(cudaMemcpyAsync(dst, r.active, n, cudaMemcpyDeviceToDevice, g_s));
+            if (n) CU(cudaMemcpyAsync(dst, r.active, n, host_park ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, g_s));
             dst += r.rows * r.stride;
         }
         CU(cudaStreamSynchronize(g_s));
-        std::swap(parked[from], parked[to]);
+        if (!host_park) std::swap(parked[from], parked[to]);   // (host: parked[i] is slot i's slab already)
     }
 };
 
@@ -960,6 +995,18 @@ int main(int argc, char** argv) {
     if (cache_slots < 1 || cache_slots > ctx) die("--cache-slots must be between 1 and the total context size");
     if (cache_slots > 1 && (!serve || n_gpu != 1)) die("multiple cache slots require a single-GPU server");
     ctx /= cache_slots;
+    // IK2_SLOT_PARK_MIB: keep the non-active conversation caches in pinned host RAM instead of VRAM - this port's
+    // --conversation-cache-mib. The card holds one context's KV and convolution state; the others wait in RAM and
+    // come back over PCIe when the engine selects them (a warm restore, not a re-read of the prompt). The per-slot
+    // context stays whole instead of ctx/slots, so N conversations of the full context need one KV in VRAM.
+    // 0: the exchange buffers stay in VRAM, one copy per slot (the behaviour without the variable).
+    size_t slot_park_mib = 0;
+    if (const char* park_env = getenv("IK2_SLOT_PARK_MIB")) {
+        const long park_value = std::atol(park_env);
+        if (park_value > 0) slot_park_mib = (size_t) park_value;
+    }
+    if (slot_park_mib && cache_slots < 2) die("IK2_SLOT_PARK_MIB needs more than one cache slot");
+    const bool slot_park_host = slot_park_mib > 0 && cache_slots > 1 && batch_width == 1;   // (the exchange path)
     std::vector<int> prompt;
     for (const char* p = toks.c_str(); *p;) {
         prompt.push_back(std::atoi(p));
@@ -1219,7 +1266,7 @@ int main(int argc, char** argv) {
             if (!g_kv_managed || c.sliding[l])
                 kv_b += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * kv_row_bytes(c.KV * c.D, c.sliding[l]) * 2;
         }
-        kv_b *= (size_t)cache_slots;
+        kv_b *= (size_t) (slot_park_host ? 1 : cache_slots);   // parked slots keep their KV in host RAM
         size_t fr0 = 0, tot0 = 0;
         CU(cudaMemGetInfo(&fr0, &tot0));
         fr0 = std::min(fr0, vram_limit);
@@ -1871,7 +1918,7 @@ int main(int argc, char** argv) {
         if (drafter)
             for (const auto& span : ik2::draft::cache_spans(drafter))
                 slot_storage.add(span.ptr, span.rows, span.row_bytes);
-        slot_storage.allocate(cache_slots);
+        slot_storage.allocate(cache_slots, slot_park_host ? slot_park_mib : 0);
     }
     // the work buffers and the expert cache, a set a GPU
     for (int d = 0; d < n_gpu; ++d) {
@@ -2527,8 +2574,9 @@ int main(int argc, char** argv) {
         // 0 0 <reused>" out; "STOP" mid-request ends it at the next token (or between the prompt's passes), "QUIT"
         // ends the engine.  The tokens a request ends at: --eos, else the GGUF's eos and <|endoftext|>.
         if (serve_maya) {
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d\n",
-                        kv_format_name(), ctx, n_gpu, cache_slots, g_abl_r.empty() ? 0 : 1);
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d slot_park_mib=%zu\n",
+                        kv_format_name(), ctx, n_gpu, cache_slots, g_abl_r.empty() ? 0 : 1,
+                        slot_storage.host_park ? slot_park_mib : 0);
             std::printf("READY %d stop\n", ctx);
         } else {
             std::printf("@READY ctx %d\n", ctx);
