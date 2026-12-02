@@ -370,6 +370,13 @@ void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStrea
 void route_gather(const int* top, const float* w, const uint8_t* const* tab, const float* sg_t, const float* su_t,
                   const float* sd_t, int S, int K, const uint8_t** blob, int* tok, int* inv, float* sg, float* su,
                   float* wt, cudaStream_t s, bool group_128_experts = false);
+#ifdef STRATA_USE_HIP
+bool rdna3_indexed_experts_fit(int gate, int up, int down, int C, int F, int E, int S);
+void rdna3_indexed_experts(const int* top, const float* w, const uint8_t* const* tab, const float* sg_t,
+                           const float* su_t, const float* sd_t, int S, int K, const uint8_t** blob, int* tok,
+                           int* inv, float* sg, float* su, float* wt, int* groups, int type, size_t up, size_t down,
+                           const float* x, uint16_t* h, float* y, float gcap, float ucap, cudaStream_t s);
+#endif
 /// One token's route() and route_gather() in one launch (the same values to the bit): top, w [K] and the K slots'
 /// tables.
 void route_token(const float* logits, const float* bias, int E, int K, float scale, const uint8_t* const* tab,
