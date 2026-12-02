@@ -195,45 +195,77 @@ struct SlotStorage {
         }
     };
     std::vector<Region> regions;
-    std::vector<uint8_t*> parked;
+    std::vector<uint8_t*> parked;   // host_park: slot i's pinned slab, locked when that slot is first parked
+    std::vector<uint8_t> valid;     // host_park: parked[i] holds slot i's rows (0: nothing kept for that slot)
     uint8_t* scratch = nullptr;
     static constexpr size_t tile = 4 << 20;
     bool host_park = false;   // IK2_SLOT_PARK_MIB: the parked caches live in pinned host RAM, not in VRAM
+    size_t per_cache = 0;     // bytes one slot's cache takes
+    size_t budget = 0;        // pinned host bytes we may lock
+    size_t pinned = 0;        // locked so far
+    bool said_full = false;
 
     void add(void* ptr, size_t rows, size_t stride, size_t page = 1) {
         regions.push_back({static_cast<uint8_t*>(ptr), (rows + page - 1) / page * page, stride, page});
     }
+    // A slot's pinned slab, locked the first time that slot is parked.  This has to be lazy: a 262,144-token
+    // cache is 4.5 GiB, so the 32 slots a server wants for its conversations are 142 GiB - more than a machine
+    // with two of these instances has.  nullptr = this slot's cache does not fit what IK2_SLOT_PARK_MIB allows:
+    // it is dropped, and that conversation starts over when the engine selects it again.
+    uint8_t* slab(int slot) {
+        if (parked[slot]) return parked[slot];
+        if (pinned + per_cache > budget) {
+            if (!said_full) {
+                said_full = true;
+                std::fprintf(stderr,
+                             "conversation slots: IK2_SLOT_PARK_MIB reached (%.1f of %zu MiB pinned): the caches that "
+                             "do not fit are dropped and their conversations start over when selected again\n",
+                             pinned / 1048576., budget >> 20);
+            }
+            return nullptr;
+        }
+        CU(cudaHostAlloc(reinterpret_cast<void**>(&parked[slot]), per_cache, cudaHostAllocPortable));
+        pinned += per_cache;
+        return parked[slot];
+    }
+    bool kept(int slot) const { return !host_park || valid[slot] != 0; }
+
     void allocate(int slots, size_t park_mib = 0) {
         size_t bytes = 0;
         for (const Region& r : regions) bytes += r.rows * r.stride;
+        per_cache = bytes;
+        budget = park_mib * size_t{1048576};
         parked.assign(slots, nullptr);
+        valid.assign(slots, 0);
         // VRAM parking needs slots - 1 spare caches: the active slot's live copy already sits in VRAM. Pinned host
-        // parking keeps every slot's cache in host RAM, the active one included, so parked[i] is slot i's rows
-        // throughout and exchange() / preserve() copy the live rows straight out to it and back over PCIe.
-        const size_t host_want = bytes * (size_t) slots;
-        host_park = park_mib > 0 && host_want <= park_mib * size_t{1048576};
+        // parking keeps every slot's cache in host RAM, the active one included (its slab is where exchange() and
+        // preserve() stage the live rows), locked as the slots are used.
+        host_park = park_mib > 0 && budget >= bytes;
         if (park_mib > 0 && !host_park && slots > 1)
-            die("conversation slot park: " + std::to_string((host_want >> 20) + 1) + " MiB for " + std::to_string(slots) +
-                " pinned host caches, IK2_SLOT_PARK_MIB is " + std::to_string(park_mib));
-        for (int i = host_park ? 0 : 1; i < slots; ++i) {
-            if (host_park) CU(cudaHostAlloc(reinterpret_cast<void**>(&parked[i]), bytes, cudaHostAllocPortable));
-            else parked[i] = dalloc<uint8_t>(bytes);
-        }
-        if (!host_park) scratch = dalloc<uint8_t>(tile);
-        if (host_park)
-            std::fprintf(stderr, "conversation slots: %d, %.1f MiB per cache, %.1f MiB pinned host RAM\n",
-                         slots, bytes / 1048576., bytes * slots / 1048576.);
-        else
+            die("conversation slot park: one cache is " + std::to_string((bytes >> 20) + 1) +
+                " MiB, IK2_SLOT_PARK_MIB is " + std::to_string(park_mib));
+        if (host_park) {
+            slab(0);
+            std::fprintf(stderr,
+                         "conversation slots: %d, %.1f MiB per cache, up to %.1f GiB pinned host RAM (locked as "
+                         "slots are parked)\n",
+                         slots, bytes / 1048576., budget / 1073741824.);
+        } else {
+            for (int i = 1; i < slots; ++i) parked[i] = dalloc<uint8_t>(bytes);
+            scratch = dalloc<uint8_t>(tile);
             std::fprintf(stderr, "conversation slots: %d, %.1f MiB per cache, %.1f MiB for exchanges\n",
                          slots, bytes / 1048576., tile / 1048576.);
+        }
     }
     void exchange(int from, int to, size_t outgoing, size_t incoming) {
-        uint8_t* stored = parked[to];
         if (host_park) {
             // The active slot's live rows go out to its own pinned slab over PCIe and the incoming slot's come back
-            // the same way.  No swap, because every slot owns a slab and parked[i] is slot i's rows throughout (the
-            // VRAM path reaches that same invariant by moving its slots - 1 slabs).
-            uint8_t* saved = parked[from];
+            // the same way.  No swap: parked[i] is slot i's rows throughout (the VRAM path reaches that invariant by
+            // moving its slots - 1 slabs).
+            uint8_t* stored = parked[to];
+            if (!valid[to]) incoming = 0;      // (dropped for want of budget: nothing to bring back)
+            uint8_t* saved = slab(from);
+            if (!saved) outgoing = 0;          // (no room to keep this one: its conversation starts over)
             size_t off = 0;
             for (const Region& r : regions) {
                 const size_t a = r.bytes(outgoing), b = r.bytes(incoming);
@@ -243,8 +275,10 @@ struct SlotStorage {
                 off += r.rows * r.stride;
             }
             CU(cudaStreamSynchronize(g_s));
+            valid[from] = saved ? 1 : 0;
             return;
         }
+        uint8_t* stored = parked[to];
         auto copy = [](uint8_t* dst, const uint8_t* src, size_t n) {
             CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToDevice, g_s));
         };
@@ -270,14 +304,19 @@ struct SlotStorage {
         // The rows go to the fork's new home: on the host path the slab of the slot that gives up the active cache
         // (from) - it is the one that becomes parked - and on the VRAM path parked[to], which the swap below then
         // moves onto from's index. (The receiving slot's own slab turns stale; its next park overwrites it.)
-        uint8_t* dst = host_park ? parked[from] : parked[to];
+        uint8_t* dst = host_park ? slab(from) : parked[to];
+        if (!dst) {
+            valid[from] = 0;
+            return;
+        }
         for (const Region& r : regions) {
             const size_t n = r.bytes(length);
             if (n) CU(cudaMemcpyAsync(dst, r.active, n, host_park ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, g_s));
             dst += r.rows * r.stride;
         }
         CU(cudaStreamSynchronize(g_s));
-        if (!host_park) std::swap(parked[from], parked[to]);   // (host: parked[i] is slot i's slab already)
+        if (host_park) valid[from] = 1;
+        else std::swap(parked[from], parked[to]);
     }
 };
 
@@ -2713,6 +2752,17 @@ int main(int argc, char** argv) {
                 }
             }
             if (selected != active_slot) {
+                if (!slot_storage.kept(selected)) {
+                    // The pinned budget ran out, so nothing was kept for this slot: start it over instead of
+                    // feeding the engine rows that are not there.
+                    auto& gone = conversations[selected];
+                    gone.hist.clear();
+                    gone.hist_sig.clear();
+                    gone.last.clear();
+                    for (auto& sn : gone.snaps) sn.pos = -1;
+                    L = 0;
+                    restore = -1;
+                }
                 slot_storage.exchange(active_slot, selected, conversations[active_slot].hist.size(),
                                       conversations[selected].hist.size());
                 active_slot = selected;
