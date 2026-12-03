@@ -1177,7 +1177,9 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
 
         if (use_conf) {
             used_B = ctl->choose_window(conf, draft_n, bmax, /*prefix_stop=*/sample);
-            if (suf_k > 0) {
+            // Under stochastic sampling, conf[1..used_B-2] depends on the sampled draft tokens dr[0..used_B-3];
+            // switching the proposal to dr_suf post-draft would condition position 0 on dr[0..] and bias p(x).
+            if (!sample && suf_k > 0) {
                 const double df_rate = ctl->drafter_tokens(conf, used_B) / ctl->cost(used_B);
                 double suf_rate = 0.0;
                 const int suf_B = ctl->choose_lookup_width(suf_k, suf_match, bmax, /*skip_draft=*/false, suf_rate);

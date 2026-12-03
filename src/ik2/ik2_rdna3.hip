@@ -1215,7 +1215,7 @@ void rdna3_planar_gemm(const int8_t* weights, const uint16_t* scales, int N, int
 void q8_tile(const int8_t* q, const uint16_t* scales, int N, int K, const uint16_t* input, int T,
              float* output, int ld, cudaStream_t stream) {
     static const bool use_mv = !getenv("IK2_Q8_TILE_MV") || atoi(getenv("IK2_Q8_TILE_MV"));
-    static const bool use_fdot2 = !getenv("IK2_Q8_FDOT2") || atoi(getenv("IK2_Q8_FDOT2"));
+    static const bool use_fdot2 = getenv("IK2_Q8_FDOT2") && atoi(getenv("IK2_Q8_FDOT2"));
     if (use_mv && use_fdot2 && T >= 1 && T <= 8 && K % 256 == 0 && ((uintptr_t)q & 7) == 0 && ((uintptr_t)input & 15) == 0) {
         const unsigned blocks = (unsigned)((N + 3) / 4);
         switch (T) {
@@ -1268,7 +1268,7 @@ void rdna3_bf16_gemm(const uint16_t* W, int N, int K, const uint16_t* X, int T, 
 
 void rdna3_q8_tile_qkv_sep(const int8_t* q, const uint16_t* scales, int N, int K, int HD, int KD, const uint16_t* xq,
                            const uint16_t* xk, const uint16_t* xv, int T, float* y, int ldy, cudaStream_t stream) {
-    static const bool use_fdot2 = !getenv("IK2_Q8_FDOT2") || atoi(getenv("IK2_Q8_FDOT2"));
+    static const bool use_fdot2 = getenv("IK2_Q8_FDOT2") && atoi(getenv("IK2_Q8_FDOT2"));
     const unsigned blocks = (unsigned)((N + 3) / 4);
     if (use_fdot2 && K % 256 == 0 && ((uintptr_t)q & 7) == 0 &&
         ((uintptr_t)xq & 15) == 0 && ((uintptr_t)xk & 15) == 0 && ((uintptr_t)xv & 15) == 0) {
