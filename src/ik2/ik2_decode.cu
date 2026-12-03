@@ -280,24 +280,38 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
             }
         }
 #endif
+        // An adapter's k/v delta goes through the short conv (the conv is part of the projection), so a
+        // layer that adapts them cannot use the product's fused conv epilogue: the convs run apart.
+        const bool lora_kv = Ly.lora.k.rank || Ly.lora.v.rank;
         if (Ly.sliding) {
             const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
             q_p = W.qkv, k_p = q_p + HD, v_p = k_p + KD, r_p = v_p + KD, gate_p = r_p + HR;
+            const k::MvConv kc{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv};
+            const k::MvConv vc{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv};
             if (m.q8) {
                 const k::MvAlt key = sep ? k::MvAlt{W.xk, HD, KD} : k::MvAlt{};
                 const k::MvAlt value = sep ? k::MvAlt{W.xv, HD + KD, KD} : k::MvAlt{};
-                k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, W.xq, W.qkv,
-                               {HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv},
-                               {HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv}, g_s, key, value, side);
+                k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, W.xq, W.qkv, lora_kv ? k::MvConv{} : kc,
+                               lora_kv ? k::MvConv{} : vc, g_s, key, value, side);
             } else if (!sep) {
-                mv1c(m, W.xq, W.qkv, {HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv},
-                     {HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv});
+                if (lora_kv) mv1(m, W.xq, W.qkv);
+                else mv1c(m, W.xq, W.qkv, kc, vc);
             } else {
                 mv1(mat_rows(m, 0, HD), W.xq, W.qkv);
-                mv1c(mat_rows(m, HD, KD), W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv});
-                mv1c(mat_rows(m, HD + KD, KD), W.xv, v_p,
-                     k::MvConv{0, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv});
+                if (lora_kv) mv1(mat_rows(m, HD, KD), W.xk, k_p);
+                else mv1c(mat_rows(m, HD, KD), W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv});
+                if (lora_kv) mv1(mat_rows(m, HD + KD, KD), W.xv, v_p);
+                else mv1c(mat_rows(m, HD + KD, KD), W.xv, v_p,
+                          k::MvConv{0, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv});
                 mv1(mat_rows(m, HD + 2 * KD, m.N - HD - 2 * KD), W.xq, W.qkv + HD + 2 * KD);
+            }
+            // the deltas, where each projection has written its own output (a sliding layer's q, k and v
+            // all read the one attention norm), and the k/v convs after theirs
+            add_lora_deltas({{&Ly.lora.q, W.xq, q_p, m.N}, {&Ly.lora.gate, W.xq, gate_p, m.N},
+                             {&Ly.lora.k, W.xq, k_p, KD}, {&Ly.lora.v, W.xq, v_p, KD}}, 1, W.attn_lora_tmp);
+            if (lora_kv) {
+                k::conv4(k_p, Ly.h_k, Ly.sc_k, nullptr, 0, 1, KD, W.kconv, g_s);
+                k::conv4(v_p, Ly.h_v, Ly.sc_v, nullptr, 0, 1, KD, W.vconv, g_s);
             }
         } else {
             const Mat& m = Ly.wqrg;     // q | r | gate
@@ -310,8 +324,17 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
                 k::mv_f16(Ly.sc_k_dyn16, c.KV * 4, C, W.xk, kd_p, g_s);
                 k::mv_f16(Ly.sc_v_dyn16, c.KV * 4, C, W.xv, vd_p, g_s);
             }
-            mv1c(Ly.wk, W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv});
-            mv1c(Ly.wv, W.xv, v_p, k::MvConv{0, KD, Ly.h_v, Ly.sc_v, vd_p, c.KV, nullptr, W.vconv});
+            // k and v: the short conv is inside mv1c, so an adapted projection is taken apart into the
+            // product, its delta (with q's and gate's, one launch) and then the conv (prefill's order)
+            const bool lora_k = Ly.lora.k.rank, lora_v = Ly.lora.v.rank;
+            if (lora_k) mv1(Ly.wk, W.xk, k_p);
+            else mv1c(Ly.wk, W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv});
+            if (lora_v) mv1(Ly.wv, W.xv, v_p);
+            else mv1c(Ly.wv, W.xv, v_p, k::MvConv{0, KD, Ly.h_v, Ly.sc_v, vd_p, c.KV, nullptr, W.vconv});
+            add_lora_deltas({{&Ly.lora.q, W.xq, q_p, m.N}, {&Ly.lora.gate, W.xq, gate_p, m.N},
+                             {&Ly.lora.k, W.xk, k_p, KD}, {&Ly.lora.v, W.xv, v_p, KD}}, 1, W.attn_lora_tmp);
+            if (lora_k) k::conv4(k_p, Ly.h_k, Ly.sc_k, kd_p, c.KV, 1, KD, W.kconv, g_s);
+            if (lora_v) k::conv4(v_p, Ly.h_v, Ly.sc_v, vd_p, c.KV, 1, KD, W.vconv, g_s);
         }
         // the clips, the token's K and V into the cache at its position, the attention
         decode_attention(c, Ly, attention_bucket, q_p, r_p, gate_p, W.kconv, W.vconv, W.pos,
@@ -320,9 +343,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
         // stream joins the blocks and starts again)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, Cb, cudaMemcpyDeviceToDevice, g_s));
-        if (Ly.attn_lora.rank) {
+        if (Ly.lora.o.rank) {
             mv1(Ly.wo, W.o, W.tmp);
-            add_attention_lora(Ly, W.o, 1, W.attn_lora_tmp, W.tmp);
+            add_lora_deltas({{&Ly.lora.o, W.o, W.tmp, C}}, 1, W.attn_lora_tmp);
             k::conv4_res(W.tmp, Ly.h_attn, Ly.sc_attn, nullptr, 0, 1, C, first ? nullptr : W.h, W.r, g_s);
         } else {
             mv1c(Ly.wo, W.o, W.tmp, k::MvConv{0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first ? nullptr : W.h, W.r});
@@ -353,19 +376,25 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
         }
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + c.K);
+        // An expert adapter's delta goes between the gate|up sums and their activation: the pre-activation
+        // kernel, then the SwiGLU, so the fused limb and tensor-core decodes are not taken with an adapter.
+        const bool lora_moe = Ly.lora.experts();
         static const int limb = getenv("IK2_EXPERT_LIMB") ? atoi(getenv("IK2_EXPERT_LIMB")) : 0;
         const bool iq4_gate = Ly.ty[0] == k::kIQ4_NL && Ly.ty[1] == k::kIQ4_NL;
         const bool q8_gate = Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0;
         const bool fast_gate =
+            !lora_moe &&
             C % 64 == 0 && (((limb & 1) && Ly.ty[0] == k::kNVFP4 && Ly.ty[1] == k::kNVFP4) || ((limb & 4) && q8_gate) || ((limb & 16) && iq4_gate));
         const bool fast_down =
+            !lora_moe &&
             c.F % 64 == 0 && (((limb & 2) && Ly.ty[2] == k::kNVFP4) || ((limb & 8) && Ly.ty[2] == k::kQ8_0) || ((limb & 32) && Ly.ty[2] == k::kIQ4_NL));
 #ifdef STRATA_USE_HIP
         static const bool exp_mma = getenv("IK2_EXPERT_MMA") && atoi(getenv("IK2_EXPERT_MMA"));
 #else
         static const bool exp_mma = !getenv("IK2_EXPERT_MMA") || atoi(getenv("IK2_EXPERT_MMA"));
 #endif
-        const bool exp_tc = exp_mma && !fast_gate && !fast_down && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+        const bool exp_tc = exp_mma && !fast_gate && !fast_down && !lora_moe &&
+                            k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
         k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
         k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1],
                        Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
@@ -380,7 +409,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
         }
 
 #ifdef IK2_HOST_AVX2
-        if ((tier_active || host_plan.forced) && !host_plan.active.empty() && host_plan.active[l]) {
+        if (!lora_moe && (tier_active || host_plan.forced) && !host_plan.active.empty() && host_plan.active[l]) {
             auto& buf = host_plan.buffers;
             auto* layer = host_plan.packed[l].get();
             // Keep routing and the nonlinear activation on the GPU. Only the
@@ -408,7 +437,12 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
             if (fast_gate)
                 k::expert_limb_mv(true, W.blob, Ly.eb[0], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su, c.gate_cap,
                                   c.up_cap, W.gu32, g_s, Ly.ty[0], true);
-            else
+            else if (lora_moe) {
+                // the pre-activation sums (the RDNA3 token kernel keeps them), the adapter's delta, the activation
+                k::experts_gate_up_raw(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.lora_gu, g_s);
+                add_expert_lora(Ly, false, W.xq, W.tok, rtop, 0, c.K, nullptr, 0, 2 * c.F, W.lora_gu, 2 * c.F);
+                k::swiglu_cap_f32(W.lora_gu, c.K, c.F, W.sg, W.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            } else
                 k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
                                           c.gate_cap, c.up_cap, W.h16, g_s);
             if (fast_down && C % 2 == 0)
@@ -416,6 +450,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
                                   c.gate_cap, c.up_cap, W.gu32, g_s, Ly.ty[2], false);
             else
                 k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+            add_expert_lora_h16(Ly, true, W.h16, nullptr, rtop, 0, c.K, nullptr, 0, C, W.y32, C);
             }
         }
         k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, W.h, g_s);
@@ -616,8 +651,8 @@ void sequence_attention(Model& M, Work& W, int vis, bool sep, const SequenceRows
     } else product(m, W.xq, W.x16, W.qkv, N);
     float* kd = nullptr;
     float* vd = nullptr;
-    const float* keys = W.qkv + HD;
-    const float* values = W.qkv + HD + KD;
+    float* keys = W.qkv + HD;
+    float* values = W.qkv + HD + KD;
     int ld = N;
     if (!ly.sliding) {
         const int D = c.KV * 4;
@@ -631,6 +666,12 @@ void sequence_attention(Model& M, Work& W, int vis, bool sep, const SequenceRows
         values = W.vv;
         ld = KD;
     }
+    // the adapter's deltas, before the short convs that read k and v (a sliding layer's q, k and v all
+    // read the one attention norm; the global ones each their own)
+    add_lora_deltas({{&ly.lora.q, W.xq, W.qkv, N},
+                     {&ly.lora.gate, W.xq, W.qkv + HD + (ly.sliding ? 2 * KD : 0) + c.H * c.d_rel, N},
+                     {&ly.lora.k, ly.sliding ? W.xq : W.xk, keys, ld},
+                     {&ly.lora.v, ly.sliding ? W.xq : W.xv, values, ld}}, T, W.attn_lora_tmp);
     sequence_conv(rows, keys, ld, {0, KD, ly.h_k, ly.sc_k, kd, c.KV, nullptr, W.kconv}, M.V[vis], 0);
     sequence_conv(rows, values, ld, {0, KD, ly.h_v, ly.sc_v, vd, c.KV, nullptr, W.vconv}, M.V[vis], 1);
     k::mv_f16_rows(ly.sink16, c.H, C, W.xq, C, T, W.sink, c.H, g_s);
@@ -781,6 +822,11 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                 }
                 q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + HR;
                 q_ld = r_ld = gate_ld = N;
+                // the adapter's deltas, before the short convs that read k and v (a sliding layer's q, k
+                // and v all read the one attention norm)
+                add_lora_deltas({{&Ly.lora.q, W.xq, q_p, q_ld}, {&Ly.lora.gate, W.xq, gate_p, gate_ld},
+                                 {&Ly.lora.k, W.xq, W.qkv + HD, N}, {&Ly.lora.v, W.xq, W.qkv + HD + KD, N}}, T,
+                                W.attn_lora_tmp);
                 k::conv_block(W.qkv + HD, N, Ly.h_k, Ly.sc_k, nullptr, 0, 0, T, KD, nullptr, 0, W.kconv, KD, Ly.rec_old[0],
                               Ly.rec_x[0], g_s);
                 k::conv_block(W.qkv + HD + KD, N, Ly.h_v, Ly.sc_v, nullptr, 0, 0, T, KD, nullptr, 0, W.vconv, KD,
@@ -797,6 +843,9 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                 k::mv_f16_rows(Ly.sc_v_dyn16, DL, C, W.xv, C, T, vd, DL, g_s);
                 tile_rows(Ly.wk, 0, KD, W.xk16, T, W.kk, KD);
                 tile_rows(Ly.wv, 0, KD, W.xv16, T, W.vv, KD);
+                // the adapter's deltas, before the short convs that read k and v
+                add_lora_deltas({{&Ly.lora.q, W.xq, q_p, q_ld}, {&Ly.lora.gate, W.xq, gate_p, gate_ld},
+                                 {&Ly.lora.k, W.xk, W.kk, KD}, {&Ly.lora.v, W.xv, W.vv, KD}}, T, W.attn_lora_tmp);
                 k::conv_block(W.kk, KD, Ly.h_k, Ly.sc_k, kd, DL, c.KV, T, KD, nullptr, 0, W.kconv, KD, Ly.rec_old[0],
                               Ly.rec_x[0], g_s);
                 k::conv_block(W.vv, KD, Ly.h_v, Ly.sc_v, vd, DL, c.KV, T, KD, nullptr, 0, W.vconv, KD, Ly.rec_old[1],
@@ -832,7 +881,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             tile_rows(Ly.wo, 0, C, W.x16, T, W.tmp, C);
         } else if (rows) sequence_product(Ly.wo, W.o, T, W.tmp, C);
         else tile_rows(Ly.wo, 0, C, W.x16, T, W.tmp, C);
-        if (Ly.attn_lora.rank) add_attention_lora(Ly, W.o, T, W.attn_lora_tmp, W.tmp);
+        if (Ly.lora.o.rank) add_lora_deltas({{&Ly.lora.o, W.o, W.tmp, C}}, T, W.attn_lora_tmp);
         if (rows) sequence_conv(*rows, W.tmp, C,
                                     {0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first ? nullptr : W.h, W.r}, M.V[vis], 2);
         else k::conv_block(W.tmp, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, 0, T, C, first ? nullptr : W.h, C, W.r, C,
@@ -870,11 +919,12 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
         }
         if (g_pop_device) k::count_routes(rtop, S, device_counts(l), g_s);
 #ifdef STRATA_USE_HIP
-        if (rows && rows->window && k::rdna3_indexed_experts_fit(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F, c.E, S)) {
+        if (!Ly.lora.experts() && rows && rows->window &&
+            k::rdna3_indexed_experts_fit(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F, c.E, S)) {
             k::rdna3_indexed_experts(rtop, rw, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], S, c.K,
                                      buf.blob, buf.tok, buf.inv, buf.sg, buf.su, buf.wt, W.gidx, Ly.ty[0], Ly.eb[0],
                                      Ly.eb[0] + Ly.eb[1], W.xq, W.h16, W.y32, c.gate_cap, c.up_cap, g_s);
-        } else if (!rows && buf.n && buf.row && S <= 64) {
+        } else if (!Ly.lora.experts() && !rows && buf.n && buf.row && S <= 64) {
             k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
                            buf.tok, buf.row, buf.sg, buf.su, buf.wt, buf.inv, g_s);
             const bool rdna_gu = Ly.ty[0] == Ly.ty[1] &&
@@ -957,11 +1007,26 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             }
 #endif
         } else {
+            // the flat route: a pick a row, so a decode window (a batched slot, a draft verify block) applies
+            // both expert groups' deltas.  Say it once, so a window can never look attention-only in a log.
+            if (Ly.lora.experts()) {
+                static bool said = false;
+                if (!said) said = true, std::fprintf(stderr, "expert adapter: block window (%d picks) on the flat"
+                                                              " expert route\n", S);
+            }
             k::route_gather(rtop, rw, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], S, c.K,
                             buf.blob, buf.tok, buf.inv, buf.sg, buf.su, buf.wt, g_s, rows && c.E == 128);
-            k::experts_gate_up_swiglu(buf.blob, buf.tok, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq,
-                                      C, c.F, buf.sg, buf.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            if (Ly.lora.experts()) {
+                // the adapter's delta between the gate|up sums and their activation, and after the down sum
+                k::experts_gate_up_raw(buf.blob, buf.tok, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.lora_gu, g_s);
+                add_expert_lora(Ly, false, W.xq, buf.tok, rtop, 0, S, nullptr, 0, 2 * c.F, W.lora_gu, 2 * c.F);
+                k::swiglu_cap_f32(W.lora_gu, S, c.F, buf.sg, buf.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            } else {
+                k::experts_gate_up_swiglu(buf.blob, buf.tok, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq,
+                                          C, c.F, buf.sg, buf.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            }
             k::experts_down(buf.blob, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+            add_expert_lora_h16(Ly, true, W.h16, nullptr, rtop, 0, S, nullptr, 0, C, W.y32, C);
         }
         k::moe_combine_f32(W.y32, buf.inv, buf.wt, T, c.K, C, W.tmp, false, g_s);
         if (rows) sequence_conv(*rows, W.tmp, C,

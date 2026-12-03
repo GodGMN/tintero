@@ -251,6 +251,145 @@ __global__ void swiglu_cap_f32_kernel(const float* gu, int n, int F, const float
     h[i] = f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
 }
 
+// An expert adapter's delta: out[row][0:out_dim] += scale * B_e (A_e x[tok[row]]), e = eid[row] (eid null: e0),
+// at the output row orow[row] (null: row).  A_e is the expert's RANK rows of `in` inputs, B_e its `out_dim`
+// rows of RANK products (from row b0), both row-major and a_ld / b_ld floats apart in the GGUF's
+// expert-major arrays.  llama.cpp's build_lora_mm_id: added to the pre-activation gate|up sums (out_dim = 2 F)
+// and the pre-combine down output (out_dim = C), unscaled - the combine applies the route weight.
+// A block a row: the expert's two slabs are a random gather of a few hundred KiB, so the loads of a rank's dot
+// go out four at a time and the rank itself is a constant (RANK <= 8: its vector stays in registers).
+template <bool HalfX, bool HalfAB, int RANK>
+__global__ void lora_expert_rows_kernel(const void* __restrict__ x, const int* __restrict__ tok,
+                                        const int* __restrict__ eid, int e0, int rows, const int* __restrict__ orow,
+                                        const float* __restrict__ a, int a_ld, const float* __restrict__ b,
+                                        int b_ld, int b0, int in, int out_dim, float scale,
+                                        float* __restrict__ addto, int out_ld) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int t = threadIdx.x, nt = blockDim.x, lane = t & 31, warp = t >> 5, nwarp = nt >> 5;
+    const size_t xr = (size_t) (tok ? tok[r] : r) * in;
+    const float* xs = (const float*) x + xr;
+    const uint16_t* hs = (const uint16_t*) x + xr;
+    const float* ar = a + (size_t) (eid ? eid[r] : e0) * a_ld;
+    const uint16_t* ar16 = reinterpret_cast<const uint16_t*>(a) + (size_t) (eid ? eid[r] : e0) * a_ld;
+    __shared__ float red[RANK][32];
+    for (int k = 0; k < RANK; ++k) {   // low[k] = A_e[k] . x[r]
+        const float* ak = ar + (size_t) k * in;
+        const uint16_t* ak16 = ar16 + (size_t) k * in;
+        // (HalfAB: the adapter's slab is the trained F16 export, half the bytes and the whole VRAM saving)
+        auto aval = [&](int j) { return HalfAB ? h2f(ak16[j]) : ak[j]; };
+        auto xval = [&](int j) { return HalfX ? h2f(hs[j]) : xs[j]; };
+        float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+        int j = t;
+        for (; j + 3 * nt < in; j += 4 * nt) {
+            v0 += aval(j) * xval(j);
+            v1 += aval(j + nt) * xval(j + nt);
+            v2 += aval(j + 2 * nt) * xval(j + 2 * nt);
+            v3 += aval(j + 3 * nt) * xval(j + 3 * nt);
+        }
+        for (; j < in; j += nt) v0 += aval(j) * xval(j);
+        const float v = wsum(v0 + v1 + v2 + v3);   // (all lanes: a shuffle reduction)
+        if (lane == 0) red[k][warp] = v;
+    }
+    __syncthreads();
+    float low[RANK];
+#pragma unroll
+    for (int k = 0; k < RANK; ++k) {
+        float v = red[k][0];
+        for (int w = 1; w < nwarp; ++w) v += red[k][w];
+        low[k] = v;
+    }
+    const float* br = b + (size_t) (eid ? eid[r] : e0) * b_ld + (size_t) b0 * RANK;
+    const uint16_t* br16 = reinterpret_cast<const uint16_t*>(b) + (size_t) (eid ? eid[r] : e0) * b_ld +
+                           (size_t) b0 * RANK;
+    float* out = addto + (size_t) (orow ? orow[r] : r) * out_ld;
+    for (int m = t; m < out_dim; m += nt) {   // out[m] += scale * B_e[m] . low
+        const float* bm = br + (size_t) m * RANK;
+        const uint16_t* bm16 = br16 + (size_t) m * RANK;
+        float v = 0.f;
+#pragma unroll
+        for (int k = 0; k < RANK; ++k) v += (HalfAB ? h2f(bm16[k]) : bm[k]) * low[k];
+        out[m] += scale * v;
+    }
+}
+
+// An attention adapter's deltas, a job a projection and a block a (token) row: out[t][out_ld] +=
+// scale * B (A x[t]).  A block a row as the expert kernel's, and for its reason: at a rank of 8 the two dots
+// are a few thousand multiplies, so a launch a group (two hipBLAS SGEMMs each, five groups a visit) cost far
+// more than the arithmetic.  The job list is a parameter, so one launch carries every projection a call site
+// adapts; x is [tokens][in] and the input of the group's own projection is the job's.
+template <int RANK, bool HalfAB = false>
+__global__ void lora_rows_kernel(LoraRows jobs, int tokens) {
+    const int t = blockIdx.x, jn = blockIdx.y;
+    if (t >= tokens || jn >= jobs.n) return;
+    const LoraRows::Job& j = jobs.job[jn];
+    // the job's output columns this block owns: a token's job is one block's work, and one block cannot fill
+    // the card, so the launch spreads it (blockIdx.z) and every block recomputes the rank's products
+    const int m0 = j.out_dim * (int) blockIdx.z / (int) gridDim.z;
+    const int m1 = j.out_dim * ((int) blockIdx.z + 1) / (int) gridDim.z;
+    const int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, warp = tid >> 5, nwarp = nt >> 5;
+    const float* xs = j.x + (size_t) t * j.in;
+    const float4* x4 = (const float4*) xs;
+    const int n4 = (j.in & 3) ? 0 : j.in >> 2;   // (the projections' widths are multiples of 32)
+    __shared__ float red[RANK][32];
+    const uint16_t* a16 = reinterpret_cast<const uint16_t*>(j.a);
+    // low[k] = A[k] . x[t]: one pass over the inputs with every rank's product in flight, so the block pays
+    // the memory latency once (a rank's pass of its own was eight of them, and the loads and this kernel are
+    // all the block has to overlap)
+    float acc[RANK];
+#pragma unroll
+    for (int k = 0; k < RANK; ++k) acc[k] = 0.f;
+    for (int i = tid; i < n4; i += nt) {
+        const float4 xv = x4[i];
+#pragma unroll
+        for (int k = 0; k < RANK; ++k) {
+            float4 av;
+            if constexpr (HalfAB) {   // the same four halves as one 64-bit load, widened in registers
+                const uint2 h = ((const uint2*) (a16 + (size_t) k * j.in))[i];
+                const float2 lo = u32_to_f2(h.x), hi = u32_to_f2(h.y);
+                av = make_float4(lo.x, lo.y, hi.x, hi.y);
+            } else {
+                av = ((const float4*) (j.a + (size_t) k * j.in))[i];
+            }
+            acc[k] += av.x * xv.x + av.y * xv.y + av.z * xv.z + av.w * xv.w;
+        }
+    }
+    for (int i = 4 * n4 + tid; i < j.in; i += nt) {
+        const float xv = xs[i];
+#pragma unroll
+        for (int k = 0; k < RANK; ++k)
+            acc[k] += (HalfAB ? h2f(a16[(size_t) k * j.in + i]) : j.a[(size_t) k * j.in + i]) * xv;
+    }
+#pragma unroll
+    for (int k = 0; k < RANK; ++k) {
+        const float v = wsum(acc[k]);   // (all lanes: a shuffle reduction)
+        if (lane == 0) red[k][warp] = v;
+    }
+    __syncthreads();
+    float low[RANK];
+#pragma unroll
+    for (int k = 0; k < RANK; ++k) {
+        float v = red[k][0];
+        for (int w = 1; w < nwarp; ++w) v += red[k][w];
+        low[k] = v;
+    }
+    float* out = j.out + (size_t) t * j.out_ld;
+    const uint16_t* b16 = reinterpret_cast<const uint16_t*>(j.b);
+    for (int m = m0 + tid; m < m1; m += nt) {   // out[m] += scale * B[m] . low
+        const float* bm = j.b + (size_t) m * RANK;
+        const uint16_t* bm16 = b16 + (size_t) m * RANK;
+        float v = 0.f;
+#pragma unroll
+        for (int k = 0; k < RANK; ++k) v += (HalfAB ? h2f(bm16[k]) : bm[k]) * low[k];
+        out[m] += j.scale * v;
+    }
+}
+
+__global__ void scatter_ids_kernel(const int* src, const int* idx, int n, int* dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[idx[i]] = src[i];
+}
+
 // one token's moe_combine_f32 and the conv4_res after it in one launch: out = conv(sum_k wt[k] y[inv[k]]) + res
 __global__ void moe_combine_conv_kernel(const float* __restrict__ y, const int* __restrict__ inv,
                                         const float* __restrict__ wt, int K, int C, float* hist,
@@ -3040,6 +3179,77 @@ void swiglu_cap_f32(const float* gu, int n, int F, const float* sg, const float*
     swiglu_cap_f32_kernel<<<grid((size_t) n * F), kBlk, 0, s>>>(gu, n, F, sg, su, gcap, ucap, h);
     check("swiglu_cap_f32");
 }
+template <bool HalfX, bool HalfAB, int RANK>
+static void launch_lora_expert_rows(const void* x, const int* tok, const int* eid, int e0, int rows, const int* orow,
+                                    const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld,
+                                    cudaStream_t s) {
+    lora_expert_rows_kernel<HalfX, HalfAB, RANK><<<rows, 512, 0, s>>>(x, tok, eid, e0, rows, orow, p.a, p.rank * p.in, p.b,
+                                                                     p.out * p.rank, b0, p.in, out_dim, p.scale, addto,
+                                                                     out_ld);
+    check("lora_expert_rows");
+}
+template <bool HalfX, bool HalfAB>
+static void dispatch_lora_expert_rows(const void* x, const int* tok, const int* eid, int e0, int rows,
+                                     const int* orow, const ExpertLora& p, int b0, int out_dim, float* addto,
+                                     int out_ld, cudaStream_t s) {
+    if (rows <= 0 || !p.any() || out_dim <= 0) return;
+    switch (p.rank) {   // (the rank is a compile-time constant of the inner dots: <= 8, the loader's limit)
+        case 1: launch_lora_expert_rows<HalfX, HalfAB, 1>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
+        case 2: launch_lora_expert_rows<HalfX, HalfAB, 2>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
+        case 3: launch_lora_expert_rows<HalfX, HalfAB, 3>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
+        case 4: launch_lora_expert_rows<HalfX, HalfAB, 4>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
+        case 5: launch_lora_expert_rows<HalfX, HalfAB, 5>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
+        case 6: launch_lora_expert_rows<HalfX, HalfAB, 6>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
+        case 7: launch_lora_expert_rows<HalfX, HalfAB, 7>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
+        default: launch_lora_expert_rows<HalfX, HalfAB, 8>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
+    }
+}
+template <bool HalfX>
+static void dispatch_lora_expert_rows(const void* x, const int* tok, const int* eid, int e0, int rows,
+                                     const int* orow, const ExpertLora& p, int b0, int out_dim, float* addto,
+                                     int out_ld, cudaStream_t s) {
+    if (p.half) dispatch_lora_expert_rows<HalfX, true>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s);
+    else dispatch_lora_expert_rows<HalfX, false>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s);
+}
+void lora_expert_rows(const float* x, const int* tok, const int* eid, int e0, int rows, const int* orow,
+                      const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s) {
+    dispatch_lora_expert_rows<false>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s);
+}
+void lora_expert_rows_h16(const uint16_t* x, const int* tok, const int* eid, int e0, int rows, const int* orow,
+                          const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s) {
+    dispatch_lora_expert_rows<true>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s);
+}
+template <int RANK, bool HalfAB = false>
+static void launch_lora_rows(const LoraRows& jobs, int tokens, int splits, cudaStream_t s) {
+    const dim3 blocks((unsigned) tokens, (unsigned) jobs.n, (unsigned) splits);
+    lora_rows_kernel<RANK, HalfAB><<<blocks, 512, 0, s>>>(jobs, tokens);
+    check("lora_rows");
+}
+template <int RANK>
+static void dispatch_lora_rows(const LoraRows& jobs, int tokens, int splits, cudaStream_t s) {
+    if (jobs.half) launch_lora_rows<RANK, true>(jobs, tokens, splits, s);
+    else launch_lora_rows<RANK, false>(jobs, tokens, splits, s);
+}
+void lora_rows(const LoraRows& jobs, int rank, int tokens, cudaStream_t s) {
+    if (jobs.n <= 0 || tokens <= 0) return;
+    // a token's jobs are a few blocks of work: the launch spreads each over eight, the columns of its output
+    const int splits = tokens == 1 ? 8 : 1;
+    switch (rank) {   // (the rank is a compile-time constant of the inner dots: <= 8, the caller's limit)
+        case 1: dispatch_lora_rows<1>(jobs, tokens, splits, s); break;
+        case 2: dispatch_lora_rows<2>(jobs, tokens, splits, s); break;
+        case 3: dispatch_lora_rows<3>(jobs, tokens, splits, s); break;
+        case 4: dispatch_lora_rows<4>(jobs, tokens, splits, s); break;
+        case 5: dispatch_lora_rows<5>(jobs, tokens, splits, s); break;
+        case 6: dispatch_lora_rows<6>(jobs, tokens, splits, s); break;
+        case 7: dispatch_lora_rows<7>(jobs, tokens, splits, s); break;
+        default: dispatch_lora_rows<8>(jobs, tokens, splits, s); break;
+    }
+}
+void scatter_ids(const int* src, const int* idx, int n, int* dst, cudaStream_t s) {
+    if (n <= 0) return;
+    scatter_ids_kernel<<<grid((size_t) n), kBlk, 0, s>>>(src, idx, n, dst);
+    check("scatter_ids");
+}
 void moe_combine_f32(const float* y, const int* inv, const float* wt, int T, int K, int C, float* out, bool add,
                      cudaStream_t s) {
     if (T <= 0) return;
@@ -3150,6 +3360,16 @@ void experts_gate_up(const uint8_t* const* blob, const int* tok, int S, int ty_g
     if (S <= 2) launch_experts_gate_up<4, 2>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, gu, s);
     else launch_experts_gate_up<4, 4>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, gu, s);
     check("experts_gate_up");
+}
+void experts_gate_up_raw(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
+                         const float* x, int C, int F, float* gu, cudaStream_t s) {
+    if (S <= 0) return;
+#ifdef STRATA_USE_HIP
+    // the same sums the fused token kernel holds in its registers, without the activation
+    if (ty_gate == ty_up && try_rdna3_expert<true, true>(ty_gate, blob, S, eb0, tok, x, nullptr, C, F, nullptr,
+                                                        nullptr, 0, 0, nullptr, gu, s)) return;
+#endif
+    experts_gate_up(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, gu, s);
 }
 void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
                   float* y, cudaStream_t s) {
