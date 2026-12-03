@@ -22,6 +22,7 @@
 // prompt position, F32 raw files ([T][C], [T][n_vocab]) - what tools/ik2_compare.py holds against ref/inkling2.py's
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_engine_internal.cuh"
+#include <cerrno>
 
 namespace ik2::engine {
 
@@ -214,7 +215,7 @@ struct SlotStorage {
     // it is dropped, and that conversation starts over when the engine selects it again.
     uint8_t* slab(int slot) {
         if (parked[slot]) return parked[slot];
-        if (pinned + per_cache > budget) {
+        if (per_cache > budget - pinned) {
             if (!said_full) {
                 said_full = true;
                 std::fprintf(stderr,
@@ -224,7 +225,19 @@ struct SlotStorage {
             }
             return nullptr;
         }
-        CU(cudaHostAlloc(reinterpret_cast<void**>(&parked[slot]), per_cache, cudaHostAllocPortable));
+        cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&parked[slot]), per_cache, cudaHostAllocPortable);
+        if (err != cudaSuccess) {
+            parked[slot] = nullptr;
+            (void) cudaGetLastError();
+            if (!said_full) {
+                said_full = true;
+                std::fprintf(stderr,
+                             "conversation slots: pinned host allocation failed (%.1f of %zu MiB pinned, %s): the "
+                             "caches that do not fit are dropped and their conversations start over when selected again\n",
+                             pinned / 1048576., budget >> 20, cudaGetErrorString(err));
+            }
+            return nullptr;
+        }
         pinned += per_cache;
         return parked[slot];
     }
@@ -1033,7 +1046,6 @@ int main(int argc, char** argv) {
     if (chunk < 1 || ctx < 1) die("--chunk and --ctx must be positive");
     if (cache_slots < 1 || cache_slots > ctx) die("--cache-slots must be between 1 and the total context size");
     if (cache_slots > 1 && (!serve || n_gpu != 1)) die("multiple cache slots require a single-GPU server");
-    ctx /= cache_slots;
     // IK2_SLOT_PARK_MIB: keep the non-active conversation caches in pinned host RAM instead of VRAM - this port's
     // --conversation-cache-mib. The card holds one context's KV and convolution state; the others wait in RAM and
     // come back over PCIe when the engine selects them (a warm restore, not a re-read of the prompt). The per-slot
@@ -1041,11 +1053,21 @@ int main(int argc, char** argv) {
     // 0: the exchange buffers stay in VRAM, one copy per slot (the behaviour without the variable).
     size_t slot_park_mib = 0;
     if (const char* park_env = getenv("IK2_SLOT_PARK_MIB")) {
-        const long park_value = std::atol(park_env);
-        if (park_value > 0) slot_park_mib = (size_t) park_value;
+        while (*park_env && std::isspace(static_cast<unsigned char>(*park_env))) ++park_env;
+        if (*park_env && *park_env != '-') {
+            errno = 0;
+            char* end = nullptr;
+            const unsigned long long park_value = std::strtoull(park_env, &end, 10);
+            if (end != park_env && (errno == ERANGE || park_value > (~size_t{0} >> 20)))
+                die("IK2_SLOT_PARK_MIB is too large");
+            if (end != park_env && park_value > 0) slot_park_mib = (size_t) park_value;
+        }
     }
     if (slot_park_mib && cache_slots < 2) die("IK2_SLOT_PARK_MIB needs more than one cache slot");
+    if (slot_park_mib > 0 && batch_width > 1)
+        std::fprintf(stderr, "conversation slots: IK2_SLOT_PARK_MIB is ignored when IK2_BATCH > 1\n");
     const bool slot_park_host = slot_park_mib > 0 && cache_slots > 1 && batch_width == 1;   // (the exchange path)
+    if (!slot_park_host) ctx /= cache_slots;
     std::vector<int> prompt;
     for (const char* p = toks.c_str(); *p;) {
         prompt.push_back(std::atoi(p));
@@ -2575,8 +2597,15 @@ int main(int argc, char** argv) {
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
         };
-        auto reset = [&](Conversation& slot) {
+        auto clear_meta = [](Conversation& slot) {
             for (auto& sn : slot.snaps) sn.pos = -1;
+            slot.hist.clear();
+            slot.hist_sig.clear();
+            slot.last.clear();
+            slot.used = 0;
+        };
+        auto reset = [&](Conversation& slot) {
+            clear_meta(slot);
             for (int vis = 0; vis < (int) M.V.size(); ++vis) {
                 Layer& Ly = bind_visit(M, vis);
                 use_dev(Ly.dev);
@@ -2585,10 +2614,6 @@ int main(int argc, char** argv) {
                 CU(cudaMemset(Ly.h_attn, 0, 3 * C * 4));
                 CU(cudaMemset(Ly.h_mlp, 0, 3 * C * 4));
             }
-            slot.hist.clear();
-            slot.hist_sig.clear();
-            slot.last.clear();
-            slot.used = 0;
         };
         auto parse_ints = [](const std::string& t) {
             std::vector<int> v;
@@ -2734,13 +2759,16 @@ int main(int argc, char** argv) {
             int selected = active_slot, restore = -1;
             for (int i = 0; i < cache_slots; ++i) {
                 const auto& candidate = conversations[i];
+                const bool live = i == active_slot || slot_storage.kept(i);
                 size_t shared = 0;
-                while (shared < candidate.hist.size() && shared < ids.size() && candidate.hist[shared] == ids[shared] &&
-                       (shared < candidate.hist_sig.size() ? candidate.hist_sig[shared] : 0) == sig[shared])
-                    ++shared;
-                const bool can_append = shared == candidate.hist.size() &&
+                if (live) {
+                    while (shared < candidate.hist.size() && shared < ids.size() && candidate.hist[shared] == ids[shared] &&
+                           (shared < candidate.hist_sig.size() ? candidate.hist_sig[shared] : 0) == sig[shared])
+                        ++shared;
+                }
+                const bool can_append = live && shared == candidate.hist.size() &&
                                         (shared < ids.size() || !candidate.last.empty());
-                const int checkpoint = can_append ? -1 : candidate.checkpoint(shared, ids.size());
+                const int checkpoint = !live ? -1 : can_append ? -1 : candidate.checkpoint(shared, ids.size());
                 const size_t reusable = can_append ? shared : checkpoint < 0 ? 0 : candidate.snaps[checkpoint].pos;
                 const bool preferred = reusable ? candidate.used > conversations[selected].used
                                                 : candidate.used < conversations[selected].used;
@@ -2752,19 +2780,17 @@ int main(int argc, char** argv) {
                 }
             }
             if (selected != active_slot) {
+                const int previous = active_slot;
                 if (!slot_storage.kept(selected)) {
                     // The pinned budget ran out, so nothing was kept for this slot: start it over instead of
                     // feeding the engine rows that are not there.
-                    auto& gone = conversations[selected];
-                    gone.hist.clear();
-                    gone.hist_sig.clear();
-                    gone.last.clear();
-                    for (auto& sn : gone.snaps) sn.pos = -1;
+                    clear_meta(conversations[selected]);
                     L = 0;
                     restore = -1;
                 }
-                slot_storage.exchange(active_slot, selected, conversations[active_slot].hist.size(),
+                slot_storage.exchange(previous, selected, conversations[previous].hist.size(),
                                       conversations[selected].hist.size());
+                if (!slot_storage.kept(previous)) clear_meta(conversations[previous]);
                 active_slot = selected;
             }
             if (restore >= 0 && cache_slots > 1) {
@@ -2783,6 +2809,7 @@ int main(int argc, char** argv) {
                     empty->hist_sig.assign(source.hist_sig.begin(), source.hist_sig.begin() + std::min(L, source.hist_sig.size()));
                     empty->last.clear();
                     for (auto& sn : empty->snaps) sn.pos = -1;
+                    if (!slot_storage.kept(selected)) clear_meta(source);
                     active_slot = target;
                 }
             }
