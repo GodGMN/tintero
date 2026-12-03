@@ -94,6 +94,19 @@ Measured on a desktop Windows 10 machine with an RTX 4070 12 GB (`sm_89`, ~10.8 
 
 Because disk reads on that test system came from a spinning HDD, disk misses dominated wall time whenever host RAM was capped below the 14.7 GiB expert footprint. Storing the GGUF on an NVMe SSD removes that disk-tier bottleneck, and when ~15+ GiB of host RAM is available `IK2_GPU_SERVED=1` keeps all cold experts in pinned RAM and reaches 25–29 tok/s decode on the 12 GB card. Live HTTP serving via `serve/server.py` with `cuda-12gb-tiered.json` was also verified end-to-end on Windows 10.
 
+The 28.5–33.5 tok/s prefill in that table is for a 97-token prompt, where fixed per-prompt work dominates. On the same PC on 2026-12-03, with about 8.9 GiB of VRAM free (the desktop held 3 GiB), `--ram-gb 16`, the frozen expert profile and 128 greedy tokens, the current `IK2_GPU_SERVED=1` code compared with v0.3.0 as follows. Each pair at the same chunk size produced the same output tokens.
+
+| Workload | v0.3.0, 512-token chunks | v0.3.0, 2,048-token chunks | Current, 2,048-token chunks |
+| --- | ---: | ---: | ---: |
+| Decode after a 97-token chat prompt | 15.7 tok/s, 41.7% VRAM hits | 18.1 tok/s, 44.6% | 28.8 tok/s, 72.3% |
+| 4K prompt | 276 tok/s | 575 tok/s | 560 tok/s |
+| 16K prompt | 311 tok/s, 702 GiB copied | 796 tok/s, 194 GiB copied | 874 tok/s, 152 GiB copied |
+| Decode after the 16K prompt | 18.7 tok/s | 17.7 tok/s | 28.3 tok/s |
+
+With 512-token chunks, the current code decodes the chat prompt at 29.9 tok/s, because the smaller work buffers leave 4.6 GiB of VRAM for experts instead of 4.0 GiB.
+
+Decode speed follows the VRAM left for experts, which changes with what the desktop is using. In later runs on the same PC, only 3.0–3.1 GiB was left and the current code decoded at 20–21 tok/s.
+
 ## Run a preset
 
 Put the matching GGUF in `models/` and export its tokenizer from the package root.

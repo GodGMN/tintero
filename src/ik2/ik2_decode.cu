@@ -371,12 +371,27 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
                        Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
                        fast_gate ? W.gu32 : nullptr, q8_gate || iq4_gate, exp_tc ? (uint16_t*) W.gu32 : nullptr, device_counts(l));
 
+        // the blob lists the experts run from: W.blob, or under overlap the hits first and then the misses
+        const uint8_t* const* blob_sets[2] = {W.blob, nullptr};
         if (gpu_served) {
             const auto& layer = served.layers[l];
             auto reserve = Ly.tab_blob + c.E + M.V[vis].pass * c.K;
             int* records = served.records + vis * c.K;
-            copy_served_experts<<<dim3(64, c.K), 256, 0, g_s>>>(rtop, Ly.tab_blob, layer.cold, reserve, layer.bytes, records);
-            publish_served_experts<<<1, c.K, 0, g_s>>>(records, c.K, Ly.tab_blob, reserve, W.blob);
+            if (served.overlap) {
+                split_served_picks<<<1, c.K, 0, g_s>>>(rtop, Ly.tab_blob, layer.cold, layer.bytes, reserve, records,
+                                                       served.hit_blob, served.miss_blob, W.blob);
+                CU(cudaEventRecord(served.fork, g_s));
+                CU(cudaStreamWaitEvent(served.side, served.fork, 0));
+                copy_served_records<<<dim3(64, c.K), 256, 0, served.side>>>(records, layer.cold, reserve, layer.bytes);
+                CU(cudaEventRecord(served.join, served.side));
+                // (the limb kernels' packed gate input shares W.gu32 with the limb down's: one set, after the copies)
+                if (fast_gate && fast_down) CU(cudaStreamWaitEvent(g_s, served.join, 0));
+                else blob_sets[0] = served.hit_blob, blob_sets[1] = served.miss_blob;
+            } else {
+                copy_served_experts<<<dim3(64, c.K), 256, 0, g_s>>>(rtop, Ly.tab_blob, layer.cold, reserve, layer.bytes,
+                                                                    records);
+                publish_served_experts<<<1, c.K, 0, g_s>>>(records, c.K, Ly.tab_blob, reserve, W.blob);
+            }
         }
 
 #ifdef IK2_HOST_AVX2
@@ -400,22 +415,26 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
             if (stage_cold && tier_active && exbytes % 16 == 0 && exbytes * c.K <= W.lg_cap * sizeof(float))
                 stage_selected_experts<<<dim3(128, c.K), 256, 0, g_s>>>(Ly.tab_blob, Ly.tier_cold, rtop, W.blob,
                                                                         exbytes / 16, (uint4*)W.lg);
+            for (int set = 0; set < 2 && blob_sets[set]; ++set) {
+            const uint8_t* const* blob = blob_sets[set];
+            if (set) CU(cudaStreamWaitEvent(g_s, served.join, 0));   // (the misses: once their copies are in)
             if (exp_tc) {
-                k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
+                k::experts_gate_up_swiglu_mma(blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
                                               c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                k::experts_down_mma(blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
             } else {
             if (fast_gate)
-                k::expert_limb_mv(true, W.blob, Ly.eb[0], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su, c.gate_cap,
+                k::expert_limb_mv(true, blob, Ly.eb[0], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su, c.gate_cap,
                                   c.up_cap, W.gu32, g_s, Ly.ty[0], true);
             else
-                k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
+                k::experts_gate_up_swiglu(blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
                                           c.gate_cap, c.up_cap, W.h16, g_s);
             if (fast_down && C % 2 == 0)
-                k::expert_limb_mv(false, W.blob, Ly.eb[0] + Ly.eb[1], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su,
+                k::expert_limb_mv(false, blob, Ly.eb[0] + Ly.eb[1], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su,
                                   c.gate_cap, c.up_cap, W.gu32, g_s, Ly.ty[2], false);
             else
-                k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                k::experts_down(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+            }
             }
         }
         k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, W.h, g_s);

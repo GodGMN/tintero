@@ -51,5 +51,40 @@ int main() {
         }
     }
 
-    std::puts("served expert table, profile warming, visit-weighted allocation and LFU refill passed");
+    // Pinned layers keep every expert and take nothing from the budget.
+    {
+        std::vector<std::size_t> sb = {100, 100, 200};
+        std::vector<int> vis = {1, 3, 1};
+        const auto hot = ik2::allocate_served_hot_slots(sb, vis, 8, 1000, nullptr, {false, true, false});
+        std::size_t used = std::size_t(hot[0]) * sb[0] + std::size_t(hot[2]) * sb[2];
+        if (hot[1] != 8 || used > 1000 || hot[0] + hot[2] == 0) {
+            std::fprintf(stderr, "pinned allocation failed: [%d, %d, %d]\n", hot[0], hot[1], hot[2]);
+            return 5;
+        }
+    }
+
+    // Decayed LFU: the profile seeds the order, then recent picks overtake it.
+    {
+        const uint64_t counts[]{100, 50, 0, 0};   // (one layer, four experts)
+        ik2::ServedScores sc;
+        sc.init(1, 4, counts);
+        if (!(sc.layer(0)[0] == sc.cap && sc.layer(0)[1] == sc.cap / 2 && sc.layer(0)[2] == 0)) return 6;
+        for (int t = 0; t < 40; ++t) {
+            sc.next_token();
+            sc.pick(0, 2);
+            sc.pick(0, 2);   // (capped)
+        }
+        const float* v = sc.layer(0);
+        if (!(v[2] > v[0] && v[0] > v[1] && v[2] <= sc.cap)) {
+            std::fprintf(stderr, "decayed scores failed: %f %f %f\n", v[0], v[1], v[2]);
+            return 7;
+        }
+        // A refill by these scores keeps expert 2 over the stale expert 0.
+        ik2::ServedSlots one(2, 1, {0});
+        one.owner[one.reserve[0]] = 2;
+        one.refill(v);
+        if (one.owner[0] != -1 || one.owner[1] != 2 || one.reserve != std::vector<int>{0}) return 8;
+    }
+
+    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU and decayed refill passed");
 }

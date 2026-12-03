@@ -206,7 +206,19 @@ as an option); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 co
 
 ## 8. Inkling-2-Mini: the looped model, whole on one 24 GB card
 
-For CUDA decode with a partial expert cache, set `IK2_GPU_SERVED=1` and pass an explicit expert budget such as `--cache-gb 6`. Each visit has eight reserve slots. A graph replay copies missing experts from mapped host memory into those slots. Layers 6–17 can reuse a copy on either later pass. Between tokens the host keeps the most frequently selected experts and makes the other slots available for the next replay.
+For CUDA decode with a partial expert cache, set `IK2_GPU_SERVED=1` and pass an explicit expert budget such as `--cache-gb 6`. Each visit has eight reserve slots. A graph replay copies missing experts from mapped host memory into those slots on a second stream. Meanwhile the visit's experts already in VRAM compute. Layers 6–17 can reuse a copy on either later pass. Between tokens the host keeps the experts with the highest decayed scores in the hot slots and makes the other slots available for the next replay. Each pick adds 1 to an expert's score, capped at 4, and every token multiplies all scores by 0.96. Prompt chunks read the hot experts in VRAM and copy the others through a 24-slot staging ring.
+
+Measured on a DGX Spark with a 10.5 GiB budget. A test build held each expert copy for as long as a 24 GB/s PCIe 4.0 x16 link would take. Output tokens were the same:
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Decode, 128 tokens after a 4K prompt | 21.3 tok/s, 72.9% VRAM hits | 35.3 tok/s, 91.1% VRAM hits |
+| 16K prompt, 512-token chunks | 290 tok/s, 701 GiB copied | 463 tok/s, 318 GiB copied |
+| 16K prompt, 2,048-token chunks | 826 tok/s, 194 GiB copied | 1,094 tok/s, 101 GiB copied |
+
+On an RTX 4070 the same changes raised decode from 16–18 to 28–30 tok/s ([PRESETS.md](PRESETS.md#rtx-4070-12-gb-windows-10-cuda-131)).
+
+Keeping all of layers 6–17 in VRAM (`IK2_SERVED_CORE=1`) left too few slots for the other layers, and decode fell to 26.0 tok/s.
 
 
 [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26 B, Apache 2.0) is the family's small

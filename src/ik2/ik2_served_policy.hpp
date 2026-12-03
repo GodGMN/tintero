@@ -36,15 +36,21 @@ inline std::vector<int> rank_hot_experts(const uint64_t* layer_counts, int exper
 // Allocate per-layer hot expert slot counts within `hot_budget` bytes by greedily maximizing
 // expected decode time saved per byte of VRAM: looped layers (visited multiple times per token)
 // and higher-frequency profile experts receive proportionally more VRAM slots.
+// Layers with `pinned[l]` set keep all of their experts and are left out of the budget.
 inline std::vector<int> allocate_served_hot_slots(const std::vector<std::size_t>& slot_bytes,
                                                   const std::vector<int>& visits_per_token, int experts,
-                                                  std::size_t hot_budget, const uint64_t* counts = nullptr) {
+                                                  std::size_t hot_budget, const uint64_t* counts = nullptr,
+                                                  const std::vector<bool>& pinned = {}) {
     const int n_layer = int(slot_bytes.size());
     std::vector<int> hot(n_layer, 0);
+    auto is_pinned = [&](int l) { return l < int(pinned.size()) && pinned[l]; };
+    for (int l = 0; l < n_layer; ++l)
+        if (is_pinned(l)) hot[l] = experts;
     if (n_layer == 0 || experts <= 0 || hot_budget == 0) return hot;
 
     std::size_t full_need = 0;
-    for (int l = 0; l < n_layer; ++l) full_need += std::size_t(experts) * slot_bytes[l];
+    for (int l = 0; l < n_layer; ++l)
+        if (!is_pinned(l)) full_need += std::size_t(experts) * slot_bytes[l];
     if (hot_budget >= full_need) {
         std::fill(hot.begin(), hot.end(), experts);
         return hot;
@@ -89,7 +95,7 @@ inline std::vector<int> allocate_served_hot_slots(const std::vector<std::size_t>
         int best_l = -1;
         double best_g = -1.0;
         for (int l = 0; l < n_layer; ++l) {
-            if (hot[l] >= experts || slot_bytes[l] > rem) continue;
+            if (is_pinned(l) || hot[l] >= experts || slot_bytes[l] > rem) continue;
             const double g = gain[l][hot[l]];
             if (g > best_g) {
                 best_g = g;
@@ -102,6 +108,36 @@ inline std::vector<int> allocate_served_hot_slots(const std::vector<std::size_t>
     }
     return hot;
 }
+
+// Decayed LFU scores for the GPU-served hot sets: each pick adds 1 (capped), every token multiplies by `decay`.
+// The saved profile seeds the scores, so a fresh session starts from the usual experts and then follows the
+// conversation.
+struct ServedScores {
+    std::vector<float> score;
+    int experts = 0;
+    float decay = 0.96f, cap = 4.0f;
+
+    void init(int layers, int n_experts, const uint64_t* counts) {
+        experts = n_experts;
+        score.assign(std::size_t(layers) * n_experts, 0.0f);
+        if (!counts) return;
+        for (int l = 0; l < layers; ++l) {
+            uint64_t top = 0;
+            for (int e = 0; e < n_experts; ++e) top = std::max(top, counts[std::size_t(l) * n_experts + e]);
+            if (!top) continue;
+            for (int e = 0; e < n_experts; ++e)
+                score[std::size_t(l) * n_experts + e] = cap * float(double(counts[std::size_t(l) * n_experts + e]) / double(top));
+        }
+    }
+    void next_token() {
+        for (float& v : score) v *= decay;
+    }
+    void pick(int layer, int expert) {
+        float& v = score[std::size_t(layer) * experts + expert];
+        v = std::min(cap, v + 1.0f);
+    }
+    const float* layer(int l) const { return score.data() + std::size_t(l) * experts; }
+};
 
 // Each reserve is dedicated to one router pick of one physical layer visit.
 // A miss temporarily makes that expert resident for the rest of the token.
@@ -127,7 +163,8 @@ struct ServedSlots {
         for (int i = 0; i < int(reserve.size()); ++i) table[experts + i] = cache + reserve[i] * bytes;
     }
 
-    void refill(const uint32_t* frequency) {
+    template <class Score>
+    void refill(const Score* frequency) {
         std::vector<int> used;
         for (int s = 0; s < int(owner.size()); ++s)
             if (owner[s] >= 0) used.push_back(s);

@@ -523,9 +523,18 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         X.hit_exps.clear();
         X.miss_exps.clear();
         const double tu = now();
+        // GPU-served: an expert in VRAM is read where it is; a missing one goes through the staging ring below
+        const bool staged = served.stage && d < 0 && !Ly.tab_h.empty();
         for (int e = 0; e < c.E; ++e) {
             if (!W.cnt[e] || (d >= 0 && ep_owner(l, e) != d)) {
                 X.slot_ptrs[e] = nullptr;
+                continue;
+            }
+            if (staged) {
+                const uint8_t* p = Ly.tab_h[e];
+                const bool cold = served.is_cold(l, p);
+                X.slot_ptrs[e] = cold ? nullptr : const_cast<uint8_t*>(p);
+                (cold ? X.miss_exps : X.hit_exps).push_back(e);
                 continue;
             }
             if (XC.has(l, e)) {
@@ -536,10 +545,30 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 X.miss_exps.push_back(e);
             }
         }
-        for (int e : X.miss_exps) X.slot_ptrs[e] = XC.get(Ly, l, e, tick, cst, nullptr, false, true);
-
         const int n_miss = (int) X.miss_exps.size();
-        const int n_batches = (n_miss + Work::kMissBatch - 1) / Work::kMissBatch;
+        constexpr int kSB = ServedExperts::kStageBatch, kSR = ServedExperts::kStageRing;
+        const int n_stage = staged ? (n_miss + kSB - 1) / kSB : 0;
+        // a staged batch b: its experts into ring entry b % kSR once the entry's last batch has run (b - kSR here,
+        // or a batch of an earlier layer)
+        auto stage_batch = [&](int b) {
+            const int r = b % kSR;
+            CU(cudaStreamWaitEvent(cst, served.stage_done[r], 0));
+            for (int m = b * kSB; m < std::min(n_miss, (b + 1) * kSB); ++m) {
+                const int e = X.miss_exps[m];
+                XC.copy_in(Ly, l, e, X.slot_ptrs[e], cst);
+                served.stage_bytes += Ly.slot_bytes;
+            }
+            CU(cudaEventRecord(served.stage_copied[r], cst));
+        };
+        if (staged) {
+            served.stage_hits += X.hit_exps.size(), served.stage_misses += n_miss;
+            for (int m = 0; m < n_miss; ++m)
+                X.slot_ptrs[X.miss_exps[m]] = served.stage + ((size_t) (m / kSB % kSR) * kSB + m % kSB) * served.stage_slot;
+            for (int b = 0; b < std::min(n_stage, kSR); ++b) stage_batch(b);
+        } else {
+            for (int e : X.miss_exps) X.slot_ptrs[e] = XC.get(Ly, l, e, tick, cst, nullptr, false, true);
+        }
+        const int n_batches = staged ? 0 : (n_miss + Work::kMissBatch - 1) / Work::kMissBatch;
         for (int b = 0; b < n_batches; ++b) {
             const int b0 = b * Work::kMissBatch, b1 = std::min(n_miss, b0 + Work::kMissBatch);
             int bexps[Work::kMissBatch];
@@ -641,6 +670,18 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         int pf_waited = -1, miss_waited = -1;
         for (int e = 0; e < c.E; ++e) {
             if (!W.cnt[e] || (d >= 0 && ep_owner(l, e) != d)) continue;
+            if (staged) {
+                const int m = X.miss_pos[e];
+                if (m >= 0 && m / kSB > miss_waited)
+                    CU(cudaStreamWaitEvent(g_s, served.stage_copied[(miss_waited = m / kSB) % kSR], 0));
+                run_exp(e);
+                if (m >= 0 && (m % kSB == kSB - 1 || m == n_miss - 1)) {   // the batch's last expert has run
+                    const int b = m / kSB;
+                    CU(cudaEventRecord(served.stage_done[b % kSR], g_s));
+                    if (b + kSR < n_stage) stage_batch(b + kSR);
+                }
+                continue;
+            }
             if (pf && X.pf_bs[l % Work::kPfRing][e] >= 0 && X.pf_bs[l % Work::kPfRing][e] > pf_waited)
                 CU(cudaStreamWaitEvent(g_s, X.pf_evs[l % Work::kPfRing][pf_waited = X.pf_bs[l % Work::kPfRing][e]], 0));
             if (X.miss_pos[e] >= 0 && cst != g_s && X.miss_pos[e] / Work::kMissBatch > miss_waited)
@@ -1277,7 +1318,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
-        if (g_fast && T > 1 && S <= W.rg_slots && !Ly.tab_h.empty()) {
+        // (a GPU-served single token off the token graph - profiling, a picture, prompt ablation - comes here too:
+        //  it has no expert cache besides the served tables)
+        if (g_fast && (T > 1 || served.stage) && S <= W.rg_slots && !Ly.tab_h.empty()) {
             // Every expert in VRAM and a prompt of a few tokens (a chat turn): the experts straight over their
             // blocks, an expert's blocks read once for up to kGroupMax of the tokens that picked it.  (The GEMM path
             // below decodes a whole expert to FP16 for the two or three tokens it has: a 47-token prompt took 0.34 s.)
