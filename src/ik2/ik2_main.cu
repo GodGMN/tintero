@@ -22,6 +22,7 @@
 // prompt position, F32 raw files ([T][C], [T][n_vocab]) - what tools/ik2_compare.py holds against ref/inkling2.py's
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_engine_internal.cuh"
+#include <cerrno>
 
 namespace ik2::engine {
 
@@ -195,23 +196,101 @@ struct SlotStorage {
         }
     };
     std::vector<Region> regions;
-    std::vector<uint8_t*> parked;
+    std::vector<uint8_t*> parked;   // host_park: slot i's pinned slab, locked when that slot is first parked
+    std::vector<uint8_t> valid;     // host_park: parked[i] holds slot i's rows (0: nothing kept for that slot)
     uint8_t* scratch = nullptr;
     static constexpr size_t tile = 4 << 20;
+    bool host_park = false;   // IK2_SLOT_PARK_MIB: the parked caches live in pinned host RAM, not in VRAM
+    size_t per_cache = 0;     // bytes one slot's cache takes
+    size_t budget = 0;        // pinned host bytes we may lock
+    size_t pinned = 0;        // locked so far
+    bool said_full = false;
 
     void add(void* ptr, size_t rows, size_t stride, size_t page = 1) {
         regions.push_back({static_cast<uint8_t*>(ptr), (rows + page - 1) / page * page, stride, page});
     }
-    void allocate(int slots) {
+    // A slot's pinned slab, locked the first time that slot is parked.  This has to be lazy: a 262,144-token
+    // cache is 4.5 GiB, so the 32 slots a server wants for its conversations are 142 GiB - more than a machine
+    // with two of these instances has.  nullptr = this slot's cache does not fit what IK2_SLOT_PARK_MIB allows:
+    // it is dropped, and that conversation starts over when the engine selects it again.
+    uint8_t* slab(int slot) {
+        if (parked[slot]) return parked[slot];
+        if (per_cache > budget - pinned) {
+            if (!said_full) {
+                said_full = true;
+                std::fprintf(stderr,
+                             "conversation slots: IK2_SLOT_PARK_MIB reached (%.1f of %zu MiB pinned): the caches that "
+                             "do not fit are dropped and their conversations start over when selected again\n",
+                             pinned / 1048576., budget >> 20);
+            }
+            return nullptr;
+        }
+        cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&parked[slot]), per_cache, cudaHostAllocPortable);
+        if (err != cudaSuccess) {
+            parked[slot] = nullptr;
+            (void) cudaGetLastError();
+            if (!said_full) {
+                said_full = true;
+                std::fprintf(stderr,
+                             "conversation slots: pinned host allocation failed (%.1f of %zu MiB pinned, %s): the "
+                             "caches that do not fit are dropped and their conversations start over when selected again\n",
+                             pinned / 1048576., budget >> 20, cudaGetErrorString(err));
+            }
+            return nullptr;
+        }
+        pinned += per_cache;
+        return parked[slot];
+    }
+    bool kept(int slot) const { return !host_park || valid[slot] != 0; }
+
+    void allocate(int slots, size_t park_mib = 0) {
         size_t bytes = 0;
         for (const Region& r : regions) bytes += r.rows * r.stride;
-        parked.resize(slots);
-        for (int i = 1; i < slots; ++i) parked[i] = dalloc<uint8_t>(bytes);
-        scratch = dalloc<uint8_t>(tile);
-        std::fprintf(stderr, "conversation slots: %d, %.1f MiB per cache, %.1f MiB for exchanges\n",
-                     slots, bytes / 1048576., tile / 1048576.);
+        per_cache = bytes;
+        budget = park_mib * size_t{1048576};
+        parked.assign(slots, nullptr);
+        valid.assign(slots, 0);
+        // VRAM parking needs slots - 1 spare caches: the active slot's live copy already sits in VRAM. Pinned host
+        // parking keeps every slot's cache in host RAM, the active one included (its slab is where exchange() and
+        // preserve() stage the live rows), locked as the slots are used.
+        host_park = park_mib > 0 && budget >= bytes;
+        if (park_mib > 0 && !host_park && slots > 1)
+            die("conversation slot park: one cache is " + std::to_string((bytes >> 20) + 1) +
+                " MiB, IK2_SLOT_PARK_MIB is " + std::to_string(park_mib));
+        if (host_park) {
+            slab(0);
+            std::fprintf(stderr,
+                         "conversation slots: %d, %.1f MiB per cache, up to %.1f GiB pinned host RAM (locked as "
+                         "slots are parked)\n",
+                         slots, bytes / 1048576., budget / 1073741824.);
+        } else {
+            for (int i = 1; i < slots; ++i) parked[i] = dalloc<uint8_t>(bytes);
+            scratch = dalloc<uint8_t>(tile);
+            std::fprintf(stderr, "conversation slots: %d, %.1f MiB per cache, %.1f MiB for exchanges\n",
+                         slots, bytes / 1048576., tile / 1048576.);
+        }
     }
     void exchange(int from, int to, size_t outgoing, size_t incoming) {
+        if (host_park) {
+            // The active slot's live rows go out to its own pinned slab over PCIe and the incoming slot's come back
+            // the same way.  No swap: parked[i] is slot i's rows throughout (the VRAM path reaches that invariant by
+            // moving its slots - 1 slabs).
+            uint8_t* stored = parked[to];
+            if (!valid[to]) incoming = 0;      // (dropped for want of budget: nothing to bring back)
+            uint8_t* saved = slab(from);
+            if (!saved) outgoing = 0;          // (no room to keep this one: its conversation starts over)
+            size_t off = 0;
+            for (const Region& r : regions) {
+                const size_t a = r.bytes(outgoing), b = r.bytes(incoming);
+                if (a) CU(cudaMemcpyAsync(saved + off, r.active, a, cudaMemcpyDeviceToHost, g_s));
+                if (b) CU(cudaMemcpyAsync(r.active, stored + off, b, cudaMemcpyHostToDevice, g_s));
+                if (!incoming && r.rows == 1) CU(cudaMemsetAsync(r.active, 0, r.stride, g_s));
+                off += r.rows * r.stride;
+            }
+            CU(cudaStreamSynchronize(g_s));
+            valid[from] = saved ? 1 : 0;
+            return;
+        }
         uint8_t* stored = parked[to];
         auto copy = [](uint8_t* dst, const uint8_t* src, size_t n) {
             CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToDevice, g_s));
@@ -235,14 +314,22 @@ struct SlotStorage {
     }
     // Fork the active history in place. The victim's backing allocation now holds the original.
     void preserve(int from, int to, size_t length) {
-        uint8_t* dst = parked[to];
+        // The rows go to the fork's new home: on the host path the slab of the slot that gives up the active cache
+        // (from) - it is the one that becomes parked - and on the VRAM path parked[to], which the swap below then
+        // moves onto from's index. (The receiving slot's own slab turns stale; its next park overwrites it.)
+        uint8_t* dst = host_park ? slab(from) : parked[to];
+        if (!dst) {
+            valid[from] = 0;
+            return;
+        }
         for (const Region& r : regions) {
             const size_t n = r.bytes(length);
-            if (n) CU(cudaMemcpyAsync(dst, r.active, n, cudaMemcpyDeviceToDevice, g_s));
+            if (n) CU(cudaMemcpyAsync(dst, r.active, n, host_park ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, g_s));
             dst += r.rows * r.stride;
         }
         CU(cudaStreamSynchronize(g_s));
-        std::swap(parked[from], parked[to]);
+        if (host_park) valid[from] = 1;
+        else std::swap(parked[from], parked[to]);
     }
 };
 
@@ -959,7 +1046,28 @@ int main(int argc, char** argv) {
     if (chunk < 1 || ctx < 1) die("--chunk and --ctx must be positive");
     if (cache_slots < 1 || cache_slots > ctx) die("--cache-slots must be between 1 and the total context size");
     if (cache_slots > 1 && (!serve || n_gpu != 1)) die("multiple cache slots require a single-GPU server");
-    ctx /= cache_slots;
+    // IK2_SLOT_PARK_MIB: keep the non-active conversation caches in pinned host RAM instead of VRAM - this port's
+    // --conversation-cache-mib. The card holds one context's KV and convolution state; the others wait in RAM and
+    // come back over PCIe when the engine selects them (a warm restore, not a re-read of the prompt). The per-slot
+    // context stays whole instead of ctx/slots, so N conversations of the full context need one KV in VRAM.
+    // 0: the exchange buffers stay in VRAM, one copy per slot (the behaviour without the variable).
+    size_t slot_park_mib = 0;
+    if (const char* park_env = getenv("IK2_SLOT_PARK_MIB")) {
+        while (*park_env && std::isspace(static_cast<unsigned char>(*park_env))) ++park_env;
+        if (*park_env && *park_env != '-') {
+            errno = 0;
+            char* end = nullptr;
+            const unsigned long long park_value = std::strtoull(park_env, &end, 10);
+            if (end != park_env && (errno == ERANGE || park_value > (~size_t{0} >> 20)))
+                die("IK2_SLOT_PARK_MIB is too large");
+            if (end != park_env && park_value > 0) slot_park_mib = (size_t) park_value;
+        }
+    }
+    if (slot_park_mib && cache_slots < 2) die("IK2_SLOT_PARK_MIB needs more than one cache slot");
+    if (slot_park_mib > 0 && batch_width > 1)
+        std::fprintf(stderr, "conversation slots: IK2_SLOT_PARK_MIB is ignored when IK2_BATCH > 1\n");
+    const bool slot_park_host = slot_park_mib > 0 && cache_slots > 1 && batch_width == 1;   // (the exchange path)
+    if (!slot_park_host) ctx /= cache_slots;
     std::vector<int> prompt;
     for (const char* p = toks.c_str(); *p;) {
         prompt.push_back(std::atoi(p));
@@ -1219,7 +1327,7 @@ int main(int argc, char** argv) {
             if (!g_kv_managed || c.sliding[l])
                 kv_b += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * kv_row_bytes(c.KV * c.D, c.sliding[l]) * 2;
         }
-        kv_b *= (size_t)cache_slots;
+        kv_b *= (size_t) (slot_park_host ? 1 : cache_slots);   // parked slots keep their KV in host RAM
         size_t fr0 = 0, tot0 = 0;
         CU(cudaMemGetInfo(&fr0, &tot0));
         fr0 = std::min(fr0, vram_limit);
@@ -1871,7 +1979,7 @@ int main(int argc, char** argv) {
         if (drafter)
             for (const auto& span : ik2::draft::cache_spans(drafter))
                 slot_storage.add(span.ptr, span.rows, span.row_bytes);
-        slot_storage.allocate(cache_slots);
+        slot_storage.allocate(cache_slots, slot_park_host ? slot_park_mib : 0);
     }
     // the work buffers and the expert cache, a set a GPU
     for (int d = 0; d < n_gpu; ++d) {
@@ -2489,8 +2597,15 @@ int main(int argc, char** argv) {
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
         };
-        auto reset = [&](Conversation& slot) {
+        auto clear_meta = [](Conversation& slot) {
             for (auto& sn : slot.snaps) sn.pos = -1;
+            slot.hist.clear();
+            slot.hist_sig.clear();
+            slot.last.clear();
+            slot.used = 0;
+        };
+        auto reset = [&](Conversation& slot) {
+            clear_meta(slot);
             for (int vis = 0; vis < (int) M.V.size(); ++vis) {
                 Layer& Ly = bind_visit(M, vis);
                 use_dev(Ly.dev);
@@ -2499,10 +2614,6 @@ int main(int argc, char** argv) {
                 CU(cudaMemset(Ly.h_attn, 0, 3 * C * 4));
                 CU(cudaMemset(Ly.h_mlp, 0, 3 * C * 4));
             }
-            slot.hist.clear();
-            slot.hist_sig.clear();
-            slot.last.clear();
-            slot.used = 0;
         };
         auto parse_ints = [](const std::string& t) {
             std::vector<int> v;
@@ -2527,8 +2638,9 @@ int main(int argc, char** argv) {
         // 0 0 <reused>" out; "STOP" mid-request ends it at the next token (or between the prompt's passes), "QUIT"
         // ends the engine.  The tokens a request ends at: --eos, else the GGUF's eos and <|endoftext|>.
         if (serve_maya) {
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d\n",
-                        kv_format_name(), ctx, n_gpu, cache_slots, g_abl_r.empty() ? 0 : 1);
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d slot_park_mib=%zu\n",
+                        kv_format_name(), ctx, n_gpu, cache_slots, g_abl_r.empty() ? 0 : 1,
+                        slot_storage.host_park ? slot_park_mib : 0);
             std::printf("READY %d stop\n", ctx);
         } else {
             std::printf("@READY ctx %d\n", ctx);
@@ -2647,13 +2759,16 @@ int main(int argc, char** argv) {
             int selected = active_slot, restore = -1;
             for (int i = 0; i < cache_slots; ++i) {
                 const auto& candidate = conversations[i];
+                const bool live = i == active_slot || slot_storage.kept(i);
                 size_t shared = 0;
-                while (shared < candidate.hist.size() && shared < ids.size() && candidate.hist[shared] == ids[shared] &&
-                       (shared < candidate.hist_sig.size() ? candidate.hist_sig[shared] : 0) == sig[shared])
-                    ++shared;
-                const bool can_append = shared == candidate.hist.size() &&
+                if (live) {
+                    while (shared < candidate.hist.size() && shared < ids.size() && candidate.hist[shared] == ids[shared] &&
+                           (shared < candidate.hist_sig.size() ? candidate.hist_sig[shared] : 0) == sig[shared])
+                        ++shared;
+                }
+                const bool can_append = live && shared == candidate.hist.size() &&
                                         (shared < ids.size() || !candidate.last.empty());
-                const int checkpoint = can_append ? -1 : candidate.checkpoint(shared, ids.size());
+                const int checkpoint = !live ? -1 : can_append ? -1 : candidate.checkpoint(shared, ids.size());
                 const size_t reusable = can_append ? shared : checkpoint < 0 ? 0 : candidate.snaps[checkpoint].pos;
                 const bool preferred = reusable ? candidate.used > conversations[selected].used
                                                 : candidate.used < conversations[selected].used;
@@ -2665,8 +2780,17 @@ int main(int argc, char** argv) {
                 }
             }
             if (selected != active_slot) {
-                slot_storage.exchange(active_slot, selected, conversations[active_slot].hist.size(),
+                const int previous = active_slot;
+                if (!slot_storage.kept(selected)) {
+                    // The pinned budget ran out, so nothing was kept for this slot: start it over instead of
+                    // feeding the engine rows that are not there.
+                    clear_meta(conversations[selected]);
+                    L = 0;
+                    restore = -1;
+                }
+                slot_storage.exchange(previous, selected, conversations[previous].hist.size(),
                                       conversations[selected].hist.size());
+                if (!slot_storage.kept(previous)) clear_meta(conversations[previous]);
                 active_slot = selected;
             }
             if (restore >= 0 && cache_slots > 1) {
@@ -2685,6 +2809,7 @@ int main(int argc, char** argv) {
                     empty->hist_sig.assign(source.hist_sig.begin(), source.hist_sig.begin() + std::min(L, source.hist_sig.size()));
                     empty->last.clear();
                     for (auto& sn : empty->snaps) sn.pos = -1;
+                    if (!slot_storage.kept(selected)) clear_meta(source);
                     active_slot = target;
                 }
             }
