@@ -1,0 +1,183 @@
+name: Windows CUDA release archive
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/windows-package.yml
+      - .github/workflows/release.yml
+      - START-TINTERO.bat
+      - START-MAYA.bat
+      - tintero.py
+      - maya.py
+
+permissions:
+  contents: read
+
+env:
+  STEM: tintero-${{ inputs.tag || github.sha }}-windows-x86_64-cuda
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "12.8.1"
+          method: "network"
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
+      - name: Build the release engine
+        shell: cmd
+        run: |
+          set "VSINSTALL="
+          set "USE_V143="
+          set "CUDA_EXTRA_FLAGS="
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -version "[17.0,18.0)" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (
+            for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+            set "CUDA_EXTRA_FLAGS=-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
+          )
+          if not defined VSINSTALL exit /b 1
+          if defined CUDA_EXTRA_FLAGS (
+            for /f "usebackq tokens=*" %%v in (`dir /b /ad /o-n "%VSINSTALL%\VC\Tools\MSVC\14.4*" 2^>nul`) do set "USE_V143=1"
+          )
+          if defined USE_V143 (
+            call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.4 || exit /b 1
+            set "CUDA_EXTRA_FLAGS="
+          ) else (
+            call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          )
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120a" %CUDA_EXTRA_FLAGS% || exit /b 1
+          cmake --build build --target tintero --parallel 4 || exit /b 1
+      - name: Archive the engine and server
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:CUDA_PATH) {
+            throw 'CUDA_PATH is not set'
+          }
+          $bundle = Join-Path $env:RUNNER_TEMP $env:STEM
+          $stageTar = Join-Path $env:RUNNER_TEMP 'stage.tar'
+          $bundleBuild = Join-Path $bundle 'build'
+          New-Item -ItemType Directory -Force -Path $bundleBuild | Out-Null
+
+          git archive --format=tar -o $stageTar HEAD -- `
+            VERSION 'LICENSE*' tintero.py maya.py START-TINTERO.bat START-MAYA.bat serve `
+            ':!serve/test_*' ':!serve/fixtures' docker/requirements.txt `
+            tools/strata_tokenizer.py tools/gguf_reader.py tools/maya_names.py `
+            tools/ik2/chat_template.jinja docs/PRESETS.md docs/INKLING2-MINI.md docs/SETTINGS.md `
+            docs/inkling2-mini/cuda-12gb-tiered.json `
+            docs/inkling2-mini/cuda-24gb-fp4.json `
+            docs/inkling2-mini/cuda-80gb.json `
+            docs/inkling2-mini/ik2-mini.json `
+            docs/inkling2-mini/ik2-mini-long.json `
+            docs/inkling2-mini/ik2-mini-text.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & "$env:SystemRoot\System32\tar.exe" -xf $stageTar -C $bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Force $stageTar
+
+          Copy-Item third_party\ggml\LICENSE (Join-Path $bundle 'LICENSE.ggml')
+          Copy-Item build\tintero.exe $bundleBuild
+
+          $cudaBin = Join-Path $env:CUDA_PATH 'bin'
+          foreach ($pattern in @('cudart64_*.dll', 'cublas64_*.dll', 'cublasLt64_*.dll')) {
+            $dlls = @(Get-ChildItem -Path $cudaBin -Filter $pattern -File)
+            if ($dlls.Count -eq 0) {
+              throw "No files matched $pattern in $cudaBin"
+            }
+            $dlls | ForEach-Object { Copy-Item -Path $_.FullName -Destination $bundleBuild }
+          }
+
+          $cudaEula = Join-Path $env:CUDA_PATH 'EULA.txt'
+          if (Test-Path $cudaEula) {
+            $cudaLicenseDir = Join-Path $bundle 'licenses\cuda'
+            New-Item -ItemType Directory -Force -Path $cudaLicenseDir | Out-Null
+            Copy-Item $cudaEula (Join-Path $cudaLicenseDir 'EULA.txt')
+          }
+
+          & "$env:SystemRoot\System32\tar.exe" -a -cf "$($env:STEM).zip" -C $env:RUNNER_TEMP $env:STEM
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cuda-x86_64
+          path: ${{ env.STEM }}.zip
+          if-no-files-found: error
+
+  verify:
+    needs: package
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-cuda-x86_64
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Extract archive and inspect DLL dependencies
+        shell: cmd
+        run: |
+          "%SystemRoot%\System32\tar.exe" -xf "%STEM%.zip" || exit /b 1
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          dumpbin /dependents "%STEM%\build\tintero.exe" || exit /b 1
+      - name: Run the unpacked engine and server launchers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:STEM
+          try {
+            if (-not (Test-Path 'build\tintero.exe')) {
+              throw 'Missing build\tintero.exe'
+            }
+            foreach ($pattern in @('cudart64_*.dll', 'cublas64_*.dll', 'cublasLt64_*.dll')) {
+              $dlls = @(Get-ChildItem -Path 'build' -Filter $pattern -File)
+              if ($dlls.Count -eq 0) {
+                throw "Missing $pattern in build\"
+              }
+            }
+
+            $engineOut = & cmd /c 'build\tintero.exe 2>&1'
+            $engineRc = $LASTEXITCODE
+            $engineText = ($engineOut | Out-String)
+            Write-Host $engineText
+            if ($engineRc -ne 1 -or $engineText -notmatch '(?m)^(tintero: )?usage: tintero --model') {
+              throw "Unexpected build\tintero.exe result (exit $engineRc): $engineText"
+            }
+
+            python -m venv .venv
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & .\.venv\Scripts\python.exe -m pip install --quiet -r docker\requirements.txt
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & .\.venv\Scripts\python.exe tools\strata_tokenizer.py --help
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            foreach ($launcher in @('tintero.py', 'maya.py')) {
+              $out = & .\.venv\Scripts\python.exe $launcher --help | Out-String
+              if ($LASTEXITCODE -ne 0 -or $out -notmatch '(?m)^usage: tintero\.py') {
+                throw "Unexpected $launcher --help result (exit $LASTEXITCODE): $out"
+              }
+            }
+            foreach ($launcher in @('START-TINTERO.bat', 'START-MAYA.bat')) {
+              $out = & cmd /c "$launcher --help" | Out-String
+              if ($LASTEXITCODE -ne 0 -or $out -notmatch '(?m)^usage: tintero\.py') {
+                throw "Unexpected $launcher --help result (exit $LASTEXITCODE): $out"
+              }
+            }
+          } finally {
+            Pop-Location
+          }
