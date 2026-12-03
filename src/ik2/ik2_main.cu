@@ -723,9 +723,12 @@ struct Pinned {
         size_t bytes = 0;
         bool mapped = false;
         bool registered = false;
+        uint8_t* device = nullptr;
     };
     std::vector<Block> blocks;
-    ~Pinned() {
+    ~Pinned() { release(); }
+
+    void release() {
         for (const auto& b : blocks) {
             if (b.mapped) {
                 if (b.registered) CU(cudaHostUnregister(b.ptr));
@@ -736,6 +739,7 @@ struct Pinned {
                 CU(cudaFreeHost(b.ptr));
             }
         }
+        blocks.clear();
     }
 };
 
@@ -763,6 +767,234 @@ void read_into_strided(const std::string& path, uint64_t off, int n_exp, size_t 
     posix_fadvise(fd, (off_t) off, (off_t) ((uint64_t) n_exp * exp_bytes), POSIX_FADV_DONTNEED);
     ::close(fd);
 #endif
+}
+
+struct ExpJob {
+    int l;
+    std::string name;   // a tensor read whole into pinned memory
+    std::vector<int> roles;
+};
+
+struct ExpertMappingFailure {
+    cudaError_t status = cudaSuccess;
+    const char* operation = nullptr;
+    int layer = -1;
+
+    std::string message() const {
+        return std::string(operation) + " failed for expert layer " + std::to_string(layer) + ": " +
+               cudaGetErrorString(status) + " (CUDA status " + std::to_string(status) + ")";
+    }
+
+    bool can_use_mmap() const {
+#ifdef STRATA_USE_HIP
+        return false;
+#else
+        return status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported ||
+               status == cudaErrorOperatingSystem ||
+               (status == cudaErrorInvalidValue && std::strcmp(operation, "cudaHostGetDevicePointer") == 0);
+#endif
+    }
+};
+
+ExpertMappingFailure load_pinned_experts(const Shards& S, Model& M, const std::vector<ExpJob>& exp_jobs,
+                                        size_t host_total, int threads, bool mapped, Pinned& pin) {
+    const auto& c = M.c;
+    const double t_host = now();
+    const auto slot_bytes = [&](int l) {
+        const auto& ly = M.L[l];
+        return ly.eb[0] + ly.eb[1] + ly.eb[2];
+    };
+    // Pinned host memory: anonymous mappings read into and then registered with CUDA, a layer as soon as its
+    // reads are done (323 GiB in ~60 s from VAST); IK2_ALLOC=hostalloc: cudaHostAlloc instead, which pins at
+    // ~3 GiB/s (the driver serializes it; 110-190 s)
+#ifndef _WIN32
+    bool use_mmap_reg = !(getenv("IK2_ALLOC") && std::string(getenv("IK2_ALLOC")) == "hostalloc");
+    // The portable probe selects an allocator for the ordinary pinned path. GPU-served needs the actual mapped result.
+    if (use_mmap_reg && !mapped) {
+        const size_t probe_bytes = 2ULL << 20;
+        void* mp = ::mmap(nullptr, probe_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mp == MAP_FAILED) {
+            use_mmap_reg = false;
+        } else {
+            *((volatile uint8_t*) mp) = 0;
+            if (cudaHostRegister(mp, probe_bytes, cudaHostRegisterPortable) != cudaSuccess) {
+                (void)cudaGetLastError();
+                use_mmap_reg = false;
+            } else {
+                CU(cudaHostUnregister(mp));
+            }
+            ::munmap(mp, probe_bytes);
+        }
+    }
+    pin.blocks.resize(c.n_layer);
+    if (use_mmap_reg) {
+        for (int l = 0; l < c.n_layer; ++l) {
+            const size_t layer_bytes = (size_t) c.E * slot_bytes(l);
+            void* p = ::mmap(nullptr, layer_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) {
+                for (int k = 0; k < l; ++k) ::munmap(pin.blocks[k].ptr, pin.blocks[k].bytes);
+                pin.blocks.assign(c.n_layer, {});
+                use_mmap_reg = false;
+                break;
+            }
+            pin.blocks[l] = {p, layer_bytes, true, false};
+        }
+    }
+#else
+    bool use_mmap_reg = false;
+    pin.blocks.resize(c.n_layer);
+#endif
+    // (pinned: the allocations and the reads overlap - a layer's reads start as soon as its buffer exists;
+    // IK2_ALLOC_THREADS threads allocate, default 1)
+    std::vector<std::atomic<bool>> ready(c.n_layer);
+    for (auto& r : ready) r.store(use_mmap_reg);
+    std::atomic<bool> stop{false};
+    ExpertMappingFailure failure;
+    std::mutex failure_lock;
+    auto fail_mapping = [&](cudaError_t status, const char* operation, int l) {
+        (void)cudaGetLastError();
+        stop.store(true);
+        std::lock_guard<std::mutex> guard(failure_lock);
+        const ExpertMappingFailure current{status, operation, l};
+        if (failure.status == cudaSuccess || (failure.can_use_mmap() && !current.can_use_mmap()))
+            failure = current;
+    };
+    auto resolve_device_pointer = [&](int l) {
+        if (!mapped) return true;
+        auto& block = pin.blocks[l];
+        void* device = nullptr;
+        const auto status = cudaHostGetDevicePointer(&device, block.ptr, 0);
+        if (status != cudaSuccess) {
+            fail_mapping(status, "cudaHostGetDevicePointer", l);
+            return false;
+        }
+        block.device = static_cast<uint8_t*>(device);
+        return true;
+    };
+    std::vector<std::thread> alloc_th;
+    std::atomic<int> next_alloc{0};
+    double t_alloc_end = 0;
+    std::atomic<int> alloc_left{use_mmap_reg ? 0 : c.n_layer};
+    if (!use_mmap_reg) {
+        const int na = std::max(1, getenv("IK2_ALLOC_THREADS") ? std::atoi(getenv("IK2_ALLOC_THREADS")) : 1);
+        for (int t = 0; t < na; ++t)
+            alloc_th.emplace_back([&]() {
+                while (!stop.load()) {
+                    const int l = next_alloc++;
+                    if (l >= c.n_layer) return;
+                    const size_t layer_bytes = (size_t) c.E * slot_bytes(l);
+                    void* p = nullptr;
+                    const auto status =
+                        cudaHostAlloc(&p, layer_bytes, cudaHostAllocPortable | (mapped ? cudaHostAllocMapped : 0));
+                    if (status != cudaSuccess) {
+                        if (!mapped) CU(status);
+                        fail_mapping(status, "cudaHostAlloc", l);
+                        return;
+                    }
+                    pin.blocks[l] = {p, layer_bytes, false, false};
+                    if (!resolve_device_pointer(l)) return;
+                    ready[l].store(true, std::memory_order_release);
+                    if (--alloc_left == 0) t_alloc_end = now();
+                }
+            });
+    }
+    std::vector<std::atomic<int>> jobs_left(c.n_layer);
+    for (auto& v : jobs_left) v.store(0);
+    for (const auto& J : exp_jobs) ++jobs_left[J.l];
+    std::mutex reg_m;
+    std::condition_variable reg_cv;
+    std::deque<int> reg_q;
+    int reg_fail = 0;
+    std::thread reg_th;
+    if (use_mmap_reg)
+        reg_th = std::thread([&]() {   // registers each layer once its reads are done, while the others are read
+            for (int done = 0; done < c.n_layer; ++done) {
+                int l;
+                {
+                    std::unique_lock<std::mutex> lk(reg_m);
+                    reg_cv.wait(lk, [&] { return !reg_q.empty(); });
+                    l = reg_q.front();
+                    reg_q.pop_front();
+                }
+                const auto status = cudaHostRegister(pin.blocks[l].ptr, pin.blocks[l].bytes,
+                    cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0));
+                if (status == cudaSuccess) {
+                    pin.blocks[l].registered = true;
+                    if (!resolve_device_pointer(l)) return;
+                } else if (mapped) {
+                    fail_mapping(status, "cudaHostRegister", l);
+                    return;
+                } else {
+                    (void)cudaGetLastError();
+                    ++reg_fail;
+                }
+            }
+        });
+    auto layer_read = [&](int l) {
+        if (!use_mmap_reg) return;
+        {
+            std::lock_guard<std::mutex> lk(reg_m);
+            reg_q.push_back(l);
+        }
+        reg_cv.notify_one();
+    };
+    for (int l = 0; l < c.n_layer; ++l)
+        if (jobs_left[l].load() == 0) layer_read(l);
+    std::vector<std::thread> th;
+    std::atomic<int> next{0};
+    for (int t = 0; t < threads; ++t)
+        th.emplace_back([&]() {
+            while (!stop.load()) {
+                const int j = next++;
+                if (j >= (int) exp_jobs.size()) return;
+                const auto& J = exp_jobs[j];
+                while (!ready[J.l].load(std::memory_order_acquire) && !stop.load())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if (stop.load()) return;
+                const Layer& Ly = M.L[J.l];
+                const size_t role_off = J.roles[0] == 0 ? 0 : (J.roles[0] == 1 ? Ly.eb[0] : Ly.eb[0] + Ly.eb[1]);
+                const size_t exp_bytes = tensor_bytes(*S.info(J.name)) / c.E;
+                uint8_t* dst = (uint8_t*) pin.blocks[J.l].ptr + role_off;
+                read_into_strided(S.paths[S.file_of(J.name)], S.file_offset(J.name), c.E, exp_bytes,
+                                  slot_bytes(J.l), dst);
+                if (--jobs_left[J.l] == 0) layer_read(J.l);
+            }
+        });
+    for (auto& t : alloc_th) t.join();
+    for (auto& t : th) t.join();
+    const double t_alloc = (use_mmap_reg ? 0.0 : t_alloc_end - t_host);
+    const double t_read = now() - t_host - t_alloc;   // (the reads left after the last allocation)
+    double t_pin = 0;
+    if (use_mmap_reg) {
+        const double tp0 = now();
+        reg_th.join();   // (the layers read last are still registering)
+        t_pin = now() - tp0;
+        if (reg_fail > 0)
+            std::fprintf(stderr, "tintero: warning: cudaHostRegister failed on %d layers (running pageable)\n",
+                         reg_fail);
+    }
+    if (stop.load()) return failure;
+    for (int l = 0; l < c.n_layer; ++l) {
+        auto& ly = M.L[l];
+        auto* buf = static_cast<uint8_t*>(pin.blocks[l].ptr);
+        ly.host[0] = buf;
+        ly.host[1] = buf + ly.eb[0];
+        ly.host[2] = buf + ly.eb[0] + ly.eb[1];
+        ly.host_contig = true;
+        ly.slot_bytes = slot_bytes(l);
+        ly.stride[0] = ly.stride[1] = ly.stride[2] = ly.slot_bytes;
+        ly.mapped_experts = pin.blocks[l].device;
+    }
+    if (use_mmap_reg) {
+        std::printf("experts in pinned (mmap+register) memory: %.1f GiB; allocating %.1f s, reading %.1f s "
+                    "(%.2f GiB/s), pinning %.1f s\n",
+                    host_total / 1073741824.0, t_alloc, t_read, host_total / 1073741824.0 / t_read, t_pin);
+    } else {
+        std::printf("experts in pinned memory: %.1f GiB; allocating %.1f s, reading %.1f s (%.2f GiB/s)\n",
+                    host_total / 1073741824.0, t_alloc, t_read, host_total / 1073741824.0 / t_read);
+    }
+    std::fflush(stdout);
+    return {};
 }
 
 // --serve: SIGUSR1 asks the request running to stop (its client went away) at its next token or prompt chunk
@@ -1460,6 +1692,15 @@ int main(int argc, char** argv) {
 #else
         false;
 #endif
+    bool fits = false;
+    const bool dense_q8_requested = g_dense_q8;
+    const auto configure_decode = [&] {
+        g_dense_q8 = dense_q8_requested || ((fits || gpu_served) && !getenv("IK2_DENSE"));
+        g_fast_want = (fits || gpu_served) && g_dense_q8 && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")));
+        if (gpu_served && !g_fast_want) die("IK2_GPU_SERVED requires planar dense weights and fast decode");
+        if (resident_only && !g_fast_want) die("resident-only loading: the model, KV cache and requested expert budget must fit on the GPU with planar dense weights");
+        g_managed_experts = !gpu_served && g_fast_want && g_kv_managed && getenv("IK2_TIER") && atoi(getenv("IK2_TIER"));
+    };
     if (n_gpu == 1 && !g_pool) {
         size_t exp_b = 0, dense_b = 0, kv_b = 0;
         for (const auto& kv : S.by_name) {
@@ -1493,7 +1734,7 @@ int main(int argc, char** argv) {
         fr0 = std::min(fr0, vram_limit);
         // With resident-only loading the actual post-workspace budget decides how many experts fit.
         const size_t reserve = resident_only ? size_t{256} << 20 : size_t{3} << 29;
-        const bool fits = exp_b + dense_b + kv_b + reserve <= fr0 && exp_b <= cache_limit;
+        fits = exp_b + dense_b + kv_b + reserve <= fr0 && exp_b <= cache_limit;
         const auto ram_info = ik2::tier::query_host_ram();
         const size_t auto_ram_budget = ik2::tier::default_host_ram_budget(ram_info);
         const size_t eff_ram_budget = ram_limit_set ? ram_limit : auto_ram_budget;
@@ -1503,12 +1744,8 @@ int main(int argc, char** argv) {
                         eff_ram_budget / 1073741824.0, exp_b / 1073741824.0);
             gpu_served = false;
         }
-        if ((fits || gpu_served) && !getenv("IK2_DENSE")) g_dense_q8 = true;
-        g_fast_want = (fits || gpu_served) && g_dense_q8 && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")));
-        if (gpu_served && !g_fast_want) die("IK2_GPU_SERVED requires planar dense weights and fast decode");
-        if (resident_only && !g_fast_want) die("resident-only loading: the model, KV cache and requested expert budget must fit on the GPU with planar dense weights");
+        configure_decode();
         stage_cold = getenv("IK2_STAGE_COLD") && atoi(getenv("IK2_STAGE_COLD"));
-        g_managed_experts = !gpu_served && g_fast_want && g_kv_managed && getenv("IK2_TIER") && atoi(getenv("IK2_TIER"));
         std::printf("experts %.1f GiB, dense weights %.1f GiB as blocks, K / V cache %.1f GiB, %.1f GiB free: %s\n",
                     exp_b / 1073741824.0, dense_b / 1073741824.0, kv_b / 1073741824.0, fr0 / 1073741824.0,
                     fits ? "every expert stays in VRAM"
@@ -1518,7 +1755,6 @@ int main(int argc, char** argv) {
     }
 
     // the dense weights
-    const double t_dense = now();
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
     M.L.resize(c.n_layer);
     // two layouts: llama.cpp PR #32187's (ref/inkling2.py's: the short convs folded, gate and up apart) and unsloth's
@@ -1568,13 +1804,58 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("layout: %s\n", rw ? "GGUF_shard_rewrite tensor layout" : "llama.cpp PR #32187");
-    struct ExpJob {
-        int l;
-        std::string name;   // a tensor read whole into pinned memory
-        std::vector<int> roles;
-    };
-    std::vector<ExpJob> exp_jobs;
     size_t host_total = 0;
+    std::vector<ExpJob> exp_jobs;
+    for (int l = 0; l < c.n_layer; ++l) {
+        Layer& Ly = M.L[l];
+        const std::string b = "blk." + std::to_string(l) + ".";
+        // the experts: (role tensor, its roles); a fused gate_up is gate's F rows then up's, an expert's 2 F rows
+        std::vector<std::pair<std::string, std::vector<int>>> parts;
+        if (rw) parts = {{"gate_up", {0, 1}}, {"down", {2}}};
+        else parts = {{"gate", {0}}, {"up", {1}}, {"down", {2}}};
+        for (const auto& pr : parts) {
+            const std::string n = b + "ffn_" + pr.first + "_exps.weight";
+            const auto* ti = S.info(n);
+            if (!ti) die("no " + n);
+            const int nr = (int) pr.second.size();
+            if (ti->elements() != (uint64_t) c.E * c.F * C * nr) die(n + ": shape");
+            if (!k::block_values((int) ti->type)) die(n + ": type " + ti->type_name() + " not decoded here");
+            if (C % k::block_values((int) ti->type) || c.F % k::block_values((int) ti->type))
+                die(n + ": a row is not whole " + ti->type_name() + " blocks");
+            const size_t per = tensor_bytes(*ti) / c.E;
+            std::vector<float> sc;
+            const std::string sn = b + "ffn_" + pr.first + "_exps.scale";
+            if (S.info(sn)) sc = host_f32(S, sn, c.E);
+            else if (ti->type == k::kNVFP4) die(n + ": NVFP4 without its .scale");
+            for (int i = 0; i < nr; ++i) {
+                const int r = pr.second[i];
+                Ly.ty[r] = (int) ti->type;
+                Ly.eb[r] = per / nr;
+                Ly.stride[r] = per;
+                Ly.scale[r] = sc;
+            }
+            host_total += tensor_bytes(*ti);
+            exp_jobs.push_back({l, n, pr.second});
+        }
+    }
+    Pinned pin;
+    bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want && !gpu_served;
+    if (gpu_served && host_mmap) die("IK2_GPU_SERVED requires IK2_HOST=pinned");
+    // Commit to the GPU-served dense layout and work buffers only after all expert mappings are usable.
+    if (gpu_served) {
+        const auto failure = load_pinned_experts(S, M, exp_jobs, host_total, threads, true, pin);
+        if (failure.status != cudaSuccess) {
+            pin.release();
+            if (!failure.can_use_mmap()) die(failure.message());
+            std::fprintf(stderr, "tintero: %s; continuing with IK2_GPU_SERVED=0 IK2_HOST=mmap\n",
+                         failure.message().c_str());
+            gpu_served = false;
+            host_mmap = true;
+            configure_decode();
+        }
+    }
+
+    const double t_dense = now();
     M.embd_norm = load_f32(S, "token_embd_norm.weight", C);   // (on GPU 0, where the embedding rows go)
     std::vector<float> lp_q, lp_kv;   // a looped core's message queries, [2 n_core][C] each
     std::vector<float> lp_all;
@@ -1685,34 +1966,6 @@ int main(int argc, char** argv) {
         Ly.sc_v = conv_w(b, "shortconv_v.weight", KD, !Ly.sliding);
         Ly.sc_attn = conv_w(b, "shortconv_attn.weight", C, false);
         Ly.sc_mlp = conv_w(b, "shortconv_mlp.weight", C, false);
-        // the experts: (role tensor, its roles); a fused gate_up is gate's F rows then up's, an expert's 2 F rows
-        std::vector<std::pair<std::string, std::vector<int>>> parts;
-        if (rw) parts = {{"gate_up", {0, 1}}, {"down", {2}}};
-        else parts = {{"gate", {0}}, {"up", {1}}, {"down", {2}}};
-        for (const auto& pr : parts) {
-            const std::string n = b + "ffn_" + pr.first + "_exps.weight";
-            const auto* ti = S.info(n);
-            if (!ti) die("no " + n);
-            const int nr = (int) pr.second.size();
-            if (ti->elements() != (uint64_t) c.E * c.F * C * nr) die(n + ": shape");
-            if (!k::block_values((int) ti->type)) die(n + ": type " + ti->type_name() + " not decoded here");
-            if (C % k::block_values((int) ti->type) || c.F % k::block_values((int) ti->type))
-                die(n + ": a row is not whole " + ti->type_name() + " blocks");
-            const size_t per = tensor_bytes(*ti) / c.E;
-            std::vector<float> sc;
-            const std::string sn = b + "ffn_" + pr.first + "_exps.scale";
-            if (S.info(sn)) sc = host_f32(S, sn, c.E);
-            else if (ti->type == k::kNVFP4) die(n + ": NVFP4 without its .scale");
-            for (int i = 0; i < nr; ++i) {
-                const int r = pr.second[i];
-                Ly.ty[r] = (int) ti->type;
-                Ly.eb[r] = per / nr;
-                Ly.stride[r] = per;
-                Ly.scale[r] = sc;
-            }
-            host_total += tensor_bytes(*ti);
-            exp_jobs.push_back({l, n, pr.second});
-        }
         if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {   // the core: its later passes' message gates and queries
             static const char* const legacy[4] = {"attn", "k", "v", "mlp"};
             static const char* const per_layer[4] = {"q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"};
@@ -1853,17 +2106,6 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
-    // the experts into pinned host memory: the allocations, then the reads, several files at once.  IK2_HOST=mmap:
-    // read where the files are mapped instead (pageable: slower copies, no 323 GiB of host memory - for several
-    // GPUs whose caches hold most of the experts)
-    const double t_host = now();
-    Pinned pin;
-    double t_alloc = 0;
-    // (the resident path keeps every expert in VRAM, so no pinned host copy is needed: the experts go from where the
-    //  files are mapped straight to their slots, and stay in the page cache for the next load - IK2_HOST=pinned: as
-    //  for the other models)
-    const bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want && !gpu_served;
-    if (gpu_served && host_mmap) die("IK2_GPU_SERVED requires IK2_HOST=pinned");
     const auto host_ram_info = ik2::tier::query_host_ram();
     const size_t host_ram_budget = ram_limit_set ? ram_limit : ik2::tier::default_host_ram_budget(host_ram_info);
     const bool force_tier_store = getenv("IK2_TIER_STORE") && std::atoi(getenv("IK2_TIER_STORE"));
@@ -1929,163 +2171,8 @@ int main(int argc, char** argv) {
         }
         std::printf("experts: read where the files are mapped (IK2_HOST=mmap)\n");
         std::fflush(stdout);
-    } else {
-        // Pinned host memory: anonymous mappings read into and then registered with CUDA, a layer as soon as its
-        // reads are done (323 GiB in ~60 s from VAST); IK2_ALLOC=hostalloc: cudaHostAlloc instead, which pins at
-        // ~3 GiB/s (the driver serializes it; 110-190 s)
-#ifndef _WIN32
-        bool use_mmap_reg = !(getenv("IK2_ALLOC") && std::string(getenv("IK2_ALLOC")) == "hostalloc");
-        if (use_mmap_reg) {
-            const size_t probe_bytes = 2ULL << 20;
-            void* mp = ::mmap(nullptr, probe_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (mp == MAP_FAILED) {
-                use_mmap_reg = false;
-            } else {
-                *((volatile uint8_t*) mp) = 0;
-                if (cudaHostRegister(mp, probe_bytes, cudaHostRegisterPortable) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    use_mmap_reg = false;
-                } else {
-                    CU(cudaHostUnregister(mp));
-                }
-                ::munmap(mp, probe_bytes);
-            }
-        }
-        pin.blocks.resize(c.n_layer);
-        if (use_mmap_reg) {
-            for (int l = 0; l < c.n_layer; ++l) {
-                const Layer& Ly = M.L[l];
-                const size_t slot_bytes = Ly.eb[0] + Ly.eb[1] + Ly.eb[2];
-                const size_t layer_bytes = (size_t) c.E * slot_bytes;
-                void* p = ::mmap(nullptr, layer_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                if (p == MAP_FAILED) {
-                    for (int k = 0; k < l; ++k) ::munmap(pin.blocks[k].ptr, pin.blocks[k].bytes);
-                    pin.blocks.assign(c.n_layer, {});
-                    use_mmap_reg = false;
-                    break;
-                }
-                pin.blocks[l] = {p, layer_bytes, true, false};
-            }
-        }
-#else
-        bool use_mmap_reg = false;
-        pin.blocks.resize(c.n_layer);
-#endif
-        // (pinned: the allocations and the reads overlap - a layer's reads start as soon as its buffer exists;
-        // IK2_ALLOC_THREADS threads allocate, default 1)
-        std::vector<std::atomic<int>> ready(c.n_layer);
-        for (auto& r : ready) r.store(use_mmap_reg ? 1 : 0);
-        for (int l = 0; l < c.n_layer; ++l) {
-            Layer& Ly = M.L[l];
-            const size_t slot_bytes = Ly.eb[0] + Ly.eb[1] + Ly.eb[2];
-            Ly.host_contig = true;
-            Ly.slot_bytes = slot_bytes;
-            Ly.stride[0] = Ly.stride[1] = Ly.stride[2] = slot_bytes;
-        }
-        std::vector<std::thread> alloc_th;
-        std::atomic<int> next_alloc{0};
-        double t_alloc_end = 0;
-        std::atomic<int> alloc_left{use_mmap_reg ? 0 : c.n_layer};
-        if (!use_mmap_reg) {
-            const int na = std::max(1, getenv("IK2_ALLOC_THREADS") ? std::atoi(getenv("IK2_ALLOC_THREADS")) : 1);
-            for (int t = 0; t < na; ++t)
-                alloc_th.emplace_back([&]() {
-                    for (;;) {
-                        const int l = next_alloc++;
-                        if (l >= c.n_layer) return;
-                        const size_t layer_bytes = (size_t) c.E * M.L[l].slot_bytes;
-                        void* p = nullptr;
-                        CU(cudaHostAlloc(&p, layer_bytes, cudaHostAllocPortable | (gpu_served ? cudaHostAllocMapped : 0)));
-                        pin.blocks[l] = {p, layer_bytes, false, false};
-                        ready[l].store(1, std::memory_order_release);
-                        if (--alloc_left == 0) t_alloc_end = now();
-                    }
-                });
-        }
-        auto wait_layer = [&](int l) {
-            while (!ready[l].load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            Layer& Ly = M.L[l];
-            uint8_t* buf = (uint8_t*) pin.blocks[l].ptr;
-            Ly.host[0] = buf;
-            Ly.host[1] = buf + Ly.eb[0];
-            Ly.host[2] = buf + Ly.eb[0] + Ly.eb[1];
-        };
-        std::vector<std::atomic<int>> jobs_left(c.n_layer);
-        for (auto& v : jobs_left) v.store(0);
-        for (const auto& J : exp_jobs) ++jobs_left[J.l];
-        std::mutex reg_m;
-        std::condition_variable reg_cv;
-        std::deque<int> reg_q;
-        int reg_fail = 0;
-        std::thread reg_th;
-        if (use_mmap_reg)
-            reg_th = std::thread([&]() {   // registers each layer once its reads are done, while the others are read
-                for (int done = 0; done < c.n_layer; ++done) {
-                    int l;
-                    {
-                        std::unique_lock<std::mutex> lk(reg_m);
-                        reg_cv.wait(lk, [&] { return !reg_q.empty(); });
-                        l = reg_q.front();
-                        reg_q.pop_front();
-                    }
-                    if (cudaHostRegister(pin.blocks[l].ptr, pin.blocks[l].bytes, cudaHostRegisterPortable | (gpu_served ? cudaHostRegisterMapped : 0)) == cudaSuccess)
-                        pin.blocks[l].registered = true;
-                    else
-                        (void)cudaGetLastError(), ++reg_fail;
-                }
-            });
-        auto layer_read = [&](int l) {
-            if (!use_mmap_reg) return;
-            {
-                std::lock_guard<std::mutex> lk(reg_m);
-                reg_q.push_back(l);
-            }
-            reg_cv.notify_one();
-        };
-        for (int l = 0; l < c.n_layer; ++l)
-            if (jobs_left[l].load() == 0) layer_read(l);
-        std::vector<std::thread> th;
-        std::atomic<int> next{0};
-        for (int t = 0; t < threads; ++t)
-            th.emplace_back([&]() {
-                for (;;) {
-                    const int j = next++;
-                    if (j >= (int) exp_jobs.size()) return;
-                    const auto& J = exp_jobs[j];
-                    wait_layer(J.l);
-                    const Layer& Ly = M.L[J.l];
-                    const size_t role_off = J.roles[0] == 0 ? 0 : (J.roles[0] == 1 ? Ly.eb[0] : Ly.eb[0] + Ly.eb[1]);
-                    const size_t exp_bytes = tensor_bytes(*S.info(J.name)) / c.E;
-                    uint8_t* dst = (uint8_t*) pin.blocks[J.l].ptr + role_off;
-                    read_into_strided(S.paths[S.file_of(J.name)], S.file_offset(J.name), c.E, exp_bytes,
-                                      Ly.slot_bytes, dst);
-                    if (--jobs_left[J.l] == 0) layer_read(J.l);
-                }
-            });
-        for (auto& t : alloc_th) t.join();
-        for (auto& t : th) t.join();
-        for (int l = 0; l < c.n_layer; ++l) wait_layer(l);   // (host[] of layers no job read)
-        t_alloc = (use_mmap_reg ? 0.0 : t_alloc_end - t_host);
-        const double t_read = now() - t_host - t_alloc;   // (the reads left after the last allocation)
-        double t_pin = 0;
-        if (use_mmap_reg) {
-            const double tp0 = now();
-            reg_th.join();   // (the layers read last are still registering)
-            t_pin = now() - tp0;
-            if (gpu_served && reg_fail) die("could not map expert memory");
-            if (reg_fail > 0)
-                std::fprintf(stderr, "tintero: warning: cudaHostRegister failed on %d layers (running pageable)\n",
-                             reg_fail);
-        }
-        if (use_mmap_reg) {
-            std::printf("experts in pinned (mmap+register) memory: %.1f GiB; allocating %.1f s, reading %.1f s "
-                        "(%.2f GiB/s), pinning %.1f s\n",
-                        host_total / 1073741824.0, t_alloc, t_read, host_total / 1073741824.0 / t_read, t_pin);
-        } else {
-            std::printf("experts in pinned memory: %.1f GiB; allocating %.1f s, reading %.1f s (%.2f GiB/s)\n",
-                        host_total / 1073741824.0, t_alloc, t_read, host_total / 1073741824.0 / t_read);
-        }
-        std::fflush(stdout);
+    } else if (!gpu_served) {
+        load_pinned_experts(S, M, exp_jobs, host_total, threads, false, pin);
     }
 
     // the drafter (before the expert cache takes what VRAM is left)
