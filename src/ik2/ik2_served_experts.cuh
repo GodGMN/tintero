@@ -120,9 +120,7 @@ struct ServedExperts {
             hot_total += hot;
             const int reserve = pinned[l] ? 0 : c.K * layer_vis[l];
             int n = hot + reserve;
-            void* cold_vp = nullptr;
-            CU(cudaHostGetDevicePointer(&cold_vp, const_cast<uint8_t*>(ly.host[0]), 0));
-            uint8_t* cold = static_cast<uint8_t*>(cold_vp);
+            uint8_t* cold = ly.mapped_experts;
             if (ly.slot_bytes % 16) die("GPU-served experts require 16-byte aligned expert blobs");
             const auto initial_hot = ik2::rank_hot_experts(have_profile ? counts.data() + (size_t)l * c.E : nullptr, c.E, hot);
             layers.push_back({ik2::ServedSlots(n, reserve, initial_hot), cold, dalloc<uint8_t>(n * ly.slot_bytes), ly.slot_bytes, offset});

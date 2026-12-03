@@ -150,6 +150,7 @@ struct Layer {
     int ty[3];
     size_t eb[3];            // bytes of a role's part of an expert
     size_t stride[3];        // bytes between two experts' parts in host[r] (eb, or 2 eb in a fused gate_up, or slot_bytes)
+    uint8_t* mapped_experts = nullptr;
     const uint8_t* host[3];
     bool host_contig = false;
     size_t slot_bytes = 0;
