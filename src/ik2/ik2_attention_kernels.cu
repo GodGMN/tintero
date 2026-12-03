@@ -156,7 +156,8 @@ __global__ void prep_qkv_r_impl_kernel(float* q, const float* q_clip, const floa
                                        float n_floor, int pos0, int kv_cap, float k_scale, float v_scale,
                                        const int* pos0_d, uint16_t* q16, const uint16_t* sink_w, const float* sink_x,
                                        int sink_k, float* sink_y, int q_ld = 0, int r_ld = 0, bool paged = false, bool fp4 = false,
-                                       const int* slots = nullptr, size_t slot_stride = 0) {
+                                       const int* slots = nullptr, size_t slot_stride = 0,
+                                       int slab_shift = 0, uint8_t* const* k_slabs = nullptr, uint8_t* const* v_slabs = nullptr) {
     if (!Sequences && pos0_d) pos0 = *pos0_d;   // (a token of a replayed graph: its position read here)
     const int gid = blockIdx.x;
     const int per_tok = 2 * H + 2 * KVh;
@@ -199,29 +200,43 @@ __global__ void prep_qkv_r_impl_kernel(float* q, const float* q_clip, const floa
                     qk_clip, tau);
     } else if (rem < H + KVh) {
         const int kv = rem - H;
-        const int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
+        int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
+        KV* kbase = kc;
+        if constexpr (sizeof(KV) == 1) {
+            if (slab_shift > 0) {
+                kbase = k_slabs[slot >> slab_shift];
+                slot &= (1 << slab_shift) - 1;
+            }
+        }
         const float* kp = k_in + ((size_t) t * KVh + kv) * D;
         if constexpr (sizeof(KV) == 1) {
             if (fp4) {
                 const size_t head = paged ? kv_page_head(slot, kv, KVh) : (size_t)slot * KVh + kv;
-                store_fp4_head(kp, kc, head, true, qk_clip, eps, k_scale);
+                store_fp4_head(kp, kbase, head, true, qk_clip, eps, k_scale);
                 return;
             }
         }
-        KV* kdst = kc + (paged ? kv_page_base(slot, kv, KVh) + (slot % 16) * 128 : ((size_t)slot * KVh + kv) * D);
+        KV* kdst = kbase + (paged ? kv_page_base(slot, kv, KVh) + (slot % 16) * 128 : ((size_t)slot * KVh + kv) * D);
         store_k_warp(kp, kdst, D, qk_clip, k_scale);
     } else if (rem < H + 2 * KVh) {
         const int kv = rem - H - KVh;
-        const int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
+        int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
+        KV* vbase = vc;
+        if constexpr (sizeof(KV) == 1) {
+            if (slab_shift > 0) {
+                vbase = v_slabs[slot >> slab_shift];
+                slot &= (1 << slab_shift) - 1;
+            }
+        }
         const float* vp = v_in + ((size_t) t * KVh + kv) * D;
         if constexpr (sizeof(KV) == 1) {
             if (fp4) {
                 const size_t head = paged ? kv_page_head(slot, kv, KVh) : (size_t)slot * KVh + kv;
-                store_fp4_head(vp, vc, head, false, qk_clip, eps, v_scale);
+                store_fp4_head(vp, vbase, head, false, qk_clip, eps, v_scale);
                 return;
             }
         }
-        KV* vdst = vc + (paged ? kv_page_base(slot, kv, KVh) + slot % 16 : ((size_t)slot * KVh + kv) * D);
+        KV* vdst = vbase + (paged ? kv_page_base(slot, kv, KVh) + slot % 16 : ((size_t)slot * KVh + kv) * D);
         store_v_warp(vp, vdst, D, eps, v_scale, paged);
     } else {
         const int h = rem - H - 2 * KVh;
@@ -1497,7 +1512,8 @@ template <class KV>
 __device__ __forceinline__ void attn_flash_range(const float* qh, const float* rh, const KV* kc, const KV* vc,
                                                  int KD, int g, int kv_cap, int k0, int j0, int j1, int qpos,
                                                  float qk_scale, const float* proj, int d_rel, int extent, int window,
-                                                 float* sm_m, float* sm_s, float sm_o[][128], bool paged, bool fp4) {
+                                                 float* sm_m, float* sm_s, float sm_o[][128], bool paged, bool fp4,
+                                                 int slab_shift = 0, uint8_t* const* k_slabs = nullptr, uint8_t* const* v_slabs = nullptr) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int o = lane * 4;
     const float4 q4 = (((uintptr_t) qh & 15) == 0) ? __ldg((const float4*) (qh + o))
@@ -1509,7 +1525,17 @@ __device__ __forceinline__ void attn_flash_range(const float* qh, const float* r
         const int pos = k0 + j;
         const int dist = qpos - pos;
         if (dist < 0 || dist >= window) continue;
-        const int slot = kv_cap > 0 ? pos % kv_cap : pos;
+        int slot = kv_cap > 0 ? pos % kv_cap : pos;
+        const KV* kbase = kc;
+        const KV* vbase = vc;
+        if constexpr (sizeof(KV) == 1) {
+            if (slab_shift > 0) {
+                const int slab = slot >> slab_shift;
+                kbase = k_slabs[slab];
+                vbase = v_slabs[slab];
+                slot &= (1 << slab_shift) - 1;
+            }
+        }
         const size_t page = paged ? kv_page_base(slot, g, KD / 128) : 0;
         const size_t head_off = paged ? page + (slot % 16) * 128 : (size_t)slot * KD + (size_t)g * 128;
         auto load = [&](const KV* cache) {
@@ -1526,7 +1552,7 @@ __device__ __forceinline__ void attn_flash_range(const float* qh, const float* r
             }
             return v_load4(cache + head_off, lane);
         };
-        const float4 k4 = load(kc);
+        const float4 k4 = load(kbase);
         float l;
 #ifdef STRATA_USE_HIP
         if constexpr (sizeof(KV) == 1) {
@@ -1551,10 +1577,10 @@ __device__ __forceinline__ void attn_flash_range(const float* qh, const float* r
             float4 v4;
             if constexpr (sizeof(KV) == 1) {
                 if (paged && !fp4) {
-                    const KV* v = vc + page + slot % 16 + lane * 4 * 16;
+                    const KV* v = vbase + page + slot % 16 + lane * 4 * 16;
                     v4 = make_float4(e4m3fn_to_f32(v[0]), e4m3fn_to_f32(v[16]), e4m3fn_to_f32(v[32]), e4m3fn_to_f32(v[48]));
-                } else v4 = load(vc);
-            } else v4 = load(vc);
+                } else v4 = load(vbase);
+            } else v4 = load(vbase);
             const float m_new = fmaxf(m_w, l);
             const float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new);
             const float beta = expf(l - m_new);
@@ -1578,7 +1604,8 @@ template <class KV>
 __device__ __forceinline__ void attn_split_row(const float* q, const float* r, const KV* kc, const KV* vc,
                                                int kv_cap, int H, int Hkv, int k0, int nk, int qpos, float qk_scale,
                                                const float* proj, int d_rel, int extent, int window, float* part,
-                                               bool paged, bool fp4) {
+                                               bool paged, bool fp4,
+                                               int slab_shift = 0, uint8_t* const* k_slabs = nullptr, uint8_t* const* v_slabs = nullptr) {
     __shared__ float sm_m[4], sm_s[4];
     __shared__ __align__(16) float sm_o[4][128];
     const int h = blockIdx.x, p = blockIdx.y, P = gridDim.y, g = h / (H / Hkv), tid = threadIdx.x;
@@ -1587,7 +1614,7 @@ __device__ __forceinline__ void attn_split_row(const float* q, const float* r, c
     const float* qh = q + (size_t)h * 128;
     const float* rh = r + (size_t)h * d_rel;
     attn_flash_range(qh, rh, kc, vc, KD, g, kv_cap, k0, j0, j1, qpos, qk_scale, proj, d_rel, extent, window, sm_m,
-                     sm_s, sm_o, paged, fp4);
+                     sm_s, sm_o, paged, fp4, slab_shift, k_slabs, v_slabs);
     const float M = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
     float sum = 0.0f, o = 0.0f;
     if (M > -INFINITY) {
@@ -1607,7 +1634,8 @@ __device__ __forceinline__ void attn_split_row(const float* q, const float* r, c
 template <class KV>
 __global__ void attn_split_kernel(const float* q, const float* r, const KV* kc, const KV* vc, int kv_cap, int H,
                                   int Hkv, int k0, int nk, int qpos0, float qk_scale, const float* proj, int d_rel,
-                                  int extent, int window, float* part, const int* pos_d, bool paged = false, bool fp4 = false) {
+                                  int extent, int window, float* part, const int* pos_d, bool paged = false, bool fp4 = false,
+                                  int slab_shift = 0, uint8_t* const* k_slabs = nullptr, uint8_t* const* v_slabs = nullptr) {
     if (pos_d) {
         qpos0 = *pos_d;
         k0 = window < (1 << 30) ? max(0, qpos0 - window + 1) : 0;
@@ -1615,7 +1643,8 @@ __global__ void attn_split_kernel(const float* q, const float* r, const KV* kc, 
     }
     const size_t row = (size_t)blockIdx.z * H;
     attn_split_row(q + row * 128, r + row * d_rel, kc, vc, kv_cap, H, Hkv, k0, nk, qpos0 + (int)blockIdx.z,
-                   qk_scale, proj, d_rel, extent, window, part + row * gridDim.y * 130, paged, fp4);
+                   qk_scale, proj, d_rel, extent, window, part + row * gridDim.y * 130, paged, fp4,
+                   slab_shift, k_slabs, v_slabs);
 }
 
 #ifdef STRATA_USE_HIP
@@ -1707,7 +1736,9 @@ void combine_token_splits(const float* sink, const float* partials, int heads, i
 template <class KV>
 __global__ void attn_decode_kernel(const float* q, const float* r, const float* sink, const KV* kc, const KV* vc,
                                    int kv_cap, int H, int Hkv, int k0, int nk, int qpos, float qk_scale,
-                                   float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* out, bool paged = false, bool fp4 = false) {
+                                   float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* out,
+                                   bool paged = false, bool fp4 = false,
+                                   int slab_shift = 0, uint8_t* const* k_slabs = nullptr, uint8_t* const* v_slabs = nullptr) {
     __shared__ float sm_m[4], sm_s[4];
     __shared__ __align__(16) float sm_o[4][128];
     const int h = blockIdx.x, g = h / (H / Hkv), tid = threadIdx.x;
@@ -1715,7 +1746,7 @@ __global__ void attn_decode_kernel(const float* q, const float* r, const float* 
     const float* qh = q + (size_t) h * 128;
     const float* rh = r + (size_t) h * d_rel;
     attn_flash_range(qh, rh, kc, vc, KD, g, kv_cap, k0, 0, nk, qpos, qk_scale, proj, d_rel, extent, window, sm_m, sm_s,
-                     sm_o, paged, fp4);
+                     sm_o, paged, fp4, slab_shift, k_slabs, v_slabs);
     const float sk = sink[h];
     const float M = fmaxf(sk, fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3])));
     float den = expf(sk - M), o = 0.0f;
@@ -1777,19 +1808,28 @@ __global__ void unpack_kv_fp8_to_f16_vec4_kernel(const uint8_t* kc, const uint8_
 
 __global__ void unpack_kv_fp8_to_f16_kernel(const uint8_t* kc, const uint8_t* vc, int kv_cap, int k0, int nk, int KD,
                                             float k_inv_scale, float v_inv_scale, uint16_t* k_out16,
-                                            uint16_t* v_out16, bool paged, bool fp4) {
+                                            uint16_t* v_out16, bool paged, bool fp4,
+                                            int slab_shift = 0, uint8_t* const* k_slabs = nullptr, uint8_t* const* v_slabs = nullptr) {
     const size_t total = (size_t) nk * KD;
     for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
          idx += (size_t) gridDim.x * blockDim.x) {
         const int j = (int) (idx / (size_t) KD);
         const int d = (int) (idx % (size_t) KD);
-        const int slot = kv_cap > 0 ? (k0 + j) % kv_cap : (k0 + j);
+        int slot = kv_cap > 0 ? (k0 + j) % kv_cap : (k0 + j);
+        const uint8_t* kbase = kc;
+        const uint8_t* vbase = vc;
+        if (slab_shift > 0) {
+            const int slab = slot >> slab_shift;
+            kbase = k_slabs[slab];
+            vbase = v_slabs[slab];
+            slot &= (1 << slab_shift) - 1;
+        }
         const size_t src = (size_t)slot * KD + d;
         const size_t page = paged ? kv_page_base(slot, d / 128, KD / 128) : 0;
         const size_t k = paged ? page + (slot % 16) * 128 + d % 128 : src;
         const size_t v = paged ? page + (d % 128) * 16 + slot % 16 : src;
-        if (k_out16) k_out16[idx] = fp4 ? f2h(fp4_read(kc, k) * k_inv_scale) : unpack_scaled_byte(kc[k], k_inv_scale);
-        if (v_out16) v_out16[idx] = fp4 ? f2h(fp4_read(vc, k) * v_inv_scale) : unpack_scaled_byte(vc[v], v_inv_scale);
+        if (k_out16) k_out16[idx] = fp4 ? f2h(fp4_read(kbase, k) * k_inv_scale) : unpack_scaled_byte(kbase[k], k_inv_scale);
+        if (v_out16) v_out16[idx] = fp4 ? f2h(fp4_read(vbase, k) * v_inv_scale) : unpack_scaled_byte(vbase[v], v_inv_scale);
     }
 }
 
@@ -2125,11 +2165,13 @@ void attn_probs_bias_f16(const float* lg, uint16_t* out16, int H, int Tq, int nk
     check("attn_probs_bias_f16");
 }
 // One wave chooses a page for one temporal bin and KV head. Sample two keys
-// per candidate and keep the strongest dot product across the grouped queries.
+// per candidate and keep the strongest dot product across the grouped queries (and block rows T).
+template <bool Packed = false>
 __global__ void select_sparse_pages(const uint16_t* q, const uint8_t* kc, int group, int Hkv,
-                                   const int* pos, int* pages) {
+                                   const int* pos, int* pages, int T = 1, int q_ld = 0, bool packed_pages = false,
+                                   int slab_shift = 0, uint8_t* const* k_slabs = nullptr) {
     const int slot = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
-    const int total = *pos / kSparsePageSize + 1;
+    const int total = (*pos + T - 1) / kSparsePageSize + 1;
     int* selected = pages + head * kSparsePages + slot;
     if (slot < kSparseFirst || slot >= kSparsePages - kSparseRecent) {
         if (!lane) *selected = slot < kSparseFirst ? slot : total - kSparsePages + slot;
@@ -2143,19 +2185,36 @@ __global__ void select_sparse_pages(const uint16_t* q, const uint8_t* kc, int gr
     int chosen = lo;
     for (int page = lo; page < hi; ++page) {
         for (int sample = 16; sample < kSparsePageSize; sample += 32) {
-            const size_t row = (size_t)(page * kSparsePageSize + sample) * Hkv + head;
-            uint32_t bytes;
+            const int tok = page * kSparsePageSize + sample;
+            const uint8_t* kbase = slab_shift > 0 ? k_slabs[tok >> slab_shift] : kc;
+            const int ltok = slab_shift > 0 ? (tok & ((1 << slab_shift) - 1)) : tok;
+            float2 a, b;
+            if constexpr (Packed) {
+                const size_t head_idx = packed_pages ? kv_page_head(ltok, head, Hkv) : (size_t)ltok * Hkv + head;
+                const auto& blk = reinterpret_cast<const Fp4KvBlock*>(kbase)[head_idx * 4 + (lane >> 3)];
+                const float scale = h2f(blk.scale);
+                const unsigned p0 = blk.pairs[(lane & 7) * 2], p1 = blk.pairs[(lane & 7) * 2 + 1];
+                a = make_float2(fp4_value(p0 & 15) * scale, fp4_value(p0 >> 4) * scale);
+                b = make_float2(fp4_value(p1 & 15) * scale, fp4_value(p1 >> 4) * scale);
+            } else {
+                const size_t row = (size_t)ltok * Hkv + head;
+                uint32_t bytes;
 #if defined(__HIPCC__)
-            __builtin_memcpy(&bytes, kc + row * 128 + lane * 4, sizeof(bytes));
+                __builtin_memcpy(&bytes, kbase + row * 128 + lane * 4, sizeof(bytes));
 #else
-            std::memcpy(&bytes, kc + row * 128 + lane * 4, sizeof(bytes));
+                std::memcpy(&bytes, kbase + row * 128 + lane * 4, sizeof(bytes));
 #endif
-            const float2 a = e4m3fnx2_to_f2((uint16_t)bytes), b = e4m3fnx2_to_f2(bytes >> 16);
-            for (int h = 0; h < group; ++h) {
-                const uint16_t* x = q + (head * group + h) * 128 + lane * 4;
-                float dot = h2f(x[0])*a.x + h2f(x[1])*a.y + h2f(x[2])*b.x + h2f(x[3])*b.y;
-                for (int shift = 16; shift; shift >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, shift);
-                if (!lane && dot > best) { best = dot; chosen = page; }
+                a = e4m3fnx2_to_f2((uint16_t)bytes);
+                b = e4m3fnx2_to_f2(bytes >> 16);
+            }
+            for (int t = 0; t < T; ++t) {
+                const uint16_t* qt = q + (size_t)t * q_ld;
+                for (int h = 0; h < group; ++h) {
+                    const uint16_t* x = qt + (head * group + h) * 128 + lane * 4;
+                    float dot = h2f(x[0])*a.x + h2f(x[1])*a.y + h2f(x[2])*b.x + h2f(x[3])*b.y;
+                    for (int shift = 16; shift; shift >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, shift);
+                    if (!lane && dot > best) { best = dot; chosen = page; }
+                }
             }
         }
     }
@@ -2183,17 +2242,20 @@ void rdna3_flash(const uint16_t* q, int q_ld, const KV* kc, const KV* vc, Fp8KvL
         if constexpr (sizeof(KV) == 1) {
             if (layout.fp4) {
                 rdna3_attn_part<true, false, Waves, (Waves > 1), false, true><<<grid, Waves * 32, 0, stream>>>(
-                    q, nullptr, kc, vc, ring, H, Hkv, nullptr, pos, scale, nullptr, 0, extent, window, scratch, T, q_ld, bias, 0, nullptr, layout.paged);
+                    q, nullptr, kc, vc, ring, H, Hkv, nullptr, pos, scale, nullptr, 0, extent, window, scratch, T, q_ld, bias, 0, nullptr, layout.paged,
+                    layout.slab_shift, layout.k_slabs, layout.v_slabs);
                 return;
             }
             if (layout.paged) {
                 rdna3_attn_part<true, false, Waves, (Waves > 1), true><<<grid, Waves * 32, 0, stream>>>(
-                    q, nullptr, kc, vc, ring, H, Hkv, nullptr, pos, scale, nullptr, 0, extent, window, scratch, T, q_ld, bias);
+                    q, nullptr, kc, vc, ring, H, Hkv, nullptr, pos, scale, nullptr, 0, extent, window, scratch, T, q_ld, bias, 0, nullptr, false,
+                    layout.slab_shift, layout.k_slabs, layout.v_slabs);
                 return;
             }
         }
         rdna3_attn_part<true, false, Waves><<<grid, Waves * 32, 0, stream>>>(
-            q, nullptr, kc, vc, ring, H, Hkv, nullptr, pos, scale, nullptr, 0, extent, window, scratch, T, q_ld, bias);
+            q, nullptr, kc, vc, ring, H, Hkv, nullptr, pos, scale, nullptr, 0, extent, window, scratch, T, q_ld, bias, 0, nullptr, false,
+            layout.slab_shift, layout.k_slabs, layout.v_slabs);
     };
     switch (waves) {
         case 1: launch.template operator()<1>(); break;
@@ -2358,7 +2420,8 @@ void prep_qkv_r_fp8(float* q, const float* q_clip, const float* k_in, uint8_t* k
     const int total = T * (2 * H + 2 * KV);
     prep_qkv_r_impl_kernel<uint8_t><<<(unsigned) total, 32, 0, s>>>(
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, pos, alpha, n_floor,
-        pos0, kv_cap, k_scale, v_scale, nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, 0, layout.paged, layout.fp4);
+        pos0, kv_cap, k_scale, v_scale, nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, 0, layout.paged, layout.fp4,
+        nullptr, 0, layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("prep_qkv_r_fp8");
 }
 
@@ -2374,7 +2437,8 @@ void attn_multi_impl(const float* q, const float* r, const float* sink, const KV
     const int P = std::min(128, std::max(1, (nk + 63) / 64));
     float* part = scratch;
     attn_split_kernel<KV><<<dim3(H, P, nq), 128, 0, s>>>(q, r, kc, vc, kv_cap, H, Hkv, k0, nk, qpos0, qk_scale, proj,
-                                                          d_rel, extent, window, part, nullptr, layout.paged, layout.fp4);
+                                                          d_rel, extent, window, part, nullptr, layout.paged, layout.fp4,
+                                                          layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("attn_multi_split");
     attn_combine_kernel<<<dim3(H, nq), 128, 0, s>>>(sink, part, H, P, v_inv_scale, out);
     check("attn_multi_combine");
@@ -2415,13 +2479,15 @@ void attn_decode_impl(const float* q, const float* r, const float* sink, const K
     const int P = std::min(128, std::max(1, (nk + 63) / 64));
     if (P == 1) {
         attn_decode_kernel<KV><<<H, 128, 0, s>>>(q, r, sink, kc, vc, kv_cap, H, Hkv, k0, nk, qpos, qk_scale,
-                                                   v_inv_scale, proj, d_rel, extent, window, out, layout.paged, layout.fp4);
+                                                   v_inv_scale, proj, d_rel, extent, window, out, layout.paged, layout.fp4,
+                                                   layout.slab_shift, layout.k_slabs, layout.v_slabs);
         check("attn_decode");
         return;
     }
     float* part = scratch;
     attn_split_kernel<KV><<<dim3(H, P), 128, 0, s>>>(q, r, kc, vc, kv_cap, H, Hkv, k0, nk, qpos, qk_scale, proj, d_rel,
-                                                      extent, window, part, nullptr, layout.paged, layout.fp4);
+                                                      extent, window, part, nullptr, layout.paged, layout.fp4,
+                                                      layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("attn_decode_split");
     attn_combine_kernel<<<dim3(H, 1), 128, 0, s>>>(sink, part, H, P, v_inv_scale, out);
     check("attn_decode_combine");
@@ -2467,7 +2533,8 @@ void prep_qkv_r_fp8_at(float* q, const float* q_clip, const float* k_in, uint8_t
     const int kv_cap = layout.ring_capacity;
     prep_qkv_r_impl_kernel<uint8_t><<<(unsigned) (2 * H + 2 * KV + (sink_w ? H : 0)), 32, 0, s>>>(
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, 1, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
-        alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y, 0, 0, layout.paged, layout.fp4);
+        alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y, 0, 0, layout.paged, layout.fp4,
+        nullptr, 0, layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("prep_qkv_r_fp8_at");
 }
 
@@ -2484,7 +2551,8 @@ void launch_subwave_decode(const float* q, const float* r, const KV* kc, const K
                            const int* slots = nullptr, size_t stride = 0, int ld = 0) {
     auto launch = [&]<bool Paged, bool Packed>() {
         rdna3_decode_split<KV, Paged, Sequences, Packed><<<dim3(H, splits, rows), 128, 0, stream>>>(
-            q, r, kc, vc, layout.ring_capacity, H, Hkv, pos, scale, proj, dr, extent, window, scratch, slots, stride, ld);
+            q, r, kc, vc, layout.ring_capacity, H, Hkv, pos, scale, proj, dr, extent, window, scratch, slots, stride, ld,
+            layout.slab_shift, layout.k_slabs, layout.v_slabs);
     };
     if constexpr (sizeof(KV) == 1) {
         if (layout.fp4) {
@@ -2515,7 +2583,8 @@ void split_token_attention(const float* q, const float* r, const KV* kc, const K
     }
 #endif
     attn_split_kernel<KV><<<dim3(H, splits), 128, 0, stream>>>(q, r, kc, vc, ring, H, Hkv, 0, 0, 0, scale,
-                                                             proj, dr, extent, window, scratch, pos, layout.paged, layout.fp4);
+                                                             proj, dr, extent, window, scratch, pos, layout.paged, layout.fp4,
+                                                             layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("attn_split_kernel");
 }
 
@@ -2585,15 +2654,24 @@ void attn_decode_fp8_at(const float* q, const float* r, const float* sink, const
 
 
 void sparse_decode(const uint16_t* q, const float* r, const float* sink, const uint8_t* kc,
-                         const uint8_t* vc, int H, int Hkv, const int* pos, float qscale, float v_inv,
+                         const uint8_t* vc, Fp8KvLayout layout, int H, int Hkv, const int* pos, float qscale, float v_inv,
                          const float* proj, int dr, int extent, int* pages, float* scratch, float* out,
                          const float* gate, uint16_t* out16, cudaStream_t stream) {
     constexpr int splits = 64;
-    select_sparse_pages<<<dim3(kSparsePages, Hkv), 32, 0, stream>>>(q, kc, H / Hkv, Hkv, pos, pages);
+    if (layout.fp4)
+        select_sparse_pages<true><<<dim3(kSparsePages, Hkv), 32, 0, stream>>>(q, kc, H / Hkv, Hkv, pos, pages, 1, H * 128, layout.paged, layout.slab_shift, layout.k_slabs);
+    else
+        select_sparse_pages<false><<<dim3(kSparsePages, Hkv), 32, 0, stream>>>(q, kc, H / Hkv, Hkv, pos, pages, 1, H * 128, false, layout.slab_shift, layout.k_slabs);
     check("select_sparse_pages");
 #ifdef STRATA_USE_HIP
-    rdna3_attn_part<false, false, 1, true, false, false, true><<<dim3(Hkv, splits), 32, 0, stream>>>(
-        q, r, kc, vc, 0, H, Hkv, pos, 0, qscale, proj, dr, extent, 1 << 30, scratch, 1, H * 128, nullptr, 0, pages);
+    if (layout.fp4)
+        rdna3_attn_part<false, false, 1, true, false, true, true><<<dim3(Hkv, splits), 32, 0, stream>>>(
+            q, r, kc, vc, 0, H, Hkv, pos, 0, qscale, proj, dr, extent, 1 << 30, scratch, 1, H * 128, nullptr, 0, pages, layout.paged,
+            layout.slab_shift, layout.k_slabs, layout.v_slabs);
+    else
+        rdna3_attn_part<false, false, 1, true, false, false, true><<<dim3(Hkv, splits), 32, 0, stream>>>(
+            q, r, kc, vc, 0, H, Hkv, pos, 0, qscale, proj, dr, extent, 1 << 30, scratch, 1, H * 128, nullptr, 0, pages, false,
+            layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("rdna3 sparse attention");
     combine_token_splits(sink, scratch, H, splits, v_inv, out, gate, out16, stream);
 #else
@@ -2644,16 +2722,20 @@ void attn_decode_mma_impl(const uint16_t* q16, const float* r, const float* sink
     static const bool staged = getenv("IK2_ATTN_STAGED") && atoi(getenv("IK2_ATTN_STAGED"));
     if (layout.fp4)
         rdna3_attn_part<false, false, 1, true, false, true><<<dim3(Hkv, n_split), 32, 0, s>>>(q16, r, kc, vc, kv_cap, H, Hkv, pos, qpos,
-                                                      qk_scale, proj, d_rel, extent, window, scratch, 1, H * 128, nullptr, 0, nullptr, layout.paged);
+                                                      qk_scale, proj, d_rel, extent, window, scratch, 1, H * 128, nullptr, 0, nullptr, layout.paged,
+                                                      layout.slab_shift, layout.k_slabs, layout.v_slabs);
     else if (layout.paged)
         rdna3_attn_part<false, false, 1, false, true><<<dim3(Hkv, n_split), 32, 0, s>>>(q16, r, kc, vc, kv_cap, H, Hkv, pos, qpos,
-                                                      qk_scale, proj, d_rel, extent, window, scratch, 1, H * 128, nullptr);
+                                                      qk_scale, proj, d_rel, extent, window, scratch, 1, H * 128, nullptr, 0, nullptr, false,
+                                                      layout.slab_shift, layout.k_slabs, layout.v_slabs);
     else if (staged)
         rdna3_attn_part<false, false, 1, true><<<dim3(Hkv, n_split), 32, 0, s>>>(q16, r, kc, vc, kv_cap, H, Hkv, pos, qpos,
-                                                      qk_scale, proj, d_rel, extent, window, scratch, 1, H * 128, nullptr);
+                                                      qk_scale, proj, d_rel, extent, window, scratch, 1, H * 128, nullptr, 0, nullptr, false,
+                                                      layout.slab_shift, layout.k_slabs, layout.v_slabs);
     else
         rdna3_attn_part<false><<<dim3(Hkv, n_split), 32, 0, s>>>(q16, r, kc, vc, kv_cap, H, Hkv, pos, qpos,
-                                                      qk_scale, proj, d_rel, extent, window, scratch, 1, H * 128, nullptr);
+                                                      qk_scale, proj, d_rel, extent, window, scratch, 1, H * 128, nullptr, 0, nullptr, false,
+                                                      layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("rdna3_attn_part");
     combine_token_splits(sink, scratch, H, n_split, v_inv, out, gate, out16, s);
     check("rdna3 attention combine");
@@ -2699,7 +2781,7 @@ void unpack_kv_fp8_to_f16(const uint8_t* kc, const uint8_t* vc, Fp8KvLayout layo
                           cudaStream_t s) {
     const int kv_cap = layout.ring_capacity;
     if (nk <= 0 || KD <= 0) return;
-    if (!layout.paged && !layout.fp4 && (KD & 3) == 0 && (!k_out16 || ((((uintptr_t) kc & 3) == 0) && (((uintptr_t) k_out16 & 7) == 0))) &&
+    if (!layout.paged && !layout.fp4 && !layout.slab_shift && (KD & 3) == 0 && (!k_out16 || ((((uintptr_t) kc & 3) == 0) && (((uintptr_t) k_out16 & 7) == 0))) &&
         (!v_out16 || ((((uintptr_t) vc & 3) == 0) && (((uintptr_t) v_out16 & 7) == 0)))) {
         const int kd4 = KD >> 2;
         const int bx = std::min(256, kd4);
@@ -2712,7 +2794,8 @@ void unpack_kv_fp8_to_f16(const uint8_t* kc, const uint8_t* vc, Fp8KvLayout layo
     const size_t total = (size_t) nk * KD;
     const unsigned blocks = (unsigned) std::min<size_t>((total + kBlk - 1) / kBlk, 65535u);
     unpack_kv_fp8_to_f16_kernel<<<blocks, kBlk, 0, s>>>(kc, vc, kv_cap, k0, nk, KD, k_inv_scale, v_inv_scale, k_out16,
-                                                        v_out16, layout.paged, layout.fp4);
+                                                        v_out16, layout.paged, layout.fp4,
+                                                        layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("unpack_kv_fp8_to_f16");
 }
 
@@ -2741,7 +2824,7 @@ static void attn_block_impl(const uint16_t* q16, const float* r, int r_ld, const
                             const KV* vc, Fp8KvLayout layout, int H, int Hkv, const int* pos, int T, int n_split,
                             float qk_scale, float v_inv, const float* proj, int d_rel, int extent, int window,
                             float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
-                            cudaStream_t s) {
+                            cudaStream_t s, int* sparse_pages = nullptr) {
     const int kv_cap = layout.ring_capacity;
 #ifdef STRATA_USE_HIP
     if (Hkv <= 0 || H % Hkv || T < 1 || T > 8 || n_split < 1 || (kv_cap && kv_cap < T)) {
@@ -2749,21 +2832,82 @@ static void attn_block_impl(const uint16_t* q16, const float* r, int r_ld, const
         std::abort();
     }
     const int columns = T * (H / Hkv);
-    if (layout.fp4)
-        rdna3_attn_part<false, true, 1, false, false, true><<<dim3(Hkv, n_split, (columns + 15) / 16), 32, 0, s>>>(
-        q16, r, kc, vc, kv_cap, H, Hkv, pos, 0, qk_scale, proj, d_rel, extent, window,
-        scratch, T, H * 128, nullptr, r_ld, nullptr, layout.paged);
-    else if (layout.paged)
+    if constexpr (sizeof(KV) == 1) {
+        if (sparse_pages) {
+            constexpr int splits = 64;
+            if (layout.fp4) {
+                select_sparse_pages<true><<<dim3(kSparsePages, Hkv), 32, 0, s>>>(
+                    q16, kc, H / Hkv, Hkv, pos, sparse_pages, T, H * 128, layout.paged, layout.slab_shift, layout.k_slabs);
+                if (columns > 16)
+                    rdna3_attn_part<false, true, 2, true, false, true, true><<<dim3(Hkv, splits, (columns + 31) / 32), 64, 0, s>>>(
+                        q16, r, kc, vc, 0, H, Hkv, pos, 0, qk_scale, proj, d_rel, extent, 1 << 30,
+                        scratch, T, H * 128, nullptr, r_ld, sparse_pages, layout.paged,
+                        layout.slab_shift, layout.k_slabs, layout.v_slabs);
+                else
+                    rdna3_attn_part<false, true, 1, true, false, true, true><<<dim3(Hkv, splits, 1), 32, 0, s>>>(
+                        q16, r, kc, vc, 0, H, Hkv, pos, 0, qk_scale, proj, d_rel, extent, 1 << 30,
+                        scratch, T, H * 128, nullptr, r_ld, sparse_pages, layout.paged,
+                        layout.slab_shift, layout.k_slabs, layout.v_slabs);
+            } else {
+                select_sparse_pages<false><<<dim3(kSparsePages, Hkv), 32, 0, s>>>(
+                    q16, kc, H / Hkv, Hkv, pos, sparse_pages, T, H * 128, false, layout.slab_shift, layout.k_slabs);
+                if (columns > 16)
+                    rdna3_attn_part<false, true, 2, true, false, false, true><<<dim3(Hkv, splits, (columns + 31) / 32), 64, 0, s>>>(
+                        q16, r, kc, vc, 0, H, Hkv, pos, 0, qk_scale, proj, d_rel, extent, 1 << 30,
+                        scratch, T, H * 128, nullptr, r_ld, sparse_pages, false,
+                        layout.slab_shift, layout.k_slabs, layout.v_slabs);
+                else
+                    rdna3_attn_part<false, true, 1, true, false, false, true><<<dim3(Hkv, splits, 1), 32, 0, s>>>(
+                        q16, r, kc, vc, 0, H, Hkv, pos, 0, qk_scale, proj, d_rel, extent, 1 << 30,
+                        scratch, T, H * 128, nullptr, r_ld, sparse_pages, false,
+                        layout.slab_shift, layout.k_slabs, layout.v_slabs);
+            }
+            check("rdna3 sparse block attention");
+            static const bool shared = !getenv("IK2_SHARED_COMBINE") || atoi(getenv("IK2_SHARED_COMBINE"));
+            if (shared)
+                rdna3_combine_splits<<<dim3(H, T), 128, splits * sizeof(float2), s>>>(
+                    sink, scratch, splits, v_inv, out, gate, out16, gate_ld);
+            else
+                attn_combine_kernel<<<dim3(H, T), 128, 0, s>>>(sink, scratch, H, splits, v_inv, out, gate, out16,
+                                                               H * 128, gate_ld);
+            check("rdna3 sparse block attention combine");
+            return;
+        }
+    }
+    if (layout.fp4) {
+        if (columns > 16)
+            rdna3_attn_part<false, true, 2, true, false, true><<<dim3(Hkv, n_split, (columns + 31) / 32), 64, 0, s>>>(
+            q16, r, kc, vc, kv_cap, H, Hkv, pos, 0, qk_scale, proj, d_rel, extent, window,
+            scratch, T, H * 128, nullptr, r_ld, nullptr, layout.paged,
+            layout.slab_shift, layout.k_slabs, layout.v_slabs);
+        else
+            rdna3_attn_part<false, true, 1, true, false, true><<<dim3(Hkv, n_split, 1), 32, 0, s>>>(
+            q16, r, kc, vc, kv_cap, H, Hkv, pos, 0, qk_scale, proj, d_rel, extent, window,
+            scratch, T, H * 128, nullptr, r_ld, nullptr, layout.paged,
+            layout.slab_shift, layout.k_slabs, layout.v_slabs);
+    } else if (layout.paged)
         rdna3_attn_part<false, true, 1, false, true><<<dim3(Hkv, n_split, (columns + 15) / 16), 32, 0, s>>>(
         q16, r, kc, vc, kv_cap, H, Hkv, pos, 0, qk_scale, proj, d_rel, extent, window,
-        scratch, T, H * 128, nullptr, r_ld);
-    else
-        rdna3_attn_part<false, true><<<dim3(Hkv, n_split, (columns + 15) / 16), 32, 0, s>>>(
+        scratch, T, H * 128, nullptr, r_ld, nullptr, false,
+        layout.slab_shift, layout.k_slabs, layout.v_slabs);
+    else if (columns > 16)
+        rdna3_attn_part<false, true, 2, true><<<dim3(Hkv, n_split, (columns + 31) / 32), 64, 0, s>>>(
         q16, r, kc, vc, kv_cap, H, Hkv, pos, 0, qk_scale, proj, d_rel, extent, window,
-        scratch, T, H * 128, nullptr, r_ld);
+        scratch, T, H * 128, nullptr, r_ld, nullptr, false,
+        layout.slab_shift, layout.k_slabs, layout.v_slabs);
+    else
+        rdna3_attn_part<false, true, 1, true><<<dim3(Hkv, n_split, 1), 32, 0, s>>>(
+        q16, r, kc, vc, kv_cap, H, Hkv, pos, 0, qk_scale, proj, d_rel, extent, window,
+        scratch, T, H * 128, nullptr, r_ld, nullptr, false,
+        layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("rdna3 block attention");
-    attn_combine_kernel<<<dim3(H, T), 128, 0, s>>>(sink, scratch, H, n_split, v_inv, out, gate, out16,
-                                                   H * 128, gate_ld);
+    static const bool shared = !getenv("IK2_SHARED_COMBINE") || atoi(getenv("IK2_SHARED_COMBINE"));
+    if (shared && n_split >= 16 && n_split <= 1024)
+        rdna3_combine_splits<<<dim3(H, T), 128, n_split * sizeof(float2), s>>>(
+            sink, scratch, n_split, v_inv, out, gate, out16, gate_ld);
+    else
+        attn_combine_kernel<<<dim3(H, T), 128, 0, s>>>(sink, scratch, H, n_split, v_inv, out, gate, out16,
+                                                       H * 128, gate_ld);
     check("rdna3 block attention combine");
 #else
     const int R = H / Hkv, NC = T * R;
@@ -2797,9 +2941,9 @@ void attn_block_f16(const uint16_t* q16, const float* r, int r_ld, const float* 
 void attn_block_fp8(const uint16_t* q16, const float* r, int r_ld, const float* sink, const uint8_t* kc,
                     const uint8_t* vc, Fp8KvLayout layout, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
                     float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
-                    float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s) {
+                    float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s, int* sparse_pages) {
     attn_block_impl<uint8_t>(q16, r, r_ld, sink, kc, vc, layout, H, Hkv, pos, T, n_split, qk_scale, v_inv_scale,
-                             proj, d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
+                             proj, d_rel, extent, window, scratch, out, gate, gate_ld, out16, s, sparse_pages);
 }
 size_t attn_block_scratch(int H, int T, int n_split) {
 #ifdef STRATA_USE_HIP
@@ -2817,7 +2961,8 @@ void prep_qkv_r_fp8_block(float* q, int q_ld, const float* q_clip, const float* 
     const int kv_cap = layout.ring_capacity;
     prep_qkv_r_impl_kernel<uint8_t><<<(unsigned) (T * (2 * H + 2 * KV) + (sink_w ? T * H : 0)), 32, 0, s>>>(
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
-        alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y, q_ld, r_ld, layout.paged, layout.fp4);
+        alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y, q_ld, r_ld, layout.paged, layout.fp4,
+        nullptr, 0, layout.slab_shift, layout.k_slabs, layout.v_slabs);
     check("prep_qkv_r_fp8_block");
 }
 void prep_qkv_r_f16_block(float* q, int q_ld, const float* q_clip, const float* k_in, uint16_t* kc, const float* v_in,

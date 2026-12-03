@@ -164,7 +164,7 @@ void decode_attention(const Config& c, const Layer& Ly, int attention_bucket, fl
                              c.qk_clip, c.rel_clip, c.eps, pos, !Ly.sliding, c.alpha, c.n_floor, Ly.fp8_layout(),
                              k_scale, v_scale, q16, g_s, sink_after_projection, xq, C, sink);
         if (sparse_pages && !Ly.sliding) {
-            k::sparse_decode(q16, r_p, sink, Ly.kc8, Ly.vc8, c.H, c.KV, pos, qk_scale / k_scale,
+            k::sparse_decode(q16, r_p, sink, Ly.kc8, Ly.vc8, Ly.fp8_layout(), c.H, c.KV, pos, qk_scale / k_scale,
                              1.f / v_scale, Ly.rel_proj, c.d_rel, extent, sparse_pages, lg, o, gate_p, x16, g_s);
             return;
         }
@@ -520,7 +520,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
 // window's queries, the convs' histories and inputs kept for a rollback - and its launches replayed as one CUDA graph
 // a window size.  The dense products are the tensor cores' (q8_tile, the prompt path's arithmetic).
 BlockBufs g_blk;
-FastGraph g_bgraph[kBlockMax + 1][4][3];   // by window size, OutMode, and attention depth bucket
+FastGraph g_bgraph[kBlockMax + 1][4][7];   // by window size, OutMode, and attention depth bucket (6 = sparse)
 
 void block_init(Model& M) {
     if (g_blk.ready) return;
@@ -807,7 +807,22 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             const int window = Ly.sliding ? c.window : (1 << 30);
             const int ring = Ly.sliding ? Ly.kv_cap : 0;
             const int ns_full = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
+#ifdef STRATA_USE_HIP
+            int ns = ns_full;
+            const bool sparse_blk = attn_bkt == 6 && !Ly.sliding && W.sparse_pages != nullptr;
+            if (Ly.sliding) {
+                static const int sl_env = getenv("IK2_SL_SPLITS") ? atoi(getenv("IK2_SL_SPLITS")) : 0;
+                const int sl_cap = sl_env > 0 ? sl_env : 32;
+                ns = attn_bkt == 0 ? std::min(sl_cap, 2) : (attn_bkt == 1 ? std::min(sl_cap, 8) : sl_cap);
+            } else if (!sparse_blk) {
+                const int hip_splits[6] = {2, 8, std::max(ns_full, 32), 64, 128, 256};
+                const int max_splits = std::max(1, (int)(W.lg_cap / ((size_t)T * c.H * 130)));
+                ns = std::min(hip_splits[std::min(attn_bkt, 5)], max_splits);
+            }
+#else
+            const bool sparse_blk = false;
             const int ns = attn_bkt == 0 ? std::min(ns_full, 2) : (attn_bkt == 1 ? std::min(ns_full, 8) : ns_full);
+#endif
             uint16_t* q16 = W.x16;
             if (Ly.kc8) {
                 k::prep_qkv_r_fp8_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, r_ld, Ly.r_clip, T, c.H,
@@ -815,7 +830,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                                         c.n_floor, Ly.fp8_layout(), k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink);
                 k::attn_block_fp8(q16, r_p, r_ld, W.sink, Ly.kc8, Ly.vc8, Ly.fp8_layout(), c.H, c.KV, W.pos, T, ns, qk_scale / k_scale,
                                   1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16,
-                                  g_s);
+                                  g_s, sparse_blk ? W.sparse_pages : nullptr);
             } else {
                 k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T, c.H,
                                         c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
@@ -1004,10 +1019,13 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
     }
 }
 
+static bool g_last_block_captured = false;
+
 // The window tok [T] at positions pos0 .. pos0 + T - 1 through the block path: argmax_out [T] (kArgmax) or logits_out
 // [T][n_vocab] appended (kLogits).  The convs' records then hold the window (block_rollback takes it back).
 void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std::vector<float>& logits_out,
                 std::vector<int>* argmax_out) {
+    g_last_block_captured = false;
     const Config& c = M.c;
     if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. 8 tokens");
     if (!g_blk.ready) block_init(M);
@@ -1017,7 +1035,13 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, c.C, g_blk.emb_h + (size_t) t * c.C);
         g_blk.pos_h[t] = pos0 + t;
     }
+#ifdef STRATA_USE_HIP
+    const int p_end = pos0 + T;
+    const int attn_bkt = (g_sparse_decode && pos0 >= 32768) ? 6
+                       : (p_end < 256 ? 0 : (p_end < 1024 ? 1 : (p_end < 16384 ? 2 : (p_end < 65536 ? 3 : (p_end < 131072 ? 4 : 5)))));
+#else
     const int attn_bkt = (pos0 + T) < 256 ? 0 : ((pos0 + T) < 1024 ? 1 : 2);
+#endif
     SequenceRows rows;
     if (g_blk.zero_slots) {
         rows.window = T;
@@ -1030,6 +1054,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     } else {
         FastGraph& G = g_bgraph[T][(int) out_mode][attn_bkt];
         if (!G.exec) {
+            g_last_block_captured = true;
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeGlobal));
             fast_block_launches(M, W, T, out_mode, g_blk, g_blk.zero_slots ? &rows : nullptr, attn_bkt);
             CU(cudaStreamEndCapture(g_s, &G.graph));
@@ -1096,38 +1121,107 @@ ik2::draft::Draws draft_draws(double temperature, int count, std::mt19937_64& rn
     return draws;
 }
 
-// One speculative step: the anchor (the last chosen token, not run yet) at position P, B - 1 drafts after it, the B
-// verified as one window.  next: the tokens chosen after the anchor - the accepted drafts and the target's own next
-// token (the last: not run yet, the next step's anchor), cut after a stop token.  The anchor and next but its last
-// are then in the cache, the convs' histories taken back to them and the drafter's context written for them.
+// One speculative step: the anchor (the last chosen token, not run yet) at position P, up to B - 1 (or ctl->wmax - 1)
+// drafts after it, verified as one window.  When ctl != nullptr, uses Basalt's confidence-guided DraftPolicy (for
+// DFlash2) + simultaneous O(1) context suffix lookup (fast-skipping DFlash2 on strong >=6-token matches) and updates
+// ctl directly.  next: the tokens chosen after the anchor - the accepted drafts and the target's own next token (the
+// last: not run yet, the next step's anchor), cut after a stop token.  The anchor and next but its last are then in
+// the cache, the convs' histories taken back to them and the drafter's context written for them.
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
-               const std::vector<int>& stops, std::vector<int>& next) {
+               const std::vector<int>& stops, std::vector<int>& next, SpecCtl* ctl,
+               const std::vector<int>* hist, int room) {
+    const double t0 = ctl ? now() : 0.0;
     const Config& c = M.c;
     static float *raw = nullptr, *anchor_h = nullptr;
     if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
-    embed_row(M, anchor, raw, anchor_h);
+
+    const int bmax = ctl ? std::min(ctl->wmax, room > 0 ? room : B) : B;
     int dr[kBlockMax];
+    int dr_suf[kBlockMax];
+    float conf[kBlockMax] = {};
+    int suf_k = 0, suf_match = 0;
+    if (ctl && ctl->suffix_on && hist && bmax >= 2) {
+        ctl->suffix.sync(hist->data(), hist->size());
+        suf_k = ctl->suffix.propose_after(anchor, bmax - 1, dr_suf, suf_match);
+    }
+
+    const bool use_conf = ctl && ctl->adapt && ik2::draft::is_dflash2(drafter);
     const bool sample = sc.temp > 0 && ik2::draft::probabilistic(drafter);
     ik2::draft::Draws draws;
-    ik2::draft::DraftMass mass[kBlockMax-1];
-    if (sample) draws = draft_draws(sc.temp, B-1, *sc.rng);
-    ik2::draft::propose(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, dr, B - 1,
-                        sample ? &draws : nullptr, sample ? mass : nullptr);
+    ik2::draft::DraftMass mass[kBlockMax - 1];
+
+    bool used_lookup = false;
+    bool skipped_draft = false;
+    int used_B = B;
+
+    // Fast-skip DFlash2 completely when context suffix has a strong >=6-token match and calibrated acceptance >= 0.85.
+    if (ctl && ctl->adapt && suf_match >= 6 && suf_k >= 3 && ctl->lookup_rate(suf_match) >= 0.85) {
+        double suf_rate = 0.0;
+        const int suf_B = ctl->choose_lookup_width(suf_k, suf_match, bmax, /*skip_draft=*/true, suf_rate);
+        if (suf_B >= 2) {
+            used_B = suf_B;
+            used_lookup = true;
+            skipped_draft = true;
+            std::copy_n(dr_suf, used_B - 1, dr);
+        }
+    }
+
+    if (!skipped_draft) {
+        embed_row(M, anchor, raw, anchor_h);
+        const double t1 = ctl ? now() : 0.0;
+        const int draft_n = use_conf ? (bmax - 1) : (B - 1);
+        if (sample) draws = draft_draws(sc.temp, draft_n, *sc.rng);
+        ik2::draft::propose(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, dr, draft_n,
+                            sample ? &draws : nullptr, sample ? mass : nullptr, use_conf ? conf : nullptr);
+        if (ctl) ctl->observe_draft_time(now() - t1);
+
+        if (use_conf) {
+            used_B = ctl->choose_window(conf, draft_n, bmax, /*prefix_stop=*/sample);
+            // Under stochastic sampling, conf[1..used_B-2] depends on the sampled draft tokens dr[0..used_B-3];
+            // switching the proposal to dr_suf post-draft would condition position 0 on dr[0..] and bias p(x).
+            if (!sample && suf_k > 0) {
+                const double df_rate = ctl->drafter_tokens(conf, used_B) / ctl->cost(used_B);
+                double suf_rate = 0.0;
+                const int suf_B = ctl->choose_lookup_width(suf_k, suf_match, bmax, /*skip_draft=*/false, suf_rate);
+                const int t_full = std::min(suf_k, bmax - 1) + 1;
+                if (suf_B >= 2 && suf_rate > df_rate * (1.0 + SpecCtl::kMargin)) {
+                    used_B = suf_B;
+                    used_lookup = true;
+                    std::copy_n(dr_suf, used_B - 1, dr);
+                } else if (t_full > used_B && ctl->unmeasured(t_full) && ctl->lookup_rate(suf_match) >= 0.85) {
+                    used_B = t_full;
+                    used_lookup = true;
+                    std::copy_n(dr_suf, used_B - 1, dr);
+                }
+            }
+        } else if (ctl && ctl->adapt && suf_k > 0) {
+            const double a = std::min(0.98, (ctl->S + 0.5) / (ctl->S + ctl->F + 1.0));
+            const double df_rate = ((1.0 - std::pow(a, B)) / (1.0 - a)) / ctl->cost(B);
+            double suf_rate = 0.0;
+            const int suf_B = ctl->choose_lookup_width(suf_k, suf_match, bmax, /*skip_draft=*/false, suf_rate);
+            if (suf_B >= 2 && suf_rate > df_rate * (1.0 + SpecCtl::kMargin)) {
+                used_B = suf_B;
+                used_lookup = true;
+                std::copy_n(dr_suf, used_B - 1, dr);
+            }
+        }
+    }
+
     int tk[kBlockMax];
     tk[0] = anchor;
-    for (int j = 1; j < B; ++j) tk[j] = dr[j - 1];
+    for (int j = 1; j < used_B; ++j) tk[j] = dr[j - 1];
     next.clear();
     std::vector<float> lo;
     if (sc.temp <= 0) {
         std::vector<int> g;
-        fast_block(M, tk, B, P, OutMode::kArgmax, lo, &g);
+        fast_block(M, tk, used_B, P, OutMode::kArgmax, lo, &g);
         int n = 0;
-        while (n < B - 1 && dr[n] == g[n]) ++n;
+        while (n < used_B - 1 && dr[n] == g[n]) ++n;
         for (int j = 0; j < n; ++j) next.push_back(dr[j]);
         next.push_back(g[n]);
     } else {
-        fast_block(M, tk, B, P, OutMode::kCand, lo, nullptr);
-        for (int j = 0; j < B; ++j) {
+        fast_block(M, tk, used_B, P, OutMode::kCand, lo, nullptr);
+        for (int j = 0; j < used_B; ++j) {
             std::vector<std::pair<float, int>> cd;
             if (!block_cands(g_blk.cand_h, j, cd)) {   // (more candidates than kept: the row's logits)
                 std::vector<float> row((size_t) c.n_vocab);
@@ -1137,11 +1231,11 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
                 for (int v = 0; v < c.n_vocab; ++v) cd[v] = {row[v], v};
             }
             auto dist = sample_dist(cd, sc);
-            if (j == B - 1) {
+            if (j == used_B - 1) {
                 next.push_back(sample_from(dist, *sc.rng));
                 break;
             }
-            if (sample) {
+            if (sample && !used_lookup) {
                 next.push_back(verify_draft(dist, dr[j], mass[j], *sc.rng));
                 if (next.back() != dr[j]) break;
                 continue;
@@ -1163,9 +1257,14 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
             break;
         }
     const int m = (int) next.size();   // (the anchor and next[0 .. m - 2] are kept: m positions)
-    if (m < B) block_rollback(m);
+    if (m < used_B) block_rollback(m);
     ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, m, P);
     ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, m - 1);
+    if (ctl) {
+        CU(cudaStreamSynchronize(g_s));
+        ctl->took_spec(used_B, m - 1, now() - t0, (use_conf && !used_lookup) ? conf : nullptr, used_lookup, suf_match,
+                       skipped_draft, g_last_block_captured);
+    }
 }
 
 // every short conv's history as after the first n of the verify window's tokens

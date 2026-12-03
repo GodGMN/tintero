@@ -15,20 +15,35 @@
 
 namespace ik2::k {
 
+constexpr int kKvSlabShift = 15;
+constexpr int kKvSlabTokens = 1 << kKvSlabShift;   // 32,768 tokens per on-demand global KV slab
+
 // A positive capacity wraps token-major rows. Global E4M3 pages hold sixteen tokens per KV head.
 // Paged E2M1 keeps each token/head contiguous in both K and V to preserve its block scales.
+// When slab_shift > 0, global quantized K/V is split across on-demand 2^slab_shift-token slabs indexed via
+// stable device pointer tables (k_slabs / v_slabs) so captured graphs stay valid as slabs grow or shrink.
 struct Fp8KvLayout {
-    constexpr Fp8KvLayout(int ring_capacity) : ring_capacity(ring_capacity), paged(false), fp4(false) {}
+    constexpr Fp8KvLayout(int ring_capacity)
+        : ring_capacity(ring_capacity), paged(false), fp4(false), slab_shift(0), k_slabs(nullptr), v_slabs(nullptr) {}
     const int ring_capacity;
     const bool paged;
     const bool fp4;
+    const int slab_shift;
+    uint8_t* const* const k_slabs;
+    uint8_t* const* const v_slabs;
 #ifdef STRATA_USE_HIP
     static constexpr Fp8KvLayout fp4_ring(int capacity) { return Fp8KvLayout(false, true, capacity); }
     static constexpr Fp8KvLayout global_pages(bool fp4 = false) { return Fp8KvLayout(true, fp4); }
+    static constexpr Fp8KvLayout global_slabs(bool paged, bool fp4, int slab_shift,
+                                              uint8_t* const* k_slabs, uint8_t* const* v_slabs) {
+        return Fp8KvLayout(paged, fp4, 0, slab_shift, k_slabs, v_slabs);
+    }
 #endif
     static constexpr Fp8KvLayout global_fp4() { return Fp8KvLayout(false, true); }
 private:
-    constexpr Fp8KvLayout(bool pages, bool packed, int capacity = 0) : ring_capacity(capacity), paged(pages), fp4(packed) {}
+    constexpr Fp8KvLayout(bool pages, bool packed, int capacity = 0, int shift = 0,
+                          uint8_t* const* ks = nullptr, uint8_t* const* vs = nullptr)
+        : ring_capacity(capacity), paged(pages), fp4(packed), slab_shift(shift), k_slabs(ks), v_slabs(vs) {}
 };
 
 // Head index within [page][head][16 tokens], before scaling to bytes or elements.
@@ -421,7 +436,7 @@ void attn_decode_fp8_at(const float* q, const float* r, const float* sink, const
 constexpr int kSparsePages = 224, kSparsePageSize = 64;
 constexpr int kSparseFirst = 2, kSparseRecent = 24;
 void sparse_decode(const uint16_t* q, const float* r, const float* sink, const uint8_t* kc,
-                         const uint8_t* vc, int H, int Hkv, const int* pos, float qscale, float v_inv,
+                         const uint8_t* vc, Fp8KvLayout layout, int H, int Hkv, const int* pos, float qscale, float v_inv,
                          const float* proj, int dr, int extent, int* pages, float* scratch, float* out,
                          const float* gate, uint16_t* out16, cudaStream_t stream);
 int attn_decode_mma_blocks(int Hkv);
@@ -555,7 +570,7 @@ void attn_block_f16(const uint16_t* q16, const float* r, int r_ld, const float* 
 void attn_block_fp8(const uint16_t* q16, const float* r, int r_ld, const float* sink, const uint8_t* kc,
                     const uint8_t* vc, Fp8KvLayout layout, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
                     float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
-                    float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s);
+                    float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s, int* sparse_pages = nullptr);
 size_t attn_block_scratch(int H, int T, int n_split);
 /// conv4_res for T tokens with row strides (x, res, y); with rec_old [3][C] and rec_x [T][C] given, the history
 /// before and the inputs kept for rollback_block.
