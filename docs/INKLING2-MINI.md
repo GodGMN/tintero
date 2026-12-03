@@ -65,7 +65,18 @@ To pick the card, set `CUDA_VISIBLE_DEVICES` before the command.
 
 ### Native Windows startup
 
-Use a 64-bit Python 3.10+ and a Visual Studio developer prompt with CUDA, CMake and Ninja on PATH. From the checkout, build the engine and prepare the Python environment.
+**Prebuilt release archive:** download `tintero-<tag>-windows-x86_64-cuda.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GodGMN/tintero/releases). The archive targets RTX 30/40/50 (`sm_80`–`sm_120a`) GPUs and bundles the CUDA 12.8 runtime DLLs next to `build\tintero.exe` (NVIDIA driver 570+ required; no CUDA Toolkit install needed). Verify the checksum, extract the zip, and create the Python 3.10+ environment from the extracted folder:
+
+```powershell
+Get-FileHash tintero-*-windows-x86_64-cuda.zip -Algorithm SHA256
+# Compare the hash against the matching line in SHA256SUMS.txt, then extract:
+tar.exe -xf tintero-*-windows-x86_64-cuda.zip
+cd tintero-*-windows-x86_64-cuda
+py -3 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r docker\requirements.txt
+```
+
+**Build from source:** alternatively, use a 64-bit Python 3.10+ and a Visual Studio developer prompt with CUDA, CMake and Ninja on PATH. From the checkout, build the engine and prepare the Python environment.
 
 ```bat
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES=native
@@ -74,7 +85,7 @@ py -3 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r docker\requirements.txt
 ```
 
-Download the GGUF in your chosen [preset](PRESETS.md) and export its tokenizer as above. For example, set up the `cuda-24gb-fp4.json` preset with the `IQ4_NL` GGUF.
+Download the GGUF in your chosen [preset](PRESETS.md) and export its tokenizer as above. For example, set up the `cuda-24gb-fp4.json` preset with the `IQ4_NL` GGUF (or `cuda-12gb-tiered.json` on a 12 GB card).
 
 ```bat
 .venv\Scripts\python.exe tools\strata_tokenizer.py --gguf models\Inkling-2-Mini-IQ4_NL.gguf --out ik2 --chat-template tools\ik2\chat_template.jinja

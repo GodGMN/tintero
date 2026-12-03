@@ -27,6 +27,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       publish: ${{ steps.release.outputs.publish }}
       metal: ${{ steps.backends.outputs.metal }}
+      windows: ${{ steps.backends.outputs.windows }}
     steps:
       - id: release
         env:
@@ -51,17 +52,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.release.outputs.ref }}
-          sparse-checkout: cmake
+          sparse-checkout: |
+            cmake
+            START-TINTERO.bat
+          sparse-checkout-cone-mode: false
       - id: backends
-        name: Check whether this revision includes Metal
+        name: Check which optional release backends this revision includes
         run: |
           if [[ -f cmake/metal.cmake ]]; then metal=true; else metal=false; fi
+          if [[ -f START-TINTERO.bat ]]; then windows=true; else windows=false; fi
           echo "metal=$metal" >> "$GITHUB_OUTPUT"
+          echo "windows=$windows" >> "$GITHUB_OUTPUT"
 
   metal:
     needs: prepare
     if: needs.prepare.outputs.metal == 'true'
     uses: ./.github/workflows/metal-package.yml
+    permissions:
+      contents: read
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+      tag: ${{ needs.prepare.outputs.tag }}
+
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.windows == 'true'
+    uses: ./.github/workflows/windows-package.yml
     permissions:
       contents: read
     with:
@@ -121,10 +137,11 @@ jobs:
           path: dist/
 
   release:
-    needs: [prepare, build, metal]
+    needs: [prepare, build, metal, windows]
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' &&
-      (needs.metal.result == 'success' || needs.prepare.outputs.metal == 'false')
+      (needs.metal.result == 'success' || needs.prepare.outputs.metal == 'false') &&
+      (needs.windows.result == 'success' || needs.prepare.outputs.windows == 'false')
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
@@ -135,7 +152,9 @@ jobs:
           merge-multiple: true
       - name: Checksum archives
         working-directory: dist
-        run: sha256sum *.tar.gz > SHA256SUMS.txt
+        run: |
+          shopt -s nullglob
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: checksums
@@ -161,4 +180,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
+            ${{ needs.prepare.outputs.windows == 'true' && 'dist/*.zip' || '' }}
             dist/SHA256SUMS.txt

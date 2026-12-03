@@ -885,7 +885,11 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
         }
         if (g_pop_device) k::count_routes(rtop, S, device_counts(l), g_s);
 #ifdef STRATA_USE_HIP
-        if (!rows && buf.n && buf.row && S <= 64) {
+        if (rows && rows->window && k::rdna3_indexed_experts_fit(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F, c.E, S)) {
+            k::rdna3_indexed_experts(rtop, rw, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], S, c.K,
+                                     buf.blob, buf.tok, buf.inv, buf.sg, buf.su, buf.wt, W.gidx, Ly.ty[0], Ly.eb[0],
+                                     Ly.eb[0] + Ly.eb[1], W.xq, W.h16, W.y32, c.gate_cap, c.up_cap, g_s);
+        } else if (!rows && buf.n && buf.row && S <= 64) {
             k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
                            buf.tok, buf.row, buf.sg, buf.su, buf.wt, buf.inv, g_s);
             const bool rdna_gu = Ly.ty[0] == Ly.ty[1] &&
