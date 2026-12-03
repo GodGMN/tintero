@@ -41,9 +41,25 @@ jobs:
       - name: Build the release engine
         shell: cmd
         run: |
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
-          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120a" || exit /b 1
+          set "VSINSTALL="
+          set "USE_V143="
+          set "CUDA_EXTRA_FLAGS="
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -version "[17.0,18.0)" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (
+            for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+            set "CUDA_EXTRA_FLAGS=-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
+          )
+          if not defined VSINSTALL exit /b 1
+          if defined CUDA_EXTRA_FLAGS (
+            for /f "usebackq tokens=*" %%v in (`dir /b /ad /o-n "%VSINSTALL%\VC\Tools\MSVC\14.4*" 2^>nul`) do set "USE_V143=1"
+          )
+          if defined USE_V143 (
+            call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.4 || exit /b 1
+            set "CUDA_EXTRA_FLAGS="
+          ) else (
+            call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          )
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120a" %CUDA_EXTRA_FLAGS% || exit /b 1
           cmake --build build --target tintero --parallel 4 || exit /b 1
       - name: Archive the engine and server
         shell: pwsh
