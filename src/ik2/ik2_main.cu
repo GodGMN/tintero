@@ -2182,6 +2182,7 @@ int main(int argc, char** argv) {
     use_dev(d);
     CU(cudaMemGetInfo(&fr, &tot));
     fr = free_for_budget(fr);
+    const size_t fr_before_work = fr;
     Work& W = g_dev[d].W;
     W.Tm = std::max(batch_rows, drafter ? std::max(chunk, kBlockMax) : chunk);
     W.ctx = ctx;
@@ -2375,7 +2376,9 @@ int main(int argc, char** argv) {
     // (what is left free: adaptive headroom beside a cache that streams experts in and out, 512 MiB-2 GiB so
     //  12 GB cards keep more room for experts; on Windows WDDM, GPU-served mode also keeps >= 1 GiB of real
     //  physical VRAM free so the compositor/browser never triggers silent eviction into Shared GPU Memory)
-    const size_t stream_room = std::min<size_t>(size_t{2} << 30, std::max<size_t>(size_t{512} << 20, tot / 16));
+    // (--vram-gb simulates a smaller card: its headroom scales with that card's size)
+    const size_t card = std::min(tot, vram_limit);
+    const size_t stream_room = std::min<size_t>(size_t{2} << 30, std::max<size_t>(size_t{512} << 20, card / 16));
 #ifdef _WIN32
     const size_t served_room = std::max<size_t>(stream_room, size_t{1024} << 20);
 #else
@@ -2383,9 +2386,17 @@ int main(int argc, char** argv) {
 #endif
     const size_t room = gpu_served ? served_room : (g_fast_want ? (size_t) 256 << 20 : stream_room);
     const size_t budget = std::min(cache_limit, fr > room ? fr - room : (size_t) 0);
+    if (gpu_served)
+        std::printf("VRAM: %.2f GiB free before work buffers, %.2f GiB after; %.2f GiB headroom, %.2f GiB for experts\n",
+                    fr_before_work / 1073741824.0, fr / 1073741824.0, room / 1073741824.0, budget / 1073741824.0);
     EC.tp = g_tp ? d : -1;
     size_t prefill_budget = budget;
-    if (gpu_served) {
+    // IK2_SERVED_STAGE (on): GPU-served prompts read the experts already in VRAM where they are and copy the others
+    // through a small staging ring, instead of a separate cache of one layer's experts (1 GiB for Mini)
+    const bool served_stage = gpu_served && !(getenv("IK2_SERVED_STAGE") && !std::atoi(getenv("IK2_SERVED_STAGE")));
+    if (served_stage) {
+        prefill_budget = 0;
+    } else if (gpu_served) {
         size_t largest = 0;
         for (const Layer& ly : M.L) largest = std::max(largest, (ly.slot_bytes + 255) / 256 * 256);
         prefill_budget = std::min(budget, largest * c.E);
@@ -2502,7 +2513,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            served.init(M, budget - EC.total_bytes(), counts);
+            served.init(M, budget - EC.total_bytes(), counts, served_stage);
             g_fast = true;
         } else if (all && raw) {
             const double tw = now();
@@ -3726,10 +3737,22 @@ int main(int argc, char** argv) {
     }
     if (gpu_served) {
         const double tot_s = std::max(1.0, double(served.hits + served.misses));
-        std::printf("GPU-served experts: vram_hits=%llu (%.1f%%) misses=%llu copies=%llu reserve_refills=%llu loop_reuses=%llu\n",
+        std::printf("GPU-served experts: vram_hits=%llu (%.1f%%) misses=%llu copies=%llu (%.2f GiB) reserve_refills=%llu loop_reuses=%llu\n",
                     (unsigned long long)served.hits, 100.0 * served.hits / tot_s,
                     (unsigned long long)served.misses, (unsigned long long)served.copies,
+                    served.miss_bytes / 1073741824.0,
                     (unsigned long long)served.refills, (unsigned long long)served.loop_reuses);
+        if (!served.layer_misses.empty() && M.c.n_pass > 1) {
+            uint64_t before = 0, core = 0, after = 0;
+            for (int l = 0; l < M.c.n_layer; ++l)
+                (l < M.c.core0 ? before : l < M.c.core1 ? core : after) += served.layer_misses[l];
+            std::printf("GPU-served misses by layer: %llu before the loop, %llu in it, %llu after it\n",
+                        (unsigned long long)before, (unsigned long long)core, (unsigned long long)after);
+        }
+        if (served.stage)
+            std::printf("GPU-served prompts: %llu experts read in VRAM, %llu staged (%.2f GiB)\n",
+                        (unsigned long long)served.stage_hits, (unsigned long long)served.stage_misses,
+                        served.stage_bytes / 1073741824.0);
     }
     std::printf("generated:");
     for (int t : out) std::printf(" %d", t);

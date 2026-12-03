@@ -508,6 +508,7 @@ struct ExpertCache {
         layer_pool.assign(n_layers, -1);
         loc.assign((size_t) n_layers * E, -1);
         ghost_at.assign((size_t) n_layers * E, 0);
+        if (!budget) return;   // (no pools: GPU-served prompts stage their misses themselves)
         struct Group {
             size_t sb;
             std::vector<int> layers;
