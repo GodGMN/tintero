@@ -13,6 +13,10 @@ on:
     paths:
       - .github/workflows/metal-package.yml
       - .github/workflows/release.yml
+      - tintero.py
+      - tintero.sh
+      - maya.py
+      - maya.sh
 
 permissions:
   contents: read
@@ -45,7 +49,7 @@ jobs:
         run: |
           bundle="$RUNNER_TEMP/$STEM"
           mkdir -p "$bundle/build-metal" "$bundle/licenses/llama.cpp"
-          git archive HEAD VERSION 'LICENSE*' maya.py maya.sh serve \
+          git archive HEAD VERSION 'LICENSE*' tintero.py tintero.sh maya.py maya.sh serve \
             ':!serve/test_*' ':!serve/fixtures' docker/requirements.txt \
             tools/strata_tokenizer.py tools/gguf_reader.py tools/maya_names.py \
             tools/ik2/chat_template.jinja docs/METAL.md \
@@ -83,4 +87,9 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install --quiet -r docker/requirements.txt
           .venv/bin/python tools/strata_tokenizer.py --help
-          ./maya.sh --help
+          for launcher in tintero.py maya.py; do
+            .venv/bin/python "$launcher" --help | grep '^usage: tintero.py'
+          done
+          for launcher in tintero.sh maya.sh; do
+            "./$launcher" --help | grep '^usage: tintero.py'
+          done

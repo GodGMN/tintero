@@ -11,6 +11,8 @@ on:
       - 'tests/*metal*'
       - docs/METAL.md
       - docs/inkling2-mini/metal-apple-silicon.json
+      - tintero.py
+      - tintero.sh
       - maya.py
       - maya.sh
   push:

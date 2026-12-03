@@ -60,6 +60,15 @@ struct Drafter {
         float *hidden_norm, *dynamic;
         Draws *draws, *host_draws;
         DraftMass *mass, *host_mass;
+        float *conf = nullptr, *host_conf = nullptr;
+#ifdef STRATA_USE_HIP
+        uint4* scr_q2 = nullptr;         // 2-bit symmetric proxy [kScrTiles][36][16] uint4 (115.2 MB)
+        uint16_t* scr_s2 = nullptr;      // per-64 FP16 scales [kScrTiles][36][16] (14.4 MB)
+        float2* scr_cand = nullptr;      // Stage 1 block winners [7][kScrCand]
+        int* scr_ids = nullptr;          // Stage 2a top-256 IDs [7][kScrRescore]
+        float* scr_logits = nullptr;     // Stage 2b exact Q8_0 logits [7][kScrRescore]
+        float* top_logits = nullptr;     // Stage 2c exact top-16 logits [7][16]
+#endif
         bool sample;
         int *parts, *ids;
         const uint16_t* head = nullptr;
@@ -257,8 +266,15 @@ void project_backbone(Drafter* d, Backbone w, int n, int kdim, const uint16_t* x
     if (d->bits == 8) df2::project_rows<false, 8>(w.data, x, n, kdim, rows, y, ld, d->s, w.scales);
     else df2::project_rows<false, 4>(w.data, x, n, kdim, rows, y, ld, d->s, w.scales);
 #else
-    dim3 grid((n+63)/64, (rows+15)/16);
     auto* weights = reinterpret_cast<const uint8_t*>(w.data);
+    static const bool df2_mv8 = !getenv("IK2_DF2_MV8") || atoi(getenv("IK2_DF2_MV8"));
+    if (df2_mv8 && rows == 8 && kdim % 256 == 0 && ((uintptr_t)weights & 7) == 0 && ((uintptr_t)x & 15) == 0) {
+        const unsigned blocks = (unsigned)((n + 3) / 4);
+        if (d->bits == 8) df2::project_quant_mv8<8><<<blocks, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, y, ld);
+        else df2::project_quant_mv8<4><<<blocks, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, y, ld);
+        return;
+    }
+    dim3 grid((n + 63) / 64, (rows + 15) / 16);
     if (d->bits == 8) df2::project_quant<8><<<grid, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, rows, y, ld);
     else df2::project_quant<4><<<grid, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, rows, y, ld);
 #endif
@@ -432,8 +448,10 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         auto& flash = *d->flash;
         flash.draws = dalloc<Draws>(slots);
         flash.mass = dalloc<DraftMass>(slots * (kBlock - 1));
+        flash.conf = dalloc<float>(slots * (kBlock - 1));
         cu(cudaHostAlloc(&flash.host_draws, slots*sizeof(Draws), cudaHostAllocDefault), "draft draws");
         cu(cudaHostAlloc(&flash.host_mass, slots*(kBlock-1)*sizeof(DraftMass), cudaHostAllocDefault), "draft probabilities");
+        cu(cudaHostAlloc(&flash.host_conf, slots*(kBlock-1)*sizeof(float), cudaHostAllocDefault), "draft confidence");
         flash.fc = projection(d, st_bf16(f, "fc.weight", {C, 4 * C}), 4 * C);
         flash.hidden_norm = up32(d, st_bf16(f, "hidden_norm.weight", {C}));
         flash.selector = projection(d, st_bf16(f, "candidate_selector.hidden_projection.weight", {R, C}), C);
@@ -508,6 +526,7 @@ void select_slot(Drafter* d, int slot) {
 }
 
 bool probabilistic(const Drafter* d) { return d && d->flash && d->flash->sample; }
+bool is_dflash2(const Drafter* d) { return d && d->flash != nullptr; }
 
 float* dflash2_mask(Drafter* d) { return d->flash ? d->mask : nullptr; }
 
@@ -681,7 +700,7 @@ static void dspark_block(Drafter* d, int proposals, int P, const uint16_t* lm_f1
 }
 
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
-             int* out, int proposals, const Draws* draws, DraftMass* mass) {
+             int* out, int proposals, const Draws* draws, DraftMass* mass, float* conf) {
     if (draws) *d->flash->host_draws = *draws;
     const int C = d->C, T = kBlock;
     if (d->flash && (n_vocab != df2::vocab || n_rows < n_vocab || anchor < 0 || anchor >= n_vocab))
@@ -709,6 +728,7 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
             cu(cudaGraphLaunch(G.exec, d->s), "pgraph launch");
             cu(cudaStreamSynchronize(d->s), "propose");
             if (mass) std::copy_n(d->flash->host_mass, proposals, mass);
+            if (conf && d->flash) std::copy_n(d->flash->host_conf, proposals, conf);
             std::memcpy(out, d->h_out, proposals * sizeof(int));
             return;
         }
@@ -732,8 +752,11 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
         cu(cudaMemcpyAsync(f.draws, f.host_draws, sizeof(Draws), cudaMemcpyHostToDevice, d->s), "draws");
         df2::block(d, proposals, 1, nullptr, true);
         cu(cudaMemcpyAsync(f.host_mass, f.mass, proposals*sizeof(DraftMass), cudaMemcpyDeviceToHost, d->s), "mass");
-    } else if (d->flash) df2::block(d, proposals);
-    else dspark_block(d, proposals, P, lm_f16, n_rows, n_vocab, splits);
+        cu(cudaMemcpyAsync(f.host_conf, f.conf, proposals*sizeof(float), cudaMemcpyDeviceToHost, d->s), "conf");
+    } else if (d->flash) {
+        df2::block(d, proposals);
+        cu(cudaMemcpyAsync(d->flash->host_conf, d->flash->conf, proposals*sizeof(float), cudaMemcpyDeviceToHost, d->s), "conf");
+    } else dspark_block(d, proposals, P, lm_f16, n_rows, n_vocab, splits);
     cu(cudaMemcpyAsync(d->h_out, d->toks + 1, proposals * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
     if (capture) {
         cu(cudaStreamEndCapture(d->s, &capture->graph), "pgraph end");
@@ -742,6 +765,7 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     }
     cu(cudaStreamSynchronize(d->s), "propose");
     if (mass) std::copy_n(d->flash->host_mass, proposals, mass);
+    if (conf && d->flash) std::copy_n(d->flash->host_conf, proposals, conf);
     std::memcpy(out, d->h_out, proposals * sizeof(int));
 }
 
@@ -809,6 +833,25 @@ std::vector<CacheSpan> cache_spans(const Drafter* d) {
 }
 
 size_t bytes(const Drafter* d) { return d->vram; }
-void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) { d->head_q8 = q8, d->head_q8d = q8d; }
+void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
+    d->head_q8 = q8, d->head_q8d = q8d;
+#ifdef STRATA_USE_HIP
+    static const bool use_screen = !getenv("IK2_DF2_SCREEN") || atoi(getenv("IK2_DF2_SCREEN"));
+    if (use_screen && d->flash && q8 && q8d && !d->flash->scr_q2 && d->C == df2::width && d->n_rows >= df2::vocab) {
+        auto& f = *d->flash;
+        const size_t n_q2 = (size_t) df2::kScrTiles * df2::kScrGroups * 16;
+        const size_t n_s2 = (size_t) df2::kScrTiles * df2::kScrGroups * 16;
+        f.scr_q2 = dalloc<uint4>(n_q2);
+        f.scr_s2 = dalloc<uint16_t>(n_s2);
+        f.scr_cand = dalloc<float2>((size_t) (kBlock - 1) * df2::kScrCand);
+        f.scr_ids = dalloc<int>((size_t) (kBlock - 1) * df2::kScrRescore);
+        f.scr_logits = dalloc<float>((size_t) (kBlock - 1) * df2::kScrRescore);
+        f.top_logits = dalloc<float>((size_t) (kBlock - 1) * df2::top);
+        d->vram += n_q2 * sizeof(uint4) + n_s2 * sizeof(uint16_t);
+        const size_t total = (size_t) df2::kScrTiles * 16 * df2::kScrGroups;
+        df2::pack_head_q2<<<(unsigned) ((total + 255) / 256), 256, 0, d->s>>>(q8, q8d, f.scr_q2, f.scr_s2);
+    }
+#endif
+}
 
 }  // namespace ik2::draft

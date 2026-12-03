@@ -40,7 +40,7 @@ The Docker steps below are for Linux with a **24 GB+** GPU, which holds the whol
 
 - **12 GB NVIDIA card:** use the [`cuda-12gb-tiered.json`](docs/PRESETS.md#12-gb-cuda-cards) preset. It keeps the hottest experts in VRAM and the rest in pinned host RAM, so plan on 32 GB of system RAM. It was measured at 25–29 tok/s decode on an RTX 4070 under native Windows 10; on Linux, set `TINTERO_CONFIG=docs/inkling2-mini/cuda-12gb-tiered.json` with the steps below or a source build (not measured on Linux yet). The tiered store needs CUDA, so 12 GB AMD cards are not supported.
 - **Apple Silicon:** follow the [native Metal build](docs/METAL.md).
-- **Windows:** there is no Docker route. Build from source with MSVC and CUDA, as described under *Without Docker* below.
+- **Windows:** there is no Docker route. Use the prebuilt `windows-x86_64-cuda.zip` archive from [GitHub Releases](https://github.com/GodGMN/tintero/releases) (RTX 30/40/50, `sm_80`–`sm_120a`, bundled CUDA 12.8 runtime DLLs, NVIDIA driver 570+, no CUDA Toolkit install required) or build from source with MSVC and CUDA, as described under *Without Docker* below and in [native Windows startup](docs/INKLING2-MINI.md#native-windows-startup).
 
 **1. Clone Tintero and download the model.**
 
@@ -72,13 +72,15 @@ Set `IK2_ABLATE_MODE=on` to enable runtime abliteration.
 For direct `docker run` launches, set `TINTERO_HOST` and `TINTERO_PORT` to change the container's bind address and port. The Docker health check uses those settings.
 
 <details>
-<summary>Without Docker: prebuilt release tarball or build from source</summary>
+<summary>Without Docker: prebuilt release archive or build from source</summary>
 
 **Prebuilt Ubuntu 24.04 tarballs** (`x86_64-cuda`, `aarch64-cuda`, `x86_64-hip-gfx1100`) are attached to each [GitHub Release](https://github.com/GodGMN/tintero/releases). Extract into an empty directory on a host with matching CUDA 13.1 or ROCm 7.2 runtime libraries, install `requirements.txt` in a Python `venv`, export the tokenizer, and run:
 
 ```sh
 TINTERO_CONFIG=docs/inkling2-mini/cuda-24gb-fp4.json TINTERO_HOST=127.0.0.1 TINTERO_PORT=8085 ./entrypoint.sh
 ```
+
+**Prebuilt Windows CUDA zip** (`windows-x86_64-cuda.zip`) is also attached to each [GitHub Release](https://github.com/GodGMN/tintero/releases) for RTX 30/40/50 (`sm_80`–`sm_120a`) GPUs. It bundles the CUDA 12.8 runtime DLLs (NVIDIA driver 570+, no CUDA Toolkit install required). Download the zip and `SHA256SUMS.txt`, verify the hash, extract, create `.venv`, install `docker\requirements.txt`, export the tokenizer, and run `START-TINTERO.bat --config docs\inkling2-mini\cuda-24gb-fp4.json --port 8085` (or `cuda-12gb-tiered.json` on 12 GB cards). See [native Windows startup](docs/INKLING2-MINI.md#native-windows-startup) for the exact commands.
 
 **Build from source** (requires a C++20 compiler, CMake 3.24+, Ninja, Git, Python 3.10+ with `venv`, and either ROCm under `/opt/rocm` or the NVIDIA CUDA Toolkit):
 
@@ -128,7 +130,7 @@ python -m pip install -r docker/requirements.txt huggingface_hub
 hf download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-IQ4_NL.gguf --local-dir models
 python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-IQ4_NL.gguf \
   --out ik2 --chat-template tools/ik2/chat_template.jinja
-python serve/server.py --engine maya --config docs/inkling2-mini/cuda-24gb-fp4.json \
+python serve/server.py --engine tintero --config docs/inkling2-mini/cuda-24gb-fp4.json \
   --host 127.0.0.1 --port 8085
 ```
 

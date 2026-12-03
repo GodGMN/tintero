@@ -1,7 +1,14 @@
 // One wave streams tiles of 16 keys against a KV head’s queries. Decode packs heads, prefill packs tokens.
 // WMMA computes QK and PV. The softmax statistics, relative bias and partial outputs are FP32.
+using AttnHalf2 = _Float16 __attribute__((ext_vector_type(2)));
 using AttnHalf16 = _Float16 __attribute__((ext_vector_type(16)));
 using AttnFloat8 = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ uint16_t fp4_half_bits(unsigned code) {
+    const unsigned m = code & 7;
+    const unsigned bits = m > 1 ? 0x3800u + (m << 9) : m * 0x3800u;
+    return (uint16_t)(bits | ((code & 8) << 12));
+}
 
 template <class KV>
 __device__ __forceinline__ AttnHalf16 cache_fragment(const KV* ptr) {
@@ -24,20 +31,21 @@ __device__ __forceinline__ AttnHalf16 cache_fragment(const KV* ptr) {
 template <bool Prefill, bool Block = false, int Waves = 1, bool StageKV = (Waves > 1), bool Paged = false, bool Packed = false, bool Sparse = false, class KV>
 __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc, const KV* vc, int ring,
                                int H, int Hkv, const int* pos, int qpos, float qscale, const float* proj,
-                               int dr, int extent, int window, float* scratch, int Tq, int q_ld, const float* bias, int r_ld = 0, const int* selected = nullptr, bool packed_pages = false) {
-    static_assert(Waves == 1 || Prefill);
+                               int dr, int extent, int window, float* scratch, int Tq, int q_ld, const float* bias, int r_ld = 0, const int* selected = nullptr, bool packed_pages = false,
+                               int slab_shift = 0, uint8_t* const* k_slabs = nullptr, uint8_t* const* v_slabs = nullptr) {
+    static_assert(Waves == 1 || Prefill || Block);
     const int lane = threadIdx.x & 31, l = lane & 15, hi = lane >> 4;
     const int wave = threadIdx.x >> 5;
     const int split = blockIdx.y, splits = gridDim.y, tile = (blockIdx.z * Waves + wave) * 16;
     const int group = H / Hkv, kv_head = Prefill ? blockIdx.x / group : blockIdx.x;
     // In a verification block a column is a (token, head) pair sharing this KV head.
-    const int queries = Prefill ? max(0, min(16, Tq - tile)) : Block ? min(16, Tq * group - tile) : group;
+    const int queries = Prefill ? max(0, min(16, Tq - tile)) : Block ? max(0, min(16, Tq * group - tile)) : group;
     const auto token = [&](int col) { return Prefill ? tile + col : Block ? (tile + col) / group : 0; };
     const auto head = [&](int col) { return Prefill ? (int)blockIdx.x : kv_head * group + (Block ? (tile + col) % group : col); };
     const int query_l = token(l), head_l = head(l);
     const int pos0 = pos ? *pos : qpos;
-    const int end = pos0 + (Waves > 1 ? min(Tq, (int)(blockIdx.z + 1) * Waves * 16) : token(queries - 1) + 1);
-    const int start = max(0, pos0 + (Waves > 1 ? (int)blockIdx.z * Waves * 16 : token(0)) + 1 - window);
+    const int end = pos0 + (Block ? Tq : (Waves > 1 ? min(Tq, (int)(blockIdx.z + 1) * Waves * 16) : token(queries - 1) + 1));
+    const int start = max(0, pos0 + (Block ? 0 : (Waves > 1 ? (int)blockIdx.z * Waves * 16 : token(0))) + 1 - window);
     const size_t query_row = (size_t)query_l * H + head_l;
     const auto row_offset = [&](int token) -> size_t {
         if constexpr (Packed)
@@ -48,10 +56,17 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
     // Apache-2.0) keep query fragments in registers across streamed key tiles.
     constexpr bool register_q = Waves > 1 || Packed;
     __shared__ AttnHalf16 query[register_q ? 1 : 16][8];
-    alignas(16) __shared__ float rel_q[Prefill ? 1 : 16][32];
+    alignas(16) __shared__ float rel_q[Prefill ? 1 : Waves][Prefill ? 1 : 16][Prefill ? 1 : 32];
     __shared__ _Float16 values[StageKV ? 1 : 16][136];
     __shared__ AttnHalf16 keys[StageKV ? 16 : 1][8];
     __shared__ AttnHalf16 columns[StageKV ? 128 : 1];
+    __shared__ AttnHalf2 fp4_lut[Packed ? 256 : 1];
+    if constexpr (Packed) {
+        for (int c = threadIdx.x; c < 256; c += Waves * 32) {
+            const uint32_t pair_bits = (uint32_t)fp4_half_bits(c & 15) | ((uint32_t)fp4_half_bits(c >> 4) << 16);
+            fp4_lut[c] = __builtin_bit_cast(AttnHalf2, pair_bits);
+        }
+    }
     AttnHalf16 query_reg[register_q ? 8 : 1];
 #pragma unroll
     for (int d = register_q ? 0 : hi; d < 8; d += register_q ? 1 : 2) {
@@ -64,27 +79,36 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
     if constexpr (!Prefill) {
         if (r && dr > 0 && dr <= 32) {
             for (int j = hi; j < dr; j += 2)
-                rel_q[l][j] = (l < queries) ? r[(size_t)query_l * r_ld + head_l * dr + j] : 0.0f;
+                rel_q[wave][l][j] = (l < queries) ? r[(size_t)query_l * r_ld + head_l * dr + j] : 0.0f;
         }
     }
-    if constexpr (Waves == 1) __syncthreads();
-    auto fragment = [](const KV* cache, size_t offset) {
+    if constexpr (Waves == 1 || Packed) __syncthreads();
+    auto fragment = [&](const KV* cache, size_t offset) {
         if constexpr (Packed) {
             const auto& block = reinterpret_cast<const Fp4KvBlock*>(cache)[offset / 32];
-            const float scale = h2f(block.scale);
+            const _Float16 s = __builtin_bit_cast(_Float16, block.scale);
+            const AttnHalf2 sv = {s, s};
+            uint32_t w0, w1;
+            const uint8_t* p = block.pairs + ((offset & 16) >> 1);
+            __builtin_memcpy(&w0, p, 4);
+            __builtin_memcpy(&w1, p + 4, 4);
+            AttnHalf2 out2[8];
+            out2[0] = fp4_lut[w0 & 0xffu] * sv;
+            out2[1] = fp4_lut[(w0 >> 8) & 0xffu] * sv;
+            out2[2] = fp4_lut[(w0 >> 16) & 0xffu] * sv;
+            out2[3] = fp4_lut[w0 >> 24] * sv;
+            out2[4] = fp4_lut[w1 & 0xffu] * sv;
+            out2[5] = fp4_lut[(w1 >> 8) & 0xffu] * sv;
+            out2[6] = fp4_lut[(w1 >> 16) & 0xffu] * sv;
+            out2[7] = fp4_lut[w1 >> 24] * sv;
             AttnHalf16 result;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const unsigned pair = block.pairs[(offset % 32) / 2 + j];
-                result[2*j] = (_Float16)(fp4_value(pair & 15) * scale);
-                result[2*j+1] = (_Float16)(fp4_value(pair >> 4) * scale);
-            }
+            __builtin_memcpy(&result, out2, sizeof(result));
             return result;
         } else return cache_fragment(cache + offset);
     };
     float m = -INFINITY, sum = 0;
     AttnFloat8 out[8] = {};
-    static_assert(!Sparse || (!Prefill && !Block && !Paged && !Packed && StageKV));
+    static_assert(!Sparse || (!Prefill && !Paged && StageKV));
     const int span = Sparse ? kSparsePages * kSparsePageSize : end;
     for (int offset = (Paged ? start / 16 * 16 : start) + 16 * split; offset < span; offset += 16 * splits) {
         int key = offset;
@@ -92,9 +116,28 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
             key = selected[kv_head * kSparsePages + offset / kSparsePageSize] * kSparsePageSize + offset % kSparsePageSize;
             if (key >= end) continue;
         }
+        const KV* kc_tile = kc;
+        const KV* vc_tile = vc;
+        int tile_key = key;
+        if constexpr (sizeof(KV) == 1) {
+            if (slab_shift > 0) {
+                const int slab = key >> slab_shift;
+                kc_tile = k_slabs[slab];
+                vc_tile = v_slabs[slab];
+                tile_key = key & ((1 << slab_shift) - 1);
+            }
+        }
+        const int base_slot = (ring && !slab_shift) ? (tile_key % ring) : tile_key;
+        auto tile_row_offset = [&](int dt) -> size_t {
+            if constexpr (Packed)
+                if (packed_pages) return kv_page_head(tile_key + dt, kv_head, Hkv) * 128;
+            int s = base_slot + dt;
+            if (ring && s >= ring) s -= ring;
+            return ((size_t)s * Hkv + kv_head) * 128;
+        };
         const int key_l = key + l;
-        const size_t off = row_offset(key_l);
-        const size_t page = Paged ? kv_page_base(key, kv_head, Hkv) : 0;
+        const size_t off = tile_row_offset(l);
+        const size_t page = Paged ? kv_page_base(tile_key, kv_head, Hkv) : 0;
         AttnFloat8 dot = {};
         if constexpr (StageKV) {
             // Consecutive work-items load consecutive 16-feature fragments. All query waves share
@@ -102,12 +145,12 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
             for (int f = threadIdx.x; f < 128; f += Waves * 32) {
                 const int t = f >> 3, d = f & 7, kp = key + t;
                 const size_t src = Paged ? page + t * 128 + d * 16 :
-                    row_offset(kp) + d * 16;
+                    tile_row_offset(t) + d * 16;
                 AttnHalf16 k = {};
-                if (kp < end) k = fragment(kc, src);
+                if (kp < end) k = fragment(kc_tile, src);
                 keys[t][d] = k;
                 if constexpr (Paged) {
-                    AttnHalf16 v = fragment(vc, page + f * 16);
+                    AttnHalf16 v = fragment(vc_tile, page + f * 16);
                     if (key + 16 > end) {
 #pragma unroll
                         for (int i = 0; i < 16; ++i) if (key + i >= end) v[i] = 0;
@@ -115,7 +158,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
                     columns[f] = v;
                 } else {
                     AttnHalf16 v = {};
-                    if (kp < end) v = fragment(vc, src);
+                    if (kp < end) v = fragment(vc_tile, src);
 #pragma unroll
                     for (int i = 0; i < 16; ++i)
                         reinterpret_cast<_Float16*>(columns)[(d * 16 + i) * 16 + t] = v[i];
@@ -127,7 +170,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
         for (int d = 0; d < 8; ++d) {
             if constexpr (!StageKV) {
                 AttnHalf16 k = {};
-                if (key_l < end) k = fragment(kc, (Paged ? page + l * 128 : off) + d * 16);
+                if (key_l < end) k = fragment(kc_tile, (Paged ? page + l * 128 : off) + d * 16);
                 dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k, register_q ? query_reg[d] : query[l][d], dot);
             } else {
                 dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(keys[l][d], register_q ? query_reg[d] : query[l][d], dot);
@@ -137,7 +180,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
 #pragma unroll
             for (int d = hi; d < 8; d += 2) {
                 AttnHalf16 v = {};
-                if (key_l < end) v = fragment(vc, off + d * 16);
+                if (key_l < end) v = fragment(vc_tile, off + d * 16);
                 __builtin_memcpy(&values[l][d * 16], &v, sizeof(v));
             }
             __syncthreads();
@@ -161,7 +204,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
                     if (distance < extent) {
                         if constexpr (Prefill) v += bias[query_row * extent + distance];
                         else if (r && dr > 0 && dr <= 32 && (dr & 3) == 0 && (((uintptr_t)proj & 15) == 0)) {
-                            const float4* rp = (const float4*)rel_q[l];
+                            const float4* rp = (const float4*)rel_q[wave][l];
                             const float4* pp = (const float4*)(proj + distance * dr);
                             for (int j = 0; j < dr / 4; ++j) {
                                 const float4 rv = rp[j], pv = pp[j];
@@ -199,7 +242,7 @@ __global__ void rdna3_attn_part(const uint16_t* q, const float* r, const KV* kc,
         for (int d = 0; d < 8; ++d) {
             AttnHalf16 value;
             if constexpr (Paged && !StageKV) {
-                value = fragment(vc, page + (16 * d + l) * 16);
+                value = fragment(vc_tile, page + (16 * d + l) * 16);
                 if (key + 16 > end) {
 #pragma unroll
                     for (int t = 0; t < 16; ++t) if (key + t >= end) value[t] = 0;
@@ -254,7 +297,8 @@ template <class KV, bool Paged = false, bool Sequences = false, bool Packed = fa
 __global__ void rdna3_decode_split(const float* q, const float* r, const KV* kc, const KV* vc, int ring,
                                    int H, int Hkv, const int* position, float scale, const float* proj,
                                    int dr, int extent, int window, float* scratch, const int* slots = nullptr,
-                                   size_t stride = 0, int ld = 0) {
+                                   size_t stride = 0, int ld = 0,
+                                   int slab_shift = 0, uint8_t* const* k_slabs = nullptr, uint8_t* const* v_slabs = nullptr) {
     if constexpr (Sequences) {
         const int t = blockIdx.z;
         q += size_t(t) * ld;
@@ -275,10 +319,20 @@ __global__ void rdna3_decode_split(const float* q, const float* r, const KV* kc,
     __builtin_memcpy(query, q + h * 128 + channel, sizeof(query));
     float maximum = -INFINITY, sum = 0;
     for (int key = start + stream; key < end; key += streams) {
-        const int slot = ring ? key % ring : key;
+        int slot = ring ? key % ring : key;
+        const KV* kbase = kc;
+        const KV* vbase = vc;
+        if constexpr (sizeof(KV) == 1) {
+            if (slab_shift > 0) {
+                const int slab = slot >> slab_shift;
+                kbase = k_slabs[slab];
+                vbase = v_slabs[slab];
+                slot &= (1 << slab_shift) - 1;
+            }
+        }
         const size_t page = Paged ? kv_page_base(slot, kvh, Hkv) : 0;
         const size_t off = (Paged ? page + (slot % 16) * 128 : ((size_t)slot * Hkv + kvh) * 128) + channel;
-        const auto keys = subwave_fragment<Packed>(kc, off);
+        const auto keys = subwave_fragment<Packed>(kbase, off);
         float dot = 0;
 #pragma unroll
         for (int i = 0; i < 16; ++i) dot += (float)keys[i] * query[i];
@@ -314,12 +368,12 @@ __global__ void rdna3_decode_split(const float* q, const float* r, const KV* kc,
         const float beta = expf(score - next), alpha = expf(maximum - next);
         sum = sum * alpha + beta;
         maximum = next;
-        decltype(subwave_fragment<Packed>(vc, off)) values;
+        decltype(subwave_fragment<Packed>(vbase, off)) values;
         if constexpr (Paged && !Packed) {
 #pragma unroll
             for (int i = 0; i < 16; ++i)
-                values[i] = __builtin_bit_cast(_Float16, e4m3fn_to_f16(vc[page + (channel + i) * 16 + slot % 16]));
-        } else values = subwave_fragment<Packed>(vc, off);
+                values[i] = __builtin_bit_cast(_Float16, e4m3fn_to_f16(vbase[page + (channel + i) * 16 + slot % 16]));
+        } else values = subwave_fragment<Packed>(vbase, off);
 #pragma unroll
         for (int i = 0; i < 16; ++i) output[i] = output[i] * alpha + (float)values[i] * beta;
     }

@@ -62,13 +62,13 @@ def fake_config(d: Path) -> Path:
 
 
 def server_cmd(cfg: Path, port: int) -> list:
-    engine = ["--engine", "maya", "--config", str(cfg)] if FAKE_ENGINE else ["--engine", "mock"]
+    engine = ["--engine", "tintero", "--config", str(cfg)] if FAKE_ENGINE else ["--engine", "mock"]
     return [sys.executable, str(ROOT / "serve" / "server.py"), *engine, "--port", str(port)]
 
 
 def hup_default() -> None:
     """(a child's preexec_fn) SIGHUP at its default, as in a terminal: under nohup (a release run's `setsid nohup`)
-    the tests inherit it ignored, and the server and maya.py keep an ignored SIGHUP ignored (by design) - the SIGHUP
+    the tests inherit it ignored, and the server and tintero.py keep an ignored SIGHUP ignored (by design) - the SIGHUP
     tests then waited 60 s for an end that never came."""
     signal.signal(signal.SIGHUP, signal.SIG_DFL)
 
@@ -277,16 +277,21 @@ class ServerStops(unittest.TestCase):
     def ended(self, p: Proc, why: str):
         self.assertEqual(p.p.wait(timeout=60), 0)
         out = p.rest()
-        self.assertIn(f"[maya] stopping ({why}): the engine ends", out)
+        self.assertIn(f"[tintero] stopping ({why}): the engine ends", out)
         self.assertEqual(gone(self.engine), [], "the engine outlived the server")
 
     @unittest.skipUnless(FAKE_ENGINE, "the tokenizer's regex module")
-    def test_old_engine_name(self):
-        """--engine strata (the old name, in older run scripts) starts the configured engine, not the mock one."""
-        cmd = server_cmd(self.cfg, free_port())
-        cmd[cmd.index("maya")] = "strata"
-        self.serve(cmd, stdin=subprocess.DEVNULL)
-        self.assertTrue(self.engine, "no engine process: --engine strata ran the mock engine")
+    def test_old_engine_names(self):
+        """--engine maya and --engine strata (old names, in older run scripts) start the configured engine, not the mock one."""
+        for old in ("maya", "strata"):
+            with self.subTest(old=old):
+                cmd = server_cmd(self.cfg, free_port())
+                cmd[cmd.index("tintero")] = old
+                p = self.serve(cmd, stdin=subprocess.DEVNULL)
+                self.assertTrue(self.engine, f"no engine process: --engine {old} ran the mock engine")
+                p.close()
+                kill_all(self.engine)
+                gone(self.engine, 15)
 
     def test_parent_pipe_closed(self):
         p = self.start(["--parent-pipe"], stdin=subprocess.PIPE)
@@ -331,7 +336,7 @@ class NativeLauncher(unittest.TestCase):
         cfg = json.loads(self.cfg.read_text(encoding="utf-8"))
         cfg["port"] = self.port = free_port()
         self.cfg.write_text(json.dumps(cfg), encoding="utf-8")
-        cmd = [sys.executable, str(ROOT / "maya.py"), "--config", str(self.cfg)]
+        cmd = [sys.executable, str(ROOT / "tintero.py"), "--config", str(self.cfg)]
         self.launcher = Proc(cmd, stdin=subprocess.DEVNULL)
         self.addCleanup(self.launcher.close)
         self.assertTrue(self.launcher.until("ready:"), "the launcher did not start:\n" + "\n".join(self.launcher.seen))

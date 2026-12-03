@@ -1,5 +1,5 @@
 """serve/test_update.py - About > Updates: the version compare, the release summary, which folders may update themselves,
-and the update itself (a fast-forward to the release's tag, then the server's exit for maya.py) - against a throwaway
+and the update itself (a fast-forward to the release's tag, then the server's exit for tintero.py) - against a throwaway
 git "origin" with two releases, nothing from the network.
 
     python -m unittest serve.test_update -v
@@ -130,7 +130,7 @@ class ReleaseIdentity(unittest.TestCase):
 
     def test_packaged_install_sees_a_newer_release_but_cannot_update_itself(self):
         major, minor, patch = U.vtuple(self.version())
-        with mock.patch.dict(os.environ, {U.SUPERVISED: "1"}):          # even when started by maya.py
+        with mock.patch.dict(os.environ, {U.SUPERVISED: "1"}):          # even when started by tintero.py
             info, _ = self.check(f"v{major}.{minor}.{patch + 1}")
         self.assertTrue(info["newer"])
         self.assertFalse(info["can_update"])
@@ -226,9 +226,9 @@ class Updating(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.u.start(self.svc())
 
-    def test_not_started_by_maya_sh(self):
+    def test_not_started_by_tintero_sh(self):
         del os.environ[U.SUPERVISED]
-        self.assertIn("setup.sh", self.u.info()["blocker"])
+        self.assertIn("tintero.sh", self.u.info()["blocker"])
 
     def test_not_a_checkout(self):
         shutil.rmtree(self.clone / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))

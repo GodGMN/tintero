@@ -1068,6 +1068,71 @@ void test_iq4nl_gate_cancellation() {
 }
 #endif
 
+#ifdef STRATA_USE_HIP
+// Replay the same graph with skewed and spread routes. Compare each pick before the final reduction.
+void test_indexed_verify(int type) {
+    constexpr int C = 2304, F = 1152, T = 28, K = 8, S = T * K, E = 128;
+    constexpr int stored = 4;
+    auto weights = rand_blocks(type, size_t(stored) * 3 * C * F);
+    const size_t matrix = weights.size() / (stored * 3);
+    auto* pool = dev(weights);
+    std::vector<const uint8_t*> table(E);
+    for (int e = 0; e < E; ++e) table[e] = pool + (e % stored) * 3 * matrix;
+    auto** tab = dev(table);
+    auto** blob = dev_n<const uint8_t*>(S);
+    auto* top = dev_n<int>(S);
+    auto* weight = dev(fvec(S)), *sc = dev(fvec(E)), *x = dev(fvec(T * C, .03f));
+    auto *tok = dev_n<int>(S), *inv = dev_n<int>(S), *groups = dev_n<int>(S);
+    auto *sg = dev_n<float>(S), *su = dev_n<float>(S), *wt = dev_n<float>(S);
+    auto* hidden = dev_n<uint16_t>(S * F);
+    auto* y = dev_n<float>(S * C);
+    auto* out = dev_n<float>(T * C);
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CU(cudaStreamCreate(&stream));
+    CU(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    k::rdna3_indexed_experts(top, weight, tab, sc, nullptr, sc, S, K, blob, tok, inv, sg, su, wt, groups,
+                             type, matrix, 2 * matrix, x, hidden, y, 12.f, 19.f, stream);
+    k::moe_combine_f32(y, inv, wt, T, K, C, out, false, stream);
+    CU(cudaStreamEndCapture(stream, &graph));
+    CU(cudaGraphInstantiate(&exec, graph, 0));
+    for (int spread : {1, 17, 0}) {
+        std::vector<int> picks(S);
+        // The last layout uses all 128 experts and needs all 152 group descriptors.
+        for (int i = 0; i < S; ++i)
+            picks[i] = spread ? ((i / K) * spread + i % K) % E : (i < E ? i : i % K);
+        CU(cudaMemcpy(top, picks.data(), S * sizeof(int), cudaMemcpyHostToDevice));
+        k::route_gather(top, weight, tab, sc, nullptr, sc, S, K, blob, tok, inv, sg, su, wt, stream);
+        k::experts_gate_up_swiglu(blob, tok, S, type, type, matrix, x, C, F, sg, su, 12.f, 19.f, hidden, stream);
+        k::experts_down(blob, S, type, 2 * matrix, hidden, C, F, y, stream);
+        k::moe_combine_f32(y, inv, wt, T, K, C, out, false, stream);
+        CU(cudaStreamSynchronize(stream));
+        const auto href = host(hidden, S * F);
+        const auto yref = host(y, S * C), oref = host(out, T * C);
+        CU(cudaGraphLaunch(exec, stream));
+        CU(cudaStreamSynchronize(stream));
+        const auto indices = host(inv, S);
+        const auto hgot = host(hidden, S * F);
+        const auto ygot = host(y, S * C), ogot = host(out, T * C);
+        bool hidden_ok = true, down_ok = true;
+        for (int i = 0; i < S; ++i) {
+            const int j = indices[i];
+            if (j < 0 || j >= S) { hidden_ok = down_ok = false; break; }
+            hidden_ok &= !std::memcmp(&href[i * F], &hgot[j * F], F * sizeof(uint16_t));
+            down_ok &= !std::memcmp(&yref[i * C], &ygot[j * C], C * sizeof(float));
+        }
+        expect_true("indexed verify hidden bits", hidden_ok);
+        expect_true("indexed verify down bits", down_ok);
+        expect_true("indexed verify combine bits", !std::memcmp(oref.data(), ogot.data(), T * C * sizeof(float)));
+    }
+    CU(cudaGraphExecDestroy(exec));
+    CU(cudaGraphDestroy(graph));
+    CU(cudaStreamDestroy(stream));
+    release({pool, tab, blob, top, weight, sc, x, tok, inv, groups, sg, su, wt, hidden, y, out});
+}
+#endif
+
 // the grouped kernels against the per-slot ones: 8 tokens, variable group sizes (1, 2, 3, 5, 8) over all quant types
 void test_experts_grouped() {
     const int C = 512, F = 256, E = 5, T = 8, K = 8, S = T * K;
@@ -1886,7 +1951,7 @@ void test_sparse_decode() {
     auto* pages = dev_n<int>(KV * budget);
     auto* out = dev_n<float>(H * D);
     auto* scratch = dev_n<float>(k::attn_decode_mma_scratch(H, 64));
-    k::sparse_decode(dq, rel, sink, dk, dv, H, KV, pos, 1.f, 1.f, projection, 1, 2,
+    k::sparse_decode(dq, rel, sink, dk, dv, k::Fp8KvLayout(0), H, KV, pos, 1.f, 1.f, projection, 1, 2,
                             pages, scratch, out, nullptr, nullptr, nullptr);
     const auto actual = host(pages, KV * budget);
     std::vector<int> selected(KV * budget);
@@ -4246,7 +4311,6 @@ void test_rdna3_speculative_kernels() {
 }
 #endif
 
-#ifndef STRATA_USE_HIP
 void set_test_env(const char* name, const char* value) {
 #ifdef _WIN32
     const int rc = _putenv_s(name, value);
@@ -4259,6 +4323,7 @@ void set_test_env(const char* name, const char* value) {
     }
 }
 
+#ifndef STRATA_USE_HIP
 void check_q8_down(int C, int F, size_t matrix, const std::vector<int>& picks,
                    const std::vector<uint8_t>& weights, const std::vector<float>& hidden,
                    const std::vector<double>& reference, const std::vector<float>& direct,
@@ -4592,6 +4657,12 @@ int main(int argc, char** argv) {
     CU(cudaGetDeviceProperties(&p, 0));
 #ifdef STRATA_USE_HIP
     std::printf("ik2_kernels_test on %s (%s)\n", p.name, p.gcnArchName);
+    if (argc == 2 && !std::strcmp(argv[1], "--indexed-verify")) {
+        set_test_env("IK2_IQ4_MV", "1");
+        set_test_env("IK2_Q8_MV", "1");
+        for (int type : {k::kIQ4_NL, k::kQ8_0}) test_indexed_verify(type);
+        return g_fail ? 1 : 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--fp4-batch")) {
         for (int depth : {256, 2048})
             for (int rows_per_slot : {1, 4}) test_sequence_attention(depth, rows_per_slot, true);

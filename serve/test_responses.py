@@ -252,7 +252,7 @@ class Responses(ResponseCase):
         self.engine.info.update(vision="off", gpu_commit_capped_gb=12, pagefile_hint_gb=64)
         with self.request(path="/v1/status") as response:
             out = json.load(response)
-        self.assertEqual(out["service"], "maya")
+        self.assertEqual(out["service"], "tintero")
         self.assertIn("/v1/responses", out["dialects"])
         self.assertIn("vision tower did not load", out["vision"]["error"])
         self.assertIn("12 GB", out["memory_note"])

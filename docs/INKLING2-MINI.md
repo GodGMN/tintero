@@ -24,12 +24,12 @@ Set `CMAKE_CUDA_ARCHITECTURES` for the deployment GPU. Tintero accepts 80, 86, 8
 
 ### 2. Build the image encoder (optional)
 
-Images go through `maya-vision`, a small program built on llama.cpp's `mtmd` library. Upstream llama.cpp has the Inkling 2 image tower since tag `b12590`.
+Images go through `tintero-vision`, a small program built on llama.cpp's `mtmd` library. Upstream llama.cpp has the Inkling 2 image tower since tag `b12590`.
 
 ```bash
 git clone --depth 1 -b b12590 https://github.com/ggml-org/llama.cpp third_party/llama.cpp-b12590
 cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp-b12590
-cmake --build build-vision -j 24 --target maya-vision
+cmake --build build-vision -j 24 --target tintero-vision
 ```
 
 This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` and use the `ik2-mini-gpu-vision.json` config: the encoder then holds 1.3 GiB of VRAM and the context drops to 262,144.
@@ -48,7 +48,7 @@ The second command fetches the drafter, `mtp.safetensors` (0.6 GB) from Thinking
 ### 4. Run
 
 ```bash
-python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini.json --host 127.0.0.1 --port 18000
+python serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini.json --host 127.0.0.1 --port 18000
 ```
 
 The paths in the config are relative to the checkout, so start the server from there. It is ready in about 10 s.
@@ -65,7 +65,18 @@ To pick the card, set `CUDA_VISIBLE_DEVICES` before the command.
 
 ### Native Windows startup
 
-Use a 64-bit Python 3.10+ and a Visual Studio developer prompt with CUDA, CMake and Ninja on PATH. From the checkout, build the engine and prepare the Python environment.
+**Prebuilt release archive:** download `tintero-<tag>-windows-x86_64-cuda.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GodGMN/tintero/releases). The archive targets RTX 30/40/50 (`sm_80`–`sm_120a`) GPUs and bundles the CUDA 12.8 runtime DLLs next to `build\tintero.exe` (NVIDIA driver 570+ required; no CUDA Toolkit install needed). Verify the checksum, extract the zip, and create the Python 3.10+ environment from the extracted folder:
+
+```powershell
+Get-FileHash tintero-*-windows-x86_64-cuda.zip -Algorithm SHA256
+# Compare the hash against the matching line in SHA256SUMS.txt, then extract:
+tar.exe -xf tintero-*-windows-x86_64-cuda.zip
+cd tintero-*-windows-x86_64-cuda
+py -3 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r docker\requirements.txt
+```
+
+**Build from source:** alternatively, use a 64-bit Python 3.10+ and a Visual Studio developer prompt with CUDA, CMake and Ninja on PATH. From the checkout, build the engine and prepare the Python environment.
 
 ```bat
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES=native
@@ -74,11 +85,11 @@ py -3 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r docker\requirements.txt
 ```
 
-Download the GGUF in your chosen [preset](PRESETS.md) and export its tokenizer as above. For example, set up the `cuda-24gb-fp4.json` preset with the `IQ4_NL` GGUF.
+Download the GGUF in your chosen [preset](PRESETS.md) and export its tokenizer as above. For example, set up the `cuda-24gb-fp4.json` preset with the `IQ4_NL` GGUF (or `cuda-12gb-tiered.json` on a 12 GB card).
 
 ```bat
 .venv\Scripts\python.exe tools\strata_tokenizer.py --gguf models\Inkling-2-Mini-IQ4_NL.gguf --out ik2 --chat-template tools\ik2\chat_template.jinja
-START-MAYA.bat --config docs\inkling2-mini\cuda-24gb-fp4.json --port 8085
+START-TINTERO.bat --config docs\inkling2-mini\cuda-24gb-fp4.json --port 8085
 ```
 
 The launcher starts the API with the specified config. It resolves the preset's `build/tintero` to `build/tintero.exe` on Windows. For a different build or model location, set the `exe`, `args` and `tokenizer` paths in your copy of the preset.

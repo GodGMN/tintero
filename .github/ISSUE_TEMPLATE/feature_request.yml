@@ -1,5 +1,5 @@
 name: Feature request
-description: Ask for something Maya does not do yet
+description: Ask for something Tintero does not do yet
 labels: ["enhancement"]
 body:
   - type: textarea
@@ -12,7 +12,7 @@ body:
   - type: textarea
     id: proposal
     attributes:
-      label: What you would like Maya to do
+      label: What you would like Tintero to do
     validations:
       required: true
   - type: textarea

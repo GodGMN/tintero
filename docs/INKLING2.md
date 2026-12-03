@@ -159,7 +159,7 @@ Without it the layers are split between the GPUs.
 - `tools/strata_tokenizer.py` reads the tokenizer under both names unsloth's files give its pre-tokenizer (`gpt-4o`,
   `inkling`): 442 strings against the model's own `tokenizer.json`, all equal, with both files.
 
-To run it (no setup in `maya.py` yet):
+To run it (no setup in `tintero.py` yet):
 
     python tools/strata_tokenizer.py --gguf Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf --out ik2 \
         --chat-template tools/ik2/chat_template.jinja --check
@@ -167,7 +167,7 @@ To run it (no setup in `maya.py` yet):
     {"exe": "build/tintero", "args": ["--model", "Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf",
      "--max-context", "65536", "--cache-gb", "200"], "tokenizer": "ik2/tokenizer", "model_name": "inkling-2-small"}
     EOF
-    python serve/server.py --engine maya --config ik2.json
+    python serve/server.py --engine tintero --config ik2.json
 
 ### 6.1 Measured
 
@@ -200,8 +200,8 @@ as an option); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 co
 
 ## 7. Next
 
-1. Setup in `maya.py` (download, the RAM / VRAM check, the run config), as Hy4-Flash has.
-2. Several requests at once; the vision tower inside the engine (pictures work through `maya-vision`: section 8).
+1. Setup in `tintero.py` (download, the RAM / VRAM check, the run config), as Hy4-Flash has.
+2. Several requests at once; the vision tower inside the engine (pictures work through `tintero-vision`: section 8).
 3. A Maya quant of the experts in the shape of DeepSeek XS (section 5), for 160 GB of host memory.
 
 ## 8. Inkling-2-Mini: the looped model, whole on one 24 GB card
@@ -287,7 +287,7 @@ from the FP16 logits whichever kernels read it (KL 1.9e-3 on the tensor cores, 2
 tokens; FP16 on the tensor cores 2.2e-5) - but any two FP8 runs part within a few tokens: a difference of 1e-5
 flips codes of a 3-bit mantissa.
 
-**Pictures** go through `tools/vision`'s `maya-vision` built against a llama.cpp that has the Inkling 2 tower
+**Pictures** go through `tools/vision`'s `tintero-vision` built against a llama.cpp that has the Inkling 2 tower
 (`PROJECTOR_TYPE_INKLING2V`) and unsloth's `mmproj-BF16.gguf`: the server sends the encoder's rows with the request
 (`GENI`), the engine puts them in place of the image tokens (`--image-token`, 200054) without the embedding's norm.
 640 x 448 is 192 tokens and 22 ms.
@@ -316,7 +316,7 @@ To run it (one GPU): [INKLING2-MINI.md](INKLING2-MINI.md) is the step by step gu
 
     python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q4_K_XL.gguf --out ik2 \
         --chat-template tools/ik2/chat_template.jinja --check
-    python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini.json
+    python serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini.json
 
 The default config keeps every expert in VRAM with a context of 344,064 and the image encoder on the CPU. The
 1,048,576-token profile of the sections below needs `IK2_KV_MANAGED=1`, `IK2_TIER=1`, `IK2_STAGE_COLD=1` and

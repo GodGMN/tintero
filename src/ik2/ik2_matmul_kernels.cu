@@ -2306,11 +2306,11 @@ __global__ void decode_q8p_f16_kernel(const int8_t* __restrict__ q, const uint16
 
 // the routed slots' tables from the picks, on the device: slot i's expert e = top[i] - its blocks, its token, its
 // scales; wt = the route weight times down's scale
-template <bool GroupByExpert>
+template <bool GroupByExpert, int Members = 1>
 __global__ void route_gather_kernel(const int* __restrict__ top, const float* __restrict__ w,
                                     const uint8_t* const* __restrict__ tab, const float* __restrict__ sg_t,
                                     const float* __restrict__ su_t, const float* __restrict__ sd_t, int S, int K,
-                                    const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt) {
+                                    const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt, int* groups = nullptr) {
     const int i = threadIdx.x;
     int ordered = i;
     if constexpr (GroupByExpert) {
@@ -2318,13 +2318,24 @@ __global__ void route_gather_kernel(const int* __restrict__ top, const float* __
         // The inverse map restores the original top-K summation order in moe_combine_f32.
         extern __shared__ int counts[];
         if (i < 128) counts[i] = 0;
+        if constexpr (Members > 1) {
+            if (i < S) groups[i] = -1;
+        }
         __syncthreads();
         const int e = i < S ? top[i] : 0;
         const int within = i < S ? atomicAdd(counts + e, 1) : 0;
         __syncthreads();
         if (i >= S) return;
         ordered = within;
-        for (int j = 0; j < e; ++j) ordered += counts[j];
+        int group = within / Members;
+        for (int j = 0; j < e; ++j) {
+            ordered += counts[j];
+            if constexpr (Members > 1) group += (counts[j] + Members - 1) / Members;
+        }
+        if constexpr (Members > 1) {
+            if (within % Members == 0)
+                groups[group] = ordered * Members + min(Members, counts[e] - within) - 1;
+        }
     } else if (i >= S) return;
     const int e = top[i];
     blob[ordered] = tab[e];
@@ -3472,6 +3483,29 @@ void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStrea
     check("mv_f16");
 }
 
+#ifdef STRATA_USE_HIP
+bool rdna3_indexed_experts_fit(int gate, int up, int down, int C, int F, int E, int S) {
+    return C == 2304 && F == 1152 && E == 128 && S > 64 && S <= 1024 &&
+           gate == up && gate == down && rdna3_token_mv_enabled(gate);
+}
+
+void rdna3_indexed_experts(const int* top, const float* w, const uint8_t* const* tab, const float* sg_t,
+                           const float* su_t, const float* sd_t, int S, int K, const uint8_t** blob, int* tok,
+                           int* inv, float* sg, float* su, float* wt, int* groups, int type, size_t up, size_t down,
+                           const float* x, uint16_t* h, float* y, float gcap, float ucap, cudaStream_t s) {
+    const int threads = std::max(128, (S + 31) / 32 * 32);
+    route_gather_kernel<true, kVerifyGroup><<<1, threads, 128 * sizeof(int), s>>>(
+        top, w, tab, sg_t, su_t, sd_t, S, K, blob, tok, inv, sg, su, wt, groups);
+    // Each distinct expert needs one pick. Each additional group needs four more.
+    const int distinct = std::min(S, 128);
+    const int G = distinct + (S - distinct) / kVerifyGroup;
+    if (type == kIQ4_NL)
+        launch_verify_groups<kIQ4_NL>(G, groups, blob, tok, up, down, x, sg, su, gcap, ucap, h, y, s);
+    else
+        launch_verify_groups<kQ8_0>(G, groups, blob, tok, up, down, x, sg, su, gcap, ucap, h, y, s);
+    check("rdna3_indexed_experts");
+}
+#endif
 void route_gather(const int* top, const float* w, const uint8_t* const* tab, const float* sg_t, const float* su_t,
                   const float* sd_t, int S, int K, const uint8_t** blob, int* tok, int* inv, float* sg, float* su,
                   float* wt, cudaStream_t s, bool group) {
