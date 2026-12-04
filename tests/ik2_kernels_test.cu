@@ -1951,7 +1951,7 @@ void test_sparse_decode() {
     auto* pages = dev_n<int>(KV * budget);
     auto* out = dev_n<float>(H * D);
     auto* scratch = dev_n<float>(k::attn_decode_mma_scratch(H, 64));
-    k::sparse_decode(dq, rel, sink, dk, dv, H, KV, pos, 1.f, 1.f, projection, 1, 2,
+    k::sparse_decode(dq, rel, sink, dk, dv, k::Fp8KvLayout(0), H, KV, pos, 1.f, 1.f, projection, 1, 2,
                             pages, scratch, out, nullptr, nullptr, nullptr);
     const auto actual = host(pages, KV * budget);
     std::vector<int> selected(KV * budget);

@@ -24,6 +24,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <dxgi1_4.h>
 #include <malloc.h>
 #include <windows.h>
 #else
@@ -146,6 +147,100 @@ inline size_t query_win32_nvml_free_vram(const char* pci_bus_id, unsigned int fa
     (void)fallback_index;
     return 0;
 #endif
+}
+
+struct Win32DxgiVramInfo {
+    size_t dedicated = 0;
+    size_t budget = 0;
+    size_t usage = 0;
+    size_t avail = 0;
+};
+
+// Query real GPU-wide local VRAM budget and process usage via DXGI on Windows WDDM (where hipMemGetInfo
+// can omit VRAM held by dwm.exe, browsers, and other desktop apps). Uses dynamic LoadLibraryA("dxgi.dll")
+// so no extra link library is needed, and caches the IDXGIAdapter3 handle after first init (<10 us per call).
+inline Win32DxgiVramInfo query_win32_dxgi_vram(unsigned int preferred_vendor_id = 0x1002u) {
+    Win32DxgiVramInfo out{};
+#ifdef _WIN32
+    struct CachedAdapter {
+        IDXGIAdapter3* ad3 = nullptr;
+        size_t dedicated = 0;
+        bool initialized = false;
+        unsigned int vendor_id = 0;
+    };
+    static std::mutex mu;
+    static CachedAdapter cache;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!cache.initialized || cache.vendor_id != preferred_vendor_id) {
+        if (cache.ad3) {
+            cache.ad3->Release();
+            cache.ad3 = nullptr;
+        }
+        cache.dedicated = 0;
+        cache.vendor_id = preferred_vendor_id;
+        cache.initialized = true;
+        HMODULE lib = LoadLibraryA("dxgi.dll");
+        if (lib) {
+            using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+            auto create_factory = reinterpret_cast<CreateFactoryFn>(GetProcAddress(lib, "CreateDXGIFactory1"));
+            if (create_factory) {
+                static const GUID kIID_IDXGIFactory1 = {
+                    0x770aae78u, 0xf26fu, 0x4dbau, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+                static const GUID kIID_IDXGIAdapter3 = {
+                    0x645967a4u, 0x1392u, 0x4310u, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
+                IDXGIFactory1* factory = nullptr;
+                if (SUCCEEDED(create_factory(kIID_IDXGIFactory1, reinterpret_cast<void**>(&factory))) && factory) {
+                    IDXGIAdapter1* best = nullptr;
+                    size_t best_mem = 0;
+                    bool best_vendor = false;
+                    for (UINT i = 0;; ++i) {
+                        IDXGIAdapter1* ad = nullptr;
+                        if (factory->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+                        if (!ad) continue;
+                        DXGI_ADAPTER_DESC1 desc{};
+                        if (SUCCEEDED(ad->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                            const bool match = (preferred_vendor_id != 0 && desc.VendorId == preferred_vendor_id);
+                            const size_t mem = static_cast<size_t>(desc.DedicatedVideoMemory);
+                            const bool better =
+                                !best || (match && !best_vendor) || (match == best_vendor && mem > best_mem);
+                            if (better) {
+                                if (best) best->Release();
+                                best = ad;
+                                best_mem = mem;
+                                best_vendor = match;
+                                ad = nullptr;
+                            }
+                        }
+                        if (ad) ad->Release();
+                    }
+                    if (best) {
+                        IDXGIAdapter3* ad3 = nullptr;
+                        if (SUCCEEDED(best->QueryInterface(kIID_IDXGIAdapter3, reinterpret_cast<void**>(&ad3))) && ad3) {
+                            cache.ad3 = ad3;
+                            cache.dedicated = best_mem;
+                        }
+                        best->Release();
+                    }
+                    factory->Release();
+                }
+            }
+            // Keep dxgi.dll loaded while cache.ad3 is alive (process lifetime).
+            if (!cache.ad3) FreeLibrary(lib);
+        }
+    }
+    if (cache.ad3) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (SUCCEEDED(cache.ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+            out.dedicated = cache.dedicated;
+            out.budget = static_cast<size_t>(info.Budget);
+            out.usage = static_cast<size_t>(info.CurrentUsage);
+            out.avail = info.Budget > info.CurrentUsage ? static_cast<size_t>(info.Budget - info.CurrentUsage) : 0;
+        }
+    }
+#else
+    (void)preferred_vendor_id;
+#endif
+    return out;
 }
 
 // Thread-safe random-access file reader that bypasses the OS page cache when supported

@@ -2833,9 +2833,11 @@ class Service:
             print(f"[tintero] reloading the model with a {n}-token context (was {old}) ...", flush=True)
             err = None
             t0 = time.time()
-            # Inkling reports per-conversation capacity in READY and takes the sum across caches in --max-context.
+            # Inkling reports per-conversation capacity in READY and takes the sum across caches in --max-context,
+            # except when pinned host slot parking keeps --max-context per slot.
             info = getattr(self.engine, "info", {}) or {}
-            cache_slots = int(info.get("cache_slots", 1)) if info.get("engine_kind") == "ik2" else 1
+            host_park = int(info.get("slot_park_mib", 0) or 0) > 0
+            cache_slots = int(info.get("cache_slots", 1)) if info.get("engine_kind") == "ik2" and not host_park else 1
             try:
                 self._restart_with(n, cache_slots)
                 self.engine.load_s = round(time.time() - t0, 1)

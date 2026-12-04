@@ -5,6 +5,9 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- Faster 12 GB CUDA decoding and prompts (`IK2_GPU_SERVED`). The VRAM hot set follows recent use instead of lifetime counts. Missed experts copy while the experts already in VRAM compute. Prompts read hot experts in place and stage only missing ones, which frees the 1 GiB prompt cache. The 12 GB preset uses 2,048-token chunks. On an RTX 4070 with 8.9 GiB of VRAM free, decode went from 16–18 to 28–30 tok/s and 16K prompts from 311 to 874 tok/s, with identical output tokens.
+- `--vram-gb` sizes its headroom from the simulated card.
+
 ## v0.3.0 - 2026-11-29
 
 - Add experimental Apple Silicon support through Metal. [@JoseCarlosGarcia95](https://github.com/JoseCarlosGarcia95) contributed the backend and tested streaming and non-streaming chat on a 24 GB M5. The [Metal guide](docs/METAL.md) covers the preset and the prebuilt macOS 15+ arm64 archive.

@@ -1151,6 +1151,7 @@ template <bool Gate, int Type>
 __global__ void nv_limb_mv(const uint8_t* const* blobs, const NvInput* packed, size_t offset, int C, int F,
                            const float* sg, const float* su, float gcap, float ucap, uint16_t* hidden, float* y) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, slot = blockIdx.y;
+    if (!blobs[slot]) return;   // (a null blob: a pick another launch computes)
     const int K = Gate ? C : F, N = Gate ? F : C;
     const int r = (blockIdx.x * (blockDim.x / 32) + warp) * (Gate ? 1 : 2);
     if (r >= N) return;
@@ -1493,6 +1494,7 @@ experts_mma_kernel(const uint8_t* const* __restrict__ blob, size_t off, int C, i
                    int x_ld, uint16_t* hidden, float* y, const float* sg, const float* su, float gcap, float ucap) {
     __shared__ float2 part[SPLIT][8];
     const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, slot = blockIdx.y;
+    if (!blob[slot]) return;   // (a null blob: a pick another launch computes)
     const int K = Gate ? C : F;
     const int r = blockIdx.x * (Gate ? 8 : 16) + g;
     const size_t rb = (size_t) (K / 64) * 36;
@@ -1564,6 +1566,7 @@ __global__ void experts_gate_up_swiglu_kernel(const uint8_t* const* blob, const 
     extern __shared__ float xs[];
     const int group = blockIdx.y;
     if (counts && blockIdx.z >= counts[group]) return;
+    if (!blob[group]) return;   // (a null blob: a pick another launch computes)
     const int member = counts ? group * kGroupMax + blockIdx.z : group;
     const int s = counts ? orow[member] : group;
     load_xs_f32(x + (size_t) tok[member] * C, C, xs);
@@ -1596,6 +1599,7 @@ __global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down, siz
     extern __shared__ float xs[];
     const int group = blockIdx.y;
     if (counts && blockIdx.z >= counts[group]) return;
+    if (!blob[group]) return;   // (a null blob: a pick another launch computes)
     const int s = counts ? rows[group * kGroupMax + blockIdx.z] : group;
     load_xs_f16(h + (size_t) s * F, F, xs);
     __syncthreads();
