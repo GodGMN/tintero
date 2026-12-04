@@ -1,7 +1,7 @@
 """serve/server.py - plan v0.3 P8: OpenAI and Anthropic endpoints over any engine that maps token ids to tokens.
 
-    python -m serve.server --engine mock --port 8095            (a scripted engine, for clients and tests)
-    python -m serve.server --engine tintero --config tintero.json --port 8080   (the real engine, resident)
+    python -m serve.server --engine mock                       (a scripted engine, for clients and tests)
+    python -m serve.server --engine tintero --config tintero.json   (the real engine, resident)
 
 OpenAI Chat Completions and Responses, Anthropic Messages, model discovery, tokenization,
 health and metrics. Optional MCP tools and an external vision encoder use the server config.
@@ -70,6 +70,7 @@ except OSError:
     MAYA_VERSION = None
 MAC_FREE_SETTLE_BYTES = 1 << 30    # macOS: the old engine's memory is back once free memory rises by less than this ...
 MAC_FREE_POLL_S = 0.5              # ... between two reads this far apart
+DEFAULT_PORT = 8085
 
 
 def mac_free_bytes() -> int | None:
@@ -5829,7 +5830,7 @@ def lan_addresses() -> list[str]:
     return ([first] if ok(first) else []) + sorted(ip for ip in ips if ok(ip) and ip != first)
 
 
-def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+def serve(svc: Service, host="127.0.0.1", port=DEFAULT_PORT) -> ThreadingHTTPServer:
     svc.start_telemetry()
     httpd = Server((host, port), make_handler(svc))
     httpd.response_service = svc
@@ -6177,7 +6178,7 @@ def launch_llama_cpp(args, cfg):
     if not isinstance(alias, str) or not alias.strip():
         raise ValueError("model_name must contain the served model alias")
     host = args.host or cfg.get("host") or "127.0.0.1"
-    port = args.port if args.port is not None else cfg.get("port", 8095)
+    port = args.port
     if not isinstance(host, str) or type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("set a host and a port between 1 and 65535")
 
@@ -6212,7 +6213,7 @@ def main(argv=None) -> int:
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int, help="listen port (also port in the config, default 8095)")
+    ap.add_argument("--port", type=int, help=f'listen port (overrides "port" in the config, default {DEFAULT_PORT})')
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", help="tokenizer directory (required for the native engine if absent from config)")
@@ -6237,6 +6238,8 @@ def main(argv=None) -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "tintero"
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    if a.port is None:
+        a.port = cfg.get("port", DEFAULT_PORT)
     if a.engine == "tintero" and cfg.get("backend") == "llama.cpp":
         try:
             launch_llama_cpp(a, cfg)
@@ -6247,8 +6250,6 @@ def main(argv=None) -> int:
     apply_server_env(cfg)
     if a.engine == "tintero" and not cfg:
         ap.error("--engine tintero needs --config")
-    if a.port is None:
-        a.port = cfg.get("port", 8095)
     if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [tintero] line, in the log too)
         sys.stdout = StampedStdout(sys.stdout)
     # the server's own lines go to the run's log as well (the engine writes its stderr there): a run whose terminal

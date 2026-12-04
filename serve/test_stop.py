@@ -15,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -325,6 +326,30 @@ class ServerStops(unittest.TestCase):
         self.assertIsNone(p.p.poll())
         p.p.send_signal(signal.SIGTERM)
         self.ended(p, "SIGTERM")
+
+
+class ListenPort(unittest.TestCase):
+    def test_cli_port_overrides_config_and_config_overrides_default(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "server.json"
+            for settings, flags, expected in (
+                ({}, [], 8085),
+                ({"port": 12345}, [], 12345),
+                ({"port": 12345}, ["--port", "12346"], 12346),
+                ({"port": 12345}, ["--port", "0"], 0),
+            ):
+                with self.subTest(settings=settings, flags=flags):
+                    config.write_text(json.dumps(settings), encoding="utf-8")
+                    with (
+                        patch.object(SV, "Server", side_effect=OSError),
+                        patch("sys.stdout", new_callable=io.StringIO),
+                        patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                        patch.dict(os.environ, {"TINTERO_SERVER_LOG": "0", "MAYA_SERVER_LOG": "0"}),
+                    ):
+                        with self.assertRaises(SystemExit) as exc:
+                            SV.main(["--engine", "mock", "--config", str(config), *flags])
+                        self.assertEqual(exc.exception.code, 2)
+                        self.assertIn(f"port {expected} is already in use", stderr.getvalue())
 
 
 @unittest.skipUnless(FAKE_ENGINE and psutil, "the fake engine needs regex and psutil")

@@ -6,7 +6,7 @@ This includes GLM models served by `maya` and DeepSeek-V4.1 models served by
 `maya-ds4`, with their configured chat templates, tool syntax and vision paths.
 
 ```sh
-curl http://127.0.0.1:8080/v1/responses \
+curl http://127.0.0.1:8085/v1/responses \
   -H 'Content-Type: application/json' \
   -d '{"input":"Hello","store":false,"stream":true,"max_output_tokens":256}'
 ```
@@ -16,7 +16,7 @@ With the OpenAI Python SDK:
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="your-key-or-any-text")
+client = OpenAI(base_url="http://127.0.0.1:8085/v1", api_key="your-key-or-any-text")
 response = client.responses.create(
     model="your-model", input="Hello", store=False,
 )
