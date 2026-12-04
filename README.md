@@ -96,7 +96,7 @@ AMD HIP (`gfx1100`, tested with ROCm 7.2.1):
 
 ```sh
 cmake -S . -B build-ik2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_BUILD_TESTS=OFF \
+  -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=OFF \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
 cmake --build build-ik2 --target tintero -j4
@@ -106,7 +106,7 @@ NVIDIA CUDA (`sm_80+` — RTX 30/40/50 series, A100, H100, DGX Spark):
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON \
+  -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON \
   -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --target tintero ik2_kernels_test -j4
 ./build/ik2_kernels_test
@@ -115,7 +115,7 @@ cmake --build build --target tintero ik2_kernels_test -j4
 Windows (MSVC + CUDA, tested with Visual Studio 2022 Build Tools and CUDA 13.1 on an RTX 4070 12 GB — run each line in *Developer PowerShell for VS*):
 
 ```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --target tintero ik2_kernels_test ik2_host_store_test ik2_served_policy_test -j4
 ctest --test-dir build --output-on-failure
 ```

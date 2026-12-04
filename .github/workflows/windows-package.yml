@@ -59,7 +59,7 @@ jobs:
           ) else (
             call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           )
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120a" %CUDA_EXTRA_FLAGS% || exit /b 1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120a" %CUDA_EXTRA_FLAGS% || exit /b 1
           cmake --build build --target tintero --parallel 4 || exit /b 1
       - name: Archive the engine and server
         shell: pwsh

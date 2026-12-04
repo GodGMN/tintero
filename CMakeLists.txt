@@ -1,23 +1,38 @@
 cmake_minimum_required(VERSION 3.24)
 project(tintero LANGUAGES CXX)
 
-foreach(option ENABLE_HIP ENABLE_CUDA ENABLE_METAL BUILD_TESTS)
-  if(DEFINED TINTERO_${option})
-    set(STRATA_${option} "${TINTERO_${option}}")
-  elseif(DEFINED MAYA_${option})
-    set(STRATA_${option} "${MAYA_${option}}")
-  endif()
-endforeach()
-option(STRATA_ENABLE_HIP "Build for AMD RDNA 3 and 3.5" OFF)
-option(STRATA_ENABLE_CUDA "Build for NVIDIA Ampere or newer" OFF)
-option(STRATA_ENABLE_METAL "Build for Apple Silicon with Metal" OFF)
-option(BUILD_TESTING "Build numerical reference tests" ON)
-option(STRATA_BUILD_TESTS "Build numerical reference tests" ${BUILD_TESTING})
+function(tintero_option name description default)
+  foreach(alias IN LISTS ARGN)
+    if(DEFINED ${alias})
+      message(STATUS "${alias} is deprecated. Use ${name}.")
+      if(NOT DEFINED ${name})
+        # Leave legacy values in their own cache entries so they can be changed on reconfigure.
+        set(${name} "${${alias}}")
+      endif()
+    endif()
+  endforeach()
+  option(${name} "${description}" "${default}")
+  set(${name} "${${name}}" PARENT_SCOPE)
+endfunction()
 
-if((STRATA_ENABLE_HIP AND STRATA_ENABLE_CUDA) OR
-   (STRATA_ENABLE_METAL AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)))
+tintero_option(TINTERO_ENABLE_HIP "Build for AMD RDNA 3 and 3.5" OFF
+  MAYA_ENABLE_HIP STRATA_ENABLE_HIP)
+tintero_option(TINTERO_ENABLE_CUDA "Build for NVIDIA Ampere or newer" OFF
+  MAYA_ENABLE_CUDA STRATA_ENABLE_CUDA)
+tintero_option(TINTERO_ENABLE_METAL "Build for Apple Silicon with Metal" OFF
+  MAYA_ENABLE_METAL STRATA_ENABLE_METAL)
+tintero_option(TINTERO_BUILD_TESTS "Build numerical reference tests" ON
+  MAYA_BUILD_TESTS STRATA_BUILD_TESTS BUILD_TESTING)
+
+# The test block below still uses these names.
+set(STRATA_BUILD_TESTS "${TINTERO_BUILD_TESTS}")
+set(STRATA_ENABLE_HIP "${TINTERO_ENABLE_HIP}")
+set(STRATA_ENABLE_CUDA "${TINTERO_ENABLE_CUDA}")
+
+if((TINTERO_ENABLE_HIP AND TINTERO_ENABLE_CUDA) OR
+   (TINTERO_ENABLE_METAL AND (TINTERO_ENABLE_HIP OR TINTERO_ENABLE_CUDA)))
   message(FATAL_ERROR "Select one GPU backend per build directory")
-elseif(NOT STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_METAL)
+elseif(NOT TINTERO_ENABLE_HIP AND NOT TINTERO_ENABLE_CUDA AND NOT TINTERO_ENABLE_METAL)
   return()
 endif()
 
@@ -31,7 +46,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
 endif()
 find_package(Threads REQUIRED)
 
-if(STRATA_ENABLE_METAL)
+if(TINTERO_ENABLE_METAL)
   include(cmake/metal.cmake)
   return()
 endif()
@@ -50,7 +65,7 @@ set(ik2_engine_sources
   src/ik2/ik2_decode.cu
 )
 
-if(STRATA_ENABLE_HIP)
+if(TINTERO_ENABLE_HIP)
   set(CMAKE_HIP_ARCHITECTURES "gfx1100;gfx1151" CACHE STRING "HIP targets")
   foreach(arch IN LISTS CMAKE_HIP_ARCHITECTURES)
     if(NOT arch MATCHES "^gfx(110[0-3]|115[01])$")
@@ -77,7 +92,8 @@ else()
   set(requested_archs "${CMAKE_CUDA_ARCHITECTURES}")
   string(REGEX REPLACE "(90|120|121)a" "\\1" CMAKE_CUDA_ARCHITECTURES "${requested_archs}")
   enable_language(CUDA)
-  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD 20)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   find_package(CUDAToolkit REQUIRED)
   set(CMAKE_CUDA_ARCHITECTURES "${requested_archs}")
   if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native")
@@ -104,7 +120,7 @@ target_link_libraries(ik2_draft PUBLIC ik2_kernels)
 add_executable(tintero ${ik2_engine_sources} src/ik2/ik2_cpu.cpp)
 target_link_libraries(tintero PRIVATE ik2_draft Threads::Threads)
 
-if(STRATA_ENABLE_HIP)
+if(TINTERO_ENABLE_HIP)
   set(compat "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_compat")
   target_sources(ik2_kernels PRIVATE src/ik2/ik2_rdna3.hip)
   target_include_directories(ik2_kernels PUBLIC "${compat}")
