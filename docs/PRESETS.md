@@ -122,7 +122,7 @@ The single-user DGX Spark preset and both RX 7900 XTX coding presets use adaptiv
 hf download thinkingmachines/Inkling-2-Mini mtp.safetensors --local-dir models
 ```
 
-The default verification window has room for the current token and up to four guesses. The RX 7900 XTX coding presets raise it to eight positions with `IK2_DRAFT_WIDTH=8`. Set `IK2_DRAFT_WIDTH` (2–8) to change the maximum window. For plain decoding, use a copy of the preset with `--draft` and its filename removed from `args`.
+On CUDA, the default single-stream verification window has room for the current token and up to four guesses (`IK2_DRAFT_WIDTH=5`); single-stream HIP defaults to eight (`IK2_DRAFT_WIDTH=8`, also set explicitly in the RX 7900 XTX coding presets), and batched DFlash2 defaults to seven. Set `IK2_DRAFT_WIDTH` (2–8) to change the maximum window. For plain decoding, use a copy of the preset with `--draft` and its filename removed from `args`.
 
 For CUDA containers, mount both directories under `/opt/tintero`.
 
@@ -130,10 +130,10 @@ For CUDA containers, mount both directories under `/opt/tintero`.
 docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" -v "$PWD/ik2:/opt/tintero/ik2:ro" \
   -e TINTERO_CONFIG=docs/inkling2-mini/dgx-spark-quality.json \
-  ghcr.io/godgmn/tintero:v0.2.1-cuda
+  ghcr.io/godgmn/tintero:v0.3.0-cuda
 ```
 
-The HIP image uses `v0.2.1-hip-gfx1100` and defaults to the RX 7900 XTX preset. Pass `--device=/dev/kfd --device=/dev/dri` for ROCm. Set `TINTERO_MODEL` to override the GGUF path inside the container. Explicit `IK2_*` environment settings override preset values. Inside the container, the server listens on `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`). The example publishes it on the host at `127.0.0.1:8085`.
+The HIP image uses `v0.3.0-hip-gfx1100` and defaults to the RX 7900 XTX preset. Pass `--device=/dev/kfd --device=/dev/dri` for ROCm. Set `TINTERO_MODEL` to override the GGUF path inside the container. Explicit `IK2_*` environment settings override preset values. Inside the container, the server listens on `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`). The example publishes it on the host at `127.0.0.1:8085`.
 
 For a release tarball, extract it into an empty directory on Ubuntu 24.04 with the matching CUDA 13.1 or ROCm 7.2 runtime libraries. From that directory, activate a Python virtual environment, run `pip install -r requirements.txt`, export the tokenizer, and start the server.
 
@@ -150,7 +150,7 @@ Run these examples from a checkout containing the preset, with the Python enviro
 Build the CUDA executable for GB10. Download the stock UD-Q4_K_XL target and the DFlash2 checkpoint into the paths configured by the preset.
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121-real
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121-real
 cmake --build build --target tintero -j4
 hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf --local-dir models
 hf download incoai/Inkling-2-Mini-DFlash2 model.safetensors --local-dir models/dflash2
@@ -166,7 +166,7 @@ The [measurements](#rtx-4070-12-gb-windows-10-cuda-131) come from native Windows
 
 ```powershell
 # Windows (Developer PowerShell for VS)
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --target tintero -j4
 python serve\server.py --engine tintero --config docs\inkling2-mini\cuda-12gb-tiered.json --host 127.0.0.1 --port 8085
 ```
@@ -176,7 +176,7 @@ python serve\server.py --engine tintero --config docs\inkling2-mini\cuda-12gb-ti
 Build for gfx1151 on Linux with ROCm and use the IQ4_NL model.
 
 ```sh
-cmake -S . -B build-ik2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DGPU_TARGETS=gfx1151
+cmake -S . -B build-ik2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_HIP=ON -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DGPU_TARGETS=gfx1151
 cmake --build build-ik2 --target tintero -j4
 hf download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-IQ4_NL.gguf --local-dir models
 python3 tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-IQ4_NL.gguf --out ik2 --chat-template tools/ik2/chat_template.jinja

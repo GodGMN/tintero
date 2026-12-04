@@ -2,7 +2,7 @@
 
 `tintero` runs [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with every weight in the VRAM of one 24 GB card. This page is how to build and run it, what speed to expect, and how it works. The engine's design notes, with the model's exact arithmetic, are in [INKLING2.md](INKLING2.md) (section 8 is Mini). For a 12 GB card, use the [tiered preset](PRESETS.md#12-gb-cuda-cards) instead.
 
-The HIP build targets RX 7900 XTX (`gfx1100`) and Strix Halo (`gfx1151`). To build both code objects, configure with `-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1151"`. Run with `IK2_KV=fp4` to pack both global and sliding-window KV into 4-bit E2M1. Use `IK2_KV=fp4-global` to keep sliding attention in FP8. Add `IK2_PAGED_KV=1` for 16-token pages. The Radeon preset enables resident WMMA expert prefill. See the [gfx1100 measurements and settings](HIP-PORT.md).
+The HIP build targets RX 7900 XTX (`gfx1100`) and Strix Halo (`gfx1151`). To build both code objects, configure with `-DTINTERO_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1151"`. Run with `IK2_KV=fp4` to pack both global and sliding-window KV into 4-bit E2M1. Use `IK2_KV=fp4-global` to keep sliding attention in FP8. Add `IK2_PAGED_KV=1` for 16-token pages. The Radeon preset enables resident WMMA expert prefill. See the [gfx1100 measurements and settings](HIP-PORT.md).
 
 ## Quick start
 
@@ -13,8 +13,8 @@ You need Linux (or Windows, see [native Windows startup](#native-windows-startup
 ```bash
 git clone https://github.com/GodGMN/tintero && cd tintero
 pip install numpy jinja2 regex pyyaml tqdm requests pillow psutil "jsonschema>=4.18,<5" huggingface_hub
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_BUILD_TESTS=OFF
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=86 -DTINTERO_BUILD_TESTS=OFF
 cmake --build build -j 24 --target tintero
 ```
 
@@ -24,11 +24,11 @@ Set `CMAKE_CUDA_ARCHITECTURES` for the deployment GPU. Tintero accepts 80, 86, 8
 
 ### 2. Build the image encoder (optional)
 
-Images go through `tintero-vision`, a small program built on llama.cpp's `mtmd` library. Upstream llama.cpp has the Inkling 2 image tower since tag `b12590`.
+Images go through `tintero-vision`, a small program built on llama.cpp's `mtmd` library. Upstream llama.cpp added the Inkling 2 image tower in tag `b12590` (use `b12600` to also support HIP host-staged weights).
 
 ```bash
-git clone --depth 1 -b b12590 https://github.com/ggml-org/llama.cpp third_party/llama.cpp-b12590
-cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp-b12590
+git clone --depth 1 -b b12600 https://github.com/ggml-org/llama.cpp third_party/llama.cpp-b12600
+cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp-b12600
 cmake --build build-vision -j 24 --target tintero-vision
 ```
 
@@ -43,7 +43,7 @@ python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q4_K_XL.gguf --
   --chat-template tools/ik2/chat_template.jinja --check
 ```
 
-The second command fetches the drafter, `mtp.safetensors` (0.6 GB) from Thinking Machines' own repository; skip it if you run the configs without the drafter. The third writes the tokenizer files the server reads to `ik2/tokenizer`. Only `UD-Q4_K_XL` works: `UD-Q8_K_XL` keeps the experts of the last 4 layers in BF16, which the engine doesn't load. Both files carry the same NVFP4 experts for layers 0 to 19, so `UD-Q8_K_XL` wouldn't be faster or much more exact anyway.
+The second command fetches the drafter, `mtp.safetensors` (0.6 GB) from Thinking Machines' own repository; skip it if you run the configs without the drafter. (If you use `ggml-org/Inkling-2-Mini-GGUF` instead of Unsloth, download `mmproj-F16.gguf` and set `vision.mmproj` accordingly.) The third writes the tokenizer files the server reads to `ik2/tokenizer`. Only `UD-Q4_K_XL` works from Unsloth's repo: `UD-Q8_K_XL` keeps the experts of the last 4 layers in BF16, which the engine doesn't load. Both files carry the same NVFP4 experts for layers 0 to 19, so `UD-Q8_K_XL` wouldn't be faster or much more exact anyway.
 
 ### 4. Run
 
@@ -79,7 +79,7 @@ py -3 -m venv .venv
 **Build from source:** alternatively, use a 64-bit Python 3.10+ and a Visual Studio developer prompt with CUDA, CMake and Ninja on PATH. From the checkout, build the engine and prepare the Python environment.
 
 ```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES=native
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --target tintero
 py -3 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r docker\requirements.txt
@@ -127,7 +127,7 @@ With two to eight active requests, DFlash2 projects all proposals together and v
 
 On CUDA, each output row of a DFlash2 projection uses the same four partitions of the input channels, MMA instructions and reduction order at every batch size. Batching adds independent rows. The convolution resets at each eight-row draft block, attention reads only that slot's accepted context, and the selector breaks ties in token order within each request. Starting from the same taps and anchor, each layer therefore produces the same row values and draft IDs as a single-slot proposal. The checkpoint differential test repeats this comparison after unequal commits, ring wrap and slot reuse.
 
-With one active request the engine decides every step whether to draft. A window of B tokens is worth (1 - a^B) / (1 - a) tokens, where a is how often recent drafts were accepted; it drafts when that, over the window's measured time, beats a plain token's time, and after 8 plain tokens it drafts once to look again. `IK2_DRAFT_WIDTH` (default 5) sets the widest window, `IK2_DRAFT_ADAPT=0` always drafts at that width.
+With one active request the engine decides every step whether to draft. A window of B tokens is worth (1 - a^B) / (1 - a) tokens, where a is how often recent drafts were accepted; it drafts when that, over the window's measured time, beats a plain token's time, and after 8 plain tokens it drafts once to look again. `IK2_DRAFT_WIDTH` (default 5 on CUDA, 8 on HIP single-stream) sets the widest window, `IK2_DRAFT_ADAPT=0` always drafts at that width.
 
 The tensor core expert kernels are on by default; `IK2_EXPERT_MMA=0` in `env` switches back to the scalar ones, which give the same logits bit for bit as the older builds. Every setting is listed in [SETTINGS.md](SETTINGS.md).
 
