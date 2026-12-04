@@ -6147,11 +6147,59 @@ def wrap_up(svc, engine):
             pass
 
 
+def launch_llama_cpp(args, cfg):
+    """Replace the launcher process with the upstream llama.cpp HTTP server."""
+    supported = {"backend", "model", "model_name", "exe", "context", "host", "port", "gpu", "api_key"}
+    unknown = cfg.keys() - supported
+    if unknown:
+        raise ValueError(f"unsupported llama.cpp preset settings: {', '.join(sorted(unknown))}")
+    for option in ("tokenizer", "script", "idle_unload", "fit_max_tokens", "mcp_config", "parent_pipe"):
+        value = getattr(args, option)
+        if value is not None and value is not False:
+            raise ValueError(f"--{option.replace('_', '-')} is unsupported for llama.cpp presets")
+
+    exe = args.llama_bin or cfg.get("exe", "llama-server")
+    if not isinstance(exe, str) or Path(exe).stem not in ("llama", "llama-server"):
+        raise ValueError("--llama-bin or exe must name llama or llama-server")
+    model = args.model or cfg.get("model")
+    if not isinstance(model, str) or not Path(model).is_file():
+        raise ValueError("GGUF file missing: set --model to its path")
+    context = cfg.get("context", 2048)
+    if type(context) is not int or context < 1:
+        raise ValueError("context must be a positive integer")
+    alias = cfg.get("model_name")
+    if not isinstance(alias, str) or not alias.strip():
+        raise ValueError("model_name must contain the served model alias")
+    host = args.host or cfg.get("host") or "127.0.0.1"
+    port = args.port if args.port is not None else cfg.get("port", 8095)
+    if not isinstance(host, str) or type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("set a host and a port between 1 and 65535")
+
+    if args.gpu is not None:
+        cfg["gpu"] = args.gpu
+    env = child_env(cfg)
+    api_keys = key_list(args.api_key or cfg.get("api_key"))
+    if api_keys:
+        # llama.cpp parses LLAMA_API_KEY as CSV, including quoted commas in individual keys.
+        env["LLAMA_API_KEY"] = ",".join('"' + key.replace('"', '""') + '"' for key in api_keys)
+    elif args.api_key or cfg.get("api_key"):
+        raise ValueError("api_key contains no usable keys")
+    command = [exe]
+    if Path(exe).stem == "llama":
+        command.append("serve")
+    command += ["-m", model, "-c", str(context), "-np", "1", "--alias", alias, "--jinja",
+                "--reasoning", "off", "--host", host, "--port", str(port)]
+    print(f"[tintero] starting experimental llama.cpp text server on {host}:{port}", flush=True)
+    os.execvpe(exe, command, env)
+
+
 def main(argv=None) -> int:
     maya_names.alias_env(os.environ)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "tintero", "maya", "strata"], default="mock")   # (maya, strata: older names, kept for older scripts)
     ap.add_argument("--config", help="engine config JSON (exe, args, cwd, tokenizer, model_name)")
+    ap.add_argument("--llama-bin", help="llama or llama-server executable for a llama.cpp preset")
+    ap.add_argument("--model", help="override the GGUF path in a llama.cpp preset")
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
                          "on your network (set an API key); also \"host\" in the config")
@@ -6183,6 +6231,13 @@ def main(argv=None) -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "tintero"
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    if a.engine == "tintero" and cfg.get("backend") == "llama.cpp":
+        try:
+            launch_llama_cpp(a, cfg)
+        except (ValueError, OSError) as exc:
+            ap.error(str(exc))
+    if a.model is not None or a.llama_bin is not None:
+        ap.error("--model and --llama-bin require a llama.cpp preset")
     apply_server_env(cfg)
     if a.engine == "tintero" and not cfg:
         ap.error("--engine tintero needs --config")
