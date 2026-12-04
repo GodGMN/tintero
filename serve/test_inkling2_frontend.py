@@ -12,10 +12,15 @@ marks as single tokens, the engine a scripted one.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import shutil
+import sys
+import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -23,6 +28,7 @@ from serve import loop_guard, server
 from serve.frontend import ChatTemplate, InklingRewriter, OutputParser, effort_kwargs, inkling_messages, \
     openai_to_messages
 from serve.server import ByteTokenizer, Service
+from serve.test_multi import script_exe
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = ROOT / "tools" / "ik2" / "chat_template.jinja"
@@ -30,6 +36,7 @@ PUBLIC_SHA256 = "e9cfd8e75d1272633c2e72b3cc76e99567e2bc8912b960483aed483ad35d54c
 USER, MODEL, SYSTEM, TOOL = "<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>"
 THINK, TEXT, CALL, END = "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>", "<|end_message|>"
 EOS = "<|content_model_end_sampling|>"
+IMAGE, IMAGE_PAD = "<|content_image|>", "<|unused_200054|>"
 EFFORT = "<|message_system|><|content_text|>Thinking effort level: "
 TOOLS = [{"type": "function", "function": {
     "name": "get_weather", "description": "The weather of a city.",
@@ -52,7 +59,7 @@ def call(name, args) -> str:
 class InkTok(ByteTokenizer):
     """ByteTokenizer with the template's marks as one token each; its eos the end of sampling (the GGUF's)."""
     SPECIALS = ByteTokenizer.SPECIALS + [USER, MODEL, SYSTEM, TOOL, THINK, TEXT, CALL, END, EOS, "<|content_xml|>",
-                                         "<|content_image|>"]
+                                         IMAGE, IMAGE_PAD]
     special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
     special_ids = {"eos": special_tokens[EOS]}
 
@@ -526,6 +533,189 @@ class Serving(unittest.TestCase):
             svc.check_request({"messages": ASK, "logprobs": True})
         with self.assertRaises(ValueError):
             svc.check_request({"messages": ASK, "logit_bias": {"65": 5}})
+
+
+class InklingVision(unittest.TestCase):
+    """End-to-end Inkling (`engine_kind=ik2`) + vision integration over HTTP, real Vision, and GENI."""
+
+    PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"fake-inkling-png-payload"
+    PNG_B64 = base64.b64encode(PNG_BYTES).decode("ascii")
+    PNG_URL = f"data:image/png;base64,{PNG_B64}"
+    FAKE_SVE = b"SVE1-FAKE-INKLING-EMBEDDINGS"
+    IMAGE_TOKENS = 4
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.tok = InkTok()
+        self.vision_log = self.dir / "vision.jsonl"
+        self.engine_log = self.dir / "engine.jsonl"
+        reply_ids = self.tok.encode(
+            MODEL + THINK + "Looking at the image." + END + MODEL + TEXT + "A small blue square." + END + EOS,
+            parse_special=True,
+        )
+
+        vision_script = self.dir / "fake_vision.py"
+        vision_script.write_text(
+            f"#!{sys.executable}\n"
+            "import base64, json, sys\n"
+            "from pathlib import Path\n"
+            f"LOG = Path({json.dumps(str(self.vision_log))})\n"
+            f"SVE = {self.FAKE_SVE!r}\n"
+            f"TOKENS = {self.IMAGE_TOKENS}\n"
+            'print("READY", flush=True)\n'
+            "for line in sys.stdin:\n"
+            "    parts = line.strip().split()\n"
+            "    if not parts or parts[0] == 'QUIT':\n"
+            "        break\n"
+            "    if parts[0] == 'ENC':\n"
+            "        img_path, out_path = Path(parts[1]), Path(parts[2])\n"
+            "        raw = img_path.read_bytes()\n"
+            "        out_path.write_bytes(SVE)\n"
+            "        with LOG.open('a', encoding='utf-8') as f:\n"
+            "            f.write(json.dumps({'cmd': 'ENC', 'bytes_b64': base64.b64encode(raw).decode('ascii')}) + '\\n')\n"
+            '        print(f"OK {TOKENS}", flush=True)\n',
+            encoding="utf-8",
+        )
+        vision_script.chmod(0o755)
+
+        engine_script = self.dir / "fake_ik2_engine.py"
+        engine_script.write_text(
+            f"#!{sys.executable}\n"
+            "import base64, json, sys\n"
+            "from pathlib import Path\n"
+            f"LOG = Path({json.dumps(str(self.engine_log))})\n"
+            f"REPLY = {reply_ids!r}\n"
+            'print("INFO engine=ik2 engine_kind=ik2", flush=True)\n'
+            'print("READY 4096 stop", flush=True)\n'
+            "for line in sys.stdin:\n"
+            "    stripped = line.strip()\n"
+            "    if not stripped or stripped.startswith('QUIT'):\n"
+            "        break\n"
+            "    if stripped.startswith('GEN'):\n"
+            "        parts = stripped.split()\n"
+            "        verb = parts[0]\n"
+            "        prompt_ids = [int(x) for x in parts[-1].split(',') if x]\n"
+            "        emb_path = parts[-2] if verb == 'GENI' else None\n"
+            "        emb_b64 = base64.b64encode(Path(emb_path).read_bytes()).decode('ascii') if emb_path else None\n"
+            "        with LOG.open('a', encoding='utf-8') as f:\n"
+            "            f.write(json.dumps({'verb': verb, 'emb_path': emb_path, 'emb_b64': emb_b64,\n"
+            "                                'prompt_ids': prompt_ids}) + '\\n')\n"
+            "        for tid in REPLY:\n"
+            '            print(f"T {tid}", flush=True)\n'
+            '        print(f"DONE {len(REPLY)} {len(prompt_ids)} 0 0 stop 0 0 0", flush=True)\n',
+            encoding="utf-8",
+        )
+        engine_script.chmod(0o755)
+
+        self.vision = server.Vision({"exe": script_exe(vision_script), "mmproj": "fake.mmproj", "model": "fake.gguf"})
+        self.engine = server.StrataEngine(script_exe(engine_script), [])
+        self.svc = Service(self.engine, self.tok, public(), vision=self.vision, model_name="inkling-2-small")
+        self.httpd = server.serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.engine.close()
+        if self.engine.proc:
+            for stream in (self.engine.proc.stdin, self.engine.proc.stdout):
+                if stream:
+                    stream.close()
+        self.vision.close()
+        if self.vision.proc:
+            for stream in (self.vision.proc.stdin, self.vision.proc.stdout):
+                if stream:
+                    stream.close()
+        shutil.rmtree(self.vision.dir, ignore_errors=True)
+        self.tmp.cleanup()
+
+    def _post(self, path: str, body: dict):
+        req = urllib.request.Request(
+            self.base + path,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, json.load(resp)
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.load(exc)
+
+    def _read_jsonl(self, path: Path) -> list[dict]:
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_chat_and_messages_forward_image_via_geni(self):
+        status, out = self._post("/v1/chat/completions", {
+            "model": "inkling-2-small",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "What is in this image?"},
+                {"type": "image_url", "image_url": {"url": self.PNG_URL}},
+            ]}],
+        })
+        self.assertEqual(status, 200, out)
+        msg = out["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], "Looking at the image.")
+        self.assertEqual(msg["content"], "A small blue square.")
+
+        vision_calls = self._read_jsonl(self.vision_log)
+        self.assertEqual(len(vision_calls), 1)
+        self.assertEqual(base64.b64decode(vision_calls[0]["bytes_b64"]), self.PNG_BYTES)
+
+        engine_calls = self._read_jsonl(self.engine_log)
+        self.assertEqual(len(engine_calls), 1)
+        call0 = engine_calls[0]
+        self.assertEqual(call0["verb"], "GENI")
+        self.assertEqual(base64.b64decode(call0["emb_b64"]), self.FAKE_SVE)
+        self.assertFalse(Path(call0["emb_path"]).exists())
+
+        img_start = self.tok.special_tokens[IMAGE]
+        img_pad = self.tok.special_tokens[IMAGE_PAD]
+        img_end = self.tok.special_tokens[END]
+        expected_span = [img_start] + [img_pad] * self.IMAGE_TOKENS + [img_end]
+        ids = call0["prompt_ids"]
+        self.assertEqual(ids.count(img_pad), self.IMAGE_TOKENS)
+        idx = ids.index(img_start)
+        self.assertEqual(ids[idx:idx + len(expected_span)], expected_span)
+
+        # Anthropic /v1/messages with the same image: served from Vision cache and forwarded via GENI.
+        status, msg_out = self._post("/v1/messages", {
+            "model": "inkling-2-small",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "Describe it again."},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": self.PNG_B64}},
+            ]}],
+        })
+        self.assertEqual(status, 200, msg_out)
+        blocks = msg_out["content"]
+        self.assertEqual([b["type"] for b in blocks], ["thinking", "text"])
+        self.assertEqual(blocks[0]["thinking"], "Looking at the image.")
+        self.assertEqual(blocks[1]["text"], "A small blue square.")
+
+        self.assertEqual(len(self._read_jsonl(self.vision_log)), 1)  # cached by image hash
+        engine_calls = self._read_jsonl(self.engine_log)
+        self.assertEqual(len(engine_calls), 2)
+        self.assertEqual(engine_calls[1]["verb"], "GENI")
+        self.assertEqual(base64.b64decode(engine_calls[1]["emb_b64"]), self.FAKE_SVE)
+        self.assertEqual(engine_calls[1]["prompt_ids"].count(img_pad), self.IMAGE_TOKENS)
+
+    def test_video_is_still_refused_with_vision_configured(self):
+        status, out = self._post("/v1/chat/completions", {
+            "model": "inkling-2-small",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "Watch this."},
+                {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
+            ]}],
+        })
+        self.assertEqual(status, 400, out)
+        self.assertIn("inkling-2-small reads pictures, not videos", out["error"]["message"])
+        self.assertEqual(self._read_jsonl(self.engine_log), [])
 
 
 class Defaults(unittest.TestCase):

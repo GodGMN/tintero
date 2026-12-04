@@ -4,7 +4,10 @@ import time
 from contextvars import ContextVar
 from graphlib import CycleError, TopologicalSorter
 
-import regex
+try:
+    import regex
+except ImportError:
+    regex = None
 
 COMBINATORS = ("anyOf", "oneOf", "allOf")
 DEFINITIONS = ("$defs", "definitions")
@@ -141,6 +144,8 @@ def _bounded_pattern(validator, pattern, instance, schema):
 
     if not validator.is_type(instance, "string"):
         return
+    if regex is None:
+        raise ValueError("schema pattern validation requires regex (python -m pip install regex)")
     context = VALIDATION_CONTEXT.get()
     remaining = max(0, context[0] - time.monotonic()) if context is not None else 1
     try:
@@ -162,13 +167,18 @@ def compile_schema(schema, strict=False):
         from referencing import Registry
         from referencing.jsonschema import DRAFT202012
         Draft202012Validator.check_schema(schema)
-        for node in nodes.values():
-            if "pattern" in node:
-                regex.compile(node["pattern"])
     except ImportError:
         raise ValueError("structured output requires jsonschema (python -m pip install jsonschema)") from None
     except Exception as exc:
         raise ValueError(f"invalid JSON Schema: {getattr(exc, 'message', str(exc))}") from None
+    for node in nodes.values():
+        if "pattern" in node:
+            if regex is None:
+                raise ValueError("schema pattern validation requires regex (python -m pip install regex)")
+            try:
+                regex.compile(node["pattern"])
+            except Exception as exc:
+                raise ValueError(f"invalid JSON Schema: {exc}") from None
     registry = Registry()
     _check_references(nodes, dependencies, registry.resolver_with_root(DRAFT202012.create_resource(schema)))
     if _VALIDATOR_TYPE is None:
