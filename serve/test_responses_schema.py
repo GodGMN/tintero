@@ -4,12 +4,25 @@ from unittest.mock import patch
 
 from serve.test_responses import CALL, TOOLS, ResponseCase, openai
 
+try:
+    import jsonschema
+    from jsonschema import Draft202012Validator  # noqa: F401
+    import referencing  # noqa: F401
+except ImportError:
+    jsonschema = None
+
+try:
+    import regex
+except ImportError:
+    regex = None
+
 SCHEMA = {"type": "object", "properties": {"count": {"type": "integer"}},
           "required": ["count"], "additionalProperties": False}
 FORMAT = {"format": {"type": "json_schema", "name": "count", "schema": SCHEMA, "strict": True}}
 
 
 class StructuredResponses(ResponseCase):
+    @unittest.skipUnless(jsonschema, "optional jsonschema is not installed")
     def test_schema_success_stream_and_complete(self):
         self.script('{"count":3}')
         status, out = self.post(text=FORMAT)
@@ -21,6 +34,7 @@ class StructuredResponses(ResponseCase):
         self.assertEqual(events[-1]["type"], "response.completed")
         self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"), '{"count":3}')
 
+    @unittest.skipUnless(jsonschema, "optional jsonschema is not installed")
     def test_invalid_output_never_leaks_as_a_delta_and_usage_is_retained(self):
         for script in ('{"count":true}', '{"count":"three"}', '{}', '{"count":3,"extra":1}',
                        '[]', 'not JSON', '```json\n{"count":3}\n```', '{"count":NaN}'):
@@ -33,6 +47,16 @@ class StructuredResponses(ResponseCase):
                 self.assertGreater(out["usage"]["output_tokens"], 0)
                 self.assertEqual(out["output"], [])
 
+    def test_json_object_does_not_require_jsonschema(self):
+        self.script('{"hello":"world"}')
+        status, out = self.post(text={"format": {"type": "json_object"}})
+        self.assertEqual(status, 200, out)
+        self.assertEqual(json.loads(out["output"][0]["content"][0]["text"]), {"hello": "world"})
+        events = self.stream(text={"format": {"type": "json_object"}}, max_output_tokens=4)
+        self.assertEqual(events[-1]["type"], "response.incomplete")
+        self.assertFalse(any(e["type"] == "response.output_text.delta" for e in events))
+
+    @unittest.skipUnless(jsonschema, "optional jsonschema is not installed")
     def test_json_object_and_output_budget(self):
         self.script('{"hello":"world"}')
         status, out = self.post(text={"format": {"type": "json_object"}})
@@ -41,6 +65,7 @@ class StructuredResponses(ResponseCase):
         self.assertEqual(events[-1]["type"], "response.incomplete")
         self.assertFalse(any(e["type"] == "response.output_text.delta" for e in events))
 
+    @unittest.skipUnless(jsonschema, "optional jsonschema is not installed")
     def test_instructions_stay_the_system_message(self):
         """The JSON note goes at the end of the leading system message: put ahead of `instructions` as a system
         message of its own, it made them the second system message, which the template takes as a user turn."""
@@ -52,6 +77,7 @@ class StructuredResponses(ResponseCase):
         self.assertLess(prompt.index("JSON Schema"), prompt.index("<|im_start|>user\nhi"))
         self.assertEqual(prompt.count("<|im_start|>user"), 1)
 
+    @unittest.skipUnless(jsonschema, "optional jsonschema is not installed")
     def test_strict_function_arguments_are_validated_before_publication(self):
         schema = {"type": "object", "properties": {"key": {"type": "string", "enum": ["alpha"]}},
                   "required": ["key"], "additionalProperties": False}
@@ -65,6 +91,7 @@ class StructuredResponses(ResponseCase):
         self.assertEqual(events[-1]["type"], "response.failed")
         self.assertFalse(any(e["type"] in ("response.output_item.added", "response.function_call_arguments.delta") for e in events))
 
+    @unittest.skipUnless(jsonschema and regex, "optional jsonschema and regex are not installed")
     def test_schema_subset_rejects_bad_schemas_and_unknown_keywords(self):
         schemas = [{**SCHEMA, "$ref": "https://example.test/schema"},
                    {**SCHEMA, "patternProperties": {}}, {"type": "array"},
@@ -76,6 +103,7 @@ class StructuredResponses(ResponseCase):
             self.assertEqual(status, 400, out)
         self.assertEqual(self.engine.last_prompt, [])
 
+    @unittest.skipUnless(jsonschema and regex, "optional jsonschema and regex are not installed")
     def test_local_references_and_combined_schema_constraints(self):
         schema = {
             "type": "object", "required": ["code", "date", "choice"], "additionalProperties": False,
@@ -98,6 +126,7 @@ class StructuredResponses(ResponseCase):
                 self.script(json.dumps({**valid, **invalid}))
                 self.assertEqual(self.post(text=fmt)[0], 500)
 
+    @unittest.skipUnless(jsonschema, "optional jsonschema is not installed")
     def test_missing_cyclic_and_deep_references_fail_before_generation(self):
         chain = {f"node{i}": {"$ref": f"#/$defs/node{i + 1}"} for i in range(25)}
         chain["node25"] = {"type": "integer"}
@@ -119,6 +148,7 @@ class StructuredResponses(ResponseCase):
                 self.assertIn(error, out["error"]["message"])
         self.assertEqual(self.engine.last_prompt, [])
 
+    @unittest.skipUnless(jsonschema and regex, "optional jsonschema and regex are not installed")
     def test_pattern_matching_respects_the_validation_deadline(self):
         schema = {"type": "object", "properties": {"value": {"pattern": "^(a|aa)+$"}}}
         text = {"format": {"type": "json_schema", "name": "value", "schema": schema}}
@@ -129,6 +159,7 @@ class StructuredResponses(ResponseCase):
         self.assertIn("validation exceeded", events[-1]["response"]["error"]["message"])
         self.assertFalse(any(e["type"] == "response.output_text.delta" for e in events))
 
+    @unittest.skipUnless(jsonschema, "optional jsonschema is not installed")
     def test_nested_nullable_array_and_boundary_constraints(self):
         schema = {"type": "object", "properties": {"items": {"type": "array", "minItems": 1, "maxItems": 3,
                     "items": {"type": ["integer", "null"], "minimum": 0, "maximum": 10}}},
@@ -140,6 +171,7 @@ class StructuredResponses(ResponseCase):
             self.script(script)
             self.assertEqual(self.post(text=fmt)[0], 500)
 
+    @unittest.skipUnless(jsonschema, "optional jsonschema is not installed")
     def test_validation_buffer_and_deadline_limits_release_the_engine(self):
         self.script('{"count":3}')
         with patch("serve.response_schema.MAX_BYTES", 512):
@@ -167,7 +199,7 @@ class StructuredResponses(ResponseCase):
         self.assertEqual(status, 400)
         self.assertIn("jsonschema", out["error"]["message"])
 
-    @unittest.skipUnless(openai, "optional OpenAI SDK is not installed")
+    @unittest.skipUnless(openai and jsonschema, "optional OpenAI SDK and jsonschema are not installed")
     def test_official_sdk_parses_structured_output(self):
         from pydantic import BaseModel
 

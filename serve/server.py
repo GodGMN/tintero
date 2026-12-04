@@ -3322,11 +3322,10 @@ class Service:
             keep = self._keep_suffix(tools, kwargs)
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
-        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
         self.embeddings.path = None
         media = media_of(messages)
+        inkling = getattr(self.template, "inkling", False)
         if media:
-            inkling = getattr(self.template, "inkling", False)
             if self.vision is None and inkling:
                 # Inkling 2: tintero has no vision tower of its own (the GGUF leaves it out); with a "vision" entry in
                 # the config the image encoder (maya-vision and unsloth's mmproj) reads the pictures
@@ -3338,6 +3337,8 @@ class Service:
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
+        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        if media:
             # the template's media markers: GLM-5.3 writes <|begin_of_image|><|image|><|end_of_image|> and
             # <|begin_of_video|><|video|><|end_of_video|>, Qwen <|vision_start|><|image_pad|><|vision_end|> and
             # <|vision_start|><|video_pad|><|vision_end|>
