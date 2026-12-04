@@ -9,6 +9,7 @@
 #include "ik2_draft_sampling.hpp"
 #include "ik2_kernels.cuh"
 #include "ik2_lora.hpp"
+#include "ik2_sampler.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -881,7 +882,7 @@ struct AblDecodeScope {   // marks a decode path for its duration
 // (kCand: sampling's candidates - the resident token path finds the largest logits on the device, g_cand; any other
 // path gives the logits as kLogits does and leaves g_cand.n at -1)
 enum class OutMode { kNone, kArgmax, kLogits, kCand };
-constexpr int kCandK = 1000, kCandCap = 4096;   // the largest logits sampling looks at; the candidates a token keeps
+constexpr int kCandCap = 4096;   // the candidates a token keeps
 struct Cand {
     int n = -1;                    // candidates of the last kCand token (-1: its logits were given instead)
     const int* idx = nullptr;      // [n] token ids, in no order
@@ -938,12 +939,6 @@ struct SequenceRows {
     int* device_slots = nullptr;
     bool native_fp4 = false;
     int window = 0;   // positive for recorded speculative windows, including a one-row tail
-};
-
-struct SampleCfg {   // temp <= 0: greedy
-    double temp = 0, top_p = 1;
-    int top_k = 0;
-    std::mt19937_64* rng = nullptr;
 };
 
 using ik2::draft::sample_from;
@@ -1428,7 +1423,7 @@ struct SuffixStats {
     int offered = 0;
     int accepted = 0;
 };
-using RowSampler = std::function<int(const float*)>;
+using RowSampler = std::function<int(const float*, int)>;
 
 unsigned long long* device_counts(int layer);
 bool host_profile();
@@ -1466,10 +1461,9 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
                 std::vector<int>* argmax_out);
 bool block_cands(const int* candidates, int t, std::vector<std::pair<float, int>>& cd);
 void block_rollback(int n);
-std::vector<std::pair<int, double>> sample_dist(std::vector<std::pair<float, int>>& cd, const SampleCfg& sc);
 ik2::draft::Draws draft_draws(double temperature, int count, std::mt19937_64& rng);
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
-               const std::vector<int>& stops, std::vector<int>& next, SpecCtl* ctl = nullptr,
+               const std::vector<int>& stops, std::vector<int>& next, PenaltyHistory& penalties, SpecCtl* ctl = nullptr,
                const std::vector<int>* hist = nullptr, int room = 0);
 void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode out_mode, const std::string& dump,
              std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp, bool generation = false);

@@ -73,7 +73,8 @@ jobs:
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-cuda --parallel 2 --target \
             tintero ik2_kernels_test ik2_dflash2_test ik2_host_ref_test \
-            ik2_served_policy_test ik2_host_store_test
+            ik2_served_policy_test ik2_host_store_test ik2_sampler_test
+          build-cuda/ik2_sampler_test
           build-cuda/ik2_served_policy_test
           build-cuda/ik2_host_store_test
           BASH
@@ -93,5 +94,7 @@ jobs:
           ik2_served_policy_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_host_store_test.cpp /Fe:ik2_host_store_test.exe || exit /b 1
           ik2_host_store_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_sampler_test.cpp /Fe:ik2_sampler_test.exe || exit /b 1
+          ik2_sampler_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /openmp /arch:AVX2 /fp:precise /Isrc\ik2 /c src\ik2\ik2_cpu_deep.cpp || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 /c src\ik2\ik2_cpu.cpp || exit /b 1

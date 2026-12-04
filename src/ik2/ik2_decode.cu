@@ -1106,33 +1106,6 @@ void block_rollback(int n) {
 
 // ---- speculative decoding on the resident path: the drafter's tokens verified as one window (fast_block)
 
-// the serve loop's sampling distribution over candidates cd (logit, token): softmax(logit / temp) over the top_p
-// mass of the min(top_k, kCandK) largest (ties: the lower token first) - pick_top's - as (token, probability)
-std::vector<std::pair<int, double>> sample_dist(std::vector<std::pair<float, int>>& cd, const SampleCfg& sc) {
-    const int kk = std::min((int) cd.size(), sc.top_k > 0 ? std::min(sc.top_k, kCandK) : kCandK);
-    std::partial_sort(cd.begin(), cd.begin() + kk, cd.end(),
-                      [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
-                          return a.first > b.first || (a.first == b.first && a.second < b.second);
-                      });
-    std::vector<double> pr(kk);
-    double z = 0;
-    for (int j = 0; j < kk; ++j) z += (pr[j] = std::exp((cd[j].first - cd[0].first) / sc.temp));
-    double acc = 0;
-    int keep = kk;
-    for (int j = 0; j < kk; ++j) {
-        acc += pr[j] / z;
-        if (acc >= sc.top_p) {
-            keep = j + 1;
-            break;
-        }
-    }
-    double zk = 0;
-    for (int j = 0; j < keep; ++j) zk += pr[j];
-    std::vector<std::pair<int, double>> out(keep);
-    for (int j = 0; j < keep; ++j) out[j] = {cd[j].second, pr[j] / zk};
-    return out;
-}
-
 ik2::draft::Draws draft_draws(double temperature, int count, std::mt19937_64& rng) {
     ik2::draft::Draws draws{};
     draws.temperature = temperature;
@@ -1147,7 +1120,7 @@ ik2::draft::Draws draft_draws(double temperature, int count, std::mt19937_64& rn
 // last: not run yet, the next step's anchor), cut after a stop token.  The anchor and next but its last are then in
 // the cache, the convs' histories taken back to them and the drafter's context written for them.
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
-               const std::vector<int>& stops, std::vector<int>& next, SpecCtl* ctl,
+               const std::vector<int>& stops, std::vector<int>& next, PenaltyHistory& penalties, SpecCtl* ctl,
                const std::vector<int>* hist, int room) {
     const double t0 = ctl ? now() : 0.0;
     const Config& c = M.c;
@@ -1231,7 +1204,7 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     for (int j = 1; j < used_B; ++j) tk[j] = dr[j - 1];
     next.clear();
     std::vector<float> lo;
-    if (sc.temp <= 0) {
+    if (sc.temp <= 0 && !sc.penalizes()) {
         std::vector<int> g;
         fast_block(M, tk, used_B, P, OutMode::kArgmax, lo, &g);
         int n = 0;
@@ -1239,35 +1212,38 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         for (int j = 0; j < n; ++j) next.push_back(dr[j]);
         next.push_back(g[n]);
     } else {
-        fast_block(M, tk, used_B, P, OutMode::kCand, lo, nullptr);
+        fast_block(M, tk, used_B, P, sc.penalizes() ? OutMode::kLogits : OutMode::kCand, lo, nullptr);
         for (int j = 0; j < used_B; ++j) {
             std::vector<std::pair<float, int>> cd;
-            if (!block_cands(g_blk.cand_h, j, cd)) {   // (more candidates than kept: the row's logits)
+            if (sc.penalizes()) {
+                penalties.push(tk[j]);
+                cd = logit_candidates(lo.data() + size_t(j) * c.n_vocab, c.n_vocab, sc, penalties);
+            } else if (!block_cands(g_blk.cand_h, j, cd)) {   // (more candidates than kept: the row's logits)
                 std::vector<float> row((size_t) c.n_vocab);
                 CU(cudaMemcpy(row.data(), dev_work(0).logits + (size_t) j * c.n_rows, (size_t) c.n_vocab * 4,
                               cudaMemcpyDeviceToHost));
-                cd.resize(c.n_vocab);
-                for (int v = 0; v < c.n_vocab; ++v) cd[v] = {row[v], v};
+                cd = logit_candidates(row.data(), c.n_vocab, sc, penalties);
             }
             auto dist = sample_dist(cd, sc);
-            if (j == used_B - 1) {
+            if (sc.temp <= 0) {
+                next.push_back(dist.front().first);
+            } else if (j == used_B - 1) {
                 next.push_back(sample_from(dist, *sc.rng));
-                break;
-            }
-            if (sample && !used_lookup) {
+            } else if (sample && !used_lookup) {
                 next.push_back(verify_draft(dist, dr[j], mass[j], *sc.rng));
-                if (next.back() != dr[j]) break;
-                continue;
-            }
-            double pd = 0;
-            for (const auto& e : dist)
-                if (e.first == dr[j]) pd = e.second;
-            if (std::uniform_real_distribution<double>(0, 1)(*sc.rng) < pd) {
-                next.push_back(dr[j]);
             } else {
-                next.push_back(sample_from(dist, *sc.rng, dr[j]));
-                break;
+                double pd = 0;
+                for (const auto& e : dist)
+                    if (e.first == dr[j]) pd = e.second;
+                if (std::uniform_real_distribution<double>(0, 1)(*sc.rng) < pd) {
+                    next.push_back(dr[j]);
+                } else {
+                    next.push_back(sample_from(dist, *sc.rng, dr[j]));
+                    break;
+                }
             }
+            if (j == used_B - 1 || next.back() != dr[j] || (sc.penalizes() &&
+                std::find(stops.begin(), stops.end(), next.back()) != stops.end())) break;
         }
     }
     for (size_t j = 0; j + 1 < next.size(); ++j)   // (a stop among the accepted: it is the last)
@@ -1487,7 +1463,7 @@ int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remain
     // Sample from the target once per committed next token. No random numbers
     // are consumed for positions beyond a rejected proposal.
     for (int i = 0; i < n; ++i) {
-        const int picked = sample ? sample(logits.data() + (size_t)i * M.c.n_vocab) : predicted[i];
+        const int picked = sample ? sample(logits.data() + (size_t)i * M.c.n_vocab, hist[src + i]) : predicted[i];
         next.push_back(picked);
         if (g_cancel || i + 1 == n || picked != hist[src + i + 1]) break;
         ++stats.accepted;

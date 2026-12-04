@@ -12,16 +12,17 @@ struct BatchRequest {
     std::vector<int> ids, stops;
     std::string image_path;
     SampleCfg sampling;
+    PenaltyHistory penalties;
     std::mt19937_64 rng;
     double start = 0, decode_start = 0;
     bool ready = false, seeded = false;
     int draft_windows = 0, verified_tokens = 0;
 
     int pick(const float* logits, int vocab) {
-        if (sampling.temp <= 0) return std::max_element(logits, logits + vocab) - logits;
-        std::vector<std::pair<float, int>> candidates(vocab);
-        for (int i = 0; i < vocab; ++i) candidates[i] = {logits[i], i};
-        return sample_from(sample_dist(candidates, sampling), rng);
+        if (sampling.temp <= 0 && !sampling.penalizes()) return std::max_element(logits, logits + vocab) - logits;
+        auto candidates = logit_candidates(logits, vocab, sampling, penalties);
+        auto dist = sample_dist(candidates, sampling);
+        return sampling.temp <= 0 ? dist.front().first : sample_from(dist, rng);
     }
 };
 
@@ -142,6 +143,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     auto emit = [&](int s, int token) {
         BatchRequest& r = *slots[s];
         r.token = token;
+        r.penalties.push(token);
         ++r.generated;
         std::printf("T %d %d\n", r.rid, token);
         if (std::find(r.stops.begin(), r.stops.end(), token) != r.stops.end()) finish(s, "stop");
@@ -165,11 +167,9 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             const std::string key = word.substr(0, eq);
             const char* value = word.c_str() + eq + 1;
             if (key == "rid") r.rid = std::atoi(value);
-            else if (key == "temperature") r.sampling.temp = std::atof(value);
-            else if (key == "top_p") r.sampling.top_p = std::atof(value);
-            else if (key == "top_k") r.sampling.top_k = std::atoi(value);
             else if (key == "seed" && std::atoll(value) >= 0) { r.rng.seed(std::atoll(value)); r.seeded = true; }
             else if (key == "stop_token") r.stops.push_back(std::atoi(value));
+            else r.sampling.read_key(key, value);
         }
         bool valid = !ids.empty();
         for (const char* p = ids.c_str(); *p && valid;) {
@@ -184,6 +184,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             std::printf("ERR %d %s\n", r.rid, free == slots.end() ? "all slots busy" : "invalid prompt or context length");
             return;
         }
+        r.penalties.reset(r.sampling, r.ids);
         r.start = now();
         if (!waiting.empty() || free == slots.end()) waiting.push_back(std::move(request));
         else *free = std::move(request);
@@ -276,6 +277,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         rows.slots.clear();
         rows.buckets.clear();
         OutMode mode = OutMode::kArgmax;
+        bool stochastic = false;
         // The output limit is applied by emit; only the KV capacity bounds speculative input.
         int B = draft_width;
         std::vector<int> active, positions;
@@ -302,13 +304,16 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 rows.buckets.push_back(decode_bucket(r.pos + j));
                 W.pos_h[first + j] = r.pos + j;
             }
-            if (r.sampling.temp > 0) mode = use_candidates ? OutMode::kCand : OutMode::kLogits;
+            stochastic |= r.sampling.temp > 0;
+            if (r.sampling.penalizes()) mode = OutMode::kLogits;
+            else if (r.sampling.temp > 0 && mode == OutMode::kArgmax)
+                mode = use_candidates ? OutMode::kCand : OutMode::kLogits;
         }
         M.V = base;
         const int T = rows.slots.size();
         const size_t rb = (size_t)c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
         ik2::draft::DraftMass mass[kBlockMax * (kBlockMax-1)];
-        const bool sample = B > 1 && mode != OutMode::kArgmax && ik2::draft::probabilistic(drafter);
+        const bool sample = B > 1 && stochastic && ik2::draft::probabilistic(drafter);
         if (B > 1) {
             const int count = active.size();
             for (int i = 0; i < count; ++i)
@@ -371,7 +376,10 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         } else launch();
         CU(cudaStreamSynchronize(g_s));
         auto target_token = [&](BatchRequest& r, int t) {
-            if (r.sampling.temp <= 0) return W.argmax_h[t];
+            if (r.sampling.temp <= 0) {
+                if (!r.sampling.penalizes()) return W.argmax_h[t];
+                return r.pick(single ? W.logits_h : buf.logits_h + (size_t)t * c.n_vocab, c.n_vocab);
+            }
             auto pick = [&](std::vector<std::pair<float, int>>& candidates) {
                 auto p = sample_dist(candidates, r.sampling);
                 const int row = t % B;
@@ -388,8 +396,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                               cudaMemcpyDeviceToHost));
                 logits = W.logits_h;
             } else logits = single ? W.logits_h : buf.logits_h + (size_t)t * c.n_vocab;
-            candidates.resize(c.n_vocab);
-            for (int id = 0; id < c.n_vocab; ++id) candidates[id] = {logits[id], id};
+            candidates = logit_candidates(logits, c.n_vocab, r.sampling, r.penalties);
             return pick(candidates);
         };
         std::vector<ik2::draft::ContextWindow> commits;

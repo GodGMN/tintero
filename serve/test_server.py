@@ -736,6 +736,88 @@ class SamplingKeys(unittest.TestCase):
         self.assertFalse([k for k in self.keys(temperature=0.7, logit_bias={}) if k.startswith("logit_bias")])
 
 
+
+class Ik2Sampling(unittest.TestCase):
+    def test_gen_and_geni_use_ik2_wire_keys(self):
+        import tempfile
+        from serve.test_multi import script_exe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            script = directory / "ik2_fixture.py"
+            script.write_text(f"#!{sys.executable}\n" + r"""
+import sys
+from pathlib import Path
+capture = Path(sys.argv[-2])
+multi = int(sys.argv[-1])
+print("INFO engine=ik2 engine_kind=ik2", flush=True)
+print(f"READY 4096 stop multi={multi}", flush=True)
+for line in sys.stdin:
+    if line.startswith("QUIT"):
+        break
+    if line.startswith("GEN"):
+        with capture.open("a", encoding="utf-8") as file:
+            file.write(line)
+        rid = next((field[4:] for field in line.split() if field.startswith("rid=")), "")
+        prefix = f"{rid} " if rid else ""
+        print(f"T {prefix}66", f"DONE {prefix}1 2 0 0 length 0 0 0", sep="\n", flush=True)
+""", encoding="utf-8")
+            script.chmod(0o755)
+            for multi in (0, 2):
+                capture = directory / f"commands-{multi}"
+                engine = StrataEngine(script_exe(script), [str(capture), str(multi)])
+                try:
+                    tok = ByteTokenizer()
+                    svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                    sampling = {"temperature": 0.8, "min_p": 0.1, "repeat_penalty": 1.2, "repeat_last_n": 128,
+                                "frequency_penalty": 0.3, "presence_penalty": -0.5}
+                    svc.check_request(sampling)
+                    # These fields can also be added by server config or request preparation.
+                    sampling.update(_think_budget=8, _think_end=10, experimental_speed_projection=True,
+                                    strata_tune={"spec": 1}, _restore={"marks": [1]})
+                    for image in (None, "/tmp/image"):
+                        self.assertEqual(list(engine.generate([2, 3], 8, sampling, threading.Event(),
+                                                              embeddings=image)), [66])
+                    expected = ("temperature=0.8 min_p=0.1 penalty_repeat=1.2 penalty_freq=0.3 "
+                                "penalty_present=-0.5 penalty_last_n=128")
+                    rid1, rid2 = (" rid=1", " rid=2") if multi else ("", "")
+                    self.assertEqual(capture.read_text().splitlines(),
+                                     [f"GEN 8 {expected}{rid1} 2,3", f"GENI 8 {expected}{rid2} /tmp/image 2,3"])
+                finally:
+                    engine.close()
+                    engine.proc.stdin.close()
+                    engine.proc.stdout.close()
+
+    def test_legacy_keys_get_named_http_errors(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "answer", max_context=CTX)
+        engine.info = {"engine_kind": "ik2"}
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions"
+
+        def post(**fields):
+            body = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, **fields}
+            req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            return urllib.request.urlopen(req, timeout=5)
+
+        for key, value in {"cvec": 1, "experimental_speed_projection": True, "strata_tune": {"spec": 1},
+                           "think_budget": 8, "think_stop": "32", "_think_soft": 16,
+                           "logit_bias": {"65": 1}, "logprobs": True, "ignore_eos": True}.items():
+            with self.subTest(key=key):
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    post(**{key: value})
+                with error.exception as response:
+                    self.assertEqual(response.code, 400)
+                    message = json.load(response)["error"]["message"]
+                    self.assertIn(f"{key}: this parameter is not supported by Tintero", message)
+        with post(logit_bias={}, frequency_penalty=0, presence_penalty=0, cvec=0, strata_tune={}) as response:
+            self.assertEqual(response.status, 200)
+
+
 class RequestChecks(unittest.TestCase):
     """A request's sampling fields are read as the run config reads them - numbers sent as strings included - or
     refused with a 400 naming the field; logit_bias is checked before anything is sent."""
