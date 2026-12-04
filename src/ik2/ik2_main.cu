@@ -1597,6 +1597,9 @@ int main(int argc, char** argv) {
     g_dev.resize(n_gpu);
     for (int d = 0; d < n_gpu; ++d) {
         CU(cudaSetDevice(d));
+#ifndef STRATA_USE_HIP
+        if (g_flash && k::cuda_kernel_arch() < 80) g_flash = false;
+#endif
         CU(cudaStreamCreate(&g_dev[d].s));
         CU(cudaStreamCreate(&g_dev[d].cs));
         CU(cudaEventCreateWithFlags(&g_dev[d].ev, cudaEventDisableTiming));

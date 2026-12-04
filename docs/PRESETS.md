@@ -107,6 +107,17 @@ With 512-token chunks, the current code decodes the chat prompt at 29.9 tok/s, b
 
 Decode speed follows the VRAM left for experts, which changes with what the desktop is using. In later runs on the same PC, only 3.0–3.1 GiB was left and the current code decoded at 20–21 tok/s.
 
+### Tesla T4 15 GB (Linux, CUDA 13.0)
+
+Measured on a Linux host with a Tesla T4 15 GB (`sm_75`, driver 580.82.07), 50 GiB system RAM, and stock `IQ4_NL` using the `cuda-12gb-tiered.json` settings (`IK2_KV=fp4-global`, `IK2_GPU_SERVED=1`, `IK2_HOST=pinned`, `IK2_BATCH_PREFILL=1`, `--ctx 32768`, `--chunk 2048`), which placed 1,809 hot expert slots plus 384 visit reserves in VRAM. Each row is the median of three runs generating 129 tokens (128 timed decode steps).
+
+| Input tokens | Prefill (tok/s) | Decode (tok/s) |
+| ---: | ---: | ---: |
+| 512 | 305.85 | 32.75 |
+| 4,096 | 620.32 | 29.73 |
+
+Greedy parity matched 64/64 exact token IDs comparing Turing MMA on vs off (`IK2_ATTN_MMA=0 IK2_EXPERT_MMA=0`), and matched 64/64 exact token IDs with `IK2_KV=fp8 IK2_FLASH=1`, confirming the cuBLAS prefill override. Live HTTP serving via `serve/server.py` with `cuda-12gb-tiered.json` used 14,023 / 15,360 MiB VRAM.
+
 ## Run a preset
 
 Put the matching GGUF in `models/` and export its tokenizer from the package root.
@@ -162,7 +173,7 @@ python3 serve/server.py --engine tintero --config docs/inkling2-mini/dgx-spark-d
 
 `docs/inkling2-mini/cuda-12gb-tiered.json` enables `IK2_KV=fp4-global` and `IK2_GPU_SERVED=1` with a 32,768-token context. On hosts with enough free RAM for the 14.7 GiB expert footprint (e.g. 32 GB RAM), cold experts stay pinned in host memory and hot VRAM slots warm from the saved expert profile. On tighter-RAM hosts (or when `--ram-gb N` / `IK2_RAM_GB=N` is set), the engine automatically falls back to the 3-tier VRAM / pinned RAM / Direct-I/O disk store. `IK2_GPU_SERVED` requires CUDA, so this preset does not run on HIP.
 
-The [measurements](#rtx-4070-12-gb-windows-10-cuda-131) come from native Windows 10. The preset is also in the CUDA image and runs from a Linux source build (`TINTERO_CONFIG=docs/inkling2-mini/cuda-12gb-tiered.json`), but it has not been measured on Linux.
+The preset was measured on [Windows 10 on an RTX 4070](#rtx-4070-12-gb-windows-10-cuda-131) and on [Linux on a Tesla T4 15 GB](#tesla-t4-15-gb-linux-cuda-130). It is also in the CUDA image and runs from a Linux source build (`TINTERO_CONFIG=docs/inkling2-mini/cuda-12gb-tiered.json`).
 
 ```powershell
 # Windows (Developer PowerShell for VS)

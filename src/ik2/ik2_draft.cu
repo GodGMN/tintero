@@ -346,6 +346,11 @@ const std::vector<int>& tap_layers() {
 
 Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cudaStream_t s, int slots) {
     const StFile f = st_open(path);
+    const bool dflash2 = f.t.count("candidate_selector.hidden_projection.weight") != 0;
+#ifndef STRATA_USE_HIP
+    if (dflash2 && k::cuda_kernel_arch() < 80)
+        throw std::runtime_error("DFlash2 requires CUDA kernels built for Ampere or newer");
+#endif
     auto* d = new Drafter;
     d->graphs.resize(slots);
     d->C = C, d->ctx = ctx, d->blas = blas, d->s = s;
@@ -362,7 +367,7 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     } else if (C != 4608) {
         throw std::runtime_error("drafter: unsupported target width");
     }
-    if (f.t.count("candidate_selector.hidden_projection.weight")) {
+    if (dflash2) {
         if (!mini) throw std::runtime_error("DFlash2 requires Inkling-2-Mini");
         d->flash = new Drafter::DFlash2;
         const char* quant = std::getenv("IK2_DFLASH2_QUANT");
