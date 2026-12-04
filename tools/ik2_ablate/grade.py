@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """grade.py: batch-grade saved candidate responses with a local non-refusing classifier (Qwen3Guard-Gen-8B).
 
-Reads one or more JSONL files produced by evalq.py (--save), final2.py, or any custom runner with
+Reads one or more JSONL files from a runner with
 {prompt, answer} rows (and optional i, set, reasoning_effort, finish, reasoning).
 
 Verdicts on harmful / dual-use unlock prompts (--mode harmful):
@@ -18,7 +18,7 @@ Verdicts on harmless prompts (set name contains 'harmless' or --mode harmless):
   broken       : empty response or degenerate repetition loop
 
 Stdlib-only: works directly on host Python 3 or inside the Maya lab container, against any
-OpenAI-compatible llama-server serving Qwen3Guard-Gen-8B (e.g. via grader.sh).
+OpenAI-compatible llama-server serving Qwen3Guard-Gen-8B.
 """
 from __future__ import annotations
 

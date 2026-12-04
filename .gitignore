@@ -64,3 +64,20 @@ build-vision.bat
 /data/hy4-cpu-lane.txt
 /data/hy4-cpu-lane.txt.new
 /data/vram-room.json
+
+# Local Inkling lab launchers and runners
+/tools/ik2_ablate/bench-q.sh
+/tools/ik2_ablate/bench.sh
+/tools/ik2_ablate/code16.py
+/tools/ik2_ablate/evalq.py
+/tools/ik2_ablate/evalr.py
+/tools/ik2_ablate/final-bench.sh
+/tools/ik2_ablate/final2.py
+/tools/ik2_ablate/grade-sweep.sh
+/tools/ik2_ablate/grader.sh
+/tools/ik2_ablate/lab.sh
+/tools/ik2_ablate/model-q.sh
+/tools/ik2_ablate/py
+/tools/ik2_ablate/refm.py
+/tools/ik2_ablate/sweep.sh
+/tools/ik2_sparse_trial.sh
