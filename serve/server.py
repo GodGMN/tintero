@@ -702,6 +702,18 @@ SAMPLING_TYPES = (("temperature", False), ("top_p", False), ("min_p", False), ("
                   ("penalty_last_n", True), ("seed", True))
 
 
+IK2_SAMPLING_KEYS = {"temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
+                     "frequency_penalty", "presence_penalty", "penalty_last_n", "_inkling_end"}
+LEGACY_SAMPLING_KEYS = {"cvec", "experimental_speed_projection", "strata_tune", "logit_bias", "_restore",
+                        "pcie_frac", "spec_min_p", "spec_cum", "suffix_draft", "lookup_trust", "cpu_threads",
+                        "read_chunks", "miss_skip_w", "miss_skip_from", "spec", "spec_n_min"}
+
+
+def is_ik2(engine) -> bool:
+    info = getattr(engine, "info", None) or {}
+    return info.get("engine_kind") == "ik2" or info.get("engine") in ("ik2", "ik2-metal")
+
+
 def check_request_sampling(req: dict) -> None:
     """A request's sampling fields, read the way the run config's are, or a 400 (ValueError) that names the field.
     Some clients send numbers as strings ("temperature": "0.7"): read and used.  A value that cannot be read as its
@@ -739,6 +751,17 @@ def check_request_sampling(req: dict) -> None:
             req[key] = value = num
         if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
             raise ValueError(what)
+        if not integer:
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise ValueError(what)
+    if req.get("repetition_penalty") is not None and req["repetition_penalty"] <= 0:
+        raise ValueError("repetition_penalty: expected a number greater than 0")
+    if req.get("min_p") is not None and not 0 <= req["min_p"] <= 1:
+        raise ValueError("min_p: expected a number from 0 to 1")
     if isinstance(req.get("penalty_last_n"), int) and req["penalty_last_n"] < -1:
         raise ValueError(f"{window_key}: -1 (the whole context), 0 (no penalties) or a positive number of tokens")
     guard = req.get("loop_guard")                   # the loop guard for this request only (serve/loop_guard.py)
@@ -945,7 +968,7 @@ class StrataEngine:
 
     Per-request sampling rides the same line as engine-side keys between max_new and the ids
     (`temperature=F top_p=F top_k=N seed=N`, the engine's own spelling).  An absent temperature keeps the
-    engine's default, which is greedy; `temperature=0` means the same thing, so it is not forwarded.
+    engine's default. The server sends `temperature=0` for an explicit greedy request.
     """
 
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
@@ -1323,7 +1346,9 @@ class StrataEngine:
         hist.append(st)
 
     @staticmethod
-    def sampling_keys(sampling: dict) -> str:
+    def sampling_keys(sampling: dict, *, ik2: bool = False) -> str:
+        if ik2:
+            sampling = {key: value for key, value in sampling.items() if key in IK2_SAMPLING_KEYS}
         keys = ""
         t = sampling.get("temperature")
         tb, te = sampling.get("_think_budget"), sampling.get("_think_end")   # the run config's (StrataService.run)
@@ -1468,8 +1493,8 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        keys = self.sampling_keys(sampling or {}, ik2=is_ik2(self))
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
             if prompt_memo_on():
@@ -1676,7 +1701,7 @@ class StrataEngine:
         self._tls.rid = rid
         self.progress = None
         self.prefill_tok_s_mean = None
-        keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
+        keys = self.sampling_keys(sampling or {}, ik2=is_ik2(self)) + f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:
@@ -2572,6 +2597,12 @@ class Service:
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
         older one would answer as if it had none."""
         check_request_sampling(req)
+        ik2 = is_ik2(self.engine)
+        if ik2:
+            for key, value in req.items():
+                if key in LEGACY_SAMPLING_KEYS or key.startswith(("think_", "_think_")):
+                    if value not in (None, False, "", {}, []):
+                        raise ValueError(f"{key}: this parameter is not supported by Tintero")
         budget = req.get("thinking_budget")
         if budget is not None and (type(budget) is not int or budget < 0):
             raise ValueError("thinking_budget must be a non-negative integer")
@@ -2592,6 +2623,8 @@ class Service:
         if ignore is not None and not isinstance(ignore, bool):
             raise ValueError("ignore_eos: true or false")
         if ignore:
+            if ik2:
+                raise ValueError("ignore_eos: this parameter is not supported by Tintero")
             try:
                 limit = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)
             except (TypeError, ValueError):
@@ -2609,6 +2642,8 @@ class Service:
         if isinstance(req.get("top_logprobs"), str):
             req["top_logprobs"] = n
         top = (getattr(self.engine, "info", None) or {}).get("logprobs")
+        if n is not None and ik2:
+            raise ValueError("logprobs: this parameter is not supported by Tintero")
         if n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Tintero (git pull, then rebuild the engine) if it is that one)")

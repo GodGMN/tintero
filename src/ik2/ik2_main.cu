@@ -3129,8 +3129,8 @@ int main(int argc, char** argv) {
         while (next_line(line)) {
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
-            int max_new = 0, top_k = 0;
-            double temp = 0, top_p = 1;
+            int max_new = 0;
+            SampleCfg sc;
             long long seed = -1;
             in >> cmd;
             if (cmd == "QUIT") {
@@ -3161,14 +3161,12 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     const std::string k = w.substr(0, eq), v = w.substr(eq + 1);
-                    if (k == "temperature") temp = std::atof(v.c_str());
-                    else if (k == "top_p") top_p = std::atof(v.c_str());
-                    else if (k == "top_k") top_k = std::atoi(v.c_str());
-                    else if (k == "seed") seed = std::atoll(v.c_str());
+                    if (k == "seed") seed = std::atoll(v.c_str());
                     else if (k == "stop_token") stops.push_back(std::atoi(v.c_str()));
+                    else sc.read_key(k, v.c_str());
                 }
             } else {
-                in >> max_new >> temp >> top_p >> seed >> stops_s >> ids_s;
+                in >> max_new >> sc.temp >> sc.top_p >> seed >> stops_s >> ids_s;
                 stops = parse_ints(stops_s);
             }
             const std::vector<int> ids = parse_ints(ids_s);
@@ -3378,59 +3376,37 @@ int main(int argc, char** argv) {
                             "routing %llu, prefetched and unused %llu\n",
                             (unsigned long long) g_src_hist[0], (unsigned long long) g_src_hist[1],
                             (unsigned long long) g_src_hist[2], (unsigned long long) g_src_hist[3]);
-            // softmax(logits / T) over the top_p mass of the 1000 largest of the (logit, token) pairs given (the
-            // whole vocabulary, or the candidates the resident token path found on the device: every logit of the
-            // highest bins that hold 1000 - the same 1000 either way; ties: the lower token first)
-            auto pick_top = [&](std::vector<std::pair<float, int>>& cd) -> int {
-                const int kk = std::min((int) cd.size(), top_k > 0 ? std::min(top_k, kCandK) : kCandK);
-                std::partial_sort(cd.begin(), cd.begin() + kk, cd.end(),
-                                  [](const std::pair<float, int>& a2, const std::pair<float, int>& b2) {
-                                      return a2.first > b2.first || (a2.first == b2.first && a2.second < b2.second);
-                                  });
-                std::vector<double> pr(kk);
-                double z = 0;
-                for (int j = 0; j < kk; ++j) z += (pr[j] = std::exp((cd[j].first - cd[0].first) / temp));
-                double acc = 0;
-                int keep = kk;
-                for (int j = 0; j < kk; ++j) {
-                    acc += pr[j] / z;
-                    if (acc >= top_p) {
-                        keep = j + 1;
-                        break;
-                    }
-                }
-                double zk = 0;
-                for (int j = 0; j < keep; ++j) zk += pr[j];
-                double u = std::uniform_real_distribution<double>(0, zk)(rng);
-                for (int j = 0; j < keep; ++j) {
-                    u -= pr[j];
-                    if (u <= 0) return cd[j].second;
-                }
-                return cd[keep - 1].second;
-            };
-            auto pick = [&](const float* r) -> int {
-                if (temp <= 0) return (int) (std::max_element(r, r + c.n_vocab) - r);
-                std::vector<std::pair<float, int>> cd(c.n_vocab);
-                for (int v = 0; v < c.n_vocab; ++v) cd[v] = {r[v], v};
-                return pick_top(cd);
+            sc.rng = &rng;
+            PenaltyHistory penalties;
+            penalties.reset(sc, ids);
+            const bool greedy = sc.temp <= 0;
+            const bool device_greedy = greedy && !sc.penalizes();
+            auto pick = [&](const float* logits) -> int {
+                if (device_greedy) return std::max_element(logits, logits + c.n_vocab) - logits;
+                auto candidates = logit_candidates(logits, c.n_vocab, sc, penalties);
+                return pick_weighted(candidates, sc, rng);
             };
             auto pick_cand = [&]() -> int {
-                std::vector<std::pair<float, int>> cd(g_cand.n);
-                for (int i = 0; i < g_cand.n; ++i) cd[i] = {g_cand.val[i], g_cand.idx[i]};
-                return pick_top(cd);
+                std::vector<std::pair<float, int>> candidates(g_cand.n);
+                for (int i = 0; i < g_cand.n; ++i) candidates[i] = {g_cand.val[i], g_cand.idx[i]};
+                return pick_weighted(candidates, sc, rng);
             };
-            // IK2_CAND=0: sampling takes the whole vocabulary's logits from the device every token
-            const bool use_cand = !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
-            bool cand = false;   // the last token's logits came as candidates (g_cand), not in `last`
+            // Penalties can move a token into the candidate set, so apply them to the full vocabulary.
+            const bool use_cand = !sc.penalizes() && !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
+            bool cand = false;
             const char* reason = "length";
             int n_out = 0;
-            int greedy_tok = temp <= 0 && !last.empty() ? pick(last.data()) : -1;
+            int greedy_tok = greedy && !last.empty() ? pick(last.data()) : -1;
             int pending_sample = -1;
-            const RowSampler suffix_sample = temp > 0 ? RowSampler(pick) : RowSampler{};
+            RowSampler suffix_sample;
+            if (!device_greedy) suffix_sample = [&](const float* logits, int input) {
+                penalties.push(input);
+                return pick(logits);
+            };
             int suffix_at = 0;
             SuffixStats suffix_stats;
             if (spec_on) {
-                sctl.reset_request(temp > 0);
+                sctl.reset_request(!greedy);
                 if (sctl.suffix_on) sctl.suffix.sync(hist.data(), hist.size(), /*verify_prefix=*/true);
             }
             size_t next_placement = hist.size() + kPlacementInterval;
@@ -3443,7 +3419,7 @@ int main(int argc, char** argv) {
                     reason = "cancelled";
                     break;
                 }
-                const int tok = temp <= 0             ? greedy_tok
+                const int tok = greedy              ? greedy_tok
                                 : pending_sample >= 0 ? pending_sample
                                 : cand                ? pick_cand()
                                                       : pick(last.data());
@@ -3470,7 +3446,7 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         n_out += n - 1;
                         i += n - 1;
-                        if (temp <= 0)
+                        if (greedy)
                             greedy_tok = next.back();
                         else
                             pending_sample = next.back();
@@ -3487,10 +3463,8 @@ int main(int argc, char** argv) {
                 const int B = spec_on ? sctl.choose(room) : 1;
                 if (B >= 2) {
                     ensure_kv_slabs(M, (int)hist.size() + std::min(sctl.wmax, room));
-                    SampleCfg sc;
-                    sc.temp = temp, sc.top_p = top_p, sc.top_k = top_k, sc.rng = &rng;
                     std::vector<int> next;
-                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next, &sctl, &hist, room);
+                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next, penalties, &sctl, &hist, room);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
@@ -3499,7 +3473,7 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     n_out += (int) next.size() - 1;
                     i += (int) next.size() - 1;
-                    if (temp <= 0) greedy_tok = next.back();
+                    if (greedy) greedy_tok = next.back();
                     else pending_sample = next.back();
                     last.clear();
                     cand = false;
@@ -3511,7 +3485,8 @@ int main(int argc, char** argv) {
                 }
                 ensure_kv_slabs(M, (int)hist.size() + 1);
                 const double tp0 = now();
-                if (temp <= 0) {
+                penalties.push(tok);
+                if (device_greedy) {
                     std::vector<float> lo;
                     std::vector<int> ag;
                     forward(M, &tok, 1, (int) hist.size(), false, OutMode::kArgmax, std::string(), lo, &ag, t_exp, true);
@@ -3523,6 +3498,7 @@ int main(int argc, char** argv) {
                             std::string(), lo, nullptr, t_exp, true);
                     cand = use_cand && g_cand.n >= 0;
                     last = std::move(lo);
+                    if (greedy) greedy_tok = pick(last.data());
                 }
                 if (spec_on) {   // (the drafter's context for the token: its taps, row 0)
                     ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, (int) hist.size());
@@ -3744,6 +3720,7 @@ int main(int argc, char** argv) {
         int anchor = first_best, P = (int) prompt.size();
         out.push_back(anchor);
         const SampleCfg sc;
+        PenaltyHistory penalties;
         std::vector<int> next;
         while ((int) out.size() < gen && P < ctx) {
             const int room = std::min(gen - (int) out.size(), ctx - P);
@@ -3763,7 +3740,7 @@ int main(int argc, char** argv) {
                 out.push_back(anchor);
                 continue;
             }
-            spec_step(M, drafter, anchor, P, B, sc, std::vector<int>{}, next, &ctl, &spec_hist, room);
+            spec_step(M, drafter, anchor, P, B, sc, std::vector<int>{}, next, penalties, &ctl, &spec_hist, room);
             spec_hist.push_back(anchor);
             for (size_t j = 0; j + 1 < next.size(); ++j) spec_hist.push_back(next[j]);
             for (int j = 0; j < (int) next.size() && (int) out.size() < gen; ++j) out.push_back(next[j]);

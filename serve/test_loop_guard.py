@@ -19,7 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import loop_guard as LG  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (IM_END, LOOP_STOP_NOTE, THINK_NOTE, THINK_RESTARTS, ByteTokenizer, Service, check_request_sampling,  # noqa: E402
+from serve.server import (IM_END, LOOP_STOP_NOTE, THINK_NOTE, THINK_RESTARTS, ByteTokenizer, Service, StrataEngine, check_request_sampling,  # noqa: E402
                           loop_guard_setting, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -478,6 +478,7 @@ class Server(unittest.TestCase):
         self.assertEqual(p2, p1 + svc.tok.encode(HEAD + body))     # on from what was sent
         self.assertEqual(s2, {"temperature": 0, "repetition_penalty": LG.LOOP_PENALTY,
                               "penalty_last_n": max(LG.PENALTY_MIN_N, 2 * period)})
+        self.assertIn("penalty_repeat=1.15", StrataEngine.sampling_keys(s2, ik2=True).split())
         self.assertEqual(n2, 2 * period + LG.PENALTY_EXTRA)
         m = svc.metrics()
         self.assertEqual({k: m["loop_guard"][k] for k in ("detected", "penalised", "stopped")},
