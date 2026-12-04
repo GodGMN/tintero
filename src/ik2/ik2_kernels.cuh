@@ -5,7 +5,7 @@
 // experts' GEMMs of the prompt path take FP16 rows (an NVFP4 weight is exact in FP16).  docs/INKLING2.md has the model.
 //
 // Layouts: rows of tokens; a token's heads back to back ([T][H][D]); the K / V caches by position, [ctx][Hkv][D] F32.
-// CUDA sm_80+ and the Wave32 HIP port for RDNA 3 and 3.5 (docs/HIP-PORT.md).
+// CUDA sm_75 and sm_80+ and the Wave32 HIP port for RDNA 3 and 3.5 (docs/HIP-PORT.md).
 #pragma once
 #include <algorithm>
 
@@ -14,6 +14,11 @@
 #include <cuda_runtime.h>
 
 namespace ik2::k {
+
+#ifndef STRATA_USE_HIP
+// Virtual architecture of the code loaded on the current GPU (e.g. 75 for compute_75 PTX).
+int cuda_kernel_arch();
+#endif
 
 constexpr int kKvSlabShift = 15;
 constexpr int kKvSlabTokens = 1 << kKvSlabShift;   // 32,768 tokens per on-demand global KV slab

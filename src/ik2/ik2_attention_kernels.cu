@@ -1,5 +1,6 @@
 #include "ik2_kernel_common.cuh"
 #include "ik2_cuda_mma.cuh"
+#include <stdexcept>
 
 namespace ik2::k {
 namespace {
@@ -903,6 +904,10 @@ attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __r
                       const KVT* __restrict__ vc, int kv_cap, int H, int KV, int Tq, int qpos0, float qk_scale,
                       const float* __restrict__ bias, int extent, int window, int n_split, float* __restrict__ o_part,
                       float2* __restrict__ ml_part) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // Turing uses the cuBLAS prefill path.
+    __trap();
+#else
     extern __shared__ __align__(16) uint16_t fa_sm[];
     constexpr bool packed = std::is_same_v<KVT, Fp4KvBlock>;
     constexpr bool F8 = sizeof(KVT) == 1;        // (FP8: one FP16 tile, and the bytes of two [2][kFaRaw] after it)
@@ -1147,6 +1152,7 @@ attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __r
         for (int j = 0; j < kFaD / 8; ++j) *(float2*) (op + j * 8) = make_float2(o[j][2], o[j][3]);
         if (tq == 0) ml_part[((size_t) split * Tq + ib) * H + h] = make_float2(mb, lb);
     }
+#endif
 }
 
 // the splits merged with the sink: out [Tq] rows of o_ld, head h at h * D; a block a (query, head), D threads
@@ -2270,6 +2276,12 @@ void rdna3_flash(const uint16_t* q, int q_ld, const KV* kc, const KV* vc, Fp8KvL
 }
 #endif
 #ifndef STRATA_USE_HIP
+int cuda_kernel_arch() {
+    cudaFuncAttributes attr{};
+    auto status = cudaFuncGetAttributes(&attr, attn_flash_f16_kernel<kFaNW, false, uint16_t>);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    return attr.ptxVersion;
+}
 // the Hopper kernel (wgmma) on a 9.x GPU of a build with sm_90a; IK2_WGMMA=0: the mma.sync one everywhere
 bool fa_wgmma() {
     static const int on = [] {

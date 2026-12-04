@@ -2,6 +2,7 @@
 #include <random>
 #include "ik2_dflash2_kernels.cuh"
 #include "ik2_draft_weights.hpp"
+#include "ik2_kernels.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -395,6 +396,7 @@ int main(int argc, char** argv) {
         rejection_test();
         if (argc == 2 && std::strcmp(argv[1], "--weights-only") == 0) return 0;
 #ifndef STRATA_USE_HIP
+        if (ik2::k::cuda_kernel_arch() < 80) return 77;
         projection_test();
 #endif
         if (argc == 3 && std::strcmp(argv[1], "--checkpoint") == 0) {

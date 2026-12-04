@@ -2034,7 +2034,7 @@ void test_fp4_sequence_replay() {
     CU(cudaFree(cache)); CU(cudaFree(q)); CU(cudaFree(zero)); CU(cudaFree(positions)); CU(cudaFree(out)); CU(cudaFree(scratch));
 }
 
-void test_deep_attention() {
+void test_deep_attention(bool fused_prefill) {
     constexpr int n = 392957, D = 128, H = 3, T = 2, splits = 512, padded = ((n + 15) / 16) * 16;
     const int marks[] = {n / 20, n / 2, 19 * n / 20, n - 1};
     std::vector<uint8_t> keys(size_t(padded) * D), values(keys.size());
@@ -2091,9 +2091,11 @@ void test_deep_attention() {
                    dev(format == 2 ? page_cache(keys, 1, false) : keys);
         auto* dv = format >= 3 ? reinterpret_cast<uint8_t*>(dev(packed_v)) :
                    dev(format == 2 ? page_cache(values, 1, true) : values);
-        k::attn_flash_fp8(dq, H * D, dk, dv, layout, H, 1, D, T, n - T, 1.f, 1.f, zero, 1, n,
-                          zero, out, H * D, scratch, scratch_n, 16, nullptr);
-        expect(prefill_names[format - 1], host(out, query.size()), expected, 2e-3, 5e-5);
+        if (fused_prefill) {
+            k::attn_flash_fp8(dq, H * D, dk, dv, layout, H, 1, D, T, n - T, 1.f, 1.f, zero, 1, n,
+                              zero, out, H * D, scratch, scratch_n, 16, nullptr);
+            expect(prefill_names[format - 1], host(out, query.size()), expected, 2e-3, 5e-5);
+        }
         k::attn_decode_mma_fp8(dq + H * D, zero, zero, dk, dv, layout, H, 1, pos, 0, splits, 1.f, 1.f,
                                zero, 16, 1, n, scratch, out, nullptr, nullptr, nullptr);
         expect(decode_names[format - 1], host(out, H * D),
@@ -4880,7 +4882,12 @@ int main(int argc, char** argv) {
     test_fp8_kv();
     test_fp4_kv_write();
     test_round6();
-    test_attn_flash();
+#ifdef STRATA_USE_HIP
+    const bool fused_prefill = true;
+#else
+    const bool fused_prefill = k::cuda_kernel_arch() >= 80;
+#endif
+    if (fused_prefill) test_attn_flash();
     test_attn_decode_mma();
     test_cand_topk();
     test_token_path();
@@ -4905,7 +4912,7 @@ int main(int argc, char** argv) {
 #ifndef STRATA_USE_HIP
     test_sequence_attention(238, 8, false, true);
 #endif
-    test_deep_attention();
+    test_deep_attention(fused_prefill);
     test_fp4_sequence_replay();
     test_sequence_kernels();
     test_window_rollback();
