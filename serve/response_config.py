@@ -1,12 +1,14 @@
 """Validated server-side limits for Responses state, jobs and event retention."""
 import os
 
+from tools import maya_names
+
 DEFAULTS = {
     "CACHE_ENTRIES": 128, "CACHE_BYTES": 64 * 1024 * 1024, "CACHE_TTL_S": 3600,
     "ENTRY_BYTES": 64 * 1024 * 1024, "OWNER_ENTRIES": 0, "OWNER_BYTES": 0,
     "ASSEMBLY_BYTES": 64 * 1024 * 1024,
     "JOB_WORKERS": 2, "JOB_ENTRIES": 16, "JOB_OWNER_ENTRIES": 4,
-    "JOB_TIMEOUT_S": 300, "JOB_TTL_S": 900, "JOB_INPUT_BYTES": 2 * 1024 * 1024,
+    "JOB_TIMEOUT_S": 1800, "JOB_TTL_S": 900, "JOB_INPUT_BYTES": 2 * 1024 * 1024,
     "EVENT_BYTES": 2 * 1024 * 1024, "EVENT_COUNT": 4096,
     "STREAM_READERS": 32, "STREAM_OWNER_READERS": 8, "STREAM_TIMEOUT_S": 5,
 }
@@ -17,7 +19,7 @@ ENV_KEYS = tuple(PREFIX + name for name in DEFAULTS)
 def limits_from_env():
     limits = {}
     for name, default in DEFAULTS.items():
-        raw = os.environ.get(PREFIX + name, str(default))
+        raw = maya_names.lookup(os.environ, PREFIX + name, default)
         try:
             value = int(raw)
         except (TypeError, ValueError):

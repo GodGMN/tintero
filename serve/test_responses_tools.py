@@ -124,15 +124,14 @@ class ToolContracts(ResponseCase):
         self.assertNotIn("local_shell", prompt)
 
     def test_codex_namespace_tools_round_trip(self):
-        # Codex CLI groups its sub-agent tools in a namespace; the model sees "ns::name", the client gets
-        # name + namespace back and sends the call that way in the next turn's history
+        # Check the wire payload directly because older SDK models cannot decode namespace tools.
         space = {"type": "namespace", "name": "agents", "description": "Sub-agents.",
                  "tools": [{**TOOLS[0], "name": "wait"}, {"type": "web_search"}]}
         for script in (CALL, QWEN):
             with self.subTest(script=script):
                 call_text = script.replace("lookup", "agents::wait")
                 self.script([call_text, "waited"])
-                events = self.stream(tools=[*TOOLS, space])
+                events = self.stream(tools=[*TOOLS, space], validate_sdk=False)
                 out = events[-1]["response"]
                 self.assertEqual(out["status"], "completed", out)
                 self.assertEqual(out["tools"][-1], {**space, "tools": [space["tools"][0]]})
@@ -158,7 +157,7 @@ class ToolContracts(ResponseCase):
         self.assertIn("<function=agents::wait>", self.tok.decode(self.engine.last_prompt))
         # a call to the namespace's function under its bare name is not a declared function
         self.script(CALL.replace("lookup", "wait"))
-        self.assertEqual(self.stream(tools=[space])[-1]["type"], "response.failed")
+        self.assertEqual(self.stream(tools=[space], validate_sdk=False)[-1]["type"], "response.failed")
 
     def test_codex_encrypted_reasoning_round_trip(self):
         # include reasoning.encrypted_content with store=false: the reasoning comes back as an opaque blob too;

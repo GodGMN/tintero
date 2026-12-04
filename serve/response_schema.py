@@ -2,11 +2,18 @@
 import json
 import time
 from contextvars import ContextVar
+from graphlib import CycleError, TopologicalSorter
 
-KEYWORDS = {"type", "properties", "required", "additionalProperties", "items", "enum", "const", "anyOf",
+import regex
+
+COMBINATORS = ("anyOf", "oneOf", "allOf")
+DEFINITIONS = ("$defs", "definitions")
+KEYWORDS = {"type", "properties", "required", "additionalProperties", "items", "enum", "const",
             "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum",
-            "exclusiveMaximum", "multipleOf", "description", "title"}
+            "exclusiveMaximum", "multipleOf", "description", "title", "$ref", "pattern", "format",
+            *COMBINATORS, *DEFINITIONS}
 MAX_BYTES = 4 * 1024 * 1024
+MAX_SCHEMA_DEPTH = 24
 VALIDATION_CONTEXT = ContextVar("responses_validation_context", default=None)
 _VALIDATOR_TYPE = None
 
@@ -58,16 +65,17 @@ def _load(text):
     return value
 
 
-def compile_schema(schema, strict=False):
-    global _VALIDATOR_TYPE
+def _schema_graph(schema, strict):
     if not isinstance(schema, dict) or schema.get("type") != "object":
         raise ValueError("schema root must be an object")
-    stack, nodes = [(schema, 0)], 0
+    stack, nodes, dependencies = [(schema, 0)], {}, {}
+    count = 0
     while stack:
         node, depth = stack.pop()
-        nodes += 1
-        if nodes > 512 or depth > 24 or not isinstance(node, dict):
+        count += 1
+        if count > 512 or depth > MAX_SCHEMA_DEPTH or not isinstance(node, dict):
             raise ValueError("schema exceeds supported node/depth limits or contains a non-object schema")
+        nodes[id(node)] = node
         unsupported = set(node) - KEYWORDS
         if unsupported:
             raise ValueError("unsupported schema keywords: " + ", ".join(sorted(unsupported)))
@@ -75,27 +83,94 @@ def compile_schema(schema, strict=False):
         if not isinstance(props, dict):
             raise ValueError("schema properties must be an object")
         if strict and (node.get("type") == "object" or "properties" in node):
-            if node.get("additionalProperties") is not False or set(node.get("required", [])) != set(props):
+            required = node.get("required", [])
+            if (node.get("additionalProperties") is not False or not isinstance(required, list)
+                    or any(not isinstance(key, str) for key in required) or set(required) != set(props)):
                 raise ValueError("strict object schemas require additionalProperties=false and every property required")
-        stack.extend((child, depth + 1) for child in props.values())
+        children = list(props.values())
         if "items" in node:
-            stack.append((node["items"], depth + 1))
+            children.append(node["items"])
         if "additionalProperties" in node and not isinstance(node["additionalProperties"], bool):
             raise ValueError("additionalProperties must be a boolean")
-        branches = node.get("anyOf", [])
-        if not isinstance(branches, list):
-            raise ValueError("anyOf must be an array")
-        stack.extend((child, depth + 1) for child in branches)
+        for keyword in COMBINATORS:
+            branches = node.get(keyword, [])
+            if not isinstance(branches, list):
+                raise ValueError(f"{keyword} must be an array")
+            children.extend(branches)
+        stack.extend((child, depth + 1) for child in children)
+        dependencies[id(node)] = [id(child) for child in children]
+        for keyword in DEFINITIONS:
+            definitions = node.get(keyword, {})
+            if not isinstance(definitions, dict):
+                raise ValueError(f"{keyword} must be an object")
+            # Definitions are evaluated only when reached through a reference.
+            stack.extend((child, depth + 1) for child in definitions.values())
+    return nodes, dependencies
+
+
+def _check_references(nodes, dependencies, resolver):
+    from referencing.exceptions import Unresolvable
+
+    for node_id, node in nodes.items():
+        if "$ref" not in node:
+            continue
+        ref = node["$ref"]
+        if not isinstance(ref, str) or not ref.startswith(("#/$defs/", "#/definitions/")):
+            raise ValueError("$ref must point to a local $defs or definitions schema")
+        try:
+            target = id(resolver.lookup(ref).contents)
+        except (Unresolvable, TypeError, ValueError):
+            raise ValueError(f"$ref cannot resolve {ref!r}") from None
+        if target not in nodes:
+            raise ValueError(f"$ref must point to a schema: {ref!r}")
+        dependencies[node_id].append(target)
+
+    depths = {}
+    try:
+        for node_id in TopologicalSorter(dependencies).static_order():
+            depth = max((depths[child] + 1 for child in dependencies[node_id]), default=0)
+            if depth > MAX_SCHEMA_DEPTH:
+                raise ValueError("schema exceeds supported depth after resolving references")
+            depths[node_id] = depth
+    except CycleError:
+        raise ValueError("recursive schema references are unsupported") from None
+
+
+def _bounded_pattern(validator, pattern, instance, schema):
+    from jsonschema.exceptions import ValidationError
+
+    if not validator.is_type(instance, "string"):
+        return
+    context = VALIDATION_CONTEXT.get()
+    remaining = max(0, context[0] - time.monotonic()) if context is not None else 1
+    try:
+        matches = regex.search(pattern, instance, timeout=remaining)
+    except TimeoutError:
+        raise ValueError("schema validation exceeded its one-second budget") from None
+    if not matches:
+        yield ValidationError(f"{instance!r} does not match {pattern!r}")
+
+
+def compile_schema(schema, strict=False):
+    global _VALIDATOR_TYPE
+    nodes, dependencies = _schema_graph(schema, strict)
     if len(json.dumps(schema).encode()) > 65536:
         raise ValueError("schema exceeds 64 KiB")
     try:
         from jsonschema import Draft202012Validator
         from jsonschema.validators import extend
+        from referencing import Registry
+        from referencing.jsonschema import DRAFT202012
         Draft202012Validator.check_schema(schema)
+        for node in nodes.values():
+            if "pattern" in node:
+                regex.compile(node["pattern"])
     except ImportError:
         raise ValueError("structured output requires jsonschema (python -m pip install jsonschema)") from None
     except Exception as exc:
         raise ValueError(f"invalid JSON Schema: {getattr(exc, 'message', str(exc))}") from None
+    registry = Registry()
+    _check_references(nodes, dependencies, registry.resolver_with_root(DRAFT202012.create_resource(schema)))
     if _VALIDATOR_TYPE is None:
         def guarded(check):
             def validate(validator, value, instance, parent):
@@ -108,9 +183,9 @@ def compile_schema(schema, strict=False):
                         raise ValueError("generation was cancelled")
                 yield from check(validator, value, instance, parent)
             return validate
-        _VALIDATOR_TYPE = extend(Draft202012Validator,
-                                 {name: guarded(check) for name, check in Draft202012Validator.VALIDATORS.items()})
-    return _VALIDATOR_TYPE(schema)
+        keywords = {**Draft202012Validator.VALIDATORS, "pattern": _bounded_pattern}
+        _VALIDATOR_TYPE = extend(Draft202012Validator, {name: guarded(check) for name, check in keywords.items()})
+    return _VALIDATOR_TYPE(schema, registry=registry, format_checker=Draft202012Validator.FORMAT_CHECKER)
 
 
 class ResponseValidation:

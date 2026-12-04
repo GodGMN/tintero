@@ -62,6 +62,9 @@ print(response.output_text)
   echoed in the response. Native prompt-prefix reuse determines actual cache hits;
   the hint does not partition or force the engine cache. String-valued
   `client_metadata` is accepted as diagnostic context and is not stored or echoed.
+- `user`, `safety_identifier`, `max_tool_calls`, and `stream_options` are accepted
+  for SDK compatibility and have no effect. `service_tier` accepts `auto`,
+  `default`, and `null`. Omit `prompt` and `conversation` or send them as `null`.
 - `include:["reasoning.encrypted_content"]` (Codex CLI with `store:false`): reasoning
   items also carry `encrypted_content`, an opaque blob of the same reasoning
   (encoded, not encrypted). A history reasoning item is read from its text when it
@@ -167,13 +170,16 @@ response = client.responses.create(
 ```
 
 Schemas use Draft 2020-12 validation from `jsonschema`. The supported subset includes
-objects/properties/required/additionalProperties, arrays/items, enum/const/anyOf,
-basic and nullable types, numeric bounds/multipleOf, string length and array length.
+objects/properties/required/additionalProperties, arrays/items, enum/const,
+`anyOf`, `oneOf`, `allOf`, basic and nullable types, numeric bounds/multipleOf,
+string and array length, `pattern`, and `format`. Format checks use the formats
+available in the installed `jsonschema` checker. Unrecognized formats are annotations.
 The root must be an object. Strict object schemas must set
 `additionalProperties:false` and require every property; optional values can be
-represented with a nullable type. References, definitions, patterns, formats,
-conditionals and unknown keywords are rejected before generation. Limits: 64 KiB,
-512 schema nodes and 24 schema nesting levels.
+represented with a nullable type. References must resolve to schemas under local
+`#/$defs/…` or `#/definitions/…` JSON pointers. Recursive references, conditionals,
+and unknown keywords are rejected before generation. Schemas are limited to 64 KiB,
+512 nodes, and 24 levels of nesting, including through references.
 
 This is **validate-before-publish**, not token-level constrained decoding. JSON
 instructions are added to the model prompt. When structured output or a strict
@@ -227,7 +233,7 @@ tasks cannot be deleted (409); cancel them first. Cancelled/failed responses can
 be used as previous_response_id. Running tasks cannot yet be continued (409).
 
 Background records are independent of cache LRU: by default at most 16 records,
-two workers, four active tasks per key, 300-second admission-to-finish deadline,
+two workers, four active tasks per key, 1800-second admission-to-finish deadline,
 2 MiB input snapshots per task and 900 seconds of completed-record retention.
 Completed records can be evicted early to admit new tasks; active ones cannot.
 Their snapshots remain retrievable and can supply continuation history during
@@ -269,7 +275,7 @@ other values must be positive. Byte values count serialized data, not process RS
 | JOB_WORKERS | 2 | Worker threads (maximum 32) |
 | JOB_ENTRIES | 16 | Active plus retained job records (maximum 4096) |
 | JOB_OWNER_ENTRIES | 4 | Active tasks per credential |
-| JOB_TIMEOUT_S | 300 | Task deadline, including queue time |
+| JOB_TIMEOUT_S | 1800 | Task deadline, including queue time |
 | JOB_TTL_S | 900 | Completed task/event retention |
 | JOB_INPUT_BYTES | 2097152 | Per-job initial response/input snapshot limit |
 | EVENT_BYTES | 2097152 | Per-job retained event bytes (minimum 4096) |
@@ -293,7 +299,7 @@ history without recursive parent lookups.
 
 Unsupported parameters and item types return HTTP 400 before generation. In particular:
 
-- the Conversations API, item references, and WebSocket transport;
+- the Conversations API, stored prompts, item references, and WebSocket transport;
 - running hosted tools, custom (free-form) tools, generated reasoning summaries, files and audio;
 - token-level constrained decoding, unsupported JSON Schema keywords, automatic
   input truncation, and non-default service tiers.

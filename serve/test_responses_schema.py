@@ -65,15 +65,69 @@ class StructuredResponses(ResponseCase):
         self.assertEqual(events[-1]["type"], "response.failed")
         self.assertFalse(any(e["type"] in ("response.output_item.added", "response.function_call_arguments.delta") for e in events))
 
-    def test_schema_subset_rejects_refs_bad_schemas_and_unknown_keywords(self):
+    def test_schema_subset_rejects_bad_schemas_and_unknown_keywords(self):
         schemas = [{**SCHEMA, "$ref": "https://example.test/schema"},
                    {**SCHEMA, "patternProperties": {}}, {"type": "array"},
+                   {**SCHEMA, "$defs": {"bad": {"pattern": "("}}},
                    {"type": "object", "properties": {"a": {"type": "bogus"}}},
                    {"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": False}]
         for schema in schemas:
             status, out = self.post(text={"format": {"type": "json_schema", "name": "invalid", "schema": schema, "strict": True}})
             self.assertEqual(status, 400, out)
         self.assertEqual(self.engine.last_prompt, [])
+
+    def test_local_references_and_combined_schema_constraints(self):
+        schema = {
+            "type": "object", "required": ["code", "date", "choice"], "additionalProperties": False,
+            "properties": {
+                "code": {"$ref": "#/$defs/Code~1Type"},
+                "date": {"$ref": "#/definitions/Date"},
+                "choice": {"type": "integer", "oneOf": [{"minimum": 0}, {"maximum": 0}]},
+            },
+            "$defs": {"Code/Type": {"type": "string", "allOf": [{"pattern": "^[A-Z]+$"}, {"minLength": 2}]}},
+            "definitions": {"Date": {"type": "string", "format": "date"}},
+        }
+        fmt = {"format": {"type": "json_schema", "name": "record", "schema": schema, "strict": True}}
+        valid = {"code": "AB", "date": "2024-02-29", "choice": 1}
+        self.script(json.dumps(valid))
+        status, out = self.post(text=fmt)
+        self.assertEqual(status, 200, out)
+        self.assertEqual(json.loads(out["output"][0]["content"][0]["text"]), valid)
+        for invalid in ({"code": "Ab"}, {"code": "A"}, {"date": "2023-02-29"}, {"choice": 0}):
+            with self.subTest(invalid=invalid):
+                self.script(json.dumps({**valid, **invalid}))
+                self.assertEqual(self.post(text=fmt)[0], 500)
+
+    def test_missing_cyclic_and_deep_references_fail_before_generation(self):
+        chain = {f"node{i}": {"$ref": f"#/$defs/node{i + 1}"} for i in range(25)}
+        chain["node25"] = {"type": "integer"}
+        cases = [
+            ("#/$defs/missing", {}, "cannot resolve"),
+            ("#/$defs/value/minLength/x", {"value": {"minLength": 1}}, "cannot resolve"),
+            ("#/$defs/value/enum/x", {"value": {"enum": [1]}}, "cannot resolve"),
+            ("#/$defs/value/enum/0", {"value": {"enum": [{}]}}, "must point to a schema"),
+            ("#/$defs/loop", {"loop": {"items": {"$ref": "#/$defs/loop"}}}, "recursive"),
+            ("#/$defs/a", {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}, "recursive"),
+            ("#/$defs/node0", chain, "exceeds supported depth"),
+        ]
+        for ref, definitions, error in cases:
+            with self.subTest(ref=ref):
+                schema = {"type": "object", "properties": {"value": {"$ref": ref}}, "$defs": definitions}
+                text = {"format": {"type": "json_schema", "name": "invalid_ref", "schema": schema}}
+                status, out = self.post(text=text)
+                self.assertEqual(status, 400, out)
+                self.assertIn(error, out["error"]["message"])
+        self.assertEqual(self.engine.last_prompt, [])
+
+    def test_pattern_matching_respects_the_validation_deadline(self):
+        schema = {"type": "object", "properties": {"value": {"pattern": "^(a|aa)+$"}}}
+        text = {"format": {"type": "json_schema", "name": "value", "schema": schema}}
+        self.script(json.dumps({"value": "a" * 64 + "!"}))
+        with patch("serve.response_schema.ResponseValidation.VALIDATION_SECONDS", 0.05):
+            events = self.stream(text=text)
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertIn("validation exceeded", events[-1]["response"]["error"]["message"])
+        self.assertFalse(any(e["type"] == "response.output_text.delta" for e in events))
 
     def test_nested_nullable_array_and_boundary_constraints(self):
         schema = {"type": "object", "properties": {"items": {"type": "array", "minItems": 1, "maxItems": 3,
@@ -120,10 +174,13 @@ class StructuredResponses(ResponseCase):
         class Count(BaseModel):
             count: int
 
-        self.script('{"count":3}')
+        class Result(BaseModel):
+            value: Count
+
+        self.script('{"value":{"count":3}}')
         with openai.OpenAI(base_url=self.base + "/v1", api_key="local", max_retries=0) as client:
-            out = client.responses.parse(model="m", input="count", reasoning={"effort": "none"}, text_format=Count)
-        self.assertEqual(out.output_parsed.count, 3)
+            out = client.responses.parse(model="m", input="count", reasoning={"effort": "none"}, text_format=Result)
+        self.assertEqual(out.output_parsed.value.count, 3)
 
 
 if __name__ == "__main__":
