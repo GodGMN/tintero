@@ -68,9 +68,6 @@ class Dashboard(unittest.TestCase):
         """A Qwen3.x template keeps past thinking: the web chat is told to send it back (the GLM-5 one: not)."""
         s, _, b = self.req("GET", "/health")
         self.assertIs(json.loads(b)["history_thinking"], True)
-        self.svc.template = ChatTemplate(ROOT / "serve/glm5_chat_template.jinja")
-        s, _, b = self.req("GET", "/health")
-        self.assertIs(json.loads(b)["history_thinking"], False)
 
     def test_context_range(self):
         s, _, b = self.req("GET", "/api/context")
@@ -147,7 +144,6 @@ class Dashboard(unittest.TestCase):
             ({"engine_kind": "mm3", "dspark": 1}, {}, ["DSpark"]),
             ({"engine_kind": "mm3", "dspark": 0}, {}, []),
             ({"engine_kind": "hy4", "dspark": 0, "mtp": 0}, {}, []),                   # (maya-hy4: drafting off)
-            ({"engine_kind": "hy4", "dspark": 0, "mtp": 0, "dfly2": 1}, {}, ["DFly2"]),
             ({"engine_kind": "hy4", "dspark": 0, "mtp": 0, "dfly2": 0}, {}, []),
             ({"engine_kind": "ds4"}, {"dspark": True, "lookup": True}, ["DSpark", "Lookup"]),
             ({"engine_kind": "ds4"}, {"dspark": False, "lookup": True}, ["Lookup"]),
@@ -164,19 +160,6 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(json.loads(b)["engine"]["speculation"], [])               # (the mock engine drafts nothing)
         self.engine.info.update(mtp=1)
         self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["engine"]["speculation"], ["MTP"])
-
-    def test_stat_lines_carry_the_draft_counts_and_the_ssd_bytes(self):
-        # the engines' STAT lines (GLM, CYBER-FROST, DeepSeek, MiniMax): live draft_acc / draft_off and disk_gb reach the
-        # Monitor's tiers.now as numbers
-        class Stub:
-            pass
-        eng = Stub()
-        StrataEngine._parse_stat(eng, "STAT tok_s=31.20 vram_hit=0.9100 vram_used=300 ram_used=500 ram_gb=20.3 "
-                                      "vram_gb=12.5 disk_gb=31.4 draft_acc=124 draft_off=200")
-        self.assertEqual((eng.stat["draft_acc"], eng.stat["draft_off"], eng.stat["disk_gb"]), (124.0, 200.0, 31.4))
-        self.engine.stat = dict(eng.stat)
-        now = json.loads(self.req("GET", "/metrics")[2])["tiers"]["now"]
-        self.assertEqual((now["draft_acc"], now["draft_off"], now["disk_gb"]), (124.0, 200.0, 31.4))
 
     def test_requests_carry_the_drafts_offered_and_kept(self):
         # the page's last-answer acceptance: the engine's DONE counts reach the request row, None when it reported none
@@ -306,21 +289,6 @@ class Dashboard(unittest.TestCase):
 
 
 class ContextCost(unittest.TestCase):
-    """The GLM engine's start lines give what its context costs in VRAM, summed over its GPUs."""
-
-    def test_parsed_from_the_start_log(self):
-        with tempfile.TemporaryDirectory() as d:
-            log = Path(d) / "engine.log"
-            log.write_text("old start\nglm fast: CUDA0 VRAM before the expert pool: 4.0 of 31.7 GB in use - dense weights 3.1, "
-                           "state/KV (16384 ctx) 0.40, activations 0.1\n"
-                           "this start\nglm fast: CUDA0 VRAM before the expert pool: 4.4 of 31.7 GB in use - dense weights 3.1, "
-                           "state/KV (32768 ctx) 0.66, activations 0.1\n"
-                           "glm fast: CUDA1 VRAM before the expert pool: 4.3 of 31.7 GB in use - dense weights 2.9, "
-                           "state/KV (32768 ctx) 0.65, activations 0.1\n")
-            eng = StrataEngine.__new__(StrataEngine)
-            eng.log_path, eng.info = str(log), {}
-            eng._context_cost(log.read_text().index("this start"))
-            self.assertEqual((eng.info["kv_ctx"], eng.info["kv_gb"]), (32768, 1.31))
 
     def test_context_reload_quits_the_engine_and_waits(self):
         # A reload ends the engine with QUIT and waits for it to exit before restarting it with the new context:
@@ -347,201 +315,6 @@ class ContextCost(unittest.TestCase):
         eng.spawn = ("strata", ["--glm-pack", "p", "--max-context", "32768"], None, None, None)
         eng.set_context(131072)
         self.assertEqual(eng.spawn[1], ["--glm-pack", "p", "--max-context", "131072"])
-
-
-GB = 2**30
-# the 3090 alone with EXL3-4.05bpw and DFlash2, as its start measured it (glm fast: CUDA0 VRAM before the expert pool ...)
-LINE = ("VRAM dev=0 pci=0000:01:00.0 total=25296896000 free=751828992 weights=6678575104 kv=665719603 kv_ram=0 "
-        "act=107374182 drafter=751828992 window=246415360 pool=15536793108 tail=7945689497 borrow=7945689497 "
-        "vision=0 slots=1231 ctx=32768 layers=0-45\n")
-
-
-class GpuMap(unittest.TestCase):
-    """What fills each GPU: the engine's VRAM lines, joined with NVML's cards and processes (serve/gpu_map.py)."""
-
-    def setUp(self):
-        from serve import gpu_map
-        self.gm = gpu_map
-        self.r = gpu_map.parse(LINE)
-
-    def card(self, used, procs, index=0, pci="0000:01:00"):
-        return {"index": index, "pci": pci, "name": "NVIDIA GeForce RTX 3090", "used": used, "total": 25296896000,
-                "procs": procs}
-
-    def test_parse(self):
-        self.assertEqual((self.r["dev"], self.r["pci"], self.r["layers"], self.r["slots"]), (0, "0000:01:00", [0, 45], 1231))
-        self.assertEqual(self.r["pool"], 15536793108)
-        self.assertIsNone(self.gm.parse("INFO context=32768"))
-        self.assertEqual(self.gm.pci_key("00000000:0A:00.0"), "0000:0a:00")
-
-    def test_helper_pool_is_accounted_separately_from_drafter_and_rest(self):
-        helper = 20_000_000_000
-        r = self.gm.parse(f"VRAM dev=2 pci=0000:0f:00.0 total={32 * GB} free={5 * GB} "
-                          f"weights=0 kv=0 act=0 drafter={4 * GB} pool=0 helper={helper} slots=0 layers=-1--1")
-        (g,) = self.gm.view([r], [], engine_pid=100)
-        self.assertEqual(g["parts"]["helper"], helper)
-        self.assertEqual(g["parts"]["drafter"], 4 * GB)
-        self.assertEqual(g["parts"]["rest"], 23 * GB - helper)
-        self.assertIsNone(g["layers"])
-        self.assertEqual(sum(g["parts"].values()) + g["free"], g["total"])
-        merged = self.gm.merge([r, dict(dev=2, helper=1024, free=5 * GB)])
-        self.assertEqual(merged[0]["helper"], helper + 1024)
-
-    def test_helper_pool_and_primary_pool_on_one_card_do_not_overlap(self):
-        r = dict(self.r, helper=2 * GB)
-        engine = sum(r[k] for k in ("weights", "kv", "act", "drafter", "window", "pool", "helper"))
-        card = dict(self.card(engine + GB, {100: engine + GB}), total=32 * GB)
-        (g,) = self.gm.view([r], [card], engine_pid=100)
-        self.assertEqual(g["parts"]["helper"], 2 * GB)
-        self.assertEqual(g["parts"]["pool"], r["pool"])
-        self.assertEqual(g["parts"]["rest"], GB)
-        self.assertEqual(sum(g["parts"].values()) + g["free"], g["total"])
-
-    def test_nvml_tells_the_engine_from_other_programs(self):
-        engine = sum(self.r[k] for k in ("weights", "kv", "act", "drafter", "window", "pool"))
-        own, other = engine + 400 * 2**20, 600 * 2**20
-        (g,) = self.gm.view([self.r], [self.card(own + other, {100: own, 200: other})], engine_pid=100)
-        self.assertEqual((g["index"], g["measured"]), (0, "nvml"))
-        self.assertEqual(g["parts"]["rest"], 400 * 2**20)        # the CUDA context and the small buffers
-        self.assertEqual(g["parts"]["other"], other)
-        self.assertEqual(g["parts"]["drafter"], self.r["drafter"] + self.r["window"])
-        self.assertEqual(g["free"], g["total"] - own - other)
-        self.assertEqual(sum(g["parts"].values()) + g["free"], g["total"])
-
-    def test_the_drivers_reserve_is_not_another_program(self):
-        # (9 GPUs, the engine alone on each: NVML's used memory ~0.58 GB beyond its process - the driver's reserve)
-        engine = sum(self.r[k] for k in ("weights", "kv", "act", "drafter", "window", "pool"))
-        own, reserve = engine + 500 * 2**20, 590 * 2**20
-        (g,) = self.gm.view([self.r], [self.card(own + reserve, {100: own})], engine_pid=100)
-        self.assertEqual((g["parts"]["other"], g["parts"]["rest"]), (0, 500 * 2**20 + reserve))
-
-    def test_found_by_pci_not_by_place(self):
-        cards = [self.card(1 * GB, {}, index=0, pci="0000:02:00"), self.card(23 * GB, {100: 22 * GB}, index=1)]
-        (g,) = self.gm.view([self.r], cards, engine_pid=100)
-        self.assertEqual(g["index"], 1)
-
-    def test_without_nvml_the_start_measurement(self):
-        (g,) = self.gm.view([self.r], [], engine_pid=100)
-        start = self.r["total"] - self.r["free"]
-        engine = sum(self.r[k] for k in ("weights", "kv", "act", "drafter", "window", "pool"))
-        self.assertEqual((g["measured"], g["parts"]["rest"], g["parts"]["other"]), ("start", start - engine, 0))
-        self.assertEqual(g["free"], self.r["free"])
-
-    def test_the_vision_encoder_has_the_tail(self):
-        r = dict(self.r, vision=self.r["tail"])
-        engine = sum(r[k] for k in ("weights", "kv", "act", "drafter", "window", "pool")) - r["tail"]
-        own, enc = engine + 400 * 2**20, r["tail"] - 50 * 2**20
-        (g,) = self.gm.view([r], [self.card(own + enc, {100: own, 300: enc})], 100, vision_pid=300, vision_lent=True)
-        self.assertTrue(g["vision_lent"])
-        self.assertEqual((g["parts"]["pool"], g["parts"]["vision"]), (r["pool"] - r["tail"], enc))
-        self.assertEqual(g["parts"]["other"], 0)
-
-    def test_a_vision_tower_in_the_engines_process(self):
-        # (strata-ds4: the tower on the first GPU inside the engine - vision_own, not a pool tail lent to another process)
-        r = dict(self.r, vision_own=318 * 2**20)
-        engine = sum(r[k] for k in ("weights", "kv", "act", "drafter", "window", "pool"))
-        own = engine + r["vision_own"] + 400 * 2**20
-        (g,) = self.gm.view([r], [self.card(own, {100: own})], engine_pid=100)
-        self.assertEqual((g["parts"]["vision"], g["vision_own"]), (r["vision_own"], r["vision_own"]))
-        self.assertEqual((g["parts"]["rest"], g["parts"]["other"]), (400 * 2**20, 0))   # the CUDA context, not vision
-        (s,) = self.gm.view([r], [], engine_pid=100)             # (no NVML: the start's measurement)
-        self.assertEqual(s["parts"]["vision"], r["vision_own"])
-        self.assertEqual(sum(s["parts"].values()) + s["free"], s["total"])
-
-    def test_an_engine_run_through_a_launcher(self):
-        # (the engine's command a script that runs `nsys launch` (pid 63), which starts the engine (85) as a grandchild:
-        # NVML lists 85 - found among the launcher's tree; the launcher's pid alone found nothing, and the engine's own
-        # growth since the start's measurement was drawn as other programs)
-        engine = sum(self.r[k] for k in ("weights", "kv", "act", "drafter", "window", "pool"))
-        own, reserve, other = engine + 500 * 2**20, 128 * 2**20, 600 * 2**20
-        tree = {63, 84, 85}
-        (g,) = self.gm.view([self.r], [self.card(own + reserve, {85: own})], engine_pid=tree)
-        self.assertEqual((g["measured"], g["parts"]["other"], g["parts"]["rest"]), ("nvml", 0, 500 * 2**20 + reserve))
-        (g,) = self.gm.view([self.r], [self.card(own + reserve + other, {85: own, 200: other})], engine_pid=tree)
-        self.assertEqual((g["parts"]["other"], g["parts"]["rest"]), (other, 500 * 2**20 + reserve))   # a real one
-        r = dict(self.r, vision=self.r["tail"])                  # (the on-demand encoder, run through one too)
-        enc = r["tail"] - 50 * 2**20
-        own = engine - r["tail"] + 400 * 2**20
-        (g,) = self.gm.view([r], [self.card(own + enc, {85: own, 301: enc})], tree, vision_pid={300, 301},
-                            vision_lent=True)
-        self.assertEqual((g["parts"]["vision"], g["parts"]["other"], g["parts"]["rest"]), (enc, 0, 400 * 2**20))
-
-    def test_the_engine_not_listed_the_start_measurement(self):
-        # (NVML lists the engine under a pid the server can't name - a pid namespace it does not share: the card is
-        # drawn from the start's measurement, as without NVML)
-        engine = sum(self.r[k] for k in ("weights", "kv", "act", "drafter", "window", "pool"))
-        (g,) = self.gm.view([self.r], [self.card(engine + GB, {450462: engine + GB})], engine_pid=65)
-        start = self.r["total"] - self.r["free"]
-        self.assertEqual((g["measured"], g["parts"]["rest"]), ("start", start - engine))
-
-    def test_never_more_than_the_card(self):
-        (g,) = self.gm.view([self.r], [self.card(26 * GB, {100: 25 * GB, 200: 2 * GB})], engine_pid=100)
-        self.assertLessEqual(sum(g["parts"].values()), g["total"])
-        self.assertEqual(g["free"], 0)
-
-    def test_strata_ds4s_prompt_buffers_and_tensor_parallel(self):
-        # (strata-ds4 at --tp 8: a 5060 Ti of the group of 8 - its prompt chunks' buffers and tensor parallel's copies
-        # told apart, the GLM engine's lines without them)
-        r = self.gm.parse("VRAM dev=3 pci=0000:05:00.0 total=16610951168 free=301989888 weights=268435456 kv=33554432 "
-                          "kv_ram=0 act=134217728 drafter=0 window=0 pool=13421772800 tail=0 borrow=0 vision=0 "
-                          "vision_own=0 prompt=1610612736 tp=805306368 tp_n=8 slots=3343 ctx=262144 layers=3-39")
-        (g,) = self.gm.view([r], [], engine_pid=100)
-        self.assertEqual((g["parts"]["prompt"], g["parts"]["tp"], g["tp_n"]), (1610612736, 805306368, 8))
-        self.assertEqual(sum(g["parts"].values()) + g["free"], g["total"])
-        (h,) = self.gm.view([self.r], [], engine_pid=100)
-        self.assertEqual((h["parts"]["prompt"], h["parts"]["tp"], h["tp_n"]), (0, 0, 0))
-
-    def test_tensor_parallel_room_is_the_groups_least_free(self):
-        # (a --tp 2 pair holds the same expert slots: the 8 GB GPU 1 has beyond GPU 0's 1 GB give no expert more)
-        def line(dev, free, layers):
-            return self.gm.parse(f"VRAM dev={dev} pci=0000:0{dev + 1}:00.0 total={24 * GB} free={free} weights={GB} "
-                                 f"kv=0 kv_ram=0 act=0 drafter=0 window=0 pool={10 * GB} tail=0 borrow=0 vision=0 "
-                                 f"vision_own=0 prompt=0 tp=0 tp_n=2 slots=2000 ctx=65536 layers={layers}")
-        a, b, c, d = self.gm.view([line(0, GB, "0-20"), line(1, 9 * GB, "0-20"), line(2, 5 * GB, "21-42"),
-                                   line(3, 3 * GB, "21-42")], [], engine_pid=100)
-        self.assertEqual((a["tp_group"], b["tp_group"], c["tp_group"], d["tp_group"]), (0, 0, 2, 2))
-        self.assertEqual((a["tp_room"], b["tp_room"]), (a["free"], a["free"]))
-        self.assertGreater(b["free"] - b["tp_room"], 7 * GB)
-        self.assertEqual((c["tp_room"], d["tp_room"]), (d["free"], d["free"]))
-        (h,) = self.gm.view([self.r], [], engine_pid=100)        # (no group: as before)
-        self.assertNotIn("tp_room", h)
-
-    def test_two_parts_on_one_card_add_up(self):
-        a = dict(self.r, layers=[0, 20], slots=500)
-        b = dict(self.r, layers=[20, 45], slots=700, free=self.r["free"] - GB)
-        (m,) = self.gm.merge([a, b])
-        self.assertEqual((m["layers"], m["slots"], m["pool"], m["free"]), ([0, 45], 1200, 2 * self.r["pool"], b["free"]))
-
-    def test_metrics_carry_it(self):
-        from types import SimpleNamespace
-        tok = ByteTokenizer()
-        eng = MockEngine(tok, "hi", max_context=32768)
-        eng.vram, eng.proc = [self.r], SimpleNamespace(pid=100)
-        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        card = self.card(24 * GB, {100: 23 * GB})
-        svc.telemetry = SimpleNamespace(snapshot=lambda: {"now": {"gpu_mem_used": 24 * GB, "vram": [card]},
-                                                          "history": {}, "static": {}})
-        m = svc.metrics()
-        self.assertNotIn("vram", m["hardware"])                  # (the processes stay in the server)
-        self.assertEqual(m["gpu_map"][0]["slots"], 1231)
-        json.dumps(m)
-        eng.vram = []
-        self.assertIsNone(svc.metrics()["gpu_map"])             # (an engine without VRAM lines: no card)
-
-    def test_later_lines_follow_a_picture(self):
-        """maya-ds4 prints its VRAM lines again when a picture's room is lent to its vision tower and when it is given
-        back: the map of that GPU follows them, the others stay."""
-        from types import SimpleNamespace
-        from serve.server import StrataEngine
-        other = dict(self.r, dev=1, pci="0000:02:00")
-        eng = SimpleNamespace(vram=[self.r, other])
-        lent = LINE.replace("vision=0", "vision=0 vision_own=334495744").replace("pool=15536793108", "pool=15202297364")
-        StrataEngine._vram_line(eng, lent)
-        self.assertEqual((eng.vram[0]["vision_own"], eng.vram[0]["pool"], eng.vram[1]), (334495744, 15202297364, other))
-        StrataEngine._vram_line(eng, LINE)
-        self.assertEqual(eng.vram, [self.r, other])
-        StrataEngine._vram_line(eng, "VRAM nonsense\n")      # (not a GPU's line: nothing changes)
-        self.assertEqual(eng.vram, [self.r, other])
 
 
 class GpuRelease(unittest.TestCase):
@@ -586,42 +359,6 @@ class GpuRelease(unittest.TestCase):
             self.assertEqual(SV.mac_free_bytes(), 35 * 16384)
         with mock.patch.object(SV.subprocess, "run", return_value=mock.Mock(stdout="")):
             self.assertIsNone(SV.mac_free_bytes())
-
-
-class NvmlPids(unittest.TestCase):
-    """The GPU map finds an engine run through a launcher: NVML lists a process the launcher started, not it."""
-
-    def test_its_own_pid_when_listed_or_nothing_is(self):
-        from unittest import mock
-        from serve import server as SV
-        with mock.patch.dict(sys.modules, {"psutil": None}):     # (nothing is looked up then)
-            self.assertEqual(SV.nvml_pids(85, {85, 200}), {85})
-            self.assertEqual(SV.nvml_pids(63, set()), {63})
-            self.assertEqual(SV.nvml_pids(None, {85}), set())
-            self.assertEqual(SV.nvml_pids(63, {85}), {63})        # (no psutil: the pid alone)
-
-    def test_the_processes_a_launcher_started(self):
-        try:
-            import psutil
-        except ImportError:
-            self.skipTest("psutil is not installed")
-        import subprocess
-        from serve import server as SV
-        # (a launcher that does not exec: python starting python, which sleeps)
-        launcher = subprocess.Popen([sys.executable, "-c", "import subprocess, sys; subprocess.run([sys.executable, "
-                                     "'-c', 'import sys, time; print(flush=True); time.sleep(60)'])"],
-                                    stdout=subprocess.PIPE, text=True)
-        try:
-            launcher.stdout.readline()                           # (the grandchild runs)
-            pids = SV.nvml_pids(launcher.pid, {1 << 30})
-            self.assertIn(launcher.pid, pids)
-            self.assertGreater(len(pids), 1)                     # (and the grandchild: a venv's on Windows, more)
-        finally:
-            for p in psutil.Process(launcher.pid).children(recursive=True):
-                p.kill()
-            launcher.kill()
-            launcher.wait()
-            launcher.stdout.close()
 
 
 if __name__ == "__main__":

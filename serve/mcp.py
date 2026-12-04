@@ -538,9 +538,6 @@ class McpHub:
                         "parameters": schema or {"type": "object", "properties": {}}})
         return out
 
-    def openai_tools(self) -> list[dict]:
-        return [{"type": "function", "function": t} for t in self.template_tools()]
-
     def call(self, name: str, arguments: dict, cancel: threading.Event | None = None) -> dict:
         """Run one tool -> {"ok", "text" (what the model reads, capped), "chars" (its full length), "truncated",
         "ms", "server", "tool"}.  Errors become text starting with "error:"; only McpCancelled is raised."""

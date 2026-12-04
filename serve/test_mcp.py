@@ -81,14 +81,13 @@ class Client(unittest.TestCase):
         self.assertEqual([t["name"] for t in s.tools], want)         # 3 pages of 2
         self.assertEqual([t["name"] for t in self.hub.servers["paged"].tools], want)   # 2 pages of 4
 
-    def test_namespaced_openai_tools(self):
-        tools = self.hub.openai_tools()
-        names = [t["function"]["name"] for t in tools]
+    def test_namespaced_template_tools(self):
+        tools = self.hub.template_tools()
+        names = [t["name"] for t in tools]
         self.assertIn("fake__echo", names)
         self.assertIn("paged__echo", names)
-        echo = next(t for t in tools if t["function"]["name"] == "fake__echo")
-        self.assertEqual(echo["type"], "function")
-        self.assertEqual(echo["function"]["parameters"]["properties"]["text"]["type"], "string")
+        echo = next(t for t in tools if t["name"] == "fake__echo")
+        self.assertEqual(echo["parameters"]["properties"]["text"]["type"], "string")
 
     def test_a_server_that_fails_is_left_out(self):
         for name, why in (("broken", "missing configuration"), ("missing", "could not start")):

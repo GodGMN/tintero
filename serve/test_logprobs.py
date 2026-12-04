@@ -22,8 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.responses import normalize_request  # noqa: E402
 from serve.server import (LOGPROB_FLOOR, ByteTokenizer, LpToken, MockEngine, Service, StrataEngine,  # noqa: E402
-                          logprobs_of, parse_lp, serve)
-from serve.test_multi import FAKE, script_exe  # noqa: E402  (the fake engine, on Windows too)
+                          logprobs_of, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
 CTX = 8192
@@ -69,24 +68,6 @@ class Fields(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 logprobs_of(bad)
 
-    def test_gen_key(self):
-        keys = StrataEngine.sampling_keys
-        self.assertIn(" logprobs=5", keys({"logprobs": True, "top_logprobs": 5}))
-        self.assertIn(" logprobs=0", keys({"logprobs": True, "temperature": 0}))   # (greedy's own return)
-        self.assertIn(" logprobs=3", keys({"logprobs": True, "top_logprobs": 3, "temperature": 0.7}))
-        for none in ({}, {"logprobs": False}, {"temperature": 0}, {"top_logprobs": 3}):
-            self.assertNotIn("logprobs", keys(none), none)
-
-    def test_lp_line(self):
-        self.assertEqual(parse_lp("42 -0.25 42:-0.25 7:-1.609438".split()), (42, -0.25, [(42, -0.25), (7, -1.609438)]))
-        got = parse_lp("9 -inf".split())
-        self.assertEqual(got[0], 9)
-        self.assertEqual(got[1], float("-inf"))
-        self.assertEqual(got[2], [])
-        self.assertIsNone(parse_lp(["9"]))                 # (cut short)
-        self.assertIsNone(parse_lp("9 -1 7:".split()))
-
-
 class OneConversation(unittest.TestCase):
     """StrataEngine.generate on one conversation: a token waits for the LP line after it; a token the engine wrote no
     LP line for (an older engine) goes on at the next line, without them; a request that did not ask is as before."""
@@ -101,62 +82,12 @@ class OneConversation(unittest.TestCase):
             e.lines.put(line + "\n")
         return e
 
-    def test_lines(self):
-        e = self.engine(["T 72", "LP 72 -0.5 72:-0.5 73:-1.5", "STAT tok_s=3", "T 105", "LP 105 -inf 104:-0.1",
-                         "T 33", "DONE 3 1 1.0 1.0 stop 0 0 0"])
-        toks = [t for t in e.generate([1], 3, {"logprobs": True, "top_logprobs": 2}, threading.Event())
-                if t is not None]
-        self.assertIn(" logprobs=2 ", e.proc.stdin.getvalue())
-        self.assertEqual(toks, [72, 105, 33])
-        self.assertEqual(toks[0].lp, (-0.5, [(72, -0.5), (73, -1.5)]))
-        self.assertEqual(toks[1].lp[0], float("-inf"))
-        self.assertEqual(toks[1].lp[1], [(104, -0.1)])
-        self.assertIsNone(toks[2].lp)                      # (no LP line came for it)
-        self.assertEqual(e.last["finish"], "stop")
-
     def test_not_asked(self):
         e = self.engine(["T 72", "T 73", "DONE 2 1 1.0 1.0 stop 0 0 0"])
         toks = [t for t in e.generate([1], 2, {}, threading.Event()) if t is not None]
         self.assertEqual(toks, [72, 73])
         self.assertFalse(any(isinstance(t, LpToken) for t in toks))
         self.assertNotIn("logprobs", e.proc.stdin.getvalue())
-
-    def test_another_tokens_line_is_not_taken(self):
-        e = self.engine(["T 72", "LP 99 -0.5", "DONE 1 1 1.0 1.0 stop 0 0 0"])
-        toks = [t for t in e.generate([1], 1, {"logprobs": True}, threading.Event()) if t is not None]
-        self.assertEqual(toks, [72])
-        self.assertIsNone(toks[0].lp)
-
-
-class SeveralConversations(unittest.TestCase):
-    """--parallel's engine: LP <rid> lines go to their request's queue with its T lines; a request beside it that did
-    not ask gets plain tokens (serve/fake_multi_engine.py writes LP lines only for a GEN with logprobs=)."""
-
-    def setUp(self):
-        self.engine = StrataEngine(script_exe(FAKE), ["2"])
-
-    def tearDown(self):
-        self.engine.close()
-
-    def test_routed(self):
-        self.assertEqual(self.engine.info.get("logprobs"), 20)
-        out = {}
-
-        def one(k, sampling):
-            ids = list(range(k * 100, k * 100 + 30))
-            out[k] = [t for t in self.engine.generate(ids, 30, sampling, threading.Event()) if t is not None]
-
-        ths = [threading.Thread(target=one, args=(0, {"logprobs": True, "top_logprobs": 3})),
-               threading.Thread(target=one, args=(1, {}))]
-        [t.start() for t in ths]
-        [t.join(30) for t in ths]
-        self.assertEqual(out[0], [i + 1000 for i in range(30)])
-        self.assertEqual(out[1], [i + 1000 for i in range(100, 130)])
-        for i, t in enumerate(out[0]):
-            own = -0.25 * (i % 4)
-            self.assertEqual(t.lp, (own, [(int(t) + j, own - j) for j in range(3)]), i)
-        self.assertFalse(any(getattr(t, "lp", None) for t in out[1]))
-
 
 class Http(unittest.TestCase):
     """The service over HTTP with LpEngine's answer "abc</think>Hello" (one token a byte)."""

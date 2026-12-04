@@ -59,7 +59,6 @@ class Family(unittest.TestCase):
         q = ChatTemplate(QWEN)
         self.assertTrue(q.qwen)
         self.assertTrue(q.keeps_thinking)
-        self.assertFalse(ChatTemplate(ROOT / "serve/glm5_chat_template.jinja").qwen)
 
     def test_past_thinking_sent_back_is_rendered_as_written(self):
         """The web chat sends an answer's reasoning back for a Qwen3.x model: the history then holds the turn as the
@@ -137,19 +136,12 @@ class ServerClose(unittest.TestCase):
         other = {**a1, "content": answer + " Then a dog."}
         changed = svc.render_ids(*openai_to_messages({"messages": [u1, other, u2]}))
         self.assertEqual(svc._as_written(changed), changed)
-        glm, gtok = self.svc("glm5")
-        glm._note_written(ids, own, None)
-        self.assertFalse(getattr(glm, "_written", None))
 
     def test_other_templates_and_prompts_keep_the_bare_close(self):
         svc, tok = self.svc("qwen")
         think_end = tok.encode("</think>", parse_special=True)[0]
         produced = tok.encode("Done.")
         self.assertIsNone(svc._closed_as_rendered(tok.encode("Hello"), produced, think_end))   # (no open <think>\n)
-        svc, tok = self.svc("glm5")
-        end = tok.encode("</think>", parse_special=True)[0]
-        ids = tok.encode("x<think>\n", parse_special=True)
-        self.assertIsNone(svc._closed_as_rendered(ids, tok.encode("Done."), end))
 
 
 if __name__ == "__main__":
