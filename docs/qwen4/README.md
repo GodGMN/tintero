@@ -15,7 +15,7 @@ cmake --build build --target tintero -j
 The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. The experimental preset serves one text request at a time, with greedy generation, reasoning off and a 2,048-token context budget including the reply. Try a short request.
 
 ```sh
-curl -sS http://127.0.0.1:8080/v1/chat/completions \
+curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 3 + 5?"}],"temperature":0,"max_tokens":12}'
 ```
