@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""tools/bench_http.py - decode and prefill speed through an HTTP server (BUILD-PLAN B0.10, B13.2).
+"""tools/bench_http.py - decode and prefill speed through an HTTP server.
 
-Measures, with the method of BUILD-PLAN section 0 (greedy, median of N runs after one warm-up, frozen corpus):
+Reports the median of repeated greedy runs over the frozen corpus after warm-up:
 
 * decode tok/s at a filled context C: a prompt of C - gen tokens, then `gen` generated tokens; the server's own
   `timings.predicted_per_second` (generated tokens / decode wall time, prefill excluded);
@@ -13,16 +13,13 @@ Two APIs:
   `/tokenize`; `/completion` with `cache_prompt: false`, `ignore_eos: true`, `temperature: 0`;
 * `--api openai` (Tintero `serve/server.py`, which returns the same `timings` names): the prompt goes as one
   user message with thinking off; it is cut to length with the pack tokenizer when `--tokenizer <pack>/tokenizer`
-  is given, else by characters (calibrated on the warm-up's `usage.prompt_tokens`).  Start the engine with
-  `MAYA_GLM_NO_REUSE=1` for cold prefill numbers.  `--tune '<json object>'` sends it as every request's
-  `strata_tune` (the engine knobs one request may set without a restart, serve/glm_dsa_tune.py), for example
-  `--tune '{"cpu_threads": 36, "pcie_frac": 0.21}'` or `--tune '{"spec": 1}'` (the token-by-token decode).
+  is given, else by characters (calibrated on the warm-up's `usage.prompt_tokens`).
 
 Every run starts at a different corpus offset, so no run hits a cached prefix.  Output: a markdown table on stdout
 (spread = (max - min) / median, flagged above --max-spread percent) and, with --json, the raw runs.
 
     python3 tools/bench_http.py --port 8091 --corpus data/bench-corpus --ctx 4096,32768 \\
-        --gen 256 --runs 3 --prompt-lens 8192,32768 > docs/strata/volta3/baseline-llamacpp-L1.md
+        --gen 256 --runs 3 --prompt-lens 8192,32768
 """
 from __future__ import annotations
 

@@ -174,13 +174,9 @@ class Tokenizer:
             tokens[i] = s
         meta = json.loads((t / "tokenizer.json").read_text(encoding="utf-8")) if (t / "tokenizer.json").exists() else {}
         types = json.loads((t / "token_type.json").read_text()) if (t / "token_type.json").exists() else None
-        tk = cls(tokens, (t / "merges.txt").read_text(encoding="utf-8").split("\n"), types,
-                 meta.get("pre", "qwen35"), meta.get("special_ids") or None)
-        # "aliases" {id: text}: the text an output token stands for in what the server reads (token_bytes) - Hy4-flash's
-        # suffixed tags under GLM's spelling (<think:6124c78e> -> <think>, its <tool_calls:..> wrapper -> nothing);
-        # prompts still encode the tokens by their own text
-        tk.aliases = {int(k): v for k, v in (meta.get("aliases") or {}).items()}
-        return tk
+        return cls(tokens, (t / "merges.txt").read_text(encoding="utf-8").split("\n"), types,
+                   meta.get("pre", "qwen35"), meta.get("special_ids") or None)
+
 
     @classmethod
     def from_gguf(cls, path) -> "Tokenizer":
@@ -333,10 +329,6 @@ class Tokenizer:
             if i < 0 or i >= len(self.tokens):
                 raise IndexError("token id %d is outside the vocabulary (%d)%s"
                                  % (i, len(self.tokens), self.corruption_note()))
-            alias = self.__dict__.get("aliases", {}).get(i)
-            if alias is not None:
-                b = cache[i] = alias.encode("utf-8")
-                return b
             if self.token_types and self.token_types[i] in (3, 4):
                 # a control / user-defined token is its text as is (llama.cpp's token_to_piece): GLM's are ASCII,
                 # where the byte alphabet is the identity, DeepSeek's (<｜User｜>, ｜DSML｜) are not
