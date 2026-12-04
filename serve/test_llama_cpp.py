@@ -48,6 +48,14 @@ class LlamaCppLauncher(unittest.TestCase):
                                 "--jinja", "--reasoning", "off", "--host", "127.0.0.1", "--port", "8080"])
         self.assertIsNone(key)
 
+    def test_l4_presets_reserve_context_per_slot(self):
+        for name, context, slots in [("l4-throughput.json", 8192, 4), ("l4-context.json", 65536, 1)]:
+            with self.subTest(preset=name):
+                preset = json.loads(PRESET.with_name(name).read_text())
+                argv, _, _ = self.invocation("--model", str(self.model), **preset)
+                self.assertEqual(argv[argv.index("-c") + 1], str(context))
+                self.assertEqual(argv[argv.index("-np") + 1], str(slots))
+
     def test_llama_app_and_cli_overrides(self):
         app = self.directory / "llama"
         self.fixture.rename(app)
@@ -71,6 +79,9 @@ class LlamaCppLauncher(unittest.TestCase):
 
     def test_refuses_unsupported_settings_before_exec(self):
         for args, config, error in [
+            (["--model", str(self.model)], {"parallel": 0}, "parallel must be a positive integer"),
+            (["--model", str(self.model)], {"parallel": True}, "parallel must be a positive integer"),
+            (["--model", str(self.model)], {"context": 2**30, "parallel": 2}, "context times parallel"),
             ([], {"cors_origins": ["http://localhost"]}, "cors_origins"),
             (["--parent-pipe"], {}, "--parent-pipe"),
             ([], {}, "GGUF file missing"),

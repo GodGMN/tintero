@@ -6149,7 +6149,7 @@ def wrap_up(svc, engine):
 
 def launch_llama_cpp(args, cfg):
     """Replace the launcher process with the upstream llama.cpp HTTP server."""
-    supported = {"backend", "model", "model_name", "exe", "context", "host", "port", "gpu", "api_key"}
+    supported = {"backend", "model", "model_name", "exe", "context", "parallel", "host", "port", "gpu", "api_key"}
     unknown = cfg.keys() - supported
     if unknown:
         raise ValueError(f"unsupported llama.cpp preset settings: {', '.join(sorted(unknown))}")
@@ -6167,6 +6167,12 @@ def launch_llama_cpp(args, cfg):
     context = cfg.get("context", 2048)
     if type(context) is not int or context < 1:
         raise ValueError("context must be a positive integer")
+    parallel = cfg.get("parallel", 1)
+    if type(parallel) is not int or parallel < 1:
+        raise ValueError("parallel must be a positive integer")
+    total_context = context * parallel
+    if total_context > 2**31 - 1:
+        raise ValueError("context times parallel exceeds the llama.cpp context limit")
     alias = cfg.get("model_name")
     if not isinstance(alias, str) or not alias.strip():
         raise ValueError("model_name must contain the served model alias")
@@ -6187,7 +6193,7 @@ def launch_llama_cpp(args, cfg):
     command = [exe]
     if Path(exe).stem == "llama":
         command.append("serve")
-    command += ["-m", model, "-c", str(context), "-np", "1", "--alias", alias, "--jinja",
+    command += ["-m", model, "-c", str(total_context), "-np", str(parallel), "--alias", alias, "--jinja",
                 "--reasoning", "off", "--host", host, "--port", str(port)]
     print(f"[tintero] starting experimental llama.cpp text server on {host}:{port}", flush=True)
     os.execvpe(exe, command, env)
