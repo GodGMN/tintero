@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tools/strata/bench_http.py - decode and prefill speed through an HTTP server (BUILD-PLAN B0.10, B13.2).
+"""tools/bench_http.py - decode and prefill speed through an HTTP server (BUILD-PLAN B0.10, B13.2).
 
 Measures, with the method of BUILD-PLAN section 0 (greedy, median of N runs after one warm-up, frozen corpus):
 
@@ -21,7 +21,7 @@ Two APIs:
 Every run starts at a different corpus offset, so no run hits a cached prefix.  Output: a markdown table on stdout
 (spread = (max - min) / median, flagged above --max-spread percent) and, with --json, the raw runs.
 
-    python3 tools/strata/bench_http.py --port 8091 --corpus data/glm-dsa/bench-corpus --ctx 4096,32768 \\
+    python3 tools/bench_http.py --port 8091 --corpus data/bench-corpus --ctx 4096,32768 \\
         --gen 256 --runs 3 --prompt-lens 8192,32768 > docs/strata/volta3/baseline-llamacpp-L1.md
 """
 from __future__ import annotations
@@ -36,8 +36,8 @@ import time
 import urllib.error
 import urllib.request
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-CORPUS = ROOT / "data" / "glm-dsa" / "bench-corpus"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+CORPUS = ROOT / "data" / "bench-corpus"
 RUN_OFFSET = 64           # tokens (or about 4x characters) between the start of successive runs
 
 

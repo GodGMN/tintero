@@ -36,7 +36,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m unittest \
             tools.test_ablate_fit tools.test_hip_compat tools.test_ik2_ablate_packaging \
             tools.test_maya_names tools.test_strata_tokenizer tools.test_tintero_settings \
-            tools.test_tokenizer_glm tools.test_tokenizer_inkling
+            tools.test_tokenizer_inkling
       - name: Docker startup and Compose profiles
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/docker_startup_test.py

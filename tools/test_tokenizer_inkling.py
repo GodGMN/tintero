@@ -1,7 +1,7 @@
 """tools/test_tokenizer_inkling.py - Inkling 2's pre-tokenizer, checked without a model.
 
 unsloth's Inkling-2-Small GGUFs name it two ways - "gpt-4o" (UD-Q4_K_XL) and "inkling" (UD-Q3_K_XL, a later
-conversion) - for the one split its tokenizer.json has: GPT-4o's o200k regex (MINIMAX_PATTERN), no normalizer, BPE
+conversion) - for the one split its tokenizer.json has: GPT-4o's o200k regex (O200K_PATTERN), no normalizer, BPE
 with ignore_merges.  Both names must read the same; the real 201,024-token vocabulary was checked against the
 model's own tokenizer.json (tokenizers) on 442 strings with both files, all equal - no model ships here.
 """
@@ -15,7 +15,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from strata_tokenizer import BYTE_TO_UNICODE, MINIMAX_PATTERN, O200K, Tokenizer  # noqa: E402
+from strata_tokenizer import BYTE_TO_UNICODE, O200K_PATTERN, O200K, Tokenizer  # noqa: E402
 
 
 def tiny_vocab() -> tuple[list[str], list[str]]:
@@ -34,8 +34,7 @@ class InklingPre(unittest.TestCase):
         for name in O200K:
             tk = Tokenizer(tokens, merges, pre=name)
             self.assertTrue(tk.ignore_merges)
-            self.assertFalse(tk._nfc)                      # (MiniMax's NFC is MiniMax's alone)
-            self.assertEqual(tk._re.pattern, MINIMAX_PATTERN)
+            self.assertEqual(tk._re.pattern, O200K_PATTERN)
             for s in self.CORPUS:
                 self.assertEqual(tk.encode(s), reference.encode(s), name)
                 self.assertEqual(tk.decode(tk.encode(s)), s, name)
@@ -58,7 +57,7 @@ class InklingPre(unittest.TestCase):
                 S.extract("unused.gguf", d, chat_template=tpl)
                 cfg = json.loads((pathlib.Path(d) / "tokenizer" / "tokenizer.json").read_text(encoding="utf-8"))
                 self.assertEqual((cfg["pre"], cfg["ignore_merges"], cfg["pre_pattern"]),
-                                 ("inkling", True, MINIMAX_PATTERN))
+                                 ("inkling", True, O200K_PATTERN))
                 self.assertEqual((pathlib.Path(d) / "tokenizer" / "chat_template.jinja").read_text(encoding="utf-8"),
                                  "{{ messages }}")
         finally:

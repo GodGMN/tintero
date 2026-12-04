@@ -75,47 +75,7 @@ QWEN35_PATTERN = (
     r"|\s+"
 )
 
-# The `glm4`/`glm5` pre-tokenizer, transcribed from llama-vocab.cpp L406-410 at the vendored pin
-# (LLAMA_VOCAB_PRE_TYPE_CHATGLM4).  Two differences from qwen35, both load-bearing:
-#   * the digit run is `\p{N}{1,3}` - a 4-digit number splits 3+1, not as one whole run;
-#   * the letter class is `\p{L}+` WITHOUT `\p{M}`, AND the punctuation class is
-#     `[^\s\p{L}\p{N}]` without `\p{M}` - so a combining mark attaches to the FOLLOWING
-#     punctuation run, the exact opposite of the qwen35 `\p{M}` subtlety above.
-# AND the encoding semantic differs: llama.cpp sets `ignore_merges = true` for glm4/glm5, so a
-# pre-token piece that is an exact vocabulary token is emitted WHOLE (no merges applied); only
-# the leftovers go through BPE.  Transcribing the regex alone and keeping the merges would be
-# the same class of plausible-but-wrong as the qwen3-for-qwen35 mistake above.
-GLM_PATTERN = (
-    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
-    r"|[^\r\n\p{L}\p{N}]?\p{L}+"
-    r"|\p{N}{1,3}"
-    r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
-    r"|\s*[\r\n]+"
-    r"|\s+(?!\S)"
-    r"|\s+"
-)
-
-
-# The `deepseek3` pre-tokenizer (DeepSeek-V3 .. V4.1's tokenizer.json, llama.cpp's LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM):
-# THREE Split stages with behavior "Isolated", each applied to every piece the one before produced - digit runs of at
-# most 3, then runs of CJK ideographs / kana, then the word pattern - and the text between a stage's matches stays a
-# piece of its own (a digit run passes the word pattern untouched that way).  Then the byte-level mapping; merges by
-# rank as usual (no ignore_merges).
-DEEPSEEK3_PATTERNS = (
-    r"\p{N}{1,3}",
-    r"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
-    r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
-    r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-)
-# `hy_v4` (Hy4-flash's tokenizer) splits with these same three stages, word for word (the HUNYUAN_DENSE expressions,
-# which are DEEPSEEK3_LLM's), merges by rank
-PRE_ISOLATED = {"deepseek3": DEEPSEEK3_PATTERNS, "hy_v4": DEEPSEEK3_PATTERNS}
-
-
-# The `minimax` pre-tokenizer: MiniMax-M3.1's tokenizer.json verbatim - an NFC normalizer, then one Split (invert,
-# "Removed") with this regex, GPT-4o's (o200k) - before the byte-level map.  The NFC runs on each plain segment,
-# between the added tokens, as `tokenizers` does for added tokens that are not normalized.
-MINIMAX_PATTERN = (
+O200K_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|\p{N}{1,3}"
@@ -124,30 +84,6 @@ MINIMAX_PATTERN = (
     r"|\s+(?!\S)"
     r"|\s+"
 )
-
-class _IsolatedSplits:
-    """findall() over a sequence of "Isolated" splits (see DEEPSEEK3_PATTERNS)."""
-
-    def __init__(self, patterns):
-        self.stages = [regex.compile(p) for p in patterns]
-
-    def findall(self, text: str) -> list[str]:
-        pieces = [text]
-        for pat in self.stages:
-            out = []
-            for piece in pieces:
-                pos = 0
-                for m in pat.finditer(piece):
-                    if m.start() > pos:
-                        out.append(piece[pos:m.start()])
-                    if m.end() > m.start():
-                        out.append(m.group(0))
-                    pos = m.end()
-                if pos < len(piece):
-                    out.append(piece[pos:])
-            pieces = out
-        return pieces
-
 
 # Inkling 2's pre-tokenizer under the names its GGUFs carry: "gpt-4o" (the conversion as unsloth's UD-Q4_K_XL was
 # made), "inkling" (as their UD-Q3_K_XL was, later) and "inkling2" (llama.cpp master's: Inkling-2-Mini's files) - the
@@ -162,13 +98,9 @@ class Tokenizer:
         self.pre = pre
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
-        if pre not in ("qwen35", "glm4", "glm5", "deepseek3", "minimax", "hy_v4") + O200K:
-            raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, glm4, glm5, deepseek3, minimax, "
-                             "hy_v4, gpt-4o, inkling, inkling2" % pre)
-        # glm4/glm5 set ignore_merges: an exact vocab hit emits the whole pre-token piece.  `gpt-4o` (Inkling 2's: its
-        # tokenizer.json's one Split with GPT-4o's o200k regex - MINIMAX_PATTERN - and no normalizer, its BPE with
-        # ignore_merges; also named "inkling": O200K) the same
-        self.ignore_merges = pre in ("glm4", "glm5") + O200K
+        if pre not in ("qwen35",) + O200K:
+            raise ValueError(f"unsupported pre-tokenizer {pre!r}, expected qwen35 or one of {O200K}")
+        self.ignore_merges = pre in O200K
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -187,10 +119,7 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = (_IsolatedSplits(PRE_ISOLATED[pre]) if pre in PRE_ISOLATED else
-                    regex.compile(MINIMAX_PATTERN) if pre in ("minimax",) + O200K else
-                    regex.compile(GLM_PATTERN if self.ignore_merges else QWEN35_PATTERN))
-        self._nfc = pre == "minimax"
+        self._re = regex.compile(O200K_PATTERN if self.ignore_merges else QWEN35_PATTERN)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -235,9 +164,9 @@ class Tokenizer:
     # -------------------------------------------------------------- constructors
     @classmethod
     def from_dir(cls, path) -> "Tokenizer":
-        """A pack's tokenizer/ directory (extract() below), with the pre-tokenizer its tokenizer.json names: built
-        without it, a GLM pack was split the qwen35 way - every number one digit a token where GLM groups up to three
-        (#27: numbers came back garbled in long prompts).  No tokenizer.json (never written by extract): qwen35."""
+        """Load a pack, including older Qwen packs without pre-tokenizer metadata."""
+
+
         t = pathlib.Path(path)
         vocab = json.loads((t / "vocab.json").read_text(encoding="utf-8"))
         tokens = [None] * len(vocab)
@@ -297,9 +226,6 @@ class Tokenizer:
         if len(memo) > 300_000:
             memo.clear()
         out: list[int] = []
-        if self.__dict__.get("_nfc"):
-            import unicodedata
-            text = unicodedata.normalize("NFC", text)
         for piece in self._re.findall(text):
             hit = memo.get(piece)
             if hit is not None:
@@ -448,11 +374,9 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
         "ignore_merges": tk.ignore_merges,
-        "pre_pattern": MINIMAX_PATTERN if tk.pre in ("minimax",) + O200K else
-                       GLM_PATTERN if tk.ignore_merges else QWEN35_PATTERN,
+        "pre_pattern": O200K_PATTERN if tk.ignore_merges else QWEN35_PATTERN,
+
         "pre_pattern_source": ("GPT-4o's o200k Split, as the model's tokenizer.json gives it" if tk.pre in O200K else
-                               ".ref/llama.cpp src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4; "
-                               "glm4/glm5 set ignore_merges)" if tk.ignore_merges else
                                ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")

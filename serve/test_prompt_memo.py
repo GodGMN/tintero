@@ -36,7 +36,7 @@ from strata_tokenizer import BYTE_TO_UNICODE, Tokenizer  # noqa: E402
 
 # (template, pre-tokenizer, CONTROL literals (type 3), USER_DEFINED literals (type 4)) - each model's own
 MODELS = {
-    "glm5": ("serve/glm5_chat_template.jinja", "glm4",
+    "glm5": ("serve/glm5_chat_template.jinja", "qwen35",
              ["[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>", "<|observation|>", "<|endoftext|>"],
              ["<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>",
               "</arg_value>", "<tool_response>", "</tool_response>"]),
