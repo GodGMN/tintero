@@ -171,10 +171,15 @@ def normalize_request(req):
     allowed = {"model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls", "reasoning",
                "max_output_tokens", "temperature", "top_p", "stream", "store", "metadata", "previous_response_id",
                "background", "text", "truncation", "include", "service_tier", "prompt_cache_key", "client_metadata",
+               "user", "safety_identifier", "max_tool_calls", "stream_options", "prompt", "conversation",
                "top_logprobs", "thinking_budget", "enable_thinking", "ablate"}   # (ablate: Maya's refusal-ablation switch, as on Chat Completions)
     for key in req:
         if key not in allowed:
             raise ValueError(f"unsupported Responses parameter: {key}")
+    if req.get("prompt") is not None:
+        raise ValueError("stored prompts are unsupported; send instructions and input directly")
+    if req.get("conversation") is not None:
+        raise ValueError("conversation is unsupported; send the history or use previous_response_id")
     if "model" in req:
         _string(req["model"], "model")
     if "prompt_cache_key" in req:
@@ -207,8 +212,8 @@ def normalize_request(req):
     if include not in (None, []) and include != ["reasoning.encrypted_content"]:
         raise ValueError(f"include: only reasoning.encrypted_content and message.output_text.logprobs are supported "
                          f"(this request's include: {str(include)[:80]})")
-    if req.get("service_tier", "auto") != "auto":
-        raise ValueError("service_tier: only auto is supported")
+    if req.get("service_tier") not in (None, "auto", "default"):
+        raise ValueError("service_tier: only auto and default are supported")
     reasoning = req.get("reasoning")
     if reasoning is not None:
         if not isinstance(reasoning, dict) or set(reasoning) - {"effort", "summary"}:

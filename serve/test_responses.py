@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from serve.frontend import ChatTemplate, openai_to_messages
+from serve.response_config import limits_from_env
 from serve.responses import ResponseStore, normalize_request
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 
@@ -71,7 +73,7 @@ class ResponseCase(unittest.TestCase):
         with self.request({"input": "hi", "reasoning": {"effort": "none"}, **fields}) as response:
             return response.status, json.load(response)
 
-    def stream(self, **fields):
+    def stream(self, *, validate_sdk=True, **fields):
         with self.request({"input": "hi", "reasoning": {"effort": "none"}, "stream": True, **fields}) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get_content_type(), "text/event-stream")
@@ -86,7 +88,7 @@ class ResponseCase(unittest.TestCase):
             events.append(data)
         self.assertEqual([e["sequence_number"] for e in events], list(range(len(events))))
         self.assertNotIn("[DONE]", raw)
-        if openai:
+        if validate_sdk and openai:
             adapter = TypeAdapter(ResponseStreamEvent)
             for event in events:
                 adapter.validate_python(event)
@@ -220,7 +222,8 @@ class Responses(ResponseCase):
             {"reasoning": {"effort": "low", "generate_summary": "auto"}},
             {"include": ["file_search_call.results"]},
             {"max_output_tokens": 0}, {"max_output_tokens": True}, {"stream": "true"},
-            {"truncation": "auto"}, {"conversation": "conv_1"}, {"input": None}, {"input": []},
+            {"truncation": "auto"}, {"conversation": "conv_1"}, {"conversation": {"id": "conv_1"}},
+            {"prompt": {"id": "pmpt_1"}}, {"service_tier": "priority"}, {"input": None}, {"input": []},
             {"tool_choice": "required"}, {"tools": TOOLS, "tool_choice": {"type": "function", "name": "missing"}},
             {"temperature": "invalid"}, {"metadata": {"job": 12}},
             {"model": {}},
@@ -231,6 +234,16 @@ class Responses(ResponseCase):
                 self.assertEqual(status, 400, out)
                 self.assertEqual(out["error"]["type"], "invalid_request_error")
         self.assertEqual(self.engine.last_prompt, [])
+
+    def test_client_hints_and_default_tiers_are_accepted(self):
+        hints = {"user": "legacy-user", "safety_identifier": "stable-id", "max_tool_calls": 1,
+                 "stream_options": {"include_obfuscation": False}, "prompt": None, "conversation": None}
+        for tier in (None, "auto", "default"):
+            with self.subTest(tier=tier):
+                status, out = self.post(service_tier=tier, **hints)
+                self.assertEqual(status, 200, out)
+                self.assertEqual(out["output"][0]["content"][0]["text"], "Hello")
+                self.assertTrue(hints.keys().isdisjoint(out))
 
     def test_auth_cors_capabilities_and_reload(self):
         self.svc.api_key = "secret"
@@ -506,7 +519,9 @@ class Responses(ResponseCase):
     def test_official_sdk_create_and_stream(self):
         with openai.OpenAI(base_url=self.base + "/v1", api_key="local", max_retries=0,
                            _strict_response_validation=True) as client:
-            out = client.responses.create(model="m", input="hi", reasoning={"effort": "none"}, store=False)
+            out = client.responses.create(model="m", input="hi", reasoning={"effort": "none"}, store=False,
+                                          service_tier="default", user="local-user", safety_identifier="local-id",
+                                          max_tool_calls=1, prompt=None, conversation=None)
             self.assertEqual(out.output_text, "Hello")
             with client.responses.stream(model="m", input="hi", reasoning={"effort": "none"}, store=False) as stream:
                 text = "".join(event.delta for event in stream if event.type == "response.output_text.delta")
@@ -523,6 +538,15 @@ class Responses(ResponseCase):
             out = client.responses.create(model="m", input=history, tools=TOOLS,
                                           reasoning={"effort": "none"}, store=False)
             self.assertEqual(out.output_text, "73")
+
+
+class BackgroundDeadlineConfig(unittest.TestCase):
+    def test_job_timeout_default_and_environment_overrides(self):
+        public = "TINTERO_GLM_RESPONSES_JOB_TIMEOUT_S"
+        legacy = "MAYA_GLM_RESPONSES_JOB_TIMEOUT_S"
+        for env, expected in (({}, 1800), ({legacy: "600"}, 600), ({public: "1200", legacy: "600"}, 1200)):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(limits_from_env()["JOB_TIMEOUT_S"], expected)
 
 
 class HistoryValidation(unittest.TestCase):
