@@ -5,7 +5,7 @@
 
 Tintero is a local inference server for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) supporting **AMD (HIP)** and **NVIDIA (CUDA)** GPUs on Linux and native **Windows** (MSVC with CUDA, or HIP on ROCm 7.2 for `gfx1100`), and [**Apple Silicon (Metal)**](docs/METAL.md) on macOS. On **24 GB+ VRAM** cards the CUDA and HIP engines keep the full quantized model resident with FP8/FP4 KV context scaling; on **12 GB** CUDA cards the engine runs with profile-warmed VRAM expert caching and a 3-tier **VRAM -> pinned RAM -> parallel Direct-I/O disk** store. Optional zero-retraining runtime abliteration (`IK2_ABLATE_MODE=on`) is included on CUDA and HIP.
 
-Qwen4-35B-A3B has an experimental native CUDA text backend, tested on a Tesla T4 with Q4_K_M weights. The launcher also offers llama.cpp presets for Qwen4. [Run Qwen4](docs/qwen4/README.md).
+Qwen4-35B-A3B has an experimental native CUDA text backend, tested on a Tesla T4 with Q4_K_M weights. [Run Qwen4](docs/qwen4/README.md).
 
 ### Tested hardware
 

@@ -1,8 +1,0 @@
-{
-  "backend": "llama.cpp",
-  "model": "models/Qwen4-35B-A3B-Q4_K_M.gguf",
-  "model_name": "qwen4",
-  "context": 65536,
-  "host": "127.0.0.1",
-  "port": 8080
-}

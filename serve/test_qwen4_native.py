@@ -1,6 +1,9 @@
 """Embedded Qwen4 tokenizer, chat template and native launcher boundary."""
 import io
+import json
 import struct
+import subprocess
+import sys
 from contextlib import redirect_stdout
 import unittest
 from pathlib import Path
@@ -38,6 +41,22 @@ def model_header(path):
 
 
 class NativeQwen4(unittest.TestCase):
+    def test_retired_preset_and_separate_tokenizer_diagnostics(self):
+        cases = [
+            ({"backend": "llama.cpp", "exe": "llama-server"}, "docs/qwen4/native-q4-k-m.json"),
+            ({"exe": "build/tintero"}, "tokenizer is missing"),
+        ]
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.json"
+            for preset, message in cases:
+                with self.subTest(preset=preset):
+                    config.write_text(json.dumps(preset))
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "tintero.py"), "--config", str(config), "--port", "0"],
+                        cwd=tmp, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+
     def test_gguf_and_token_ids_used_by_launcher(self):
         class EngineLaunched(Exception):
             pass
