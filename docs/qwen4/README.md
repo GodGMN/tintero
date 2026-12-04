@@ -2,6 +2,8 @@
 
 The Tintero launcher starts a llama.cpp HTTP server for one Qwen4-35B-A3B Q4_K_M GGUF. Upstream renders the chat template embedded in the GGUF and handles both regular and streamed chat completions. The default preset uses one slot, a 2,048-token context and reasoning off.
 
+For CUDA coding workloads, see the [MTP benchmark and 12 GB instructions](CODING.md).
+
 Use the Tintero Python environment and a CUDA-enabled upstream build with Qwen4 support (reference build b12970, commit `2d4f84836`). From the repository root, run
 
 ```sh
