@@ -97,6 +97,14 @@ class GGUFWriter:
             raise ValueError(f"{name}: GGUF shape {shape} does not cover {a.size} elements")
         self.tensors.append(_Tensor(name, shape, "F32", a.tobytes()))
 
+    def add_f16(self, name: str, arr: np.ndarray, *, gguf_shape: list[int] | None = None) -> None:
+        """The trained adapters' own tensor type: a byte-identical rewrite of what a ckpt-*-lora.gguf holds."""
+        a = np.ascontiguousarray(arr, dtype="<f2")
+        shape = list(a.shape) if gguf_shape is None else gguf_shape
+        if np.prod(shape) != a.size:
+            raise ValueError(f"{name}: GGUF shape {shape} does not cover {a.size} elements")
+        self.tensors.append(_Tensor(name, shape, "F16", a.tobytes()))
+
     def add_q2_0(self, name: str, arr: np.ndarray, shape: list[int]) -> None:
         """`arr` is (rows, in_features) row-major with every row `shape[0]` long; `shape` is the FULL
         GGUF shape. The shape must be passed explicitly, not inferred as [in, rows]: a fused expert

@@ -123,11 +123,20 @@ struct Mat {
     int type = 0, N = 0, K = 0; // RTX PRO 6000 (16 against 21 ms a token), for 4 GiB more VRAM
 };
 
-// GGUF stores A as [input, rank] and B as [rank, output], fastest dimension first.
-struct AttentionLora {
+// GGUF stores A as [input, rank] and B as [rank, output], fastest dimension first.  in/out are the
+// adapted projection's widths, so one delta helper serves every target.
+struct LoraRef {
     float *a = nullptr, *b = nullptr;
-    int rank = 0;
+    int rank = 0, in = 0, out = 0;
     float scale = 0;
+    bool half = false;   // a / b are F16 arrays on the device (the adapter's own export)
+};
+
+// One layer's adapter: the five attention projections and the two routed-expert groups it may adapt.
+struct LayerLoraRef {
+    LoraRef q, k, v, gate, o;
+    k::ExpertLora gate_up, down;
+    bool experts() const { return gate_up.any() || down.any(); }
 };
 
 struct Layer {
@@ -135,7 +144,7 @@ struct Layer {
     bool sliding;
     // FP16 [out][in] (fused projections on !g_dense_q8, or when quant types match on g_dense_q8)
     Mat wq, wk, wv, wr, wgate, wo;
-    AttentionLora attn_lora;
+    LayerLoraRef lora;
     Mat wqkvrg, wqrg, wk_dyn, wv_dyn;
     uint16_t *sink16 = nullptr;                    // F16 [H][C] (used in g_dense_q8; fused in !g_dense_q8)
     uint16_t *router16 = nullptr;                  // F16 [E][C]
@@ -763,6 +772,11 @@ struct Work {
     uint16_t *kv_k16 = nullptr, *kv_v16 = nullptr;
     int kv_tmp_cap = 0;
     float* attn_lora_tmp = nullptr;
+    // a loaded expert adapter's scratch: the pre-activation gate|up rows of the paths that only ever
+    // produced the activation ([lora_gu_rows][2 F]), and one layer's sorted rows' expert ids ([S])
+    float* lora_gu = nullptr;
+    int* lora_eid = nullptr;
+    size_t lora_gu_rows = 0;
     int* sparse_pages = nullptr;
     int* pos;
     cudaEvent_t prefill_inputs_copied;
@@ -1440,7 +1454,26 @@ bool fused_router(int experts, int picks, int rows);
 bool byte_cache(bool sliding);
 size_t kv_row_bytes(size_t elements, bool sliding);
 void place_tails(bool host);
-void add_attention_lora(const Layer& layer, const float* x, int tokens, float* low, float* out);
+// One call site's adapter deltas as one launch: each job adds scale * B (A x) to its projection's own output,
+// at the spot the projection's delta belongs (before the K/V short conv; for o, after attention).  A job
+// whose pair is absent is skipped, so a layer without an adapter launches nothing.  low: the two-GEMM scratch
+// an adapter whose rank the kernel does not cover still takes.
+struct LoraDelta {
+    const LoraRef* p;
+    const float* x;
+    float* out;
+    int out_ld;
+};
+void add_lora_deltas(std::initializer_list<LoraDelta> jobs, int tokens, float* low);
+// One expert group's adapter delta onto rows of a path's pre-activation gate|up (down = false, out_dim = 2 F)
+// or pre-combine down (down = true, out_dim = C) output.  A no-op without an adapter.  x: the input of
+// tok[row] (null: row), F32 or the FP16 rows the paths keep their activations in; eid: the routed expert of
+// row (null: e0); orow: the row a grouped kernel wrote (null: row); b0: the first row of B a tensor-parallel
+// GPU owns.
+void add_expert_lora(const Layer& layer, bool down, const float* x, const int* tok, const int* eid, int e0,
+                     int rows, const int* orow, int b0, int out_dim, float* out, int out_ld);
+void add_expert_lora_h16(const Layer& layer, bool down, const uint16_t* x, const int* tok, const int* eid, int e0,
+                         int rows, const int* orow, int b0, int out_dim, float* out, int out_ld);
 void unpack_segments(const float* src, int T, const std::initializer_list<std::pair<float*, int>>& segs, cudaStream_t s);
 void mv1(const Mat& m, const float* x, float* y);
 void mv1c(const Mat& m, const float* x, float* y, const k::MvConv& c0, const k::MvConv& c1 = k::MvConv{});

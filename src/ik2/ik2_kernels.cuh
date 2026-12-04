@@ -182,6 +182,49 @@ void moe_combine_f32(const float* y, const int* inv, const float* wt, int T, int
 void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, int C, float* hist, const float* w,
                       const float* res, float* out, cudaStream_t s);
 
+/// One layer's routed-expert adapter as the device holds it: `experts` contiguous slabs of A [rank][in] and
+/// B [out][rank] floats (the GGUF's expert-major 3-D layout), scaled by alpha / rank.
+struct ExpertLora {
+    float *a = nullptr, *b = nullptr;
+    int rank = 0, in = 0, out = 0, experts = 0;
+    float scale = 0;
+    bool half = false;   // a / b are F16 arrays on the device
+    bool any() const { return rank > 0; }
+};
+
+/// An expert adapter's delta, added to the pre-activation gate|up rows (out_dim = 2 F) or the pre-combine down
+/// rows (out_dim = C) exactly as llama.cpp's build_lora_mm_id: addto[row][0:out_dim] += scale * B_e (A_e x[..]),
+/// e = eid[row] (eid null: e0), the input row tok[row] (null: row), the output row orow[row] (null: row).  A_e
+/// is a + e * a_ld, B_e is b + e * b_ld with b0 the first row of B_e a tensor-parallel GPU owns.  No-op when
+/// p.rank is zero.  rank <= 8.  The _h16 form takes the FP16 rows the paths store their activation of h in.
+void lora_expert_rows(const float* x, const int* tok, const int* eid, int e0, int rows, const int* orow,
+                      const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s);
+void lora_expert_rows_h16(const uint16_t* x, const int* tok, const int* eid, int e0, int rows, const int* orow,
+                          const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s);
+/// One visit's attention-adapter deltas as one launch: `n` of the layer's projections, each
+/// out[t][out_ld] += scale * B (A x[t]) with A [in][rank] and B [out_dim][rank] row-major F32 (the GGUF's two
+/// GEMM operands).  The jobs ride in the kernel's parameters, so a visit's q, k, v and gate cost one launch
+/// and the o projection, which reads the attention's own output, a second.  rank <= 8.
+struct LoraRows {
+    static constexpr int kMax = 5;
+    struct Job {
+        const float *a, *b, *x;
+        float* out;
+        float scale;
+        int in, out_dim, out_ld;
+    };
+    Job job[kMax];
+    int n = 0;
+    bool half = false;   // every job's a / b is F16 on the device (one adapter, one type)
+};
+void lora_rows(const LoraRows& jobs, int rank, int tokens, cudaStream_t s);
+/// dst[idx[i]] = src[i], n values (the sorted rows' expert ids from the routing's slot order).
+void scatter_ids(const int* src, const int* idx, int n, int* dst, cudaStream_t s);
+/// gate|up as the raw F32 sums (gu [S][2 F], not activated) where the HIP token path can: GuOnly on the RDNA3
+/// single-token kernel keeps the pre-activation sums the fused SwiGLU threw away.
+void experts_gate_up_raw(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
+                         const float* x, int C, int F, float* gu, cudaStream_t s);
+
 /// y = a + b, n values (y may alias either).
 void add(const float* a, const float* b, size_t n, float* y, cudaStream_t s);
 /// FP16 copies of n values.

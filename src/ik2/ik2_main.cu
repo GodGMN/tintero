@@ -463,14 +463,51 @@ Mat load_mat(const Shards& S, const std::string& n, int N, int Kd) {
     return m;
 }
 
-void add_attention_lora(const Layer& layer, const float* x, int tokens, float* low, float* out) {
-    const AttentionLora& lora = layer.attn_lora;
-    const int in = layer.wo.K, n = layer.wo.N, rank = lora.rank;
+// out [tokens][out_ld] += scale * B (A x), x [tokens][in]: the adapter's two GEMMs, added to the
+// projection's own output, which the caller has just written.
+static void add_lora_delta(const LoraRef& p, const float* x, int tokens, float* low, float* out, int out_ld) {
+    if (!p.rank) return;   // (a layer without this target: no launch, and the resident path's graph is unchanged)
     const float one = 1, zero = 0;
-    CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, tokens, in,
-                   &one, lora.a, in, x, in, &zero, low, rank));
-    CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, n, tokens, rank,
-                   &lora.scale, lora.b, rank, low, rank, &one, out, n));
+    CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, p.rank, tokens, p.in,
+                   &one, p.a, p.in, x, p.in, &zero, low, p.rank));
+    CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, p.out, tokens, p.rank,
+                   &p.scale, p.b, p.rank, low, p.rank, &one, out, out_ld));
+}
+
+// A call site's deltas in one launch: at a rank of 8 the two dots are a few thousand multiplies a group, so
+// the launch of a GEMM pair (five groups a visit, and their sync) cost far more than the arithmetic did.
+void add_lora_deltas(std::initializer_list<LoraDelta> list, int tokens, float* low) {
+    const LoraRef* first = nullptr;
+    int n = 0;
+    for (const LoraDelta& d : list)
+        if (d.p->rank) {
+            if (!first) first = d.p;
+            ++n;
+        }
+    if (!first) return;   // (a layer without this call site's targets: no launch, as before)
+    // the device path: a rank its RANK covers, and every present group on that one rank (the adapter's own)
+    bool device = n <= k::LoraRows::kMax && first->rank <= 8;
+    for (const LoraDelta& d : list) device = device && (!d.p->rank || d.p->rank == first->rank);
+    if (!device) {   // (a rank past 8, or groups that disagree: the two GEMMs each, exactly as before)
+        for (const LoraDelta& d : list) add_lora_delta(*d.p, d.x, tokens, low, d.out, d.out_ld);
+        return;
+    }
+    k::LoraRows rows;
+    rows.half = first->half;
+    for (const LoraDelta& d : list)
+        if (d.p->rank) rows.job[rows.n++] = {d.p->a, d.p->b, d.x, d.out, d.p->scale, d.p->in, d.p->out, d.out_ld};
+    k::lora_rows(rows, first->rank, tokens, g_s);
+}
+
+void add_expert_lora(const Layer& layer, bool down, const float* x, const int* tok, const int* eid, int e0,
+                     int rows, const int* orow, int b0, int out_dim, float* out, int out_ld) {
+    const k::ExpertLora& p = down ? layer.lora.down : layer.lora.gate_up;
+    k::lora_expert_rows(x, tok, eid, e0, rows, orow, p, b0, out_dim, out, out_ld, g_s);
+}
+void add_expert_lora_h16(const Layer& layer, bool down, const uint16_t* x, const int* tok, const int* eid, int e0,
+                         int rows, const int* orow, int b0, int out_dim, float* out, int out_ld) {
+    const k::ExpertLora& p = down ? layer.lora.down : layer.lora.gate_up;
+    k::lora_expert_rows_h16(x, tok, eid, e0, rows, orow, p, b0, out_dim, out, out_ld, g_s);
 }
 
 struct SegPack {
@@ -1802,14 +1839,34 @@ int main(int argc, char** argv) {
         return w;
     };
     std::unique_ptr<strata::GgufFile> lora_file;
-    std::vector<ik2::LoraPair> lora_pairs;
+    std::vector<ik2::LayerLora> lora_layers;
     int max_lora_rank = 0;
     if (!lora_path.empty()) {
         try {
             lora_file = std::make_unique<strata::GgufFile>(lora_path);
-            lora_pairs = ik2::attention_lora_pairs(*lora_file, arch ? arch->s : "", c.n_layer, HD, C);
+            lora_layers = ik2::layer_lora_pairs(*lora_file, arch ? arch->s : "", c.n_layer,
+                                                {(int) C, (int) HD, (int) KD, c.F, c.E});
         } catch (const std::exception& e) {
             die("--lora " + lora_path + ": " + e.what());
+        }
+        // The routed experts' delta is wired on the unfused one-GPU paths.  Refuse a mode whose expert kernel
+        // fuses the activation or reads the adapter's arrays from another GPU, rather than skip the group.
+        const bool exp = std::any_of(lora_layers.begin(), lora_layers.end(),
+                                     [](const ik2::LayerLora& L) { return L.experts(); });
+        if (exp) {
+#ifdef STRATA_USE_HIP
+            if (getenv("IK2_EXPERT_MMA") && std::atoi(getenv("IK2_EXPERT_MMA")))
+                die("--lora: the experts' adapter cannot ride the tensor-core decode (IK2_EXPERT_MMA)");
+#else
+            die("--lora: the routed experts' adapter is wired on the HIP build only");
+#endif
+            if (g_tp || g_ep)
+                die("--lora: the routed experts' adapter needs the one-GPU expert paths (IK2_TP / IK2_EP off)");
+            // Every expert path that fuses the activation (the grouped block / verify kernels) steps aside for the
+            // adapter, so a decode window (--draft, IK2_BATCH > 1) takes the flat per-pick route that applies both
+            // expert groups.  Say so once, so a window can never look attention-only in a log.
+            std::fprintf(stderr, "expert adapter: block / verify windows and batched slots take the flat expert route"
+                                 " (all 7 groups applied)\n");
         }
     }
     std::printf("layout: %s\n", rw ? "GGUF_shard_rewrite tensor layout" : "llama.cpp PR #32187");
@@ -1929,15 +1986,29 @@ int main(int argc, char** argv) {
             }
         }
         Ly.wo = load_mat(S, b + "attn_output.weight", (int) C, (int) HD);
-        if (lora_file && lora_pairs[l].rank) {
-            const auto& pair = lora_pairs[l];
-            auto upload = [&](const strata::TensorInfo& t) {
-                float* dst = dalloc<float>(t.elements());
-                CU(cudaMemcpy(dst, lora_file->tensor_data(t), t.elements() * sizeof(float), cudaMemcpyHostToDevice));
+        if (lora_file) {
+            // an F16 adapter stays F16 in VRAM (half the bytes); its tensors only ever feed the delta kernels
+            auto copy = [&](const strata::TensorInfo& t) {
+                // F16: the same call the F32 path makes, rounded up to a whole float so dalloc's element
+                // count covers the halves (65536 of them a MiB, and the adapter's VRAM halves with it)
+                float* dst = dalloc<float>((t.elements() * (t.type ? 2 : 4) + 3) / 4);
+                CU(cudaMemcpy(dst, lora_file->tensor_data(t), t.elements() * (t.type ? 2 : 4), cudaMemcpyHostToDevice));
                 return dst;
             };
-            Ly.attn_lora = {upload(*pair.a), upload(*pair.b), pair.rank, pair.scale};
-            max_lora_rank = std::max(max_lora_rank, pair.rank);
+            auto upload = [&](const ik2::LoraPair& pair) -> LoraRef {
+                if (!pair.present()) return {};
+                max_lora_rank = std::max(max_lora_rank, pair.rank);
+                return {copy(*pair.a), copy(*pair.b), pair.rank, pair.in, pair.out, pair.scale, pair.half};
+            };
+            // an expert group is one cudaMemcpy a tensor: the GGUF's expert-major slabs are how the kernel reads it
+            auto upload_experts = [&](const ik2::ExpertPair& pair) -> k::ExpertLora {
+                if (!pair.present()) return {};
+                return {copy(*pair.a), copy(*pair.b), pair.rank, pair.in, pair.out, pair.experts, pair.scale, pair.half};
+            };
+            const ik2::LayerLora& L = lora_layers[l];
+            Ly.lora = {upload(L.q), upload(L.k), upload(L.v), upload(L.gate), upload(L.o),
+                       upload_experts(L.gate_up), upload_experts(L.down)};
+            max_lora_rank = std::max({max_lora_rank, L.gate_up.rank, L.down.rank});
         }
         Ly.router16 = load_f16(S, b + "ffn_gate_inp.weight", (size_t) c.E * C);
         Ly.probs_b = load_f32(S, b + "exp_probs_b.bias", c.E);
@@ -2073,8 +2144,42 @@ int main(int argc, char** argv) {
     }
     c.n_rows = (int) (S.info("output.weight")->elements() / C);
     if (lora_file) {
-        std::fprintf(stderr, "loaded LoRA %s: %zu attention output projections, max rank %d\n",
-                     lora_path.c_str(), lora_file->tensors().size() / 2, max_lora_rank);
+        // one log line a target group (its tensors and bytes), then the adapter's total and its rank and scale
+        struct Group {
+            const char* name;
+            size_t tensors = 0, bytes = 0;
+        };
+        Group groups[] = {{"attn_q"}, {"attn_k"}, {"attn_v"}, {"attn_output"}, {"attn_gate"},
+                          {"ffn_gate_up_exps"}, {"ffn_down_exps"}};
+        int exp_layers = 0;
+        float scale = 1.0f;
+        const char* dtype = "F32";
+        for (const ik2::LayerLora& L : lora_layers) {
+            const ik2::LoraPair* attn[5] = {&L.q, &L.k, &L.v, &L.o, &L.gate};
+            const ik2::ExpertPair* experts[2] = {&L.gate_up, &L.down};
+            for (int i = 0; i < 5; ++i)
+                if (attn[i]->present())
+                    groups[i].tensors += 2, scale = attn[i]->scale, dtype = attn[i]->half ? "F16" : "F32",
+                    groups[i].bytes += (attn[i]->a->elements() + attn[i]->b->elements()) * (attn[i]->half ? 2 : 4);
+            for (int i = 0; i < 2; ++i)
+                if (experts[i]->present())
+                    groups[5 + i].tensors += 2, scale = experts[i]->scale, dtype = experts[i]->half ? "F16" : "F32",
+                    groups[5 + i].bytes += (experts[i]->a->elements() + experts[i]->b->elements()) * (experts[i]->half ? 2 : 4);
+            if (L.experts()) ++exp_layers;
+        }
+        size_t tensors = 0, bytes = 0, expert_bytes = 0;
+        std::fprintf(stderr, "loaded LoRA %s (rank %d, scale %.2f, %s in VRAM)\n", lora_path.c_str(), max_lora_rank,
+                     scale, dtype);
+        for (const Group& g : groups) {
+            if (!g.tensors) continue;
+            std::fprintf(stderr, "  %-18s %3zu tensors %8.1f MiB\n", g.name, g.tensors, g.bytes / 1048576.0);
+            tensors += g.tensors, bytes += g.bytes;
+        }
+        expert_bytes = groups[5].bytes + groups[6].bytes;
+        std::fprintf(stderr, "  total %zu tensors, %.2f GiB\n", tensors, bytes / 1073741824.0);
+        if (exp_layers)
+            std::fprintf(stderr, "expert LoRA %d layers, r=%d, %.2f GiB\n", exp_layers, max_lora_rank,
+                         expert_bytes / 1073741824.0);
         lora_file.reset();
     }
     M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
@@ -2362,6 +2467,11 @@ int main(int argc, char** argv) {
     }
 #endif
     W.blob = work_alloc<const uint8_t*>(S8), W.tok = work_alloc<int>(token_entries);
+    // (the expert adapter's pre-activation rows are sized below, once rg_slots - the widest prompt the
+    // grouped route takes - is known: sizing them here read it before its own assignment)
+    const bool lora_experts = std::any_of(lora_layers.begin(), lora_layers.end(),
+                                          [](const ik2::LayerLora& L) { return L.experts(); });
+    if (lora_experts) W.lora_eid = work_alloc<int>(S_buf);   // the sorted rows' expert ids
     for (int i = 0; i < Work::kPackRing; ++i) {
         CU(cudaHostAlloc(&W.pack_h[i], 8192, cudaHostAllocPortable));
         W.pack_d[i] = work_alloc<uint8_t>(8192);
@@ -2398,6 +2508,14 @@ int main(int argc, char** argv) {
         W.rg_bytes = (size_t) W.rg_groups * (8 + 4 + 8 * k::kGroupMax) + (size_t) W.rg_slots * 16;
         CU(cudaHostAlloc(&W.rg_h, W.rg_bytes, cudaHostAllocPortable));
         W.rg_d = work_alloc<uint8_t>(W.rg_bytes);
+    }
+    if (lora_experts) {
+        // the paths that only ever wrote the activation need its pre-activation rows: one row a pick, so as
+        // many rows as the widest of them writes - the grouped prompt route (rg_slots), a decode window
+        // (batch_rows x K) and the one-token routes (kGroupRouteSlots, K)
+        W.lora_gu_rows = std::max<size_t>(
+            {(size_t) W.rg_slots, (size_t) k::kGroupRouteSlots, (size_t) c.K, (size_t) batch_rows * c.K});
+        W.lora_gu = work_alloc<float>(W.lora_gu_rows * 2 * c.F);
     }
     W.cand_d = work_alloc<int>(2 + 2 * kCandCap);
     W.cand_part = work_alloc<int>(k::cand_scratch(c.n_vocab));

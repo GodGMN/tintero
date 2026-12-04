@@ -4650,6 +4650,139 @@ void test_blackwell_group(int members, int K, int N, bool gate, BlackwellPath pa
 }
 #endif
 
+// The adapter's deltas at T > 1: a batched slot and a verify window both present S = T * K expert picks
+// (each its own expert and its own token row) and T attention rows, so both kernels must gather per row.
+// Both the F32 tensors and the F16 ones the trained adapters ship must reproduce double precision.
+void test_lora_deltas() {
+    const int C = 64, F = 32, E = 4, T = 4, K = 3, S = T * K, R = 8;
+    std::vector<int> tok(S), eid(S);
+    for (int s = 0; s < S; ++s) tok[s] = s % T, eid[s] = (s * 3 + 1) % E;   // (a gather: neither is monotone)
+    const auto as_half = [](const std::vector<float>& v) {
+        std::vector<uint16_t> h(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            const __half x = __float2half_rn(v[i]);
+            std::memcpy(&h[i], &x, 2);
+        }
+        return h;
+    };
+    const auto from_half = [](const std::vector<uint16_t>& h) {
+        std::vector<float> v(h.size());
+        for (size_t i = 0; i < h.size(); ++i) {
+            __half x;
+            std::memcpy(&x, &h[i], 2);
+            v[i] = __half2float(x);
+        }
+        return v;
+    };
+    for (int half = 0; half < 2; ++half) {
+        // ffn_gate_up_exps: A [E][R][C], B [E][2 F][R], the delta added to the pre-activation sums
+        auto a = fvec((size_t) E * R * C), b = fvec((size_t) E * 2 * F * R);
+        auto x = fvec((size_t) T * C), base = fvec((size_t) S * 2 * F);
+        const auto ah = as_half(a), bh = as_half(b);
+        const std::vector<float> af = half ? from_half(ah) : a, bf = half ? from_half(bh) : b;
+        k::ExpertLora p{};
+        p.rank = R, p.in = C, p.out = 2 * F, p.experts = E, p.scale = 0.37f, p.half = half != 0;
+        if (half) p.a = (float*) dev(ah), p.b = (float*) dev(bh);
+        else p.a = dev(a), p.b = dev(b);
+        float* dbase = dev(base);
+        float* dx = dev(x);
+        int* dtok = dev(tok);
+        int* deid = dev(eid);
+        k::lora_expert_rows(dx, dtok, deid, 0, S, nullptr, p, 0, 2 * F, dbase, 2 * F, 0);
+        std::vector<double> want(base.begin(), base.end());
+        for (int s = 0; s < S; ++s) {
+            double low[R];
+            for (int r = 0; r < R; ++r) {
+                double v = 0;
+                for (int i = 0; i < C; ++i) v += (double) af[((size_t) eid[s] * R + r) * C + i] * x[(size_t) tok[s] * C + i];
+                low[r] = v;
+            }
+            for (int m = 0; m < 2 * F; ++m) {
+                double v = 0;
+                for (int r = 0; r < R; ++r) v += (double) bf[((size_t) eid[s] * 2 * F + m) * R + r] * low[r];
+                want[(size_t) s * 2 * F + m] += 0.37 * v;
+            }
+        }
+        expect(half ? "expert LoRA gate|up T=4, F16 tensors" : "expert LoRA gate|up T=4, F32 tensors",
+               host(dbase, (size_t) S * 2 * F), want, 2e-6);
+        // ffn_down_exps on the FP16 activation the block path stores, a row a pick (tok null: the hidden rows
+        // are already gathered), the down group's own eid by pick
+        auto h = as_half(fvec((size_t) S * F));
+        auto hb = fvec((size_t) S * C);
+        auto a2 = fvec((size_t) E * R * F), b2 = fvec((size_t) E * C * R);
+        const auto a2h = as_half(a2), b2h = as_half(b2);
+        const std::vector<float> a2f = half ? from_half(a2h) : a2, b2f = half ? from_half(b2h) : b2;
+        k::ExpertLora q{};
+        q.rank = R, q.in = F, q.out = C, q.experts = E, q.scale = 0.37f, q.half = half != 0;
+        if (half) q.a = (float*) dev(a2h), q.b = (float*) dev(b2h);
+        else q.a = dev(a2), q.b = dev(b2);
+        float* dhb = dev(hb);
+        uint16_t* dh = dev(h);
+        k::lora_expert_rows_h16(dh, nullptr, deid, 0, S, nullptr, q, 0, C, dhb, C, 0);
+        std::vector<double> want2(hb.begin(), hb.end());
+        const std::vector<float> hf = from_half(h);
+        for (int s = 0; s < S; ++s) {
+            double low[R];
+            for (int r = 0; r < R; ++r) {
+                double v = 0;
+                for (int i = 0; i < F; ++i) v += (double) a2f[((size_t) eid[s] * R + r) * F + i] * hf[(size_t) s * F + i];
+                low[r] = v;
+            }
+            for (int m = 0; m < C; ++m) {
+                double v = 0;
+                for (int r = 0; r < R; ++r) v += (double) b2f[((size_t) eid[s] * C + m) * R + r] * low[r];
+                want2[(size_t) s * C + m] += 0.37 * v;
+            }
+        }
+        expect(half ? "expert LoRA down T=4, F16 tensors" : "expert LoRA down T=4, F32 tensors",
+               host(dhb, (size_t) S * C), want2, 2e-6);
+        // the attention groups' one launch a visit: five jobs, T = 4 rows, the widest rank
+        k::LoraRows jobs;
+        jobs.half = half != 0;
+        std::vector<std::vector<float>> job_a, job_b, job_x, job_out;
+        std::vector<float*> dja, djb, djx, djout;
+        const int widths[5][2] = {{C, 2 * C}, {C, F}, {C, F}, {C, 2 * C}, {2 * C, C}};
+        float* dout[5];
+        for (int j = 0; j < 5; ++j) {
+            const int in = widths[j][0], out = widths[j][1];
+            job_a.push_back(fvec((size_t) R * in));
+            job_b.push_back(fvec((size_t) out * R));
+            job_x.push_back(fvec((size_t) T * in));
+            auto o = fvec((size_t) T * out);
+            auto ah2 = as_half(job_a.back()), bh2 = as_half(job_b.back());
+            dja.push_back(half ? (float*) dev(ah2) : dev(job_a.back()));
+            djb.push_back(half ? (float*) dev(bh2) : dev(job_b.back()));
+            djx.push_back(dev(job_x.back()));
+            dout[j] = dev(o);
+            job_out.push_back(o);
+            if (half) job_a.back() = from_half(ah2), job_b.back() = from_half(bh2);
+            jobs.job[jobs.n++] = {dja.back(), djb.back(), djx.back(), dout[j], 0.5f, in, out, out};
+        }
+        k::lora_rows(jobs, R, T, 0);
+        for (int j = 0; j < 5; ++j) {
+            const int in = widths[j][0], out = widths[j][1];
+            std::vector<double> want3(job_out[j].begin(), job_out[j].end());
+            for (int t = 0; t < T; ++t) {
+                double low[R];
+                for (int r = 0; r < R; ++r) {
+                    double v = 0;
+                    for (int i = 0; i < in; ++i) v += (double) job_a[j][(size_t) r * in + i] * job_x[j][(size_t) t * in + i];
+                    low[r] = v;
+                }
+                for (int m = 0; m < out; ++m) {
+                    double v = 0;
+                    for (int r = 0; r < R; ++r) v += (double) job_b[j][(size_t) m * R + r] * low[r];
+                    want3[(size_t) t * out + m] += 0.5 * v;
+                }
+            }
+            expect(half ? "attention LoRA job T=4, F16 tensors" : "attention LoRA job T=4, F32 tensors",
+                   host(dout[j], (size_t) T * out), want3, 2e-6);
+        }
+        release({(void*) p.a, (void*) p.b, (void*) q.a, (void*) q.b, dbase, dx, dtok, deid, dhb, dh});
+        for (int j = 0; j < 5; ++j) release({(void*) dja[j], (void*) djb[j], djx[j], dout[j]});
+    }
+}
+
 int main(int argc, char** argv) {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
@@ -4739,6 +4872,7 @@ int main(int argc, char** argv) {
     test_attn_decode();
     test_mv_blocks();
     test_experts_grouped();
+    test_lora_deltas();
     test_attn_multi();
     test_argmax();
     test_attn_f16();
