@@ -1,0 +1,62 @@
+# Qwen4 for coding on CUDA
+
+These examples use the experimental Qwen4 text preset, Q4_K_M weights, one slot and a 2,048-token context. Use a CUDA build of llama.cpp that supports Qwen4. The tests below used b12970 (`2d4f84836`). For MTP, download the matching 1.29 GB `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` alongside the 36.0 GB main GGUF. [Weights and MTP head](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF)
+
+## Run on a 12 GB NVIDIA card
+
+From PowerShell at the repository root, with `llama-server.exe` on PATH and both files in `models`:
+
+```powershell
+$env:LLAMA_ARG_BACKEND_SAMPLING = "1"
+$env:LLAMA_ARG_SPEC_TYPE = "draft-mtp"
+$env:LLAMA_ARG_SPEC_DRAFT_MODEL = (Resolve-Path ".\models\mtp-Qwen4-35B-A3B-Q4_K_M.gguf").Path
+$env:LLAMA_ARG_SPEC_DRAFT_N_MAX = "1"
+python .\tintero.py --config docs/qwen4/q4-k-m.json --llama-bin llama-server.exe --model .\models\Qwen4-35B-A3B-Q4_K_M.gguf
+```
+
+The default automatic memory fit uses the free VRAM at startup and places expert weights that do not fit in host memory. Use a local SSD for the GGUF. The large per-layer embedding table is mapped on demand. On a shared desktop, keep the default free-memory margin. For a target-only reference, start the same command in a fresh shell with the MTP variables unset.
+
+To test a larger expert cache on a card with about 11.3 GiB free before launch, add these environment variables to the same PowerShell session and restart the server:
+
+```powershell
+$env:LLAMA_ARG_CPU_MOE = "1"
+$env:LLAMA_ARG_MOE_CACHE_MIB = "7168"
+$env:LLAMA_ARG_MOE_CACHE_CPU_SHARE = "1"
+$env:LLAMA_ARG_SPEC_DRAFT_N_MAX = "2"
+```
+
+This keeps the routed expert weights in host memory, caches hot experts in GPU memory and sends cache misses to the CPU when the cache is full. Compare both configurations on your own CPU and PCIe link. A constrained L4 test left 11,599 MiB free before engine startup. With four 80-token completions, automatic fit gave about 34 tokens/s without MTP and 40 tokens/s with a one-token draft. A 256 MiB explicit cache with a two-token draft fell to 12 tokens/s. With all routed experts in host memory, a 7 GiB cache and a two-token draft reached 37 tokens/s when misses were uploaded and 47 tokens/s when the CPU handled misses. These were separate fresh processes. The benchmark host ran Linux with about 53 GiB of RAM. Results on a physical Windows RTX 4070 with 32 GiB of system RAM remain unverified.
+
+## Run on a dedicated L4
+
+```sh
+LLAMA_ARG_FIT_TARGET=192 \
+LLAMA_ARG_BACKEND_SAMPLING=1 \
+LLAMA_ARG_SPEC_TYPE=draft-mtp \
+LLAMA_ARG_SPEC_DRAFT_MODEL=models/mtp-Qwen4-35B-A3B-Q4_K_M.gguf \
+LLAMA_ARG_SPEC_DRAFT_N_MAX=2 \
+./tintero.sh --config docs/qwen4/q4-k-m.json --llama-bin "$HOME/.llama-app/llama" \
+  --model models/Qwen4-35B-A3B-Q4_K_M.gguf
+```
+
+For a rewrite that retains most of an existing function, try `LLAMA_ARG_SPEC_TYPE=ngram-mod,draft-mtp` with the same draft head and depth. llama.cpp can propose a matching stretch of code already in the prompt before falling back to MTP. Test on a representative edit: new code has fewer long matches. To use only prompt matching, set `LLAMA_ARG_SPEC_TYPE=ngram-mod` in a fresh shell and omit the MTP head.
+
+## Measured coding workloads
+
+On the full L4, the regular launcher sustained 64.8 generated tokens/s without MTP and 92.6 with a two-token Q4 draft on four short prompts (Python, TypeScript, PostgreSQL and Rust, 192 output tokens each, greedy decoding, no reused prefix). One active chat was measured. As the maximum draft increased from two to eight, more proposals were rejected. A smaller draft can win even when it accepts fewer tokens per verification.
+
+For the copy/edit test the prompt included Tintero's HTTP benchmark and requested one keyword rename in one function. Target-only generation took 7.44 seconds. With the default n-gram matcher and two-token MTP, it took 2.18 seconds. Both results passed a comparison of the entire function's Python syntax tree. A fresh implementation with no source to copy has a different acceptance rate.
+
+The greedy target-only and two-token MTP runs each passed eight executable Python exercises and seven of eight SQLite queries. The four free-form continuations did not all match token for token. These are small functional checks.
+
+## Measure your card
+
+Run this from another terminal against the local server. It times generation of Python, TypeScript, SQL and Rust. The server reports decode speed and draft acceptance when it includes those timings in the stream. `request_tok_s` includes the time spent reading the prompt. The benchmark measures speed; it does not grade the generated code.
+
+```sh
+python tools/ik2_http_bench.py --url http://127.0.0.1:8080 --suite code --reasoning-effort off --max-tokens 192 --repeats 3
+```
+
+## Sparse attention
+
+Qwen4 applies its learned sparse attention automatically in 10 of its 40 layers. The GGUF specifies 2,048 selected positions, pooled in groups of four, plus the incomplete tail. Selection only becomes useful once enough history is available. The upstream CUDA backend chooses the attention kernel for the current shapes. On the L4 a trace with 7,229 input tokens captured the lightning indexer, top-k mask and Flash Attention mask-to-sparse-indices kernels. Inkling's sparse decode settings configure a different engine. [Qwen4 graph](https://github.com/ggml-org/llama.cpp/blob/2d4f84836/src/models/qwen4exp.cpp) · [CUDA sparse attention dispatch](https://github.com/ggml-org/llama.cpp/blob/2d4f84836/ggml/src/ggml-cuda/fattn.cu)
