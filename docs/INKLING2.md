@@ -121,9 +121,9 @@ which keeps the experts' original bits) is the bar.
 
 ## 6. Phase 2: the engine, `tintero`
 
-`src/ik2/` runs unsloth's GGUFs in place (UD-Q4_K_XL: NVFP4 experts in layers 0-39; UD-Q3_K_XL: IQ3_XXS / IQ4_XS),
-CUDA on Linux, Ampere on. Built by CMake beside the other engines (`tintero`, and `ik2_kernels_test` with
-`STRATA_BUILD_TESTS`); a 90 in `CMAKE_CUDA_ARCHITECTURES` builds sm_90a for the Hopper attention.
+`src/ik2/` runs GGUFs in place (UD-Q4_K_XL: NVFP4 experts in layers 0-39; UD-Q3_K_XL: IQ3_XXS / IQ4_XS; IQ4_NL on Mini)
+on NVIDIA CUDA (Linux and Windows, Ampere `sm_80` on) and AMD HIP (RDNA 3 and RDNA 3.5). Built by CMake (`tintero`, and
+`ik2_kernels_test` with `TINTERO_BUILD_TESTS`); a 90 in `CMAKE_CUDA_ARCHITECTURES` builds `sm_90a` for the Hopper attention.
 
 **Where the weights sit.** The dense weights (attention, router, head: ~4.7 B) are decoded once to FP16 in VRAM. The
 routed experts stay as the GGUF holds them, all of them in pinned host memory (the files are read and registered
@@ -143,8 +143,8 @@ expert on the CPU when that is sooner than its copy (NVFP4 experts, AVX-512).
 (`IK2_EP_SPLIT`, GPU 1's share), each GPU with its own cache and link; attention and the KV cache stay on GPU 0.
 Without it the layers are split between the GPUs.
 
-**Serving.** `--serve` speaks Maya's engine protocol (`serve/server.py`'s `StrataEngine`: `INFO`, `READY <ctx> stop`,
-`GEN`, `PP`, `T`, `DONE`, `STOP`), keeps the conversation's cache for its next turn, and ends a request at
+**Serving.** `--serve` speaks Tintero's engine protocol (`serve/server.py`'s `StrataEngine`: `INFO`, `READY <ctx> stop`,
+`GEN`, `GENI`, `PP`, `T`, `DONE`, `STOP`), keeps the conversation's cache for its next turn, and ends a request at
 `<|content_model_end_sampling|>` and `<|endoftext|>` (`--eos` to change). The server side:
 
 - `tools/ik2/chat_template.jinja` is thinkingmachines' own template (the GGUF carries the conversion's, which
@@ -153,13 +153,13 @@ Without it the layers are split between the GPUs.
   refuses one) parsed into an object, `None` content as "".
 - The model writes typed segments rather than tags - `<|content_thinking|>`, `<|content_text|>`, a call as
   `<|message_model|>NAME<|content_invoke_tool_json|>{"name": .., "args": {..}}<|end_message|>`.
-  `InklingRewriter` turns them, as they stream, into what `OutputParser` reads (DeepSeek's and MiniMax's path).
-- A required tool call (`tool_choice`) opens in its own form; a picture is refused in plain words (no vision
-  tower yet).
+  `InklingRewriter` turns them, as they stream, into what `OutputParser` reads.
+- A required tool call (`tool_choice`) opens in its own form; images go through `tintero-vision` (`GENI`, see section 8)
+  when configured, or are refused in plain words when no vision encoder is attached.
 - `tools/strata_tokenizer.py` reads the tokenizer under both names unsloth's files give its pre-tokenizer (`gpt-4o`,
   `inkling`): 442 strings against the model's own `tokenizer.json`, all equal, with both files.
 
-To run it (no setup in `tintero.py` yet):
+To run it with a hand-written config (pass the config to `tintero.py` or `serve/server.py`):
 
     python tools/strata_tokenizer.py --gguf Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf --out ik2 \
         --chat-template tools/ik2/chat_template.jinja --check
@@ -200,9 +200,9 @@ as an option); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 co
 
 ## 7. Next
 
-1. Setup in `tintero.py` (download, the RAM / VRAM check, the run config), as Hy4-Flash has.
-2. Several requests at once; the vision tower inside the engine (pictures work through `tintero-vision`: section 8).
-3. A Maya quant of the experts in the shape of DeepSeek XS (section 5), for 160 GB of host memory.
+1. Interactive setup in `tintero.py` (download, RAM / VRAM check, config generation).
+2. In-engine vision tower (images currently work through the external `tintero-vision` binary: section 8; concurrent requests and multi-slot caching are now supported via `IK2_BATCH` and `--cache-slots`).
+3. A compact quant of the experts (section 5) for 160 GB of host memory.
 
 ## 8. Inkling-2-Mini: the looped model, whole on one 24 GB card
 
@@ -288,7 +288,8 @@ tokens; FP16 on the tensor cores 2.2e-5) - but any two FP8 runs part within a fe
 flips codes of a 3-bit mantissa.
 
 **Pictures** go through `tools/vision`'s `tintero-vision` built against a llama.cpp that has the Inkling 2 tower
-(`PROJECTOR_TYPE_INKLING2V`) and unsloth's `mmproj-BF16.gguf`: the server sends the encoder's rows with the request
+(`PROJECTOR_TYPE_INKLING2V`, tag `b12590` or newer; `b12600` for HIP host-staged weights) and `mmproj-BF16.gguf`
+(Unsloth) or `mmproj-F16.gguf` (ggml-org): the server sends the encoder's rows with the request
 (`GENI`), the engine puts them in place of the image tokens (`--image-token`, 200054) without the embedding's norm.
 640 x 448 is 192 tokens and 22 ms.
 
@@ -318,16 +319,17 @@ To run it (one GPU): [INKLING2-MINI.md](INKLING2-MINI.md) is the step by step gu
         --chat-template tools/ik2/chat_template.jinja --check
     python serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini.json
 
-The default config keeps every expert in VRAM with a context of 344,064 and the image encoder on the CPU. The
-1,048,576-token profile of the sections below needs `IK2_KV_MANAGED=1`, `IK2_TIER=1`, `IK2_STAGE_COLD=1` and
-`IK2_HEADROOM_MIB=384` in the config's `env`.
+The default config (`docs/inkling2-mini/ik2-mini.json`) keeps every expert in VRAM with a context of 262,144, the MTP
+drafter (`models/mtp.safetensors`) and the image encoder on the CPU; `docs/inkling2-mini/ik2-mini-long.json` raises the
+context to 344,064 without a drafter. The 1,048,576-token profile of the sections below needs `IK2_KV_MANAGED=1`,
+`IK2_TIER=1`, `IK2_STAGE_COLD=1` and `IK2_HEADROOM_MIB=384` in the config's `env`.
 
 Thinking off (`reasoning_effort` `none`, `enable_thinking` false) has the prompt open the answer's text segment:
 the model has no switch for its thinking, only the effort level, and at the lowest it still thinks a little.
 
-Not done: two GPUs with a loop (the engine refuses them), the loop in the layer-major prompt passes (`IK2_SUP`: off
-for a looped model), a second card for the KV cache (a million tokens is 16 GiB of it), the drafter's own launches
-as a graph (2-3 ms a step now).
+Not done: the loop in the layer-major prompt passes (`IK2_SUP`: off for a looped model) and a second card dedicated to
+the KV cache (a million tokens is 16 GiB of FP8 KV). Drafter launches are now graphed on CUDA and HIP
+(`IK2_DRAFT_GRAPH=1` by default).
 
 
 ### Native context on one 24 GiB Ampere GPU

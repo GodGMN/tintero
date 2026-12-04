@@ -1,9 +1,9 @@
 # Responses API
 
-Maya accepts `POST /v1/responses`, with JSON or SSE output, using the same model,
+Tintero accepts `POST /v1/responses`, with JSON or SSE output, using the same model,
 authentication, CORS policy, context limit, and generation engine as Chat Completions.
-This includes GLM models served by `maya` and DeepSeek-V4.1 models served by
-`maya-ds4`, with their configured chat templates, tool syntax and vision paths.
+This covers models served by `tintero` (and `--engine mock` for testing), with their
+configured chat templates, tool syntax and vision paths.
 
 ```sh
 curl http://127.0.0.1:8085/v1/responses \
@@ -28,8 +28,9 @@ print(response.output_text)
 - String `input`, or a full history containing user, assistant, system and developer
   messages. `instructions` supplies system instructions for this request.
 - `input_text`, `output_text` in history, and `input_image` with an `image_url`
-  (including data URLs). Images use the configured vision encoder; only the `auto`
-  detail mode is supported. Function results may contain text and image parts.
+  (including data URLs). Images use the configured vision encoder (`tintero-vision`);
+  any `detail` value (`auto`, `low`, `high`, etc.) is accepted and treated as `auto`.
+  Function results may contain text and image parts.
 - Function tools with `name`, `description`, `parameters`, and optional `strict`.
   `tool_choice` accepts `auto`, `none`, `required`, or `{"type":"function","name":"..."}`.
   Calls to undeclared or disallowed functions fail the response. Required/named
@@ -39,7 +40,7 @@ print(response.output_text)
   sees each function as `namespace::name`; a call comes back as a `function_call`
   with its own `name` plus `namespace`, and history calls are sent back the same
   way. `tool_choice` may name one with `{"type":"function","name":"...","namespace":"..."}`.
-- Built-in tools Maya cannot run (`web_search`, `local_shell`, `file_search`, ...) are
+- Built-in tools Tintero cannot run (`web_search`, `local_shell`, `file_search`, ...) are
   left out of the prompt instead of failing the request; they stay in the echoed
   `tools`, and the model cannot call them.
 - Truncated function calls have `status:"incomplete"` and do not emit a completed
@@ -49,10 +50,11 @@ print(response.output_text)
 - `function_call` output and `function_call_output` history, matched by `call_id`.
   A group of function results can arrive in a different order from its calls.
   All calls need their results in the input before generation can continue.
-- `reasoning.effort`, `temperature`, `top_p`, `max_output_tokens`, and `metadata`.
-  Reasoning is returned as a `reasoning` item with `reasoning_text` content, and
-  can be replayed in history. It is plain model reasoning, not a generated summary;
-  `reasoning.summary` (`auto`, `concise`, `detailed`) is accepted and changes nothing.
+- `reasoning.effort`, `thinking_budget`, `enable_thinking`, `ablate`, `temperature`,
+  `top_p`, `max_output_tokens`, and `metadata`. Reasoning is returned as a `reasoning`
+  item with `reasoning_text` content, and can be replayed in history. It is plain model
+  reasoning, not a generated summary; `reasoning.summary` (`auto`, `concise`, `detailed`)
+  is accepted and changes nothing.
 - SSE response/item/content lifecycles, text and function-argument deltas, and final
   usage. Hitting the output limit yields `response.incomplete` with
   `incomplete_details.reason="max_output_tokens"`; an engine failure yields
@@ -68,13 +70,11 @@ print(response.output_text)
 - `include:["reasoning.encrypted_content"]` (Codex CLI with `store:false`): reasoning
   items also carry `encrypted_content`, an opaque blob of the same reasoning
   (encoded, not encrypted). A history reasoning item is read from its text when it
-  has one, else from Maya's blob; another server's blob cannot be read, so that item
+  has one, else from Tintero's blob; another server's blob cannot be read, so that item
   is left out of the prompt (the rest of the turn is kept).
 - `include:["message.output_text.logprobs"]` and `top_logprobs` (0-20; either one
-  asks) return token log-probabilities in the message's `output_text` part and its
-  `response.output_text.delta` / `.done` events, on the DeepSeek engine only (another
-  engine refuses the request with a 400). See docs/SETTINGS.md, "Token
-  log-probabilities".
+  asks) require an engine that advertises log-probability support (such as `--engine mock`).
+  The native `tintero` engine rejects them with HTTP 400.
 
 ## Conversation State
 
@@ -121,7 +121,7 @@ live record and event history as described below.
 
 ### Retention and Isolation
 
-- Storage is **in memory**, per running Maya service; it does not survive a restart.
+- Storage is **in memory**, per running Tintero service; it does not survive a restart.
 - At most **128 cached responses** and **64 MiB of serialized unique item blocks,
   response metadata and item references** are kept by default. Python object
   overhead, request-owned expanded histories and background records are separate.
@@ -171,15 +171,15 @@ response = client.responses.create(
 
 Schemas use Draft 2020-12 validation from `jsonschema`. The supported subset includes
 objects/properties/required/additionalProperties, arrays/items, enum/const,
-`anyOf`, `oneOf`, `allOf`, basic and nullable types, numeric bounds/multipleOf,
-string and array length, `pattern`, and `format`. Format checks use the formats
-available in the installed `jsonschema` checker. Unrecognized formats are annotations.
-The root must be an object. Strict object schemas must set
+`anyOf`, `oneOf`, `allOf`, `$defs`, `definitions`, `$ref`, basic and nullable types,
+numeric bounds/multipleOf, string and array length, `pattern`, and `format`. Format
+checks use the formats available in the installed `jsonschema` checker. Unrecognized
+formats are annotations. The root must be an object. Strict object schemas must set
 `additionalProperties:false` and require every property; optional values can be
-represented with a nullable type. References must resolve to schemas under local
-`#/$defs/…` or `#/definitions/…` JSON pointers. Recursive references, conditionals,
-and unknown keywords are rejected before generation. Schemas are limited to 64 KiB,
-512 nodes, and 24 levels of nesting, including through references.
+represented with a nullable type. `$ref` pointers must resolve to schemas under local
+`#/$defs/…` or `#/definitions/…`. Recursive references, conditionals, and unknown
+keywords are rejected before generation. Schemas are limited to 64 KiB, 512 nodes,
+and 24 levels of nesting, including through references.
 
 This is **validate-before-publish**, not token-level constrained decoding. JSON
 instructions are added to the model prompt. When structured output or a strict
@@ -233,8 +233,8 @@ tasks cannot be deleted (409); cancel them first. Cancelled/failed responses can
 be used as previous_response_id. Running tasks cannot yet be continued (409).
 
 Background records are independent of cache LRU: by default at most 16 records,
-two workers, four active tasks per key, 1800-second admission-to-finish deadline,
-2 MiB input snapshots per task and 900 seconds of completed-record retention.
+two workers, four active tasks per key, a 30-minute (1,800-second) admission-to-finish
+deadline, 2 MiB input snapshots per task and 900 seconds of completed-record retention.
 Completed records can be evicted early to admit new tasks; active ones cannot.
 Their snapshots remain retrievable and can supply continuation history during
 retention even if the ordinary response cache evicts its copy. This is additional
@@ -258,7 +258,7 @@ error rather than claiming successful cancellation.
 ## Settings and Metrics
 
 All values are integer server settings, read at Service creation. Put them in the
-config's `env` block, or export them before starting Maya. Names below have the
+config's `env` block, or export them before starting Tintero. Names below have the
 prefix **`TINTERO_GLM_RESPONSES_`**. Existing `MAYA_GLM_RESPONSES_` names still
 work. Owner cache quotas default to 0 (disabled); all
 other values must be positive. Byte values count serialized data, not process RSS.
@@ -304,5 +304,5 @@ Unsupported parameters and item types return HTTP 400 before generation. In part
 - token-level constrained decoding, unsupported JSON Schema keywords, automatic
   input truncation, and non-default service tiers.
 
-Use `/v1/chat/completions` for Maya-specific extensions such as `return_progress`
+Use `/v1/chat/completions` for Tintero-specific extensions such as `return_progress`
 and `strata_mcp`. The `/v1/status` dialect list advertises the Responses endpoint.

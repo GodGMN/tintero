@@ -131,7 +131,7 @@ curl -fsS "$BASE/health"
 ```
 
 ```json
-{"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.2.0",
+{"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.3.0",
  "api_key": true, "images": false, "videos": false, "unloaded": false, "mcp_tools": false,
  "defaults": {}, "history_thinking": true, "ablate": {"available": false, "default": false}}
 ```
@@ -178,10 +178,21 @@ curl -fsSN "$BASE/v1/chat/completions" \
 
 Settings worth knowing (the model-specific ones are in [SETTINGS.md](SETTINGS.md)):
 
+- Sampling: `temperature`, `top_p`, `top_k` (0 to 1,000; 0 disables the cut), `min_p` (0 to 1),
+  `seed`, `repetition_penalty` (or llama.cpp's `repeat_penalty`, > 0), `frequency_penalty`,
+  `presence_penalty`, and `penalty_last_n` (or `repeat_last_n`: `-1` for the full context, `0` to
+  disable penalties, or a positive token count). On the native `tintero` engine, `logprobs`,
+  `top_logprobs`, `logit_bias`, `ignore_eos`, `think_*` / `_think_*`, and legacy GLM/DeepSeek
+  tuning parameters (`cvec`, `strata_tune`, `experimental_speed_projection`, `pcie_frac`, `spec`,
+  `spec_min_p`, `spec_cum`, `spec_n_min`, `suffix_draft`, `lookup_trust`, `cpu_threads`,
+  `read_chunks`, `miss_skip_w`, `miss_skip_from`, `_restore`) are rejected with HTTP 400.
 - `reasoning_effort`: `none` (also `off` and `minimal`) turns thinking off, `low`, `medium`,
   `high`, `xhigh` and `max` pick a level, and `auto` uses the model's default. Any other word is a
   400 that lists the accepted ones. Without the field the preset's default applies.
 - `thinking_budget`: a per-request cap on thinking tokens (0 removes the cap).
+- `loop_guard`: boolean override for the repetition guard on this request.
+- `ablate`: boolean checked against the engine's startup ablation state (enabling or disabling
+  ablation requires starting the engine with or without `IK2_ABLATE*` / `IK2_ABLATE_MODE`).
 - `max_tokens` / `max_completion_tokens`: unset, 0 or -1 means "whatever the context has left".
 - `tools` and `tool_choice`, and image parts when the preset has vision (`"images": true` in
   `/health`).

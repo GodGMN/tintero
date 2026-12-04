@@ -8,7 +8,7 @@ For benchmark results and the commands used to collect them, see the [measuremen
 
 The HIP executable is built for Wave32 AMD targets. CMake accepts `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1150` and `gfx1151`, and rejects other architectures. The 24 GiB full-context profile was measured on an RX 7900 XTX (`gfx1100`). The 20 GiB RX 7900 XT and 16 GiB RX 7900 GRE share that target but do not fit the measured 23.64 GiB image at 393,216 positions; a smaller context or cache profile needs its own fit and correctness checks. The RX 7800 XT is `gfx1101` and needs an explicit build for that target.
 
-Both the HIP and CUDA builds read the same GGUF text weights. The FP8 profile stores attention keys and values from previously read tokens in E4M3. The FP4 profiles use block-scaled E2M1 for the global cache and E4M3 for sliding-window attention. On `gfx1100`, Maya unpacks E4M3 in software for attention because the card has no native FP8 math. A separate image encoder reads `mmproj-F16.gguf` with either backend. Changed KV precision can change numerical results even when the text weights are identical.
+Both the HIP and CUDA builds read the same GGUF text weights. The FP8 profile stores attention keys and values from previously read tokens in E4M3. The FP4 profiles use block-scaled E2M1 for the global cache and E4M3 for sliding-window attention (or E2M1 for both with `IK2_KV=fp4` on HIP). On `gfx1100`, Tintero unpacks E4M3 in software for attention because the card has no native FP8 math. A separate image encoder (`tintero-vision`) reads `mmproj-F16.gguf` (ggml-org) or `mmproj-BF16.gguf` (Unsloth) with either backend. Changed KV precision can change numerical results even when the text weights are identical.
 
 ## Build the HIP engine
 
@@ -19,25 +19,25 @@ git clone https://github.com/GodGMN/tintero
 cd tintero
 export ROCM="${ROCM:-/opt/rocm}"
 cmake -S . -B build-ik2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_BUILD_TESTS=OFF \
+  -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=OFF \
   -DCMAKE_PREFIX_PATH="$ROCM" \
   -DCMAKE_HIP_COMPILER="$ROCM/llvm/bin/clang++" \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100
 cmake --build build-ik2 --target tintero -j"$(nproc)"
 ```
 
-The server executable is `build-ik2/tintero`. To build the numerical tests as well, configure with `-DSTRATA_BUILD_TESTS=ON` and add the test targets:
+The server executable is `build-ik2/tintero`. To build the numerical tests as well, configure with `-DTINTERO_BUILD_TESTS=ON` and add the test targets:
 
 ```sh
 cmake -S . -B build-ik2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_BUILD_TESTS=ON \
+  -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=ON \
   -DCMAKE_PREFIX_PATH="$ROCM" \
   -DCMAKE_HIP_COMPILER="$ROCM/llvm/bin/clang++" \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100
 cmake --build build-ik2 --target tintero ik2_kernels_test ik2_host_ref_test ik2_served_policy_test ik2_dflash2_test -j"$(nproc)"
 ```
 
-`CMAKE_HIP_ARCHITECTURES` takes a semicolon-separated list. A build for an RX 7900 XTX and a Strix Halo machine in one executable uses `-DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1151"`. Select exactly one GPU backend per build directory: `STRATA_ENABLE_HIP=ON` and `STRATA_ENABLE_CUDA=ON` together fail at configure time.
+`CMAKE_HIP_ARCHITECTURES` takes a semicolon-separated list. A build for an RX 7900 XTX and a Strix Halo machine in one executable uses `-DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1151"`. Select exactly one GPU backend per build directory: `TINTERO_ENABLE_HIP=ON` and `TINTERO_ENABLE_CUDA=ON` together fail at configure time.
 
 The container build compiles both tested HIP targets and does not need the host's ROCm installation:
 
@@ -122,7 +122,7 @@ The tokenizer is written to `ik2/tokenizer`. The preset in `docs/inkling2-mini/i
 Run the server from the repository root so the preset's relative paths resolve:
 
 ```sh
-python3 serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini-gfx1100.json \
+python3 serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini-gfx1100.json \
   --host 127.0.0.1 --port 18085
 ```
 
@@ -155,7 +155,7 @@ args[args.index("--max-context") + 1] = "393216"
 config["env"]["IK2_CACHE_SLOTS"] = "2"
 Path("ik2-two-slots.json").write_text(json.dumps(config, indent=2) + "\n")
 PY
-python3 serve/server.py --engine maya --config ik2-two-slots.json --host 127.0.0.1 --port 18085
+python3 serve/server.py --engine tintero --config ik2-two-slots.json --host 127.0.0.1 --port 18085
 ```
 
 That gives two 196,608-token conversations. Three or four slots divide the same 393,216 positions evenly. Changing the slot count or the cache profile discards the previous resident caches; check `cache_slots`, `max_context` and `images` on `/health` after a reload.
@@ -167,11 +167,11 @@ The packaged gfx1100 image also ships two FP4 profiles that set the slot count, 
 | `ik2-mini-gfx1100-fp4-2.json` | 2 | 360,448 | 720,896 | 3,291.7 MiB |
 | `ik2-mini-gfx1100-fp4-4.json` | 4 | 176,128 | 704,512 | 1,671.7 MiB |
 
-In the packaged image, select one with `MAYA_IK2_PRESET`. To build an equivalent source preset, set `env.IK2_KV` to `fp4-global`, set `--max-context` to the aggregate positions, and add `--cache-slots N`. The measured capacities and their trade-offs are in the [named-profile measurements](#named-fp4-profile-measurements).
+In the packaged image, select one with `TINTERO_IK2_PRESET` (the older `MAYA_IK2_PRESET` name also works). To build an equivalent source preset, set `env.IK2_KV` to `fp4-global`, set `--max-context` to the aggregate positions, and add `--cache-slots N`. The measured capacities and their trade-offs are in the [named-profile measurements](#named-fp4-profile-measurements).
 
 ### Concurrent decode for short chat requests
 
-Set `IK2_BATCH` to the maximum number of active requests, from 2 to 32, and use the gfx1100 Maya server. The native `--max-context` is the total across those slots. For 32 conversations of 4,096 tokens each, use `--max-context 131072`. A 256-token prefill chunk keeps the sliding-window allocation small.
+Set `IK2_BATCH` to the maximum number of active requests, from 2 to 32, and use the gfx1100 Tintero server. The native `--max-context` is the total across those slots. For 32 conversations of 4,096 tokens each, use `--max-context 131072`. A 256-token prefill chunk keeps the sliding-window allocation small.
 
 ```sh
 python3 - <<'PY'
@@ -185,39 +185,39 @@ args[args.index("--chunk") + 1] = "256"
 config["env"]["IK2_BATCH"] = "32"
 Path("ik2-batch.json").write_text(json.dumps(config, indent=2) + "\n")
 PY
-python3 serve/server.py --engine maya --config ik2-batch.json --host 127.0.0.1 --port 8088
+python3 serve/server.py --engine tintero --config ik2-batch.json --host 127.0.0.1 --port 8088
 ```
 
 The engine advertises `READY 4096 stop multi=32`. The HTTP server queues excess requests. Between decode steps the engine reads at most one prefill chunk, then predicts one token for every ready request. Each sequence keeps its own sampler, position, KV and convolution histories for all 48 visits. Completed and cancelled requests release their slot. Follow-up turns read their full prompt. Leave `IK2_BATCH` unset or set it to 1 for the single-request decoder with prefix reuse.
 
-Concurrent decode requires a single HIP GPU with resident experts and planar Q8 attention projections and output head. Speculative decoding with a drafter uses the single-request server. For the concurrent path, leave `IK2_CACHE_SLOTS` unset or use the same count as `IK2_BATCH`. Increasing the slot count reserves a sliding ring for each slot as well as its global KV. The measured throughput and correctness checks are in the [concurrent decode measurements](#concurrent-decode-measurements).
+Concurrent decode requires a single GPU with resident experts and planar Q8 attention projections and output head. Batched speculative decoding with `--draft` supports up to eight concurrent slots (`IK2_BATCH=2..8`, default `IK2_DRAFT_WIDTH=7`). For the concurrent path, leave `IK2_CACHE_SLOTS` unset or use the same count as `IK2_BATCH`. Increasing the slot count reserves a sliding ring for each slot as well as its global KV. The measured throughput and correctness checks are in the [concurrent decode measurements](#concurrent-decode-measurements).
 
 ## Image encoder
 
-Images go through `maya-vision`, a small program built on llama.cpp's `mtmd` library. The encoder can run on the CPU or on the GPU. Upstream llama.cpp has the Inkling 2 image tower since tag `b12590`.
+Images go through `tintero-vision`, a small program built on llama.cpp's `mtmd` library. The encoder can run on the CPU or on the GPU. Upstream llama.cpp added the Inkling 2 image tower in tag `b12590`; use `b12600` when building with `-DSTRATA_VISION_HOST_WEIGHTS=ON`.
 
 ```sh
-git clone --depth 1 -b b12590 https://github.com/ggml-org/llama.cpp third_party/llama.cpp-b12590
+git clone --depth 1 -b b12600 https://github.com/ggml-org/llama.cpp third_party/llama.cpp-b12600
 cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DLLAMA_DIR=third_party/llama.cpp-b12590
-cmake --build build-vision --target maya-vision -j"$(nproc)"
+  -DLLAMA_DIR=third_party/llama.cpp-b12600
+cmake --build build-vision --target tintero-vision -j"$(nproc)"
 ```
 
-The binary is `build-vision/bin/maya-vision`. For the HIP encoder, add the HIP options:
+The binary is `build-vision/bin/tintero-vision`. For the HIP encoder, add the HIP options:
 
 ```sh
 cmake -S tools/vision -B build-vision-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DLLAMA_DIR=third_party/llama.cpp-b12590 \
+  -DLLAMA_DIR=third_party/llama.cpp-b12600 \
   -DSTRATA_VISION_HIP=ON -DSTRATA_VISION_HIP_TARGETS=gfx1100 \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGGML_HIP_NO_VMM=ON
-cmake --build build-vision-hip --target maya-vision -j"$(nproc)"
+cmake --build build-vision-hip --target tintero-vision -j"$(nproc)"
 ```
 
 To serve images, add a `vision` block to the preset and point `exe` at the encoder:
 
 ```json
 "vision": {
-  "exe": "build-vision-hip/bin/maya-vision",
+  "exe": "build-vision-hip/bin/tintero-vision",
   "model": "models/Inkling-2-Mini-IQ4_NL.gguf",
   "mmproj": "models/mmproj-F16.gguf",
   "gpu": true,
@@ -225,23 +225,23 @@ To serve images, add a `vision` block to the preset and point `exe` at the encod
 }
 ```
 
-Download `mmproj-F16.gguf` from the same GGUF repository. On a 24 GiB card the tested resident-HIP configuration uses 256-token prefill chunks; with 1,024-token chunks every expert no longer stays resident at the full context. The CPU encoder keeps the 1,024-token chunk and leaves the GPU to the language model. Vision measurements and encoder comparisons are in the [image encoder history](#image-encoder-on-the-ryzen-5-3600).
+Download `mmproj-F16.gguf` from `ggml-org/Inkling-2-Mini-GGUF` (or `mmproj-BF16.gguf` if using `unsloth/Inkling-2-Mini-GGUF`). On a 24 GiB card the tested resident-HIP configuration uses 256-token prefill chunks; with 1,024-token chunks every expert no longer stays resident at the full context. Add `-DSTRATA_VISION_HOST_WEIGHTS=ON` with llama.cpp `b12600` to stage encoder weights from host RAM and keep 1,024-token chunks. The CPU encoder also keeps the 1,024-token chunk and leaves the GPU to the language model. Vision measurements and encoder comparisons are in the [image encoder history](#image-encoder-on-the-ryzen-5-3600).
 
-## CUDA and HIP differences in the initial scalar port
+## CUDA and HIP differences
 
-| Area | Phase 1 implementation |
+| Area | Current HIP implementation vs CUDA |
 | --- | --- |
-| Wave size | The lane index, reductions, and broadcasts assume 32 lanes. The initial port restricted the target to gfx1100; CMake now also accepts the other Wave32 targets listed above. Strata's HIP intrinsics header supplies CUDA-compatible byte selection and warp operations. |
-| Decode and expert MMA | `mma.sync.m16n8k16`, packed-half PTX and Hopper `wgmma` use NVIDIA-specific register layouts. HIP omits those kernels and dispatches the existing scalar products. The CUDA switches keep their original behavior on NVIDIA. |
-| Prefill | The CUDA flash kernel uses `ldmatrix` and pipelined `cp.async`. Its dynamic shared-memory request is 88,064 bytes, above the 65,536-byte gfx1100 workgroup limit. HIP uses the existing tiled logits, softmax and strided batched GEMM path. With FP8 KV it unpacks cache chunks to FP16. This requires more scratch than CUDA flash. |
-| Cache and weights | gfx1100 has no native FP8 or FP4 math. KV uses the software E4M3FN conversion, including subnormals. NVFP4 uses E2M1 nibbles and unsigned block scales. Device compilation selects device-resident IQ lookup tables. |
-| Graphs | Global stream capture maps to HIP global capture. Instantiate and replay use the existing hipGraph wrappers. `IK2_GRAPH=0` runs individual launches for comparison. Replay and captured host/device copies need a card test. |
-| Memory | The compatibility header maps managed allocation, advice, prefetch and the CPU device ID to HIP. Managed KV remains opt-in and checks the device's concurrent managed access attribute. Ordinary resident decode uses device allocations. |
-| Speculative block verification | Block attention and its dense Q8 tile require CUDA MMA. HIP disables the block path. Serving rejects a drafter because the server verifies its proposals with that path. Explicit nonzero requests for `IK2_BLOCK`, `IK2_Q8_TILE`, `IK2_GROUP_MMA`, `IK2_EXPERT_MMA`, `IK2_ATTN_MMA`, `IK2_FLASH` or `IK2_WGMMA` fail at startup. |
+| Wave size and targets | The lane index, reductions, and broadcasts assume 32 lanes. CMake accepts `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1150` and `gfx1151`. Strata's HIP compatibility header supplies CUDA-compatible byte selection and warp operations. HIP requires one GPU (`--gpus 1`). |
+| Decode attention and experts | `IK2_ATTN_MMA` defaults to `0` on HIP (vs `1` on CUDA) and accepts `0`, `1`, `2`, or `3` (`3` enables depth-bucketed RDNA3 WMMA global decode and is set in the gfx1100 presets). `IK2_EXPERT_MMA` defaults to `0` on HIP (vs `1` on CUDA) because the scalar path is faster for single-token NVFP4 on RDNA 3. `IK2_Q8_TILE=1` works on both backends. |
+| Prefill | `IK2_FLASH` defaults to `0` on HIP (hipBLAS tiled attention) and `1` on CUDA; setting `IK2_FLASH=1` on HIP selects RDNA3 WMMA flash prefill (enabled in the gfx1100 presets alongside `IK2_PREFILL_WMMA=1` and `IK2_DENSE_WMMA=1`). Hopper `IK2_WGMMA` and CUDA `IK2_GROUP_MMA` are CUDA-only and fail at startup on HIP. |
+| KV cache and paging | Both backends support `f16` (`fp16`), `fp8` (`e4m3`), `fp8-global` and `fp4-global`. HIP additionally supports `IK2_KV=fp4` (E2M1 for both global and sliding layers; rejected on CUDA), `IK2_PAGED_KV=1` (16-token global pages; rejected on CUDA) and on-demand 32,768-token global KV slabs (`IK2_KV_SLABS=1` by default on HIP). |
+| Speculative decoding | HIP supports both MTP and DFlash2 drafters (`--draft`) with graphed block verification (`IK2_BLOCK=1` by default; `IK2_DRAFT_WIDTH` defaults to `8` single-stream on HIP vs `5` on CUDA, and `7` when batched up to 8 slots). Serving with `--draft` requires all experts resident, planar Q8 projections and output head, and `IK2_BLOCK != 0`. |
+| Streaming and batching | `IK2_GPU_SERVED=1` is CUDA-only and fails at startup on HIP. `IK2_BATCH_GROUP_MOE`, `IK2_BLACKWELL_NVFP4` and `IK2_FAST_LOAD` are CUDA-only. Both backends support `IK2_BATCH=2..32`, `--cache-slots`, `IK2_SLOT_PARK_MIB`, `IK2_SPARSE_DECODE=1` (with `IK2_ATTN_MMA=3`) and runtime abliteration (`IK2_ABLATE*`). |
+| Graphs and memory | Global stream capture maps to HIP global capture (`IK2_GRAPH=0` runs eager launches). `IK2_KV_MANAGED=1` checks concurrent managed access on both backends. Windows HIP clamps VRAM budgets with DXGI by default (`IK2_DXGI_CLAMP=1`). |
 
 ## Measurement history
 
-The sections below are the measurement record for the HIP port. They keep the dates, commit hashes, image digests, file hashes, benchmark commands, test-machine paths and hardware notes reported during development. Some commands use paths such as `/work`, `/weight.gguf` and `~/ai/...`, and some use the historical binary name `maya-ik2`; current source builds produce `build-ik2/tintero`. Use the portable guide above for a new deployment. No figure below was re-measured for this document.
+The sections below are the measurement record for the HIP port. They keep the dates, commit hashes, image digests, file hashes, benchmark commands, test-machine paths and hardware notes reported during development. Some commands use paths such as `/work`, `/weight.gguf` and `~/ai/...`, and some use the historical binary names `maya-ik2` and `maya-vision`; current source builds produce `build-ik2/tintero` and `tintero-vision`. Use the portable guide above for a new deployment. No figure below was re-measured for this document.
 
 ### Build and host verification record
 
@@ -1861,30 +1861,7 @@ IK2_EXPERT_MMA=1 ./ik2-nv-bench
 
 Prometheus kept four waves for global prefill. Using eight after 8,192 cached positions reduced the time of an isolated deep attention kernel but increased full-model prefill at both 32K and 64K. Double buffering the input and weight tiles in LDS also increased full-model prefill time at 2K, 8K and 32K. Fully unrolling the 2,304-input Q8 projections changed median decode by less than 0.5 tok/s at both 512 and 8K. The preset keeps the existing unroll.
 
-The resident loader also tried copying each mapped tensor in file order across experts. Both orders produced byte-identical held-out decode logits. Their relative startup times changed across runs with different file-cache contents, so the loader keeps its existing order.
-
-These commands use the retained experiment binaries in the Prometheus build directory. Export the Radeon preset first, then set the listed overrides to reproduce the comparison.
-
-```sh
-for waves in 4 auto; do
-    IK2_FLASH_WAVES=$waves IK2_PREFILL_DENSE=1 python3 tools/ik2_bench.py --engine ./flash-depth \
-        --model /weight.gguf --tokens profile-pp-ids --depths 32768,65536 --gen 3 --ctx 393216 --repeats 3 --chunk 1024
-done
-for pipeline in 0 1; do
-    IK2_PREFILL_PIPELINED=$pipeline IK2_WMMA_K=32 IK2_PREFILL_TILE=64 IK2_PREFILL_DENSE=1 \
-        python3 tools/ik2_bench.py --engine ./pipeline --model /weight.gguf --tokens profile-pp-ids \
-        --depths 2048,8192,32768 --gen 3 --repeats 3 --chunk 2048
-done
-for unroll in 4 18; do
-    IK2_PROJ_UNROLL=$unroll python3 tools/ik2_bench.py --engine ./proj-width --model /weight.gguf \
-        --tokens water.force --depths 512,8192 --gen 257 --repeats 3 --chunk 2048
-done
-for order in 1 0; do
-    IK2_ORDERED_LOAD=$order IK2_FORCE=heldout-teacher.force IK2_LOGITS_OUT="order-$order.f32" ./ordered \
-        --model /weight.gguf --ctx 1024 --chunk 128 --tokens @heldout-teacher.prompt --gen 33
-done
-cmp order-0.f32 order-1.f32
-```
+The resident loader also tried copying each mapped tensor in file order across experts. Both orders produced byte-identical held-out decode logits. Their relative startup times changed across runs with different file-cache contents, so the loader keeps its existing order. None of these negative experiments were merged into `src/ik2/`.
 
 #### Global attention at 392,957 keys
 

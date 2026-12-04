@@ -44,22 +44,23 @@ that setting, including when the two sources use different spellings.
 The standalone gfx1100 package accepts `TINTERO_IK2_PRESET` in its shell
 launcher or Compose `.env`. Its older `MAYA_IK2_PRESET` name also works.
 
-CMake accepts `-DTINTERO_ENABLE_HIP=ON`, `-DTINTERO_ENABLE_CUDA=ON` and
-`-DTINTERO_BUILD_TESTS=ON`. Both GPU backends default to off and the test option
-defaults to `BUILD_TESTING`. The `MAYA_*` and `STRATA_*` equivalents still work.
-`IK2_*` names in the [Inkling engine settings](#inkling-2-small) keep their names.
+CMake accepts `-DTINTERO_ENABLE_HIP=ON`, `-DTINTERO_ENABLE_CUDA=ON`,
+`-DTINTERO_ENABLE_METAL=ON` and `-DTINTERO_BUILD_TESTS=ON`. All three GPU
+backends default to `OFF`, and `TINTERO_BUILD_TESTS` defaults to `ON` (honoring
+`MAYA_BUILD_TESTS`, `STRATA_BUILD_TESTS` or `BUILD_TESTING` if set). Select one
+GPU backend per build directory. The `MAYA_*` and `STRATA_*` equivalents still
+work. `IK2_*` names in the [Inkling engine settings](#inkling-2-small) keep
+their names.
 
-The `MAYA_MOCK_*`, `MAYA_TEST_*`, `MAYA_DEBUG`, `MAYA_TURN_TRACE` and
-`MAYA_PULL_COMMAND` variables are test or developer controls.
-`MAYA_RESTART_ON_UPDATE` is the installer's supervision signal.
-Legacy model tuning and packing variables, including `MAYA_DS4_*`,
-`MAYA_GLM_*` outside the Responses limits, and `MAYA_PACK_*`, keep their
-existing spellings where the legacy code still reads them. `MAYA_PAR_MAX`
-caps the legacy `--parallel` flag. Inkling uses `--cache-slots`.
-`MAYA_VIDEO_MAX_FRAMES` belongs to the legacy external vision path.
-Removed native engine settings in the changelog have no Tintero alias.
-`MAYA_VERSION` is read from the `VERSION` file, and `MAYA_TOKENIZER` occurs
-only in tests.
+The `MAYA_MOCK_*`, `MAYA_TEST_*`, `MAYA_DEBUG` and `MAYA_TURN_TRACE` variables
+are test or developer controls. `MAYA_RESTART_ON_UPDATE` is the installer's
+supervision signal. Legacy server variables that `serve/` still reads keep their
+existing spellings: `MAYA_DS4_KEEP_THINKING`, `MAYA_DS4_RESTORE_POINTS`,
+`MAYA_DS4_RESTORE_TAIL`, `MAYA_GLM_THINK_RESERVE`, `MAYA_PAR_MAX` (caps the
+legacy `--parallel` flag; Inkling uses `--cache-slots`), and
+`MAYA_VIDEO_MAX_FRAMES` (legacy external vision path). Removed native engine
+settings in the changelog have no Tintero alias. `MAYA_VERSION` is read from the
+`VERSION` file, and `MAYA_TOKENIZER` occurs only in tests.
 
 ## When the engine stops an answer
 
@@ -80,9 +81,9 @@ would be read as a normal end by some clients; the error forms above are the one
 Anthropic SDKs raise an error on them). A request that is not streamed gets 422, not a 5xx: the SDKs send a 5xx,
 408, 409 or 429 again by themselves, which would run the same long answer once more without the client seeing the
 error. Its error carries what the answer had written before it: `partial_text` and `partial_reasoning` when it was still thinking, less the last few tokens the loop guard still held
-back. The message says how many tokens the answer had and why it stopped: after a GPU's fault on DeepSeek, the call
-that failed and the position in the context (what the engine prints on the console as it ends); otherwise that the
-reason is in the engine's log. After a GPU's fault the engine ends, and the next request starts a fresh one.
+back. The message says how many tokens the answer had and points to the engine's
+log for the cause. After a GPU fault the engine exits, and the next request
+starts a fresh one.
 
 ## The thinking level and the thinking budget
 
@@ -105,9 +106,7 @@ An invalid `reasoning_effort` in the preset stops startup before the model loads
 ## The loop guard
 
 A quantized model, greedy above all, can fall into a loop: the same sentence, number sequence or block of code again
-and again until `max_tokens`. The server watches every answer for one, in the thinking and in the answer, on every
-model (GLM, DeepSeek, MiniMax) - beside the GLM engine's own check for short patterns (`MAYA_GLM_LOOP_THINK`,
-`MAYA_GLM_LOOP_ANSWER`).
+and again until `max_tokens`. The server watches every answer for one, in both the thinking and answer channels.
 
 - **What counts as a loop:** the end of what was written is one block of 8-2048 tokens repeated exactly, back to back
   (4 times for a block under 32 tokens, 3 times for a longer one), over 96 tokens at least. In the thinking it takes
@@ -168,10 +167,10 @@ model (GLM, DeepSeek, MiniMax) - beside the GLM engine's own check for short pat
   inside a tool call's arguments - is text too; a marker spelled out of ordinary pieces in the answer's prose still
   ends it, and so does the engine's EOS token there (a call cut off by it is incomplete, not failed).
 
-The server window gets a line for each loop broken (`[maya] loop guard: a 19-token block 5 times in the answer at
+The server window gets a line for each loop broken (`[tintero] loop guard: a 19-token block 5 times in the answer at
 token 1,763: repeats dropped, a short repetition penalty`); `/metrics` marks that request (Loop guard,
 on hover what it did) and counts the loops since the start, as do `/metrics` (`loop_guard`) and
-`/metrics/prometheus` (`maya:loop_guard_*_total`; the notes across turns: `[maya] loop guard: `bash` 3 times with the
+`/metrics/prometheus` (`maya:loop_guard_*_total`; the notes across turns: `[tintero] loop guard: `bash` 3 times with the
 same arguments and result: a note after it`, `maya:loop_guard_tool_repeats_total`).
 
 Off for the server: `TINTERO_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
@@ -179,12 +178,7 @@ with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completi
 
 ## Inkling-2-Small
 
-thinkingmachines' [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) on
-the `tintero` engine (`src/ik2`; CUDA on Linux, Ampere on), from unsloth's GGUFs
-([unsloth/Inkling-2-Small-GGUF](https://huggingface.co/unsloth/Inkling-2-Small-GGUF): UD-Q4_K_XL, UD-Q3_K_XL) read in
-place. The routed experts sit in pinned host memory (~323 GiB for UD-Q4_K_XL, ~260 GiB for UD-Q3_K_XL) with a cache of
-them in VRAM. It serves one text request at a time. See [Inkling-2-Small](INKLING2.md#6-phase-2-the-engine-tintero) for the
-tokenizer and run config.
+The `tintero` engine (`src/ik2`) runs [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) and [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26B looped) on NVIDIA CUDA (Linux and Windows, Ampere `sm_80` on) and AMD HIP (RDNA 3 and RDNA 3.5), reading GGUFs in place. For Inkling-2-Small, routed experts sit in pinned host memory (~323 GiB for UD-Q4_K_XL, ~260 GiB for UD-Q3_K_XL) with a cache in VRAM. For Inkling-2-Mini, all experts stay resident on 24 GB+ GPUs, and 12 GB CUDA cards stream experts from pinned RAM or a 3-tier VRAM/RAM/disk store. By default the server processes one request at a time; set `IK2_BATCH` for concurrent batching (2 to 32 slots, up to 8 with `--draft`) and attach `tintero-vision` for images. See [Inkling-2-Small](INKLING2.md#6-phase-2-the-engine-tintero) for the tokenizer and run config.
 
 **Defaults**: temperature 1.0, top-p 1.0 (its card and files name none); the thinking level Auto, the template's own
 (0.9 - "high"). The template is thinkingmachines' (`tools/ik2/chat_template.jinja`), which takes every level by name:
@@ -198,30 +192,33 @@ The engine saves a binary profile for each canonical model path under
 On the next launch, each pool (including `IK2_GPU_SERVED=1` hot slots and 3-tier RAM slots) loads its most frequently selected experts. Counts accumulate across launches and halve together when a counter would overflow.
 Concurrent sessions publish complete snapshots; the last clean shutdown supplies the next profile.
 
-Engine flags: `--max-context N` (262144), `--cache-gb N` (optional expert-cache ceiling in GiB), `--vram-gb N`, `--ram-gb N`,
-`--gpus 1|2`, `--threads N` (8: the loading, parallel disk I/O and CPU lane), `--eos a,b`. Environment:
+Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (`2048`), `--cache-slots N` (`1`), `--cache-gb N` (optional expert-cache ceiling in GiB), `--vram-gb N`, `--ram-gb N`,
+`--gpus 1|2` (CUDA only for `2`), `--threads N` (`8`: loading, parallel disk I/O and CPU lane), `--draft PATH`, `--lora PATH`, `--image-token N` (`200054`), `--eos a,b`. Environment:
 
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `IK2_FUSED_ROUTER` | `0` | HIP only. Fuse FP16 router projection, biased sigmoid top-8 selection and weight normalization for 128 experts and 16–64 batched rows. Single-token decode keeps the wider `mv_f16` + `route_token` path. |
-| `IK2_KV` | `f16` | `fp8`: the KV cache in FP8 E4M3, half the bytes (the full layers' 32 KB a token -> 16 KB); against the reference it changed 5 of 48 top-1 tokens where FP16 changed none (docs/INKLING2.md 6.1). On CUDA (SM 80 and newer) and HIP (RDNA 3/3.5, including gfx1100 and gfx1151), `fp4-global` stores global keys and values in E2M1 blocks and keeps sliding layers in E4M3. Each 128-channel global head uses 72 bytes for K and 72 for V, including scales. On HIP, `fp4` also packs the sliding-window ring in E2M1. Both modes require 128-wide heads and dense attention. HIP accepts `IK2_PAGED_KV=1` for 16-token global pages. |
+| `IK2_KV` | `f16` | Accepted values: `f16` (alias `fp16`), `fp8` (alias `e4m3`), `fp8-global`, `fp4-global`, and `fp4` (HIP only). `fp8` stores all KV layers in FP8 E4M3 (half the bytes of FP16: 16 KB vs 32 KB per token for global layers; against the reference it changed 5 of 48 top-1 tokens where FP16 changed none, docs/INKLING2.md 6.1). `fp8-global` stores global layers in FP8 E4M3 and keeps sliding layers in FP16. On CUDA (SM 80+) and HIP (RDNA 3/3.5), `fp4-global` packs global K and V into E2M1 blocks (72 bytes per 128-channel head for K and 72 for V, including scales) and keeps sliding layers in FP8 E4M3. On HIP, `fp4` also packs the sliding-window ring in E2M1; CUDA rejects `fp4` at startup. Both FP4 modes require 128-wide heads. |
+| `IK2_PAGED_KV` | `0` | HIP only (CUDA rejects `1` at startup). Set `1` to store global KV in 16-token pages. Requires quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`) and 128-wide heads. |
+| `IK2_BATCH` | `1` | Maximum concurrent active requests in `--serve` mode (`1` to `32`; up to `8` when combined with `--draft`). When `> 1`, `--max-context` is divided across the batch slots and `--cache-slots` must be omitted or equal to `IK2_BATCH`. |
+| `IK2_CACHE_SLOTS` | `1` | Number of resident conversation cache slots (same as `--cache-slots`). Single-GPU `--serve` only. Without `IK2_SLOT_PARK_MIB`, `--max-context` is divided evenly across slots. |
 | `IK2_SLOT_PARK_MIB` | `0` | Pinned host RAM budget in MiB for non-active conversation caches when `--cache-slots` / `IK2_CACHE_SLOTS > 1` and `IK2_BATCH == 1` (ignored with a warning when `IK2_BATCH > 1`). Keeps one full `--max-context` cache per slot instead of dividing `--max-context` across slots, lazily pinning each slot's host slab on first park; caches that exceed the budget or OS pin limit are dropped gracefully and their conversations restart when selected again. |
 | `IK2_SEED` | random each start | Base seed for sampled requests that send no `seed`. Unset, each engine start draws a fresh one, so a restart does not repeat earlier samples. A request's own `seed` always reproduces. |
 | `IK2_WARM` | model profile | Read expert counts from this file at startup. An empty value starts cold. |
 | `IK2_POP_OUT` | model profile | Save the updated counts here on clean shutdown. An empty value disables saving. The resident decoder normally counts on the GPU. An explicit output path selects the existing host profiling path. |
 | `IK2_EP` | off | `1` with `--gpus 2`: expert parallel - each layer's experts dealt to both GPUs by how often they are picked, each GPU its own cache and link; attention and the KV cache on GPU 0. Decode 22 -> 42 tok/s on two RTX PRO 6000s. Off, `--gpus 2` splits the layers |
-| `IK2_EP_SPLIT` | `0.55` | GPU 1's share of the picks under `IK2_EP` (GPU 0 also holds the dense weights and the cache of the KV) |
+| `IK2_EP_SPLIT` | `0.5` | GPU 1's share of the picks under `IK2_EP` (GPU 0 also holds the dense weights and the KV cache). |
 | `IK2_TP` | off | `1` with `--gpus 2`: the experts tensor parallel instead (each GPU half of every expert): decode 42.8 vs EP's 41.3 tok/s, prompts slower |
 | `IK2_CPU` | off | `1`: in decode, a missing NVFP4 expert computed on the CPU (AVX-512) when that is sooner than its copy over PCIe (H200 node, with `IK2_CPU_LAZY=0`: 34.5 -> 36.2 tok/s); one GPU only. `IK2_CPU_LAZY=0`: such an expert is not copied into the cache afterwards either (the link carries less) |
 | `IK2_SUP` | 16384 (4096 when VRAM is short) | the tokens of one layer-major prompt pass (each pass copies every expert it misses once); a pass's scratch (~280 KB a token) comes out of the expert cache |
 | `IK2_PF_P` | `0.999` | the prompt prefetch: an expert is copied ahead when the chance that some token of the layer picks it is at least this |
-| `IK2_WGMMA` | on | `0`: the mma.sync attention on Hopper too (the wgmma one needs a build with sm_90a) |
+| `IK2_WGMMA` | on (CUDA) | CUDA Hopper only (rejected on HIP). `0`: use `mma.sync` attention on Hopper instead of `wgmma` (requires a build with `sm_90a`). |
 | `IK2_ALLOC` | mmap + register | `hostalloc`: the experts' host memory by `cudaHostAlloc`, which pins ~3 GiB/s (load 110-190 s instead of ~50-75 s) |
 | `IK2_HOST` | pinned; `mmap` when every expert stays in VRAM | `mmap`: the experts read through the page cache instead of pinned (for a host without the RAM: unusably slow from network storage, 0.34 tok/s). With every expert in VRAM they are copied there straight from the mapped files and no pinned copy is kept (Inkling-2-Mini loads in 3 s from the page cache) |
 | `IK2_FAST_LOAD` | on (CUDA resident mmap) | Stage resident expert mmap uploads through a temporary double-buffered `2 × 64 MiB` pinned ring packed across CPU threads, then free the staging buffers after load (DGX Spark GB10: 14.7 GiB in 0.6 s vs 43.3 s unpinned mmap). Set `0` to copy each expert directly from mmap. |
 | `IK2_BATCH_GROUP_MOE` | off | CUDA continuous batching, up to 512 routed slots. Speculative verification always groups routed slots. `0` runs per token. `1` groups rows by expert and uses scalar products for IQ4_NL and Q8_0. `2` additionally uses Tensor-Core MMA when gate, up and down share either format and both dimensions are multiples of 32. MMA rounding can change token IDs. |
 | `IK2_BLACKWELL_NVFP4` | off | On SM 120a and 121a, `1` quantizes grouped expert activations to E2M1 with a UE4M3 scale per 16 values and uses block-scaled FP4 MMA for gate/up and down. This can change logits. The single-token decode path uses its existing precision. |
-| `IK2_GPU_SERVED` | off | Single-GPU CUDA token decode. Uses pinned mapped host RAM for cold experts, pre-warms hot VRAM slots from the saved expert profile, and serves misses inside the CUDA token graph. Automatically falls back to the 3-tier VRAM/RAM/disk store when the host RAM budget is smaller than the model's experts. If CUDA cannot pin or map the expert weights during startup, logs the CUDA error and continues with `IK2_HOST=mmap` and GPU-served decode off. |
+| `IK2_GPU_SERVED` | off | Single-GPU CUDA token decode (rejected on HIP). Uses pinned mapped host RAM for cold experts, pre-warms hot VRAM slots from the saved expert profile, and serves misses inside the CUDA token graph. Automatically falls back to the 3-tier VRAM/RAM/disk store when the host RAM budget is smaller than the model's experts. If CUDA cannot pin or map the expert weights during startup, logs the CUDA error and continues with `IK2_HOST=mmap` and GPU-served decode off. |
 | `IK2_SERVED_DECAY` | `0.96` | `IK2_GPU_SERVED` hot-set policy. Each pick adds 1 to an expert's score, capped at 4, and every token multiplies all scores by this factor. Between tokens, the experts with the highest scores keep the hot slots. The saved profile seeds the scores. `0` restores the lifetime-count ranking. |
 | `IK2_SERVED_STAGE` | on | `IK2_GPU_SERVED` prompts compute experts that are already in VRAM where they are, and copy missing experts through a 3 × 8-slot staging ring. Without it, prompts use a separate cache that holds one layer's experts (1 GiB for Mini). `0`: that separate cache. |
 | `IK2_SERVED_OVERLAP` | on | `IK2_GPU_SERVED` decode computes a visit's experts that are already in VRAM while a second stream copies its missed experts. The missed experts compute once their copies finish. `0`: copy first, then compute all eight. |
@@ -230,25 +227,28 @@ Engine flags: `--max-context N` (262144), `--cache-gb N` (optional expert-cache 
 | `IK2_DIRECT_IO` | `1` | Bypass the OS page cache when reading experts from disk (`FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on Linux). Set `0` to use buffered reads. |
 | `IK2_TIER_STORE` | `0` | Force the 3-tier `HostExpertStore` even when all experts fit in host RAM (for testing/statistics). |
 | `IK2_FAST` | on when every expert fits in VRAM | the resident token path (docs/INKLING2.md 8): every expert in VRAM, a token's launches with nothing from the host between its embedding and its logits. `0`: tokens take the cache path |
-| `IK2_GRAPH` | on | `0`: the resident path's launches one by one instead of a CUDA graph a token (for profiling: nsys does not see inside a graph) |
-| `IK2_ATTN_MMA` | `1` | a token's attention on the tensor cores, a warp straight from the KV cache (65,536 tokens deep on an RTX 3090: 63 -> 77 tok/s with an FP16 cache, 53 -> 84 with FP8). `0`: the scalar kernels; `2`: the layers without a window only |
-| `IK2_EXPERT_MMA`, `IK2_EXPERT_MMA_SPLIT`, `IK2_EXPERT_MMA_SPLIT_DOWN` | `1`, `8`, `4` | a token's NVFP4 experts on the tensor cores straight from their blocks (resident path): the gate / up input as two FP16 limbs in two columns, a code times its scale exact in FP16, FP32 sums. A group of 16 rows is a block of `SPLIT` warps, each a stride of the 64-value blocks (the weights in flight). One RTX 3090, Inkling-2-Mini: 121 -> 127 tok/s. `0`: the scalar kernels (also what Q8_0 experts take) |
+| `IK2_GRAPH` | on | `0`: the resident path's launches one by one instead of a CUDA or HIP graph per token (for profiling: profilers do not see inside a graph) |
+| `IK2_ATTN_MMA` | `1` (CUDA), `0` (HIP) | Single-token decode attention path (`0`–`3` on HIP). `0`: scalar kernels for all layers. `1`: tensor-core/WMMA decode attention for all layers (65,536 tokens deep on an RTX 3090: 63 -> 77 tok/s FP16, 53 -> 84 FP8). `2`: MMA/WMMA on global layers only. `3`: depth-bucketed decode (scalar on sliding layers and global layers below 8,192 tokens, MMA/WMMA on global layers from 8,192 tokens; required for `IK2_SPARSE_DECODE=1`). |
+| `IK2_EXPERT_MMA`, `IK2_EXPERT_MMA_SPLIT`, `IK2_EXPERT_MMA_SPLIT_DOWN` | `1` (CUDA) / `0` (HIP); `8`, `4` (CUDA) | Resident NVFP4 single-token experts on tensor cores/WMMA straight from their blocks. On CUDA, `SPLIT` (`8`) and `SPLIT_DOWN` (`4`) set warps per 16-row tile (RTX 3090, Inkling-2-Mini: 121 -> 127 tok/s). On HIP, `IK2_EXPERT_MMA` defaults to `0` because the scalar path is faster for single-token NVFP4 on RDNA 3. `0`: scalar kernels (also used for Q8_0 and IQ4_NL experts). |
 | `IK2_DFLASH2_QUANT` | `q8` | DFlash2 attention and MLP weights. Choose `q8` or `q4` for signed per-channel quantization at load, or `bf16` for checkpoint precision. The tap projection stays BF16. |
 | `IK2_DFLASH2_SAMPLE` | `prob` | At positive temperature, sample from the 16 corrected and softcapped candidate logits at each path position. `greedy` proposes the highest-scoring candidate. |
 | `IK2_DRAFT_GRAPH` | `1` | Replay the Q8-head MTP proposal graph on CUDA and HIP. Batched DFlash2 caches a graph for each active count and window width. Set to `0` for eager launches. |
-| `IK2_GROUP_MMA` | `0` | CUDA NVFP4 block verification uses FP16 grouped MMA for gate/up with bit 1 and down with bit 2. `IK2_BLACKWELL_NVFP4=1` selects both on supported Blackwell devices. |
+| `IK2_GROUP_MMA` | `0` | CUDA only (rejected on HIP). NVFP4 block verification uses FP16 grouped MMA for gate/up with bit 1 and down with bit 2. `IK2_BLACKWELL_NVFP4=1` selects both on supported Blackwell devices. |
 | `IK2_DRAFT_WIDTH` | `5` CUDA, `8` HIP single; `7` batched | Verification window from 2 to 8 tokens, including the anchor. On HIP, single-stream defaults to `8` because the calibrated confidence-guided controller trims uncertain windows dynamically down to `2..7`. DFlash2 serves up to eight concurrent draft requests with `IK2_BATCH=2..8`. A lone active request uses the single-stream controller. |
 | `IK2_DRAFT_ADAPT`, `IK2_DRAFT_PROBE`, `IK2_DRAFT_DECAY` | `1`, `8`, `0.85` | the controller: for DFlash2, calibrated per-token confidence bins and depth-tracking window costs select the optimal verify width `2..IK2_DRAFT_WIDTH` each step (using unbiased top-16 peak probability for stochastic sampling); after `PROBE` plain tokens one window checks acceptance again; `DECAY` how fast acceptance is forgotten. `IK2_DRAFT_ADAPT=0`: always `IK2_DRAFT_WIDTH` wide |
 | `IK2_SPEC_SUFFIX` | `1` | Simultaneous O(1) trigram + 8-gram context suffix lookup alongside DFlash2 (lossless for greedy and stochastic sampling). Strong `>= 6`-token matches with calibrated acceptance `>= 0.85` fast-skip DFlash2 and sync DFlash2 context after verification. Set `0` to disable. |
 | `IK2_DF2_SCREEN` | `1` (HIP) | HIP only. Pack a 130 MiB 2-bit symmetric Lloyd-Max proxy of the planar Q8_0 LM head at load time, screen all 200k vocab rows with WMMA FP16, and rescore the top-256 candidates with exact Q8_0 for `active == 1` DFlash2 proposals. Set `0` to use the full Q8_0 head GEMM. |
 | `IK2_DF2_MV8`, `IK2_NVFP4_SUB`, `IK2_Q8_FDOT2` | `1`, `1`, `0` (HIP) | HIP RDNA3 A/B switches: `IK2_DF2_MV8` (`0` falls back) uses coalesced 8-weight/lane `v_dot2_f32_f16` for 8-row DFlash2 backbone GEMMs; `IK2_NVFP4_SUB` (`0` falls back) uses sub-wave NVFP4 block-verify experts (8 lanes/row down, 16 lanes/row fused-`x` gate/up); `IK2_Q8_FDOT2` (opt-in `1`, off by default to preserve FP32 accumulation precision) uses 8-weight/lane `v_dot2_f32_f16` for small-T planar Q8 projections. |
-| `IK2_KV_SLABS`, `IK2_KV_SLAB_TOK` | `1`, `32768` (HIP) | HIP `fp4-global`/`fp8-global` on-demand global KV slabs: allocates 32k-token slabs lazily as context grows (keeping device slab-table pointers stable for HIP graph replay) and guards growth against Windows DXGI local VRAM availability. Set `IK2_KV_SLABS=0` to pre-allocate the full `--max-context` buffer upfront. |
-| `IK2_SPARSE_DECODE` | `0` | Opt-in sparse global decode attention past 32k context (requires `IK2_PAGED_KV=1` on HIP; keeps recent window + top-scoring pages). Off by default because it can change logits. |
+| `IK2_KV_SLABS` | `1` (HIP) | HIP only. Allocates fixed 32,768-token global KV slabs lazily as context grows when running single-GPU, single-slot (`IK2_BATCH=1`), quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`), unmanaged KV and `--max-context > 32768`. Keeps device slab-table pointers stable for HIP graph replay and guards growth against Windows DXGI local VRAM availability (`IK2_DXGI_CLAMP`, default `1`). Set `IK2_KV_SLABS=0` to pre-allocate the full `--max-context` buffer upfront. |
+| `IK2_SPARSE_DECODE` | `0` | Opt-in (`0` or `1`) sparse global decode attention past 32,768 tokens (selects 224 pages of 64 tokens per global KV head; keeps dense prefill). Requires resident decode (`g_fast`), `IK2_ATTN_MMA=3`, 128-wide heads, `IK2_BATCH=1`, no `IK2_SUFFIX`, and no tracing, profiling or dumps. On HIP, works with quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`; if `IK2_PAGED_KV=1` is also set, global KV must be `fp4` or `fp4-global`). On CUDA, requires token-major `IK2_KV=fp8` and no `--draft`. Off by default because it can change logits. |
+| `IK2_ABLATE`, `IK2_ABLATE_SCALE`, `IK2_ABLATE_VISITS`, `IK2_ABLATE_VISIT_SCALES`, `IK2_ABLATE_KEEP_NORM`, `IK2_ABLATE_PREFILL_ONLY`, `IK2_ABLATE_DECODE_TOKENS`, `IK2_ABLATE_MEAN` | unset, `1.0`, all visits, unset, `0`, `0`, all tokens, unset | Runtime residual-stream abliteration (single GPU only, CUDA and HIP). `IK2_ABLATE` points to a raw little-endian float32 direction file (`C` floats, unit-normalized at load); each residual write projects out `s r (r . y)`. `IK2_ABLATE_SCALE` sets `s` (`>= 0`). `IK2_ABLATE_VISITS=LO:HI` limits projection to visits `LO..HI-1` (embedding included only when `LO=0`). `IK2_ABLATE_VISIT_SCALES=LO:HI:S[,...]` sets per-range scales. `IK2_ABLATE_KEEP_NORM=1` restores each state's L2 norm after projection. `IK2_ABLATE_PREFILL_ONLY=1` skips decode tokens. `IK2_ABLATE_DECODE_TOKENS=N` limits batched decode projection to the first `N` generated tokens. `IK2_ABLATE_MEAN` points to `1 + 2 * n_visit` float32 target means. |
+| `IK2_ABLATE_MODE` | `off` | Packaged gfx1100 launcher switch (`docker/start-ik2-gfx1100.sh`). `off` / `0` / `false` / `none` leaves abliteration off. `on` / `1` / `true` / `cyber` / `v21-pc4-kn` exports `IK2_ABLATE` (`/opt/tintero/models/v21-pc4.f32`, falling back to `/opt/tintero/ablate/v21-pc4.f32`), `IK2_ABLATE_SCALE=1.6`, `IK2_ABLATE_VISITS=22:48` and `IK2_ABLATE_KEEP_NORM=1` unless overridden. Direct launches (and `docker/entrypoint.sh`) read `IK2_ABLATE*` directly. |
 | `IK2_DRAFT_CTX` | the context | the positions the drafter's layer without a window sees (the last ones; its cache FP16, 4 KB a position): `65536` keeps 262144 resident on a 24 GB card |
-| `IK2_BLOCK`, `IK2_BLOCK_CHECK` | `1`, `0` | `0`: a verify window through forward() instead of the block path; `n`: the first n windows through both, their logits compared |
+| `IK2_BLOCK`, `IK2_BLOCK_CHECK` | `1`, `0` | `0`: a verify window through forward() instead of the block path (`--serve` with `--draft` on HIP requires `IK2_BLOCK=1`); `n`: the first n windows through both, their logits compared |
 | `IK2_RG_SLOTS` | 96 tokens' picks | with every expert in VRAM, a prompt of up to this many slots (tokens x picks) has its experts read by groups - an expert's blocks once for up to 8 of its tokens - instead of decoded to FP16 for a GEMM (a chat turn of 12 new tokens 118 -> 56 ms). `0`: never |
 | `IK2_CAND` | on | sampling takes the largest logits found on the device (a thousand and a few more) instead of the vocabulary's logits every token (100 -> 110 tok/s at temperature 1; the same tokens for the same seed). `0`: the logits |
-| `IK2_FLASH`, `IK2_MV`, `IK2_GROUP`, `IK2_OVERLAP`, `IK2_PREFETCH`, `IK2_SCAN`, `IK2_RELB`, `IK2_BORROW` | on | A/B switches (`0`): the paths these replaced - the attention through logits in memory, few tokens' experts through the GEMMs, no grouping, copies on the compute stream, no prefetch, plain LRU in prompt passes, no relative-bias table, no scratch lent from the cache for long prompts |
+| `IK2_FLASH` | `1` (CUDA), `0` (HIP) | Prefill flash attention. On CUDA, `0` falls back to materialized logits in memory. On HIP, `0` (default) uses hipBLAS tiled attention and `1` enables RDNA3 WMMA flash prefill (enabled in the gfx1100 presets). |
+| `IK2_MV`, `IK2_GROUP`, `IK2_OVERLAP`, `IK2_PREFETCH`, `IK2_SCAN`, `IK2_RELB`, `IK2_BORROW` | on | A/B switches (`0`): the paths these replaced - few tokens' experts through the GEMMs, no grouping, copies on the compute stream, no prefetch, plain LRU in prompt passes, no relative-bias table, no scratch lent from the cache for long prompts |
 | `IK2_DENSE` | FP16; `q8` when every expert stays in VRAM | `q8`: the dense weights kept as the GGUF's Q8_0 blocks (half an FP16 copy's bytes), a token's products straight over them, planar (`mv_q8p`); a prompt chunk decodes a matrix to FP16 for its GEMM. `f16`: the FP16 copy |
 | `IK2_PROF`, `IK2_STATS` | off | each request's time by phase; where its experts came from (cached, prefetched, copied on a miss, the CPU) |
 | `IK2_TRACE`, `IK2_FORCE`, `IK2_LOGITS_OUT`, `IK2_MARGIN`, `IK2_VERIFY_CHECK`, `IK2_UP_MS`, `IK2_ALLOC_THREADS` | off | measurement: every layer's picks to a file; fixed tokens fed (`--tokens` runs: two builds compared on the same text, and how often each one's pick agrees); every generated token's logits to a file (with `IK2_FORCE`: two builds' logits over the same tokens); the drafter's checks (`--draft`); the CPU lane's estimate of an expert's copy time; threads allocating host memory |
