@@ -1,4 +1,4 @@
-# Qwen4 DFlash2 on a single NVIDIA GPU
+# External llama.cpp baseline for Qwen4 DFlash2
 
 RadixArk's DFlash2 is a separate 395M-parameter drafter for Qwen4-35B-A3B. The Q4_K_M target model still verifies its proposals. We tested the Q8_0 GGUF conversion against the same target and prompts as two-token MTP. [Drafter model card](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) · [GGUF files](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d)
 
@@ -53,9 +53,9 @@ cmake -S . -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_T
 cmake --build build --config Release --target llama-server -j 4
 ```
 
-## Run from the Tintero checkout
+## Reproduce the baseline
 
-Put the Q4_K_M target and the Q8_0 DFlash2 GGUF in `models/`. On the dedicated L4, run:
+Put the Q4_K_M target and the Q8_0 DFlash2 GGUF in `models/` relative to the working directory. On the dedicated L4, run:
 
 ```sh
 LLAMA_ARG_BACKEND_SAMPLING=1 \
@@ -63,12 +63,11 @@ LLAMA_ARG_FIT_TARGET=192 \
 LLAMA_ARG_SPEC_TYPE=draft-dflash2 \
 LLAMA_ARG_SPEC_DRAFT_MODEL=models/dflash2-Qwen4-35B-A3B-Q8_0.gguf \
 LLAMA_ARG_SPEC_DRAFT_N_MAX=7 \
-./tintero.sh --config docs/qwen4/q4-k-m.json \
-  --llama-bin /path/to/llama-qwen4-dflash/build/bin/llama-server \
-  --model models/Qwen4-35B-A3B-Q4_K_M.gguf
+/path/to/llama-qwen4-dflash/build/bin/llama-server -m models/Qwen4-35B-A3B-Q4_K_M.gguf \
+  -c 2048 -np 1 --alias qwen4 --jinja --reasoning off --host 127.0.0.1 --port 8080
 ```
 
-For the constrained profile, omit the dedicated-card `LLAMA_ARG_FIT_TARGET` override and set the variables below. Set `context` to 8192 in a copy of the preset to reproduce the long-edit test. On Windows, point `--llama-bin` at the matching CUDA `llama-server.exe`.
+For the constrained profile, omit the dedicated-card `LLAMA_ARG_FIT_TARGET` override and set the variables below. Use `-c 8192` for the long-edit test. On Windows, run the matching CUDA `llama-server.exe`.
 
 ```powershell
 $env:LLAMA_ARG_BACKEND_SAMPLING = "1"

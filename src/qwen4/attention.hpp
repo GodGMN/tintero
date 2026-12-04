@@ -1,0 +1,22 @@
+#pragma once
+
+#include "weights.hpp"
+
+#include <cstdint>
+#include <vector>
+
+namespace qwen4 {
+
+// One layer's sequence state. KV rows are stored in [position, kv head, channel] order.
+struct AttentionState {
+    std::vector<uint16_t> keys, values, pooled_keys;
+    Vec pool_sum, q_norm, k_norm, index_q_norm, index_k_norm, rope_freq;
+    int positions = 0;
+    int heads = 0, kv_heads = 0, head_dim = 0;
+    int pool_size = 0, top_pools = 0, index_heads = 0;
+    float epsilon = 0.0f;
+};
+
+Vec attention(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state);
+
+} // namespace qwen4
