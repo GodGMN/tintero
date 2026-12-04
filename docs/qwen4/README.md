@@ -35,6 +35,8 @@ On one NVIDIA L4 (llama.cpp b12970), four concurrent requests produced **58.7 to
 
 The 65,536-token profile retrieved a field label from a 60K-token prompt. Shorter contexts leave more room for weights in VRAM. The GGUF's upstream context limit is 1,048,576 tokens. Hardware validation here covers the context sizes above.
 
+On a dedicated L4, prefix the launch command with `LLAMA_ARG_FIT_TARGET=256` to let llama.cpp keep more weights on the GPU. In one matched chat request with 60,000 input tokens, zero prefix reuse and 96 output tokens, prefill fell from 42.6 to 28.2 seconds and decode rose from 41.0 to 52.1 tokens/s. Both configurations retrieved the requested label. Peak observed GPU memory rose from 21,404 to 22,400 MiB out of 23,034 MiB. The packaged preset uses llama.cpp's default memory margin.
+
 ## API coverage
 
 With these text presets we tested chat with and without streaming, multi-turn history, bearer-key authentication, a tool call followed by its result, and JSON output constrained by a schema. The client executes the requested tool and returns its result to the model.
