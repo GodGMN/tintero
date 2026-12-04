@@ -21,20 +21,22 @@ To test a larger expert cache on a card with about 11.3 GiB free before launch, 
 ```powershell
 $env:LLAMA_ARG_CPU_MOE = "1"
 $env:LLAMA_ARG_MOE_CACHE_MIB = "7168"
-$env:LLAMA_ARG_MOE_CACHE_CPU_SHARE = "1"
+$env:LLAMA_ARG_MOE_CACHE_CPU_SHARE = "0.95"
 $env:LLAMA_ARG_SPEC_DRAFT_N_MAX = "2"
 ```
 
-This keeps the routed expert weights in host memory, caches hot experts in GPU memory and sends cache misses to the CPU when the cache is full. Compare both configurations on your own CPU and PCIe link. A constrained L4 test left 11,599 MiB free before engine startup. With four 80-token completions, automatic fit gave about 34 tokens/s without MTP and 40 tokens/s with a one-token draft. A 256 MiB explicit cache with a two-token draft fell to 12 tokens/s. With all routed experts in host memory, a 7 GiB cache and a two-token draft reached 37 tokens/s when misses were uploaded and about 47 tokens/s when the CPU handled misses. The latter also delivered 46–56 decode tokens/s on the streamed benchmark (128 generated tokens per prompt). These were separate fresh processes. The benchmark host ran Linux with about 53 GiB of RAM. Results on a physical Windows RTX 4070 with 32 GiB of system RAM remain unverified.
+This keeps the routed expert weights in host memory, caches hot experts in GPU memory and sends cache misses to the CPU when the cache is full. Compare both configurations on your own CPU and PCIe link. A constrained L4 test left 11,599 MiB free before engine startup. With four 80-token completions, automatic fit gave about 34 tokens/s without MTP and 40 tokens/s with a one-token draft. A 256 MiB explicit cache with a two-token draft fell to 12 tokens/s. With all routed experts in host memory, a 7 GiB cache and a two-token draft reached 37 tokens/s when misses were uploaded and about 47 tokens/s when the CPU handled all misses. The latter also delivered 46–56 decode tokens/s on the streamed benchmark (128 generated tokens per prompt). These were separate fresh processes. The benchmark host ran Linux with about 53 GiB of RAM. Results on a physical Windows RTX 4070 with 32 GiB of system RAM remain unverified.
 
 For a longer edit, copy the preset, set `"context": 8192` and pass the copy to `--config`. Under the same VRAM cap, one uncached prompt supplied 6,410 tokens from multiple files and requested a change to an existing function. Both profiles returned 420 tokens and passed the full-function syntax-tree comparison.
 
 | Profile on the constrained L4 | Read the prompt | Generate the edit | Decode speed |
 |---|---:|---:|---:|
 | Automatic fit, target only | 43.0 s | 11.95 s | 35.1 tokens/s |
-| 7 GiB expert cache, CPU misses, two-token MTP | 30.7 s | 8.26 s | 50.8 tokens/s |
+| 7 GiB expert cache, 100% CPU misses, two-token MTP | 30.7 s | 8.26 s | 50.8 tokens/s |
 
 The tuned process peaked at about 22 GiB of resident host memory during this test, including file-backed pages. Allow for the OS and other applications on a 32 GiB desktop.
+
+On this L4, allowing the cache to replace experts after it fills also helped. The PowerShell recipe above sets the CPU share to 0.95. In a separate sweep of four 192-token code completions, 100% CPU misses gave 47–50 tokens/s, 90% gave about 57, and 95% gave 56–59. Replaying the routing traces with upstream's cache simulator showed fewer expert-weight bytes sent to CPU computation at 95%. The best split on another CPU and PCIe link can differ.
 
 ## Run on a dedicated L4
 
