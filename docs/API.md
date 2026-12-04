@@ -2,8 +2,7 @@
 
 Tintero serves OpenAI Chat Completions, OpenAI Responses and Anthropic Messages from one
 process, plus llama.cpp-style tokenizer, status and model-state routes. It serves one model,
-so there is nothing to select: point a client's base URL at `http://127.0.0.1:8085/v1` (the port
-used in the [quick start](../README.md#quick-start)) and send any model name.
+so point your client at the default base URL, `http://127.0.0.1:8085/v1`, and send any model name.
 
 The examples below assume:
 
@@ -15,7 +14,7 @@ KEY=your-key   # leave out the Authorization header when the server has no key
 Text generation requires a loaded model. The [quick start](../README.md#quick-start) covers
 24 GB+ GPUs and the 12 GB CUDA preset. The HTTP server can continue answering status requests after a model unload.
 To exercise the API with canned responses, run
-`python3 serve/server.py --engine mock --port 8085`.
+`python3 serve/server.py --engine mock`.
 
 ## Routes
 
@@ -89,13 +88,14 @@ all callers share one store.
 
 ## Binding beyond loopback
 
-The server listens on `127.0.0.1` by default, which only this machine can reach. To change that:
+Native launches listen on `127.0.0.1:8085` by default. `--port` overrides the config's `"port"` setting.
+Compose publishes `127.0.0.1:8085` and accepts `TINTERO_HTTP_PORT` to change the host port.
 
 | How you run it | Setting |
 |---|---|
 | `serve/server.py` | `--host 0.0.0.0`, or `"host": "0.0.0.0"` in the config. The flag wins over the config. |
-| `docker/entrypoint.sh` (the Docker image's entrypoint) | `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`). The health check uses the same variables. |
-| Docker image | Compose publishes the port to host loopback. With `docker run`, use `-p 127.0.0.1:8085:8080` for loopback or `-p 8085:8080` for every host interface. |
+| Inside the container | `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`). The health check uses the same variables. |
+| `docker run` | `-p 127.0.0.1:8085:8080` for host loopback or `-p 8085:8080` for every host interface. |
 
 Before exposing the port, set an API key. On a non-loopback `--host`, the server prints the
 address other devices should use and a warning when no key is set. The server does not speak

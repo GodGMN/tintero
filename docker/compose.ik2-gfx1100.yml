@@ -1,7 +1,7 @@
 name: inkling-2-mini
 services:
   llama:
-    image: hyperion/tintero:gfx1100-service-r8
+    image: ghcr.io/godgmn/tintero:hip-gfx1100
     container_name: inkling-2-mini
     restart: unless-stopped
     mem_limit: 10g
@@ -12,11 +12,21 @@ services:
       - /dev/dri:/dev/dri
       - /dev/kfd:/dev/kfd
     environment:
-      IK2_CACHE_SLOTS: "${IK2_CACHE_SLOTS:-1}"
-      IK2_TEXT_ONLY: "${IK2_TEXT_ONLY:-0}"
-      IK2_ABLATE_MODE: "${IK2_ABLATE_MODE:-off}"
-      TINTERO_IK2_PRESET: "${TINTERO_IK2_PRESET-${MAYA_IK2_PRESET:-}}"
+      - TINTERO_CONFIG=${TINTERO_CONFIG:-docs/inkling2-mini/ik2-mini-gfx1100.json}
+      - TINTERO_MODEL
+      - TINTERO_API_KEY
+      - IK2_ABLATE_MODE
     volumes:
-      - "${INKLING_MODEL_DIR:-../../models/inkling-2-mini}:/opt/tintero/models:ro"
+      - type: bind
+        source: ${TINTERO_MODELS_DIR:-${INKLING_MODEL_DIR:-../models}}
+        target: /opt/tintero/models
+        read_only: true
+        bind:
+          create_host_path: false
+      - "${TINTERO_TOKENIZER_DIR:-../ik2}:/opt/tintero/ik2:ro"
+      - tokenizer-cache:/opt/tintero/.cache/tokenizers
     ports:
-      - "8085:8080"
+      - "127.0.0.1:${TINTERO_HTTP_PORT:-8085}:8080"
+
+volumes:
+  tokenizer-cache:
