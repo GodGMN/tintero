@@ -6152,6 +6152,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "tintero", "maya", "strata"], default="mock")   # (maya, strata: older names, kept for older scripts)
     ap.add_argument("--config", help="engine config JSON (exe, args, cwd, tokenizer, model_name)")
+    ap.add_argument("--llama-bin", help="llama or llama-server executable for a llama.cpp preset")
+    ap.add_argument("--model", help="override the GGUF path in a llama.cpp preset")
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
                          "on your network (set an API key); also \"host\" in the config")
@@ -6183,6 +6185,14 @@ def main(argv=None) -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "tintero"
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    if a.engine == "tintero" and cfg.get("backend") == "llama.cpp":
+        from serve.llama_cpp import launch
+        try:
+            launch(a, cfg, key_list(a.api_key or cfg.get("api_key")), child_env)
+        except (ValueError, OSError) as exc:
+            ap.error(str(exc))
+    if a.model is not None or a.llama_bin is not None:
+        ap.error("--model and --llama-bin require a llama.cpp preset")
     apply_server_env(cfg)
     if a.engine == "tintero" and not cfg:
         ap.error("--engine tintero needs --config")
