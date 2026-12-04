@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -20,7 +21,13 @@ def overlay(folder, base, name, dims, blocks, type_id=None):
     # tintero reads ordinary split GGUFs. The second shard supplies just this matrix.
     folder.mkdir()
     first = folder / "fixture-00001-of-00002.gguf"
-    first.symlink_to(base)
+    try:
+        first.symlink_to(base)
+    except OSError:   # (Windows without developer mode: the same file by hard link, or a copy past that)
+        try:
+            os.link(base, first)
+        except OSError:
+            shutil.copyfile(base, first)
     tensor = name.encode()
     header = struct.pack("<4sIQQQ", b"GGUF", 3, 1, 0, len(tensor)) + tensor
     # one tensor: its rank, its dims (innermost first), F32 or Q8_0 (or the caller's GGML type id), and its data's offset
@@ -187,11 +194,17 @@ def check_expert_layers(base, exe, directory, layers=(0, 6, None)):
     single token a chunk (the resident token path, decode T = 1), four tokens (a multi-slot window,
     T = 4) and 64 tokens (the grouped prefill, T > 1), at each listed layer (None: the last one).  On
     `Inkling-2-Mini-Cyber-IQ4_NL` blk.0 and the loop core's blk.6 are the IQ4_NL expert layers the
-    Q8_0-only fixtures never reached; the last layer (blk.23 here) is the Q8_0 one."""
+    Q8_0-only fixtures never reached; the last layer (blk.23 here) is the Q8_0 one.
+
+    An early layer's logits then pass through every later visit and the preset's FP8 KV cache, which
+    rounds K/V to e4m3: a 1e-7 rounding difference in the spliced row flips those steps and grows to
+    ~0.5 RMS (the reason the fixture used the last layer).  These cases measure the delta, so they hold
+    K/V in F16; only the last layer, whose logits no later layer can amplify, runs the preset as it is."""
     model = GGUFFile(base)
     last = model.metadata["inkling2_loop.block_count"] - 1
     for layer in layers:
         l = last if layer is None else layer
+        kv = None if l == last else {"IK2_KV": "f16"}
         for group in ("gate_up_exps", "down_exps"):
             tensor = next(t for t in model.tensors if t.name == f"blk.{l}.ffn_{group}.weight")
             if tensor.type_name not in BLOCKS:
@@ -200,8 +213,9 @@ def check_expert_layers(base, exe, directory, layers=(0, 6, None)):
                 continue
             root = Path(directory) / "type" / tensor.type_name.lower() / f"blk{l}" / group
             for chunk, gen, label in [(1, 4, "T=1"), (4, 1, "T=4"), (64, 1, "T=64")]:
-                check_expert(base, exe, root / label.replace("=", ""), group, chunk=chunk, gen=gen, layer=l)
-            check_expert(base, exe, root / "f16", group, chunk=1, gen=4, dtype="f16", layer=l)
+                check_expert(base, exe, root / label.replace("=", ""), group, chunk=chunk, gen=gen, layer=l,
+                             env_extra=kv)
+            check_expert(base, exe, root / "f16", group, chunk=1, gen=4, dtype="f16", layer=l, env_extra=kv)
 
 
 def generated_ids(folder, case, weights, args, exe, prompt, gen, env_extra):
