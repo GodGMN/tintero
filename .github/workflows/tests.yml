@@ -50,37 +50,33 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-      - name: Install CUDA Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.36
-        with:
-          cuda: "12.8.1"
-          method: "network"
-          sub-packages: '["nvcc", "cudart-dev"]'
-          non-cuda-sub-packages: '["libcublas-dev"]'
-      - name: Install build tools
-        run: sudo apt-get install -y --no-install-recommends ccache cmake ninja-build
+      - name: Free disk space for the CUDA image
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ccache
           key: cuda-ccache-${{ runner.arch }}-${{ hashFiles('.github/workflows/tests.yml') }}-${{ github.sha }}
           restore-keys: cuda-ccache-${{ runner.arch }}-${{ hashFiles('.github/workflows/tests.yml') }}-
-      - name: Configure CUDA build
+      - name: Build CUDA targets and run CPU-only tests
         run: |
-          cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          mkdir -p "$RUNNER_TEMP/ccache"
+          docker run --rm -i --entrypoint bash \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --volume "$RUNNER_TEMP/ccache:/ccache" \
+            --env CCACHE_DIR=/ccache --workdir /build \
+            nvidia/cuda:12.8.1-devel-ubuntu24.04 -se <<'BASH'
+          apt-get update
+          apt-get install -y --no-install-recommends ccache cmake g++ ninja-build
+          cmake -S /src -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON \
             -DCMAKE_CUDA_ARCHITECTURES="80-real;89-real" \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-      - name: Build tintero and C++ tests
-        env:
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-        run: |
           cmake --build build-cuda --parallel 2 --target \
             tintero ik2_kernels_test ik2_dflash2_test ik2_host_ref_test \
             ik2_served_policy_test ik2_host_store_test
-      - name: Run CPU-only tests
-        run: |
           build-cuda/ik2_served_policy_test
           build-cuda/ik2_host_store_test
+          BASH
 
   windows-msvc:
     runs-on: windows-latest
