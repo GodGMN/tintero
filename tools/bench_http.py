@@ -11,7 +11,7 @@ Two APIs:
 
 * `--api llama` (llama-server): the prompt is the exact token-id list cut from the corpus through the server's
   `/tokenize`; `/completion` with `cache_prompt: false`, `ignore_eos: true`, `temperature: 0`;
-* `--api openai` (glm-dsa/Maya `serve/server.py`, which returns the same `timings` names): the prompt goes as one
+* `--api openai` (Tintero `serve/server.py`, which returns the same `timings` names): the prompt goes as one
   user message with thinking off; it is cut to length with the pack tokenizer when `--tokenizer <pack>/tokenizer`
   is given, else by characters (calibrated on the warm-up's `usage.prompt_tokens`).  Start the engine with
   `MAYA_GLM_NO_REUSE=1` for cold prefill numbers.  `--tune '<json object>'` sends it as every request's

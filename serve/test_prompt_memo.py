@@ -30,16 +30,11 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from serve import loop_guard  # noqa: E402
 from serve.frontend import ChatTemplate, LiteralMemo, literal_tags, mark_literals, openai_to_messages  # noqa: E402
-from serve.server import (MockEngine, Service, deepseek_restore_points, deepseek_restore_points_fast,  # noqa: E402
-                          join_ids_memo)
+from serve.server import MockEngine, Service, join_ids_memo
 from strata_tokenizer import BYTE_TO_UNICODE, Tokenizer  # noqa: E402
 
 # (template, pre-tokenizer, CONTROL literals (type 3), USER_DEFINED literals (type 4)) - each model's own
 MODELS = {
-    "glm5": ("serve/glm5_chat_template.jinja", "qwen35",
-             ["[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>", "<|observation|>", "<|endoftext|>"],
-             ["<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>",
-              "</arg_value>", "<tool_response>", "</tool_response>"]),
     "qwen": ("serve/chat_template.jinja", "qwen35",
              ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|vision_end|>", "<|image_pad|>"],
              ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"]),
@@ -181,16 +176,12 @@ class _MemoEnv:
             os.environ["MAYA_PROMPT_MEMO"] = self.saved
 
 
-GLM53 = {"glm53"}          # the server's ChatTemplate(glm_dsa=True) for these (a glm-dsa pack's template)
-
-
-def service(name: str, tok=None, template: Path | None = None, glm_dsa: bool | None = None) -> Service:
+def service(name: str, tok=None, template: Path | None = None) -> Service:
     """`name`'s template with its tokenizer, or with `tok` (a real pack's) - and `template` in place of the name's
     (the template the server picks for that pack; glm_dsa: the server's flag for it)."""
     path, pre, control, user = MODELS[name]
     tok = tok or make_tokenizer(pre, control, user)
-    glm_dsa = name in GLM53 if glm_dsa is None else glm_dsa
-    return Service(MockEngine(tok, "ok"), tok, ChatTemplate(template or ROOT / path, glm_dsa=glm_dsa))
+    return Service(MockEngine(tok, "ok"), tok, ChatTemplate(template or ROOT / path))
 
 
 def ids_both(svc: Service, messages, tools, mode: str = "1"):
@@ -198,21 +189,19 @@ def ids_both(svc: Service, messages, tools, mode: str = "1"):
     req = {"messages": copy.deepcopy(messages)}
     if tools:
         req["tools"] = copy.deepcopy(tools)
-    deepseek = getattr(svc.template, "deepseek", False)
-    glm_dsa = getattr(svc.template, "glm_dsa", False)      # (GLM-5.3: the call ids reach the template, as the server's)
     os.environ["MAYA_PROMPT_MEMO"] = "0"                  # (the whole way: off; unset is on since v1.1.55)
-    m, t, kw = openai_to_messages(copy.deepcopy(req), deepseek=deepseek, glm_dsa=glm_dsa)
+    m, t, kw = openai_to_messages(copy.deepcopy(req))
     full = svc.render_ids(m, t, kw)
     os.environ["MAYA_PROMPT_MEMO"] = mode
-    m, t, kw = openai_to_messages(copy.deepcopy(req), deepseek=deepseek, glm_dsa=glm_dsa)
+    m, t, kw = openai_to_messages(copy.deepcopy(req))
     memo = svc.render_ids(m, t, kw)
     os.environ.pop("MAYA_PROMPT_MEMO", None)
     return full, memo
 
 
 class SameIds(_MemoEnv, unittest.TestCase):
-    def check_model(self, name: str, tok=None, template: Path | None = None, glm_dsa: bool | None = None):
-        svc = service(name, tok, template, glm_dsa)
+    def check_model(self, name: str, tok=None, template: Path | None = None):
+        svc = service(name, tok, template)
         lits = sorted(svc.literals)
         self.assertTrue(lits, "the tokenizer must carry special literals")
         lit = next((s for s in lits if "User" in s or "user" in s or "~b]" in s or "im_start" in s), lits[0])
@@ -225,9 +214,6 @@ class SameIds(_MemoEnv, unittest.TestCase):
         for k, messages in enumerate(fuzz_histories(rng, lits[:6], 40)):
             full, memo = ids_both(svc, messages, None)
             self.assertEqual(memo, full, f"{name}: fuzz step {k}: the memo's ids differ")
-
-    def test_glm5(self):
-        self.check_model("glm5")
 
     def test_qwen(self):
         self.check_model("qwen")
@@ -245,7 +231,7 @@ class SameIds(_MemoEnv, unittest.TestCase):
         self.assertIn("prompt memo verified", out.getvalue())
 
     def test_off_with_0_the_memo_is_never_built(self):
-        svc = service("glm5")
+        svc = service("qwen")
         os.environ["MAYA_PROMPT_MEMO"] = "0"
         req = {"messages": [{"role": "user", "content": "hi <|user|> there"}]}
         m, t, kw = openai_to_messages(req)
@@ -290,23 +276,6 @@ class LiteralMemoSame(unittest.TestCase):
         for messages in fuzz_histories(rng, list(tags), 60):
             self.assertEqual(memo.mark_literals(copy.deepcopy(messages), None),
                              mark_literals(copy.deepcopy(messages), None, tags))
-
-
-class RestorePointsFast(unittest.TestCase):
-    def test_the_same_as_the_original(self):
-        rng = random.Random(7)
-        for _ in range(3000):
-            n = rng.randint(0, 3000)
-            ids = [rng.choice((1, 2, 3, 4, 5, 6, 7)) if rng.random() < 0.002 else rng.randint(10, 99) for _ in range(n)]
-            user, system = rng.choice(((1, 2), (1, None), (None, 2), (3, 1)))
-            tail = rng.choice((0, 64, 512))
-            least = rng.choice((0, 16, 256))
-            self.assertEqual(deepseek_restore_points_fast(ids, user, system, tail, least),
-                             deepseek_restore_points(ids, user, system, tail, least), (n, user, system, tail, least))
-
-    def test_default_least(self):
-        ids = [9] * 900 + [1] + [9] * 900 + [2] + [9] * 900 + [1] + [9] * 600
-        self.assertEqual(deepseek_restore_points_fast(ids, 1, 2), deepseek_restore_points(ids, 1, 2))
 
 
 class JoinIdsMemo(unittest.TestCase):
