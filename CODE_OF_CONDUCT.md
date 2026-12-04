@@ -22,5 +22,4 @@ Maintainers may edit or remove comments, close or lock threads, and block accoun
 
 ## Reporting
 
-If something here worries you, report it privately through GitHub: use "Report content" on the comment, or contact the
-maintainer through the profile at https://github.com/mw00. Reports are handled privately.
+To report a concern privately, use GitHub’s “Report content” action on the comment.
