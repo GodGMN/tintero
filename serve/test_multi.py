@@ -60,7 +60,7 @@ class Engine(unittest.TestCase):
             self.assertEqual(toks, [i + 1000 for i in ids], k)
         self.assertEqual(len(out), 3)
 
-    def test_each_request_reads_its_own_done_figures(self):   # (#310: one shared `last` mixed them up)
+    def test_each_request_reads_its_own_done_figures(self):   # (one shared `last` mixed them up)
         out = {}
 
         def one(k):
@@ -315,7 +315,7 @@ class AWedgedRequest(unittest.TestCase):
 
 
 # --parallel, a long prompt read in one piece: no line of the request until the read ends - here never - but its STOP
-# ends it at once (DONE ... cancel), as the DeepSeek engine's read stops at its next chunk (#1057)
+# ends it at once (DONE ... cancel), as the DeepSeek engine's read stops at its next chunk
 QUIET_READ_ENGINE = '''\
 #!/usr/bin/env python3
 import sys, threading, time
