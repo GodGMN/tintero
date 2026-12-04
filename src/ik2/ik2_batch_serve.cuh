@@ -121,7 +121,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         if (getenv("IK2_DRAFT_WIDTH")) ctl.wmax = draft_width;
         ctl.adapt = !getenv("IK2_DRAFT_ADAPT") || atoi(getenv("IK2_DRAFT_ADAPT"));
     }
-    const bool stats = getenv("IK2_STATS") != nullptr;
+    const bool stats = env_enabled("IK2_STATS");
     auto done = [&](BatchRequest& r, const char* reason) {
         if (stats && r.draft_windows)
             std::fprintf(stderr, "draft request %d: %d tokens in %d windows\n", r.rid, r.verified_tokens, r.draft_windows);

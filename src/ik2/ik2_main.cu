@@ -31,6 +31,11 @@ namespace ik2::engine {
     std::exit(1);
 }
 
+static bool env_enabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value && std::atoi(value) != 0;
+}
+
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // ---- the files
@@ -1650,8 +1655,12 @@ int main(int argc, char** argv) {
     for (auto& e : g_host_fence_ev) CU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     // (off by default: on an RTX PRO 6000 node's Xeon 6737P an NVFP4 expert takes 0.73 ms on 7 threads against 0.33 ms
     //  over PCIe, and the lane measured 16.4 against 16.8 tok/s - IK2_CPU=1 to try it)
-    if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")) && ik2::cpu::available() && threads > 1 && n_gpu == 1)
-        g_pool = new ik2::cpu::Pool(threads - 1);
+    if (env_enabled("IK2_CPU")) {
+        if (!ik2::cpu::available())
+            std::fprintf(stderr, "tintero: warning: IK2_CPU requires AVX-512 support. CPU expert execution is disabled.\n");
+        else if (threads > 1 && n_gpu == 1)
+            g_pool = new ik2::cpu::Pool(threads - 1);
+    }
     if (getenv("IK2_UP_MS")) g_t_up = std::atof(getenv("IK2_UP_MS")) * 1e-3;
     g_cpu_lazy = !getenv("IK2_CPU_LAZY") || std::atoi(getenv("IK2_CPU_LAZY"));
     if (n_gpu > 1 && getenv("IK2_DENSE")) die("IK2_DENSE with --gpus > 1");
@@ -3239,14 +3248,14 @@ int main(int argc, char** argv) {
             place_decode(M, (int)ids.size());
             slot.used = ++request_order;
             const double t1 = now();
-            if (getenv("IK2_STATS"))
+            if (env_enabled("IK2_STATS"))
                 std::printf("prefill stats: %zu tokens run, %llu expert copies (%.1f GiB) in %.2f s; experts that ran 1 / 2 / 3-7 / 8+ "
                             "tokens: %llu / %llu / %llu / %llu\n",
                             ids.size() - (size_t) cached, (unsigned long long) (dev_cache(0).misses - miss0),
                             (dev_cache(0).bytes_up - bytes0) / 1073741824.0, t1 - t0,
                             (unsigned long long) g_cnt_hist[0], (unsigned long long) g_cnt_hist[1],
                             (unsigned long long) g_cnt_hist[2], (unsigned long long) g_cnt_hist[3]);
-            if (getenv("IK2_STATS"))
+            if (env_enabled("IK2_STATS"))
                 std::printf("prefill sources: used and cached %llu, used and prefetched %llu, used and copied after the "
                             "routing %llu, prefetched and unused %llu\n",
                             (unsigned long long) g_src_hist[0], (unsigned long long) g_src_hist[1],
@@ -3408,7 +3417,7 @@ int main(int argc, char** argv) {
             if (suffix_stats.forwards)
                 std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals\n",
                              suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
-            if (spec_on && getenv("IK2_STATS"))
+            if (spec_on && env_enabled("IK2_STATS"))
                 std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..8: %.1f %.1f %.1f %.1f %.1f %.1f %.1f), plain %.1f ms\n",
                              (unsigned long long) sctl.steps, (unsigned long long) sctl.accepted,
                              (unsigned long long) sctl.drafted,
@@ -3643,7 +3652,7 @@ int main(int argc, char** argv) {
             P += (int) next.size();
             anchor = next.back();
         }
-        if (getenv("IK2_STATS"))
+        if (env_enabled("IK2_STATS"))
             std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..8: %.1f %.1f %.1f %.1f %.1f %.1f %.1f), plain %.1f ms\n",
                          (unsigned long long) ctl.steps, (unsigned long long) ctl.accepted,
                          (unsigned long long) ctl.drafted,
@@ -3665,7 +3674,7 @@ int main(int argc, char** argv) {
         // IK2_DRAFT_WIDTH: the tokens a step verifies, the anchor and width - 1 drafts (2 .. 8)
         const int width = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, ik2::draft::kBlock)
                                                     : ik2::draft::kBlock;
-        const bool margin_check = getenv("IK2_MARGIN") != nullptr;
+        const bool margin_check = env_enabled("IK2_MARGIN");
         while ((int) out.size() < gen && P < ctx) {
             const int B = std::min(width, ctx - P);
             ensure_kv_slabs(M, P + B);
