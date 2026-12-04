@@ -50,6 +50,8 @@ LLAMA_ARG_SPEC_DRAFT_N_MAX=2 \
 
 For a rewrite that retains most of an existing function, try `LLAMA_ARG_SPEC_TYPE=ngram-mod,draft-mtp` with the same draft head and depth. llama.cpp can propose a matching stretch of code already in the prompt before falling back to MTP. Test on a representative edit: new code has fewer long matches. To use only prompt matching, set `LLAMA_ARG_SPEC_TYPE=ngram-mod` in a fresh shell and omit the MTP head.
 
+For the alternate DFlash2 drafter, see the [tested CUDA build and coding results](DFLASH2.md).
+
 ## Measured coding workloads
 
 With one active chat, the regular launcher sustained 64.8 generated tokens/s without MTP and 92.6–94.3 with a two-token Q4 draft on four short prompts (Python, TypeScript, PostgreSQL and Rust, 192 output tokens each, greedy decoding, no reused prefix). The table shows one fresh upstream process per maximum draft length, with GPU sampling on throughout. Throughput is the total number of decode steps divided by their total time across prompts.
