@@ -1,6 +1,6 @@
 # Code of Conduct
 
-Project Maya is a place to work on running large models on your own hardware. Everyone is welcome to take part.
+Tintero is a place to work on running large models on your own hardware. Everyone is welcome to take part.
 
 ## What we expect
 
