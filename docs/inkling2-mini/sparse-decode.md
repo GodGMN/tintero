@@ -6,7 +6,7 @@ Each global KV head selects 224 pages of 64 positions for each generated token. 
 
 ## Paired run
 
-The prepared Prometheus build lives in `~/ai/build/maya-ik2-hip/sparse-decode.78Gkvr`. Once the GPU is released, run this on Prometheus:
+The prepared Prometheus build lives in `~/ai/build/maya-ik2-hip/sparse-decode.78Gkvr`. This command uses the machine-local copy of `ik2_sparse_trial.sh`.
 
 ```sh
 cd ~/ai/build/maya-ik2-hip/sparse-decode.78Gkvr

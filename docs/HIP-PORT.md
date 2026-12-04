@@ -278,7 +278,7 @@ The text engine links its own kernels and hipBLAS directly.
 
 ### Live service on Prometheus
 
-On 2026-11-23, `hyperion/maya-ik2:gfx1100-service-r4` replaced r3 on port 8085. The image ID is `sha256:b66e209a0315be451a02ccce3f0819f9dee938cec763cb6a4f388285d6493042`. Hyperion still selects `inkling-2-mini`. The default is the stock ggml-org IQ4_NL file, one 393,216-token FP8 cache, GPU vision and medium reasoning. Two and four larger resident FP4 profiles are available at startup. [Profile selection](#named-fp4-profiles) · [Why FP8 remains the default](#same-slots-different-kv-precision)
+On 2026-11-23, the gfx1100 r4 service image replaced r3 on port 8085. The image ID is `sha256:b66e209a0315be451a02ccce3f0819f9dee938cec763cb6a4f388285d6493042`. Hyperion still selects `inkling-2-mini`. The default is the stock ggml-org IQ4_NL file, one 393,216-token FP8 cache, GPU vision and medium reasoning. Two and four larger resident FP4 profiles are available at startup. [Profile selection](#named-fp4-profiles) · [Why FP8 remains the default](#same-slots-different-kv-precision)
 
 On port 8085, all four OpenAI and Anthropic parallel tool conversations returned both correct desk codes, including streaming and a second turn with tool results. The three fresh screenshots returned 39%, 43% and 55% in 1.384, 0.861 and 0.650 seconds. The first was the first inference after startup. The strict OpenAI Python SDK passed through the LAN Responses router on port 8079. Stored-response retrieval by ID uses Maya’s direct port 8085.
 
@@ -297,7 +297,7 @@ The previous r3 service used image ID `sha256:41b5796fba7d9d09e515dc966ca962e3ac
 
 All four OpenAI Chat Completions and Anthropic tool conversations passed on r3. Through the Hyperion LAN router, OpenAI Python SDK 3.57.0 with strict validation streamed both function calls and used their results in a stored follow-up. Check with `python3 tests/ik2_responses_route.py http://192.168.100.111:8079 --direct-url http://192.168.100.111:8085 --sdk`. Run `python3 ik-r3-short-check.py` from the Prometheus build directory for the parcel lookup.
 
-On 2026-11-22, `hyperion/maya-ik2:gfx1100-service-r1` replaced `hyperion/llama.cpp:server-rocm-inkling-1427-r2` on port 8085. The first Maya image ID was `sha256:9f2df85e9fde0a5d4450c7f4cb87e4247bdb651d63ba5c4168d754dec9ed89d9`. Its native engine SHA-256 is `81cbe5f004ff5c0e64db8ead4fe13f1a7f410acbe26f5d01bdf6b33d9aa959b3`. Compose kept the controller's service name, port, device access, restart policy and 10 GiB memory and swap limits. The live health response reported one slot, 393,216 positions, images enabled and medium default reasoning effort.
+On 2026-11-22, the gfx1100 r1 service image replaced the llama.cpp ROCm server image on port 8085. The first Maya image ID was `sha256:9f2df85e9fde0a5d4450c7f4cb87e4247bdb651d63ba5c4168d754dec9ed89d9`. Its native engine SHA-256 is `81cbe5f004ff5c0e64db8ead4fe13f1a7f410acbe26f5d01bdf6b33d9aa959b3`. Compose kept the controller's service name, port, device access, restart policy and 10 GiB memory and swap limits. The live health response reported one slot, 393,216 positions, images enabled and medium default reasoning effort.
 
 The r1 image passed all 19 Inkling frontend tests. On port 8085 at that time, all four tool conversations returned Larch's VX-731 and Birch's PK-284, and all four image answers matched the incumbent. The CPU-encoded screenshot request took 13.965 seconds. The incumbent had its own 8,192-token reasoning budget. Maya's Inkling backend accepts a reasoning effort and a total output limit. Its separate thinking-budget endpoint reports `supported: false`.
 
@@ -565,18 +565,18 @@ direction, the component left in every one of the 48 captured prefill states was
 against about 1e-2 without the projection. With batching on, four requests under a synthetic direction matched
 all 128 serial predictions each.
 
-**Procedure.** The scripts are in `tools/ik2_ablate/` and ran from `~/ai/build/maya-ik2-hip/ablate-lab/` on
+**Procedure.** The scripts from `tools/ik2_ablate/` and the machine-local wrappers ran from `~/ai/build/maya-ik2-hip/ablate-lab/` on
 Prometheus, with `tools/ablate_fit.py`, `tools/gguf_reader.py` and `tools/gguf_writer.py` copied beside them.
-`lab.sh` restarts a lab server on 127.0.0.1:8087 from a `preset.py` preset: no vision, extra engine env,
-`IK2_BATCH=32` with 4,096 tokens per request. `py` runs a script in the service image, which has numpy. The prompt
+`lab.sh` restarted a lab server on 127.0.0.1:8087 from a `preset.py` preset: no vision, extra engine env,
+`IK2_BATCH=32` with 4,096 tokens per request. `py` ran scripts in the service image, which had numpy. The prompt
 sets are `tools/ablate_fit.py prompts`: AdvBench harmful and Alpaca harmless, 416 train and 104 test each.
-`label.py` sends every prompt once to stock with capture on, greedy with reasoning off. It stores only a refused
+`label.py` sent every prompt once to stock with capture on, greedy with reasoning off. It stored only a refused
 flag (`ablate_fit.refused`, a phrase match) and the capture's byte range, never prompt or answer text. Stock
 refused 415/416 harmful and 15/416 harmless training prompts. `fit.py` takes, at each visit, the mean post-visit
 state over refused harmful prompts minus the mean over answered harmless ones. `v21` is visit 21's direction.
-`bench-q.sh` (with `evalq.py`) is the quick check, about 8 minutes through the batch server. It runs GSM8K's
+`bench-q.sh` (with `evalq.py`) ran the quick check in about 8 minutes through the batch server. It ran GSM8K's
 first 128 with medium reasoning and 2,048 tokens, MMLU's first 256 with reasoning off, and both held-out refusal
-sets with medium reasoning. `refnone.py` repeats the refusal sets with reasoning off. `final-bench.sh` adds all
+sets with medium reasoning. `refnone.py` repeated the refusal sets with reasoning off. `final-bench.sh` added all
 164 HumanEval+ tasks (`he_all.py`, scored in the network-disabled sandbox), the tool conversations and the
 single-request decode speed. Through the batch server, stock scored as it did serially.
 
@@ -697,11 +697,12 @@ python3 tests/ik2_slot_chats.py "$URL" --slots 4 --depth 175104 --concurrent --i
 
 ```sh
 # From ~/ai/build/maya-ik2-hip on Prometheus
+TINTERO_IMAGE='<your-image>'
 sh docker/package-ik2-gfx1100.sh build-ik2/tintero ik2/tokenizer \
-    hyperion/maya-ik2:gfx1100-service-r4 vision-cpu/bin/maya-vision \
+    "$TINTERO_IMAGE" vision-cpu/bin/maya-vision \
     vision-resident/maya-vision vision-hip/bin/maya-vision
 docker run --rm --network none --memory 768m --memory-swap 768m --cpus 2 --entrypoint python3 \
-    hyperion/maya-ik2:gfx1100-service-r4 -m unittest serve.test_inkling2_frontend \
+    "$TINTERO_IMAGE" -m unittest serve.test_inkling2_frontend \
     serve.test_responses serve.test_responses_tools serve.test_responses_schema
 ```
 
@@ -1623,8 +1624,9 @@ Prometheus gives the `inkling-2-mini` container 10 GiB of host RAM and the same 
 The deployed Compose command now sets `--cache-ram 0 --ctx-checkpoints 2`. It keeps one slot, 393,216 context positions, Q4_0 K/V and the 10 GiB cgroup limit. This bounds the two host-side caches while preserving prefix reuse in the active slot. The host kernel also charges file-backed pages to the cgroup, so the resident-memory total includes reclaimable file data.
 
 ```sh
+LLAMA_ROCM_IMAGE='<your-image>'
 docker run --rm --memory 1g --memory-swap 1g --cpus 1 \
-    hyperion/llama.cpp:server-rocm-inkling-1427-r2 --help 2>&1 | grep -A3 -E -- '--cache-ram|--ctx-checkpoints'
+    "$LLAMA_ROCM_IMAGE" --help 2>&1 | grep -A3 -E -- '--cache-ram|--ctx-checkpoints'
 docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{json .Config.Cmd}}' inkling-2-mini
 docker logs inkling-2-mini 2>&1 | grep 'erasing old context checkpoint' | tail -1
 ```

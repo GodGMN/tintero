@@ -1,6 +1,6 @@
 # Inkling-2-Mini RX 7900 XTX (`gfx1100`) — Runtime Abliteration (`r5`)
 
-`hyperion/maya-ik2:gfx1100-service-r5` packages the compiled `maya-ik2` HIP engine (with `IK2_ABLATE_KEEP_NORM`, `IK2_ABLATE_VISITS`, and native `attn_output` LoRA support) plus the 9 KB norm-preserving orthogonalized refusal direction (`v21-pc4.f32`) right inside the image.
+The gfx1100 r5 service image packages the compiled `maya-ik2` HIP engine (with `IK2_ABLATE_KEEP_NORM`, `IK2_ABLATE_VISITS`, and native `attn_output` LoRA support) plus the 9 KB norm-preserving orthogonalized refusal direction (`v21-pc4.f32`).
 
 - **Zero extra model download:** uses the exact same stock `Inkling-2-Mini-IQ4_NL.gguf` (17.6 GB).
 - **Single feature flag:** off by default (100% stock Inkling-2-Mini); flip `IK2_ABLATE_MODE=on` (aliases: `1`, `true`, `v21-pc4-kn`, `cyber`) to enable our verified `v21-pc4 @ s=1.6, VISITS=22:48, KEEP_NORM=1` configuration (~114.6 tok/s vs. 118.6 tok/s stock, ~3% overhead).
@@ -9,6 +9,7 @@
 
 ### Abliterated Mode (`3 × 131K` FP8 KV, text-only — no `mmproj` required)
 ```bash
+TINTERO_IMAGE='<your-image>'
 docker run -d --name inkling-2-mini \
   --device /dev/dri --device /dev/kfd \
   --memory 10g --memory-swap 10g \
@@ -17,7 +18,7 @@ docker run -d --name inkling-2-mini \
   -e IK2_TEXT_ONLY=1 \
   -e IK2_ABLATE_MODE=on \
   -p 127.0.0.1:8085:8080 \
-  hyperion/maya-ik2:gfx1100-service-r5
+  "$TINTERO_IMAGE"
 ```
 
 ### Stock Mode (A/B comparison on the same GGUF)
@@ -40,7 +41,7 @@ Omit `IK2_TEXT_ONLY=1` (uses `hip-host-vision` automatically; recommended `IK2_C
 
 ## Exporting the Image for a Betatester (7900 XTX)
 ```bash
-docker save hyperion/maya-ik2:gfx1100-service-r5 | zstd -T0 -3 -o maya-ik2-gfx1100-r5.tar.zst
+docker save "$TINTERO_IMAGE" | zstd -T0 -3 -o maya-ik2-gfx1100-r5.tar.zst
 # On the betatester machine:
 zstd -dc maya-ik2-gfx1100-r5.tar.zst | docker load
 ```

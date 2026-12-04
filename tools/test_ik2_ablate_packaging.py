@@ -26,8 +26,11 @@ def manifest_names():
 
 
 def lab_files():
-    return {p.relative_to(LAB).as_posix() for p in LAB.rglob("*")
-            if p.is_file() and "__pycache__" not in p.parts and p.name != "MANIFEST.json"}
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
+        cwd=LAB, text=True,
+    )
+    return {name for name in paths.split("\0") if name != "MANIFEST.json" and (LAB / name).is_file()}
 
 
 def docker_ignored(rel_path: str, patterns: list[str]) -> bool:
