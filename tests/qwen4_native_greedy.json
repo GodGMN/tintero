@@ -2,35 +2,62 @@
   "model": "ggml-org/Qwen4-35B-A3B-GGUF, Q4_K_M",
   "model_sha256": "064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea",
   "model_bytes": 36007915136,
-  "reference": "llama.cpp 74e7f4465, Tesla T4, -b 1 -ub 1 -c 512 -np 1 --cpu-moe -ngl all, greedy, no added special tokens",
+  "references": {
+    "fp32": "llama.cpp 74e7f4465 CPU, F32 activations and dot products for Q4_K/Q6_K/BF16 weights, other graph ops and KV unchanged; 1 token per step; no added special tokens",
+    "llama-cuda": "llama.cpp 74e7f4465, Tesla T4, -b 1 -ub 1 -c 512 -np 1 --cpu-moe -ngl all, greedy, no added special tokens"
+  },
   "cases": [
     {
       "name": "hello",
       "prompt": "Hello",
       "prompt_ids": [9419],
-      "generated_ids": [11, 353, 2688, 4313, 310],
-      "top_two_logprob_gaps": [0.770793, 0.805615, 0.263464, 0.552683, 5.350916]
+      "fp32": {
+        "generated_ids": [11, 353, 2688, 4313, 310],
+        "top_two_logprob_gaps": [0.846294, 0.722169, 0.295099, 0.042667, 5.432764]
+      },
+      "llama-cuda": {
+        "generated_ids": [11, 353, 2688, 4313, 310],
+        "top_two_logprob_gaps": [0.770793, 0.805615, 0.263464, 0.552683, 5.350916]
+      }
     },
     {
       "name": "code",
       "prompt": "def add(a, b):\n    return",
       "prompt_ids": [727, 884, 2784, 11, 292, 1590, 198, 262, 460],
-      "generated_ids": [264, 478, 292, 271, 727, 31192, 2784, 11],
-      "top_two_logprob_gaps": [3.897796, 1.916786, 7.223474, 0.223013, 2.4209, 0.818914, 4.997578, 6.587635]
+      "fp32": {
+        "generated_ids": [264, 478, 292, 271, 727, 31192, 2784, 11],
+        "top_two_logprob_gaps": [3.834084, 2.123865, 7.38471, 0.280649, 2.538649, 0.587, 5.538368, 6.732147]
+      },
+      "llama-cuda": {
+        "generated_ids": [264, 478, 292, 271, 727, 31192, 2784, 11],
+        "top_two_logprob_gaps": [3.897796, 1.916786, 7.223474, 0.223013, 2.4209, 0.818914, 4.997578, 6.587635]
+      }
     },
     {
       "name": "arithmetic",
       "prompt": "2 + 2 =",
       "prompt_ids": [17, 478, 220, 17, 283],
-      "generated_ids": [220, 20, 271, 760, 328, 17],
-      "top_two_logprob_gaps": [2.063877, 0.530178, 0.3, 0.197075, 0.059295, 3.799755]
+      "fp32": {
+        "generated_ids": [220, 20, 271, 40, 2688, 14169],
+        "top_two_logprob_gaps": [2.23403, 1.929569, 0.281626, 0.458432, 0.647522, 0.762284]
+      },
+      "llama-cuda": {
+        "generated_ids": [220, 20, 271, 760, 328, 17],
+        "top_two_logprob_gaps": [2.063877, 0.530178, 0.3, 0.197075, 0.059295, 3.799755]
+      }
     },
     {
       "name": "capital",
       "prompt": "The capital of France is",
       "prompt_ids": [760, 6511, 314, 9338, 369],
-      "generated_ids": [11751, 13, 561, 6511, 314],
-      "top_two_logprob_gaps": [1.395861, 0.506565, 0.793434, 3.330579, 4.265291]
+      "fp32": {
+        "generated_ids": [11751, 13, 561, 6511, 314],
+        "top_two_logprob_gaps": [0.678375, 0.467369, 1.11338, 3.240098, 4.160547]
+      },
+      "llama-cuda": {
+        "generated_ids": [11751, 13, 561, 6511, 314],
+        "top_two_logprob_gaps": [1.395861, 0.506565, 0.793434, 3.330579, 4.265291]
+      }
     }
   ]
 }

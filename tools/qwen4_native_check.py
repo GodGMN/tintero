@@ -22,8 +22,9 @@ def generated_ids(stdout):
     return [int(token) for token in lines[0][len("generated:"):].split()]
 
 
-def check_case(engine, model, case, timeout):
-    expected = case["generated_ids"]
+def check_case(engine, model, case, timeout, reference):
+    target = case[reference]
+    expected = target["generated_ids"]
     prompt = ",".join(str(token) for token in case["prompt_ids"])
     command = [str(engine), "--model", str(model), "--tokens", prompt, "--gen", str(len(expected))]
     result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
@@ -33,7 +34,7 @@ def check_case(engine, model, case, timeout):
     actual = generated_ids(result.stdout)
     for position, (got, want) in enumerate(zip(actual, expected)):
         if got != want:
-            gap = case["top_two_logprob_gaps"][position]
+            gap = target["top_two_logprob_gaps"][position]
             raise ValueError(f"token {position + 1}: expected {want}, got {got} "
                              f"(reference top-two log-probability gap {gap:.4f})")
     if len(actual) != len(expected):
@@ -57,6 +58,8 @@ def main():
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--case", action="append", choices=[case["name"] for case in cases],
                         help="run a named prompt (repeatable); defaults to all prompts")
+    parser.add_argument("--reference", choices=reference["references"], default="fp32",
+                        help="fp32 matches native activation arithmetic; llama-cuda compares quantized GPU activations")
     parser.add_argument("--check-hash", action="store_true", help="also read and hash the full model")
     parser.add_argument("--timeout", type=int, default=600, help="maximum seconds for each prompt")
     args = parser.parse_args()
@@ -68,12 +71,13 @@ def main():
             parser.error("model SHA-256 differs from the reference Q4_K_M GGUF")
         if args.timeout <= 0:
             parser.error("--timeout must be positive")
+        print(reference["references"][args.reference], flush=True)
         failed = False
         for case in cases:
             if args.case and case["name"] not in args.case:
                 continue
             try:
-                count = check_case(engine, args.model, case, args.timeout)
+                count = check_case(engine, args.model, case, args.timeout, args.reference)
                 print(f"{case['name']}: {count}/{count} greedy token IDs matched", flush=True)
             except (ValueError, subprocess.TimeoutExpired) as exc:
                 print(f"{case['name']}: {exc}", file=sys.stderr, flush=True)

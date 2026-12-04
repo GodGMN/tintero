@@ -27,6 +27,10 @@ python3 tools/qwen4_native_check.py --engine build/tintero \
   --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf --case code
 ```
 
+The check compares all four prompts when you omit `--case`. Its default reference uses the llama.cpp model graph with FP32 activations and dequantized projections, matching the arithmetic of the native kernels. Use `--reference llama-cuda` to compare with the stock quantized CUDA path. In the raw arithmetic prompt those two references pick different fourth tokens.
+
+The native engine currently reads prompt tokens one at a time. CUDA computes the matrix products, while the host maintains recurrent state and evaluates attention scores. The Qwen4 MTP head, batched prefill and concurrent generation are outside this first implementation.
+
 ## llama.cpp presets
 
 The Tintero launcher starts a llama.cpp HTTP server for one Qwen4-35B-A3B Q4_K_M GGUF. Upstream renders the chat template embedded in the GGUF and handles both regular and streamed chat completions. The default preset uses one slot, a 2,048-token context and reasoning off.

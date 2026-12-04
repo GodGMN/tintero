@@ -44,6 +44,7 @@ struct Request {
 
 struct Session {
     Weights& weights;
+    Model model;
     int context;
     std::vector<int> eos;
     std::mt19937_64 rng{std::random_device{}()};
@@ -62,7 +63,7 @@ struct Session {
         for (int id : req.prompt) {
             if (id < 0 || id >= vocab) throw std::invalid_argument("prompt token outside Qwen4 vocabulary");
         }
-        Model model(weights);
+        model.reset();
         if (req.seed >= 0) rng.seed(static_cast<uint64_t>(req.seed));
         PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
@@ -141,7 +142,9 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
         bool serve, const std::vector<int>& eos) {
     try {
         Weights weights(path);
-        Session session{weights, context, eos};
+        const int64_t trained_context = weights.integer("qwen4exp.context_length");
+        if (context > trained_context) throw std::invalid_argument("requested context exceeds Qwen4 model context");
+        Session session{weights, Model(weights), context, eos};
         std::fprintf(stderr, "tintero: native Qwen4 CUDA, %lld transformer blocks\n",
                      static_cast<long long>(weights.integer("qwen4exp.block_count")));
         if (serve) {

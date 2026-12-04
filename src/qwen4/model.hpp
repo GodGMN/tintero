@@ -16,7 +16,7 @@ public:
 
     // Prompt tokens before the last one need only update the sequence state.
     Vec step(int token, bool logits = true);
-    int position() const;
+    void reset();
 
 private:
     struct Impl;

@@ -246,7 +246,14 @@ struct Model::Impl {
 
 Model::Model(Weights& weights) : impl_(std::make_unique<Impl>(weights)) {}
 Model::~Model() = default;
-int Model::position() const { return impl_->position; }
+void Model::reset() {
+    impl_->position = 0;
+    for (auto& layer : impl_->layers) {
+        layer.recurrence = {};
+        layer.kv = {};
+        layer.ple_state = {};
+    }
+}
 Vec Model::step(int token, bool logits) { return impl_->step(token, logits); }
 
 } // namespace qwen4

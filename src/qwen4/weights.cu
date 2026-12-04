@@ -178,6 +178,8 @@ struct Weights::Impl {
     explicit Impl(const std::string& path) : file(path) {
         const auto* arch = file.get("general.architecture");
         if (!arch || arch->s != "qwen4exp") throw std::runtime_error("Qwen4: expected qwen4exp GGUF");
+        cudaFuncAttributes attributes{};
+        check(cudaFuncGetAttributes(&attributes, matvec<F32>), "load native CUDA kernel for this GPU");
         for (const auto& t : file.tensors()) {
             int block_elems = 0, block_bytes = 0;
             if (!strata::block_geometry(t.type, block_elems, block_bytes)) {
