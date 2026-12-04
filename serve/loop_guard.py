@@ -307,8 +307,31 @@ class InklingGuard(ToolSafeGuard):
         self.call = marks[INK_CALL]
         self.markers = frozenset(marks.values())
         self.close_tokens = (marks[INK_END], marks[INK_MODEL], marks[INK_TEXT])
+        self.empty_frame = (marks[INK_MODEL], self.think, self.think_end)
+        self.empty_span = 0
+        self.empty_recovered = False
         if prompt_tail is not None:
             self._follow(prompt_tail)
+
+    def push(self, t: int, written: int | None = None) -> Action | None:
+        # Empty thinking consumes the segment markers even when the budget supplies the closing token.
+        period = len(self.empty_frame)
+        if t == self.empty_frame[self.empty_span % period]:
+            self.empty_span += 1
+        else:
+            self.empty_span = int(t == self.empty_frame[0])
+        if self.empty_span == period * REPS_SHORT:
+            kind = STOP if self.empty_recovered else CLOSE_THINKING
+            # Reuse the thinking close to replace the last END with END followed by a text header.
+            act = Action(kind, period, REPS_SHORT, int(kind == CLOSE_THINKING), "thinking", written or 0)
+            self.empty_recovered = True
+            self.events.append(act)
+            return act
+        return super().push(t, written)
+
+    def resume(self, kept: list[int], act: Action) -> None:
+        self.empty_span = 0
+        super().resume(kept, act)
 
     def _follow(self, t: int) -> bool:
         inside = self.in_tool

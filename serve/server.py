@@ -3677,6 +3677,8 @@ class Service:
             call_end = f"</{dsml_token}{tool_calls_block_name}>"
         elif getattr(self.template, "hy4", False):   # (Hy4-flash: the end of its wrapper, after the last call's own)
             call_end = "</tool_calls%s>" % self.template.hy4_tag
+        elif getattr(self.template, "inkling", False):
+            call_end = INK_END
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -3833,7 +3835,7 @@ class Service:
                                 closed = True
                     if guard is not None:
                         got += 1
-                        act = guard.push(t, len(produced)) if not closed else None
+                        act = guard.push(t, len(produced)) if not closed or ink_budget is not None else None
                         if act is not None:
                             break                       # (gen.close(): STOP + drain, still holding the FIFO)
                         while sent < len(produced) - (guard.hold if not closed else 0):
@@ -3865,21 +3867,27 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     calls.append(fresh)
-            if closed and ink_budget is not None:
+            if closed and ink_budget is not None and act is None:
                 if max_new - len(produced) < len(ink_budget.close):
                     break
-                produced.extend(ink_budget.close)
                 ink_budget.active = False
-                sent = len(produced)
-                yield from ink_budget.close
-                if guard is not None:
-                    guard.thinking_closed(produced)
-                left = max_new - len(produced)
-                if left <= 0 or cancel.is_set() or self.stopping:
-                    break
-                cur = list(ids) + produced
-                continue
-            if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
+                for t in ink_budget.close:
+                    produced.append(t)
+                    if guard is not None:
+                        act = guard.push(t, len(produced))
+                        if act is not None:
+                            break
+                if act is None:
+                    sent = len(produced)
+                    yield from ink_budget.close
+                    if guard is not None:
+                        guard.thinking_closed(produced)
+                    left = max_new - len(produced)
+                    if left <= 0 or cancel.is_set() or self.stopping:
+                        break
+                    cur = list(ids) + produced
+                    continue
+            if closed and ink_budget is None:           # the budget, at a sentence's or line's end: the thinking ends
                 later = len(produced) - soft
                 canon = self._closed_as_rendered(ids, produced, think_end)
                 if canon is not None:                   # (the engine goes on from a checkpoint inside the answer)

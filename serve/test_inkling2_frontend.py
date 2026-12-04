@@ -19,7 +19,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-from serve import server
+from serve import loop_guard, server
 from serve.frontend import ChatTemplate, InklingRewriter, OutputParser, effort_kwargs, inkling_messages, \
     openai_to_messages
 from serve.server import ByteTokenizer, Service
@@ -439,6 +439,67 @@ class Serving(unittest.TestCase):
         got = answer(svc, {"messages": ASK, "tools": TOOLS})
         self.assertEqual(got["calls"], [("get_weather", {"city": "Paris", "days": 2})])
         self.assertEqual(got["reasoning"], "Look it up.")
+
+    def test_empty_thinking_loop_recovers_with_tools(self):
+        empty = MODEL + THINK + END
+        args = {"city": "Paris"}
+        for effort in ("none", "minimal", "high"):
+            with self.subTest(effort=effort):
+                # With thinking disabled, the server supplies END and starts a new decode.
+                scripts = (empty * 200,) if effort == "high" else (empty,) * 4
+                svc, eng, tok = service(*scripts, call("get_weather", args))
+                got = answer(svc, {"messages": ASK, "tools": TOOLS, "reasoning_effort": effort, "max_tokens": 500})
+                self.assertEqual((got["reasoning"], got["calls"], got["done"]["finish"]),
+                                 ("", [("get_weather", args)], "stop"))
+                self.assertEqual(svc.loop_guard_counts["detected"], 1)
+                self.assertEqual(svc.loop_guard_counts["thinking_closed"], 1)
+                self.assertEqual(tok.decode(eng.prompts[-1][len(eng.prompts[0]):]), empty * 4 + MODEL + TEXT)
+                self.assertLess(sum(map(len, eng.generated[:-1])), 20)
+
+    def test_persistent_empty_thinking_loop_stops(self):
+        for effort in ("none", "minimal", "high"):
+            with self.subTest(effort=effort):
+                svc, eng, _ = service((MODEL + THINK + END) * 200)
+                got = answer(svc, {"messages": ASK, "tools": TOOLS, "reasoning_effort": effort, "max_tokens": 500})
+                self.assertEqual((got["reasoning"], got["calls"], got["done"]["finish"]), ("", [], "stop"))
+                self.assertEqual(svc.loop_guard_counts["detected"], 2)
+                self.assertEqual(svc.loop_guard_counts["stopped"], 1)
+                self.assertLess(sum(map(len, eng.generated)), 30)
+
+    def test_empty_segments_interspersed_with_thinking_do_not_trigger_guard(self):
+        empty = MODEL + THINK + END
+        reasons = ["Check which city.", "The question asks about Paris.", "Look up the weather."]
+        args = {"city": "Paris"}
+        script = "".join(empty * 2 + MODEL + THINK + reason + END for reason in reasons)
+        svc, eng, _ = service(script + call("get_weather", args))
+        got = answer(svc, {"messages": ASK, "tools": TOOLS, "reasoning_effort": "high"})
+        self.assertEqual((got["reasoning"], got["calls"]), ("".join(reasons), [("get_weather", args)]))
+        self.assertEqual(len(eng.prompts), 1)
+        self.assertEqual(svc.loop_guard_counts["detected"], 0)
+
+    def test_blocked_tool_call_retries_with_native_tool_result(self):
+        name, args = "get_weather", {"city": "Paris"}
+        repeat = loop_guard.ToolRepeat(name, loop_guard.TOOL_BLOCK)
+        messages = list(ASK)
+        for i in range(repeat.times):
+            messages.extend([
+                {"role": "assistant", "tool_calls": [{"id": f"call_{i}", "type": "function",
+                                                     "function": {"name": name, "arguments": json.dumps(args)}}]},
+                {"role": "tool", "tool_call_id": f"call_{i}", "content": "Cloudy"},
+            ])
+        other = {"city": "Rome"}
+        blocked_call = call(name, args)
+        svc, eng, tok = service(blocked_call, blocked_call, call(name, other))
+        got = answer(svc, {"messages": messages, "tools": TOOLS, "reasoning_effort": "none"})
+        self.assertEqual(got["calls"], [(name, other)])
+        self.assertEqual(got["done"]["finish"], "stop")
+        self.assertEqual(svc.loop_guard_counts["tool_blocked"], 2)
+        self.assertEqual(len(eng.prompts), 3)
+        expected = (blocked_call + EOS + TOOL + name + TEXT + loop_guard.block_result(repeat) + END
+                    + USER + TEXT + loop_guard.block_note(repeat) + END)
+        for before, after in zip(eng.prompts, eng.prompts[1:]):
+            self.assertEqual(after[:len(before)], before)
+            self.assertEqual(tok.decode(after[len(before):]), expected)
 
     def test_required_call_opens_in_its_own_form(self):
         svc, eng, tok = service('{"name":"get_weather","args":{"city":"Rome"}}' + END)
