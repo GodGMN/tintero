@@ -715,7 +715,7 @@ void sequence_attention(Model& M, Work& W, int vis, bool sep, const SequenceRows
     uint16_t* q16 = W.x16;
     const size_t scratch = (size_t)T * k::attn_decode_mma_scratch(c.H, splits);
 #endif
-    if (use_batch && ly.kc8 && c.D == 128 && scratch <= W.lg_cap) {
+    if (use_batch && ly.kc8 && scratch <= W.lg_cap) {
         const size_t cap = ly.paged_kv ? ((size_t)ly.kv_cap + 15) / 16 * 16 : ly.kv_cap;
         float* r = W.qkv + HD + (ly.sliding ? 2 * KD : 0);
         k::sequence_attention_quantized(W.qkv, r, r + c.H * c.d_rel, N, ly.q_clip, ly.r_clip, W.kconv, W.vconv,

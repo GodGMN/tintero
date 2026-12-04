@@ -25,9 +25,7 @@ namespace ik2::draft {
 
 struct Drafter;
 
-/// The target's layers whose stream is a tap (at their start), the final normed hidden being tap 7.
-const std::vector<int>& tap_layers();
-constexpr int kTaps = 8, kBlock = 8;
+constexpr int kBlock = 8;
 
 /// Load a DSpark or Mini DFlash2 checkpoint. A directory resolves to its model.safetensors.
 /// C is the target width and ctx is the cache capacity in positions.

@@ -215,32 +215,6 @@ __global__ void route_kernel(const float* logits, const float* bias, int T, int 
     }
 }
 
-__global__ void gather_f16_kernel(const float* x, const int* idx, int n, int C, uint16_t* y) {
-    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (size_t) n * C) return;
-    y[i] = f2h(x[(size_t) idx[i / C] * C + i % C]);
-}
-
-__global__ void swiglu_cap_kernel(const uint16_t* gu, int n, int F, const float* sg, const float* su, float gcap,
-                                  float ucap, uint16_t* h) {
-    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (size_t) n * F) return;
-    const size_t r = i / F, c = i % F;
-    const float g = h2f(gu[r * 2 * F + c]) * sg[r];
-    const float u = h2f(gu[r * 2 * F + F + c]) * su[r];
-    h[i] = f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
-}
-
-__global__ void moe_combine_kernel(const uint16_t* y, const int* inv, const float* wt, int T, int K, int C, float* out,
-                                   bool add) {
-    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (size_t) T * C) return;
-    const size_t t = i / C, c = i % C;
-    float a = 0.0f;
-    for (int k = 0; k < K; ++k) a += wt[t * K + k] * h2f(y[(size_t) inv[t * K + k] * C + c]);
-    out[i] = add ? out[i] + a : a;
-}
-
 __global__ void swiglu_cap_f32_kernel(const float* gu, int n, int F, const float* sg, const float* su, float gcap,
                                       float ucap, uint16_t* h) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -2726,10 +2700,6 @@ __global__ void decode_f16_kernel(int type, const uint8_t* blocks, size_t n, uin
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = f2h(decode_value(type, blocks, i));
 }
-__global__ void decode_f32_kernel(int type, const uint8_t* blocks, size_t n, float* out) {
-    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = decode_value(type, blocks, i);
-}
 
 // y [T][N] = W [N][K] (FP16) . x [T][K]: mv_f16_kernel a token a grid row
 template <int WARPS>
@@ -3155,26 +3125,6 @@ void route(const float* logits, const float* bias, int T, int E, int K, float sc
     }
     route_kernel<<<T, 128, (size_t) E * 4, s>>>(logits, bias, T, E, K, scale, top, w);
     check("route");
-}
-
-void gather_f16(const float* x, const int* idx, int n, int C, uint16_t* y, cudaStream_t s) {
-    if (n <= 0) return;
-    gather_f16_kernel<<<grid((size_t) n * C), kBlk, 0, s>>>(x, idx, n, C, y);
-    check("gather_f16");
-}
-
-void swiglu_cap(const uint16_t* gu, int n, int F, const float* sg, const float* su, float gcap, float ucap,
-                uint16_t* h, cudaStream_t s) {
-    if (n <= 0) return;
-    swiglu_cap_kernel<<<grid((size_t) n * F), kBlk, 0, s>>>(gu, n, F, sg, su, gcap, ucap, h);
-    check("swiglu_cap");
-}
-
-void moe_combine(const uint16_t* y, const int* inv, const float* wt, int T, int K, int C, float* out, bool add,
-                 cudaStream_t s) {
-    if (T <= 0) return;
-    moe_combine_kernel<<<grid((size_t) T * C), kBlk, 0, s>>>(y, inv, wt, T, K, C, out, add);
-    check("moe_combine");
 }
 
 void swiglu_cap_f32(const float* gu, int n, int F, const float* sg, const float* su, float gcap, float ucap,
@@ -3807,11 +3757,6 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
     }
     decode_f16_kernel<<<grid(n), kBlk, 0, s>>>(type, blocks, n, out);
     check("decode_f16");
-}
-void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s) {
-    if (!n) return;
-    decode_f32_kernel<<<grid(n), kBlk, 0, s>>>(type, blocks, n, out);
-    check("decode_f32");
 }
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
     for (size_t i = 0; i < n; ++i) out[i] = decode_value(type, blocks, i);

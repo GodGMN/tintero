@@ -76,12 +76,6 @@ void rms_multi(const RmsJobs& jobs, int n, int D, float eps, cudaStream_t s);
 /// Fused RMSNorm + FP16 output (and optional F32 output y32 if non-null; y32 may alias x).
 void rms_f16(const float* x, const float* w, int rows, int D, float eps, uint16_t* y16, float* y32, cudaStream_t s);
 
-/// The scaled L2 clip, a group at a time: x [rows][G][D]; v = x * scale[g] (scale [G][D], null: 1);
-/// y = v * min(1, th / (|v| + 1e-6)) * tau, tau = 1 + alpha ln max(1, (pos[row] + 1) / n_floor) with pos given (a full
-/// layer's log scaling of q and r), else 1.  x and y may alias.
-void l2clip(const float* x, const float* scale, int rows, int G, int D, float th, const int* pos, float alpha,
-            float n_floor, float* y, cudaStream_t s);
-
 /// The folded short conv (docs/INKLING2.md): y[t][c] = sum_j w[c][j] xp[t + j][c], xp = hist's 3 rows then x's T
 /// (hist: the conv's last 3 inputs, oldest first; zeros at a sequence's start), taps = 4; with dyn [T][heads * 4]
 /// (a full layer's k / v) + sum_lag dyn[t][h(c) * 4 + lag] xp[t + 3 - lag][c], h(c) = c / (C / heads).
@@ -147,8 +141,6 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
 /// a split count for attn_flash_f16: Tq queries x H heads against up to nk keys on n_sm SMs
 int attn_flash_splits(int Tq, int H, int nk, int n_sm);
 
-/// o *= sigmoid(g), n values.
-void gate_mul(float* o, const float* g, size_t n, cudaStream_t s);
 /// o16[i] = f2h(o[i] * sigmoid(g[i])), and writes o[i] when write_f32 is true.
 void gate_mul_f16(float* o, const float* g, size_t n, uint16_t* o16, bool write_f32, cudaStream_t s);
 
@@ -157,21 +149,7 @@ void gate_mul_f16(float* o, const float* g, size_t n, uint16_t* o16, bool write_
 void route(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
            cudaStream_t s);
 
-/// FP16 rows gathered from F32 rows: y [n][C] = x[idx[i]][C].
-void gather_f16(const float* x, const int* idx, int n, int C, uint16_t* y, cudaStream_t s);
-
-/// The experts' activation over gate | up rows: gu [n][2 F] FP16 (gate first), row i's scales sg[i], su[i] (the
-/// expert's NVFP4 scales; 1 without) -> h [n][F] FP16 = gcap tanh(g / gcap) sigmoid(g) ucap tanh(u / ucap),
-/// g = gate * sg, u = up * su.
-void swiglu_cap(const uint16_t* gu, int n, int F, const float* sg, const float* su, float gcap, float ucap,
-                uint16_t* h, cudaStream_t s);
-
-/// out [T][C] (+)= sum over the K slots i of wt[t * K + i] * y[t * K + i ... the row inv[t * K + i]] (y [rows][C] FP16;
-/// wt already holds the route weight times the expert's down scale).  add: onto out, else out is overwritten.
-void moe_combine(const uint16_t* y, const int* inv, const float* wt, int T, int K, int C, float* out, bool add,
-                 cudaStream_t s);
-
-/// The same two with F32 inputs: gu [n][2 F] F32 (the experts' raw dot products can pass FP16's range: an NVFP4
+/// Expert activation and combination with F32 inputs: gu [n][2 F] F32 (the experts' raw dot products can pass FP16's range: an NVFP4
 /// expert's values are its true ones over its scale) -> h FP16; y [rows][C] F32.
 void swiglu_cap_f32(const float* gu, int n, int F, const float* sg, const float* su, float gcap, float ucap,
                     uint16_t* h, cudaStream_t s);
@@ -327,20 +305,6 @@ void prep_qkv_r_f16(float* q, const float* q_clip, const float* k_in, uint16_t* 
                     float* r, const float* r_clip, int T, int H, int KV, int D, int d_rel, float qk_clip,
                     float rel_clip, float eps, const int* pos, float alpha, float n_floor, int pos0, int kv_cap,
                     cudaStream_t s);
-/// attn_decode for nq queries at positions qpos0 .. qpos0 + nq - 1 (q [nq][H][128], r [nq][H][d_rel], sink [nq][H],
-/// out [nq][H][128]), each over the keys k0 .. k0 + nk - 1 it may see.  scratch: nq x H x (nk + 128 x 130) floats.
-void attn_multi(const float* q, const float* r, const float* sink, const float* kc, const float* vc, int nq, int H,
-                int Hkv, int k0, int nk, int qpos0, float qk_scale, const float* proj, int d_rel, int extent, int window,
-                float* scratch, float* out, cudaStream_t s);
-
-/// One query's attention (a token being generated), every head in one launch: q [H][D] and r [H][d_rel] as the
-/// clips left them, sink [H]; the keys at positions k0 .. k0 + nk - 1 of the caches kc / vc ([ctx][Hkv][D] F32), the
-/// query at qpos; logits q . k * qk_scale + the relative bias (0 <= dist < extent), masked past the window, softmax
-/// with the sink; out [H][D].  scratch: H x nk + H x 128 x 130 floats (nk >= 256: the keys in runs a block each,
-/// combined after).  D = 128.
-void attn_decode(const float* q, const float* r, const float* sink, const float* kc, const float* vc, int H, int Hkv,
-                 int D, int k0, int nk, int qpos, float qk_scale, const float* proj, int d_rel, int extent, int window,
-                 float* scratch, float* out, cudaStream_t s);
 
 /// FP16 K / V cache variants of attn_multi / attn_decode with optional ring-buffer wraparound (when kv_cap > 0, key
 /// k0 + j sits at slot (k0 + j) % kv_cap; when kv_cap <= 0, linear slot k0 + j).  D = 128.
@@ -596,7 +560,6 @@ int block_values(int type);
 size_t block_bytes(int type);
 /// n values (a multiple of the block's) of `type` blocks -> FP16 (nearest; NVFP4: exact) or F32.
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s);
-void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s);
 /// ... on the host (the reference of the tests, and the embedding's rows).
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out);
 
@@ -614,7 +577,6 @@ void attn_block_fp8(const uint16_t* q16, const float* r, int r_ld, const float* 
                     const uint8_t* vc, Fp8KvLayout layout, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
                     float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
                     float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s, int* sparse_pages = nullptr);
-size_t attn_block_scratch(int H, int T, int n_split);
 /// conv4_res for T tokens with row strides (x, res, y); with rec_old [3][C] and rec_x [T][C] given, the history
 /// before and the inputs kept for rollback_block.
 void conv_block(const float* x, int x_ld, float* hist, const float* w, const float* dyn, int d_ld, int heads, int T,

@@ -2382,12 +2382,6 @@ void attn_probs_f16(const float* lg, uint16_t* out16, int H, int Tq, int nk, int
     check("attn_probs_f16");
 }
 
-void gate_mul(float* o, const float* g, size_t n, cudaStream_t s) {
-    if (!n) return;
-    const bool vec4 = (((uintptr_t) o & 15) == 0) && (((uintptr_t) g & 15) == 0);
-    gate_mul_impl_kernel<false, true><<<vec4 ? grid((n + 3) >> 2) : grid(n), kBlk, 0, s>>>(o, g, n, nullptr);
-    check("gate_mul");
-}
 void gate_mul_f16(float* o, const float* g, size_t n, uint16_t* o16, bool write_f32, cudaStream_t s) {
     if (!n) return;
     const bool vec4 = (((uintptr_t) o & 15) == 0) && (((uintptr_t) g & 15) == 0) &&
@@ -2444,13 +2438,6 @@ void attn_multi_impl(const float* q, const float* r, const float* sink, const KV
     check("attn_multi_combine");
 }
 
-void attn_multi(const float* q, const float* r, const float* sink, const float* kc, const float* vc, int nq, int H,
-                int Hkv, int k0, int nk, int qpos0, float qk_scale, const float* proj, int d_rel, int extent, int window,
-                float* scratch, float* out, cudaStream_t s) {
-    attn_multi_impl(q, r, sink, kc, vc, 0, nq, H, Hkv, k0, nk, qpos0, qk_scale, 1.0f, proj, d_rel, extent, window,
-                    scratch, out, s);
-}
-
 void attn_multi_f16(const float* q, const float* r, const float* sink, const uint16_t* kc, const uint16_t* vc,
                     int kv_cap, int nq, int H, int Hkv, int k0, int nk, int qpos0, float qk_scale, const float* proj,
                     int d_rel, int extent, int window, float* scratch, float* out, cudaStream_t s) {
@@ -2491,13 +2478,6 @@ void attn_decode_impl(const float* q, const float* r, const float* sink, const K
     check("attn_decode_split");
     attn_combine_kernel<<<dim3(H, 1), 128, 0, s>>>(sink, part, H, P, v_inv_scale, out);
     check("attn_decode_combine");
-}
-
-void attn_decode(const float* q, const float* r, const float* sink, const float* kc, const float* vc, int H, int Hkv,
-                 int D, int k0, int nk, int qpos, float qk_scale, const float* proj, int d_rel, int extent, int window,
-                 float* scratch, float* out, cudaStream_t s) {
-    attn_decode_impl(q, r, sink, kc, vc, 0, H, Hkv, D, k0, nk, qpos, qk_scale, 1.0f, proj, d_rel, extent, window,
-                     scratch, out, s);
 }
 
 void attn_decode_f16(const float* q, const float* r, const float* sink, const uint16_t* kc, const uint16_t* vc,
@@ -2945,13 +2925,6 @@ void attn_block_fp8(const uint16_t* q16, const float* r, int r_ld, const float* 
     attn_block_impl<uint8_t>(q16, r, r_ld, sink, kc, vc, layout, H, Hkv, pos, T, n_split, qk_scale, v_inv_scale,
                              proj, d_rel, extent, window, scratch, out, gate, gate_ld, out16, s, sparse_pages);
 }
-size_t attn_block_scratch(int H, int T, int n_split) {
-#ifdef STRATA_USE_HIP
-    return (size_t)T * H * n_split * 130;
-#else
-    return (size_t) n_split * kWaNW * T * H * (kFaD + 2);
-#endif
-}
 
 void prep_qkv_r_fp8_block(float* q, int q_ld, const float* q_clip, const float* k_in, uint8_t* kc, const float* v_in,
                           uint8_t* vc, float* r, int r_ld, const float* r_clip, int T, int H, int KV, int D, int d_rel,
@@ -2979,5 +2952,9 @@ void attn_res_jobs_block(const ResStates& states, int n, const float* q, int nq,
                          float* out, cudaStream_t s) {
     launch_attn_res<false>(states, n, q, nq, T, C, eps, 0.0f, out, RmsOuts{}, s, jobs);
 }
+
+#ifdef IK2_TEST_ATTENTION_REFERENCE
+#include "../../tests/ik2_attention_reference.inc"
+#endif
 
 }  // namespace ik2::k
