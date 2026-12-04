@@ -1562,16 +1562,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 const int p0 = part ? nh : 0, n = part ? nw : nh;
                 if (part && cst != g_s) CU(cudaStreamWaitEvent(g_s, g_ev, 0));
                 if (!n) continue;
-                if (g_group && g_group_exp && T > 1) {
+                if (g_group && g_group_exp && T > 1 && !lora_moe) {
                     const int g0 = part ? ng[0] : 0, gc = ng[part];
-                    if (lora_moe) {
-                        k::experts_gate_up_g(pgb + g0, pgn + g0, pgt + (size_t) g0 * k::kGroupMax,
-                                             pgr + (size_t) g0 * k::kGroupMax, gc, Ly.ty[0], Ly.ty[1], Ly.eb[0],
-                                             W.xq, C, F, W.lora_gu, g_s);
-                        add_expert_lora(Ly, false, W.xq, W.gidx + p0, W.inv + p0, 0, n,
-                                        pgr + (size_t) g0 * k::kGroupMax, 0, 2 * F, W.lora_gu, 2 * F);
-                        continue;
-                    }
                     k::experts_gate_up_swiglu_g(pgb + g0, pgn + g0, pgt + (size_t) g0 * k::kGroupMax,
                                                 pgr + (size_t) g0 * k::kGroupMax, gc, Ly.ty[0], Ly.ty[1], Ly.eb[0],
                                                 W.xq, C, F, psg, psu, c.gate_cap, c.up_cap, W.h16, g_s);
@@ -1580,9 +1572,11 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     continue;
                 }
                 if (lora_moe) {
-                    k::experts_gate_up(pb + p0, ptk + p0, n, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, F, W.lora_gu, g_s);
-                    add_expert_lora(Ly, false, W.xq, W.gidx + p0, W.inv + p0, 0, n, nullptr, 0, 2 * F, W.lora_gu,
-                                    2 * F);
+                    // the sums of a pack position are its own row of lora_gu (the activation and the down pass
+                    // read the S rows once both parts are in: part 1 writes its rows, not part 0's again)
+                    float* gu = W.lora_gu + (size_t) p0 * 2 * F;
+                    k::experts_gate_up(pb + p0, ptk + p0, n, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, F, gu, g_s);
+                    add_expert_lora(Ly, false, W.xq, W.gidx + p0, W.inv + p0, 0, n, nullptr, 0, 2 * F, gu, 2 * F);
                     continue;
                 }
                 k::experts_gate_up_swiglu(pb + p0, ptk + p0, n, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, F, psg + p0,

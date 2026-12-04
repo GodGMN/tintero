@@ -16,16 +16,16 @@ from gguf_reader import GGUFFile
 from gguf_writer import GGUFWriter
 
 
-def overlay(folder, base, name, dims, blocks):
+def overlay(folder, base, name, dims, blocks, type_id=None):
     # tintero reads ordinary split GGUFs. The second shard supplies just this matrix.
     folder.mkdir()
     first = folder / "fixture-00001-of-00002.gguf"
     first.symlink_to(base)
     tensor = name.encode()
     header = struct.pack("<4sIQQQ", b"GGUF", 3, 1, 0, len(tensor)) + tensor
-    # one tensor: its rank, its dims (innermost first), F32 or Q8_0, and its data's offset
+    # one tensor: its rank, its dims (innermost first), F32 or Q8_0 (or the caller's GGML type id), and its data's offset
     header += struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", int(d)) for d in dims)
-    header += struct.pack("<IQ", 8 if blocks.dtype == np.uint8 else 0, 0)
+    header += struct.pack("<IQ", type_id if type_id is not None else (8 if blocks.dtype == np.uint8 else 0), 0)
     with (folder / "fixture-00002-of-00002.gguf").open("wb") as out:
         out.write(header + bytes(-len(header) % 32))
         out.write(blocks.tobytes())
@@ -107,26 +107,51 @@ def run_and_compare(folder, zero_fixture, golden_fixture, adapter, exe, label, p
         raise ValueError(f"adapter failed equivalence to the independent Q8 projection ({label}, chunk {chunk})")
 
 
-def expert_fixture(base, folder, group, dtype="f32"):
+# IQ4_NL's 16 entry codebook (llama.cpp's kvalues_iq4nl, the engine's d_iq4nl) and the GGML types this
+# fixture splices: the type id the overlay header carries and the bytes a 32-value block takes.  The
+# trained model's 20 routed-expert layers are IQ4_NL, which the Q8_0-only fixtures never reached.
+IQ4NL_VALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype="f4")
+BLOCKS = {"Q8_0": (8, 34), "IQ4_NL": (20, 18)}
+
+
+def block_values(blocks, type_name):
+    """The 32 values of every block of `blocks` [rows][blocks][bytes], as the engine decodes them: one FP16
+    scale a block and, past it, 32 signed bytes (Q8_0) or 32 nibbles through the IQ4_NL table."""
+    scale = blocks[:, :, :2].copy().view("<f2").astype("f4")   # (rows, blocks, 1)
+    payload = blocks[:, :, 2:]
+    if type_name == "Q8_0":
+        return (scale * payload.view("i1")).reshape(*blocks.shape[:2], -1)
+    # IQ4_NL: values 0..15 are the low nibbles of the 16 bytes, 16..31 the high ones
+    return (scale * np.concatenate([IQ4NL_VALUES[payload & 0x0F], IQ4NL_VALUES[payload >> 4]],
+                                   axis=-1)).reshape(*blocks.shape[:2], -1)
+
+
+def expert_fixture(base, folder, group, dtype="f32", layer=None):
     """The same protocol on a fused routed-expert group: every expert's two source rows are copied
     into a zeroed ffn_gate_up_exps / ffn_down_exps, and a rank-2 adapter whose A is exactly those two
     rows (scale alpha/rank * 0.5 = 1) must add them back - a per-expert stride error, a swapped
-    gate/up half or a delta applied after the activation all miss by far more than the gate below."""
+    gate/up half or a delta applied after the activation all miss by far more than the gate below.
+    `layer` picks the physical layer (None: the last one, whose logits no later layer can amplify);
+    the routed experts of the trained model are IQ4_NL up to layer 19 and Q8_0 in 20..23, so the
+    IQ4_NL layers (blk.0, the looped blk.6) are spliced too."""
     model = GGUFFile(base)
     last = model.metadata["inkling2_loop.block_count"] - 1
-    name = f"blk.{last}.ffn_{group}.weight"
+    layer = last if layer is None else layer
+    name = f"blk.{layer}.ffn_{group}.weight"
     tensor = next(t for t in model.tensors if t.name == name)
     width, rows, experts = tensor.shape   # GGUF order: [in, out, experts]
     folder.mkdir(parents=True)
-    assert tensor.type_name == "Q8_0" and width % 32 == 0
-    blocks = np.memmap(base, "u1", "r", model.data_start + tensor.offset, (experts, rows, width // 32, 34))
+    type_name = tensor.type_name
+    assert type_name in BLOCKS and width % 32 == 0, f"{name}: {type_name} is not a fixture type"
+    type_id, block_bytes = BLOCKS[type_name]
+    blocks = np.memmap(base, "u1", "r", model.data_start + tensor.offset,
+                       (experts, rows, width // 32, block_bytes))
     e = np.arange(experts)
     src = np.stack([10 + 3 * e, rows // 2 + 110 + 5 * e], axis=1)   # one row a rank, one either half
     assert src[-1, 1] < rows
 
     def values(k, row):
-        b = blocks[k, row]
-        return ((b[:, :2].copy().view("<f2").astype("f4")) * b[:, 2:].view("i1")).reshape(-1)
+        return block_values(np.asarray(blocks[k, row])[None], type_name)[0].reshape(-1)
 
     a = np.stack([np.stack([values(int(k), int(src[k, j])) for j in range(2)]) for k in range(experts)])
     b = np.zeros((experts, rows, 2), dtype="f4")
@@ -141,18 +166,42 @@ def expert_fixture(base, folder, group, dtype="f32"):
     add(name + ".lora_a", a, gguf_shape=[width, 2, experts])
     add(name + ".lora_b", b, gguf_shape=[2, rows, experts])
     writer.write(adapter)
-    base_fixture = overlay(folder / "zero", base, name, tensor.shape, np.zeros_like(blocks))
+    base_fixture = overlay(folder / "zero", base, name, tensor.shape, np.zeros_like(blocks), type_id)
     golden = overlay(folder / "reference", base, name, tensor.shape,
-                     blocks[e[:, None], src[:, np.arange(rows) % 2]])
+                     blocks[e[:, None], src[:, np.arange(rows) % 2]], type_id)
     prompt = "4651,195615,590,149922,151314,173752,149922,152385,167894,590,149922,155164"
     return base_fixture, golden, adapter, prompt
 
 
-def check_expert(base, exe, folder, group, chunk=1, gen=4, prompt_tokens=None, env_extra=None, dtype="f32"):
-    base_fixture, golden, adapter, prompt = expert_fixture(base, folder, group, dtype)
+def check_expert(base, exe, folder, group, chunk=1, gen=4, prompt_tokens=None, env_extra=None, dtype="f32",
+                 layer=None):
+    base_fixture, golden, adapter, prompt = expert_fixture(base, folder, group, dtype, layer)
     prompt = prompt_tokens or prompt
-    run_and_compare(folder, base_fixture, golden, adapter, exe, group, prompt, chunk, gen, env_extra,
+    label = group if layer is None else f"{group}@blk.{layer}"
+    run_and_compare(folder, base_fixture, golden, adapter, exe, label, prompt, chunk, gen, env_extra,
                     ctx=1024 if len(prompt.split(",")) > 128 else 128)
+
+
+def check_expert_layers(base, exe, directory, layers=(0, 6, None)):
+    """The routed-expert groups of the base model's own type, through the paths a served prompt takes: a
+    single token a chunk (the resident token path, decode T = 1), four tokens (a multi-slot window,
+    T = 4) and 64 tokens (the grouped prefill, T > 1), at each listed layer (None: the last one).  On
+    `Inkling-2-Mini-Cyber-IQ4_NL` blk.0 and the loop core's blk.6 are the IQ4_NL expert layers the
+    Q8_0-only fixtures never reached; the last layer (blk.23 here) is the Q8_0 one."""
+    model = GGUFFile(base)
+    last = model.metadata["inkling2_loop.block_count"] - 1
+    for layer in layers:
+        l = last if layer is None else layer
+        for group in ("gate_up_exps", "down_exps"):
+            tensor = next(t for t in model.tensors if t.name == f"blk.{l}.ffn_{group}.weight")
+            if tensor.type_name not in BLOCKS:
+                print(json.dumps(dict(note=f"blk.{l} {group}: {tensor.type_name} is not a spliced fixture type")),
+                      flush=True)
+                continue
+            root = Path(directory) / "type" / tensor.type_name.lower() / f"blk{l}" / group
+            for chunk, gen, label in [(1, 4, "T=1"), (4, 1, "T=4"), (64, 1, "T=64")]:
+                check_expert(base, exe, root / label.replace("=", ""), group, chunk=chunk, gen=gen, layer=l)
+            check_expert(base, exe, root / "f16", group, chunk=1, gen=4, dtype="f16", layer=l)
 
 
 def generated_ids(folder, case, weights, args, exe, prompt, gen, env_extra):
@@ -256,10 +305,16 @@ if __name__ == "__main__":
     p.add_argument("--draft", type=Path,
                    help="DFlash2 drafter: adds the T > 1 decode-window fixture (an expert adapter through "
                         "the block path a multi-slot server uses)")
+    p.add_argument("--experts-only", action="store_true",
+                   help="only the routed-expert groups of the base's own type, at blk.0, the loop core's blk.6 "
+                        "and the last layer (runs on an IQ4_NL model, whose attention weights these Q8_0 "
+                        "attention fixtures do not splice)")
     opts = p.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         if opts.adapter:
             check_adapter(opts.base.resolve(), opts.adapter.resolve(), opts.exe.resolve(), Path(directory))
+        elif opts.experts_only:
+            check_expert_layers(opts.base.resolve(), opts.exe.resolve(), Path(directory))
         else:
             # One exact fixture per attention target. Chunk 1 keeps both sides on the engine's F32
             # projection input, so B(A x) must reproduce the spliced rows exactly in the prompt and in

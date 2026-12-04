@@ -2066,14 +2066,11 @@ int main(int argc, char** argv) {
     }
 #endif
     W.blob = work_alloc<const uint8_t*>(S8), W.tok = work_alloc<int>(token_entries);
-    if (std::any_of(lora_layers.begin(), lora_layers.end(),
-                    [](const ik2::LayerLora& L) { return L.experts(); })) {
-        // the paths that only ever wrote the activation need its pre-activation rows, and the sorted rows'
-        // expert ids (both only while an expert adapter is loaded: no VRAM for them otherwise)
-        W.lora_gu_rows = std::max<size_t>({(size_t) W.rg_slots, (size_t) k::kGroupRouteSlots, (size_t) c.K});
-        W.lora_gu = work_alloc<float>(W.lora_gu_rows * 2 * c.F);
-        W.lora_eid = work_alloc<int>(S_buf);
-    }
+    // (the expert adapter's pre-activation rows are sized below, once rg_slots - the widest prompt the
+    // grouped route takes - is known: sizing them here read it before its own assignment)
+    const bool lora_experts = std::any_of(lora_layers.begin(), lora_layers.end(),
+                                          [](const ik2::LayerLora& L) { return L.experts(); });
+    if (lora_experts) W.lora_eid = work_alloc<int>(S_buf);   // the sorted rows' expert ids
     for (int i = 0; i < Work::kPackRing; ++i) {
         CU(cudaHostAlloc(&W.pack_h[i], 8192, cudaHostAllocPortable));
         W.pack_d[i] = work_alloc<uint8_t>(8192);
@@ -2110,6 +2107,14 @@ int main(int argc, char** argv) {
         W.rg_bytes = (size_t) W.rg_groups * (8 + 4 + 8 * k::kGroupMax) + (size_t) W.rg_slots * 16;
         CU(cudaHostAlloc(&W.rg_h, W.rg_bytes, cudaHostAllocPortable));
         W.rg_d = work_alloc<uint8_t>(W.rg_bytes);
+    }
+    if (lora_experts) {
+        // the paths that only ever wrote the activation need its pre-activation rows: one row a pick, so as
+        // many rows as the widest of them writes - the grouped prompt route (rg_slots), a decode window
+        // (batch_rows x K) and the one-token routes (kGroupRouteSlots, K)
+        W.lora_gu_rows = std::max<size_t>(
+            {(size_t) W.rg_slots, (size_t) k::kGroupRouteSlots, (size_t) c.K, (size_t) batch_rows * c.K});
+        W.lora_gu = work_alloc<float>(W.lora_gu_rows * 2 * c.F);
     }
     W.cand_d = work_alloc<int>(2 + 2 * kCandCap);
     W.cand_part = work_alloc<int>(k::cand_scratch(c.n_vocab));

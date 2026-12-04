@@ -308,7 +308,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
             // the deltas, where each projection has written its own output (a sliding layer's q, k and v
             // all read the one attention norm), and the k/v convs after theirs
             add_lora_deltas({{&Ly.lora.q, W.xq, q_p, m.N}, {&Ly.lora.gate, W.xq, gate_p, m.N},
-                             {&Ly.lora.k, W.xq, k_p, KD}, {&Ly.lora.v, W.xq, v_p, KD}}, 1, W.attn_lora_tmp);
+                             {&Ly.lora.k, sep ? W.xk : W.xq, k_p, KD},
+                             {&Ly.lora.v, sep ? W.xv : W.xq, v_p, KD}}, 1, W.attn_lora_tmp);
             if (lora_kv) {
                 k::conv4(k_p, Ly.h_k, Ly.sc_k, nullptr, 0, 1, KD, W.kconv, g_s);
                 k::conv4(v_p, Ly.h_v, Ly.sc_v, nullptr, 0, 1, KD, W.vconv, g_s);
@@ -667,11 +668,11 @@ void sequence_attention(Model& M, Work& W, int vis, bool sep, const SequenceRows
         ld = KD;
     }
     // the adapter's deltas, before the short convs that read k and v (a sliding layer's q, k and v all
-    // read the one attention norm; the global ones each their own)
+    // read the one attention norm, except on a looped core's later pass, where k and v read their own)
     add_lora_deltas({{&ly.lora.q, W.xq, W.qkv, N},
                      {&ly.lora.gate, W.xq, W.qkv + HD + (ly.sliding ? 2 * KD : 0) + c.H * c.d_rel, N},
-                     {&ly.lora.k, ly.sliding ? W.xq : W.xk, keys, ld},
-                     {&ly.lora.v, ly.sliding ? W.xq : W.xv, values, ld}}, T, W.attn_lora_tmp);
+                     {&ly.lora.k, ly.sliding && !sep ? W.xq : W.xk, keys, ld},
+                     {&ly.lora.v, ly.sliding && !sep ? W.xq : W.xv, values, ld}}, T, W.attn_lora_tmp);
     sequence_conv(rows, keys, ld, {0, KD, ly.h_k, ly.sc_k, kd, c.KV, nullptr, W.kconv}, M.V[vis], 0);
     sequence_conv(rows, values, ld, {0, KD, ly.h_v, ly.sc_v, vd, c.KV, nullptr, W.vconv}, M.V[vis], 1);
     k::mv_f16_rows(ly.sink16, c.H, C, W.xq, C, T, W.sink, c.H, g_s);
@@ -823,10 +824,10 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                 q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + HR;
                 q_ld = r_ld = gate_ld = N;
                 // the adapter's deltas, before the short convs that read k and v (a sliding layer's q, k
-                // and v all read the one attention norm)
+                // and v all read the one attention norm, except on a looped core's later pass)
                 add_lora_deltas({{&Ly.lora.q, W.xq, q_p, q_ld}, {&Ly.lora.gate, W.xq, gate_p, gate_ld},
-                                 {&Ly.lora.k, W.xq, W.qkv + HD, N}, {&Ly.lora.v, W.xq, W.qkv + HD + KD, N}}, T,
-                                W.attn_lora_tmp);
+                                 {&Ly.lora.k, sep ? W.xk : W.xq, W.qkv + HD, N},
+                                 {&Ly.lora.v, sep ? W.xv : W.xq, W.qkv + HD + KD, N}}, T, W.attn_lora_tmp);
                 k::conv_block(W.qkv + HD, N, Ly.h_k, Ly.sc_k, nullptr, 0, 0, T, KD, nullptr, 0, W.kconv, KD, Ly.rec_old[0],
                               Ly.rec_x[0], g_s);
                 k::conv_block(W.qkv + HD + KD, N, Ly.h_v, Ly.sc_v, nullptr, 0, 0, T, KD, nullptr, 0, W.vconv, KD,
@@ -1017,16 +1018,20 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             k::route_gather(rtop, rw, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], S, c.K,
                             buf.blob, buf.tok, buf.inv, buf.sg, buf.su, buf.wt, g_s, rows && c.E == 128);
             if (Ly.lora.experts()) {
+                // the grouped route above reorders the picks by expert (blob/tok/sg/su and inv: slot i owns row
+                // inv[i]), so the delta's expert a row needs is the one of the slot that owns it - not top[row]
+                k::scatter_ids(rtop, buf.inv, S, W.lora_eid, g_s);
                 // the adapter's delta between the gate|up sums and their activation, and after the down sum
                 k::experts_gate_up_raw(buf.blob, buf.tok, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.lora_gu, g_s);
-                add_expert_lora(Ly, false, W.xq, buf.tok, rtop, 0, S, nullptr, 0, 2 * c.F, W.lora_gu, 2 * c.F);
+                add_expert_lora(Ly, false, W.xq, buf.tok, W.lora_eid, 0, S, nullptr, 0, 2 * c.F, W.lora_gu, 2 * c.F);
                 k::swiglu_cap_f32(W.lora_gu, S, c.F, buf.sg, buf.su, c.gate_cap, c.up_cap, W.h16, g_s);
             } else {
                 k::experts_gate_up_swiglu(buf.blob, buf.tok, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq,
                                           C, c.F, buf.sg, buf.su, c.gate_cap, c.up_cap, W.h16, g_s);
             }
             k::experts_down(buf.blob, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
-            add_expert_lora_h16(Ly, true, W.h16, nullptr, rtop, 0, S, nullptr, 0, C, W.y32, C);
+            // (an expert adapter only: the scatter above made W.lora_eid the picks' experts by row)
+            add_expert_lora_h16(Ly, true, W.h16, nullptr, W.lora_eid, 0, S, nullptr, 0, C, W.y32, C);
         }
         k::moe_combine_f32(W.y32, buf.inv, buf.wt, T, c.K, C, W.tmp, false, g_s);
         if (rows) sequence_conv(*rows, W.tmp, C,
