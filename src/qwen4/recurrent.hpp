@@ -1,0 +1,18 @@
+#pragma once
+
+#include "weights.hpp"
+
+#include <cstddef>
+
+namespace qwen4 {
+
+// One instance per recurrent layer and sequence. A fresh instance starts at token zero.
+struct RecurrentState {
+    Vec convolution; // [time slot][QKV channel], holding the raw projections
+    size_t next_slot = 0;
+    Vec memory;      // [value head][value channel][key channel]
+};
+
+Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentState& state);
+
+} // namespace qwen4

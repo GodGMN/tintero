@@ -1,5 +1,34 @@
 # Experimental Qwen4 text chat
 
+## Native CUDA engine
+
+From the repository root, build `tintero` for your installed GPU. For a Tesla T4, select compute capability 7.5.
+
+```sh
+cmake -S . -B build -DTINTERO_ENABLE_CUDA=ON \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75-real
+cmake --build build --target tintero -j
+./tintero.sh --config docs/qwen4/native-q4-k-m.json \
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
+```
+
+The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. The experimental preset serves one text request at a time, with greedy generation, reasoning off and a 2,048-token context budget including the reply. Try a short request.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 3 + 5?"}],"temperature":0,"max_tokens":12}'
+```
+
+To compare a coding continuation against the reference token IDs, stop the server and run the native CLI check.
+
+```sh
+python3 tools/qwen4_native_check.py --engine build/tintero \
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf --case code
+```
+
+## llama.cpp presets
+
 The Tintero launcher starts a llama.cpp HTTP server for one Qwen4-35B-A3B Q4_K_M GGUF. Upstream renders the chat template embedded in the GGUF and handles both regular and streamed chat completions. The default preset uses one slot, a 2,048-token context and reasoning off.
 
 For CUDA coding workloads, see the [MTP benchmark and 12 GB instructions](CODING.md).
@@ -21,7 +50,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 Set `stream` to `false` for one JSON response. This preset exposes llama.cpp's HTTP API. The native Tintero dashboard and Inkling engine settings require a native preset.
 
-## Serving profiles on an NVIDIA L4
+### Serving profiles on an NVIDIA L4
 
 Use the same launch command with the desired `--config` path. Each profile uses the same Q4_K_M weights.
 
@@ -39,7 +68,7 @@ The 65,536-token profile retrieved a field label from a 60K-token prompt. Shorte
 
 On a dedicated L4, prefix the launch command with `LLAMA_ARG_FIT_TARGET=256` to let llama.cpp keep more weights on the GPU. In one matched chat request with 60,000 input tokens, zero prefix reuse and 96 output tokens, prefill fell from 42.6 to 28.2 seconds and decode rose from 41.0 to 52.1 tokens/s. Both configurations retrieved the requested label. Peak observed GPU memory rose from 21,404 to 22,400 MiB out of 23,034 MiB. The packaged preset uses llama.cpp's default memory margin.
 
-## API coverage
+### llama.cpp API coverage
 
 With these text presets we tested chat with and without streaming, multi-turn history, bearer-key authentication, a tool call followed by its result, and JSON output constrained by a schema. The client executes the requested tool and returns its result to the model.
 

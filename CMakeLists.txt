@@ -17,7 +17,7 @@ endfunction()
 
 tintero_option(TINTERO_ENABLE_HIP "Build for AMD RDNA 3 and 3.5" OFF
   MAYA_ENABLE_HIP STRATA_ENABLE_HIP)
-tintero_option(TINTERO_ENABLE_CUDA "Build for NVIDIA Ampere or newer" OFF
+tintero_option(TINTERO_ENABLE_CUDA "Build for NVIDIA Turing or newer" OFF
   MAYA_ENABLE_CUDA STRATA_ENABLE_CUDA)
 tintero_option(TINTERO_ENABLE_METAL "Build for Apple Silicon with Metal" OFF
   MAYA_ENABLE_METAL STRATA_ENABLE_METAL)
@@ -101,8 +101,9 @@ else()
   endif()
   set(archs "")
   foreach(arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
-    if(NOT arch MATCHES "^([0-9]+)(a?)(-(real|virtual))?$" OR CMAKE_MATCH_1 LESS 80)
-      message(FATAL_ERROR "Select explicit CUDA architectures >= 80, got '${arch}'")
+    if(NOT arch MATCHES "^([0-9]+)(a?)(-(real|virtual))?$" OR
+       (NOT CMAKE_MATCH_1 EQUAL 75 AND CMAKE_MATCH_1 LESS 80))
+      message(FATAL_ERROR "Select explicit CUDA architectures 75 or >= 80, got '${arch}'")
     endif()
     string(REGEX REPLACE "^(90|120|121)($|-)" "\\1a\\2" arch "${arch}")
     list(APPEND archs "${arch}")
@@ -130,6 +131,15 @@ if(TINTERO_ENABLE_HIP)
   target_link_libraries(ik2_kernels PUBLIC hip::host)
   target_link_libraries(ik2_draft PUBLIC roc::hipblas)
 else()
+  target_sources(tintero PRIVATE
+    src/qwen4/weights.cu
+    src/qwen4/attention.cpp
+    src/qwen4/recurrent.cpp
+    src/qwen4/ple.cpp
+    src/qwen4/moe.cpp
+    src/qwen4/model.cpp
+    src/qwen4/protocol.cpp)
+  target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
   target_link_libraries(ik2_kernels PUBLIC CUDA::cudart)
   target_link_libraries(ik2_draft PUBLIC CUDA::cublas)
 endif()
@@ -165,6 +175,7 @@ if(STRATA_BUILD_TESTS)
   add_executable(ik2_dflash2_test tests/ik2_dflash2_test.cu)
   target_link_libraries(ik2_dflash2_test PRIVATE ik2_draft)
   add_test(NAME ik2_dflash2_test COMMAND ik2_dflash2_test)
+  set_tests_properties(ik2_dflash2_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(ik2_kernels_test tests/ik2_kernels_test.cu)
   target_link_libraries(ik2_kernels_test PRIVATE ik2_kernels)
   add_test(NAME ik2_kernels_test COMMAND ik2_kernels_test)

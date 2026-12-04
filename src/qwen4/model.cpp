@@ -1,0 +1,252 @@
+#include "model.hpp"
+
+#include "attention.hpp"
+#include "moe.hpp"
+#include "ple.hpp"
+#include "recurrent.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace qwen4 {
+namespace {
+
+int positive_integer(Weights& weights, const std::string& key) {
+    auto value = weights.integer(key);
+    if (value <= 0 || value > std::numeric_limits<int>::max()) {
+        throw std::runtime_error("invalid " + key);
+    }
+    return static_cast<int>(value);
+}
+
+void expect_matrix(Weights& weights, const std::string& name, int64_t columns, int64_t rows) {
+    if (weights.dims(name) != std::vector<int64_t>{columns, rows}) {
+        throw std::runtime_error("unexpected Qwen4 matrix dimensions for " + name);
+    }
+}
+
+float sigmoid(float x) {
+    return 1.0f / (1.0f + std::exp(-x));
+}
+
+struct Mix {
+    Vec hidden;
+    Vec inject;
+};
+
+// Each stream has its own RMS normalization and gamma. The low-rank projection
+// produces one gate per channel and, for block mixers, a residual weight per stream.
+struct Mixer {
+    Vec gamma;
+    std::string down;
+    std::string up;
+    std::string inject;
+    bool merged;
+    int width;
+    int streams;
+    int rank;
+    float epsilon;
+
+    Mixer(Weights& weights, const std::string& prefix, bool block, int width, int streams,
+          int rank, float epsilon)
+        : gamma(weights.tensor(prefix + "_norm.weight")),
+          down(prefix + "_down.weight"), up(prefix + "_up.weight"),
+          merged(block && weights.has(prefix + "_down_inject.weight")),
+          width(width), streams(streams), rank(rank), epsilon(epsilon) {
+        const int64_t channels = int64_t(width) * streams;
+        if (gamma.size() != static_cast<size_t>(channels)) {
+            throw std::runtime_error("unexpected norm width for " + prefix);
+        }
+        if (merged) {
+            down = prefix + "_down_inject.weight";
+        } else if (block) {
+            inject = prefix + "_inject.weight";
+            expect_matrix(weights, inject, channels, streams);
+        }
+        expect_matrix(weights, down, channels, int64_t(rank) + (merged ? streams : 0));
+        expect_matrix(weights, up, rank, channels);
+    }
+
+    Mix read(Weights& weights, const Vec& residual) const {
+        Vec normalized(residual.size());
+        for (int stream = 0; stream < streams; ++stream) {
+            const size_t base = static_cast<size_t>(stream) * width;
+            float squares = 0;
+            for (int i = 0; i < width; ++i) {
+                float value = residual[base + i];
+                squares += value * value;
+            }
+            float scale = 1.0f / std::sqrt(squares / width + epsilon);
+            for (int i = 0; i < width; ++i) {
+                normalized[base + i] = residual[base + i] * scale * gamma[base + i];
+            }
+        }
+
+        const float mean = 1.0f / streams;
+        Vec low = weights.mul(down, normalized);
+        Vec scatter;
+        if (merged) {
+            scatter.assign(low.begin() + rank, low.end());
+            low.resize(rank);
+        } else if (!inject.empty()) {
+            scatter = weights.mul(inject, normalized);
+        }
+        for (auto& value : scatter) {
+            value = 2.0f * sigmoid(value * mean);
+        }
+        for (auto& value : low) {
+            value *= mean;
+            value *= sigmoid(value);
+        }
+
+        const Vec gate = weights.mul(up, low);
+        Vec hidden(width, 0.0f);
+        for (int stream = 0; stream < streams; ++stream) {
+            const size_t base = static_cast<size_t>(stream) * width;
+            for (int i = 0; i < width; ++i) {
+                hidden[i] += normalized[base + i] * sigmoid(gate[base + i]);
+            }
+        }
+        for (auto& value : hidden) {
+            value *= mean;
+        }
+        return {std::move(hidden), std::move(scatter)};
+    }
+};
+
+void combine(Vec& residual, const Vec& output, const Mix& mix) {
+    if (output.size() != mix.hidden.size()) {
+        throw std::runtime_error("unexpected Qwen4 block output width");
+    }
+    for (size_t stream = 0; stream < mix.inject.size(); ++stream) {
+        float* dest = residual.data() + stream * output.size();
+        for (size_t i = 0; i < output.size(); ++i) {
+            dest[i] += mix.inject[stream] * output[i];
+        }
+    }
+}
+
+struct Layer {
+    Mixer attention_mixer;
+    Mixer ffn_mixer;
+    bool is_recurrent;
+    bool has_ple;
+    RecurrentState recurrence;
+    AttentionState kv;
+    PleState ple_state;
+};
+
+} // namespace
+
+struct Model::Impl {
+    Weights& weights;
+    int width;
+    int streams;
+    int context_length;
+    int vocab;
+    int position = 0;
+    Mixer head;
+    std::string output;
+    std::vector<Layer> layers;
+
+    explicit Impl(Weights& w)
+        : weights(w),
+          width(positive_integer(w, "qwen4exp.embedding_length")),
+          streams(positive_integer(w, "qwen4exp.hyper_connection.count")),
+          context_length(positive_integer(w, "qwen4exp.context_length")),
+          vocab(0),
+          head(w, "output_hc", false, width, streams,
+               positive_integer(w, "qwen4exp.hyper_connection.low_rank"),
+               w.number("qwen4exp.attention.layer_norm_rms_epsilon")),
+          output(w.has("output.weight") ? "output.weight" : "token_embd.weight") {
+        const auto embedding = w.dims("token_embd.weight");
+        if (embedding.size() != 2 || embedding[0] != width || embedding[1] <= 0
+            || embedding[1] > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("unexpected Qwen4 token embedding dimensions");
+        }
+        vocab = static_cast<int>(embedding[1]);
+        expect_matrix(w, output, width, vocab);
+
+        int n = positive_integer(w, "qwen4exp.block_count");
+        if (w.has("qwen4exp.nextn_predict_layers")) {
+            auto drafts = w.integer("qwen4exp.nextn_predict_layers");
+            if (drafts < 0 || drafts >= n) {
+                throw std::runtime_error("invalid number of auxiliary prediction layers");
+            }
+            n -= static_cast<int>(drafts);
+        }
+
+        std::vector<int64_t> recurrent_layers;
+        if (w.has("qwen4exp.attention.recurrent_layers")) {
+            recurrent_layers = w.integers("qwen4exp.attention.recurrent_layers");
+            if (recurrent_layers.size() < static_cast<size_t>(n)) {
+                throw std::runtime_error("missing Qwen4 layer attention types");
+            }
+        } else {
+            const int interval = w.has("qwen4exp.full_attention_interval")
+                ? positive_integer(w, "qwen4exp.full_attention_interval") : 4;
+            for (int i = 0; i < n; ++i) {
+                recurrent_layers.push_back((i + 1) % interval != 0);
+            }
+        }
+        std::vector<int64_t> ple_layers;
+        if (w.has("qwen4exp.ple.layers")) {
+            ple_layers = w.integers("qwen4exp.ple.layers");
+            if (ple_layers.size() > 1 || (!ple_layers.empty() && (ple_layers[0] < 0 || ple_layers[0] >= n))) {
+                throw std::runtime_error("unsupported Qwen4 PLE layer configuration");
+            }
+        }
+
+        layers.reserve(n);
+        for (int i = 0; i < n; ++i) {
+            const std::string prefix = "blk." + std::to_string(i) + ".hc_";
+            layers.push_back({
+                Mixer(w, prefix + "attn", true, width, streams, head.rank, head.epsilon),
+                Mixer(w, prefix + "ffn", true, width, streams, head.rank, head.epsilon),
+                recurrent_layers[i] != 0, !ple_layers.empty() && ple_layers[0] == i,
+                {}, {}, {}
+            });
+        }
+    }
+
+    Vec step(int token, bool logits) {
+        if (token < 0 || token >= vocab) {
+            throw std::runtime_error("Qwen4 token ID outside vocabulary");
+        }
+        if (position >= context_length) {
+            throw std::runtime_error("Qwen4 sequence exceeds model context length");
+        }
+        const Vec embed = weights.row("token_embd.weight", token);
+        Vec residual(static_cast<size_t>(streams) * width);
+        for (int stream = 0; stream < streams; ++stream) {
+            std::copy(embed.begin(), embed.end(), residual.data() + static_cast<size_t>(stream) * width);
+        }
+
+        for (int i = 0; i < static_cast<int>(layers.size()); ++i) {
+            Layer& layer = layers[i];
+            if (layer.has_ple) {
+                residual = ple(weights, i, residual, token, position, layer.ple_state);
+            }
+            const Mix mixer = layer.attention_mixer.read(weights, residual);
+            const Vec attention_output = layer.is_recurrent
+                ? recurrent(weights, i, mixer.hidden, layer.recurrence)
+                : attention(weights, i, mixer.hidden, position, layer.kv);
+            combine(residual, attention_output, mixer);
+
+            const Mix ffn = layer.ffn_mixer.read(weights, residual);
+            combine(residual, moe(weights, i, ffn.hidden), ffn);
+        }
+        ++position;
+        return logits ? weights.mul(output, head.read(weights, residual).hidden) : Vec{};
+    }
+};
+
+Model::Model(Weights& weights) : impl_(std::make_unique<Impl>(weights)) {}
+Model::~Model() = default;
+int Model::position() const { return impl_->position; }
+Vec Model::step(int token, bool logits) { return impl_->step(token, logits); }
+
+} // namespace qwen4

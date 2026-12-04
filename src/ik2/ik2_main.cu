@@ -23,6 +23,9 @@
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_engine_internal.cuh"
 #include <cerrno>
+#ifdef TINTERO_QWEN4_CUDA
+#include "../qwen4/protocol.hpp"
+#endif
 
 namespace ik2::engine {
 
@@ -1489,9 +1492,19 @@ int main(int argc, char** argv) {
     }
     const double t_start = now();
     Shards S(model);
+    const auto* arch = S.get("general.architecture");
+    if (arch && arch->s == "qwen4exp") {
+#ifdef TINTERO_QWEN4_CUDA
+        if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 ||
+            !draft_path.empty() || !lora_path.empty() || !dump.empty())
+            die("native Qwen4 requires a single CUDA stream without drafts, adapters or layer dumps");
+        return qwen4::run(model, toks, gen, ctx, serve, eos_ids);
+#else
+        die("native Qwen4 requires a CUDA build");
+#endif
+    }
     Model M;
     Config& c = M.c;
-    const auto* arch = S.get("general.architecture");
     const bool physical_layers = arch && arch->s == "inkling2_loop";
     const std::string a = physical_layers ? "inkling2_loop." : "inkling2.";
     // a key under PR #32187's name, else under llama.cpp master's; a value master writes a visit (an array of equal
@@ -1597,6 +1610,9 @@ int main(int argc, char** argv) {
     g_dev.resize(n_gpu);
     for (int d = 0; d < n_gpu; ++d) {
         CU(cudaSetDevice(d));
+#ifndef STRATA_USE_HIP
+        if (g_flash && k::cuda_kernel_arch() < 80) g_flash = false;
+#endif
         CU(cudaStreamCreate(&g_dev[d].s));
         CU(cudaStreamCreate(&g_dev[d].cs));
         CU(cudaEventCreateWithFlags(&g_dev[d].ev, cudaEventDisableTiming));

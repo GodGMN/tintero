@@ -5938,6 +5938,19 @@ def chat_template_path(tpath: Path) -> Path:
     return template if template.is_file() else ROOT / "serve/chat_template.jinja"
 
 
+def gguf_frontend(path: Path):
+    """Use the tokenizer and chat template embedded in the same GGUF the engine loads."""
+    from gguf_reader import GGUFFile
+    from strata_tokenizer import Tokenizer
+
+    metadata = GGUFFile(path).metadata
+    source = metadata.get("tokenizer.chat_template")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError(f"{path}: missing tokenizer.chat_template")
+    tok = Tokenizer.from_metadata(metadata)
+    return tok, ChatTemplate(source=source, tokenizer_pre=tok.pre)
+
+
 def checked_config_effort(cfg: dict, template, maya: bool) -> dict:
     """The run config with its reasoning_effort checked by the model's family (its chat template), before the model
     loads (#807): a config without one gets the model's own level (the real engine); DeepSeek's "42" becomes its level
@@ -6250,7 +6263,7 @@ def main(argv=None) -> int:
     ap.add_argument("--engine", choices=["mock", "tintero", "maya", "strata"], default="mock")   # (maya, strata: older names, kept for older scripts)
     ap.add_argument("--config", help="engine config JSON (exe, args, cwd, tokenizer, model_name)")
     ap.add_argument("--llama-bin", help="llama or llama-server executable for a llama.cpp preset")
-    ap.add_argument("--model", help="override the GGUF path in a llama.cpp preset")
+    ap.add_argument("--model", help="override the GGUF in a llama.cpp preset or a native preset with an embedded tokenizer")
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
                          "on your network (set an API key); also \"host\" in the config")
@@ -6260,7 +6273,7 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, help=f'listen port (overrides "port" in the config, default {DEFAULT_PORT})')
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
-    ap.add_argument("--tokenizer", help="tokenizer directory (required for the native engine if absent from config)")
+    ap.add_argument("--tokenizer", help="tokenizer directory for a native preset with a separate tokenizer")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help='unload the model after this many seconds without requests, so other programs can use the GPU '
                          'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
@@ -6289,8 +6302,19 @@ def main(argv=None) -> int:
             launch_llama_cpp(a, cfg)
         except (ValueError, OSError) as exc:
             ap.error(str(exc))
-    if a.model is not None or a.llama_bin is not None:
-        ap.error("--model and --llama-bin require a llama.cpp preset")
+    if a.llama_bin is not None:
+        ap.error("--llama-bin requires a llama.cpp preset")
+    embedded = a.engine == "tintero" and cfg.get("tokenizer_from_model") is True
+    if a.model is not None and not embedded:
+        ap.error("--model needs a preset that loads the tokenizer from the model")
+    if embedded:
+        args = cfg.get("args") or []
+        if "--model" not in args or args.index("--model") + 1 >= len(args):
+            ap.error("tokenizer_from_model requires --model in the engine args")
+        model_index = args.index("--model") + 1
+        if a.model is not None:
+            args[model_index] = a.model
+        model_path = Path(cfg.get("cwd") or ".") / args[model_index]
     apply_server_env(cfg)
     if a.engine == "tintero" and not cfg:
         ap.error("--engine tintero needs --config")
@@ -6317,14 +6341,21 @@ def main(argv=None) -> int:
         if isinstance(cfg.get("env"), dict) and maya_names.read_as(k_) in cfg["env"]:
             os.environ[k_] = str(cfg["env"][maya_names.read_as(k_)])
     globals()["TURN_TRACE"] = os.environ.get("MAYA_TURN_TRACE", "") not in ("", "0")
-    tok = ByteTokenizer()
-    tpath = Path(a.tokenizer) if a.tokenizer else None
-    if a.engine == "tintero" and (tpath is None or not (tpath / "vocab.json").is_file()):
-        ap.error("the model's tokenizer is missing; export it and set tokenizer in the config")
-    if tpath is not None and (tpath / "vocab.json").is_file():
-        import strata_tokenizer as ST
-        tok = ST.Tokenizer.from_dir(tpath)
-    template = ChatTemplate(chat_template_path(tpath) if tpath is not None else ROOT / "serve/chat_template.jinja")
+    if embedded:
+        try:
+            tok, template = gguf_frontend(model_path)
+        except (OSError, ValueError, KeyError, struct.error) as exc:
+            ap.error(str(exc))
+    else:
+        tok = ByteTokenizer()
+        tpath = Path(a.tokenizer) if a.tokenizer else None
+        if a.engine == "tintero" and (tpath is None or not (tpath / "vocab.json").is_file()):
+            ap.error("the model's tokenizer is missing; export it and set tokenizer in the config")
+        if tpath is not None and (tpath / "vocab.json").is_file():
+            import strata_tokenizer as ST
+            tok = ST.Tokenizer.from_dir(tpath)
+        template = ChatTemplate(chat_template_path(tpath) if tpath is not None else ROOT / "serve/chat_template.jinja",
+                                tokenizer_pre=getattr(tok, "pre", None))
     cfg = checked_config_effort(cfg, template, a.engine == "tintero")
     hub = hub_from_config(cfg, a.mcp_config)
     if a.engine == "tintero":

@@ -40,6 +40,9 @@ __device__ inline unsigned unpack_pair(unsigned packed) {
 template <int Panels, bool Half = false, int Bits = 16>
 static __global__ void project(const uint16_t* weight, const uint16_t* x, int n, int k, int rows,
                                float* y, int ld, const float* scales) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    __trap();
+#else
     const int lane = threadIdx.x % 32, split = threadIdx.x / 32;
     const int g = lane / 4, pair = 2 * (lane % 4), col = blockIdx.x * 16 + g;
     const int first = blockIdx.y * Panels * 8;
@@ -104,6 +107,7 @@ static __global__ void project(const uint16_t* weight, const uint16_t* x, int n,
         }
         __syncthreads();
     }
+#endif
 }
 
 template <bool Half = false, int Bits = 16>
