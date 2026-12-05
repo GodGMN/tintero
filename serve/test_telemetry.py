@@ -442,8 +442,6 @@ class AmdSysfs(unittest.TestCase):
                 mock.patch.object(T, "_reader", side_effect=AssertionError("NVML for an AMD card")):
             t = T.Telemetry(gpu_index=0, amd=True, start=False)
             self.check(t, t.sample())
-            self.assertEqual(T.free_vram_mib(0, amd=True), 20 << 10)
-            self.assertIsNone(T.free_vram_mib(1, amd=True))      # (no second GPU node)
 
     def test_auto_detected_when_nvml_has_no_card(self):
         r = reader(absent=True)
@@ -547,7 +545,6 @@ class AmdWindows(unittest.TestCase):
             with mock.patch.object(T, "WINDOWS", True):
                 t = T.Telemetry(gpu_index=0, amd=True, start=False)
                 s = t.sample()
-                self.assertEqual(T.free_vram_mib(0, amd=True), 6 << 10)
             self.assertEqual((t.static["gpu_name"], s["gpu_util"], s["gpu_mem_used"], s["gpu_mem_total"]),
                              ("AMD Radeon(TM) 8060S Graphics", 55.5, 90 << 30, 96 << 30))
             self.assertIsNone(s.get("gpu_temp"))

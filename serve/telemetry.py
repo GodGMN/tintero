@@ -1011,53 +1011,6 @@ def amd_card(index=0):
     return g if g.ok() or not WINDOWS else _WinGpu(index)
 
 
-class _NvmlCard:
-    """One NVIDIA card through the NVML reader process (_Reader), with _Amd's interface (gpu_reader)."""
-
-    def __init__(self, index=0, reader=None):
-        self.index, self.nv = index, reader or _reader()
-        g = ((self.nv.call({"op": "info", "idx": [index]}) or {}).get("gpus") or [None])[0] or {}
-        self._ok, self._pci, self._name = bool(g.get("ok")), g.get("pci"), g.get("name")
-
-    def ok(self):
-        return self._ok
-
-    def pci(self):
-        return self._pci
-
-    def name(self):
-        return self._name
-
-    def _reading(self):
-        r = ((self.nv.call({"op": "read", "idx": [self.index]}) or {}).get("gpus") or [None])[0]
-        return r if isinstance(r, dict) else {}
-
-    def read(self):
-        return {k: v for k, v in self._reading().items() if k != "procs"}
-
-    def procs(self):
-        p = self._reading().get("procs")
-        return None if p is None else {int(pid): b for pid, b in p}
-
-
-def gpu_reader(index=0, amd=False):
-    """The card's readings: NVML through the reader process (NVIDIA), or with the AMD/HIP backend the amdgpu sysfs
-    files (Linux, plain file reads) or Windows' GPU counters (amd_card), read here."""
-    return amd_card(index) if amd else _NvmlCard(index)
-
-
-def free_vram_mib(index=0, amd=False):
-    """Free VRAM of a card in MiB, or None when it cannot be read.  `amd`: an AMD card on the HIP backend, read from
-    the sysfs files (see gpu_reader)."""
-    g = gpu_reader(index, amd)
-    if not g.ok():
-        return None
-    r = g.read()
-    if r.get("mem_total") is None or r.get("mem_used") is None:
-        return None
-    return int((r["mem_total"] - r["mem_used"]) >> 20)
-
-
 # the Monitor's readings of a card, as the reader gives them (mem: mem_used and mem_total; procs: the processes on it)
 READINGS = ("util", "mem_used", "temp", "power", "power_limit", "pcie_gen", "pcie_gen_max", "pcie_width",
             "pcie_rx_mb", "pcie_tx_mb", "procs")

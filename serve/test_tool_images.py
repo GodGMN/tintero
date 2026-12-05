@@ -70,25 +70,23 @@ class ToolImages(unittest.TestCase):
         req = request([{"type": "text", "text": "before"}, image()])
         req["messages"].append({"role": "user", "content": [image("cmVk"), {"type": "text", "text": "compare"}]})
         messages, tools, kwargs = anthropic_to_messages(req)
-        for template_path, pad, start, end in (
-                ("serve/chat_template.jinja", "<|image_pad|>", "<|vision_start|>", "<|vision_end|>"),
-                ("serve/fixtures/glm_tool_images.jinja", "<|image|>", "<|begin_of_image|>", "<|end_of_image|>")):
-            with self.subTest(template=template_path), tempfile.TemporaryDirectory() as directory:
-                template = ChatTemplate(ROOT / template_path)
-                rendered = template.render(messages, tools=tools, **kwargs)
-                response = rendered.split("<tool_response>", 1)[1].split("</tool_response>", 1)[0]
-                self.assertIn("before", response)
-                self.assertIn(start + pad + end, response)
-                tok = Tokenizer()
-                vision = Vision(Path(directory))
-                svc = Service(MockEngine(tok, "ok", max_context=8192), tok, template, vision=vision)
-                ids, _, _ = svc.prepare(messages, tools, dict(kwargs), 10)
-                self.assertEqual(vision.sources, ["data:image/png;base64,Ymx1ZQ==", "data:image/png;base64,cmVk"])
-                expanded = tok.decode(ids)
-                self.assertIn(start + pad * 3 + end, expanded)
-                self.assertIn(start + pad * 4 + end, expanded)
-                self.assertLess(expanded.index(pad * 3), expanded.index(pad * 4))
-                self.assertEqual(svc.embeddings.path.read_bytes(), b"\x01\x02")
+        pad, start, end = "<|image_pad|>", "<|vision_start|>", "<|vision_end|>"
+        with tempfile.TemporaryDirectory() as directory:
+            template = ChatTemplate(ROOT / "serve/chat_template.jinja")
+            rendered = template.render(messages, tools=tools, **kwargs)
+            response = rendered.split("<tool_response>", 1)[1].split("</tool_response>", 1)[0]
+            self.assertIn("before", response)
+            self.assertIn(start + pad + end, response)
+            tok = Tokenizer()
+            vision = Vision(Path(directory))
+            svc = Service(MockEngine(tok, "ok", max_context=8192), tok, template, vision=vision)
+            ids, _, _ = svc.prepare(messages, tools, dict(kwargs), 10)
+            self.assertEqual(vision.sources, ["data:image/png;base64,Ymx1ZQ==", "data:image/png;base64,cmVk"])
+            expanded = tok.decode(ids)
+            self.assertIn(start + pad * 3 + end, expanded)
+            self.assertIn(start + pad * 4 + end, expanded)
+            self.assertLess(expanded.index(pad * 3), expanded.index(pad * 4))
+            self.assertEqual(svc.embeddings.path.read_bytes(), b"\x01\x02")
 
 
 if __name__ == "__main__":

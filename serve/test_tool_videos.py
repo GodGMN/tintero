@@ -87,26 +87,24 @@ class ToolVideos(unittest.TestCase):
             {"role": "user", "content": [image(), {"type": "text", "text": "compare"}]},
         ]}
         messages, tools, kwargs = openai_to_messages(req)
-        for template_path, pad, start, end in (
-                ("serve/chat_template.jinja", "<|image_pad|>", "<|vision_start|>", "<|vision_end|>"),
-                ("serve/fixtures/glm_tool_images.jinja", "<|image|>", "<|begin_of_image|>", "<|end_of_image|>")):
-            with self.subTest(template=template_path), tempfile.TemporaryDirectory() as directory:
-                template = ChatTemplate(ROOT / template_path)
-                rendered = template.render(messages, tools=tools, **kwargs)
-                self.assertIn("watch", rendered)
-                self.assertIn(start + pad + end, rendered)
-                tok = Tokenizer()
-                vision = Vision(Path(directory))
-                svc = Service(MockEngine(tok, "ok", max_context=8192), tok, template, vision=vision)
-                ids, _, _ = svc.prepare(messages, tools, dict(kwargs), 10)
-                self.assertEqual(vision.sources, ["data:video/mp4;base64,dmlkZW8=",
-                                                  "data:image/png;base64,aW1hZ2U="])
-                expanded = tok.decode(ids)
-                # the video's frames, every frame an independent image between its markers, before the image
-                self.assertIn(start + pad * 2 + end, expanded)
-                self.assertIn(start + pad * 5 + end, expanded)
-                self.assertLess(expanded.index(start + pad * 2 + end), expanded.index(start + pad * 5 + end))
-                self.assertEqual(svc.embeddings.path.read_bytes(), b"\x01\x02")
+        pad, start, end = "<|image_pad|>", "<|vision_start|>", "<|vision_end|>"
+        with tempfile.TemporaryDirectory() as directory:
+            template = ChatTemplate(ROOT / "serve/chat_template.jinja")
+            rendered = template.render(messages, tools=tools, **kwargs)
+            self.assertIn("watch", rendered)
+            self.assertIn(start + pad + end, rendered)
+            tok = Tokenizer()
+            vision = Vision(Path(directory))
+            svc = Service(MockEngine(tok, "ok", max_context=8192), tok, template, vision=vision)
+            ids, _, _ = svc.prepare(messages, tools, dict(kwargs), 10)
+            self.assertEqual(vision.sources, ["data:video/mp4;base64,dmlkZW8=",
+                                              "data:image/png;base64,aW1hZ2U="])
+            expanded = tok.decode(ids)
+            # the video's frames, every frame an independent image between its markers, before the image
+            self.assertIn(start + pad * 2 + end, expanded)
+            self.assertIn(start + pad * 5 + end, expanded)
+            self.assertLess(expanded.index(start + pad * 2 + end), expanded.index(start + pad * 5 + end))
+            self.assertEqual(svc.embeddings.path.read_bytes(), b"\x01\x02")
 
 
 class VideoGuards(unittest.TestCase):

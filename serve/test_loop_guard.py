@@ -907,13 +907,10 @@ class ToolBlock(unittest.TestCase):
         result = {"type": "tool_result", "tool_use_id": "t1", "content": "found it"}
         for turn in ([result], [result, {"type": "text", "text": "<reminder>keep going</reminder>"}]):
             req = {"messages": [{"role": "user", "content": "find it"}, call, {"role": "user", "content": turn}]}
-            for deepseek in (False, True):
-                with self.subTest(turn=len(turn), deepseek=deepseek):
-                    self.assertFalse(LG.answers_user(anthropic_to_messages(req, deepseek=deepseek)[0]))
+            self.assertFalse(LG.answers_user(anthropic_to_messages(req)[0]))
         req = {"messages": [{"role": "user", "content": "find it"}, call, {"role": "user", "content": [result]},
                             {"role": "assistant", "content": "Found it."}, {"role": "user", "content": "thanks"}]}
-        for deepseek in (False, True):
-            self.assertTrue(LG.answers_user(anthropic_to_messages(req, deepseek=deepseek)[0]))
+        self.assertTrue(LG.answers_user(anthropic_to_messages(req)[0]))
         self.assertFalse(LG.answers_user([]))
 
     def test_an_answer_to_the_user_ends_the_turn(self):
@@ -1162,15 +1159,13 @@ class ThinkingMarkers(unittest.TestCase):
     (THINK_RESTARTS times).  In the answer it is text too when quoted in code or inside a tool call's body; spelled
     out in ordinary pieces or in plain prose it ends the turn as always."""
 
-    def answer(self, *seqs, tok=None, stop=None, budget=None, token_only_end=False):
+    def answer(self, *seqs, tok=None, stop=None, budget=None):
         from serve.frontend import openai_to_messages
         tok = tok or DeepTok()
         eng = SeqEngine(tok, *seqs)
         svc = Server().service(eng)
         if budget is not None:
             svc.think_budget = budget
-        if token_only_end:
-            svc.template.deepseek = True
         msgs, tools, kw = openai_to_messages(agent())
         ids, thinking, max_new = svc.prepare(msgs, tools, kw, 2000)
         events, done = [], None
@@ -1204,7 +1199,7 @@ class ThinkingMarkers(unittest.TestCase):
         tok = DeepTok()
         seq = tok.encode("thinking.</think>" + chr(10) * 2 + "ANSWER OK", parse_special=True)
         for budget in (0, 32768):
-            svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, budget=budget, token_only_end=True)
+            svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, budget=budget)
             self.assertEqual((len(eng.prompts), done["finish"], svc.think_end_id is not None), (1, "stop", True))
             self.assertIn("ANSWER OK", text)
             self.assertNotIn("</think>", reason)

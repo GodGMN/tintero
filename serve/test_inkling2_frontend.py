@@ -114,11 +114,10 @@ class Template(unittest.TestCase):
         t = public()
         self.assertTrue(t.inkling)
         self.assertTrue(t.keeps_thinking)
-        self.assertFalse(t.minimax or t.deepseek or t.qwen or t.hy4 or t.glm_effort or t.glm_dsa)
+        self.assertFalse(t.qwen)
 
     def test_other_templates_are_not(self):
-        for path in ("serve/chat_template.jinja", "serve/glm5_chat_template.jinja"):
-            self.assertFalse(ChatTemplate(ROOT / path).inkling, path)
+        self.assertFalse(ChatTemplate(ROOT / "serve/chat_template.jinja").inkling)
 
     def test_levels(self):
         # its own names reach it as they are; thinking off is its "none" (0); none named: its default, 0.9
