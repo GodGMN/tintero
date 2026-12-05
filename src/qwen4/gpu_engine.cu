@@ -28,7 +28,7 @@ namespace qwen4 {
 namespace {
 
 constexpr int kMaxPrefillChunk = 2048;
-constexpr int kDefaultPrefillChunk = 512;
+constexpr int kDefaultPrefillChunk = 1024;
 // Up to this many tokens run through the decode kernels, which read each weight row once
 // for all of them. A draft being verified is this short.
 constexpr int kSmallBatch = 4;
@@ -759,11 +759,10 @@ void dispatch_quant(uint32_t type, F&& f) {
 }
 
 // ---------------------------------------------------------------------------
-// Tensor-core products of packed weight rows with FP16 activations (prefill)
+// Packed weight rows as FP16, for the tensor-core kernels of a prefill chunk
 // ---------------------------------------------------------------------------
 //
-// One warp multiplies 16 weight rows by 8 * J activation rows. Each thread unpacks the
-// eight weights it contributes to the m16n8k16 A fragment, so the weights stay packed.
+// MmaRows<Q>::pair returns two consecutive weights of a row as packed halves.
 
 template <Quant Q> struct MmaRows { static constexpr bool supported = false; };
 
@@ -820,29 +819,8 @@ template <> struct MmaRows<QUANT_IQ4_NL> {
     }
 };
 
-template <> struct MmaRows<QUANT_Q4_K> {
-    static constexpr bool supported = true;
-    // Columns k and k + 8 share a 32-weight group, so one scale and minimum serve both pairs.
-    static __device__ __forceinline__ void pairs(const uint8_t* row, int k, uint32_t& first, uint32_t& second) {
-        const uint8_t* block = row + size_t(k >> 8) * 144;
-        const uint8_t* scales = block + 4;
-        const int group = (k & 255) >> 5;
-        int scale, minimum;
-        if (group < 4) {
-            scale = scales[group] & 63;
-            minimum = scales[group + 4] & 63;
-        } else {
-            scale = (scales[group + 4] & 15) | ((scales[group - 4] >> 6) << 4);
-            minimum = (scales[group + 4] >> 4) | ((scales[group] >> 6) << 4);
-        }
-        const float d = load_half_u8(block) * scale;
-        const float m = load_half_u8(block + 2) * minimum;
-        const uint8_t* q = block + 16 + 32 * (group >> 1) + (k & 31);
-        const int shift = 4 * (group & 1);
-        first = pack_halves(d * ((q[0] >> shift) & 15) - m, d * ((q[1] >> shift) & 15) - m);
-        second = pack_halves(d * ((q[8] >> shift) & 15) - m, d * ((q[9] >> shift) & 15) - m);
-    }
-};
+// Q4_K rows are unpacked sixteen weights at a time, in unpack16.
+template <> struct MmaRows<QUANT_Q4_K> { static constexpr bool supported = true; };
 
 template <> struct MmaRows<QUANT_Q5_K> {
     static constexpr bool supported = true;
@@ -885,29 +863,6 @@ template <> struct MmaRows<QUANT_Q6_K> {
 };
 
 template <Quant Q> constexpr bool mma_rows_supported() { return MmaRows<Q>::supported; }
-
-// A fragment for rows `top` and `top + 8 rows` at columns k .. k + 15.
-template <Quant Q>
-__device__ __forceinline__ void load_weight_fragment(const uint8_t* top, size_t row_bytes, int k, int tig,
-                                                     uint32_t a[4]) {
-    const uint8_t* bottom = top + 8 * row_bytes;
-    if constexpr (Q == QUANT_Q4_K) {
-        MmaRows<Q>::pairs(top, k + 2 * tig, a[0], a[2]);
-        MmaRows<Q>::pairs(bottom, k + 2 * tig, a[1], a[3]);
-    } else {
-        a[0] = MmaRows<Q>::pair(top, k + 2 * tig);
-        a[1] = MmaRows<Q>::pair(bottom, k + 2 * tig);
-        a[2] = MmaRows<Q>::pair(top, k + 2 * tig + 8);
-        a[3] = MmaRows<Q>::pair(bottom, k + 2 * tig + 8);
-    }
-}
-
-__device__ __forceinline__ void load_activation_fragment(const __half* x, int k, int tig, uint32_t& b0, uint32_t& b1) {
-    b0 = b1 = 0;
-    if (!x) return;
-    memcpy(&b0, x + k + 2 * tig, sizeof(b0));
-    memcpy(&b1, x + k + 2 * tig + 8, sizeof(b1));
-}
 
 __global__ void float_to_half_kernel(const float* __restrict__ src, __half* __restrict__ dst, size_t n) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -2631,96 +2586,204 @@ __global__ void moe_grouped_down_scatter_kernel(const uint8_t* __restrict__ down
     }
 }
 
-// J is the number of eight-token groups one warp carries through the weight rows.
-template <Quant Q, int J>
-__global__ void moe_mma_gate_up_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
-                                       size_t row_bytes, size_t expert_bytes,
-                                       const __half* __restrict__ hidden,
-                                       const int* __restrict__ exp_offsets, const int* __restrict__ bucket_tok,
-                                       __half* __restrict__ mid, int K, int ff_dim,
-        const int* __restrict__ slot_of) {
+// ---- Routed experts of a prefill chunk as tiled products on tensor cores ----
+//
+// A block multiplies a tile of 64 weight rows by up to 64 of the tokens routed to one
+// expert. For every 32 columns its threads unpack the weights and copy the activations
+// into shared memory as FP16, once for the whole tile, and each warp then multiplies its
+// 16 rows by the token groups.
+constexpr int kTileRows = 64, kTileTokens = 64, kTileColumns = 32;
+
+// Sixteen consecutive weights of a row as FP16. k is a multiple of 16.
+template <Quant Q>
+__device__ __forceinline__ void unpack16(const uint8_t* row, int k, __half* out) {
+    if constexpr (Q == QUANT_Q4_K) {
+        const uint8_t* block = row + size_t(k >> 8) * 144;
+        const uint8_t* scales = block + 4;
+        const int group = (k & 255) >> 5;
+        int scale, minimum;
+        if (group < 4) {
+            scale = scales[group] & 63;
+            minimum = scales[group + 4] & 63;
+        } else {
+            scale = (scales[group + 4] & 15) | ((scales[group - 4] >> 6) << 4);
+            minimum = (scales[group + 4] >> 4) | ((scales[group] >> 6) << 4);
+        }
+        const float d = load_half_u8(block) * scale;
+        const float m = load_half_u8(block + 2) * minimum;
+        // A byte holds a weight of the even group in its low nibble and one of the odd group above it.
+        const uint64_t* q = reinterpret_cast<const uint64_t*>(block + 16 + 32 * (group >> 1) + (k & 16));
+        const int shift = 4 * (group & 1);
+        #pragma unroll
+        for (int word = 0; word < 2; ++word) {
+            const uint64_t bits = q[word] >> shift;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                out[word * 8 + i] = __float2half_rn(fmaf(d, static_cast<float>((bits >> (8 * i)) & 15), -m));
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t pair = MmaRows<Q>::pair(row, k + 2 * i);
+            memcpy(out + 2 * i, &pair, sizeof(pair));
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t shared_pair(const __half* p) {
+    return *reinterpret_cast<const uint32_t*>(p);
+}
+
+// One m16n8k16 step of a warp: its 16 rows of `weights` times eight tokens of `tokens`.
+__device__ __forceinline__ void tile_fragment(const __half (*weights)[kTileColumns], int row, int column, int tig,
+                                              uint32_t a[4]) {
+    a[0] = shared_pair(&weights[row][column + 2 * tig]);
+    a[1] = shared_pair(&weights[row + 8][column + 2 * tig]);
+    a[2] = shared_pair(&weights[row][column + 2 * tig + 8]);
+    a[3] = shared_pair(&weights[row + 8][column + 2 * tig + 8]);
+}
+
+// mid[bucket][row] = silu(gate[row] . x) * (up[row] . x) for every token routed to the expert.
+template <Quant Q>
+__global__ void moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
+                                        size_t row_bytes, size_t expert_bytes,
+                                        const __half* __restrict__ hidden,
+                                        const int* __restrict__ exp_offsets, const int* __restrict__ bucket_tok,
+                                        __half* __restrict__ mid, int K, int ff_dim,
+                                        const int* __restrict__ slot_of) {
     const int expert = blockIdx.y;
     const int start = exp_offsets[expert];
     const int count = exp_offsets[expert + 1] - start;
     if (count <= 0) return;
-    const int row0 = blockIdx.x * 16;
-    const int group = threadIdx.x >> 2, tig = threadIdx.x & 3;
-    const uint8_t* gate = gate_exps + size_t(slot_of ? slot_of[expert] : expert) * expert_bytes + size_t(row0 + group) * row_bytes;
-    const uint8_t* up = up_exps + size_t(slot_of ? slot_of[expert] : expert) * expert_bytes + size_t(row0 + group) * row_bytes;
+    const int row0 = blockIdx.x * kTileRows;
+    const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
+    const int stage_row = tid >> 1, stage_half = (tid & 1) * 16;   // what this thread unpacks and copies
 
-    for (int base = threadIdx.y * 8 * J; base < count; base += blockDim.y * 8 * J) {
-        float cg[J][4] = {}, cu[J][4] = {};
-        const __half* x[J];
-        #pragma unroll
-        for (int j = 0; j < J; ++j) {
-            const int idx = base + j * 8 + group;
-            x[j] = idx < count ? hidden + size_t(bucket_tok[start + idx]) * K : nullptr;
-        }
-        for (int k = 0; k < K; k += 16) {
-            uint32_t ag[4], au[4];
-            load_weight_fragment<Q>(gate, row_bytes, k, tig, ag);
-            load_weight_fragment<Q>(up, row_bytes, k, tig, au);
-            #pragma unroll
-            for (int j = 0; j < J; ++j) {
-                uint32_t b0, b1;
-                load_activation_fragment(x[j], k, tig, b0, b1);
-                ik2::k::mma16816(cg[j], ag, b0, b1);
-                ik2::k::mma16816(cu[j], au, b0, b1);
+    __shared__ __half s_gate[kTileRows][kTileColumns], s_up[kTileRows][kTileColumns];
+    __shared__ __half s_x[kTileTokens][kTileColumns];
+
+    for (int t0 = 0; t0 < count; t0 += kTileTokens) {
+        const int tokens = min(kTileTokens, count - t0);
+        const int groups = (tokens + 7) / 8;
+        const int token = t0 + stage_row;
+        const __half* x = token < count ? hidden + size_t(bucket_tok[start + token]) * K : nullptr;
+        const bool live_row = row0 + stage_row < ff_dim;
+        const uint8_t* gate = gate_exps + base + size_t(row0 + stage_row) * row_bytes;
+        const uint8_t* up = up_exps + base + size_t(row0 + stage_row) * row_bytes;
+        float cg[8][4] = {}, cu[8][4] = {};
+        for (int k = 0; k < K; k += kTileColumns) {
+            if (live_row) {
+                unpack16<Q>(gate, k + stage_half, &s_gate[stage_row][stage_half]);
+                unpack16<Q>(up, k + stage_half, &s_up[stage_row][stage_half]);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) s_gate[stage_row][stage_half + i] = s_up[stage_row][stage_half + i] = __float2half_rn(0.0f);
             }
+            uint64_t* dst = reinterpret_cast<uint64_t*>(&s_x[stage_row][stage_half]);
+            if (x) {
+                const uint64_t* src = reinterpret_cast<const uint64_t*>(x + k + stage_half);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) dst[i] = src[i];
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) dst[i] = 0;
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int column = 0; column < kTileColumns; column += 16) {
+                uint32_t ag[4], au[4];
+                tile_fragment(s_gate, warp * 16 + group, column, tig, ag);
+                tile_fragment(s_up, warp * 16 + group, column, tig, au);
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    if (g >= groups) break;
+                    const uint32_t b0 = shared_pair(&s_x[g * 8 + group][column + 2 * tig]);
+                    const uint32_t b1 = shared_pair(&s_x[g * 8 + group][column + 2 * tig + 8]);
+                    ik2::k::mma16816(cg[g], ag, b0, b1);
+                    ik2::k::mma16816(cu[g], au, b0, b1);
+                }
+            }
+            __syncthreads();
         }
         #pragma unroll
-        for (int j = 0; j < J; ++j) {
+        for (int g = 0; g < 8; ++g) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const int idx = base + j * 8 + 2 * tig + (i & 1);
-                if (idx >= count) continue;
-                const int row = row0 + group + (i >> 1) * 8;
-                const float g = cg[j][i];
-                mid[size_t(start + idx) * ff_dim + row] = __float2half_rn(g * d_sigmoid(g) * cu[j][i]);
+                const int idx = t0 + g * 8 + 2 * tig + (i & 1);
+                const int row = row0 + warp * 16 + group + (i >> 1) * 8;
+                if (idx >= count || row >= ff_dim) continue;
+                const float v = cg[g][i];
+                mid[size_t(start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu[g][i]);
             }
         }
     }
 }
 
 // out[bucket][row] = down[row] . mid[bucket]. The caller sums the slots of each token.
-template <Quant Q, int J>
-__global__ void moe_mma_down_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
-                                    const __half* __restrict__ mid, const int* __restrict__ exp_offsets,
-                                    float* __restrict__ out, int ff_dim, int width,
-        const int* __restrict__ slot_of) {
+template <Quant Q>
+__global__ void moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
+                                     const __half* __restrict__ mid, const int* __restrict__ exp_offsets,
+                                     float* __restrict__ out, int ff_dim, int width,
+                                     const int* __restrict__ slot_of) {
     const int expert = blockIdx.y;
     const int start = exp_offsets[expert];
     const int count = exp_offsets[expert + 1] - start;
     if (count <= 0) return;
-    const int row0 = blockIdx.x * 16;
-    const int group = threadIdx.x >> 2, tig = threadIdx.x & 3;
-    const uint8_t* down = down_exps + size_t(slot_of ? slot_of[expert] : expert) * expert_bytes + size_t(row0 + group) * row_bytes;
+    const int row0 = blockIdx.x * kTileRows;
+    const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
+    const int stage_row = tid >> 1, stage_half = (tid & 1) * 16;
 
-    for (int base = threadIdx.y * 8 * J; base < count; base += blockDim.y * 8 * J) {
-        float c[J][4] = {};
-        const __half* x[J];
-        #pragma unroll
-        for (int j = 0; j < J; ++j) {
-            const int idx = base + j * 8 + group;
-            x[j] = idx < count ? mid + size_t(start + idx) * ff_dim : nullptr;
-        }
-        for (int k = 0; k < ff_dim; k += 16) {
-            uint32_t a[4];
-            load_weight_fragment<Q>(down, row_bytes, k, tig, a);
-            #pragma unroll
-            for (int j = 0; j < J; ++j) {
-                uint32_t b0, b1;
-                load_activation_fragment(x[j], k, tig, b0, b1);
-                ik2::k::mma16816(c[j], a, b0, b1);
+    __shared__ __half s_down[kTileRows][kTileColumns];
+    __shared__ __half s_x[kTileTokens][kTileColumns];
+
+    for (int t0 = 0; t0 < count; t0 += kTileTokens) {
+        const int tokens = min(kTileTokens, count - t0);
+        const int groups = (tokens + 7) / 8;
+        const int token = t0 + stage_row;
+        const __half* x = token < count ? mid + size_t(start + token) * ff_dim : nullptr;
+        const bool live_row = row0 + stage_row < width;
+        const uint8_t* down = down_exps + base + size_t(row0 + stage_row) * row_bytes;
+        float c[8][4] = {};
+        for (int k = 0; k < ff_dim; k += kTileColumns) {
+            if (live_row) {
+                unpack16<Q>(down, k + stage_half, &s_down[stage_row][stage_half]);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) s_down[stage_row][stage_half + i] = __float2half_rn(0.0f);
             }
+            uint64_t* dst = reinterpret_cast<uint64_t*>(&s_x[stage_row][stage_half]);
+            if (x) {
+                const uint64_t* src = reinterpret_cast<const uint64_t*>(x + k + stage_half);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) dst[i] = src[i];
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) dst[i] = 0;
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int column = 0; column < kTileColumns; column += 16) {
+                uint32_t a[4];
+                tile_fragment(s_down, warp * 16 + group, column, tig, a);
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    if (g >= groups) break;
+                    ik2::k::mma16816(c[g], a, shared_pair(&s_x[g * 8 + group][column + 2 * tig]),
+                                     shared_pair(&s_x[g * 8 + group][column + 2 * tig + 8]));
+                }
+            }
+            __syncthreads();
         }
         #pragma unroll
-        for (int j = 0; j < J; ++j) {
+        for (int g = 0; g < 8; ++g) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const int idx = base + j * 8 + 2 * tig + (i & 1);
-                if (idx >= count) continue;
-                out[size_t(start + idx) * width + row0 + group + (i >> 1) * 8] = c[j][i];
+                const int idx = t0 + g * 8 + 2 * tig + (i & 1);
+                const int row = row0 + warp * 16 + group + (i >> 1) * 8;
+                if (idx < count && row < width) out[size_t(start + idx) * width + row] = c[g][i];
             }
         }
     }
@@ -3519,6 +3582,7 @@ struct GpuModel::Impl {
 
     ~Impl() {
         report_profile();
+        if (h_route_ids) cudaFreeHost(h_route_ids);
         if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
         if (decode_graph) cudaGraphDestroy(decode_graph);
         if (cublas) cublasDestroy(cublas);
@@ -3912,7 +3976,7 @@ struct GpuModel::Impl {
         moe_route_topk_batch_kernel<<<M, 256, 0, stream>>>(
             d_router_logits.as<float>(), n_experts, k_used, d_exp_ids.as<int>(), d_exp_w.as<float>());
 
-        if (cache.rows) {
+        if (cache.rows && L.slot_of()) {
             tick(kMoe, M);
             cache_routed_experts(L, M);
             tick(kExpertUpload, M);
@@ -3996,7 +4060,8 @@ struct GpuModel::Impl {
         ParallelFor copiers;
         ~ExpertCache() { if (staging) cudaFreeHost(staging); }
     } cache;
-    std::vector<int> h_route_ids;
+    int* h_route_ids = nullptr;   // pinned
+    size_t route_ids_capacity = 0;
 
     static std::vector<TensorView*> expert_tensors(GpuLayer& L) {
         if (L.moe_fused) return {&L.gate_up_exps, &L.down_exps};
@@ -4005,6 +4070,7 @@ struct GpuModel::Impl {
 
     void init_expert_cache(size_t bytes) {
         for (GpuLayer& L : layers) {
+            if (L.down_exps.on_gpu) continue;   // already resident: the MTP block
             size_t total = 0;
             for (TensorView* view : expert_tensors(L)) total += view->expert_bytes;
             cache.row_bytes = std::max(cache.row_bytes, total);
@@ -4020,6 +4086,7 @@ struct GpuModel::Impl {
         cache.stamp.assign(cache.rows, 0);
         cache.row_of.assign(layers.size() * n_experts, -1);
         for (GpuLayer& L : layers) {
+            if (L.down_exps.on_gpu) continue;
             // The kernels address an expert as data + row * expert_bytes.
             size_t offset = 0;
             for (TensorView* view : expert_tensors(L)) {
@@ -4039,13 +4106,18 @@ struct GpuModel::Impl {
     // Bring the experts the router picked for M tokens into the cache.
     void cache_routed_experts(GpuLayer& L, int M) {
         const size_t count = size_t(M) * k_used;
-        h_route_ids.resize(count);
-        check_cuda(cudaMemcpyAsync(h_route_ids.data(), d_exp_ids.ptr, count * sizeof(int),
+        if (count > route_ids_capacity) {
+            if (h_route_ids) cudaFreeHost(h_route_ids);
+            check_cuda(cudaMallocHost(&h_route_ids, count * sizeof(int)), "allocate routed expert ids");
+            route_ids_capacity = count;
+        }
+        check_cuda(cudaMemcpyAsync(h_route_ids, d_exp_ids.ptr, count * sizeof(int),
                                    cudaMemcpyDeviceToHost, stream), "copy routed experts");
         check_cuda(cudaStreamSynchronize(stream), "sync routed experts");
         ++cache.call;
         cache.missed.clear();
-        for (int expert : h_route_ids) {
+        for (size_t i = 0; i < count; ++i) {
+            const int expert = h_route_ids[i];
             const int key = L.id * n_experts + expert;
             int row = cache.row_of[key];
             if (row >= 0) {
@@ -4067,7 +4139,7 @@ struct GpuModel::Impl {
             cache.recent[row] = 1;
             cache.stamp[row] = cache.call;
             ++cache.misses;
-            if (M == 1) ++cache.decode_misses;
+            if (M <= kSmallBatch) ++cache.decode_misses;
             L.h_slot_of[expert] = row;
             cache.missed.push_back({expert, row});
         }
@@ -4115,7 +4187,7 @@ struct GpuModel::Impl {
         const TensorView& gate = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up = L.moe_fused ? L.gate_up_exps : L.up_exps;
         const TensorView& down = L.down_exps;
-        if (!tensor_cores || M < 8 || width % 16 || ff_dim % 16 || gate.type != up.type ||
+        if (!tensor_cores || M < 8 || width % kTileColumns || ff_dim % kTileColumns || gate.type != up.type ||
             gate.row_bytes != up.row_bytes || gate.expert_bytes != up.expert_bytes) {
             return false;
         }
@@ -4132,35 +4204,22 @@ struct GpuModel::Impl {
         float_to_half_kernel<<<(hidden_count + 255) / 256, 256, 0, stream>>>(
             d_hidden.as<float>(), d_hidden_half.as<__half>(), hidden_count);
 
-        // Unpacking a weight fragment costs more than one product, so wide warps pay off
-        // once an expert sees enough tokens.
-        const size_t per_expert = pairs / n_experts;
-        const int groups = per_expert > 32 ? 8 : per_expert > 12 ? 4 : 2;
-        const dim3 block(32, groups == 8 ? 2 : 4);
+        const dim3 block(kTileRows * 2);
         const uint8_t* up_data = L.moe_fused ? up.data + size_t(ff_dim) * up.row_bytes : up.data;
-        auto with_groups = [&](auto&& launch) {
-            if (groups == 8) launch(std::integral_constant<int, 8>{});
-            else if (groups == 4) launch(std::integral_constant<int, 4>{});
-            else launch(std::integral_constant<int, 2>{});
-        };
         dispatch_quant(gate.type, [&](auto tag) {
             using Q = decltype(tag);
             if constexpr (mma_rows_supported<Q::value>()) {
-                with_groups([&](auto j) {
-                    moe_mma_gate_up_kernel<Q::value, decltype(j)::value><<<dim3(ff_dim / 16, n_experts), block, 0, stream>>>(
-                        gate.data, up_data, gate.row_bytes, gate.expert_bytes, d_hidden_half.as<__half>(),
-                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(), width, ff_dim, L.slot_of());
-                });
+                moe_tile_gate_up_kernel<Q::value><<<dim3((ff_dim + kTileRows - 1) / kTileRows, n_experts), block, 0, stream>>>(
+                    gate.data, up_data, gate.row_bytes, gate.expert_bytes, d_hidden_half.as<__half>(),
+                    d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(), width, ff_dim, L.slot_of());
             }
         });
         dispatch_quant(down.type, [&](auto tag) {
             using Q = decltype(tag);
             if constexpr (mma_rows_supported<Q::value>()) {
-                with_groups([&](auto j) {
-                    moe_mma_down_kernel<Q::value, decltype(j)::value><<<dim3(width / 16, n_experts), block, 0, stream>>>(
-                        down.data, down.row_bytes, down.expert_bytes, d_moe_mid_half.as<__half>(),
-                        d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(), ff_dim, width, L.slot_of());
-                });
+                moe_tile_down_kernel<Q::value><<<dim3((width + kTileRows - 1) / kTileRows, n_experts), block, 0, stream>>>(
+                    down.data, down.row_bytes, down.expert_bytes, d_moe_mid_half.as<__half>(),
+                    d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(), ff_dim, width, L.slot_of());
             }
         });
         const int total = M * width;

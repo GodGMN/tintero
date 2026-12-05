@@ -29,7 +29,7 @@ python3 tools/qwen4_native_check.py --engine build/tintero \
 
 The check compares all four prompts when you omit `--case`. Its default reference uses the llama.cpp model graph with FP32 activations and dequantized projections, matching the arithmetic of the native kernels. Use `--reference llama-cuda` to compare with the stock quantized CUDA path. In the raw arithmetic prompt those two references pick different fourth tokens.
 
-The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 512 tokens, with the experts and attention on tensor cores and their activations rounded to FP16. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded. Concurrent generation is not implemented.
+The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 1,024 tokens, with the experts and attention on tensor cores and their activations rounded to FP16. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded. Concurrent generation is not implemented.
 
 ## Drafting with the MTP head
 
@@ -46,7 +46,7 @@ On a card that cannot hold the routed experts (about 18 GB in Q4_K_M), they stay
 
 | Environment variable | Effect |
 |---|---|
-| `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per chunk, from 1 to 2048 (default 512). With the expert cache, 2048 uploads each expert less often. |
+| `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per chunk, from 1 to 2048 (default 1024). With the expert cache, 2048 uploads each expert less often. |
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the expert cache. Setting it below the size of the experts also forces the cache on a card that could hold them. |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
 | `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, and the cache hits and misses, when the process exits. |

@@ -407,7 +407,8 @@ struct Weights::Impl {
         const int n_blocks = static_cast<int>(as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count")) + draft_blocks;
         total_exp_layers = n_blocks;
 
-        // Priority 1: all dense 2D weights, norms, biases, attention, recurrent, shared experts, output head, token_embd.
+        // Priority 1: all dense 2D weights, norms, biases, attention, recurrent, shared experts, output head, token_embd,
+        // and the experts of the MTP block, which every round uses and which may differ in size from the rest.
         // Skip routed experts and the large PLE embedding table for later priority passes.
         std::vector<std::string> dense_names;
         std::vector<std::vector<std::string>> expert_by_layer(n_blocks);
@@ -417,9 +418,9 @@ struct Weights::Impl {
             const std::string& name = kv.first;
             if (name == "per_layer_token_embd.weight") {
                 ple_embd_name = name;
-            } else if (is_routed_expert_tensor(name)) {
+            } else if (is_routed_expert_tensor(name) && parse_block_index(name) < n_blocks - draft_blocks) {
                 const int blk = parse_block_index(name);
-                if (blk >= 0 && blk < n_blocks) {
+                if (blk >= 0) {
                     expert_by_layer[blk].push_back(name);
                 }
             } else {
