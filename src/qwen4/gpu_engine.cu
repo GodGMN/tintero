@@ -794,70 +794,6 @@ __global__ void float_to_half_kernel(const float* __restrict__ src, __half* __re
 
 
 // mid[bucket][row] = silu(gate[row] . x) * (up[row] . x) for every token routed to the expert.
-void launch_gemv(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, cudaStream_t s) {
-    const int N = tv.rows;
-    const int K = tv.width;
-    // Use split-K multi-warp per row for small-N projections to saturate all SMs!
-    if (N <= 1024 && K >= 1024) {
-        const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
-        dispatch_quant(tv.type, [&](auto tag) {
-            gemv_quant_splitk_kernel<decltype(tag)::value><<<N, dim3(32, nwarps), 0, s>>>(
-                w_ptr, tv.row_bytes, d_x, d_y, K, N);
-        });
-        return;
-    }
-    const int warps = (N >= 16384) ? 8 : 4;
-    const int blocks = (N + warps - 1) / warps;
-    dispatch_quant(tv.type, [&](auto tag) {
-        gemv_quant_kernel<decltype(tag)::value><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
-    });
-}
-
-void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x, float* d_y,
-                   int M, GpuBuf& dequant_ws, GpuBuf& stage_ws, cudaStream_t s) {
-    const uint8_t* w_ptr = tv.data;
-    if (!tv.on_gpu) {
-        stage_ws.alloc(tv.total_bytes);
-        check_cuda(cudaMemcpyAsync(stage_ws.ptr, tv.host, tv.total_bytes, cudaMemcpyHostToDevice, s), "stage dense tensor");
-        w_ptr = stage_ws.as<uint8_t>();
-    }
-    if (M == 1) {
-        launch_gemv(tv, w_ptr, d_x, d_y, s);
-        return;
-    }
-    const int K = tv.width;
-    const int N = tv.rows;
-    if (M <= kSmallBatch) {
-        const int warps = (N <= 1024 && K >= 1024) ? ((K >= 4096 || N <= 256) ? 8 : 4) : 1;
-        dispatch_quant(tv.type, [&](auto tag) {
-            using Q = decltype(tag);
-            if (M == 2) {
-                gemv_quant_multi_kernel<Q::value, 2><<<N, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
-            } else if (M == 3) {
-                gemv_quant_multi_kernel<Q::value, 3><<<N, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
-            } else {
-                gemv_quant_multi_kernel<Q::value, 4><<<N, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
-            }
-        });
-        return;
-    }
-    const float* d_wf = nullptr;
-    if (tv.type == QUANT_F32) {
-        d_wf = reinterpret_cast<const float*>(w_ptr);
-    } else {
-        dequant_ws.alloc(size_t(N) * K * sizeof(float));
-        const int blocks = (N + 3) / 4;
-        dispatch_quant(tv.type, [&](auto tag) {
-            dequant_to_f32_kernel<decltype(tag)::value><<<blocks, dim3(32, 4), 0, s>>>(
-                w_ptr, tv.row_bytes, dequant_ws.as<float>(), K, N);
-        });
-        d_wf = dequant_ws.as<float>();
-    }
-    const float alpha = 1.0f, beta = 0.0f;
-    check_cublas(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, d_wf, K, d_x, K, &beta, d_y, N),
-                 "cublasSgemm linear");
-}
-
 // ---------------------------------------------------------------------------
 // Utility & Embedding kernels
 // ---------------------------------------------------------------------------
@@ -2545,12 +2481,52 @@ __device__ __forceinline__ void unpack16(const uint8_t* row, int k, __half* out)
                 out[word * 8 + i] = __float2half_rn(fmaf(d, static_cast<float>((bits >> (8 * i)) & 15), -m));
             }
         }
+    } else if constexpr (Q == QUANT_Q8_0) {
+        const uint8_t* block = row + size_t(k >> 5) * 34;
+        const float d = load_half_u8(block);
+        const uint16_t* q = reinterpret_cast<const uint16_t*>(block + 2 + (k & 16));
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint16_t pair = q[i];
+            out[2 * i] = __float2half_rn(d * static_cast<float>(static_cast<int8_t>(pair & 255)));
+            out[2 * i + 1] = __float2half_rn(d * static_cast<float>(static_cast<int8_t>(pair >> 8)));
+        }
+    } else if constexpr (Q == QUANT_BF16) {
+        const uint16_t* w = reinterpret_cast<const uint16_t*>(row) + k;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) out[i] = __float2half_rn(__uint_as_float(uint32_t(w[i]) << 16));
     } else {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const uint32_t pair = MmaRows<Q>::pair(row, k + 2 * i);
             memcpy(out + 2 * i, &pair, sizeof(pair));
         }
+    }
+}
+
+// A thread's share of a staged tile: 16 consecutive weights of one row, or activations of one token.
+constexpr int kStageSpan = kTileColumns / 2;
+
+template <Quant Q>
+__device__ __forceinline__ void stage_weights(const uint8_t* row, int k, bool live, __half* out) {
+    if (live) {
+        #pragma unroll
+        for (int i = 0; i < kStageSpan; i += 16) unpack16<Q>(row, k + i, out + i);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < kStageSpan; ++i) out[i] = __float2half_rn(0.0f);
+    }
+}
+
+__device__ __forceinline__ void stage_activations(const __half* x, __half* out) {
+    uint64_t* dst = reinterpret_cast<uint64_t*>(out);
+    if (x) {
+        const uint64_t* src = reinterpret_cast<const uint64_t*>(x);
+        #pragma unroll
+        for (int i = 0; i < kStageSpan / 4; ++i) dst[i] = src[i];
+    } else {
+        #pragma unroll
+        for (int i = 0; i < kStageSpan / 4; ++i) dst[i] = 0;
     }
 }
 
@@ -2582,7 +2558,7 @@ __global__ void moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, c
     const int row0 = blockIdx.x * kTileRows;
     const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
-    const int stage_row = tid >> 1, stage_half = (tid & 1) * 16;   // what this thread unpacks and copies
+    const int stage_row = tid >> 1, stage_half = (tid & 1) * kStageSpan;   // what this thread unpacks and copies
 
     __shared__ __half s_gate[kTileRows][kTileColumns], s_up[kTileRows][kTileColumns];
     __shared__ __half s_x[kTileTokens][kTileColumns];
@@ -2597,22 +2573,9 @@ __global__ void moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, c
         const uint8_t* up = up_exps + base + size_t(row0 + stage_row) * row_bytes;
         float cg[8][4] = {}, cu[8][4] = {};
         for (int k = 0; k < K; k += kTileColumns) {
-            if (live_row) {
-                unpack16<Q>(gate, k + stage_half, &s_gate[stage_row][stage_half]);
-                unpack16<Q>(up, k + stage_half, &s_up[stage_row][stage_half]);
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) s_gate[stage_row][stage_half + i] = s_up[stage_row][stage_half + i] = __float2half_rn(0.0f);
-            }
-            uint64_t* dst = reinterpret_cast<uint64_t*>(&s_x[stage_row][stage_half]);
-            if (x) {
-                const uint64_t* src = reinterpret_cast<const uint64_t*>(x + k + stage_half);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) dst[i] = src[i];
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) dst[i] = 0;
-            }
+            stage_weights<Q>(gate, k + stage_half, live_row, &s_gate[stage_row][stage_half]);
+            stage_weights<Q>(up, k + stage_half, live_row, &s_up[stage_row][stage_half]);
+            stage_activations(x ? x + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
             __syncthreads();
             #pragma unroll
             for (int column = 0; column < kTileColumns; column += 16) {
@@ -2657,7 +2620,7 @@ __global__ void moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size
     const int row0 = blockIdx.x * kTileRows;
     const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
-    const int stage_row = tid >> 1, stage_half = (tid & 1) * 16;
+    const int stage_row = tid >> 1, stage_half = (tid & 1) * kStageSpan;
 
     __shared__ __half s_down[kTileRows][kTileColumns];
     __shared__ __half s_x[kTileTokens][kTileColumns];
@@ -2671,21 +2634,8 @@ __global__ void moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size
         const uint8_t* down = down_exps + base + size_t(row0 + stage_row) * row_bytes;
         float c[8][4] = {};
         for (int k = 0; k < ff_dim; k += kTileColumns) {
-            if (live_row) {
-                unpack16<Q>(down, k + stage_half, &s_down[stage_row][stage_half]);
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) s_down[stage_row][stage_half + i] = __float2half_rn(0.0f);
-            }
-            uint64_t* dst = reinterpret_cast<uint64_t*>(&s_x[stage_row][stage_half]);
-            if (x) {
-                const uint64_t* src = reinterpret_cast<const uint64_t*>(x + k + stage_half);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) dst[i] = src[i];
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) dst[i] = 0;
-            }
+            stage_weights<Q>(down, k + stage_half, live_row, &s_down[stage_row][stage_half]);
+            stage_activations(x ? x + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
             __syncthreads();
             #pragma unroll
             for (int column = 0; column < kTileColumns; column += 16) {
@@ -2710,6 +2660,63 @@ __global__ void moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size
             }
         }
     }
+}
+
+// y[m][row] = w[row] . x[m] for a tile of 64 rows and up to 64 tokens, like the expert tiles.
+// Unlike dequantizing the matrix for cuBLAS, this costs about the same for 8 tokens as for 64.
+// A block walks its columns in sequence, so a matrix with few rows would keep few threads
+// busy: blocks along z split the columns and write partial sums for linear_sum_kernel.
+template <Quant Q>
+__global__ void linear_tile_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const __half* __restrict__ x,
+                                   float* __restrict__ out, int K, int N, int M) {
+    const int row0 = blockIdx.x * kTileRows, t0 = blockIdx.y * kTileTokens;
+    const int span = K / gridDim.z, k_begin = blockIdx.z * span;
+    const int tokens = min(kTileTokens, M - t0);
+    const int groups = (tokens + 7) / 8;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
+    const int stage_row = tid >> 1, stage_half = (tid & 1) * kStageSpan;
+    const bool live_row = row0 + stage_row < N;
+    const uint8_t* weights = w + size_t(row0 + stage_row) * row_bytes;
+    const __half* in = stage_row < tokens ? x + size_t(t0 + stage_row) * K : nullptr;
+
+    __shared__ __half s_w[kTileRows][kTileColumns];
+    __shared__ __half s_x[kTileTokens][kTileColumns];
+    float c[8][4] = {};
+    for (int k = k_begin; k < k_begin + span; k += kTileColumns) {
+        stage_weights<Q>(weights, k + stage_half, live_row, &s_w[stage_row][stage_half]);
+        stage_activations(in ? in + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
+        __syncthreads();
+        #pragma unroll
+        for (int column = 0; column < kTileColumns; column += 16) {
+            uint32_t a[4];
+            tile_fragment(s_w, warp * 16 + group, column, tig, a);
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                if (g >= groups) break;
+                ik2::k::mma16816(c[g], a, shared_pair(&s_x[g * 8 + group][column + 2 * tig]),
+                                 shared_pair(&s_x[g * 8 + group][column + 2 * tig + 8]));
+            }
+        }
+        __syncthreads();
+    }
+    float* y = out + size_t(blockIdx.z) * M * N;
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int m = t0 + g * 8 + 2 * tig + (i & 1);
+            const int row = row0 + warp * 16 + group + (i >> 1) * 8;
+            if (m < M && row < N) y[size_t(m) * N + row] = c[g][i];
+        }
+    }
+}
+
+__global__ void linear_sum_kernel(const float* __restrict__ parts, float* __restrict__ y, size_t n, int count) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float sum = 0.0f;
+    for (int z = 0; z < count; ++z) sum += parts[size_t(z) * n + i];
+    y[i] = sum;
 }
 
 // Sum each token's routed experts in routing order, then the shared expert.
@@ -2959,6 +2966,96 @@ __global__ void add_sigmoid_scaled_kernel(float* __restrict__ acc, const float* 
                                           const float* __restrict__ logit_ptr, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) acc[i] = fmaf(src[i], d_sigmoid(logit_ptr[0]), acc[i]);
+}
+
+void launch_gemv(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, cudaStream_t s) {
+    const int N = tv.rows;
+    const int K = tv.width;
+    // Use split-K multi-warp per row for small-N projections to saturate all SMs!
+    if (N <= 1024 && K >= 1024) {
+        const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
+        dispatch_quant(tv.type, [&](auto tag) {
+            gemv_quant_splitk_kernel<decltype(tag)::value><<<N, dim3(32, nwarps), 0, s>>>(
+                w_ptr, tv.row_bytes, d_x, d_y, K, N);
+        });
+        return;
+    }
+    const int warps = (N >= 16384) ? 8 : 4;
+    const int blocks = (N + warps - 1) / warps;
+    dispatch_quant(tv.type, [&](auto tag) {
+        gemv_quant_kernel<decltype(tag)::value><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
+    });
+}
+
+// With half_ws, more than kSmallBatch tokens go through the tiled tensor-core kernel, with the
+// activations rounded to FP16 there. Otherwise the matrix is dequantized for cuBLAS.
+void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x, float* d_y,
+                   int M, GpuBuf& dequant_ws, GpuBuf& stage_ws, cudaStream_t s, GpuBuf* half_ws = nullptr) {
+    const uint8_t* w_ptr = tv.data;
+    if (!tv.on_gpu) {
+        stage_ws.alloc(tv.total_bytes);
+        check_cuda(cudaMemcpyAsync(stage_ws.ptr, tv.host, tv.total_bytes, cudaMemcpyHostToDevice, s), "stage dense tensor");
+        w_ptr = stage_ws.as<uint8_t>();
+    }
+    if (M == 1) {
+        launch_gemv(tv, w_ptr, d_x, d_y, s);
+        return;
+    }
+    const int K = tv.width;
+    const int N = tv.rows;
+    if (M <= kSmallBatch) {
+        const int warps = (N <= 1024 && K >= 1024) ? ((K >= 4096 || N <= 256) ? 8 : 4) : 1;
+        dispatch_quant(tv.type, [&](auto tag) {
+            using Q = decltype(tag);
+            if (M == 2) {
+                gemv_quant_multi_kernel<Q::value, 2><<<N, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
+            } else if (M == 3) {
+                gemv_quant_multi_kernel<Q::value, 3><<<N, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
+            } else {
+                gemv_quant_multi_kernel<Q::value, 4><<<N, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
+            }
+        });
+        return;
+    }
+    if (half_ws && K % kTileColumns == 0) {
+        bool done = false;
+        dispatch_quant(tv.type, [&](auto tag) {
+            using Q = decltype(tag);
+            if constexpr (mma_rows_supported<Q::value>()) {
+                const size_t count = size_t(M) * K, outputs = size_t(M) * N;
+                const int row_tiles = (N + kTileRows - 1) / kTileRows, token_tiles = (M + kTileTokens - 1) / kTileTokens;
+                // Enough blocks to fill the GPU, each with a power-of-two share of the columns.
+                int split = 1;
+                while (row_tiles * token_tiles * split < 768 && (K / kTileColumns) % (2 * split) == 0) split *= 2;
+                half_ws->alloc(count * sizeof(__half) + (split > 1 ? outputs * split * sizeof(float) : 0));
+                __half* half = half_ws->as<__half>();
+                float* parts = reinterpret_cast<float*>(half_ws->as<uint8_t>() + ((count * sizeof(__half) + 15) & ~size_t(15)));
+                float_to_half_kernel<<<(count + 255) / 256, 256, 0, s>>>(d_x, half, count);
+                linear_tile_kernel<Q::value><<<dim3(row_tiles, token_tiles, split), kTileRows * 2, 0, s>>>(
+                    w_ptr, tv.row_bytes, half, split > 1 ? parts : d_y, K, N, M);
+                if (split > 1) {
+                    linear_sum_kernel<<<(outputs + 255) / 256, 256, 0, s>>>(parts, d_y, outputs, split);
+                }
+                done = true;
+            }
+        });
+        if (done) return;
+    }
+    const float* d_wf = nullptr;
+    if (tv.type == QUANT_F32) {
+        d_wf = reinterpret_cast<const float*>(w_ptr);
+    } else {
+        dequant_ws.alloc(size_t(N) * K * sizeof(float));
+        const int blocks = (N + 3) / 4;
+        dispatch_quant(tv.type, [&](auto tag) {
+            dequant_to_f32_kernel<decltype(tag)::value><<<blocks, dim3(32, 4), 0, s>>>(
+                w_ptr, tv.row_bytes, dequant_ws.as<float>(), K, N);
+        });
+        d_wf = dequant_ws.as<float>();
+    }
+    const float alpha = 1.0f, beta = 0.0f;
+    check_cublas(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, d_wf, K, d_x, K, &beta, d_y, N),
+                 "cublasSgemm linear");
 }
 
 // ---------------------------------------------------------------------------
@@ -3536,6 +3633,11 @@ struct GpuModel::Impl {
         }
     }
 
+    // Dense products of mid-sized token batches use the tiled kernel: dequantizing every
+    // matrix for cuBLAS only pays off for long chunks.
+    GpuBuf d_linear_half;
+    GpuBuf* tile_ws(int M) { return tensor_cores && M > kSmallBatch && M <= 2 * kTileTokens ? &d_linear_half : nullptr; }
+
     // run_combine leaves the residual update to the next mixer, which reads the residual anyway.
     bool combine_pending = false;
 
@@ -3554,7 +3656,7 @@ struct GpuModel::Impl {
                 });
             });
             if (mx.has_inject && !mx.merged) {
-                launch_linear(cublas, mx.inject, d_norm.as<float>(), d_scatter.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+                launch_linear(cublas, mx.inject, d_norm.as<float>(), d_scatter.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
                 hc_scatter_act_kernel<<<(M * streams + 255) / 256, 256, 0, stream>>>(d_scatter.as<float>(), streams, M);
             }
             dispatch_quant(mx.up.type, [&](auto tag) {
@@ -3566,16 +3668,16 @@ struct GpuModel::Impl {
             });
             return;
         }
-        launch_linear(cublas, mx.down, d_norm.as<float>(), d_down_out.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+        launch_linear(cublas, mx.down, d_norm.as<float>(), d_down_out.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
         const int n_tot = M * down_rows;
         hc_low_act_kernel<<<(n_tot + 255) / 256, 256, 0, stream>>>(
             d_down_out.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
             rank, streams, down_rows, mx.merged, M);
         if (mx.has_inject && !mx.merged) {
-            launch_linear(cublas, mx.inject, d_norm.as<float>(), d_scatter.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+            launch_linear(cublas, mx.inject, d_norm.as<float>(), d_scatter.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
             hc_scatter_act_kernel<<<(M * streams + 255) / 256, 256, 0, stream>>>(d_scatter.as<float>(), streams, M);
         }
-        launch_linear(cublas, mx.up, d_low.as<float>(), d_gate.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+        launch_linear(cublas, mx.up, d_low.as<float>(), d_gate.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
         const int hw = M * width;
         hc_reduce_streams_kernel<<<(hw + 255) / 256, 256, 0, stream>>>(
             d_norm.as<float>(), d_gate.as<float>(), d_hidden.as<float>(), width, streams, M);
@@ -3622,8 +3724,8 @@ struct GpuModel::Impl {
                                        cudaMemcpyHostToDevice, stream), "upload ple emb");
         }
 
-        launch_linear(cublas, L.ple_key, d_ple_emb.as<float>(), d_ple_key.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
-        launch_linear(cublas, L.ple_value, d_ple_emb.as<float>(), d_ple_val.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+        launch_linear(cublas, L.ple_key, d_ple_emb.as<float>(), d_ple_key.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
+        launch_linear(cublas, L.ple_value, d_ple_emb.as<float>(), d_ple_val.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
 
         const int ch = streams * width;
         for (int m = 0; m < M; ++m) {
@@ -3642,16 +3744,16 @@ struct GpuModel::Impl {
         const int ssm_vw = ssm_val_heads * ssm_dim;
 
         if (L.qkv_merged) {
-            launch_linear(cublas, L.attn_qkv_gate, d_hidden.as<float>(), d_qkv_gate.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+            launch_linear(cublas, L.attn_qkv_gate, d_hidden.as<float>(), d_qkv_gate.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
         } else {
-            launch_linear(cublas, L.attn_qkv, d_hidden.as<float>(), d_qkv.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
-            launch_linear(cublas, L.attn_gate, d_hidden.as<float>(), d_z.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+            launch_linear(cublas, L.attn_qkv, d_hidden.as<float>(), d_qkv.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
+            launch_linear(cublas, L.attn_gate, d_hidden.as<float>(), d_z.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
         }
         if (L.ba_merged) {
-            launch_linear(cublas, L.ssm_beta_alpha, d_hidden.as<float>(), d_ba.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+            launch_linear(cublas, L.ssm_beta_alpha, d_hidden.as<float>(), d_ba.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
         } else {
-            launch_linear(cublas, L.ssm_beta, d_hidden.as<float>(), d_beta.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
-            launch_linear(cublas, L.ssm_alpha, d_hidden.as<float>(), d_alpha.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+            launch_linear(cublas, L.ssm_beta, d_hidden.as<float>(), d_beta.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
+            launch_linear(cublas, L.ssm_alpha, d_hidden.as<float>(), d_alpha.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
         }
 
         if (M == 1) {
@@ -3690,7 +3792,7 @@ struct GpuModel::Impl {
             recurrent_rmsnorm_gate_chunk_kernel<<<dim3(ssm_val_heads, M), 128, 0, stream>>>(
                 d_ssm_in.as<float>(), z_base, z_stride, L.d_ssm_norm, ssm_dim, ssm_val_heads, eps);
         }
-        launch_linear(cublas, L.ssm_out, d_ssm_in.as<float>(), d_block_out.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+        launch_linear(cublas, L.ssm_out, d_ssm_in.as<float>(), d_block_out.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
     }
 
     // The tensor-core attention kernels need sparse selection, which bounds the visible keys,
@@ -3722,7 +3824,7 @@ struct GpuModel::Impl {
         const int pools = (start_pos_host + M) / L.pool_size;
         if (pools > L.top_pools) {
             d_chunk_pool_scores.alloc(size_t(M) * score_stride * sizeof(float));
-            launch_linear(cublas, L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+            launch_linear(cublas, L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
             qsa_q_norm_rope_kernel<<<dim3(L.index_heads, M), 32, 0, stream>>>(
                 d_idx_q.as<float>(), L.d_idx_q_norm, d_rope_freq.as<float>(),
                 L.index_heads, L.index_dim, rope_pairs, d_pos.as<int>(), 0, L.pool_size, L.top_pools, eps);
@@ -3761,9 +3863,9 @@ struct GpuModel::Impl {
     }
 
     void run_attention(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
-        launch_linear(cublas, L.attn_q, d_hidden.as<float>(), d_qg.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
-        launch_linear(cublas, L.attn_k, d_hidden.as<float>(), d_k.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
-        launch_linear(cublas, L.attn_v, d_hidden.as<float>(), d_v.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+        launch_linear(cublas, L.attn_q, d_hidden.as<float>(), d_qg.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
+        launch_linear(cublas, L.attn_k, d_hidden.as<float>(), d_k.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
+        launch_linear(cublas, L.attn_v, d_hidden.as<float>(), d_v.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
 
         attn_k_store_chunk_kernel<<<dim3(attn_kv_heads, M), 32, 0, stream>>>(
             d_k.as<float>(), d_v.as<float>(), L.d_k_norm, d_rope_freq.as<float>(),
@@ -3775,7 +3877,7 @@ struct GpuModel::Impl {
             attn_heads, attn_head_dim, rope_pairs, d_pos.as<int>(), eps);
 
         if (L.pool_size > 0) {
-            launch_linear(cublas, L.idx_k_proj, d_hidden.as<float>(), d_idx_k.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+            launch_linear(cublas, L.idx_k_proj, d_hidden.as<float>(), d_idx_k.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
         }
 
         if (M == 1) {
@@ -3794,7 +3896,7 @@ struct GpuModel::Impl {
                             K, N, d_pos.as<int>(), L.pool_size, L.top_pools);
                     });
                 } else if ((start_pos_host + 1) / L.pool_size > L.top_pools) {
-                    launch_linear(cublas, L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), 1, d_dequant_ws, d_dense_stage, stream);
+                    launch_linear(cublas, L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), 1, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
                 }
 
                 qsa_q_norm_rope_kernel<<<L.index_heads, 32, 0, stream>>>(
@@ -3848,7 +3950,7 @@ struct GpuModel::Impl {
                     d_qg.as<float>(), L.d_k_cache.as<__half>(), L.d_v_cache.as<__half>(),
                     d_attn_in.as<float>(), attn_heads, attn_kv_heads, attn_head_dim, start_pos_host);
             } else {
-                launch_linear(cublas, L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+                launch_linear(cublas, L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
                 const size_t qg_stride = size_t(2) * attn_heads * attn_head_dim;
                 const size_t out_stride = size_t(attn_heads) * attn_head_dim;
                 for (int m = 0; m < M; ++m) {
@@ -3876,12 +3978,12 @@ struct GpuModel::Impl {
                 }
             }
         }
-        launch_linear(cublas, L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+        launch_linear(cublas, L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
     }
 
     void run_moe(GpuLayer& L, int M) {
-        launch_linear(cublas, L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
-        launch_linear(cublas, L.gate_inp_shexp, d_hidden.as<float>(), d_shexp_logit.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+        launch_linear(cublas, L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
+        launch_linear(cublas, L.gate_inp_shexp, d_hidden.as<float>(), d_shexp_logit.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
 
         if (M == 1 && L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type) {
             const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
@@ -3892,12 +3994,12 @@ struct GpuModel::Impl {
                     d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim);
             });
         } else {
-            launch_linear(cublas, L.gate_shexp, d_hidden.as<float>(), d_shexp_g.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
-            launch_linear(cublas, L.up_shexp, d_hidden.as<float>(), d_shexp_u.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+            launch_linear(cublas, L.gate_shexp, d_hidden.as<float>(), d_shexp_g.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
+            launch_linear(cublas, L.up_shexp, d_hidden.as<float>(), d_shexp_u.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
             const int n_sh = M * sh_ff_dim;
             swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
         }
-        launch_linear(cublas, L.down_shexp, d_shexp_g.as<float>(), d_shexp_out.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+        launch_linear(cublas, L.down_shexp, d_shexp_g.as<float>(), d_shexp_out.as<float>(), M, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
 
         moe_route_topk_batch_kernel<<<M, 256, 0, stream>>>(
             d_router_logits.as<float>(), n_experts, k_used, d_exp_ids.as<int>(), d_exp_w.as<float>());
@@ -4281,7 +4383,7 @@ struct GpuModel::Impl {
                                            size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "select last residual");
             }
             run_mixer_read(head_mixer, rows);
-            launch_linear(cublas, output_w, d_hidden.as<float>(), d_logits.as<float>(), rows, d_dequant_ws, d_dense_stage, stream);
+            launch_linear(cublas, output_w, d_hidden.as<float>(), d_logits.as<float>(), rows, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
             out_logits.resize(size_t(rows) * vocab);
             check_cuda(cudaMemcpyAsync(out_logits.data(), d_logits.ptr, out_logits.size() * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream), "copy logits");
@@ -4319,11 +4421,11 @@ struct GpuModel::Impl {
             d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
         if (M * streams <= kSmallBatch || M > kSmallBatch) {
             launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>(), d_residual.as<float>(), M * streams,
-                          d_dequant_ws, d_dense_stage, stream);
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams));
         } else {
             for (int m = 0; m < M; ++m) {
                 launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>() + size_t(m) * 2 * ch,
-                              d_residual.as<float>() + size_t(m) * ch, streams, d_dequant_ws, d_dense_stage, stream);
+                              d_residual.as<float>() + size_t(m) * ch, streams, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
             }
         }
 
@@ -4345,7 +4447,7 @@ struct GpuModel::Impl {
                                        size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "select last MTP residual");
         }
         run_mixer_read(mtp_head, 1);
-        launch_linear(cublas, mtp_output, d_hidden.as<float>(), d_logits.as<float>(), 1, d_dequant_ws, d_dense_stage, stream);
+        launch_linear(cublas, mtp_output, d_hidden.as<float>(), d_logits.as<float>(), 1, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
         argmax_kernel<<<1, 1024, 0, stream>>>(d_logits.as<float>(), vocab, d_draft_id.as<int>());
         int id = -1;
         check_cuda(cudaMemcpyAsync(&id, d_draft_id.ptr, sizeof(int), cudaMemcpyDeviceToHost, stream), "copy draft");
