@@ -1,6 +1,5 @@
 #include "ik2_kernel_common.cuh"
 #include "ik2_cuda_mma.cuh"
-
 #include <stdexcept>
 
 namespace ik2::k {
@@ -2283,7 +2282,6 @@ int cuda_kernel_arch() {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     return attr.ptxVersion;
 }
-
 // the Hopper kernel (wgmma) on a 9.x GPU of a build with sm_90a; IK2_WGMMA=0: the mma.sync one everywhere
 bool fa_wgmma() {
     static const int on = [] {

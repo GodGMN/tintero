@@ -4791,7 +4791,6 @@ int main(int argc, char** argv) {
     cudaDeviceProp p{};
     CU(cudaGetDeviceProperties(&p, 0));
 #ifdef STRATA_USE_HIP
-    const bool fused_prefill = true;
     std::printf("ik2_kernels_test on %s (%s)\n", p.name, p.gcnArchName);
     if (argc == 2 && !std::strcmp(argv[1], "--indexed-verify")) {
         set_test_env("IK2_IQ4_MV", "1");
@@ -4811,7 +4810,6 @@ int main(int argc, char** argv) {
         return g_fail ? 1 : 0;
     }
 #else
-    const bool fused_prefill = k::cuda_kernel_arch() >= 80;
     std::printf("ik2_kernels_test on %s (sm_%d%d)\n", p.name, p.major, p.minor);
 #endif
 #ifndef STRATA_USE_HIP
@@ -4884,6 +4882,11 @@ int main(int argc, char** argv) {
     test_fp8_kv();
     test_fp4_kv_write();
     test_round6();
+#ifdef STRATA_USE_HIP
+    const bool fused_prefill = true;
+#else
+    const bool fused_prefill = k::cuda_kernel_arch() >= 80;
+#endif
     if (fused_prefill) test_attn_flash();
     test_attn_decode_mma();
     test_cand_topk();

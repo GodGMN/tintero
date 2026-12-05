@@ -5,7 +5,7 @@
 // experts' GEMMs of the prompt path take FP16 rows (an NVFP4 weight is exact in FP16).  docs/INKLING2.md has the model.
 //
 // Layouts: rows of tokens; a token's heads back to back ([T][H][D]); the K / V caches by position, [ctx][Hkv][D] F32.
-// CUDA sm_75 and sm_80+, and the Wave32 HIP port for RDNA 3 and 3.5 (docs/HIP-PORT.md).
+// CUDA sm_75 and sm_80+ and the Wave32 HIP port for RDNA 3 and 3.5 (docs/HIP-PORT.md).
 #pragma once
 #include <algorithm>
 
