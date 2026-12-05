@@ -19,6 +19,14 @@ public:
     Vec prefill_chunk(const int* tokens, int count, bool logits = true);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);
 
+    // Drafting with the MTP head, when the weights include one. Each generated token goes
+    // through draft() and then verify() with the draft appended. keep() says how many of the
+    // verified tokens stand.
+    bool has_draft() const;
+    int draft(int token);
+    Vec verify(const int* tokens, int count);
+    void keep(int kept);
+
     int max_context() const;
     int position() const;
     int prefill_chunk_size() const;

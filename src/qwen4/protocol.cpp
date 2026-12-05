@@ -120,12 +120,16 @@ struct Session {
         }
         std::vector<int> out;
         const char* reason = "length";
-        for (int i = 0; i < req.limit && !stop; ++i) {
-            if (logits.size() != static_cast<size_t>(vocab) ||
-                !std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); }))
+        const bool drafting = gpu_model && gpu_model->has_draft();
+        int drafted = 0, accepted = 0;
+        auto pick = [&](const float* row) {
+            if (!std::all_of(row, row + vocab, [](float x) { return std::isfinite(x); }))
                 throw std::runtime_error("invalid Qwen4 output logits");
-            auto candidates = ik2::engine::logit_candidates(logits.data(), static_cast<int>(vocab), req.sampling, history);
-            const int id = ik2::engine::pick_weighted(candidates, req.sampling, rng);
+            auto candidates = ik2::engine::logit_candidates(row, static_cast<int>(vocab), req.sampling, history);
+            return ik2::engine::pick_weighted(candidates, req.sampling, rng);
+        };
+        // Returns false when the token ends the reply.
+        auto emit = [&](int id) {
             out.push_back(id);
             if (stream) {
                 std::printf("T %d\n", id);
@@ -133,16 +137,46 @@ struct Session {
             }
             if (std::find(req.stops.begin(), req.stops.end(), id) != req.stops.end()) {
                 reason = "stop";
-                break;
+                return false;
             }
             history.push(id);
-            if (i + 1 < req.limit && !stop) logits = step_model(id, true);
+            return true;
+        };
+        const int limit = req.limit;
+        if (limit > 0 && logits.size() != static_cast<size_t>(vocab)) throw std::runtime_error("invalid Qwen4 output logits");
+        int id = limit > 0 && !stop ? pick(logits.data()) : -1;
+        while (id >= 0 && !stop) {
+            if (!emit(id) || static_cast<int>(out.size()) >= limit) break;
+            if (!drafting) {
+                logits = step_model(id, true);
+                if (logits.size() != static_cast<size_t>(vocab)) throw std::runtime_error("invalid Qwen4 output logits");
+                id = pick(logits.data());
+                continue;
+            }
+            // The MTP head proposes the token after `id`. The model reads both, and the
+            // proposal stands when it is what the model would have picked.
+            const int pair[2] = {id, gpu_model->draft(id)};
+            const bool usable = pair[1] >= 0 && pair[1] < vocab;
+            const Vec rows = gpu_model->verify(pair, usable ? 2 : 1);
+            const int next = pick(rows.data());
+            if (!usable || next != pair[1]) {
+                drafted += usable;
+                gpu_model->keep(1);
+                id = next;
+                continue;
+            }
+            ++drafted;
+            ++accepted;
+            gpu_model->keep(2);
+            if (!emit(next) || static_cast<int>(out.size()) >= limit) break;
+            id = pick(rows.data() + vocab);
         }
         if (stop) reason = "cancel";
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
         const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - prefilled).count();
         if (stream) {
-            std::printf("DONE %zu %zu %.3f %.3f %s 0 0 0\n", out.size(), req.prompt.size(), prompt_ms, decode_ms, reason);
+            std::printf("DONE %zu %zu %.3f %.3f %s %d %d 0\n", out.size(), req.prompt.size(), prompt_ms, decode_ms, reason,
+                        accepted, drafted);
         } else {
             const double pp_tps = prompt_ms > 0 ? 1000.0 * req.prompt.size() / prompt_ms : 0.0;
             const double dec_steps = out.size() > 1 ? static_cast<double>(out.size() - 1) : 0.0;
@@ -151,6 +185,7 @@ struct Session {
             if (out.size() > 1) {
                 std::printf("decode: %zu tokens in %.3f s (%.1f tok/s)\n", out.size() - 1, decode_ms / 1000., dec_tps);
             }
+            if (drafted) std::printf("draft: %d of %d accepted\n", accepted, drafted);
             std::printf("generated:");
             for (int id : out) std::printf(" %d", id);
             std::printf("\n");
@@ -188,7 +223,8 @@ struct Session {
 int run(const std::string& path, const std::string& tokens, int generate, int context,
         bool serve, const std::vector<int>& eos) {
     try {
-        Weights weights(path);
+        const char* mtp = std::getenv("TINTERO_QWEN4_MTP");
+        Weights weights(path, mtp ? mtp : "");
         const int64_t trained_context = weights.integer("qwen4exp.context_length");
         if (context > trained_context) throw std::invalid_argument("requested context exceeds Qwen4 model context");
         const bool use_cpu_ref = env_flag("TINTERO_QWEN4_CPU_REF");

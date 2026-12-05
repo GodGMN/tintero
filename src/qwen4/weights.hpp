@@ -39,7 +39,9 @@ struct TensorView {
 // GGUF dimensions are returned in file order. Dimension zero varies fastest.
 class Weights {
 public:
-    explicit Weights(const std::string& path);
+    // draft_path: the MTP head GGUF, or empty. Its block keeps its name (blk.N after the main
+    // blocks) and its other tensors get the prefix "mtp.".
+    explicit Weights(const std::string& path, const std::string& draft_path = "");
     ~Weights();
     Weights(const Weights&) = delete;
     Weights& operator=(const Weights&) = delete;

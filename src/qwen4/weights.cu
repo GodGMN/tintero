@@ -234,7 +234,7 @@ bool is_routed_expert_tensor(const std::string& name) {
 } // namespace
 
 struct Weights::Impl {
-    explicit Impl(const std::string& path) {
+    Impl(const std::string& path, const std::string& draft_path) {
         files.push_back(std::make_unique<strata::GgufFile>(path));
         const auto* arch = files[0]->get("general.architecture");
         if (!arch || arch->s != "qwen4exp") throw std::runtime_error("Qwen4: expected qwen4exp GGUF");
@@ -243,6 +243,17 @@ struct Weights::Impl {
 
         for (const auto& shard_path : resolve_shard_paths(path, *files[0])) {
             files.push_back(std::make_unique<strata::GgufFile>(shard_path));
+        }
+
+        // The MTP head ships as a GGUF of its own: one more block, numbered after the main ones,
+        // and its own token embedding and output matrix.
+        const strata::GgufFile* draft_file = nullptr;
+        if (!draft_path.empty()) {
+            files.push_back(std::make_unique<strata::GgufFile>(draft_path));
+            draft_file = files.back().get();
+            const auto* draft_arch = draft_file->get("general.architecture");
+            if (!draft_arch || draft_arch->s != "qwen4exp") throw std::runtime_error("Qwen4: expected a qwen4exp MTP GGUF");
+            draft_blocks = 1;
         }
 
         for (const auto& f : files) {
@@ -265,7 +276,11 @@ struct Weights::Impl {
                 }
                 const int s1 = t.shape.size() > 1 ? static_cast<int>(t.shape[1]) : 1;
                 const int s2 = t.shape.size() > 2 ? static_cast<int>(t.shape[2]) : 1;
-                tensors.emplace(t.name, Tensor{&t, f->tensor_data(t), static_cast<int>(width), rows, row_bytes, s1, s2, bytes, nullptr});
+                const bool shared_name = f.get() == draft_file && t.name.rfind("blk.", 0) != 0;
+                const std::string name = shared_name ? "mtp." + t.name : t.name;
+                if (!tensors.emplace(name, Tensor{&t, f->tensor_data(t), static_cast<int>(width), rows, row_bytes, s1, s2, bytes, nullptr}).second) {
+                    throw std::runtime_error("Qwen4: tensor appears twice: " + name);
+                }
             }
         }
     }
@@ -328,6 +343,7 @@ struct Weights::Impl {
     };
     std::vector<Upload> uploads;
     size_t expert_cache = 0;
+    int draft_blocks = 0;
 
     // cudaMemcpy from the file mapping runs at about 100 MB/s. Workers fault the pages in
     // parallel into pinned staging buffers and send those.
@@ -388,7 +404,7 @@ struct Weights::Impl {
         check(cudaMemGetInfo(&free_mem, &total_mem), "query available GPU memory");
         size_t budget = free_mem > reserve_bytes ? (free_mem - reserve_bytes) : 0;
 
-        const int n_blocks = static_cast<int>(as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count"));
+        const int n_blocks = static_cast<int>(as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count")) + draft_blocks;
         total_exp_layers = n_blocks;
 
         // Priority 1: all dense 2D weights, norms, biases, attention, recurrent, shared experts, output head, token_embd.
@@ -514,7 +530,8 @@ struct Weights::Impl {
     int total_exp_layers = 0;
 };
 
-Weights::Weights(const std::string& path) : impl_(std::make_unique<Impl>(path)) {}
+Weights::Weights(const std::string& path, const std::string& draft_path)
+    : impl_(std::make_unique<Impl>(path, draft_path)) {}
 Weights::~Weights() = default;
 
 bool Weights::has(const std::string& name) const {
