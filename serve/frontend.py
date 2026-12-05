@@ -26,26 +26,40 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from serve.response_schema import json_instruction, with_system_note
 
 
 # ------------------------------------------------------------------------------------------------ template
+class GenerationBlock(Extension):
+    """Render the assistant span that training templates mark for the loss mask."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        line = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return jinja2.nodes.Scope(body).set_lineno(line)
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, *,
+                 source: str | None = None, tokenizer_pre: str | None = None):
         def raise_exception(message):
             raise jinja2.exceptions.TemplateError(message)
 
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", GenerationBlock])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        self.qwen4 = tokenizer_pre == "qwen4"
+        self.source = source if source is not None else Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
         # CYBER-FROST-3.8-PS (a Qwen3.8 template that sets enable_thinking = true itself): it opens <think> whatever it
         # is told.  Thinking off (a client's, or a forced tool call's) closes the block the way its Qwen base's template
@@ -91,7 +105,8 @@ class ChatTemplate:
             return self.template.render(messages=inkling_messages(messages), tools=tools,
                                         add_generation_prompt=add_generation_prompt, **kwargs)
         if kwargs.get("reasoning_effort") in QWEN_EFFORT:
-            kwargs["reasoning_effort"] = QWEN_EFFORT[kwargs["reasoning_effort"]]
+            levels = {"low": "low", "high": "high", "max": "xhigh"} if self.qwen4 else QWEN_EFFORT
+            kwargs["reasoning_effort"] = levels[kwargs["reasoning_effort"]]
         if add_generation_prompt:
             # The parser treats a generated turn as reasoning unless explicitly disabled. Pass
             # that same default to templates which use enable_thinking; templates which ignore it

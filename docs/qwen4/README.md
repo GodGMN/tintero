@@ -1,46 +1,83 @@
 # Experimental Qwen4 text chat
 
-The Tintero launcher starts a llama.cpp HTTP server for one Qwen4-35B-A3B Q4_K_M GGUF. Upstream renders the chat template embedded in the GGUF and handles both regular and streamed chat completions. The default preset uses one slot, a 2,048-token context and reasoning off.
+## Native CUDA engine
 
-For CUDA coding workloads, see the [MTP benchmark and 12 GB instructions](CODING.md).
-
-Use the Tintero Python environment and a CUDA-enabled upstream build with Qwen4 support (reference build b12970, commit `2d4f84836`). From the repository root, run
+From the repository root, build `tintero` for your installed GPU. For a Tesla T4, select compute capability 7.5.
 
 ```sh
-./tintero.sh --config docs/qwen4/q4-k-m.json \
-  --llama-bin "$HOME/.llama-app/llama" --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
+cmake -S . -B build -DTINTERO_ENABLE_CUDA=ON \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75-real
+cmake --build build --target tintero -j
+./tintero.sh --config docs/qwen4/native-q4-k-m.json \
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
-With `llama-server` on PATH and weights at the preset's `model` path, both overrides are optional. The server listens on `127.0.0.1:8080`. Use `--host` and `--port` to override the preset. Set `TINTERO_API_KEY` to require a bearer token for generation and add an `Authorization: Bearer <key>` header to the request.
+The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. The experimental preset serves one text request at a time, with greedy generation, reasoning off and an 8,192-token context budget including the reply. Try a short request.
 
 ```sh
-curl -N http://127.0.0.1:8080/v1/chat/completions \
+curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 3 + 5?"}],"temperature":0,"max_tokens":32,"stream":true}'
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 3 + 5?"}],"temperature":0,"max_tokens":12}'
 ```
 
-Set `stream` to `false` for one JSON response. This preset exposes llama.cpp's HTTP API. The native Tintero dashboard and Inkling engine settings require a native preset.
+To compare a coding continuation against the reference token IDs, stop the server and run the native CLI check.
 
-## Serving profiles on an NVIDIA L4
+```sh
+python3 tools/qwen4_native_check.py --engine build/tintero \
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf --case code
+```
 
-Use the same launch command with the desired `--config` path. Each profile uses the same Q4_K_M weights.
+The check compares all four prompts when you omit `--case`. Its default reference uses the llama.cpp model graph with FP32 activations and dequantized projections, matching the arithmetic of the native kernels. Use `--reference llama-cuda` to compare with the stock quantized CUDA path. In the raw arithmetic prompt those two references pick different fourth tokens.
 
-| Profile | Simultaneous chats | Context per chat | Use |
-|---|---:|---:|---|
-| [q4-k-m.json](q4-k-m.json) | 1 | 2,048 | Short interactive chat |
-| [l4-throughput.json](l4-throughput.json) | 4 | 2,048 | Multiple independent clients |
-| [l4-context.json](l4-context.json) | 1 | 65,536 | A long conversation or document |
+The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 1,024 tokens, with the experts and attention on tensor cores and their activations rounded to FP16. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded. Concurrent generation is not implemented.
 
-In a custom llama.cpp preset, `parallel` sets the number of slots and defaults to 1. `context` is the token budget per slot, including the reply. The launcher reserves their product as the total context.
+## Drafting with the MTP head
 
-On one NVIDIA L4 (llama.cpp b12970), four concurrent requests produced **58.7 tokens/s** with one slot and **121.6 tokens/s** with four. Each number is the median of six groups of four distinct prompts, with 96 generated tokens per request and zero prompt tokens reused. The rate includes prompt processing and queue time. With just one request active, median engine decode was 64.3 and 64.2 tokens/s respectively. Greedy continuations can change when requests run together.
+Download `mtp-Qwen4-35B-A3B-Q8_0.gguf` from the same repository and start the server with the MTP preset, or pass the file to the engine with `--draft`:
 
-The 65,536-token profile retrieved a field label from a 60K-token prompt. Shorter contexts leave more room for weights in VRAM. The GGUF's upstream context limit is 1,048,576 tokens. Hardware validation here covers the context sizes above.
+```sh
+./tintero.sh --config docs/qwen4/native-q4-k-m-mtp.json \
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
+```
 
-On a dedicated L4, prefix the launch command with `LLAMA_ARG_FIT_TARGET=256` to let llama.cpp keep more weights on the GPU. In one matched chat request with 60,000 input tokens, zero prefix reuse and 96 output tokens, prefill fell from 42.6 to 28.2 seconds and decode rose from 41.0 to 52.1 tokens/s. Both configurations retrieved the requested label. Peak observed GPU memory rose from 21,404 to 22,400 MiB out of 23,034 MiB. The packaged preset uses llama.cpp's default memory margin.
+The preset expects the head at `models/mtp-Qwen4-35B-A3B-Q8_0.gguf`. After each token the head proposes the next one, and the model reads both in one pass and keeps the proposal when it is the token it would have picked. The reply is the same as without the head, apart from near-ties that arithmetic order can flip. About nine drafts in ten were accepted on the code prompts below. The head adds about 1.9 GB of GPU memory.
 
-## API coverage
+On a card that cannot hold the routed experts (about 18 GB in Q4_K_M), they stay in the GGUF file mapping and the engine keeps the ones in use in a GPU cache sized from the free memory at startup. Keep the GGUF on a local SSD and leave enough free RAM for the operating system to cache it. Two background threads read the experts and the per-layer embedding table through once after startup, and requests are slower until they finish.
 
-With these text presets we tested chat with and without streaming, multi-turn history, bearer-key authentication, a tool call followed by its result, and JSON output constrained by a schema. The client executes the requested tool and returns its result to the model.
+| Environment variable | Effect |
+|---|---|
+| `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per chunk, from 1 to 2048 (default 1024). With the expert cache, 2048 uploads each expert less often. |
+| `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the expert cache. Setting it below the size of the experts also forces the cache on a card that could hold them. |
+| `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
+| `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, and the cache hits and misses, when the process exits. |
 
-The presets disable reasoning and load the text weights. Vision needs the upstream multimodal projector. Multi-token prediction needs a separate draft head. The native Inkling kernels, sparse-decode settings, and DFlash2 presets apply to Inkling. [Upstream Qwen4 GGUF and sidecars](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF)
+Measured with Q4_K_M and greedy decoding. The prompt rows use the first tokens of `serve/frontend.py`; the code benchmark is `tools/ik2_http_bench.py --suite code --max-tokens 192` against the HTTP server.
+
+| DGX Spark (GB10), all weights in GPU memory | Tintero | llama.cpp `2d4f84836` |
+|---|---:|---:|
+| Reading a 4,096-token prompt | 1,479 tokens/s | 2,169 tokens/s |
+| Reading a 16,384-token prompt | 1,397 tokens/s | 2,119 tokens/s |
+| Code benchmark, decode | 57 tokens/s | 59 tokens/s |
+| Code benchmark, decode with the MTP head, one draft token | 76–78 tokens/s | 83–86 tokens/s |
+| Decode after a 16,384-token prompt | 51 tokens/s | 57 tokens/s |
+| Decode after a 16,384-token prompt, MTP head | 70 tokens/s | not measured |
+
+With the MTP head loaded, prompts read about 2% slower, because its block reads them too. `TINTERO_QWEN4_PREFILL_CHUNK=2048` reads the 4,096-token prompt at 1,619 tokens/s.
+
+| Tesla T4 15 GB, 10 GiB expert cache, chunk 2048, warm file cache | Tintero |
+|---|---:|
+| Reading a 4,096-token prompt | 220 tokens/s |
+| Reading a 16,384-token prompt | 217 tokens/s |
+| Decode | 24 tokens/s |
+
+The T4 rows predate the faster decode and prompt kernels and the MTP head, which have only been measured on the DGX Spark.
+
+To check the GPU engine against the FP32 host reference on a small synthetic model, including the tensor-core kernels and the expert cache:
+
+```sh
+python3 tools/qwen4_gpu_parity.py build/tintero
+```
+
+It also loads a random MTP head, whose drafts are nearly always rejected, to check that undoing a draft leaves the reply unchanged.
+
+For independent performance comparisons, see the [llama.cpp coding benchmarks](CODING.md). The [Q4_K_M weights](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) are shared by both engines.

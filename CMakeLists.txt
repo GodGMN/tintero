@@ -131,6 +131,16 @@ if(TINTERO_ENABLE_HIP)
   target_link_libraries(ik2_kernels PUBLIC hip::host)
   target_link_libraries(ik2_draft PUBLIC roc::hipblas)
 else()
+  target_sources(tintero PRIVATE
+    src/qwen4/weights.cu
+    src/qwen4/gpu_engine.cu
+    src/qwen4/attention.cpp
+    src/qwen4/recurrent.cpp
+    src/qwen4/ple.cpp
+    src/qwen4/moe.cpp
+    src/qwen4/model.cpp
+    src/qwen4/protocol.cpp)
+  target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
   target_link_libraries(ik2_kernels PUBLIC CUDA::cudart)
   target_link_libraries(ik2_draft PUBLIC CUDA::cublas)
 endif()

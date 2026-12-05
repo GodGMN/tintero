@@ -1,4 +1,5 @@
 #include "ik2_draft_sampling.hpp"
+#include "ik2_kernels.cuh"
 #include <random>
 #include "ik2_dflash2_kernels.cuh"
 #include "ik2_draft_weights.hpp"
