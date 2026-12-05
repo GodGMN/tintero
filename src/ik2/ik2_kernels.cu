@@ -73,23 +73,6 @@ __global__ void rms_multi_kernel(RmsJobs jobs, int D, float eps) {
     }
 }
 
-__global__ void l2clip_kernel(const float* x, const float* scale, int G, int D, float th, const int* pos, float alpha,
-                              float n_floor, float* y) {
-    __shared__ float sh[128];
-    const int row = blockIdx.x / G, g = blockIdx.x % G;
-    const float* xr = x + (size_t) blockIdx.x * D;
-    float* yr = y + (size_t) blockIdx.x * D;
-    const float* sc = scale ? scale + (size_t) g * D : nullptr;
-    float a = 0.0f;
-    for (int d = threadIdx.x; d < D; d += 128) {
-        const float v = xr[d] * (sc ? sc[d] : 1.0f);
-        a += v * v;
-    }
-    const float nrm = sqrtf(bsum(a, sh));
-    float f = fminf(1.0f, th / (nrm + 1e-6f));
-    if (pos) f *= 1.0f + alpha * logf(fmaxf(1.0f, ((float) pos[row] + 1.0f) / n_floor));
-    for (int d = threadIdx.x; d < D; d += 128) yr[d] = xr[d] * (sc ? sc[d] : 1.0f) * f;
-}
 
 constexpr int kConvFusedMaxT = 16;
 constexpr int kConvTileT = 16;
@@ -410,13 +393,6 @@ void rms_f16(const float* x, const float* w, int rows, int D, float eps, uint16_
     else if (y16) rms_impl_kernel<true, false><<<rows, kBlk, 0, s>>>(x, w, D, eps, y16, nullptr);
     else if (y32) rms_impl_kernel<false, true><<<rows, kBlk, 0, s>>>(x, w, D, eps, nullptr, y32);
     check("rms_f16");
-}
-
-void l2clip(const float* x, const float* scale, int rows, int G, int D, float th, const int* pos, float alpha,
-            float n_floor, float* y, cudaStream_t s) {
-    if (rows <= 0) return;
-    l2clip_kernel<<<rows * G, 128, 0, s>>>(x, scale, G, D, th, pos, alpha, n_floor, y);
-    check("l2clip");
 }
 
 void conv4_res(const float* x, float* hist, const float* w, const float* dyn, int heads, int T, int C,

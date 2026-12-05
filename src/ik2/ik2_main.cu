@@ -1724,7 +1724,7 @@ int main(int argc, char** argv) {
     if (g_attn_mma < 0 || g_attn_mma > 3) die("IK2_ATTN_MMA expects 0, 1, 2 or 3");
     g_mma_split = k::attn_decode_mma_blocks(c.KV);
 #else
-    g_attn_mma = c.D == 128 && c.H / c.KV <= 8 ? (getenv("IK2_ATTN_MMA") ? std::atoi(getenv("IK2_ATTN_MMA")) : 1) : 0;
+    g_attn_mma = c.H / c.KV <= 8 ? (getenv("IK2_ATTN_MMA") ? std::atoi(getenv("IK2_ATTN_MMA")) : 1) : 0;
     g_mma_split = k::attn_decode_mma_blocks(c.KV);
 #endif
     if (n_gpu == 1 && getenv("IK2_KV_MANAGED") && atoi(getenv("IK2_KV_MANAGED"))) {
@@ -2390,7 +2390,7 @@ int main(int argc, char** argv) {
     Work& W = g_dev[d].W;
     W.Tm = std::max(batch_rows, drafter ? std::max(chunk, kBlockMax) : chunk);
     W.ctx = ctx;
-    W.nk_max = std::min(ctx, ctx);
+    W.nk_max = ctx;
     // Tokens a layer-major prefill pass (every expert not in VRAM streams in once a pass): 16384 when there is room
     // (a pass's scratch is ~280 KB a token: 4.6 GB, taken from the expert cache), else 4096.
     // (a looped model's prompts go through forward(): forward_prefill_sup has no loop yet)
@@ -2413,7 +2413,7 @@ int main(int argc, char** argv) {
     W.dyn =
         work_alloc<float>(2 * Tm * c.KV * 4); // (a full layer's dynamic taps: k's, and on the resident path v's beside)
     W.lg_cap = std::max((size_t) 8 * c.H * (size_t) ctx + (size_t) 8 * c.H * 128 * 130, (size_t) 64 << 20);
-    const bool flash_only = g_flash && c.D == 128 && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
+    const bool flash_only = g_flash && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
     if (flash_only && g_fast_want) W.lg_cap = std::max((size_t)64 << 20, (size_t)8 * c.H * 128 * 130);
 #ifdef STRATA_USE_HIP
     if (flash_only && g_fast_want) {

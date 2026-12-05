@@ -150,6 +150,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILE
 endif()
 
 if(STRATA_BUILD_TESTS)
+  target_compile_definitions(ik2_kernels PRIVATE IK2_TEST_ATTENTION_REFERENCE)
   add_executable(ik2_sampler_test tests/ik2_sampler_test.cpp)
   target_include_directories(ik2_sampler_test PRIVATE src/ik2)
   add_test(NAME ik2_sampler_test COMMAND ik2_sampler_test)
