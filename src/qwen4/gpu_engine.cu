@@ -2452,6 +2452,9 @@ __global__ void moe_grouped_down_scatter_kernel(const uint8_t* __restrict__ down
 // into shared memory as FP16, once for the whole tile, and each warp then multiplies its
 // 16 rows by the token groups.
 constexpr int kTileRows = 64, kTileTokens = 64, kTileColumns = 32;
+// Rows of the staged tiles are 72 bytes apart: at 64, the threads of a warp would write the
+// same few shared-memory banks.
+constexpr int kTileStride = kTileColumns + 4;
 
 // Sixteen consecutive weights of a row as FP16. k is a multiple of 16.
 template <Quant Q>
@@ -2535,7 +2538,7 @@ __device__ __forceinline__ uint32_t shared_pair(const __half* p) {
 }
 
 // One m16n8k16 step of a warp: its 16 rows of `weights` times eight tokens of `tokens`.
-__device__ __forceinline__ void tile_fragment(const __half (*weights)[kTileColumns], int row, int column, int tig,
+__device__ __forceinline__ void tile_fragment(const __half (*weights)[kTileStride], int row, int column, int tig,
                                               uint32_t a[4]) {
     a[0] = shared_pair(&weights[row][column + 2 * tig]);
     a[1] = shared_pair(&weights[row + 8][column + 2 * tig]);
@@ -2560,8 +2563,8 @@ __global__ void moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, c
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
     const int stage_row = tid >> 1, stage_half = (tid & 1) * kStageSpan;   // what this thread unpacks and copies
 
-    __shared__ __half s_gate[kTileRows][kTileColumns], s_up[kTileRows][kTileColumns];
-    __shared__ __half s_x[kTileTokens][kTileColumns];
+    __shared__ __half s_gate[kTileRows][kTileStride], s_up[kTileRows][kTileStride];
+    __shared__ __half s_x[kTileTokens][kTileStride];
 
     for (int t0 = 0; t0 < count; t0 += kTileTokens) {
         const int tokens = min(kTileTokens, count - t0);
@@ -2622,8 +2625,8 @@ __global__ void moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
     const int stage_row = tid >> 1, stage_half = (tid & 1) * kStageSpan;
 
-    __shared__ __half s_down[kTileRows][kTileColumns];
-    __shared__ __half s_x[kTileTokens][kTileColumns];
+    __shared__ __half s_down[kTileRows][kTileStride];
+    __shared__ __half s_x[kTileTokens][kTileStride];
 
     for (int t0 = 0; t0 < count; t0 += kTileTokens) {
         const int tokens = min(kTileTokens, count - t0);
@@ -2679,8 +2682,8 @@ __global__ void linear_tile_kernel(const uint8_t* __restrict__ w, size_t row_byt
     const uint8_t* weights = w + size_t(row0 + stage_row) * row_bytes;
     const __half* in = stage_row < tokens ? x + size_t(t0 + stage_row) * K : nullptr;
 
-    __shared__ __half s_w[kTileRows][kTileColumns];
-    __shared__ __half s_x[kTileTokens][kTileColumns];
+    __shared__ __half s_w[kTileRows][kTileStride];
+    __shared__ __half s_x[kTileTokens][kTileStride];
     float c[8][4] = {};
     for (int k = k_begin; k < k_begin + span; k += kTileColumns) {
         stage_weights<Q>(weights, k + stage_half, live_row, &s_w[stage_row][stage_half]);
