@@ -29,7 +29,7 @@ python3 tools/qwen4_native_check.py --engine build/tintero \
 
 The check compares all four prompts when you omit `--case`. Its default reference uses the llama.cpp model graph with FP32 activations and dequantized projections, matching the arithmetic of the native kernels. Use `--reference llama-cuda` to compare with the stock quantized CUDA path. In the raw arithmetic prompt those two references pick different fourth tokens.
 
-The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 1,024 tokens, with the experts and attention on tensor cores and their activations rounded to FP16. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded. Concurrent generation is not implemented.
+The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 1,024 tokens (2,048 on GPUs with at least 60 GiB of memory), with dense projections, Q4_K experts (`Q4_K × Q8_1` INT8 on Ampere and newer), GatedDeltaNet chunkwise WY updates and fused online-softmax attention on tensor cores. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded. Concurrent generation is not implemented.
 
 ## Drafting with the MTP head
 
@@ -46,7 +46,7 @@ On a card that cannot hold the routed experts (about 18 GB in Q4_K_M), they stay
 
 | Environment variable | Effect |
 |---|---|
-| `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per chunk, from 1 to 2048 (default 1024). With the expert cache, 2048 uploads each expert less often. |
+| `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per chunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). With the expert cache, 2048 uploads each expert less often. |
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the expert cache. Setting it below the size of the experts also forces the cache on a card that could hold them. |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
 | `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, and the cache hits and misses, when the process exits. |
@@ -55,14 +55,14 @@ Measured with Q4_K_M and greedy decoding. The prompt rows use the first tokens o
 
 | DGX Spark (GB10), all weights in GPU memory | Tintero | llama.cpp `2d4f84836` |
 |---|---:|---:|
-| Reading a 4,096-token prompt | 1,479 tokens/s | 2,169 tokens/s |
-| Reading a 16,384-token prompt | 1,397 tokens/s | 2,119 tokens/s |
+| Reading a 4,096-token prompt | 2,568–2,599 tokens/s | 2,169 tokens/s |
+| Reading a 16,384-token prompt | 2,422–2,430 tokens/s | 2,119 tokens/s |
 | Code benchmark, decode | 57 tokens/s | 59 tokens/s |
 | Code benchmark, decode with the MTP head, one draft token | 76–78 tokens/s | 83–86 tokens/s |
 | Decode after a 16,384-token prompt | 51 tokens/s | 57 tokens/s |
 | Decode after a 16,384-token prompt, MTP head | 70 tokens/s | not measured |
 
-With the MTP head loaded, prompts read about 2% slower, because its block reads them too. `TINTERO_QWEN4_PREFILL_CHUNK=2048` reads the 4,096-token prompt at 1,619 tokens/s.
+With the MTP head loaded, prompts read about 2% slower, because its block reads them too. At `TINTERO_QWEN4_PREFILL_CHUNK=1024`, the 4,096-token prompt reads at 2,230 tokens/s and the 16,384-token prompt at 2,126 tokens/s.
 
 | Tesla T4 15 GB, 10 GiB expert cache, chunk 2048, warm file cache | Tintero |
 |---|---:|
