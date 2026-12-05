@@ -4,17 +4,20 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <regex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 namespace qwen4 {
 namespace {
-
-// GGUF types used by the Q4_K_M release. The PLE lookup table uses Q5_0.
-enum Quant : uint32_t { F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, BF16 = 30 };
 
 __host__ __device__ float half_at(const uint8_t* p) {
     return __half2float(__ushort_as_half(static_cast<uint16_t>(p[0] | p[1] << 8)));
@@ -22,30 +25,39 @@ __host__ __device__ float half_at(const uint8_t* p) {
 
 template <Quant type>
 __host__ __device__ float unpack(const uint8_t* row, int i) {
-    if constexpr (type == F32) {
+    if constexpr (type == QUANT_F32) {
         float value;
         memcpy(&value, row + size_t(i) * sizeof(float), sizeof(value));
         return value;
-    } else if constexpr (type == F16) {
+    } else if constexpr (type == QUANT_F16) {
         return half_at(row + size_t(i) * 2);
-    } else if constexpr (type == BF16) {
+    } else if constexpr (type == QUANT_BF16) {
         const auto* p = row + size_t(i) * 2;
         uint32_t bits = uint32_t(p[0] | p[1] << 8) << 16;
         float value;
         memcpy(&value, &bits, sizeof(value));
         return value;
-    } else if constexpr (type == Q8_0) {
+    } else if constexpr (type == QUANT_Q8_0) {
         const auto* block = row + size_t(i / 32) * 34;
         return half_at(block) * static_cast<int8_t>(block[2 + i % 32]);
-    } else if constexpr (type == Q5_0) {
+    } else if constexpr (type == QUANT_Q5_0) {
         const auto* block = row + size_t(i / 32) * 22;
         const int j = i % 32;
         const int low = block[6 + j % 16] >> (4 * (j / 16)) & 15;
         const int high = block[2 + j / 8] >> (j % 8) & 1;
         return half_at(block) * ((low | high << 4) - 16);
-    } else if constexpr (type == Q4_K || type == Q5_K) {
-        constexpr int block_bytes = type == Q4_K ? 144 : 176;
-        constexpr int quant_offset = type == Q4_K ? 16 : 48;
+    } else if constexpr (type == QUANT_IQ4_NL) {
+        static constexpr int8_t kvalues_iq4nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10,
+               1,   13,  25,  38,  53,  69,  89, 113
+        };
+        const auto* block = row + size_t(i / 32) * 18;
+        const int j = i % 32;
+        const int idx = (j < 16) ? (block[2 + j] & 15) : (block[2 + (j - 16)] >> 4);
+        return half_at(block) * static_cast<float>(kvalues_iq4nl[idx]);
+    } else if constexpr (type == QUANT_Q4_K || type == QUANT_Q5_K) {
+        constexpr int block_bytes = type == QUANT_Q4_K ? 144 : 176;
+        constexpr int quant_offset = type == QUANT_Q4_K ? 16 : 48;
         const auto* block = row + size_t(i / 256) * block_bytes;
         const auto* scales = block + 4;
         const int group = i % 256 / 32;
@@ -59,10 +71,10 @@ __host__ __device__ float unpack(const uint8_t* row, int i) {
             minimum = (scales[group + 4] >> 4) | ((scales[group] >> 6) << 4);
         }
         int q = block[quant_offset + 32 * (group / 2) + lane] >> (4 * (group % 2)) & 15;
-        if constexpr (type == Q5_K) q |= ((block[16 + lane] >> group) & 1) << 4;
+        if constexpr (type == QUANT_Q5_K) q |= ((block[16 + lane] >> group) & 1) << 4;
         return half_at(block) * scale * q - half_at(block + 2) * minimum;
     } else {
-        static_assert(type == Q6_K);
+        static_assert(type == QUANT_Q6_K);
         const auto* block = row + size_t(i / 256) * 210;
         const int group = i % 256 / 32;
         const int lane = i % 32;
@@ -94,14 +106,15 @@ template <Quant type> struct Format { static constexpr Quant value = type; };
 
 template <typename F> void dispatch(uint32_t type, F&& f) {
     switch (type) {
-        case F32: return f(Format<F32>{});
-        case F16: return f(Format<F16>{});
-        case BF16: return f(Format<BF16>{});
-        case Q5_0: return f(Format<Q5_0>{});
-        case Q8_0: return f(Format<Q8_0>{});
-        case Q4_K: return f(Format<Q4_K>{});
-        case Q5_K: return f(Format<Q5_K>{});
-        case Q6_K: return f(Format<Q6_K>{});
+        case QUANT_F32: return f(Format<QUANT_F32>{});
+        case QUANT_F16: return f(Format<QUANT_F16>{});
+        case QUANT_BF16: return f(Format<QUANT_BF16>{});
+        case QUANT_Q5_0: return f(Format<QUANT_Q5_0>{});
+        case QUANT_Q8_0: return f(Format<QUANT_Q8_0>{});
+        case QUANT_Q4_K: return f(Format<QUANT_Q4_K>{});
+        case QUANT_Q5_K: return f(Format<QUANT_Q5_K>{});
+        case QUANT_Q6_K: return f(Format<QUANT_Q6_K>{});
+        case QUANT_IQ4_NL: return f(Format<QUANT_IQ4_NL>{});
         default: throw std::runtime_error("Qwen4: unsupported GGUF weight type " + std::to_string(type));
     }
 }
@@ -146,6 +159,10 @@ struct Tensor {
     int width;
     size_t rows;
     size_t row_bytes;
+    int shape1;
+    int shape2;
+    size_t total_bytes;
+    const uint8_t* gpu_data = nullptr;
 };
 
 int64_t as_integer(const strata::MetaValue& v, const std::string& key) {
@@ -159,7 +176,7 @@ int64_t as_integer(const strata::MetaValue& v, const std::string& key) {
 
 void unpack_rows(const Tensor& t, size_t start, size_t count, Vec& values) {
     const auto* data = t.data + start * t.row_bytes;
-    if (t.info->type == F32) {
+    if (t.info->type == QUANT_F32) {
         std::memcpy(values.data(), data, values.size() * sizeof(float));
         return;
     }
@@ -172,32 +189,84 @@ void unpack_rows(const Tensor& t, size_t start, size_t count, Vec& values) {
     });
 }
 
+// Discover split GGUF paths when given *-00001-of-NNNNN.gguf or split.count > 1.
+std::vector<std::string> resolve_shard_paths(const std::string& first_path, const strata::GgufFile& first_file) {
+    std::vector<std::string> out;
+    const auto* split_cnt = first_file.get("split.count");
+    if (!split_cnt || !split_cnt->is_num() || split_cnt->u <= 1) {
+        return out;
+    }
+    const int total = static_cast<int>(split_cnt->u);
+    static const std::regex split_re(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)");
+    std::smatch m;
+    if (!std::regex_match(first_path, m, split_re)) {
+        throw std::runtime_error("Qwen4: split GGUF metadata present but filename does not match *-00001-of-NNNNN.gguf: " + first_path);
+    }
+    const std::string prefix = m[1].str();
+    const int idx0 = std::stoi(m[2].str());
+    const int of_n = std::stoi(m[3].str());
+    if (idx0 != 1 || of_n != total) {
+        throw std::runtime_error("Qwen4: pass the first shard (-00001-of-NNNNN.gguf) for split GGUF models");
+    }
+    for (int i = 2; i <= total; ++i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "-%05d-of-%05d.gguf", i, total);
+        out.push_back(prefix + buf);
+    }
+    return out;
+}
+
+int parse_block_index(const std::string& name) {
+    if (name.rfind("blk.", 0) != 0) return -1;
+    const size_t dot = name.find('.', 4);
+    if (dot == std::string::npos) return -1;
+    try {
+        return std::stoi(name.substr(4, dot - 4));
+    } catch (...) {
+        return -1;
+    }
+}
+
+bool is_routed_expert_tensor(const std::string& name) {
+    return name.find("_exps.weight") != std::string::npos;
+}
+
 } // namespace
 
 struct Weights::Impl {
-    explicit Impl(const std::string& path) : file(path) {
-        const auto* arch = file.get("general.architecture");
+    explicit Impl(const std::string& path) {
+        files.push_back(std::make_unique<strata::GgufFile>(path));
+        const auto* arch = files[0]->get("general.architecture");
         if (!arch || arch->s != "qwen4exp") throw std::runtime_error("Qwen4: expected qwen4exp GGUF");
         cudaFuncAttributes attributes{};
-        check(cudaFuncGetAttributes(&attributes, matvec<F32>), "load native CUDA kernel for this GPU");
-        for (const auto& t : file.tensors()) {
-            int block_elems = 0, block_bytes = 0;
-            if (!strata::block_geometry(t.type, block_elems, block_bytes)) {
-                throw std::runtime_error("Qwen4: unsupported type for " + t.name + ": " + t.type_name());
+        check(cudaFuncGetAttributes(&attributes, matvec<QUANT_F32>), "load native CUDA kernel for this GPU");
+
+        for (const auto& shard_path : resolve_shard_paths(path, *files[0])) {
+            files.push_back(std::make_unique<strata::GgufFile>(shard_path));
+        }
+
+        for (const auto& f : files) {
+            const size_t available = f->file_size() - f->data_start();
+            for (const auto& t : f->tensors()) {
+                int block_elems = 0, block_bytes = 0;
+                if (!strata::block_geometry(t.type, block_elems, block_bytes)) {
+                    throw std::runtime_error("Qwen4: unsupported type for " + t.name + ": " + t.type_name());
+                }
+                const auto width = t.shape.front();
+                if (!width || width > uint64_t(INT32_MAX) || width % block_elems != 0) {
+                    throw std::runtime_error("Qwen4: invalid row width for " + t.name);
+                }
+                const auto row_bytes = product(width / block_elems, block_bytes, t.name);
+                size_t rows = 1;
+                for (size_t i = 1; i < t.shape.size(); ++i) rows = product(rows, t.shape[i], t.name);
+                const auto bytes = product(row_bytes, rows, t.name);
+                if (t.offset > available || bytes > available - t.offset) {
+                    throw std::runtime_error("Qwen4: tensor extends past end of GGUF: " + t.name);
+                }
+                const int s1 = t.shape.size() > 1 ? static_cast<int>(t.shape[1]) : 1;
+                const int s2 = t.shape.size() > 2 ? static_cast<int>(t.shape[2]) : 1;
+                tensors.emplace(t.name, Tensor{&t, f->tensor_data(t), static_cast<int>(width), rows, row_bytes, s1, s2, bytes, nullptr});
             }
-            const auto width = t.shape.front();
-            if (!width || width > uint64_t(INT32_MAX) || width % block_elems != 0) {
-                throw std::runtime_error("Qwen4: invalid row width for " + t.name);
-            }
-            const auto row_bytes = product(width / block_elems, block_bytes, t.name);
-            size_t rows = 1;
-            for (size_t i = 1; i < t.shape.size(); ++i) rows = product(rows, t.shape[i], t.name);
-            const auto bytes = product(row_bytes, rows, t.name);
-            const size_t available = file.file_size() - file.data_start();
-            if (t.offset > available || bytes > available - t.offset) {
-                throw std::runtime_error("Qwen4: tensor extends past end of GGUF: " + t.name);
-            }
-            tensors.emplace(t.name, Tensor{&t, file.tensor_data(t), static_cast<int>(width), rows, row_bytes});
         }
     }
 
@@ -206,17 +275,211 @@ struct Weights::Impl {
         if (it == tensors.end()) throw std::runtime_error("Qwen4: missing tensor " + name);
         return it->second;
     }
+    Tensor& get_mut(const std::string& name) {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) throw std::runtime_error("Qwen4: missing tensor " + name);
+        return it->second;
+    }
     const strata::MetaValue& metadata(const std::string& key) const {
-        const auto* value = file.get(key);
+        const auto* value = files[0]->get(key);
         if (!value) throw std::runtime_error("Qwen4: missing metadata " + key);
         return *value;
     }
 
-    const uint8_t* on_device(const Tensor& t, const uint8_t* host, size_t bytes, bool dense) {
+    // The tensors left in the file mapping are read on demand: a few table rows per token and
+    // every expert the cache misses. Cold, each read waits for the disk. Two threads read them
+    // through once in the background, the embedding table and the experts.
+    std::vector<std::thread> warmers;
+    std::atomic<bool> stop_warming{false};
+
+    void warm_host_tensors() {
+        std::vector<const Tensor*> table, experts;
+        for (const auto& [name, t] : tensors) {
+            if (t.gpu_data) continue;
+            if (name == "per_layer_token_embd.weight") table.push_back(&t);
+            else if (is_routed_expert_tensor(name)) experts.push_back(&t);
+        }
+        std::sort(experts.begin(), experts.end(), [](const Tensor* a, const Tensor* b) { return a->data < b->data; });
+        for (auto* group : {&table, &experts}) {
+            if (group->empty()) continue;
+            warmers.emplace_back([this, list = *group] {
+                constexpr size_t kPage = 4096;
+                unsigned sum = 0;
+                for (const Tensor* t : list) {
+                    for (size_t offset = 0; offset < t->total_bytes; offset += kPage) {
+                        if ((offset & ((size_t(1) << 20) - 1)) == 0 && stop_warming.load(std::memory_order_relaxed)) return;
+                        sum += static_cast<const volatile uint8_t*>(t->data)[offset];
+                    }
+                }
+                (void)sum;
+            });
+        }
+    }
+
+    ~Impl() {
+        stop_warming = true;
+        for (auto& t : warmers) t.join();
+    }
+
+    struct Upload {
+        uint8_t* dst;
+        const uint8_t* src;
+        size_t bytes;
+    };
+    std::vector<Upload> uploads;
+    size_t expert_cache = 0;
+
+    // cudaMemcpy from the file mapping runs at about 100 MB/s. Workers fault the pages in
+    // parallel into pinned staging buffers and send those.
+    void flush_uploads() {
+        constexpr size_t kChunk = size_t(32) << 20;
+        struct Piece { uint8_t* dst; const uint8_t* src; size_t bytes; };
+        std::vector<Piece> pieces;
+        for (const Upload& u : uploads) {
+            for (size_t off = 0; off < u.bytes; off += kChunk) {
+                pieces.push_back({u.dst + off, u.src + off, std::min(kChunk, u.bytes - off)});
+            }
+        }
+        uploads.clear();
+        if (pieces.empty()) return;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t workers = std::min<size_t>(pieces.size(), std::clamp<unsigned>(hw, 2, 12));
+        std::atomic<size_t> next{0};
+        std::atomic<int> failed{cudaSuccess};
+        auto work = [&] {
+            void* staging = nullptr;
+            cudaStream_t stream = nullptr;
+            cudaError_t status = cudaMallocHost(&staging, kChunk);
+            if (status == cudaSuccess) status = cudaStreamCreate(&stream);
+            while (status == cudaSuccess && failed.load() == cudaSuccess) {
+                const size_t i = next.fetch_add(1);
+                if (i >= pieces.size()) break;
+                std::memcpy(staging, pieces[i].src, pieces[i].bytes);
+                status = cudaMemcpyAsync(pieces[i].dst, staging, pieces[i].bytes, cudaMemcpyHostToDevice, stream);
+                if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
+            }
+            if (status != cudaSuccess) failed.store(status);
+            if (stream) cudaStreamDestroy(stream);
+            if (staging) cudaFreeHost(staging);
+        };
+        std::vector<std::thread> pool;
+        for (size_t i = 1; i < workers; ++i) pool.emplace_back(work);
+        work();
+        for (auto& t : pool) t.join();
+        check(static_cast<cudaError_t>(failed.load()), "upload Qwen4 tensors to GPU");
+    }
+
+    bool try_upload_tensor(Tensor& t, size_t& budget) {
+        if (t.gpu_data != nullptr) return true;
+        if (t.total_bytes > budget) return false;
+        auto buf = std::make_unique<DeviceBuffer>();
+        buf->reserve(t.total_bytes);
+        uploads.push_back({static_cast<uint8_t*>(buf->data), t.data, t.total_bytes});
+        t.gpu_data = static_cast<const uint8_t*>(buf->data);
+        gpu_bytes += t.total_bytes;
+        budget -= t.total_bytes;
+        gpu_buffers.push_back(std::move(buf));
+        return true;
+    }
+
+    void prepare_gpu(size_t reserve_bytes) {
+        if (gpu_prepared) return;
+        size_t free_mem = 0, total_mem = 0;
+        check(cudaMemGetInfo(&free_mem, &total_mem), "query available GPU memory");
+        size_t budget = free_mem > reserve_bytes ? (free_mem - reserve_bytes) : 0;
+
+        const int n_blocks = static_cast<int>(as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count"));
+        total_exp_layers = n_blocks;
+
+        // Priority 1: all dense 2D weights, norms, biases, attention, recurrent, shared experts, output head, token_embd.
+        // Skip routed experts and the large PLE embedding table for later priority passes.
+        std::vector<std::string> dense_names;
+        std::vector<std::vector<std::string>> expert_by_layer(n_blocks);
+        std::string ple_embd_name;
+
+        for (auto& kv : tensors) {
+            const std::string& name = kv.first;
+            if (name == "per_layer_token_embd.weight") {
+                ple_embd_name = name;
+            } else if (is_routed_expert_tensor(name)) {
+                const int blk = parse_block_index(name);
+                if (blk >= 0 && blk < n_blocks) {
+                    expert_by_layer[blk].push_back(name);
+                }
+            } else {
+                // Skip auxiliary MTP/vision tensors not needed by the text transformer
+                if (name.rfind("v.", 0) == 0 || name.rfind("mm.", 0) == 0) continue;
+                const int blk = parse_block_index(name);
+                if (blk >= n_blocks) continue;
+                dense_names.push_back(name);
+            }
+        }
+        std::sort(dense_names.begin(), dense_names.end());
+        for (const auto& name : dense_names) {
+            try_upload_tensor(get_mut(name), budget);
+        }
+
+        // Priority 2: the routed experts, when all of them fit. Otherwise they stay in the file
+        // mapping and the engine keeps the ones in use in a cache of `expert_cache_bytes`.
+        size_t expert_bytes = 0;
+        for (const auto& layer : expert_by_layer) {
+            for (const auto& name : layer) expert_bytes += get(name).total_bytes;
+        }
+        size_t cache_limit = std::numeric_limits<size_t>::max();
+        if (const char* mib = std::getenv("TINTERO_QWEN4_EXPERT_CACHE_MIB")) {
+            cache_limit = static_cast<size_t>(std::strtod(mib, nullptr) * double(1 << 20));
+        }
+        gpu_exp_layers = 0;
+        if (expert_bytes <= std::min(budget, cache_limit)) {
+            for (int blk = 0; blk < n_blocks; ++blk) {
+                for (const auto& name : expert_by_layer[blk]) try_upload_tensor(get_mut(name), budget);
+                if (!expert_by_layer[blk].empty()) ++gpu_exp_layers;
+            }
+        } else {
+            expert_cache = std::min(budget, cache_limit);
+            budget -= expert_cache;
+        }
+
+        // Priority 3: upload the PLE table only if plenty of headroom (> 8 GiB) remains.
+        if (!ple_embd_name.empty()) {
+            const size_t ple_bytes = get(ple_embd_name).total_bytes;
+            if (!expert_cache && budget > ple_bytes + (size_t(8) << 30)) {
+                try_upload_tensor(get_mut(ple_embd_name), budget);
+            }
+        }
+
+        flush_uploads();
+        warm_host_tensors();
+        gpu_prepared = true;
+        std::fprintf(stderr, "tintero: Qwen4 GPU weights loaded: %.2f GiB on GPU (%d/%d MoE expert layers GPU-resident, PLE on %s)\n",
+                     double(gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
+                     gpu_exp_layers, total_exp_layers,
+                     (!ple_embd_name.empty() && get(ple_embd_name).gpu_data != nullptr) ? "GPU" : "host-mmap");
+    }
+
+    const float* device_f32(const std::string& name) {
+        auto it = f32_cache.find(name);
+        if (it != f32_cache.end()) return static_cast<const float*>(it->second->data);
+        const Tensor& t = get(name);
+        const size_t elems = product(t.width, t.rows, name);
+        Vec host(elems);
+        unpack_rows(t, 0, t.rows, host);
+        auto buf = std::make_unique<DeviceBuffer>();
+        buf->reserve(elems * sizeof(float));
+        check(cudaMemcpy(buf->data, host.data(), elems * sizeof(float), cudaMemcpyHostToDevice), "upload F32 tensor");
+        const float* ptr = static_cast<const float*>(buf->data);
+        gpu_bytes += elems * sizeof(float);
+        f32_cache.emplace(name, std::move(buf));
+        return ptr;
+    }
+
+    const uint8_t* on_device_legacy(const Tensor& t, const uint8_t* host, size_t bytes, bool dense) {
+        if (t.gpu_data != nullptr) {
+            return t.gpu_data + (host - t.data);
+        }
         if (!initialized) {
             size_t free, total;
             check(cudaMemGetInfo(&free, &total), "query available GPU memory");
-            // Leave room for the staging buffer and the rest of the model state.
             cache_left = std::min<size_t>(free / 2, size_t(4) << 30);
             initialized = true;
         }
@@ -237,19 +500,25 @@ struct Weights::Impl {
         return static_cast<const uint8_t*>(dest->data);
     }
 
-    strata::GgufFile file;
+    std::vector<std::unique_ptr<strata::GgufFile>> files;
     std::unordered_map<std::string, Tensor> tensors;
+    std::vector<std::unique_ptr<DeviceBuffer>> gpu_buffers;
+    std::unordered_map<std::string, std::unique_ptr<DeviceBuffer>> f32_cache;
     std::unordered_map<const strata::TensorInfo*, std::unique_ptr<DeviceBuffer>> dense_buffers;
     DeviceBuffer staging, input, output;
     bool initialized = false;
+    bool gpu_prepared = false;
     size_t cache_left = 0;
+    size_t gpu_bytes = 0;
+    int gpu_exp_layers = 0;
+    int total_exp_layers = 0;
 };
 
 Weights::Weights(const std::string& path) : impl_(std::make_unique<Impl>(path)) {}
 Weights::~Weights() = default;
 
 bool Weights::has(const std::string& name) const {
-    return impl_->tensors.count(name) != 0 || impl_->file.get(name) != nullptr;
+    return impl_->tensors.count(name) != 0 || impl_->files[0]->get(name) != nullptr;
 }
 
 std::vector<int64_t> Weights::dims(const std::string& name) const {
@@ -274,7 +543,7 @@ std::vector<int64_t> Weights::integers(const std::string& key) const {
     strata::MetaValue full;
     const auto* array = &meta;
     if (meta.items.size() != meta.count) {
-        impl_->file.get_full(key, full);
+        impl_->files[0]->get_full(key, full);
         array = &full;
     }
     std::vector<int64_t> out;
@@ -294,8 +563,6 @@ Vec Weights::row(const std::string& name, int64_t index) {
 Vec Weights::tensor(const std::string& name) {
     const auto& t = impl_->get(name);
     const auto elements = product(t.width, t.rows, name);
-    // Full host reads are for normalization, convolution and bias. Embeddings,
-    // projections and experts have slice and matvec accessors.
     if (elements > 16 * 1024 * 1024) throw std::runtime_error("Qwen4: host tensor too large: " + name);
     Vec result(elements);
     unpack_rows(t, 0, t.rows, result);
@@ -314,7 +581,7 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     if (rows > uint64_t(INT32_MAX)) throw std::runtime_error("Qwen4: too many output rows for " + name);
     const size_t bytes = rows * t.row_bytes;
     const auto* host = t.data + (expert < 0 ? 0 : size_t(expert) * bytes);
-    const auto* device = impl_->on_device(t, host, bytes, expert == -1);
+    const auto* device = impl_->on_device_legacy(t, host, bytes, expert == -1);
     Vec result(rows);
     impl_->input.reserve(x.size() * sizeof(float));
     impl_->output.reserve(rows * sizeof(float));
@@ -329,5 +596,34 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     check(cudaMemcpy(result.data(), dy, rows * sizeof(float), cudaMemcpyDeviceToHost), "read matvec output");
     return result;
 }
+
+void Weights::prepare_gpu(size_t reserve_bytes) {
+    impl_->prepare_gpu(reserve_bytes);
+}
+
+TensorView Weights::view(const std::string& name) const {
+    const Tensor& t = impl_->get(name);
+    TensorView tv;
+    tv.host = t.data;
+    tv.data = t.gpu_data ? t.gpu_data : t.data;
+    tv.type = t.info->type;
+    tv.width = t.width;
+    tv.rows = t.shape1;
+    tv.experts = t.shape2;
+    tv.row_bytes = t.row_bytes;
+    tv.expert_bytes = static_cast<size_t>(t.shape1) * t.row_bytes;
+    tv.total_bytes = t.total_bytes;
+    tv.on_gpu = (t.gpu_data != nullptr);
+    return tv;
+}
+
+const float* Weights::device_f32(const std::string& name) {
+    return impl_->device_f32(name);
+}
+
+size_t Weights::gpu_bytes_used() const { return impl_->gpu_bytes; }
+size_t Weights::expert_cache_bytes() const { return impl_->expert_cache; }
+int Weights::gpu_expert_layers() const { return impl_->gpu_exp_layers; }
+int Weights::total_expert_layers() const { return impl_->total_exp_layers; }
 
 } // namespace qwen4

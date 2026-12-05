@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include "gpu_engine.hpp"
 #include "model.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
@@ -6,7 +7,10 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 
@@ -16,6 +20,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using ik2::engine::PenaltyHistory;
 using ik2::engine::SampleCfg;
+
+bool env_flag(const char* name) {
+    const char* v = std::getenv(name);
+    return v && v[0] != '\0' && std::string_view(v) != "0";
+}
 
 int parse_int(std::string_view text) {
     int value;
@@ -44,7 +53,8 @@ struct Request {
 
 struct Session {
     Weights& weights;
-    Model model;
+    std::unique_ptr<GpuModel> gpu_model;
+    std::unique_ptr<Model> cpu_model;
     int context;
     std::vector<int> eos;
     std::mt19937_64 rng{std::random_device{}()};
@@ -55,6 +65,16 @@ struct Session {
         std::fflush(stdout);
     }
 
+    void reset_model() {
+        if (gpu_model) gpu_model->reset();
+        else cpu_model->reset();
+    }
+
+    Vec step_model(int token, bool need_logits) {
+        if (gpu_model) return gpu_model->step(token, need_logits);
+        return cpu_model->step(token, need_logits);
+    }
+
     void generate(const Request& req, const std::atomic_bool& stop, bool stream) {
         if (req.prompt.empty() || req.limit < 0 ||
             req.prompt.size() + static_cast<size_t>(req.limit) > static_cast<size_t>(context))
@@ -63,21 +83,41 @@ struct Session {
         for (int id : req.prompt) {
             if (id < 0 || id >= vocab) throw std::invalid_argument("prompt token outside Qwen4 vocabulary");
         }
-        model.reset();
+        reset_model();
         if (req.seed >= 0) rng.seed(static_cast<uint64_t>(req.seed));
         PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
         Vec logits;
         const auto start = Clock::now();
-        for (size_t i = 0; i < req.prompt.size() && !stop; ++i) {
-            logits = model.step(req.prompt[i], i + 1 == req.prompt.size() && req.limit > 0);
-            if (stream && ((i + 1) % 16 == 0 || i + 1 == req.prompt.size())) {
-                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-                std::printf("PP %zu %zu %.3f %.1f 0\n", i + 1, req.prompt.size(), ms, 1000. * (i + 1) / ms);
-                std::fflush(stdout);
+        if (gpu_model) {
+            const size_t total = req.prompt.size();
+            const size_t chunk_sz = static_cast<size_t>(gpu_model->prefill_chunk_size());
+            for (size_t off = 0; off < total && !stop; off += chunk_sz) {
+                const size_t n = std::min(chunk_sz, total - off);
+                const bool is_last = (off + n == total);
+                logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n), is_last && req.limit > 0);
+                if (stream) {
+                    const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+                    std::printf("PP %zu %zu %.3f %.1f 0\n", off + n, total, ms, 1000. * (off + n) / ms);
+                    std::fflush(stdout);
+                }
+            }
+        } else {
+            for (size_t i = 0; i < req.prompt.size() && !stop; ++i) {
+                logits = cpu_model->step(req.prompt[i], i + 1 == req.prompt.size() && req.limit > 0);
+                if (stream && ((i + 1) % 16 == 0 || i + 1 == req.prompt.size())) {
+                    const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+                    std::printf("PP %zu %zu %.3f %.1f 0\n", i + 1, req.prompt.size(), ms, 1000. * (i + 1) / ms);
+                    std::fflush(stdout);
+                }
             }
         }
         const auto prefilled = Clock::now();
+        if (const char* dump_path = std::getenv("TINTERO_QWEN4_DUMP_LOGITS");
+            dump_path && dump_path[0] != '\0' && !logits.empty()) {
+            std::ofstream out_f(dump_path, std::ios::binary);
+            out_f.write(reinterpret_cast<const char*>(logits.data()), static_cast<std::streamsize>(logits.size() * sizeof(float)));
+        }
         std::vector<int> out;
         const char* reason = "length";
         for (int i = 0; i < req.limit && !stop; ++i) {
@@ -96,7 +136,7 @@ struct Session {
                 break;
             }
             history.push(id);
-            if (i + 1 < req.limit && !stop) logits = model.step(id);
+            if (i + 1 < req.limit && !stop) logits = step_model(id, true);
         }
         if (stop) reason = "cancel";
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
@@ -104,7 +144,14 @@ struct Session {
         if (stream) {
             std::printf("DONE %zu %zu %.3f %.3f %s 0 0 0\n", out.size(), req.prompt.size(), prompt_ms, decode_ms, reason);
         } else {
-            std::printf("prompt: %zu tokens in %.3f s\ngenerated:", req.prompt.size(), prompt_ms / 1000.);
+            const double pp_tps = prompt_ms > 0 ? 1000.0 * req.prompt.size() / prompt_ms : 0.0;
+            const double dec_steps = out.size() > 1 ? static_cast<double>(out.size() - 1) : 0.0;
+            const double dec_tps = (decode_ms > 0 && dec_steps > 0) ? 1000.0 * dec_steps / decode_ms : 0.0;
+            std::printf("prompt: %zu tokens in %.3f s (%.1f tok/s)\n", req.prompt.size(), prompt_ms / 1000., pp_tps);
+            if (out.size() > 1) {
+                std::printf("decode: %zu tokens in %.3f s (%.1f tok/s)\n", out.size() - 1, decode_ms / 1000., dec_tps);
+            }
+            std::printf("generated:");
             for (int id : out) std::printf(" %d", id);
             std::printf("\n");
         }
@@ -144,9 +191,18 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
         Weights weights(path);
         const int64_t trained_context = weights.integer("qwen4exp.context_length");
         if (context > trained_context) throw std::invalid_argument("requested context exceeds Qwen4 model context");
-        Session session{weights, Model(weights), context, eos};
-        std::fprintf(stderr, "tintero: native Qwen4 CUDA, %lld transformer blocks\n",
-                     static_cast<long long>(weights.integer("qwen4exp.block_count")));
+        const bool use_cpu_ref = env_flag("TINTERO_QWEN4_CPU_REF");
+        std::unique_ptr<GpuModel> gpu_model;
+        std::unique_ptr<Model> cpu_model;
+        if (use_cpu_ref) {
+            cpu_model = std::make_unique<Model>(weights);
+        } else {
+            gpu_model = std::make_unique<GpuModel>(weights, context);
+        }
+        Session session{weights, std::move(gpu_model), std::move(cpu_model), context, eos};
+        std::fprintf(stderr, "tintero: native Qwen4 CUDA (%s), %lld transformer blocks, ctx=%d\n",
+                     use_cpu_ref ? "cpu-ref" : "gpu-resident",
+                     static_cast<long long>(weights.integer("qwen4exp.block_count")), context);
         if (serve) {
             if (session.eos.empty()) session.eos.push_back(static_cast<int>(weights.integer("tokenizer.ggml.eos_token_id")));
             ik2_metal::serve(session, std::cin);

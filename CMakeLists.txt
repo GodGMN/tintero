@@ -133,6 +133,7 @@ if(TINTERO_ENABLE_HIP)
 else()
   target_sources(tintero PRIVATE
     src/qwen4/weights.cu
+    src/qwen4/gpu_engine.cu
     src/qwen4/attention.cpp
     src/qwen4/recurrent.cpp
     src/qwen4/ple.cpp

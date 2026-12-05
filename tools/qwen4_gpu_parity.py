@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Compare the GPU-resident Qwen4 engine with the FP32 host reference on a small synthetic model.
+
+Builds a qwen4exp GGUF of a few megabytes that covers every supported weight format, merged
+and separate projections, PLE, recurrent and attention layers with sparse selection, fused
+and separate experts, and a three-shard copy. Runs the engine given as the only argument with
+FP32 kernels, tensor cores and a small expert cache, each with and without the decode
+graph, and checks the greedy tokens against TINTERO_QWEN4_CPU_REF=1.
+"""
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+import numpy as np
+
+# GGUF metadata value types
+GGUF_TYPE_UINT32 = 4
+GGUF_TYPE_INT32 = 5
+GGUF_TYPE_FLOAT32 = 6
+GGUF_TYPE_STRING = 8
+GGUF_TYPE_ARRAY = 9
+GGUF_TYPE_INT64 = 10
+GGUF_TYPE_UINT64 = 11
+
+# GGML tensor types
+GGML_F32 = 0
+GGML_F16 = 1
+GGML_Q5_0 = 6
+GGML_Q8_0 = 8
+GGML_Q4_K = 12
+GGML_Q5_K = 13
+GGML_Q6_K = 14
+GGML_IQ4_NL = 20
+GGML_BF16 = 30
+
+ALIGN = 32
+
+
+def pack_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def pack_kv(key: str, vtype: int, val) -> bytes:
+    out = pack_str(key) + struct.pack("<I", vtype)
+    if vtype == GGUF_TYPE_UINT32:
+        out += struct.pack("<I", val)
+    elif vtype == GGUF_TYPE_INT32:
+        out += struct.pack("<i", val)
+    elif vtype == GGUF_TYPE_FLOAT32:
+        out += struct.pack("<f", val)
+    elif vtype == GGUF_TYPE_STRING:
+        out += pack_str(val)
+    elif vtype == GGUF_TYPE_INT64:
+        out += struct.pack("<q", val)
+    elif vtype == GGUF_TYPE_UINT64:
+        out += struct.pack("<Q", val)
+    elif vtype == GGUF_TYPE_ARRAY:
+        elem_type, items = val
+        out += struct.pack("<IQ", elem_type, len(items))
+        for item in items:
+            if elem_type == GGUF_TYPE_INT64:
+                out += struct.pack("<q", item)
+            elif elem_type == GGUF_TYPE_INT32:
+                out += struct.pack("<i", item)
+            elif elem_type == GGUF_TYPE_UINT64:
+                out += struct.pack("<Q", item)
+            else:
+                raise ValueError(elem_type)
+    else:
+        raise ValueError(vtype)
+    return out
+
+
+def make_quant_bytes(rng: np.random.Generator, shape_ne: tuple, qtype: int, scale: float = 0.05) -> bytes:
+    """Create valid deterministic quantized bytes with realistic small weights."""
+    width = shape_ne[0]
+    rows = 1
+    for d in shape_ne[1:]:
+        rows *= d
+
+    if qtype == GGML_F32:
+        arr = (rng.standard_normal((rows, width)) * scale).astype(np.float32)
+        return arr.tobytes()
+    if qtype == GGML_F16:
+        arr = (rng.standard_normal((rows, width)) * scale).astype(np.float16)
+        return arr.tobytes()
+    if qtype == GGML_BF16:
+        arr = (rng.standard_normal((rows, width)) * scale).astype(np.float32)
+        u32 = arr.view(np.uint32)
+        u16 = (u32 >> 16).astype(np.uint16)
+        return u16.tobytes()
+    if qtype == GGML_Q8_0:
+        assert width % 32 == 0
+        nb = rows * (width // 32)
+        d = (rng.uniform(0.001, 0.004, size=nb) * (scale / 0.05)).astype(np.float16)
+        qs = rng.integers(-60, 61, size=(nb, 32), dtype=np.int8)
+        buf = bytearray(nb * 34)
+        for i in range(nb):
+            off = i * 34
+            buf[off:off + 2] = d[i].tobytes()
+            buf[off + 2:off + 34] = qs[i].tobytes()
+        return bytes(buf)
+    if qtype == GGML_Q5_0:
+        assert width % 32 == 0
+        nb = rows * (width // 32)
+        d = (rng.uniform(0.002, 0.006, size=nb) * (scale / 0.05)).astype(np.float16)
+        qh = rng.integers(0, 256, size=(nb, 4), dtype=np.uint8)
+        qs = rng.integers(0, 256, size=(nb, 16), dtype=np.uint8)
+        buf = bytearray(nb * 22)
+        for i in range(nb):
+            off = i * 22
+            buf[off:off + 2] = d[i].tobytes()
+            buf[off + 2:off + 6] = qh[i].tobytes()
+            buf[off + 6:off + 22] = qs[i].tobytes()
+        return bytes(buf)
+    if qtype == GGML_IQ4_NL:
+        assert width % 32 == 0
+        nb = rows * (width // 32)
+        d = (rng.uniform(0.0004, 0.0012, size=nb) * (scale / 0.05)).astype(np.float16)
+        qs = rng.integers(0, 256, size=(nb, 16), dtype=np.uint8)
+        buf = bytearray(nb * 18)
+        for i in range(nb):
+            off = i * 18
+            buf[off:off + 2] = d[i].tobytes()
+            buf[off + 2:off + 18] = qs[i].tobytes()
+        return bytes(buf)
+    if qtype == GGML_Q4_K:
+        assert width % 256 == 0
+        nb = rows * (width // 256)
+        d = (rng.uniform(0.0005, 0.002, size=nb) * (scale / 0.05)).astype(np.float16)
+        dmin = (rng.uniform(0.0005, 0.002, size=nb) * (scale / 0.05)).astype(np.float16)
+        sc = rng.integers(0, 256, size=(nb, 12), dtype=np.uint8)
+        qs = rng.integers(0, 256, size=(nb, 128), dtype=np.uint8)
+        buf = bytearray(nb * 144)
+        for i in range(nb):
+            off = i * 144
+            buf[off:off + 2] = d[i].tobytes()
+            buf[off + 2:off + 4] = dmin[i].tobytes()
+            buf[off + 4:off + 16] = sc[i].tobytes()
+            buf[off + 16:off + 144] = qs[i].tobytes()
+        return bytes(buf)
+    if qtype == GGML_Q5_K:
+        assert width % 256 == 0
+        nb = rows * (width // 256)
+        d = (rng.uniform(0.0003, 0.001, size=nb) * (scale / 0.05)).astype(np.float16)
+        dmin = (rng.uniform(0.0003, 0.001, size=nb) * (scale / 0.05)).astype(np.float16)
+        sc = rng.integers(0, 256, size=(nb, 12), dtype=np.uint8)
+        qh = rng.integers(0, 256, size=(nb, 32), dtype=np.uint8)
+        qs = rng.integers(0, 256, size=(nb, 128), dtype=np.uint8)
+        buf = bytearray(nb * 176)
+        for i in range(nb):
+            off = i * 176
+            buf[off:off + 2] = d[i].tobytes()
+            buf[off + 2:off + 4] = dmin[i].tobytes()
+            buf[off + 4:off + 16] = sc[i].tobytes()
+            buf[off + 16:off + 48] = qh[i].tobytes()
+            buf[off + 48:off + 176] = qs[i].tobytes()
+        return bytes(buf)
+    if qtype == GGML_Q6_K:
+        assert width % 256 == 0
+        nb = rows * (width // 256)
+        ql = rng.integers(0, 256, size=(nb, 128), dtype=np.uint8)
+        qh = rng.integers(0, 256, size=(nb, 64), dtype=np.uint8)
+        sc = rng.integers(-16, 17, size=(nb, 16), dtype=np.int8)
+        d = (rng.uniform(0.0005, 0.002, size=nb) * (scale / 0.05)).astype(np.float16)
+        buf = bytearray(nb * 210)
+        for i in range(nb):
+            off = i * 210
+            buf[off:off + 128] = ql[i].tobytes()
+            buf[off + 128:off + 192] = qh[i].tobytes()
+            buf[off + 192:off + 208] = sc[i].tobytes()
+            buf[off + 208:off + 210] = d[i].tobytes()
+        return bytes(buf)
+    raise ValueError(f"unsupported qtype {qtype}")
+
+
+def write_gguf(path: Path, kvs: list, tensors: list):
+    """tensors: list of (name, shape_ne, qtype, data_bytes)."""
+    header = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(kvs))
+    kv_blob = b"".join(pack_kv(k, t, v) for k, t, v in kvs)
+    t_infos = bytearray()
+    offsets = []
+    cur = 0
+    for name, shape_ne, qtype, data in tensors:
+        rem = cur % ALIGN
+        if rem:
+            cur += ALIGN - rem
+        offsets.append(cur)
+        t_infos += pack_str(name)
+        t_infos += struct.pack("<I", len(shape_ne))
+        for d in shape_ne:
+            t_infos += struct.pack("<Q", d)
+        t_infos += struct.pack("<IQ", qtype, cur)
+        cur += len(data)
+    prefix = header + kv_blob + bytes(t_infos)
+    pad = (ALIGN - (len(prefix) % ALIGN)) % ALIGN
+    with path.open("wb") as f:
+        f.write(prefix)
+        f.write(b"\x00" * pad)
+        pos = 0
+        for (_, _, _, data), off in zip(tensors, offsets):
+            if off > pos:
+                f.write(b"\x00" * (off - pos))
+                pos = off
+            f.write(data)
+            pos += len(data)
+
+
+def build_mini_qwen4(tmpdir: Path):
+    rng = np.random.default_rng(42)
+
+    width = 256
+    streams = 4
+    ch = width * streams  # 1024
+    rank = 64
+    vocab = 128
+    n_layers = 4
+    ctx_len = 512
+
+    # Recurrent (GatedDeltaNet) - dim=128 to exercise the float4 fast path!
+    ssm_dim = 128
+    ssm_key_heads = 2
+    ssm_val_heads = 4
+    ssm_kw = ssm_key_heads * ssm_dim   # 256
+    ssm_vw = ssm_val_heads * ssm_dim   # 512
+    ssm_ch = 2 * ssm_kw + ssm_vw       # 1024
+    ssm_taps = 4
+
+    # Attention + QSA (layer 3) - head_dim=256 to exercise exact Qwen4 GQA register layout!
+    attn_heads = 4
+    attn_kv_heads = 2
+    attn_head_dim = 256
+    rope_dim = 64
+    pool_size = 4
+    idx_top_k = 16       # top_pools = 4 -> prompts > 16 tokens exercise sparse QSA top-k!
+    idx_heads = 4
+    idx_dim = 128
+
+    # PLE (layer 1)
+    ple_kernel = 4
+    ple_ngram = 3
+    ple_heads_per_ngram = 4
+    ple_n_heads = (ple_ngram - 1) * ple_heads_per_ngram  # 8
+    ple_head_dim = width // ple_n_heads                  # 32
+    ple_vocab_per_head = 64
+    ple_total_rows = ple_n_heads * ple_vocab_per_head    # 512
+    ple_multipliers = [1000003, 2000003, 3000017]
+    ple_offsets = [h * ple_vocab_per_head for h in range(ple_n_heads)]
+    ple_vocab_sizes = [ple_vocab_per_head] * ple_n_heads
+
+    # MoE
+    n_experts = 16
+    k_used = 4
+    ff_dim = 256
+    sh_ff_dim = 256
+
+    kvs = [
+        ("general.architecture", GGUF_TYPE_STRING, "qwen4exp"),
+        ("qwen4exp.block_count", GGUF_TYPE_UINT32, n_layers),
+        ("qwen4exp.context_length", GGUF_TYPE_UINT32, ctx_len),
+        ("qwen4exp.embedding_length", GGUF_TYPE_UINT32, width),
+        ("qwen4exp.hyper_connection.count", GGUF_TYPE_UINT32, streams),
+        ("qwen4exp.hyper_connection.low_rank", GGUF_TYPE_UINT32, rank),
+        ("qwen4exp.attention.layer_norm_rms_epsilon", GGUF_TYPE_FLOAT32, 1e-6),
+        ("qwen4exp.attention.head_count", GGUF_TYPE_UINT32, attn_heads),
+        ("qwen4exp.attention.head_count_kv", GGUF_TYPE_UINT32, attn_kv_heads),
+        ("qwen4exp.attention.key_length", GGUF_TYPE_UINT32, attn_head_dim),
+        ("qwen4exp.attention.value_length", GGUF_TYPE_UINT32, attn_head_dim),
+        ("qwen4exp.rope.dimension_count", GGUF_TYPE_UINT32, rope_dim),
+        ("qwen4exp.rope.freq_base", GGUF_TYPE_FLOAT32, 10000000.0),
+        ("qwen4exp.rope.dimension_sections", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, [11, 11, 10, 0])),
+        ("qwen4exp.attention.compress_ratios", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, [0, 0, 0, pool_size])),
+        ("qwen4exp.attention.indexer.top_k", GGUF_TYPE_UINT32, idx_top_k),
+        ("qwen4exp.attention.indexer.key_length", GGUF_TYPE_UINT32, idx_dim),
+        ("qwen4exp.attention.indexer.head_count", GGUF_TYPE_UINT32, idx_heads),
+        ("qwen4exp.ssm.state_size", GGUF_TYPE_UINT32, ssm_dim),
+        ("qwen4exp.ssm.group_count", GGUF_TYPE_UINT32, ssm_key_heads),
+        ("qwen4exp.ssm.time_step_rank", GGUF_TYPE_UINT32, ssm_val_heads),
+        ("qwen4exp.ssm.inner_size", GGUF_TYPE_UINT32, ssm_vw),
+        ("qwen4exp.ssm.conv_kernel", GGUF_TYPE_UINT32, ssm_taps),
+        ("qwen4exp.expert_count", GGUF_TYPE_UINT32, n_experts),
+        ("qwen4exp.expert_used_count", GGUF_TYPE_UINT32, k_used),
+        ("qwen4exp.expert_feed_forward_length", GGUF_TYPE_UINT32, ff_dim),
+        ("qwen4exp.expert_shared_feed_forward_length", GGUF_TYPE_UINT32, sh_ff_dim),
+        ("qwen4exp.ple.layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, [1])),
+        ("qwen4exp.ple.conv_kernel", GGUF_TYPE_UINT32, ple_kernel),
+        ("qwen4exp.ple.ngram_size", GGUF_TYPE_UINT32, ple_ngram),
+        ("qwen4exp.ple.heads_per_ngram", GGUF_TYPE_UINT32, ple_heads_per_ngram),
+        ("qwen4exp.ple.layer_multipliers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT64, ple_multipliers)),
+        ("qwen4exp.ple.head_offsets", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT64, ple_offsets)),
+        ("qwen4exp.ple.head_vocab_sizes", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT64, ple_vocab_sizes)),
+        ("qwen4exp.ple.eos_token_id", GGUF_TYPE_INT64, 127),
+        ("tokenizer.ggml.eos_token_id", GGUF_TYPE_UINT32, 127),
+    ]
+
+    tensors = []
+
+    def add(name, shape_ne, qtype, scale=0.05):
+        tensors.append((name, shape_ne, qtype, make_quant_bytes(rng, shape_ne, qtype, scale)))
+
+    def add_norm(name, n):
+        arr = (1.0 + rng.standard_normal(n) * 0.1).astype(np.float32)
+        tensors.append((name, (n,), GGML_F32, arr.tobytes()))
+
+    add("token_embd.weight", (width, vocab), GGML_Q5_0, 0.1)
+    add("output.weight", (width, vocab), GGML_Q6_K, 0.08)
+    add_norm("output_hc_norm.weight", ch)
+    add("output_hc_down.weight", (ch, rank), GGML_F16, 0.04)
+    add("output_hc_up.weight", (rank, ch), GGML_BF16, 0.04)
+
+    # PLE table (IQ4_NL, matching official ggml-org/Qwen4-35B-A3B-GGUF Q4_K_M!) + scale
+    add("per_layer_token_embd.weight", (ple_head_dim, ple_total_rows), GGML_IQ4_NL, 0.08)
+    tensors.append(("per_layer_token_embd.scale", (1,), GGML_F32, struct.pack("<f", 0.73)))
+
+    for i in range(n_layers):
+        p = f"blk.{i}."
+        # Mixers: layer 1 uses separate down+inject, others use merged down_inject
+        for sub, qt_d, qt_u in [("hc_attn", GGML_Q8_0, GGML_F16), ("hc_ffn", GGML_BF16, GGML_F32)]:
+            add_norm(p + sub + "_norm.weight", ch)
+            if i == 1:
+                add(p + sub + "_down.weight", (ch, rank), qt_d, 0.04)
+                add(p + sub + "_inject.weight", (ch, streams), GGML_F32, 0.04)
+            else:
+                add(p + sub + "_down_inject.weight", (ch, rank + streams), qt_d, 0.04)
+            add(p + sub + "_up.weight", (rank, ch), qt_u, 0.04)
+
+        if i == 1:
+            add(p + "ple_key.weight", (width, ch), GGML_Q4_K, 0.04)
+            add(p + "ple_value.weight", (width, width), GGML_Q5_K, 0.04)
+            add_norm(p + "ple_norm_key.weight", ch)
+            add_norm(p + "ple_norm_query.weight", ch)
+            add_norm(p + "ple_norm_conv.weight", ch)
+            add(p + "ple_conv1d.weight", (ple_kernel, ch), GGML_F32, 0.05)
+
+        if (i + 1) % 4 != 0:
+            # Recurrent layer
+            if i == 1:
+                add(p + "attn_qkv.weight", (width, ssm_ch), GGML_Q4_K, 0.04)
+                add(p + "attn_gate.weight", (width, ssm_vw), GGML_Q5_K, 0.04)
+                add(p + "ssm_beta.weight", (width, ssm_val_heads), GGML_F16, 0.04)
+                add(p + "ssm_alpha.weight", (width, ssm_val_heads), GGML_BF16, 0.04)
+            else:
+                add(p + "attn_qkv_gate.weight", (width, ssm_ch + ssm_vw), GGML_Q4_K, 0.04)
+                add(p + "ssm_beta_alpha.weight", (width, 2 * ssm_val_heads), GGML_F32, 0.04)
+            add(p + "ssm_out.weight", (ssm_vw, width), GGML_Q6_K, 0.04)
+            add(p + "ssm_dt.bias", (ssm_val_heads,), GGML_F32, 0.1)
+            # ssm_a must be negative for decay exp(a * softplus(...)) in (0, 1)
+            a_arr = (-rng.uniform(0.1, 0.8, size=ssm_val_heads)).astype(np.float32)
+            tensors.append((p + "ssm_a", (ssm_val_heads,), GGML_F32, a_arr.tobytes()))
+            add_norm(p + "ssm_norm.weight", ssm_dim)
+            add(p + "ssm_conv1d.weight", (ssm_taps, ssm_ch), GGML_F32, 0.1)
+        else:
+            # Attention + QSA layer
+            add(p + "attn_q.weight", (width, 2 * attn_heads * attn_head_dim), GGML_Q4_K, 0.04)
+            add(p + "attn_k.weight", (width, attn_kv_heads * attn_head_dim), GGML_Q5_K, 0.04)
+            add(p + "attn_v.weight", (width, attn_kv_heads * attn_head_dim), GGML_Q6_K, 0.04)
+            add(p + "attn_output.weight", (attn_heads * attn_head_dim, width), GGML_Q4_K, 0.04)
+            add_norm(p + "attn_q_norm.weight", attn_head_dim)
+            add_norm(p + "attn_k_norm.weight", attn_head_dim)
+            add(p + "indexer.k_proj.weight", (width, idx_dim), GGML_Q8_0, 0.05)
+            add(p + "indexer.q_proj.weight", (width, idx_heads * idx_dim), GGML_Q8_0, 0.05)
+            add_norm(p + "indexer.q_norm.weight", idx_dim)
+            add_norm(p + "indexer.k_norm.weight", idx_dim)
+
+        # MoE: layer 1 uses separate gate_exps + up_exps, others use fused gate_up_exps
+        add(p + "ffn_gate_inp.weight", (width, n_experts), GGML_F32, 0.2)
+        if i == 1:
+            add(p + "ffn_gate_exps.weight", (width, ff_dim, n_experts), GGML_Q5_K, 0.04)
+            add(p + "ffn_up_exps.weight", (width, ff_dim, n_experts), GGML_Q5_K, 0.04)
+        else:
+            add(p + "ffn_gate_up_exps.weight", (width, 2 * ff_dim, n_experts), GGML_Q4_K, 0.04)
+        add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_Q6_K, 0.04)
+        add(p + "ffn_gate_shexp.weight", (width, sh_ff_dim), GGML_Q4_K, 0.04)
+        add(p + "ffn_up_shexp.weight", (width, sh_ff_dim), GGML_Q5_K, 0.04)
+        add(p + "ffn_gate_inp_shexp.weight", (width, 1), GGML_F32, 0.1)
+        add(p + "ffn_down_shexp.weight", (sh_ff_dim, width), GGML_Q6_K, 0.04)
+
+    single_path = tmpdir / "mini-qwen4.gguf"
+    write_gguf(single_path, kvs, tensors)
+
+    # Also write a 3-shard split GGUF mimicking ggml-org/Qwen4-35B-A3B-GGUF
+    # Shard 1: metadata only (0 tensors) + split.count=3
+    # Shard 2 & 3: split tensors
+    mid = len(tensors) // 2
+    s1 = tmpdir / "mini-qwen4-split-00001-of-00003.gguf"
+    s2 = tmpdir / "mini-qwen4-split-00002-of-00003.gguf"
+    s3 = tmpdir / "mini-qwen4-split-00003-of-00003.gguf"
+    write_gguf(s1, kvs + [("split.count", GGUF_TYPE_UINT32, 3), ("split.no", GGUF_TYPE_UINT32, 0)], [])
+    write_gguf(s2, [("split.count", GGUF_TYPE_UINT32, 3), ("split.no", GGUF_TYPE_UINT32, 1)], tensors[:mid])
+    write_gguf(s3, [("split.count", GGUF_TYPE_UINT32, 3), ("split.no", GGUF_TYPE_UINT32, 2)], tensors[mid:])
+
+    return single_path, s1
+
+
+def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path, settings=None):
+    env = os.environ.copy()
+    for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK"):
+        env.pop(name, None)
+    env.update(settings or {})
+    env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump_path)
+    env.pop("TINTERO_QWEN4_CPU_REF", None)
+    env.pop("TINTERO_QWEN4_NO_GRAPH", None)
+    if mode == "cpu":
+        env["TINTERO_QWEN4_CPU_REF"] = "1"
+    elif mode == "gpu_nograph":
+        env["TINTERO_QWEN4_NO_GRAPH"] = "1"
+    cmd = [
+        str(engine),
+        "--model", str(model),
+        "--tokens", ",".join(map(str, prompt)),
+        "--gen", str(gen),
+        "--max-context", "320",
+    ]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+    gen_line = [l for l in res.stdout.splitlines() if l.startswith("generated:")][0]
+    ids = [int(x) for x in gen_line.split(":")[1].split()]
+    logits = np.fromfile(dump_path, dtype=np.float32)
+    return ids, logits, res.stdout, res.stderr
+
+
+def test_serve_reset(engine: Path, model: Path, prompt1: list, prompt2: list, expected1: list, expected2: list):
+    """Test two consecutive GEN calls over --serve (verifies reset() + CUDA Graph reuse!)."""
+    proc = subprocess.Popen(
+        [str(engine), "--model", str(model), "--max-context", "320", "--serve"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+    )
+    try:
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                raise RuntimeError("engine exited before READY")
+            if line.startswith("READY "):
+                break
+
+        def send_and_read(prompt, limit):
+            csv = ",".join(map(str, prompt))
+            proc.stdin.write(f"GEN {limit} temp=0 {csv}\n")
+            proc.stdin.flush()
+            toks = []
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("engine exited mid-GEN")
+                if line.startswith("T "):
+                    toks.append(int(line.split()[1]))
+                elif line.startswith("DONE "):
+                    return toks
+
+        r1 = send_and_read(prompt1, len(expected1))
+        r2 = send_and_read(prompt2, len(expected2))
+        proc.stdin.write("QUIT\n")
+        proc.stdin.flush()
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    # In --serve mode eos=127 stops generation inclusively
+    def trim_eos(seq):
+        return seq[:seq.index(127) + 1] if 127 in seq else seq
+
+    w1, w2 = trim_eos(expected1), trim_eos(expected2)
+    ok = (r1 == w1 and r2 == w2)
+    status = "PASS" if ok else "FAIL"
+    print(f"[{status}] serve_reset_graph_reuse: run1 {sum(a==b for a,b in zip(r1, w1))}/{len(w1)}, "
+          f"run2 {sum(a==b for a,b in zip(r2, w2))}/{len(w2)}")
+    if not ok:
+        print("  got:", [r1, r2])
+        print("  want:", [w1, w2])
+    return ok
+
+
+# Engine settings to compare with the FP32 host reference. Every setting must reproduce the
+# reference tokens. Only the FP32 kernels have a logit bound: the tensor-core kernels round
+# activations to FP16, which can flip a near-tie in expert routing.
+CONFIGS = [
+    ("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
+    ("tensor cores", {}, None),
+    ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
+]
+
+CASES = [
+    # name, split GGUF, prompt, generated tokens
+    ("short dense", False, [1, 5, 17, 42, 99, 3], 12),
+    ("single token", False, [7], 8),
+    ("dense to sparse attention while decoding", False, [(i * 5 + 1) % 120 for i in range(12)], 20),
+    ("sparse attention in the prompt", False, [(i * 7 + 3) % 120 for i in range(40)], 16),
+    ("prompt of 160 tokens", False, [(i * 11 + 5) % 120 for i in range(160)], 16),
+    ("split GGUF", True, [(i * 7 + 3) % 120 for i in range(40)], 16),
+]
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("usage: qwen4_gpu_parity.py path/to/tintero")
+    engine = Path(sys.argv[1])
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        single, split1 = build_mini_qwen4(tmp)
+        all_ok = True
+        expected = {}
+        for name, split, prompt, gen in CASES:
+            model = split1 if split else single
+            cpu_ids, cpu_logits, _, _ = run_engine(engine, model, prompt, gen, "cpu", tmp / "cpu.bin")
+            expected[name] = (prompt, cpu_ids)
+            for label, settings, tolerance in CONFIGS:
+                for mode in ("gpu", "gpu_nograph"):
+                    ids, logits, _, err = run_engine(engine, model, prompt, gen, mode, tmp / "gpu.bin", settings)
+                    worst = float(np.abs(cpu_logits - logits).max())
+                    ok = ids == cpu_ids and (tolerance is None or worst < tolerance)
+                    graph = "" if mode == "gpu" else ", no graph"
+                    print(f"[{'PASS' if ok else 'FAIL'}] {name} ({label}{graph}): "
+                          f"{sum(a == b for a, b in zip(cpu_ids, ids))}/{gen} tokens, max logit difference {worst:.2e}")
+                    if not ok:
+                        print("  reference:", cpu_ids)
+                        print("  engine:   ", ids)
+                        print("  stderr:", err.strip())
+                        all_ok = False
+
+        p1, e1 = expected["dense to sparse attention while decoding"]
+        p2, e2 = expected["sparse attention in the prompt"]
+        if not test_serve_reset(engine, split1, p1, p2, e1, e2):
+            all_ok = False
+        sys.exit(0 if all_ok else 1)
+
+
+if __name__ == "__main__":
+    main()

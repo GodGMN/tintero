@@ -5,7 +5,7 @@
     "--model",
     "models/Qwen4-35B-A3B-Q4_K_M.gguf",
     "--max-context",
-    "2048"
+    "8192"
   ],
   "tokenizer_from_model": true,
   "model_name": "qwen4",
