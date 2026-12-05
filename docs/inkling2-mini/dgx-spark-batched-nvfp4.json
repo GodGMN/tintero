@@ -17,5 +17,7 @@
     "IK2_BLACKWELL_NVFP4": "1"
   },
   "tokenizer": "ik2/tokenizer",
+  "reasoning_effort": "high",
+  "sampling": {"temperature": 1.0, "top_p": 1.0},
   "model_name": "inkling-2-mini"
 }

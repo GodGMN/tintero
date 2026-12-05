@@ -39,6 +39,7 @@
     "IK2_Q8_TILE": "1"
   },
   "tokenizer": "ik2/tokenizer",
-  "reasoning_effort": "medium",
+  "reasoning_effort": "high",
+  "sampling": {"temperature": 1.0, "top_p": 1.0},
   "model_name": "inkling-2-mini"
 }

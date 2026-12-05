@@ -1,6 +1,6 @@
 # Inkling-2-Mini presets
 
-Choose a JSON file from `docs/inkling2-mini/`.
+Choose a JSON file from `docs/inkling2-mini/`. Each hardware preset uses Inkling's default `high` reasoning effort (0.9) and samples at temperature 1.0. Tintero keeps `top_p` at 1.0. To use greedy decoding, send `"temperature": 0` in the request. You can also override `reasoning_effort` per request. [Inkling thinking effort](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/thinking-effort/) · [Published generation settings](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/generation_config.json)
 
 | GPU | Workload | Preset | GGUF | KV cache | Context budget |
 | --- | --- | --- | --- | --- | ---: |
