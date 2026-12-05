@@ -156,7 +156,10 @@ struct Session {
             // The MTP head proposes the token after `id`. The model reads both, and the
             // proposal stands when it is what the model would have picked.
             const int pair[2] = {id, gpu_model->draft(id)};
-            const bool usable = pair[1] >= 0 && pair[1] < vocab;
+            // A second token needs room in the context and in the reply.
+            const size_t read = req.prompt.size() + out.size() - 1;
+            const bool usable = pair[1] >= 0 && pair[1] < vocab && read + 2 <= static_cast<size_t>(context) &&
+                                static_cast<int>(out.size()) + 1 < limit;
             const Vec rows = gpu_model->verify(pair, usable ? 2 : 1);
             const int next = pick(rows.data());
             if (!usable || next != pair[1]) {
