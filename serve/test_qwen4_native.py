@@ -72,7 +72,7 @@ class NativeQwen4(unittest.TestCase):
                 with self.assertRaises(EngineLaunched):
                     server.main(["--engine", "tintero", "--config", str(PRESET), "--model", str(model), "--port", "0"])
             self.assertEqual(launch.call_args.args,
-                             ("build/tintero", ["--model", str(model), "--max-context", "2048"]))
+                             ("build/tintero", ["--model", str(model), "--max-context", "8192"]))
 
     def test_qwen4_high_effort_in_its_own_template(self):
         template = server.ChatTemplate(source="{{ reasoning_effort }}", tokenizer_pre="qwen4")
