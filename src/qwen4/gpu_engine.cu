@@ -1094,19 +1094,33 @@ __global__ void embed_broadcast_kernel(const uint8_t* __restrict__ table, size_t
 // Hyper-Connection Mixer & Residual Combine kernels
 // ---------------------------------------------------------------------------
 
-__global__ void hc_rmsnorm_kernel(const float* __restrict__ residual, const float* __restrict__ gamma,
-                                  float* __restrict__ normalized, int width, int streams, float eps) {
+// With block_out, first adds the output of the block before this mixer to the residual:
+// residual[stream] += scatter[stream] * block_out. A decode step runs about a thousand small
+// kernels, each costing a few microseconds whatever it does, so the mixers fold steps together.
+__global__ void hc_rmsnorm_kernel(float* __restrict__ residual, const float* __restrict__ gamma,
+                                  float* __restrict__ normalized, int width, int streams, float eps,
+                                  const float* __restrict__ block_out, const float* __restrict__ scatter) {
     const int m = blockIdx.y;
     const int st = blockIdx.x;
     const size_t base = (size_t(m) * streams + st) * width;
-    const float* x = residual + base;
+    float* x = residual + base;
     const float* g = gamma + size_t(st) * width;
     float* y = normalized + base;
 
     float sq = 0.0f;
-    for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        float v = x[i];
-        sq = fmaf(v, v, sq);
+    if (block_out) {
+        const float weight = scatter[m * streams + st];
+        const float* out = block_out + size_t(m) * width;
+        for (int i = threadIdx.x; i < width; i += blockDim.x) {
+            const float v = fmaf(weight, out[i], x[i]);
+            x[i] = v;
+            sq = fmaf(v, v, sq);
+        }
+    } else {
+        for (int i = threadIdx.x; i < width; i += blockDim.x) {
+            float v = x[i];
+            sq = fmaf(v, v, sq);
+        }
     }
     sq = warp_reduce_sum(sq);
     __shared__ float smem[8];
@@ -1176,6 +1190,79 @@ __global__ void hc_combine_kernel(float* __restrict__ residual, const float* __r
     const int st = rem / width;
     const int i = rem % width;
     residual[idx] += scatter[m * streams + st] * block_out[m * width + i];
+}
+
+// The mixer's low-rank projection of up to NT tokens with its activations applied:
+// rows below `rank` feed the gate projection, the rest weigh the block output per stream.
+template <Quant Q, int NT>
+__global__ void hc_down_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const float* __restrict__ x,
+                               float* __restrict__ low, float* __restrict__ scatter,
+                               int K, int M, int rank, int streams) {
+    const int row = blockIdx.x;
+    const float* xs[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) xs[t] = x + size_t(min(t, M - 1)) * K;
+    float partial[NT];
+    dot_quant_rows<Q, NT>(w + size_t(row) * row_bytes, xs, K, threadIdx.x, threadIdx.y, blockDim.y, partial);
+    __shared__ float sm[8][NT];
+    if (threadIdx.x == 0) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) sm[threadIdx.y][t] = partial[t];
+    }
+    __syncthreads();
+    if (threadIdx.y == 0 && threadIdx.x < M) {
+        const int m = threadIdx.x;
+        float v = 0.0f;
+        for (int i = 0; i < blockDim.y; ++i) v += sm[i][m];
+        const float mean = 1.0f / float(streams);
+        if (row < rank) {
+            v *= mean;
+            low[m * rank + row] = v * d_sigmoid(v);
+        } else {
+            scatter[m * streams + (row - rank)] = 2.0f * d_sigmoid(v * mean);
+        }
+    }
+}
+
+// The mixer's gate projection and the gated mean over streams: one warp per hidden channel.
+template <Quant Q, int NT>
+__global__ void hc_up_reduce_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const float* __restrict__ low,
+                                    const float* __restrict__ normalized, float* __restrict__ hidden,
+                                    int K, int width, int streams, int M) {
+    const int i = blockIdx.x * blockDim.y + threadIdx.y;
+    if (i >= width) return;
+    const float* xs[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) xs[t] = low + size_t(min(t, M - 1)) * K;
+    float sum[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) sum[t] = 0.0f;
+    for (int st = 0; st < streams; ++st) {
+        float gate[NT];
+        dot_quant_rows<Q, NT>(w + (size_t(st) * width + i) * row_bytes, xs, K, threadIdx.x, 0, 1, gate);
+        if (threadIdx.x == 0) {
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t < M) sum[t] = fmaf(normalized[(size_t(t) * streams + st) * width + i], d_sigmoid(gate[t]), sum[t]);
+            }
+        }
+    }
+    if (threadIdx.x == 0) {
+        const float mean = 1.0f / float(streams);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < M) hidden[size_t(t) * width + i] = sum[t] * mean;
+        }
+    }
+}
+
+// Calls f with the smallest supported token count that holds M, as a compile-time constant.
+template <typename F>
+void with_token_count(int M, F&& f) {
+    if (M <= 1) f(std::integral_constant<int, 1>{});
+    else if (M == 2) f(std::integral_constant<int, 2>{});
+    else if (M == 3) f(std::integral_constant<int, 3>{});
+    else f(std::integral_constant<int, 4>{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1547,6 +1634,7 @@ __global__ void recurrent_deltanet_chunk_kernel(const float* __restrict__ qkv_ba
                                                 int dim, int key_heads, int value_heads, int M,
                                                 float* __restrict__ after_first = nullptr) {
     // after_first receives the state as the first token left it, to undo the tokens after it.
+    // Each state row walks the tokens in order. Blocks along y share the rows of a head.
     const int head = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -1573,7 +1661,7 @@ __global__ void recurrent_deltanet_chunk_kernel(const float* __restrict__ qkv_ba
     __syncthreads();
 
     if (dim == 128) {
-        for (int j = warp; j < 128; j += nwarps) {
+        for (int j = blockIdx.y * nwarps + warp; j < 128; j += gridDim.y * nwarps) {
             float4* row_ptr = reinterpret_cast<float4*>(state_mem + head_state_off + size_t(j) * 128);
             float4 rv = row_ptr[lane];
             for (int m = 0; m < M; ++m) {
@@ -1602,7 +1690,7 @@ __global__ void recurrent_deltanet_chunk_kernel(const float* __restrict__ qkv_ba
             row_ptr[lane] = rv;
         }
     } else {
-        for (int j = warp; j < dim; j += nwarps) {
+        for (int j = blockIdx.y * nwarps + warp; j < dim; j += gridDim.y * nwarps) {
             float* row = state_mem + head_state_off + size_t(j) * dim;
             for (int m = 0; m < M; ++m) {
                 const float* qkv_m = qkv_base + size_t(m) * qkv_stride;
@@ -2212,45 +2300,40 @@ __global__ void gqa_attention_dense_chunk_kernel(const float* __restrict__ qg,
 
 __global__ void moe_route_topk_batch_kernel(const float* __restrict__ logits, int n_experts, int k_used,
                                             int* __restrict__ out_ids, float* __restrict__ out_weights) {
-    // Grid: M blocks (1 block per token), 256 threads
+    // One block of 256 threads per token. Each thread ranks one expert: the experts with a
+    // larger logit, or an equal logit and a lower index, come before it.
     const int m = blockIdx.x;
     const float* row_logits = logits + size_t(m) * n_experts;
     int* dst_ids = out_ids + size_t(m) * k_used;
     float* dst_w = out_weights + size_t(m) * k_used;
 
     __shared__ float s_val[256];
+    __shared__ float s_top[kMaxTopExperts];
     const int tid = threadIdx.x;
-    if (tid < n_experts) s_val[tid] = row_logits[tid];
-    else if (tid < 256) s_val[tid] = -1e30f;
+    if (tid < 256) s_val[tid] = tid < n_experts ? row_logits[tid] : -INFINITY;
     __syncthreads();
-
-    if (tid == 0) {
-        int ids[kMaxTopExperts];
-        float vals[kMaxTopExperts];
-        for (int slot = 0; slot < k_used; ++slot) {
-            int best_idx = -1;
-            float best_val = -1e30f;
-            for (int e = 0; e < n_experts; ++e) {
-                float v = s_val[e];
-                if (best_idx < 0 || v > best_val) {
-                    best_val = v;
-                    best_idx = e;
-                }
-            }
-            ids[slot] = best_idx;
-            vals[slot] = best_val;
-            s_val[best_idx] = -1e30f;
+    if (tid < n_experts) {
+        const float mine = s_val[tid];
+        int rank = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            const float other = s_val[e];
+            rank += other > mine || (other == mine && e < tid);
         }
-        const float max_l = vals[0];
+        if (rank < k_used) {
+            dst_ids[rank] = tid;
+            s_top[rank] = mine;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float max_l = s_top[0];
+        float vals[kMaxTopExperts];
         float sum = 0.0f;
         for (int slot = 0; slot < k_used; ++slot) {
-            vals[slot] = expf(vals[slot] - max_l);
+            vals[slot] = expf(s_top[slot] - max_l);
             sum += vals[slot];
         }
-        for (int slot = 0; slot < k_used; ++slot) {
-            dst_ids[slot] = ids[slot];
-            dst_w[slot] = vals[slot] / sum;
-        }
+        for (int slot = 0; slot < k_used; ++slot) dst_w[slot] = vals[slot] / sum;
     }
 }
 
@@ -3069,8 +3152,8 @@ struct GpuModel::Impl {
     enum Stage { kPle, kMixer, kRecurrent, kAttention, kCombine, kMoe, kExpertUpload, kHead, kDraft, kStages };
     bool profile = env_flag("TINTERO_QWEN4_PROFILE");
     int prefill_chunk = kDefaultPrefillChunk;
-    // Tensor cores serve the experts and attention of a prefill chunk and the attention of a decode
-    // step, with activations rounded to FP16. TINTERO_QWEN4_FP32=1 keeps the FP32 kernels.
+    // Tensor cores serve a prefill chunk and the attention of a decode step, with activations
+    // rounded to FP16 or TF32. TINTERO_QWEN4_FP32=1 keeps the FP32 kernels.
     bool tensor_cores = !env_flag("TINTERO_QWEN4_FP32");
     double stage_ms[2][kStages] = {};
     long profiled_tokens[2] = {};
@@ -3107,6 +3190,9 @@ struct GpuModel::Impl {
         check_cuda(cudaStreamCreate(&stream), "create stream");
         check_cublas(cublasCreate(&cublas), "create cublas");
         check_cublas(cublasSetStream(cublas, stream), "set cublas stream");
+        // The dense products of a prompt chunk go through cuBLAS. TF32 rounds their inputs to
+        // ten mantissa bits and runs them on tensor cores.
+        if (tensor_cores) check_cublas(cublasSetMathMode(cublas, CUBLAS_TF32_TENSOR_OP_MATH), "set cublas math mode");
 
         width = static_cast<int>(w.integer("qwen4exp.embedding_length"));
         streams = static_cast<int>(w.integer("qwen4exp.hyper_connection.count"));
@@ -3460,10 +3546,36 @@ struct GpuModel::Impl {
         }
     }
 
+    // run_combine leaves the residual update to the next mixer, which reads the residual anyway.
+    bool combine_pending = false;
+
     void run_mixer_read(const GpuMixer& mx, int M) {
         hc_rmsnorm_kernel<<<dim3(streams, M), 256, 0, stream>>>(
-            d_residual.as<float>(), mx.d_gamma, d_norm.as<float>(), width, streams, eps);
+            d_residual.as<float>(), mx.d_gamma, d_norm.as<float>(), width, streams, eps,
+            combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>());
+        combine_pending = false;
         const int down_rows = mx.down.rows;
+        if (M <= kSmallBatch && mx.down.on_gpu && mx.up.on_gpu && (mx.merged || !mx.has_inject || down_rows == rank)) {
+            dispatch_quant(mx.down.type, [&](auto tag) {
+                with_token_count(M, [&](auto nt) {
+                    hc_down_kernel<decltype(tag)::value, decltype(nt)::value><<<down_rows, dim3(32, 8), 0, stream>>>(
+                        mx.down.data, mx.down.row_bytes, d_norm.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
+                        mx.down.width, M, rank, streams);
+                });
+            });
+            if (mx.has_inject && !mx.merged) {
+                launch_linear(cublas, mx.inject, d_norm.as<float>(), d_scatter.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
+                hc_scatter_act_kernel<<<(M * streams + 255) / 256, 256, 0, stream>>>(d_scatter.as<float>(), streams, M);
+            }
+            dispatch_quant(mx.up.type, [&](auto tag) {
+                with_token_count(M, [&](auto nt) {
+                    hc_up_reduce_kernel<decltype(tag)::value, decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
+                        mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(),
+                        mx.up.width, width, streams, M);
+                });
+            });
+            return;
+        }
         launch_linear(cublas, mx.down, d_norm.as<float>(), d_down_out.as<float>(), M, d_dequant_ws, d_dense_stage, stream);
         const int n_tot = M * down_rows;
         hc_low_act_kernel<<<(n_tot + 255) / 256, 256, 0, stream>>>(
@@ -3479,7 +3591,12 @@ struct GpuModel::Impl {
             d_norm.as<float>(), d_gate.as<float>(), d_hidden.as<float>(), width, streams, M);
     }
 
-    void run_combine(int M) {
+    void run_combine(int) { combine_pending = true; }
+
+    // Apply a pending residual update now, for a reader other than a mixer.
+    void flush_combine(int M) {
+        if (!combine_pending) return;
+        combine_pending = false;
         const int tot = M * streams * width;
         hc_combine_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
             d_residual.as<float>(), d_block_out.as<float>(), d_scatter.as<float>(), width, streams, M);
@@ -3575,7 +3692,7 @@ struct GpuModel::Impl {
                 qkv_base, qkv_stride, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, start_pos_host, M);
             recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, M), 32, 0, stream>>>(
                 qkv_base, qkv_stride, ssm_dim, ssm_key_heads, eps);
-            recurrent_deltanet_chunk_kernel<<<ssm_val_heads, 256, 0, stream>>>(
+            recurrent_deltanet_chunk_kernel<<<dim3(ssm_val_heads, (ssm_dim + 7) / 8), 256, 0, stream>>>(
                 qkv_base, qkv_stride, b_base, b_stride, a_base, a_stride,
                 L.d_ssm_dt, L.d_ssm_a, L.d_ssm_state.as<float>(), d_ssm_in.as<float>(),
                 ssm_dim, ssm_key_heads, ssm_val_heads, M,
@@ -4061,7 +4178,10 @@ struct GpuModel::Impl {
         });
         for (int i = 0; i < n_layers; ++i) {
             GpuLayer& L = layers[i];
-            if (L.has_ple) run_ple(L, 1);
+            if (L.has_ple) {
+                flush_combine(1);
+                run_ple(L, 1);
+            }
             run_mixer_read(L.attn_mixer, 1);
             if (L.is_recurrent) run_recurrent(L, 1, 0);
             else run_attention(L, 1, 0, true);
@@ -4137,7 +4257,11 @@ struct GpuModel::Impl {
         }
         for (int i = 0; i < n_layers; ++i) {
             GpuLayer& L = layers[i];
-            if (L.has_ple) { run_ple(L, M); tick(kPle, M); }
+            if (L.has_ple) {
+                flush_combine(M);
+                run_ple(L, M);
+                tick(kPle, M);
+            }
 
             run_mixer_read(L.attn_mixer, M);
             tick(kMixer, M);
@@ -4154,6 +4278,7 @@ struct GpuModel::Impl {
             tick(kCombine, M);
         }
 
+        flush_combine(M);
         pos += M;
         d_pos_dirty = true;
         const int ch = streams * width;
@@ -4226,6 +4351,7 @@ struct GpuModel::Impl {
         run_mixer_read(L.ffn_mixer, M);
         run_moe(L, M);
         run_combine(M);
+        flush_combine(M);
         verifying = was_verifying;
         if (!want_draft) return -1;
 
