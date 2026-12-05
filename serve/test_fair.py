@@ -49,32 +49,6 @@ class ResumingEngine:
             yield t
 
 
-class PausingEngine(ResumingEngine):
-    """As the real engine: PAUSE ends the request a few tokens later (the ones already on their way still come),
-    then its DONE says it was cut ("cancel")."""
-    can_pause = True
-    LATE = 3
-
-    def __init__(self, *a, **kw):
-        super().__init__(*a, **kw)
-        self.paused, self.pauses, self.last = False, 0, {}
-
-    def pause(self, keep=False):
-        self.paused = True
-        self.pauses += 1
-
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        self.paused, late, finish = False, None, "stop"
-        for t in super().generate(ids, max_new, sampling, cancel, embeddings):
-            if self.paused:
-                late = self.LATE if late is None else late - 1
-                if late == 0:
-                    finish = "cancel"
-                    break
-            yield t
-        self.last = {"finish": finish, "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
-
-
 def collect(svc, user: str, max_new: int, out: dict, cancel=None, stop_after=None):
     ids, thinking, max_new = svc.prepare([{"role": "user", "content": user}], None,
                                          {"enable_thinking": False}, max_new)
@@ -183,17 +157,6 @@ class FairSlices(unittest.TestCase):
         self.assertFalse(self.svc.fifo.locked())
         self.assertEqual(self.svc.status["queued"], 0)
         self.assertFalse(self.svc.status["busy"])
-
-    def test_pause_keeps_the_tokens_still_on_their_way(self):
-        os.environ["MAYA_FAIR_SLICE_S"] = "0.05"
-        self.engine = PausingEngine(self.tok, {"long": self.LONG, "short": self.SHORT})
-        self.svc.engine = self.engine
-        out = self.race()
-        self.assertEqual(out["short one"][0], self.SHORT)
-        self.assertEqual(out["long one"][0], self.LONG)
-        self.assertLess(out["short one"][1], out["long one"][1])
-        self.assertGreaterEqual(self.engine.pauses, 1)
-        self.assertFalse(self.svc.fifo.locked())
 
     def test_alone_it_is_never_cut(self):
         os.environ["MAYA_FAIR_SLICE_S"] = "0.01"

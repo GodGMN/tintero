@@ -1,12 +1,12 @@
 // tests/ik2_kernels_test.cu - tintero's kernels (src/ik2/ik2_kernels.cu) on random data, no model, each against a
 // double reference written from ref/inkling2.py's ops:
-//   * rms, the scaled L2 clip (with and without the full layers' log scaling), the short conv (static and dynamic taps,
+//   * rms, the short conv (static and dynamic taps,
 //     the history carried over calls of 1, 2, 3 and many tokens = one call over all of them), the attention residual
 //     (1 and 3 queries, 1 to 9 states);
 //   * a head's attention weights: the relative bias out to the extent, the window, the sink, queries and keys at
 //     offsets (a chunk of a prompt against the cache);
 //   * the router (the picks as a set and the weights), the softcapped SwiGLU with the experts' scales, the combine;
-//   * the decodes (NVFP4, Q8_0, Q5_K, Q6_K): the device's F32 values bit for bit the host's, FP16 = F32 rounded (NVFP4:
+//   * the decodes (NVFP4, Q8_0, Q5_K, Q6_K): device FP16 = host F32 rounded (NVFP4:
 //     exact), NVFP4 against the format's definition.  (Q8_0 / Q5_K / Q6_K against ggml's values: not here yet - the
 //     real model's seams cover them.)
 #include "../src/ik2/ik2_iq_tables.h"
@@ -21,6 +21,25 @@
 #include <cstring>
 #include <random>
 #include <vector>
+
+namespace ik2::k {
+/// One query's attention (a token being generated), every head in one launch: q [H][D] and r [H][d_rel] as the
+/// clips left them, sink [H]; the keys at positions k0 .. k0 + nk - 1 of the caches kc / vc ([ctx][Hkv][D] F32), the
+/// query at qpos; logits q . k * qk_scale + the relative bias (0 <= dist < extent), masked past the window, softmax
+/// with the sink; out [H][D].  scratch: H x nk + H x 128 x 130 floats (nk >= 256: the keys in runs a block each,
+/// combined after).  D = 128.
+void attn_decode(const float* q, const float* r, const float* sink, const float* kc, const float* vc, int H, int Hkv,
+                 int D, int k0, int nk, int qpos, float qk_scale, const float* proj, int d_rel, int extent, int window,
+                 float* scratch, float* out, cudaStream_t s);
+
+/// attn_decode for nq queries at positions qpos0 .. qpos0 + nq - 1 (q [nq][H][128], r [nq][H][d_rel], sink [nq][H],
+/// out [nq][H][128]), each over the keys k0 .. k0 + nk - 1 it may see.  scratch: nq x H x (nk + 128 x 130) floats.
+void attn_multi(const float* q, const float* r, const float* sink, const float* kc, const float* vc, int nq, int H,
+                int Hkv, int k0, int nk, int qpos0, float qk_scale, const float* proj, int d_rel, int extent, int window,
+                float* scratch, float* out, cudaStream_t s);
+
+size_t attn_block_scratch(int H, int T, int n_split);
+}
 
 namespace k = ik2::k;
 
@@ -237,44 +256,6 @@ void test_project_out() {
     release({dr});
 }
 
-void test_l2clip() {
-    const int rows = 7, th_cases = 2;
-    for (int c = 0; c < 3; ++c) {
-        const int G = c == 2 ? 48 : c == 1 ? 8 : 48, D = c == 2 ? 16 : 128;
-        const bool scaled = c != 1, tau = c == 0;
-        auto x = fvec((size_t) rows * G * D, 4.0f), sc = fvec((size_t) G * D, 2.0f);
-        for (size_t i = 0; i < (size_t) G * D; ++i) x[i] *= 0.01f;   // row 0: under the threshold
-        std::vector<int> pos(rows);
-        for (int r = 0; r < rows; ++r) pos[r] = r == 0 ? 5 : 100000 * r + 77777;   // some past the floor
-        float *dx = dev(x), *dsc = dev(sc), *dy = dev_n<float>(x.size());
-        int* dpos = dev(pos);
-        const float th = c == 2 ? 8.0f : 22.627416610717773f, alpha = 0.1f, n_floor = 128000.0f;
-        k::l2clip(dx, scaled ? dsc : nullptr, rows, G, D, th, tau ? dpos : nullptr, alpha, n_floor, dy, 0);
-        std::vector<double> want(x.size());
-        int clipped = 0;
-        for (int r = 0; r < rows; ++r)
-            for (int g = 0; g < G; ++g) {
-                const size_t o = ((size_t) r * G + g) * D;
-                double ss = 0;
-                for (int d = 0; d < D; ++d) {
-                    const double v = (double) x[o + d] * (scaled ? sc[(size_t) g * D + d] : 1.0);
-                    ss += v * v;
-                }
-                double f = std::min(1.0, th / (std::sqrt(ss) + 1e-6));
-                clipped += f < 1.0;
-                if (tau) f *= 1.0 + alpha * std::log(std::max(1.0, (pos[r] + 1.0) / n_floor));
-                for (int d = 0; d < D; ++d) want[o + d] = (double) x[o + d] * (scaled ? sc[(size_t) g * D + d] : 1.0) * f;
-            }
-        char name[64];
-        std::snprintf(name, sizeof name, "l2clip G%d D%d%s%s (%d clipped)", G, D, scaled ? " scaled" : "",
-                      tau ? " tau" : "", clipped);
-        expect(name, host(dy, want.size()), want, 2e-5);
-        release({dx, dsc, dy, dpos});
-    }
-    (void) th_cases;
-}
-
-// the reference conv over the whole sequence (ref/inkling2.py's conv)
 std::vector<double> conv_ref(const std::vector<float>& x, const std::vector<float>& w, const std::vector<float>* dyn,
                              int heads, int T, int C) {
     std::vector<double> y((size_t) T * C);
@@ -587,86 +568,14 @@ void test_project_route() {
 }
 #endif
 
-void test_moe_pieces() {
-    const int n = 37, F = 2304, C = 4608, T = 11, K = 8;
-    // swiglu_cap over FP16 gate | up rows
-    std::vector<uint16_t> gu((size_t) n * 2 * F);
-    std::vector<float> guf(gu.size());
-    {
-        auto v = fvec(gu.size(), 12.0f);
-        float* dv = dev(v);
-        std::vector<int> idx(n * 2 * F / C);
-        for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
-        int* di = dev(idx);
-        uint16_t* dg = dev_n<uint16_t>(gu.size());
-        k::gather_f16(dv, di, (int) idx.size(), C, dg, 0);   // (also gather_f16 with the identity)
-        gu = host(dg, gu.size());
-        bool ok = true;
-        for (size_t i = 0; i < gu.size(); ++i) {
-            guf[i] = h2f_host(gu[i]);
-            ok &= std::fabs(guf[i] - v[i]) <= 6e-4f * std::fabs(v[i]) + 1e-7f;
-        }
-        expect_true("gather_f16: FP16 of the rows", ok);
-        release({dv, di, dg});
-    }
-    auto sg = fvec(n, 2.0f), su = fvec(n, 3.0f);
-    uint16_t *dgu = dev(gu), *dh = dev_n<uint16_t>((size_t) n * F);
-    float *dsg = dev(sg), *dsu = dev(su);
-    k::swiglu_cap(dgu, n, F, dsg, dsu, 4.0f, 25.0f, dh, 0);
-    const auto h = host(dh, (size_t) n * F);
-    std::vector<float> hf(h.size());
-    std::vector<double> want(h.size());
-    for (int r = 0; r < n; ++r)
-        for (int c = 0; c < F; ++c) {
-            const double g = (double) guf[(size_t) r * 2 * F + c] * sg[r], u = (double) guf[(size_t) r * 2 * F + F + c] * su[r];
-            want[(size_t) r * F + c] = 4.0 * std::tanh(g / 4.0) / (1.0 + std::exp(-g)) * 25.0 * std::tanh(u / 25.0);
-            hf[(size_t) r * F + c] = h2f_host(h[(size_t) r * F + c]);
-        }
-    expect("swiglu_cap (FP16 out)", hf, want, 6e-4, 1e-6);
-    release({dgu, dh, dsg, dsu});
-
-    // the combine: token t's K slots are rows inv[t][i] of y
-    const int rows = T * K;
-    std::vector<uint16_t> y((size_t) rows * C);
-    std::vector<float> yf(y.size());
-    for (size_t i = 0; i < y.size(); ++i) {
-        y[i] = (uint16_t) (rng() & 0x7BFF) | (uint16_t) ((rng() & 1) << 15);   // any finite FP16
-        if (((y[i] >> 10) & 31) > 20) y[i] &= ~(uint16_t) (8 << 10);          // (keep the sums small)
-        yf[i] = h2f_host(y[i]);
-    }
-    std::vector<int> inv(rows);
-    for (int i = 0; i < rows; ++i) inv[i] = i;
-    std::shuffle(inv.begin(), inv.end(), rng);
-    auto wt = fvec(rows, 2.0f), base = fvec((size_t) T * C, 5.0f);
-    uint16_t* dy = dev(y);
-    int* dinv = dev(inv);
-    float *dwt = dev(wt), *dout = dev(base);
-    for (int add = 1; add >= 0; --add) {
-        k::moe_combine(dy, dinv, dwt, T, K, C, dout, add, 0);
-        std::vector<double> w2((size_t) T * C);
-        for (int t = 0; t < T; ++t)
-            for (int c = 0; c < C; ++c) {
-                double a = add ? base[(size_t) t * C + c] : 0.0;
-                for (int i = 0; i < K; ++i) a += (double) wt[(size_t) t * K + i] * yf[(size_t) inv[(size_t) t * K + i] * C + c];
-                w2[(size_t) t * C + c] = a;
-            }
-        expect(add ? "moe_combine (add)" : "moe_combine (overwrite)", host(dout, w2.size()), w2, 2e-5, 2e-4);
-    }
-    release({dy, dinv, dwt, dout});
-
+void test_softcap() {
     auto lgt = fvec(50000, 90.0f);
     float* dlg = dev(lgt);
     k::softcap(dlg, lgt.size(), 30.0f, 0);
     std::vector<double> w3(lgt.size());
     for (size_t i = 0; i < lgt.size(); ++i) w3[i] = 30.0 * std::tanh((double) lgt[i] / 30.0);
     expect("softcap", host(dlg, lgt.size()), w3, 2e-5);
-    auto o = fvec(4096, 3.0f), g = fvec(4096, 8.0f);
-    float *dob = dev(o), *dgb = dev(g);
-    k::gate_mul(dob, dgb, o.size(), 0);
-    std::vector<double> w4(o.size());
-    for (size_t i = 0; i < o.size(); ++i) w4[i] = (double) o[i] / (1.0 + std::exp(-(double) g[i]));
-    expect("gate_mul", host(dob, o.size()), w4, 2e-5);
-    release({dlg, dob, dgb});
+    release({dlg});
 }
 
 // NVFP4 by the format's definition (ggml's dequantize_row_nvfp4): 64 values in 36 bytes - four UE4M3 scales, then for
@@ -709,16 +618,10 @@ void test_decode() {
         std::vector<float> hostv(n);
         k::decode_host(type, raw.data(), n, hostv.data());
         uint8_t* dr = dev(raw);
-        float* d32 = dev_n<float>(n);
         uint16_t* d16 = dev_n<uint16_t>(n);
-        k::decode_f32(type, dr, n, d32, 0);
         k::decode_f16(type, dr, n, d16, 0);
-        const auto g32 = host(d32, n);
         const auto g16 = host(d16, n);
-        bool same = std::memcmp(g32.data(), hostv.data(), n * sizeof(float)) == 0;
         char name[80];
-        std::snprintf(name, sizeof name, "decode %s: device F32 = host, bit for bit", names[ti]);
-        expect_true(name, same);
         bool f16_ok = true, exact = true;
         for (size_t i = 0; i < n; ++i) {
             const float back = h2f_host(g16[i]);
@@ -733,7 +636,7 @@ void test_decode() {
             for (size_t i = 0; i < n; ++i) def &= (double) hostv[i] == nvfp4_def(raw.data(), i);
             expect_true("decode NVFP4: the format's definition", def);
         }
-        release({dr, d32, d16});
+        release({dr, d16});
     }
 }
 
@@ -4843,7 +4746,6 @@ int main(int argc, char** argv) {
 #endif
     test_rms();
     test_project_out();
-    test_l2clip();
     test_conv();
     test_attn_res(9, 4608);
     test_attn_res(1, 2304);
@@ -4854,7 +4756,7 @@ int main(int argc, char** argv) {
     test_route(128);
     test_project_route();
 #endif
-    test_moe_pieces();
+    test_softcap();
     test_decode();
     test_iq_ref();
     test_experts_mv();

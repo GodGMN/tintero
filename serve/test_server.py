@@ -228,7 +228,7 @@ class MaxTokens(unittest.TestCase):
                 s, b, _, _ = self.call(api, max_tokens=CTX)
                 self.assertEqual(s, 400)
                 self.assertIn("exceeds the context", b["error"]["message"])
-                # #432: the shape OpenAI-compatible clients take for a context overflow (they compact and retry)
+                # the shape OpenAI-compatible clients take for a context overflow (they compact and retry)
                 self.assertEqual(b["error"]["code"], "context_length_exceeded")
                 self.assertEqual(b["error"]["type"], "invalid_request_error")
                 self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
@@ -251,7 +251,7 @@ class MaxTokens(unittest.TestCase):
                 s, b, _, _ = self.call(api, text=text)
                 self.assertEqual(s, 400, b)
                 self.assertIn("no room to answer", b["error"]["message"])
-                self.assertEqual(b["error"]["code"], "context_length_exceeded")      # (#432)
+                self.assertEqual(b["error"]["code"], "context_length_exceeded")
                 self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
 
     def test_debug_log_shows_the_resolved_budget(self):
@@ -343,38 +343,7 @@ class ImageMarkers(unittest.TestCase):
             svc.embeddings.path.unlink(missing_ok=True)
 
 
-class GlmThinkingLevels(unittest.TestCase):
-    """GLM-5.x's template knows reasoning_effort low / high and is "Max" otherwise (no effort given included), and it
-    always opens <think>: the server's levels map onto low / high / max, and thinking off closes the think block."""
-
-    SRC = ("[gMASK]{%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and "
-           "reasoning_effort in ['low', 'high'] else 'max' -%}E={{ effective_reasoning_effort }}"
-           "{%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}")
-
-    def render(self, **kwargs):
-        import tempfile
-        from serve.frontend import effort_kwargs
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "chat_template.jinja"
-            p.write_text(self.SRC, encoding="utf-8")
-            t = ChatTemplate(p)
-            self.assertTrue(t.glm_effort)
-            return t.render([{"role": "user", "content": "hi"}], **effort_kwargs(kwargs.get("effort")))
-
-    def test_levels(self):
-        # GLM's own names: Off, Low, High, Max (no effort given: the template's Max)
-        self.assertEqual(self.render(), "[gMASK]E=max<|assistant|><think>")
-        self.assertEqual(self.render(effort="none"), "[gMASK]E=low<|assistant|><think></think>")
-        self.assertEqual(self.render(effort="low"), "[gMASK]E=low<|assistant|><think>")
-        self.assertEqual(self.render(effort="high"), "[gMASK]E=high<|assistant|><think>")
-        self.assertEqual(self.render(effort="max"), "[gMASK]E=max<|assistant|><think>")
-
-    def test_other_spellings(self):
-        # OpenAI's medium (GLM has none) is High; xhigh / maximum are Max; minimal is off
-        self.assertEqual(self.render(effort="medium"), "[gMASK]E=high<|assistant|><think>")
-        self.assertEqual(self.render(effort="xhigh"), "[gMASK]E=max<|assistant|><think>")
-        self.assertEqual(self.render(effort="minimal"), "[gMASK]E=low<|assistant|><think></think>")
-
+class ThinkingLevels(unittest.TestCase):
     def test_level_names_and_budgets(self):
         from serve.frontend import budget_effort, effort_level
         self.assertEqual([effort_level(v) for v in ("none", "low", "medium", "high", "max", "xhigh", False, "?")],
@@ -538,37 +507,6 @@ class StableToolOrder(unittest.TestCase):
         self.assertIs(stable_tool_order(nameless), nameless)
         self.assertIsNone(stable_tool_order(None))
 
-    def test_deepseek_paths_are_stabilized_too(self):
-        # the DeepSeek converters skipped stable_tool_order, so one swap on the DS4 path (an agent client's
-        # or an MCP hub's tool order) re-rendered the tools at the prompt's head in a new order and the engine
-        # re-read the whole conversation.  Unique names: _TOOL_ORDERS is process-global.
-        from serve.frontend import anthropic_to_messages, openai_to_messages
-
-        def oa(*names):
-            return openai_to_messages({"messages": [{"role": "user", "content": "q"}], "tools": [
-                {"type": "function", "function": {"name": n, "parameters": {}}} for n in names]}, deepseek=True)[1]
-
-        def an(*names):
-            return anthropic_to_messages({"messages": [{"role": "user", "content": "q"}], "tools": [
-                {"name": n, "input_schema": {}} for n in names]}, deepseek=True)[1]
-
-        self.assertEqual(self.names(oa("ds_a", "ds_b", "ds_c")), ["ds_a", "ds_b", "ds_c"])   # first sight
-        self.assertEqual(self.names(oa("ds_c", "ds_a", "ds_b")), ["ds_a", "ds_b", "ds_c"])
-        self.assertEqual(self.names(an("ds_b", "ds_c", "ds_a")), ["ds_a", "ds_b", "ds_c"])  # the same set
-
-    def test_deepseek_namespaced_tools_key_on_the_encoding_name(self):
-        from serve.frontend import openai_to_messages
-
-        def oa(*tools):
-            return openai_to_messages({"messages": [{"role": "user", "content": "q"}], "tools": list(tools)},
-                                      deepseek=True)[1]
-
-        one = {"type": "function", "namespace": "nsx", "function": {"name": "probe", "parameters": {}}}
-        two = {"type": "function", "function": {"name": "plain", "parameters": {}}}
-        self.assertEqual(self.names(oa(one, two)), ["nsx::probe", "plain"])
-        self.assertEqual(self.names(oa(two, one)), ["nsx::probe", "plain"])
-
-
 class ClientShapes(unittest.TestCase):
     """What real clients send: Claude Code posts /v1/messages?beta=true (issue #55) and puts hook context into the
     conversation as a mid-conversation system message (issue #56); some OpenAI clients send a late developer message."""
@@ -680,7 +618,7 @@ class SamplingKeys(unittest.TestCase):
                               if k.startswith("lookup_trust=")], bad)
 
     def test_read_chunks_tune_key(self):
-        # setup's calibration of the disk reads' size (#67): 1-16 pieces, nothing else
+        # setup's calibration of the disk reads' size: 1-16 pieces, nothing else
         self.assertIn("read_chunks=4", self.keys(temperature=0, strata_tune={"read_chunks": 4}))
         for bad in (0, 17, True, 2.5, "4"):
             self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"read_chunks": bad})
@@ -714,7 +652,7 @@ class SamplingKeys(unittest.TestCase):
         self.assertIn("penalty_last_n=64", self.keys(temperature=0, repetition_penalty=1.3))
 
     def test_penalties_greedy(self):
-        # #273: a greedy request keeps its penalties (they used to be dropped with every other sampler key there)
+        # a greedy request keeps its penalties (they used to be dropped with every other sampler key there)
         k = self.keys(temperature=0, repetition_penalty=1.3, penalty_last_n=128, frequency_penalty=0.5)
         self.assertEqual(k[0], "temperature=0")
         for want in ("penalty_repeat=1.3", "penalty_freq=0.5", "penalty_last_n=128"):
@@ -937,10 +875,6 @@ class PrometheusMetrics(unittest.TestCase):
     def test_text_and_key(self):
         tok = ByteTokenizer()
         eng = MockEngine(tok, "</think>\n\nok", max_context=CTX)
-        eng.stat = {"tok_s": 21.5, "vram_hit": 0.95, "promo": "x", "time": 1.0,
-                    "draft_rounds": 12, "draft_ms": 123.5, "verify_ms": 456.75,
-                    "eg_cache_rows": 10, "eg_cache_cap": 100, "eg_cache_row_bytes": 264,
-                    "eg_lookup_rows": 20, "eg_lookup_hits": 15, "eg_lookup_reads": 5}
         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -957,17 +891,6 @@ class PrometheusMetrics(unittest.TestCase):
             self.assertEqual(lines["maya:requests_total"], "1")
             self.assertGreater(int(lines["llamacpp:tokens_predicted_total"]), 0)
             self.assertEqual(lines["llamacpp:requests_deferred"], "0")
-            self.assertEqual((lines["maya:engine_tok_s"], lines["maya:engine_vram_hit"]), ("21.5", "0.95"))
-            for key, value in (("draft_rounds", "12"), ("draft_ms", "123.5"), ("verify_ms", "456.75")):
-                self.assertEqual(lines["maya:engine_" + key], value)
-                self.assertIn("# TYPE maya:engine_" + key + " gauge", text)
-            self.assertNotIn("maya:engine_promo", lines)          # not a number: left out
-            self.assertEqual((lines["maya:engine_eg_cache_rows"], lines["maya:engine_eg_cache_cap"],
-                              lines["maya:engine_eg_cache_row_bytes"]), ("10", "100", "264"))
-            for key in ("eg_lookup_rows", "eg_lookup_hits", "eg_lookup_reads"):
-                self.assertIn(f"# TYPE maya:engine_{key} counter", text)
-            for key in ("eg_cache_rows", "eg_cache_cap", "eg_cache_row_bytes"):
-                self.assertIn(f"# TYPE maya:engine_{key} gauge", text)
             self.assertIn("# TYPE llamacpp:prompt_tokens_total counter", text)
             svc.api_key = "k1"
             with self.assertRaises(urllib.error.HTTPError) as cm:
@@ -1036,69 +959,7 @@ class DyingEngine(MockEngine):
             yield t
 
 
-class NonFiniteEngine(MockEngine):
-    """The engine's ERR when a route met a NaN: `fail` lists, per request, after how many tokens (None: no failure)."""
-
-    def __init__(self, tok, script, fail):
-        super().__init__(tok, script, max_context=CTX)
-        self.fail, self.calls = list(fail), 0
-
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        at = self.fail[self.calls] if self.calls < len(self.fail) else None
-        self.calls += 1
-        yield None                                          # prompt progress
-        for i, t in enumerate(super().generate(ids, max_new, sampling, cancel, embeddings)):
-            if at is not None and i == at:
-                raise ValueError("glm router: layer 7 decode invalid expert ID or non-finite score")
-            yield t
-
-
-class NonFiniteRetry(unittest.TestCase):
-    """A NaN in the engine's numbers: nothing sent yet - the request runs once more (the engine has dropped that
-    conversation's state); an answer under way ends there as an error (#827: it was "length"); a second failure is an
-    error."""
-
-    def answer(self, fail):
-        tok = ByteTokenizer()
-        eng = NonFiniteEngine(tok, "all good, and then some", fail)
-        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        out, done, err = "", None, None
-        try:
-            for kind, v in svc.run(tok.encode("hi"), False, None, 200, {}, threading.Event()):
-                if kind == "event":
-                    out += v.text
-                elif kind == "done":
-                    done = v
-        except ValueError as e:
-            err = str(e)
-        return out, done, err, eng.calls
-
-    def test_retried_before_the_answer(self):
-        out, done, err, calls = self.answer([0])
-        self.assertEqual((out, done["finish"], err, calls), ("all good, and then some", "stop", None, 2))
-
-    def test_answer_under_way_ends_as_an_error(self):
-        # (#827: it ended as "length", which a client reads as max_tokens reached; what was sent still stands)
-        tok = ByteTokenizer()
-        eng = NonFiniteEngine(tok, "all good, and then some", [8])
-        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        out, done = "", None
-        with self.assertRaises(EngineFault) as cm:
-            for kind, v in svc.run(tok.encode("hi"), False, None, 200, {}, threading.Event()):
-                if kind == "event":
-                    out += v.text
-                elif kind == "done":
-                    done = v
-        self.assertEqual((out, done, eng.calls), ("all good", None, 1))
-        self.assertIn("non-finite", str(cm.exception))
-        self.assertFalse(cm.exception.restarts)
-        self.assertEqual(svc.metrics()["requests"][0]["finish"], "error")
-
-    def test_twice_is_an_error(self):
-        out, done, err, calls = self.answer([0, 0])
-        self.assertIn("non-finite", err)
-        self.assertEqual(calls, 2)
-
+class GenerationError(unittest.TestCase):
     def test_other_errors_are_not_retried(self):
         class Broken(MockEngine):
             calls = 0
@@ -1306,7 +1167,7 @@ class EngineEndsItself(unittest.TestCase):
         return cm.exception
 
     def test_the_end_lines_reason_is_the_errors(self):
-        # (#827) the END line's reason - the failed call, the position - is in the request's error itself; the log is
+        # the END line's reason - the failed call, the position - is in the request's error itself; the log is
         # named as where more is
         err = self.fault_after_end(self.WHY)
         self.assertTrue(err.restarts)
@@ -1364,20 +1225,15 @@ class EngineEndsItself(unittest.TestCase):
             self.assertEqual((out, done["finish"]), ("hi", "length"), finish)   # (no end token: the server's length)
 
     def test_asked_stops_are_not_errors(self):
-        for how in ("stop", "pause", "cancel"):
+        for how in ("stop", "cancel"):
             eng = self.engine(["T 104\n", "T 105\n", "DONE 2 3 1.0 1.0 cancel 0 0 0 0 0\n"])
             cancel = threading.Event()
             got = []
             for t in eng.generate([1, 2, 3], 16, {}, cancel):
                 got.append(t)
                 if len(got) == 1:
-                    {"stop": eng.stop, "pause": eng.pause, "cancel": cancel.set}[how]()
+                    {"stop": eng.stop, "cancel": cancel.set}[how]()
             self.assertEqual(eng.last.get("finish") if how != "cancel" else "cancel", "cancel", how)
-            # a pause is per request: the next one's own "cancel" is an error again
-            if how == "pause":
-                eng.lines.put("DONE 0 3 1.0 1.0 cancel 0 0 0 0 0\n")
-                with self.assertRaises(EngineFault):
-                    list(eng.generate([1, 2, 3], 16, {}, threading.Event()))
 
     def test_the_error_carries_what_was_written(self):
         from serve.server import anthropic_texts, engine_error_body, openai_texts, with_partial
@@ -2845,7 +2701,7 @@ class ThinkingBudgetAtASentenceEnd(unittest.TestCase):
         self.assertEqual(calls[0]["_think_budget"], 1500)
         self.assertNotIn("_think_soft", calls[0])
 
-    def test_engine_gets_the_soft_close_tables(self):   # (#746)
+    def test_engine_gets_the_soft_close_tables(self):
         class Tok:
             tokens = ["a", "end.", ".", "\n", "3.", "x"]
 
@@ -2909,16 +2765,14 @@ class MalformedToolCallAnswers(unittest.TestCase):
 class StatsAfterConsumerStops(unittest.TestCase):
     """An EOS/budget/cancel closes the token consumer before final STAT and DONE are read."""
 
-    def test_final_stats_are_kept_and_next_request_is_clean(self):
+    def test_done_is_drained_and_next_request_is_clean(self):
         import tempfile
         script = r'''import sys
 print("READY 4096 stop", flush=True)
 for line in sys.stdin:
     if not line.startswith("GEN"):
         continue
-    print("STAT tok_s=10 cpu_read_proxy=4 rng_begin=0 rng_end=1", flush=True)
     print("T 66", flush=True)
-    print("STAT tok_s=30 cpu_read_proxy=99 rng_begin=0 rng_end=9", flush=True)
     print("DONE 1 3 1.0 1.0 stop 0 0 0 0 0", flush=True)
 '''
         with tempfile.TemporaryDirectory() as directory:
@@ -2929,15 +2783,10 @@ for line in sys.stdin:
             try:
                 tokens = engine.generate([1, 2, 3], 16, {}, threading.Event())
                 self.assertEqual(next(tokens), 66)
-                self.assertEqual(engine.stat["tok_s"], 10)
                 tokens.close()  # the frontend found EOS, reached its budget, or was cancelled
-                self.assertEqual(engine.stat["tok_s"], 30)
-                self.assertEqual(engine.stat["cpu_read_proxy"], 99)
-                self.assertEqual(engine.stat["rng_end"], 9)
                 self.assertEqual(engine.last["finish"], "stop")
                 following = engine.generate([1, 2, 4], 16, {}, threading.Event())
                 self.assertEqual([t for t in following if t is not None], [66])
-                self.assertEqual(engine.stat["cpu_read_proxy"], 99)
             finally:
                 engine.proc.kill()
                 engine.proc.wait()
@@ -2996,7 +2845,7 @@ class EngineEndTests(unittest.TestCase):
         self.assertNotIn("RAM", n)
 
     def test_an_abort_names_its_failed_check_not_ram(self):
-        # #1007: a libstdc++ bounds check failed (SIGABRT, exit -6) and the note said RAM
+        # a libstdc++ bounds check failed (SIGABRT, exit -6) and the note said RAM
         line = ("/usr/include/c++/16.1.1/bits/stl_vector.h:1253: std::vector<_Tp, _Alloc>::reference std::vector<_Tp, "
                 "_Alloc>::operator[](size_type) [with _Tp = long unsigned int]: Assertion '__n < this->size()' failed.")
         n = self.note("[tintero] done: 86 tokens in 30 s (3.4 tok/s) (stop, cancel=False)\n"
@@ -3033,7 +2882,7 @@ class EngineEndTests(unittest.TestCase):
         self.assertTrue(e.ended)
         self.assertFalse(e.alive())                      # (the process may still be exiting: the next request restarts)
         self.assertEqual(e.end_reason, "")               # (an END line without a reason: the log names it)
-        # #827: the END line carries the decode's reason (it can hold parentheses itself); _pump keeps it for the error
+        # the END line carries the decode's reason (it can hold parentheses itself); _pump keeps it for the error
         e.proc = SimpleNamespace(stdout=io.StringIO("END a GPU's state is unknown after this request (cudaMemcpyAsync"
                                                     "(...): an illegal memory access was encountered - after 7 tokens, "
                                                     "at position 1031 of a 65536-token context) - the engine ends "

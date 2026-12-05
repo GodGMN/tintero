@@ -339,11 +339,6 @@ void layer_mlp(Drafter* d, DLayer& l, float* out) {
 
 }  // namespace
 
-const std::vector<int>& tap_layers() {
-    static const std::vector<int> v = {5, 11, 17, 23, 29, 35, 41};
-    return v;
-}
-
 Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cudaStream_t s, int slots) {
     const StFile f = st_open(path);
     const bool dflash2 = f.t.count("candidate_selector.hidden_projection.weight") != 0;
@@ -716,6 +711,12 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     static const bool bf16_mv = !getenv("IK2_DRAFT_BF16_MV") || atoi(getenv("IK2_DRAFT_BF16_MV"));
     graph_ok = graph_ok && bf16_mv && C % 128 == 0 && d->F % 128 == 0 && (2 * d->R + 2 * C) % 128 == 0;
 #endif
+    auto collect = [&] {
+        cu(cudaStreamSynchronize(d->s), "propose");
+        if (mass) std::copy_n(d->flash->host_mass, proposals, mass);
+        if (conf && d->flash) std::copy_n(d->flash->host_conf, proposals, conf);
+        std::memcpy(out, d->h_out, proposals * sizeof(int));
+    };
     Drafter::PropGraph* capture = nullptr;
     int splits = 0;
     if (graph_ok) {
@@ -731,10 +732,7 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
         }
         if (G.exec) {
             cu(cudaGraphLaunch(G.exec, d->s), "pgraph launch");
-            cu(cudaStreamSynchronize(d->s), "propose");
-            if (mass) std::copy_n(d->flash->host_mass, proposals, mass);
-            if (conf && d->flash) std::copy_n(d->flash->host_conf, proposals, conf);
-            std::memcpy(out, d->h_out, proposals * sizeof(int));
+            collect();
             return;
         }
         capture = &G;
@@ -768,10 +766,7 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
         cu(cudaGraphInstantiate(&capture->exec, capture->graph, 0), "pgraph instantiate");
         cu(cudaGraphLaunch(capture->exec, d->s), "pgraph launch");
     }
-    cu(cudaStreamSynchronize(d->s), "propose");
-    if (mass) std::copy_n(d->flash->host_mass, proposals, mass);
-    if (conf && d->flash) std::copy_n(d->flash->host_conf, proposals, conf);
-    std::memcpy(out, d->h_out, proposals * sizeof(int));
+    collect();
 }
 
 void propose_batch(Drafter* d, int active, const int* slots, const int* positions, const float* embeddings,

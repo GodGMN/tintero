@@ -605,9 +605,9 @@ def echoes(messages: list[dict]) -> bool:
 
 # Above this many characters of conversation (roughly tokens x 3.5) the prompt is left whole: collapsing history
 # rewrites the prompt's prefix, and the engine's conversation cache (snapshot/checkpoints) then no longer matches, so
-# the whole conversation is read again (a 126K-token prompt: 16 chunks, ~2 minutes, #702).  The generation-side
+# the whole conversation is read again (a 126K-token prompt: 16 chunks, ~2 minutes).  The generation-side
 # protections (stops_short, keep_going, the repetition penalty) still apply to long conversations.
-# MAYA_LOOP_GUARD_COLLAPSE_MAX overrides it; 0 = no limit (the behaviour before #702).
+# MAYA_LOOP_GUARD_COLLAPSE_MAX overrides it; 0 = no limit.
 COLLAPSE_MAX_CHARS = 32000
 
 
@@ -642,7 +642,7 @@ def collapse(messages: list[dict]) -> Collapse | None:
     except ValueError:          # (a setting that is not a number: the default, not a failed request)
         limit = COLLAPSE_MAX_CHARS
     if limit and conv_chars(messages) > limit:
-        return None          # a long conversation keeps its prompt whole: the engine's cache stays valid (#702)
+        return None          # a long conversation keeps its prompt whole: the engine's cache stays valid
     out, seen, made, paras, rounds, i, last = [], set(), set(), 0, 0, 0, None
     while i < len(messages):
         m = messages[i]

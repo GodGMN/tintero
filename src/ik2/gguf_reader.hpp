@@ -245,7 +245,9 @@ struct MetaValue {
     MetaType elem = MetaType::U32; // arrays
     uint64_t count = 0;
     std::vector<MetaValue> items;
-    bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
+    bool is_num() const {
+        return type != MetaType::BOOL && type != MetaType::STRING && type != MetaType::ARRAY;
+    }
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
 
@@ -322,8 +324,6 @@ public:
     GgufFile& operator=(const GgufFile&) = delete;
 
     const std::vector<TensorInfo>& tensors() const { return tensors_; }
-    const std::map<std::string, MetaValue>& metadata() const { return meta_; }
-    uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
     uint64_t file_size() const { return size_; }
 
@@ -332,17 +332,11 @@ public:
             if (t.name == name) return &t;
         return nullptr;
     }
-    uint64_t count_type(const char* tn) const {
-        uint64_t n = 0;
-        for (const auto& t : tensors_)
-            if (std::strcmp(t.type_name(), tn) == 0) ++n;
-        return n;
-    }
     const MetaValue* get(const std::string& key) const {
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    // A metadata value with every item of its arrays (metadata() keeps a sample of each): the header walked again to
+    // A metadata value with every item of its arrays (the initial parse keeps a sample of each): the header walked again to
     // the key - for the few readers that want a whole array (the tokenizer's tokens).  false: no such key.
     bool get_full(const std::string& key, MetaValue& out) const {
         if (meta_.find(key) == meta_.end()) return false;
@@ -414,9 +408,9 @@ private:
         Cursor c(base_, size_);
         const uint32_t magic = c.read<uint32_t>();
         if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
-        version_ = c.read<uint32_t>();
-        if (version_ != 3)
-            throw std::runtime_error("GGUF v" + std::to_string(version_) + ", this reader handles v3");
+        const auto version = c.read<uint32_t>();
+        if (version != 3)
+            throw std::runtime_error("GGUF v" + std::to_string(version) + ", this reader handles v3");
         const uint64_t n_tensors = c.read<uint64_t>();
         const uint64_t n_kv = c.read<uint64_t>();
 
@@ -445,7 +439,6 @@ private:
         uint64_t align = 32;
         if (const MetaValue* a = get("general.alignment"))
             if (a->u) align = a->u;
-        alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
         // a metadata-only shard (unsloth's shard 1: the whole tokenizer, zero tensors) can end
         // inside the alignment padding - there is no data section to validate
@@ -455,8 +448,7 @@ private:
 
     std::string path_;
     const uint8_t* base_ = nullptr;
-    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
-    uint32_t version_ = 0;
+    uint64_t size_ = 0, data_start_ = 0;
 #ifdef _WIN32
     void* file_ = nullptr;
     void* map_ = nullptr;

@@ -900,24 +900,21 @@ class ToolBlock(unittest.TestCase):
         self.assertEqual((calls, len(eng.prompts), text), ([], 1, "Done."))
 
     def test_an_anthropic_tool_result_is_not_an_answer_to_the_user(self):
-        # #925's rule over Anthropic requests: a user turn of tool_result blocks (text beside them or not) is a tool
+        # Anthropic requests: a user turn of tool_result blocks (text beside them or not) is a tool
         # result - as tool messages then a user message, or (DeepSeek) one user message with content_blocks
         from serve.frontend import anthropic_to_messages
         call = {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "lookup", "input": {}}]}
         result = {"type": "tool_result", "tool_use_id": "t1", "content": "found it"}
         for turn in ([result], [result, {"type": "text", "text": "<reminder>keep going</reminder>"}]):
             req = {"messages": [{"role": "user", "content": "find it"}, call, {"role": "user", "content": turn}]}
-            for deepseek in (False, True):
-                with self.subTest(turn=len(turn), deepseek=deepseek):
-                    self.assertFalse(LG.answers_user(anthropic_to_messages(req, deepseek=deepseek)[0]))
+            self.assertFalse(LG.answers_user(anthropic_to_messages(req)[0]))
         req = {"messages": [{"role": "user", "content": "find it"}, call, {"role": "user", "content": [result]},
                             {"role": "assistant", "content": "Found it."}, {"role": "user", "content": "thanks"}]}
-        for deepseek in (False, True):
-            self.assertTrue(LG.answers_user(anthropic_to_messages(req, deepseek=deepseek)[0]))
+        self.assertTrue(LG.answers_user(anthropic_to_messages(req)[0]))
         self.assertFalse(LG.answers_user([]))
 
     def test_an_answer_to_the_user_ends_the_turn(self):
-        # #921: a chat of short acknowledgements, tools offered and none called - "Affirmative. Loud and clear." to
+        # a chat of short acknowledgements, tools offered and none called - "Affirmative. Loud and clear." to
         # "can you hear me" was kept going (every sentence of it said before), 3 times at most, and the continuation
         # was joined to it without a space ("clear.I am still here")
         from serve.frontend import openai_to_messages
@@ -987,7 +984,7 @@ class Collapse(unittest.TestCase):
         self.assertEqual(msgs[3]["reasoning_content"], self.STUCK)      # the request's own messages stay as sent
 
     def test_content_as_parts(self):
-        # #717: an assistant message's content may be a list of OpenAI parts; it must not break the collapse
+        # an assistant message's content may be a list of OpenAI parts; it must not break the collapse
         self.assertEqual(LG._text([{"type": "text", "text": "a"}, {"type": "image_url"}, "x", {"text": "b"}]), "a b")
         self.assertEqual(LG._text(None), "")
         msgs = self.turns(4, new=lambda i: f" Found: claim {i}." if i == 2 else "")
@@ -1029,7 +1026,7 @@ class Collapse(unittest.TestCase):
         msgs = self.turns(200)
         self.assertGreater(LG.conv_chars(msgs), LG.COLLAPSE_MAX_CHARS)
         self.assertIsNone(LG.collapse(msgs))
-        os.environ["MAYA_LOOP_GUARD_COLLAPSE_MAX"] = "1000000"          # (the behaviour before #702)
+        os.environ["MAYA_LOOP_GUARD_COLLAPSE_MAX"] = "1000000"
         try:
             self.assertIsNotNone(LG.collapse(msgs))
             os.environ["MAYA_LOOP_GUARD_COLLAPSE_MAX"] = "lots"              # (not a number: the default, no error)
@@ -1162,15 +1159,13 @@ class ThinkingMarkers(unittest.TestCase):
     (THINK_RESTARTS times).  In the answer it is text too when quoted in code or inside a tool call's body; spelled
     out in ordinary pieces or in plain prose it ends the turn as always."""
 
-    def answer(self, *seqs, tok=None, stop=None, budget=None, token_only_end=False):
+    def answer(self, *seqs, tok=None, stop=None, budget=None):
         from serve.frontend import openai_to_messages
         tok = tok or DeepTok()
         eng = SeqEngine(tok, *seqs)
         svc = Server().service(eng)
         if budget is not None:
             svc.think_budget = budget
-        if token_only_end:
-            svc.template.deepseek = True
         msgs, tools, kw = openai_to_messages(agent())
         ids, thinking, max_new = svc.prepare(msgs, tools, kw, 2000)
         events, done = [], None
@@ -1199,12 +1194,12 @@ class ThinkingMarkers(unittest.TestCase):
         self.assertNotIn(DS_USER, reason)                  # (the marker is the turn's token, not the thinking's text)
 
     def test_no_budget_still_closes_the_thinking_at_its_end_token(self):
-        # #786: thinking_budget 0 and DeepSeek's token-only end: the end token is tracked all the same, the reasoning
+        # thinking_budget 0 and DeepSeek's token-only end: the end token is tracked all the same, the reasoning
         # closes there and the answer is the content - no "</think>" in the reasoning, no restart
         tok = DeepTok()
         seq = tok.encode("thinking.</think>" + chr(10) * 2 + "ANSWER OK", parse_special=True)
         for budget in (0, 32768):
-            svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, budget=budget, token_only_end=True)
+            svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, budget=budget)
             self.assertEqual((len(eng.prompts), done["finish"], svc.think_end_id is not None), (1, "stop", True))
             self.assertIn("ANSWER OK", text)
             self.assertNotIn("</think>", reason)
