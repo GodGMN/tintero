@@ -3228,9 +3228,15 @@ struct GpuModel::Impl {
         const std::string mtp_prefix = "blk." + std::to_string(n_layers) + ".";
         has_mtp = w.has(mtp_prefix + "nextn.eh_proj.weight");
         if (has_mtp) ++n_attn;
+        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
+            prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
+        }
         const size_t kv_bytes = size_t(n_attn) * 2 * size_t(max_ctx) * attn_kv_heads * attn_head_dim * sizeof(__half);
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
-        const size_t reserve = kv_bytes + rec_bytes + (size_t(2) << 30);
+        // Working memory, measured on the 35B model: about 1.3 GiB at 512 tokens a chunk and
+        // 2.5 GiB at 2,048.
+        const size_t scratch = (size_t(1500) << 20) + size_t(prefill_chunk) * (size_t(800) << 10);
+        const size_t reserve = kv_bytes + rec_bytes + scratch;
 
         w.prepare_gpu(reserve);
 
@@ -3418,9 +3424,6 @@ struct GpuModel::Impl {
         }
         can_use_graph = all_gpu && !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH");
 
-        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
-            prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
-        }
         const int M = prefill_chunk;
         const int ch = streams * width;
         const int ssm_ch = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
