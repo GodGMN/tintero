@@ -200,16 +200,54 @@ __device__ __forceinline__ float dot_quant_row_strided(const uint8_t* __restrict
             sum = fmaf(__half2float(w[i]), x[i], sum);
         }
     } else if constexpr (Q == QUANT_BF16) {
-        for (int i = start_b * 32 + lane; i < K; i += stride_b * 32) {
-            sum = fmaf(load_bf16_u8(row + size_t(i) * 2), x[i], sum);
+        if (K & 127) {
+            for (int i = start_b * 32 + lane; i < K; i += stride_b * 32) {
+                sum = fmaf(load_bf16_u8(row + size_t(i) * 2), x[i], sum);
+            }
+        } else {
+            // Four weights a lane, 128 a step.
+            const uint16_t* w = reinterpret_cast<const uint16_t*>(row);
+            float even = 0.0f, odd = 0.0f;
+            for (int i = start_b * 128 + lane * 4; i < K; i += stride_b * 128) {
+                even = fmaf(__uint_as_float(uint32_t(w[i]) << 16), x[i], even);
+                odd = fmaf(__uint_as_float(uint32_t(w[i + 1]) << 16), x[i + 1], odd);
+                even = fmaf(__uint_as_float(uint32_t(w[i + 2]) << 16), x[i + 2], even);
+                odd = fmaf(__uint_as_float(uint32_t(w[i + 3]) << 16), x[i + 3], odd);
+            }
+            sum = even + odd;
         }
     } else if constexpr (Q == QUANT_Q8_0) {
         const int nb = K >> 5;
-        for (int b = start_b; b < nb; b += stride_b) {
-            const uint8_t* blk = row + size_t(b) * 34;
-            const float d = load_half_u8(blk);
-            const int8_t q = static_cast<int8_t>(blk[2 + lane]);
-            sum = fmaf(d * static_cast<float>(q), x[(b << 5) + lane], sum);
+        if (nb & 7) {
+            for (int b = start_b; b < nb; b += stride_b) {
+                const uint8_t* blk = row + size_t(b) * 34;
+                const float d = load_half_u8(blk);
+                const int8_t q = static_cast<int8_t>(blk[2 + lane]);
+                sum = fmaf(d * static_cast<float>(q), x[(b << 5) + lane], sum);
+            }
+        } else {
+            // The warp takes eight blocks a step and each lane eight weights of one block, in
+            // 16-bit loads: blocks are 34 bytes from an even address. Wider loads per lane
+            // read the row about a third faster than one byte each.
+            const int side = lane >> 2, at = (lane & 3) * 8;
+            float even = 0.0f, odd = 0.0f;
+            for (int group = start_b; group < (nb >> 3); group += stride_b) {
+                const int b = group * 8 + side;
+                const uint8_t* blk = row + size_t(b) * 34;
+                const uint16_t* q = reinterpret_cast<const uint16_t*>(blk + 2 + at);
+                const float* xb = x + (b << 5) + at;
+                float a0 = 0.0f, a1 = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint16_t pair = q[i];
+                    a0 = fmaf(static_cast<float>(static_cast<int8_t>(pair & 255)), xb[2 * i], a0);
+                    a1 = fmaf(static_cast<float>(static_cast<int8_t>(pair >> 8)), xb[2 * i + 1], a1);
+                }
+                const float d = load_half_u8(blk);
+                even = fmaf(d, a0, even);
+                odd = fmaf(d, a1, odd);
+            }
+            sum = even + odd;
         }
     } else if constexpr (Q == QUANT_Q5_0) {
         const int nb = K >> 5;
@@ -235,37 +273,43 @@ __device__ __forceinline__ float dot_quant_row_strided(const uint8_t* __restrict
             sum = fmaf(d * static_cast<float>(kIQ4NLValues[idx]), x[(b << 5) + lane], sum);
         }
     } else if constexpr (Q == QUANT_Q4_K) {
+        // Each lane loads one 32-bit word of the block's nibbles: four weights of an even
+        // 32-weight group in the low nibbles and four of the next group in the high ones.
+        // sum((scale * q - minimum) * x) = scale * sum(q * x) - minimum * sum(x).
         const int nb = K >> 8;
+        const int pair = lane >> 3, at = (lane & 7) * 4;
         for (int b = start_b; b < nb; b += stride_b) {
             const uint8_t* blk = row + size_t(b) * 144;
-            const float d = load_half_u8(blk);
-            const float dmin = load_half_u8(blk + 2);
             const uint8_t* sc = blk + 4;
-            const uint8_t* qs = blk + 16;
-            const float* xb = x + (b << 8);
-
-            float s0 = d * float(sc[0] & 63), m0 = dmin * float(sc[4] & 63);
-            float s1 = d * float(sc[1] & 63), m1 = dmin * float(sc[5] & 63);
-            float s2 = d * float(sc[2] & 63), m2 = dmin * float(sc[6] & 63);
-            float s3 = d * float(sc[3] & 63), m3 = dmin * float(sc[7] & 63);
-            float s4 = d * float((sc[8]  & 15) | ((sc[0] >> 6) << 4)), m4 = dmin * float((sc[8]  >> 4) | ((sc[4] >> 6) << 4));
-            float s5 = d * float((sc[9]  & 15) | ((sc[1] >> 6) << 4)), m5 = dmin * float((sc[9]  >> 4) | ((sc[5] >> 6) << 4));
-            float s6 = d * float((sc[10] & 15) | ((sc[2] >> 6) << 4)), m6 = dmin * float((sc[10] >> 4) | ((sc[6] >> 6) << 4));
-            float s7 = d * float((sc[11] & 15) | ((sc[3] >> 6) << 4)), m7 = dmin * float((sc[11] >> 4) | ((sc[7] >> 6) << 4));
-
-            uint8_t q01 = qs[lane];
-            uint8_t q23 = qs[32 + lane];
-            uint8_t q45 = qs[64 + lane];
-            uint8_t q67 = qs[96 + lane];
-
-            sum = fmaf(fmaf(s0, float(q01 & 15), -m0), xb[lane],       sum);
-            sum = fmaf(fmaf(s1, float(q01 >> 4), -m1), xb[32  + lane], sum);
-            sum = fmaf(fmaf(s2, float(q23 & 15), -m2), xb[64  + lane], sum);
-            sum = fmaf(fmaf(s3, float(q23 >> 4), -m3), xb[96  + lane], sum);
-            sum = fmaf(fmaf(s4, float(q45 & 15), -m4), xb[128 + lane], sum);
-            sum = fmaf(fmaf(s5, float(q45 >> 4), -m5), xb[160 + lane], sum);
-            sum = fmaf(fmaf(s6, float(q67 & 15), -m6), xb[192 + lane], sum);
-            sum = fmaf(fmaf(s7, float(q67 >> 4), -m7), xb[224 + lane], sum);
+            const uint32_t q = *reinterpret_cast<const uint32_t*>(blk + 16 + 4 * lane);
+            const float* lo = x + (b << 8) + 64 * pair + at;
+            const float* hi = lo + 32;
+            float qx_lo = 0.0f, qx_hi = 0.0f, x_lo = 0.0f, x_hi = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float l = lo[i], h = hi[i];
+                qx_lo = fmaf(static_cast<float>((q >> (8 * i)) & 15), l, qx_lo);
+                qx_hi = fmaf(static_cast<float>((q >> (8 * i + 4)) & 15), h, qx_hi);
+                x_lo += l;
+                x_hi += h;
+            }
+            int s_lo, m_lo, s_hi, m_hi;
+            if (pair < 2) {
+                s_lo = sc[2 * pair] & 63;
+                m_lo = sc[2 * pair + 4] & 63;
+                s_hi = sc[2 * pair + 1] & 63;
+                m_hi = sc[2 * pair + 5] & 63;
+            } else {
+                s_lo = (sc[2 * pair + 4] & 15) | ((sc[2 * pair - 4] >> 6) << 4);
+                m_lo = (sc[2 * pair + 4] >> 4) | ((sc[2 * pair] >> 6) << 4);
+                s_hi = (sc[2 * pair + 5] & 15) | ((sc[2 * pair - 3] >> 6) << 4);
+                m_hi = (sc[2 * pair + 5] >> 4) | ((sc[2 * pair + 1] >> 6) << 4);
+            }
+            const float d = load_half_u8(blk), dmin = load_half_u8(blk + 2);
+            sum = fmaf(d * s_lo, qx_lo, sum);
+            sum = fmaf(d * s_hi, qx_hi, sum);
+            sum = fmaf(-dmin * m_lo, x_lo, sum);
+            sum = fmaf(-dmin * m_hi, x_hi, sum);
         }
     } else if constexpr (Q == QUANT_Q5_K) {
         const int nb = K >> 8;
