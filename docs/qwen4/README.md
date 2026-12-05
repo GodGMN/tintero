@@ -55,11 +55,14 @@ Measured with Q4_K_M and greedy decoding. The prompt rows use the first tokens o
 
 | DGX Spark (GB10), all weights in GPU memory | Tintero | llama.cpp `2d4f84836` |
 |---|---:|---:|
-| Reading a 4,096-token prompt | 766 tokens/s | 2,169 tokens/s |
-| Reading a 16,384-token prompt | 744 tokens/s | 2,119 tokens/s |
-| Code benchmark, decode | 55 tokens/s | 59 tokens/s |
-| Code benchmark, decode with the MTP head, one draft token | 75 tokens/s | 83–86 tokens/s |
-| Decode after a 16,384-token prompt, MTP head | 67 tokens/s | not measured |
+| Reading a 4,096-token prompt | 1,479 tokens/s | 2,169 tokens/s |
+| Reading a 16,384-token prompt | 1,397 tokens/s | 2,119 tokens/s |
+| Code benchmark, decode | 57 tokens/s | 59 tokens/s |
+| Code benchmark, decode with the MTP head, one draft token | 76–78 tokens/s | 83–86 tokens/s |
+| Decode after a 16,384-token prompt | 51 tokens/s | 57 tokens/s |
+| Decode after a 16,384-token prompt, MTP head | 70 tokens/s | not measured |
+
+With the MTP head loaded, prompts read about 2% slower, because its block reads them too. `TINTERO_QWEN4_PREFILL_CHUNK=2048` reads the 4,096-token prompt at 1,619 tokens/s.
 
 | Tesla T4 15 GB, 10 GiB expert cache, chunk 2048, warm file cache | Tintero |
 |---|---:|
@@ -67,7 +70,7 @@ Measured with Q4_K_M and greedy decoding. The prompt rows use the first tokens o
 | Reading a 16,384-token prompt | 217 tokens/s |
 | Decode | 24 tokens/s |
 
-The T4 rows predate the faster decode kernels and the MTP head, which have only been measured on the DGX Spark.
+The T4 rows predate the faster decode and prompt kernels and the MTP head, which have only been measured on the DGX Spark.
 
 To check the GPU engine against the FP32 host reference on a small synthetic model, including the tensor-core kernels and the expert cache:
 
