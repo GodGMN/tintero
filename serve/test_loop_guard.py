@@ -900,7 +900,7 @@ class ToolBlock(unittest.TestCase):
         self.assertEqual((calls, len(eng.prompts), text), ([], 1, "Done."))
 
     def test_an_anthropic_tool_result_is_not_an_answer_to_the_user(self):
-        # #925's rule over Anthropic requests: a user turn of tool_result blocks (text beside them or not) is a tool
+        # Anthropic requests: a user turn of tool_result blocks (text beside them or not) is a tool
         # result - as tool messages then a user message, or (DeepSeek) one user message with content_blocks
         from serve.frontend import anthropic_to_messages
         call = {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "lookup", "input": {}}]}
@@ -914,7 +914,7 @@ class ToolBlock(unittest.TestCase):
         self.assertFalse(LG.answers_user([]))
 
     def test_an_answer_to_the_user_ends_the_turn(self):
-        # #921: a chat of short acknowledgements, tools offered and none called - "Affirmative. Loud and clear." to
+        # a chat of short acknowledgements, tools offered and none called - "Affirmative. Loud and clear." to
         # "can you hear me" was kept going (every sentence of it said before), 3 times at most, and the continuation
         # was joined to it without a space ("clear.I am still here")
         from serve.frontend import openai_to_messages
@@ -984,7 +984,7 @@ class Collapse(unittest.TestCase):
         self.assertEqual(msgs[3]["reasoning_content"], self.STUCK)      # the request's own messages stay as sent
 
     def test_content_as_parts(self):
-        # #717: an assistant message's content may be a list of OpenAI parts; it must not break the collapse
+        # an assistant message's content may be a list of OpenAI parts; it must not break the collapse
         self.assertEqual(LG._text([{"type": "text", "text": "a"}, {"type": "image_url"}, "x", {"text": "b"}]), "a b")
         self.assertEqual(LG._text(None), "")
         msgs = self.turns(4, new=lambda i: f" Found: claim {i}." if i == 2 else "")
@@ -1026,7 +1026,7 @@ class Collapse(unittest.TestCase):
         msgs = self.turns(200)
         self.assertGreater(LG.conv_chars(msgs), LG.COLLAPSE_MAX_CHARS)
         self.assertIsNone(LG.collapse(msgs))
-        os.environ["MAYA_LOOP_GUARD_COLLAPSE_MAX"] = "1000000"          # (the behaviour before #702)
+        os.environ["MAYA_LOOP_GUARD_COLLAPSE_MAX"] = "1000000"
         try:
             self.assertIsNotNone(LG.collapse(msgs))
             os.environ["MAYA_LOOP_GUARD_COLLAPSE_MAX"] = "lots"              # (not a number: the default, no error)
@@ -1194,7 +1194,7 @@ class ThinkingMarkers(unittest.TestCase):
         self.assertNotIn(DS_USER, reason)                  # (the marker is the turn's token, not the thinking's text)
 
     def test_no_budget_still_closes_the_thinking_at_its_end_token(self):
-        # #786: thinking_budget 0 and DeepSeek's token-only end: the end token is tracked all the same, the reasoning
+        # thinking_budget 0 and DeepSeek's token-only end: the end token is tracked all the same, the reasoning
         # closes there and the answer is the content - no "</think>" in the reasoning, no restart
         tok = DeepTok()
         seq = tok.encode("thinking.</think>" + chr(10) * 2 + "ANSWER OK", parse_special=True)

@@ -143,7 +143,7 @@ RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean s
 # A request that waited this long in the FIFO gets a line in the server window when its turn comes: with nothing else
 # logged, a queue that had stopped moving (and requests piling up behind it) was indistinguishable from a busy server.
 QUEUE_LOG_S = 5.0
-# A queued request's keep-alive while it waits for its first turn (#483): often enough for any stream-idle timeout,
+# A queued request's keep-alive while it waits for its first turn: often enough for any stream-idle timeout,
 # seldom enough to cost nothing (queue_ping_seconds: MAYA_QUEUE_PING_S sets another).
 QUEUE_PING_S = 2.0
 # The queue watchdog (Service.start_queue_watch): how often it looks, the age at which the first waiter means the
@@ -399,7 +399,7 @@ class EngineFault(EngineDied):
 # again by themselves (the same long request, minutes of decode, for an error the client should see)
 ENGINE_ERROR_STATUS = 422
 
-# maya-ds4's END line (ahead of the request's DONE) carries the decode's own reason since #827 - the failed call, the
+# maya-ds4's END line (ahead of the request's DONE) carries the decode's own reason - the failed call, the
 # position: "END a GPU's state is unknown after this request (<reason>) - the engine ends (exit 3); ..."
 END_REASON = re.compile(r"after this request \((.*)\) - the engine ends")
 
@@ -477,7 +477,7 @@ LOOP_STOP_NOTE = "(The answer was stopped: the model kept repeating itself.)"
 # a request's max_tokens lowers the thinking budget only at or below this (Service.run)
 THINK_TINY_LIMIT = 1024
 # A reasoning block that reaches the thinking budget is closed at the end of its sentence or line, not mid-sentence
-# (#613: an agent's turn closed in the middle of a formula, and the answer after it was garbled): Service._sliced
+# (an agent's turn closed in the middle of a formula, and the answer after it was garbled): Service._sliced
 # closes it at the first boundary past the budget, and the engine's own close (its think_budget) only comes this many
 # tokens later, for reasoning with no boundary at all - at most half the room the request's max_tokens leaves after
 # the budget, so the answer keeps the rest.
@@ -758,7 +758,7 @@ def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
     return out
 
 
-# A FROZEN engine (Strata #1317).  Silence alone proves nothing: on a slow PC the engine reads a long prompt chunk for
+# A FROZEN engine.  Silence alone proves nothing: on a slow PC the engine reads a long prompt chunk for
 # minutes without a line.  But one that prints nothing for ENGINE_STALL_S and in that time uses no CPU, reads or writes
 # no disk and leaves its GPUs idle is not slow, it is stuck (a deadlock, a driver stall), and waiting cannot help: it is
 # ended, the request gets an error, and the next request starts it again.  One that is silent but working is never
@@ -881,7 +881,7 @@ class StrataEngine:
         self.protocol_ready = False
         if os.name == "nt" and not Path(exe).exists() and Path(exe + ".exe").exists():
             exe = exe + ".exe"
-        self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
+        self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--model")}
         self.model_path = paths.get("--native") or paths.get("--pack") or paths.get("--model", "pack/full")
         self.log_path = log
@@ -930,7 +930,7 @@ class StrataEngine:
             # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
             self.ended = True
             raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
-        # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
+        # (from midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
         if self.info.get("engine"):
             self.info["version"] = str(self.info["engine"])
@@ -1036,10 +1036,10 @@ class StrataEngine:
                         "Its log line: " + line.strip() + " - the lines above it name the GPU and the error; please "
                         "report it at github.com/GodGMN/tintero/issues.")
         rc = getattr(getattr(self, "proc", None), "returncode", None)
-        if rc in (-2, -15):   # (#539: read as a lack of RAM)
+        if rc in (-2, -15):   # (read as a lack of RAM)
             return ("A signal from outside ended it (SIGINT or SIGTERM: Ctrl+C, kill, a service manager), not a lack "
                     "of RAM.")
-        if rc == -6:   # (#1007: SIGABRT is a check that failed - Linux's out-of-memory killer sends SIGKILL, -9)
+        if rc == -6:   # (SIGABRT is a check that failed - Linux's out-of-memory killer sends SIGKILL, -9)
             hit = next((ln.strip() for ln in reversed(tail.splitlines())
                         if any(k in ln for k in ("Assertion", "terminate called", "what():", "GGML_ASSERT"))), "")
             return ("The engine aborted (SIGABRT): a check inside it or inside a library it calls (the GPU's runtime) "
@@ -1127,7 +1127,7 @@ class StrataEngine:
         try:
             self.__init__(*self.spawn)
         except Exception:
-            # (#351: a start that fails - a GPU that fell off the bus - left max_context 0, so every later request
+            # (a start that fails - a GPU that fell off the bus - left max_context 0, so every later request
             #  failed its size check with "exceeds the context (0)" before ensure_engine could try again; the context
             #  stays what it was, the next request starts it again or says why it cannot)
             self.max_context = ctx
@@ -1202,7 +1202,7 @@ class StrataEngine:
             te >= 0 else ""
         soft, stops = sampling.get("_think_soft"), sampling.get("_think_stops")
         if think and isinstance(soft, int) and soft > 0 and isinstance(stops, str) and stops:
-            think += f" think_soft={soft}{stops}"   # (#746: the engine closes at the sentence's end, a prefix of the state)
+            think += f" think_soft={soft}{stops}"   # (the engine closes at the sentence's end, a prefix of the state)
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune, tune_keys = sampling.get("strata_tune"), ""
         if isinstance(tune, dict):
@@ -1514,7 +1514,7 @@ class StrataEngine:
             # the wait goes in short steps, so a client gone away (cancel) sends this request's STOP at once: a long
             # one-piece prompt read writes no line of it until it ends, and the STOP then waited for poll_s - while
             # the next request (often the same conversation sent again) was placed beside the stopped one, in another
-            # conversation, and read its prompt from the shared start (#1057).  The checks below keep poll_s.
+            # conversation, and read its prompt from the shared start.  The checks below keep poll_s.
             step, waited_from = min(poll_s, CANCEL_POLL_S), time.monotonic()
             while True:
                 try:
@@ -1883,11 +1883,11 @@ def child_env(cfg: dict) -> dict:
     env = dict(os.environ)
     if gpu_list(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (setup's KFD order)
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
-    elif gpu_list(cfg) and cfg.get("backend") != "metal":   # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
+    elif gpu_list(cfg) and cfg.get("backend") != "metal":   # the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     # engine settings the config carries (AMD: the GEMM tuning table), under BOTH names: env_in left the config with the
-    # older STRATA_ one, and some of the engines' settings are read by their MAYA_ name alone (issue #686)
+    # older STRATA_ one, and some of the engines' settings are read by their MAYA_ name alone
     maya_names.export_env(env, cfg.get("env"))
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
@@ -2232,7 +2232,7 @@ class Service:
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
-        # since the server started (the Monitor's totals, issue #35)
+        # since the server started (the Monitor's totals)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
@@ -3133,7 +3133,7 @@ class Service:
         el = now - s.get("started", now)
         if r is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
-            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
+            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read
             print(f"[tintero] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(1e-6, now - r.first_token)
@@ -3446,7 +3446,7 @@ class Service:
         engine calls and their sampling are the ones without it."""
         produced, cur, left, smp = [], list(ids), max_new, sampling
         sent = 0                                        # produced[:sent] went to the caller (the guard holds the rest)
-        # the thinking budget closed at a sentence's or line's end (THINK_GRACE, #613): past `soft` tokens of
+        # the thinking budget closed at a sentence's or line's end (THINK_GRACE): past `soft` tokens of
         # reasoning, the first token that ends one is followed by the end of the thinking - this call stops there and
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
@@ -3634,7 +3634,7 @@ class Service:
         think_resume = (sampling or {}).get("_think_resume")   # (ids, thinks): a quoted marker inside the thinking
         think_restarts = 0                          # times the thinking was resumed in this answer
         said = []                                   # this engine call's text for the user (stops_short)
-        join = None                                 # after a keep: the paragraph break before the continuation (#921)
+        join = None                                 # after a keep: the paragraph break before the continuation
         kept = 0                                    # times it was kept going in this answer
         called = False                              # it wrote a tool call (then its turn does not end here)
         pending, tries, sent_call = [], {}, False
@@ -3690,7 +3690,7 @@ class Service:
         hold = [False, False]                           # holds the FIFO (fair slices let go of it); counts as active
         asked = time.monotonic()
         try:
-            yield from self._queue_wait(hold, cancel)   # (#483: keep-alives while queued; the turn taken there)
+            yield from self._queue_wait(hold, cancel)   # (keep-alives while queued; the turn taken there)
             with self._turn(hold, cancel):
                 with self.status_lock:
                     self.status["queued"] -= 1
@@ -3704,7 +3704,7 @@ class Service:
                     return
                 if self.stopping:
                     raise ValueError("the server is stopping: send the request again once the model is back")
-                self.ensure_engine()   # after an idle unload, or issue #27: it died in an earlier request
+                self.ensure_engine()   # after an idle unload, if it died in an earlier request
                 with self.status_lock:
                     self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                        started=time.time(), tool=None, tail="", max_tokens=max_new)
@@ -3717,7 +3717,7 @@ class Service:
                 last_print = time.time()
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
-                in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
+                in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too)
                 requested_budget = (sampling or {}).get("thinking_budget")
                 think_budget = self.think_budget if requested_budget is None else requested_budget
                 ink_budget = None
@@ -3740,7 +3740,7 @@ class Service:
                     think_budget = max(1, min(think_budget, int(max_new) - reserve - 1))
                 elif budgeted:
                     # the engine's own close THINK_GRACE tokens later (at most half the room max_tokens leaves after
-                    # the budget); the reasoning ends at its first sentence or line end past the budget (#613)
+                    # the budget); the reasoning ends at its first sentence or line end past the budget
                     room = (int(max_new) - think_budget - 1) // 2 if max_new else THINK_GRACE
                     grace = max(0, min(THINK_GRACE, room))
                     if grace > 0:
@@ -3860,7 +3860,7 @@ class Service:
                                 # it would end the turn in a conversation that repeats itself: with nothing at all,
                                 # or with nothing new (talk about its loop, what it said before), it goes on - the
                                 # note answered, never thought about: an answer that already went out keeps its
-                                # reasoning closed (the continuation opens none: #640's thinking, retracted)
+                                # reasoning closed (the continuation opens none: thinking, retracted)
                                 kept += 1
                                 self._kept_going(kept, "".join(said))
                                 tail = "".join(said)      # the join readable: the continuation starts a new
@@ -3966,7 +3966,7 @@ class Service:
                         held = ""
                     if cancel.is_set():
                         finish = "cancel"
-                except EngineFault as e:                # (#827: the engine ended the answer itself, on an error)
+                except EngineFault as e:                # (the engine ended the answer itself, on an error)
                     finish = "error"
                     if e.restarts:
                         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
@@ -4113,7 +4113,7 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
-            # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
+            # the speculative drafts, as llama.cpp names them (from @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
 
@@ -4265,7 +4265,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     yield chunk({"role": "assistant", "content": ""})
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
-    # response_format json_object / json_schema: the answer is held and its JSON sent alone at the end (Strata #762)
+    # response_format json_object / json_schema: the answer is held and its JSON sent alone at the end
     rf = req.get("response_format")
     json_mode = isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")
     held, held_lp = [], []
@@ -4843,7 +4843,7 @@ def make_handler(svc: Service):
                 return
             if path == "/metrics":
                 if self._authorized():
-                    # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
+                    # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all")
                     self._json(200, svc.metrics(all_requests="requests=all" in self.path))
                 return
             if path == "/metrics/prometheus":
@@ -4975,7 +4975,7 @@ def make_handler(svc: Service):
             turn_mark("http")
             if not self._authorized() or self._foreign_page():
                 return
-            path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
+            path = self.path.split("?")[0].rstrip("/")   # Claude Code posts /v1/messages?beta=true
             try:
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
@@ -5043,12 +5043,12 @@ def make_handler(svc: Service):
                 self._fail(e.status, "invalid_request_error", str(e))
             except (JobError, StoreBusy) as e:
                 self._fail(getattr(e, "status", 503), "server_error", str(e))
-            except ValueError as e:                          # (a ContextOverflow with its code: #432)
+            except ValueError as e:                          # (a ContextOverflow with its code)
                 if self.answer_started:
                     self._fail(400, "invalid_request_error", str(e))
                 else:
                     self._json(400, error_body(e))
-            except EngineFault as e:                         # (#827: not streamed - a status SDKs do not retry)
+            except EngineFault as e:                         # (not streamed - a status SDKs do not retry)
                 if self.answer_started:
                     self._fail(503, "server_error", died_text(e))
                 else:
@@ -5169,7 +5169,7 @@ def make_handler(svc: Service):
                 if not req.get("stream"):
                     out = response_collect(events)
                     if out["status"] == "failed" and "partial_text" in (out.get("error") or {}):
-                        # (#827: the engine stopped it on an error - a status SDKs do not send again by themselves)
+                        # (the engine stopped it on an error - a status SDKs do not send again by themselves)
                         out["error"]["code"] = "engine_error"
                         return self._json(ENGINE_ERROR_STATUS, out)
                     return self._json(500 if out["status"] == "failed" else 200, out)
@@ -5577,7 +5577,7 @@ def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
 
     def closed_polling():
         # Windows: the CRT keeps a descriptor's lock for a whole blocking read(), and the first `import numpy` (a
-        # picture, in a request's thread) waits on stdin's: the server froze (#444).  Polling the pipe holds no lock.
+        # picture, in a request's thread) waits on stdin's: the server froze.  Polling the pipe holds no lock.
         import ctypes
         import msvcrt
         from ctypes import wintypes
@@ -5819,7 +5819,7 @@ def main(argv=None) -> int:
         tee_server_log(_srv_log)
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
-    a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
+    a.host = a.host or cfg.get("host") or "127.0.0.1"   # the run scripts pass no --host, the config can
     try:                                                # before the minutes of loading: is the port free?
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError:
@@ -5918,8 +5918,8 @@ def main(argv=None) -> int:
         raise SystemExit(f"config: {e}")
     if svc.cors_origins:
         print("[tintero] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
-    svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
-    svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
+    svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on
+    svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split
     svc.backend = cfg.get("backend")                    # the Monitor's GPU reader: sysfs on AMD/HIP, NVML otherwise
     if cfg.get("backend") == "hip":                      # (Windows: the Monitor finds the engine's cards with its hipInfo)
         from serve import telemetry
@@ -5954,7 +5954,7 @@ def main(argv=None) -> int:
           f"context {engine.max_context} tokens{', images on' if vision else ''}"
           f"{', API key required' if svc.api_key else ''})", flush=True)
     if a.host not in ("127.0.0.1", "localhost", "::1"):
-        # issue #26: reachable from other devices - say at which address, and what can still block it
+        # reachable from other devices - say at which address, and what can still block it
         ips = lan_addresses()
         for ip in ips:
             print(f"       from other devices: http://{ip}:{a.port}/v1", flush=True)

@@ -228,7 +228,7 @@ class MaxTokens(unittest.TestCase):
                 s, b, _, _ = self.call(api, max_tokens=CTX)
                 self.assertEqual(s, 400)
                 self.assertIn("exceeds the context", b["error"]["message"])
-                # #432: the shape OpenAI-compatible clients take for a context overflow (they compact and retry)
+                # the shape OpenAI-compatible clients take for a context overflow (they compact and retry)
                 self.assertEqual(b["error"]["code"], "context_length_exceeded")
                 self.assertEqual(b["error"]["type"], "invalid_request_error")
                 self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
@@ -251,7 +251,7 @@ class MaxTokens(unittest.TestCase):
                 s, b, _, _ = self.call(api, text=text)
                 self.assertEqual(s, 400, b)
                 self.assertIn("no room to answer", b["error"]["message"])
-                self.assertEqual(b["error"]["code"], "context_length_exceeded")      # (#432)
+                self.assertEqual(b["error"]["code"], "context_length_exceeded")
                 self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
 
     def test_debug_log_shows_the_resolved_budget(self):
@@ -618,7 +618,7 @@ class SamplingKeys(unittest.TestCase):
                               if k.startswith("lookup_trust=")], bad)
 
     def test_read_chunks_tune_key(self):
-        # setup's calibration of the disk reads' size (#67): 1-16 pieces, nothing else
+        # setup's calibration of the disk reads' size: 1-16 pieces, nothing else
         self.assertIn("read_chunks=4", self.keys(temperature=0, strata_tune={"read_chunks": 4}))
         for bad in (0, 17, True, 2.5, "4"):
             self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"read_chunks": bad})
@@ -652,7 +652,7 @@ class SamplingKeys(unittest.TestCase):
         self.assertIn("penalty_last_n=64", self.keys(temperature=0, repetition_penalty=1.3))
 
     def test_penalties_greedy(self):
-        # #273: a greedy request keeps its penalties (they used to be dropped with every other sampler key there)
+        # a greedy request keeps its penalties (they used to be dropped with every other sampler key there)
         k = self.keys(temperature=0, repetition_penalty=1.3, penalty_last_n=128, frequency_penalty=0.5)
         self.assertEqual(k[0], "temperature=0")
         for want in ("penalty_repeat=1.3", "penalty_freq=0.5", "penalty_last_n=128"):
@@ -1167,7 +1167,7 @@ class EngineEndsItself(unittest.TestCase):
         return cm.exception
 
     def test_the_end_lines_reason_is_the_errors(self):
-        # (#827) the END line's reason - the failed call, the position - is in the request's error itself; the log is
+        # the END line's reason - the failed call, the position - is in the request's error itself; the log is
         # named as where more is
         err = self.fault_after_end(self.WHY)
         self.assertTrue(err.restarts)
@@ -2701,7 +2701,7 @@ class ThinkingBudgetAtASentenceEnd(unittest.TestCase):
         self.assertEqual(calls[0]["_think_budget"], 1500)
         self.assertNotIn("_think_soft", calls[0])
 
-    def test_engine_gets_the_soft_close_tables(self):   # (#746)
+    def test_engine_gets_the_soft_close_tables(self):
         class Tok:
             tokens = ["a", "end.", ".", "\n", "3.", "x"]
 
@@ -2845,7 +2845,7 @@ class EngineEndTests(unittest.TestCase):
         self.assertNotIn("RAM", n)
 
     def test_an_abort_names_its_failed_check_not_ram(self):
-        # #1007: a libstdc++ bounds check failed (SIGABRT, exit -6) and the note said RAM
+        # a libstdc++ bounds check failed (SIGABRT, exit -6) and the note said RAM
         line = ("/usr/include/c++/16.1.1/bits/stl_vector.h:1253: std::vector<_Tp, _Alloc>::reference std::vector<_Tp, "
                 "_Alloc>::operator[](size_type) [with _Tp = long unsigned int]: Assertion '__n < this->size()' failed.")
         n = self.note("[tintero] done: 86 tokens in 30 s (3.4 tok/s) (stop, cancel=False)\n"
@@ -2882,7 +2882,7 @@ class EngineEndTests(unittest.TestCase):
         self.assertTrue(e.ended)
         self.assertFalse(e.alive())                      # (the process may still be exiting: the next request restarts)
         self.assertEqual(e.end_reason, "")               # (an END line without a reason: the log names it)
-        # #827: the END line carries the decode's reason (it can hold parentheses itself); _pump keeps it for the error
+        # the END line carries the decode's reason (it can hold parentheses itself); _pump keeps it for the error
         e.proc = SimpleNamespace(stdout=io.StringIO("END a GPU's state is unknown after this request (cudaMemcpyAsync"
                                                     "(...): an illegal memory access was encountered - after 7 tokens, "
                                                     "at position 1031 of a 65536-token context) - the engine ends "

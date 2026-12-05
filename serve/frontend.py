@@ -671,7 +671,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     while "<parameter=" in rest:
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
         close = rest.find(">")
-        if close < 0 or "<" in rest[:close]:     # an unclosed <parameter= tag: malformed, as the other cases (#706)
+        if close < 0 or "<" in rest[:close]:     # an unclosed <parameter= tag: malformed, as the other cases
             raise MalformedToolCall(body)
         pname = rest[:close]
         rest = rest[close + 1:]
@@ -898,10 +898,10 @@ class OutputParser:
         # nothing until the call is complete, which for a large file write can be many minutes.
         self.stream_tools = stream_tools
         self.strict_tools, self.single_tool, self.finished = strict_tools, single_tool, False
-        # the answer text that has gone out, followed to tell a call from a quoted one (Strata #1058): the open code
+        # the answer text that has gone out, followed to tell a call from a quoted one: the open code
         # fence, the current line, and the backticks of the current paragraph
         self.fence, self.line, self.ticks = "", "", 0
-        self.malformed: list[str] = []   # the bodies of calls that did not parse (#613), for the server's log
+        self.malformed: list[str] = []   # the bodies of calls that did not parse, for the server's log
         self._reset_scan()
 
     def _track(self, text: str) -> str:
@@ -1064,7 +1064,7 @@ class OutputParser:
             elif self.ss == "jstr":
                 # DsmlRewriter's value: JSON string content between quotes as it is written (its closing quote comes
                 # with the end tag), or a string="false" value whole.  A value that is not complete yet is a string's:
-                # its pieces go out as they are (issue #403); one that arrives complete takes the raw path.
+                # its pieces go out as they are; one that arrives complete takes the raw path.
                 end = rest.find(self.vend)
                 if end >= 0 and self.sval_started:
                     args(rest[:end])                 # (its last piece and the closing quote)
@@ -1178,7 +1178,7 @@ class OutputParser:
                         out.append(Event("content", self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
                     return out
-                # Strata #1058: a <tool_call> inside a code fence or inline code of the answer is a quoted example -
+                # a <tool_call> inside a code fence or inline code of the answer is a quoted example -
                 # text, never a call (an example `rm -rf` must not run).  The text before it decides, so streamed and
                 # whole outputs agree; one at the top level, mid-sentence too, is a call as before.
                 snap = (self.fence, self.line, self.ticks)
