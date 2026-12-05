@@ -1055,7 +1055,7 @@ Reducing the prefill chunk to 256 had a cost for text. In the same HTTP test wit
 
 ```sh
 python3 tests/ik2_image_answers.py http://127.0.0.1:8085 --screenshots
-python3 tools/strata/bench_http.py --url http://127.0.0.1:8085 --api openai \
+python3 tools/bench_http.py --url http://127.0.0.1:8085 --api openai \
     --tokenizer ik2/tokenizer --ctx 641,8321 --prompt-lens 8192 --gen 129 --runs 3 --warmup 1
 ```
 
