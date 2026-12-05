@@ -393,14 +393,51 @@ def build_mini_qwen4(tmpdir: Path):
     write_gguf(s2, [("split.count", GGUF_TYPE_UINT32, 3), ("split.no", GGUF_TYPE_UINT32, 1)], tensors[:mid])
     write_gguf(s3, [("split.count", GGUF_TYPE_UINT32, 3), ("split.no", GGUF_TYPE_UINT32, 2)], tensors[mid:])
 
-    return single_path, s1
+    # An MTP head for the same model: one more sparse attention block and its own embedding,
+    # projection and output matrices.
+    tensors = []
+    p = f"blk.{n_layers}."
+    for sub in ("hc_attn", "hc_ffn"):
+        add_norm(p + sub + "_norm.weight", ch)
+        add(p + sub + "_down_inject.weight", (ch, rank + streams), GGML_Q8_0, 0.04)
+        add(p + sub + "_up.weight", (rank, ch), GGML_Q8_0, 0.04)
+    add(p + "attn_q.weight", (width, 2 * attn_heads * attn_head_dim), GGML_Q8_0, 0.04)
+    add(p + "attn_k.weight", (width, attn_kv_heads * attn_head_dim), GGML_Q8_0, 0.04)
+    add(p + "attn_v.weight", (width, attn_kv_heads * attn_head_dim), GGML_Q8_0, 0.04)
+    add(p + "attn_output.weight", (attn_heads * attn_head_dim, width), GGML_Q8_0, 0.04)
+    add_norm(p + "attn_q_norm.weight", attn_head_dim)
+    add_norm(p + "attn_k_norm.weight", attn_head_dim)
+    add(p + "indexer.k_proj.weight", (width, idx_dim), GGML_BF16, 0.05)
+    add(p + "indexer.q_proj.weight", (width, idx_heads * idx_dim), GGML_BF16, 0.05)
+    add_norm(p + "indexer.q_norm.weight", idx_dim)
+    add_norm(p + "indexer.k_norm.weight", idx_dim)
+    add(p + "ffn_gate_inp.weight", (width, n_experts), GGML_F32, 0.2)
+    add(p + "ffn_gate_exps.weight", (width, ff_dim, n_experts), GGML_Q8_0, 0.04)
+    add(p + "ffn_up_exps.weight", (width, ff_dim, n_experts), GGML_Q8_0, 0.04)
+    add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_Q8_0, 0.04)
+    add(p + "ffn_gate_shexp.weight", (width, sh_ff_dim), GGML_Q8_0, 0.04)
+    add(p + "ffn_up_shexp.weight", (width, sh_ff_dim), GGML_Q8_0, 0.04)
+    add(p + "ffn_gate_inp_shexp.weight", (width, 1), GGML_F32, 0.1)
+    add(p + "ffn_down_shexp.weight", (sh_ff_dim, width), GGML_Q8_0, 0.04)
+    add(p + "nextn.eh_proj.weight", (2 * width, width), GGML_Q8_0, 0.04)
+    add_norm(p + "nextn.enorm.weight", width)
+    add_norm(p + "nextn.hnorm.weight", ch)
+    add_norm(p + "nextn.hc_head_norm.weight", ch)
+    add(p + "nextn.hc_head_down.weight", (ch, rank), GGML_Q8_0, 0.04)
+    add(p + "nextn.hc_head_up.weight", (rank, ch), GGML_Q8_0, 0.04)
+    add("token_embd.weight", (width, vocab), GGML_Q8_0, 0.1)
+    add("output.weight", (width, vocab), GGML_Q8_0, 0.08)
+    draft_path = tmpdir / "mini-qwen4-mtp.gguf"
+    write_gguf(draft_path, kvs, tensors)
+
+    return single_path, s1, draft_path
 
 
-def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path, settings=None):
+def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path, settings=None, draft=None):
     env = os.environ.copy()
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK"):
         env.pop(name, None)
-    env.update(settings or {})
+    env.update({k: v for k, v in (settings or {}).items() if k != DRAFT})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump_path)
     env.pop("TINTERO_QWEN4_CPU_REF", None)
     env.pop("TINTERO_QWEN4_NO_GRAPH", None)
@@ -415,6 +452,8 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
         "--gen", str(gen),
         "--max-context", "320",
     ]
+    if draft and mode != "cpu":
+        cmd += ["--draft", str(draft)]
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
     gen_line = [l for l in res.stdout.splitlines() if l.startswith("generated:")][0]
     ids = [int(x) for x in gen_line.split(":")[1].split()]
@@ -477,10 +516,16 @@ def test_serve_reset(engine: Path, model: Path, prompt1: list, prompt2: list, ex
 # Engine settings to compare with the FP32 host reference. Every setting must reproduce the
 # reference tokens. Only the FP32 kernels have a logit bound: the tensor-core kernels round
 # activations to FP16, which can flip a near-tie in expert routing.
+DRAFT = "--draft"   # as a setting: pass the MTP GGUF built for the test
+
 CONFIGS = [
     ("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
     ("tensor cores", {}, None),
     ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
+    # The random MTP head is nearly always wrong, so this exercises undoing a rejected draft.
+    ("MTP drafts", {DRAFT: "1"}, None),
+    ("MTP drafts, FP32 kernels", {DRAFT: "1", "TINTERO_QWEN4_FP32": "1"}, None),
+    ("MTP drafts, expert cache", {DRAFT: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
 ]
 
 CASES = [
@@ -500,7 +545,7 @@ def main():
     engine = Path(sys.argv[1])
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        single, split1 = build_mini_qwen4(tmp)
+        single, split1, draft = build_mini_qwen4(tmp)
         all_ok = True
         expected = {}
         for name, split, prompt, gen in CASES:
@@ -509,7 +554,8 @@ def main():
             expected[name] = (prompt, cpu_ids)
             for label, settings, tolerance in CONFIGS:
                 for mode in ("gpu", "gpu_nograph"):
-                    ids, logits, _, err = run_engine(engine, model, prompt, gen, mode, tmp / "gpu.bin", settings)
+                    ids, logits, _, err = run_engine(engine, model, prompt, gen, mode, tmp / "gpu.bin", settings,
+                                                     draft if DRAFT in settings else None)
                     worst = float(np.abs(cpu_logits - logits).max())
                     ok = ids == cpu_ids and (tolerance is None or worst < tolerance)
                     graph = "" if mode == "gpu" else ", no graph"

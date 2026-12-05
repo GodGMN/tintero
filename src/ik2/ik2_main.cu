@@ -1496,9 +1496,9 @@ int main(int argc, char** argv) {
     if (arch && arch->s == "qwen4exp") {
 #ifdef TINTERO_QWEN4_CUDA
         if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 ||
-            !draft_path.empty() || !lora_path.empty() || !dump.empty())
-            die("native Qwen4 requires a single CUDA stream without drafts, adapters or layer dumps");
-        return qwen4::run(model, toks, gen, ctx, serve, eos_ids);
+            !lora_path.empty() || !dump.empty())
+            die("native Qwen4 requires a single CUDA stream without adapters or layer dumps");
+        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids);   // --draft: the MTP head GGUF
 #else
         die("native Qwen4 requires a CUDA build");
 #endif
