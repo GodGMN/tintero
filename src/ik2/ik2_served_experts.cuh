@@ -1,27 +1,53 @@
 // GPU-served expert tables shared by startup and token graph replay.
 struct ServedLayer {
     ik2::ServedSlots slots;
-    uint8_t *cold, *cache;
-    size_t bytes;
-    int offset;
+    ik2::ServedHotPool pool;
+    uint8_t *cold = nullptr, *cache = nullptr;
+    size_t bytes = 0;
+    int offset = 0;
+    int visits = 1;
+    bool is_core = false;
+#ifndef STRATA_USE_HIP
+    std::unique_ptr<qwen4::ElasticBuf> cache_vmm;
+#endif
 };
 
 struct ServedExperts {
     std::vector<ServedLayer> layers;
-    const uint8_t **device, **host;
-    int *records, *published;
+    const uint8_t **device = nullptr, **host = nullptr;
+    int *records = nullptr, *published = nullptr;
     int entries = 0;
     uint64_t hits = 0, misses = 0, copies = 0, refills = 0, loop_reuses = 0, miss_bytes = 0;
+    uint64_t d2d_promos = 0, h2d_promos = 0, pruned = 0;
     bool core_pinned = false, decayed = true;
+    bool arena_mode = true;
+    bool vmm_enabled = false;
     ik2::ServedScores scores;
     std::vector<uint64_t> layer_misses;
+
     // Prompt chunks copy the experts they miss through a ring of kStageRing batches of kStageBatch slots: a batch is
     // copied while the one before it computes, and a slot is reused only after its batch has run.
+    // In arena_mode, `stage` aliases `arena_pool` so prefill staging costs zero extra VRAM.
     static constexpr int kStageBatch = 8, kStageRing = 3;
     uint8_t* stage = nullptr;
     size_t stage_slot = 0;
-    cudaEvent_t stage_copied[kStageRing], stage_done[kStageRing];
+    cudaEvent_t stage_copied[kStageRing] = {}, stage_done[kStageRing] = {};
     uint64_t stage_hits = 0, stage_misses = 0, stage_bytes = 0;
+
+    // Shared miss arena (for looped-core cross-pass reuse) + K-slot scratch (for outer layers,
+    // final core pass, and arena overflow). Eliminates the ~1.88 GiB per-visit reserve tax.
+    uint8_t* arena_pool = nullptr;
+    uint8_t* arena_buf = nullptr;
+    uint8_t* scratch_buf = nullptr;
+    size_t arena_slot_stride = 0;
+    int arena_cap = 0;
+    int* arena_next = nullptr;
+    int *arena_slots_d = nullptr, *arena_slots_h = nullptr;
+    uint8_t** dst_ptrs_d = nullptr;
+
+    // Opt-in GPU-side cold-expert pruning with L2-RMS renormalization (default OFF: all 0).
+    int cold_min = 0, cold_cap = 0, cold_first_layer = 0, cold_last_pad = 0;
+    float cold_mass = 0.0f;
 
     static size_t stage_bytes_for(const Model& m) {
         size_t largest = 0;
@@ -34,22 +60,88 @@ struct ServedExperts {
     cudaStream_t side = nullptr;
     cudaEvent_t fork = nullptr, join = nullptr;
     const uint8_t **hit_blob = nullptr, **miss_blob = nullptr;
-    // (an expert's table entry points into mapped host memory: it is not in VRAM)
+
     bool is_cold(int l, const uint8_t* p) const {
         const auto& s = layers[l];
         return p >= s.cold && p < s.cold + size_t(experts) * s.bytes;
     }
 
+    bool cold_prune_for_layer(int l, int n_layer) const {
+        if (cold_min <= 0 && cold_cap <= 0 && cold_mass <= 0.0f) return false;
+        if (l < cold_first_layer || l >= n_layer - cold_last_pad) return false;
+        return true;
+    }
+
     void build_table(Layer& ly, ServedLayer& s, int E) {
         auto tab = host + s.offset;
-        s.slots.write_table(tab, E, s.cold, s.cache, s.bytes);
+        if (arena_mode) s.pool.write_table(tab, E, s.cold, s.cache, s.bytes);
+        else s.slots.write_table(tab, E, s.cold, s.cache, s.bytes);
         ly.tab_h.assign(tab, tab + E);
     }
 
-    void init(Model& m, size_t budget, const std::vector<uint64_t>& counts = {}, bool staged_prompts = false) {
+    void init(Model& m, size_t budget, const std::vector<uint64_t>& counts = {}, bool staged_prompts = false,
+              bool enable_vmm = false) {
         const auto& c = m.c;
         experts = c.E;
-        if (staged_prompts) {
+        arena_mode = !(getenv("IK2_SERVED_ARENA") && !std::atoi(getenv("IK2_SERVED_ARENA")));
+
+        // Opt-in cold-expert pruning knobs (default OFF: lossless).
+        if (const char* v = getenv("IK2_COLD_MIN")) cold_min = std::clamp(std::atoi(v), 0, c.K);
+        if (const char* v = getenv("IK2_COLD_CAP")) cold_cap = std::clamp(std::atoi(v), 0, c.K);
+        if (const char* v = getenv("IK2_COLD_MASS")) cold_mass = std::clamp(float(std::atof(v)), 0.0f, 1.0f);
+        if (const char* v = getenv("IK2_COLD_FIRST_LAYER")) cold_first_layer = std::max(0, std::atoi(v));
+        if (const char* v = getenv("IK2_COLD_LAST_PAD")) cold_last_pad = std::max(0, std::atoi(v));
+
+        size_t largest = 0;
+        for (const Layer& ly : m.L) largest = std::max(largest, (ly.slot_bytes + 255) / 256 * 256);
+
+        std::vector<size_t> layer_sb(c.n_layer, 0);
+        std::vector<int> layer_vis(c.n_layer, 0);
+        for (auto& v : m.V) ++layer_vis[v.l];
+        for (int l = 0; l < c.n_layer; ++l) layer_sb[l] = m.L[l].slot_bytes;
+        auto is_core = [&](int l) { return c.n_pass > 1 && l >= c.core0 && l < c.core1; };
+
+        if (arena_mode) {
+            // Compute shared miss arena capacity: only looped-core passes 0..n_pass-2 can reuse a miss.
+            int reusable_picks = 0;
+            for (const auto& v : m.V) {
+                if (is_core(v.l) && v.pass + 1 < c.n_pass) reusable_picks += c.K;
+            }
+            int default_arena = reusable_picks > 0 ? std::min(48, reusable_picks) : 0;
+            if (const char* v = getenv("IK2_SERVED_ARENA_SLOTS")) {
+                default_arena = std::clamp(std::atoi(v), 0, reusable_picks);
+            }
+            // Respect tight budgets: keep at least c.K scratch slots, scale arena down if needed.
+            const int stage_min = staged_prompts ? (kStageBatch * kStageRing) : 0;
+            const int min_pool_slots = std::max(c.K, stage_min);
+            if (largest > 0 && budget < size_t(min_pool_slots) * largest) {
+                die("--cache-gb cannot hold the shared expert scratch/staging pool");
+            }
+            // Leave at least 50% of budget for hot slots when possible.
+            const int max_arena_by_budget = largest > 0
+                ? std::max(0, int((budget / 2) / largest) - c.K)
+                : default_arena;
+            arena_cap = std::min(default_arena, max_arena_by_budget);
+            const int total_pool_slots = std::max(c.K + arena_cap, stage_min);
+            arena_slot_stride = largest;
+            const size_t pool_bytes = size_t(total_pool_slots) * arena_slot_stride;
+            arena_pool = dalloc<uint8_t>(pool_bytes);
+            scratch_buf = arena_pool;
+            arena_buf = arena_cap > 0 ? (arena_pool + size_t(c.K) * arena_slot_stride) : nullptr;
+            arena_next = dalloc<int>(1);
+            arena_slots_d = dalloc<int>(c.n_visit * c.K);
+            CU(cudaMallocHost(&arena_slots_h, c.n_visit * c.K * sizeof(int)));
+            dst_ptrs_d = dalloc<uint8_t*>(c.K);
+            budget -= pool_bytes;
+            if (staged_prompts) {
+                stage = arena_pool;
+                stage_slot = arena_slot_stride;
+                for (int i = 0; i < kStageRing; ++i) {
+                    CU(cudaEventCreateWithFlags(&stage_copied[i], cudaEventDisableTiming));
+                    CU(cudaEventCreateWithFlags(&stage_done[i], cudaEventDisableTiming));
+                }
+            }
+        } else if (staged_prompts) {
             const size_t sb = stage_bytes_for(m);
             if (budget < sb) die("--cache-gb cannot hold the prompt staging ring");
             stage = dalloc<uint8_t>(sb);
@@ -62,6 +154,7 @@ struct ServedExperts {
             std::printf("GPU-served prompts: staging ring of %d x %d slots (%.2f GiB)\n", kStageRing, kStageBatch,
                         sb / 1073741824.0);
         }
+
         overlap = !(getenv("IK2_SERVED_OVERLAP") && !std::atoi(getenv("IK2_SERVED_OVERLAP")));
         if (overlap) {
             int lo = 0, hi = 0;
@@ -72,24 +165,18 @@ struct ServedExperts {
             hit_blob = dalloc<const uint8_t*>(c.K);
             miss_blob = dalloc<const uint8_t*>(c.K);
         }
-        entries = c.n_layer * c.E + c.n_visit * c.K;
+
+        entries = arena_mode ? (c.n_layer * c.E) : (c.n_layer * c.E + c.n_visit * c.K);
         device = dalloc<const uint8_t*>(entries);
         CU(cudaMallocHost(&host, entries * sizeof(*host)));
         records = dalloc<int>(c.n_visit * c.K);
         CU(cudaMallocHost(&published, c.n_visit * c.K * sizeof(int)));
-        std::vector<size_t> layer_sb(c.n_layer, 0);
-        std::vector<int> layer_vis(c.n_layer, 0);
-        for (auto& v : m.V) ++layer_vis[v.l];
-        for (int l = 0; l < c.n_layer; ++l) layer_sb[l] = m.L[l].slot_bytes;
-        // IK2_SERVED_CORE=1 (off): every expert of the looped core stays in VRAM, when it fits. Its visits then never
-        // miss and need no reserves, and the rest of the budget goes to the layers outside the loop. (Measured slower
-        // on a 10.5 GiB budget, 26.0 vs 32.5 tok/s: a copied core expert is already reused on the later passes.)
-        auto is_core = [&](int l) { return c.n_pass > 1 && l >= c.core0 && l < c.core1; };
+
         size_t core_bytes = 0, outer_reserve_bytes = 0, all_reserve_bytes = 0;
         for (int l = 0; l < c.n_layer; ++l) {
             if (is_core(l)) core_bytes += size_t(c.E) * layer_sb[l];
-            else outer_reserve_bytes += size_t(c.K) * layer_vis[l] * layer_sb[l];
-            all_reserve_bytes += size_t(c.K) * layer_vis[l] * layer_sb[l];
+            else if (!arena_mode) outer_reserve_bytes += size_t(c.K) * layer_vis[l] * layer_sb[l];
+            if (!arena_mode) all_reserve_bytes += size_t(c.K) * layer_vis[l] * layer_sb[l];
         }
         const char* core_env = getenv("IK2_SERVED_CORE");
         const bool want_core = c.n_pass > 1 && core_env && std::atoi(core_env);
@@ -111,6 +198,17 @@ struct ServedExperts {
         if (decay_env && decayed) scores.decay = float(std::atof(decay_env));
         const auto hot_per_layer = ik2::allocate_served_hot_slots(
             layer_sb, layer_vis, c.E, budget - reserve_bytes - fixed_bytes, have_profile ? counts.data() : nullptr, pinned);
+
+#ifndef STRATA_USE_HIP
+        vmm_enabled = arena_mode && enable_vmm && qwen4::ElasticBuf::supported(0);
+        const size_t vmm_gran = vmm_enabled ? qwen4::ElasticBuf::min_granularity(0) : 0;
+        const size_t vmm_chunk = vmm_enabled ? std::max(vmm_gran, size_t(8) << 20) : 0;
+#else
+        (void)enable_vmm;
+        vmm_enabled = false;
+#endif
+
+        layers.reserve(c.n_layer);
         int offset = 0, hot_min = c.E, hot_max = 0, hot_total = 0;
         for (int l = 0; l < c.n_layer; ++l) {
             auto& ly = m.L[l];
@@ -118,12 +216,36 @@ struct ServedExperts {
             hot_min = std::min(hot_min, hot);
             hot_max = std::max(hot_max, hot);
             hot_total += hot;
-            const int reserve = pinned[l] ? 0 : c.K * layer_vis[l];
+            const int reserve = (arena_mode || pinned[l]) ? 0 : c.K * layer_vis[l];
             int n = hot + reserve;
             uint8_t* cold = ly.mapped_experts;
             if (ly.slot_bytes % 16) die("GPU-served experts require 16-byte aligned expert blobs");
             const auto initial_hot = ik2::rank_hot_experts(have_profile ? counts.data() + (size_t)l * c.E : nullptr, c.E, hot);
-            layers.push_back({ik2::ServedSlots(n, reserve, initial_hot), cold, dalloc<uint8_t>(n * ly.slot_bytes), ly.slot_bytes, offset});
+
+            ServedLayer sl;
+            sl.cold = cold;
+            sl.bytes = ly.slot_bytes;
+            sl.offset = offset;
+            sl.visits = layer_vis[l];
+            sl.is_core = is_core(l);
+            const size_t cache_bytes = size_t(n) * ly.slot_bytes;
+#ifndef STRATA_USE_HIP
+            if (vmm_enabled && cache_bytes > 0) {
+                sl.cache_vmm = std::make_unique<qwen4::ElasticBuf>();
+                sl.cache_vmm->reserve_vmm(cache_bytes, vmm_chunk, 0);
+                if (!sl.cache_vmm->resize(cache_bytes)) die("GPU-served experts: out of VRAM mapping elastic hot pool");
+                sl.cache = sl.cache_vmm->as<uint8_t>();
+            } else
+#endif
+            {
+                sl.cache = cache_bytes > 0 ? dalloc<uint8_t>(cache_bytes) : nullptr;
+            }
+            if (arena_mode) {
+                sl.pool.init(hot, hot, c.E, initial_hot);
+            } else {
+                sl.slots = ik2::ServedSlots(n, reserve, initial_hot);
+            }
+            layers.push_back(std::move(sl));
             auto& s = layers.back();
             for (int slot = 0; slot < hot; ++slot) {
                 const int e = initial_hot[slot];
@@ -139,12 +261,151 @@ struct ServedExperts {
         CU(cudaMemcpy(device, host, entries * sizeof(*host), cudaMemcpyHostToDevice));
         size_t hot_bytes = 0;
         for (int l = 0; l < c.n_layer; ++l) hot_bytes += size_t(hot_per_layer[l]) * layer_sb[l];
-        int n_reserve = 0;
-        for (const auto& s : layers) n_reserve += int(s.slots.reserve.size());
-        std::printf("GPU-served experts: %d hot slots (%d..%d per layer, %s, %.2f GiB), %d visit reserves (%.2f GiB)%s; %s\n",
-                    hot_total, hot_min, hot_max, have_profile ? "warmed from profile" : "cold", hot_bytes / 1073741824.0,
-                    n_reserve, reserve_bytes / 1073741824.0, core_pinned ? ", looped core pinned" : "",
-                    decayed ? "decayed-LFU refill" : "cumulative-count refill");
+        if (arena_mode) {
+            const double pool_gib = double(std::max(c.K + arena_cap, staged_prompts ? (kStageBatch * kStageRing) : 0)) *
+                                    double(arena_slot_stride) / 1073741824.0;
+            std::printf("GPU-served experts: %d hot slots (%d..%d/layer, %s, %.2f GiB), shared arena%s (%d arena + %d scratch, %.2f GiB%s); %s\n",
+                        hot_total, hot_min, hot_max, have_profile ? "warmed from profile" : "cold",
+                        hot_bytes / 1073741824.0, vmm_enabled ? " + VMM" : "", arena_cap, c.K, pool_gib,
+                        staged_prompts ? ", shared w/ prefill stage" : "",
+                        decayed ? "decayed-LFU" : "cumulative-LFU");
+            if (cold_min > 0 || cold_cap > 0 || cold_mass > 0.0f) {
+                std::printf("GPU-served cold-expert pruning (L2-RMS renorm): min=%d, cap=%d, mass=%.2f, layers=%d..%d\n",
+                            cold_min, cold_cap, cold_mass, cold_first_layer, c.n_layer - 1 - cold_last_pad);
+            }
+        } else {
+            int n_reserve = 0;
+            for (const auto& s : layers) n_reserve += int(s.slots.reserve.size());
+            std::printf("GPU-served experts: %d hot slots (%d..%d per layer, %s, %.2f GiB), %d visit reserves (%.2f GiB)%s; %s\n",
+                        hot_total, hot_min, hot_max, have_profile ? "warmed from profile" : "cold", hot_bytes / 1073741824.0,
+                        n_reserve, reserve_bytes / 1073741824.0, core_pinned ? ", looped core pinned" : "",
+                        decayed ? "decayed-LFU refill" : "cumulative-count refill");
+        }
+    }
+
+    // Release hot-expert VRAM chunks via elastic VMM when KV cache grows past floor.
+    size_t shrink_hot_vram(Model& m, size_t need_bytes) {
+#ifndef STRATA_USE_HIP
+        if (!vmm_enabled || !arena_mode || need_bytes == 0) return 0;
+        CU(cudaStreamSynchronize(g_s));
+        if (side) CU(cudaStreamSynchronize(side));
+        const int E = m.c.E;
+        size_t freed = 0;
+        std::vector<bool> touched(layers.size(), false);
+        // Prefer shrinking outer layers first, then lowest visit count, then largest active hot pool.
+        while (freed < need_bytes) {
+            int pick = -1;
+            for (int l = 0; l < int(layers.size()); ++l) {
+                const auto& s = layers[l];
+                if (!s.cache_vmm || s.pool.active <= 2) continue;
+                if (pick < 0) {
+                    pick = l;
+                } else {
+                    const auto& p = layers[pick];
+                    if (s.is_core != p.is_core) {
+                        if (!s.is_core) pick = l;
+                    } else if (s.visits != p.visits) {
+                        if (s.visits < p.visits) pick = l;
+                    } else if (s.pool.active > p.pool.active) {
+                        pick = l;
+                    }
+                }
+            }
+            if (pick < 0) break;
+            auto& s = layers[pick];
+            const size_t prev_mapped = s.cache_vmm->mapped;
+            const size_t chunk = s.cache_vmm->chunk;
+            const int step_slots = std::max(1, int((chunk + s.bytes - 1) / s.bytes));
+            const int target_active = std::max(0, s.pool.active - step_slots);
+            auto moves = s.pool.shrink_to(target_active, scores.layer(pick));
+            for (const auto& mv : moves) {
+                CU(cudaMemcpyAsync(s.cache + size_t(mv.dst_slot) * s.bytes,
+                                   s.cache + size_t(mv.src_slot) * s.bytes,
+                                   s.bytes, cudaMemcpyDeviceToDevice, g_s));
+            }
+            if (!moves.empty()) CU(cudaStreamSynchronize(g_s));
+            s.cache_vmm->resize(size_t(s.pool.active) * s.bytes);
+            if (s.cache_vmm->mapped < prev_mapped) {
+                freed += (prev_mapped - s.cache_vmm->mapped);
+            }
+            touched[pick] = true;
+            if (s.pool.active == 0 && s.cache_vmm->mapped == prev_mapped) break;
+        }
+        for (int l = 0; l < int(layers.size()); ++l) {
+            if (!touched[l]) continue;
+            build_table(m.L[l], layers[l], E);
+            CU(cudaMemcpyAsync(device + layers[l].offset, host + layers[l].offset,
+                               size_t(E) * sizeof(*host), cudaMemcpyHostToDevice, g_s));
+        }
+        if (freed > 0) {
+            CU(cudaStreamSynchronize(g_s));
+            int tot_hot = 0;
+            for (const auto& s : layers) tot_hot += s.pool.active;
+            std::fprintf(stderr, "tintero: [served-vmm] shrank hot experts by %.0f MiB for KV growth (%d hot slots active)\n",
+                         freed / 1048576.0, tot_hot);
+        }
+        return freed;
+#else
+        (void)m;
+        (void)need_bytes;
+        return 0;
+#endif
+    }
+
+    // Reclaim freed VRAM back into hot expert pools after KV cache shrinks on reset.
+    size_t grow_hot_vram(Model& m, size_t headroom_bytes) {
+#ifndef STRATA_USE_HIP
+        if (!vmm_enabled || !arena_mode) return 0;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b <= headroom_bytes) return 0;
+        size_t avail = free_b - headroom_bytes;
+        size_t gained = 0;
+        // Prefer growing core layers first (highest visits/token), then smallest active ratio.
+        while (avail > 0) {
+            int pick = -1;
+            for (int l = 0; l < int(layers.size()); ++l) {
+                const auto& s = layers[l];
+                if (!s.cache_vmm || s.pool.active >= s.pool.max_slots) continue;
+                const size_t chunk = s.cache_vmm->chunk;
+                if (avail < chunk) continue;
+                if (pick < 0) {
+                    pick = l;
+                } else {
+                    const auto& p = layers[pick];
+                    if (s.is_core != p.is_core) {
+                        if (s.is_core) pick = l;
+                    } else if (s.visits != p.visits) {
+                        if (s.visits > p.visits) pick = l;
+                    } else if (s.pool.active < p.pool.active) {
+                        pick = l;
+                    }
+                }
+            }
+            if (pick < 0) break;
+            auto& s = layers[pick];
+            const size_t prev_mapped = s.cache_vmm->mapped;
+            const size_t target_bytes = std::min(size_t(s.pool.max_slots) * s.bytes,
+                                                 prev_mapped + s.cache_vmm->chunk);
+            if (!s.cache_vmm->ensure_mapped(target_bytes)) break;
+            const int new_active = std::min(s.pool.max_slots, int(s.cache_vmm->mapped / s.bytes));
+            s.pool.grow_to(new_active);
+            const size_t added = s.cache_vmm->mapped - prev_mapped;
+            gained += added;
+            avail = avail > added ? (avail - added) : 0;
+        }
+        if (gained > 0) {
+            int tot_hot = 0;
+            for (const auto& s : layers) tot_hot += s.pool.active;
+            std::fprintf(stderr, "tintero: [served-vmm] grew hot experts by %.0f MiB after KV shrink (%d hot slots active)\n",
+                         gained / 1048576.0, tot_hot);
+        }
+        (void)m;
+        return gained;
+#else
+        (void)m;
+        (void)headroom_bytes;
+        return 0;
+#endif
     }
 
     void finish(Model& m, Work& w) {
@@ -152,31 +413,73 @@ struct ServedExperts {
         if (w.use.empty()) w.use.assign(c.n_layer * c.E, 0), w.use_tot.assign(c.n_layer, 0);
         if (layer_misses.empty()) layer_misses.assign(c.n_layer, 0);
         bool changed = false;
-        std::vector<bool> dirty(c.n_layer);
+        std::vector<bool> dirty(c.n_layer, false);
+        std::vector<std::vector<std::pair<int, int>>> layer_miss_list;
+        if (arena_mode) layer_miss_list.resize(c.n_layer);
+
         if (decayed) scores.next_token();
         for (int v = 0; v < c.n_visit; ++v) {
             int l = m.V[v].l;
-            auto& slots = layers[l].slots;
             for (int k = 0; k < c.K; ++k) {
-                int record = published[v * c.K + k];
-                int e = record < 0 ? ~record : record;
+                const int idx = v * c.K + k;
+                const int record = published[idx];
+                if (arena_mode && record == ik2::kServedPruned) {
+                    ++pruned;
+                    continue;
+                }
+                const int e = record < 0 ? ~record : record;
                 ++w.use[l * c.E + e];
                 if (decayed) scores.pick(l, e);
                 if (record >= 0) {
                     ++hits;
-                    if (m.L[l].tab_h[e] == layers[l].cold + e * layers[l].bytes) ++loop_reuses;
+                    if (m.L[l].tab_h[e] == layers[l].cold + size_t(e) * layers[l].bytes) ++loop_reuses;
                 } else {
                     ++misses;
                     ++copies;
                     ++layer_misses[l];
                     miss_bytes += layers[l].bytes;
-                    slots.owner[slots.reserve[m.V[v].pass * c.K + k]] = e;
+                    if (arena_mode) {
+                        layer_miss_list[l].push_back({e, arena_slots_h[idx]});
+                    } else {
+                        auto& slots = layers[l].slots;
+                        slots.owner[slots.reserve[m.V[v].pass * c.K + k]] = e;
+                    }
                     dirty[l] = changed = true;
                 }
             }
             w.use_tot[l] += c.K;
         }
         if (!changed) return;
+
+        if (arena_mode) {
+            for (int l = 0; l < c.n_layer; ++l) {
+                if (!dirty[l]) continue;
+                auto& s = layers[l];
+                auto& ly = m.L[l];
+                const auto promos = decayed
+                    ? s.pool.plan_promotions(layer_miss_list[l], scores.layer(l))
+                    : s.pool.plan_promotions(layer_miss_list[l], w.use.data() + size_t(l) * c.E);
+                for (const auto& pr : promos) {
+                    uint8_t* dst = s.cache + size_t(pr.slot) * s.bytes;
+                    if (pr.arena_slot >= 0 && arena_buf) {
+                        CU(cudaMemcpyAsync(dst, arena_buf + size_t(pr.arena_slot) * arena_slot_stride,
+                                           s.bytes, cudaMemcpyDeviceToDevice, g_s));
+                        ++d2d_promos;
+                    } else {
+                        CU(cudaMemcpyAsync(dst, ly.host[0] + size_t(pr.expert) * s.bytes,
+                                           s.bytes, cudaMemcpyHostToDevice, g_s));
+                        ++h2d_promos;
+                    }
+                    ++refills;
+                }
+                // Always rebuild and upload this layer's device pointer slice so any temporary arena pointers are cleared.
+                build_table(ly, s, c.E);
+                CU(cudaMemcpyAsync(device + s.offset, host + s.offset,
+                                   size_t(c.E) * sizeof(*host), cudaMemcpyHostToDevice, g_s));
+            }
+            return;
+        }
+
         for (int l = 0; l < c.n_layer; ++l) {
             if (!dirty[l]) continue;
             auto& s = layers[l];

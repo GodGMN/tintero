@@ -371,7 +371,10 @@ __global__ void moe_combine_conv_kernel(const float* __restrict__ y, const int* 
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float a = 0.0f;
-    for (int k = 0; k < K; ++k) a += wt[k] * y[(size_t) inv[k] * C + c];
+    for (int k = 0; k < K; ++k) {
+        const float wk = wt[k];
+        if (wk != 0.0f) a += wk * y[(size_t) inv[k] * C + c];
+    }
     const float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
     const float* wc = w + (size_t) c * 4;
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
@@ -388,7 +391,10 @@ __global__ void moe_combine_f32_kernel(const float* y, const int* inv, const flo
     if (i >= (size_t) T * C) return;
     const size_t t = i / C, c = i % C;
     float a = 0.0f;
-    for (int k = 0; k < K; ++k) a += wt[t * K + k] * y[(size_t) inv[t * K + k] * C + c];
+    for (int k = 0; k < K; ++k) {
+        const float wk = wt[t * K + k];
+        if (wk != 0.0f) a += wk * y[(size_t) inv[t * K + k] * C + c];
+    }
     out[i] = add ? out[i] + a : a;
 }
 
@@ -2417,6 +2423,77 @@ __global__ void decode_q8p_f16_kernel(const int8_t* __restrict__ q, const uint16
     if (i < n) out[i] = f2h(h2f(d[i >> 5]) * (float) q[i]);
 }
 
+__global__ void decode_q8p_rows_f32_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d,
+                                           int r0, int rn, int K, float* __restrict__ out) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t tot = (size_t) rn * K;
+    if (i >= tot) return;
+    const size_t src = (size_t) r0 * K + i;
+    out[i] = h2f(d[src >> 5]) * (float) q[src];
+}
+
+__global__ void decode_raw_rows_f32_kernel(int type, const uint8_t* __restrict__ raw, size_t rb,
+                                           int r0, int rn, int K, float* __restrict__ out) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t tot = (size_t) rn * K;
+    if (i >= tot) return;
+    const int r = (int) (i / (size_t) K);
+    const int c = (int) (i % (size_t) K);
+    out[i] = decode_value(type, raw + (size_t) (r0 + r) * rb, (size_t) c);
+}
+
+__global__ void mv_candidates_q8p_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d,
+                                         int K, const float* __restrict__ x,
+                                         const int* __restrict__ cand_ids, int k_cand,
+                                         float logit_cap, float* __restrict__ out) {
+    const int idx = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (idx >= k_cand) return;
+    const int row = cand_ids[idx];
+    if (row < 0) {
+        if (lane == 0) out[idx] = -INFINITY;
+        return;
+    }
+    const uint32_t* qr = (const uint32_t*) (q + (size_t) row * K);
+    const uint16_t* dr = d + (size_t) row * (K >> 5);
+    const float4* x4 = (const float4*) x;
+    float acc = 0.0f;
+    for (int it = 0; it < K / 128; ++it) {
+        const uint32_t w = __ldg(qr + it * 32 + lane);
+        const float4 xv = __ldg(x4 + it * 32 + lane);
+        const float dv = h2f(__ldg(dr + it * 4 + (lane >> 3)));
+        acc += dv * ((float) (int8_t) (w & 0xFFu) * xv.x + (float) (int8_t) ((w >> 8) & 0xFFu) * xv.y +
+                     (float) (int8_t) ((w >> 16) & 0xFFu) * xv.z + (float) (int8_t) (w >> 24) * xv.w);
+    }
+    acc = wsum(acc);
+    if (lane == 0) {
+        if (logit_cap > 0.0f) acc = logit_cap * tanhf(acc / logit_cap);
+        out[idx] = acc;
+    }
+}
+
+__global__ void mv_candidates_blocks_kernel(int type, const uint8_t* __restrict__ W, size_t rb, int K,
+                                            const float* __restrict__ x,
+                                            const int* __restrict__ cand_ids, int k_cand,
+                                            float logit_cap, float* __restrict__ out) {
+    extern __shared__ float xs[];
+    load_xs_f32(x, K, xs);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5;
+    const int idx = blockIdx.x * 4 + warp;
+    if (idx >= k_cand) return;
+    const int row = cand_ids[idx];
+    if (row < 0) {
+        if ((threadIdx.x & 31) == 0) out[idx] = -INFINITY;
+        return;
+    }
+    float v = row_dot(type, W + (size_t) row * rb, xs, K);
+    if ((threadIdx.x & 31) == 0) {
+        if (logit_cap > 0.0f) v = logit_cap * tanhf(v / logit_cap);
+        out[idx] = v;
+    }
+}
+
 // the routed slots' tables from the picks, on the device: slot i's expert e = top[i] - its blocks, its token, its
 // scales; wt = the route weight times down's scale
 template <bool GroupByExpert, int Members = 1>
@@ -3626,6 +3703,34 @@ void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out,
     if (!n) return;
     decode_q8p_f16_kernel<<<grid(n), kBlk, 0, s>>>(q, d, n, out);
     check("decode_q8p_f16");
+}
+
+void decode_rows_f32(int type, const uint8_t* raw, const int8_t* q8, const uint16_t* q8d,
+                     int r0, int rn, int K, float* out, cudaStream_t s) {
+    if (rn <= 0 || K <= 0) return;
+    const size_t tot = (size_t) rn * K;
+    if (q8 && q8d) {
+        decode_q8p_rows_f32_kernel<<<grid(tot), kBlk, 0, s>>>(q8, q8d, r0, rn, K, out);
+        check("decode_q8p_rows_f32");
+    } else if (raw) {
+        decode_raw_rows_f32_kernel<<<grid(tot), kBlk, 0, s>>>(type, raw, mv_row_bytes(type, K), r0, rn, K, out);
+        check("decode_raw_rows_f32");
+    }
+}
+
+void mv_candidates(int type, const uint8_t* raw, const int8_t* q8, const uint16_t* q8d, int K,
+                   const float* x, const int* cand_ids, int k_cand, float logit_cap,
+                   float* scores_out, cudaStream_t s) {
+    if (k_cand <= 0) return;
+    const unsigned blocks = (unsigned) ((k_cand + 3) / 4);
+    if (q8 && q8d && (K % 128 == 0)) {
+        mv_candidates_q8p_kernel<<<blocks, 128, 0, s>>>(q8, q8d, K, x, cand_ids, k_cand, logit_cap, scores_out);
+        check("mv_candidates_q8p");
+    } else if (raw) {
+        mv_candidates_blocks_kernel<<<blocks, 128, xp_floats(K) * 4, s>>>(
+            type, raw, mv_row_bytes(type, K), K, x, cand_ids, k_cand, logit_cap, scores_out);
+        check("mv_candidates_blocks");
+    }
 }
 
 void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStream_t s) {

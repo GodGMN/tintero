@@ -10,6 +10,10 @@
 #include "ik2_kernels.cuh"
 #include "ik2_lora.hpp"
 #include "ik2_sampler.hpp"
+#include "ik2_head_proxy.cuh"
+#ifndef STRATA_USE_HIP
+#include "../qwen4/elastic_vmm.hpp"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -245,6 +249,8 @@ extern cudaStream_t g_cs;
 extern cudaEvent_t g_ev;
 extern bool g_overlap;
 extern ik2::cpu::Pool* g_pool;
+extern ik2::HeadProxy g_head_proxy;
+extern bool g_kv_vmm_enabled;
 extern double g_t_cpu, g_t_up;
 extern uint64_t g_n_cpu, g_n_wait;
 extern bool g_cpu_lazy;

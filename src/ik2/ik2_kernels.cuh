@@ -387,6 +387,15 @@ void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* 
                  const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{},
                  const MvF16Jobs& side = MvF16Jobs{});
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s);
+/// Decode `rn` contiguous rows starting at `r0` of a dense matrix (planar Q8_0 when `q8 != nullptr`,
+/// or raw GGUF quant blocks of `type` when `raw != nullptr`) to row-major F32 [rn][K].
+void decode_rows_f32(int type, const uint8_t* raw, const int8_t* q8, const uint16_t* q8d,
+                     int r0, int rn, int K, float* out, cudaStream_t s);
+/// Exact dot product over a shortlisted set of `k_cand` row indices `cand_ids[0..k_cand-1]`,
+/// applying optional `logit_cap` softcapping (`logit_cap > 0`).
+void mv_candidates(int type, const uint8_t* raw, const int8_t* q8, const uint16_t* q8d, int K,
+                   const float* x, const int* cand_ids, int k_cand, float logit_cap,
+                   float* scores_out, cudaStream_t s);
 /// y [N] = W [N][K] . x [K] for a small dense matrix kept in FP16 (the sinks, a full layer's dynamic taps, the
 /// router): F32 sums, a warp a row.
 void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStream_t s);

@@ -199,6 +199,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
     k::rms(W.tmp, M.embd_norm, 1, C, c.eps, W.h, g_s);
     abl(W.h, 1, C, 0);
     CU(cudaMemcpyAsync(W.pos, W.pos_h, 4, cudaMemcpyHostToDevice, g_s));
+    if (gpu_served && served.arena_mode) {
+        reset_served_arena<<<1, 1, 0, g_s>>>(served.arena_next);
+    }
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
     int nb = 0, nb_pre = 0, n_bank = 0;
     for (int vis = 0; vis < c.n_visit; ++vis) {
@@ -405,23 +408,52 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
         const uint8_t* const* blob_sets[2] = {W.blob, nullptr};
         if (gpu_served) {
             const auto& layer = served.layers[l];
-            auto reserve = Ly.tab_blob + c.E + M.V[vis].pass * c.K;
             int* records = served.records + vis * c.K;
-            if (served.overlap) {
-                split_served_picks<<<1, c.K, 0, g_s>>>(rtop, Ly.tab_blob, layer.cold, layer.bytes, reserve, records,
-                                                       served.hit_blob, served.miss_blob, W.blob);
-                CU(cudaEventRecord(served.fork, g_s));
-                CU(cudaStreamWaitEvent(served.side, served.fork, 0));
-                copy_served_records<<<dim3(64, c.K), 256, 0, served.side>>>(records, layer.cold, reserve, layer.bytes);
-                CU(cudaEventRecord(served.join, served.side));
-                // (the limb kernels' packed gate input shares W.gu32 with the limb down's: one set, after the copies;
-                // an expert adapter's delta reads every pick's ids, so it takes the one complete table too)
-                if ((fast_gate && fast_down) || lora_moe) CU(cudaStreamWaitEvent(g_s, served.join, 0));
-                else blob_sets[0] = served.hit_blob, blob_sets[1] = served.miss_blob;
+            if (served.arena_mode) {
+                int* aslots = served.arena_slots_d + vis * c.K;
+                const int can_reuse = (layer.is_core && M.V[vis].pass + 1 < c.n_pass) ? 1 : 0;
+                const bool prune = served.cold_prune_for_layer(l, c.n_layer);
+                split_served_picks_arena<<<1, 1, 0, g_s>>>(
+                    c.K, rtop, Ly.tab_blob, layer.cold, layer.bytes,
+                    served.scratch_buf, served.arena_buf, served.arena_slot_stride,
+                    served.arena_cap, can_reuse, served.arena_next,
+                    records, aslots, served.dst_ptrs_d,
+                    served.overlap ? served.hit_blob : nullptr,
+                    served.overlap ? served.miss_blob : nullptr,
+                    W.blob, rw, W.wt,
+                    prune ? served.cold_min : 0,
+                    prune ? served.cold_cap : 0,
+                    prune ? served.cold_mass : 0.0f);
+                if (served.overlap) {
+                    CU(cudaEventRecord(served.fork, g_s));
+                    CU(cudaStreamWaitEvent(served.side, served.fork, 0));
+                    copy_served_records_arena<<<dim3(64, c.K), 256, 0, served.side>>>(
+                        records, layer.cold, served.dst_ptrs_d, layer.bytes);
+                    CU(cudaEventRecord(served.join, served.side));
+                    if ((fast_gate && fast_down) || lora_moe) CU(cudaStreamWaitEvent(g_s, served.join, 0));
+                    else blob_sets[0] = served.hit_blob, blob_sets[1] = served.miss_blob;
+                } else {
+                    copy_served_records_arena<<<dim3(64, c.K), 256, 0, g_s>>>(
+                        records, layer.cold, served.dst_ptrs_d, layer.bytes);
+                }
             } else {
-                copy_served_experts<<<dim3(64, c.K), 256, 0, g_s>>>(rtop, Ly.tab_blob, layer.cold, reserve, layer.bytes,
-                                                                    records);
-                publish_served_experts<<<1, c.K, 0, g_s>>>(records, c.K, Ly.tab_blob, reserve, W.blob);
+                auto reserve = Ly.tab_blob + c.E + M.V[vis].pass * c.K;
+                if (served.overlap) {
+                    split_served_picks<<<1, c.K, 0, g_s>>>(rtop, Ly.tab_blob, layer.cold, layer.bytes, reserve, records,
+                                                           served.hit_blob, served.miss_blob, W.blob);
+                    CU(cudaEventRecord(served.fork, g_s));
+                    CU(cudaStreamWaitEvent(served.side, served.fork, 0));
+                    copy_served_records<<<dim3(64, c.K), 256, 0, served.side>>>(records, layer.cold, reserve, layer.bytes);
+                    CU(cudaEventRecord(served.join, served.side));
+                    // (the limb kernels' packed gate input shares W.gu32 with the limb down's: one set, after the copies;
+                    // an expert adapter's delta reads every pick's ids, so it takes the one complete table too)
+                    if ((fast_gate && fast_down) || lora_moe) CU(cudaStreamWaitEvent(g_s, served.join, 0));
+                    else blob_sets[0] = served.hit_blob, blob_sets[1] = served.miss_blob;
+                } else {
+                    copy_served_experts<<<dim3(64, c.K), 256, 0, g_s>>>(rtop, Ly.tab_blob, layer.cold, reserve, layer.bytes,
+                                                                        records);
+                    publish_served_experts<<<1, c.K, 0, g_s>>>(records, c.K, Ly.tab_blob, reserve, W.blob);
+                }
             }
         }
 
@@ -488,17 +520,36 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, 1, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, Cb, cudaMemcpyDeviceToDevice, g_s));
-        mv1(M.out_w, W.xq, W.logits);
-        if (out_mode == OutMode::kArgmax) {
-            k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d, g_s);
-            CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
-        } else if (out_mode == OutMode::kCand) {   // (the softcap keeps the logits within +- logit_cap)
-            k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
-            k::cand_topk(W.logits, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap, W.cand_part, W.cand_d, g_s);
-            CU(cudaMemcpyAsync(W.cand_h, W.cand_d, (size_t) (2 + 2 * kCandCap) * 4, cudaMemcpyDeviceToHost, g_s));
-        } else {
-            k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
-            CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
+#ifndef STRATA_USE_HIP
+        if (g_head_proxy.ready() &&
+            (out_mode == OutMode::kArgmax || (out_mode == OutMode::kCand && g_head_proxy.k_cand <= kCandCap))) {
+            g_head_proxy.shortlist_candidates(W.xq, g_s);
+            k::mv_candidates(M.out_w.type, M.out_w.raw, M.out_w.q8, M.out_w.q8d, C, W.xq,
+                             g_head_proxy.d_cand_ids, g_head_proxy.k_cand,
+                             out_mode == OutMode::kCand ? c.logit_cap : 0.0f,
+                             g_head_proxy.d_cand_scores, g_s);
+            if (out_mode == OutMode::kArgmax) {
+                g_head_proxy.argmax_rescored(W.argmax_d, g_s);
+                CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
+            } else {
+                g_head_proxy.pack_rescored_candidates(kCandCap, W.cand_d, g_s);
+                CU(cudaMemcpyAsync(W.cand_h, W.cand_d, (size_t) (2 + 2 * kCandCap) * 4, cudaMemcpyDeviceToHost, g_s));
+            }
+        } else
+#endif
+        {
+            mv1(M.out_w, W.xq, W.logits);
+            if (out_mode == OutMode::kArgmax) {
+                k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d, g_s);
+                CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
+            } else if (out_mode == OutMode::kCand) {   // (the softcap keeps the logits within +- logit_cap)
+                k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
+                k::cand_topk(W.logits, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap, W.cand_part, W.cand_d, g_s);
+                CU(cudaMemcpyAsync(W.cand_h, W.cand_d, (size_t) (2 + 2 * kCandCap) * 4, cudaMemcpyDeviceToHost, g_s));
+            } else {
+                k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
+                CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
+            }
         }
     }
 }
@@ -551,8 +602,12 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
         }
         CU(cudaGraphLaunch(G.exec, g_s));
     }
-    if (gpu_served)
+    if (gpu_served) {
         CU(cudaMemcpyAsync(served.published, served.records, c.n_visit * c.K * sizeof(int), cudaMemcpyDeviceToHost, g_s));
+        if (served.arena_mode)
+            CU(cudaMemcpyAsync(served.arena_slots_h, served.arena_slots_d, c.n_visit * c.K * sizeof(int),
+                               cudaMemcpyDeviceToHost, g_s));
+    }
     CU(cudaStreamSynchronize(g_s));
     if (gpu_served) served.finish(M, W);
     if (out_mode == OutMode::kArgmax) {
