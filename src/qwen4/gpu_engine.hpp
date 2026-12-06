@@ -31,7 +31,7 @@ public:
     GpuModel& operator=(const GpuModel&) = delete;
 
     void reset();
-    // Checkpoints of a text prompt: after its last token, and at a chunk boundary before it.
+    // Checkpoints of a prompt: after its last token, and at a chunk boundary before it.
     // A later prompt that starts with the same tokens continues from one of them.
     enum class PrefixPoint { PromptEnd, ChunkBoundary };
     size_t save_prefix(PrefixPoint point);

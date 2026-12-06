@@ -8506,7 +8506,7 @@ struct GpuModel::Impl {
         if (stream) cudaStreamDestroy(stream);
     }
 
-    // A checkpoint of a text prompt. KV rows and finished index pools below `position` are only
+    // A checkpoint of a prompt. KV rows and finished index pools below `position` are only
     // ever appended to, so the checkpoint holds the rest of what a later token overwrites.
     struct PrefixState {
         GpuBuf data;
@@ -8550,8 +8550,8 @@ struct GpuModel::Impl {
 
     // Returns the device bytes the checkpoints hold.
     size_t save_prefix(PrefixPoint point) {
-        if (!image_prompt.images.empty() || combine_pending || verifying || !mtp_backlog.empty())
-            throw std::logic_error("Qwen4 GPU: a prefix is saved between the chunks of a text prompt");
+        if (combine_pending || verifying || !mtp_backlog.empty())
+            throw std::logic_error("Qwen4 GPU: a prefix is saved between the chunks of a prompt");
         PrefixState& state = prefix_states[static_cast<int>(point)];
         state.position = -1;
         state.data.alloc(prefix_state_bytes());
@@ -11365,8 +11365,8 @@ struct GpuModel::Impl {
         PrefixState* ckpt = nullptr;
         std::vector<size_t> layer_ckpt_off;
         if (checkpoint_at > 0 && checkpoint_at < W) {
-            if (checkpoint_at % M != 0 || !image_prompt.images.empty()) {
-                throw std::logic_error("Qwen4 GPU: in-window prefix checkpoint must align to prefill_chunk on text prompts");
+            if (checkpoint_at % M != 0) {
+                throw std::logic_error("Qwen4 GPU: in-window prefix checkpoint must align to prefill_chunk");
             }
             ckpt = &prefix_states[static_cast<int>(PrefixPoint::ChunkBoundary)];
             ckpt->position = -1;
@@ -11495,8 +11495,12 @@ bool GpuModel::supports_images() const {
 }
 void GpuModel::set_image_prompt(VisionPrompt prompt) {
     auto& m = *impl_;
-    if (m.pos != 0 || !supports_images())
+    if (!supports_images())
         throw std::invalid_argument("Qwen4 images require the 35B-A3B layout without MTP");
+    // The rows and coordinates cover the whole prompt. A model restored from a prefix
+    // checkpoint reads only those from its position on.
+    if (prompt.positions.size() < static_cast<size_t>(m.pos))
+        throw std::invalid_argument("Qwen4 image plan is shorter than the restored prefix");
     m.image_prompt = std::move(prompt);
     const auto& positions = m.image_prompt.positions;
     const size_t bytes = positions.size() * sizeof(positions.front());
