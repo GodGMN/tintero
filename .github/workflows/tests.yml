@@ -73,7 +73,7 @@ jobs:
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-cuda --parallel 2 --target \
             tintero ik2_kernels_test ik2_dflash2_test ik2_host_ref_test \
-            ik2_served_policy_test ik2_host_store_test ik2_sampler_test
+            ik2_served_policy_test ik2_host_store_test ik2_sampler_test qwen4_top20_test
           build-cuda/ik2_sampler_test
           build-cuda/ik2_served_policy_test
           build-cuda/ik2_host_store_test

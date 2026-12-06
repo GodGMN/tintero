@@ -7,6 +7,8 @@
 
 namespace qwen4 {
 
+using CandidateRows = std::vector<std::vector<std::pair<float, int>>>;
+
 class GpuModel {
 public:
     explicit GpuModel(Weights& weights, int max_context = 0);
@@ -18,8 +20,8 @@ public:
     enum class PrefixPoint { PromptEnd, ChunkBoundary };
     size_t save_prefix(PrefixPoint point);
     int restore_prefix(PrefixPoint point);
-    Vec step(int token, bool logits = true);
-    Vec prefill_chunk(const int* tokens, int count, bool logits = true);
+    Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);
+    Vec prefill_chunk(const int* tokens, int count, bool logits = true, CandidateRows* top20 = nullptr);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);
 
     // Drafting with the MTP head, when the weights include one. Each generated token goes
@@ -27,7 +29,7 @@ public:
     // verified tokens stand.
     bool has_draft() const;
     int draft(int token);
-    Vec verify(const int* tokens, int count);
+    Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
     void keep(int kept);
 
     int max_context() const;

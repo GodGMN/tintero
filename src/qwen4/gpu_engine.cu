@@ -1,4 +1,5 @@
 #include "gpu_engine.hpp"
+#include "top20.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -4341,7 +4342,39 @@ struct GpuModel::Impl {
         inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.as<int>());
     }
 
-    Vec step_decode(int token) {
+    GpuBuf top_keys[2], ranked;
+
+    Vec read_logits(int rows, CandidateRows* compact) {
+        if (!compact) {
+            Vec full(size_t(rows) * vocab);
+            check_cuda(cudaMemcpyAsync(full.data(), d_logits.ptr, full.size() * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream), "copy logits");
+            check_cuda(cudaStreamSynchronize(stream), "sync logits");
+            return full;
+        }
+        const size_t scratch = top20_scratch_bytes(rows, vocab);
+        top_keys[0].alloc(scratch);
+        top_keys[1].alloc(scratch);
+        std::vector<RankedLogit> host(rows * shortlist);
+        ranked.alloc(host.size() * sizeof(RankedLogit));
+        select_top20(d_logits.as<float>(), rows, vocab, top_keys[0].as<uint64_t>(),
+                     top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
+        check_cuda(cudaMemcpyAsync(host.data(), ranked.ptr, host.size() * sizeof(RankedLogit), cudaMemcpyDeviceToHost, stream), "copy top20");
+        check_cuda(cudaStreamSynchronize(stream), "sync top20");
+        compact->assign(rows, {});
+        for (int row = 0; row < rows; ++row) {
+            // The host only validates a second MTP row if it accepts the draft.
+            // Non-finite scores sort first, so an empty row records that error.
+            if (host[row * shortlist].id < 0) continue;
+            for (int j = 0; j < std::min(vocab, shortlist); ++j) {
+                const auto entry = host[row * shortlist + j];
+                (*compact)[row].emplace_back(entry.score, entry.id);
+            }
+        }
+        return {};
+    }
+
+    Vec step_decode(int token, CandidateRows* compact = nullptr) {
         if (pos >= max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         if (token < 0 || token >= vocab) throw std::runtime_error("Qwen4 GPU: token ID outside vocabulary");
 
@@ -4360,16 +4393,12 @@ struct GpuModel::Impl {
             }
             check_cuda(cudaGraphLaunch(decode_graph_exec, stream), "launch decode graph");
             ++pos;
-            Vec out_logits(vocab);
-            check_cuda(cudaMemcpyAsync(out_logits.data(), d_logits.ptr, size_t(vocab) * sizeof(float),
-                                       cudaMemcpyDeviceToHost, stream), "copy logits");
-            check_cuda(cudaStreamSynchronize(stream), "sync logits");
-            return out_logits;
+            return read_logits(1, compact);
         }
-        return run_chunk(&token, 1, true);
+        return run_chunk(&token, 1, true, compact);
     }
 
-    Vec run_chunk(const int* tokens, int M, bool need_logits) {
+    Vec run_chunk(const int* tokens, int M, bool need_logits, CandidateRows* compact = nullptr) {
         if (M <= 0) return {};
         if (pos + M > max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         for (int m = 0; m < M; ++m) {
@@ -4442,10 +4471,7 @@ struct GpuModel::Impl {
             }
             run_mixer_read(head_mixer, rows);
             launch_linear(cublas, output_w, d_hidden.as<float>(), d_logits.as<float>(), rows, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
-            out_logits.resize(size_t(rows) * vocab);
-            check_cuda(cudaMemcpyAsync(out_logits.data(), d_logits.ptr, out_logits.size() * sizeof(float),
-                                       cudaMemcpyDeviceToHost, stream), "copy logits");
-            check_cuda(cudaStreamSynchronize(stream), "sync logits");
+            out_logits = read_logits(rows, compact);
             tick(kHead, M);
         }
 
@@ -4529,13 +4555,13 @@ struct GpuModel::Impl {
     }
 
     // Read `count` tokens and return the logits after each. keep() must follow.
-    Vec verify(const int* tokens, int count) {
+    Vec verify(const int* tokens, int count, CandidateRows* compact) {
         if (count < 1 || count > 2) throw std::invalid_argument("Qwen4 GPU: a verified step holds one or two tokens");
         verifying = true;
         verify_start = pos;
         verify_count = count;
         verify_tokens.assign(tokens, tokens + count);
-        Vec logits = run_chunk(tokens, count, true);
+        Vec logits = run_chunk(tokens, count, true, compact);
         verifying = false;
         return logits;
     }
@@ -4585,25 +4611,25 @@ GpuModel::~GpuModel() = default;
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
 void GpuModel::reset() { impl_->reset(); }
-Vec GpuModel::step(int token, bool logits) {
-    if (logits && impl_->can_use_graph) return impl_->step_decode(token);
-    return impl_->run_chunk(&token, 1, logits);
+Vec GpuModel::step(int token, bool logits, CandidateRows* compact) {
+    if (logits && impl_->can_use_graph) return impl_->step_decode(token, compact);
+    return impl_->run_chunk(&token, 1, logits, compact);
 }
-Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits) {
+Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, CandidateRows* compact) {
     if (count <= 0) return {};
-    if (count == 1 && logits && impl_->can_use_graph) return impl_->step_decode(tokens[0]);
+    if (count == 1 && logits && impl_->can_use_graph) return impl_->step_decode(tokens[0], compact);
     Vec out;
     for (int off = 0; off < count; off += impl_->prefill_chunk) {
         const int chunk = std::min(impl_->prefill_chunk, count - off);
         const bool is_last = (off + chunk == count);
-        out = impl_->run_chunk(tokens + off, chunk, logits && is_last);
+        out = impl_->run_chunk(tokens + off, chunk, logits && is_last, compact);
     }
     return out;
 }
 Vec GpuModel::prefill(const std::vector<int>& tokens, bool logits) { return impl_->prefill(tokens, logits); }
 bool GpuModel::has_draft() const { return impl_->has_mtp; }
 int GpuModel::draft(int token) { return impl_->draft(token); }
-Vec GpuModel::verify(const int* tokens, int count) { return impl_->verify(tokens, count); }
+Vec GpuModel::verify(const int* tokens, int count, CandidateRows* compact) { return impl_->verify(tokens, count, compact); }
 void GpuModel::keep(int kept) { impl_->keep(kept); }
 int GpuModel::max_context() const { return impl_->max_ctx; }
 int GpuModel::position() const { return impl_->pos; }

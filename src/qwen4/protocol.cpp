@@ -73,8 +73,8 @@ struct Session {
         else cpu_model->reset();
     }
 
-    Vec step_model(int token, bool need_logits) {
-        if (gpu_model) return gpu_model->step(token, need_logits);
+    Vec step_model(int token, bool need_logits, CandidateRows* compact) {
+        if (gpu_model) return gpu_model->step(token, need_logits, compact);
         return cpu_model->step(token, need_logits);
     }
 
@@ -88,6 +88,14 @@ struct Session {
         }
         const auto start = Clock::now();
         const bool cache = stream && gpu_model && env_flag("TINTERO_QWEN4_PREFIX");
+        CandidateRows candidates;
+        const bool use_top20 = gpu_model && env_flag("TINTERO_QWEN4_TOP20") &&
+                               !req.sampling.penalizes() && (req.sampling.temp <= 0 ||
+                               (req.sampling.top_k > 0 && req.sampling.top_k <= 20));
+        auto* compact = use_top20 ? &candidates : nullptr;
+        const char* dump_path = std::getenv("TINTERO_QWEN4_DUMP_LOGITS");
+        // A checkpoint can be used later with different penalties. Keep its full last row.
+        auto* prompt_candidates = cache || (dump_path && *dump_path) ? nullptr : compact;
         using Point = GpuModel::PrefixPoint;
         const size_t chunk_sz = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
         size_t reused = 0;
@@ -120,7 +128,8 @@ struct Session {
                 if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
                 const size_t n = std::min(chunk_sz, total - off);
                 const bool is_last = (off + n == total);
-                logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n), is_last && (req.limit > 0 || cache));
+                logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
+                                                   is_last && (req.limit > 0 || cache), prompt_candidates);
                 processed += n;
                 if (stream) {
                     const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
@@ -152,8 +161,7 @@ struct Session {
             }
         }
         const auto prefilled = Clock::now();
-        if (const char* dump_path = std::getenv("TINTERO_QWEN4_DUMP_LOGITS");
-            dump_path && dump_path[0] != '\0' && !logits.empty()) {
+        if (dump_path && dump_path[0] != '\0' && !logits.empty()) {
             std::ofstream out_f(dump_path, std::ios::binary);
             out_f.write(reinterpret_cast<const char*>(logits.data()), static_cast<std::streamsize>(logits.size() * sizeof(float)));
         }
@@ -166,6 +174,12 @@ struct Session {
                 throw std::runtime_error("invalid Qwen4 output logits");
             auto candidates = ik2::engine::logit_candidates(row, static_cast<int>(vocab), req.sampling, history);
             return ik2::engine::pick_weighted(candidates, req.sampling, rng);
+        };
+        auto pick_row = [&](const Vec& full, int row) {
+            if (!compact) return pick(full.data() + row * vocab);
+            auto& available = candidates.at(row);
+            if (available.empty()) throw std::runtime_error("invalid Qwen4 output logits");
+            return ik2::engine::pick_weighted(available, req.sampling, rng);
         };
         // Returns false when the token ends the reply.
         auto emit = [&](int id) {
@@ -182,14 +196,19 @@ struct Session {
             return true;
         };
         const int limit = req.limit;
-        if (!stop && limit > 0 && logits.size() != static_cast<size_t>(vocab)) throw std::runtime_error("invalid Qwen4 output logits");
-        int id = limit > 0 && !stop ? pick(logits.data()) : -1;
+        int id = -1;
+        if (limit > 0 && !stop) {
+            if (prompt_candidates) id = pick_row(logits, 0);
+            else {
+                if (logits.size() != static_cast<size_t>(vocab)) throw std::runtime_error("invalid Qwen4 output logits");
+                id = pick(logits.data());
+            }
+        }
         while (id >= 0 && !stop) {
             if (!emit(id) || static_cast<int>(out.size()) >= limit) break;
             if (!drafting) {
-                logits = step_model(id, true);
-                if (logits.size() != static_cast<size_t>(vocab)) throw std::runtime_error("invalid Qwen4 output logits");
-                id = pick(logits.data());
+                logits = step_model(id, true, compact);
+                id = pick_row(logits, 0);
                 continue;
             }
             // The MTP head proposes the token after `id`. The model reads both, and the
@@ -199,8 +218,8 @@ struct Session {
             const size_t read = req.prompt.size() + out.size() - 1;
             const bool usable = pair[1] >= 0 && pair[1] < vocab && read + 2 <= static_cast<size_t>(context) &&
                                 static_cast<int>(out.size()) + 1 < limit;
-            const Vec rows = gpu_model->verify(pair, usable ? 2 : 1);
-            const int next = pick(rows.data());
+            const Vec rows = gpu_model->verify(pair, usable ? 2 : 1, compact);
+            const int next = pick_row(rows, 0);
             if (!usable || next != pair[1]) {
                 drafted += usable;
                 gpu_model->keep(1);
@@ -211,7 +230,7 @@ struct Session {
             ++accepted;
             gpu_model->keep(2);
             if (!emit(next) || static_cast<int>(out.size()) >= limit) break;
-            id = pick(rows.data() + vocab);
+            id = pick_row(rows, 1);
         }
         if (stop) reason = "cancel";
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
