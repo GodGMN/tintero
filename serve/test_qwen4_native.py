@@ -1,14 +1,15 @@
 """Embedded Qwen4 tokenizer, chat template and native launcher boundary."""
 import io
 import json
+import os
 import struct
 import subprocess
 import sys
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from serve import server
 from strata_tokenizer import BYTE_TO_UNICODE
@@ -73,6 +74,49 @@ class NativeQwen4(unittest.TestCase):
                     server.main(["--engine", "tintero", "--config", str(PRESET), "--model", str(model), "--port", "0"])
             self.assertEqual(launch.call_args.args,
                              ("build/tintero", ["--model", str(model), "--max-context", "8192"]))
+
+    def test_vision_preset_handshake_and_model_override(self):
+        class EngineLaunched(Exception):
+            pass
+
+        preset = ROOT / "docs/qwen4/native-q4-k-m-vision.json"
+        with TemporaryDirectory() as tmp:
+            model = Path(tmp) / "my model.gguf"
+            model_header(model)
+            args = ["--engine", "tintero", "--config", str(preset), "--model", str(model), "--port", "0"]
+            projector = {"general.name": "Qwen4-35B-A3B", "clip.projector_type": "qwen3vl_merger",
+                         "clip.vision.projection_dim": 2048, "clip.vision.is_deepstack_layers": [False] * 27}
+            from gguf_reader import GGUFFile
+
+            def read(path):
+                return GGUFFile(path) if path == model else MagicMock(metadata=projector)
+
+            with patch("gguf_reader.GGUFFile", side_effect=read), patch.object(server, "Vision") as helper, \
+                    patch.object(server, "StrataEngine") as engine, redirect_stdout(io.StringIO()), \
+                    redirect_stderr(io.StringIO()), patch.dict(os.environ, {"TINTERO_QWEN4_PREFIX": "1"}):
+                helper.return_value.ready_line = "READY 2048"
+                engine.side_effect = EngineLaunched
+                with self.assertRaises(EngineLaunched):
+                    server.main(args)
+                self.assertEqual(helper.call_args.args[0]["model"], str(model))
+                self.assertFalse(helper.call_args.args[0]["gpu"])
+                self.assertEqual(engine.call_args.kwargs["env"]["TINTERO_QWEN4_PREFIX"], "0")
+
+                engine.side_effect = None
+                engine.return_value.info = {"engine_kind": "qwen4"}
+                with self.assertRaises(SystemExit):
+                    server.main(args)
+                engine.return_value.close.assert_called_once()
+                engine.reset_mock()
+                helper.return_value.ready_line = "READY 1024"
+                with self.assertRaises(SystemExit):
+                    server.main(args)
+                engine.assert_not_called()
+                helper.reset_mock()
+                projector["clip.vision.is_deepstack_layers"][0] = True
+                with self.assertRaises(SystemExit):
+                    server.main(args)
+                helper.assert_not_called()
 
     def test_qwen4_high_effort_in_its_own_template(self):
         template = server.ChatTemplate(source="{{ reasoning_effort }}", tokenizer_pre="qwen4")

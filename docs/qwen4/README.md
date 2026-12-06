@@ -1,4 +1,4 @@
-# Experimental Qwen4 text chat
+# Native Qwen4 chat
 
 ## Native CUDA engine
 
@@ -81,3 +81,29 @@ python3 tools/qwen4_gpu_parity.py build/tintero
 It also loads a random MTP head, whose drafts are nearly always rejected, to check that undoing a draft leaves the reply unchanged.
 
 For independent performance comparisons, see the [llama.cpp coding benchmarks](CODING.md). The [Q4_K_M weights](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) are shared by both engines.
+
+## Still images
+
+The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. Image requests use the full prompt. The preset disables token-only prefix checkpoints. Video, the CPU reference language model and MTP are unsupported in this profile.
+
+Build the helper with the following llama.cpp revision. Use a separate source directory so other vision builds can keep their existing revision.
+
+```sh
+git clone https://github.com/ggml-org/llama.cpp.git third_party/llama-qwen4-vision
+git -C third_party/llama-qwen4-vision checkout 2d4f84836c8c1d1722496b9eb3d5d99dd1ed1ba5
+cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DLLAMA_DIR="$PWD/third_party/llama-qwen4-vision" -DSTRATA_PORTABLE=ON
+cmake --build build-vision --target tintero-vision
+```
+
+Download the [Qwen4 F16 projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-F16.gguf) to `models/qwen4/mmproj-F16.gguf` (899,283,200 bytes). Reuse the text GGUF and its tokenizer. Give the first shard to `--model` for split weights.
+
+```sh
+echo '3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6  models/qwen4/mmproj-F16.gguf' | sha256sum -c -
+python3 tintero.py --config docs/qwen4/native-q4-k-m-vision.json \
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf --port 8085
+```
+
+Before enabling attachments in a client, check that `/health` reports `ready: true`, `images: true` and `videos: false`, and that `/v1/models` lists `["text","image"]` under `architecture.input_modalities`. In Pi's `~/.pi/agent/models.json`, set `"input": ["text", "image"]` on the provider's `qwen4` model. Start a new Pi process and send a screenshot with `@picture.png`.
+
+Each merged visual patch replaces one image-pad embedding in all four residual streams. The pad ID remains in the PLE n-gram history. With a grid of width W and height H, rotary positions at offset P are (P, P+y, P+x). The next text token starts at P+max(W,H). KV slots, recurrent state and causal masks continue to use physical token order. The projector produces one 2,048-float row per patch and has no DeepStack outputs. [Model configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json)

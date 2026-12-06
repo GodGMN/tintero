@@ -2517,7 +2517,7 @@ __global__ void recurrent_rmsnorm_gate_chunk_kernel(float* __restrict__ out,
 
 __device__ __forceinline__ void apply_norm_rope_warp(float* head, const float* norm,
                                                      const float* rope_freq, int dim,
-                                                     int pairs, int pos, float eps, int lane) {
+                                                     int pairs, int pos, const int* positions, float eps, int lane) {
     float sq = 0.0f;
     for (int i = lane; i < dim; i += 32) {
         float v = head[i];
@@ -2530,7 +2530,9 @@ __device__ __forceinline__ void apply_norm_rope_warp(float* head, const float* n
     }
     __syncwarp();
     for (int i = lane; i < pairs; i += 32) {
-        const float theta = float(pos) * rope_freq[i];
+        // Qwen4 interleaves T/H/W in its 32 rotated pairs (11/11/10).
+        const int coordinate = positions ? positions[3 * pos + i % 3] : pos;
+        const float theta = float(coordinate) * rope_freq[i];
         float s, c;
         sincosf(theta, &s, &c);
         const float x = head[i];
@@ -2544,7 +2546,7 @@ __global__ void attn_k_store_chunk_kernel(float* __restrict__ k, const float* __
                                           const float* __restrict__ k_norm, const float* __restrict__ rope_freq,
                                           __half* __restrict__ k_cache, __half* __restrict__ v_cache,
                                           int kv_heads, int head_dim, int pairs,
-                                          const int* __restrict__ d_pos, float eps) {
+                                          const int* positions, const int* __restrict__ d_pos, float eps) {
     const int h = blockIdx.x;
     const int m = blockIdx.y;
     if (h >= kv_heads) return;
@@ -2553,7 +2555,7 @@ __global__ void attn_k_store_chunk_kernel(float* __restrict__ k, const float* __
     const size_t kv_stride = size_t(kv_heads) * head_dim;
     float* kh = k + size_t(m) * kv_stride + size_t(h) * head_dim;
     const float* vh = v + size_t(m) * kv_stride + size_t(h) * head_dim;
-    apply_norm_rope_warp(kh, k_norm, rope_freq, head_dim, pairs, pos, eps, lane);
+    apply_norm_rope_warp(kh, k_norm, rope_freq, head_dim, pairs, pos, positions, eps, lane);
     __syncwarp();
     const size_t dst_off = size_t(pos) * kv_stride + size_t(h) * head_dim;
     for (int i = lane; i < head_dim; i += 32) {
@@ -2565,21 +2567,21 @@ __global__ void attn_k_store_chunk_kernel(float* __restrict__ k, const float* __
 __global__ void attn_q_norm_rope_chunk_kernel(float* __restrict__ qg, const float* __restrict__ q_norm,
                                               const float* __restrict__ rope_freq,
                                               int heads, int head_dim, int pairs,
-                                              const int* __restrict__ d_pos, float eps) {
+                                              const int* positions, const int* __restrict__ d_pos, float eps) {
     const int h = blockIdx.x;
     const int m = blockIdx.y;
     if (h >= heads) return;
     const int pos = *d_pos + m;
     const size_t qg_stride = size_t(2) * heads * head_dim;
     float* qh = qg + size_t(m) * qg_stride + size_t(h) * 2 * head_dim;
-    apply_norm_rope_warp(qh, q_norm, rope_freq, head_dim, pairs, pos, eps, threadIdx.x);
+    apply_norm_rope_warp(qh, q_norm, rope_freq, head_dim, pairs, pos, positions, eps, threadIdx.x);
 }
 
 __global__ void qsa_pool_update_kernel(const float* __restrict__ raw_k, float* __restrict__ pool_sum,
                                        const float* __restrict__ idx_k_norm, const float* __restrict__ rope_freq,
                                        __half* __restrict__ pooled_keys,
                                        int dim, int pairs, int pool_size,
-                                       const int* __restrict__ d_pos, int pos_offset, float eps) {
+                                       const int* positions, const int* __restrict__ d_pos, int pos_offset, float eps) {
     const int pos = *d_pos + pos_offset;
     const int lane = threadIdx.x;
     for (int i = lane; i < dim; i += 32) {
@@ -2591,7 +2593,7 @@ __global__ void qsa_pool_update_kernel(const float* __restrict__ raw_k, float* _
         const float inv_p = 1.0f / float(pool_size);
         for (int i = lane; i < dim; i += 32) pool_sum[i] *= inv_p;
         __syncwarp();
-        apply_norm_rope_warp(pool_sum, idx_k_norm, rope_freq, dim, pairs, length - pool_size, eps, lane);
+        apply_norm_rope_warp(pool_sum, idx_k_norm, rope_freq, dim, pairs, length - pool_size, positions, eps, lane);
         __syncwarp();
         const int pool_idx = length / pool_size - 1;
         __half* dst = pooled_keys + size_t(pool_idx) * dim;
@@ -2605,14 +2607,14 @@ __global__ void qsa_pool_update_kernel(const float* __restrict__ raw_k, float* _
 __global__ void qsa_q_norm_rope_kernel(float* __restrict__ iq, const float* __restrict__ idx_q_norm,
                                        const float* __restrict__ rope_freq,
                                        int index_heads, int dim, int pairs,
-                                       const int* __restrict__ d_pos, int pos_offset,
+                                       const int* positions, const int* __restrict__ d_pos, int pos_offset,
                                        int pool_size, int top_pools, float eps) {
     // blockIdx.y is the token within a prefill chunk.
     const int pos = *d_pos + pos_offset + blockIdx.y;
     if ((pos + 1) / pool_size <= top_pools) return;
     const int h = blockIdx.x;
     if (h >= index_heads) return;
-    apply_norm_rope_warp(iq + (size_t(blockIdx.y) * index_heads + h) * dim, idx_q_norm, rope_freq, dim, pairs, pos,
+    apply_norm_rope_warp(iq + (size_t(blockIdx.y) * index_heads + h) * dim, idx_q_norm, rope_freq, dim, pairs, pos, positions,
                          eps, threadIdx.x);
 }
 
@@ -2621,7 +2623,7 @@ __global__ void qsa_pool_update_chunk_kernel(const float* __restrict__ raw_k, fl
                                              const float* __restrict__ idx_k_norm, const float* __restrict__ rope_freq,
                                              __half* __restrict__ pooled_keys,
                                              int dim, int pairs, int pool_size,
-                                             const int* __restrict__ d_pos, int M, float eps,
+                                             const int* positions, const int* __restrict__ d_pos, int M, float eps,
                                              float* __restrict__ after_first = nullptr) {
     const int lane = threadIdx.x;
     for (int m = 0; m < M; ++m) {
@@ -2639,7 +2641,7 @@ __global__ void qsa_pool_update_chunk_kernel(const float* __restrict__ raw_k, fl
         const float inv_p = 1.0f / float(pool_size);
         for (int i = lane; i < dim; i += 32) pool_sum[i] *= inv_p;
         __syncwarp();
-        apply_norm_rope_warp(pool_sum, idx_k_norm, rope_freq, dim, pairs, length - pool_size, eps, lane);
+        apply_norm_rope_warp(pool_sum, idx_k_norm, rope_freq, dim, pairs, length - pool_size, positions, eps, lane);
         __syncwarp();
         __half* dst = pooled_keys + size_t(length / pool_size - 1) * dim;
         for (int i = lane; i < dim; i += 32) {
@@ -4943,7 +4945,9 @@ struct GpuModel::Impl {
     TensorView token_embd;
     TensorView output_w;
     GpuMixer head_mixer;
-    GpuBuf d_rope_freq;
+    GpuBuf d_rope_freq, d_image_positions;
+    VisionPrompt image_prompt;
+    const int* image_positions() const { return image_prompt.images.empty() ? nullptr : d_image_positions.as<int>(); }
     std::vector<GpuLayer> layers;
 
     // GPU scalar control state (for CUDA Graph execution across all positions)
@@ -5372,6 +5376,7 @@ struct GpuModel::Impl {
     }
 
     void reset() {
+        image_prompt = {};
         mtp_backlog.clear();
         verifying = false;
         hidden_f16_valid = false;
@@ -5771,7 +5776,7 @@ struct GpuModel::Impl {
 
         qsa_pool_update_chunk_kernel<<<1, 32, 0, stream>>>(
             d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
-            L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, d_pos.as<int>(), M, eps,
+            L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), M, eps,
             verifying ? L.d_pool_sum_first.as<float>() : nullptr);
         const int pools = (start_pos_host + M) / L.pool_size;
         if (pools > L.top_pools) {
@@ -5779,7 +5784,7 @@ struct GpuModel::Impl {
             dense_linear(L.idx_q_proj, d_hidden.as<float>(), d_idx_q.as<float>(), M);
             qsa_q_norm_rope_kernel<<<dim3(L.index_heads, M), 32, 0, stream>>>(
                 d_idx_q.as<float>(), L.d_idx_q_norm, d_rope_freq.as<float>(),
-                L.index_heads, L.index_dim, rope_pairs, d_pos.as<int>(), 0, L.pool_size, L.top_pools, eps);
+                L.index_heads, L.index_dim, rope_pairs, image_positions(), d_pos.as<int>(), 0, L.pool_size, L.top_pools, eps);
             if (M > kSmallBatch) {
                 const size_t iq_count = size_t(M) * L.index_heads * L.index_dim;
                 d_linear_half.alloc(iq_count * sizeof(__half));
@@ -5851,11 +5856,11 @@ struct GpuModel::Impl {
         attn_k_store_chunk_kernel<<<dim3(attn_kv_heads, M), 32, 0, stream>>>(
             d_k.as<float>(), d_v.as<float>(), L.d_k_norm, d_rope_freq.as<float>(),
             L.d_k_cache.as<__half>(), L.d_v_cache.as<__half>(),
-            attn_kv_heads, attn_head_dim, rope_pairs, d_pos.as<int>(), eps);
+            attn_kv_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
 
         attn_q_norm_rope_chunk_kernel<<<dim3(attn_heads, M), 32, 0, stream>>>(
             d_qg.as<float>(), L.d_q_norm, d_rope_freq.as<float>(),
-            attn_heads, attn_head_dim, rope_pairs, d_pos.as<int>(), eps);
+            attn_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
 
         if (L.pool_size > 0) {
             dense_linear(L.idx_k_proj, d_hidden.as<float>(), d_idx_k.as<float>(), M);
@@ -5865,7 +5870,7 @@ struct GpuModel::Impl {
             if (L.pool_size > 0) {
                 qsa_pool_update_kernel<<<1, 32, 0, stream>>>(
                     d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
-                    L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, d_pos.as<int>(), 0, eps);
+                    L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), 0, eps);
 
                 if (graph_mode) {
                     const int N = L.idx_q_proj.rows;
@@ -5882,7 +5887,7 @@ struct GpuModel::Impl {
 
                 qsa_q_norm_rope_kernel<<<L.index_heads, 32, 0, stream>>>(
                     d_idx_q.as<float>(), L.d_idx_q_norm, d_rope_freq.as<float>(),
-                    L.index_heads, L.index_dim, rope_pairs, d_pos.as<int>(), 0, L.pool_size, L.top_pools, eps);
+                    L.index_heads, L.index_dim, rope_pairs, image_positions(), d_pos.as<int>(), 0, L.pool_size, L.top_pools, eps);
                 qsa_score_pools_kernel<<<256, dim3(32, 4), 0, stream>>>(
                     d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), d_pool_scores.as<float>(),
                     d_pos.as<int>(), 0, L.pool_size, L.top_pools, L.index_heads, L.index_dim);
@@ -5923,7 +5928,7 @@ struct GpuModel::Impl {
                         qsa_pool_update_kernel<<<1, 32, 0, stream>>>(
                             d_idx_k.as<float>() + size_t(m) * L.index_dim,
                             L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
-                            L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, d_pos.as<int>(), m, eps);
+                            L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), m, eps);
                         if (m == 0) keep_pool_sum(L);
                     }
                 }
@@ -5938,12 +5943,12 @@ struct GpuModel::Impl {
                     qsa_pool_update_kernel<<<1, 32, 0, stream>>>(
                         d_idx_k.as<float>() + size_t(m) * L.index_dim,
                         L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
-                        L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, d_pos.as<int>(), m, eps);
+                        L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), m, eps);
                     if (m == 0) keep_pool_sum(L);
                     float* iq_m = d_idx_q.as<float>() + size_t(m) * L.index_heads * L.index_dim;
                     qsa_q_norm_rope_kernel<<<L.index_heads, 32, 0, stream>>>(
                         iq_m, L.d_idx_q_norm, d_rope_freq.as<float>(),
-                        L.index_heads, L.index_dim, rope_pairs, d_pos.as<int>(), m, L.pool_size, L.top_pools, eps);
+                        L.index_heads, L.index_dim, rope_pairs, image_positions(), d_pos.as<int>(), m, L.pool_size, L.top_pools, eps);
                     qsa_score_pools_kernel<<<256, dim3(32, 4), 0, stream>>>(
                         iq_m, L.d_pooled_keys.as<__half>(), d_pool_scores.as<float>(),
                         d_pos.as<int>(), m, L.pool_size, L.top_pools, L.index_heads, L.index_dim);
@@ -6347,6 +6352,19 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpyAsync(d_residual.ptr, h_res.data(), h_res.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "upload host emb");
         }
 
+        for (const ImageRows& image : image_prompt.images) {
+            const int begin = std::max(start_pos, image.first);
+            const int end = std::min(start_pos + M, image.first + image.count);
+            if (begin >= end) continue;
+            const size_t row_bytes = size_t(width) * sizeof(float);
+            const float* src = image.values.data() + size_t(begin - image.first) * width;
+            float* dst = d_residual.as<float>() + size_t(begin - start_pos) * streams * width;
+            for (int st = 0; st < streams; ++st)
+                check_cuda(cudaMemcpy2DAsync(dst + st * width, streams * row_bytes, src, row_bytes,
+                                             row_bytes, end - begin, cudaMemcpyHostToDevice, stream),
+                           "upload image embeddings");
+        }
+
         if (profile) {
             check_cuda(cudaStreamSynchronize(stream), "profile sync");
             stage_start = std::chrono::steady_clock::now();
@@ -6535,13 +6553,31 @@ struct GpuModel::Impl {
 GpuModel::GpuModel(Weights& weights, int max_context) : impl_(std::make_unique<Impl>(weights, max_context)) {}
 GpuModel::~GpuModel() = default;
 void GpuModel::reset() { impl_->reset(); }
+bool GpuModel::supports_images() const {
+    const auto& m = *impl_;
+    return !m.has_mtp && m.width == 2048 && m.rope_pairs == 32 &&
+           m.weights.has("qwen4exp.rope.dimension_sections") &&
+           m.weights.integers("qwen4exp.rope.dimension_sections") == std::vector<int64_t>{11, 11, 10, 0} &&
+           m.weights.has("qwen4exp.ple.image_token_id") && m.weights.integer("qwen4exp.ple.image_token_id") == 248056;
+}
+void GpuModel::set_image_prompt(VisionPrompt prompt) {
+    auto& m = *impl_;
+    if (m.pos != 0 || !supports_images())
+        throw std::invalid_argument("Qwen4 images require the 35B-A3B layout without MTP");
+    m.image_prompt = std::move(prompt);
+    const auto& positions = m.image_prompt.positions;
+    const size_t bytes = positions.size() * sizeof(positions.front());
+    m.d_image_positions.alloc(bytes);
+    check_cuda(cudaMemcpyAsync(m.d_image_positions.ptr, positions.data(), bytes,
+                               cudaMemcpyHostToDevice, m.stream), "upload rotary positions");
+}
 Vec GpuModel::step(int token, bool logits) {
-    if (logits && impl_->can_use_graph) return impl_->step_decode(token);
+    if (logits && impl_->can_use_graph && impl_->image_prompt.images.empty()) return impl_->step_decode(token);
     return impl_->run_chunk(&token, 1, logits);
 }
 Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits) {
     if (count <= 0) return {};
-    if (count == 1 && logits && impl_->can_use_graph) return impl_->step_decode(tokens[0]);
+    if (count == 1 && logits && impl_->can_use_graph && impl_->image_prompt.images.empty()) return impl_->step_decode(tokens[0]);
     Vec out;
     for (int off = 0; off < count; off += impl_->prefill_chunk) {
         const int chunk = std::min(impl_->prefill_chunk, count - off);

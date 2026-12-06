@@ -45,6 +45,7 @@ std::vector<int> token_ids(std::string_view csv) {
 }
 
 struct Request {
+    std::string image_file;
     int limit = 0;
     std::vector<int> prompt, stops;
     SampleCfg sampling;
@@ -59,9 +60,14 @@ struct Session {
     std::vector<int> eos;
     std::mt19937_64 rng{std::random_device{}()};
 
+    bool image_input_enabled() const {
+        // Token-only prompt checkpoints cannot distinguish two pictures of the same size.
+        return gpu_model && gpu_model->supports_images() && !env_flag("TINTERO_QWEN4_PREFIX");
+    }
+
     void ready() {
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=1 ctx=%d\n"
-                    "READY %d stop\n", context, context);
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=1 image_input=%s ctx=%d\n"
+                    "READY %d stop\n", image_input_enabled() ? "sve1" : "off", context, context);
         std::fflush(stdout);
     }
 
@@ -83,7 +89,15 @@ struct Session {
         for (int id : req.prompt) {
             if (id < 0 || id >= vocab) throw std::invalid_argument("prompt token outside Qwen4 vocabulary");
         }
+        if (!req.image_file.empty() && !image_input_enabled())
+            throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA without MTP or token prefix caching");
         reset_model();
+        if (!req.image_file.empty()) {
+            std::ifstream in(req.image_file, std::ios::binary);
+            if (!in) throw std::invalid_argument("cannot open image embeddings");
+            gpu_model->set_image_prompt(read_images(in, req.prompt, req.limit,
+                                                    static_cast<int>(weights.dims("token_embd.weight")[0])));
+        }
         if (req.seed >= 0) rng.seed(static_cast<uint64_t>(req.seed));
         PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
@@ -198,21 +212,33 @@ struct Session {
 
     void respond(const std::string& line, const std::atomic_bool& stop) {
         try {
-            std::istringstream input(line);
-            std::string word, csv;
+            const auto end = line.find_last_not_of(" \t\r");
+            const auto last = line.find_last_of(" \t", end);
+            if (last == std::string::npos) throw std::invalid_argument("missing Qwen4 prompt");
+            std::istringstream input(line.substr(0, last));
+            std::string word;
             Request req;
-            if (!(input >> word) || word != "GEN" || !(input >> req.limit))
-                throw std::invalid_argument("expected GEN with a generation limit");
+            if (!(input >> word) || (word != "GEN" && word != "GENI") || !(input >> req.limit))
+                throw std::invalid_argument("expected GEN or GENI with a generation limit");
+            const bool image = word == "GENI";
             req.stops = eos;
-            while (input >> word) {
+            while (input >> std::ws && input.peek() != std::char_traits<char>::eof()) {
+                const auto offset = input.tellg();
+                input >> word;
                 const auto eq = word.find('=');
-                if (eq == std::string::npos) { csv = word; continue; }
+                if (eq == std::string::npos || word.find_first_of("/\\") < eq) {
+                    if (!image) throw std::invalid_argument("unexpected argument in GEN");
+                    input.seekg(offset);
+                    std::getline(input, req.image_file);
+                    break;
+                }
                 const auto key = word.substr(0, eq), value = word.substr(eq + 1);
                 if (key == "stop_token") req.stops.push_back(parse_int(value));
                 else if (key == "seed") req.seed = std::stoll(value);
                 else req.sampling.read_key(key, value.c_str());
             }
-            req.prompt = token_ids(csv);
+            if (image && req.image_file.empty()) throw std::invalid_argument("GENI requires an SVE1 file");
+            req.prompt = token_ids(std::string_view(line).substr(last + 1, end - last));
             generate(req, stop, true);
         } catch (const std::exception& e) {
             std::printf("ERR %s\nDONE 0 0 0 0 cancel 0 0 0\n", e.what());

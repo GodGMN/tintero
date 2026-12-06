@@ -161,6 +161,8 @@ endif()
 
 if(STRATA_BUILD_TESTS)
   target_compile_definitions(ik2_kernels PRIVATE IK2_TEST_ATTENTION_REFERENCE)
+  add_executable(qwen4_vision_test tests/qwen4_vision_test.cpp)
+  add_test(NAME qwen4_vision_test COMMAND qwen4_vision_test)
   add_executable(ik2_sampler_test tests/ik2_sampler_test.cpp)
   target_include_directories(ik2_sampler_test PRIVATE src/ik2)
   add_test(NAME ik2_sampler_test COMMAND ik2_sampler_test)
