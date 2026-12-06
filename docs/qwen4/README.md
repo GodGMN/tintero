@@ -42,12 +42,18 @@ Download `mtp-Qwen4-35B-A3B-Q8_0.gguf` from the same repository and start the se
 
 The preset expects the head at `models/mtp-Qwen4-35B-A3B-Q8_0.gguf`. After each token the head proposes the next one, and the model reads both in one pass and keeps the proposal when it is the token it would have picked. The reply is the same as without the head, apart from near-ties that arithmetic order can flip. About nine drafts in ten were accepted on the code prompts below. The head adds about 1.9 GB of GPU memory.
 
-On a card that cannot hold the routed experts (about 18 GB in Q4_K_M), they stay in the GGUF file mapping and the engine keeps the ones in use in a GPU cache sized from the free memory at startup. Keep the GGUF on a local SSD and leave enough free RAM for the operating system to cache it. Two background threads read the experts and the per-layer embedding table through once after startup, and requests are slower until they finish.
+On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engine uses a two-tier cache: a size-classed, decode-protected VRAM expert cache backed by a pinned host-RAM expert pool (`O_DIRECT` parallel NVMe reads for cold experts, avoiding OS page-cache/cgroup thrashing). Per-layer token embeddings (`per_layer_token_embd.weight`) are gathered on demand via offset-sorted `O_DIRECT` reads. Prefill runs layer-major across a window of tokens (`TINTERO_QWEN4_PREFILL_WINDOW`) in causal subchunks of `TINTERO_QWEN4_PREFILL_CHUNK` so each layer's routed experts are uploaded once per window instead of once per subchunk.
 
 | Environment variable | Effect |
 |---|---|
-| `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per chunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). With the expert cache, 2048 uploads each expert less often. |
-| `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the expert cache. Setting it below the size of the experts also forces the cache on a card that could hold them. |
+| `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per causal subchunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). |
+| `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
+| `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the VRAM expert cache. Setting it below the size of the experts also forces the cache on a card that could hold them. |
+| `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
+| `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 1100 MiB). |
+| `TINTERO_QWEN4_KV_Q8=1` | Store sparse-attention K/V caches in per-group-32 symmetric Q8_0 instead of FP16 (default off). Saves ~1.17 GiB VRAM at 131,072 context (~650 extra VRAM experts). |
+| `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of the last text prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. Image prompts always start cold and clear checkpoints. |
+| `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
 | `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, and the cache hits and misses, when the process exits. |
 
@@ -84,7 +90,7 @@ For independent performance comparisons, see the [llama.cpp coding benchmarks](C
 
 ## Still images
 
-The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. Image requests use the full prompt. The preset disables token-only prefix checkpoints. Video, the CPU reference language model and MTP are unsupported in this profile.
+The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. Image requests always run a full cold prefill and clear any saved text prefix checkpoint, so `TINTERO_QWEN4_PREFIX=1` can remain enabled for text turns alongside vision. Video, the CPU reference language model and MTP are unsupported in this profile.
 
 Build the helper with the following llama.cpp revision. Use a separate source directory so other vision builds can keep their existing revision.
 

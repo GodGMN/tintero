@@ -4,6 +4,7 @@
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -24,6 +25,11 @@ using ik2::engine::SampleCfg;
 bool env_flag(const char* name) {
     const char* v = std::getenv(name);
     return v && v[0] != '\0' && std::string_view(v) != "0";
+}
+
+bool env_flag_default_on(const char* name) {
+    const char* v = std::getenv(name);
+    return !v || v[0] == '\0' || std::string_view(v) != "0";
 }
 
 int parse_int(std::string_view text) {
@@ -60,10 +66,14 @@ struct Session {
     std::vector<int> eos;
     std::mt19937_64 rng{std::random_device{}()};
 
-    bool image_input_enabled() const {
-        // Token-only prompt checkpoints cannot distinguish two pictures of the same size.
-        return gpu_model && gpu_model->supports_images() && !env_flag("TINTERO_QWEN4_PREFIX");
-    }
+    // TINTERO_QWEN4_PREFIX=1: the tokens of the last text prompt read in full. The model keeps
+    // its state at the end of that prompt and at `prefix_boundary`, the last chunk boundary
+    // before the end (0 when the prompt is a single chunk). Empty when nothing can be restored.
+    std::vector<int> prefix;
+    size_t prefix_boundary = 0;
+    Vec prefix_logits;
+
+    bool image_input_enabled() const { return gpu_model && gpu_model->supports_images(); }
 
     void ready() {
         std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=1 image_input=%s ctx=%d\n"
@@ -76,8 +86,8 @@ struct Session {
         else cpu_model->reset();
     }
 
-    Vec step_model(int token, bool need_logits) {
-        if (gpu_model) return gpu_model->step(token, need_logits);
+    Vec step_model(int token, bool need_logits, CandidateRows* compact = nullptr) {
+        if (gpu_model) return gpu_model->step(token, need_logits, compact);
         return cpu_model->step(token, need_logits);
     }
 
@@ -90,8 +100,44 @@ struct Session {
             if (id < 0 || id >= vocab) throw std::invalid_argument("prompt token outside Qwen4 vocabulary");
         }
         if (!req.image_file.empty() && !image_input_enabled())
-            throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA without MTP or token prefix caching");
-        reset_model();
+            throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA without MTP");
+        const auto start = Clock::now();
+        const size_t total = req.prompt.size();
+        const size_t chunk_sz = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
+        // Token IDs do not tell two pictures apart, so a prompt with an image starts from an
+        // empty model and neither reads nor leaves a checkpoint.
+        const bool cache = stream && gpu_model && req.image_file.empty() && env_flag("TINTERO_QWEN4_PREFIX");
+        CandidateRows candidates;
+        const bool use_top20 = gpu_model && env_flag_default_on("TINTERO_QWEN4_TOP20") &&
+                               !req.sampling.penalizes() && (req.sampling.temp <= 0 ||
+                               (req.sampling.top_k > 0 && req.sampling.top_k <= 20));
+        auto* compact = use_top20 ? &candidates : nullptr;
+        const char* dump_path = std::getenv("TINTERO_QWEN4_DUMP_LOGITS");
+        // A checkpoint can be used later with different penalties. Keep its full last row.
+        auto* prompt_candidates = cache || (dump_path && *dump_path) ? nullptr : compact;
+        using Point = GpuModel::PrefixPoint;
+        size_t reused = 0;
+        Vec logits;
+        if (cache && prefix == req.prompt) {
+            reused = gpu_model->restore_prefix(Point::PromptEnd);
+            logits = prefix_logits;
+        } else {
+            const size_t shared = !cache ? 0 : static_cast<size_t>(
+                std::mismatch(prefix.begin(), prefix.end(), req.prompt.begin(), req.prompt.end()).first - prefix.begin());
+            // A longer last chunk can select a different math kernel, so the model continues
+            // only from a chunk boundary, where the remaining chunks match a cold prefill: the
+            // end of the old prompt when it is one and the new prompt extends it, otherwise
+            // the saved boundary when the prompts agree up to it. KV rows and finished index
+            // pools below either point are still those of the shared tokens.
+            const bool from_end = shared && shared == prefix.size() && shared % chunk_sz == 0;
+            const bool from_boundary = !from_end && prefix_boundary && shared >= prefix_boundary && total > prefix_boundary;
+            // Reading on overwrites KV rows and both saved states. Forget the old prompt first,
+            // so a request that fails or is cancelled part-way leaves nothing to restore.
+            prefix.clear();
+            if (from_end) reused = gpu_model->restore_prefix(Point::PromptEnd);
+            else if (from_boundary) reused = gpu_model->restore_prefix(Point::ChunkBoundary);
+            else reset_model();
+        }
         if (!req.image_file.empty()) {
             std::ifstream in(req.image_file, std::ios::binary);
             if (!in) throw std::invalid_argument("cannot open image embeddings");
@@ -101,20 +147,36 @@ struct Session {
         if (req.seed >= 0) rng.seed(static_cast<uint64_t>(req.seed));
         PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
-        Vec logits;
-        const auto start = Clock::now();
         if (gpu_model) {
-            const size_t total = req.prompt.size();
-            const size_t chunk_sz = static_cast<size_t>(gpu_model->prefill_chunk_size());
-            for (size_t off = 0; off < total && !stop; off += chunk_sz) {
-                const size_t n = std::min(chunk_sz, total - off);
+            // The last chunk boundary before the end of the prompt.
+            const size_t boundary = (total - 1) / chunk_sz * chunk_sz;
+            const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
+            size_t read = reused;
+            for (size_t off = reused; off < total && !stop; off += step_w) {
+                if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
+                const size_t n = std::min(step_w, total - off);
                 const bool is_last = (off + n == total);
-                logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n), is_last && req.limit > 0);
+                const int ckpt_at = (cache && boundary > off && boundary < off + n)
+                    ? static_cast<int>(boundary - off) : -1;
+                logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
+                                                  is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates);
+                read = off + n;
                 if (stream) {
                     const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
-                    std::printf("PP %zu %zu %.3f %.1f 0\n", off + n, total, ms, 1000. * (off + n) / ms);
+                    std::printf("PP %zu %zu %.3f %.1f %zu\n", read, total, ms, 1000. * (read - reused) / ms, reused);
                     std::fflush(stdout);
                 }
+            }
+            if (stream && reused == total) {
+                std::printf("PP %zu %zu 0 0 %zu\n", total, total, reused);
+                std::fflush(stdout);
+            }
+            if (cache && reused < total && read == total && !stop) {
+                const size_t bytes = gpu_model->save_prefix(Point::PromptEnd);
+                prefix = req.prompt;
+                prefix_boundary = boundary;
+                prefix_logits = logits;
+                std::fprintf(stderr, "qwen4 prefix: %zu tokens, %zu reused, %zu device bytes\n", total, reused, bytes);
             }
         } else {
             for (size_t i = 0; i < req.prompt.size() && !stop; ++i) {
@@ -127,8 +189,7 @@ struct Session {
             }
         }
         const auto prefilled = Clock::now();
-        if (const char* dump_path = std::getenv("TINTERO_QWEN4_DUMP_LOGITS");
-            dump_path && dump_path[0] != '\0' && !logits.empty()) {
+        if (dump_path && dump_path[0] != '\0' && !logits.empty()) {
             std::ofstream out_f(dump_path, std::ios::binary);
             out_f.write(reinterpret_cast<const char*>(logits.data()), static_cast<std::streamsize>(logits.size() * sizeof(float)));
         }
@@ -139,8 +200,14 @@ struct Session {
         auto pick = [&](const float* row) {
             if (!std::all_of(row, row + vocab, [](float x) { return std::isfinite(x); }))
                 throw std::runtime_error("invalid Qwen4 output logits");
-            auto candidates = ik2::engine::logit_candidates(row, static_cast<int>(vocab), req.sampling, history);
-            return ik2::engine::pick_weighted(candidates, req.sampling, rng);
+            auto cands = ik2::engine::logit_candidates(row, static_cast<int>(vocab), req.sampling, history);
+            return ik2::engine::pick_weighted(cands, req.sampling, rng);
+        };
+        auto pick_row = [&](const Vec& full, int row) {
+            if (!compact) return pick(full.data() + size_t(row) * vocab);
+            auto& available = candidates.at(row);
+            if (available.empty()) throw std::runtime_error("invalid Qwen4 output logits");
+            return ik2::engine::pick_weighted(available, req.sampling, rng);
         };
         // Returns false when the token ends the reply.
         auto emit = [&](int id) {
@@ -157,14 +224,19 @@ struct Session {
             return true;
         };
         const int limit = req.limit;
-        if (limit > 0 && logits.size() != static_cast<size_t>(vocab)) throw std::runtime_error("invalid Qwen4 output logits");
-        int id = limit > 0 && !stop ? pick(logits.data()) : -1;
+        int id = -1;
+        if (limit > 0 && !stop) {
+            if (prompt_candidates) id = pick_row(logits, 0);
+            else {
+                if (logits.size() != static_cast<size_t>(vocab)) throw std::runtime_error("invalid Qwen4 output logits");
+                id = pick(logits.data());
+            }
+        }
         while (id >= 0 && !stop) {
             if (!emit(id) || static_cast<int>(out.size()) >= limit) break;
             if (!drafting) {
-                logits = step_model(id, true);
-                if (logits.size() != static_cast<size_t>(vocab)) throw std::runtime_error("invalid Qwen4 output logits");
-                id = pick(logits.data());
+                logits = step_model(id, true, compact);
+                id = pick_row(logits, 0);
                 continue;
             }
             // The MTP head proposes the token after `id`. The model reads both, and the
@@ -174,8 +246,8 @@ struct Session {
             const size_t read = req.prompt.size() + out.size() - 1;
             const bool usable = pair[1] >= 0 && pair[1] < vocab && read + 2 <= static_cast<size_t>(context) &&
                                 static_cast<int>(out.size()) + 1 < limit;
-            const Vec rows = gpu_model->verify(pair, usable ? 2 : 1);
-            const int next = pick(rows.data());
+            const Vec rows = gpu_model->verify(pair, usable ? 2 : 1, compact);
+            const int next = pick_row(rows, 0);
             if (!usable || next != pair[1]) {
                 drafted += usable;
                 gpu_model->keep(1);
@@ -186,14 +258,14 @@ struct Session {
             ++accepted;
             gpu_model->keep(2);
             if (!emit(next) || static_cast<int>(out.size()) >= limit) break;
-            id = pick(rows.data() + vocab);
+            id = pick_row(rows, 1);
         }
         if (stop) reason = "cancel";
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
         const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - prefilled).count();
         if (stream) {
-            std::printf("DONE %zu %zu %.3f %.3f %s %d %d 0\n", out.size(), req.prompt.size(), prompt_ms, decode_ms, reason,
-                        accepted, drafted);
+            std::printf("DONE %zu %zu %.3f %.3f %s %d %d %zu\n", out.size(), req.prompt.size(), prompt_ms, decode_ms, reason,
+                        accepted, drafted, reused);
         } else {
             const double pp_tps = prompt_ms > 0 ? 1000.0 * req.prompt.size() / prompt_ms : 0.0;
             const double dec_steps = out.size() > 1 ? static_cast<double>(out.size() - 1) : 0.0;
@@ -241,6 +313,7 @@ struct Session {
             req.prompt = token_ids(std::string_view(line).substr(last + 1, end - last));
             generate(req, stop, true);
         } catch (const std::exception& e) {
+            prefix.clear();   // The model may have stopped anywhere.
             std::printf("ERR %s\nDONE 0 0 0 0 cancel 0 0 0\n", e.what());
             std::fflush(stdout);
         }
