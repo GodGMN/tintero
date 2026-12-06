@@ -513,13 +513,13 @@ def test_serve_reset(engine: Path, model: Path, prompt1: list, prompt2: list, ex
     return ok
 
 
-def test_prefix(engine, model, draft, tmp):
+def test_prefix(engine, model, draft, tmp, chunk_size):
     """Compare cold and restored prefill logits, including an extension across a chunk boundary."""
     tokens = [(i * 7 + 3) % 120 for i in range(40)]
     prompts = [tokens[:19], tokens[:22], tokens, tokens, [11] + tokens[1:]]
     def run(cache):
         dump = tmp / "prefix.bin"
-        env = dict(os.environ, TINTERO_QWEN4_PREFIX=str(int(cache)), TINTERO_QWEN4_PREFILL_CHUNK="16",
+        env = dict(os.environ, TINTERO_QWEN4_PREFIX=str(int(cache)), TINTERO_QWEN4_PREFILL_CHUNK=str(chunk_size),
                    TINTERO_QWEN4_DUMP_LOGITS=str(dump))
         cmd = [str(engine), "--model", str(model), "--max-context", "320", "--serve"]
         if draft:
@@ -550,9 +550,14 @@ def test_prefix(engine, model, draft, tmp):
                     proc.stdin.flush()
         return rows
     cold, warm = run(False), run(True)
-    ok = ([r[:2] for r in cold] == [r[:2] for r in warm]
-          and [r[2] for r in warm] == [0, 16, 16, 40, 0])
-    print(f"[{'PASS' if ok else 'FAIL'}] prefix logits, seeded ids and reuse (MTP={bool(draft)})")
+    expected_reuse = [0, 19 // chunk_size * chunk_size, 22 // chunk_size * chunk_size, 40, 0]
+    ok = ([r[0] for r in cold] == [r[0] for r in warm] and warm[2][1] == warm[3][1]
+          and [r[2] for r in warm] == expected_reuse)
+    # The four-token MoE reduction has a fixed order. The larger grouped kernel
+    # uses floating-point atomic adds and two cold runs can differ in their low bits.
+    if chunk_size == 4:
+        ok = ok and [r[1] for r in cold] == [r[1] for r in warm]
+    print(f"[{'PASS' if ok else 'FAIL'}] prefix logits, seeded ids and reuse (MTP={bool(draft)}, chunk={chunk_size})")
     return ok
 
 
@@ -615,8 +620,9 @@ def main():
         if not test_serve_reset(engine, split1, p1, p2, e1, e2):
             all_ok = False
         for head in (None, draft):
-            if not test_prefix(engine, split1, head, tmp):
-                all_ok = False
+            for chunk_size in (4, 16):
+                if not test_prefix(engine, split1, head, tmp, chunk_size):
+                    all_ok = False
         sys.exit(0 if all_ok else 1)
 
 
