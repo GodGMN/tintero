@@ -212,7 +212,8 @@ struct Session {
 
     void respond(const std::string& line, const std::atomic_bool& stop) {
         try {
-            const auto last = line.find_last_of(" \t");
+            const auto end = line.find_last_not_of(" \t\r");
+            const auto last = line.find_last_of(" \t", end);
             if (last == std::string::npos) throw std::invalid_argument("missing Qwen4 prompt");
             std::istringstream input(line.substr(0, last));
             std::string word;
@@ -237,7 +238,7 @@ struct Session {
                 else req.sampling.read_key(key, value.c_str());
             }
             if (image && req.image_file.empty()) throw std::invalid_argument("GENI requires an SVE1 file");
-            req.prompt = token_ids(std::string_view(line).substr(last + 1));
+            req.prompt = token_ids(std::string_view(line).substr(last + 1, end - last));
             generate(req, stop, true);
         } catch (const std::exception& e) {
             std::printf("ERR %s\nDONE 0 0 0 0 cancel 0 0 0\n", e.what());

@@ -1680,6 +1680,7 @@ class Vision:
         if not line.startswith("READY"):
             self.close()
             raise RuntimeError("the vision encoder did not start: " + line.strip())
+        self.ready_line = line.strip()
 
     @staticmethod
     def load(source: str) -> bytes:
@@ -5835,9 +5836,14 @@ def main(argv=None) -> int:
         if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
             venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
         if vcfg and template.qwen4:
-            env["TINTERO_QWEN4_PREFIX"] = "0"
             from gguf_reader import GGUFFile
-            md = GGUFFile(Path(vcfg["mmproj"])).metadata
+            if not embedded:
+                ap.error("Qwen4 vision requires tokenizer_from_model")
+            env["TINTERO_QWEN4_PREFIX"] = "0"
+            try:
+                md = GGUFFile(Path(vcfg["mmproj"])).metadata
+            except (OSError, ValueError, KeyError, struct.error) as exc:
+                ap.error(f"Qwen4 vision projector: {exc}")
             if (md.get("general.name") != "Qwen4-35B-A3B" or md.get("clip.projector_type") != "qwen3vl_merger"
                     or md.get("clip.vision.projection_dim") != 2048 or any(md.get("clip.vision.is_deepstack_layers", []))):
                 ap.error("Qwen4 vision requires the Qwen4-35B-A3B projector without DeepStack")
@@ -5845,6 +5851,9 @@ def main(argv=None) -> int:
         if vcfg:
             print("loading the vision encoder ...", flush=True)
             vision = Vision(vcfg, log=vlog, env=venv)
+            if template.qwen4 and vision.ready_line.split() != ["READY", "2048"]:
+                vision.close()
+                ap.error("the Qwen4 vision encoder must report READY 2048")
         print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1:
             print(f"[tintero] visible GPUs {gpu_list(cfg)}", flush=True)
