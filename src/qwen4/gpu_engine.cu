@@ -4925,6 +4925,18 @@ __global__ void update_row_of_kernel(int* __restrict__ d_row_of,
     }
 }
 
+struct BypassClears {
+    int keys[16];
+    int count = 0;
+};
+
+__global__ void clear_bypass_row_of_kernel(int* __restrict__ d_row_of, BypassClears bc) {
+    const int i = threadIdx.x;
+    if (i < bc.count) {
+        d_row_of[bc.keys[i]] = -1;
+    }
+}
+
 // Filtered Gate+Up+SwiGLU for split hit/miss overlap:
 // - WANT_HIT=true runs immediately on VRAM-resident hits while copy_stream uploads misses.
 // - WANT_HIT=false runs after upload_done_ev only on the missed slots (skipping pruned w==0 slots).
@@ -7583,12 +7595,13 @@ struct GpuModel::Impl {
 
     void report_profile() const {
         if (cache.total_rows && cache.hits + cache.misses) {
-            std::fprintf(stderr, "qwen4 expert cache: %ld hits, %ld misses (%.1f%% hit), %ld decode hits, %ld decode misses (%.1f%% decode hit)\n",
+            std::fprintf(stderr, "qwen4 expert cache: %ld hits, %ld misses (%.1f%% hit), %ld decode hits, %ld decode misses (%.1f%% decode hit, %ld bypass)\n",
                          cache.hits, cache.misses,
                          100.0 * cache.hits / double(cache.hits + cache.misses),
                          cache.decode_hits, cache.decode_misses,
                          (cache.decode_hits + cache.decode_misses) > 0
-                             ? 100.0 * cache.decode_hits / double(cache.decode_hits + cache.decode_misses) : 0.0);
+                             ? 100.0 * cache.decode_hits / double(cache.decode_hits + cache.decode_misses) : 0.0,
+                         cache.decode_bypasses);
         }
         if (cold_total_experts > 0 && cold_pruned_experts > 0) {
             std::fprintf(stderr, "qwen4 cold prune: %ld of %ld decode expert slots skipped (%.1f%%)\n",
@@ -9533,8 +9546,11 @@ struct GpuModel::Impl {
                         d_hit_rows.as<int>(), L.slot_of(), d_moe_down_parts.as<float>(), ff_dim, width);
             });
 
+            int used_bypass_bank = -1;
+            BypassClears bypass_clears;
             tick(kMoe, M);
-            const bool has_misses = cache_routed_experts(L, M, cold_prune);
+            const bool has_misses = cache_routed_experts(
+                L, M, cold_prune, (M == 1) ? &used_bypass_bank : nullptr, (M == 1) ? &bypass_clears : nullptr);
             tick(kExpertUpload, M);
 
             if (has_misses) {
@@ -9564,6 +9580,14 @@ struct GpuModel::Impl {
                             d_moe_mid.as<float>(), d_exp_ids.as<int>(), w_filter,
                             d_hit_rows.as<int>(), L.slot_of(), d_moe_down_parts.as<float>(), ff_dim, width);
                 });
+                if (bypass_clears.count > 0) {
+                    clear_bypass_row_of_kernel<<<1, 32, 0, stream>>>(d_row_of.as<int>(), bypass_clears);
+                }
+                if (used_bypass_bank >= 0) {
+                    VramPool& P = cache.pools[cache.layer_pool[L.id]];
+                    check_cuda(cudaEventRecord(P.bypass_done_ev[used_bypass_bank], stream), "record bypass_done");
+                    P.bypass_done_rec[used_bypass_bank] = true;
+                }
             }
             moe_reduce_parts_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
                 d_moe_down_parts.as<float>(), d_exp_w.as<float>(),
@@ -9574,9 +9598,12 @@ struct GpuModel::Impl {
             return;
         }
 
+        int used_bypass_bank = -1;
+        BypassClears bypass_clears;
         if (use_cache) {
             tick(kMoe, M);
-            cache_routed_experts(L, M, false);
+            cache_routed_experts(L, M, false, (M == 1 && !graph_mode) ? &used_bypass_bank : nullptr,
+                                 (M == 1 && !graph_mode) ? &bypass_clears : nullptr);
             tick(kExpertUpload, M);
         }
 
@@ -9603,6 +9630,14 @@ struct GpuModel::Impl {
                     ff_dim, width, k_used, L.slot_of());
             });
             if (use_cache) {
+                if (bypass_clears.count > 0) {
+                    clear_bypass_row_of_kernel<<<1, 32, 0, stream>>>(d_row_of.as<int>(), bypass_clears);
+                }
+                if (used_bypass_bank >= 0) {
+                    VramPool& P = cache.pools[cache.layer_pool[L.id]];
+                    check_cuda(cudaEventRecord(P.bypass_done_ev[used_bypass_bank], stream), "record bypass_done");
+                    P.bypass_done_rec[used_bypass_bank] = true;
+                }
                 check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
                 moe_done_recorded = true;
             }
@@ -9719,6 +9754,12 @@ struct GpuModel::Impl {
         int rows = 0;
         int hand = 0;
         int prefill_hand = 0;
+        int bypass_per_bank = 0;     // streaming bypass slots per bank (0 when disabled)
+        int bypass_rows = 0;         // [0 .. bypass_rows) reserved for double-buffered cold-miss bypass
+        int bypass_bank = 0;         // alternating bank index (0 or 1)
+        int free_rows = 0;           // unoccupied resident rows remaining in [bypass_rows .. rows)
+        cudaEvent_t bypass_done_ev[2] = {nullptr, nullptr};
+        bool bypass_done_rec[2] = {false, false};
         std::vector<int> owner;      // row -> layer * n_experts + expert, or -1
         std::vector<uint16_t> score; // decayed decode frequency [0..512]; 0 = prefill/cold
         std::vector<uint32_t> stamp; // call that last required the row
@@ -9728,11 +9769,17 @@ struct GpuModel::Impl {
         std::vector<int> layer_pool;       // layer id -> index in pools, or -1 if resident
         std::vector<int> offload_layer;    // layer id -> dense index [0..n_offloaded) for HostExpertStore
         std::vector<int> row_of;           // layer * n_experts + expert -> row in its pool, or -1
+        std::vector<uint8_t> seen_freq;    // decayed decode sighting counter for VRAM admission filter
         uint32_t call = 0;
         int total_rows = 0;
         size_t max_row_bytes = 0;
-        long hits = 0, misses = 0, decode_hits = 0, decode_misses = 0;
+        long hits = 0, misses = 0, decode_hits = 0, decode_misses = 0, decode_bypasses = 0;
         long decode_calls = 0;
+        bool no_bypass = env_flag("TINTERO_QWEN4_NO_BYPASS");
+        int bypass_min_freq = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_BYPASS_MIN_FREQ");
+            return (v && *v) ? std::max(1, std::atoi(v)) : 4;
+        }();
         static constexpr int kStagingRows = 64;
         void* staging[2] = {nullptr, nullptr}; // double-buffered pinned fallback when HostExpertStore is off
         cudaEvent_t stage_ev[2] = {nullptr, nullptr};
@@ -9743,6 +9790,11 @@ struct GpuModel::Impl {
         std::vector<ik2::tier::HostExpertStore::BatchItem> batch_items;
         ParallelFor copiers;
         ~ExpertCache() {
+            for (auto& P : pools) {
+                for (int b = 0; b < 2; ++b) {
+                    if (P.bypass_done_ev[b]) cudaEventDestroy(P.bypass_done_ev[b]);
+                }
+            }
             for (int i = 0; i < 2; ++i) {
                 if (stage_ev[i]) cudaEventDestroy(stage_ev[i]);
                 if (staging[i]) cudaFreeHost(staging[i]);
@@ -9777,7 +9829,7 @@ struct GpuModel::Impl {
         size_t shrinkable_bytes = 0;
         for (const auto& P : cache.pools) {
             if (!P.pool.vmm) continue;
-            const size_t min_b = P.pool.rounded_size(size_t(n_experts) * P.row_bytes);
+            const size_t min_b = P.pool.rounded_size(size_t(n_experts + P.bypass_rows) * P.row_bytes);
             if (P.pool.mapped > min_b) shrinkable_bytes += (P.pool.mapped - min_b);
         }
         if (shrinkable_bytes == 0) return;
@@ -9786,7 +9838,8 @@ struct GpuModel::Impl {
         bool any_changed = false;
         for (auto& P : cache.pools) {
             if (!P.pool.vmm || freed >= need_bytes) continue;
-            const size_t min_b = P.pool.rounded_size(size_t(n_experts) * P.row_bytes);
+            const int min_rows = n_experts + P.bypass_rows;
+            const size_t min_b = P.pool.rounded_size(size_t(min_rows) * P.row_bytes);
             if (P.pool.mapped <= min_b) continue;
             const size_t avail = P.pool.mapped - min_b;
             size_t share = (need_bytes >= shrinkable_bytes)
@@ -9796,13 +9849,13 @@ struct GpuModel::Impl {
             if (share == 0) continue;
 
             const size_t new_mapped = P.pool.mapped - share;
-            const int new_rows = std::max(n_experts, static_cast<int>(new_mapped / P.row_bytes));
+            const int new_rows = std::max(min_rows, static_cast<int>(new_mapped / P.row_bytes));
             if (new_rows >= P.rows) continue;
 
-            // Compact the hottest occupied rows from [new_rows, P.rows) into the coldest slots of [0, new_rows).
+            // Compact the hottest occupied rows from [new_rows, P.rows) into the coldest slots of [P.bypass_rows, new_rows).
             std::vector<int> dsts;
-            dsts.reserve(new_rows);
-            for (int r = 0; r < new_rows; ++r) dsts.push_back(r);
+            dsts.reserve(new_rows - P.bypass_rows);
+            for (int r = P.bypass_rows; r < new_rows; ++r) dsts.push_back(r);
             std::sort(dsts.begin(), dsts.end(), [&](int a, int b) {
                 const bool ea = (P.owner[a] < 0), eb = (P.owner[b] < 0);
                 if (ea != eb) return ea;
@@ -9844,8 +9897,13 @@ struct GpuModel::Impl {
             P.owner.resize(P.rows, -1);
             P.score.resize(P.rows, 0);
             P.stamp.resize(P.rows, 0);
-            P.hand %= P.rows;
-            P.prefill_hand %= P.rows;
+            const int res_rows = std::max(1, P.rows - P.bypass_rows);
+            P.free_rows = 0;
+            for (int r = P.bypass_rows; r < P.rows; ++r) {
+                if (P.owner[r] < 0) ++P.free_rows;
+            }
+            P.hand = P.bypass_rows + ((std::max(0, P.hand - P.bypass_rows)) % res_rows);
+            P.prefill_hand = P.bypass_rows + ((std::max(0, P.prefill_hand - P.bypass_rows)) % res_rows);
             freed += (before_mapped > P.pool.mapped) ? (before_mapped - P.pool.mapped) : 0;
             any_changed = true;
         }
@@ -9881,6 +9939,7 @@ struct GpuModel::Impl {
                 spare -= P.pool.chunk;
                 const int new_rows = std::min(max_rows, static_cast<int>(P.pool.mapped / P.row_bytes));
                 if (new_rows > P.rows) {
+                    P.free_rows += (new_rows - P.rows);
                     P.owner.resize(new_rows, -1);
                     P.score.resize(new_rows, 0);
                     P.stamp.resize(new_rows, 0);
@@ -9900,6 +9959,7 @@ struct GpuModel::Impl {
         cache.layer_pool.assign(layers.size(), -1);
         cache.offload_layer.assign(layers.size(), -1);
         cache.row_of.assign(layers.size() * n_experts, -1);
+        cache.seen_freq.assign(layers.size() * n_experts, 0);
 
         std::map<size_t, std::vector<int>> by_sb;
         size_t max_sb = 0;
@@ -10001,6 +10061,17 @@ struct GpuModel::Impl {
                 P.rows = std::min(P.n_layers * n_experts, static_cast<int>(P.pool.mapped / P.row_bytes));
             } else {
                 P.pool.alloc_static(init_pool_bytes);
+            }
+            P.bypass_per_bank = (!cache.no_bypass && k_used <= 16 && P.rows >= n_experts + 2 * k_used) ? k_used : 0;
+            P.bypass_rows = 2 * P.bypass_per_bank;
+            P.free_rows = P.rows - P.bypass_rows;
+            P.hand = P.bypass_rows;
+            P.prefill_hand = P.bypass_rows;
+            if (P.bypass_per_bank > 0) {
+                for (int b = 0; b < 2; ++b) {
+                    check_cuda(cudaEventCreateWithFlags(&P.bypass_done_ev[b], cudaEventDisableTiming), "create bypass_done_ev");
+                    P.bypass_done_rec[b] = false;
+                }
             }
             P.owner.assign(P.rows, -1);
             P.score.assign(P.rows, 0);
@@ -10144,27 +10215,29 @@ struct GpuModel::Impl {
 
     int pick_vram_victim(VramPool& P, bool is_prefill, int cur_layer) {
         const uint32_t cur_call = cache.call;
+        const int base = P.bypass_rows;
+        const int nrows = P.rows - base;
         if (is_prefill) {
             // Pass 1: prefer empty or cold/prefill slots (score == 0) from OTHER layers so both
             // decode-hot experts AND already-loaded experts of the current layer-major window survive!
-            for (int step = 0; step < P.rows; ++step) {
+            for (int step = 0; step < nrows; ++step) {
                 const int r = P.prefill_hand;
-                P.prefill_hand = (P.prefill_hand + 1) % P.rows;
+                P.prefill_hand = base + ((r - base + 1) % nrows);
                 if (P.owner[r] < 0) return r;
                 if (P.stamp[r] != cur_call && P.score[r] == 0 && (P.owner[r] / n_experts) != cur_layer) return r;
             }
             // Pass 2: any score == 0 row not needed in this call.
-            for (int step = 0; step < P.rows; ++step) {
+            for (int step = 0; step < nrows; ++step) {
                 const int r = P.prefill_hand;
-                P.prefill_hand = (P.prefill_hand + 1) % P.rows;
+                P.prefill_hand = base + ((r - base + 1) % nrows);
                 if (P.stamp[r] != cur_call && P.score[r] == 0) return r;
             }
             // Pass 3: lowest-score row (preferring other layers first).
             int best = -1;
             uint32_t best_rank = std::numeric_limits<uint32_t>::max();
-            for (int step = 0; step < P.rows; ++step) {
+            for (int step = 0; step < nrows; ++step) {
                 const int r = P.prefill_hand;
-                P.prefill_hand = (P.prefill_hand + 1) % P.rows;
+                P.prefill_hand = base + ((r - base + 1) % nrows);
                 if (P.stamp[r] == cur_call) continue;
                 const uint32_t same_layer = ((P.owner[r] / n_experts) == cur_layer) ? 1u : 0u;
                 const uint32_t rank = (uint32_t(P.score[r]) << 1) | same_layer;
@@ -10178,9 +10251,9 @@ struct GpuModel::Impl {
             // Decode ClassLRU clock: scan up to 8 threshold buckets, preferring empty and lowest decayed score.
             static constexpr uint16_t kThresholds[8] = {0, 16, 32, 64, 128, 256, 384, 512};
             for (uint16_t thresh : kThresholds) {
-                for (int step = 0; step < P.rows; ++step) {
+                for (int step = 0; step < nrows; ++step) {
                     const int r = P.hand;
-                    P.hand = (P.hand + 1) % P.rows;
+                    P.hand = base + ((r - base + 1) % nrows);
                     if (P.owner[r] < 0) return r;
                     if (P.stamp[r] == cur_call) continue;
                     if (P.score[r] <= thresh) return r;
@@ -10192,7 +10265,9 @@ struct GpuModel::Impl {
 
     // Bring the experts the router picked for M tokens into the VRAM cache asynchronously on copy_stream.
     // Returns true if any missed experts were uploaded (requiring the miss pass on `stream`).
-    bool cache_routed_experts(GpuLayer& L, int M, bool cold_prune) {
+    bool cache_routed_experts(GpuLayer& L, int M, bool cold_prune,
+                              int* used_bypass_bank_out = nullptr,
+                              BypassClears* bypass_clears_out = nullptr) {
         const size_t count = size_t(M) * k_used;
         const bool is_decode = (M <= kSmallBatch);
         const int pi = cache.layer_pool[L.id];
@@ -10207,12 +10282,15 @@ struct GpuModel::Impl {
                 for (auto& pool : cache.pools) {
                     for (uint16_t& s : pool.score) s >>= 1;
                 }
+                for (uint8_t& f : cache.seen_freq) f >>= 1;
             }
         }
 
         ++cache.call;
         cache.missed.clear();
         cache.row_updates.clear();
+        if (used_bypass_bank_out) *used_bypass_bank_out = -1;
+        if (bypass_clears_out) bypass_clears_out->count = 0;
 
         // Pass 1: stamp ALL VRAM hits BEFORE picking any victim in Pass 2.
         // This guarantees a miss early in the batch can never evict a hit later in the same batch,
@@ -10227,6 +10305,7 @@ struct GpuModel::Impl {
                     if (is_decode) {
                         ++cache.decode_hits;
                         P.score[row] = static_cast<uint16_t>(std::min<int>(512, int(P.score[row]) + 64));
+                        if (cache.seen_freq[key] < 255) ++cache.seen_freq[key];
                     }
                     P.stamp[row] = cache.call;
                 }
@@ -10297,38 +10376,65 @@ struct GpuModel::Impl {
             }
         }
 
-        // Pass 2: allocate victim rows for remaining non-pruned misses.
+        // Pass 2: allocate victim rows (or streaming bypass slots for cold 1..3-hit misses).
+        bool any_eviction = false;
+        int used_bypass_bank = -1;
+        int bypass_used = 0;
         for (size_t i = 0; i < count; ++i) {
             if (cold_prune && i < sizeof(slot_pruned) && slot_pruned[i]) continue;
             const int expert = h_route_ids[i];
             const int key = L.id * n_experts + expert;
             if (cache.row_of[key] >= 0) continue;   // hit (Pass 1) or duplicate miss in this batch
-            const int row = pick_vram_victim(P, !is_decode, L.id);
-            const int old_owner = P.owner[row];
-            if (old_owner >= 0) {
-                cache.row_of[old_owner] = -1;
-                cache.row_updates.push_back(make_int2(old_owner, -1));
-            }
-            P.owner[row] = key;
-            cache.row_of[key] = row;
-            P.score[row] = is_decode ? 64 : 0;
-            P.stamp[row] = cache.call;
+            if (is_decode && cache.seen_freq[key] < 255) ++cache.seen_freq[key];
             ++cache.misses;
             if (is_decode) ++cache.decode_misses;
+            const bool use_bypass = (M == 1) && (used_bypass_bank_out != nullptr) && (bypass_clears_out != nullptr) &&
+                                    (P.bypass_per_bank > 0) && (P.free_rows == 0) &&
+                                    (int(cache.seen_freq[key]) < cache.bypass_min_freq) &&
+                                    (bypass_used < P.bypass_per_bank);
+            int row = -1;
+            if (use_bypass) {
+                if (used_bypass_bank < 0) used_bypass_bank = P.bypass_bank;
+                row = used_bypass_bank * P.bypass_per_bank + bypass_used++;
+                ++cache.decode_bypasses;
+                bypass_clears_out->keys[bypass_clears_out->count++] = key;
+            } else {
+                row = pick_vram_victim(P, !is_decode, L.id);
+                const int old_owner = P.owner[row];
+                if (old_owner >= 0) {
+                    cache.row_of[old_owner] = -1;
+                    cache.row_updates.push_back(make_int2(old_owner, -1));
+                    any_eviction = true;
+                } else {
+                    --P.free_rows;
+                }
+                P.owner[row] = key;
+                cache.row_of[key] = row;
+                P.score[row] = is_decode ? 64 : 0;
+                P.stamp[row] = cache.call;
+            }
             cache.row_updates.push_back(make_int2(key, row));
             cache.missed.push_back({expert, row});
+        }
+
+        if (used_bypass_bank >= 0) {
+            P.bypass_bank ^= 1;
+            if (used_bypass_bank_out) *used_bypass_bank_out = used_bypass_bank;
         }
 
         if (cache.missed.empty() && !weights_modified) {
             return false;
         }
 
-        // Ensure previous layer's MoE compute kernels have finished reading any evicted VRAM slot.
-        // If any host read or H2D copy fails, drain copy_stream and invalidate every missed VRAM
-        // row so a subsequent request cannot hit partially populated or stale expert weights.
+        // Ensure previous layer's MoE compute kernels have finished reading any evicted VRAM slot
+        // or the reused bypass bank. If any host read or H2D copy fails, drain copy_stream and
+        // invalidate every missed resident VRAM row so a subsequent request cannot hit stale weights.
         try {
-            if (moe_done_recorded) {
+            if (any_eviction && moe_done_recorded) {
                 check_cuda(cudaStreamWaitEvent(copy_stream, moe_done_ev, 0), "wait moe_done before upload");
+            }
+            if (used_bypass_bank >= 0 && P.bypass_done_rec[used_bypass_bank]) {
+                check_cuda(cudaStreamWaitEvent(copy_stream, P.bypass_done_ev[used_bypass_bank], 0), "wait bypass_done before upload");
             }
 
             if (!cache.missed.empty()) {
@@ -10426,10 +10532,15 @@ struct GpuModel::Impl {
         } catch (...) {
             cudaStreamSynchronize(copy_stream);
             for (const auto& m : cache.missed) {
-                if (P.owner[m.row] >= 0) cache.row_of[P.owner[m.row]] = -1;
-                P.owner[m.row] = -1;
-                P.score[m.row] = 0;
-                P.stamp[m.row] = 0;
+                if (m.row >= P.bypass_rows) {
+                    if (P.owner[m.row] >= 0) {
+                        cache.row_of[P.owner[m.row]] = -1;
+                        ++P.free_rows;
+                    }
+                    P.owner[m.row] = -1;
+                    P.score[m.row] = 0;
+                    P.stamp[m.row] = 0;
+                }
             }
             sync_d_row_of_full();
             throw;
