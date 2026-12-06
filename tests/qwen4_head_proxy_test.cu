@@ -1,0 +1,155 @@
+#include "../src/qwen4/head_proxy.cuh"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+using namespace qwen4;
+
+static void check(cudaError_t err) {
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+}
+
+__global__ void exact_f32_candidates_kernel(const float* __restrict__ w,
+                                            const float* __restrict__ x,
+                                            const int* __restrict__ cand_ids,
+                                            const uint32_t* __restrict__ aux,
+                                            int k_cap, int K,
+                                            float* __restrict__ cand_scores) {
+    const int idx = blockIdx.x * blockDim.y + threadIdx.y;
+    const int n_cand = min(static_cast<int>(aux[head_proxy_detail::kAuxOutCount]), k_cap);
+    if (idx >= n_cand) return;
+    const int row = cand_ids[idx];
+    const float* wr = w + size_t(row) * K;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < K; i += 32) sum = fmaf(wr[i], x[i], sum);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
+    if (threadIdx.x == 0) cand_scores[idx] = sum;
+}
+
+static int test_proxy_case(int bits, int vocab, int width, int k_cand, int n_queries, double min_top20_recall) {
+    std::mt19937 rng(bits * 1000 + vocab + width);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+
+    std::vector<float> h_w(size_t(vocab) * width);
+    for (float& v : h_w) v = dist(rng);
+
+    float* d_w = nullptr;
+    float* d_x = nullptr;
+    int* d_arg = nullptr;
+    uint64_t* d_keys0 = nullptr;
+    uint64_t* d_keys1 = nullptr;
+    RankedLogit* d_ranked = nullptr;
+    check(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    check(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMalloc(&d_x, size_t(width) * sizeof(float)));
+    check(cudaMalloc(&d_arg, sizeof(int)));
+    const size_t scratch = top20_scratch_bytes(1, k_cand);
+    check(cudaMalloc(&d_keys0, scratch));
+    check(cudaMalloc(&d_keys1, scratch));
+    check(cudaMalloc(&d_ranked, shortlist * sizeof(RankedLogit)));
+
+    HeadProxy proxy;
+    proxy.init(bits, width, vocab, k_cand, nullptr, [&](int r0, int rn, float* d_tmp, cudaStream_t s) {
+        check(cudaMemcpyAsync(d_tmp, d_w + size_t(r0) * width, size_t(rn) * width * sizeof(float),
+                              cudaMemcpyDeviceToDevice, s));
+    });
+    if (!proxy.ready()) return 10;
+
+    int top1_hits = 0;
+    int top20_hits = 0;
+    const int check_top = std::min(shortlist, vocab);
+
+    for (int q = 0; q < n_queries; ++q) {
+        std::vector<float> h_x(width);
+        // Mix Gaussian query with a signal aligned to a chosen row so realistic peaks exist.
+        const int signal_row = static_cast<int>(rng() % vocab);
+        for (int j = 0; j < width; ++j) {
+            h_x[j] = dist(rng) + 0.35f * h_w[size_t(signal_row) * width + j];
+        }
+        check(cudaMemcpy(d_x, h_x.data(), size_t(width) * sizeof(float), cudaMemcpyHostToDevice));
+
+        // Exact reference on CPU
+        std::vector<std::pair<float, int>> exact(vocab);
+        for (int r = 0; r < vocab; ++r) {
+            double s = 0.0;
+            const float* wr = h_w.data() + size_t(r) * width;
+            for (int j = 0; j < width; ++j) s += double(wr[j]) * double(h_x[j]);
+            exact[r] = {static_cast<float>(s), r};
+        }
+        std::partial_sort(exact.begin(), exact.begin() + check_top, exact.end(),
+                          [](const auto& a, const auto& b) {
+                              return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                          });
+
+        proxy.shortlist_candidates(d_x, nullptr);
+        exact_f32_candidates_kernel<<<(proxy.k_cand + 3) / 4, dim3(32, 4)>>>(
+            d_w, d_x, proxy.d_cand_ids, proxy.d_aux, proxy.k_cand, width, proxy.d_cand_scores);
+        proxy.argmax_candidates(d_arg, nullptr);
+        proxy.top20_candidates(d_keys0, d_keys1, d_ranked, nullptr);
+
+        int got_arg = -1;
+        std::vector<RankedLogit> got_top(shortlist);
+        check(cudaMemcpy(&got_arg, d_arg, sizeof(int), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got_top.data(), d_ranked, shortlist * sizeof(RankedLogit), cudaMemcpyDeviceToHost));
+
+        if (got_arg != got_top[0].id) {
+            std::fprintf(stderr, "argmax (%d) != top20[0] (%d)\n", got_arg, got_top[0].id);
+            return 20;
+        }
+        if (got_arg == exact[0].second) ++top1_hits;
+        for (int i = 0; i < check_top; ++i) {
+            for (int j = 0; j < check_top; ++j) {
+                if (got_top[j].id == exact[i].second) {
+                    ++top20_hits;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Verify non-finite activation triggers invalid sentinel (-1).
+    std::vector<float> bad_x(width, 0.0f);
+    bad_x[7] = NAN;
+    check(cudaMemcpy(d_x, bad_x.data(), size_t(width) * sizeof(float), cudaMemcpyHostToDevice));
+    proxy.shortlist_candidates(d_x, nullptr);
+    exact_f32_candidates_kernel<<<(proxy.k_cand + 3) / 4, dim3(32, 4)>>>(
+        d_w, d_x, proxy.d_cand_ids, proxy.d_aux, proxy.k_cand, width, proxy.d_cand_scores);
+    proxy.top20_candidates(d_keys0, d_keys1, d_ranked, nullptr);
+    std::vector<RankedLogit> bad_top(shortlist);
+    check(cudaMemcpy(bad_top.data(), d_ranked, shortlist * sizeof(RankedLogit), cudaMemcpyDeviceToHost));
+    if (vocab > k_cand && bad_top[0].id != -1) {
+        std::fprintf(stderr, "expected -1 sentinel on NaN input, got %d\n", bad_top[0].id);
+        return 30;
+    }
+
+    cudaFree(d_w);
+    cudaFree(d_x);
+    cudaFree(d_arg);
+    cudaFree(d_keys0);
+    cudaFree(d_keys1);
+    cudaFree(d_ranked);
+
+    const double top1_rate = double(top1_hits) / double(n_queries);
+    const double top20_rate = double(top20_hits) / double(n_queries * check_top);
+    std::printf("head_proxy %d-bit (vocab=%d, width=%d, k=%d): top1=%.1f%%, top20=%.1f%%\n",
+                bits, vocab, width, k_cand, 100.0 * top1_rate, 100.0 * top20_rate);
+    if (top1_rate < 1.0) return 40;
+    if (top20_rate < min_top20_recall) return 41;
+    return 0;
+}
+
+int main() {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+    if (int rc = test_proxy_case(1, 256, 256, 256, 4, 1.0)) return rc;
+    if (int rc = test_proxy_case(1, 32768, 512, 2048, 8, 0.90)) return rc;
+    if (int rc = test_proxy_case(2, 65536, 512, 4096, 8, 0.95)) return rc;
+    std::puts("head_proxy 1-bit and 2-bit shortlist + exact rescore tests passed");
+    return 0;
+}

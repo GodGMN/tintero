@@ -12,15 +12,19 @@ using Vec = std::vector<float>;
 
 // GGUF quant type IDs supported by native Qwen4 CUDA kernels.
 enum Quant : uint32_t {
-    QUANT_F32  = 0,
-    QUANT_F16  = 1,
-    QUANT_Q5_0 = 6,
-    QUANT_Q8_0 = 8,
-    QUANT_Q4_K = 12,
-    QUANT_Q5_K = 13,
-    QUANT_Q6_K = 14,
-    QUANT_IQ4_NL = 20,
-    QUANT_BF16 = 30,
+    QUANT_F32     = 0,
+    QUANT_F16     = 1,
+    QUANT_Q5_0    = 6,
+    QUANT_Q8_0    = 8,
+    QUANT_Q2_K    = 10,
+    QUANT_Q3_K    = 11,
+    QUANT_Q4_K    = 12,
+    QUANT_Q5_K    = 13,
+    QUANT_Q6_K    = 14,
+    QUANT_IQ3_XXS = 18,
+    QUANT_IQ4_NL  = 20,
+    QUANT_IQ4_XS  = 23,
+    QUANT_BF16    = 30,
 };
 
 struct TensorView {

@@ -203,6 +203,7 @@ struct Session {
         const char* reason = "length";
         const bool drafting = gpu_model && gpu_model->has_draft();
         const bool dflash_drafting = gpu_model && gpu_model->has_dflash();
+        const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
         int drafted = 0, accepted = 0;
         int spec_rounds = 0;
         int acc_hist[8] = {};
@@ -395,43 +396,50 @@ struct Session {
                 id = next_id;
                 continue;
             }
-            // The MTP head proposes the token after `id`. The model reads both, and the
-            // proposal stands when it is what the model would have picked.
-            const auto t_d0 = Clock::now();
-            const int pair[2] = {id, gpu_model->draft(id)};
-            const auto t_d1 = Clock::now();
-            // A second token needs room in the context and in the reply.
+            // The MTP head proposes up to `draft_steps` tokens after `id`. The model reads them
+            // together, and every matching prefix stands.
             const size_t read = req.prompt.size() + out.size() - 1;
-            const bool usable = pair[1] >= 0 && pair[1] < vocab && read + 2 <= static_cast<size_t>(context) &&
-                                static_cast<int>(out.size()) + 1 < limit;
-            const Vec rows = gpu_model->verify(pair, usable ? 2 : 1, compact);
-            const auto t_v1 = Clock::now();
-            const int next = pick_row(rows, 0);
-            if (!usable || next != pair[1]) {
-                drafted += usable;
-                const auto t_k0 = Clock::now();
-                gpu_model->keep(1);
-                const auto t_k1 = Clock::now();
-                ++spec_rounds;
-                ++acc_hist[0];
-                spec_draft_ms += std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
-                spec_verify_ms += std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
-                spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
-                id = next;
-                continue;
+            const int max_ctx_drafts = static_cast<int>(std::min<size_t>(
+                static_cast<size_t>(draft_steps),
+                (static_cast<size_t>(context) > read + 1) ? (static_cast<size_t>(context) - read - 1) : 0));
+            const int max_lim_drafts = std::max(0, limit - static_cast<int>(out.size()) - 1);
+            const int want_drafts = std::min(max_ctx_drafts, max_lim_drafts);
+            const auto t_d0 = Clock::now();
+            const std::vector<int> proposed = gpu_model->draft_multi(id, std::max(1, want_drafts));
+            const auto t_d1 = Clock::now();
+            int batch[4];
+            batch[0] = id;
+            int usable_drafts = 0;
+            for (int j = 0; j < want_drafts && j < static_cast<int>(proposed.size()) && usable_drafts < 3; ++j) {
+                const int d = proposed[j];
+                if (d < 0 || d >= vocab) break;
+                batch[1 + usable_drafts++] = d;
             }
-            ++drafted;
-            ++accepted;
+            const Vec rows = gpu_model->verify(batch, 1 + usable_drafts, compact);
+            const auto t_v1 = Clock::now();
+            int acc = 0;
+            int next = pick_row(rows, 0);
+            bool stopped = false;
+            while (acc < usable_drafts && next == batch[1 + acc]) {
+                ++acc;
+                if (!emit(next) || static_cast<int>(out.size()) >= limit) {
+                    stopped = true;
+                    break;
+                }
+                next = pick_row(rows, acc);
+            }
+            drafted += usable_drafts;
+            accepted += acc;
             const auto t_k0 = Clock::now();
-            gpu_model->keep(2);
+            gpu_model->keep(1 + acc);
             const auto t_k1 = Clock::now();
             ++spec_rounds;
-            ++acc_hist[1];
+            if (acc < 8) ++acc_hist[acc];
             spec_draft_ms += std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
             spec_verify_ms += std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
             spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
-            if (!emit(next) || static_cast<int>(out.size()) >= limit) break;
-            id = pick_row(rows, 1);
+            if (stopped) break;
+            id = next;
         }
         if (stop) reason = "cancel";
         if (spec_rounds > 0 && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {

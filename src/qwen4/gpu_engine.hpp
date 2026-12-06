@@ -43,12 +43,14 @@ public:
     Vec prefill(const std::vector<int>& tokens, bool logits = true);
 
     // Drafting with the MTP head or DFlash2 drafter, when the weights include one.
-    // Each generated token goes through draft() / draft_block() and then verify() with
-    // the proposals appended. keep() says how many of the verified tokens stand.
+    // Each generated token goes through draft() / draft_multi() / draft_block() and then
+    // verify() with the proposals appended. keep() says how many of the verified tokens stand.
     bool has_draft() const;
     bool has_dflash() const;
     int draft_max_tokens() const;
+    int draft_steps() const;
     int draft(int token);
+    std::vector<int> draft_multi(int token, int count);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
     void keep(int kept);

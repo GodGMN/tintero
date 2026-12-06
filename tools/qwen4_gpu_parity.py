@@ -36,10 +36,14 @@ GGML_F32 = 0
 GGML_F16 = 1
 GGML_Q5_0 = 6
 GGML_Q8_0 = 8
+GGML_Q2_K = 10
+GGML_Q3_K = 11
 GGML_Q4_K = 12
 GGML_Q5_K = 13
 GGML_Q6_K = 14
+GGML_IQ3_XXS = 18
 GGML_IQ4_NL = 20
+GGML_IQ4_XS = 23
 GGML_BF16 = 30
 
 ALIGN = 32
@@ -170,6 +174,62 @@ def make_quant_bytes(rng: np.random.Generator, shape_ne: tuple, qtype: int, scal
             buf[off + 16:off + 48] = qh[i].tobytes()
             buf[off + 48:off + 176] = qs[i].tobytes()
         return bytes(buf)
+    if qtype == GGML_Q2_K:
+        assert width % 256 == 0
+        nb = rows * (width // 256)
+        sc = rng.integers(0, 256, size=(nb, 16), dtype=np.uint8)
+        qs = rng.integers(0, 256, size=(nb, 64), dtype=np.uint8)
+        d = (rng.uniform(0.0005, 0.002, size=nb) * (scale / 0.05)).astype(np.float16)
+        dmin = (rng.uniform(0.0005, 0.002, size=nb) * (scale / 0.05)).astype(np.float16)
+        buf = bytearray(nb * 84)
+        for i in range(nb):
+            off = i * 84
+            buf[off:off + 16] = sc[i].tobytes()
+            buf[off + 16:off + 80] = qs[i].tobytes()
+            buf[off + 80:off + 82] = d[i].tobytes()
+            buf[off + 82:off + 84] = dmin[i].tobytes()
+        return bytes(buf)
+    if qtype == GGML_Q3_K:
+        assert width % 256 == 0
+        nb = rows * (width // 256)
+        hm = rng.integers(0, 256, size=(nb, 32), dtype=np.uint8)
+        qs = rng.integers(0, 256, size=(nb, 64), dtype=np.uint8)
+        sc = rng.integers(0, 256, size=(nb, 12), dtype=np.uint8)
+        d = (rng.uniform(0.0004, 0.0015, size=nb) * (scale / 0.05)).astype(np.float16)
+        buf = bytearray(nb * 110)
+        for i in range(nb):
+            off = i * 110
+            buf[off:off + 32] = hm[i].tobytes()
+            buf[off + 32:off + 96] = qs[i].tobytes()
+            buf[off + 96:off + 108] = sc[i].tobytes()
+            buf[off + 108:off + 110] = d[i].tobytes()
+        return bytes(buf)
+    if qtype == GGML_IQ3_XXS:
+        assert width % 256 == 0
+        nb = rows * (width // 256)
+        d = (rng.uniform(0.0004, 0.0015, size=nb) * (scale / 0.05)).astype(np.float16)
+        qs = rng.integers(0, 256, size=(nb, 96), dtype=np.uint8)
+        buf = bytearray(nb * 98)
+        for i in range(nb):
+            off = i * 98
+            buf[off:off + 2] = d[i].tobytes()
+            buf[off + 2:off + 98] = qs[i].tobytes()
+        return bytes(buf)
+    if qtype == GGML_IQ4_XS:
+        assert width % 256 == 0
+        nb = rows * (width // 256)
+        d = (rng.uniform(0.0002, 0.0008, size=nb) * (scale / 0.05)).astype(np.float16)
+        sh = rng.integers(0, 65536, size=nb, dtype=np.uint16)
+        sl = rng.integers(0, 256, size=(nb, 4), dtype=np.uint8)
+        qs = rng.integers(0, 256, size=(nb, 128), dtype=np.uint8)
+        buf = bytearray(nb * 136)
+        for i in range(nb):
+            off = i * 136
+            buf[off:off + 2] = d[i].tobytes()
+            buf[off + 2:off + 4] = sh[i].tobytes()
+            buf[off + 4:off + 8] = sl[i].tobytes()
+            buf[off + 8:off + 136] = qs[i].tobytes()
+        return bytes(buf)
     if qtype == GGML_Q6_K:
         assert width % 256 == 0
         nb = rows * (width // 256)
@@ -220,7 +280,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
             pos += len(data)
 
 
-def build_mini_qwen4(tmpdir: Path):
+def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False):
     rng = np.random.default_rng(42)
 
     width = 256
@@ -376,18 +436,26 @@ def build_mini_qwen4(tmpdir: Path):
             add_norm(p + "indexer.q_norm.weight", idx_dim)
             add_norm(p + "indexer.k_norm.weight", idx_dim)
 
-        # MoE: layer 1 uses separate gate_exps + up_exps, others use fused gate_up_exps
+        # MoE: layer 1 uses separate gate_exps + up_exps, others use fused gate_up_exps.
+        # When extra_quants=True, mix Q2_K, Q3_K, IQ3_XXS and IQ4_XS across shared/routed experts.
         add(p + "ffn_gate_inp.weight", (width, n_experts), GGML_F32, 0.2)
         if i == 1:
             add(p + "ffn_gate_exps.weight", (width, ff_dim, n_experts), GGML_Q5_K, 0.04)
             add(p + "ffn_up_exps.weight", (width, ff_dim, n_experts), GGML_Q5_K, 0.04)
+            add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_Q6_K, 0.04)
+        elif extra_quants and i == 0:
+            add(p + "ffn_gate_up_exps.weight", (width, 2 * ff_dim, n_experts), GGML_Q4_K, 0.04)
+            add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_IQ3_XXS, 0.04)
+        elif extra_quants and i == 2:
+            add(p + "ffn_gate_up_exps.weight", (width, 2 * ff_dim, n_experts), GGML_IQ4_XS, 0.04)
+            add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_Q3_K, 0.04)
         else:
             add(p + "ffn_gate_up_exps.weight", (width, 2 * ff_dim, n_experts), GGML_Q4_K, 0.04)
-        add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_Q6_K, 0.04)
-        add(p + "ffn_gate_shexp.weight", (width, sh_ff_dim), GGML_Q4_K, 0.04)
-        add(p + "ffn_up_shexp.weight", (width, sh_ff_dim), GGML_Q5_K, 0.04)
+            add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_Q6_K, 0.04)
+        add(p + "ffn_gate_shexp.weight", (width, sh_ff_dim), GGML_Q2_K if (extra_quants and i == 0) else GGML_Q4_K, 0.04)
+        add(p + "ffn_up_shexp.weight", (width, sh_ff_dim), GGML_Q3_K if (extra_quants and i == 0) else GGML_Q5_K, 0.04)
         add(p + "ffn_gate_inp_shexp.weight", (width, 1), GGML_F32, 0.1)
-        add(p + "ffn_down_shexp.weight", (sh_ff_dim, width), GGML_Q6_K, 0.04)
+        add(p + "ffn_down_shexp.weight", (sh_ff_dim, width), GGML_IQ4_XS if (extra_quants and i == 2) else GGML_Q6_K, 0.04)
 
     single_path = tmpdir / "mini-qwen4.gguf"
     # The single-file Q4_K_M records a boolean for each layer. Split weights can omit the array.
@@ -582,7 +650,10 @@ def test_dflash2_sampling_distribution(engine: Path, model: Path, dflash_path: P
 
 def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path, settings=None, draft=None):
     env = os.environ.copy()
-    for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK"):
+    for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK",
+                 "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_ELASTIC",
+                 "TINTERO_QWEN4_HIT_OVERLAP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_HEAD_PROXY",
+                 "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY"):
         env.pop(name, None)
     env.update({k: v for k, v in (settings or {}).items() if k not in (DRAFT, DFLASH)})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump_path)
@@ -829,8 +900,13 @@ CONFIGS = [
     ("tensor cores", {}, None),
     ("Q8_0 KV cache", {"TINTERO_QWEN4_KV_Q8": "1"}, None),
     ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
-    # The random MTP head is nearly always wrong, so this exercises undoing a rejected draft.
+    ("expert cache, no overlap", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_HIT_OVERLAP": "0"}, None),
+    ("elastic VMM + expert cache", {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
+    ("head proxy (2-bit)", {"TINTERO_QWEN4_HEAD_PROXY": "1", "TINTERO_QWEN4_HEAD_PROXY_K": "128"}, None),
+    # The random MTP head is nearly always wrong, so this exercises undoing rejected drafts (1..3 steps).
     ("MTP drafts", {DRAFT: "1"}, None),
+    ("MTP drafts x2", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "2"}, None),
+    ("MTP drafts x3, expert cache", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
     ("MTP drafts, FP32 kernels", {DRAFT: "1", "TINTERO_QWEN4_FP32": "1"}, None),
     ("MTP drafts, expert cache", {DRAFT: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
     # Random DFlash2 drafter (block_size=8, max_draft=7) exercises multi-token O(1) rollback across all states.
@@ -839,6 +915,25 @@ CONFIGS = [
     ("DFlash2 drafts, Q8_0 KV cache", {DFLASH: "1", "TINTERO_QWEN4_KV_Q8": "1"}, None),
     ("DFlash2 drafts, expert cache", {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
 ]
+
+
+def test_kv_q4(engine: Path, model: Path, tmp: Path, ref_map: dict):
+    """Verify Q4_0 KV cache produces finite logits with high cosine similarity vs FP32 reference."""
+    ok = True
+    for name in ("short dense", "sparse attention in the prompt", "prompt of 160 tokens"):
+        prompt, cpu_ids, cpu_logits = ref_map[name]
+        ids, logits, _, err = run_engine(engine, model, prompt, len(cpu_ids), "gpu", tmp / "q4.bin",
+                                         {"TINTERO_QWEN4_KV_Q4": "1"})
+        finite = bool(np.all(np.isfinite(logits)))
+        denom = float(np.linalg.norm(cpu_logits) * np.linalg.norm(logits))
+        cos = float(np.dot(cpu_logits, logits) / denom) if denom > 0 else 0.0
+        case_ok = finite and cos > 0.99 and len(ids) == len(cpu_ids)
+        print(f"[{'PASS' if case_ok else 'FAIL'}] {name} (Q4_0 KV cache): "
+              f"cosine={cos:.5f}, {sum(a == b for a, b in zip(cpu_ids, ids))}/{len(cpu_ids)} tokens")
+        if not case_ok:
+            print("  stderr:", err.strip())
+            ok = False
+    return ok
 
 CASES = [
     # name, split GGUF, prompt, generated tokens
@@ -869,7 +964,7 @@ def main():
         for name, split, prompt, gen in CASES:
             model = split1 if split else single
             cpu_ids, cpu_logits, _, _ = run_engine(engine, model, prompt, gen, "cpu", tmp / "cpu.bin")
-            expected[name] = (prompt, cpu_ids)
+            expected[name] = (prompt, cpu_ids, cpu_logits)
             for label, settings, tolerance in CONFIGS:
                 for mode in ("gpu", "gpu_nograph"):
                     head = dflash if DFLASH in settings else (draft if DRAFT in settings else None)
@@ -885,8 +980,32 @@ def main():
                         print("  stderr:", err.strip())
                         all_ok = False
 
-        p1, e1 = expected["dense to sparse attention while decoding"]
-        p2, e2 = expected["sparse attention in the prompt"]
+        if not test_kv_q4(engine, single, tmp, expected):
+            all_ok = False
+
+        # Dedicated check for Q2_K, Q3_K, IQ3_XXS and IQ4_XS dense + MoE kernels against CPU reference.
+        extra_dir = tmp / "extra_quants"
+        extra_dir.mkdir()
+        extra_model, _, _ = build_mini_qwen4(extra_dir, extra_quants=True)
+        for qname, qprompt, qgen in (("extra quants dense", [1, 5, 17, 42, 99, 3], 12),
+                                     ("extra quants sparse", [(i * 7 + 3) % 120 for i in range(40)], 16)):
+            cpu_ids, cpu_logits, _, _ = run_engine(engine, extra_model, qprompt, qgen, "cpu", extra_dir / "cpu.bin")
+            for qlabel, qset, qtol in (("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
+                                       ("tensor cores", {}, None),
+                                       ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
+                ids, logits, _, err = run_engine(engine, extra_model, qprompt, qgen, "gpu", extra_dir / "gpu.bin", qset)
+                worst = float(np.abs(cpu_logits - logits).max())
+                ok = ids == cpu_ids and (qtol is None or worst < qtol)
+                print(f"[{'PASS' if ok else 'FAIL'}] {qname} ({qlabel}): "
+                      f"{sum(a == b for a, b in zip(cpu_ids, ids))}/{qgen} tokens, max logit difference {worst:.2e}")
+                if not ok:
+                    print("  reference:", cpu_ids)
+                    print("  engine:   ", ids)
+                    print("  stderr:", err.strip())
+                    all_ok = False
+
+        p1, e1, _ = expected["dense to sparse attention while decoding"]
+        p2, e2, _ = expected["sparse attention in the prompt"]
         if not test_serve_reset(engine, split1, p1, p2, e1, e2):
             all_ok = False
         if not test_dflash2_sampling_distribution(engine, split1, dflash, tmp):
@@ -896,7 +1015,8 @@ def main():
         for chunk in (10, 40, 130):
             for label, settings, head in (("tensor cores", {}, None), ("MTP drafts", {}, draft),
                                           ("DFlash2 drafts", {}, dflash),
-                                          ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
+                                          ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
+                                          ("elastic VMM", {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
                 if not test_prefix(engine, split1, tmp, chunk, label, settings, head):
                     all_ok = False
         sys.exit(0 if all_ok else 1)
