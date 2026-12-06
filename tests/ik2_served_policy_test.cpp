@@ -86,5 +86,45 @@ int main() {
         if (one.owner[0] != -1 || one.owner[1] != 2 || one.reserve != std::vector<int>{0}) return 8;
     }
 
-    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU and decayed refill passed");
+    // Arena-backed ServedHotPool: zero per-visit reserves, selective promotions (D2D/H2D), elastic shrink/grow.
+    {
+        ik2::ServedHotPool pool;
+        pool.init(4, 3, 8, {0, 1, 2});
+        uint8_t cold[8]{}, cache[4]{};
+        const uint8_t* tab[8]{};
+        pool.write_table(tab, 8, cold, cache, 1);
+        if (tab[0] != cache || tab[1] != cache + 1 || tab[2] != cache + 2 || tab[5] != cold + 5) return 9;
+
+        // Misses: expert 5 (score 9, arena slot 12) and expert 3 (score 4, scratch -1), duplicate 5 with -1.
+        // Resident scores: e0=4, e1=1, e2=6 -> e5 replaces e1 (D2D from arena 12); e3 ties e0 (4==4, 3>0 -> no evict).
+        float scores[]{4.f, 1.f, 6.f, 4.f, 0.f, 9.f, 0.f, 0.f};
+        auto promos = pool.plan_promotions({{5, -1}, {3, -1}, {5, 12}}, scores);
+        if (promos.size() != 1 || promos[0].expert != 5 || promos[0].slot != 1 || promos[0].evicted != 1 ||
+            promos[0].arena_slot != 12) {
+            std::fprintf(stderr, "ServedHotPool promotion mismatch (n=%zu)\n", promos.size());
+            return 10;
+        }
+        pool.write_table(tab, 8, cold, cache, 1);
+        if (tab[5] != cache + 1 || tab[1] != cold + 1) return 11;
+
+        // Elastic grow to 4 active slots -> slot 3 is empty and filled on next miss without evicting.
+        pool.grow_to(4);
+        auto promos2 = pool.plan_promotions({{6, -1}}, scores);
+        if (promos2.size() != 1 || promos2[0].expert != 6 || promos2[0].slot != 3 || promos2[0].evicted != -1) return 12;
+
+        // Elastic shrink from 4 down to 2: resident experts are [s0:e0(4), s1:e5(9), s2:e2(6), s3:e6(0)].
+        // Keeping top 2 must move e2(6) from tail slot 2 into head slot 0 (evicting e0(4)), and evict e6(0).
+        auto moves = pool.shrink_to(2, scores);
+        if (pool.active != 2 || moves.size() != 1 || moves[0].src_slot != 2 || moves[0].dst_slot != 0 ||
+            moves[0].expert != 2) {
+            std::fprintf(stderr, "ServedHotPool shrink_to mismatch (active=%d, moves=%zu)\n", pool.active, moves.size());
+            return 13;
+        }
+        if (pool.owner[0] != 2 || pool.owner[1] != 5 || pool.slot_of[0] != -1 || pool.slot_of[6] != -1 ||
+            pool.slot_of[2] != 0 || pool.slot_of[5] != 1) {
+            return 14;
+        }
+    }
+
+    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU, arena pool and elastic shrink passed");
 }

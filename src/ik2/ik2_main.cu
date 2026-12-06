@@ -1181,12 +1181,102 @@ void abl(float* y, int T, int C, int kind) {
 }
 
 Cand g_cand;
+ik2::HeadProxy g_head_proxy;
+bool g_kv_vmm_enabled = false;
+
+#ifndef STRATA_USE_HIP
+std::vector<qwen4::ElasticBuf> g_kv_vmm_k, g_kv_vmm_v;
+std::vector<size_t> g_kv_vmm_row_bytes;
+int g_kv_vmm_floor = 4096;
+int g_kv_vmm_mapped = 0;
+int g_kv_vmm_max_ctx = 0;
+size_t g_kv_vmm_headroom = size_t(512) << 20;
+
+size_t kv_vmm_short_bytes(const Model& M, int target_ctx) {
+    size_t need = 0;
+    for (size_t v = 0; v < M.V.size(); ++v) {
+        if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
+        const size_t want_b = size_t(target_ctx) * g_kv_vmm_row_bytes[v];
+        need += g_kv_vmm_k[v].short_of(want_b) + g_kv_vmm_v[v].short_of(want_b);
+    }
+    return need;
+}
+
+bool kv_vmm_map_to(const Model& M, int target_ctx) {
+    for (size_t v = 0; v < M.V.size(); ++v) {
+        if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
+        const size_t want_b = size_t(target_ctx) * g_kv_vmm_row_bytes[v];
+        if (!g_kv_vmm_k[v].ensure_mapped(want_b) || !g_kv_vmm_v[v].ensure_mapped(want_b)) return false;
+    }
+    return true;
+}
+
+void ensure_kv_vmm(Model& M, int need_tokens) {
+    if (!g_kv_vmm_enabled || need_tokens <= g_kv_vmm_mapped) return;
+    const int grow_step = std::max(4096, g_kv_vmm_mapped / 2);
+    const int target = std::min(g_kv_vmm_max_ctx, std::max(need_tokens, g_kv_vmm_mapped + grow_step));
+    const size_t need = kv_vmm_short_bytes(M, target);
+    if (need > 0 && gpu_served && served.vmm_enabled) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const size_t min_free = std::min(g_kv_vmm_headroom / 2, size_t(256) << 20);
+            if (free_b < need + min_free) {
+                served.shrink_hot_vram(M, (need + min_free) - free_b);
+            }
+        }
+    }
+    if (!kv_vmm_map_to(M, target)) {
+        if (gpu_served && served.vmm_enabled) {
+            served.shrink_hot_vram(M, need + (size_t(64) << 20));
+        }
+        if (!kv_vmm_map_to(M, target)) {
+            die("out of VRAM growing elastic VMM global KV cache");
+        }
+    }
+    g_kv_vmm_mapped = target;
+    if (need > 0) {
+        std::fprintf(stderr, "tintero: [kv-vmm] grew global KV to %d/%d tok (+%.0f MiB)\n",
+                     g_kv_vmm_mapped, g_kv_vmm_max_ctx, need / 1048576.0);
+    }
+}
+
+void shrink_kv_vmm(Model& M, int keep_tokens) {
+    if (!g_kv_vmm_enabled) return;
+    const int target = std::clamp(keep_tokens, g_kv_vmm_floor, g_kv_vmm_max_ctx);
+    if (target >= g_kv_vmm_mapped) return;
+    for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+    size_t freed = 0;
+    for (size_t v = 0; v < M.V.size(); ++v) {
+        if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
+        const size_t prev = g_kv_vmm_k[v].mapped + g_kv_vmm_v[v].mapped;
+        const size_t want_b = size_t(target) * g_kv_vmm_row_bytes[v];
+        g_kv_vmm_k[v].resize(want_b);
+        g_kv_vmm_v[v].resize(want_b);
+        const size_t cur = g_kv_vmm_k[v].mapped + g_kv_vmm_v[v].mapped;
+        if (prev > cur) freed += (prev - cur);
+    }
+    g_kv_vmm_mapped = target;
+    if (freed > 0) {
+        std::fprintf(stderr, "tintero: [kv-vmm] reset freed %.0f MiB (kept %d/%d tok)\n",
+                     freed / 1048576.0, g_kv_vmm_mapped, g_kv_vmm_max_ctx);
+        if (gpu_served && served.vmm_enabled) {
+            served.grow_hot_vram(M, g_kv_vmm_headroom);
+        }
+    }
+}
+#endif
 
 int g_kv_slabs_cur = 0;
 int g_kv_slabs_max = 0;
 std::vector<uint8_t*> g_kv_slab_blocks;   // one contiguous block per slab across all global visits
 
 void ensure_kv_slabs(Model& M, int need_tokens) {
+#ifndef STRATA_USE_HIP
+    if (g_kv_vmm_enabled) {
+        ensure_kv_vmm(M, need_tokens);
+        return;
+    }
+#endif
     if (!g_kv_slabs_max) return;
     const int want = std::min(g_kv_slabs_max, std::max(1, (need_tokens + k::kKvSlabTokens - 1) / k::kKvSlabTokens));
     if (want <= g_kv_slabs_cur) return;
@@ -1265,6 +1355,12 @@ void ensure_kv_slabs(Model& M, int need_tokens) {
 }
 
 void shrink_kv_slabs(Model& M, int keep_slabs = 1) {
+#ifndef STRATA_USE_HIP
+    if (g_kv_vmm_enabled) {
+        shrink_kv_vmm(M, keep_slabs <= 1 ? g_kv_vmm_floor : keep_slabs * k::kKvSlabTokens);
+        return;
+    }
+#endif
     if (!g_kv_slabs_max) return;
     keep_slabs = std::clamp(keep_slabs, 1, g_kv_slabs_max);
     if (g_kv_slabs_cur <= keep_slabs) return;
@@ -1754,6 +1850,29 @@ int main(int argc, char** argv) {
 #else
         false;
 #endif
+#ifndef STRATA_USE_HIP
+    {
+        size_t global_kv_max = 0;
+        for (int l = 0; l < c.n_layer; ++l) {
+            if (!c.sliding[l]) {
+                global_kv_max += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) *
+                                 (size_t)ctx * kv_row_bytes(c.KV * c.D, false) * 2;
+            }
+        }
+        const bool vmm_eligible = (n_gpu == 1 && cache_slots == 1 && batch_width == 1 && !g_kv_managed && ctx > 4096);
+        const bool vmm_ok = vmm_eligible && qwen4::ElasticBuf::supported(0);
+        if (const char* v = getenv("IK2_KV_VMM")) {
+            g_kv_vmm_enabled = vmm_ok && std::atoi(v) != 0;
+        } else {
+            g_kv_vmm_enabled = vmm_ok && (global_kv_max > (size_t(64) << 20));
+        }
+        if (g_kv_vmm_enabled) {
+            g_kv_vmm_floor = std::min(ctx, 4096);
+            g_kv_vmm_mapped = g_kv_vmm_floor;
+            g_kv_vmm_max_ctx = ctx;
+        }
+    }
+#endif
     bool fits = false;
     const bool dense_q8_requested = g_dense_q8;
     const auto configure_decode = [&] {
@@ -1774,7 +1893,13 @@ int main(int argc, char** argv) {
         for (int l = 0; l < c.n_layer; ++l) {
             const size_t cap = c.sliding[l]
                                    ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock))
-                                   : (size_t) (use_kv_slabs ? k::kKvSlabTokens : ctx);
+                                   : (size_t) (use_kv_slabs ? k::kKvSlabTokens
+#ifndef STRATA_USE_HIP
+                                                            : (g_kv_vmm_enabled ? g_kv_vmm_floor : ctx)
+#else
+                                                            : ctx
+#endif
+                                              );
             if (!g_kv_managed || c.sliding[l])
                 kv_b += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * kv_row_bytes(c.KV * c.D, c.sliding[l]) * 2;
         }
@@ -2114,6 +2239,14 @@ int main(int argc, char** argv) {
     if (paged_kv) die("IK2_PAGED_KV requires the HIP backend");
 #endif
     M.V.resize(c.n_visit);
+#ifndef STRATA_USE_HIP
+    if (g_kv_vmm_enabled) {
+        g_kv_vmm_k.resize(c.n_visit);
+        g_kv_vmm_v.resize(c.n_visit);
+        g_kv_vmm_row_bytes.assign(c.n_visit, 0);
+    }
+    const size_t kv_vmm_gran = g_kv_vmm_enabled ? qwen4::ElasticBuf::min_granularity(0) : 0;
+#endif
     for (int v = 0; v < c.n_visit; ++v) {
         Visit& Vi = M.V[v];
         if (c.n_pass == 1 || v < c.core0) Vi.l = v;
@@ -2144,14 +2277,45 @@ int main(int argc, char** argv) {
                 Vi.vc8 = Vi.vc8_slabs_h[0];
                 g_kv_slabs_cur = 1;
                 g_kv_slabs_max = std::max(g_kv_slabs_max, Vi.kv_slabs_max);
+#ifndef STRATA_USE_HIP
+            } else if (g_kv_vmm_enabled && !Ly.sliding) {
+                const size_t rb = kv_row_bytes(KD, false);
+                const size_t full_b = (size_t)Vi.kv_cap * rb;
+                const size_t init_b = (size_t)g_kv_vmm_floor * rb;
+                g_kv_vmm_row_bytes[v] = rb;
+                g_kv_vmm_k[v].reserve_vmm(full_b, kv_vmm_gran, 0);
+                g_kv_vmm_v[v].reserve_vmm(full_b, kv_vmm_gran, 0);
+                if (!g_kv_vmm_k[v].resize(init_b) || !g_kv_vmm_v[v].resize(init_b)) {
+                    die("out of VRAM mapping initial elastic VMM global KV cache");
+                }
+                Vi.kc8 = g_kv_vmm_k[v].as<uint8_t>();
+                Vi.vc8 = g_kv_vmm_v[v].as<uint8_t>();
+#endif
             } else {
                 const size_t slots = Ly.paged_kv ? ((size_t)Vi.kv_cap + 15) / 16 * 16 : Vi.kv_cap;
                 Vi.kc8 = kv_alloc<uint8_t>(batch_width * slots * kv_row_bytes(KD, Ly.sliding), Ly.sliding);
                 Vi.vc8 = kv_alloc<uint8_t>(batch_width * slots * kv_row_bytes(KD, Ly.sliding), Ly.sliding);
             }
         } else {
-            Vi.kc = kv_alloc<uint16_t>((size_t)batch_width * Vi.kv_cap * KD, Ly.sliding);
-            Vi.vc = kv_alloc<uint16_t>((size_t)batch_width * Vi.kv_cap * KD, Ly.sliding);
+#ifndef STRATA_USE_HIP
+            if (g_kv_vmm_enabled && !Ly.sliding) {
+                const size_t rb = (size_t)KD * sizeof(uint16_t);
+                const size_t full_b = (size_t)Vi.kv_cap * rb;
+                const size_t init_b = (size_t)g_kv_vmm_floor * rb;
+                g_kv_vmm_row_bytes[v] = rb;
+                g_kv_vmm_k[v].reserve_vmm(full_b, kv_vmm_gran, 0);
+                g_kv_vmm_v[v].reserve_vmm(full_b, kv_vmm_gran, 0);
+                if (!g_kv_vmm_k[v].resize(init_b) || !g_kv_vmm_v[v].resize(init_b)) {
+                    die("out of VRAM mapping initial elastic VMM global KV cache");
+                }
+                Vi.kc = g_kv_vmm_k[v].as<uint16_t>();
+                Vi.vc = g_kv_vmm_v[v].as<uint16_t>();
+            } else
+#endif
+            {
+                Vi.kc = kv_alloc<uint16_t>((size_t)batch_width * Vi.kv_cap * KD, Ly.sliding);
+                Vi.vc = kv_alloc<uint16_t>((size_t)batch_width * Vi.kv_cap * KD, Ly.sliding);
+            }
         }
         Vi.h_k = dalloc<float>(batch_width * 3 * KD);
         Vi.h_v = dalloc<float>(batch_width * 3 * KD);
@@ -2211,16 +2375,30 @@ int main(int argc, char** argv) {
     if (g_stage) { CU(cudaFree(g_stage)); g_stage = nullptr; g_stage_bytes = 0; }
     {
         size_t kv_bytes_max = 0, kv_bytes_init = 0;
-        for (const auto& Vi : M.V) {
+        for (size_t v = 0; v < M.V.size(); ++v) {
+            const auto& Vi = M.V[v];
             const size_t row_b = kv_row_bytes(KD, M.L[Vi.l].sliding) * 2;
             kv_bytes_max += (size_t) Vi.kv_cap * row_b;
-            kv_bytes_init += Vi.kv_slab_shift > 0 ? Vi.kv_slab_bytes * 2 : (size_t) Vi.kv_cap * row_b;
+#ifndef STRATA_USE_HIP
+            if (g_kv_vmm_enabled && v < g_kv_vmm_row_bytes.size() && g_kv_vmm_row_bytes[v]) {
+                kv_bytes_init += g_kv_vmm_k[v].mapped + g_kv_vmm_v[v].mapped;
+            } else
+#endif
+            {
+                kv_bytes_init += Vi.kv_slab_shift > 0 ? Vi.kv_slab_bytes * 2 : (size_t) Vi.kv_cap * row_b;
+            }
         }
         if (use_kv_slabs)
             std::printf("kv cache: %s%s, 32k on-demand slabs (%.2f GiB initial / %.2f GiB max across %d layer%s)\n",
                         kv_format_name(), paged_kv ? ", 16-token global pages" : "",
                         kv_bytes_init / 1073741824.0, kv_bytes_max / 1073741824.0, c.n_visit,
                         c.n_pass > 1 ? " visits" : "s");
+#ifndef STRATA_USE_HIP
+        else if (g_kv_vmm_enabled)
+            std::printf("kv cache: %s, elastic VMM (%.2f GiB mapped for %d/%d tok, %.2f GiB max across %d layer%s)\n",
+                        kv_format_name(), kv_bytes_init / 1073741824.0, g_kv_vmm_mapped, ctx,
+                        kv_bytes_max / 1073741824.0, c.n_visit, c.n_pass > 1 ? " visits" : "s");
+#endif
         else
             std::printf("kv cache: %s%s (%.2f GiB across %d layer%s)\n", kv_format_name(),
                         paged_kv ? ", 16-token global pages" : "",
@@ -2575,6 +2753,27 @@ int main(int argc, char** argv) {
         CU(cudaMemset(Vi.h_attn, 0, 3 * C * 4));
         CU(cudaMemset(Vi.h_mlp, 0, 3 * C * 4));
     }
+#ifndef STRATA_USE_HIP
+    if (d == 0 && g_fast_want && (M.out_w.q8 || M.out_w.raw) && getenv("IK2_HEAD_PROXY") &&
+        std::atoi(getenv("IK2_HEAD_PROXY")) != 0) {
+        int proxy_bits = 2;
+        if (const char* v = getenv("IK2_HEAD_PROXY_BITS")) proxy_bits = (std::atoi(v) == 1) ? 1 : 2;
+        int proxy_k = std::min(c.n_vocab, kCandCap);
+        if (const char* v = getenv("IK2_HEAD_PROXY_K")) proxy_k = std::clamp(std::atoi(v), 64, std::min(c.n_vocab, kCandCap));
+        if (C % 32 == 0 && C <= 4096) {
+            if (g_head_proxy.init(proxy_bits, (int)C, c.n_vocab, proxy_k, g_s,
+                                  [&](int r0, int rn, float* d_tmp, cudaStream_t s) {
+                                      k::decode_rows_f32(M.out_w.type, M.out_w.raw, M.out_w.q8, M.out_w.q8d,
+                                                         r0, rn, (int)C, d_tmp, s);
+                                  })) {
+                std::printf("LM-head proxy: %d-bit%s, k=%d (%.1f MiB)\n",
+                            g_head_proxy.bits, g_head_proxy.use_lut4 ? " LUT4" : "",
+                            g_head_proxy.k_cand, g_head_proxy.bytes / 1048576.0);
+                std::fflush(stdout);
+            }
+        }
+    }
+#endif
     ExpertCache& EC = g_dev[d].EC;
     CU(cudaMemGetInfo(&fr, &tot));
 #if defined(_WIN32) && !defined(STRATA_USE_HIP)
@@ -2615,6 +2814,9 @@ int main(int argc, char** argv) {
     const size_t served_room = stream_room;
 #endif
     const size_t room = gpu_served ? served_room : (g_fast_want ? (size_t) 256 << 20 : stream_room);
+#ifndef STRATA_USE_HIP
+    if (d == 0) g_kv_vmm_headroom = room;
+#endif
     const size_t budget = std::min(cache_limit, fr > room ? fr - room : (size_t) 0);
     if (gpu_served)
         std::printf("VRAM: %.2f GiB free before work buffers, %.2f GiB after; %.2f GiB headroom, %.2f GiB for experts\n",
@@ -2743,7 +2945,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            served.init(M, budget - EC.total_bytes(), counts, served_stage);
+            served.init(M, budget - EC.total_bytes(), counts, served_stage, g_kv_vmm_enabled);
             g_fast = true;
         } else if (all && raw) {
             const double tw = now();
@@ -3944,11 +4146,17 @@ int main(int argc, char** argv) {
     }
     if (gpu_served) {
         const double tot_s = std::max(1.0, double(served.hits + served.misses));
-        std::printf("GPU-served experts: vram_hits=%llu (%.1f%%) misses=%llu copies=%llu (%.2f GiB) reserve_refills=%llu loop_reuses=%llu\n",
+        std::printf("GPU-served experts: vram_hits=%llu (%.1f%%) misses=%llu copies=%llu (%.2f GiB) refills=%llu loop_reuses=%llu",
                     (unsigned long long)served.hits, 100.0 * served.hits / tot_s,
                     (unsigned long long)served.misses, (unsigned long long)served.copies,
                     served.miss_bytes / 1073741824.0,
                     (unsigned long long)served.refills, (unsigned long long)served.loop_reuses);
+        if (served.arena_mode)
+            std::printf(" d2d_promos=%llu h2d_promos=%llu",
+                        (unsigned long long)served.d2d_promos, (unsigned long long)served.h2d_promos);
+        if (served.pruned > 0)
+            std::printf(" pruned=%llu", (unsigned long long)served.pruned);
+        std::printf("\n");
         if (!served.layer_misses.empty() && M.c.n_pass > 1) {
             uint64_t before = 0, core = 0, after = 0;
             for (int l = 0; l < M.c.n_layer; ++l)
