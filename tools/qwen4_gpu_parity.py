@@ -5,8 +5,13 @@ Builds a qwen4exp GGUF of a few megabytes that covers every supported weight for
 and separate projections, PLE, recurrent and attention layers with sparse selection, fused
 and separate experts, and a three-shard copy. Runs the engine given as the only argument with
 FP32 kernels, tensor cores and a small expert cache, each with and without the decode
-graph, and checks the greedy tokens against TINTERO_QWEN4_CPU_REF=1.
+graph, and checks the greedy tokens against TINTERO_QWEN4_CPU_REF=1. Then checks that
+TINTERO_QWEN4_PREFIX=1 gives the logits and tokens of a cold prefill.
+
+The synthetic model cannot read images. --vision-model runs only the image check of the
+prefix checkpoints, on the real 35B-A3B GGUF with random image embeddings.
 """
+import argparse
 import math
 import os
 import struct
@@ -519,6 +524,164 @@ def test_serve_reset(engine: Path, model: Path, prompt1: list, prompt2: list, ex
     return ok
 
 
+def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
+    """Send request lines to one --serve process. Returns its INFO line and, for each request,
+    the generated tokens, the dumped prompt logits, the reused prompt tokens and any error."""
+    dump, log = tmp / "serve.bin", tmp / "serve.err"
+    env = os.environ.copy()
+    for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_CPU_REF",
+                 "TINTERO_QWEN4_NO_GRAPH"):
+        env.pop(name, None)
+    env.update(settings or {})
+    env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump)
+    cmd = [str(engine), "--model", str(model), "--max-context", "512", "--serve"]
+    if draft:
+        cmd += ["--draft", str(draft)]
+    rows = []
+    with open(log, "w") as err, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                 stderr=err, text=True, env=env) as proc:
+        def stopped(when):
+            return RuntimeError(f"engine exited {when}: {log.read_text()[-2000:]}")
+        try:
+            info = ""
+            for line in proc.stdout:
+                if line.startswith("INFO "):
+                    info = line.strip()
+                elif line.startswith("READY "):
+                    break
+            else:
+                raise stopped("before READY")
+            for request in lines:
+                dump.unlink(missing_ok=True)
+                proc.stdin.write(request + "\n")
+                proc.stdin.flush()
+                ids, error = [], None
+                for line in proc.stdout:
+                    if line.startswith("T "):
+                        ids.append(int(line.split()[1]))
+                    elif line.startswith("ERR "):
+                        error = line[4:].strip()
+                    elif line.startswith("DONE "):
+                        logits = dump.read_bytes() if dump.exists() else b""
+                        rows.append({"ids": ids, "logits": logits, "reused": int(line.split()[8]), "error": error})
+                        break
+                else:
+                    raise stopped("during a request")
+        finally:
+            if proc.poll() is None:
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+    return info, rows
+
+
+def request_line(prompt, image=None):
+    """A seeded sampling request for eight tokens, with the image embeddings of a GENI request."""
+    head = f"GENI 8 temperature=1 top_k=20 top_p=.95 seed=1729 penalty_freq=.1 {image}" if image else \
+        "GEN 8 temperature=1 top_k=20 top_p=.95 seed=1729 penalty_freq=.1"
+    return head + " " + ",".join(map(str, prompt))
+
+
+def compare_prefix(label, steps, cold, warm):
+    """steps: (name, tokens the checkpoint should reuse, whether the engine should refuse)."""
+    ok = True
+    for (name, reuse, refused), c, w in zip(steps, cold, warm):
+        problems = []
+        if bool(c["error"]) != refused or bool(w["error"]) != refused:
+            problems.append(f"errors {c['error']!r} and {w['error']!r}")
+        if c["ids"] != w["ids"]:
+            problems.append(f"tokens {w['ids']}, cold {c['ids']}")
+        if c["logits"] != w["logits"] or (not refused and not w["logits"]):
+            problems.append("prompt logits differ from the cold prefill")
+        if c["reused"] != 0 or w["reused"] != reuse:
+            problems.append(f"reused {w['reused']} tokens, expected {reuse} (without checkpoints {c['reused']})")
+        if problems:
+            ok = False
+            print(f"  {name}: " + "; ".join(problems))
+    print(f"[{'PASS' if ok else 'FAIL'}] prefix checkpoints, {label}")
+    return ok
+
+
+def test_prefix(engine, model, tmp, chunk, label, settings=None, draft=None):
+    """Compare TINTERO_QWEN4_PREFIX=1 with cold prefills over one conversation: logits after the
+    prompt, seeded tokens and the number of prompt tokens reused."""
+    c = chunk
+    t = [(i * 7 + 3) % 120 for i in range(3 * c + 8)]
+
+    def other(ids):
+        return [(x + 1) % 120 for x in ids]
+
+    edited = other(t[:1]) + t[1:2 * c + 8]
+    steps = [
+        # name, prompt, tokens reused, image file
+        ("cold", t[:c + 3], 0, None),
+        ("repeat", t[:c + 3], c + 3, None),
+        ("extension of a partial chunk", t[:c + 6], c, None),
+        ("extension up to a chunk boundary", t[:2 * c], c, None),
+        ("extension from a chunk boundary", t[:2 * c + 8], 2 * c, None),
+        ("new ending after the saved boundary", t[:2 * c + 6] + other(t[2 * c + 6:2 * c + 9]), 2 * c, None),
+        ("whole chunks", t[:3 * c], 2 * c, None),
+        # As when a client drops the trailing <think> of the last turn and appends the reply.
+        ("new ending four tokens before the end of whole chunks", t[:3 * c - 4] + other(t[3 * c - 4:3 * c + 2]), 2 * c, None),
+        ("edited first token", edited, 0, None),
+        ("cut at the saved boundary", edited[:2 * c], 0, None),
+        ("cut after the saved boundary", edited[:c + 4], c, None),
+        # This model has no image layout, so the engine refuses. The checkpoint must go anyway.
+        ("refused image request", edited[:c + 4], 0, tmp / "picture.sve"),
+        ("repeat after an image request", edited[:c + 4], 0, None),
+        ("repeat", edited[:c + 4], c + 4, None),
+    ]
+    lines = [request_line(prompt, image) for _, prompt, _, image in steps]
+    env = dict(settings or {}, TINTERO_QWEN4_PREFILL_CHUNK=str(c))
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
+    return compare_prefix(f"{label}, chunks of {c}", [(name, reuse, image is not None) for name, _, reuse, image in steps],
+                          cold, warm)
+
+
+def test_vision_prefix(engine, model, tmp):
+    """On the real model: a request with an image reads its whole prompt, even when a text
+    checkpoint holds the same token IDs, and leaves no checkpoint behind."""
+    start, end, pad, width, columns, rows = 248053, 248054, 248056, 2048, 4, 3
+    rng = np.random.default_rng(7)
+
+    def picture(name):
+        path = tmp / name
+        values = (rng.standard_normal((columns * rows, width)) * 0.05).astype(np.float32)
+        path.write_bytes(struct.pack("<5i", 0x31455653, columns * rows, columns, rows, width) + values.tobytes())
+        return path
+
+    first, second = picture("first.sve"), picture("second.sve")
+    text = [1000 + i * 37 % 5000 for i in range(48)]
+    framed = text[:20] + [start] + [pad] * (columns * rows) + [end] + text[20:30]
+    steps = [
+        # name, prompt, tokens reused, image file
+        ("text", text[:40], 0, None),
+        ("text again", text[:40], 40, None),
+        ("first picture", framed, 0, first),
+        ("second picture, same tokens", framed, 0, second),
+        ("the image tokens as text", framed, 0, None),
+        ("first picture after the same tokens as text", framed, 0, first),
+        ("text after a picture", text[:40], 0, None),
+        ("longer text", text[:45], 32, None),
+    ]
+    lines = [request_line(prompt, image) for _, prompt, _, image in steps]
+    env = {"TINTERO_QWEN4_PREFILL_CHUNK": "16"}
+    cold_info, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"))
+    warm_info, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"))
+    ok = compare_prefix("images on the real model", [(name, reuse, False) for name, _, reuse, _ in steps], cold, warm)
+    for info in (cold_info, warm_info):
+        if "image_input=sve1" not in info.split():
+            ok = False
+            print("  the engine does not announce image input:", info)
+    # The checks above compare the two runs. These show that the picture reaches the model.
+    if not (cold[2]["logits"] != cold[3]["logits"] and cold[2]["logits"] != cold[4]["logits"]
+            and warm[2]["logits"] == warm[5]["logits"]):
+        ok = False
+        print("  the prompt logits do not follow the picture")
+    print(f"[{'PASS' if ok else 'FAIL'}] image requests bypass the prefix checkpoints")
+    return ok
+
+
 # Engine settings to compare with the FP32 host reference. Every setting must reproduce the
 # reference tokens. Only the FP32 kernels have a logit bound: the tensor-core kernels round
 # activations to FP16, which can flip a near-tie in expert routing.
@@ -527,6 +690,7 @@ DRAFT = "--draft"   # as a setting: pass the MTP GGUF built for the test
 CONFIGS = [
     ("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
     ("tensor cores", {}, None),
+    ("Q8_0 KV cache", {"TINTERO_QWEN4_KV_Q8": "1"}, None),
     ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
     # The random MTP head is nearly always wrong, so this exercises undoing a rejected draft.
     ("MTP drafts", {DRAFT: "1"}, None),
@@ -546,11 +710,16 @@ CASES = [
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: qwen4_gpu_parity.py path/to/tintero")
-    engine = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("engine", type=Path, help="path/to/tintero")
+    parser.add_argument("--vision-model", type=Path,
+                        help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
+    args = parser.parse_args()
+    engine = args.engine
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.vision_model:
+            sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
         single, split1, draft = build_mini_qwen4(tmp)
         all_ok = True
         expected = {}
@@ -577,6 +746,13 @@ def main():
         p2, e2 = expected["sparse attention in the prompt"]
         if not test_serve_reset(engine, split1, p1, p2, e1, e2):
             all_ok = False
+        # Chunks of 10 and 130 end inside an index pool of four tokens. 130 tokens take the
+        # tensor-core path of a real prompt chunk.
+        for chunk in (10, 40, 130):
+            for label, settings, head in (("tensor cores", {}, None), ("MTP drafts", {}, draft),
+                                          ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
+                if not test_prefix(engine, split1, tmp, chunk, label, settings, head):
+                    all_ok = False
         sys.exit(0 if all_ok else 1)
 
 

@@ -5839,7 +5839,6 @@ def main(argv=None) -> int:
             from gguf_reader import GGUFFile
             if not embedded:
                 ap.error("Qwen4 vision requires tokenizer_from_model")
-            env["TINTERO_QWEN4_PREFIX"] = "0"
             try:
                 md = GGUFFile(Path(vcfg["mmproj"])).metadata
             except (OSError, ValueError, KeyError, struct.error) as exc:

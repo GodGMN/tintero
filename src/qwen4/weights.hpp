@@ -33,6 +33,8 @@ struct TensorView {
     size_t row_bytes = 0;          // bytes per row
     size_t expert_bytes = 0;       // rows * row_bytes
     size_t total_bytes = 0;        // experts * expert_bytes
+    int file_idx = -1;             // index into Weights::shard_paths()
+    uint64_t file_offset = 0;      // absolute byte offset inside shard_paths()[file_idx]
     bool on_gpu = false;
 };
 
@@ -70,6 +72,7 @@ public:
     size_t expert_cache_bytes() const;
     int gpu_expert_layers() const;
     int total_expert_layers() const;
+    const std::vector<std::string>& shard_paths() const;
 
 private:
     struct Impl;

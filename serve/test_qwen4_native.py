@@ -100,7 +100,8 @@ class NativeQwen4(unittest.TestCase):
                     server.main(args)
                 self.assertEqual(helper.call_args.args[0]["model"], str(model))
                 self.assertFalse(helper.call_args.args[0]["gpu"])
-                self.assertEqual(engine.call_args.kwargs["env"]["TINTERO_QWEN4_PREFIX"], "0")
+                # The engine skips its prompt checkpoints on image requests, so text turns keep them.
+                self.assertEqual(engine.call_args.kwargs["env"]["TINTERO_QWEN4_PREFIX"], "1")
 
                 engine.side_effect = None
                 engine.return_value.info = {"engine_kind": "qwen4"}

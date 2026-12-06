@@ -162,6 +162,8 @@ struct Tensor {
     int shape1;
     int shape2;
     size_t total_bytes;
+    int file_idx = -1;
+    uint64_t file_offset = 0;
     const uint8_t* gpu_data = nullptr;
 };
 
@@ -256,7 +258,9 @@ struct Weights::Impl {
             draft_blocks = 1;
         }
 
-        for (const auto& f : files) {
+        for (size_t fi = 0; fi < files.size(); ++fi) {
+            const auto& f = files[fi];
+            file_paths.push_back(f->path());
             const size_t available = f->file_size() - f->data_start();
             for (const auto& t : f->tensors()) {
                 int block_elems = 0, block_bytes = 0;
@@ -278,7 +282,8 @@ struct Weights::Impl {
                 const int s2 = t.shape.size() > 2 ? static_cast<int>(t.shape[2]) : 1;
                 const bool shared_name = f.get() == draft_file && t.name.rfind("blk.", 0) != 0;
                 const std::string name = shared_name ? "mtp." + t.name : t.name;
-                if (!tensors.emplace(name, Tensor{&t, f->tensor_data(t), static_cast<int>(width), rows, row_bytes, s1, s2, bytes, nullptr}).second) {
+                const uint64_t f_off = f->data_start() + t.offset;
+                if (!tensors.emplace(name, Tensor{&t, f->tensor_data(t), static_cast<int>(width), rows, row_bytes, s1, s2, bytes, static_cast<int>(fi), f_off, nullptr}).second) {
                     throw std::runtime_error("Qwen4: tensor appears twice: " + name);
                 }
             }
@@ -308,27 +313,30 @@ struct Weights::Impl {
     std::atomic<bool> stop_warming{false};
 
     void warm_host_tensors() {
-        std::vector<const Tensor*> table, experts;
+        // Never speculatively touch the 13+ GiB PLE embedding table: tokens read tiny random
+        // slices of it, and scanning the whole table thrashes memory-constrained cgroups.
+        // Only warm mmap routed experts when the user explicitly disabled the tiered host store
+        // (TINTERO_QWEN4_HOST_CACHE_MIB=0) and opted into warming via TINTERO_QWEN4_WARM_EXPERTS=1.
+        const char* warm_env = std::getenv("TINTERO_QWEN4_WARM_EXPERTS");
+        if (!warm_env || warm_env[0] == '\0' || std::strcmp(warm_env, "0") == 0) return;
+        std::vector<const Tensor*> experts;
         for (const auto& [name, t] : tensors) {
             if (t.gpu_data) continue;
-            if (name == "per_layer_token_embd.weight") table.push_back(&t);
-            else if (is_routed_expert_tensor(name)) experts.push_back(&t);
+            if (is_routed_expert_tensor(name)) experts.push_back(&t);
         }
+        if (experts.empty()) return;
         std::sort(experts.begin(), experts.end(), [](const Tensor* a, const Tensor* b) { return a->data < b->data; });
-        for (auto* group : {&table, &experts}) {
-            if (group->empty()) continue;
-            warmers.emplace_back([this, list = *group] {
-                constexpr size_t kPage = 4096;
-                unsigned sum = 0;
-                for (const Tensor* t : list) {
-                    for (size_t offset = 0; offset < t->total_bytes; offset += kPage) {
-                        if ((offset & ((size_t(1) << 20) - 1)) == 0 && stop_warming.load(std::memory_order_relaxed)) return;
-                        sum += static_cast<const volatile uint8_t*>(t->data)[offset];
-                    }
+        warmers.emplace_back([this, list = std::move(experts)] {
+            constexpr size_t kPage = 4096;
+            unsigned sum = 0;
+            for (const Tensor* t : list) {
+                for (size_t offset = 0; offset < t->total_bytes; offset += kPage) {
+                    if ((offset & ((size_t(1) << 20) - 1)) == 0 && stop_warming.load(std::memory_order_relaxed)) return;
+                    sum += static_cast<const volatile uint8_t*>(t->data)[offset];
                 }
-                (void)sum;
-            });
-        }
+            }
+            (void)sum;
+        });
     }
 
     ~Impl() {
@@ -518,6 +526,7 @@ struct Weights::Impl {
     }
 
     std::vector<std::unique_ptr<strata::GgufFile>> files;
+    std::vector<std::string> file_paths;
     std::unordered_map<std::string, Tensor> tensors;
     std::vector<std::unique_ptr<DeviceBuffer>> gpu_buffers;
     std::unordered_map<std::string, std::unique_ptr<DeviceBuffer>> f32_cache;
@@ -632,6 +641,8 @@ TensorView Weights::view(const std::string& name) const {
     tv.row_bytes = t.row_bytes;
     tv.expert_bytes = static_cast<size_t>(t.shape1) * t.row_bytes;
     tv.total_bytes = t.total_bytes;
+    tv.file_idx = t.file_idx;
+    tv.file_offset = t.file_offset;
     tv.on_gpu = (t.gpu_data != nullptr);
     return tv;
 }
@@ -644,5 +655,6 @@ size_t Weights::gpu_bytes_used() const { return impl_->gpu_bytes; }
 size_t Weights::expert_cache_bytes() const { return impl_->expert_cache; }
 int Weights::gpu_expert_layers() const { return impl_->gpu_exp_layers; }
 int Weights::total_expert_layers() const { return impl_->total_exp_layers; }
+const std::vector<std::string>& Weights::shard_paths() const { return impl_->file_paths; }
 
 } // namespace qwen4

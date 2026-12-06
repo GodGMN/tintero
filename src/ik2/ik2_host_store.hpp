@@ -668,7 +668,8 @@ struct HostExpertStore {
     // and start the parallel disk I/O worker pool.
     void init(const std::vector<std::string>& shard_paths, int n_layers_in, int E_in,
               std::vector<DiskExpertLoc> disk_locs, size_t ram_budget, int io_threads, bool prefer_direct,
-              AllocFn alloc_cb, FreeFn free_cb, WaitFenceFn wait_fence_cb = nullptr, int max_stage = 32) {
+              AllocFn alloc_cb, FreeFn free_cb, WaitFenceFn wait_fence_cb = nullptr, int max_stage = 32,
+              bool always_stage = false) {
         release();
         n_layers = n_layers_in;
         E = E_in;
@@ -754,11 +755,11 @@ struct HostExpertStore {
             P.fence.assign(P.n_slots, 0);
         }
 
-        // Allocate small staging ring if any pool has fewer slots than a batch (e.g. 0 RAM slots).
-        bool need_stage = false;
+        // Allocate small staging ring if any pool has fewer slots than a batch (or caller wants streaming bypass).
+        bool need_stage = always_stage && !all_in_ram;
         for (const auto& P : pools)
             if (P.n_slots < max_stage) need_stage = true;
-        if (need_stage && max_sb > 0) {
+        if (need_stage && max_stage > 0 && max_sb > 0) {
             stage_bytes = max_sb;
             stage_bufs.resize(max_stage, nullptr);
             for (int i = 0; i < max_stage; ++i) {
@@ -964,9 +965,18 @@ struct HostExpertStore {
     }
 
     // Allocate or evict a RAM slot in pool `p` (never evicts slots touched in current `cur_tick`).
-    // Returns -1 if pool has 0 slots or every slot is pinned in the current batch.
-    int alloc_ram_slot(Pool& P, uint64_t cur_tick) {
+    // When `allow_evict` is false, only empty slots are returned (prevents cyclic prefill scans
+    // from thrashing resident/decode-hot pinned RAM experts).
+    int alloc_ram_slot(Pool& P, uint64_t cur_tick, bool allow_evict = true) {
         if (P.n_slots <= 0) return -1;
+        if (!allow_evict) {
+            for (int step = 0; step < P.n_slots; ++step) {
+                const int s = P.clock_hand;
+                P.clock_hand = (P.clock_hand + 1) % P.n_slots;
+                if (P.owner[s] < 0) return s;
+            }
+            return -1;
+        }
         // Pass 1: find an empty slot or run LFU-clock scan.
         for (int pass = 0; pass < 9; ++pass) {
             for (int step = 0; step < P.n_slots; ++step) {
@@ -999,7 +1009,8 @@ struct HostExpertStore {
     };
 
     template <typename ReadyFn>
-    bool fetch_batch(const BatchItem* items, int n, uint64_t fence_seq, ReadyFn&& on_ready) {
+    bool fetch_batch(const BatchItem* items, int n, uint64_t fence_seq, ReadyFn&& on_ready,
+                     bool allow_evict = true, int stage_offset = 0, uint8_t init_freq = 1) {
         if (n <= 0) return false;
         const uint64_t cur_tick = ++tick;
 
@@ -1014,7 +1025,7 @@ struct HostExpertStore {
         };
         std::vector<DiskJob> disk_jobs;
         disk_jobs.reserve(n);
-        int stage_next = 0;
+        int stage_next = stage_offset;
 
         // Pass 1: Serve RAM hits immediately and mark them protected for cur_tick.
         for (int i = 0; i < n; ++i) {
@@ -1026,7 +1037,7 @@ struct HostExpertStore {
             if (s >= 0) {
                 ++ram_hits;
                 P.stamp[s] = cur_tick;
-                if (P.freq[s] < 7) ++P.freq[s];
+                if (allow_evict && P.freq[s] < 7) ++P.freq[s];
                 P.fence[s] = fence_seq;
                 on_ready(i, P.data + (size_t)s * P.slot_bytes, disk[idx].slot_bytes());
             } else {
@@ -1037,59 +1048,79 @@ struct HostExpertStore {
 
         // Pass 2: Assign RAM slots (or staging buffers if pool has 0/saturated slots) for all disk misses.
         bool used_stage = false;
-        for (auto& J : disk_jobs) {
-            Pool& P = pools[J.pool_idx];
-            const int idx = J.l * E + J.e;
-            // Deduplicate if the same expert appears twice in one batch.
-            if (loc[idx] >= 0) {
-                J.slot = loc[idx];
-                J.dup = true;
-                J.dst = P.data + (size_t)J.slot * P.slot_bytes;
-                continue;
+        auto rollback_ram = [&]() {
+            for (const auto& J : disk_jobs) {
+                if (!J.dup && J.slot >= 0) {
+                    Pool& P = pools[J.pool_idx];
+                    const int idx = J.l * E + J.e;
+                    if (loc[idx] == J.slot) loc[idx] = -1;
+                    if (P.owner[J.slot] == idx) {
+                        P.owner[J.slot] = -1;
+                        P.freq[J.slot] = 0;
+                        P.fence[J.slot] = 0;
+                        P.stamp[J.slot] = 0;
+                    }
+                }
             }
-            const int s = alloc_ram_slot(P, cur_tick);
-            if (s >= 0) {
-                P.owner[s] = idx;
-                P.stamp[s] = cur_tick;
-                P.freq[s] = 1;
-                P.fence[s] = fence_seq;
-                loc[idx] = s;
-                J.slot = s;
-                J.dst = P.data + (size_t)s * P.slot_bytes;
-            } else {
-                if (stage_bufs.empty() || stage_next >= (int)stage_bufs.size())
-                    throw std::runtime_error("HostExpertStore: staging buffer exhausted (chunk batch <= max_stage)");
-                J.slot = -1;
-                J.dst = stage_bufs[stage_next++];
-                used_stage = true;
+        };
+        try {
+            for (auto& J : disk_jobs) {
+                Pool& P = pools[J.pool_idx];
+                const int idx = J.l * E + J.e;
+                // Deduplicate if the same expert appears twice in one batch.
+                if (loc[idx] >= 0) {
+                    J.slot = loc[idx];
+                    J.dup = true;
+                    J.dst = P.data + (size_t)J.slot * P.slot_bytes;
+                    continue;
+                }
+                const int s = alloc_ram_slot(P, cur_tick, allow_evict);
+                if (s >= 0) {
+                    P.owner[s] = idx;
+                    P.stamp[s] = cur_tick;
+                    P.freq[s] = init_freq;
+                    P.fence[s] = fence_seq;
+                    loc[idx] = s;
+                    J.slot = s;
+                    J.dst = P.data + (size_t)s * P.slot_bytes;
+                } else {
+                    if (stage_bufs.empty() || stage_next >= (int)stage_bufs.size())
+                        throw std::runtime_error("HostExpertStore: staging buffer exhausted (chunk batch <= max_stage)");
+                    J.slot = -1;
+                    J.dst = stage_bufs[stage_next++];
+                    used_stage = true;
+                }
             }
-        }
 
-        // Pass 3: Read all unique disk-cold experts in parallel with DirectFile (sorted by offset).
-        std::vector<int> read_idx;
-        read_idx.reserve(disk_jobs.size());
-        for (int j = 0; j < (int)disk_jobs.size(); ++j)
-            if (!disk_jobs[j].dup) read_idx.push_back(j);
-        std::sort(read_idx.begin(), read_idx.end(), [&](int a, int b) {
-            const auto& da = disk[(size_t)disk_jobs[a].l * E + disk_jobs[a].e];
-            const auto& db = disk[(size_t)disk_jobs[b].l * E + disk_jobs[b].e];
-            if (da.file_idx[0] != db.file_idx[0]) return da.file_idx[0] < db.file_idx[0];
-            return da.off[0] < db.off[0];
-        });
-        io_pool.parallel_for((int)read_idx.size(), [&](int k) {
-            const auto& J = disk_jobs[read_idx[k]];
-            read_expert_from_disk(J.l, J.e, J.dst);
-        });
+            // Pass 3: Read all unique disk-cold experts in parallel with DirectFile (sorted by offset).
+            std::vector<int> read_idx;
+            read_idx.reserve(disk_jobs.size());
+            for (int j = 0; j < (int)disk_jobs.size(); ++j)
+                if (!disk_jobs[j].dup) read_idx.push_back(j);
+            std::sort(read_idx.begin(), read_idx.end(), [&](int a, int b) {
+                const auto& da = disk[(size_t)disk_jobs[a].l * E + disk_jobs[a].e];
+                const auto& db = disk[(size_t)disk_jobs[b].l * E + disk_jobs[b].e];
+                if (da.file_idx[0] != db.file_idx[0]) return da.file_idx[0] < db.file_idx[0];
+                return da.off[0] < db.off[0];
+            });
+            io_pool.parallel_for((int)read_idx.size(), [&](int k) {
+                const auto& J = disk_jobs[read_idx[k]];
+                read_expert_from_disk(J.l, J.e, J.dst);
+            });
 
-        // Pass 4: Dispatch H2D copies for all disk-loaded experts and update tier counters.
-        for (const auto& J : disk_jobs) {
-            if (!J.dup) {
-                ++disk_hits;
-                disk_bytes += J.bytes;
-            } else {
-                ++ram_hits;
+            // Pass 4: Dispatch H2D copies for all disk-loaded experts and update tier counters.
+            for (const auto& J : disk_jobs) {
+                if (!J.dup) {
+                    ++disk_hits;
+                    disk_bytes += J.bytes;
+                } else {
+                    ++ram_hits;
+                }
+                on_ready(J.item_idx, J.dst, J.bytes);
             }
-            on_ready(J.item_idx, J.dst, J.bytes);
+        } catch (...) {
+            rollback_ram();
+            throw;
         }
         return used_stage;
     }
