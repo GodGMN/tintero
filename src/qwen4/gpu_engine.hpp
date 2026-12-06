@@ -1,6 +1,7 @@
 #pragma once
 
 #include "weights.hpp"
+#include "vision.hpp"
 
 #include <memory>
 #include <vector>
@@ -15,6 +16,8 @@ public:
     GpuModel& operator=(const GpuModel&) = delete;
 
     void reset();
+    bool supports_images() const;
+    void set_image_prompt(VisionPrompt prompt);
     Vec step(int token, bool logits = true);
     Vec prefill_chunk(const int* tokens, int count, bool logits = true);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);

@@ -2365,6 +2365,9 @@ class Service:
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Tintero (git pull, then rebuild the engine) if it is that one)")
 
+    def supports_video(self):
+        return isinstance(self.vision, Vision) and not getattr(self.template, "qwen4", False)
+
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
@@ -2955,7 +2958,7 @@ class Service:
                                  "entry in its config: tintero-vision and the model's mmproj file), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
-            if inkling and any(kind == "video" for kind, _ in media):
+            if (inkling or getattr(self.template, "qwen4", False)) and any(kind == "video" for kind, _ in media):
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
@@ -4882,7 +4885,7 @@ def make_handler(svc: Service):
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities); DeepSeek's and
                                  # MiniMax's engine-run towers read pictures only
-                                 "videos": isinstance(svc.vision, Vision),
+                                 "videos": svc.supports_video(),
                                  "version": MAYA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
@@ -4927,7 +4930,7 @@ def make_handler(svc: Service):
                              "context_length": svc.engine.max_context,
                              # (videos: the llama.cpp encoder's - GLM's; DeepSeek's encoder reads pictures only)
                              "architecture": {"input_modalities": ["text"] if svc.vision is None else
-                                              ["text", "image", "video"] if isinstance(svc.vision, Vision) else
+                                              ["text", "image", "video"] if svc.supports_video() else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
                     self._json(200, {"object": "list", "data": [model] if loaded or svc.unloaded else []})
@@ -5831,6 +5834,14 @@ def main(argv=None) -> int:
         venv = dict(env)
         if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
             venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
+        if vcfg and template.qwen4:
+            env["TINTERO_QWEN4_PREFIX"] = "0"
+            from gguf_reader import GGUFFile
+            md = GGUFFile(Path(vcfg["mmproj"])).metadata
+            if (md.get("general.name") != "Qwen4-35B-A3B" or md.get("clip.projector_type") != "qwen3vl_merger"
+                    or md.get("clip.vision.projection_dim") != 2048 or any(md.get("clip.vision.is_deepstack_layers", []))):
+                ap.error("Qwen4 vision requires the Qwen4-35B-A3B projector without DeepStack")
+            vcfg = {**vcfg, "model": str(model_path.resolve())}
         if vcfg:
             print("loading the vision encoder ...", flush=True)
             vision = Vision(vcfg, log=vlog, env=venv)
@@ -5846,6 +5857,10 @@ def main(argv=None) -> int:
             if path.is_file():
                 exe = str(path.resolve())
         engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
+        if vision and template.qwen4 and engine.info.get("image_input") != "sve1":
+            engine.close()
+            vision.close()
+            ap.error("Qwen4 image input requires an image-capable native CUDA engine without MTP")
         engine.load_s = round(time.time() - t0, 1)
         warn_tight_ram(engine.info.get("arena_mib"))
     else:
