@@ -566,7 +566,8 @@ std::vector<int64_t> Weights::integers(const std::string& key) const {
     }
     std::vector<int64_t> out;
     out.reserve(array->items.size());
-    for (const auto& item : array->items) out.push_back(as_integer(item, key));
+    const bool flags = key == "qwen4exp.attention.recurrent_layers" && array->elem == strata::MetaType::BOOL;
+    for (const auto& item : array->items) out.push_back(flags ? int64_t(item.u != 0) : as_integer(item, key));
     return out;
 }
 
