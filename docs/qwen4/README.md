@@ -72,7 +72,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |
 | `TINTERO_QWEN4_HEAD_PROXY=1` | Opt-in 2-bit/1-bit shortlist + exact rescore proxy for target decode top-20 (default off). Configured with `TINTERO_QWEN4_HEAD_PROXY_BITS` (default 2) and `TINTERO_QWEN4_HEAD_PROXY_K` (default 4096). |
 | `TINTERO_QWEN4_COLD_MIN` | Opt-in cold-expert pruning during decode (default 0, off): keeps all VRAM hits and top cold misses up to at least `COLD_MIN` experts per token with L2-RMS weight renormalization. Optional bounds: `TINTERO_QWEN4_COLD_CAP`, `TINTERO_QWEN4_COLD_MASS`, `TINTERO_QWEN4_COLD_FIRST_LAYER` (default 2), `TINTERO_QWEN4_COLD_LAST_PAD` (default 2). |
-| `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of the last text prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. Image prompts always start cold and clear checkpoints. |
+| `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of the last prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. A prompt with pictures continues from a checkpoint while its token IDs, image rows and rotary coordinates match the saved prompt. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
 | `TINTERO_QWEN4_SPEC_STATS=1` | Print per-request speculative decoding acceptance, histogram and draft/verify/keep timings to stderr. |
@@ -112,7 +112,7 @@ For independent performance comparisons, see the [llama.cpp coding benchmarks](C
 
 ## Still images
 
-The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. Image requests always run a full cold prefill and clear any saved text prefix checkpoint, so `TINTERO_QWEN4_PREFIX=1` can remain enabled for text turns alongside vision. Video, the CPU reference language model and MTP are unsupported in this profile.
+The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. With `TINTERO_QWEN4_PREFIX=1`, a conversation that keeps sending the same pictures reads only its new tokens each turn. The server caches each picture's embeddings by its hash, and the engine compares the embedding rows and grid coordinates of every picture in the shared part of the prompt. A different picture reads on from the last checkpoint before it. Video, the CPU reference language model and MTP are unsupported in this profile.
 
 Build the helper with the following llama.cpp revision. Use a separate source directory so other vision builds can keep their existing revision.
 

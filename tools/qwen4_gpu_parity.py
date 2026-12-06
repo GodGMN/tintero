@@ -846,30 +846,43 @@ def test_prefix(engine, model, tmp, chunk, label, settings=None, draft=None):
 
 
 def test_vision_prefix(engine, model, tmp):
-    """On the real model: a request with an image reads its whole prompt, even when a text
-    checkpoint holds the same token IDs, and leaves no checkpoint behind."""
-    start, end, pad, width, columns, rows = 248053, 248054, 248056, 2048, 4, 3
+    """On the real model: a request with images continues from a checkpoint while its token IDs,
+    rotary coordinates and image rows agree with the saved prompt, and reads on from a cold
+    model where they stop agreeing."""
+    start, end, pad, width = 248053, 248054, 248056, 2048
     rng = np.random.default_rng(7)
 
-    def picture(name):
+    def picture(name, columns, rows, values=None):
+        if values is None:
+            values = (rng.standard_normal((columns * rows, width)) * 0.05).astype(np.float32)
         path = tmp / name
-        values = (rng.standard_normal((columns * rows, width)) * 0.05).astype(np.float32)
         path.write_bytes(struct.pack("<5i", 0x31455653, columns * rows, columns, rows, width) + values.tobytes())
-        return path
+        return path, values
 
-    first, second = picture("first.sve"), picture("second.sve")
+    first, values = picture("first.sve", 4, 3)
+    second, _ = picture("second.sve", 4, 3)
+    # The first picture's rows as a 6x2 grid: the coordinates differ from the fifth row on.
+    wide, _ = picture("wide.sve", 6, 2, values)
     text = [1000 + i * 37 % 5000 for i in range(48)]
-    framed = text[:20] + [start] + [pad] * (columns * rows) + [end] + text[20:30]
+    framed = text[:20] + [start] + [pad] * 12 + [end] + text[20:30]
+    # 32 tokens, so the saved chunk boundary (16) falls inside the picture (15..26).
+    short = text[:14] + [start] + [pad] * 12 + [end] + text[14:18]
     steps = [
         # name, prompt, tokens reused, image file
         ("text", text[:40], 0, None),
         ("text again", text[:40], 40, None),
         ("first picture", framed, 0, first),
-        ("second picture, same tokens", framed, 0, second),
-        ("the image tokens as text", framed, 0, None),
-        ("first picture after the same tokens as text", framed, 0, first),
+        ("first picture again", framed, 44, first),
+        ("first picture, longer text", framed + text[30:40], 32, first),
+        ("second picture, same tokens", framed + text[30:40], 0, second),
+        ("the image tokens as text", framed + text[30:40], 0, None),
+        ("first picture after the same tokens as text", framed + text[30:40], 0, first),
         ("text after a picture", text[:40], 0, None),
         ("longer text", text[:45], 32, None),
+        ("picture across a chunk boundary", short, 0, first),
+        ("new ending after the picture", short[:28] + text[30:34], 16, first),
+        ("same rows as a 6x2 grid", short, 16, wide),
+        ("another picture in the same place", short, 0, second),
     ]
     lines = [request_line(prompt, image) for _, prompt, _, image in steps]
     env = {"TINTERO_QWEN4_PREFILL_CHUNK": "16"}
@@ -880,12 +893,12 @@ def test_vision_prefix(engine, model, tmp):
         if "image_input=sve1" not in info.split():
             ok = False
             print("  the engine does not announce image input:", info)
-    # The checks above compare the two runs. These show that the picture reaches the model.
-    if not (cold[2]["logits"] != cold[3]["logits"] and cold[2]["logits"] != cold[4]["logits"]
-            and warm[2]["logits"] == warm[5]["logits"]):
+    # The checks above compare the two runs. These show that the rows and the grid reach the model.
+    if not (cold[4]["logits"] != cold[5]["logits"] != cold[6]["logits"]
+            and cold[10]["logits"] != cold[12]["logits"] and cold[10]["logits"] != cold[13]["logits"]):
         ok = False
         print("  the prompt logits do not follow the picture")
-    print(f"[{'PASS' if ok else 'FAIL'}] image requests bypass the prefix checkpoints")
+    print(f"[{'PASS' if ok else 'FAIL'}] image requests and the prefix checkpoints")
     return ok
 
 

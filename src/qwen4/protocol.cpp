@@ -5,6 +5,7 @@
 #include "../ik2/ik2_sampler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace qwen4 {
 namespace {
@@ -58,6 +60,18 @@ struct Request {
     int64_t seed = -1;
 };
 
+// A picture as a prefix checkpoint tells it apart: where its rows go and a hash of them.
+struct ImageKey {
+    int first, count;
+    size_t hash;
+    bool operator==(const ImageKey& o) const { return first == o.first && count == o.count && hash == o.hash; }
+};
+
+ImageKey image_key(const ImageRows& image) {
+    const std::string_view bytes(reinterpret_cast<const char*>(image.values.data()), image.values.size() * sizeof(float));
+    return {image.first, image.count, std::hash<std::string_view>{}(bytes)};
+}
+
 struct Session {
     Weights& weights;
     std::unique_ptr<GpuModel> gpu_model;
@@ -73,6 +87,42 @@ struct Session {
     std::vector<int> prefix;
     size_t prefix_boundary = 0;
     Vec prefix_logits;
+    // What that prompt was read with besides its token IDs: rotary coordinates and a key per
+    // picture (both empty for text).
+    std::vector<std::array<int, 3>> prefix_positions;
+    std::vector<ImageKey> prefix_images;
+
+    // How many leading tokens of `prompt`, read with `plan`, give the model the same state as
+    // the saved prompt: the same token IDs, rotary coordinates and image rows. Image pads are
+    // one token ID for every picture, and a grid's shape moves the coordinates of the text
+    // after it, so both are compared up to the first difference.
+    size_t shared_prefix(const VisionPrompt& plan, const std::vector<ImageKey>& images,
+                         const std::vector<int>& prompt) const {
+        size_t shared = static_cast<size_t>(
+            std::mismatch(prefix.begin(), prefix.end(), prompt.begin(), prompt.end()).first - prefix.begin());
+        auto coordinates = [](const std::vector<std::array<int, 3>>& positions, size_t i) {
+            const int at = static_cast<int>(i);
+            return positions.empty() ? std::array<int, 3>{at, at, at} : positions[i];
+        };
+        for (size_t i = 0; i < shared; ++i) {
+            if (coordinates(prefix_positions, i) != coordinates(plan.positions, i)) {
+                shared = i;
+                break;
+            }
+        }
+        // Pictures are in prompt order, so the first one that differs ends the shared part.
+        for (size_t k = 0; k < std::max(prefix_images.size(), images.size()); ++k) {
+            const ImageKey* a = k < prefix_images.size() ? &prefix_images[k] : nullptr;
+            const ImageKey* b = k < images.size() ? &images[k] : nullptr;
+            const size_t first = std::min(a ? size_t(a->first) : shared, b ? size_t(b->first) : shared);
+            if (first >= shared) break;
+            if (!a || !b || !(*a == *b)) {
+                shared = first;
+                break;
+            }
+        }
+        return shared;
+    }
 
     bool image_input_enabled() const { return gpu_model && gpu_model->supports_images(); }
 
@@ -107,9 +157,14 @@ struct Session {
         const auto start = Clock::now();
         const size_t total = req.prompt.size();
         const size_t chunk_sz = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
-        // Token IDs do not tell two pictures apart, so a prompt with an image starts from an
-        // empty model and neither reads nor leaves a checkpoint.
-        const bool cache = stream && gpu_model && req.image_file.empty() && env_flag("TINTERO_QWEN4_PREFIX");
+        const bool cache = stream && gpu_model && env_flag("TINTERO_QWEN4_PREFIX");
+        // Read before the model changes, so a bad embeddings file leaves the checkpoint usable.
+        VisionPrompt plan;
+        if (!req.image_file.empty()) {
+            std::ifstream in(req.image_file, std::ios::binary);
+            if (!in) throw std::invalid_argument("cannot open image embeddings");
+            plan = read_images(in, req.prompt, req.limit, static_cast<int>(weights.dims("token_embd.weight")[0]));
+        }
         CandidateRows candidates;
         const bool use_top20 = gpu_model && env_flag_default_on("TINTERO_QWEN4_TOP20") &&
                                !req.sampling.penalizes() && (req.sampling.temp <= 0 ||
@@ -121,12 +176,18 @@ struct Session {
         using Point = GpuModel::PrefixPoint;
         size_t reused = 0;
         Vec logits;
-        if (cache && prefix == req.prompt) {
+        std::vector<ImageKey> images;
+        if (cache) {
+            for (const ImageRows& image : plan.images) images.push_back(image_key(image));
+        }
+        const size_t shared = !cache ? 0 : shared_prefix(plan, images, req.prompt);
+        // The coordinates of a checkpoint saved by this request. The rows go to the model.
+        std::vector<std::array<int, 3>> positions;
+        if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
+        if (cache && shared == total && prefix.size() == total) {
             reused = gpu_model->restore_prefix(Point::PromptEnd);
             logits = prefix_logits;
         } else {
-            const size_t shared = !cache ? 0 : static_cast<size_t>(
-                std::mismatch(prefix.begin(), prefix.end(), req.prompt.begin(), req.prompt.end()).first - prefix.begin());
             // A longer last chunk can select a different math kernel, so the model continues
             // only from a chunk boundary, where the remaining chunks match a cold prefill: the
             // end of the old prompt when it is one and the new prompt extends it, otherwise
@@ -141,12 +202,7 @@ struct Session {
             else if (from_boundary) reused = gpu_model->restore_prefix(Point::ChunkBoundary);
             else reset_model();
         }
-        if (!req.image_file.empty()) {
-            std::ifstream in(req.image_file, std::ios::binary);
-            if (!in) throw std::invalid_argument("cannot open image embeddings");
-            gpu_model->set_image_prompt(read_images(in, req.prompt, req.limit,
-                                                    static_cast<int>(weights.dims("token_embd.weight")[0])));
-        }
+        if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
         if (req.seed >= 0) {
             rng.seed(static_cast<uint64_t>(req.seed));
             draft_rng.seed(static_cast<uint64_t>(req.seed) ^ 0x9e3779b97f4a7c15ULL);
@@ -180,9 +236,12 @@ struct Session {
             if (cache && reused < total && read == total && !stop) {
                 const size_t bytes = gpu_model->save_prefix(Point::PromptEnd);
                 prefix = req.prompt;
+                prefix_positions = std::move(positions);
+                prefix_images = std::move(images);
                 prefix_boundary = boundary;
                 prefix_logits = logits;
-                std::fprintf(stderr, "qwen4 prefix: %zu tokens, %zu reused, %zu device bytes\n", total, reused, bytes);
+                std::fprintf(stderr, "qwen4 prefix: %zu tokens, %zu reused, %zu images, %zu device bytes\n", total, reused,
+                             prefix_images.size(), bytes);
             }
         } else {
             for (size_t i = 0; i < req.prompt.size() && !stop; ++i) {
