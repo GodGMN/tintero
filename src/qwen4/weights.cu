@@ -247,15 +247,20 @@ struct Weights::Impl {
             files.push_back(std::make_unique<strata::GgufFile>(shard_path));
         }
 
-        // The MTP head ships as a GGUF of its own: one more block, numbered after the main ones,
-        // and its own token embedding and output matrix.
+        // The draft head ships as a GGUF of its own: either an MTP head (qwen4exp, one extra block
+        // numbered after the main ones) or a DFlash2 drafter (dflash, prefixed with "dflash.").
         const strata::GgufFile* draft_file = nullptr;
         if (!draft_path.empty()) {
             files.push_back(std::make_unique<strata::GgufFile>(draft_path));
             draft_file = files.back().get();
             const auto* draft_arch = draft_file->get("general.architecture");
-            if (!draft_arch || draft_arch->s != "qwen4exp") throw std::runtime_error("Qwen4: expected a qwen4exp MTP GGUF");
-            draft_blocks = 1;
+            if (draft_arch && draft_arch->s == "qwen4exp") {
+                draft_blocks = 1;
+            } else if (draft_arch && draft_arch->s == "dflash") {
+                dflash_file = draft_file;
+            } else {
+                throw std::runtime_error("Qwen4: expected a qwen4exp MTP or dflash DFlash2 GGUF");
+            }
         }
 
         for (size_t fi = 0; fi < files.size(); ++fi) {
@@ -280,13 +285,20 @@ struct Weights::Impl {
                 }
                 const int s1 = t.shape.size() > 1 ? static_cast<int>(t.shape[1]) : 1;
                 const int s2 = t.shape.size() > 2 ? static_cast<int>(t.shape[2]) : 1;
-                const bool shared_name = f.get() == draft_file && t.name.rfind("blk.", 0) != 0;
-                const std::string name = shared_name ? "mtp." + t.name : t.name;
+                std::string name = t.name;
+                if (f.get() == dflash_file) {
+                    name = "dflash." + t.name;
+                } else if (f.get() == draft_file && t.name.rfind("blk.", 0) != 0) {
+                    name = "mtp." + t.name;
+                }
                 const uint64_t f_off = f->data_start() + t.offset;
                 if (!tensors.emplace(name, Tensor{&t, f->tensor_data(t), static_cast<int>(width), rows, row_bytes, s1, s2, bytes, static_cast<int>(fi), f_off, nullptr}).second) {
                     throw std::runtime_error("Qwen4: tensor appears twice: " + name);
                 }
             }
+        }
+        if (dflash_file && tensors.count("dflash.selector_hidden.weight") == 0) {
+            throw std::runtime_error("Qwen4: DFlash drafter is missing selector_hidden.weight (DFlash2 required)");
         }
     }
 
@@ -303,6 +315,12 @@ struct Weights::Impl {
     const strata::MetaValue& metadata(const std::string& key) const {
         const auto* value = files[0]->get(key);
         if (!value) throw std::runtime_error("Qwen4: missing metadata " + key);
+        return *value;
+    }
+    const strata::MetaValue& draft_metadata(const std::string& key) const {
+        if (!dflash_file) throw std::runtime_error("Qwen4: no DFlash2 draft model loaded");
+        const auto* value = dflash_file->get(key);
+        if (!value) throw std::runtime_error("Qwen4: missing DFlash2 metadata " + key);
         return *value;
     }
 
@@ -352,6 +370,7 @@ struct Weights::Impl {
     std::vector<Upload> uploads;
     size_t expert_cache = 0;
     int draft_blocks = 0;
+    const strata::GgufFile* dflash_file = nullptr;
 
     // cudaMemcpy from the file mapping runs at about 100 MB/s. Workers fault the pages in
     // parallel into pinned staging buffers and send those.
@@ -577,6 +596,49 @@ std::vector<int64_t> Weights::integers(const std::string& key) const {
     out.reserve(array->items.size());
     const bool bool_flags = array->elem == strata::MetaType::BOOL && key == "qwen4exp.attention.recurrent_layers";
     for (const auto& item : array->items) out.push_back(bool_flags ? int64_t(item.u != 0) : as_integer(item, key));
+    return out;
+}
+
+bool Weights::has_dflash() const {
+    return impl_->dflash_file != nullptr;
+}
+
+bool Weights::draft_has(const std::string& key) const {
+    return impl_->dflash_file && impl_->dflash_file->get(key) != nullptr;
+}
+
+int64_t Weights::draft_integer(const std::string& key) const {
+    return as_integer(impl_->draft_metadata(key), key);
+}
+
+float Weights::draft_number(const std::string& key) const {
+    const auto& value = impl_->draft_metadata(key);
+    if (!value.is_num()) throw std::runtime_error("Qwen4: expected number for " + key);
+    if (value.type == strata::MetaType::F32 || value.type == strata::MetaType::F64) return value.f;
+    return static_cast<float>(as_integer(value, key));
+}
+
+bool Weights::draft_bool(const std::string& key, bool fallback) const {
+    if (!impl_->dflash_file) return fallback;
+    const auto* value = impl_->dflash_file->get(key);
+    if (!value) return fallback;
+    if (value->type == strata::MetaType::BOOL) return value->u != 0;
+    return as_integer(*value, key) != 0;
+}
+
+std::vector<int64_t> Weights::draft_integers(const std::string& key) const {
+    const auto& meta = impl_->draft_metadata(key);
+    if (meta.type != strata::MetaType::ARRAY) throw std::runtime_error("Qwen4: expected array for " + key);
+    strata::MetaValue full;
+    const auto* array = &meta;
+    if (meta.items.size() != meta.count) {
+        impl_->dflash_file->get_full(key, full);
+        array = &full;
+    }
+    std::vector<int64_t> out;
+    out.reserve(array->items.size());
+    const bool is_bool = array->elem == strata::MetaType::BOOL;
+    for (const auto& item : array->items) out.push_back(is_bool ? int64_t(item.u != 0) : as_integer(item, key));
     return out;
 }
 

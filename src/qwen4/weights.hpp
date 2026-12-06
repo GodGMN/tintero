@@ -41,8 +41,9 @@ struct TensorView {
 // GGUF dimensions are returned in file order. Dimension zero varies fastest.
 class Weights {
 public:
-    // draft_path: the MTP head GGUF, or empty. Its block keeps its name (blk.N after the main
-    // blocks) and its other tensors get the prefix "mtp.".
+    // draft_path: the MTP head or DFlash2 drafter GGUF, or empty. An MTP head's block keeps its
+    // name (blk.N after the main blocks) and its other tensors get the prefix "mtp.". A DFlash2
+    // drafter's tensors all get the prefix "dflash.".
     explicit Weights(const std::string& path, const std::string& draft_path = "");
     ~Weights();
     Weights(const Weights&) = delete;
@@ -53,6 +54,13 @@ public:
     int64_t integer(const std::string& key) const;
     float number(const std::string& key) const;
     std::vector<int64_t> integers(const std::string& key) const;
+
+    bool has_dflash() const;
+    bool draft_has(const std::string& key) const;
+    int64_t draft_integer(const std::string& key) const;
+    float draft_number(const std::string& key) const;
+    bool draft_bool(const std::string& key, bool fallback = false) const;
+    std::vector<int64_t> draft_integers(const std::string& key) const;
 
     // Host reference accessors (kept for CPU reference verification & metadata).
     Vec row(const std::string& name, int64_t index);

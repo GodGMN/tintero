@@ -1,4 +1,5 @@
 #include "gpu_engine.hpp"
+#include "dflash2.cuh"
 #include "top20.cuh"
 
 #include <cublas_v2.h>
@@ -2001,12 +2002,9 @@ __global__ void ple_hash_update_kernel(const int* __restrict__ tokens, int M,
                                        const int64_t* __restrict__ vocabs,
                                        int64_t* __restrict__ out_indices,
                                        int dilation, int heads_per_ngram, int n_heads, int64_t eos,
-                                       int64_t* __restrict__ after_first = nullptr) {
+                                       int64_t* __restrict__ after_each = nullptr) {
     if (threadIdx.x != 0) return;
     for (int m = 0; m < M; ++m) {
-        if (after_first && m == 1) {
-            for (int k = 0; k < dilation - 1; ++k) after_first[k] = ple_prev[k];
-        }
         const int tok = tokens[m];
         uint64_t mixed = static_cast<uint64_t>(tok) * static_cast<uint64_t>(mults[0]);
         bool cut = false;
@@ -2022,6 +2020,11 @@ __global__ void ple_hash_update_kernel(const int* __restrict__ tokens, int M,
         }
         for (int k = dilation - 2; k > 0; --k) ple_prev[k] = ple_prev[k - 1];
         if (dilation > 1) ple_prev[0] = static_cast<int64_t>(tok);
+        if (after_each && m + 1 < M) {
+            const int prev_len = (dilation > 1) ? (dilation - 1) : 1;
+            int64_t* dst = after_each + size_t(m) * prev_len;
+            for (int k = 0; k < dilation - 1; ++k) dst[k] = ple_prev[k];
+        }
     }
 }
 
@@ -2407,7 +2410,8 @@ __global__ void recurrent_conv_commit_state_kernel(const float* __restrict__ qkv
 __global__ void recurrent_conv_silu_chunk_kernel(float* __restrict__ qkv_base, size_t qkv_stride,
                                                  float* __restrict__ conv_state,
                                                  const float* __restrict__ conv_w,
-                                                 int channels, int taps, const int* __restrict__ d_pos, int M) {
+                                                 int channels, int taps, const int* __restrict__ d_pos, int M,
+                                                 float* __restrict__ conv_snaps = nullptr) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     float buf[8];
@@ -2429,6 +2433,10 @@ __global__ void recurrent_conv_silu_chunk_kernel(float* __restrict__ qkv_base, s
         }
         qkv_m[c] = sum * d_sigmoid(sum);
         cur = next;
+        if (conv_snaps && m + 1 < M) {
+            float* snap = conv_snaps + size_t(m) * size_t(taps) * channels;
+            for (int t = 0; t < taps; ++t) snap[size_t(t) * channels + c] = buf[t];
+        }
     }
     for (int t = 0; t < taps; ++t) {
         conv_state[size_t(t) * channels + c] = buf[t];
@@ -2591,6 +2599,8 @@ __global__ void recurrent_deltanet_chunk_kernel(const float* __restrict__ qkv_ba
     }
     __syncthreads();
 
+    const size_t state_elems = size_t(value_heads) * dim * dim;
+
     if (dim == 128) {
         for (int j = blockIdx.y * nwarps + warp; j < 128; j += gridDim.y * nwarps) {
             float4* row_ptr = reinterpret_cast<float4*>(state_mem + head_state_off + size_t(j) * 128);
@@ -2614,8 +2624,8 @@ __global__ void recurrent_deltanet_chunk_kernel(const float* __restrict__ qkv_ba
                 float val = rv.x * qv.x + rv.y * qv.y + rv.z * qv.z + rv.w * qv.w;
                 val = warp_reduce_sum(val);
                 if (lane == 0) raw_out[size_t(m) * val_width + head * 128 + j] = val * q_scale;
-                if (after_first && m == 0) {
-                    reinterpret_cast<float4*>(after_first + head_state_off + size_t(j) * 128)[lane] = rv;
+                if (after_first && m + 1 < M) {
+                    reinterpret_cast<float4*>(after_first + size_t(m) * state_elems + head_state_off + size_t(j) * 128)[lane] = rv;
                 }
             }
             row_ptr[lane] = rv;
@@ -2646,8 +2656,8 @@ __global__ void recurrent_deltanet_chunk_kernel(const float* __restrict__ qkv_ba
                 }
                 val = warp_reduce_sum(val);
                 if (lane == 0) raw_out[size_t(m) * val_width + head * dim + j] = val * q_scale;
-                if (after_first && m == 0) {
-                    float* copy = after_first + head_state_off + size_t(j) * dim;
+                if (after_first && m + 1 < M) {
+                    float* copy = after_first + size_t(m) * state_elems + head_state_off + size_t(j) * dim;
                     for (int i = lane; i < dim; i += 32) copy[i] = row[i];
                 }
             }
@@ -3260,31 +3270,33 @@ __global__ void qsa_pool_update_chunk_kernel(const float* __restrict__ raw_k, fl
                                              __half* __restrict__ pooled_keys,
                                              int dim, int pairs, int pool_size,
                                              const int* positions, const int* __restrict__ d_pos, int M, float eps,
-                                             float* __restrict__ after_first = nullptr) {
+                                             float* __restrict__ after_each = nullptr) {
     const int lane = threadIdx.x;
     for (int m = 0; m < M; ++m) {
-        if (after_first && m == 1) {
-            for (int i = lane; i < dim; i += 32) after_first[i] = pool_sum[i];
-            __syncwarp();
-        }
         const float* raw = raw_k + size_t(m) * dim;
         for (int i = lane; i < dim; i += 32) {
             pool_sum[i] += __half2float(__float2half_rn(raw[i]));
         }
         __syncwarp();
         const int length = *d_pos + m + 1;
-        if (length % pool_size) continue;
-        const float inv_p = 1.0f / float(pool_size);
-        for (int i = lane; i < dim; i += 32) pool_sum[i] *= inv_p;
-        __syncwarp();
-        apply_norm_rope_warp(pool_sum, idx_k_norm, rope_freq, dim, pairs, length - pool_size, positions, eps, lane);
-        __syncwarp();
-        __half* dst = pooled_keys + size_t(length / pool_size - 1) * dim;
-        for (int i = lane; i < dim; i += 32) {
-            dst[i] = __float2half_rn(pool_sum[i]);
-            pool_sum[i] = 0.0f;
+        if (length % pool_size == 0) {
+            const float inv_p = 1.0f / float(pool_size);
+            for (int i = lane; i < dim; i += 32) pool_sum[i] *= inv_p;
+            __syncwarp();
+            apply_norm_rope_warp(pool_sum, idx_k_norm, rope_freq, dim, pairs, length - pool_size, positions, eps, lane);
+            __syncwarp();
+            __half* dst = pooled_keys + size_t(length / pool_size - 1) * dim;
+            for (int i = lane; i < dim; i += 32) {
+                dst[i] = __float2half_rn(pool_sum[i]);
+                pool_sum[i] = 0.0f;
+            }
+            __syncwarp();
         }
-        __syncwarp();
+        if (after_each && m + 1 < M) {
+            float* snap = after_each + size_t(m) * dim;
+            for (int i = lane; i < dim; i += 32) snap[i] = pool_sum[i];
+            __syncwarp();
+        }
     }
 }
 
@@ -6408,6 +6420,7 @@ struct GpuLayer {
     int id = 0;
     bool is_recurrent = false;
     bool has_ple = false;
+    int dflash_tap_idx = -1;
     GpuMixer attn_mixer;
     GpuMixer ffn_mixer;
 
@@ -6421,8 +6434,9 @@ struct GpuLayer {
     const float* d_ssm_norm = nullptr;
     const float* d_ssm_conv = nullptr;
     GpuBuf d_conv_state;
+    GpuBuf d_conv_state_snaps;  // after each token 0..M-2 of a verified block (DFlash2)
     GpuBuf d_ssm_state;
-    GpuBuf d_ssm_state_first;   // after the first token of a verified pair
+    GpuBuf d_ssm_state_first;   // after token 0 (MTP) or tokens 0..M-2 (DFlash2)
 
     TensorView attn_q, attn_k, attn_v, attn_o;
     TensorView idx_k_proj, idx_q_proj;
@@ -6440,7 +6454,7 @@ struct GpuLayer {
     GpuBuf d_v_scales;
     GpuBuf d_pooled_keys;
     GpuBuf d_pool_sum;
-    GpuBuf d_pool_sum_first;    // after the first token of a verified pair
+    GpuBuf d_pool_sum_first;    // after token 0 (MTP) or tokens 0..M-2 (DFlash2)
 
     TensorView ple_key, ple_value;
     const float* d_ple_norm_key = nullptr;
@@ -6448,6 +6462,7 @@ struct GpuLayer {
     const float* d_ple_norm_conv = nullptr;
     const float* d_ple_conv = nullptr;
     GpuBuf d_ple_hist;
+    GpuBuf d_ple_hist_snaps;    // after each token 0..M-2 of a verified block (DFlash2)
 
     TensorView gate_inp;
     bool moe_fused = false;
@@ -6477,13 +6492,13 @@ struct GpuModel::Impl {
     cudaEvent_t dma_fences[kFenceSlots] = {};
     uint64_t dma_fence_seq = 0;
 
-    // CUDA Graphs for single-token decode and 2-token MTP verify (zero host syncs, zero launch overhead!)
+    // CUDA Graphs for single-token decode and M=2..kSmallBatch verify (zero host syncs, zero launch overhead!)
     cudaGraph_t decode_graph = nullptr;
     cudaGraphExec_t decode_graph_exec = nullptr;
-    cudaGraph_t verify2_graph = nullptr;
-    cudaGraphExec_t verify2_graph_exec = nullptr;
+    cudaGraph_t verify_graph[kSmallBatch + 1] = {};
+    cudaGraphExec_t verify_graph_exec[kSmallBatch + 1] = {};
     bool can_use_graph = false;
-    bool can_use_verify2_graph = false;
+    bool can_use_verify_graph = false;
     bool d_pos_dirty = true;
 
     int width = 0;
@@ -6509,12 +6524,48 @@ struct GpuModel::Impl {
     GpuBuf d_mtp_h;           // residual rows the next MTP pass reads, one a token
     GpuBuf d_mtp_cat, d_draft_id;
     std::vector<int> mtp_backlog;   // verified tokens the MTP block has not read yet
-    // State as the first token of a two-token verification left it, plus full pre-verify snapshot for M > 2.
+    // State snapshots after each token of a verified block (1 slot for MTP, kSmallBatch-1 for DFlash2).
     GpuBuf d_ple_prev_first;
     GpuBuf d_verify_pre;
     int verify_start = 0, verify_count = 0;
     std::vector<int> verify_tokens;
     bool verifying = false;
+
+    // Native DFlash2 drafter state (separate 5-layer sliding-window block diffusion + conditional lattice selector).
+    struct DFlashLayer {
+        const float* d_attn_norm = nullptr;
+        const float* d_attn_conv_base = nullptr;
+        TensorView attn_conv_proj;
+        TensorView wq, wk, wv, wo;
+        const float* d_q_norm = nullptr;
+        const float* d_k_norm = nullptr;
+        const float* d_ffn_norm = nullptr;
+        const float* d_ffn_conv_base = nullptr;
+        TensorView ffn_conv_proj;
+        TensorView ffn_gate, ffn_up, ffn_down;
+        GpuBuf d_k_ring, d_v_ring;   // FP16 ring buffer [df_kv_cap, df_kv_heads * df_head_dim]
+    };
+    bool has_dflash = false;
+    int df_n_layers = 0, df_block_size = 8, df_max_n = 7;
+    int df_heads = 0, df_kv_heads = 0, df_head_dim = 0, df_rope_dim = 0;
+    int df_ff = 0, df_conv_k = 2, df_conv_g = 16;
+    int df_sel_rank = 0, df_sel_topk = 16;
+    int df_window = 0, df_kv_cap = 0, df_mask_id = 0;
+    int df_n_taps = 0, df_ctx_len = 0;
+    bool df_causal = true, df_softcap_post = false;
+    float df_eps = 1e-6f, df_rope_base = 1e7f, df_logit_scale = 1.0f, df_softcap = 0.0f;
+    std::vector<int> df_target_layers;
+    TensorView df_fc, df_sel_hidden, df_sel_pred, df_sel_succ;
+    const float* d_df_enc_norm = nullptr;
+    const float* d_df_out_norm = nullptr;
+    std::vector<DFlashLayer> df_layers;
+    GpuBuf d_df_taps;           // [max(M, kSmallBatch), df_n_taps * width]
+    GpuBuf d_df_g;              // [max(M, kSmallBatch), width]
+    GpuBuf d_df_tokens;         // [kSmallBatch]
+    GpuBuf d_df_x, d_df_h, d_df_conv_out, d_df_dyn;
+    GpuBuf d_df_q, d_df_k, d_df_v, d_df_attn_out;
+    GpuBuf d_df_ff_g, d_df_ff_u;
+    GpuBuf d_df_gate, d_df_uniforms, d_df_steps;
 
     bool has_any_ple = false;
     bool ple_gpu_gather = false;
@@ -6698,9 +6749,10 @@ struct GpuModel::Impl {
         for (int i = 0; i < n_layers; ++i) {
             if (recurrent_flags[i]) ++n_rec; else ++n_attn;
         }
-        // The MTP head is one more attention block after the main ones.
+        // The draft head is either an MTP block (blk.N) or a DFlash2 drafter (dflash.*).
+        has_dflash = w.has_dflash();
         const std::string mtp_prefix = "blk." + std::to_string(n_layers) + ".";
-        has_mtp = w.has(mtp_prefix + "nextn.eh_proj.weight");
+        has_mtp = !has_dflash && w.has(mtp_prefix + "nextn.eh_proj.weight");
         if (has_mtp) ++n_attn;
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
@@ -6726,15 +6778,16 @@ struct GpuModel::Impl {
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
         // Reserve KV, recurrent state, actual working scratch (+ layer-major window residual if active),
         // and desktop/driver headroom so shared desktop GPUs keep safe free VRAM without starving the cache.
-        const size_t win_res_bytes = (!has_mtp && prefill_window > prefill_chunk)
+        const size_t win_res_bytes = (!(has_mtp || has_dflash) && prefill_window > prefill_chunk)
             ? size_t(prefill_window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
         size_t vram_headroom = size_t(1100) << 20;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_VRAM_RESERVE_MIB", parsed)) {
             vram_headroom = parsed;
         }
-        const size_t scratch = (size_t(550) << 20) + size_t(prefill_chunk) * (size_t(550) << 10) + win_res_bytes + vram_headroom;
+        const size_t dflash_snap_bytes = has_dflash ? (size_t(kSmallBatch - 1) * rec_bytes + (size_t(128) << 20)) : 0;
+        const size_t scratch = (size_t(550) << 20) + size_t(prefill_chunk) * (size_t(550) << 10) + win_res_bytes + dflash_snap_bytes + vram_headroom;
         // TINTERO_QWEN4_PREFIX keeps two prompt checkpoints (~128 MiB on 35B-A3B).
-        const size_t prefix_bytes = env_flag("TINTERO_QWEN4_PREFIX") ? 2 * rec_bytes + (size_t(12) << 20) : 0;
+        const size_t prefix_bytes = env_flag("TINTERO_QWEN4_PREFIX") ? 2 * rec_bytes + (size_t(32) << 20) : 0;
         const size_t reserve = kv_bytes + rec_bytes + scratch + prefix_bytes;
 
         w.prepare_gpu(reserve);
@@ -6936,16 +6989,99 @@ struct GpuModel::Impl {
             all_gpu = all_gpu && mtp_eh_proj.on_gpu && mtp_token_embd.on_gpu && mtp_output.on_gpu
                               && mtp_head.down.on_gpu && mtp_head.up.on_gpu;
         }
+        if (has_dflash) {
+            df_n_layers = static_cast<int>(w.draft_integer("dflash.block_count"));
+            df_block_size = w.draft_has("dflash.block_size") ? static_cast<int>(w.draft_integer("dflash.block_size")) : 8;
+            df_heads = static_cast<int>(w.draft_integer("dflash.attention.head_count"));
+            df_kv_heads = static_cast<int>(w.draft_integer("dflash.attention.head_count_kv"));
+            df_head_dim = static_cast<int>(w.draft_integer("dflash.attention.key_length"));
+            df_rope_dim = w.draft_has("dflash.rope.dimension_count")
+                ? static_cast<int>(w.draft_integer("dflash.rope.dimension_count")) : df_head_dim;
+            df_ff = static_cast<int>(w.draft_integer("dflash.feed_forward_length"));
+            df_conv_k = static_cast<int>(w.draft_integer("dflash.conv_kernel_size"));
+            df_conv_g = static_cast<int>(w.draft_integer("dflash.conv_group_size"));
+            df_sel_rank = static_cast<int>(w.draft_integer("dflash.selector_rank"));
+            df_sel_topk = static_cast<int>(w.draft_integer("dflash.selector_top_k"));
+            df_window = w.draft_has("dflash.attention.sliding_window")
+                ? static_cast<int>(w.draft_integer("dflash.attention.sliding_window")) : 0;
+            df_kv_cap = (df_window > 0) ? df_window : max_ctx;
+            df_mask_id = static_cast<int>(w.draft_integer("tokenizer.ggml.mask_token_id"));
+            df_causal = w.draft_bool("dflash.attention.causal", false);
+            df_eps = w.draft_number("dflash.attention.layer_norm_rms_epsilon");
+            df_rope_base = w.draft_has("dflash.rope.freq_base") ? w.draft_number("dflash.rope.freq_base") : rope_base;
+            df_logit_scale = w.draft_has("dflash.logit_scale") ? w.draft_number("dflash.logit_scale") : 1.0f;
+            df_softcap = w.draft_has("dflash.final_logit_softcapping") ? w.draft_number("dflash.final_logit_softcapping") : 0.0f;
+            df_softcap_post = w.draft_bool("dflash.selector_softcap_after_correction", false);
+            const auto t_layers = w.draft_integers("dflash.target_layers");
+            df_n_taps = static_cast<int>(t_layers.size());
+            df_target_layers.resize(df_n_taps);
+            for (int k = 0; k < df_n_taps; ++k) {
+                const int il = static_cast<int>(t_layers[k]);
+                if (il < 0 || il >= n_layers) throw std::runtime_error("Qwen4 GPU: DFlash2 target_layer out of range");
+                df_target_layers[k] = il;
+                layers[il].dflash_tap_idx = k;
+            }
+            if (df_sel_topk <= 0 || df_sel_topk > DraftStep::kMaxCandidates) {
+                throw std::runtime_error("Qwen4 GPU: unsupported DFlash2 selector_top_k");
+            }
+            if (df_head_dim % 32 != 0 || df_head_dim > 256 || df_heads % df_kv_heads != 0) {
+                throw std::runtime_error("Qwen4 GPU: unsupported DFlash2 head geometry");
+            }
+            if (static_cast<int>(w.draft_integer("dflash.embedding_length")) != width) {
+                throw std::runtime_error("Qwen4 GPU: DFlash2 embedding_length does not match target");
+            }
+            df_max_n = std::min(df_block_size - 1, kSmallBatch - 1);
+            if (const char* v = std::getenv("TINTERO_QWEN4_DRAFT_N")) {
+                df_max_n = std::clamp(std::atoi(v), 1, std::min(df_block_size - 1, kSmallBatch - 1));
+            }
+            df_fc = w.view("dflash.fc.weight");
+            d_df_enc_norm = w.device_f32("dflash.enc.output_norm.weight");
+            d_df_out_norm = w.device_f32("dflash.output_norm.weight");
+            df_sel_hidden = w.view("dflash.selector_hidden.weight");
+            df_sel_pred = w.view("dflash.selector_predecessor.weight");
+            df_sel_succ = w.view("dflash.selector_successor.weight");
+            if (df_sel_pred.type != df_sel_succ.type) {
+                throw std::runtime_error("Qwen4 GPU: DFlash2 predecessor/successor quant types differ");
+            }
+            all_gpu = all_gpu && df_fc.on_gpu && df_sel_hidden.on_gpu && df_sel_pred.on_gpu && df_sel_succ.on_gpu;
+            df_layers.resize(df_n_layers);
+            for (int il = 0; il < df_n_layers; ++il) {
+                DFlashLayer& DL = df_layers[il];
+                const std::string dp = "dflash.blk." + std::to_string(il) + ".";
+                DL.d_attn_norm = w.device_f32(dp + "attn_norm.weight");
+                DL.d_attn_conv_base = w.device_f32(dp + "attn_conv_base");
+                DL.attn_conv_proj = w.view(dp + "attn_conv_proj.weight");
+                DL.wq = w.view(dp + "attn_q.weight");
+                DL.wk = w.view(dp + "attn_k.weight");
+                DL.wv = w.view(dp + "attn_v.weight");
+                DL.wo = w.view(dp + "attn_output.weight");
+                DL.d_q_norm = w.device_f32(dp + "attn_q_norm.weight");
+                DL.d_k_norm = w.device_f32(dp + "attn_k_norm.weight");
+                DL.d_ffn_norm = w.device_f32(dp + "ffn_norm.weight");
+                DL.d_ffn_conv_base = w.device_f32(dp + "ffn_conv_base");
+                DL.ffn_conv_proj = w.view(dp + "ffn_conv_proj.weight");
+                DL.ffn_gate = w.view(dp + "ffn_gate.weight");
+                DL.ffn_up = w.view(dp + "ffn_up.weight");
+                DL.ffn_down = w.view(dp + "ffn_down.weight");
+                DL.d_k_ring.alloc(size_t(df_kv_cap) * df_kv_heads * df_head_dim * sizeof(__half));
+                DL.d_v_ring.alloc(size_t(df_kv_cap) * df_kv_heads * df_head_dim * sizeof(__half));
+                all_gpu = all_gpu && DL.attn_conv_proj.on_gpu && DL.wq.on_gpu && DL.wk.on_gpu && DL.wv.on_gpu && DL.wo.on_gpu
+                                  && DL.ffn_conv_proj.on_gpu && DL.ffn_gate.on_gpu && DL.ffn_up.on_gpu && DL.ffn_down.on_gpu;
+            }
+            std::fprintf(stderr,
+                         "tintero: Qwen4 DFlash2 drafter loaded (%d layers, block=%d, max_draft=%d, window=%d, causal=%d, taps=%d)\n",
+                         df_n_layers, df_block_size, df_max_n, df_window, df_causal ? 1 : 0, df_n_taps);
+        }
         if (const size_t bytes = w.expert_cache_bytes()) {
             init_expert_cache(bytes);
             all_gpu = false;   // The host picks cache rows between the router and the experts.
         }
         can_use_graph = all_gpu && !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH");
-        can_use_verify2_graph = has_mtp && can_use_graph && tensor_cores && attention_splitkv_fits();
-        if (can_use_verify2_graph) {
+        can_use_verify_graph = (has_mtp || has_dflash) && can_use_graph && tensor_cores && attention_splitkv_fits();
+        if (can_use_verify_graph) {
             for (int i = 0; i < n_layers; ++i) {
                 if (!layers[i].is_recurrent && !attention_mma_fits(layers[i])) {
-                    can_use_verify2_graph = false;
+                    can_use_verify_graph = false;
                     break;
                 }
             }
@@ -6956,6 +7092,18 @@ struct GpuModel::Impl {
         const int ssm_ch = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
         const int ssm_vw = ssm_val_heads * ssm_dim;
 
+        if (has_mtp || has_dflash) {
+            const int snap_slots = has_dflash ? (kSmallBatch - 1) : 1;
+            if (has_any_ple) d_ple_prev_first.alloc(size_t(snap_slots) * d_ple_prev.bytes);
+            for (GpuLayer& L : layers) {
+                if (L.is_recurrent) {
+                    L.d_ssm_state_first.alloc(size_t(snap_slots) * L.d_ssm_state.bytes);
+                    if (has_dflash) L.d_conv_state_snaps.alloc(size_t(snap_slots) * L.d_conv_state.bytes);
+                }
+                if (L.pool_size > 0 && L.id < n_layers) L.d_pool_sum_first.alloc(size_t(snap_slots) * L.d_pool_sum.bytes);
+                if (has_dflash && L.has_ple) L.d_ple_hist_snaps.alloc(size_t(snap_slots) * L.d_ple_hist.bytes);
+            }
+        }
         if (has_mtp) {
             const size_t rows = static_cast<size_t>(std::max(M, kSmallBatch));
             d_last_residual.alloc(rows * ch * sizeof(float));
@@ -6963,11 +7111,29 @@ struct GpuModel::Impl {
             d_mtp_h.zero(stream);
             d_mtp_cat.alloc(rows * 2 * ch * sizeof(float));
             d_draft_id.alloc(sizeof(int));
-            if (has_any_ple) d_ple_prev_first.alloc(d_ple_prev.bytes);
-            for (GpuLayer& L : layers) {
-                if (L.is_recurrent) L.d_ssm_state_first.alloc(L.d_ssm_state.bytes);
-                if (L.pool_size > 0) L.d_pool_sum_first.alloc(L.d_pool_sum.bytes);
-            }
+        }
+        if (has_dflash) {
+            const size_t inject_rows = static_cast<size_t>(std::max(M, kSmallBatch));
+            const size_t blk_rows = static_cast<size_t>(kSmallBatch);
+            const int df_qdim = df_heads * df_head_dim;
+            const int df_kvdim = df_kv_heads * df_head_dim;
+            const int df_dyn_dim = 2 * df_conv_k * (width / df_conv_g);
+            d_df_taps.alloc(inject_rows * size_t(df_n_taps) * width * sizeof(float));
+            d_df_g.alloc(inject_rows * width * sizeof(float));
+            d_df_tokens.alloc(blk_rows * sizeof(int));
+            d_df_x.alloc(blk_rows * width * sizeof(float));
+            d_df_h.alloc(blk_rows * width * sizeof(float));
+            d_df_conv_out.alloc(blk_rows * width * sizeof(float));
+            d_df_dyn.alloc(blk_rows * df_dyn_dim * sizeof(float));
+            d_df_q.alloc(blk_rows * df_qdim * sizeof(float));
+            d_df_k.alloc(inject_rows * df_kvdim * sizeof(float));
+            d_df_v.alloc(inject_rows * df_kvdim * sizeof(float));
+            d_df_attn_out.alloc(blk_rows * df_qdim * sizeof(float));
+            d_df_ff_g.alloc(blk_rows * df_ff * sizeof(float));
+            d_df_ff_u.alloc(blk_rows * df_ff * sizeof(float));
+            d_df_gate.alloc(blk_rows * df_sel_rank * sizeof(float));
+            d_df_uniforms.alloc(blk_rows * sizeof(double));
+            d_df_steps.alloc(blk_rows * sizeof(dflash2_k::SelectorStepOut));
         }
 
         int step_cap = 0;
@@ -6991,22 +7157,23 @@ struct GpuModel::Impl {
         d_step_part_m.alloc(size_t(attn_heads) * kAttnSplitKVMax * sizeof(float));
         d_step_part_l.alloc(size_t(attn_heads) * kAttnSplitKVMax * sizeof(float));
         d_step_part_o.alloc(size_t(attn_heads) * kAttnSplitKVMax * attn_head_dim * sizeof(float));
-        if (has_mtp) {
+        if (has_mtp || has_dflash) {
+            const int v_max = has_dflash ? kSmallBatch : 2;
             const int v2_score_stride = max_qsa_pools + 2;
             const int v2_sel_stride = std::max(16, step_cap);
-            const int v2_splits = std::clamp(96 / (2 * attn_kv_heads), 1, kAttnSplitKVMax);
-            const size_t v2_slots = size_t(2) * attn_heads * size_t(v2_splits);
-            d_verify2_pool_scores.alloc(size_t(2) * v2_score_stride * sizeof(float));
-            d_verify2_selected.alloc(size_t(2) * v2_sel_stride * sizeof(int));
-            d_verify2_visible.alloc(2 * sizeof(int));
-            d_verify2_use_selected.alloc(2 * sizeof(int));
+            const size_t v2_slots = size_t(v_max) * attn_heads * size_t(kAttnSplitKVMax);
+            d_verify2_pool_scores.alloc(size_t(v_max) * v2_score_stride * sizeof(float));
+            d_verify2_selected.alloc(size_t(v_max) * v2_sel_stride * sizeof(int));
+            d_verify2_visible.alloc(size_t(v_max) * sizeof(int));
+            d_verify2_use_selected.alloc(size_t(v_max) * sizeof(int));
             d_verify2_part_m.alloc(v2_slots * sizeof(float));
             d_verify2_part_l.alloc(v2_slots * sizeof(float));
             d_verify2_part_o.alloc(v2_slots * attn_head_dim * sizeof(float));
-            d_verify2_moe_slot_out.alloc(size_t(2) * k_used * width * sizeof(float));
+            d_verify2_moe_slot_out.alloc(size_t(v_max) * k_used * width * sizeof(float));
         }
 
-        const int max_small_K = std::max({ch, ssm_vw, attn_heads * attn_head_dim, 2 * width, 256});
+        const int max_small_K = std::max({ch, ssm_vw, attn_heads * attn_head_dim, 2 * width, 256,
+                                          has_dflash ? df_ff : 0, has_dflash ? (df_n_taps * width) : 0});
         d_small_q8.alloc(size_t(kSmallBatch) * max_small_K * sizeof(int8_t));
         d_small_ds.alloc(size_t(kSmallBatch) * ((max_small_K + 31) >> 5) * sizeof(__half2));
         d_active_experts.alloc(size_t(n_experts) * sizeof(int));
@@ -7093,8 +7260,10 @@ struct GpuModel::Impl {
         if (route_d2h_ev) cudaEventDestroy(route_d2h_ev);
         if (upload_done_ev) cudaEventDestroy(upload_done_ev);
         if (moe_done_ev) cudaEventDestroy(moe_done_ev);
-        if (verify2_graph_exec) cudaGraphExecDestroy(verify2_graph_exec);
-        if (verify2_graph) cudaGraphDestroy(verify2_graph);
+        for (int m = 0; m <= kSmallBatch; ++m) {
+            if (verify_graph_exec[m]) cudaGraphExecDestroy(verify_graph_exec[m]);
+            if (verify_graph[m]) cudaGraphDestroy(verify_graph[m]);
+        }
         if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
         if (decode_graph) cudaGraphDestroy(decode_graph);
         if (cublas) cublasDestroy(cublas);
@@ -7118,6 +7287,12 @@ struct GpuModel::Impl {
         for (GpuLayer& L : layers) {
             for (GpuBuf* buf : {&L.d_ple_hist, &L.d_conv_state, &L.d_ssm_state, &L.d_pool_sum})
                 visit(buf->ptr, buf->bytes);
+        }
+        if (has_dflash) {
+            for (DFlashLayer& DL : df_layers) {
+                visit(DL.d_k_ring.ptr, DL.d_k_ring.bytes);
+                visit(DL.d_v_ring.ptr, DL.d_v_ring.bytes);
+            }
         }
     }
 
@@ -7166,6 +7341,7 @@ struct GpuModel::Impl {
         mtp_backlog.clear();
         verify_count = 0;
         verifying = false;
+        df_ctx_len = pos;
         return pos;
     }
 
@@ -7178,6 +7354,7 @@ struct GpuModel::Impl {
         hidden_bf16_valid = false;
         hidden_q8_valid = false;
         if (has_mtp) d_mtp_h.zero(stream);
+        df_ctx_len = 0;
         pos = 0;
         d_pos.zero(stream);
         d_qsa_hist.zero(stream);
@@ -7556,6 +7733,12 @@ struct GpuModel::Impl {
                     L.d_ple_norm_key, L.d_ple_norm_query, L.d_ple_norm_conv, L.d_ple_conv,
                     L.d_ple_hist.as<float>(),
                     width, streams, ple_kernel, ple_dilation, ple_hist_cap, d_pos.as<int>(), m, eps);
+                if (verifying && has_dflash && m + 1 < M) {
+                    check_cuda(cudaMemcpyAsync(L.d_ple_hist_snaps.as<uint8_t>() + size_t(m) * L.d_ple_hist.bytes,
+                                               L.d_ple_hist.ptr, L.d_ple_hist.bytes,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "snapshot ple hist");
+                }
             }
         }
     }
@@ -7612,7 +7795,8 @@ struct GpuModel::Impl {
                 qkv_stride = size_t(ssm_ch);
             } else {
                 recurrent_conv_silu_chunk_kernel<<<(ssm_ch + 255) / 256, 256, 0, stream>>>(
-                    qkv_base, qkv_stride, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, d_pos.as<int>(), M);
+                    qkv_base, qkv_stride, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, d_pos.as<int>(), M,
+                    (verifying && has_dflash && M > 1) ? L.d_conv_state_snaps.as<float>() : nullptr);
             }
             recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, M), 32, 0, stream>>>(
                 qkv_base, qkv_stride, ssm_dim, ssm_key_heads, eps);
@@ -7819,10 +8003,12 @@ struct GpuModel::Impl {
         return true;
     }
 
-    // While verifying a draft: the pooled-key sum as the first token left it.
-    void keep_pool_sum(GpuLayer& L) {
+    // While verifying a draft: the pooled-key sum as token `m` left it.
+    void keep_pool_sum(GpuLayer& L, int m = 0) {
         if (!verifying) return;
-        check_cuda(cudaMemcpyAsync(L.d_pool_sum_first.ptr, L.d_pool_sum.ptr, L.d_pool_sum.bytes,
+        if (m > 0 && !has_dflash) return;
+        check_cuda(cudaMemcpyAsync(L.d_pool_sum_first.as<uint8_t>() + size_t(m) * L.d_pool_sum.bytes,
+                                   L.d_pool_sum.ptr, L.d_pool_sum.bytes,
                                    cudaMemcpyDeviceToDevice, stream), "keep pooled-key sum");
     }
 
@@ -7968,7 +8154,7 @@ struct GpuModel::Impl {
                             d_idx_k.as<float>() + size_t(m) * L.index_dim,
                             L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
                             L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), m, eps);
-                        if (m == 0) keep_pool_sum(L);
+                        if (m + 1 < M) keep_pool_sum(L, m);
                     }
                 }
                 if (kv_q8) {
@@ -7991,7 +8177,7 @@ struct GpuModel::Impl {
                         d_idx_k.as<float>() + size_t(m) * L.index_dim,
                         L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
                         L.d_pooled_keys.as<__half>(), L.index_dim, rope_pairs, L.pool_size, image_positions(), d_pos.as<int>(), m, eps);
-                    if (m == 0) keep_pool_sum(L);
+                    if (m + 1 < M) keep_pool_sum(L, m);
                     float* iq_m = d_idx_q.as<float>() + size_t(m) * L.index_heads * L.index_dim;
                     qsa_q_norm_rope_kernel<<<L.index_heads, 32, 0, stream>>>(
                         iq_m, L.d_idx_q_norm, d_rope_freq.as<float>(),
@@ -8790,9 +8976,8 @@ struct GpuModel::Impl {
         inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.as<int>());
     }
 
-    // Pure GPU forward sequence for M=2 MTP verification (capturable into a single CUDA Graph!)
-    void launch_verify2_body_gpu() {
-        constexpr int M = 2;
+    // Pure GPU forward sequence for M=2..kSmallBatch verification (capturable into a single CUDA Graph!)
+    void launch_verify_body_gpu(int M) {
         const int ch = streams * width;
         dispatch_quant(token_embd.type, [&](auto tag) {
             embed_broadcast_kernel<decltype(tag)::value><<<M, 256, 0, stream>>>(
@@ -8805,6 +8990,10 @@ struct GpuModel::Impl {
                 run_ple(L, M);
             }
             run_mixer_read(L.attn_mixer, M);
+            if (has_dflash && L.dflash_tap_idx >= 0) {
+                dflash2_k::capture_tap_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
+                    d_hidden.as<float>(), d_df_taps.as<float>(), M, width, df_n_taps, L.dflash_tap_idx);
+            }
             if (L.is_recurrent) run_recurrent(L, M, 0);
             else run_attention(L, M, 0, true);
             run_combine(M);
@@ -8814,8 +9003,10 @@ struct GpuModel::Impl {
             run_combine(M);
         }
         flush_combine(M);
-        check_cuda(cudaMemcpyAsync(d_last_residual.ptr, d_residual.ptr, size_t(M) * ch * sizeof(float),
-                                   cudaMemcpyDeviceToDevice, stream), "keep residual rows");
+        if (has_mtp) {
+            check_cuda(cudaMemcpyAsync(d_last_residual.ptr, d_residual.ptr, size_t(M) * ch * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream), "keep residual rows");
+        }
         run_mixer_read(head_mixer, M);
         dense_linear(output_w, d_hidden.as<float>(), d_logits.as<float>(), M);
     }
@@ -8929,6 +9120,10 @@ struct GpuModel::Impl {
 
             run_mixer_read(L.attn_mixer, M);
             tick(kMixer, M);
+            if (has_dflash && L.dflash_tap_idx >= 0) {
+                dflash2_k::capture_tap_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
+                    d_hidden.as<float>(), d_df_taps.as<float>(), M, width, df_n_taps, L.dflash_tap_idx);
+            }
             if (L.is_recurrent) { run_recurrent(L, M, start_pos); tick(kRecurrent, M); }
             else { run_attention(L, M, start_pos, false); tick(kAttention, M); }
             run_combine(M);
@@ -8976,8 +9171,189 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_last_residual.as<float>() + size_t(M - 1) * ch,
                                        size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "keep last residual");
             tick(kDraft, M);
+        } else if (has_dflash && !verifying && !skip_mtp) {
+            dflash_inject(start_pos, M);
+            tick(kDraft, M);
         }
         return out_logits;
+    }
+
+    // Fuse captured target taps [0..count-1] at positions [start_pos..start_pos+count-1]
+    // and inject K/V into each DFlash2 layer's sliding-window ring buffer.
+    void dflash_inject(int start_pos, int count) {
+        if (!has_dflash || count <= 0) return;
+        int skip = 0;
+        if (df_window > 0 && count > df_window) {
+            skip = count - df_window;
+        }
+        const int n = count - skip;
+        const int pos0 = start_pos + skip;
+        const float* taps_ptr = d_df_taps.as<float>() + size_t(skip) * size_t(df_n_taps) * width;
+        launch_linear(cublas, df_fc, taps_ptr, d_df_g.as<float>(), n,
+                      d_dequant_ws, d_dense_stage, stream, tile_ws(n), cc_major, &d_small_q8, &d_small_ds);
+        dflash2_k::rmsnorm_rows_kernel<<<n, 256, 0, stream>>>(
+            d_df_g.as<float>(), d_df_enc_norm, d_df_g.as<float>(), n, width, df_eps);
+        const int kv_dim = df_kv_heads * df_head_dim;
+        for (int il = 0; il < df_n_layers; ++il) {
+            DFlashLayer& DL = df_layers[il];
+            launch_linear(cublas, DL.wk, d_df_g.as<float>(), d_df_k.as<float>(), n,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(n), cc_major, &d_small_q8, &d_small_ds);
+            launch_linear(cublas, DL.wv, d_df_g.as<float>(), d_df_v.as<float>(), n,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(n), cc_major, &d_small_q8, &d_small_ds);
+            dflash2_k::head_norm_rope_neox_kernel<<<dim3(df_kv_heads, n), 32, 0, stream>>>(
+                d_df_k.as<float>(), DL.d_k_norm, n, df_kv_heads, df_head_dim, df_rope_dim,
+                pos0, df_rope_base, df_eps);
+            dflash2_k::store_kv_ring_kernel<<<dim3((kv_dim + 255) / 256, n), 256, 0, stream>>>(
+                d_df_k.as<float>(), d_df_v.as<float>(), DL.d_k_ring.as<__half>(), DL.d_v_ring.as<__half>(),
+                kv_dim, df_kv_cap, pos0, n);
+        }
+        df_ctx_len = start_pos + count;
+    }
+
+    // Run one DFlash2 noise-block forward pass [anchor, MASK, ..., MASK] (B = n_draft + 1 <= kSmallBatch)
+    // and conditional selector walk. Returns up to n_draft proposals (plus exact q when probabilistic).
+    DraftBatch draft_block(int token, int max_draft, double temperature, const double* uniforms) {
+        DraftBatch out;
+        if (!has_dflash) return out;
+        const int n_draft = std::clamp(max_draft, 0, df_max_n);
+        if (n_draft <= 0) return out;
+        const int B = n_draft + 1;
+        if (profile) {
+            check_cuda(cudaStreamSynchronize(stream), "profile sync");
+            stage_start = std::chrono::steady_clock::now();
+        }
+        int h_toks[kSmallBatch];
+        h_toks[0] = token;
+        for (int i = 1; i < B; ++i) h_toks[i] = df_mask_id;
+        check_cuda(cudaMemcpyAsync(d_df_tokens.ptr, h_toks, size_t(B) * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream), "upload dflash tokens");
+        if (token_embd.on_gpu) {
+            dispatch_quant(token_embd.type, [&](auto tag) {
+                dflash2_k::embed_rows_kernel<decltype(tag)::value><<<B, 256, 0, stream>>>(
+                    token_embd.data, token_embd.row_bytes, d_df_tokens.as<int>(), d_df_x.as<float>(), width, B);
+            });
+        } else {
+            Vec h_emb(size_t(B) * width);
+            for (int m = 0; m < B; ++m) {
+                Vec r = weights.row("token_embd.weight", h_toks[m]);
+                std::memcpy(h_emb.data() + size_t(m) * width, r.data(), size_t(width) * sizeof(float));
+            }
+            check_cuda(cudaMemcpyAsync(d_df_x.ptr, h_emb.data(), h_emb.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream), "upload dflash host emb");
+        }
+
+        const int bw = B * width;
+        const int bf = B * df_ff;
+        for (int il = 0; il < df_n_layers; ++il) {
+            const DFlashLayer& DL = df_layers[il];
+            dflash2_k::rmsnorm_rows_kernel<<<B, 256, 0, stream>>>(
+                d_df_x.as<float>(), DL.d_attn_norm, d_df_h.as<float>(), B, width, df_eps);
+            launch_linear(cublas, DL.attn_conv_proj, d_df_h.as<float>(), d_df_dyn.as<float>(), B,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            dflash2_k::dflash2_conv_kernel<<<dim3((width + 255) / 256, B), 256, 0, stream>>>(
+                d_df_h.as<float>(), d_df_dyn.as<float>(), DL.d_attn_conv_base, d_df_conv_out.as<float>(),
+                B, width, df_conv_k, df_conv_g, 0);
+            launch_linear(cublas, DL.wq, d_df_conv_out.as<float>(), d_df_q.as<float>(), B,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            launch_linear(cublas, DL.wk, d_df_conv_out.as<float>(), d_df_k.as<float>(), B,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            launch_linear(cublas, DL.wv, d_df_conv_out.as<float>(), d_df_v.as<float>(), B,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            dflash2_k::head_norm_rope_neox_kernel<<<dim3(df_heads, B), 32, 0, stream>>>(
+                d_df_q.as<float>(), DL.d_q_norm, B, df_heads, df_head_dim, df_rope_dim,
+                df_ctx_len, df_rope_base, df_eps);
+            dflash2_k::head_norm_rope_neox_kernel<<<dim3(df_kv_heads, B), 32, 0, stream>>>(
+                d_df_k.as<float>(), DL.d_k_norm, B, df_kv_heads, df_head_dim, df_rope_dim,
+                df_ctx_len, df_rope_base, df_eps);
+            dflash2_k::dflash2_attn_kernel<<<dim3(df_heads, B), 128, 0, stream>>>(
+                d_df_q.as<float>(), DL.d_k_ring.as<__half>(), DL.d_v_ring.as<__half>(),
+                d_df_k.as<float>(), d_df_v.as<float>(), d_df_attn_out.as<float>(),
+                B, df_heads, df_kv_heads, df_head_dim, df_ctx_len, df_kv_cap, df_window, df_causal);
+            launch_linear(cublas, DL.wo, d_df_attn_out.as<float>(), d_df_h.as<float>(), B,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            dflash2_k::dflash2_conv_kernel<<<dim3((width + 255) / 256, B), 256, 0, stream>>>(
+                d_df_h.as<float>(), d_df_dyn.as<float>(), DL.d_attn_conv_base, d_df_conv_out.as<float>(),
+                B, width, df_conv_k, df_conv_g, 1);
+            dflash2_k::add_inplace_kernel<<<(bw + 255) / 256, 256, 0, stream>>>(
+                d_df_x.as<float>(), d_df_conv_out.as<float>(), bw);
+
+            dflash2_k::rmsnorm_rows_kernel<<<B, 256, 0, stream>>>(
+                d_df_x.as<float>(), DL.d_ffn_norm, d_df_h.as<float>(), B, width, df_eps);
+            launch_linear(cublas, DL.ffn_conv_proj, d_df_h.as<float>(), d_df_dyn.as<float>(), B,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            dflash2_k::dflash2_conv_kernel<<<dim3((width + 255) / 256, B), 256, 0, stream>>>(
+                d_df_h.as<float>(), d_df_dyn.as<float>(), DL.d_ffn_conv_base, d_df_conv_out.as<float>(),
+                B, width, df_conv_k, df_conv_g, 0);
+            launch_linear(cublas, DL.ffn_gate, d_df_conv_out.as<float>(), d_df_ff_g.as<float>(), B,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            launch_linear(cublas, DL.ffn_up, d_df_conv_out.as<float>(), d_df_ff_u.as<float>(), B,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            dflash2_k::swiglu_kernel<<<(bf + 255) / 256, 256, 0, stream>>>(
+                d_df_ff_g.as<float>(), d_df_ff_u.as<float>(), d_df_ff_g.as<float>(), bf);
+            launch_linear(cublas, DL.ffn_down, d_df_ff_g.as<float>(), d_df_h.as<float>(), B,
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            dflash2_k::dflash2_conv_kernel<<<dim3((width + 255) / 256, B), 256, 0, stream>>>(
+                d_df_h.as<float>(), d_df_dyn.as<float>(), DL.d_ffn_conv_base, d_df_conv_out.as<float>(),
+                B, width, df_conv_k, df_conv_g, 1);
+            dflash2_k::add_inplace_kernel<<<(bw + 255) / 256, 256, 0, stream>>>(
+                d_df_x.as<float>(), d_df_conv_out.as<float>(), bw);
+        }
+
+        // Final norm + shared target LM head + top-20 reduction + selector gate on mask rows 1..n_draft.
+        dflash2_k::rmsnorm_rows_kernel<<<n_draft, 256, 0, stream>>>(
+            d_df_x.as<float>() + width, d_df_out_norm, d_df_h.as<float>(), n_draft, width, df_eps);
+        launch_linear(cublas, output_w, d_df_h.as<float>(), d_logits.as<float>(), n_draft,
+                      d_dequant_ws, d_dense_stage, stream, tile_ws(n_draft), cc_major, &d_small_q8, &d_small_ds);
+        const size_t t20_scratch = top20_scratch_bytes(n_draft, vocab);
+        top_keys[0].alloc(t20_scratch);
+        top_keys[1].alloc(t20_scratch);
+        ranked.alloc(size_t(n_draft) * shortlist * sizeof(RankedLogit));
+        select_top20(d_logits.as<float>(), n_draft, vocab, top_keys[0].as<uint64_t>(),
+                     top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
+        launch_linear(cublas, df_sel_hidden, d_df_h.as<float>(), d_df_gate.as<float>(), n_draft,
+                      d_dequant_ws, d_dense_stage, stream, tile_ws(n_draft), cc_major, &d_small_q8, &d_small_ds);
+
+        const bool sample = (temperature > 0.0 && uniforms != nullptr);
+        if (sample) {
+            check_cuda(cudaMemcpyAsync(d_df_uniforms.ptr, uniforms, size_t(n_draft) * sizeof(double),
+                                       cudaMemcpyHostToDevice, stream), "upload dflash uniforms");
+        }
+        auto launch_walk = [&](auto tag) {
+            constexpr Quant Q = decltype(tag)::value;
+            if constexpr (Q == QUANT_Q8_0 || Q == QUANT_F16 || Q == QUANT_BF16 || Q == QUANT_F32) {
+                dflash2_k::selector_walk_kernel<Q><<<1, 16 * 32, 0, stream>>>(
+                    ranked.as<RankedLogit>(), shortlist, d_df_gate.as<float>(),
+                    df_sel_pred.data, df_sel_pred.row_bytes,
+                    df_sel_succ.data, df_sel_succ.row_bytes,
+                    token, n_draft, std::min(df_sel_topk, vocab), df_sel_rank,
+                    df_logit_scale, df_softcap, df_softcap_post,
+                    sample ? temperature : 0.0, sample ? d_df_uniforms.as<double>() : nullptr,
+                    d_df_steps.as<dflash2_k::SelectorStepOut>());
+            } else {
+                throw std::runtime_error("Qwen4 GPU: unsupported DFlash2 selector quant type");
+            }
+        };
+        dispatch_quant(df_sel_pred.type, launch_walk);
+
+        std::vector<dflash2_k::SelectorStepOut> h_steps(n_draft);
+        check_cuda(cudaMemcpyAsync(h_steps.data(), d_df_steps.ptr, size_t(n_draft) * sizeof(dflash2_k::SelectorStepOut),
+                                   cudaMemcpyDeviceToHost, stream), "copy dflash steps");
+        check_cuda(cudaStreamSynchronize(stream), "sync dflash steps");
+        tick(kDraft, 1);
+
+        out.probabilistic = sample;
+        out.steps.resize(n_draft);
+        const int tk = std::min(df_sel_topk, vocab);
+        for (int r = 0; r < n_draft; ++r) {
+            DraftStep& st = out.steps[r];
+            st.token = h_steps[r].token;
+            st.n_candidates = tk;
+            for (int k = 0; k < tk; ++k) {
+                st.cand_ids[k] = h_steps[r].cand_ids[k];
+                st.cand_probs[k] = h_steps[r].cand_probs[k];
+            }
+        }
+        return out;
     }
 
     // One pass of the MTP block over M tokens at positions start_pos.., reading d_mtp_h.
@@ -9056,22 +9432,22 @@ struct GpuModel::Impl {
         verify_start = pos;
         verify_count = count;
         verify_tokens.assign(tokens, tokens + count);
-        if (count == 2 && can_use_verify2_graph && image_prompt.images.empty()) {
-            check_cuda(cudaMemcpyAsync(d_pos.ptr, &pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify2 pos");
-            check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, 2 * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify2 tokens");
-            if (!verify2_graph_exec) {
-                check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin verify2 graph capture");
-                launch_verify2_body_gpu();
-                check_cuda(cudaStreamEndCapture(stream, &verify2_graph), "end verify2 graph capture");
-                check_cuda(cudaGraphInstantiate(&verify2_graph_exec, verify2_graph, nullptr, nullptr, 0), "instantiate verify2 graph");
+        if (count >= 2 && can_use_verify_graph && image_prompt.images.empty()) {
+            check_cuda(cudaMemcpyAsync(d_pos.ptr, &pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify pos");
+            check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(count) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify tokens");
+            if (!verify_graph_exec[count]) {
+                check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin verify graph capture");
+                launch_verify_body_gpu(count);
+                check_cuda(cudaStreamEndCapture(stream, &verify_graph[count]), "end verify graph capture");
+                check_cuda(cudaGraphInstantiate(&verify_graph_exec[count], verify_graph[count], nullptr, nullptr, 0), "instantiate verify graph");
             }
-            check_cuda(cudaGraphLaunch(verify2_graph_exec, stream), "launch verify2 graph");
-            pos += 2;
+            check_cuda(cudaGraphLaunch(verify_graph_exec[count], stream), "launch verify graph");
+            pos += count;
             d_pos_dirty = true;
             verifying = false;
-            return read_logits(2, compact);
+            return read_logits(count, compact);
         }
-        if (count > 2) {
+        if (count > 2 && !has_dflash) {
             d_verify_pre.alloc(prefix_state_bytes());
             copy_prefix(d_verify_pre, true);
         }
@@ -9085,25 +9461,43 @@ struct GpuModel::Impl {
         if (kept < 1 || kept > verify_count) throw std::invalid_argument("Qwen4 GPU: invalid number of verified tokens");
         const int ch = streams * width;
         if (kept < verify_count) {
-            if (verify_count == 2) {
+            if (verify_count == 2 || has_dflash) {
+                const size_t snap = static_cast<size_t>(kept - 1);
                 for (GpuLayer& L : layers) {
                     if (L.is_recurrent) {
-                        check_cuda(cudaMemcpyAsync(L.d_ssm_state.ptr, L.d_ssm_state_first.ptr, L.d_ssm_state.bytes,
-                                                   cudaMemcpyDeviceToDevice, stream), "restore recurrent state");
+                        check_cuda(cudaMemcpyAsync(L.d_ssm_state.ptr,
+                                                   L.d_ssm_state_first.as<uint8_t>() + snap * L.d_ssm_state.bytes,
+                                                   L.d_ssm_state.bytes, cudaMemcpyDeviceToDevice, stream),
+                                   "restore recurrent state");
+                        if (has_dflash && L.d_conv_state_snaps.bytes) {
+                            check_cuda(cudaMemcpyAsync(L.d_conv_state.ptr,
+                                                       L.d_conv_state_snaps.as<uint8_t>() + snap * L.d_conv_state.bytes,
+                                                       L.d_conv_state.bytes, cudaMemcpyDeviceToDevice, stream),
+                                       "restore conv state");
+                        }
                     } else if (L.pool_size > 0 && L.id < n_layers) {
-                        check_cuda(cudaMemcpyAsync(L.d_pool_sum.ptr, L.d_pool_sum_first.ptr, L.d_pool_sum.bytes,
-                                                   cudaMemcpyDeviceToDevice, stream), "restore pooled-key sum");
+                        check_cuda(cudaMemcpyAsync(L.d_pool_sum.ptr,
+                                                   L.d_pool_sum_first.as<uint8_t>() + snap * L.d_pool_sum.bytes,
+                                                   L.d_pool_sum.bytes, cudaMemcpyDeviceToDevice, stream),
+                                   "restore pooled-key sum");
+                    }
+                    if (has_dflash && L.has_ple && L.d_ple_hist_snaps.bytes) {
+                        check_cuda(cudaMemcpyAsync(L.d_ple_hist.ptr,
+                                                   L.d_ple_hist_snaps.as<uint8_t>() + snap * L.d_ple_hist.bytes,
+                                                   L.d_ple_hist.bytes, cudaMemcpyDeviceToDevice, stream),
+                                   "restore PLE hist");
                     }
                 }
                 if (has_any_ple) {
-                    check_cuda(cudaMemcpyAsync(d_ple_prev.ptr, d_ple_prev_first.ptr, d_ple_prev.bytes,
-                                               cudaMemcpyDeviceToDevice, stream), "restore PLE window");
+                    check_cuda(cudaMemcpyAsync(d_ple_prev.ptr,
+                                               d_ple_prev_first.as<uint8_t>() + snap * d_ple_prev.bytes,
+                                               d_ple_prev.bytes, cudaMemcpyDeviceToDevice, stream),
+                               "restore PLE window");
                 }
                 pos = verify_start + kept;
                 d_pos_dirty = true;
             } else {
-                // Exact state rollback for multi-token verify (M=3..8): restore pre-verify snapshot
-                // (d_conv_state, d_ple_hist, d_ple_prev, d_ssm_state, d_pool_sum) and replay kept tokens.
+                // Exact state rollback for multi-token verify (M=3..8) without DFlash2 snapshots.
                 copy_prefix(d_verify_pre, false);
                 pos = verify_start;
                 d_pos_dirty = true;
@@ -9114,14 +9508,18 @@ struct GpuModel::Impl {
                 run_chunk(verify_tokens.data(), kept, false, nullptr, true);
             }
         }
-        // The MTP block still has to read the kept tokens after the first, then the next one.
-        check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_last_residual.ptr, size_t(kept) * ch * sizeof(float),
-                                   cudaMemcpyDeviceToDevice, stream), "queue residual rows");
-        mtp_backlog.assign(verify_tokens.begin() + 1, verify_tokens.begin() + kept);
+        if (has_dflash) {
+            dflash_inject(verify_start, kept);
+        } else if (has_mtp) {
+            // The MTP block still has to read the kept tokens after the first, then the next one.
+            check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_last_residual.ptr, size_t(kept) * ch * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream), "queue residual rows");
+            mtp_backlog.assign(verify_tokens.begin() + 1, verify_tokens.begin() + kept);
+        }
     }
 
     int effective_prefill_window() const {
-        if (cache.total_rows > 0 && !has_mtp && prefill_window > prefill_chunk) {
+        if (cache.total_rows > 0 && !has_mtp && !has_dflash && prefill_window > prefill_chunk) {
             return prefill_window;
         }
         return prefill_chunk;
@@ -9132,7 +9530,7 @@ struct GpuModel::Impl {
     // instead of once per `prefill_chunk` tokens, while keeping scratch memory and arithmetic
     // shapes identical to `run_chunk`.
     Vec run_window(const int* tokens, int W, bool need_logits, int checkpoint_at = -1, CandidateRows* compact = nullptr) {
-        if (W <= prefill_chunk || cache.total_rows == 0 || has_mtp || verifying || prefill_window <= prefill_chunk) {
+        if (W <= prefill_chunk || cache.total_rows == 0 || has_mtp || has_dflash || verifying || prefill_window <= prefill_chunk) {
             Vec out;
             for (int off = 0; off < W; off += prefill_chunk) {
                 if (checkpoint_at > 0 && off == checkpoint_at) save_prefix(PrefixPoint::ChunkBoundary);
@@ -9308,7 +9706,7 @@ size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(poin
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
 bool GpuModel::supports_images() const {
     const auto& m = *impl_;
-    return !m.has_mtp && m.width == 2048 && m.rope_pairs == 32 &&
+    return !m.has_mtp && !m.has_dflash && m.width == 2048 && m.rope_pairs == 32 &&
            m.weights.has("qwen4exp.rope.dimension_sections") &&
            m.weights.integers("qwen4exp.rope.dimension_sections") == std::vector<int64_t>{11, 11, 10, 0} &&
            m.weights.has("qwen4exp.ple.image_token_id") && m.weights.integer("qwen4exp.ple.image_token_id") == 248056;
@@ -9325,12 +9723,16 @@ void GpuModel::set_image_prompt(VisionPrompt prompt) {
                                cudaMemcpyHostToDevice, m.stream), "upload rotary positions");
 }
 Vec GpuModel::step(int token, bool logits, CandidateRows* compact) {
-    if (logits && impl_->can_use_graph && impl_->image_prompt.images.empty()) return impl_->step_decode(token, compact);
+    if (logits && impl_->can_use_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
+        return impl_->step_decode(token, compact);
+    }
     return impl_->run_chunk(&token, 1, logits, compact);
 }
 Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int checkpoint_at, CandidateRows* compact) {
     if (count <= 0) return {};
-    if (count == 1 && logits && impl_->can_use_graph && impl_->image_prompt.images.empty()) return impl_->step_decode(tokens[0], compact);
+    if (count == 1 && logits && impl_->can_use_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
+        return impl_->step_decode(tokens[0], compact);
+    }
     const int step_w = impl_->effective_prefill_window();
     Vec out;
     for (int off = 0; off < count; off += step_w) {
@@ -9346,8 +9748,13 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
     return out;
 }
 Vec GpuModel::prefill(const std::vector<int>& tokens, bool logits) { return impl_->prefill(tokens, logits); }
-bool GpuModel::has_draft() const { return impl_->has_mtp; }
+bool GpuModel::has_draft() const { return impl_->has_mtp || impl_->has_dflash; }
+bool GpuModel::has_dflash() const { return impl_->has_dflash; }
+int GpuModel::draft_max_tokens() const { return impl_->has_dflash ? impl_->df_max_n : (impl_->has_mtp ? 1 : 0); }
 int GpuModel::draft(int token) { return impl_->draft(token); }
+DraftBatch GpuModel::draft_block(int token, int max_draft, double temperature, const double* uniforms) {
+    return impl_->draft_block(token, max_draft, temperature, uniforms);
+}
 Vec GpuModel::verify(const int* tokens, int count, CandidateRows* compact) { return impl_->verify(tokens, count, compact); }
 void GpuModel::keep(int kept) { impl_->keep(kept); }
 int GpuModel::max_context() const { return impl_->max_ctx; }

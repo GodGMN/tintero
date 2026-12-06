@@ -74,6 +74,12 @@ class NativeQwen4(unittest.TestCase):
                     server.main(["--engine", "tintero", "--config", str(PRESET), "--model", str(model), "--port", "0"])
             self.assertEqual(launch.call_args.args,
                              ("build/tintero", ["--model", str(model), "--max-context", "8192"]))
+            dflash_preset = ROOT / "docs/qwen4/native-q4-k-m-dflash2.json"
+            with redirect_stdout(io.StringIO()), patch.object(server, "StrataEngine", side_effect=EngineLaunched) as launch:
+                with self.assertRaises(EngineLaunched):
+                    server.main(["--engine", "tintero", "--config", str(dflash_preset), "--model", str(model), "--port", "0"])
+            self.assertEqual(launch.call_args.args,
+                             ("build/tintero", ["--model", str(model), "--draft", "models/dflash2-Qwen4-35B-A3B-Q8_0.gguf", "--max-context", "8192"]))
 
     def test_vision_preset_handshake_and_model_override(self):
         class EngineLaunched(Exception):
