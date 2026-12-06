@@ -2887,6 +2887,29 @@ __global__ void qsa_score_pools_chunk_kernel(const float* __restrict__ iq, const
     const int total_warps = gridDim.x * blockDim.y;
     iq += size_t(m) * index_heads * dim;
     scores += size_t(m) * score_stride;
+    if (dim == 128 && index_heads == 4) {
+        const float4 q0 = reinterpret_cast<const float4*>(iq)[lane];
+        const float4 q1 = reinterpret_cast<const float4*>(iq + 128)[lane];
+        const float4 q2 = reinterpret_cast<const float4*>(iq + 256)[lane];
+        const float4 q3 = reinterpret_cast<const float4*>(iq + 384)[lane];
+        for (int p = warp_id; p < pools; p += total_warps) {
+            const uint2 raw = reinterpret_cast<const uint2*>(pooled_keys + size_t(p) * 128)[lane];
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            float d0 = fmaf(q0.w, f1.y, fmaf(q0.z, f1.x, fmaf(q0.y, f0.y, q0.x * f0.x)));
+            float d1 = fmaf(q1.w, f1.y, fmaf(q1.z, f1.x, fmaf(q1.y, f0.y, q1.x * f0.x)));
+            float d2 = fmaf(q2.w, f1.y, fmaf(q2.z, f1.x, fmaf(q2.y, f0.y, q2.x * f0.x)));
+            float d3 = fmaf(q3.w, f1.y, fmaf(q3.z, f1.x, fmaf(q3.y, f0.y, q3.x * f0.x)));
+            d0 = warp_reduce_sum(d0);
+            d1 = warp_reduce_sum(d1);
+            d2 = warp_reduce_sum(d2);
+            d3 = warp_reduce_sum(d3);
+            if (lane == 0) {
+                scores[p] = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+            }
+        }
+        return;
+    }
     for (int p = warp_id; p < pools; p += total_warps) {
         const __half* pk = pooled_keys + size_t(p) * dim;
         float total = 0.0f;
@@ -2919,29 +2942,397 @@ __global__ void qsa_relu_sum_heads_kernel(const float* __restrict__ raw_dots, fl
 }
 
 // Fixed-grid grid-stride QSA pool scoring (100% CUDA Graph compatible!)
+// When d_hist != nullptr, also accumulates a 12-bit (4096-bin) top-bits histogram of scores
+// in shared memory and flushes once per block so parallel top-K skips scanning all scores twice.
 __global__ void qsa_score_pools_kernel(const float* __restrict__ iq, const __half* __restrict__ pooled_keys,
                                        float* __restrict__ scores,
                                        const int* __restrict__ d_pos, int pos_offset,
-                                       int pool_size, int top_pools, int index_heads, int dim) {
+                                       int pool_size, int top_pools, int index_heads, int dim,
+                                       uint32_t* __restrict__ d_hist = nullptr) {
     const int pos = *d_pos + pos_offset;
     const int pools = (pos + 1) / pool_size;
     if (pools <= top_pools) return;
     const int lane = threadIdx.x;
+    const int tid = threadIdx.y * blockDim.x + lane;
+    const int nthreads = blockDim.x * blockDim.y;
     const int warp_id = blockIdx.x * blockDim.y + threadIdx.y;
     const int total_warps = gridDim.x * blockDim.y;
-    for (int p = warp_id; p < pools; p += total_warps) {
-        const __half* pk = pooled_keys + size_t(p) * dim;
-        float total = 0.0f;
-        for (int h = 0; h < index_heads; ++h) {
-            const float* qh = iq + size_t(h) * dim;
-            float dot = 0.0f;
-            for (int i = lane; i < dim; i += 32) {
-                dot = fmaf(qh[i], __half2float(pk[i]), dot);
+
+    __shared__ uint32_t s_hist[4096];
+    if (d_hist) {
+        for (int b = tid; b < 4096; b += nthreads) s_hist[b] = 0u;
+        __syncthreads();
+    }
+
+    if (dim == 128 && index_heads == 4) {
+        const float4 q0 = reinterpret_cast<const float4*>(iq)[lane];
+        const float4 q1 = reinterpret_cast<const float4*>(iq + 128)[lane];
+        const float4 q2 = reinterpret_cast<const float4*>(iq + 256)[lane];
+        const float4 q3 = reinterpret_cast<const float4*>(iq + 384)[lane];
+        for (int p = warp_id; p < pools; p += total_warps) {
+            const uint2 raw = reinterpret_cast<const uint2*>(pooled_keys + size_t(p) * 128)[lane];
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            float d0 = fmaf(q0.w, f1.y, fmaf(q0.z, f1.x, fmaf(q0.y, f0.y, q0.x * f0.x)));
+            float d1 = fmaf(q1.w, f1.y, fmaf(q1.z, f1.x, fmaf(q1.y, f0.y, q1.x * f0.x)));
+            float d2 = fmaf(q2.w, f1.y, fmaf(q2.z, f1.x, fmaf(q2.y, f0.y, q2.x * f0.x)));
+            float d3 = fmaf(q3.w, f1.y, fmaf(q3.z, f1.x, fmaf(q3.y, f0.y, q3.x * f0.x)));
+            d0 = warp_reduce_sum(d0);
+            d1 = warp_reduce_sum(d1);
+            d2 = warp_reduce_sum(d2);
+            d3 = warp_reduce_sum(d3);
+            if (lane == 0) {
+                const float total = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+                scores[p] = total;
+                if (d_hist) atomicAdd(&s_hist[float_to_ordered_u32(total) >> 20], 1u);
             }
-            dot = warp_reduce_sum(dot);
-            if (lane == 0 && dot > 0.0f) total += dot;
         }
-        if (lane == 0) scores[p] = total;
+    } else {
+        for (int p = warp_id; p < pools; p += total_warps) {
+            const __half* pk = pooled_keys + size_t(p) * dim;
+            float total = 0.0f;
+            for (int h = 0; h < index_heads; ++h) {
+                const float* qh = iq + size_t(h) * dim;
+                float dot = 0.0f;
+                for (int i = lane; i < dim; i += 32) {
+                    dot = fmaf(qh[i], __half2float(pk[i]), dot);
+                }
+                dot = warp_reduce_sum(dot);
+                if (lane == 0 && dot > 0.0f) total += dot;
+            }
+            if (lane == 0) {
+                scores[p] = total;
+                if (d_hist) atomicAdd(&s_hist[float_to_ordered_u32(total) >> 20], 1u);
+            }
+        }
+    }
+
+    if (d_hist) {
+        __syncthreads();
+        for (int b = tid; b < 4096; b += nthreads) {
+            const uint32_t c = s_hist[b];
+            if (c) atomicAdd(&d_hist[b], c);
+        }
+    }
+}
+
+// Multi-block exact Top-K for single-query QSA (100% CUDA Graph compatible, self-cleaning histogram).
+// Step 1: Scan the 4096-bin top-12-bit histogram, find pivot bucket + remainder, reset histogram & counters.
+__global__ void qsa_topk_find_pivot_kernel(uint32_t* __restrict__ d_hist,
+                                           uint32_t* __restrict__ d_pivot,
+                                           const int* __restrict__ d_pos, int pos_offset,
+                                           int pool_size, int top_pools,
+                                           int* __restrict__ d_visible,
+                                           int* __restrict__ d_use_selected) {
+    const int tid = threadIdx.x;
+    const int pos = *d_pos + pos_offset;
+    const int length = pos + 1;
+    const int pools = (pool_size > 0) ? (length / pool_size) : 0;
+    if (pool_size <= 0 || pools <= top_pools) {
+        if (tid == 0) {
+            *d_visible = length;
+            *d_use_selected = 0;
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_hist[4096];
+    __shared__ uint32_t s_chunk[256];
+
+    uint32_t csum = 0u;
+    const int base = tid * 16;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t v = d_hist[base + i];
+        s_hist[base + i] = v;
+        if (v) d_hist[base + i] = 0u;
+        csum += v;
+    }
+    s_chunk[tid] = csum;
+    __syncthreads();
+
+    if (tid == 0) {
+        int rem = top_pools;
+        int win_chunk = 0;
+        for (int c = 255; c >= 0; --c) {
+            const int cnt = static_cast<int>(s_chunk[c]);
+            if (cnt < rem) {
+                rem -= cnt;
+            } else {
+                win_chunk = c;
+                break;
+            }
+        }
+        uint32_t pivot_hi = 0u;
+        for (int i = 15; i >= 0; --i) {
+            const int b = win_chunk * 16 + i;
+            const int cnt = static_cast<int>(s_hist[b]);
+            if (cnt < rem) {
+                rem -= cnt;
+            } else {
+                pivot_hi = static_cast<uint32_t>(b);
+                break;
+            }
+        }
+        d_pivot[0] = pivot_hi;
+        d_pivot[1] = static_cast<uint32_t>(rem);
+        d_pivot[2] = 0u; // gt_count
+        d_pivot[3] = 0u; // eq_count
+    }
+}
+
+// Step 2: All SMs scan scores in parallel, collecting guaranteed winners (hi > pivot_hi)
+// and pivot-bucket candidates (hi == pivot_hi) with warp-aggregated atomics.
+__global__ void qsa_topk_filter_kernel(const float* __restrict__ scores,
+                                       uint32_t* __restrict__ d_pivot,
+                                       int* __restrict__ d_gt_idx,
+                                       int* __restrict__ d_eq_idx,
+                                       uint32_t* __restrict__ d_eq_key,
+                                       const int* __restrict__ d_pos, int pos_offset,
+                                       int pool_size, int top_pools) {
+    const int pos = *d_pos + pos_offset;
+    const int pools = (pool_size > 0) ? ((pos + 1) / pool_size) : 0;
+    if (pool_size <= 0 || pools <= top_pools) return;
+
+    const uint32_t pivot_hi = d_pivot[0];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+    const int stride = gridDim.x * blockDim.x;
+
+    for (int base = blockIdx.x * blockDim.x; base < pools; base += stride) {
+        const int p = base + tid;
+        uint32_t k = 0u;
+        bool is_gt = false;
+        bool is_eq = false;
+        if (p < pools) {
+            k = float_to_ordered_u32(scores[p]);
+            const uint32_t hi = k >> 20;
+            is_gt = (hi > pivot_hi);
+            is_eq = (hi == pivot_hi);
+        }
+        const uint32_t gt_mask = __ballot_sync(0xffffffff, is_gt);
+        if (gt_mask) {
+            uint32_t gt_base = 0u;
+            if (lane == 0) gt_base = atomicAdd(&d_pivot[2], static_cast<uint32_t>(__popc(gt_mask)));
+            gt_base = __shfl_sync(0xffffffff, gt_base, 0);
+            if (is_gt) d_gt_idx[gt_base + __popc(gt_mask & lane_mask)] = p;
+        }
+        const uint32_t eq_mask = __ballot_sync(0xffffffff, is_eq);
+        if (eq_mask) {
+            uint32_t eq_base = 0u;
+            if (lane == 0) eq_base = atomicAdd(&d_pivot[3], static_cast<uint32_t>(__popc(eq_mask)));
+            eq_base = __shfl_sync(0xffffffff, eq_base, 0);
+            if (is_eq) {
+                const uint32_t dst = eq_base + __popc(eq_mask & lane_mask);
+                d_eq_idx[dst] = p;
+                d_eq_key[dst] = k;
+            }
+        }
+    }
+}
+
+// Step 3: Exact selection among pivot-bucket candidates (bottom 20 bits + deterministic smaller-index tie-break),
+// in-block bitonic sort to strictly ascending pool order, and expansion to selected_pos + tail.
+// Supports top_pools <= 2048.
+__global__ void qsa_topk_finalize_kernel(const uint32_t* __restrict__ d_pivot,
+                                         const int* __restrict__ d_gt_idx,
+                                         const int* __restrict__ d_eq_idx,
+                                         const uint32_t* __restrict__ d_eq_key,
+                                         const int* __restrict__ d_pos, int pos_offset,
+                                         int pool_size, int top_pools,
+                                         int* __restrict__ selected_pos,
+                                         int* __restrict__ d_visible,
+                                         int* __restrict__ d_use_selected) {
+    const int tid = threadIdx.x;
+    const int pos = *d_pos + pos_offset;
+    const int length = pos + 1;
+    const int pools = (pool_size > 0) ? (length / pool_size) : 0;
+    if (pool_size <= 0 || pools <= top_pools) return;
+
+    const int rem_in_bucket = static_cast<int>(d_pivot[1]);
+    const int n_gt = static_cast<int>(d_pivot[2]);
+    const int n_eq = static_cast<int>(d_pivot[3]);
+
+    __shared__ int s_out[2048];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int s_rem;
+    __shared__ uint32_t s_out_cnt;
+    __shared__ uint32_t s_exact_cnt;
+
+    for (int i = tid; i < n_gt; i += 256) s_out[i] = d_gt_idx[i];
+    if (tid == 0) s_out_cnt = static_cast<uint32_t>(n_gt);
+    __syncthreads();
+
+    if (n_eq <= rem_in_bucket) {
+        for (int i = tid; i < n_eq; i += 256) s_out[n_gt + i] = d_eq_idx[i];
+        __syncthreads();
+    } else {
+        // Resolve the bottom 20 bits of d_eq_key in 3 radix passes (8 + 8 + 4 bits).
+        if (tid == 0) {
+            s_prefix = 0u;
+            s_mask = 0u;
+            s_rem = rem_in_bucket;
+        }
+        __syncthreads();
+
+        const int shifts[3] = {12, 4, 0};
+        const uint32_t bmasks[3] = {0xffu, 0xffu, 0x0fu};
+        const int nbins[3] = {256, 256, 16};
+
+        for (int pass = 0; pass < 3; ++pass) {
+            const int sh = shifts[pass];
+            const uint32_t bm = bmasks[pass];
+            if (tid < nbins[pass]) s_hist[tid] = 0u;
+            __syncthreads();
+
+            const uint32_t pref = s_prefix;
+            const uint32_t msk = s_mask;
+            for (int i = tid; i < n_eq; i += 256) {
+                const uint32_t lo = d_eq_key[i] & 0xfffffu;
+                if ((lo & msk) == pref) {
+                    atomicAdd(&s_hist[(lo >> sh) & bm], 1u);
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                int rem = s_rem;
+                for (int b = nbins[pass] - 1; b >= 0; --b) {
+                    const int cnt = static_cast<int>(s_hist[b]);
+                    if (cnt < rem) {
+                        rem -= cnt;
+                    } else {
+                        s_prefix = pref | (static_cast<uint32_t>(b) << sh);
+                        s_mask = msk | (bm << sh);
+                        s_rem = rem;
+                        break;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        const uint32_t lo_thresh = s_prefix;
+        const int rem_exact = s_rem;
+        if (tid == 0) s_exact_cnt = 0u;
+        __syncthreads();
+
+        // Append strictly greater items and count exact ties at lo_thresh.
+        for (int i = tid; i < n_eq; i += 256) {
+            const uint32_t lo = d_eq_key[i] & 0xfffffu;
+            if (lo > lo_thresh) {
+                const uint32_t dst = atomicAdd(&s_out_cnt, 1u);
+                s_out[dst] = d_eq_idx[i];
+            } else if (lo == lo_thresh) {
+                atomicAdd(&s_exact_cnt, 1u);
+            }
+        }
+        __syncthreads();
+
+        const int n_exact = static_cast<int>(s_exact_cnt);
+        if (n_exact <= rem_exact) {
+            for (int i = tid; i < n_eq; i += 256) {
+                if ((d_eq_key[i] & 0xfffffu) == lo_thresh) {
+                    const uint32_t dst = atomicAdd(&s_out_cnt, 1u);
+                    s_out[dst] = d_eq_idx[i];
+                }
+            }
+            __syncthreads();
+        } else {
+            // Deterministic tie-break: take the rem_exact items with the smallest pool index p.
+            if (tid == 0) {
+                s_prefix = 0u;
+                s_mask = 0u;
+                s_rem = rem_exact;
+            }
+            __syncthreads();
+
+            for (int pass = 0; pass < 3; ++pass) {
+                const int sh = 16 - pass * 8;
+                s_hist[tid] = 0u;
+                __syncthreads();
+
+                const uint32_t pref = s_prefix;
+                const uint32_t msk = s_mask;
+                for (int i = tid; i < n_eq; i += 256) {
+                    if ((d_eq_key[i] & 0xfffffu) == lo_thresh) {
+                        const uint32_t p = static_cast<uint32_t>(d_eq_idx[i]);
+                        if ((p & msk) == pref) {
+                            atomicAdd(&s_hist[(p >> sh) & 0xffu], 1u);
+                        }
+                    }
+                }
+                __syncthreads();
+
+                if (tid == 0) {
+                    int rem = s_rem;
+                    for (int b = 0; b < 256; ++b) {
+                        const int cnt = static_cast<int>(s_hist[b]);
+                        if (cnt < rem) {
+                            rem -= cnt;
+                        } else {
+                            s_prefix = pref | (static_cast<uint32_t>(b) << sh);
+                            s_mask = msk | (0xffu << sh);
+                            s_rem = rem;
+                            break;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+
+            const int p_thresh = static_cast<int>(s_prefix);
+            for (int i = tid; i < n_eq; i += 256) {
+                if ((d_eq_key[i] & 0xfffffu) == lo_thresh && d_eq_idx[i] <= p_thresh) {
+                    const uint32_t dst = atomicAdd(&s_out_cnt, 1u);
+                    s_out[dst] = d_eq_idx[i];
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // In-block bitonic sort of s_out[0 .. top_pools - 1] in strictly ascending pool index order.
+    int n_pow2 = 1;
+    while (n_pow2 < top_pools) n_pow2 <<= 1;
+    for (int i = top_pools + tid; i < n_pow2; i += 256) s_out[i] = 0x7fffffff;
+    __syncthreads();
+
+    for (int k = 2; k <= n_pow2; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < n_pow2; i += 256) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const int a = s_out[i];
+                    const int b = s_out[ixj];
+                    const bool asc = ((i & k) == 0);
+                    if ((asc && a > b) || (!asc && a < b)) {
+                        s_out[i] = b;
+                        s_out[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int sel_base = top_pools * pool_size;
+    for (int idx = tid; idx < sel_base; idx += 256) {
+        const int out_pool = idx / pool_size;
+        const int off = idx - out_pool * pool_size;
+        selected_pos[idx] = s_out[out_pool] * pool_size + off;
+    }
+    const int tail_start = pools * pool_size;
+    const int tail_len = length - tail_start;
+    for (int j = tid; j < tail_len; j += 256) {
+        selected_pos[sel_base + j] = tail_start + j;
+    }
+    if (tid == 0) {
+        *d_visible = sel_base + tail_len;
+        *d_use_selected = 1;
     }
 }
 
@@ -4564,6 +4955,241 @@ __global__ void attn_mma_values_kernel(const __half* __restrict__ probs, const v
     }
 }
 
+// Fused Split-KV FlashDecoding for GQA (head_dim == 256, per_kv <= 8, M >= 1).
+// Grid: (kv_heads, M, n_splits), Block: 256 threads (8 warps = up to 8 query heads sharing K/V).
+// All 8 warps cooperatively stage 8 keys and 8 values via 100%-coalesced vectorized loads
+// (uint32_t for Q8_0 KV, uint2 for FP16 KV) into zero-bank-conflict float4 shared memory,
+// then each active head warp runs tiled online softmax in registers.
+constexpr int kAttnSplitKVMax = 48;
+
+template <bool KVQ8>
+__global__ void attn_splitkv_decode_kernel(const float* __restrict__ qg,
+                                           const void* __restrict__ k_cache_v,
+                                           const void* __restrict__ v_cache_v,
+                                           const __half* __restrict__ k_scales,
+                                           const __half* __restrict__ v_scales,
+                                           const int* __restrict__ selected,
+                                           const int* __restrict__ visible,
+                                           const int* __restrict__ use_selected,
+                                           float* __restrict__ part_m,
+                                           float* __restrict__ part_l,
+                                           float* __restrict__ part_o,
+                                           int heads, int kv_heads, int selected_stride, int n_splits) {
+    const int kv_head = blockIdx.x;
+    const int m = blockIdx.y;
+    const int split_idx = blockIdx.z;
+    const int count = visible[m];
+    const int per_kv = heads / kv_heads;
+
+    const int j_start = (count * split_idx) / n_splits;
+    const int j_end = (count * (split_idx + 1)) / n_splits;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (j_start >= j_end) {
+        if (warp < per_kv && lane == 0) {
+            const size_t slot = (size_t(m) * heads + kv_head * per_kv + warp) * n_splits + split_idx;
+            part_m[slot] = -INFINITY;
+            part_l[slot] = 0.0f;
+        }
+        return;
+    }
+
+    const int* sel = use_selected[m] ? (selected + size_t(m) * selected_stride) : nullptr;
+    const size_t kv_stride = size_t(kv_heads) * 256;
+    const size_t kv_head_off = size_t(kv_head) * 256;
+    const size_t sc_stride = size_t(kv_heads) * 8;
+    const size_t sc_head_off = size_t(kv_head) * 8;
+    const float scale = rsqrtf(256.0f);
+
+    float4 q0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 q1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (warp < per_kv) {
+        const float* q_ptr = qg + (size_t(m) * heads + kv_head * per_kv + warp) * 512;
+        q0 = reinterpret_cast<const float4*>(q_ptr)[lane];
+        q1 = reinterpret_cast<const float4*>(q_ptr)[32 + lane];
+        q0.x *= scale; q0.y *= scale; q0.z *= scale; q0.w *= scale;
+        q1.x *= scale; q1.y *= scale; q1.z *= scale; q1.w *= scale;
+    }
+
+    float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+
+    __shared__ float4 s_k[8][64];
+    __shared__ float4 s_v[8][64];
+
+    const int g0 = lane >> 3;
+    const int g1 = 4 + g0;
+
+    for (int j0 = j_start; j0 < j_end; j0 += 8) {
+        const int jw = j0 + warp;
+        if (jw < j_end) {
+            const size_t pos = size_t(sel ? sel[jw] : jw);
+            const size_t kv_off = pos * kv_stride + kv_head_off;
+            if constexpr (KVQ8) {
+                const int8_t* kp = static_cast<const int8_t*>(k_cache_v) + kv_off;
+                const int8_t* vp = static_cast<const int8_t*>(v_cache_v) + kv_off;
+                const size_t sc_off = pos * sc_stride + sc_head_off;
+                const uint32_t kr0 = reinterpret_cast<const uint32_t*>(kp)[lane];
+                const uint32_t kr1 = reinterpret_cast<const uint32_t*>(kp + 128)[lane];
+                const uint32_t vr0 = reinterpret_cast<const uint32_t*>(vp)[lane];
+                const uint32_t vr1 = reinterpret_cast<const uint32_t*>(vp + 128)[lane];
+                const float ks0 = __half2float(k_scales[sc_off + g0]);
+                const float ks1 = __half2float(k_scales[sc_off + g1]);
+                const float vs0 = __half2float(v_scales[sc_off + g0]);
+                const float vs1 = __half2float(v_scales[sc_off + g1]);
+                s_k[warp][lane] = make_float4(
+                    float(static_cast<int8_t>(kr0)) * ks0,
+                    float(static_cast<int8_t>(kr0 >> 8)) * ks0,
+                    float(static_cast<int8_t>(kr0 >> 16)) * ks0,
+                    float(static_cast<int8_t>(kr0 >> 24)) * ks0);
+                s_k[warp][32 + lane] = make_float4(
+                    float(static_cast<int8_t>(kr1)) * ks1,
+                    float(static_cast<int8_t>(kr1 >> 8)) * ks1,
+                    float(static_cast<int8_t>(kr1 >> 16)) * ks1,
+                    float(static_cast<int8_t>(kr1 >> 24)) * ks1);
+                s_v[warp][lane] = make_float4(
+                    float(static_cast<int8_t>(vr0)) * vs0,
+                    float(static_cast<int8_t>(vr0 >> 8)) * vs0,
+                    float(static_cast<int8_t>(vr0 >> 16)) * vs0,
+                    float(static_cast<int8_t>(vr0 >> 24)) * vs0);
+                s_v[warp][32 + lane] = make_float4(
+                    float(static_cast<int8_t>(vr1)) * vs1,
+                    float(static_cast<int8_t>(vr1 >> 8)) * vs1,
+                    float(static_cast<int8_t>(vr1 >> 16)) * vs1,
+                    float(static_cast<int8_t>(vr1 >> 24)) * vs1);
+            } else {
+                const __half* kp = static_cast<const __half*>(k_cache_v) + kv_off;
+                const __half* vp = static_cast<const __half*>(v_cache_v) + kv_off;
+                const uint2 kr0 = reinterpret_cast<const uint2*>(kp)[lane];
+                const uint2 kr1 = reinterpret_cast<const uint2*>(kp + 128)[lane];
+                const uint2 vr0 = reinterpret_cast<const uint2*>(vp)[lane];
+                const uint2 vr1 = reinterpret_cast<const uint2*>(vp + 128)[lane];
+                const float2 kf0a = __half22float2(*reinterpret_cast<const __half2*>(&kr0.x));
+                const float2 kf0b = __half22float2(*reinterpret_cast<const __half2*>(&kr0.y));
+                const float2 kf1a = __half22float2(*reinterpret_cast<const __half2*>(&kr1.x));
+                const float2 kf1b = __half22float2(*reinterpret_cast<const __half2*>(&kr1.y));
+                const float2 vf0a = __half22float2(*reinterpret_cast<const __half2*>(&vr0.x));
+                const float2 vf0b = __half22float2(*reinterpret_cast<const __half2*>(&vr0.y));
+                const float2 vf1a = __half22float2(*reinterpret_cast<const __half2*>(&vr1.x));
+                const float2 vf1b = __half22float2(*reinterpret_cast<const __half2*>(&vr1.y));
+                s_k[warp][lane] = make_float4(kf0a.x, kf0a.y, kf0b.x, kf0b.y);
+                s_k[warp][32 + lane] = make_float4(kf1a.x, kf1a.y, kf1b.x, kf1b.y);
+                s_v[warp][lane] = make_float4(vf0a.x, vf0a.y, vf0b.x, vf0b.y);
+                s_v[warp][32 + lane] = make_float4(vf1a.x, vf1a.y, vf1b.x, vf1b.y);
+            }
+        }
+        __syncthreads();
+
+        if (warp < per_kv) {
+            const int tile_n = min(8, j_end - j0);
+            float scores[8];
+            float rmax = m_val;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k < tile_n) {
+                    const float4 kv0 = s_k[k][lane];
+                    const float4 kv1 = s_k[k][32 + lane];
+                    float d = fmaf(q0.x, kv0.x, fmaf(q0.y, kv0.y, fmaf(q0.z, kv0.z, q0.w * kv0.w)));
+                    d = fmaf(q1.x, kv1.x, fmaf(q1.y, kv1.y, fmaf(q1.z, kv1.z, fmaf(q1.w, kv1.w, d))));
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffff, d, off);
+                    scores[k] = d;
+                    rmax = fmaxf(rmax, d);
+                }
+            }
+            const float alpha = (l_val > 0.0f) ? expf(m_val - rmax) : 0.0f;
+            acc0.x *= alpha; acc0.y *= alpha; acc0.z *= alpha; acc0.w *= alpha;
+            acc1.x *= alpha; acc1.y *= alpha; acc1.z *= alpha; acc1.w *= alpha;
+            l_val *= alpha;
+            m_val = rmax;
+
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k < tile_n) {
+                    const float p = expf(scores[k] - m_val);
+                    l_val += p;
+                    const float4 vv0 = s_v[k][lane];
+                    const float4 vv1 = s_v[k][32 + lane];
+                    acc0.x = fmaf(p, vv0.x, acc0.x);
+                    acc0.y = fmaf(p, vv0.y, acc0.y);
+                    acc0.z = fmaf(p, vv0.z, acc0.z);
+                    acc0.w = fmaf(p, vv0.w, acc0.w);
+                    acc1.x = fmaf(p, vv1.x, acc1.x);
+                    acc1.y = fmaf(p, vv1.y, acc1.y);
+                    acc1.z = fmaf(p, vv1.z, acc1.z);
+                    acc1.w = fmaf(p, vv1.w, acc1.w);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp < per_kv) {
+        const size_t slot = (size_t(m) * heads + kv_head * per_kv + warp) * n_splits + split_idx;
+        if (lane == 0) {
+            part_m[slot] = m_val;
+            part_l[slot] = l_val;
+        }
+        reinterpret_cast<float4*>(part_o + slot * 256)[lane] = acc0;
+        reinterpret_cast<float4*>(part_o + slot * 256)[32 + lane] = acc1;
+    }
+}
+
+__global__ void attn_splitkv_reduce_kernel(const float* __restrict__ part_m,
+                                           const float* __restrict__ part_l,
+                                           const float* __restrict__ part_o,
+                                           const float* __restrict__ qg,
+                                           float* __restrict__ out,
+                                           int heads, int n_splits) {
+    const int head = blockIdx.x;
+    const int m = blockIdx.y;
+    const int d = threadIdx.x;
+    const size_t base = (size_t(m) * heads + head) * n_splits;
+
+    __shared__ float s_m[kAttnSplitKVMax];
+    __shared__ float s_l[kAttnSplitKVMax];
+    __shared__ float s_w[kAttnSplitKVMax];
+
+    if (d < n_splits) {
+        s_m[d] = part_m[base + d];
+        s_l[d] = part_l[base + d];
+    }
+    __syncthreads();
+
+    if (d == 0) {
+        float gm = -INFINITY;
+        for (int s = 0; s < n_splits; ++s) {
+            if (s_l[s] > 0.0f) gm = fmaxf(gm, s_m[s]);
+        }
+        float den = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {
+            if (s_l[s] > 0.0f) {
+                const float f = expf(s_m[s] - gm);
+                s_w[s] = f;
+                den = fmaf(s_l[s], f, den);
+            } else {
+                s_w[s] = 0.0f;
+            }
+        }
+        const float inv = (den > 0.0f) ? (1.0f / den) : 0.0f;
+        for (int s = 0; s < n_splits; ++s) s_w[s] *= inv;
+    }
+    __syncthreads();
+
+    float acc = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float w = s_w[s];
+        if (w != 0.0f) acc = fmaf(w, part_o[(base + s) * 256 + d], acc);
+    }
+    const float gate = qg[(size_t(m) * heads + head) * 512 + 256 + d];
+    out[(size_t(m) * heads + head) * 256 + d] = acc * d_sigmoid(gate);
+}
+
 // Fused online-softmax Flash-QSA Tensor-Core attention for prefill chunks (head_dim <= 256, per_kv <= 8).
 // Uses BK=32 keys/step (23 KB smem -> 4 blocks/SM high occupancy to hide L2 latency), caches s_pos[32] once
 // per tile, coalesces K/V loads with uint4, and orders grid as (M, kv_heads) for L2 residency.
@@ -5345,6 +5971,9 @@ struct GpuModel::Impl {
     GpuBuf d_chunk_pool_scores, d_chunk_selected, d_chunk_visible, d_chunk_use_selected;
     GpuBuf d_attn_scores, d_attn_probs, d_qg_half;
     GpuBuf d_step_scores, d_step_probs, d_step_qg_half;
+    GpuBuf d_qsa_hist, d_qsa_pivot, d_qsa_gt_idx, d_qsa_eq_idx, d_qsa_eq_key;
+    GpuBuf d_step_part_m, d_step_part_l, d_step_part_o;
+    GpuBuf d_chunk_part_m, d_chunk_part_l, d_chunk_part_o;
     GpuBuf d_shexp_g, d_shexp_u, d_shexp_logit, d_shexp_out;
 
     GpuBuf d_logits;
@@ -5730,12 +6359,26 @@ struct GpuModel::Impl {
         }
 
         int step_cap = 0;
+        int max_qsa_pools = 1;
+        int max_qsa_top_pools = 1;
         for (const GpuLayer& L : layers) {
-            if (L.pool_size > 0) step_cap = std::max(step_cap, ((L.top_pools + 1) * L.pool_size + 15) & ~15);
+            if (L.pool_size > 0) {
+                step_cap = std::max(step_cap, ((L.top_pools + 1) * L.pool_size + 15) & ~15);
+                max_qsa_pools = std::max(max_qsa_pools, (max_ctx + L.pool_size - 1) / L.pool_size);
+                max_qsa_top_pools = std::max(max_qsa_top_pools, L.top_pools);
+            }
         }
         d_step_scores.alloc(size_t(attn_heads) * step_cap * sizeof(float));
         d_step_probs.alloc(size_t(attn_heads) * step_cap * sizeof(__half));
         d_step_qg_half.alloc(size_t(attn_heads) * 2 * attn_head_dim * sizeof(__half));
+        d_qsa_hist.alloc(4096 * sizeof(uint32_t));
+        d_qsa_pivot.alloc(4 * sizeof(uint32_t));
+        d_qsa_gt_idx.alloc(size_t(max_qsa_top_pools) * sizeof(int));
+        d_qsa_eq_idx.alloc(size_t(max_qsa_pools) * sizeof(int));
+        d_qsa_eq_key.alloc(size_t(max_qsa_pools) * sizeof(uint32_t));
+        d_step_part_m.alloc(size_t(attn_heads) * kAttnSplitKVMax * sizeof(float));
+        d_step_part_l.alloc(size_t(attn_heads) * kAttnSplitKVMax * sizeof(float));
+        d_step_part_o.alloc(size_t(attn_heads) * kAttnSplitKVMax * attn_head_dim * sizeof(float));
 
         d_pos.alloc(sizeof(int));
         d_visible.alloc(sizeof(int));
@@ -5892,6 +6535,7 @@ struct GpuModel::Impl {
         if (has_mtp) d_mtp_h.zero(stream);
         pos = 0;
         d_pos.zero(stream);
+        d_qsa_hist.zero(stream);
         d_pos_dirty = false;
         if (has_any_ple) {
             ple_init_prev_kernel<<<1, 32, 0, stream>>>(d_ple_prev.as<int64_t>(), std::max(1, ple_dilation - 1), ple_eos);
@@ -6318,6 +6962,10 @@ struct GpuModel::Impl {
                attn_heads <= 8 * attn_kv_heads && attn_head_dim % 16 == 0;
     }
 
+    bool attention_splitkv_fits() const {
+        return attn_head_dim == 256 && attn_heads % attn_kv_heads == 0 && attn_heads <= 8 * attn_kv_heads;
+    }
+
     // FP16 tensor-core attention for a prefill chunk. The keys, values, queries and index keys
     // of the chunk are already computed. Returns false when the layer needs the FP32 kernels.
     bool run_attention_mma(GpuLayer& L, int M, int start_pos_host) {
@@ -6328,14 +6976,17 @@ struct GpuModel::Impl {
         const size_t rows = size_t(M) * attn_heads;
         const bool use_flash = (M > kSmallBatch) && (attn_head_dim <= 256) && (attn_head_dim % 16 == 0) &&
                                !env_flag("TINTERO_QWEN4_NO_FLASH_ATTN");
+        const bool use_splitkv = !use_flash && attention_splitkv_fits();
         d_chunk_selected.alloc(size_t(M) * selected_stride * sizeof(int));
         d_chunk_visible.alloc(size_t(M) * sizeof(int));
         d_chunk_use_selected.alloc(size_t(M) * sizeof(int));
-        if (!use_flash) {
+        if (!use_flash && !use_splitkv) {
             d_attn_scores.alloc(rows * cap * sizeof(float));
             d_attn_probs.alloc(rows * cap * sizeof(__half));
         }
-        d_qg_half.alloc(rows * 2 * attn_head_dim * sizeof(__half));
+        if (!use_splitkv) {
+            d_qg_half.alloc(rows * 2 * attn_head_dim * sizeof(__half));
+        }
 
         qsa_pool_update_chunk_kernel<<<1, 32, 0, stream>>>(
             d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
@@ -6369,7 +7020,7 @@ struct GpuModel::Impl {
                         mb, L.index_heads, pools, score_stride);
                 }
             } else {
-                qsa_score_pools_chunk_kernel<<<dim3(std::clamp(pools / 64, 1, 32), M), dim3(32, 4), 0, stream>>>(
+                qsa_score_pools_chunk_kernel<<<dim3(std::clamp(pools / 64, 1, 48), M), dim3(32, 4), 0, stream>>>(
                     d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), d_chunk_pool_scores.as<float>(),
                     d_pos.as<int>(), L.pool_size, L.top_pools, L.index_heads, L.index_dim, score_stride);
             }
@@ -6378,6 +7029,29 @@ struct GpuModel::Impl {
             d_chunk_pool_scores.as<float>(), d_pos.as<int>(), 0, L.pool_size, L.top_pools,
             d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
             score_stride, selected_stride);
+
+        if (use_splitkv) {
+            const int n_splits = std::clamp(96 / (M * attn_kv_heads), 1, kAttnSplitKVMax);
+            const size_t slots = rows * size_t(n_splits);
+            d_chunk_part_m.alloc(slots * sizeof(float));
+            d_chunk_part_l.alloc(slots * sizeof(float));
+            d_chunk_part_o.alloc(slots * attn_head_dim * sizeof(float));
+            auto launch_split = [&](auto kv_q8_tag) {
+                constexpr bool Q8 = decltype(kv_q8_tag)::value;
+                attn_splitkv_decode_kernel<Q8><<<dim3(attn_kv_heads, M, n_splits), 256, 0, stream>>>(
+                    d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
+                    L.d_k_scales.as<__half>(), L.d_v_scales.as<__half>(),
+                    d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
+                    d_chunk_part_m.as<float>(), d_chunk_part_l.as<float>(), d_chunk_part_o.as<float>(),
+                    attn_heads, attn_kv_heads, selected_stride, n_splits);
+                attn_splitkv_reduce_kernel<<<dim3(attn_heads, M), 256, 0, stream>>>(
+                    d_chunk_part_m.as<float>(), d_chunk_part_l.as<float>(), d_chunk_part_o.as<float>(),
+                    d_qg.as<float>(), d_attn_in.as<float>(), attn_heads, n_splits);
+            };
+            if (kv_q8) launch_split(std::true_type{});
+            else launch_split(std::false_type{});
+            return true;
+        }
 
         const size_t qg_count = rows * 2 * attn_head_dim;
         launch_float_to_half(d_qg.as<float>(), d_qg_half.as<__half>(), qg_count, stream);
@@ -6472,14 +7146,53 @@ struct GpuModel::Impl {
                 qsa_q_norm_rope_kernel<<<L.index_heads, 32, 0, stream>>>(
                     d_idx_q.as<float>(), L.d_idx_q_norm, d_rope_freq.as<float>(),
                     L.index_heads, L.index_dim, rope_pairs, image_positions(), d_pos.as<int>(), 0, L.pool_size, L.top_pools, eps);
-                qsa_score_pools_kernel<<<256, dim3(32, 4), 0, stream>>>(
-                    d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), d_pool_scores.as<float>(),
-                    d_pos.as<int>(), 0, L.pool_size, L.top_pools, L.index_heads, L.index_dim);
+                if (L.top_pools <= 2048) {
+                    qsa_score_pools_kernel<<<96, dim3(32, 8), 0, stream>>>(
+                        d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), d_pool_scores.as<float>(),
+                        d_pos.as<int>(), 0, L.pool_size, L.top_pools, L.index_heads, L.index_dim,
+                        d_qsa_hist.as<uint32_t>());
+                    qsa_topk_find_pivot_kernel<<<1, 256, 0, stream>>>(
+                        d_qsa_hist.as<uint32_t>(), d_qsa_pivot.as<uint32_t>(),
+                        d_pos.as<int>(), 0, L.pool_size, L.top_pools,
+                        d_visible.as<int>(), d_use_selected.as<int>());
+                    qsa_topk_filter_kernel<<<48, 256, 0, stream>>>(
+                        d_pool_scores.as<float>(), d_qsa_pivot.as<uint32_t>(),
+                        d_qsa_gt_idx.as<int>(), d_qsa_eq_idx.as<int>(), d_qsa_eq_key.as<uint32_t>(),
+                        d_pos.as<int>(), 0, L.pool_size, L.top_pools);
+                    qsa_topk_finalize_kernel<<<1, 256, 0, stream>>>(
+                        d_qsa_pivot.as<uint32_t>(), d_qsa_gt_idx.as<int>(), d_qsa_eq_idx.as<int>(), d_qsa_eq_key.as<uint32_t>(),
+                        d_pos.as<int>(), 0, L.pool_size, L.top_pools,
+                        d_selected_pos.as<int>(), d_visible.as<int>(), d_use_selected.as<int>());
+                } else {
+                    qsa_score_pools_kernel<<<96, dim3(32, 8), 0, stream>>>(
+                        d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), d_pool_scores.as<float>(),
+                        d_pos.as<int>(), 0, L.pool_size, L.top_pools, L.index_heads, L.index_dim);
+                    qsa_topk_select_kernel<<<1, 256, 0, stream>>>(
+                        d_pool_scores.as<float>(), d_pos.as<int>(), 0, L.pool_size, L.top_pools,
+                        d_selected_pos.as<int>(), d_visible.as<int>(), d_use_selected.as<int>());
+                }
+            } else {
+                qsa_topk_select_kernel<<<1, 256, 0, stream>>>(
+                    d_pool_scores.as<float>(), d_pos.as<int>(), 0, L.pool_size, L.top_pools,
+                    d_selected_pos.as<int>(), d_visible.as<int>(), d_use_selected.as<int>());
             }
-            qsa_topk_select_kernel<<<1, 256, 0, stream>>>(
-                d_pool_scores.as<float>(), d_pos.as<int>(), 0, L.pool_size, L.top_pools,
-                d_selected_pos.as<int>(), d_visible.as<int>(), d_use_selected.as<int>());
-            if (attention_mma_fits(L)) {
+            if (attention_splitkv_fits()) {
+                const int n_splits = kAttnSplitKVMax;
+                auto launch_step_split = [&](auto kv_q8_tag) {
+                    constexpr bool Q8 = decltype(kv_q8_tag)::value;
+                    attn_splitkv_decode_kernel<Q8><<<dim3(attn_kv_heads, 1, n_splits), 256, 0, stream>>>(
+                        d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
+                        L.d_k_scales.as<__half>(), L.d_v_scales.as<__half>(),
+                        d_selected_pos.as<int>(), d_visible.as<int>(), d_use_selected.as<int>(),
+                        d_step_part_m.as<float>(), d_step_part_l.as<float>(), d_step_part_o.as<float>(),
+                        attn_heads, attn_kv_heads, 0, n_splits);
+                    attn_splitkv_reduce_kernel<<<dim3(attn_heads, 1), 256, 0, stream>>>(
+                        d_step_part_m.as<float>(), d_step_part_l.as<float>(), d_step_part_o.as<float>(),
+                        d_qg.as<float>(), d_attn_in.as<float>(), attn_heads, n_splits);
+                };
+                if (kv_q8) launch_step_split(std::true_type{});
+                else launch_step_split(std::false_type{});
+            } else if (attention_mma_fits(L)) {
                 // Buffers of its own, allocated at start: the decode graph keeps their addresses.
                 const int selected_stride = (L.top_pools + 1) * L.pool_size;
                 const int cap = (selected_stride + 15) & ~15;
