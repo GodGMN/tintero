@@ -1,5 +1,6 @@
 #include "weights.hpp"
 #include "../ik2/gguf_reader.hpp"
+#include "../ik2/ik2_iq_tables.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -18,6 +19,28 @@
 
 namespace qwen4 {
 namespace {
+
+__device__ const uint32_t d_q4_iq3xxs_grid[256] = {IK2_IQ3XXS_GRID};
+[[maybe_unused]] static const uint32_t h_q4_iq3xxs_grid[256] = {IK2_IQ3XXS_GRID};
+
+__host__ __device__ __forceinline__ uint32_t q4_iq3xxs_grid_at(int idx) {
+#if defined(__CUDA_ARCH__)
+    return __ldg(d_q4_iq3xxs_grid + idx);
+#else
+    return h_q4_iq3xxs_grid[idx];
+#endif
+}
+
+__host__ __device__ __forceinline__ uint32_t q4_iq_signs8(uint32_t s7) {
+#if defined(__CUDA_ARCH__)
+    return s7 | (static_cast<uint32_t>(__popc(s7) & 1) << 7);
+#else
+    uint32_t p = s7 ^ (s7 >> 4);
+    p ^= p >> 2;
+    p ^= p >> 1;
+    return s7 | ((p & 1u) << 7);
+#endif
+}
 
 __host__ __device__ float half_at(const uint8_t* p) {
     return __half2float(__ushort_as_half(static_cast<uint16_t>(p[0] | p[1] << 8)));
@@ -55,6 +78,61 @@ __host__ __device__ float unpack(const uint8_t* row, int i) {
         const int j = i % 32;
         const int idx = (j < 16) ? (block[2 + j] & 15) : (block[2 + (j - 16)] >> 4);
         return half_at(block) * static_cast<float>(kvalues_iq4nl[idx]);
+    } else if constexpr (type == QUANT_IQ4_XS) {
+        static constexpr int8_t kvalues_iq4nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10,
+               1,   13,  25,  38,  53,  69,  89, 113
+        };
+        const auto* block = row + size_t(i / 256) * 136;
+        const int loc = i % 256;
+        const int ib = loc / 32;
+        const int j = loc % 32;
+        const float d = half_at(block);
+        const uint32_t sh = uint32_t(block[2]) | (uint32_t(block[3]) << 8);
+        const int ls = ((block[4 + ib / 2] >> (4 * (ib % 2))) & 15) | (int((sh >> (2 * ib)) & 3u) << 4);
+        const uint8_t q = block[8 + 16 * ib + (j & 15)];
+        return d * static_cast<float>(ls - 32) * static_cast<float>(kvalues_iq4nl[j < 16 ? (q & 15) : (q >> 4)]);
+    } else if constexpr (type == QUANT_IQ3_XXS) {
+        const auto* block = row + size_t(i / 256) * 98;
+        const int loc = i % 256;
+        const int ib32 = loc / 32;
+        const int l = (loc % 32) / 8;
+        const int j = loc % 8;
+        const float d = half_at(block);
+        const auto* q = block + 2 + 64 + 4 * ib32;
+        const uint32_t aux = uint32_t(q[0]) | (uint32_t(q[1]) << 8) | (uint32_t(q[2]) << 16) | (uint32_t(q[3]) << 24);
+        const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        const uint32_t signs = q4_iq_signs8((aux >> (7 * l)) & 127u);
+        const uint32_t g = q4_iq3xxs_grid_at(block[2 + 8 * ib32 + 2 * l + (j >> 2)]);
+        const float w = static_cast<float>((g >> (8 * (j & 3))) & 0xFFu);
+        return db * w * (((signs >> j) & 1u) ? -1.0f : 1.0f);
+    } else if constexpr (type == QUANT_Q2_K) {
+        const auto* block = row + size_t(i / 256) * 84;
+        const int loc = i % 256;
+        const int n = loc / 128;
+        const int sub = (loc % 128) / 32;
+        const int l = loc % 32;
+        const int is = 8 * n + 2 * sub + (l / 16);
+        const uint8_t sc = block[is];
+        const int q = (block[16 + 32 * n + l] >> (2 * sub)) & 3;
+        return half_at(block + 80) * static_cast<float>(sc & 15) * static_cast<float>(q) -
+               half_at(block + 82) * static_cast<float>(sc >> 4);
+    } else if constexpr (type == QUANT_Q3_K) {
+        const auto* block = row + size_t(i / 256) * 110;
+        const int loc = i % 256;
+        const int n = loc / 128;
+        const int sub = (loc % 128) / 32;
+        const int l = loc % 32;
+        const int is = loc / 16;
+        const uint8_t* scales = block + 96;
+        int sc;
+        if (is < 4) sc = (scales[is] & 15) | ((scales[8 + is] & 3) << 4);
+        else if (is < 8) sc = (scales[is] & 15) | (((scales[8 + is - 4] >> 2) & 3) << 4);
+        else if (is < 12) sc = (scales[is - 8] >> 4) | (((scales[8 + is - 8] >> 4) & 3) << 4);
+        else sc = (scales[is - 8] >> 4) | (((scales[8 + is - 12] >> 6) & 3) << 4);
+        const int q2 = (block[32 + 32 * n + l] >> (2 * sub)) & 3;
+        const int hbit = (block[l] >> (loc / 32)) & 1;
+        return half_at(block + 108) * static_cast<float>(sc - 32) * static_cast<float>(q2 - (hbit ? 0 : 4));
     } else if constexpr (type == QUANT_Q4_K || type == QUANT_Q5_K) {
         constexpr int block_bytes = type == QUANT_Q4_K ? 144 : 176;
         constexpr int quant_offset = type == QUANT_Q4_K ? 16 : 48;
@@ -111,10 +189,14 @@ template <typename F> void dispatch(uint32_t type, F&& f) {
         case QUANT_BF16: return f(Format<QUANT_BF16>{});
         case QUANT_Q5_0: return f(Format<QUANT_Q5_0>{});
         case QUANT_Q8_0: return f(Format<QUANT_Q8_0>{});
+        case QUANT_Q2_K: return f(Format<QUANT_Q2_K>{});
+        case QUANT_Q3_K: return f(Format<QUANT_Q3_K>{});
         case QUANT_Q4_K: return f(Format<QUANT_Q4_K>{});
         case QUANT_Q5_K: return f(Format<QUANT_Q5_K>{});
         case QUANT_Q6_K: return f(Format<QUANT_Q6_K>{});
+        case QUANT_IQ3_XXS: return f(Format<QUANT_IQ3_XXS>{});
         case QUANT_IQ4_NL: return f(Format<QUANT_IQ4_NL>{});
+        case QUANT_IQ4_XS: return f(Format<QUANT_IQ4_XS>{});
         default: throw std::runtime_error("Qwen4: unsupported GGUF weight type " + std::to_string(type));
     }
 }
