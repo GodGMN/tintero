@@ -12,12 +12,12 @@ cmake --build build --target tintero -j
   --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
-The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. The experimental preset serves one text request at a time, with greedy generation, reasoning off and an 8,192-token context budget including the reply. Try a short request.
+The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. Both native presets serve one text request at a time with an 8,192-token context budget including the reply. They default to high reasoning and the [Qwen thinking-mode sampling settings](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices): temperature 1.0, top-p 0.95, top-k 20, min-p 0, presence penalty 0 and repetition penalty 1. Set `"temperature": 0` in a request for greedy decoding.
 
 ```sh
 curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 3 + 5?"}],"temperature":0,"max_tokens":12}'
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 3 + 5?"}],"max_tokens":1024}'
 ```
 
 To compare a coding continuation against the reference token IDs, stop the server and run the native CLI check.

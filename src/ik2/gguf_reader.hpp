@@ -245,7 +245,9 @@ struct MetaValue {
     MetaType elem = MetaType::U32; // arrays
     uint64_t count = 0;
     std::vector<MetaValue> items;
-    bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
+    bool is_num() const {
+        return type != MetaType::BOOL && type != MetaType::STRING && type != MetaType::ARRAY;
+    }
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
 

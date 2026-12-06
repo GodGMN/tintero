@@ -1681,6 +1681,32 @@ class SharedSettings(unittest.TestCase):
         self.assertEqual(self.svc.with_shared({"reasoning_effort": "high"}, "openai")["reasoning_effort"], "high")
         self.assertEqual(self.svc.with_shared({}, "anthropic")["output_config"], {"effort": "low"})
 
+    def test_published_presets_apply_model_defaults_and_allow_request_overrides(self):
+        from serve.server import checked_config_effort, sampling_defaults_from_config
+
+        profiles = {
+            "inkling2-mini": (ChatTemplate(ROOT / "tools/ik2/chat_template.jinja"),
+                              {"temperature": 1.0, "top_p": 1.0},
+                              "Thinking effort level: 0.9", "Thinking effort level: 0.2"),
+            "qwen4": (ChatTemplate(source="effort={{ reasoning_effort }}", tokenizer_pre="qwen4"),
+                      {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+                       "presence_penalty": 0.0, "repetition_penalty": 1.0}, "effort=high", "effort=low"),
+        }
+        for family, (template, expected, high, low) in profiles.items():
+            presets = sorted((ROOT / "docs" / family).glob("*.json"))
+            self.assertTrue(presets, family)
+            for preset in presets:
+                with self.subTest(preset=preset.name):
+                    cfg = checked_config_effort(json.loads(preset.read_text()), template, maya=True)
+                    with unittest.mock.patch.multiple(self.svc, template=template, default_effort=cfg["reasoning_effort"],
+                                                      sampling_defaults=sampling_defaults_from_config(cfg)):
+                        self.assertEqual(self.chat()[0], 200)
+                        self.assertIn(high, self.engine.tok.decode(self.engine.last_prompt))
+                        self.assertEqual({k: self.engine.last_sampling.get(k) for k in expected}, expected)
+                        self.assertEqual(self.chat(temperature=0, reasoning_effort="low")[0], 200)
+                        self.assertEqual(self.engine.last_sampling["temperature"], 0)
+                        self.assertIn(low, self.engine.tok.decode(self.engine.last_prompt))
+
     def test_top_k_and_min_p_off_win_over_the_run_config(self):
         """The page's Top-k / Min-p "off" (0, sent as such): the run config's or the shared ones applied while the page
         said off; and /health shows the config's min-p, so the page's slider starts at the model's own."""
