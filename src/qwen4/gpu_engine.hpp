@@ -15,6 +15,9 @@ public:
     GpuModel& operator=(const GpuModel&) = delete;
 
     void reset();
+    enum class PrefixPoint { PromptEnd, ChunkBoundary };
+    size_t save_prefix(PrefixPoint point);
+    int restore_prefix(PrefixPoint point);
     Vec step(int token, bool logits = true);
     Vec prefill_chunk(const int* tokens, int count, bool logits = true);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);

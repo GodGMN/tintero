@@ -49,6 +49,7 @@ On a card that cannot hold the routed experts (about 18 GB in Q4_K_M), they stay
 | `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per chunk, from 1 to 2048 (default 1024). With the expert cache, 2048 uploads each expert less often. |
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the expert cache. Setting it below the size of the experts also forces the cache on a card that could hold them. |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
+| `TINTERO_QWEN4_PREFIX=1` | Keep one completed prompt in the native server. A repeat reuses the whole prompt. An extension reuses complete prefill chunks and replays the last partial chunk with the same shape as cold prefill. Editing an earlier token starts a fresh prefill. The checkpoint lives in memory until replacement or restart. |
 | `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, and the cache hits and misses, when the process exits. |
 
 Measured with Q4_K_M and greedy decoding. The prompt rows use the first tokens of `serve/frontend.py`; the code benchmark is `tools/ik2_http_bench.py --suite code --max-tokens 192` against the HTTP server.

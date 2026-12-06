@@ -513,6 +513,49 @@ def test_serve_reset(engine: Path, model: Path, prompt1: list, prompt2: list, ex
     return ok
 
 
+def test_prefix(engine, model, draft, tmp):
+    """Compare cold and restored prefill logits, including an extension across a chunk boundary."""
+    tokens = [(i * 7 + 3) % 120 for i in range(40)]
+    prompts = [tokens[:19], tokens[:22], tokens, tokens, [11] + tokens[1:]]
+    def run(cache):
+        dump = tmp / "prefix.bin"
+        env = dict(os.environ, TINTERO_QWEN4_PREFIX=str(int(cache)), TINTERO_QWEN4_PREFILL_CHUNK="16",
+                   TINTERO_QWEN4_DUMP_LOGITS=str(dump))
+        cmd = [str(engine), "--model", str(model), "--max-context", "320", "--serve"]
+        if draft:
+            cmd += ["--draft", str(draft)]
+        rows = []
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
+            try:
+                if not any(line.startswith("READY ") for line in proc.stdout):
+                    raise RuntimeError("engine exited before READY")
+                for prompt in prompts:
+                    proc.stdin.write("GEN 8 temperature=1 top_k=20 top_p=.95 seed=1729 penalty_freq=.1 "
+                                     + ",".join(map(str, prompt)) + "\n")
+                    proc.stdin.flush()
+                    ids = []
+                    for line in proc.stdout:
+                        if line.startswith("T "):
+                            ids.append(int(line.split()[1]))
+                        elif line.startswith("ERR "):
+                            raise RuntimeError(line.strip())
+                        elif line.startswith("DONE "):
+                            rows.append((ids, dump.read_bytes(), int(line.split()[8])))
+                            break
+                    else:
+                        raise RuntimeError("engine exited during prefill")
+            finally:
+                if proc.poll() is None:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+        return rows
+    cold, warm = run(False), run(True)
+    ok = ([r[:2] for r in cold] == [r[:2] for r in warm]
+          and [r[2] for r in warm] == [0, 16, 16, 40, 0])
+    print(f"[{'PASS' if ok else 'FAIL'}] prefix logits, seeded ids and reuse (MTP={bool(draft)})")
+    return ok
+
+
 # Engine settings to compare with the FP32 host reference. Every setting must reproduce the
 # reference tokens. Only the FP32 kernels have a logit bound: the tensor-core kernels round
 # activations to FP16, which can flip a near-tie in expert routing.
@@ -571,6 +614,9 @@ def main():
         p2, e2 = expected["sparse attention in the prompt"]
         if not test_serve_reset(engine, split1, p1, p2, e1, e2):
             all_ok = False
+        for head in (None, draft):
+            if not test_prefix(engine, split1, head, tmp):
+                all_ok = False
         sys.exit(0 if all_ok else 1)
 
 

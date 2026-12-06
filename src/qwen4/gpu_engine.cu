@@ -3615,7 +3615,62 @@ struct GpuModel::Impl {
         if (stream) cudaStreamDestroy(stream);
     }
 
+    struct PrefixState {
+        GpuBuf data;
+        int position = 0;
+    };
+    PrefixState prompt_end, chunk_boundary;
+
+    // KV and completed index pools are append-only below pos. Everything else
+    // that can be overwritten by decode fits in a fixed-size snapshot.
+    template<class Visit>
+    void prefix_buffers(Visit visit) {
+        visit(d_ple_prev.ptr, d_ple_prev.bytes);
+        if (has_mtp) visit(d_mtp_h.ptr, size_t(streams) * width * sizeof(float));
+        for (auto& layer : layers) {
+            for (GpuBuf* buf : {&layer.d_conv_state, &layer.d_ssm_state,
+                                &layer.d_pool_sum, &layer.d_ple_hist}) {
+                visit(buf->ptr, buf->bytes);
+            }
+        }
+    }
+
+    void transfer_prefix(GpuBuf& buffer, bool save) {
+        size_t offset = 0;
+        prefix_buffers([&](void* live, size_t bytes) {
+            if (!bytes) return;
+            void* saved = buffer.as<uint8_t>() + offset;
+            check_cuda(cudaMemcpyAsync(save ? saved : live, save ? live : saved, bytes,
+                                       cudaMemcpyDeviceToDevice, stream), "copy prefix state");
+            offset += bytes;
+        });
+    }
+
+    size_t save_prefix(PrefixPoint point) {
+        auto& state = point == PrefixPoint::PromptEnd ? prompt_end : chunk_boundary;
+        size_t bytes = 0;
+        prefix_buffers([&](void*, size_t n) { bytes += n; });
+        state.data.alloc(bytes);
+        transfer_prefix(state.data, true);
+        check_cuda(cudaStreamSynchronize(stream), "save prefix");
+        state.position = pos;
+        return prompt_end.data.bytes + chunk_boundary.data.bytes;
+    }
+
+    int restore_prefix(PrefixPoint point) {
+        auto& state = point == PrefixPoint::PromptEnd ? prompt_end : chunk_boundary;
+        transfer_prefix(state.data, false);
+        pos = state.position;
+        d_pos_dirty = true;
+        mtp_backlog.clear();
+        verify_count = 0;
+        verifying = false;
+        combine_pending = false;
+        return pos;
+    }
+
     void reset() {
+        combine_pending = false;
         mtp_backlog.clear();
         verifying = false;
         if (has_mtp) d_mtp_h.zero(stream);
@@ -4527,6 +4582,8 @@ struct GpuModel::Impl {
 
 GpuModel::GpuModel(Weights& weights, int max_context) : impl_(std::make_unique<Impl>(weights, max_context)) {}
 GpuModel::~GpuModel() = default;
+size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
+int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
 void GpuModel::reset() { impl_->reset(); }
 Vec GpuModel::step(int token, bool logits) {
     if (logits && impl_->can_use_graph) return impl_->step_decode(token);

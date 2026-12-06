@@ -59,6 +59,9 @@ struct Session {
     std::vector<int> eos;
     std::mt19937_64 rng{std::random_device{}()};
 
+    std::vector<int> prefix;
+    Vec prefix_logits;
+
     void ready() {
         std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=1 ctx=%d\n"
                     "READY %d stop\n", context, context);
@@ -83,27 +86,63 @@ struct Session {
         for (int id : req.prompt) {
             if (id < 0 || id >= vocab) throw std::invalid_argument("prompt token outside Qwen4 vocabulary");
         }
-        reset_model();
+        const auto start = Clock::now();
+        const bool cache = stream && gpu_model && env_flag("TINTERO_QWEN4_PREFIX");
+        using Point = GpuModel::PrefixPoint;
+        const size_t chunk_sz = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
+        size_t reused = 0;
+        Vec logits;
+        if (cache && !prefix.empty() && req.prompt.size() >= prefix.size() &&
+            std::equal(prefix.begin(), prefix.end(), req.prompt.begin())) {
+            const bool repeat = req.prompt.size() == prefix.size();
+            if (repeat || prefix.size() % chunk_sz == 0) {
+                reused = gpu_model->restore_prefix(Point::PromptEnd);
+                if (repeat) logits = prefix_logits;
+            } else {
+                // A longer last chunk can select a different math kernel. Replay the
+                // old partial chunk with the same shape as a cold prefill.
+                if (prefix.size() >= chunk_sz) reused = gpu_model->restore_prefix(Point::ChunkBoundary);
+                else reset_model();
+                prefix.clear();  // Replaying the tail can overwrite this prompt's KV.
+            }
+        } else {
+            prefix.clear();
+            reset_model();
+        }
         if (req.seed >= 0) rng.seed(static_cast<uint64_t>(req.seed));
         PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
-        Vec logits;
-        const auto start = Clock::now();
+        size_t processed = reused;
         if (gpu_model) {
             const size_t total = req.prompt.size();
-            const size_t chunk_sz = static_cast<size_t>(gpu_model->prefill_chunk_size());
-            for (size_t off = 0; off < total && !stop; off += chunk_sz) {
+            const size_t boundary = total - total % chunk_sz;
+            for (size_t off = reused; off < total && !stop; off += chunk_sz) {
+                if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
                 const size_t n = std::min(chunk_sz, total - off);
                 const bool is_last = (off + n == total);
-                logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n), is_last && req.limit > 0);
+                logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n), is_last && (req.limit > 0 || cache));
+                processed += n;
                 if (stream) {
                     const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
-                    std::printf("PP %zu %zu %.3f %.1f 0\n", off + n, total, ms, 1000. * (off + n) / ms);
+                    std::printf("PP %zu %zu %.3f %.1f %zu\n", processed, total, ms, 1000. * (processed - reused) / ms, reused);
                     std::fflush(stdout);
                 }
             }
+            if (reused && reused == total && stream) {
+                std::printf("PP %zu %zu 0 0 %zu\n", total, total, reused);
+                std::fflush(stdout);
+            }
+            if (cache && !stop && processed == total && reused < total) {
+                // Invalidate before replacing either half of the checkpoint.
+                prefix.clear();
+                const auto bytes = gpu_model->save_prefix(Point::PromptEnd);
+                prefix_logits = logits;
+                prefix = req.prompt;
+                std::fprintf(stderr, "qwen4 prefix: %zu device bytes, %zu tokens\n", bytes, total);
+            }
         } else {
             for (size_t i = 0; i < req.prompt.size() && !stop; ++i) {
+                ++processed;
                 logits = cpu_model->step(req.prompt[i], i + 1 == req.prompt.size() && req.limit > 0);
                 if (stream && ((i + 1) % 16 == 0 || i + 1 == req.prompt.size())) {
                     const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
@@ -143,7 +182,7 @@ struct Session {
             return true;
         };
         const int limit = req.limit;
-        if (limit > 0 && logits.size() != static_cast<size_t>(vocab)) throw std::runtime_error("invalid Qwen4 output logits");
+        if (!stop && limit > 0 && logits.size() != static_cast<size_t>(vocab)) throw std::runtime_error("invalid Qwen4 output logits");
         int id = limit > 0 && !stop ? pick(logits.data()) : -1;
         while (id >= 0 && !stop) {
             if (!emit(id) || static_cast<int>(out.size()) >= limit) break;
@@ -178,8 +217,8 @@ struct Session {
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
         const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - prefilled).count();
         if (stream) {
-            std::printf("DONE %zu %zu %.3f %.3f %s %d %d 0\n", out.size(), req.prompt.size(), prompt_ms, decode_ms, reason,
-                        accepted, drafted);
+            std::printf("DONE %zu %zu %.3f %.3f %s %d %d %zu\n", out.size(), processed, prompt_ms, decode_ms, reason,
+                        accepted, drafted, reused);
         } else {
             const double pp_tps = prompt_ms > 0 ? 1000.0 * req.prompt.size() / prompt_ms : 0.0;
             const double dec_steps = out.size() > 1 ? static_cast<double>(out.size() - 1) : 0.0;
@@ -215,6 +254,7 @@ struct Session {
             req.prompt = token_ids(csv);
             generate(req, stop, true);
         } catch (const std::exception& e) {
+            prefix.clear();
             std::printf("ERR %s\nDONE 0 0 0 0 cancel 0 0 0\n", e.what());
             std::fflush(stdout);
         }
