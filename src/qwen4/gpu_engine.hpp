@@ -10,6 +10,19 @@ namespace qwen4 {
 
 using CandidateRows = std::vector<std::vector<std::pair<float, int>>>;
 
+struct DraftStep {
+    static constexpr int kMaxCandidates = 16;
+    int token = -1;
+    int n_candidates = 0;
+    int cand_ids[kMaxCandidates] = {};
+    double cand_probs[kMaxCandidates] = {};
+};
+
+struct DraftBatch {
+    std::vector<DraftStep> steps;
+    bool probabilistic = false;
+};
+
 class GpuModel {
 public:
     explicit GpuModel(Weights& weights, int max_context = 0);
@@ -29,11 +42,14 @@ public:
     Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1, CandidateRows* top20 = nullptr);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);
 
-    // Drafting with the MTP head, when the weights include one. Each generated token goes
-    // through draft() and then verify() with the draft appended. keep() says how many of the
-    // verified tokens stand.
+    // Drafting with the MTP head or DFlash2 drafter, when the weights include one.
+    // Each generated token goes through draft() / draft_block() and then verify() with
+    // the proposals appended. keep() says how many of the verified tokens stand.
     bool has_draft() const;
+    bool has_dflash() const;
+    int draft_max_tokens() const;
     int draft(int token);
+    DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
     void keep(int kept);
 

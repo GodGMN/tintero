@@ -42,6 +42,20 @@ Download `mtp-Qwen4-35B-A3B-Q8_0.gguf` from the same repository and start the se
 
 The preset expects the head at `models/mtp-Qwen4-35B-A3B-Q8_0.gguf`. After each token the head proposes the next one, and the model reads both in one pass and keeps the proposal when it is the token it would have picked. The reply is the same as without the head, apart from near-ties that arithmetic order can flip. About nine drafts in ten were accepted on the code prompts below. The head adds about 1.9 GB of GPU memory.
 
+## Drafting with DFlash2
+
+The engine also loads [RadixArk's Qwen4-35B-A3B DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter through `--draft`. Download [dflash2-Qwen4-35B-A3B-Q8_0.gguf](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d) (411.1 MiB) to `models/dflash2-Qwen4-35B-A3B-Q8_0.gguf` and verify its digest:
+
+```sh
+echo '1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a  models/dflash2-Qwen4-35B-A3B-Q8_0.gguf' | sha256sum -c -
+./tintero.sh --config docs/qwen4/native-q4-k-m-dflash2.json \
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
+```
+
+At each step DFlash2 reads the target model's pre-attention mixed hidden states from layers 20, 24, 28, 32 and 36, runs its five-layer sliding-window block and conditional lattice selector to propose up to seven tokens, and verifies the block in a single CUDA-graphed target pass with per-token state rollback. When sampling is active (`temperature > 0`), the drafter proposes from its conditional distribution and verifies with exact lossless rejection sampling against the target distribution after top-k, top-p, min-p and penalties. By default, sampled requests draft 5 tokens and greedy requests draft 7; set `TINTERO_QWEN4_DRAFT_N` (1 to 7) to override.
+
+On the DGX Spark (GB10) with Q4_K_M weights, high reasoning, temperature 1.0, top-p 0.95 and top-k 20 across five executable coding tasks (including a 12K-token codebase edit) and three alternating seeds, native DFlash2 reached 96.1 tokens/s pooled decode at width 5 (107.0 tokens/s across the four completed tasks, 98.5 tokens/s on the 12K edit), compared with 77.8 tokens/s for MTP (79.0 completed, 76.4 at 12K) and 58.2 tokens/s for target-only (58.4 completed, 57.2 at 12K). Width 7 measured 90.5 tokens/s pooled (99.9 completed, 93.8 at 12K) under high-reasoning sampling and 138 to 175 tokens/s under greedy decoding.
+
 On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engine uses a two-tier cache: a size-classed, decode-protected VRAM expert cache backed by a pinned host-RAM expert pool (`O_DIRECT` parallel NVMe reads for cold experts, avoiding OS page-cache/cgroup thrashing). Per-layer token embeddings (`per_layer_token_embd.weight`) are gathered on demand via offset-sorted `O_DIRECT` reads. Prefill runs layer-major across a window of tokens (`TINTERO_QWEN4_PREFILL_WINDOW`) in causal subchunks of `TINTERO_QWEN4_PREFILL_CHUNK` so each layer's routed experts are uploaded once per window instead of once per subchunk.
 
 | Environment variable | Effect |
@@ -54,6 +68,8 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_KV_Q8=1` | Store sparse-attention K/V caches in per-group-32 symmetric Q8_0 instead of FP16 (default off). Saves ~1.17 GiB VRAM at 131,072 context (~650 extra VRAM experts). |
 | `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of the last text prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. Image prompts always start cold and clear checkpoints. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
+| `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
+| `TINTERO_QWEN4_SPEC_STATS=1` | Print per-request speculative decoding acceptance, histogram and draft/verify/keep timings to stderr. |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
 | `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, and the cache hits and misses, when the process exits. |
 
@@ -84,7 +100,7 @@ To check the GPU engine against the FP32 host reference on a small synthetic mod
 python3 tools/qwen4_gpu_parity.py build/tintero
 ```
 
-It also loads a random MTP head, whose drafts are nearly always rejected, to check that undoing a draft leaves the reply unchanged.
+It also loads random MTP and DFlash2 heads, whose drafts are nearly always rejected, to check that undoing a draft leaves the reply unchanged and that speculative rejection sampling matches the target distribution.
 
 For independent performance comparisons, see the [llama.cpp coding benchmarks](CODING.md). The [Q4_K_M weights](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) are shared by both engines.
 

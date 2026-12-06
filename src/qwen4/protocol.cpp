@@ -65,6 +65,7 @@ struct Session {
     int context;
     std::vector<int> eos;
     std::mt19937_64 rng{std::random_device{}()};
+    std::mt19937_64 draft_rng{std::random_device{}()};
 
     // TINTERO_QWEN4_PREFIX=1: the tokens of the last text prompt read in full. The model keeps
     // its state at the end of that prompt and at `prefix_boundary`, the last chunk boundary
@@ -76,8 +77,10 @@ struct Session {
     bool image_input_enabled() const { return gpu_model && gpu_model->supports_images(); }
 
     void ready() {
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=1 image_input=%s ctx=%d\n"
-                    "READY %d stop\n", image_input_enabled() ? "sve1" : "off", context, context);
+        const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
+        const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=1 image_input=%s dflash=%d mtp=%d ctx=%d\n"
+                    "READY %d stop\n", image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, context, context);
         std::fflush(stdout);
     }
 
@@ -144,7 +147,10 @@ struct Session {
             gpu_model->set_image_prompt(read_images(in, req.prompt, req.limit,
                                                     static_cast<int>(weights.dims("token_embd.weight")[0])));
         }
-        if (req.seed >= 0) rng.seed(static_cast<uint64_t>(req.seed));
+        if (req.seed >= 0) {
+            rng.seed(static_cast<uint64_t>(req.seed));
+            draft_rng.seed(static_cast<uint64_t>(req.seed) ^ 0x9e3779b97f4a7c15ULL);
+        }
         PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
         if (gpu_model) {
@@ -196,7 +202,11 @@ struct Session {
         std::vector<int> out;
         const char* reason = "length";
         const bool drafting = gpu_model && gpu_model->has_draft();
+        const bool dflash_drafting = gpu_model && gpu_model->has_dflash();
         int drafted = 0, accepted = 0;
+        int spec_rounds = 0;
+        int acc_hist[8] = {};
+        double spec_draft_ms = 0.0, spec_verify_ms = 0.0, spec_keep_ms = 0.0;
         auto pick = [&](const float* row) {
             if (!std::all_of(row, row + vocab, [](float x) { return std::isfinite(x); }))
                 throw std::runtime_error("invalid Qwen4 output logits");
@@ -208,6 +218,33 @@ struct Session {
             auto& available = candidates.at(row);
             if (available.empty()) throw std::runtime_error("invalid Qwen4 output logits");
             return ik2::engine::pick_weighted(available, req.sampling, rng);
+        };
+        auto dist_row = [&](const Vec& full, int row) {
+            if (!compact) {
+                const float* ptr = full.data() + size_t(row) * vocab;
+                if (!std::all_of(ptr, ptr + vocab, [](float x) { return std::isfinite(x); }))
+                    throw std::runtime_error("invalid Qwen4 output logits");
+                auto cands = ik2::engine::logit_candidates(ptr, static_cast<int>(vocab), req.sampling, history);
+                return ik2::engine::sample_dist(cands, req.sampling);
+            }
+            auto available = candidates.at(row);
+            if (available.empty()) throw std::runtime_error("invalid Qwen4 output logits");
+            return ik2::engine::sample_dist(available, req.sampling);
+        };
+        auto sample_from_dist = [](const std::vector<std::pair<int, double>>& dist, std::mt19937_64& gen) {
+            double total = 0.0;
+            for (const auto& [tid, pr] : dist) if (pr > 0.0) total += pr;
+            if (total <= 0.0) return dist.front().first;
+            double draw = std::uniform_real_distribution<double>(0.0, total)(gen);
+            for (const auto& [tid, pr] : dist) {
+                if (pr <= 0.0) continue;
+                draw -= pr;
+                if (draw <= 0.0) return tid;
+            }
+            for (auto it = dist.rbegin(); it != dist.rend(); ++it) {
+                if (it->second > 0.0) return it->first;
+            }
+            return dist.front().first;
         };
         // Returns false when the token ends the reply.
         auto emit = [&](int id) {
@@ -239,28 +276,177 @@ struct Session {
                 id = pick_row(logits, 0);
                 continue;
             }
+            if (dflash_drafting) {
+                const size_t read = req.prompt.size() + out.size() - 1;
+                const int ctx_room = static_cast<int>(static_cast<size_t>(context) - read) - 1;
+                const int lim_room = limit - static_cast<int>(out.size()) - 1;
+                const bool draft_n_override = std::getenv("TINTERO_QWEN4_DRAFT_N") != nullptr;
+                const int default_n = (!draft_n_override && req.sampling.temp > 0.0)
+                    ? std::min(gpu_model->draft_max_tokens(), 5)
+                    : gpu_model->draft_max_tokens();
+                const int n_draft = std::min({default_n, ctx_room, lim_room});
+                if (n_draft <= 0) {
+                    const int one[1] = {id};
+                    const Vec rows = gpu_model->verify(one, 1, compact);
+                    gpu_model->keep(1);
+                    id = pick_row(rows, 0);
+                    continue;
+                }
+                const bool sample_draft = (req.sampling.temp > 0.0) && !env_flag("TINTERO_QWEN4_DFLASH_GREEDY");
+                double uniforms[8] = {};
+                if (sample_draft) {
+                    std::uniform_real_distribution<double> udist(0.0, 1.0);
+                    for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(draft_rng);
+                }
+                const auto t_d0 = Clock::now();
+                const DraftBatch batch = gpu_model->draft_block(
+                    id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
+                const auto t_d1 = Clock::now();
+                const int got = static_cast<int>(batch.steps.size());
+                int seq[9];
+                seq[0] = id;
+                for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
+                const Vec rows = gpu_model->verify(seq, got + 1, compact);
+                const auto t_v1 = Clock::now();
+
+                int kept = 1;
+                int next_id = -1;
+                bool finished = false;
+                int acc_this = 0;
+                if (req.sampling.temp <= 0.0) {
+                    for (int j = 0; j < got; ++j) {
+                        const int target_tok = pick_row(rows, j);
+                        ++drafted;
+                        if (target_tok != seq[j + 1]) {
+                            next_id = target_tok;
+                            break;
+                        }
+                        ++accepted;
+                        ++acc_this;
+                        kept = j + 2;
+                        if (!emit(target_tok) || static_cast<int>(out.size()) >= limit) {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    if (!finished && next_id < 0) next_id = pick_row(rows, got);
+                } else {
+                    for (int j = 0; j < got; ++j) {
+                        auto p = dist_row(rows, j);
+                        ++drafted;
+                        const int d_tok = seq[j + 1];
+                        double pd = 0.0;
+                        for (const auto& [tid, pr] : p) {
+                            if (tid == d_tok) { pd = pr; break; }
+                        }
+                        bool ok = false;
+                        if (batch.probabilistic) {
+                            const auto& st = batch.steps[j];
+                            double qd = 0.0;
+                            for (int k = 0; k < st.n_candidates; ++k) {
+                                if (st.cand_ids[k] == d_tok) { qd = st.cand_probs[k]; break; }
+                            }
+                            if (qd > 0.0 && (pd >= qd || std::uniform_real_distribution<double>(0.0, 1.0)(rng) * qd < pd)) {
+                                ok = true;
+                            } else {
+                                for (auto& [tid, pr] : p) {
+                                    for (int k = 0; k < st.n_candidates; ++k) {
+                                        if (st.cand_ids[k] == tid) {
+                                            pr = std::max(0.0, pr - st.cand_probs[k]);
+                                            break;
+                                        }
+                                    }
+                                }
+                                next_id = sample_from_dist(p, rng);
+                            }
+                        } else {
+                            if (std::uniform_real_distribution<double>(0.0, 1.0)(rng) < pd) {
+                                ok = true;
+                            } else {
+                                for (auto& [tid, pr] : p) {
+                                    if (tid == d_tok) { pr = 0.0; break; }
+                                }
+                                next_id = sample_from_dist(p, rng);
+                            }
+                        }
+                        if (!ok) break;
+                        ++accepted;
+                        ++acc_this;
+                        kept = j + 2;
+                        if (!emit(d_tok) || static_cast<int>(out.size()) >= limit) {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    if (!finished && next_id < 0) {
+                        auto p_bonus = dist_row(rows, got);
+                        next_id = sample_from_dist(p_bonus, rng);
+                    }
+                }
+                const auto t_k0 = Clock::now();
+                gpu_model->keep(kept);
+                const auto t_k1 = Clock::now();
+                ++spec_rounds;
+                if (acc_this < 8) ++acc_hist[acc_this];
+                spec_draft_ms += std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+                spec_verify_ms += std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+                spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
+                if (finished) break;
+                id = next_id;
+                continue;
+            }
             // The MTP head proposes the token after `id`. The model reads both, and the
             // proposal stands when it is what the model would have picked.
+            const auto t_d0 = Clock::now();
             const int pair[2] = {id, gpu_model->draft(id)};
+            const auto t_d1 = Clock::now();
             // A second token needs room in the context and in the reply.
             const size_t read = req.prompt.size() + out.size() - 1;
             const bool usable = pair[1] >= 0 && pair[1] < vocab && read + 2 <= static_cast<size_t>(context) &&
                                 static_cast<int>(out.size()) + 1 < limit;
             const Vec rows = gpu_model->verify(pair, usable ? 2 : 1, compact);
+            const auto t_v1 = Clock::now();
             const int next = pick_row(rows, 0);
             if (!usable || next != pair[1]) {
                 drafted += usable;
+                const auto t_k0 = Clock::now();
                 gpu_model->keep(1);
+                const auto t_k1 = Clock::now();
+                ++spec_rounds;
+                ++acc_hist[0];
+                spec_draft_ms += std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+                spec_verify_ms += std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+                spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
                 id = next;
                 continue;
             }
             ++drafted;
             ++accepted;
+            const auto t_k0 = Clock::now();
             gpu_model->keep(2);
+            const auto t_k1 = Clock::now();
+            ++spec_rounds;
+            ++acc_hist[1];
+            spec_draft_ms += std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+            spec_verify_ms += std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+            spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
             if (!emit(next) || static_cast<int>(out.size()) >= limit) break;
             id = pick_row(rows, 1);
         }
         if (stop) reason = "cancel";
+        if (spec_rounds > 0 && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
+            std::fprintf(stderr,
+                         "qwen4 spec: mode=%s rounds=%d drafted=%d accepted=%d acc_per_step=%.3f "
+                         "t_draft_ms=%.3f t_verify_ms=%.3f t_keep_ms=%.3f hist=%d,%d,%d,%d,%d,%d,%d,%d\n",
+                         dflash_drafting ? "dflash2" : "mtp", spec_rounds, drafted, accepted,
+                         double(accepted) / double(spec_rounds),
+                         spec_draft_ms / double(spec_rounds),
+                         spec_verify_ms / double(spec_rounds),
+                         spec_keep_ms / double(spec_rounds),
+                         acc_hist[0], acc_hist[1], acc_hist[2], acc_hist[3],
+                         acc_hist[4], acc_hist[5], acc_hist[6], acc_hist[7]);
+            std::fflush(stderr);
+        }
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
         const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - prefilled).count();
         if (stream) {

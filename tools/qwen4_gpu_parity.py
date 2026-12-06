@@ -58,6 +58,8 @@ def pack_kv(key: str, vtype: int, val) -> bytes:
         out += struct.pack("<i", val)
     elif vtype == GGUF_TYPE_FLOAT32:
         out += struct.pack("<f", val)
+    elif vtype == GGUF_TYPE_BOOL:
+        out += struct.pack("<?", bool(val))
     elif vtype == GGUF_TYPE_STRING:
         out += pack_str(val)
     elif vtype == GGUF_TYPE_INT64:
@@ -444,11 +446,145 @@ def build_mini_qwen4(tmpdir: Path):
     return single_path, s1, draft_path
 
 
+def build_mini_dflash2(tmpdir: Path):
+    """Build a small synthetic DFlash2 GGUF matching build_mini_qwen4 (width=256, vocab=128)."""
+    rng = np.random.default_rng(1337)
+    width = 256
+    vocab = 128
+    n_layers = 2
+    heads = 4
+    kv_heads = 2
+    head_dim = 64
+    qdim = heads * head_dim
+    kvdim = kv_heads * head_dim
+    ff = 512
+    conv_k = 2
+    conv_g = 16
+    dyn_dim = 2 * conv_k * (width // conv_g)
+    sel_rank = 64
+    sel_topk = 16
+    target_layers = [1, 3]
+    block_size = 8
+    window = 32
+    mask_id = 126
+
+    kvs = [
+        ("general.architecture", GGUF_TYPE_STRING, "dflash"),
+        ("dflash.block_count", GGUF_TYPE_UINT32, n_layers),
+        ("dflash.block_size", GGUF_TYPE_UINT32, block_size),
+        ("dflash.embedding_length", GGUF_TYPE_UINT32, width),
+        ("dflash.feed_forward_length", GGUF_TYPE_UINT32, ff),
+        ("dflash.attention.head_count", GGUF_TYPE_UINT32, heads),
+        ("dflash.attention.head_count_kv", GGUF_TYPE_UINT32, kv_heads),
+        ("dflash.attention.key_length", GGUF_TYPE_UINT32, head_dim),
+        ("dflash.attention.value_length", GGUF_TYPE_UINT32, head_dim),
+        ("dflash.attention.causal", GGUF_TYPE_BOOL, True),
+        ("dflash.attention.sliding_window", GGUF_TYPE_UINT32, window),
+        ("dflash.attention.layer_norm_rms_epsilon", GGUF_TYPE_FLOAT32, 1e-6),
+        ("dflash.rope.dimension_count", GGUF_TYPE_UINT32, head_dim),
+        ("dflash.rope.freq_base", GGUF_TYPE_FLOAT32, 1e7),
+        ("dflash.conv_kernel_size", GGUF_TYPE_UINT32, conv_k),
+        ("dflash.conv_group_size", GGUF_TYPE_UINT32, conv_g),
+        ("dflash.selector_rank", GGUF_TYPE_UINT32, sel_rank),
+        ("dflash.selector_top_k", GGUF_TYPE_UINT32, sel_topk),
+        ("dflash.logit_scale", GGUF_TYPE_FLOAT32, 1.0),
+        ("dflash.target_layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, target_layers)),
+        ("tokenizer.ggml.mask_token_id", GGUF_TYPE_UINT32, mask_id),
+    ]
+
+    tensors = []
+    def add(name, shape_ne, qtype, scale=0.05):
+        tensors.append((name, shape_ne, qtype, make_quant_bytes(rng, shape_ne, qtype, scale)))
+
+    add("fc.weight", (len(target_layers) * width, width), GGML_Q8_0, 0.05)
+    add("enc.output_norm.weight", (width,), GGML_F32, 0.5)
+    add("output_norm.weight", (width,), GGML_F32, 0.5)
+    add("selector_hidden.weight", (width, sel_rank), GGML_Q8_0, 0.05)
+    add("selector_predecessor.weight", (sel_rank, vocab), GGML_Q8_0, 0.05)
+    add("selector_successor.weight", (sel_rank, vocab), GGML_Q8_0, 0.05)
+
+    for il in range(n_layers):
+        p = f"blk.{il}."
+        add(p + "attn_norm.weight", (width,), GGML_F32, 0.5)
+        add(p + "attn_conv_base", (width, conv_k, 2), GGML_F32, 0.2)
+        add(p + "attn_conv_proj.weight", (width, dyn_dim), GGML_Q8_0, 0.05)
+        add(p + "attn_q.weight", (width, qdim), GGML_Q8_0, 0.05)
+        add(p + "attn_k.weight", (width, kvdim), GGML_Q8_0, 0.05)
+        add(p + "attn_v.weight", (width, kvdim), GGML_Q8_0, 0.05)
+        add(p + "attn_q_norm.weight", (head_dim,), GGML_F32, 0.5)
+        add(p + "attn_k_norm.weight", (head_dim,), GGML_F32, 0.5)
+        add(p + "attn_output.weight", (qdim, width), GGML_Q8_0, 0.05)
+        add(p + "ffn_norm.weight", (width,), GGML_F32, 0.5)
+        add(p + "ffn_conv_base", (width, conv_k, 2), GGML_F32, 0.2)
+        add(p + "ffn_conv_proj.weight", (width, dyn_dim), GGML_Q8_0, 0.05)
+        add(p + "ffn_gate.weight", (width, ff), GGML_Q8_0, 0.05)
+        add(p + "ffn_up.weight", (width, ff), GGML_Q8_0, 0.05)
+        add(p + "ffn_down.weight", (ff, width), GGML_Q8_0, 0.05)
+
+    out_path = tmpdir / "mini_qwen4_dflash2.gguf"
+    write_gguf(out_path, kvs, tensors)
+    return out_path
+
+
+def test_dflash2_sampling_distribution(engine: Path, model: Path, dflash_path: Path, tmp: Path):
+    """Verify exact lossless speculative sampling vs target distribution after temp/top_k/top_p."""
+    prompt = [1, 5, 17, 42, 99, 3, 11, 23]
+    dump = tmp / "samp_logits.bin"
+    _, logits0, _, _ = run_engine(engine, model, prompt, 1, "gpu", dump, {"TINTERO_QWEN4_TOP20": "0"})
+
+    temp, top_k, top_p = 1.0, 20, 0.95
+    order0 = np.argsort(-logits0, kind="stable")[:top_k]
+    w0 = np.exp((logits0[order0].astype(np.float64) - float(logits0[order0[0]])) / temp)
+    w0 /= w0.sum()
+    k0, m0 = 0, 0.0
+    for wi in w0:
+        k0 += 1
+        m0 += wi
+        if m0 >= top_p:
+            break
+    supp0 = set(int(order0[i]) for i in range(k0))
+
+    n_trials = 600
+    csv = ",".join(map(str, prompt))
+    lines = [f"GEN 3 temperature={temp} top_p={top_p} top_k={top_k} seed={1000 + i} {csv}" for i in range(n_trials)]
+    _, base_rows = serve_requests(engine, model, lines, tmp, {"TINTERO_QWEN4_PREFIX": "1"}, None)
+    _, df_rows = serve_requests(engine, model, lines, tmp, {"TINTERO_QWEN4_PREFIX": "1"}, dflash_path)
+
+    counts_base, counts_df = {}, {}
+    n_base, n_df = 0, 0
+    for r in base_rows:
+        if len(r["ids"]) >= 2:
+            t1 = r["ids"][1]
+            counts_base[t1] = counts_base.get(t1, 0) + 1
+            n_base += 1
+    for r in df_rows:
+        if len(r["ids"]) >= 2:
+            t1 = r["ids"][1]
+            counts_df[t1] = counts_df.get(t1, 0) + 1
+            n_df += 1
+    keys = sorted(set(counts_base) | set(counts_df))
+    tv = 0.5 * sum(abs(counts_base.get(k, 0) / max(1, n_base) - counts_df.get(k, 0) / max(1, n_df)) for k in keys)
+    oob0 = sum(1 for r in df_rows if r["ids"][0] not in supp0)
+    chi2, dof = 0.0, 0
+    for k in keys:
+        c1, c2 = counts_base.get(k, 0), counts_df.get(k, 0)
+        if c1 + c2 >= 10:
+            e1 = (c1 + c2) * n_base / (n_base + n_df)
+            e2 = (c1 + c2) * n_df / (n_base + n_df)
+            chi2 += ((c1 - e1) ** 2) / e1 + ((c2 - e2) ** 2) / e2
+            dof += 1
+    dof = max(1, dof - 1)
+    z = (chi2 - dof) / math.sqrt(2.0 * dof)
+    ok = (oob0 == 0) and (n_df > 0) and (tv < 0.14) and (z < 4.5)
+    print(f"[{'PASS' if ok else 'FAIL'}] DFlash2 sampling distribution (n={n_trials}, n1={n_base}/{n_df}): TV={tv:.4f}, chi2={chi2:.1f}/dof={dof} (z={z:.2f}), oob0={oob0}")
+    return ok
+
+
 def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path, settings=None, draft=None):
     env = os.environ.copy()
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK"):
         env.pop(name, None)
-    env.update({k: v for k, v in (settings or {}).items() if k != DRAFT})
+    env.update({k: v for k, v in (settings or {}).items() if k not in (DRAFT, DFLASH)})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump_path)
     env.pop("TINTERO_QWEN4_CPU_REF", None)
     env.pop("TINTERO_QWEN4_NO_GRAPH", None)
@@ -686,6 +822,7 @@ def test_vision_prefix(engine, model, tmp):
 # reference tokens. Only the FP32 kernels have a logit bound: the tensor-core kernels round
 # activations to FP16, which can flip a near-tie in expert routing.
 DRAFT = "--draft"   # as a setting: pass the MTP GGUF built for the test
+DFLASH = "--dflash" # as a setting: pass the DFlash2 GGUF built for the test
 
 CONFIGS = [
     ("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
@@ -696,6 +833,11 @@ CONFIGS = [
     ("MTP drafts", {DRAFT: "1"}, None),
     ("MTP drafts, FP32 kernels", {DRAFT: "1", "TINTERO_QWEN4_FP32": "1"}, None),
     ("MTP drafts, expert cache", {DRAFT: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
+    # Random DFlash2 drafter (block_size=8, max_draft=7) exercises multi-token O(1) rollback across all states.
+    ("DFlash2 drafts", {DFLASH: "1"}, None),
+    ("DFlash2 drafts, FP32 kernels", {DFLASH: "1", "TINTERO_QWEN4_FP32": "1"}, None),
+    ("DFlash2 drafts, Q8_0 KV cache", {DFLASH: "1", "TINTERO_QWEN4_KV_Q8": "1"}, None),
+    ("DFlash2 drafts, expert cache", {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
 ]
 
 CASES = [
@@ -721,6 +863,7 @@ def main():
         if args.vision_model:
             sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
         single, split1, draft = build_mini_qwen4(tmp)
+        dflash = build_mini_dflash2(tmp)
         all_ok = True
         expected = {}
         for name, split, prompt, gen in CASES:
@@ -729,8 +872,8 @@ def main():
             expected[name] = (prompt, cpu_ids)
             for label, settings, tolerance in CONFIGS:
                 for mode in ("gpu", "gpu_nograph"):
-                    ids, logits, _, err = run_engine(engine, model, prompt, gen, mode, tmp / "gpu.bin", settings,
-                                                     draft if DRAFT in settings else None)
+                    head = dflash if DFLASH in settings else (draft if DRAFT in settings else None)
+                    ids, logits, _, err = run_engine(engine, model, prompt, gen, mode, tmp / "gpu.bin", settings, head)
                     worst = float(np.abs(cpu_logits - logits).max())
                     ok = ids == cpu_ids and (tolerance is None or worst < tolerance)
                     graph = "" if mode == "gpu" else ", no graph"
@@ -746,10 +889,13 @@ def main():
         p2, e2 = expected["sparse attention in the prompt"]
         if not test_serve_reset(engine, split1, p1, p2, e1, e2):
             all_ok = False
+        if not test_dflash2_sampling_distribution(engine, split1, dflash, tmp):
+            all_ok = False
         # Chunks of 10 and 130 end inside an index pool of four tokens. 130 tokens take the
         # tensor-core path of a real prompt chunk.
         for chunk in (10, 40, 130):
             for label, settings, head in (("tensor cores", {}, None), ("MTP drafts", {}, draft),
+                                          ("DFlash2 drafts", {}, dflash),
                                           ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
                 if not test_prefix(engine, split1, tmp, chunk, label, settings, head):
                     all_ok = False
