@@ -20,6 +20,7 @@ import numpy as np
 GGUF_TYPE_UINT32 = 4
 GGUF_TYPE_INT32 = 5
 GGUF_TYPE_FLOAT32 = 6
+GGUF_TYPE_BOOL = 7
 GGUF_TYPE_STRING = 8
 GGUF_TYPE_ARRAY = 9
 GGUF_TYPE_INT64 = 10
@@ -62,7 +63,9 @@ def pack_kv(key: str, vtype: int, val) -> bytes:
         elem_type, items = val
         out += struct.pack("<IQ", elem_type, len(items))
         for item in items:
-            if elem_type == GGUF_TYPE_INT64:
+            if elem_type == GGUF_TYPE_BOOL:
+                out += struct.pack("<?", item)
+            elif elem_type == GGUF_TYPE_INT64:
                 out += struct.pack("<q", item)
             elif elem_type == GGUF_TYPE_INT32:
                 out += struct.pack("<i", item)
@@ -380,7 +383,10 @@ def build_mini_qwen4(tmpdir: Path):
         add(p + "ffn_down_shexp.weight", (sh_ff_dim, width), GGML_Q6_K, 0.04)
 
     single_path = tmpdir / "mini-qwen4.gguf"
-    write_gguf(single_path, kvs, tensors)
+    # The single-file Q4_K_M records a boolean for each layer. Split weights can omit the array.
+    flags = [(i + 1) % 4 != 0 for i in range(n_layers)]
+    write_gguf(single_path, kvs + [("qwen4exp.attention.recurrent_layers", GGUF_TYPE_ARRAY,
+                                    (GGUF_TYPE_BOOL, flags))], tensors)
 
     # Also write a 3-shard split GGUF mimicking ggml-org/Qwen4-35B-A3B-GGUF
     # Shard 1: metadata only (0 tensors) + split.count=3
