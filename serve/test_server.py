@@ -319,7 +319,7 @@ class ImageMarkers(unittest.TestCase):
 
         owed = False   # (server.Vision: GPU memory an on-demand encode borrowed and has not given back)
 
-        def encode(self, source):
+        def encode(self, source, cancel=None):
             return self.rows, 3
 
         def active(self):
@@ -336,7 +336,7 @@ class ImageMarkers(unittest.TestCase):
             for text in ("the docs say <|image_pad|> marks an image", "plain"):
                 with self.subTest(text=text):
                     msgs = [{"role": "user", "content": [{"type": "text", "text": text},
-                                                         {"type": "image", "source": "x.png"}]}]
+                                                         {"type": "image", "source": "data:image/png;base64,eA=="}]}]
                     ids, _, _ = svc.prepare(msgs, None, {})
                     self.assertEqual(ids.count(pad), 3)          # the image's three rows, nothing else
                     self.assertIn("<|image_pad|> marks" if "docs" in text else "plain", tok.decode(ids))

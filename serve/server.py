@@ -29,6 +29,8 @@ import json
 import math
 import os
 import queue
+import shutil
+import signal
 import socket
 import re
 import subprocess
@@ -220,6 +222,7 @@ class FairLock:
         self._queue: collections.deque = collections.deque()   # [token, units]
         self.capacity = max(1, int(capacity))
         self._used = 0
+        self._exclusive = False
         self._yields = 0                                       # runners that decided to give their place up (claim_yield)
 
     def set_capacity(self, n: int):
@@ -228,20 +231,18 @@ class FairLock:
             if n != self.capacity:
                 print(f"[tintero] the engine's places: {self.capacity} -> {n} ({self._used} in use)", flush=True)
             self.capacity = n
-            # A place held for "all of them" was sized by the old capacity: a smaller engine cannot hold more than it
-            # has, or the FIFO would stay jammed (waiting for a place that is never free) - the releases that follow
-            # give their places back and are clamped in release().
-            self._used = min(self._used, self.capacity)
+            self._used = n if self._exclusive else min(self._used, n)
             self._cv.notify_all()
 
     def _units(self, units):
         return self.capacity if units is None else max(1, min(int(units), self.capacity))
 
     def acquire(self, blocking: bool = True, timeout: float = -1, units: int | None = None) -> bool:
-        k = self._units(units)
         with self._cv:
+            k = self._units(units)
             if not self._queue and self._used + k <= self.capacity:
                 self._used += k
+                self._exclusive = units is None
                 return True
             if not blocking:
                 return False
@@ -254,7 +255,7 @@ class FairLock:
     def enqueue(self, units: int | None = None) -> object:
         """A place in line (wait_turn waits for it, leave gives it up): a waiter that wakes up now and then (to send
         a heartbeat) keeps its place."""
-        me = [object(), self._units(units), time.monotonic(), False]    # (token, units, asked at: the queue watchdog's age, queued again by a fair slice)
+        me = [object(), units, time.monotonic(), False]
         with self._cv:
             self._queue.append(me)
         return me
@@ -269,7 +270,7 @@ class FairLock:
         already on their way out, is how many more runners give up a place."""
         now = time.monotonic()
         with self._cv:
-            need = sum(min(e[1], self.capacity) for e in self._queue
+            need = sum(self._units(e[1]) for e in self._queue
                        if not (len(e) > 3 and e[3]) or now - e[2] >= slice_s)
             if need - (self.capacity - self._used) - self._yields > 0:
                 self._yields += 1
@@ -283,11 +284,13 @@ class FairLock:
     def yield_place(self, units: int | None = 1) -> object:
         """A runner's place given up, and a place in line behind whoever waits now, in one step (the claim ends with it:
         the free place is counted from here)."""
-        k = self._units(units)
-        me = [object(), k, time.monotonic(), True]
+        me = [object(), units, time.monotonic(), True]
         with self._cv:
+            k = self._units(units)
             self._queue.append(me)
             self._used -= min(k, self._used)
+            if units is None:
+                self._exclusive = False
             self._yields = max(0, self._yields - 1)
             self._cv.notify_all()
         return me
@@ -301,10 +304,11 @@ class FairLock:
             while True:
                 if me not in self._queue:
                     return False
-                if self._queue[0] is me and self._used + min(me[1], self.capacity) <= self.capacity:
+                units = self._units(me[1])
+                if self._queue[0] is me and self._used + units <= self.capacity:
                     self._queue.remove(me)
-                    me[1] = min(me[1], self.capacity)
-                    self._used += me[1]
+                    self._used += units
+                    self._exclusive = me[1] is None
                     self._cv.notify_all()                   # the next in line may fit in what is left
                     return True
                 left = None if end is None else end - time.monotonic()
@@ -319,8 +323,8 @@ class FairLock:
                 self._cv.notify_all()                   # the next one may now be first in line
 
     def release(self, units: int | None = None):
-        k = self._units(units)
         with self._cv:
+            k = self._units(units)
             if self._used < k:
                 # A capacity that shrank under a "all places" holder (the engine restarted with fewer conversations)
                 # gives back what it has: raising here would leave the place held for ever - and the next release
@@ -329,6 +333,8 @@ class FairLock:
                       f"{self.capacity}): the engine's conversations changed while it ran", flush=True)
                 k = self._used
             self._used -= k
+            if units is None:
+                self._exclusive = False
             self._cv.notify_all()
 
     def locked(self) -> bool:
@@ -1647,6 +1653,15 @@ class StrataEngine:
             self.proc.kill()
 
 
+class MediaCancelled(ValueError):
+    """The request ended during media preparation."""
+
+
+def check_media_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise MediaCancelled("image preparation was cancelled")
+
+
 class Vision:
     """The resident image encoder: `maya-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     and `VID <video> <out>` lines and writes each picture's embeddings (a video: one record per frame); results
@@ -1669,26 +1684,130 @@ class Vision:
         self.dir = Path(tempfile.mkdtemp(prefix="tintero-vision-"))
         self.proc = None
         self.lock = threading.RLock()
-        self.cache: dict[str, tuple[Path, int]] = {}
+        self.shutdown = threading.Event()
+        self.cache: dict[str, tuple[Path, int | list[int]]] = {}
         self._start()
 
-    def _start(self):
+    def _start(self, cancel=None):
         self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
-                                     bufsize=1, env=self.env)
-        line = self.proc.stdout.readline()
+                                     bufsize=1, env=self.env, start_new_session=os.name != "nt")
+        # A pipe can hold half a line indefinitely. Each process owns its reader and replies.
+        stdout, replies = self.proc.stdout, queue.Queue()
+
+        def read():
+            try:
+                for line in stdout:
+                    replies.put(line.strip())
+            except (OSError, UnicodeError):
+                pass
+            finally:
+                replies.put("")
+
+        self.replies = replies
+        self.reader = threading.Thread(target=read, name="vision-stdout", daemon=True)
+        self.reader.start()
+        line = self._reply(cancel)
         if not line.startswith("READY"):
-            self.close()
+            self._stop()
             raise RuntimeError("the vision encoder did not start: " + line.strip())
-        self.ready_line = line.strip()
+        self.ready_line = line
+
+    def _reply(self, cancel):
+        while True:
+            if self.shutdown.is_set() or (cancel is not None and cancel.is_set()):
+                self._stop()
+                raise MediaCancelled("image preparation was cancelled")
+            try:
+                return self.replies.get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+    def _stop(self, graceful=False):
+        proc = self.proc
+        if proc is None:
+            return
+        if graceful:
+            try:
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+                proc.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                graceful = False
+        if not graceful:
+            # Video decoding can start ffmpeg. Stop it too before removing files or giving the FIFO back.
+            if os.name == "nt":
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], timeout=10,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            proc.kill()
+        proc.wait()
+        self.reader.join()
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+        proc.stdout.close()
+        self.proc = None
+
+    def _encode(self, command, source, out, kind, cancel):
+        check_media_cancel(cancel)
+        if self.proc is None:
+            try:
+                self._start(cancel)
+            except (OSError, RuntimeError) as e:
+                raise EngineDied("the vision encoder could not restart") from e
+        try:
+            self.proc.stdin.write(f"{command} {source} {out}\n")
+            self.proc.stdin.flush()
+            line = self._reply(cancel)
+        except OSError:
+            line = ""
+        if not line:
+            self._stop()
+            raise ValueError(f"the {kind} could not be read: the vision encoder stopped")
+        check_media_cancel(cancel)
+        if not line.startswith("OK "):
+            raise ValueError(f"the {kind} could not be read: " +
+                             (line[4:] if line.startswith("ERR ") else "invalid reply from the vision encoder"))
+        return line
+
+    def _remember(self, key, out, counts):
+        self.cache[key] = (out, counts)
+        if len(self.cache) > 64:
+            self.cache.pop(next(iter(self.cache)))[0].unlink(missing_ok=True)
+        return self.cache[key]
+
+    @staticmethod
+    def check_source(source):
+        if not isinstance(source, str) or not source:
+            raise ValueError("an image or video needs a source")
+        if source.startswith("data:"):
+            data = source.partition(",")[2]
+            if not data:
+                raise ValueError("an image or video data URL needs data")
+            try:
+                base64.b64decode(data)
+            except ValueError as e:
+                raise ValueError("an image or video data URL has invalid base64") from e
+        elif source.startswith(("http://", "https://")):
+            if not urlsplit(source).hostname:
+                raise ValueError("an image or video URL needs a host")
+        elif not os.path.isfile(source[7:] if source.startswith("file://") else source):
+            raise ValueError("an image or video must be a data: URL, an http(s) URL or a local file path")
+
+    @staticmethod
+    def open_url(source):
+        req = urllib.request.Request(source, headers={"User-Agent": "tintero"})
+        return urllib.request.urlopen(req, timeout=60)
 
     @staticmethod
     def load(source: str) -> bytes:
         if source.startswith("data:"):
             return base64.b64decode(source.split(",", 1)[1])
         if source.startswith(("http://", "https://")):
-            req = urllib.request.Request(source, headers={"User-Agent": "tintero"})
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with Vision.open_url(source) as r:
                 return r.read()
         path = source[7:] if source.startswith("file://") else source
         if path and os.path.isfile(path):
@@ -1723,29 +1842,22 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
-    def encode(self, source: str) -> tuple[Path, int]:
+    def encode(self, source: str, cancel=None) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens)."""
         data = self.normalize(self.load(source))
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if key in self.cache:
                 return self.cache[key]
-            if self.proc is None:
-                self._start()
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
-            img.write_bytes(data)
-            self.proc.stdin.write(f"ENC {img} {out}\n")
-            self.proc.stdin.flush()
-            line = self.proc.stdout.readline().strip()
-            img.unlink(missing_ok=True)
-            if not line.startswith("OK"):
-                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                     "the vision encoder stopped"))
-            self.cache[key] = (out, int(line.split()[1]))
-            if len(self.cache) > 64:                                   # oldest first
-                old = next(iter(self.cache))
-                self.cache.pop(old)[0].unlink(missing_ok=True)
-            return self.cache[key]
+            try:
+                img.write_bytes(data)
+                line = self._encode("ENC", img, out, "image", cancel)
+                return self._remember(key, out, int(line.split()[1]))
+            finally:
+                img.unlink(missing_ok=True)
+                if key not in self.cache:
+                    out.unlink(missing_ok=True)
 
     VIDEO_FPS = 4.0                                        # (llama.cpp's mtmd default: the frames a second it reads)
 
@@ -1762,19 +1874,35 @@ class Vision:
         return None
 
     @staticmethod
-    def video_seconds(path: Path) -> float | None:
+    def video_seconds(path: Path, cancel=None) -> float | None:
         """A video file's duration by ffprobe (files only - no other protocol), None when it does not say."""
         try:
-            r = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-show_entries",
-                                "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-                               capture_output=True, text=True, timeout=30)
-            return float(r.stdout.strip().splitlines()[0]) if r.returncode == 0 and r.stdout.strip() else None
+            with subprocess.Popen(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-show_entries",
+                                   "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as probe:
+                deadline = time.monotonic() + 30
+                try:
+                    while True:
+                        check_media_cancel(cancel)
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            return None
+                        try:
+                            out, _ = probe.communicate(timeout=min(left, 0.1))
+                            return float(out.strip().splitlines()[0]) if probe.returncode == 0 and out.strip() else None
+                        except subprocess.TimeoutExpired:
+                            continue
+                finally:
+                    if probe.poll() is None:
+                        probe.kill()
+                        probe.communicate()
+        except MediaCancelled:
+            raise
         except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
             return None
 
-    def encode_video(self, source: str) -> tuple[Path, list[int]]:
+    def encode_video(self, source: str, cancel=None) -> tuple[Path, list[int]]:
         """-> (embeddings file, the frames' token counts), one SVE1 record per frame."""
-        import shutil
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
             raise ValueError("videos need ffmpeg and ffprobe on this PC (Linux: sudo apt install ffmpeg; Windows: winget "
                              "install Gyan.FFmpeg; macOS: brew install ffmpeg), then restart Tintero")
@@ -1786,48 +1914,36 @@ class Vision:
             if key in self.cache:
                 return self.cache[key]
             vid, out = self.dir / f"{key}.vid", self.dir / f"{key}.sve"
-            vid.write_bytes(data)
-            # a long video is many frames (every one an image's tokens): refused before it is decoded
-            limit = max(1, int(os.environ.get("MAYA_VIDEO_MAX_FRAMES", "240") or 240))
-            seconds = self.video_seconds(vid)
-            if seconds is not None and seconds * self.VIDEO_FPS > limit:
+            try:
+                vid.write_bytes(data)
+                # Refuse a video that would exceed the frame limit before decoding it.
+                limit = max(1, int(os.environ.get("MAYA_VIDEO_MAX_FRAMES", "240") or 240))
+                seconds = self.video_seconds(vid, cancel)
+                if seconds is not None and seconds * self.VIDEO_FPS > limit:
+                    raise ValueError(f"the video is {seconds:.0f} s long: {seconds * self.VIDEO_FPS:.0f} frames at "
+                                     f"{self.VIDEO_FPS:g} a second, more than the {limit} Tintero reads "
+                                     "(MAYA_VIDEO_MAX_FRAMES sets it; every frame takes an image's share of the context)")
+                self._encode("VID", vid, out, "video", cancel)
+                # Each frame has its own SVE1 record.
+                counts = []
+                with open(out, "rb") as f:
+                    while hdr := f.read(20):
+                        check_media_cancel(cancel)
+                        magic, n, _, _, n_embd = struct.unpack("<5i", hdr)
+                        if magic != 0x31455653 or n_embd <= 0:
+                            raise ValueError("not an SVE1 embeddings file")
+                        counts.append(n)
+                        f.seek(n * n_embd * 4, 1)
+                return self._remember(key, out, counts)
+            finally:
                 vid.unlink(missing_ok=True)
-                raise ValueError(f"the video is {seconds:.0f} s long: {seconds * self.VIDEO_FPS:.0f} frames at "
-                                 f"{self.VIDEO_FPS:g} a second, more than the {limit} Tintero reads (MAYA_VIDEO_MAX_FRAMES "
-                                 f"sets it; every frame takes an image's share of the context)")
-            if self.proc is None:
-                self._start()
-            self.proc.stdin.write(f"VID {vid} {out}\n")
-            self.proc.stdin.flush()
-            line = self.proc.stdout.readline().strip()
-            vid.unlink(missing_ok=True)
-            if not line.startswith("OK"):
-                raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                     "the vision encoder stopped"))
-            # the frames' token counts come from the record headers: int32 {magic, n_tokens, nx, ny, n_embd} each
-            counts = []
-            with open(out, "rb") as f:
-                while hdr := f.read(20):
-                    magic, n, _, _, n_embd = struct.unpack("<5i", hdr)
-                    if magic != 0x31455653 or n_embd <= 0:
-                        raise ValueError("not an SVE1 embeddings file")
-                    counts.append(n)
-                    f.seek(n * n_embd * 4, 1)
-            self.cache[key] = (out, counts)
-            if len(self.cache) > 64:                                   # oldest first
-                old = next(iter(self.cache))
-                self.cache.pop(old)[0].unlink(missing_ok=True)
-            return self.cache[key]
+                if key not in self.cache:
+                    out.unlink(missing_ok=True)
 
     def close(self):
-        if self.proc is None:
-            return
-        try:
-            self.proc.stdin.write("QUIT\n")
-            self.proc.stdin.flush()
-            self.proc.wait(timeout=10)
-        except Exception:
-            self.proc.kill()
+        self.shutdown.set()
+        with self.lock:
+            self._stop(graceful=True)
 
 
 def trained_context(model_path: Path) -> int | None:
@@ -2230,6 +2346,7 @@ class Service:
         self.cors_origins: list[str] = []
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
+        self.media_preparations: dict[object, dict] = {}
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
@@ -2752,9 +2869,12 @@ class Service:
             totals = dict(self.totals)
             guard = dict(self.loop_guard_counts, on=bool(self.loop_guard))   # (what the loop guard did since start)
             active = self.active
+            media = [dict(row) for row in self.media_preparations.values()]
             writing = len(self.current_requests)        # (of the active ones, those past their prompt)
             spec_off = bool(self.current_requests) and all(r.spec_off for r in self.current_requests)
         now = time.time()
+        for row in media:
+            row["elapsed_s"] = round(now - row.pop("started"), 1)
         progress = getattr(self.engine, "progress", None)
         if s.get("busy") and not answering:
             state = "reading"
@@ -2762,7 +2882,8 @@ class Service:
             state = "generating"
         else:
             state = "unloaded" if self.unloaded else "idle"
-        live = {"state": state, "queued": s.get("queued", 0), "active": active,   # (answering at once: --parallel)
+        live = {"state": state, "queued": s.get("queued", 0), "active": active,  # (answering at once: --parallel)
+                "media_preparation": media,
                 "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
                 "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
@@ -2900,7 +3021,7 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None, media_stream=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
         starts the answer with the call's opening, thinking off; that text goes back in kwargs["_prefill"] for run().
@@ -2964,100 +3085,174 @@ class Service:
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
-        if media:
-            image_pad, image_start = IMAGE_PAD, VISION_START
-            video_pad, video_start = "<|video_pad|>", VISION_START
-            if inkling:
-                # Inkling 2 writes <|content_image|><|unused_200054|><|end_message|>: the one placeholder becomes the
-                # picture's image tokens (each takes one of the encoder's rows); pictures only
-                image_pad, image_start = "<|unused_200054|>", "<|content_image|>"
-            pad = self.tok.encode(image_pad, parse_special=True)[0]
-            start = self.tok.encode(image_start, parse_special=True)[0]
-            vp = vstart = iend = None
-            if not inkling:
-                vp = self.tok.encode(video_pad, parse_special=True)[0]
-                vstart = self.tok.encode(video_start, parse_special=True)[0]
-                # every frame is an independent image: the image's own begin / end markers around its pads
-                iend = self.tok.encode("<|vision_end|>", parse_special=True)[0]
-            frame = (start, pad, iend)
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
-            with self._turn([False, False], cancel, units=None):
-                if cancel is not None and cancel.is_set():
-                    raise ValueError("image preparation was cancelled")
-                self.ensure_engine()
-                enc = []
-                for kind, src in media:
-                    if cancel is not None and cancel.is_set():
-                        raise ValueError("image preparation was cancelled")
-                    enc.append((kind, self.vision.encode(src) if kind == "image" else self.vision.encode_video(src)))
-                if cancel is not None and cancel.is_set():
-                    raise ValueError("image preparation was cancelled")
-            literal = self.tok.encode(image_pad, parse_special=False)
-            encoded = [e for kind, e in enc if kind == "image"]
-            # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-            # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-            # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-            out, k = [], 0
-            for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
-                    out += [pad] * encoded[k][1]
-                    k += 1
-                elif t == pad:
-                    out += literal
-                else:
-                    out.append(t)
-            if k != len(encoded):
-                raise ValueError("the prompt and its images do not match")
-            ids = out
-            # each <|video|> marker -> its frames, every frame an independent image wrapped in the image's own
-            # markers (GLM-5.3 reads a video as a row of pictures; no timestamp text between the frames)
-            videos = [e for kind, e in enc if kind == "video"]
-            if videos:
-                vliteral = self.tok.encode(video_pad, parse_special=False)
-                out, k = [], 0
-                for j, t in enumerate(ids):
-                    if t == vp and j > 0 and ids[j - 1] == vstart and k < len(videos):
-                        for n in videos[k][1]:
-                            out += [frame[0]] + [pad] * n + [frame[2]]
-                        k += 1
-                    elif t == vp:
-                        out += vliteral
-                    else:
-                        out.append(t)
-                if k != len(videos):
-                    raise ValueError("the prompt and its videos do not match")
-                ids = out
-            combined = self.vision.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
-            with open(combined, "wb") as f:
-                for _, (path, _) in enc:
-                    f.write(path.read_bytes())
-            self.embeddings.path = combined
+        combined = None
+        with contextlib.ExitStack() as preparation:
+            if media:
+                # The final count needs embeddings. The placeholder prompt is a lower bound.
+                if self.engine.max_context > 0:
+                    self._completion_budget(len(ids), max_new)
+                for _, src in media:
+                    check_media_cancel(cancel)
+                    Vision.check_source(src)
+                if media_stream is not None:
+                    preparation.enter_context(media_stream())
+                enc, combined = preparation.enter_context(self._media_embeddings(media, cancel))
+                ids = self._expand_media(ids, enc, inkling)
+            max_new = self._completion_budget(len(ids), max_new)
+            thinking = kwargs.get("enable_thinking", True) is not False
+            if thinking and self.think_end_id is not None:
+                # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
+                # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
+                resume = self._keep_suffix(tools, kwargs, THINK_NOTE)
+                if resume is not None and resume[1]:
+                    given["_think_resume"] = resume
+        self.embeddings.path = combined
+        return ids, thinking, max_new
+
+    def clear_embeddings(self):
+        path = getattr(self.embeddings, "path", None)
+        if path is not None:
+            self.embeddings.path = None
+            Path(path).unlink(missing_ok=True)
+
+    def _completion_budget(self, prompt_tokens, max_new):
         if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
             raise BadBody(503, "the model is starting; try again in a moment")
-        room = self.context_room(len(ids))
+        room = self.context_room(prompt_tokens)
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
-                                      f"({len(ids)} tokens) leaves no room to answer in the context; requests are "
+                                      f"({prompt_tokens} tokens) leaves no room to answer in the context; requests are "
                                       "never truncated")
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
-                                      f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
+                                      f"({prompt_tokens} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        thinking = kwargs.get("enable_thinking", True) is not False
-        if thinking and self.think_end_id is not None:
-            # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
-            # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
-            resume = self._keep_suffix(tools, kwargs, THINK_NOTE)
-            if resume is not None and resume[1]:
-                given["_think_resume"] = resume
-        return ids, thinking, max_new
+        return max_new
+
+    @contextlib.contextmanager
+    def _media_embeddings(self, media, cancel):
+        key = object()
+        row = {"stage": "loading", "completed": 0, "total": len(media),
+               "images": sum(kind == "image" for kind, _ in media), "videos": sum(kind == "video" for kind, _ in media),
+               "started": time.time()}
+        combined = None
+
+        def progress(stage, completed):
+            with self.status_lock:
+                row.update(stage=stage, completed=completed)
+            print(f"[tintero] media preparation: {stage}, {completed}/{len(media)} items", flush=True)
+
+        with self.status_lock:
+            self.media_preparations[key] = row
+        try:
+            # Fetch remote sources before joining the engine queue. No encoder or GPU work depends on a slow download.
+            with contextlib.ExitStack() as sources:
+                staged = []
+                downloads = None
+                for kind, src in media:
+                    check_media_cancel(cancel)
+                    if src.startswith(("http://", "https://")):
+                        if downloads is None:
+                            progress("loading", 0)
+                            downloads = Path(sources.enter_context(tempfile.TemporaryDirectory(dir=self.vision.dir)))
+                        dest = downloads / str(len(staged))
+                        try:
+                            with Vision.open_url(src) as response, dest.open("wb") as file:
+                                while data := response.read1(1 << 20):
+                                    check_media_cancel(cancel)
+                                    file.write(data)
+                        except OSError as e:
+                            raise ValueError(f"the {kind} source could not be loaded") from e
+                        src = str(dest)
+                    staged.append((kind, src))
+                check_media_cancel(cancel)
+                progress("queued", 0)
+                enc = []
+                with self._turn([False, False], cancel, units=None):
+                    check_media_cancel(cancel)
+                    progress("encoding", 0)
+                    self.ensure_engine()
+                    combined = self.vision.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
+                    with combined.open("wb") as out:
+                        for kind, src in staged:
+                            check_media_cancel(cancel)
+                            encode = self.vision.encode if kind == "image" else self.vision.encode_video
+                            path, counts = encode(src, cancel=cancel)
+                            check_media_cancel(cancel)
+                            with path.open("rb") as cached:
+                                while block := cached.read(1 << 20):
+                                    check_media_cancel(cancel)
+                                    out.write(block)
+                            enc.append((kind, counts))
+                            progress("encoding", len(enc))
+            progress("assembling", len(enc))
+            yield enc, combined
+        except BaseException:
+            if combined is not None:
+                combined.unlink(missing_ok=True)
+            if cancel is not None and cancel.is_set():
+                progress("cancelled", row["completed"])
+            raise
+        finally:
+            with self.status_lock:
+                del self.media_preparations[key]
+
+    def _expand_media(self, ids, enc, inkling):
+        image_pad, image_start = IMAGE_PAD, VISION_START
+        video_pad, video_start = "<|video_pad|>", VISION_START
+        if inkling:
+            # Inkling 2 writes <|content_image|><|unused_200054|><|end_message|>: the one placeholder becomes the
+            # picture's image tokens (each takes one of the encoder's rows); pictures only
+            image_pad, image_start = "<|unused_200054|>", "<|content_image|>"
+        pad = self.tok.encode(image_pad, parse_special=True)[0]
+        start = self.tok.encode(image_start, parse_special=True)[0]
+        vp = vstart = iend = None
+        if not inkling:
+            vp = self.tok.encode(video_pad, parse_special=True)[0]
+            vstart = self.tok.encode(video_start, parse_special=True)[0]
+            # every frame is an independent image: the image's own begin / end markers around its pads
+            iend = self.tok.encode("<|vision_end|>", parse_special=True)[0]
+        frame = (start, pad, iend)
+        literal = self.tok.encode(image_pad, parse_special=False)
+        encoded = [e for kind, e in enc if kind == "image"]
+        # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
+        # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
+        # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
+        out, k = [], 0
+        for j, t in enumerate(ids):
+            if t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
+                out += [pad] * encoded[k]
+                k += 1
+            elif t == pad:
+                out += literal
+            else:
+                out.append(t)
+        if k != len(encoded):
+            raise ValueError("the prompt and its images do not match")
+        ids = out
+        # each <|video|> marker -> its frames, every frame an independent image wrapped in the image's own
+        # markers (GLM-5.3 reads a video as a row of pictures; no timestamp text between the frames)
+        videos = [e for kind, e in enc if kind == "video"]
+        if videos:
+            vliteral = self.tok.encode(video_pad, parse_special=False)
+            out, k = [], 0
+            for j, t in enumerate(ids):
+                if t == vp and j > 0 and ids[j - 1] == vstart and k < len(videos):
+                    for n in videos[k]:
+                        out += [frame[0]] + [pad] * n + [frame[2]]
+                    k += 1
+                elif t == vp:
+                    out += vliteral
+                else:
+                    out.append(t)
+            if k != len(videos):
+                raise ValueError("the prompt and its videos do not match")
+            ids = out
+        return ids
 
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
@@ -4139,7 +4334,7 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                 mcp_names):
+                 mcp_names, media_stream=None):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
@@ -4226,7 +4421,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         # a required tool call applies to the first answer only: after the tools ran, the model answers freely
         kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
         sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
-        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling))
+        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel,
+                                             guard=svc._loop_guard_on(sampling), media_stream=media_stream)
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
@@ -5181,12 +5377,10 @@ def make_handler(svc: Service):
                 self._sse()
                 for item in itertools.chain([first], events):
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        self._keepalive()
                     else:
                         name, data = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(data, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
+                        self._sse_data(data, name)
             except OSError:
                 cancel.set()
                 if not self.answer_started:
@@ -5220,17 +5414,14 @@ def make_handler(svc: Service):
             finally:
                 if events is not None:
                     events.close()
-                # A disconnect before the generator starts, or failed preparation, cannot run Service.run's cleanup.
-                emb = getattr(svc.embeddings, "path", None)
-                if emb:
-                    Path(emb).unlink(missing_ok=True)
+                svc.clear_embeddings()
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             req["_api"] = "openai"
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req)
-            max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
+            max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
             if use_mcp:
@@ -5240,77 +5431,121 @@ def make_handler(svc: Service):
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
-            turn_mark("prepare_start")
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
-            turn_mark("prepared")
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"]}
-            req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
-            req = {**req, "_think_resume": kw.get("_think_resume")}
-            _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-            cancel = threading.Event()
-            watch_client(self, cancel)
-            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
-            if not req.get("stream"):
-                return self._json(200, openai_collect(with_partial(chunks, openai_texts),
-                                                      logprobs=logprobs_asked(req) is not None))
-            self._sse()
-            try:
-                for c in chunks:
-                    if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
-                    else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
-            except OSError:
-                cancel.set()                                 # client went away: stop the engine
-                chunks.close()
-            except EngineDied as e:                          # mid-stream: say so, then end the stream properly
-                err = {"error": {"type": "server_error", "message": died_text(e)}}
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
-            except ValueError as e:                          # the engine's ERR after the stream started: the
-                err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            self._chat(req, messages, tools, kw, max_new, {t["name"] for t in extra} if use_mcp else None)
 
         def _anthropic(self, req):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
-            svc.check_request(req)                             # a bad sampling field: a 400, now
+            svc.check_request(req)
             messages, tools, kw = anthropic_to_messages(req)
-            max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"]}
-            req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
-            req = {**req, "_think_resume": kw.get("_think_resume")}
-            _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
+            max_new = int(req.get("max_tokens") or 0)
+            self._chat(req, messages, tools, kw, max_new)
+
+        @contextlib.contextmanager
+        def _preparation_heartbeats(self, cancel):
+            # Preparation and generation use the request thread's embeddings. Only the socket writer
+            # runs separately during preparation, and it hands back the socket before generation.
+            finished = threading.Event()
+
+            def ping():
+                every = queue_ping_seconds()
+                while not finished.wait(every) and not cancel.is_set():
+                    try:
+                        if not self.answer_started:
+                            self._sse()
+                        self._keepalive()
+                    except OSError:
+                        cancel.set()
+                        return
+
+            writer = threading.Thread(target=ping, name="media-keepalive", daemon=True)
+            writer.start()
+            try:
+                yield
+            finally:
+                finished.set()
+                writer.join()
+
+        def _keepalive(self):
+            self.wfile.write(b": keep-alive\n\n")
+            self.wfile.flush()
+
+        def _chat(self, req, messages, tools, kw, max_req, mcp_names=None):
+            anthropic = req["_api"] == "anthropic"
+            stream = req.get("stream")
             cancel = threading.Event()
             watch_client(self, cancel)
-            events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
-            if not req.get("stream"):
-                return self._json(200, anthropic_collect(with_partial(events, anthropic_texts)))
-            self._sse()
+            svc.embeddings.path = None
             try:
-                for item in events:
-                    if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                turn_mark("prepare_start")
+                media_stream = (lambda: self._preparation_heartbeats(cancel)) if stream else None
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel,
+                                                     guard=svc._loop_guard_on(req), media_stream=media_stream)
+                turn_mark("prepared")
+                if cancel.is_set():
+                    return
+                if kw.get("_prefill"):
+                    req = {**req, "_prefill": kw["_prefill"]}
+                req = {**req, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
+                _debug_req(req["_api"], req, messages, tools, max_new, thinking, len(ids))
+                if anthropic:
+                    items = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
+                else:
+                    run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req,
+                                       cancel, mcp_names, media_stream) if mcp_names else None
+                    items = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
+                # Signal a failed write before closing the generator, so it drains a cancelled engine call.
+                with contextlib.closing(items):
+                    try:
+                        if not stream:
+                            if anthropic:
+                                return self._json(200, anthropic_collect(with_partial(items, anthropic_texts)))
+                            return self._json(200, openai_collect(with_partial(items, openai_texts),
+                                                                  logprobs=logprobs_asked(req) is not None))
+                        if not self.answer_started:
+                            self._sse()
+                        for item in items:
+                            if item is None:
+                                self._keepalive()
+                            elif anthropic:
+                                name, data = item
+                                self._sse_data(data, name)
+                            else:
+                                self._sse_data(item)
+                        if not anthropic:
+                            self.wfile.write(b"data: [DONE]\n\n")
+                    except OSError:
+                        cancel.set()
+                        raise
+            except MediaCancelled:
+                if not cancel.is_set():
+                    raise
+            except (BadBody, EngineDied, ValueError, RuntimeError, OSError) as e:
+                if cancel.is_set() or isinstance(e, ConnectionError):
+                    return
+                if not self.answer_started:
+                    raise
+                message = died_text(e) if isinstance(e, EngineDied) else str(e)
+                if isinstance(e, (RuntimeError, OSError)) and not isinstance(e, EngineDied):
+                    message = "could not prepare or generate the answer"
+                try:
+                    if anthropic:
+                        self._sse_data({"type": "error", "error": {"type": "api_error", "message": message}}, "error")
                     else:
-                        name, e = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-            except OSError:
+                        payload = error_body(e) if isinstance(e, ContextOverflow) else {
+                            "error": {"type": "server_error", "message": message}}
+                        self._sse_data(payload)
+                        self.wfile.write(b"data: [DONE]\n\n")
+                except OSError:
+                    pass
+            finally:
                 cancel.set()
-                events.close()
-            except EngineDied as e:                          # mid-stream: Anthropic's error event
-                err = {"type": "error", "error": {"type": "api_error", "message": died_text(e)}}
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
-            except ValueError as e:                          # the engine's ERR after the stream started
-                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                svc.clear_embeddings()
+
+        def _sse_data(self, data, name=None):
+            label = f"event: {name}\n".encode() if name else b""
+            self.wfile.write(label + b"data: " + json.dumps(data, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.flush()
 
     return Handler
 

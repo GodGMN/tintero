@@ -191,6 +191,7 @@ int main(int argc, char** argv) {
         if (vid) opt.video_params.timestamp_interval_ms = 0;   // no timestamp text between the frames (v1)
         mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false, opt);
         if (!bw.bitmap) {
+            if (bw.video_ctx) mtmd_helper_video_free(bw.video_ctx);
             std::printf("ERR cannot read the %s %s\n", vid ? "video" : "image", img.c_str());
             std::fflush(stdout);
             continue;
@@ -234,14 +235,15 @@ int main(int argc, char** argv) {
             total_tokens += n;
         }
         if (f) std::fclose(f);
+        mtmd_input_chunks_free(chunks);
+        mtmd_bitmap_free(bw.bitmap);
+        if (bw.video_ctx) mtmd_helper_video_free(bw.video_ctx);
+        // The reply releases the server's exclusive turn.
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (err.empty() && vid) std::printf("OK %d %d %.0f\n", n_frames, total_tokens, ms);
         else if (err.empty()) std::printf("OK %d %d %d %.0f\n", total_tokens, nx, ny, ms);
         else std::printf("ERR %s\n", err.c_str());
         std::fflush(stdout);
-        mtmd_input_chunks_free(chunks);
-        mtmd_bitmap_free(bw.bitmap);
-        if (bw.video_ctx) mtmd_helper_video_free(bw.video_ctx);
     }
     mtmd_free(ctx);
     llama_model_free(text);

@@ -75,10 +75,10 @@ class ToolVideos(unittest.TestCase):
                 path.write_bytes(bytes([len(self.sources)]))
                 return path
 
-            def encode(self, source):
+            def encode(self, source, cancel=None):
                 return self._record(source), 3
 
-            def encode_video(self, source):
+            def encode_video(self, source, cancel=None):
                 return self._record(source), [2, 5]
 
         req = {"messages": [
@@ -146,7 +146,7 @@ class VideoGuards(unittest.TestCase):
         from unittest.mock import patch
         from serve.server import Vision
         with tempfile.TemporaryDirectory() as d, patch("shutil.which", return_value="/usr/bin/ffmpeg"), \
-                patch.object(Vision, "video_seconds", staticmethod(lambda path: 600.0)), \
+                patch.object(Vision, "video_seconds", staticmethod(lambda path, cancel=None: 600.0)), \
                 patch.dict("os.environ", {"MAYA_VIDEO_MAX_FRAMES": "240"}):
             with self.assertRaisesRegex(ValueError, r"600 s long: 2400 frames"):
                 self.vision(d, b"\0\0\0\x18ftypisom").encode_video("clip.mp4")
