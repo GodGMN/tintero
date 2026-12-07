@@ -563,7 +563,7 @@ struct Weights::Impl {
         return true;
     }
 
-    void prepare_gpu(size_t reserve_bytes) {
+    void prepare_gpu(size_t reserve_bytes, size_t resident_extra) {
         if (gpu_prepared) return;
         size_t free_mem = 0, total_mem = 0;
         check(cudaMemGetInfo(&free_mem, &total_mem), "query available GPU memory");
@@ -642,7 +642,8 @@ struct Weights::Impl {
             cache_limit = static_cast<size_t>(std::strtod(mib, nullptr) * double(1 << 20));
         }
         gpu_exp_layers = 0;
-        if (expert_bytes <= std::min(budget, cache_limit)) {
+        const size_t resident_budget = budget > resident_extra ? budget - resident_extra : 0;
+        if (expert_bytes <= std::min(resident_budget, cache_limit)) {
             for (int blk = 0; blk < n_blocks; ++blk) {
                 for (const auto& name : expert_by_layer[blk]) try_upload_tensor(get_mut(name), budget);
                 if (!expert_by_layer[blk].empty()) ++gpu_exp_layers;
@@ -868,8 +869,8 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     return result;
 }
 
-void Weights::prepare_gpu(size_t reserve_bytes) {
-    impl_->prepare_gpu(reserve_bytes);
+void Weights::prepare_gpu(size_t reserve_bytes, size_t resident_extra) {
+    impl_->prepare_gpu(reserve_bytes, resident_extra);
 }
 
 TensorView Weights::view(const std::string& name) const {

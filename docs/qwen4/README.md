@@ -62,7 +62,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 |---|---|
 | `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per causal subchunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). |
 | `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
-| `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the VRAM expert cache. Setting it below the size of the experts also forces the cache on a card that could hold them. |
+| `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the VRAM expert cache, including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
 | `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 1100 MiB). |
 | `TINTERO_QWEN4_ELASTIC` | Elastic CUDA VMM for KV caches and VRAM expert pools (auto on when VMM is supported and full KV exceeds 128 MiB; 0 disables, 1 forces on). |
@@ -77,7 +77,8 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
 | `TINTERO_QWEN4_SPEC_STATS=1` | Print per-request speculative decoding acceptance, histogram and draft/verify/keep timings to stderr. |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
-| `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, and the cache hits and misses, when the process exits. |
+| `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, the cache hits and misses, and the expert bytes uploaded and read from disk per token for prompt reading and decode, when the process exits. |
+| `TINTERO_QWEN4_CACHE_TRACE=N` | Every N decode steps, print the running decode misses, uploaded and disk bytes, and cache rows. |
 
 Measured with Q4_K_M and greedy decoding. The prompt rows use the first tokens of `serve/frontend.py`; the code benchmark is `tools/ik2_http_bench.py --suite code --max-tokens 192` against the HTTP server.
 
@@ -99,6 +100,44 @@ With the MTP head loaded, prompts read about 2% slower, because its block reads 
 | Decode | 24 tokens/s |
 
 The T4 rows predate the faster decode and prompt kernels and the MTP head, which have only been measured on the DGX Spark.
+
+### 24 GB cards with 16 GB of RAM
+
+With Q4_K_M, the routed experts take 16.9 GiB and the rest of the model 3.0 GiB, plus 1.9 GiB for the MTP head. On a 24 GB card the experts fit, but the KV cache gets only what is left: with the MTP head and `TINTERO_QWEN4_KV=q8`, about 60K tokens. Setting `TINTERO_QWEN4_EXPERT_CACHE_MIB` below 17,280 moves the experts into the VRAM expert cache and leaves the rest of the card to the KV cache.
+
+Under elastic VMM the cache is an upper limit. KV grows on demand and shrinks the cache when it needs room. When the context limit is set with `--ctx` and its KV does not fit beside resident experts, the engine starts in cache mode by itself, so a long prompt does not run out of memory halfway.
+
+The expert traffic below was counted on the DGX Spark. Prompts were the four `--suite code` prompts, run twice in one process, with greedy decoding, thinking off and a 512-token reply each. The host pool was limited to 8 GiB, roughly what a 16 GB machine gets. Steady state is the second round.
+
+| Cache cap | MTP head | Misses per token, steady | Uploaded per token | Read from disk per token |
+|---|---|---:|---:|---:|
+| 16 GiB | no / yes | 0 | 0 | 0 |
+| 14 GiB | no | 3.3 | 5.5 MiB | 0.16 MiB |
+| 14 GiB | yes | 1.6 | 2.7 MiB | 0.43 MiB |
+| 12 GiB | no | 8.0 | 13.5 MiB | 0.32 MiB |
+| 12 GiB | yes | 4.1 | 6.9 MiB | 2.6 MiB |
+
+The first request after start reads about 15 MiB per token from disk, because the host pool starts empty. A cold 16K-token prompt uploads 26 to 32 GiB and reads about 24 GiB from disk at every cap from 12 to 16 GiB: each 8,192-token prefill window uploads nearly every expert again. Right after that prompt, decode misses 18 times per token at 14 GiB and 34 times at 12 GiB until the decode set is back in VRAM.
+
+In cache mode the decode step is not a CUDA graph, and the MTP verify graph is off. On the Spark the MTP head then gave about 42 tokens/s instead of 58 to 68 with every expert resident. That loss is larger than the time spent uploading experts.
+
+Suggested settings for a 24 GB card and 16 GB of RAM:
+
+- Up to about 60K tokens: keep every expert resident, with the MTP head and `TINTERO_QWEN4_KV=q8`.
+- Up to about 240K tokens: keep every expert resident without the MTP head, with `TINTERO_QWEN4_KV=q8`. This is likely faster than capping the cache to keep the head.
+- Longer contexts: `TINTERO_QWEN4_EXPERT_CACHE_MIB=14336`, `TINTERO_QWEN4_KV=q8` and `--ctx` set to the context you need. That leaves room for about 500K tokens without the head.
+- Leave `TINTERO_QWEN4_HOST_CACHE_MIB` unset. On 16 GB the engine sizes the pinned pool from `MemAvailable` minus 3.5 GiB, about 8 GiB on an idle machine. Set it lower, for example 6144, if the desktop needs the memory.
+
+To repeat the counts on another card:
+
+```sh
+python3 tools/qwen4_expert_cap_sweep.py --engine build/tintero \
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
+  --draft /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  --caps full,16384,14336,12288 --host-mib auto --out sweep-out
+```
+
+It writes `results.jsonl`, `steady.jsonl` and `summary.md`. `TINTERO_QWEN4_PROFILE=1` slows decode, so its timings are not decode speed. For speed, rerun with `--extra-env TINTERO_QWEN4_PROFILE=0` and read `decode_ms` in `results.jsonl`.
 
 To check the GPU engine against the FP32 host reference on a small synthetic model, including the tensor-core kernels and the expert cache:
 
