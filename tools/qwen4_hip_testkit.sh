@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# First-run checks of the native Qwen4 engine on an AMD GPU (HIP build, RDNA 3 gfx1100).
+#
+#   tools/qwen4_hip_testkit.sh [--build] [--model FIRST-SHARD.gguf] [--mtp mtp-Qwen4-35B-A3B-Q8_0.gguf]
+#                              [--build-dir build-hip] [--out DIR] [--quick]
+#
+# Runs every step even when an earlier one fails, writes each step's output to its own log, and packs the
+# logs into DIR.tar.gz. A step that fails on the real model is retried with the fallbacks of docs/qwen4/HIP.md
+# (no decode graph, no elastic VMM, FP16 MoE, FP32 kernels) to show which part breaks.
+#
+#   step 1  unit tests of the ported pieces (mma emulation, top-20, head proxy, elastic VMM)
+#   step 2  tools/qwen4_gpu_parity.py on a synthetic model (no download)
+#   step 3  tools/qwen4_native_check.py on the real Q4_K_M GGUF (with --model)
+#   step 4  prompt reading (4K and 16K tokens) and decode, KV f16 and q8, with and without the MTP head
+set -u
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+build_dir="$root/build-hip"
+model=""
+mtp=""
+do_build=0
+quick=0
+out="$root/qwen4-hip-results-$(date +%Y%m%d-%H%M%S)"
+arch="${QWEN4_HIP_ARCH:-gfx1100}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --build) do_build=1 ;;
+        --model) model=$2; shift ;;
+        --mtp) mtp=$2; shift ;;
+        --build-dir) build_dir=$2; shift ;;
+        --out) out=$2; shift ;;
+        --quick) quick=1 ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+mkdir -p "$out"
+summary="$out/summary.txt"
+: > "$summary"
+failures=0
+engine="$build_dir/tintero"
+python=${PYTHON:-python3}
+
+note() { echo "$*" | tee -a "$summary"; }
+
+# run NAME TIMEOUT_SECONDS COMMAND...: log to $out/NAME.log, record PASS/FAIL/SKIP, never stop the script.
+run() {
+    local name=$1 limit=$2
+    shift 2
+    local log="$out/$name.log"
+    echo "== $name: $*" | tee -a "$summary"
+    { echo "# $(date -Is)"; echo "# $*"; env | grep -E '^(TINTERO_|HIP_|AMD_|HSA_|ROC)' | sort; echo; } > "$log"
+    local start=$SECONDS
+    timeout --kill-after=30 "$limit" "$@" >> "$log" 2>&1
+    local rc=$?
+    local took=$((SECONDS - start))
+    if [ $rc -eq 0 ]; then
+        note "   PASS ($took s)"
+    elif [ $rc -eq 77 ]; then
+        note "   SKIP ($took s)"
+    else
+        [ $rc -eq 124 ] && note "   TIMEOUT after $limit s"
+        note "   FAIL rc=$rc ($took s); last lines:"
+        tail -n 6 "$log" | sed 's/^/     | /' | tee -a "$summary"
+        failures=$((failures + 1))
+    fi
+    return $rc
+}
+
+# The engine's speed lines, if any, into the summary.
+speeds() {
+    grep -hE '^(prompt|decode|draft):' "$out/$1.log" 2>/dev/null | sed 's/^/     /' | tee -a "$summary"
+}
+
+# ---------------------------------------------------------------- system
+{
+    echo "date: $(date -Is)"
+    echo "repo: $(git -C "$root" rev-parse --short HEAD 2>/dev/null) $(git -C "$root" status --porcelain 2>/dev/null | wc -l) modified"
+    uname -a
+    grep -m1 'model name' /proc/cpuinfo
+    free -m
+    df -h "$root" ${model:+"$(dirname "$model")"}
+    echo
+    command -v hipconfig >/dev/null && hipconfig --version
+    cat /opt/rocm/.info/version 2>/dev/null
+    command -v rocminfo >/dev/null && rocminfo | grep -E 'Marketing Name|Name: +gfx|Wavefront|Compute Unit' | head -12
+    command -v rocm-smi >/dev/null && rocm-smi --showproductname --showmeminfo vram --showuse 2>&1
+    command -v amd-smi >/dev/null && amd-smi static --asic --vram 2>&1 | head -40
+} > "$out/system.log" 2>&1
+note "results: $out"
+note "system: $(grep -m1 'Marketing Name' "$out/system.log" | sed 's/.*: *//') / $(awk '/^Mem:/{print $2" MiB RAM"}' "$out/system.log")"
+
+# ---------------------------------------------------------------- build
+if [ $do_build -eq 1 ] || [ ! -x "$engine" ]; then
+    rocm=${ROCM_PATH:-/opt/rocm}
+    run build-configure 600 cmake -S "$root" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="$rocm" \
+        -DCMAKE_HIP_COMPILER="$rocm/llvm/bin/clang++" -DCMAKE_HIP_ARCHITECTURES="$arch" -DGPU_TARGETS="$arch"
+    run build 5400 cmake --build "$build_dir" -j"$(nproc)" --target tintero qwen4_mma_emulation_test \
+        qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test
+fi
+if [ ! -x "$engine" ]; then
+    note "no engine at $engine; stopping"
+    tar -czf "$out.tar.gz" -C "$(dirname "$out")" "$(basename "$out")"
+    exit 1
+fi
+
+# ---------------------------------------------------------------- step 1: unit tests
+for test in qwen4_mma_emulation_test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test; do
+    if [ -x "$build_dir/$test" ]; then
+        run "1-$test" 300 "$build_dir/$test"
+    else
+        note "== 1-$test: not built (cmake --build $build_dir --target $test)"
+    fi
+done
+
+# ---------------------------------------------------------------- step 2: synthetic parity
+if "$python" -c 'import numpy' 2>/dev/null; then
+    # The parity script sets the graph, FP32 and elastic switches per case; a failing case names its setting.
+    # These two switches it leaves alone, so a failure repeats with each to narrow it down.
+    if ! run 2-gpu-parity 3600 "$python" "$root/tools/qwen4_gpu_parity.py" "$engine"; then
+        TINTERO_QWEN4_MOE_FP16=1 run 2-gpu-parity-moe-fp16 3600 "$python" "$root/tools/qwen4_gpu_parity.py" "$engine"
+        TINTERO_QWEN4_NO_WY=1 run 2-gpu-parity-no-wy 3600 "$python" "$root/tools/qwen4_gpu_parity.py" "$engine"
+    fi
+else
+    note "== 2-gpu-parity: SKIP, $python has no numpy (python3 -m venv .venv && .venv/bin/pip install numpy; PYTHON=.venv/bin/python)"
+    failures=$((failures + 1))
+fi
+
+# ---------------------------------------------------------------- steps 3-4: real model
+if [ -z "$model" ]; then
+    note "== steps 3-4 skipped: pass --model /path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+else
+    note "page cache before loading: $(free -m | awk '/^Mem:/{print "available "$7" MiB"}')"
+    if run 3-native-check 3600 "$python" "$root/tools/qwen4_native_check.py" --engine "$engine" --model "$model"; then
+        :
+    else
+        # Bisect: each fallback on its own.
+        TINTERO_QWEN4_NO_GRAPH=1 run 3-native-check-no-graph 3600 "$python" "$root/tools/qwen4_native_check.py" \
+            --engine "$engine" --model "$model"
+        TINTERO_QWEN4_ELASTIC=0 run 3-native-check-no-elastic 3600 "$python" "$root/tools/qwen4_native_check.py" \
+            --engine "$engine" --model "$model"
+        TINTERO_QWEN4_MOE_FP16=1 run 3-native-check-moe-fp16 3600 "$python" "$root/tools/qwen4_native_check.py" \
+            --engine "$engine" --model "$model"
+        TINTERO_QWEN4_FP32=1 run 3-native-check-fp32 3600 "$python" "$root/tools/qwen4_native_check.py" \
+            --engine "$engine" --model "$model"
+    fi
+
+    # Prompts: deterministic token IDs (not text), the same on every machine, so runs compare with each other.
+    for n in 4096 16384; do
+        "$python" - "$n" > "$out/prompt-$n.txt" <<'EOF'
+import sys
+n, x, ids = int(sys.argv[1]), 12345, []
+for _ in range(n):
+    x = (1103515245 * x + 12345) % 2**31
+    ids.append(1000 + x % 120000)
+print(",".join(map(str, ids)))
+EOF
+    done
+    bench() {   # bench NAME PROMPT_LEN GEN [extra engine args...]
+        local name=$1 len=$2 gen=$3
+        shift 3
+        run "4-$name" 1800 "$engine" --model "$model" --tokens "@$out/prompt-$len.txt" --gen "$gen" \
+            --ctx $((len + gen + 256)) "$@"
+        speeds "4-$name"
+    }
+    kvs="f16 q8"
+    lens="4096 16384"
+    [ $quick -eq 1 ] && kvs="f16" && lens="4096"
+    for kv in $kvs; do
+        for len in $lens; do
+            TINTERO_QWEN4_KV=$kv bench "target-kv$kv-$len" "$len" 256
+        done
+    done
+    if [ -n "$mtp" ]; then
+        for kv in $kvs; do
+            for len in $lens; do
+                TINTERO_QWEN4_KV=$kv bench "mtp-kv$kv-$len" "$len" 256 --draft "$mtp"
+            done
+        done
+    else
+        note "== MTP runs skipped: pass --mtp /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    fi
+    # Where the time goes, once, and the same run without the decode graph.
+    TINTERO_QWEN4_PROFILE=1 bench profile-4096 4096 128
+    TINTERO_QWEN4_NO_GRAPH=1 bench no-graph-4096 4096 128
+fi
+
+# ---------------------------------------------------------------- collect
+{
+    command -v rocm-smi >/dev/null && rocm-smi --showmeminfo vram --showuse --showtemp --showpower 2>&1
+    echo
+    dmesg 2>/dev/null | grep -iE 'amdgpu|gpu reset|page fault|ring .* timeout' | tail -n 60 ||
+        echo "(dmesg needs root: sudo dmesg | grep -i amdgpu)"
+} > "$out/after.log" 2>&1
+note "failed steps: $failures"
+tar -czf "$out.tar.gz" -C "$(dirname "$out")" "$(basename "$out")"
+note "send back: $out.tar.gz"
+[ $failures -eq 0 ]

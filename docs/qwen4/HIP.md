@@ -1,0 +1,71 @@
+# Native Qwen4 on AMD (HIP)
+
+The native Qwen4 engine builds for RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. This port has been compiled for `gfx1100` with ROCm 7.2 but has not yet run on AMD hardware. The first run uses the test kit below.
+
+## What differs from CUDA
+
+| Piece | CUDA | HIP |
+|---|---|---|
+| Tensor-core products (`mma.sync` m16n8k16 FP16 and m16n8k32 INT8) in the MoE prompt tiles, the INT8 Q4_K experts, GatedDeltaNet chunks and prompt attention | PTX instructions | [`src/qwen4/mma_emulation.cuh`](../../src/qwen4/mma_emulation.cuh): each lane gathers its rows and columns with DPP and `ds_bpermute` and multiplies with `v_dot2_f32_f16` or `v_dot4_i32_iu8`. Same fragments and results, slower than a native WMMA kernel. |
+| `__dp4a` INT8 decode kernels | native | `v_dot4_i32_iu8` (existing shim) |
+| bfloat16 conversions | `cuda_bf16.h` | `hip_bf16.h` |
+| Top-20 and head-proxy block sorts | CUB | hipCUB |
+| Elastic KV and expert pools | CUDA driver VMM (`cuMem*`) | `hipMem*` with the same calls |
+| Dense GEMMs | cuBLAS, TF32 allowed | hipBLAS, FP32 stays FP32 |
+| Decode and verify graphs | CUDA graphs | HIP graphs (stream capture) |
+
+To run the emulated products on NVIDIA, build with `-DCMAKE_CUDA_FLAGS=-DQWEN4_EMULATE_MMA`. The parity script passes with that build on the DGX Spark, so the kernels and the emulation agree. What only an AMD GPU can test is the DPP lane exchange, hipCUB, `hipMem*`, HIP graphs and hipBLAS.
+
+## Build
+
+Linux with ROCm 7.2 under `/opt/rocm`, the same toolchain as the Inkling HIP build in the [README](../../README.md):
+
+```sh
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=ON \
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
+cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20_test \
+  qwen4_head_proxy_test qwen4_elastic_vmm_test
+```
+
+`gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS.
+
+Windows HIP (ROCm 7.2 SDK) is untested for Qwen4. The Inkling engine builds there with the same options, but the Qwen4 elastic pools need the HIP virtual memory calls; if they fail, set `TINTERO_QWEN4_ELASTIC=0`.
+
+## Test kit
+
+`tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install numpy
+PYTHON=.venv/bin/python tools/qwen4_hip_testkit.sh --build \
+  --model /nvme/Qwen4-35B-A3B-Q4_K_M.gguf --mtp /nvme/mtp-Qwen4-35B-A3B-Q8_0.gguf
+```
+
+1. Unit tests of the ported pieces (seconds): the mma emulation against a host reference, top-20, head proxy, elastic VMM.
+2. `tools/qwen4_gpu_parity.py` on a synthetic model of a few megabytes, no download: every weight format, FP32 and tensor-core kernels, expert cache, elastic VMM, decode graph, MTP and DFlash2 heads. This is the quickest full signal.
+3. With `--model`: `tools/qwen4_native_check.py`, greedy tokens against the reference on the real Q4_K_M GGUF. A failure repeats the check with each fallback below, so the logs show which piece breaks.
+4. Prompt reading at 4,096 and 16,384 tokens and 256 decoded tokens, KV `f16` and `q8`, with and without the MTP head; one profiled run and one without the decode graph. The prompts are fixed pseudo-random token IDs, so speeds compare across machines but not with the README tables, which read source code.
+
+Without `--model` the kit stops after step 2. `--quick` runs only KV `f16` at 4,096 tokens.
+
+### Memory on a 24 GB card with 16 GB of RAM
+
+Estimates, not yet measured: the Q4_K_M weights the engine keeps on the GPU take about 19.9 GiB (16.9 GiB routed experts, 3.0 GiB dense layers, output and embeddings); the per-layer token embedding table (10.7 GiB) stays on disk and is read on demand; FP16 KV takes about 20 KiB a token; the engine leaves 1.1 GiB free (`TINTERO_QWEN4_VRAM_RESERVE_MIB`). The MTP head adds about 1.9 GB, so with it some experts may not fit and the engine switches to its expert cache, which reads the rest from RAM or disk. Keep the GGUF on an NVMe drive, close the desktop session's heavy GPU users, and check the engine's `Qwen4 KV cache` and expert cache lines on stderr.
+
+## If something breaks
+
+| Symptom | Try |
+|---|---|
+| Crash or wrong tokens only with the decode graph (parity case "... graph", or `native-check-no-graph` passes) | `TINTERO_QWEN4_NO_GRAPH=1` |
+| Error in `hipMem*`, "VMM", or growing the KV cache | `TINTERO_QWEN4_ELASTIC=0` (fixed KV for the whole context; lower `--ctx`) |
+| Wrong tokens in long prompts, right with `TINTERO_QWEN4_MOE_FP16=1` | INT8 Q4_K expert kernels (emulated `mma16832_s8` or `__dp4a`) |
+| Wrong tokens, right with `TINTERO_QWEN4_NO_WY=1` | GatedDeltaNet chunk kernels |
+| Wrong tokens, right only with `TINTERO_QWEN4_FP32=1` | an emulated FP16 product or hipBLAS; FP32 avoids every emulated product |
+| Wrong top tokens with sampling | `TINTERO_QWEN4_TOP20=0` (hipCUB block sort) |
+| Out of GPU memory at load | `TINTERO_QWEN4_EXPERT_CACHE_MIB=15000`, a smaller `--ctx`, or no MTP head |
+| Out of RAM | `TINTERO_QWEN4_HOST_CACHE_MIB=2048` |
+| A kernel fault without a name | `AMD_SERIALIZE_KERNEL=3 HIP_LAUNCH_BLOCKING=1 AMD_LOG_LEVEL=3` and the last kernel in the log; `sudo dmesg | grep -i amdgpu` |
+
+The engine prints `native Qwen4 CUDA` on stderr in the HIP build too; the name refers to the engine, not the vendor.
