@@ -41,6 +41,8 @@ static bool env_enabled(const char* name) {
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+#include "ik2_expert_warmup.cuh"
+
 // ---- the files
 
 struct Shards {
@@ -3146,6 +3148,25 @@ int main(int argc, char** argv) {
         return v;
     };
 
+    uint64_t warmup_budget = 0;
+    if (const char* value = getenv("IK2_EXPERT_WARMUP_MIB"); value && !ik2::parse_expert_budget(value, warmup_budget))
+        die("IK2_EXPERT_WARMUP_MIB requires a nonnegative integer in MiB");
+    const char* expert_trace = getenv("IK2_EXPERT_CACHE_TRACE");
+    if (warmup_budget || (expert_trace && *expert_trace)) {
+        const auto& cache = dev_cache(0);
+        const bool offload = n_gpu == 1 && batch_width == 1 && !gpu_served && !g_fast && !g_pool &&
+                             !drafter && g_mv && c.K <= 64 && !cache.pools.empty() &&
+                             cache.total_slots() < c.n_layer * c.E;
+        if (offload) {
+            expert_warmup.budget = warmup_budget;
+            if (expert_trace && !serve) expert_warmup.trace_path = expert_trace;
+        } else {
+            std::fprintf(stderr, "expert cache trace and preload require single-GPU S3-FIFO offload and scalar decode\n");
+        }
+        if (expert_trace && *expert_trace && serve)
+            std::fprintf(stderr, "expert cache trace is available for CLI generation only\n");
+    }
+
     if (serve) {
         if (eos_ids.empty()) {
             if (const auto* e = S.get("tokenizer.ggml.eos_token_id")) eos_ids.push_back((int) e->u);
@@ -3502,6 +3523,7 @@ int main(int argc, char** argv) {
             for (auto& v : g_cnt_hist) v = 0;
             for (auto& v : g_src_hist) v = 0;
             bool cancelled = false;
+            expert_warmup.begin_prefill(M, int(L), int(ids.size()), max_new);
             if (tier_active && ids.size() - L >= (size_t)2 * chunk) replace_expert_pools(M, false);
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
@@ -3556,6 +3578,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (cancelled) {
+                expert_warmup.finish();
                 reset(slot);
                 if (serve_maya) std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d\n", ids.size(), (now() - t0) * 1e3, cached);
                 else std::printf("@END cancelled %zu %d %.3f %.3f\n", ids.size(), cached, now() - t0, 0.0);
@@ -3563,6 +3586,7 @@ int main(int argc, char** argv) {
                 busy = false;
                 continue;
             }
+            expert_warmup.end_prefill();
             if (L < ids.size()) {
                 hist = ids;
                 hist_sig = sig;
@@ -3726,6 +3750,7 @@ int main(int argc, char** argv) {
                 }
                 hist.push_back(tok);
             }
+            expert_warmup.finish();
             if (suffix_stats.forwards)
                 std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals\n",
                              suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
@@ -3769,6 +3794,7 @@ int main(int argc, char** argv) {
     int first_best = -1;
     const int T_sup = g_dev[0].W.T_sup;
     const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
+    expert_warmup.begin_prefill(M, 0, int(prompt.size()), gen);
     if (T_sup > 0 && (n_gpu == 1 || dual()) && !drafter && !all_rows && (int) prompt.size() > 64) {
         BigScratch bs;
         const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
@@ -3811,6 +3837,7 @@ int main(int argc, char** argv) {
         prompt_logits.close();
         if (!prompt_logits) die("closing prompt logits failed");
     }
+    expert_warmup.end_prefill();
     const double prompt_s = now() - tp;
     std::printf("prompt: %zu tokens in %.2f s (%.1f tok/s); experts %.2f s of it, uploads %.2f s; cache %llu hits, "
                 "%llu misses, %.1f GiB copied\n",
@@ -3914,6 +3941,7 @@ int main(int argc, char** argv) {
             best = ag[0];
         }
     }
+    expert_warmup.finish();
     if (lo) std::fclose(lo);
     if (!force.empty())
         std::printf("forced: %d tokens fed, the model's pick agreed with the next one %d times (%.2f%%)\n",

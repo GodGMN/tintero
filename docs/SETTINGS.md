@@ -206,6 +206,8 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_SEED` | random each start | Base seed for sampled requests that send no `seed`. Unset, each engine start draws a fresh one, so a restart does not repeat earlier samples. A request's own `seed` always reproduces. |
 | `IK2_WARM` | model profile | Read expert counts from this file at startup. An empty value starts cold. |
 | `IK2_POP_OUT` | model profile | Save the updated counts here on clean shutdown. An empty value disables saving. The resident decoder normally counts on the GPU. An explicit output path selects the existing host profiling path. |
+| `IK2_EXPERT_CACHE_TRACE` | unset | Write an aggregate expert-cache trace from CLI generation on single-GPU S3-FIFO offload. See the [offline simulator](../tools/ik2/README.md#expert-cache-replay). |
+| `IK2_EXPERT_WARMUP_MIB` | `0` | Experimental transfer budget per request on single-GPU S3-FIFO offload. Before the first decode step, load missing experts ranked by picks in the last 32 newly processed prefill tokens. Use free slots first, then replace probation entries with zero cache frequency and lower tail counts. |
 | `IK2_EP` | off | `1` with `--gpus 2`: expert parallel - each layer's experts dealt to both GPUs by how often they are picked, each GPU its own cache and link; attention and the KV cache on GPU 0. Decode 22 -> 42 tok/s on two RTX PRO 6000s. Off, `--gpus 2` splits the layers |
 | `IK2_EP_SPLIT` | `0.5` | GPU 1's share of the picks under `IK2_EP` (GPU 0 also holds the dense weights and the KV cache). |
 | `IK2_TP` | off | `1` with `--gpus 2`: the experts tensor parallel instead (each GPU half of every expert): decode 42.8 vs EP's 41.3 tok/s, prompts slower |

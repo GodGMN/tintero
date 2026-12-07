@@ -980,6 +980,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     ExpertCache* ECp = &dev_cache(g_cur);
 #define W (*Wp)
 #define EC (*ECp)
+    const bool measure_experts = generation && expert_warmup.active() && expert_warmup.begin_decode(M, EC);
+    const bool collect_experts = expert_warmup.collecting_routes();
     // A headless chunk can return with its kernels queued. Its caller will refill the same
     // pinned token positions and embeddings, so release those buffers once both copies finish.
     cudaEvent_t input_copy = out_mode == OutMode::kNone ? W.prefill_inputs_copied : nullptr;
@@ -1134,6 +1136,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         const int* top = W.route_h;
         const float* w = (const float*) (W.route_h + S);
         pop_count(l, top, S);
+        if (collect_experts) expert_warmup.routes(c, vis, l, pos0, T, top);
         g_pf.lap(g_pf.route);
         if (!dump.empty()) {   // the experts picked, [T][K] int32 (compare with the reference's blk.L.picks)
             FILE* f = std::fopen((dump + "/blk." + std::to_string(vis) + ".picks.i32").c_str(), "wb");
@@ -1666,6 +1669,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     if (capture) capture_visit(c.n_visit - 1);
     run_head(M, T, all_logits, out_mode, nb, W.h, W, logits_out, argmax_out);
     if (input_copy) CU(cudaEventSynchronize(input_copy));
+    if (measure_experts) expert_warmup.end_decode(EC);
 #undef W
 #undef EC
 }
@@ -1792,6 +1796,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     use_dev(M.L[0].dev);
     Work& W = dev_work(g_cur);
     ExpertCache& EC = dev_cache(g_cur);
+    const bool collect_experts = expert_warmup.collecting_routes();
 
     // Embed and norm all T tokens in sub-chunks of <= W.Tm
     {
@@ -1864,6 +1869,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         const int* top_h = W.route_h;
         const float* w_h = (const float*) (W.route_h + S);
         pop_count(l, top_h, S);
+        if (collect_experts) expert_warmup.routes(c, vis, l, pos0, T, top_h);
         g_pf.lap(g_pf.route);
         if (g_trace) {
             const int hdr[3] = {l, T, c.K};

@@ -2,6 +2,7 @@
 
 // Private host state and operations shared by startup, prefill and resident decode.
 
+#include "ik2_expert_warmup.hpp"
 #include "ik2_host_store.hpp"
 #include "ik2_usage.hpp"
 #include "ik2_cpu.hpp"
@@ -358,163 +359,36 @@ inline size_t tp_bytes(const Layer& Ly, int d) {
     for (int r = 0; r < 3; ++r) tp_part(Ly, d, r, o, b), t += b;
     return t;
 }
-struct ExpertCache {
-    static constexpr uint8_t kMaxFreq = 7;
-    struct Pool {
-        size_t slot_bytes = 0;
-        int n_slots = 0, prob_cap = 0, n_layers = 0;
-        int n_active = 0;               // slots in use as cache; [n_active, n_slots) lent out (lend)
-        uint8_t* data = nullptr;
-        std::vector<int> owner;         // slot -> expert idx (l * E + e), -1 if free
-        std::vector<uint64_t> used;     // slot -> last tick
-        std::vector<uint64_t> sseq;     // slot -> lazy batch seq (0: none)
-        std::vector<uint8_t> qid;       // 0=free, 1=prob, 2=main
-        std::vector<uint8_t> freq;      // saturating access counter [0..kMaxFreq]
-        std::vector<int> prev, next;
-        int prob_head = -1, prob_tail = -1, prob_sz = 0;
-        int main_head = -1, main_tail = -1, main_sz = 0;
-        int free_head = -1;
-        uint64_t ghost_seq = 1;
-    };
-
-    int n_layers = 0, E = 0;
-    std::vector<Pool> pools;
-    std::vector<int> layer_pool;       // layer l -> pool index (-1 if on another GPU)
-    std::vector<int> loc;              // l * E + e -> slot in pools[layer_pool[l]], or -1
-    std::vector<uint64_t> ghost_at;    // l * E + e -> ghost_seq when evicted in decode (0: none)
+struct ExpertCache : ik2::ExpertCachePolicy {
+    int n_layers = 0;
     int last_handle = -1;
     bool scan = false;   // a long prefill's pass (evict_scan; IK2_SCAN=0: off)
     int tp = -1;         // IK2_TP: this GPU's half of every expert (its index), not whole experts
-    uint64_t tick = 0, hits = 0, misses = 0, bytes_up = 0;
+    uint64_t hits = 0, misses = 0, bytes_up = 0, evicted_bytes = 0;
     double t_up = 0;
 
-    static void push_back(Pool& P, int q, int s) {
-        P.qid[s] = (uint8_t) q;
-        P.prev[s] = -1;
-        P.next[s] = -1;
-        int& hd = q == 1 ? P.prob_head : P.main_head;
-        int& tl = q == 1 ? P.prob_tail : P.main_tail;
-        int& sz = q == 1 ? P.prob_sz : P.main_sz;
-        if (tl < 0) hd = tl = s;
-        else P.next[tl] = s, P.prev[s] = tl, tl = s;
-        ++sz;
-    }
-    static int pop_front(Pool& P, int q) {
-        int& hd = q == 1 ? P.prob_head : P.main_head;
-        int& tl = q == 1 ? P.prob_tail : P.main_tail;
-        int& sz = q == 1 ? P.prob_sz : P.main_sz;
-        const int s = hd;
-        if (s < 0) return -1;
-        hd = P.next[s];
-        if (hd >= 0) P.prev[hd] = -1;
-        else tl = -1;
-        P.prev[s] = P.next[s] = -1;
-        P.qid[s] = 0;
-        --sz;
-        return s;
-    }
-    static int evict_from_prob(Pool& P, uint64_t t, bool& saw_busy_lazy) {
-        const int n = P.prob_sz;
-        for (int i = 0; i < n; ++i) {
-            const int s = pop_front(P, 1);
-            if (P.used[s] >= t) {
-                push_back(P, 1, s);
-                continue;
-            }
-            if (P.sseq[s] > g_seq_done) {
-                lazy_poll();
-                if (P.sseq[s] > g_seq_done) {
-                    saw_busy_lazy = true;
-                    push_back(P, 1, s);
-                    continue;
-                }
-            }
-            if (P.freq[s] > 0) {
-                P.freq[s] = std::min<uint8_t>(P.freq[s] - 1, 1);
-                push_back(P, 2, s);
-                continue;
-            }
-            return s;
-        }
-        return -1;
-    }
-    static int evict_from_main(Pool& P, uint64_t t, bool& saw_busy_lazy) {
-        int pinned_run = 0;
-        while (P.main_sz > 0 && pinned_run < P.main_sz) {
-            const int s = pop_front(P, 2);
-            if (P.used[s] >= t) {
-                ++pinned_run;
-                push_back(P, 2, s);
-                continue;
-            }
-            if (P.sseq[s] > g_seq_done) {
-                lazy_poll();
-                if (P.sseq[s] > g_seq_done) {
-                    saw_busy_lazy = true;
-                    ++pinned_run;
-                    push_back(P, 2, s);
-                    continue;
-                }
-            }
-            pinned_run = 0;
-            if (P.freq[s] > 0) {
-                --P.freq[s];
-                push_back(P, 2, s);
-                continue;
-            }
-            return s;
-        }
-        return -1;
-    }
-    // A pass that streams nearly every expert of every layer in order (a long prefill), once the cache is full:
-    // the victim is the most recently taken probation slot that is free to go (in practice an expert of the layer
-    // just computed), not the oldest. Under the usual order such a pass, larger than the cache, evicts the experts of
-    // the layers it is about to reach, and the next pass finds none of them (32k after other prompts: 9% hits);
-    // like this, the streamed experts take turns in a few slots and the rest of the cache stays for the next pass.
-    static int evict_scan(Pool& P, uint64_t t) {
-        for (int s = P.prob_tail; s >= 0; s = P.prev[s]) {
-            if (P.used[s] >= t) continue;
-            if (P.sseq[s] > g_seq_done) {
-                lazy_poll();
-                if (P.sseq[s] > g_seq_done) continue;
-            }
-            unlink(P, s);
-            return s;
-        }
-        return -1;
-    }
-    static int alloc_slot(Pool& P, uint64_t t, bool scan = false) {
-        if (P.free_head >= 0) {
-            const int s = P.free_head;
-            P.free_head = P.next[s];
-            P.next[s] = P.prev[s] = -1;
-            return s;
-        }
-        if (scan) {
-            const int s = evict_scan(P, t);
-            if (s >= 0) return s;
+    static int alloc_slot(Pool& P, uint64_t t, bool scan) {
+        auto pending = [&](int slot) {
+            if (P.sseq[slot] <= g_seq_done) return false;
+            lazy_poll();
+            return P.sseq[slot] > g_seq_done;
+        };
+        if (scan && P.free_head < 0) {
+            const int slot = evict_scan(P, t, pending);
+            if (slot >= 0) return slot;
         }
         for (int attempt = 0; attempt < 2; ++attempt) {
             bool saw_busy_lazy = false;
-            int s = -1;
-            if (P.prob_sz > P.prob_cap || P.main_sz == 0) {
-                s = evict_from_prob(P, t, saw_busy_lazy);
-                if (s < 0) s = evict_from_main(P, t, saw_busy_lazy);
-            } else {
-                s = evict_from_main(P, t, saw_busy_lazy);
-                if (s < 0) {
-                    const int prev_main = P.main_sz;
-                    s = evict_from_prob(P, t, saw_busy_lazy);
-                    if (s < 0 && P.main_sz > prev_main) s = evict_from_main(P, t, saw_busy_lazy);
-                }
-            }
-            if (s >= 0) return s;
-            if (attempt == 0 && saw_busy_lazy) {
-                CU(cudaStreamSynchronize(g_cs));
-                g_seq_done = g_seq_next - 1;
-                continue;
-            }
-            break;
+            auto busy = [&](int slot) {
+                const bool busy_slot = pending(slot);
+                saw_busy_lazy |= busy_slot;
+                return busy_slot;
+            };
+            const int slot = try_slot(P, t, busy);
+            if (slot >= 0) return slot;
+            if (attempt != 0 || !saw_busy_lazy) break;
+            CU(cudaStreamSynchronize(g_cs));
+            g_seq_done = g_seq_next - 1;
         }
         die("expert cache: no slot free");
     }
@@ -642,50 +516,18 @@ struct ExpertCache {
         if (loc[idx] >= 0) {
             const int s = loc[idx];
             ++hits;
-            P.used[s] = t;
-            if (P.freq[s] < kMaxFreq) ++P.freq[s];
+            hit(P, s, t);
             last_handle = (p << 20) | s;
             return P.data + (size_t) s * P.slot_bytes;
         }
         ++misses;
         if (missed) *missed = true;
         const int best = alloc_slot(P, t, scan);
-        if (P.owner[best] >= 0) {
-            const int old_idx = P.owner[best];
-            loc[old_idx] = -1;
-            if (!is_prefill) ghost_at[old_idx] = P.ghost_seq;
-        }
-        if (!is_prefill) ++P.ghost_seq;
-        const bool is_ghost = !is_prefill && ghost_at[idx] != 0 && (P.ghost_seq - ghost_at[idx]) <= (uint64_t) P.n_slots;
-        P.owner[best] = idx;
-        P.used[best] = t;
-        P.sseq[best] = 0;
-        P.freq[best] = is_ghost ? 1 : 0;
-        push_back(P, is_ghost ? 2 : 1, best);
-        loc[idx] = best;
+        if (insert(P, best, idx, t, !is_prefill)) evicted_bytes += P.slot_bytes;
         last_handle = (p << 20) | best;
         uint8_t* dst = P.data + (size_t) best * P.slot_bytes;
         if (copy) copy_in(Ly, l, e, dst, st);
         return dst;
-    }
-    static void unlink(Pool& P, int s) {
-        const int q = P.qid[s];
-        if (!q) return;
-        int& hd = q == 1 ? P.prob_head : P.main_head;
-        int& tl = q == 1 ? P.prob_tail : P.main_tail;
-        int& sz = q == 1 ? P.prob_sz : P.main_sz;
-        if (P.prev[s] >= 0) P.next[P.prev[s]] = P.next[s];
-        else hd = P.next[s];
-        if (P.next[s] >= 0) P.prev[P.next[s]] = P.prev[s];
-        else tl = P.prev[s];
-        P.prev[s] = P.next[s] = -1;
-        P.qid[s] = 0;
-        --sz;
-    }
-    static void rebuild_free(Pool& P) {
-        P.free_head = -1;
-        for (int s = P.n_active - 1; s >= 0; --s)
-            if (P.owner[s] < 0 && P.qid[s] == 0) P.next[s] = P.free_head, P.prev[s] = -1, P.free_head = s;
     }
     // Lends the last k cache slots of pool p as one block of scratch (the experts in them are dropped), for a long
     // prefill whose passes stream the experts anyway; give_back() makes them cache slots again. Nothing may be in
@@ -764,6 +606,36 @@ struct ExpertCache {
         copy_in(Ly, e, dst, st);
     }
 };
+
+struct ExpertWarmupExperiment {
+    uint64_t budget = 0;
+    std::string trace_path;
+
+    void begin_prefill(const Model& model, int reused, int end, int max_new);
+    void end_prefill() { if (phase == Phase::Prefill) phase = Phase::Ready; }
+    bool active() const { return phase != Phase::Idle; }
+    bool collecting_routes() const { return phase == Phase::Prefill || (measuring && !trace_path.empty()); }
+    void routes(const Config& c, int visit, int layer, int pos, int rows, const int* experts);
+    bool begin_decode(const Model& model, ExpertCache& cache);
+    void end_decode(const ExpertCache& cache);
+    void finish();
+
+private:
+    enum class Phase { Idle, Prefill, Ready, Decode };
+    struct DecodeStats {
+        uint64_t hits = 0, misses = 0, copied = 0, evicted = 0;
+        double ms = 0;
+    };
+
+    Phase phase = Phase::Idle;
+    int tail_start = 0, steps = 0;
+    bool measuring = false;
+    ExpertCacheTrace trace;
+    DecodeStats step_start;
+    std::array<DecodeStats, 2> observed;
+};
+
+extern ExpertWarmupExperiment expert_warmup;
 
 // ---- the forward
 
