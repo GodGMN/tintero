@@ -104,6 +104,22 @@ With the MTP head loaded, prompts read about 2% slower, because its block reads 
 
 The T4 rows predate the faster decode and prompt kernels and the MTP head, which have only been measured on the DGX Spark.
 
+## Long context with the KV cache in host memory
+
+The sparse attention layers (10 of 40 on 35B-A3B, and the MTP head) read only the positions their indexer selects: 512 pools of four tokens plus the last partial pool, about 2,050 positions a query, whatever the context. With `TINTERO_QWEN4_KV_HOST=1` their whole K/V cache lives in pinned host memory and VRAM keeps the pooled indexer keys and a small cache of pools. Before each attention pass the GPU looks up the selected pools, copies the missing ones from host memory and points the selection at their cache slots, so the attention kernels and the decode and verify CUDA graphs are the ones used without it. New K/V rows are written to host memory, which also keeps rejected drafts, MTP and DFlash2 verification and prefix checkpoints exact. It needs the tensor-core kernels; with `TINTERO_QWEN4_FP32=1` the cache stays in VRAM.
+
+Host memory: about 10.6 KiB a token with `TINTERO_QWEN4_KV=q8` (2.7 GiB at 256K, 7.6 GiB at 750K), 20 KiB with FP16 and 6.3 KiB with Q4_0. VRAM: 640 bytes a token of pooled indexer keys plus the pool cache (85 MiB by default with Q8_0).
+
+Measured on the DGX Spark with Q8_0 KV, the default cache of 2,052 pools a layer and 64 generated tokens after a prompt cut from the repository's text (`TINTERO_QWEN4_KV_HOST_STATS=1`). The Spark's GPU shares its memory with the CPU, so the copies there cost no PCIe time; the last column estimates them at 24 GB/s, roughly PCIe 4.0 x16.
+
+| Prompt | Decode cache hits | Copied a decode token | Copied while reading the prompt | Estimated PCIe time |
+|---|---:|---:|---:|---|
+| 32,768 tokens | 87.6% | 2.6 MiB | 21 GiB | 0.1 ms a token, 1 s for the prompt |
+| 131,072 tokens | 86.3% | 2.9 MiB | 265 GiB | 0.1 ms a token, 12 s for the prompt |
+| 262,144 tokens | 74.1% | 5.5 MiB | 696 GiB | 0.2 ms a token, 31 s for the prompt |
+
+Decode barely notices the copies. A prompt chunk is harder: its queries together select many more pools than the cache holds, so the engine runs them in groups whose pools fit (it reads back how many pools a group needs, one host sync per try) and copies each group's misses. A larger `TINTERO_QWEN4_KV_HOST_MIB` cuts that traffic. Prompt chunks use the split-KV attention kernel instead of the flash kernel while the mode is on. With the cache on, a needle-in-a-haystack test (`tools/needle_bench.py`, depth 50%) found the code word at 30,619, 125,847 and 268,630 prompt tokens.
+
 To check the GPU engine against the FP32 host reference on a small synthetic model, including the tensor-core kernels and the expert cache:
 
 ```sh
