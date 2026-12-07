@@ -280,7 +280,7 @@ class Responses(ResponseCase):
             def active(self):
                 return contextlib.nullcontext()
 
-            def encode(self, source):
+            def encode(self, source, cancel=None):
                 self.sources.append(source)
                 path = self.dir / f"image-{len(self.sources)}.sve"
                 path.write_bytes(bytes([len(self.sources)]))

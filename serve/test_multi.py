@@ -206,6 +206,17 @@ class Interleaved(unittest.TestCase):
 
 
 class Places(unittest.TestCase):
+    def test_exclusive_turn_stays_exclusive_when_engine_capacity_grows(self):
+        lock = FairLock()
+        exclusive = lock.enqueue()
+        lock.set_capacity(2)
+        self.assertTrue(lock.wait_turn(exclusive, timeout=0))
+        lock.set_capacity(3)
+        self.assertFalse(lock.acquire(units=1, blocking=False))
+        lock.release()
+        self.assertTrue(lock.acquire(units=1, blocking=False))
+        lock.release(units=1)
+
     def test_n_requests_hold_n_places_and_a_whole_waits_for_all(self):
         lock = FairLock(3)
         for _ in range(3):

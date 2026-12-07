@@ -87,7 +87,7 @@ class BackgroundResponses(ResponseCase):
             def active(self):
                 return contextlib.nullcontext()
 
-            def encode(self, source):
+            def encode(self, source, cancel=None):
                 self.running_at_encode = engine.alive()
                 self.restarts_at_encode = engine.restarts
                 path = self.dir / "encoded.sve"
@@ -104,7 +104,7 @@ class BackgroundResponses(ResponseCase):
                         self.svc.vision = vision if image else None
                         self.assertEqual(self.svc.unload(), "unloaded")
                         history = [{"role": "user", "content": [
-                            {"type": "input_image", "image_url": "data:image/png;base64,fixture"}]}] if image else "hi"
+                            {"type": "input_image", "image_url": "data:image/png;base64,Zml4dHVyZQ=="}]}] if image else "hi"
                         status, out = self.post(background=background, store=True, input=history)
                         self.assertEqual(status, 200, out)
                         if background:
@@ -127,7 +127,7 @@ class BackgroundResponses(ResponseCase):
         self.svc.fifo.acquire()
         try:
             status, initial = self.post(background=True, store=True, input=[{"role": "user", "content": [
-                {"type": "input_image", "image_url": "data:image/png;base64,fixture"}]}])
+                {"type": "input_image", "image_url": "data:image/png;base64,Zml4dHVyZQ=="}]}])
             self.assertEqual(status, 200, initial)
             self.wait(initial["id"], "in_progress")
             self.assertEqual(self.cancel(initial["id"])[1]["status"], "cancelled")
@@ -314,7 +314,7 @@ class BackgroundResponses(ResponseCase):
             def __init__(self, directory):
                 self.dir = Path(directory)
 
-            def encode(self, source):
+            def encode(self, source, cancel=None):
                 self.thread = threading.get_ident()
                 path = self.dir / "cached.sve"
                 path.write_bytes(data)
@@ -332,7 +332,7 @@ class BackgroundResponses(ResponseCase):
                 with self.subTest(background=background):
                     self.engine = self.svc.engine = Engine(self.tok, "Image received")
                     status, out = self.post(background=background, store=True, input=[{"role": "user", "content": [
-                        {"type": "input_image", "image_url": "data:image/png;base64,fixture"}]}])
+                        {"type": "input_image", "image_url": "data:image/png;base64,Zml4dHVyZQ=="}]}])
                     self.assertEqual(status, 200, out)
                     if background:
                         out = self.wait(out["id"])
