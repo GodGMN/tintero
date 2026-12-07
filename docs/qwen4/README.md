@@ -31,6 +31,8 @@ The check compares all four prompts when you omit `--case`. Its default referenc
 
 The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 1,024 tokens (2,048 on GPUs with at least 60 GiB of memory), with dense projections, Q4_K experts (`Q4_K × Q8_1` INT8 on Ampere and newer), GatedDeltaNet chunkwise WY updates and fused online-softmax attention on tensor cores. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded. Concurrent generation is not implemented.
 
+AMD RDNA 3 cards build the same engine through HIP; see [HIP.md](HIP.md).
+
 ## Drafting with the MTP head
 
 Download `mtp-Qwen4-35B-A3B-Q8_0.gguf` from the same repository and start the server with the MTP preset, or pass the file to the engine with `--draft`:

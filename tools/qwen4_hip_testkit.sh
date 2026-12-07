@@ -131,22 +131,32 @@ else
 fi
 
 # ---------------------------------------------------------------- steps 3-4: real model
-if [ -z "$model" ]; then
-    note "== steps 3-4 skipped: pass --model /path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+if [ -z "$model" ] || [ ! -f "$model" ]; then
+    note "== steps 3-4 skipped: pass --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf (the first shard of a split GGUF)"
+    [ -n "$model" ] && failures=$((failures + 1)) && note "   no file at $model"
 else
     note "page cache before loading: $(free -m | awk '/^Mem:/{print "available "$7" MiB"}')"
-    if run 3-native-check 3600 "$python" "$root/tools/qwen4_native_check.py" --engine "$engine" --model "$model"; then
-        :
+    reference_bytes=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["model_bytes"])' \
+        "$root/tests/qwen4_native_greedy.json")
+    check() { "$python" "$root/tools/qwen4_native_check.py" --engine "$engine" --model "$model" "$@"; }
+    if [ "$(stat -c %s "$model")" = "$reference_bytes" ]; then
+        if ! run 3-native-check 3600 check; then
+            # Which fallback fixes it, one at a time, on the code prompt.
+            TINTERO_QWEN4_NO_GRAPH=1 run 3-native-check-no-graph 1800 check --case code
+            TINTERO_QWEN4_ELASTIC=0 run 3-native-check-no-elastic 1800 check --case code
+            TINTERO_QWEN4_MOE_FP16=1 run 3-native-check-moe-fp16 1800 check --case code
+            TINTERO_QWEN4_NO_WY=1 run 3-native-check-no-wy 1800 check --case code
+            TINTERO_QWEN4_FP32=1 run 3-native-check-fp32 1800 check --case code
+        fi
     else
-        # Bisect: each fallback on its own.
-        TINTERO_QWEN4_NO_GRAPH=1 run 3-native-check-no-graph 3600 "$python" "$root/tools/qwen4_native_check.py" \
-            --engine "$engine" --model "$model"
-        TINTERO_QWEN4_ELASTIC=0 run 3-native-check-no-elastic 3600 "$python" "$root/tools/qwen4_native_check.py" \
-            --engine "$engine" --model "$model"
-        TINTERO_QWEN4_MOE_FP16=1 run 3-native-check-moe-fp16 3600 "$python" "$root/tools/qwen4_native_check.py" \
-            --engine "$engine" --model "$model"
-        TINTERO_QWEN4_FP32=1 run 3-native-check-fp32 3600 "$python" "$root/tools/qwen4_native_check.py" \
-            --engine "$engine" --model "$model"
+        # The reference tokens belong to ggml-org's single-file Q4_K_M; any other GGUF only shows it runs
+        # (prompt: the "code" case, "def add(a, b):\n    return").
+        note "== 3-native-check: SKIP, $(basename "$model") is not the $reference_bytes-byte reference GGUF"
+        run 3-smoke 1800 "$engine" --model "$model" --tokens 727,884,2784,11,292,1590,198,262,460 \
+            --gen 64 --ctx 4096
+        TINTERO_QWEN4_FP32=1 run 3-smoke-fp32 1800 "$engine" --model "$model" \
+            --tokens 727,884,2784,11,292,1590,198,262,460 --gen 64 --ctx 4096
+        grep -h '^generated:' "$out/3-smoke.log" "$out/3-smoke-fp32.log" 2>/dev/null | sed 's/^/     /' | tee -a "$summary"
     fi
 
     # Prompts: deterministic token IDs (not text), the same on every machine, so runs compare with each other.
