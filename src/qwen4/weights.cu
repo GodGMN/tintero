@@ -1,4 +1,5 @@
 #include "weights.hpp"
+#include "lora.hpp"
 #include "../ik2/gguf_reader.hpp"
 #include "../ik2/ik2_host_store.hpp"
 #include "../ik2/ik2_iq_tables.h"
@@ -319,12 +320,10 @@ bool is_routed_expert_tensor(const std::string& name) {
 } // namespace
 
 struct Weights::Impl {
-    Impl(const std::string& path, const std::string& draft_path) {
+    Impl(const std::string& path, const std::string& draft_path, const std::vector<std::string>& lora_args) {
         files.push_back(std::make_unique<strata::GgufFile>(path));
         const auto* arch = files[0]->get("general.architecture");
         if (!arch || arch->s != "qwen4exp") throw std::runtime_error("Qwen4: expected qwen4exp GGUF");
-        cudaFuncAttributes attributes{};
-        check(cudaFuncGetAttributes(&attributes, matvec<QUANT_F32>), "load native CUDA kernel for this GPU");
 
         for (const auto& shard_path : resolve_shard_paths(path, *files[0])) {
             files.push_back(std::make_unique<strata::GgufFile>(shard_path));
@@ -383,6 +382,23 @@ struct Weights::Impl {
         if (dflash_file && tensors.count("dflash.selector_hidden.weight") == 0) {
             throw std::runtime_error("Qwen4: DFlash drafter is missing selector_hidden.weight (DFlash2 required)");
         }
+        if (!lora_args.empty()) {
+            const auto* auxiliary = files[0]->get("qwen4exp.nextn_predict_layers");
+            const int64_t blocks = as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count");
+            const int64_t draft = auxiliary ? as_integer(*auxiliary, "qwen4exp.nextn_predict_layers") : 0;
+            if (draft < 0 || draft >= blocks) throw std::runtime_error("Qwen4: invalid number of prediction layers");
+            lora = load_lora_adapters(lora_args, blocks - draft, [&](const std::string& name) -> const std::vector<uint64_t>* {
+                if (name.ends_with(".ffn_gate_exps.weight") || name.ends_with(".ffn_up_exps.weight")) {
+                    const auto prefix = name.substr(0, name.find('.', 4) + 1);
+                    if (tensors.count(prefix + "ffn_gate_up_exps.weight"))
+                        throw std::runtime_error("target " + name + " requires separate gate and up base tensors");
+                }
+                const auto it = tensors.find(name);
+                return it == tensors.end() ? nullptr : &it->second.info->shape;
+            });
+        }
+        cudaFuncAttributes attributes{};
+        check(cudaFuncGetAttributes(&attributes, matvec<QUANT_F32>), "load native CUDA kernel for this GPU");
     }
 
     const Tensor& get(const std::string& name) const {
@@ -553,6 +569,31 @@ struct Weights::Impl {
         check(cudaMemGetInfo(&free_mem, &total_mem), "query available GPU memory");
         size_t budget = free_mem > reserve_bytes ? (free_mem - reserve_bytes) : 0;
 
+        if (device_lora.empty() && !lora.projections.empty()) {
+            std::map<std::string, std::vector<LoraPair>> uploaded;
+            std::vector<std::unique_ptr<DeviceBuffer>> buffers;
+            const size_t initial_budget = budget;
+            for (const auto& [name, stack] : lora.projections) {
+                auto& device_stack = uploaded[name];
+                for (auto pair : stack) {
+                    for (auto* factor : {&pair.a, &pair.b}) {
+                        if (factor->bytes > budget)
+                            throw std::runtime_error("Qwen4: LoRA factors exceed VRAM budget at " + name);
+                        auto buf = std::make_unique<DeviceBuffer>();
+                        buf->reserve(factor->bytes);
+                        check(cudaMemcpy(buf->data, factor->data, factor->bytes, cudaMemcpyHostToDevice), "upload LoRA factor");
+                        factor->data = static_cast<const uint8_t*>(buf->data);
+                        budget -= factor->bytes;
+                        buffers.push_back(std::move(buf));
+                    }
+                    device_stack.push_back(pair);
+                }
+            }
+            lora_buffers = std::move(buffers);
+            device_lora = std::move(uploaded);
+            gpu_bytes += initial_budget - budget;
+        }
+
         const int n_blocks = static_cast<int>(as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count")) + draft_blocks;
         total_exp_layers = n_blocks;
 
@@ -674,6 +715,9 @@ struct Weights::Impl {
     std::vector<std::unique_ptr<strata::GgufFile>> files;
     std::vector<std::string> file_paths;
     std::unordered_map<std::string, Tensor> tensors;
+    LoraAdapters lora;
+    std::map<std::string, std::vector<LoraPair>> device_lora;
+    std::vector<std::unique_ptr<DeviceBuffer>> lora_buffers;
     std::vector<std::unique_ptr<DeviceBuffer>> gpu_buffers;
     std::unordered_map<std::string, std::unique_ptr<DeviceBuffer>> f32_cache;
     std::unordered_map<const strata::TensorInfo*, std::unique_ptr<DeviceBuffer>> dense_buffers;
@@ -686,8 +730,8 @@ struct Weights::Impl {
     int total_exp_layers = 0;
 };
 
-Weights::Weights(const std::string& path, const std::string& draft_path)
-    : impl_(std::make_unique<Impl>(path, draft_path)) {}
+Weights::Weights(const std::string& path, const std::string& draft_path, const std::vector<std::string>& lora_args)
+    : impl_(std::make_unique<Impl>(path, draft_path, lora_args)) {}
 Weights::~Weights() = default;
 
 bool Weights::has(const std::string& name) const {
@@ -811,6 +855,16 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     });
     check(cudaGetLastError(), "launch matvec");
     check(cudaMemcpy(result.data(), dy, rows * sizeof(float), cudaMemcpyDeviceToHost), "read matvec output");
+    if (const auto it = impl_->lora.projections.find(name); it != impl_->lora.projections.end()) {
+        add_lora_reference(it->second, x, result, expert, [](uint32_t type, const uint8_t* row, const Vec& input) {
+            float val = 0.0f;
+            dispatch(type, [&](auto format) {
+                for (size_t i = 0; i < input.size(); ++i)
+                    val = std::fma(unpack<decltype(format)::value>(row, static_cast<int>(i)), input[i], val);
+            });
+            return val;
+        });
+    }
     return result;
 }
 
@@ -833,6 +887,7 @@ TensorView Weights::view(const std::string& name) const {
     tv.file_idx = t.file_idx;
     tv.file_offset = t.file_offset;
     tv.on_gpu = (t.gpu_data != nullptr);
+    if (const auto it = impl_->device_lora.find(name); it != impl_->device_lora.end()) tv.lora = &it->second;
     return tv;
 }
 
@@ -841,6 +896,8 @@ const float* Weights::device_f32(const std::string& name) {
 }
 
 size_t Weights::gpu_bytes_used() const { return impl_->gpu_bytes; }
+int Weights::dense_lora_rank() const { return impl_->lora.dense_rank; }
+int Weights::expert_lora_rank() const { return impl_->lora.expert_rank; }
 size_t Weights::expert_cache_bytes() const { return impl_->expert_cache; }
 int Weights::gpu_expert_layers() const { return impl_->gpu_exp_layers; }
 int Weights::total_expert_layers() const { return impl_->total_exp_layers; }

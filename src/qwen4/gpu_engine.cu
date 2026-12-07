@@ -2,6 +2,7 @@
 #include "dflash2.cuh"
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
+#include "lora.hpp"
 #include "top20.cuh"
 
 #include <cublas_v2.h>
@@ -824,6 +825,38 @@ template <Quant Q>
 __device__ __forceinline__ float dot_quant_row_warp(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                     int K, int lane) {
     return dot_quant_row_strided<Q>(row, x, K, lane, 0, 1);
+}
+
+// A routed row uses the original expert ID for LoRA and the cache row for a base tensor.
+// input_repeat is k_used when reading a token activation shared by its routed experts.
+template <Quant Q, bool Add>
+__global__ void projection_rows_kernel(const uint8_t* weights, size_t row_bytes, size_t expert_bytes,
+                                       const float* x, float* y, int K, int N, int out_stride,
+                                       int input_repeat, const int* ids, const int* cache_rows, float scale) {
+    const unsigned groups = (unsigned(N) + blockDim.y - 1) / blockDim.y;
+    const unsigned slot = blockIdx.x / groups;
+    const unsigned row = (blockIdx.x % groups) * blockDim.y + threadIdx.y;
+    if (row >= unsigned(N)) return;
+    const int expert = ids ? ids[slot] : 0;
+    const int weight_row = cache_rows ? cache_rows[expert] : expert;
+    float value = 0.0f;
+    if (weight_row >= 0) {
+        const auto* w = weights + size_t(weight_row) * expert_bytes + size_t(row) * row_bytes;
+        value = dot_quant_row_warp<Q>(w, x + size_t(slot / input_repeat) * K, K, threadIdx.x);
+    }
+    if (threadIdx.x == 0) {
+        float& out = y[size_t(slot) * out_stride + row];
+        if constexpr (Add) out = fmaf(scale, value, out);
+        else out = value;
+    }
+}
+
+__global__ void lora_moe_swiglu_kernel(const float* gate_up, float* mid, int ff_dim, size_t count) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const size_t gate = i + (i / ff_dim) * ff_dim;
+    const float g = gate_up[gate];
+    mid[i] = (g * d_sigmoid(g)) * gate_up[gate + ff_dim];
 }
 
 template <Quant Q, int NT>
@@ -7513,6 +7546,8 @@ struct GpuModel::Impl {
     GpuBuf d_ple_indices, d_ple_emb, d_ple_key, d_ple_val, d_ple_norm_buf, d_ple_gates;
 
     GpuBuf d_router_logits, d_exp_ids, d_exp_w, d_moe_mid;
+    GpuBuf d_lora_low, d_lora_moe;
+    int dense_lora_rank = 0, expert_lora_rank = 0;
     GpuBuf d_exp_offsets, d_bucket_tok, d_bucket_w, d_bucket_pos;
     GpuBuf d_active_experts, d_n_active;
     GpuBuf d_hidden_half, d_moe_mid_half, d_moe_slot_out;
@@ -7795,7 +7830,10 @@ struct GpuModel::Impl {
             : ((size_t(550) << 20) + size_t(prefill_chunk) * (size_t(550) << 10) + win_res_bytes + spec_snap_bytes + proxy_reserve + vram_headroom);
         // TINTERO_QWEN4_PREFIX keeps two prompt checkpoints (~128 MiB on 35B-A3B).
         const size_t prefix_bytes = env_flag("TINTERO_QWEN4_PREFIX") ? 2 * rec_bytes + (size_t(32) << 20) : 0;
-        const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes;
+        dense_lora_rank = w.dense_lora_rank();
+        expert_lora_rank = w.expert_lora_rank();
+        const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes +
+                               lora_scratch_bytes(std::max(prefill_chunk, kSmallBatch));
 
         w.prepare_gpu(reserve);
 
@@ -8138,7 +8176,7 @@ struct GpuModel::Impl {
             }
         }
 
-        const int M_init = (elastic_enabled && cache.total_rows > 0) ? kSmallBatch : prefill_chunk;
+        const int M_init = (elastic_enabled && cache.total_rows > 0) ? kSmallBatch : std::max(prefill_chunk, kSmallBatch);
         const int ch = streams * width;
 
         if (has_mtp || has_dflash) {
@@ -8279,6 +8317,18 @@ struct GpuModel::Impl {
     int max_idx_k_cap = 256;
     int max_idx_q_cap = 1024;
 
+    size_t lora_low_cols() const {
+        return std::max(size_t(dense_lora_rank), size_t(expert_lora_rank) * k_used);
+    }
+
+    size_t lora_moe_cols() const {
+        return expert_lora_rank ? size_t(k_used) * std::max(2 * ff_dim, width) : 0;
+    }
+
+    size_t lora_scratch_bytes(int M) const {
+        return size_t(M) * (lora_low_cols() + lora_moe_cols()) * sizeof(float);
+    }
+
     void alloc_activation_scratch(int M) {
         if (M <= alloc_scratch_M) return;
         const int ch = streams * width;
@@ -8321,6 +8371,8 @@ struct GpuModel::Impl {
         d_exp_ids.alloc(size_t(M) * k_used * sizeof(int));
         d_exp_w.alloc(size_t(M) * k_used * sizeof(float));
         d_moe_mid.alloc(size_t(M) * k_used * ff_dim * sizeof(float));
+        d_lora_low.alloc(size_t(M) * lora_low_cols() * sizeof(float));
+        d_lora_moe.alloc(size_t(M) * lora_moe_cols() * sizeof(float));
         d_bucket_tok.alloc(size_t(M) * k_used * sizeof(int));
         d_bucket_w.alloc(size_t(M) * k_used * sizeof(float));
         d_bucket_pos.alloc(size_t(M) * k_used * sizeof(int));
@@ -8399,6 +8451,8 @@ struct GpuModel::Impl {
         d_exp_ids.free();
         d_exp_w.free();
         d_moe_mid.free();
+        d_lora_low.free();
+        d_lora_moe.free();
         d_bucket_tok.free();
         d_bucket_w.free();
         d_bucket_pos.free();
@@ -8414,7 +8468,8 @@ struct GpuModel::Impl {
         if (M <= kSmallBatch) return;
         const size_t need_win = (W > prefill_chunk && !has_mtp && !has_dflash)
             ? size_t(W) * size_t(streams) * size_t(width) * sizeof(float) : 0;
-        const size_t need_act = (alloc_scratch_M < M) ? size_t(M) * (size_t(380) << 10) : 0;
+        const size_t need_act = (alloc_scratch_M < M)
+            ? size_t(M) * (size_t(380) << 10) + lora_scratch_bytes(M) : 0;
         const size_t need_extra = need_win + need_act + size_t(M) * (size_t(520) << 10) + (size_t(256) << 20);
         if (elastic_enabled && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
@@ -8674,7 +8729,35 @@ struct GpuModel::Impl {
         hidden_q8_valid = true;
     }
 
-    void dense_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
+    template <bool Add>
+    void projection_rows(uint32_t type, const uint8_t* data, size_t row_bytes, size_t expert_bytes,
+                         const float* x, float* y, int K, int N, int out_stride, int slots,
+                         int input_repeat, const int* ids, const int* cache_rows, float scale = 1.0f) {
+        const size_t blocks = ((size_t(N) + 3) / 4) * slots;
+        dispatch_quant(type, [&](auto tag) {
+            projection_rows_kernel<decltype(tag)::value, Add><<<blocks, dim3(32, 4), 0, stream>>>(
+                data, row_bytes, expert_bytes, x, y, K, N, out_stride, input_repeat, ids, cache_rows, scale);
+        });
+    }
+
+    void add_lora(const TensorView& tv, const float* x, float* y, int out_stride,
+                  int slots, int input_repeat = 1, const int* ids = nullptr) {
+        if (!tv.lora) return;
+        auto* low = d_lora_low.as<float>();
+        for (const LoraPair& pair : *tv.lora) {
+            projection_rows<false>(pair.a.type, pair.a.data, pair.a.row_bytes, pair.a.row_bytes * pair.rank,
+                                   x, low, tv.width, pair.rank, pair.rank, slots, input_repeat, ids, nullptr);
+            projection_rows<true>(pair.b.type, pair.b.data, pair.b.row_bytes, pair.b.row_bytes * tv.rows,
+                                  low, y, pair.rank, tv.rows, out_stride, slots, 1, ids, nullptr, pair.scale);
+        }
+    }
+
+    void dense_linear(const TensorView& tv, const float* x, float* y, int M) {
+        dense_base_linear(tv, x, y, M);
+        add_lora(tv, x, y, tv.rows, M);
+    }
+
+    void dense_base_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
         if (tensor_cores && cc_major >= 8 && M >= 2 && M <= kSmallBatch && tv.on_gpu &&
             tv.type == QUANT_Q8_0 && (tv.width % 256 == 0) && d_x == d_hidden.as<float>()) {
             ensure_hidden_q8(M);
@@ -9506,10 +9589,37 @@ struct GpuModel::Impl {
         return true;
     }
 
+    void run_adapted_experts(const GpuLayer& L, int M) {
+        const int slots = M * k_used;
+        const auto* ids = d_exp_ids.as<int>();
+        const auto* hidden = d_hidden.as<float>();
+        auto* projected = d_lora_moe.as<float>();
+        auto* mid = d_moe_mid.as<float>();
+        const auto project = [&](const TensorView& tv, const float* x, float* y, int stride, int repeat) {
+            projection_rows<false>(tv.type, tv.data, tv.row_bytes, tv.expert_bytes, x, y,
+                                   tv.width, tv.rows, stride, slots, repeat, ids, L.slot_of());
+            add_lora(tv, x, y, stride, slots, repeat, ids);
+        };
+        if (L.moe_fused) {
+            project(L.gate_up_exps, hidden, projected, 2 * ff_dim, k_used);
+        } else {
+            project(L.gate_exps, hidden, projected, 2 * ff_dim, k_used);
+            project(L.up_exps, hidden, projected + ff_dim, 2 * ff_dim, k_used);
+        }
+        const size_t count = size_t(slots) * ff_dim;
+        lora_moe_swiglu_kernel<<<(count + 255) / 256, 256, 0, stream>>>(projected, mid, ff_dim, count);
+        project(L.down_exps, mid, projected, width, 1);
+        moe_reduce_parts_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
+            projected, d_exp_w.as<float>(), d_shexp_out.as<float>(), d_shexp_logit.as<float>(),
+            d_block_out.as<float>(), width, k_used, M);
+    }
+
     void run_moe(GpuLayer& L, int M, bool graph_mode = false) {
         const bool use_cache = (cache.total_rows > 0 && L.slot_of() != nullptr);
+        const bool expert_lora = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora;
         const bool cold_prune = use_cache && !graph_mode && cold_prune_for_layer(L.id, M);
-        const bool use_overlap = use_cache && !graph_mode && (M <= kSmallBatch) && (split_hit_overlap || cold_prune);
+        const bool use_overlap = use_cache && !expert_lora && !graph_mode && (M <= kSmallBatch) &&
+                                 (split_hit_overlap || cold_prune);
         dense_linear(L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>(), M);
         moe_route_topk_batch_kernel<<<M, 256, 0, stream>>>(
             d_router_logits.as<float>(), n_experts, k_used, d_exp_ids.as<int>(), d_exp_w.as<float>());
@@ -9547,7 +9657,8 @@ struct GpuModel::Impl {
         }
 
         dense_linear(L.gate_inp_shexp, d_hidden.as<float>(), d_shexp_logit.as<float>(), M);
-        if (M == 1 && L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type) {
+        if (M == 1 && !L.gate_shexp.lora && !L.up_shexp.lora &&
+            L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type) {
             const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
             dispatch_quant(L.gate_shexp.type, [&](auto tag) {
                 shexp_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<sh_ff_dim, dim3(32, nwarps), 0, stream>>>(
@@ -9650,12 +9761,14 @@ struct GpuModel::Impl {
         BypassClears bypass_clears;
         if (use_cache) {
             tick(kMoe, M);
-            cache_routed_experts(L, M, false, (M == 1 && !graph_mode) ? &used_bypass_bank : nullptr,
+            cache_routed_experts(L, M, cold_prune, (M == 1 && !graph_mode) ? &used_bypass_bank : nullptr,
                                  (M == 1 && !graph_mode) ? &bypass_clears : nullptr);
             tick(kExpertUpload, M);
         }
 
-        if (M == 1) {
+        if (expert_lora) {
+            run_adapted_experts(L, M);
+        } else if (M == 1) {
             if (L.moe_fused) {
                 dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
                     moe_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<dim3((ff_dim + 3) / 4, k_used), dim3(32, 4), 0, stream>>>(
@@ -9677,18 +9790,6 @@ struct GpuModel::Impl {
                     d_shexp_out.as<float>(), d_shexp_logit.as<float>(), d_block_out.as<float>(),
                     ff_dim, width, k_used, L.slot_of());
             });
-            if (use_cache) {
-                if (bypass_clears.count > 0) {
-                    clear_bypass_row_of_kernel<<<1, 32, 0, stream>>>(d_row_of.as<int>(), bypass_clears);
-                }
-                if (used_bypass_bank >= 0) {
-                    VramPool& P = cache.pools[cache.layer_pool[L.id]];
-                    check_cuda(cudaEventRecord(P.bypass_done_ev[used_bypass_bank], stream), "record bypass_done");
-                    P.bypass_done_rec[used_bypass_bank] = true;
-                }
-                check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
-                moe_done_recorded = true;
-            }
         } else {
             // Compact Bucketed Grouped MoE: bucket tokens by expert on GPU, compact active experts,
             // read each active expert once per up to 8 tokens (Q4_K x Q8_1 __dp4a) or tensor-core tiles for M >= 32!
@@ -9782,10 +9883,18 @@ struct GpuModel::Impl {
             moe_sum_slots_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
                 slot_buf.as<float>(), d_bucket_pos.as<int>(), d_exp_w.as<float>(), d_shexp_out.as<float>(),
                 d_shexp_logit.as<float>(), d_block_out.as<float>(), width, k_used, M);
-            if (use_cache) {
-                check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
-                moe_done_recorded = true;
+        }
+        if (use_cache) {
+            if (bypass_clears.count > 0) {
+                clear_bypass_row_of_kernel<<<1, 32, 0, stream>>>(d_row_of.as<int>(), bypass_clears);
             }
+            if (used_bypass_bank >= 0) {
+                VramPool& P = cache.pools[cache.layer_pool[L.id]];
+                check_cuda(cudaEventRecord(P.bypass_done_ev[used_bypass_bank], stream), "record bypass_done");
+                P.bypass_done_rec[used_bypass_bank] = true;
+            }
+            check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
+            moe_done_recorded = true;
         }
     }
 

@@ -1419,7 +1419,8 @@ void shrink_kv_slabs(Model& M, int keep_slabs = 1) {
 int main(int argc, char** argv) {
     using namespace ik2::engine;
 
-    std::string model, toks, dump, draft_path, lora_path;
+    std::string model, toks, dump, draft_path;
+    std::vector<std::string> lora_args;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int cache_slots = getenv("IK2_CACHE_SLOTS") ? std::atoi(getenv("IK2_CACHE_SLOTS")) : 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
@@ -1473,7 +1474,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--gpus") n_gpu = std::atoi(next().c_str());
         else if (a == "--draft") draft_path = next();
-        else if (a == "--lora") lora_path = next();
+        else if (a == "--lora") lora_args.push_back(next());
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_maya = false;
         else if (a == "--eos") {
@@ -1591,14 +1592,14 @@ int main(int argc, char** argv) {
     const auto* arch = S.get("general.architecture");
     if (arch && arch->s == "qwen4exp") {
 #ifdef TINTERO_QWEN4_CUDA
-        if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 ||
-            !lora_path.empty() || !dump.empty())
-            die("native Qwen4 requires a single CUDA stream without adapters or layer dumps");
-        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids);   // --draft: the MTP head GGUF
+        if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty())
+            die("native Qwen4 requires a single CUDA stream and does not support layer dumps");
+        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args);
 #else
         die("native Qwen4 requires a CUDA build");
 #endif
     }
+    const std::string lora_path = lora_args.empty() ? "" : lora_args.back();
     Model M;
     Config& c = M.c;
     const bool physical_layers = arch && arch->s == "inkling2_loop";

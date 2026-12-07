@@ -280,7 +280,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
             pos += len(data)
 
 
-def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False):
+def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, transform_tensors=None):
     rng = np.random.default_rng(42)
 
     width = 256
@@ -457,6 +457,8 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False):
         add(p + "ffn_gate_inp_shexp.weight", (width, 1), GGML_F32, 0.1)
         add(p + "ffn_down_shexp.weight", (sh_ff_dim, width), GGML_IQ4_XS if (extra_quants and i == 2) else GGML_Q6_K, 0.04)
 
+    if transform_tensors is not None:
+        tensors = transform_tensors(tensors)
     single_path = tmpdir / "mini-qwen4.gguf"
     # The single-file Q4_K_M records a boolean for each layer. Split weights can omit the array.
     flags = [(i + 1) % 4 != 0 for i in range(n_layers)]
@@ -648,7 +650,8 @@ def test_dflash2_sampling_distribution(engine: Path, model: Path, dflash_path: P
     return ok
 
 
-def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path, settings=None, draft=None):
+def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path, settings=None, draft=None,
+               *, lora=()):
     env = os.environ.copy()
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK",
                  "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_ELASTIC",
@@ -672,6 +675,8 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
     ]
     if draft and mode != "cpu":
         cmd += ["--draft", str(draft)]
+    for arg in lora:
+        cmd += ["--lora", str(arg)]
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
     gen_line = [l for l in res.stdout.splitlines() if l.startswith("generated:")][0]
     ids = [int(x) for x in gen_line.split(":")[1].split()]
