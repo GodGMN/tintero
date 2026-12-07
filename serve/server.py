@@ -66,6 +66,7 @@ from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import Updater  # noqa: E402
+from serve.vision_cache import ProjectionCache, file_stamp, image_key, projection_identity  # noqa: E402
 import maya_names  # noqa: E402  (tools/) the settings' names users see (MAYA_*) and the older ones the code reads
 
 try:                        # Project Maya's release (the dashboard's About; the engine's INFO carries none)
@@ -1713,7 +1714,7 @@ class Vision:
 
     """
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None):
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, engine_model: Path | None = None):
         args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]]
         if cfg.get("gpu"):
             args.append("--gpu")
@@ -1724,17 +1725,50 @@ class Vision:
         if cfg.get("no_flash_attn"):   # GLM-5.3's encoder on a GPU: full-precision attention (cosine 0.9997 vs 0.999)
             args.append("--no-flash-attn")
         self.args, self.log, self.env = args, log, env
-        self.dir = Path(tempfile.mkdtemp(prefix="tintero-vision-"))
+        self.engine_model = engine_model
+        try:
+            self.projections = ProjectionCache.from_config(cfg.get("cache"))
+        except OSError as e:
+            print(f"[tintero] persistent vision cache unavailable: {e}", flush=True)
+            self.projections = None
+        self._workdir = tempfile.TemporaryDirectory(prefix="tintero-vision-", ignore_cleanup_errors=True)
+        self.dir = Path(self._workdir.name)
         self.proc = None
         self.lock = threading.RLock()
         self.shutdown = threading.Event()
         self.cache: dict[str, tuple[Path, int | list[int]]] = {}
-        self._start()
+        try:
+            self._start()
+        except BaseException:
+            self._workdir.cleanup()
+            raise
+
+    def _check_cancel(self, cancel):
+        check_media_cancel(self.shutdown)
+        check_media_cancel(cancel)
+
+    def _projection_assets_match(self):
+        try:
+            return all(file_stamp(path.stat()) == stamp for path, stamp in self.projection_assets.items())
+        except OSError:
+            return False
 
     def _start(self, cancel=None):
+        self._check_cancel(cancel)
+        env = self.env
+        self.projection_id, self.projection_width = None, 0
+        identity = None
+        if self.projections is not None:
+            env = dict(os.environ if env is None else env)
+            try:
+                identity, self.projection_assets = projection_identity(
+                    self.args, env, self.engine_model, lambda: self._check_cancel(cancel))
+            except OSError as e:
+                print(f"[tintero] persistent vision cache unavailable: {e}", flush=True)
+        self._check_cancel(cancel)
         self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
-                                     bufsize=1, env=self.env, start_new_session=os.name != "nt")
+                                     bufsize=1, env=env, start_new_session=os.name != "nt")
         # A pipe can hold half a line indefinitely. Each process owns its reader and replies.
         stdout, replies = self.proc.stdout, queue.Queue()
 
@@ -1755,6 +1789,11 @@ class Vision:
             self._stop()
             raise RuntimeError("the vision encoder did not start: " + line.strip())
         self.ready_line = line
+        if identity is not None and self._projection_assets_match():
+            fields = line.split()
+            if len(fields) >= 2 and fields[1].isascii() and fields[1].isdigit() and len(fields[1]) <= 10:
+                self.projection_width = int(fields[1])
+                self.projection_id = identity if self.projection_width > 0 else None
 
     def _reply(self, cancel):
         while True:
@@ -1794,13 +1833,16 @@ class Vision:
         proc.stdout.close()
         self.proc = None
 
-    def _encode(self, command, source, out, kind, cancel):
-        check_media_cancel(cancel)
+    def _ensure_encoder(self, cancel):
+        self._check_cancel(cancel)
         if self.proc is None:
             try:
                 self._start(cancel)
             except (OSError, RuntimeError) as e:
                 raise EngineDied("the vision encoder could not restart") from e
+
+    def _encode(self, command, source, out, kind, cancel):
+        self._ensure_encoder(cancel)
         try:
             self.proc.stdin.write(f"{command} {source} {out}\n")
             self.proc.stdin.flush()
@@ -1887,16 +1929,35 @@ class Vision:
 
     def encode(self, source: str, cancel=None) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens)."""
-        data = self.normalize(self.load(source))
-        key = hashlib.sha256(data).hexdigest()[:32]
+        self._check_cancel(cancel)
+        original = self.load(source)
+        self._check_cancel(cancel)
+        data = self.normalize(original)
         with self.lock:
+            def check_cancel():
+                self._check_cancel(cancel)
+
+            check_cancel()
+            if self.projections is not None:
+                self._ensure_encoder(cancel)
+            persistent = self.projection_id is not None and self._projection_assets_match()
+            key = image_key(self.projection_id, original, data) if persistent else hashlib.sha256(data).hexdigest()
             if key in self.cache:
                 return self.cache[key]
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
             try:
+                if persistent:
+                    tokens = self.projections.restore(key, out, self.projection_width, check_cancel)
+                    check_cancel()
+                    if tokens is not None:
+                        return self._remember(key, out, tokens)
                 img.write_bytes(data)
                 line = self._encode("ENC", img, out, "image", cancel)
-                return self._remember(key, out, int(line.split()[1]))
+                tokens = int(line.split()[1])
+                if persistent and self._projection_assets_match():
+                    self.projections.store(key, out, tokens, self.projection_width, check_cancel)
+                check_cancel()
+                return self._remember(key, out, tokens)
             finally:
                 img.unlink(missing_ok=True)
                 if key not in self.cache:
@@ -1952,7 +2013,7 @@ class Vision:
         data = self.load(source)
         if self.video_container(data) is None:
             raise ValueError("this video's format is not one Tintero reads: send MP4, MOV, WebM, MKV or AVI")
-        key = hashlib.sha256(data).hexdigest()[:32]
+        key = "video-" + hashlib.sha256(data).hexdigest()
         with self.lock:
             if key in self.cache:
                 return self.cache[key]
@@ -6208,7 +6269,13 @@ def main(argv=None) -> int:
             vcfg = {**vcfg, "model": str(model_path.resolve())}
         if vcfg:
             print("loading the vision encoder ...", flush=True)
-            vision = Vision(vcfg, log=vlog, env=venv)
+            text_args = cfg["args"]
+            text_model = (Path(cfg.get("cwd") or ".") / text_args[text_args.index("--model") + 1]
+                          if "--model" in text_args else None)
+            try:
+                vision = Vision(vcfg, log=vlog, env=venv, engine_model=text_model)
+            except ValueError as exc:
+                ap.error(str(exc))
             if template.qwen4 and vision.ready_line.split() != ["READY", "2048"]:
                 vision.close()
                 ap.error("the Qwen4 vision encoder must report READY 2048")
