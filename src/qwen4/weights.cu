@@ -1,5 +1,6 @@
 #include "weights.hpp"
 #include "../ik2/gguf_reader.hpp"
+#include "../ik2/ik2_host_store.hpp"
 #include "../ik2/ik2_iq_tables.h"
 
 #include <cuda_fp16.h>
@@ -448,25 +449,51 @@ struct Weights::Impl {
         uint8_t* dst;
         const uint8_t* src;
         size_t bytes;
+        int file_idx;
+        uint64_t file_offset;
     };
     std::vector<Upload> uploads;
     size_t expert_cache = 0;
     int draft_blocks = 0;
     const strata::GgufFile* dflash_file = nullptr;
 
-    // cudaMemcpy from the file mapping runs at about 100 MB/s. Workers fault the pages in
-    // parallel into pinned staging buffers and send those.
+    // cudaMemcpy from the file mapping runs at about 100 MB/s. Workers read pieces in
+    // file-offset order through DirectFile (O_DIRECT / FILE_FLAG_NO_BUFFERING when available,
+    // avoiding OS/cgroup page-cache bloat for weights that stay GPU-resident) into pinned
+    // staging buffers and upload them to the GPU.
     void flush_uploads() {
         constexpr size_t kChunk = size_t(32) << 20;
-        struct Piece { uint8_t* dst; const uint8_t* src; size_t bytes; };
+        struct Piece {
+            uint8_t* dst;
+            const uint8_t* src;
+            size_t bytes;
+            int file_idx;
+            uint64_t file_offset;
+        };
         std::vector<Piece> pieces;
         for (const Upload& u : uploads) {
             for (size_t off = 0; off < u.bytes; off += kChunk) {
-                pieces.push_back({u.dst + off, u.src + off, std::min(kChunk, u.bytes - off)});
+                pieces.push_back({u.dst + off, u.src + off, std::min(kChunk, u.bytes - off),
+                                  u.file_idx, u.file_offset + off});
             }
         }
         uploads.clear();
         if (pieces.empty()) return;
+        std::sort(pieces.begin(), pieces.end(), [](const Piece& a, const Piece& b) {
+            if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
+            return a.file_offset < b.file_offset;
+        });
+
+        // Open DirectFile handles so GPU-resident dense weights bypass the OS page cache.
+        std::vector<ik2::tier::DirectFile> direct_files(file_paths.size());
+        for (size_t fi = 0; fi < file_paths.size(); ++fi) {
+            try {
+                direct_files[fi].open(file_paths[fi], true);
+            } catch (...) {
+                direct_files[fi].close();
+            }
+        }
+
         const unsigned hw = std::thread::hardware_concurrency();
         const size_t workers = std::min<size_t>(pieces.size(), std::clamp<unsigned>(hw, 2, 12));
         std::atomic<size_t> next{0};
@@ -479,8 +506,21 @@ struct Weights::Impl {
             while (status == cudaSuccess && failed.load() == cudaSuccess) {
                 const size_t i = next.fetch_add(1);
                 if (i >= pieces.size()) break;
-                std::memcpy(staging, pieces[i].src, pieces[i].bytes);
-                status = cudaMemcpyAsync(pieces[i].dst, staging, pieces[i].bytes, cudaMemcpyHostToDevice, stream);
+                const Piece& p = pieces[i];
+                bool read_ok = false;
+                if (p.file_idx >= 0 && static_cast<size_t>(p.file_idx) < direct_files.size() &&
+                    direct_files[p.file_idx].is_open()) {
+                    try {
+                        direct_files[p.file_idx].pread_exact(p.file_offset, p.bytes, static_cast<uint8_t*>(staging));
+                        read_ok = true;
+                    } catch (...) {
+                        read_ok = false;
+                    }
+                }
+                if (!read_ok) {
+                    std::memcpy(staging, p.src, p.bytes);
+                }
+                status = cudaMemcpyAsync(p.dst, staging, p.bytes, cudaMemcpyHostToDevice, stream);
                 if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
             }
             if (status != cudaSuccess) failed.store(status);
@@ -499,7 +539,7 @@ struct Weights::Impl {
         if (t.total_bytes > budget) return false;
         auto buf = std::make_unique<DeviceBuffer>();
         buf->reserve(t.total_bytes);
-        uploads.push_back({static_cast<uint8_t*>(buf->data), t.data, t.total_bytes});
+        uploads.push_back({static_cast<uint8_t*>(buf->data), t.data, t.total_bytes, t.file_idx, t.file_offset});
         t.gpu_data = static_cast<const uint8_t*>(buf->data);
         gpu_bytes += t.total_bytes;
         budget -= t.total_bytes;
@@ -540,7 +580,12 @@ struct Weights::Impl {
                 dense_names.push_back(name);
             }
         }
-        std::sort(dense_names.begin(), dense_names.end());
+        std::sort(dense_names.begin(), dense_names.end(), [&](const std::string& a, const std::string& b) {
+            const Tensor& ta = get(a);
+            const Tensor& tb = get(b);
+            if (ta.file_idx != tb.file_idx) return ta.file_idx < tb.file_idx;
+            return ta.file_offset < tb.file_offset;
+        });
         for (const auto& name : dense_names) {
             try_upload_tensor(get_mut(name), budget);
         }
