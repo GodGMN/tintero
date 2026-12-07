@@ -197,6 +197,45 @@ Use GGUF LoRA files for the exact `qwen4exp` base. Supported targets are attenti
 
 The adapter stack is fixed for the engine process. Prefill, decode and DFlash2 verification use the same stack. Routed factors stay in GPU memory and follow the model's expert IDs, including when the base expert weights use an offload cache. Resident CUDA Graphs reuse the same factors. Inkling retains its existing `--lora PATH` syntax.
 
+### Serve adapter aliases
+
+Set `lora_directory` in a native Qwen4 run config whose engine arguments load the base model. The directory must exist and be writable only by trusted operators. Live aliases require model management and a build that supports live LoRA. Startup `--lora` and live aliases are separate modes.
+
+```json
+{
+  "lora_directory": "/srv/tintero/adapters",
+  "lora_cache_mib": 256,
+  "model_management": true
+}
+```
+
+With the server running, load a local GGUF under that directory, list the models, and send the alias as `model`. Use the configured API key if the server requires one.
+
+```sh
+endpoint=http://127.0.0.1:8085
+curl -fsS "$endpoint/v1/load_lora_adapter" \
+  -H "Authorization: Bearer $TINTERO_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"lora_name":"qwen4-style","lora_path":"style.gguf","scale":0.5}'
+
+curl -fsS "$endpoint/v1/models" -H "Authorization: Bearer $TINTERO_API_KEY"
+
+curl -fsS "$endpoint/v1/chat/completions" \
+  -H "Authorization: Bearer $TINTERO_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-style","messages":[{"role":"user","content":"Name two colors."}],"max_tokens":64}'
+
+curl -fsS "$endpoint/v1/unload_lora_adapter" \
+  -H "Authorization: Bearer $TINTERO_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"lora_name":"qwen4-style"}'
+```
+
+Use the base model ID from `GET /v1/models` to return to the base. Chat Completions, Responses and Messages use the same IDs. The administration endpoints require a direct loopback connection and the server's usual API authentication. Keep these routes out of reverse proxy configurations.
+
+A successful load of an existing alias replaces it for subsequent requests. Tintero stages a private copy of the adapter before validating and uploading it. If validation or allocation fails, the previous alias remains available. Unload removes an alias from discovery immediately. Requests already accepted keep their original generation, including queued and streaming work. Tintero releases retired factors after the last such request finishes. Requests for an unknown model ID in live mode receive HTTP 404. Use an atomic file replacement when publishing a new GGUF to the directory.
+
+`lora_cache_mib` caps the saved prompt data in host RAM across all variants. The default is 256 MiB, and 0 disables live prefix reuse. Tintero retains the latest reusable prompt for each variant and evicts the least recently used entry when needed. It saves KV rows, recurrent state and prompt logits so a return to a variant can restore an exact prompt or continue at a saved chunk boundary. Replacing an adapter creates a new generation with its own scale and cache identity. Cache misses use normal prefill.
+
+Run the HTTP protocol fixture without CUDA using `python3 -m unittest serve.test_live_lora`. Run `python3 tools/qwen4_live_lora_check.py build/tintero` on a CUDA machine to check cold-process parity, cache reuse and eviction, and memory release with generated GGUFs. Pass `--dflash` to exercise a synthetic drafter.
+
 ## Inkling-2-Small
 
 The `tintero` engine (`src/ik2`) runs [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) and [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26B looped) on NVIDIA CUDA (Linux and Windows, Ampere `sm_80` on) and AMD HIP (RDNA 3 and RDNA 3.5), reading GGUFs in place. For Inkling-2-Small, routed experts sit in pinned host memory (~323 GiB for UD-Q4_K_XL, ~260 GiB for UD-Q3_K_XL) with a cache in VRAM. For Inkling-2-Mini, all experts stay resident on 24 GB+ GPUs, and 12 GB CUDA cards stream experts from pinned RAM or a 3-tier VRAM/RAM/disk store. By default the server processes one request at a time; set `IK2_BATCH` for concurrent batching (2 to 32 slots, up to 8 with `--draft`) and attach `tintero-vision` for images. See [Inkling-2-Small](INKLING2.md#6-phase-2-the-engine-tintero) for the tokenizer and run config.
