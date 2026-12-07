@@ -236,6 +236,42 @@ A successful load of an existing alias replaces it for subsequent requests. Tint
 
 Run the HTTP protocol fixture without CUDA using `python3 -m unittest serve.test_live_lora`. Run `python3 tools/qwen4_live_lora_check.py build/tintero` on a CUDA machine to check cold-process parity, cache reuse and eviction, and memory release with generated GGUFs. Pass `--dflash` to exercise a synthetic drafter.
 
+## Qwen4 block projection
+
+The native Qwen4 CUDA engine can load a rank-2 projection for the 2048-wide target model. It
+projects the attention or recurrent output and the MoE output before each is added to the
+residual stream. The same setting applies while reading the prompt, decoding and verifying drafts.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `QWEN4_ABLATE_VEC` | unset | Path to raw little-endian float32 directions in model layer order. Each layer has two consecutive 2048-float rows, including layers outside the selected range. The loader orthonormalizes each pair with Gram–Schmidt. An unset or empty path keeps the stock model. |
+| `QWEN4_ABLATE_LAYERS` | `8:36` | Half-open range of zero-based target layers, specified as `LO:HI`. |
+| `QWEN4_ABLATE_SCALE` | `1.55` | Positive finite scale applied to both directions. |
+| `QWEN4_ABLATE_RANK`, `QWEN4_ABLATE_SITE` | `2`, `block` | These are the supported rank and projection site. |
+
+Set the environment when starting the engine, or add it to a copy of a native Qwen4 preset.
+The stock presets leave projection off. For example, the following config fragment opts in
+by default once the engine loads the file.
+
+```json
+{
+  "env": {"QWEN4_ABLATE_VEC": "models/local-directions.f32"},
+  "sampling": {"ablate": true}
+}
+```
+
+In Chat Completions, Responses and Anthropic Messages, an explicit `"ablate": true` or
+`"ablate": false` wins over `sampling.ablate` and the preset's `ablate.default` fallback.
+Omission or `null` uses that default, which is off if neither is set. `/health` and `/props`
+report the engine's actual availability and effective default. With no direction loaded,
+requests use the stock model and an explicit `true` returns HTTP 400. Inkling keeps its
+startup setting for every request and rejects `false` when a direction is loaded.
+
+Qwen4 keys each saved prompt by its effective projection mode. Live adapter serving can retain
+both modes up to its host RAM budget. Without live aliases, the single checkpoint is cleared
+when the mode changes. When CUDA Graphs are enabled, the engine captures them on first use
+for each mode and discards them when the adapter generation changes.
+
 ## Inkling-2-Small
 
 The `tintero` engine (`src/ik2`) runs [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) and [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26B looped) on NVIDIA CUDA (Linux and Windows, Ampere `sm_80` on) and AMD HIP (RDNA 3 and RDNA 3.5), reading GGUFs in place. For Inkling-2-Small, routed experts sit in pinned host memory (~323 GiB for UD-Q4_K_XL, ~260 GiB for UD-Q3_K_XL) with a cache in VRAM. For Inkling-2-Mini, all experts stay resident on 24 GB+ GPUs, and 12 GB CUDA cards stream experts from pinned RAM or a 3-tier VRAM/RAM/disk store. By default the server processes one request at a time; set `IK2_BATCH` for concurrent batching (2 to 32 slots, up to 8 with `--draft`) and attach `tintero-vision` for images. See [Inkling-2-Small](INKLING2.md#6-phase-2-the-engine-tintero) for the tokenizer and run config.
