@@ -16,11 +16,6 @@ from pathlib import Path
 
 NAME = re.compile(r"\b(cuda[A-Z]\w*|cublas[A-Z]\w*|CUBLAS_[A-Z0-9_]+|CUDA_R_\w+)\b")
 SOURCES = ("*.hip", "*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")
-# The native Qwen4 CUDA kernels only belong to the CUDA target in CMakeLists.txt.
-CUDA_ONLY_SOURCES = {
-    Path("src/qwen4/weights.cu"),
-    Path("src/qwen4/gpu_engine.cu"),
-}
 
 
 def mapped_names(compat: Path) -> set:
@@ -102,7 +97,7 @@ def unmapped(repo: Path) -> list:
     for top in ("src", "include", "tests"):
         for pat in SOURCES:
             for f in sorted((repo / top).rglob(pat)):
-                if compat in f.parents or f.relative_to(repo) in CUDA_ONLY_SOURCES:
+                if compat in f.parents:
                     continue
                 text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
                 for no, line in hip_lines(text):
