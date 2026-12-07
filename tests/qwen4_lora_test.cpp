@@ -86,6 +86,7 @@ void test_lora() {
     Scratch tmp;
     const auto first = (tmp.dir / "first adapter.gguf").string();
     const auto second = (tmp.dir / "second.gguf").string();
+    const auto default_alpha = (tmp.dir / "default-alpha.gguf").string();
     const auto bad = (tmp.dir / "bad.gguf").string();
     const std::string dense = "blk.0.attn_output.weight";
     const std::string routed = "blk.1.ffn_down_exps.weight";
@@ -103,9 +104,9 @@ void test_lora() {
         for (float v : a.values) ea.values.push_back(v * (e + 1));
         for (float v : b.values) eb.values.push_back(v * (e + 2));
     }
-    write_adapter(first, {b, ea, a, eb}, 6);
+    write_adapter(first, {b, ea, a, eb}, 6.0f);
     write_adapter(second, {{dense + ".lora_a", {3, 1}, {2, -1, 0}},
-                           {dense + ".lora_b", {1, 2}, {1, -2}}}, 0);
+                           {dense + ".lora_b", {1, 2}, {1, -2}}}, 0.0f);
 
     const auto stack = load({first + ":+0.5", second + ":-0.25"});
     check(stack.dense_rank == 2 && stack.expert_rank == 2, "rank derived from factor dimensions");
@@ -129,8 +130,9 @@ void test_lora() {
     check(project(routed, 1) == std::vector<float>{136, -317}, "route to expert 1");
 
     check(load({first + ":0", second + ":-0"}).projections.empty(), "zero scale is a no-op");
-    write_adapter(second, {a, b}, std::nullopt);
-    check(load({second + ":0.5"}).projections.at(dense).front().scale == 0.5f, "missing alpha defaults to user scale");
+    write_adapter(default_alpha, {a, b}, std::nullopt);
+    check(load({default_alpha + ":0.5"}).projections.at(dense).front().scale == 0.5f,
+          "missing alpha defaults to user scale");
 #ifndef _WIN32
     const auto literal = second + ":0.5";
     fs::copy_file(second, literal);
@@ -150,30 +152,30 @@ void test_lora() {
     rejects(first + ":1.0x", "invalid LoRA scale");
     rejects(bad, "cannot open");
 
-    write_adapter(bad, {a}, 6);
+    write_adapter(bad, {a}, 6.0f);
     rejects(bad + ":0", "missing LoRA factor");
-    write_adapter(bad, {a, a, b}, 6);
+    write_adapter(bad, {a, a, b}, 6.0f);
     rejects(bad, "duplicate tensor name");
-    write_adapter(bad, {}, 6);
+    write_adapter(bad, {}, 6.0f);
     rejects(bad, "no LoRA pairs");
-    write_adapter(bad, {a, b}, 6, "inkling2");
+    write_adapter(bad, {a, b}, 6.0f, "inkling2");
     rejects(bad, "expected general.architecture");
-    write_adapter(bad, {a, b}, 6, "qwen4exp", "other");
+    write_adapter(bad, {a, b}, 6.0f, "qwen4exp", "other");
     rejects(bad, "expected adapter.type");
     write_adapter(bad, {a, b}, std::numeric_limits<float>::infinity());
     rejects(bad, "expected a finite F32 adapter.lora.alpha");
-    write_adapter(bad, {a, {b.name, {3, 2}, b.values}}, 6);
+    write_adapter(bad, {a, {b.name, {3, 2}, b.values}}, 6.0f);
     rejects(bad, "incompatible LoRA shape");
-    write_adapter(bad, {ea, {eb.name, {2, 2, 2}, eb.values}}, 6);
+    write_adapter(bad, {ea, {eb.name, {2, 2, 2}, eb.values}}, 6.0f);
     rejects(bad, "incompatible LoRA shape");
-    write_adapter(bad, {a, {b.name, b.shape, b.values, 12}}, 6);
+    write_adapter(bad, {a, {b.name, b.shape, b.values, 12}}, 6.0f);
     rejects(bad, "expected F32, F16 or BF16");
-    write_adapter(bad, {{a.name, a.shape, a.values}, {"blk.0.attn_k.weight.lora_b", b.shape, b.values}}, 6);
+    write_adapter(bad, {{a.name, a.shape, a.values}, {"blk.0.attn_k.weight.lora_b", b.shape, b.values}}, 6.0f);
     rejects(bad, "missing base tensor");
-    write_adapter(bad, {a, b}, 6);
+    write_adapter(bad, {a, b}, 6.0f);
     fs::resize_file(bad, fs::file_size(bad) - 1);
     rejects(bad, "truncated tensor");
-    write_adapter(bad, {a, {b.name, b.shape, b.values, 0, 0}}, 6);
+    write_adapter(bad, {a, {b.name, b.shape, b.values, 0, 0}}, 6.0f);
     rejects(bad, "overlapping LoRA tensors");
     {
         std::fstream out(bad, std::ios::in | std::ios::out | std::ios::binary);
