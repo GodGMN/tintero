@@ -2465,6 +2465,10 @@ class Service:
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
 
+    def response_model(self, req: dict) -> str:
+        adapter = req.get("_live_lora")
+        return adapter.name if isinstance(adapter, Adapter) else self.model
+
     def ablate_state(self) -> dict:
         loaded = (getattr(self.engine, "info", None) or {}).get("ablate") == 1
         default = loaded
@@ -4507,7 +4511,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
 
     def chunk(delta, finish=None):
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": req.get("_live_lora_model", svc.model),
+        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.response_model(req),
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
     yield chunk({"role": "assistant", "content": ""})
@@ -4656,7 +4660,7 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
-        "id": mid, "type": "message", "role": "assistant", "model": req.get("_live_lora_model", svc.model), "content": [],
+        "id": mid, "type": "message", "role": "assistant", "model": svc.response_model(req), "content": [],
         "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
     index, open_kind, used_tool = -1, None, False
 
@@ -5178,7 +5182,7 @@ def make_handler(svc: Service):
                                               ["text", "image", "video"] if svc.supports_video() else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
-                    models = [model] if loaded or svc.unloaded else []
+                    models = [model] if loaded or svc.unloaded or svc.live_lora else []
                     if svc.live_lora:
                         models.extend({**model, "id": name, "parent": svc.model}
                                       for name in svc.live_lora.names())
@@ -5256,11 +5260,9 @@ def make_handler(svc: Service):
             self._json(200, {"lora_name": name, "status": "loaded" if load else "unloaded"})
 
         def _resolve_lora(self, req):
-            if svc.live_lora is None:
-                return {"_live_lora": None, "_live_lora_model": svc.model}
             model = req.get("model", svc.model)
             try:
-                return {"_live_lora": svc.live_lora.resolve(model), "_live_lora_model": model}
+                return svc.live_lora.resolve(model)
             except KeyError:
                 raise BadBody(404, "model not found") from None
 
@@ -5444,7 +5446,9 @@ def make_handler(svc: Service):
             except KeyError:
                 return self._json(404, {"error": {"type": "invalid_request_error",
                                                  "message": "previous_response_id: stored response not found"}})
-            sampling = {**normalize_request(req), **self._resolve_lora(req)}
+            sampling = normalize_request(req)
+            if svc.live_lora is not None:
+                sampling["_live_lora"] = self._resolve_lora(req)
             validation = sampling.pop("_response_validation")
             history = input_items(req["input"]) if req.get("store") else None
             sampling = svc.with_shared(sampling, "openai")
@@ -5452,7 +5456,7 @@ def make_handler(svc: Service):
             sampling["_responses"] = True
             svc.check_request(sampling)
             if req.get("background"):
-                initial = new_response(sampling.get("_live_lora_model", svc.model), req, status="queued")
+                initial = new_response(svc.response_model(sampling), req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
                 svc.response_jobs.store = svc.responses
                 out = svc.response_jobs.submit(owner, initial, history, work)
@@ -5505,7 +5509,7 @@ def make_handler(svc: Service):
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
                 save = (lambda out: svc.responses.put(owner, out, history)) if req.get("store") and persist else None
-                events = response_events(sampling.get("_live_lora_model", svc.model), config, run, len(ids), persist=save, response_id=response_id,
+                events = response_events(svc.response_model(sampling), config, run, len(ids), persist=save, response_id=response_id,
                                          validation=validation, cancel=cancel)
                 yield from events
             finally:
@@ -5514,7 +5518,9 @@ def make_handler(svc: Service):
                 svc.clear_embeddings()
 
         def _openai(self, req):
-            req = {**svc.with_shared(req, "openai"), **self._resolve_lora(req)}
+            if svc.live_lora is not None:
+                req["_live_lora"] = self._resolve_lora(req)
+            req = svc.with_shared(req, "openai")
             req["_api"] = "openai"
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req)
@@ -5531,7 +5537,9 @@ def make_handler(svc: Service):
             self._chat(req, messages, tools, kw, max_new, {t["name"] for t in extra} if use_mcp else None)
 
         def _anthropic(self, req):
-            req = {**svc.with_shared(req, "anthropic"), **self._resolve_lora(req)}
+            if svc.live_lora is not None:
+                req["_live_lora"] = self._resolve_lora(req)
+            req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
             svc.check_request(req)
             messages, tools, kw = anthropic_to_messages(req)

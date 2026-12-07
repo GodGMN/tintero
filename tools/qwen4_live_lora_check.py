@@ -128,14 +128,17 @@ def retired(log, generation):
     raise AssertionError(f"generation {generation} did not release its GPU memory")
 
 
+SETTINGS = {"TINTERO_QWEN4_PREFILL_CHUNK": "16", "TINTERO_QWEN4_FP32": "1",
+            "TINTERO_QWEN4_CPU_REF": "0", "TINTERO_QWEN4_TOP20": "0",
+            "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_ELASTIC": "0"}
+
+
 def check(exe, root, with_draft):
     from qwen4_gpu_parity import build_mini_dflash2
 
     base, _, _, (a, b) = make_models(root)
     draft = build_mini_dflash2(root) if with_draft else None
-    settings = {"TINTERO_QWEN4_PREFILL_CHUNK": "16", "TINTERO_QWEN4_FP32": "1",
-                "TINTERO_QWEN4_CPU_REF": "0", "TINTERO_QWEN4_TOP20": "0",
-                "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_ELASTIC": "0"}
+    settings = SETTINGS
     expected = {}
     for alias, adapter in (("base", None), ("a", a), ("b", b)):
         with server(exe, base, root, settings, adapter=adapter, draft=draft) as isolated:
@@ -181,6 +184,8 @@ def check(exe, root, with_draft):
         conn.close()
         assert b"[DONE]" in raw and engine.tokens == expected["b"][0]
         retired(log, 4)
+        load(active, "b", (b[0], 0))
+        equal(chat(active, "b"), expected["base"], 0)
         assert engine.proc.pid == pid and engine.proc.poll() is None
         print(f"PASS replacement, invalid load, and unload during streaming on engine PID {pid}")
         used = [int(n) for n in re.findall(r"qwen4 live prefix: \d+ reused, (\d+)/", log.read_text())]
@@ -195,13 +200,41 @@ def check(exe, root, with_draft):
         print("PASS one-cache budget evicts A when B prefills")
 
 
+def check_projection(exe, root, with_draft):
+    from qwen4_gpu_parity import build_mini_dflash2
+
+    width = 2048
+    base, _, _, (a, b) = make_models(root, width=width)
+    draft = build_mini_dflash2(root, width=width) if with_draft else None
+    directions = root / "synthetic directions.f32"
+    np.random.default_rng(42).standard_normal((4, 2, width)).astype("<f4").tofile(directions)
+    settings = dict(SETTINGS, QWEN4_ABLATE_VEC=str(directions), QWEN4_ABLATE_SITE="block",
+                    QWEN4_ABLATE_RANK="2", QWEN4_ABLATE_LAYERS="1:4", QWEN4_ABLATE_SCALE="1.55")
+    expected = {}
+    for alias, adapter in (("a", a), ("b", b)):
+        with server(exe, base, root, settings, adapter=adapter, draft=draft) as isolated:
+            for mode in (False, True):
+                expected[alias, mode] = chat(isolated, "base", ablate=mode)
+        assert np.max(np.abs(expected[alias, False][1] - expected[alias, True][1])) > 1e-3
+    with server(exe, base, root, settings, cache=24, draft=draft) as active:
+        load(active, "a", a)
+        load(active, "b", b)
+        steps = [("a", False), ("a", True), ("b", True), ("b", False),
+                 ("a", False), ("b", True), ("a", True)]
+        for idx, (alias, mode) in enumerate(steps):
+            equal(chat(active, alias, ablate=mode), expected[alias, mode], 0 if idx < 4 else len(PROMPT))
+        print("PASS LoRA generations and projection modes keep independent prefixes and graphs")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engine", type=Path)
     parser.add_argument("--dflash", action="store_true", help="repeat checks with a synthetic DFlash2 drafter")
+    parser.add_argument("--projection", action="store_true", help="check request projection with generated directions")
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="qwen4-live-lora-check-") as directory:
-        check(opts.engine.resolve(), Path(directory), opts.dflash)
+        run = check_projection if opts.projection else check
+        run(opts.engine.resolve(), Path(directory), opts.dflash)
 
 
 if __name__ == "__main__":

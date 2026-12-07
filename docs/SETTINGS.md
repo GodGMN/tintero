@@ -234,7 +234,7 @@ A successful load of an existing alias replaces it for subsequent requests. Tint
 
 `lora_cache_mib` caps the saved prompt data in host RAM across all variants. The default is 256 MiB, and 0 disables live prefix reuse. Tintero retains the latest reusable prompt for each variant and evicts the least recently used entry when needed. It saves KV rows, recurrent state and prompt logits so a return to a variant can restore an exact prompt or continue at a saved chunk boundary. Replacing an adapter creates a new generation with its own scale and cache identity. Cache misses use normal prefill.
 
-Run the HTTP protocol fixture without CUDA using `python3 -m unittest serve.test_live_lora`. Run `python3 tools/qwen4_live_lora_check.py build/tintero` on a CUDA machine to check cold-process parity, cache reuse and eviction, and memory release with generated GGUFs. Pass `--dflash` to exercise a synthetic drafter.
+Run the HTTP protocol fixture without CUDA using `python3 -m unittest serve.test_live_lora`. Run `python3 tools/qwen4_live_lora_check.py build/tintero` on a CUDA machine to check cold-process parity, cache reuse and eviction, and memory release with generated GGUFs. Pass `--dflash` to exercise a synthetic drafter or `--projection` to check cache reuse across per-request projection modes.
 
 ## Qwen4 block projection
 

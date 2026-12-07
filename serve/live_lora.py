@@ -15,8 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-@dataclass
+@dataclass(frozen=True)
 class Adapter:
+    name: str
     generation: int
     path: Path
     scale: float
@@ -76,14 +77,16 @@ class LiveLora:
 
     def load(self, name, path, scale):
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}", name):
-            raise ValueError("lora_name must be a model ID of 1–128 letters, digits, or . _ / -")
+            raise ValueError("lora_name must start with a letter or digit and use at most 128 characters from A-Z, a-z, 0-9, . _ / -")
         if name == self.service.model:
             raise ValueError("lora_name is reserved for the base model")
         workdir = tempfile.TemporaryDirectory(prefix="tintero-lora-")
-        adapter = Adapter(next(self.ids), Path(workdir.name) / "adapter.gguf", scale)
+        adapter = Adapter(name, next(self.ids), Path(workdir.name) / "adapter.gguf", scale)
         try:
+            self._copy(path, adapter.path)
             with self.service.fifo:
-                self._copy(path, adapter.path)
+                if self.service.stopping:
+                    raise ValueError("the server is stopping")
                 self.service.ensure_engine()
                 self.service.engine.ensure_lora(adapter)
                 weakref.finalize(adapter, self.retired.put, (adapter.generation, workdir))
