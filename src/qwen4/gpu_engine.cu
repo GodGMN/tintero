@@ -2,6 +2,7 @@
 #include "dflash2.cuh"
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
+#include "host_kv.cuh"
 #include "lora.hpp"
 #include "top20.cuh"
 
@@ -7359,6 +7360,8 @@ struct GpuLayer {
     ElasticBuf d_v_cache;
     ElasticBuf d_k_scales;
     ElasticBuf d_v_scales;
+    // TINTERO_QWEN4_KV_HOST: the K/V above are a cache of index pools; all of it is in host memory.
+    std::unique_ptr<qwen4_hkv::Layer> hkv;
     ElasticBuf d_pooled_keys;
     GpuBuf d_pool_sum;
     GpuBuf d_pool_sum_first;    // after each token 0..M-2 of a verified block (DFlash2 / MTP)
@@ -7583,6 +7586,12 @@ struct GpuModel::Impl {
     // rounded to FP16 or TF32. TINTERO_QWEN4_FP32=1 keeps the FP32 kernels.
     bool tensor_cores = !env_flag("TINTERO_QWEN4_FP32");
     KvMode kv_mode = KvMode::F16;
+    // Host-RAM KV cache (host_kv.cuh): pools of the VRAM cache of each hosted layer, and the
+    // largest prompt-chunk group of queries that fit it last time.
+    bool hkv_on = false;
+    int hkv_slots = 0;
+    int hkv_group_hint = 0;
+    int* h_hkv_needed = nullptr;
     double stage_ms[2][kStages] = {};
     long profiled_tokens[2] = {};
     std::chrono::steady_clock::time_point stage_start;
@@ -7792,8 +7801,48 @@ struct GpuModel::Impl {
             draft_proxy_k = std::clamp(std::atoi(v), 64, vocab);
         }
 
+        // TINTERO_QWEN4_KV_HOST=1: the K/V of the sparse attention layers live in pinned host memory
+        // and VRAM keeps a cache of index pools (host_kv.cuh).
+        int n_hosted = 0;
+        size_t hkv_layer_vram = 0;
+        if (env_flag("TINTERO_QWEN4_KV_HOST")) {
+            std::vector<int64_t> ratios;
+            if (w.has("qwen4exp.attention.compress_ratios")) ratios = w.integers("qwen4exp.attention.compress_ratios");
+            int ratio = 0;
+            for (int i = 0; i < n_layers && i < static_cast<int>(ratios.size()); ++i) {
+                if (!recurrent_flags[i] && ratios[i] > 0) {
+                    ++n_hosted;
+                    ratio = static_cast<int>(ratios[i]);
+                }
+            }
+            if (has_mtp && ratio > 0 && w.has(mtp_prefix + "indexer.k_proj.weight")) ++n_hosted;
+            const bool fits = tensor_cores && attn_head_dim == 256 && attn_heads % attn_kv_heads == 0 &&
+                              attn_heads <= 8 * attn_kv_heads;
+            if (!fits || n_hosted == 0) {
+                std::fprintf(stderr, "tintero: Qwen4 host KV cache needs sparse attention layers and the tensor-core "
+                                     "kernels; keeping the KV cache in VRAM\n");
+                n_hosted = 0;
+            } else {
+                hkv_on = true;
+                const int top_pools = static_cast<int>(w.integer("qwen4exp.attention.indexer.top_k")) / ratio;
+                const size_t pool_b = qwen4_hkv::Layer::slot_bytes(1, ratio, kv_data_bytes_per_layer(1), kv_scale_bytes_per_layer(1));
+                long slots = 4L * (top_pools + 1);
+                size_t mib_b = 0;
+                if (const char* v = std::getenv("TINTERO_QWEN4_KV_HOST_SLOTS")) {
+                    slots = std::atol(v);
+                } else if (parse_env_mib("TINTERO_QWEN4_KV_HOST_MIB", mib_b)) {
+                    slots = static_cast<long>(mib_b / (size_t(n_hosted) * pool_b));
+                }
+                const long max_pools = (max_ctx + ratio - 1) / ratio;
+                slots = std::max<long>(slots, top_pools + 1);
+                hkv_slots = static_cast<int>(std::max<long>(1, std::min<long>(slots, max_pools)));
+                hkv_layer_vram = size_t(hkv_slots) * pool_b;
+            }
+        }
+
         // Elastic CUDA VMM: auto ON when VMM is supported and full KV exceeds 128 MiB (or forced via env).
-        const size_t kv_max_bytes = size_t(n_attn) * kv_total_bytes_per_layer(max_ctx);
+        const size_t kv_max_bytes = size_t(n_attn - n_hosted) * kv_total_bytes_per_layer(max_ctx) +
+                                    size_t(n_hosted) * hkv_layer_vram;
         const bool vmm_ok = ElasticBuf::supported(device_id);
         if (vmm_ok) vmm_gran = ElasticBuf::min_granularity(device_id);
         if (const char* el_env = std::getenv("TINTERO_QWEN4_ELASTIC")) {
@@ -7809,7 +7858,8 @@ struct GpuModel::Impl {
         }
         kv_mapped_ctx = kv_floor_ctx;
 
-        const size_t kv_init_bytes = size_t(n_attn) * kv_total_bytes_per_layer(kv_mapped_ctx);
+        const size_t kv_init_bytes = size_t(n_attn - n_hosted) * kv_total_bytes_per_layer(kv_mapped_ctx) +
+                                     size_t(n_hosted) * hkv_layer_vram;
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
         const size_t win_res_bytes = (!(has_mtp || has_dflash) && prefill_window > prefill_chunk)
             ? size_t(prefill_window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
@@ -7984,17 +8034,30 @@ struct GpuModel::Impl {
                 all_gpu = all_gpu && L.attn_q.on_gpu && L.attn_k.on_gpu && L.attn_v.on_gpu && L.attn_o.on_gpu;
                 L.d_q_norm = w.device_f32(p + "attn_q_norm.weight");
                 L.d_k_norm = w.device_f32(p + "attn_k_norm.weight");
-                const size_t max_kv_b = kv_data_bytes_per_layer(max_ctx);
-                const size_t init_kv_b = kv_data_bytes_per_layer(kv_mapped_ctx);
-                const size_t max_sc_b = kv_scale_bytes_per_layer(max_ctx);
-                const size_t init_sc_b = kv_scale_bytes_per_layer(kv_mapped_ctx);
-                init_elastic_kv_buf(L.d_k_cache, max_kv_b, init_kv_b);
-                init_elastic_kv_buf(L.d_v_cache, max_kv_b, init_kv_b);
-                if (max_sc_b > 0) {
-                    init_elastic_kv_buf(L.d_k_scales, max_sc_b, init_sc_b);
-                    init_elastic_kv_buf(L.d_v_scales, max_sc_b, init_sc_b);
-                }
                 L.pool_size = (i < static_cast<int>(compress_ratios.size())) ? static_cast<int>(compress_ratios[i]) : 0;
+                if (hkv_on && L.pool_size > 0) {
+                    // The VRAM buffers hold hkv_slots pools; the whole cache is in host memory.
+                    const int cache_ctx = hkv_slots * L.pool_size;
+                    L.d_k_cache.alloc_static(kv_data_bytes_per_layer(cache_ctx));
+                    L.d_v_cache.alloc_static(kv_data_bytes_per_layer(cache_ctx));
+                    if (kv_scale_bytes_per_layer(1) > 0) {
+                        L.d_k_scales.alloc_static(kv_scale_bytes_per_layer(cache_ctx));
+                        L.d_v_scales.alloc_static(kv_scale_bytes_per_layer(cache_ctx));
+                    }
+                    L.hkv = std::make_unique<qwen4_hkv::Layer>();
+                    L.hkv->init(L.pool_size, max_ctx, hkv_slots, kv_data_bytes_per_layer(1), kv_scale_bytes_per_layer(1), stream);
+                } else {
+                    const size_t max_kv_b = kv_data_bytes_per_layer(max_ctx);
+                    const size_t init_kv_b = kv_data_bytes_per_layer(kv_mapped_ctx);
+                    const size_t max_sc_b = kv_scale_bytes_per_layer(max_ctx);
+                    const size_t init_sc_b = kv_scale_bytes_per_layer(kv_mapped_ctx);
+                    init_elastic_kv_buf(L.d_k_cache, max_kv_b, init_kv_b);
+                    init_elastic_kv_buf(L.d_v_cache, max_kv_b, init_kv_b);
+                    if (max_sc_b > 0) {
+                        init_elastic_kv_buf(L.d_k_scales, max_sc_b, init_sc_b);
+                        init_elastic_kv_buf(L.d_v_scales, max_sc_b, init_sc_b);
+                    }
+                }
                 if (L.pool_size > 0) {
                     const int budget = static_cast<int>(w.integer("qwen4exp.attention.indexer.top_k"));
                     L.top_pools = budget / L.pool_size;
@@ -8310,6 +8373,21 @@ struct GpuModel::Impl {
                          kv_mode_name(kv_mode), double(kv_b) / double(size_t(1) << 30),
                          kv_mapped_ctx, max_ctx, elastic_enabled ? "vmm" : "off");
         }
+        if (hkv_on) {
+            size_t host_b = 0, vram_b = 0;
+            int hosted = 0;
+            for (const GpuLayer& L : layers) {
+                if (!L.hkv) continue;
+                ++hosted;
+                host_b += L.hkv->host_bytes;
+                vram_b += L.d_k_cache.mapped + L.d_v_cache.mapped + L.d_k_scales.mapped + L.d_v_scales.mapped;
+            }
+            check_cuda(cudaMallocHost(&h_hkv_needed, sizeof(int)), "allocate host KV readback");
+            std::fprintf(stderr, "tintero: Qwen4 host KV cache: %d layers, %.2f GiB pinned host memory for %d ctx, "
+                                 "%.0f MiB VRAM pool cache (%d pools = %d positions a layer)\n",
+                         hosted, double(host_b) / double(size_t(1) << 30), max_ctx, double(vram_b) / double(1 << 20),
+                         hkv_slots, hkv_slots * (layers.empty() ? 0 : std::max(1, first_hosted_pool_size())));
+        }
 
         reset();
     }
@@ -8500,8 +8578,10 @@ struct GpuModel::Impl {
         size_t need = 0;
         for (const GpuLayer& L : layers) {
             if (L.is_recurrent) continue;
-            need += L.d_k_cache.short_of(kv_b) + L.d_v_cache.short_of(kv_b);
-            if (sc_b > 0) need += L.d_k_scales.short_of(sc_b) + L.d_v_scales.short_of(sc_b);
+            if (!L.hkv) {
+                need += L.d_k_cache.short_of(kv_b) + L.d_v_cache.short_of(kv_b);
+                if (sc_b > 0) need += L.d_k_scales.short_of(sc_b) + L.d_v_scales.short_of(sc_b);
+            }
             if (L.pool_size > 0) {
                 const int pools = (target_ctx + L.pool_size - 1) / L.pool_size;
                 need += L.d_pooled_keys.short_of(size_t(pools) * L.index_dim * sizeof(__half));
@@ -8515,8 +8595,10 @@ struct GpuModel::Impl {
         const size_t sc_b = kv_scale_bytes_per_layer(target_ctx);
         for (GpuLayer& L : layers) {
             if (L.is_recurrent) continue;
-            if (!L.d_k_cache.ensure_mapped(kv_b) || !L.d_v_cache.ensure_mapped(kv_b)) return false;
-            if (sc_b > 0 && (!L.d_k_scales.ensure_mapped(sc_b) || !L.d_v_scales.ensure_mapped(sc_b))) return false;
+            if (!L.hkv) {
+                if (!L.d_k_cache.ensure_mapped(kv_b) || !L.d_v_cache.ensure_mapped(kv_b)) return false;
+                if (sc_b > 0 && (!L.d_k_scales.ensure_mapped(sc_b) || !L.d_v_scales.ensure_mapped(sc_b))) return false;
+            }
             if (L.pool_size > 0) {
                 const int pools = (target_ctx + L.pool_size - 1) / L.pool_size;
                 if (!L.d_pooled_keys.ensure_mapped(size_t(pools) * L.index_dim * sizeof(__half))) return false;
@@ -8564,11 +8646,13 @@ struct GpuModel::Impl {
         const size_t sc_b = kv_scale_bytes_per_layer(min_ctx);
         for (GpuLayer& L : layers) {
             if (L.is_recurrent) continue;
-            L.d_k_cache.resize(kv_b);
-            L.d_v_cache.resize(kv_b);
-            if (sc_b > 0) {
-                L.d_k_scales.resize(sc_b);
-                L.d_v_scales.resize(sc_b);
+            if (!L.hkv) {
+                L.d_k_cache.resize(kv_b);
+                L.d_v_cache.resize(kv_b);
+                if (sc_b > 0) {
+                    L.d_k_scales.resize(sc_b);
+                    L.d_v_scales.resize(sc_b);
+                }
             }
             if (L.pool_size > 0) {
                 const int pools = (min_ctx + L.pool_size - 1) / L.pool_size;
@@ -8579,8 +8663,47 @@ struct GpuModel::Impl {
         if (cache.total_rows > 0) grow_vram_pools();
     }
 
+    int first_hosted_pool_size() const {
+        for (const GpuLayer& L : layers) if (L.hkv) return L.pool_size;
+        return 0;
+    }
+
+    // Pool lookups and pools copied from host memory, for prompt chunks and for decode. With
+    // TINTERO_QWEN4_KV_HOST_STATS=1 each new prompt prints and clears the counts of the last one.
+    void report_host_kv(bool clear = false) {
+        if (!hkv_on) return;
+        cudaStreamSynchronize(stream);
+        unsigned long long sum[2][qwen4_hkv::kStatWords] = {};
+        int err = 0;
+        size_t pool_b = 0;
+        for (const GpuLayer& L : layers) {
+            if (!L.hkv) continue;
+            unsigned long long st[2 * qwen4_hkv::kStatWords] = {};
+            int ctl[qwen4_hkv::kCtlWords] = {};
+            if (cudaMemcpy(st, L.hkv->d_stats, sizeof(st), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+            if (cudaMemcpy(ctl, L.hkv->ctl, sizeof(ctl), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+            for (int ph = 0; ph < 2; ++ph)
+                for (int k = 0; k < qwen4_hkv::kStatWords; ++k) sum[ph][k] += st[ph * qwen4_hkv::kStatWords + k];
+            err = std::max(err, ctl[qwen4_hkv::kError]);
+            pool_b = qwen4_hkv::Layer::slot_bytes(1, L.pool_size, L.hkv->tok_bytes, L.hkv->tok_sc_bytes);
+            if (clear) cudaMemset(L.hkv->d_stats, 0, sizeof(st));
+        }
+        const char* names[2] = {"prompt", "decode"};
+        for (int ph = 0; ph < 2; ++ph) {
+            const auto& v = sum[ph];
+            if (!v[qwen4_hkv::kStatPasses]) continue;
+            const double hit = v[0] ? 100.0 * double(v[0] - v[1]) / double(v[0]) : 100.0;
+            std::fprintf(stderr, "tintero: Qwen4 host KV %s: %llu passes, %llu pool lookups, %.2f%% hits, "
+                                 "%.1f MiB copied from host (%.1f pools a pass)\n",
+                         names[ph], v[2], v[0], hit, double(v[1]) * double(pool_b) / double(1 << 20),
+                         double(v[1]) / double(v[2]));
+        }
+        if (err) std::fprintf(stderr, "tintero: Qwen4 host KV cache error %d (pool cache overflow)\n", err);
+    }
+
     ~Impl() {
         report_profile();
+        report_host_kv();
         if (copy_stream) cudaStreamSynchronize(copy_stream);
         if (stream) cudaStreamSynchronize(stream);
         host_store.release();
@@ -8591,6 +8714,7 @@ struct GpuModel::Impl {
         if (h_route_ids) cudaFreeHost(h_route_ids);
         if (h_route_w) cudaFreeHost(h_route_w);
         if (h_row_updates) cudaFreeHost(h_row_updates);
+        if (h_hkv_needed) cudaFreeHost(h_hkv_needed);
         for (int i = 0; i < kFenceSlots; ++i) {
             if (dma_fences[i]) cudaEventDestroy(dma_fences[i]);
         }
@@ -8685,6 +8809,7 @@ struct GpuModel::Impl {
     }
 
     void reset() {
+        if (hkv_on && env_flag("TINTERO_QWEN4_KV_HOST_STATS")) report_host_kv(true);
         image_prompt = {};
         combine_pending = false;
         mtp_backlog.clear();
@@ -9217,6 +9342,52 @@ struct GpuModel::Impl {
         return attn_head_dim == 256 && attn_heads % attn_kv_heads == 0 && attn_heads <= 8 * attn_kv_heads;
     }
 
+    // Bring the pools that queries 0..M-1 of a chunk select into the VRAM cache of a hosted layer
+    // and run `launch(m0, count)` on groups of queries whose pools fit it together. The verify
+    // graphs use groups sized for the worst case; prompt chunks ask how many pools a group needs.
+    template <typename Launch>
+    void host_kv_groups(GpuLayer& L, int M, int start_pos_host, bool graph_mode, int* sel, int* vis, int* use_sel,
+                        int stride, Launch&& launch) {
+        qwen4_hkv::Layer& H = *L.hkv;
+        const int phase = (graph_mode || M <= kSmallBatch) ? 1 : 0;
+        const int safe = std::max(1, H.slots / (L.top_pools + 1));
+        const auto run = [&](int m0, int g) {
+            H.finish(sel + size_t(m0) * stride, vis + m0, use_sel + m0, stride, g, stride, phase,
+                     L.d_k_cache.ptr, L.d_v_cache.ptr, L.d_k_scales.ptr, L.d_v_scales.ptr, stream);
+            launch(m0, g);
+        };
+        const int total_pools = (start_pos_host + M + L.pool_size - 1) / L.pool_size;
+        const bool all_fit = !graph_mode && total_pools <= H.slots;
+        if (graph_mode || all_fit || M <= safe) {
+            const int g_max = all_fit ? M : safe;
+            for (int m0 = 0; m0 < M; m0 += g_max) {
+                const int g = std::min(g_max, M - m0);
+                H.mark(sel + size_t(m0) * stride, vis + m0, use_sel + m0, stride, g, stride, stream);
+                run(m0, g);
+            }
+            return;
+        }
+        int g = std::clamp(hkv_group_hint > 0 ? hkv_group_hint : M, safe, M);
+        for (int m0 = 0; m0 < M;) {
+            g = std::min(g, M - m0);
+            H.mark(sel + size_t(m0) * stride, vis + m0, use_sel + m0, stride, g, stride, stream);
+            if (g > safe) {
+                check_cuda(cudaMemcpyAsync(h_hkv_needed, H.ctl + qwen4_hkv::kNeeded, sizeof(int),
+                                           cudaMemcpyDeviceToHost, stream), "read host KV pool count");
+                check_cuda(cudaStreamSynchronize(stream), "sync host KV pool count");
+                if (*h_hkv_needed > H.slots) {
+                    H.abort(stream);
+                    g = std::max(safe, g / 2);
+                    continue;
+                }
+            }
+            run(m0, g);
+            m0 += g;
+            hkv_group_hint = g;
+            g = std::min(M, g + std::max(1, g / 4));
+        }
+    }
+
     // FP16 tensor-core / Split-KV attention for a multi-token chunk. The keys, values, queries and index keys
     // of the chunk are already computed. Returns false when the layer needs the FP32 kernels.
     bool run_attention_mma(GpuLayer& L, int M, int start_pos_host, bool graph_mode = false) {
@@ -9224,7 +9395,7 @@ struct GpuModel::Impl {
         const int selected_stride = (L.top_pools + 1) * L.pool_size;
         const int cap = (selected_stride + 15) & ~15;
         const size_t rows = size_t(M) * attn_heads;
-        const bool use_flash = !graph_mode && (M > 16) && (attn_head_dim <= 256) && (attn_head_dim % 16 == 0) &&
+        const bool use_flash = !L.hkv && !graph_mode && (M > 16) && (attn_head_dim <= 256) && (attn_head_dim % 16 == 0) &&
                                !env_flag("TINTERO_QWEN4_NO_FLASH_ATTN");
         const bool use_splitkv = !use_flash && attention_splitkv_fits();
 
@@ -9338,12 +9509,22 @@ struct GpuModel::Impl {
             }
             dispatch_kv([&](auto kv_tag) {
                 constexpr KvMode KV = decltype(kv_tag)::value;
-                attn_splitkv_decode_kernel<KV><<<dim3(attn_kv_heads, M, n_splits), 256, 0, stream>>>(
-                    d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
-                    L.d_k_scales.ptr, L.d_v_scales.ptr,
-                    sel_buf.as<int>(), vis_buf.as<int>(), usesel_buf.as<int>(),
-                    partm_buf.as<float>(), partl_buf.as<float>(), parto_buf.as<float>(),
-                    attn_heads, attn_kv_heads, selected_stride, n_splits);
+                // Queries m0 .. m0+mq-1 of the chunk.
+                auto launch = [&](int m0, int mq) {
+                    const size_t part = size_t(m0) * attn_heads * n_splits;
+                    attn_splitkv_decode_kernel<KV><<<dim3(attn_kv_heads, mq, n_splits), 256, 0, stream>>>(
+                        d_qg.as<float>() + size_t(m0) * attn_heads * 2 * attn_head_dim, L.d_k_cache.ptr, L.d_v_cache.ptr,
+                        L.d_k_scales.ptr, L.d_v_scales.ptr,
+                        sel_buf.as<int>() + size_t(m0) * selected_stride, vis_buf.as<int>() + m0, usesel_buf.as<int>() + m0,
+                        partm_buf.as<float>() + part, partl_buf.as<float>() + part, parto_buf.as<float>() + part * attn_head_dim,
+                        attn_heads, attn_kv_heads, selected_stride, n_splits);
+                };
+                if (L.hkv) {
+                    host_kv_groups(L, M, start_pos_host, graph_mode, sel_buf.as<int>(), vis_buf.as<int>(),
+                                   usesel_buf.as<int>(), selected_stride, launch);
+                } else {
+                    launch(0, M);
+                }
                 attn_splitkv_reduce_kernel<<<dim3(attn_heads, M), 256, 0, stream>>>(
                     partm_buf.as<float>(), partl_buf.as<float>(), parto_buf.as<float>(),
                     d_qg.as<float>(), d_attn_in.as<float>(), attn_heads, n_splits);
@@ -9401,24 +9582,30 @@ struct GpuModel::Impl {
         dense_linear(L.attn_k, d_hidden.as<float>(), d_k.as<float>(), M);
         dense_linear(L.attn_v, d_hidden.as<float>(), d_v.as<float>(), M);
 
+        // A hosted layer writes its new rows to host memory (host_kv.cuh).
+        void* k_dst = L.hkv ? static_cast<void*>(L.hkv->m_k) : L.d_k_cache.ptr;
+        void* v_dst = L.hkv ? static_cast<void*>(L.hkv->m_v) : L.d_v_cache.ptr;
+        void* ks_dst = L.hkv ? static_cast<void*>(L.hkv->m_ks) : L.d_k_scales.ptr;
+        void* vs_dst = L.hkv ? static_cast<void*>(L.hkv->m_vs) : L.d_v_scales.ptr;
         if (kv_mode == KvMode::Q4) {
             attn_k_store_chunk_q4_kernel<<<dim3(attn_kv_heads, M), 32, 0, stream>>>(
                 d_k.as<float>(), d_v.as<float>(), L.d_k_norm, d_rope_freq.as<float>(),
-                L.d_k_cache.as<uint8_t>(), L.d_v_cache.as<uint8_t>(),
-                L.d_k_scales.as<__half2>(), L.d_v_scales.as<__half2>(),
+                static_cast<uint8_t*>(k_dst), static_cast<uint8_t*>(v_dst),
+                static_cast<__half2*>(ks_dst), static_cast<__half2*>(vs_dst),
                 attn_kv_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
         } else if (kv_mode == KvMode::Q8) {
             attn_k_store_chunk_q8_kernel<<<dim3(attn_kv_heads, M), 32, 0, stream>>>(
                 d_k.as<float>(), d_v.as<float>(), L.d_k_norm, d_rope_freq.as<float>(),
-                L.d_k_cache.as<int8_t>(), L.d_v_cache.as<int8_t>(),
-                L.d_k_scales.as<__half>(), L.d_v_scales.as<__half>(),
+                static_cast<int8_t*>(k_dst), static_cast<int8_t*>(v_dst),
+                static_cast<__half*>(ks_dst), static_cast<__half*>(vs_dst),
                 attn_kv_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
         } else {
             attn_k_store_chunk_kernel<<<dim3(attn_kv_heads, M), 32, 0, stream>>>(
                 d_k.as<float>(), d_v.as<float>(), L.d_k_norm, d_rope_freq.as<float>(),
-                L.d_k_cache.as<__half>(), L.d_v_cache.as<__half>(),
+                static_cast<__half*>(k_dst), static_cast<__half*>(v_dst),
                 attn_kv_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
         }
+        if (L.hkv) L.hkv->after_store(d_pos.as<int>(), M, stream);
 
         attn_q_norm_rope_chunk_kernel<<<dim3(attn_heads, M), 32, 0, stream>>>(
             d_qg.as<float>(), L.d_q_norm, d_rope_freq.as<float>(),
@@ -9479,6 +9666,12 @@ struct GpuModel::Impl {
                 qsa_topk_select_kernel<<<1, 256, 0, stream>>>(
                     d_pool_scores.as<float>(), d_pos.as<int>(), 0, L.pool_size, L.top_pools,
                     d_selected_pos.as<int>(), d_visible.as<int>(), d_use_selected.as<int>());
+            }
+            if (L.hkv) {
+                const int selected_stride = (L.top_pools + 1) * L.pool_size;
+                L.hkv->mark(d_selected_pos.as<int>(), d_visible.as<int>(), d_use_selected.as<int>(), 0, 1, selected_stride, stream);
+                L.hkv->finish(d_selected_pos.as<int>(), d_visible.as<int>(), d_use_selected.as<int>(), 0, 1, selected_stride, 1,
+                              L.d_k_cache.ptr, L.d_v_cache.ptr, L.d_k_scales.ptr, L.d_v_scales.ptr, stream);
             }
             if (attention_splitkv_fits()) {
                 const int n_splits = kAttnSplitKVMax;

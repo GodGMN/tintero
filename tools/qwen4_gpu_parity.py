@@ -650,13 +650,21 @@ def test_dflash2_sampling_distribution(engine: Path, model: Path, dflash_path: P
     return ok
 
 
+HOST_KV_VARS = ("TINTERO_QWEN4_KV_HOST", "TINTERO_QWEN4_KV_HOST_SLOTS", "TINTERO_QWEN4_KV_HOST_MIB")
+# K/V in host memory; five pools a layer is the least the cache may hold (top_pools + 1), so the
+# prompts and decode steps keep missing it and copying pools from host memory.
+HOST_KV = {"TINTERO_QWEN4_KV_HOST": "1"}
+HOST_KV_TINY = {"TINTERO_QWEN4_KV_HOST": "1", "TINTERO_QWEN4_KV_HOST_SLOTS": "5"}
+
+
 def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path, settings=None, draft=None,
                *, lora=()):
     env = os.environ.copy()
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK",
                  "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_ELASTIC",
                  "TINTERO_QWEN4_HIT_OVERLAP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_HEAD_PROXY",
-                 "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY"):
+                 "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY",
+                 *HOST_KV_VARS):
         env.pop(name, None)
     env.update({k: v for k, v in (settings or {}).items() if k not in (DRAFT, DFLASH)})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump_path)
@@ -742,7 +750,7 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
     dump, log = tmp / "serve.bin", tmp / "serve.err"
     env = os.environ.copy()
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_CPU_REF",
-                 "TINTERO_QWEN4_NO_GRAPH"):
+                 "TINTERO_QWEN4_NO_GRAPH", *HOST_KV_VARS):
         env.pop(name, None)
     env.update(settings or {})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump)
@@ -932,16 +940,28 @@ CONFIGS = [
     ("DFlash2 drafts, FP32 kernels", {DFLASH: "1", "TINTERO_QWEN4_FP32": "1"}, None),
     ("DFlash2 drafts, Q8_0 KV cache", {DFLASH: "1", "TINTERO_QWEN4_KV_Q8": "1"}, None),
     ("DFlash2 drafts, expert cache", {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
+    ("host KV", HOST_KV, None),
+    ("host KV, tiny pool cache", HOST_KV_TINY, None),
+    ("host KV, 9 pools", dict(HOST_KV, TINTERO_QWEN4_KV_HOST_SLOTS="9"), None),
+    ("host KV, tiny pool cache, Q8_0", dict(HOST_KV_TINY, TINTERO_QWEN4_KV_Q8="1"), None),
+    ("host KV, tiny pool cache, elastic VMM", dict(HOST_KV_TINY, TINTERO_QWEN4_ELASTIC="1"), None),
+    ("host KV, tiny pool cache, MTP drafts x3", dict(HOST_KV_TINY, **{DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3"}), None),
+    ("host KV, tiny pool cache, DFlash2 drafts", dict(HOST_KV_TINY, **{DFLASH: "1"}), None),
+    ("host KV, DFlash2 drafts, Q8_0", dict(HOST_KV, **{DFLASH: "1", "TINTERO_QWEN4_KV_Q8": "1"}), None),
 ]
 
 
 def test_kv_q4(engine: Path, model: Path, tmp: Path, ref_map: dict):
     """Verify Q4_0 KV cache produces finite logits with high cosine similarity vs FP32 reference."""
     ok = True
-    for name in ("short dense", "sparse attention in the prompt", "prompt of 160 tokens"):
+    for name, host in [(n, h) for n in ("short dense", "sparse attention in the prompt", "prompt of 160 tokens")
+                       for h in (False, True)]:
+        if name not in ref_map:
+            continue
         prompt, cpu_ids, cpu_logits = ref_map[name]
-        ids, logits, _, err = run_engine(engine, model, prompt, len(cpu_ids), "gpu", tmp / "q4.bin",
-                                         {"TINTERO_QWEN4_KV_Q4": "1"})
+        settings = dict(HOST_KV_TINY if host else {}, TINTERO_QWEN4_KV_Q4="1")
+        ids, logits, _, err = run_engine(engine, model, prompt, len(cpu_ids), "gpu", tmp / "q4.bin", settings)
+        name = name + (", host KV" if host else "")
         finite = bool(np.all(np.isfinite(logits)))
         denom = float(np.linalg.norm(cpu_logits) * np.linalg.norm(logits))
         cos = float(np.dot(cpu_logits, logits) / denom) if denom > 0 else 0.0
@@ -969,6 +989,7 @@ def main():
     parser.add_argument("engine", type=Path, help="path/to/tintero")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
+    parser.add_argument("--only", help="run only the settings whose label contains this text")
     args = parser.parse_args()
     engine = args.engine
     with tempfile.TemporaryDirectory() as td:
@@ -984,6 +1005,8 @@ def main():
             cpu_ids, cpu_logits, _, _ = run_engine(engine, model, prompt, gen, "cpu", tmp / "cpu.bin")
             expected[name] = (prompt, cpu_ids, cpu_logits)
             for label, settings, tolerance in CONFIGS:
+                if args.only and args.only not in label:
+                    continue
                 for mode in ("gpu", "gpu_nograph"):
                     head = dflash if DFLASH in settings else (draft if DRAFT in settings else None)
                     ids, logits, _, err = run_engine(engine, model, prompt, gen, mode, tmp / "gpu.bin", settings, head)
@@ -1001,40 +1024,45 @@ def main():
         if not test_kv_q4(engine, single, tmp, expected):
             all_ok = False
 
-        # Dedicated check for Q2_K, Q3_K, IQ3_XXS and IQ4_XS dense + MoE kernels against CPU reference.
-        extra_dir = tmp / "extra_quants"
-        extra_dir.mkdir()
-        extra_model, _, _ = build_mini_qwen4(extra_dir, extra_quants=True)
-        for qname, qprompt, qgen in (("extra quants dense", [1, 5, 17, 42, 99, 3], 12),
-                                     ("extra quants sparse", [(i * 7 + 3) % 120 for i in range(40)], 16)):
-            cpu_ids, cpu_logits, _, _ = run_engine(engine, extra_model, qprompt, qgen, "cpu", extra_dir / "cpu.bin")
-            for qlabel, qset, qtol in (("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
-                                       ("tensor cores", {}, None),
-                                       ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
-                ids, logits, _, err = run_engine(engine, extra_model, qprompt, qgen, "gpu", extra_dir / "gpu.bin", qset)
-                worst = float(np.abs(cpu_logits - logits).max())
-                ok = ids == cpu_ids and (qtol is None or worst < qtol)
-                print(f"[{'PASS' if ok else 'FAIL'}] {qname} ({qlabel}): "
-                      f"{sum(a == b for a, b in zip(cpu_ids, ids))}/{qgen} tokens, max logit difference {worst:.2e}")
-                if not ok:
-                    print("  reference:", cpu_ids)
-                    print("  engine:   ", ids)
-                    print("  stderr:", err.strip())
-                    all_ok = False
+        if not args.only:
+            # Dedicated check for Q2_K, Q3_K, IQ3_XXS and IQ4_XS dense + MoE kernels against CPU reference.
+            extra_dir = tmp / "extra_quants"
+            extra_dir.mkdir()
+            extra_model, _, _ = build_mini_qwen4(extra_dir, extra_quants=True)
+            for qname, qprompt, qgen in (("extra quants dense", [1, 5, 17, 42, 99, 3], 12),
+                                         ("extra quants sparse", [(i * 7 + 3) % 120 for i in range(40)], 16)):
+                cpu_ids, cpu_logits, _, _ = run_engine(engine, extra_model, qprompt, qgen, "cpu", extra_dir / "cpu.bin")
+                for qlabel, qset, qtol in (("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
+                                           ("tensor cores", {}, None),
+                                           ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
+                    ids, logits, _, err = run_engine(engine, extra_model, qprompt, qgen, "gpu", extra_dir / "gpu.bin", qset)
+                    worst = float(np.abs(cpu_logits - logits).max())
+                    ok = ids == cpu_ids and (qtol is None or worst < qtol)
+                    print(f"[{'PASS' if ok else 'FAIL'}] {qname} ({qlabel}): "
+                          f"{sum(a == b for a, b in zip(cpu_ids, ids))}/{qgen} tokens, max logit difference {worst:.2e}")
+                    if not ok:
+                        print("  reference:", cpu_ids)
+                        print("  engine:   ", ids)
+                        print("  stderr:", err.strip())
+                        all_ok = False
 
-        p1, e1, _ = expected["dense to sparse attention while decoding"]
-        p2, e2, _ = expected["sparse attention in the prompt"]
-        if not test_serve_reset(engine, split1, p1, p2, e1, e2):
-            all_ok = False
-        if not test_dflash2_sampling_distribution(engine, split1, dflash, tmp):
-            all_ok = False
+            p1, e1, _ = expected["dense to sparse attention while decoding"]
+            p2, e2, _ = expected["sparse attention in the prompt"]
+            if not test_serve_reset(engine, split1, p1, p2, e1, e2):
+                all_ok = False
+            if not test_dflash2_sampling_distribution(engine, split1, dflash, tmp):
+                all_ok = False
         # Chunks of 10 and 130 end inside an index pool of four tokens. 130 tokens take the
         # tensor-core path of a real prompt chunk.
         for chunk in (10, 40, 130):
             for label, settings, head in (("tensor cores", {}, None), ("MTP drafts", {}, draft),
                                           ("DFlash2 drafts", {}, dflash),
                                           ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
-                                          ("elastic VMM", {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
+                                          ("elastic VMM", {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
+                                          ("host KV, tiny pool cache", HOST_KV_TINY, None),
+                                          ("host KV, MTP drafts", HOST_KV_TINY, draft)):
+                if args.only and args.only not in label:
+                    continue
                 if not test_prefix(engine, split1, tmp, chunk, label, settings, head):
                     all_ok = False
         sys.exit(0 if all_ok else 1)

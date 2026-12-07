@@ -67,6 +67,10 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 1100 MiB). |
 | `TINTERO_QWEN4_ELASTIC` | Elastic CUDA VMM for KV caches and VRAM expert pools (auto on when VMM is supported and full KV exceeds 128 MiB; 0 disables, 1 forces on). |
 | `TINTERO_QWEN4_KV` | KV cache format: `f16` (default, lossless), `q8` (symmetric per-32 Q8_0), or `q4` (asymmetric per-32 Q4_0, 3.2x smaller than FP16 for 512K-1M context). `TINTERO_QWEN4_KV_Q8=1` and `TINTERO_QWEN4_KV_Q4=1` also work. |
+| `TINTERO_QWEN4_KV_HOST=1` | Keep the K/V of the sparse attention layers in pinned host memory and only a cache of index pools in VRAM. See [Long context with the KV cache in host memory](#long-context-with-the-kv-cache-in-host-memory). |
+| `TINTERO_QWEN4_KV_HOST_MIB` | VRAM for that pool cache, summed over the hosted layers (default: what four queries select, 4 × 513 pools a layer: 94 MiB with Q8_0 on 35B-A3B). |
+| `TINTERO_QWEN4_KV_HOST_SLOTS` | Pools a layer for that cache, instead of `TINTERO_QWEN4_KV_HOST_MIB`. At least `top_k / compress_ratio + 1` (513 on 35B-A3B). |
+| `TINTERO_QWEN4_KV_HOST_STATS=1` | Print the pool-cache hits and the bytes copied from host memory for each prompt (when the next one starts) and at exit. |
 | `TINTERO_QWEN4_HIT_OVERLAP` | Overlap VRAM-resident decode expert compute with PCIe miss uploads (default 1; 0 disables). Bit-exact. |
 | `TINTERO_QWEN4_MTP_STEPS` | Number of chained MTP draft tokens proposed per verify step, from 1 to 3 (default 1). |
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |
