@@ -138,7 +138,7 @@ def check(exe, root, with_draft):
 
     base, _, _, (a, b) = make_models(root)
     draft = build_mini_dflash2(root) if with_draft else None
-    settings = SETTINGS
+    settings = dict(SETTINGS, TINTERO_QWEN4_FP32=str(int(not with_draft)))
     expected = {}
     for alias, adapter in (("base", None), ("a", a), ("b", b)):
         with server(exe, base, root, settings, adapter=adapter, draft=draft) as isolated:
@@ -166,7 +166,12 @@ def check(exe, root, with_draft):
         invalid.write_bytes(a[0].read_bytes()[:64])
         load(active, "a", (invalid, 1), status=400)
         equal(chat(active, "a", PROMPT + EXTENSION), extended, len(PROMPT + EXTENSION))
-        load(active, "a", b)
+        stock_a = a[0].read_bytes()
+        replacement = root / "replacement.gguf"
+        replacement.write_bytes(b[0].read_bytes())
+        replacement.replace(a[0])
+        equal(chat(active, "a", PROMPT + EXTENSION), extended, len(PROMPT + EXTENSION))
+        load(active, "a", (a[0], b[1]))
         equal(chat(active, "a"), expected["b"], 0)
         retired(log, 1)
 
@@ -192,6 +197,7 @@ def check(exe, root, with_draft):
         assert used and 0 < max(used) <= 8 << 20
         print(f"PASS archived prefix bytes, peak {max(used)} / {8 << 20}")
 
+    a[0].write_bytes(stock_a)
     with server(exe, base, root, settings, cache=2, draft=draft) as active:
         load(active, "a", a)
         load(active, "b", b)
@@ -208,7 +214,8 @@ def check_projection(exe, root, with_draft):
     draft = build_mini_dflash2(root, width=width) if with_draft else None
     directions = root / "synthetic directions.f32"
     np.random.default_rng(42).standard_normal((4, 2, width)).astype("<f4").tofile(directions)
-    settings = dict(SETTINGS, QWEN4_ABLATE_VEC=str(directions), QWEN4_ABLATE_SITE="block",
+    settings = dict(SETTINGS, TINTERO_QWEN4_FP32=str(int(not with_draft)),
+                    QWEN4_ABLATE_VEC=str(directions), QWEN4_ABLATE_SITE="block",
                     QWEN4_ABLATE_RANK="2", QWEN4_ABLATE_LAYERS="1:4", QWEN4_ABLATE_SCALE="1.55")
     expected = {}
     for alias, adapter in (("a", a), ("b", b)):

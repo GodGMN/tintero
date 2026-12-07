@@ -8428,6 +8428,7 @@ struct GpuModel::Impl {
         }
         active_lora_scratch = scratch;
         active_lora_generation = generation;
+        for (auto& state : prefix_states) state.position = -1;
     }
 
     void unload_lora(uint64_t generation) {

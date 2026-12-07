@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -80,8 +81,9 @@ class LiveLoraHTTP(unittest.TestCase):
         (self.root / "hold").unlink(missing_ok=True)
         self.httpd.shutdown()
         self.httpd.server_close()
-        self.engine.proc.stdin.write("QUIT\n")
-        self.engine.proc.stdin.flush()
+        if self.engine.proc.poll() is None:
+            self.engine.proc.stdin.write("QUIT\n")
+            self.engine.proc.stdin.flush()
         self.engine.proc.wait(timeout=10)
         self.engine.proc.stdin.close()
         self.engine.proc.stdout.close()
@@ -134,7 +136,10 @@ class LiveLoraHTTP(unittest.TestCase):
             self.load("a", "escape.gguf", status=400)
         self.load("a", "https://example.test/adapter.gguf", status=400)
         self.chat("a", "AAA")
-        self.load("a", "B.gguf")
+        (self.dir / "new.gguf").write_bytes(b"B")
+        (self.dir / "new.gguf").replace(self.dir / "A.gguf")
+        self.chat("a", "AAA")
+        self.load("a", "A.gguf")
         self.chat("a", "BBB")
         self.load("a", "A.gguf", scale=0)
         self.chat("a", "XXX")
@@ -175,6 +180,34 @@ class LiveLoraHTTP(unittest.TestCase):
         self.assertFalse(pending.is_alive())
         self.assertEqual(errors, [])
         deadline = time.monotonic() + 5
+        while self.engine._loaded_loras and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertFalse(self.engine._loaded_loras)
+
+    def test_unload_preserves_background_response(self):
+        self.load("a", "A.gguf")
+        gate = self.root / "hold"
+        gate.touch()
+        try:
+            code, out = self.request("/v1/responses", {"model": "a", "input": "Synthetic prompt",
+                                                      "background": True, "store": True, "enable_thinking": False,
+                                                      "max_output_tokens": 16})
+            self.assertEqual(code, 200, out)
+            resource = "/v1/responses/" + out["id"]
+            self.assertEqual(self.request(UNLOAD, {"lora_name": "a"})[0], 200)
+            self.assertEqual(self.chat("a")[0], 404)
+        finally:
+            gate.unlink(missing_ok=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            code, out = self.request(resource)
+            self.assertEqual(code, 200, out)
+            if out["status"] not in ("queued", "in_progress"):
+                break
+            time.sleep(.01)
+        self.assertIn(out["status"], ("completed", "incomplete"), out)
+        self.assertEqual(out["model"], "a")
+        self.assertEqual(out["output"][0]["content"][0]["text"], "AAA")
         while self.engine._loaded_loras and time.monotonic() < deadline:
             time.sleep(.01)
         self.assertFalse(self.engine._loaded_loras)
