@@ -38,7 +38,7 @@ namespace {
 
 constexpr int kMaxPrefillChunk = 2048;
 constexpr int kDefaultPrefillChunk = 1024;
-constexpr int kMaxPrefillWindow = 8192;
+constexpr int kMaxPrefillWindow = 32768;
 constexpr int kDefaultPrefillWindow = 8192;
 // Up to this many tokens run through the decode kernels, which read each weight row once
 // for all of them. A draft being verified is this short.
@@ -8345,6 +8345,9 @@ struct GpuModel::Impl {
         d_chunk_selected.free();
         d_chunk_visible.free();
         d_chunk_use_selected.free();
+        d_chunk_part_m.free();
+        d_chunk_part_l.free();
+        d_chunk_part_o.free();
         d_attn_scores.free();
         d_attn_probs.free();
         d_qg_half.free();
@@ -8364,11 +8367,55 @@ struct GpuModel::Impl {
         d_dense_stage.free();
     }
 
+    void shrink_activation_scratch(int M) {
+        if (alloc_scratch_M <= M) return;
+        d_tokens.free();
+        d_residual.free();
+        d_norm.free();
+        d_down_out.free();
+        d_low.free();
+        d_scatter.free();
+        d_gate.free();
+        d_hidden.free();
+        d_block_out.free();
+        d_qkv_gate.free();
+        d_qkv.free();
+        d_z.free();
+        d_ba.free();
+        d_beta.free();
+        d_alpha.free();
+        d_ssm_in.free();
+        d_qg.free();
+        d_k.free();
+        d_v.free();
+        d_attn_in.free();
+        d_idx_k.free();
+        d_idx_q.free();
+        d_ple_indices.free();
+        d_ple_emb.free();
+        d_ple_key.free();
+        d_ple_val.free();
+        d_router_logits.free();
+        d_exp_ids.free();
+        d_exp_w.free();
+        d_moe_mid.free();
+        d_bucket_tok.free();
+        d_bucket_w.free();
+        d_bucket_pos.free();
+        d_shexp_g.free();
+        d_shexp_u.free();
+        d_shexp_logit.free();
+        d_shexp_out.free();
+        alloc_scratch_M = 0;
+        alloc_activation_scratch(M);
+    }
+
     void enter_prefill_mode(int W, int M) {
         if (M <= kSmallBatch) return;
         const size_t need_win = (W > prefill_chunk && !has_mtp && !has_dflash)
             ? size_t(W) * size_t(streams) * size_t(width) * sizeof(float) : 0;
-        const size_t need_extra = need_win + size_t(M) * (size_t(520) << 10) + (size_t(256) << 20);
+        const size_t need_act = (alloc_scratch_M < M) ? size_t(M) * (size_t(380) << 10) : 0;
+        const size_t need_extra = need_win + need_act + size_t(M) * (size_t(520) << 10) + (size_t(256) << 20);
         if (elastic_enabled && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
@@ -8388,6 +8435,7 @@ struct GpuModel::Impl {
         if (!elastic_enabled || cache.total_rows == 0) return;
         check_cuda(cudaStreamSynchronize(stream), "sync before decode mode");
         release_prefill_scratch();
+        shrink_activation_scratch(kSmallBatch);
         grow_vram_pools();
     }
 
@@ -9922,31 +9970,37 @@ struct GpuModel::Impl {
         if (free_b <= keep_free) return;
         size_t spare = free_b - keep_free;
 
-        bool grew = true;
         bool any_changed = false;
-        while (grew) {
-            grew = false;
+        for (;;) {
+            // Balance elastic growth across size-class pools by resident experts per layer,
+            // matching init_expert_cache() instead of over-filling smaller pools in round-robin.
+            VramPool* best = nullptr;
+            double best_ratio = std::numeric_limits<double>::max();
             for (auto& P : cache.pools) {
                 if (!P.pool.vmm) continue;
                 const int max_rows = P.n_layers * n_experts;
                 if (P.rows >= max_rows || P.pool.mapped >= P.pool.reserved) continue;
                 if (spare < P.pool.chunk) continue;
-                const size_t target = std::min(P.pool.reserved, P.pool.mapped + P.pool.chunk);
-                if (!P.pool.resize(target)) {
-                    spare = 0;
-                    break;
+                const double ratio = double(std::max(0, P.rows - P.bypass_rows)) / double(std::max(1, P.n_layers));
+                if (ratio < best_ratio) {
+                    best_ratio = ratio;
+                    best = &P;
                 }
-                spare -= P.pool.chunk;
-                const int new_rows = std::min(max_rows, static_cast<int>(P.pool.mapped / P.row_bytes));
-                if (new_rows > P.rows) {
-                    P.free_rows += (new_rows - P.rows);
-                    P.owner.resize(new_rows, -1);
-                    P.score.resize(new_rows, 0);
-                    P.stamp.resize(new_rows, 0);
-                    P.rows = new_rows;
-                    any_changed = true;
-                }
-                grew = true;
+            }
+            if (!best) break;
+            VramPool& P = *best;
+            const int max_rows = P.n_layers * n_experts;
+            const size_t target = std::min(P.pool.reserved, P.pool.mapped + P.pool.chunk);
+            if (!P.pool.resize(target)) break;
+            spare -= P.pool.chunk;
+            const int new_rows = std::min(max_rows, static_cast<int>(P.pool.mapped / P.row_bytes));
+            if (new_rows > P.rows) {
+                P.free_rows += (new_rows - P.rows);
+                P.owner.resize(new_rows, -1);
+                P.score.resize(new_rows, 0);
+                P.stamp.resize(new_rows, 0);
+                P.rows = new_rows;
+                any_changed = true;
             }
         }
         if (any_changed) {
@@ -10044,7 +10098,7 @@ struct GpuModel::Impl {
 
         size_t total_vram_bytes = 0;
         cache.total_rows = 0;
-        const size_t pool_vmm_chunk = std::max(vmm_gran, size_t(64) << 20);
+        const size_t pool_vmm_chunk = std::max(vmm_gran, size_t(16) << 20);
         for (auto& P : cache.pools) {
             const size_t max_pool_bytes = size_t(P.n_layers) * n_experts * P.row_bytes;
             const size_t init_pool_bytes = size_t(P.rows) * P.row_bytes;
@@ -11293,9 +11347,39 @@ struct GpuModel::Impl {
         }
     }
 
+    size_t shrinkable_pool_bytes() const {
+        if (!elastic_enabled) return 0;
+        size_t s = 0;
+        for (const auto& P : cache.pools) {
+            if (!P.pool.vmm) continue;
+            const size_t min_b = P.pool.rounded_size(size_t(n_experts + P.bypass_rows) * P.row_bytes);
+            if (P.pool.mapped > min_b) s += (P.pool.mapped - min_b);
+        }
+        return s;
+    }
+
     int effective_prefill_window() const {
         if (cache.total_rows > 0 && !has_mtp && !has_dflash && prefill_window > prefill_chunk) {
-            return prefill_window;
+            int w = prefill_window;
+            if (elastic_enabled && w > kDefaultPrefillWindow) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    const size_t row_bytes_f = size_t(streams) * size_t(width) * sizeof(float);
+                    const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
+                    const size_t need_act = (alloc_scratch_M < prefill_chunk)
+                        ? size_t(prefill_chunk) * (size_t(380) << 10) : 0;
+                    const size_t need_other = need_act + size_t(prefill_chunk) * (size_t(520) << 10)
+                        + (size_t(256) << 20) + min_free;
+                    const size_t budget = free_b + d_win_res.bytes + shrinkable_pool_bytes();
+                    while (w > kDefaultPrefillWindow) {
+                        const size_t need_win = size_t(w) * row_bytes_f;
+                        const size_t need_kv = kv_short_bytes(std::min(max_ctx, pos + w));
+                        if (budget >= need_other + need_win + need_kv) break;
+                        w = std::max(kDefaultPrefillWindow, w - prefill_chunk * 4);
+                    }
+                }
+            }
+            return w;
         }
         return prefill_chunk;
     }
