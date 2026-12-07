@@ -280,7 +280,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
             pos += len(data)
 
 
-def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False):
+def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, idx_top_k: int = 16):
     rng = np.random.default_rng(42)
 
     width = 256
@@ -306,7 +306,6 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False):
     attn_head_dim = 256
     rope_dim = 64
     pool_size = 4
-    idx_top_k = 16       # top_pools = 4 -> prompts > 16 tokens exercise sparse QSA top-k!
     idx_heads = 4
     idx_dim = 128
 
@@ -959,15 +958,51 @@ CASES = [
 ]
 
 
+def test_attention_rescale(engine: Path, tmp: Path):
+    # 64 visible keys from selected pools give sparse Flash-QSA multiple tiles.
+    # With chunks of 32, prefill starts dense and ends sparse.
+    model, _, draft = build_mini_qwen4(tmp, idx_top_k=64)
+    tokens = [1 + (i * i + 31 * i + 5) % 126 for i in range(117)]
+    gen = 12
+    cases = [(kv, no_flash, None) for kv in ("f16", "q8", "q4") for no_flash in ("0", "1")]
+    cases.append(("f16", "0", draft))
+    ok = True
+    for kv, no_flash, draft_path in cases:
+        settings = {"TINTERO_QWEN4_PREFILL_CHUNK": "32", "TINTERO_QWEN4_KV": kv,
+                    "TINTERO_QWEN4_NO_FLASH_ATTN": no_flash}
+        before_ids, before_logits, _, _ = run_engine(
+            engine, model, tokens, gen, "gpu", tmp / "before.bin",
+            {**settings, "TINTERO_QWEN4_SKIP_ATTN_RESCALE": "0"}, draft_path)
+        after_ids, after_logits, _, _ = run_engine(
+            engine, model, tokens, gen, "gpu", tmp / "after.bin",
+            {**settings, "TINTERO_QWEN4_SKIP_ATTN_RESCALE": "1"}, draft_path)
+        ids_match = len(before_ids) == gen and before_ids == after_ids
+        logits_match = (before_logits.size == 128 and np.isfinite(before_logits).all() and
+                        np.array_equal(before_logits.view(np.uint32), after_logits.view(np.uint32)))
+        case_ok = ids_match and logits_match
+        route = "split-KV prefill" if no_flash == "1" else "Flash prefill"
+        if draft_path:
+            route += " with MTP verification"
+        print(f"[{'PASS' if case_ok else 'FAIL'}] {kv} {route}. "
+              f"Greedy tokens match: {ids_match}. Prefill logits match: {logits_match}.")
+        ok &= case_ok
+    return ok
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("engine", type=Path, help="path/to/tintero")
-    parser.add_argument("--vision-model", type=Path,
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
+    checks.add_argument("--attention-rescale", action="store_true",
+                        help="compare native attention rescaling modes on the synthetic Qwen4 model")
     args = parser.parse_args()
     engine = args.engine
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.attention_rescale:
+            sys.exit(0 if test_attention_rescale(engine, tmp) else 1)
         if args.vision_model:
             sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
         single, split1, draft = build_mini_qwen4(tmp)

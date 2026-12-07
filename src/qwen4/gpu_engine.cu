@@ -1,4 +1,5 @@
 #include "gpu_engine.hpp"
+#include "attention_splitkv.cuh"
 #include "dflash2.cuh"
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
@@ -45,12 +46,6 @@ constexpr int kDefaultPrefillWindow = 8192;
 constexpr int kSmallBatch = 8;
 constexpr int kMaxTopExperts = 16;
 constexpr int kMaxMtpSteps = 3;
-
-enum class KvMode : int {
-    F16 = 0,
-    Q8 = 1,
-    Q4 = 2,
-};
 
 bool env_flag(const char* name) {
     const char* v = std::getenv(name);
@@ -475,10 +470,6 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
         v += __shfl_down_sync(0xffffffff, v, offset);
     }
     return v;
-}
-
-__device__ __forceinline__ float d_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
 }
 
 __device__ __forceinline__ float d_softplus(float x) {
@@ -6337,285 +6328,22 @@ __global__ void attn_mma_values_kernel(const __half* __restrict__ probs, const v
     }
 }
 
-// Fused Split-KV FlashDecoding for GQA (head_dim == 256, per_kv <= 8, M >= 1).
-// Grid: (kv_heads, M, n_splits), Block: 256 threads (8 warps = up to 8 query heads sharing K/V).
-// All 8 warps cooperatively stage 8 keys and 8 values via 100%-coalesced vectorized loads
-// (uint32_t for Q8_0 KV, uint2 for FP16 KV) into zero-bank-conflict float4 shared memory,
-// then each active head warp runs tiled online softmax in registers.
-constexpr int kAttnSplitKVMax = 48;
-
-template <KvMode KV>
-__global__ void attn_splitkv_decode_kernel(const float* __restrict__ qg,
-                                           const void* __restrict__ k_cache_v,
-                                           const void* __restrict__ v_cache_v,
-                                           const void* __restrict__ k_scales_v,
-                                           const void* __restrict__ v_scales_v,
-                                           const int* __restrict__ selected,
-                                           const int* __restrict__ visible,
-                                           const int* __restrict__ use_selected,
-                                           float* __restrict__ part_m,
-                                           float* __restrict__ part_l,
-                                           float* __restrict__ part_o,
-                                           int heads, int kv_heads, int selected_stride, int n_splits) {
-    const int kv_head = blockIdx.x;
-    const int m = blockIdx.y;
-    const int split_idx = blockIdx.z;
-    const int count = visible[m];
-    const int per_kv = heads / kv_heads;
-
-    const int j_start = (count * split_idx) / n_splits;
-    const int j_end = (count * (split_idx + 1)) / n_splits;
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    if (j_start >= j_end) {
-        if (warp < per_kv && lane == 0) {
-            const size_t slot = (size_t(m) * heads + kv_head * per_kv + warp) * n_splits + split_idx;
-            part_m[slot] = -INFINITY;
-            part_l[slot] = 0.0f;
-        }
-        return;
+template <bool SkipIdentityRescale>
+__device__ __forceinline__ void rescale_mma_attention(float (&acc)[4], float a0, float a1) {
+    if (!SkipIdentityRescale || a0 != 1.0f) {
+        acc[0] *= a0;
+        acc[2] *= a0;
     }
-
-    const int* sel = use_selected[m] ? (selected + size_t(m) * selected_stride) : nullptr;
-    const size_t kv_stride = (KV == KvMode::Q4) ? (size_t(kv_heads) * 128) : (size_t(kv_heads) * 256);
-    const size_t kv_head_off = (KV == KvMode::Q4) ? (size_t(kv_head) * 128) : (size_t(kv_head) * 256);
-    const size_t sc_stride = size_t(kv_heads) * 8;
-    const size_t sc_head_off = size_t(kv_head) * 8;
-    const float scale = rsqrtf(256.0f);
-
-    float4 q0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 q1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (warp < per_kv) {
-        const float* q_ptr = qg + (size_t(m) * heads + kv_head * per_kv + warp) * 512;
-        q0 = reinterpret_cast<const float4*>(q_ptr)[lane];
-        q1 = reinterpret_cast<const float4*>(q_ptr)[32 + lane];
-        q0.x *= scale; q0.y *= scale; q0.z *= scale; q0.w *= scale;
-        q1.x *= scale; q1.y *= scale; q1.z *= scale; q1.w *= scale;
+    if (!SkipIdentityRescale || a1 != 1.0f) {
+        acc[1] *= a1;
+        acc[3] *= a1;
     }
-
-    float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float m_val = -INFINITY;
-    float l_val = 0.0f;
-
-    __shared__ float4 s_k[8][64];
-    __shared__ float4 s_v[8][64];
-
-    const int g0 = lane >> 3;
-    const int g1 = 4 + g0;
-
-    for (int j0 = j_start; j0 < j_end; j0 += 8) {
-        const int jw = j0 + warp;
-        if (jw < j_end) {
-            const size_t pos = size_t(sel ? sel[jw] : jw);
-            const size_t kv_off = pos * kv_stride + kv_head_off;
-            if constexpr (KV == KvMode::Q8) {
-                const int8_t* kp = static_cast<const int8_t*>(k_cache_v) + kv_off;
-                const int8_t* vp = static_cast<const int8_t*>(v_cache_v) + kv_off;
-                const __half* k_scales = static_cast<const __half*>(k_scales_v);
-                const __half* v_scales = static_cast<const __half*>(v_scales_v);
-                const size_t sc_off = pos * sc_stride + sc_head_off;
-                const uint32_t kr0 = reinterpret_cast<const uint32_t*>(kp)[lane];
-                const uint32_t kr1 = reinterpret_cast<const uint32_t*>(kp + 128)[lane];
-                const uint32_t vr0 = reinterpret_cast<const uint32_t*>(vp)[lane];
-                const uint32_t vr1 = reinterpret_cast<const uint32_t*>(vp + 128)[lane];
-                const float ks0 = __half2float(k_scales[sc_off + g0]);
-                const float ks1 = __half2float(k_scales[sc_off + g1]);
-                const float vs0 = __half2float(v_scales[sc_off + g0]);
-                const float vs1 = __half2float(v_scales[sc_off + g1]);
-                s_k[warp][lane] = make_float4(
-                    float(static_cast<int8_t>(kr0)) * ks0,
-                    float(static_cast<int8_t>(kr0 >> 8)) * ks0,
-                    float(static_cast<int8_t>(kr0 >> 16)) * ks0,
-                    float(static_cast<int8_t>(kr0 >> 24)) * ks0);
-                s_k[warp][32 + lane] = make_float4(
-                    float(static_cast<int8_t>(kr1)) * ks1,
-                    float(static_cast<int8_t>(kr1 >> 8)) * ks1,
-                    float(static_cast<int8_t>(kr1 >> 16)) * ks1,
-                    float(static_cast<int8_t>(kr1 >> 24)) * ks1);
-                s_v[warp][lane] = make_float4(
-                    float(static_cast<int8_t>(vr0)) * vs0,
-                    float(static_cast<int8_t>(vr0 >> 8)) * vs0,
-                    float(static_cast<int8_t>(vr0 >> 16)) * vs0,
-                    float(static_cast<int8_t>(vr0 >> 24)) * vs0);
-                s_v[warp][32 + lane] = make_float4(
-                    float(static_cast<int8_t>(vr1)) * vs1,
-                    float(static_cast<int8_t>(vr1 >> 8)) * vs1,
-                    float(static_cast<int8_t>(vr1 >> 16)) * vs1,
-                    float(static_cast<int8_t>(vr1 >> 24)) * vs1);
-            } else if constexpr (KV == KvMode::Q4) {
-                const uint8_t* kp = static_cast<const uint8_t*>(k_cache_v) + kv_off;
-                const uint8_t* vp = static_cast<const uint8_t*>(v_cache_v) + kv_off;
-                const __half2* k_scales = static_cast<const __half2*>(k_scales_v);
-                const __half2* v_scales = static_cast<const __half2*>(v_scales_v);
-                const size_t sc_off = pos * sc_stride + sc_head_off;
-                const uint16_t kr0 = reinterpret_cast<const uint16_t*>(kp)[lane];
-                const uint16_t kr1 = reinterpret_cast<const uint16_t*>(kp + 64)[lane];
-                const uint16_t vr0 = reinterpret_cast<const uint16_t*>(vp)[lane];
-                const uint16_t vr1 = reinterpret_cast<const uint16_t*>(vp + 64)[lane];
-                const __half2 ksm0 = k_scales[sc_off + g0];
-                const __half2 ksm1 = k_scales[sc_off + g1];
-                const __half2 vsm0 = v_scales[sc_off + g0];
-                const __half2 vsm1 = v_scales[sc_off + g1];
-                const float ks0 = __low2float(ksm0), km0 = __high2float(ksm0);
-                const float ks1 = __low2float(ksm1), km1 = __high2float(ksm1);
-                const float vs0 = __low2float(vsm0), vm0 = __high2float(vsm0);
-                const float vs1 = __low2float(vsm1), vm1 = __high2float(vsm1);
-                s_k[warp][lane] = make_float4(
-                    fmaf(float(kr0 & 15), ks0, km0),
-                    fmaf(float((kr0 >> 4) & 15), ks0, km0),
-                    fmaf(float((kr0 >> 8) & 15), ks0, km0),
-                    fmaf(float(kr0 >> 12), ks0, km0));
-                s_k[warp][32 + lane] = make_float4(
-                    fmaf(float(kr1 & 15), ks1, km1),
-                    fmaf(float((kr1 >> 4) & 15), ks1, km1),
-                    fmaf(float((kr1 >> 8) & 15), ks1, km1),
-                    fmaf(float(kr1 >> 12), ks1, km1));
-                s_v[warp][lane] = make_float4(
-                    fmaf(float(vr0 & 15), vs0, vm0),
-                    fmaf(float((vr0 >> 4) & 15), vs0, vm0),
-                    fmaf(float((vr0 >> 8) & 15), vs0, vm0),
-                    fmaf(float(vr0 >> 12), vs0, vm0));
-                s_v[warp][32 + lane] = make_float4(
-                    fmaf(float(vr1 & 15), vs1, vm1),
-                    fmaf(float((vr1 >> 4) & 15), vs1, vm1),
-                    fmaf(float((vr1 >> 8) & 15), vs1, vm1),
-                    fmaf(float(vr1 >> 12), vs1, vm1));
-            } else {
-                const __half* kp = static_cast<const __half*>(k_cache_v) + kv_off;
-                const __half* vp = static_cast<const __half*>(v_cache_v) + kv_off;
-                const uint2 kr0 = reinterpret_cast<const uint2*>(kp)[lane];
-                const uint2 kr1 = reinterpret_cast<const uint2*>(kp + 128)[lane];
-                const uint2 vr0 = reinterpret_cast<const uint2*>(vp)[lane];
-                const uint2 vr1 = reinterpret_cast<const uint2*>(vp + 128)[lane];
-                const float2 kf0a = __half22float2(*reinterpret_cast<const __half2*>(&kr0.x));
-                const float2 kf0b = __half22float2(*reinterpret_cast<const __half2*>(&kr0.y));
-                const float2 kf1a = __half22float2(*reinterpret_cast<const __half2*>(&kr1.x));
-                const float2 kf1b = __half22float2(*reinterpret_cast<const __half2*>(&kr1.y));
-                const float2 vf0a = __half22float2(*reinterpret_cast<const __half2*>(&vr0.x));
-                const float2 vf0b = __half22float2(*reinterpret_cast<const __half2*>(&vr0.y));
-                const float2 vf1a = __half22float2(*reinterpret_cast<const __half2*>(&vr1.x));
-                const float2 vf1b = __half22float2(*reinterpret_cast<const __half2*>(&vr1.y));
-                s_k[warp][lane] = make_float4(kf0a.x, kf0a.y, kf0b.x, kf0b.y);
-                s_k[warp][32 + lane] = make_float4(kf1a.x, kf1a.y, kf1b.x, kf1b.y);
-                s_v[warp][lane] = make_float4(vf0a.x, vf0a.y, vf0b.x, vf0b.y);
-                s_v[warp][32 + lane] = make_float4(vf1a.x, vf1a.y, vf1b.x, vf1b.y);
-            }
-        }
-        __syncthreads();
-
-        if (warp < per_kv) {
-            const int tile_n = min(8, j_end - j0);
-            float scores[8];
-            float rmax = m_val;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                if (k < tile_n) {
-                    const float4 kv0 = s_k[k][lane];
-                    const float4 kv1 = s_k[k][32 + lane];
-                    float d = fmaf(q0.x, kv0.x, fmaf(q0.y, kv0.y, fmaf(q0.z, kv0.z, q0.w * kv0.w)));
-                    d = fmaf(q1.x, kv1.x, fmaf(q1.y, kv1.y, fmaf(q1.z, kv1.z, fmaf(q1.w, kv1.w, d))));
-                    #pragma unroll
-                    for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffff, d, off);
-                    scores[k] = d;
-                    rmax = fmaxf(rmax, d);
-                }
-            }
-            const float alpha = (l_val > 0.0f) ? expf(m_val - rmax) : 0.0f;
-            acc0.x *= alpha; acc0.y *= alpha; acc0.z *= alpha; acc0.w *= alpha;
-            acc1.x *= alpha; acc1.y *= alpha; acc1.z *= alpha; acc1.w *= alpha;
-            l_val *= alpha;
-            m_val = rmax;
-
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                if (k < tile_n) {
-                    const float p = expf(scores[k] - m_val);
-                    l_val += p;
-                    const float4 vv0 = s_v[k][lane];
-                    const float4 vv1 = s_v[k][32 + lane];
-                    acc0.x = fmaf(p, vv0.x, acc0.x);
-                    acc0.y = fmaf(p, vv0.y, acc0.y);
-                    acc0.z = fmaf(p, vv0.z, acc0.z);
-                    acc0.w = fmaf(p, vv0.w, acc0.w);
-                    acc1.x = fmaf(p, vv1.x, acc1.x);
-                    acc1.y = fmaf(p, vv1.y, acc1.y);
-                    acc1.z = fmaf(p, vv1.z, acc1.z);
-                    acc1.w = fmaf(p, vv1.w, acc1.w);
-                }
-            }
-        }
-        __syncthreads();
-    }
-
-    if (warp < per_kv) {
-        const size_t slot = (size_t(m) * heads + kv_head * per_kv + warp) * n_splits + split_idx;
-        if (lane == 0) {
-            part_m[slot] = m_val;
-            part_l[slot] = l_val;
-        }
-        reinterpret_cast<float4*>(part_o + slot * 256)[lane] = acc0;
-        reinterpret_cast<float4*>(part_o + slot * 256)[32 + lane] = acc1;
-    }
-}
-
-__global__ void attn_splitkv_reduce_kernel(const float* __restrict__ part_m,
-                                           const float* __restrict__ part_l,
-                                           const float* __restrict__ part_o,
-                                           const float* __restrict__ qg,
-                                           float* __restrict__ out,
-                                           int heads, int n_splits) {
-    const int head = blockIdx.x;
-    const int m = blockIdx.y;
-    const int d = threadIdx.x;
-    const size_t base = (size_t(m) * heads + head) * n_splits;
-
-    __shared__ float s_m[kAttnSplitKVMax];
-    __shared__ float s_l[kAttnSplitKVMax];
-    __shared__ float s_w[kAttnSplitKVMax];
-
-    if (d < n_splits) {
-        s_m[d] = part_m[base + d];
-        s_l[d] = part_l[base + d];
-    }
-    __syncthreads();
-
-    if (d == 0) {
-        float gm = -INFINITY;
-        for (int s = 0; s < n_splits; ++s) {
-            if (s_l[s] > 0.0f) gm = fmaxf(gm, s_m[s]);
-        }
-        float den = 0.0f;
-        for (int s = 0; s < n_splits; ++s) {
-            if (s_l[s] > 0.0f) {
-                const float f = expf(s_m[s] - gm);
-                s_w[s] = f;
-                den = fmaf(s_l[s], f, den);
-            } else {
-                s_w[s] = 0.0f;
-            }
-        }
-        const float inv = (den > 0.0f) ? (1.0f / den) : 0.0f;
-        for (int s = 0; s < n_splits; ++s) s_w[s] *= inv;
-    }
-    __syncthreads();
-
-    float acc = 0.0f;
-    for (int s = 0; s < n_splits; ++s) {
-        const float w = s_w[s];
-        if (w != 0.0f) acc = fmaf(w, part_o[(base + s) * 256 + d], acc);
-    }
-    const float gate = qg[(size_t(m) * heads + head) * 512 + 256 + d];
-    out[(size_t(m) * heads + head) * 256 + d] = acc * d_sigmoid(gate);
 }
 
 // Fused online-softmax Flash-QSA Tensor-Core attention for prefill chunks (head_dim <= 256, per_kv <= 8).
 // Uses BK=32 keys/step (23 KB smem -> 4 blocks/SM high occupancy to hide L2 latency), caches s_pos[32] once
 // per tile, coalesces K/V loads with uint4, and orders grid as (M, kv_heads) for L2 residency.
-template <KvMode KV>
+template <KvMode KV, bool SkipIdentityRescale>
 __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
                                       const void* __restrict__ k_cache_v, const void* __restrict__ v_cache_v,
                                       const void* __restrict__ k_scales_v, const void* __restrict__ v_scales_v,
@@ -6744,13 +6472,14 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
                 for (int off = 16; off > 0; off >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffff, rmax, off));
                 const float m_old = s_m[h];
                 const float m_new = fmaxf(m_old, rmax);
-                const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+                const bool keep_scale = keep_attention_scale<SkipIdentityRescale>(m_old, m_new);
+                const float alpha = keep_scale ? 1.0f : ((m_old == -INFINITY) ? 0.0f : expf(m_old - m_new));
                 const float p = valid_key ? expf(val - m_new) : 0.0f;
                 const float p_sum = warp_reduce_sum(p);
                 s_probs[h][lane] = __float2half_rn(p);
                 if (lane == 0) {
                     s_m[h] = m_new;
-                    s_l[h] = s_l[h] * alpha + p_sum;
+                    s_l[h] = keep_scale ? s_l[h] + p_sum : s_l[h] * alpha + p_sum;
                     s_alpha[h] = alpha;
                 }
             } else {
@@ -6763,9 +6492,10 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         // 4. Rescale running O accumulators + stage 32 values into s_kv using cached s_pos.
         const float a0 = s_alpha[2 * tig];
         const float a1 = s_alpha[2 * tig + 1];
-        for (int t = 0, dt = warp; dt < n_dtiles; ++t, dt += 4) {
-            o_acc[t][0] *= a0; o_acc[t][1] *= a1;
-            o_acc[t][2] *= a0; o_acc[t][3] *= a1;
+        if (!SkipIdentityRescale || a0 != 1.0f || a1 != 1.0f) {
+            for (int t = 0, dt = warp; dt < n_dtiles; ++t, dt += 4) {
+                rescale_mma_attention<SkipIdentityRescale>(o_acc[t], a0, a1);
+            }
         }
         for (int idx = tid; idx < 32 * vecs; idx += 128) {
             const int r = idx / vecs;
@@ -6822,7 +6552,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
 
 // Dense-causal FlashAttention-2 Tensor-Core kernel (BQ=4 queries sharing BK=32 K/V tiles -> 4x less K/V traffic!).
 // Used when every query in the chunk attends densely (pools <= top_pools).
-template <KvMode KV>
+template <KvMode KV, bool SkipIdentityRescale>
 __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
                                             const void* __restrict__ k_cache_v, const void* __restrict__ v_cache_v,
                                             const void* __restrict__ k_scales_v, const void* __restrict__ v_scales_v,
@@ -6942,13 +6672,14 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
                 for (int off = 16; off > 0; off >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffff, rmax, off));
                 const float m_old = s_m[warp][h];
                 const float m_new = fmaxf(m_old, rmax);
-                const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+                const bool keep_scale = keep_attention_scale<SkipIdentityRescale>(m_old, m_new);
+                const float alpha = keep_scale ? 1.0f : ((m_old == -INFINITY) ? 0.0f : expf(m_old - m_new));
                 const float p = valid ? expf(val - m_new) : 0.0f;
                 const float p_sum = warp_reduce_sum(p);
                 s_probs[warp][h][lane] = __float2half_rn(p);
                 if (lane == 0) {
                     s_m[warp][h] = m_new;
-                    s_l[warp][h] = s_l[warp][h] * alpha + p_sum;
+                    s_l[warp][h] = keep_scale ? s_l[warp][h] + p_sum : s_l[warp][h] * alpha + p_sum;
                     s_alpha[warp][h] = alpha;
                 }
             }
@@ -6959,9 +6690,10 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
             __syncwarp();
             const float a0 = s_alpha[warp][2 * tig];
             const float a1 = s_alpha[warp][2 * tig + 1];
-            for (int dt = 0; dt < n_dtiles; ++dt) {
-                o_acc[dt][0] *= a0; o_acc[dt][1] *= a1;
-                o_acc[dt][2] *= a0; o_acc[dt][3] *= a1;
+            if (!SkipIdentityRescale || a0 != 1.0f || a1 != 1.0f) {
+                for (int dt = 0; dt < n_dtiles; ++dt) {
+                    rescale_mma_attention<SkipIdentityRescale>(o_acc[dt], a0, a1);
+                }
             }
         }
         __syncthreads();
@@ -7547,6 +7279,7 @@ struct GpuModel::Impl {
     // Tensor cores serve a prefill chunk and the attention of a decode step, with activations
     // rounded to FP16 or TF32. TINTERO_QWEN4_FP32=1 keeps the FP32 kernels.
     bool tensor_cores = !env_flag("TINTERO_QWEN4_FP32");
+    const bool skip_attention_rescale = env_flag("TINTERO_QWEN4_SKIP_ATTN_RESCALE");
     KvMode kv_mode = KvMode::F16;
     double stage_ms[2][kStages] = {};
     long profiled_tokens[2] = {};
@@ -7559,6 +7292,14 @@ struct GpuModel::Impl {
             case KvMode::Q8:  fn(std::integral_constant<KvMode, KvMode::Q8>{});  break;
             case KvMode::Q4:  fn(std::integral_constant<KvMode, KvMode::Q4>{});  break;
         }
+    }
+
+    template <typename Fn>
+    void dispatch_attention_kv(Fn&& fn) const {
+        dispatch_kv([&](auto kv) {
+            if (skip_attention_rescale) fn(kv, std::true_type{});
+            else fn(kv, std::false_type{});
+        });
     }
 
     static const char* kv_mode_name(KvMode m) {
@@ -9253,9 +8994,10 @@ struct GpuModel::Impl {
                 partl_buf.alloc(slots * sizeof(float));
                 parto_buf.alloc(slots * attn_head_dim * sizeof(float));
             }
-            dispatch_kv([&](auto kv_tag) {
+            dispatch_attention_kv([&](auto kv_tag, auto skip_tag) {
                 constexpr KvMode KV = decltype(kv_tag)::value;
-                attn_splitkv_decode_kernel<KV><<<dim3(attn_kv_heads, M, n_splits), 256, 0, stream>>>(
+                constexpr bool Skip = decltype(skip_tag)::value;
+                attn_splitkv_decode_kernel<KV, Skip><<<dim3(attn_kv_heads, M, n_splits), 256, 0, stream>>>(
                     d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
                     L.d_k_scales.ptr, L.d_v_scales.ptr,
                     sel_buf.as<int>(), vis_buf.as<int>(), usesel_buf.as<int>(),
@@ -9271,24 +9013,28 @@ struct GpuModel::Impl {
         const int pools = (start_pos_host + M) / L.pool_size;
         const size_t qg_count = rows * 2 * attn_head_dim;
         launch_float_to_half(d_qg.as<float>(), d_qg_half.as<__half>(), qg_count, stream);
-        dispatch_kv([&](auto kv_tag) {
-            constexpr KvMode KV = decltype(kv_tag)::value;
-            if (use_flash) {
+        if (use_flash) {
+            dispatch_attention_kv([&](auto kv_tag, auto skip_tag) {
+                constexpr KvMode KV = decltype(kv_tag)::value;
+                constexpr bool Skip = decltype(skip_tag)::value;
                 if (pools <= L.top_pools && M >= 8) {
-                    attn_flash_dense_mma_kernel<KV><<<dim3((M + 3) / 4, attn_kv_heads), 128, 0, stream>>>(
+                    attn_flash_dense_mma_kernel<KV, Skip><<<dim3((M + 3) / 4, attn_kv_heads), 128, 0, stream>>>(
                         d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
                         L.d_k_scales.ptr, L.d_v_scales.ptr,
                         d_chunk_visible.as<int>(), d_attn_in.as<float>(),
                         M, attn_heads, attn_kv_heads, attn_head_dim);
                 } else {
-                    attn_flash_mma_kernel<KV><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
+                    attn_flash_mma_kernel<KV, Skip><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
                         d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
                         L.d_k_scales.ptr, L.d_v_scales.ptr,
                         d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
                         d_attn_in.as<float>(), attn_heads, attn_kv_heads, attn_head_dim, selected_stride);
                 }
-                return;
-            }
+            });
+            return true;
+        }
+        dispatch_kv([&](auto kv_tag) {
+            constexpr KvMode KV = decltype(kv_tag)::value;
             // A few queries, as when verifying a draft, spread over more blocks each.
             const bool few = M <= kSmallBatch;
             attn_mma_scores_kernel<KV><<<dim3(attn_kv_heads, M, few ? 16 : 1), dim3(32, 8), 0, stream>>>(
@@ -9399,9 +9145,10 @@ struct GpuModel::Impl {
             }
             if (attention_splitkv_fits()) {
                 const int n_splits = kAttnSplitKVMax;
-                dispatch_kv([&](auto kv_tag) {
+                dispatch_attention_kv([&](auto kv_tag, auto skip_tag) {
                     constexpr KvMode KV = decltype(kv_tag)::value;
-                    attn_splitkv_decode_kernel<KV><<<dim3(attn_kv_heads, 1, n_splits), 256, 0, stream>>>(
+                    constexpr bool Skip = decltype(skip_tag)::value;
+                    attn_splitkv_decode_kernel<KV, Skip><<<dim3(attn_kv_heads, 1, n_splits), 256, 0, stream>>>(
                         d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
                         L.d_k_scales.ptr, L.d_v_scales.ptr,
                         d_selected_pos.as<int>(), d_visible.as<int>(), d_use_selected.as<int>(),
