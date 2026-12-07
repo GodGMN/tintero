@@ -120,6 +120,35 @@ def make_models(root: Path):
     return base, split, reference, files
 
 
+def check_fast_dflash(engine, base, reference, adapters, prompt, dump, draft):
+    env = {"TINTERO_QWEN4_ELASTIC": "0"}
+    for tokens in (prompt[:1], prompt):
+        gold_ids, gold, _, _ = run_engine(engine, reference, tokens, 16, "cpu", dump, env)
+        _, folded, _, _ = run_engine(engine, reference, tokens, 16, "gpu", dump, env)
+        plain_ids, plain, _, _ = run_engine(engine, base, tokens, 16, "gpu", dump, env, lora=adapters)
+        draft_ids, scores, stdout, _ = run_engine(engine, base, tokens, 16, "gpu", dump, env,
+                                                 draft=draft, lora=adapters)
+        if len(gold_ids) != 16 or plain_ids != gold_ids or draft_ids != gold_ids:
+            raise AssertionError(("default precision greedy IDs", gold_ids, plain_ids, draft_ids))
+        if not re.search(r"draft: \d+ of [1-9]\d* accepted", stdout):
+            raise AssertionError("DFlash2 did not verify proposals")
+        for row in (gold, folded, plain, scores):
+            if row.shape != (128,) or not np.isfinite(row).all():
+                raise AssertionError("invalid prefill logits")
+        np.testing.assert_allclose(scores, plain, atol=4e-3, rtol=2e-3)
+        if len(tokens) == 1:
+            np.testing.assert_allclose(scores, gold, atol=4e-3, rtol=2e-3)
+            np.testing.assert_allclose(scores, folded, atol=4e-3, rtol=2e-3)
+        else:
+            # Tiled prefill rounds folded weights to FP16. Runtime LoRA adds its delta
+            # after that rounding. Measure both against the same full-precision oracle.
+            folded_error = np.max(np.abs(folded - gold))
+            runtime_error = np.max(np.abs(scores - gold))
+            if runtime_error > folded_error + 4e-3:
+                raise AssertionError(("default precision max logit error", runtime_error, folded_error))
+        print(f"PASS default precision DFlash2, {len(tokens)} prompt tokens")
+
+
 def check_parity(engine: Path, root: Path):
     base, split, reference, adapters = make_models(root)
     dflash = build_mini_dflash2(root)
@@ -133,7 +162,7 @@ def check_parity(engine: Path, root: Path):
         ("resident eager", base, "gpu_nograph", fp32, None),
         ("resident decode graph", split, "gpu", fp32, None),
         ("offloaded", base, "gpu", dict(fp32, TINTERO_QWEN4_EXPERT_CACHE_MIB="16"), None),
-        ("DFlash2 verification graph", base, "gpu", {"TINTERO_QWEN4_ELASTIC": "0"}, dflash),
+        ("DFlash2 verification graph (FP32)", base, "gpu", fp32, dflash),
         ("DFlash2 offloaded", base, "gpu", dict(fp32, TINTERO_QWEN4_EXPERT_CACHE_MIB="16"), dflash),
     ]
     for label, model, mode, env, draft in configs:
@@ -147,6 +176,8 @@ def check_parity(engine: Path, root: Path):
         if draft and not re.search(r"draft: \d+ of [1-9]\d* accepted", actual[2]):
             raise AssertionError(f"{label} did not verify proposals")
         print(f"PASS {label}")
+
+    check_fast_dflash(engine, base, reference, args, prompt, dump, dflash)
 
     quantized_dir = root / "quantized"
     quantized_dir.mkdir()
