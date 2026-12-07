@@ -14,7 +14,7 @@ The native Qwen4 engine builds for RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx11
 | Dense GEMMs | cuBLAS, TF32 allowed | hipBLAS, FP32 stays FP32 |
 | Decode and verify graphs | CUDA graphs | HIP graphs (stream capture) |
 
-To run the emulated products on NVIDIA, build with `-DCMAKE_CUDA_FLAGS=-DQWEN4_EMULATE_MMA`. The parity script passes with that build on the DGX Spark, so the kernels and the emulation agree. What only an AMD GPU can test is the DPP lane exchange, hipCUB, `hipMem*`, HIP graphs and hipBLAS.
+To run the emulated products on NVIDIA, build with `-DCMAKE_CUDA_FLAGS=-DQWEN4_EMULATE_MMA`. The parity script passes with that build on the DGX Spark, so the kernels and the emulation agree. The synthetic model never has Q4_K gate and down experts together, so the INT8 prompt tiles (`mma16832_s8`) only run on the real GGUF; their emulation is checked exactly against the PTX instruction by `qwen4_mma_emulation_test`. What only an AMD GPU can test is the DPP lane exchange, hipCUB, `hipMem*`, HIP graphs and hipBLAS.
 
 ## Build
 
