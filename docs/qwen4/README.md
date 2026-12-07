@@ -117,6 +117,7 @@ Measured on the DGX Spark with Q8_0 KV, the default cache of 2,052 pools a layer
 | 32,768 tokens | 87.6% | 2.6 MiB | 21 GiB | 0.1 ms a token, 1 s for the prompt |
 | 131,072 tokens | 86.3% | 2.9 MiB | 265 GiB | 0.1 ms a token, 12 s for the prompt |
 | 262,144 tokens | 74.1% | 5.5 MiB | 696 GiB | 0.2 ms a token, 31 s for the prompt |
+| 262,144 tokens, `TINTERO_QWEN4_KV_HOST_SLOTS=8208` (341 MiB) | 92.5% | 1.6 MiB | 142 GiB | 0.1 ms a token, 6 s for the prompt |
 
 Decode barely notices the copies. A prompt chunk is harder: its queries together select many more pools than the cache holds, so the engine runs them in groups whose pools fit (it reads back how many pools a group needs, one host sync per try) and copies each group's misses. A larger `TINTERO_QWEN4_KV_HOST_MIB` cuts that traffic. Prompt chunks use the split-KV attention kernel instead of the flash kernel while the mode is on. With the cache on, a needle-in-a-haystack test (`tools/needle_bench.py`, depth 50%) found the code word at 30,619, 125,847 and 268,630 prompt tokens.
 
