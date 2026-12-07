@@ -66,17 +66,21 @@ jobs:
             --env CCACHE_DIR=/ccache --workdir /build \
             nvidia/cuda:12.8.1-devel-ubuntu24.04 -se <<'BASH'
           apt-get update
-          apt-get install -y --no-install-recommends ccache cmake g++ ninja-build
+          apt-get install -y --no-install-recommends ccache cmake g++ ninja-build python3-numpy
           cmake -S /src -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON \
             -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;89-real" \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-cuda --parallel 2 --target \
             tintero ik2_kernels_test ik2_dflash2_test ik2_host_ref_test \
-            ik2_served_policy_test ik2_host_store_test ik2_sampler_test
+            ik2_served_policy_test ik2_host_store_test ik2_sampler_test qwen4_lora_test
           build-cuda/ik2_sampler_test
           build-cuda/ik2_served_policy_test
           build-cuda/ik2_host_store_test
+          build-cuda/qwen4_lora_test
+          mkdir -p cuda-stubs
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so cuda-stubs/libcuda.so.1
+          LD_LIBRARY_PATH="$PWD/cuda-stubs:${LD_LIBRARY_PATH:-}" python3 /src/tools/qwen4_lora_parity.py build-cuda/tintero --validate-only
           BASH
 
   windows-msvc:
@@ -96,5 +100,7 @@ jobs:
           ik2_host_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_sampler_test.cpp /Fe:ik2_sampler_test.exe || exit /b 1
           ik2_sampler_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_lora_test.cpp /Fe:qwen4_lora_test.exe || exit /b 1
+          qwen4_lora_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /openmp /arch:AVX2 /fp:precise /Isrc\ik2 /c src\ik2\ik2_cpu_deep.cpp || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 /c src\ik2\ik2_cpu.cpp || exit /b 1
