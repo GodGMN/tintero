@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 
 namespace qwen4 {
 namespace {
@@ -38,6 +39,90 @@ bool env_flag_default_on(const char* name) {
     const char* v = std::getenv(name);
     return !v || v[0] == '\0' || std::string_view(v) != "0";
 }
+
+int env_int(const char* name, int fallback) {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long val = std::strtol(v, &end, 10);
+    return (end && *end == '\0') ? static_cast<int>(val) : fallback;
+}
+
+class SuffixDraft {
+    std::vector<int> tokens_;
+    std::vector<int> previous_;
+    std::unordered_map<uint64_t, int> head_;
+
+    static uint64_t key4(int a, int b, int c, int d) {
+        uint64_t h = 14695981039346656037ULL;
+        for (int id : {a, b, c, d}) h = (h ^ static_cast<uint32_t>(id)) * 1099511628211ULL;
+        return h;
+    }
+
+  public:
+    void reserve(size_t n) {
+        tokens_.reserve(n);
+        previous_.reserve(n);
+        head_.reserve(n);
+    }
+
+    void append(int token) {
+        const int i = static_cast<int>(tokens_.size());
+        tokens_.push_back(token);
+        previous_.push_back(-1);
+        if (i < 3) return;
+        auto [it, inserted] = head_.try_emplace(key4(tokens_[i - 3], tokens_[i - 2], tokens_[i - 1], token), i);
+        if (!inserted) {
+            previous_[i] = it->second;
+            it->second = i;
+        }
+    }
+
+    // Extend after [..., t_{n-1}, predicted] when matched with length >= min_match (including predicted).
+    int extend_confirmed(int predicted, int* dest, int room, int min_match) const {
+        const int n = static_cast<int>(tokens_.size());
+        if (n < 3 || room <= 0 || min_match < 4) return 0;
+        auto it = head_.find(key4(tokens_[n - 3], tokens_[n - 2], tokens_[n - 1], predicted));
+        if (it == head_.end()) return 0;
+        int best = 0, pos = -1, probes = 0;
+        for (int j = it->second; j >= 3 && probes < 64; j = previous_[j], ++probes) {
+            if (j + room >= n || tokens_[j] != predicted) continue;
+            int k = 1;
+            while (k < 24 && j >= k && n >= k && tokens_[j - k] == tokens_[n - k]) ++k;
+            if (k >= min_match && k > best) {
+                best = k;
+                pos = j;
+            }
+            if (best >= 24) break;
+        }
+        if (pos < 0) return 0;
+        std::copy_n(tokens_.begin() + pos + 1, room, dest);
+        return room;
+    }
+
+    // Direct match ending at current emitted token t_{n-1} with length >= min_match.
+    int propose_direct(int* dest, int room, int min_match) const {
+        const int n = static_cast<int>(tokens_.size());
+        if (n < 4 || room <= 0 || min_match < 4) return 0;
+        auto it = head_.find(key4(tokens_[n - 4], tokens_[n - 3], tokens_[n - 2], tokens_[n - 1]));
+        if (it == head_.end()) return 0;
+        int best = 0, pos = -1, probes = 0;
+        for (int j = it->second; j >= 3 && probes < 64; j = previous_[j], ++probes) {
+            if (j >= n - 1 || j + room >= n) continue;
+            if (tokens_[j] != tokens_[n - 1]) continue;
+            int k = 1;
+            while (k < 24 && j >= k && (n - 1) >= k && tokens_[j - k] == tokens_[n - 1 - k]) ++k;
+            if (k >= min_match && k > best) {
+                best = k;
+                pos = j;
+            }
+            if (best >= 24) break;
+        }
+        if (pos < 0) return 0;
+        std::copy_n(tokens_.begin() + pos + 1, room, dest);
+        return room;
+    }
+};
 
 int parse_int(std::string_view text) {
     int value;
@@ -451,6 +536,18 @@ struct Session {
         const bool drafting = gpu_model && gpu_model->has_draft();
         const bool dflash_drafting = gpu_model && gpu_model->has_dflash();
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
+        const int suffix_min_prompt = std::max(0, env_int("TINTERO_QWEN4_SUFFIX_MIN_PROMPT", 256));
+        const bool use_suffix = drafting && !dflash_drafting && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT") &&
+                                static_cast<int>(req.prompt.size()) >= suffix_min_prompt;
+        const int suffix_min_confirm = std::max(4, env_int("TINTERO_QWEN4_SUFFIX_MIN_CONFIRM", 6));
+        const int suffix_min_direct = env_int("TINTERO_QWEN4_SUFFIX_MIN_DIRECT", 7);
+        const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, 2);
+        SuffixDraft suffix;
+        int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
+        if (use_suffix) {
+            suffix.reserve(req.prompt.size() + static_cast<size_t>(std::max(0, req.limit)));
+            for (int tok : req.prompt) suffix.append(tok);
+        }
         int drafted = 0, accepted = 0;
         int spec_rounds = 0;
         const bool draft_trace = env_flag("TINTERO_QWEN4_DRAFT_TRACE");
@@ -507,6 +604,7 @@ struct Session {
         // Returns false when the token ends the reply.
         auto emit = [&](int id) {
             out.push_back(id);
+            if (use_suffix) suffix.append(id);
             if (stream) {
                 write_line("T", rid, "%d", id);
             }
@@ -664,23 +762,55 @@ struct Session {
                 continue;
             }
             // The MTP head proposes up to `draft_steps` tokens after `id`. The model reads them
-            // together, and every matching prefix stands.
+            // together, and every matching prefix stands. When suffix drafting is enabled, exact
+            // n-gram continuations from prompt+output extend the batch up to width 4.
             const size_t read = req.prompt.size() + out.size() - 1;
+            const int max_total_drafts = use_suffix ? std::min(3, std::max(draft_steps, 1 + suffix_max_extra)) : draft_steps;
             const int max_ctx_drafts = static_cast<int>(std::min<size_t>(
-                static_cast<size_t>(draft_steps),
+                static_cast<size_t>(max_total_drafts),
                 (static_cast<size_t>(context) > read + 1) ? (static_cast<size_t>(context) - read - 1) : 0));
             const int max_lim_drafts = std::max(0, limit - static_cast<int>(out.size()) - 1);
-            const int want_drafts = std::min(max_ctx_drafts, max_lim_drafts);
+            const int want_total = std::min(max_ctx_drafts, max_lim_drafts);
+            const int want_mtp = std::min(draft_steps, want_total);
             const auto t_d0 = Clock::now();
-            const std::vector<int> proposed = gpu_model->draft_multi(id, std::max(1, want_drafts));
+            const std::vector<int> proposed = gpu_model->draft_multi(id, std::max(1, want_mtp));
             const auto t_d1 = Clock::now();
             int batch[4];
             batch[0] = id;
             int usable_drafts = 0;
-            for (int j = 0; j < want_drafts && j < static_cast<int>(proposed.size()) && usable_drafts < 3; ++j) {
+            for (int j = 0; j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < 3; ++j) {
                 const int d = proposed[j];
                 if (d < 0 || d >= vocab) break;
                 batch[1 + usable_drafts++] = d;
+            }
+            int suffix_extra = 0;
+            if (use_suffix && usable_drafts == 1 && want_total > 1) {
+                const int room = std::min(suffix_max_extra, want_total - 1);
+                int ext[3];
+                const int got = suffix.extend_confirmed(batch[1], ext, room, suffix_min_confirm);
+                if (got > 0) {
+                    for (int j = 0; j < got; ++j) {
+                        if (ext[j] < 0 || ext[j] >= vocab) break;
+                        batch[1 + usable_drafts++] = ext[j];
+                        ++suffix_extra;
+                    }
+                    if (suffix_extra > 0) ++suffix_confirm_wins;
+                } else if (suffix_min_direct >= 4) {
+                    const int droom = std::min(1 + suffix_max_extra, want_total);
+                    const int dgot = suffix.propose_direct(ext, droom, suffix_min_direct);
+                    if (dgot > 1) {
+                        usable_drafts = 0;
+                        for (int j = 0; j < dgot; ++j) {
+                            if (ext[j] < 0 || ext[j] >= vocab) break;
+                            batch[1 + usable_drafts++] = ext[j];
+                        }
+                        if (usable_drafts > 1) {
+                            suffix_extra = usable_drafts - 1;
+                            ++suffix_direct_wins;
+                        }
+                    }
+                }
+                suffix_extra_proposed += suffix_extra;
             }
             const Vec rows = gpu_model->verify(batch, 1 + usable_drafts, compact);
             const auto t_v1 = Clock::now();
@@ -695,6 +825,7 @@ struct Session {
                 }
                 next = pick_row(rows, acc);
             }
+            if (suffix_extra > 0) suffix_extra_accepted += std::max(0, acc - 1);
             drafted += usable_drafts;
             accepted += acc;
             if (draft_trace) {
@@ -718,6 +849,12 @@ struct Session {
             id = next;
         }
         if (stop) reason = "cancel";
+        if (use_suffix && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
+            std::fprintf(stderr,
+                         "qwen4 suffix: confirm_win=%d direct_win=%d extra_proposed=%d extra_accepted=%d\n",
+                         suffix_confirm_wins, suffix_direct_wins, suffix_extra_proposed, suffix_extra_accepted);
+            std::fflush(stderr);
+        }
         if (spec_rounds > 0 && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
             std::fprintf(stderr,
                          "qwen4 spec: mode=%s rounds=%d drafted=%d accepted=%d acc_per_step=%.3f "

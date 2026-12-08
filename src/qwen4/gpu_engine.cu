@@ -925,6 +925,53 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
             #pragma unroll
             for (int t = 0; t < NT; ++t) sum[t] = fmaf(d, fmaf(s_first, acc_first[t], s_second * acc_second[t]), sum[t]);
         }
+    } else if constexpr (Q == QUANT_Q5_K) {
+        const int nb = K >> 8;
+        for (int b = start_b; b < nb; b += stride_b) {
+            const uint8_t* blk = row + size_t(b) * 176;
+            const float d = load_half_u8(blk);
+            const float dmin = load_half_u8(blk + 2);
+            const uint8_t* sc = blk + 4;
+            const uint8_t hm = blk[16 + lane];
+            const uint8_t* qs = blk + 48;
+
+            const float s0 = d * float(sc[0] & 63), m0 = dmin * float(sc[4] & 63);
+            const float s1 = d * float(sc[1] & 63), m1 = dmin * float(sc[5] & 63);
+            const float s2 = d * float(sc[2] & 63), m2 = dmin * float(sc[6] & 63);
+            const float s3 = d * float(sc[3] & 63), m3 = dmin * float(sc[7] & 63);
+            const float s4 = d * float((sc[8]  & 15) | ((sc[0] >> 6) << 4)), m4 = dmin * float((sc[8]  >> 4) | ((sc[4] >> 6) << 4));
+            const float s5 = d * float((sc[9]  & 15) | ((sc[1] >> 6) << 4)), m5 = dmin * float((sc[9]  >> 4) | ((sc[5] >> 6) << 4));
+            const float s6 = d * float((sc[10] & 15) | ((sc[2] >> 6) << 4)), m6 = dmin * float((sc[10] >> 4) | ((sc[6] >> 6) << 4));
+            const float s7 = d * float((sc[11] & 15) | ((sc[3] >> 6) << 4)), m7 = dmin * float((sc[11] >> 4) | ((sc[7] >> 6) << 4));
+
+            const uint8_t q01 = qs[lane];
+            const uint8_t q23 = qs[32 + lane];
+            const uint8_t q45 = qs[64 + lane];
+            const uint8_t q67 = qs[96 + lane];
+
+            const float w0 = fmaf(s0, float((q01 & 15) | ((hm & 1) << 4)),        -m0);
+            const float w1 = fmaf(s1, float((q01 >> 4) | (((hm >> 1) & 1) << 4)), -m1);
+            const float w2 = fmaf(s2, float((q23 & 15) | (((hm >> 2) & 1) << 4)), -m2);
+            const float w3 = fmaf(s3, float((q23 >> 4) | (((hm >> 3) & 1) << 4)), -m3);
+            const float w4 = fmaf(s4, float((q45 & 15) | (((hm >> 4) & 1) << 4)), -m4);
+            const float w5 = fmaf(s5, float((q45 >> 4) | (((hm >> 5) & 1) << 4)), -m5);
+            const float w6 = fmaf(s6, float((q67 & 15) | (((hm >> 6) & 1) << 4)), -m6);
+            const float w7 = fmaf(s7, float((q67 >> 4) | (((hm >> 7) & 1) << 4)), -m7);
+
+            const int base = (b << 8) + lane;
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float* xb = xs[t] + base;
+                sum[t] = fmaf(w0, xb[0],   sum[t]);
+                sum[t] = fmaf(w1, xb[32],  sum[t]);
+                sum[t] = fmaf(w2, xb[64],  sum[t]);
+                sum[t] = fmaf(w3, xb[96],  sum[t]);
+                sum[t] = fmaf(w4, xb[128], sum[t]);
+                sum[t] = fmaf(w5, xb[160], sum[t]);
+                sum[t] = fmaf(w6, xb[192], sum[t]);
+                sum[t] = fmaf(w7, xb[224], sum[t]);
+            }
+        }
     } else {
         #pragma unroll
         for (int t = 0; t < NT; ++t) out[t] = dot_quant_row_bytewise<Q>(row, xs[t], K, lane, start_b, stride_b);
@@ -5634,6 +5681,584 @@ __device__ __forceinline__ void dot_gate_up(const uint8_t* gate, const uint8_t* 
     up_dot = warp_reduce_sum(accum[1]);
 }
 
+// Bit-exact multi-token Gate+Up dot product: reads each weight superblock ONCE across NT tokens
+// sharing an expert AND reuses each activation block across gate and up projections.
+template <Quant Q, int NT>
+__device__ __forceinline__ void dot_gate_up_multi(const uint8_t* gate, const uint8_t* up,
+                                                  const float* const* __restrict__ xs,
+                                                  int K, int lane, bool share_input,
+                                                  float gate_out[NT], float up_out[NT]) {
+    if constexpr (Q == QUANT_Q4_K || Q == QUANT_Q5_K) {
+        if (share_input) {
+            const uint8_t* weights[2] = {gate, up};
+            float accum[2][NT];
+            #pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) accum[w][t] = 0.0f;
+            }
+            const int nb = K >> 8;
+            if constexpr (Q == QUANT_Q4_K) {
+                const int pair = lane >> 3;
+                const int offset = 64 * pair + (lane & 7) * 4;
+                for (int b = 0; b < nb; ++b) {
+                    const int base_off = (b << 8) + offset;
+                    float lo[NT][4], hi[NT][4], x_lo[NT], x_hi[NT];
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const float4 lv = *reinterpret_cast<const float4*>(xs[t] + base_off);
+                        const float4 hv = *reinterpret_cast<const float4*>(xs[t] + base_off + 32);
+                        lo[t][0] = lv.x; lo[t][1] = lv.y; lo[t][2] = lv.z; lo[t][3] = lv.w;
+                        hi[t][0] = hv.x; hi[t][1] = hv.y; hi[t][2] = hv.z; hi[t][3] = hv.w;
+                        float xl = 0.0f, xh = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            xl += lo[t][i];
+                            xh += hi[t][i];
+                        }
+                        x_lo[t] = xl;
+                        x_hi[t] = xh;
+                    }
+                    #pragma unroll
+                    for (int w = 0; w < 2; ++w) {
+                        const uint8_t* blk = weights[w] + size_t(b) * 144;
+                        const uint32_t q = *reinterpret_cast<const uint32_t*>(blk + 16 + 4 * lane);
+                        float ql[4], qh[4];
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            ql[i] = float((q >> (8 * i)) & 15);
+                            qh[i] = float((q >> (8 * i + 4)) & 15);
+                        }
+                        const QKScaleMin a = qk_scale_min(blk + 4, 2 * pair);
+                        const QKScaleMin c = qk_scale_min(blk + 4, 2 * pair + 1);
+                        const float d = load_half_u8(blk), dmin = load_half_u8(blk + 2);
+                        const float da = d * a.scale, dc = d * c.scale;
+                        const float ma = -dmin * a.minimum, mc = -dmin * c.minimum;
+                        #pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            float qx_lo = 0.0f, qx_hi = 0.0f;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                qx_lo = fmaf(ql[i], lo[t][i], qx_lo);
+                                qx_hi = fmaf(qh[i], hi[t][i], qx_hi);
+                            }
+                            accum[w][t] = fmaf(da, qx_lo, accum[w][t]);
+                            accum[w][t] = fmaf(dc, qx_hi, accum[w][t]);
+                            accum[w][t] = fmaf(ma, x_lo[t], accum[w][t]);
+                            accum[w][t] = fmaf(mc, x_hi[t], accum[w][t]);
+                        }
+                    }
+                }
+            } else {
+                for (int b = 0; b < nb; ++b) {
+                    const int base = (b << 8) + lane;
+                    float xreg[NT <= 2 ? NT : 1][8];
+                    if constexpr (NT <= 2) {
+                        #pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            const float* xb = xs[t] + base;
+                            xreg[t][0] = xb[0];   xreg[t][1] = xb[32];
+                            xreg[t][2] = xb[64];  xreg[t][3] = xb[96];
+                            xreg[t][4] = xb[128]; xreg[t][5] = xb[160];
+                            xreg[t][6] = xb[192]; xreg[t][7] = xb[224];
+                        }
+                    }
+                    #pragma unroll
+                    for (int w = 0; w < 2; ++w) {
+                        const uint8_t* blk = weights[w] + size_t(b) * 176;
+                        const float d = load_half_u8(blk), dmin = load_half_u8(blk + 2);
+                        const uint8_t* sc = blk + 4;
+                        const uint8_t hm = blk[16 + lane];
+                        const uint8_t* qs = blk + 48;
+
+                        const float s0 = d * float(sc[0] & 63), m0 = -dmin * float(sc[4] & 63);
+                        const float s1 = d * float(sc[1] & 63), m1 = -dmin * float(sc[5] & 63);
+                        const float s2 = d * float(sc[2] & 63), m2 = -dmin * float(sc[6] & 63);
+                        const float s3 = d * float(sc[3] & 63), m3 = -dmin * float(sc[7] & 63);
+                        const float s4 = d * float((sc[8]  & 15) | ((sc[0] >> 6) << 4)), m4 = -dmin * float((sc[8]  >> 4) | ((sc[4] >> 6) << 4));
+                        const float s5 = d * float((sc[9]  & 15) | ((sc[1] >> 6) << 4)), m5 = -dmin * float((sc[9]  >> 4) | ((sc[5] >> 6) << 4));
+                        const float s6 = d * float((sc[10] & 15) | ((sc[2] >> 6) << 4)), m6 = -dmin * float((sc[10] >> 4) | ((sc[6] >> 6) << 4));
+                        const float s7 = d * float((sc[11] & 15) | ((sc[3] >> 6) << 4)), m7 = -dmin * float((sc[11] >> 4) | ((sc[7] >> 6) << 4));
+
+                        const uint8_t q01 = qs[lane];
+                        const uint8_t q23 = qs[32 + lane];
+                        const uint8_t q45 = qs[64 + lane];
+                        const uint8_t q67 = qs[96 + lane];
+
+                        const float w0 = fmaf(s0, float((q01 & 15) | ((hm & 1) << 4)),        m0);
+                        const float w1 = fmaf(s1, float((q01 >> 4) | (((hm >> 1) & 1) << 4)), m1);
+                        const float w2 = fmaf(s2, float((q23 & 15) | (((hm >> 2) & 1) << 4)), m2);
+                        const float w3 = fmaf(s3, float((q23 >> 4) | (((hm >> 3) & 1) << 4)), m3);
+                        const float w4 = fmaf(s4, float((q45 & 15) | (((hm >> 4) & 1) << 4)), m4);
+                        const float w5 = fmaf(s5, float((q45 >> 4) | (((hm >> 5) & 1) << 4)), m5);
+                        const float w6 = fmaf(s6, float((q67 & 15) | (((hm >> 6) & 1) << 4)), m6);
+                        const float w7 = fmaf(s7, float((q67 >> 4) | (((hm >> 7) & 1) << 4)), m7);
+
+                        #pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            if constexpr (NT <= 2) {
+                                accum[w][t] = fmaf(w0, xreg[t][0], accum[w][t]);
+                                accum[w][t] = fmaf(w1, xreg[t][1], accum[w][t]);
+                                accum[w][t] = fmaf(w2, xreg[t][2], accum[w][t]);
+                                accum[w][t] = fmaf(w3, xreg[t][3], accum[w][t]);
+                                accum[w][t] = fmaf(w4, xreg[t][4], accum[w][t]);
+                                accum[w][t] = fmaf(w5, xreg[t][5], accum[w][t]);
+                                accum[w][t] = fmaf(w6, xreg[t][6], accum[w][t]);
+                                accum[w][t] = fmaf(w7, xreg[t][7], accum[w][t]);
+                            } else {
+                                const float* xb = xs[t] + base;
+                                accum[w][t] = fmaf(w0, xb[0],   accum[w][t]);
+                                accum[w][t] = fmaf(w1, xb[32],  accum[w][t]);
+                                accum[w][t] = fmaf(w2, xb[64],  accum[w][t]);
+                                accum[w][t] = fmaf(w3, xb[96],  accum[w][t]);
+                                accum[w][t] = fmaf(w4, xb[128], accum[w][t]);
+                                accum[w][t] = fmaf(w5, xb[160], accum[w][t]);
+                                accum[w][t] = fmaf(w6, xb[192], accum[w][t]);
+                                accum[w][t] = fmaf(w7, xb[224], accum[w][t]);
+                            }
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                gate_out[t] = warp_reduce_sum(accum[0][t]);
+                up_out[t] = warp_reduce_sum(accum[1][t]);
+            }
+            return;
+        }
+    }
+    dot_quant_rows<Q, NT>(gate, xs, K, lane, 0, 1, gate_out);
+    dot_quant_rows<Q, NT>(up, xs, K, lane, 0, 1, up_out);
+}
+
+constexpr int kMaxMoePlanSlots = kSmallBatch * kMaxTopExperts;
+constexpr int kMaxDoorbellLayers = 64;
+constexpr uint32_t kDoorbellError = 0xFFFFFFFFu;
+constexpr int kMissGridBlocks = 116;
+
+struct MoeLayerPlan {
+    int n_unique_hits;
+    int n_misses;
+    int n_unique_misses;
+    int u_hit_row[kMaxMoePlanSlots];
+    int u_hit_count[kMaxMoePlanSlots];
+    int u_hit_slots[kMaxMoePlanSlots * kSmallBatch];
+    int u_miss_row[kMaxMoePlanSlots];
+    int u_miss_count[kMaxMoePlanSlots];
+    int u_miss_slots[kMaxMoePlanSlots * kSmallBatch];
+};
+
+struct alignas(64) DoorbellLayerSlot {
+    uint32_t gpu_seq;
+    uint32_t host_done;
+    int n_misses;
+    int all_count;
+    int n_updates;
+    int miss_experts[kMaxMoePlanSlots];
+    int all_experts[kMaxMoePlanSlots];
+    int2 updates[kMaxMoePlanSlots * 2];
+};
+
+struct alignas(64) HostDoorbell {
+    uint32_t finish_seq;
+    int pad[15];
+    DoorbellLayerSlot layers[kMaxDoorbellLayers];
+};
+
+// Snapshot VRAM hit rows in parallel, deduplicate resident experts across M tokens, log routed IDs
+// to VRAM (zero PCIe writes on zero-miss layers), and ring the host doorbell ONLY on misses.
+__global__ void moe_plan_hits_doorbell_kernel(const int* __restrict__ exp_ids,
+                                              const int* __restrict__ layer_row_of,
+                                              int* __restrict__ hit_rows,
+                                              int* __restrict__ d_layer_all_experts,
+                                              MoeLayerPlan* __restrict__ plan,
+                                              DoorbellLayerSlot* __restrict__ db_layer,
+                                              const uint32_t* __restrict__ d_round_seq,
+                                              int count) {
+    __shared__ int s_exp[kMaxMoePlanSlots];
+    __shared__ int s_row[kMaxMoePlanSlots];
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int exp = exp_ids[i];
+        const int row = layer_row_of[exp];
+        s_exp[i] = exp;
+        s_row[i] = row;
+        hit_rows[i] = row;
+        if (d_layer_all_experts) d_layer_all_experts[i] = exp;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    int nh = 0;
+    int nm = 0;
+    int miss_exps[kMaxMoePlanSlots];
+    for (int slot = 0; slot < count; ++slot) {
+        const int exp = s_exp[slot];
+        const int row = s_row[slot];
+        if (row >= 0) {
+            int found = -1;
+            for (int u = 0; u < nh; ++u) {
+                if (plan->u_hit_row[u] == row) {
+                    found = u;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                const int c = plan->u_hit_count[found];
+                if (c < kSmallBatch) {
+                    plan->u_hit_slots[found * kSmallBatch + c] = slot;
+                    plan->u_hit_count[found] = c + 1;
+                }
+            } else {
+                plan->u_hit_row[nh] = row;
+                plan->u_hit_count[nh] = 1;
+                plan->u_hit_slots[nh * kSmallBatch] = slot;
+                ++nh;
+            }
+        } else {
+            bool dup = false;
+            for (int j = 0; j < nm; ++j) {
+                if (miss_exps[j] == exp) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) miss_exps[nm++] = exp;
+        }
+    }
+    plan->n_unique_hits = nh;
+    plan->n_misses = nm;
+    plan->n_unique_misses = 0;
+    if (db_layer && nm > 0) {
+        db_layer->all_count = count;
+        for (int slot = 0; slot < count; ++slot) db_layer->all_experts[slot] = s_exp[slot];
+        db_layer->n_misses = nm;
+        for (int j = 0; j < nm; ++j) db_layer->miss_experts[j] = miss_exps[j];
+        __threadfence_system();
+        *reinterpret_cast<volatile uint32_t*>(&db_layer->gpu_seq) = *d_round_seq;
+    }
+}
+
+// Fast-path zero-miss exit; when misses exist, wait for host DMA completion, update d_row_of,
+// and group missed slots by unique uploaded VRAM row.
+__global__ void moe_wait_miss_doorbell_kernel(const int* __restrict__ exp_ids,
+                                              const int* __restrict__ hit_rows,
+                                              int* __restrict__ d_row_of,
+                                              const int* __restrict__ layer_row_of,
+                                              MoeLayerPlan* __restrict__ plan,
+                                              const DoorbellLayerSlot* __restrict__ db_layer,
+                                              const uint32_t* __restrict__ d_round_seq,
+                                              int count) {
+    if (threadIdx.x != 0) return;
+    if (plan->n_misses == 0) {
+        plan->n_unique_misses = 0;
+        return;
+    }
+    const uint32_t target = *d_round_seq;
+    uint32_t seen = 0;
+    do {
+        seen = *reinterpret_cast<const volatile uint32_t*>(&db_layer->host_done);
+    } while (seen != target && seen != kDoorbellError);
+    if (seen == kDoorbellError) {
+        plan->n_unique_misses = 0;
+        return;
+    }
+    __threadfence_system();
+    const int nu = *reinterpret_cast<const volatile int*>(&db_layer->n_updates);
+    for (int i = 0; i < nu; ++i) {
+        const int x = *reinterpret_cast<const volatile int*>(&db_layer->updates[i].x);
+        const int y = *reinterpret_cast<const volatile int*>(&db_layer->updates[i].y);
+        d_row_of[x] = y;
+    }
+    __threadfence();
+    int nm_u = 0;
+    for (int slot = 0; slot < count; ++slot) {
+        if (hit_rows[slot] >= 0) continue;
+        const int row = layer_row_of[exp_ids[slot]];
+        if (row < 0) continue;
+        int found = -1;
+        for (int u = 0; u < nm_u; ++u) {
+            if (plan->u_miss_row[u] == row) {
+                found = u;
+                break;
+            }
+        }
+        if (found >= 0) {
+            const int c = plan->u_miss_count[found];
+            if (c < kSmallBatch) {
+                plan->u_miss_slots[found * kSmallBatch + c] = slot;
+                plan->u_miss_count[found] = c + 1;
+            }
+        } else {
+            plan->u_miss_row[nm_u] = row;
+            plan->u_miss_count[nm_u] = 1;
+            plan->u_miss_slots[nm_u * kSmallBatch] = slot;
+            ++nm_u;
+        }
+    }
+    plan->n_unique_misses = nm_u;
+}
+
+__global__ void doorbell_finish_kernel(HostDoorbell* __restrict__ db, const uint32_t* __restrict__ d_round_seq) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *reinterpret_cast<volatile uint32_t*>(&db->finish_seq) = *d_round_seq;
+    }
+}
+
+template <Quant Q, int MAX_NT>
+__device__ __forceinline__ void moe_grouped_gate_up_exec(const uint8_t* __restrict__ g_row,
+                                                         const uint8_t* __restrict__ u_row,
+                                                         const float* __restrict__ hidden,
+                                                         const int* __restrict__ slots_ptr,
+                                                         int n_slots,
+                                                         float* __restrict__ moe_mid,
+                                                         int row, int K, int ff_dim, int k_used,
+                                                         int lane, bool share_input) {
+    for (int off = 0; off < n_slots; ) {
+        const int rem = n_slots - off;
+        if constexpr (MAX_NT >= 4) {
+            if (rem >= 4) {
+                const int s0 = slots_ptr[off + 0], s1 = slots_ptr[off + 1];
+                const int s2 = slots_ptr[off + 2], s3 = slots_ptr[off + 3];
+                const float* xs[4] = {
+                    hidden + size_t(s0 / k_used) * K, hidden + size_t(s1 / k_used) * K,
+                    hidden + size_t(s2 / k_used) * K, hidden + size_t(s3 / k_used) * K,
+                };
+                float g[4], u[4];
+                dot_gate_up_multi<Q, 4>(g_row, u_row, xs, K, lane, share_input, g, u);
+                if (lane == 0) {
+                    moe_mid[size_t(s0) * ff_dim + row] = (g[0] * d_sigmoid(g[0])) * u[0];
+                    moe_mid[size_t(s1) * ff_dim + row] = (g[1] * d_sigmoid(g[1])) * u[1];
+                    moe_mid[size_t(s2) * ff_dim + row] = (g[2] * d_sigmoid(g[2])) * u[2];
+                    moe_mid[size_t(s3) * ff_dim + row] = (g[3] * d_sigmoid(g[3])) * u[3];
+                }
+                off += 4;
+                continue;
+            }
+            if (rem == 3) {
+                const int s0 = slots_ptr[off + 0], s1 = slots_ptr[off + 1], s2 = slots_ptr[off + 2];
+                const float* xs[3] = {
+                    hidden + size_t(s0 / k_used) * K,
+                    hidden + size_t(s1 / k_used) * K,
+                    hidden + size_t(s2 / k_used) * K,
+                };
+                float g[3], u[3];
+                dot_gate_up_multi<Q, 3>(g_row, u_row, xs, K, lane, share_input, g, u);
+                if (lane == 0) {
+                    moe_mid[size_t(s0) * ff_dim + row] = (g[0] * d_sigmoid(g[0])) * u[0];
+                    moe_mid[size_t(s1) * ff_dim + row] = (g[1] * d_sigmoid(g[1])) * u[1];
+                    moe_mid[size_t(s2) * ff_dim + row] = (g[2] * d_sigmoid(g[2])) * u[2];
+                }
+                off += 3;
+                continue;
+            }
+        }
+        if constexpr (MAX_NT >= 2) {
+            if (rem >= 2) {
+                const int s0 = slots_ptr[off + 0], s1 = slots_ptr[off + 1];
+                const float* xs[2] = {
+                    hidden + size_t(s0 / k_used) * K,
+                    hidden + size_t(s1 / k_used) * K,
+                };
+                float g[2], u[2];
+                dot_gate_up_multi<Q, 2>(g_row, u_row, xs, K, lane, share_input, g, u);
+                if (lane == 0) {
+                    moe_mid[size_t(s0) * ff_dim + row] = (g[0] * d_sigmoid(g[0])) * u[0];
+                    moe_mid[size_t(s1) * ff_dim + row] = (g[1] * d_sigmoid(g[1])) * u[1];
+                }
+                off += 2;
+                continue;
+            }
+        }
+        const int s0 = slots_ptr[off];
+        const float* xs[1] = {hidden + size_t(s0 / k_used) * K};
+        float g[1], u[1];
+        dot_gate_up_multi<Q, 1>(g_row, u_row, xs, K, lane, share_input, g, u);
+        if (lane == 0) moe_mid[size_t(s0) * ff_dim + row] = (g[0] * d_sigmoid(g[0])) * u[0];
+        off += 1;
+    }
+}
+
+template <Quant Q, int MAX_NT>
+__device__ __forceinline__ void moe_grouped_down_exec(const uint8_t* __restrict__ w_row,
+                                                      const float* __restrict__ moe_mid,
+                                                      const int* __restrict__ slots_ptr,
+                                                      int n_slots,
+                                                      float* __restrict__ down_parts,
+                                                      int row, int ff_dim, int width, int lane) {
+    for (int off = 0; off < n_slots; ) {
+        const int rem = n_slots - off;
+        if constexpr (MAX_NT >= 4) {
+            if (rem >= 4) {
+                const int s0 = slots_ptr[off + 0], s1 = slots_ptr[off + 1];
+                const int s2 = slots_ptr[off + 2], s3 = slots_ptr[off + 3];
+                const float* xs[4] = {
+                    moe_mid + size_t(s0) * ff_dim, moe_mid + size_t(s1) * ff_dim,
+                    moe_mid + size_t(s2) * ff_dim, moe_mid + size_t(s3) * ff_dim,
+                };
+                float v[4];
+                dot_quant_rows<Q, 4>(w_row, xs, ff_dim, lane, 0, 1, v);
+                if (lane == 0) {
+                    down_parts[size_t(s0) * width + row] = v[0];
+                    down_parts[size_t(s1) * width + row] = v[1];
+                    down_parts[size_t(s2) * width + row] = v[2];
+                    down_parts[size_t(s3) * width + row] = v[3];
+                }
+                off += 4;
+                continue;
+            }
+            if (rem == 3) {
+                const int s0 = slots_ptr[off + 0], s1 = slots_ptr[off + 1], s2 = slots_ptr[off + 2];
+                const float* xs[3] = {
+                    moe_mid + size_t(s0) * ff_dim,
+                    moe_mid + size_t(s1) * ff_dim,
+                    moe_mid + size_t(s2) * ff_dim,
+                };
+                float v[3];
+                dot_quant_rows<Q, 3>(w_row, xs, ff_dim, lane, 0, 1, v);
+                if (lane == 0) {
+                    down_parts[size_t(s0) * width + row] = v[0];
+                    down_parts[size_t(s1) * width + row] = v[1];
+                    down_parts[size_t(s2) * width + row] = v[2];
+                }
+                off += 3;
+                continue;
+            }
+        }
+        if constexpr (MAX_NT >= 2) {
+            if (rem >= 2) {
+                const int s0 = slots_ptr[off + 0], s1 = slots_ptr[off + 1];
+                const float* xs[2] = {
+                    moe_mid + size_t(s0) * ff_dim,
+                    moe_mid + size_t(s1) * ff_dim,
+                };
+                float v[2];
+                dot_quant_rows<Q, 2>(w_row, xs, ff_dim, lane, 0, 1, v);
+                if (lane == 0) {
+                    down_parts[size_t(s0) * width + row] = v[0];
+                    down_parts[size_t(s1) * width + row] = v[1];
+                }
+                off += 2;
+                continue;
+            }
+        }
+        const int s0 = slots_ptr[off];
+        const float v = dot_quant_row_warp<Q>(w_row, moe_mid + size_t(s0) * ff_dim, ff_dim, lane);
+        if (lane == 0) down_parts[size_t(s0) * width + row] = v;
+        off += 1;
+    }
+}
+
+template <Quant Q, int MAX_NT>
+__global__ void moe_sep_gate_up_grouped_hit_kernel(const uint8_t* __restrict__ gate_exps, size_t g_row_bytes, size_t g_exp_bytes,
+                                                   const uint8_t* __restrict__ up_exps, size_t u_row_bytes, size_t u_exp_bytes,
+                                                   const float* __restrict__ hidden,
+                                                   const MoeLayerPlan* __restrict__ plan,
+                                                   float* __restrict__ moe_mid,
+                                                   int K, int ff_dim, int k_used, bool share_input) {
+    const int u = blockIdx.y;
+    if (u >= plan->n_unique_hits) return;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= ff_dim) return;
+    const int slot_row = plan->u_hit_row[u];
+    const uint8_t* g_row = gate_exps + size_t(slot_row) * g_exp_bytes + size_t(row) * g_row_bytes;
+    const uint8_t* u_row = up_exps + size_t(slot_row) * u_exp_bytes + size_t(row) * u_row_bytes;
+    moe_grouped_gate_up_exec<Q, MAX_NT>(g_row, u_row, hidden, plan->u_hit_slots + u * kSmallBatch,
+                                        plan->u_hit_count[u], moe_mid, row, K, ff_dim, k_used, threadIdx.x, share_input);
+}
+
+template <Quant Q, int MAX_NT>
+__global__ void moe_fused_gate_up_grouped_hit_kernel(const uint8_t* __restrict__ gate_up_exps, size_t row_bytes, size_t exp_bytes,
+                                                     const float* __restrict__ hidden,
+                                                     const MoeLayerPlan* __restrict__ plan,
+                                                     float* __restrict__ moe_mid,
+                                                     int K, int ff_dim, int k_used, bool share_input) {
+    const int u = blockIdx.y;
+    if (u >= plan->n_unique_hits) return;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= ff_dim) return;
+    const uint8_t* base = gate_up_exps + size_t(plan->u_hit_row[u]) * exp_bytes;
+    moe_grouped_gate_up_exec<Q, MAX_NT>(base + size_t(row) * row_bytes, base + size_t(row + ff_dim) * row_bytes,
+                                        hidden, plan->u_hit_slots + u * kSmallBatch,
+                                        plan->u_hit_count[u], moe_mid, row, K, ff_dim, k_used, threadIdx.x, share_input);
+}
+
+template <Quant Q, int MAX_NT>
+__global__ void moe_down_parts_grouped_hit_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t exp_bytes,
+                                                  const float* __restrict__ moe_mid,
+                                                  const MoeLayerPlan* __restrict__ plan,
+                                                  float* __restrict__ down_parts,
+                                                  int ff_dim, int width) {
+    const int u = blockIdx.y;
+    if (u >= plan->n_unique_hits) return;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= width) return;
+    const uint8_t* w_row = down_exps + size_t(plan->u_hit_row[u]) * exp_bytes + size_t(row) * row_bytes;
+    moe_grouped_down_exec<Q, MAX_NT>(w_row, moe_mid, plan->u_hit_slots + u * kSmallBatch,
+                                     plan->u_hit_count[u], down_parts, row, ff_dim, width, threadIdx.x);
+}
+
+template <Quant Q, int MAX_NT>
+__global__ void moe_sep_gate_up_grouped_miss_kernel(const uint8_t* __restrict__ gate_exps, size_t g_row_bytes, size_t g_exp_bytes,
+                                                    const uint8_t* __restrict__ up_exps, size_t u_row_bytes, size_t u_exp_bytes,
+                                                    const float* __restrict__ hidden,
+                                                    const MoeLayerPlan* __restrict__ plan,
+                                                    float* __restrict__ moe_mid,
+                                                    int K, int ff_dim, int k_used, bool share_input) {
+    const int n_u = plan->n_unique_misses;
+    if (n_u == 0) return;
+    const int total = n_u * ff_dim;
+    const int stride = gridDim.x * blockDim.y;
+    for (int task = blockIdx.x * blockDim.y + threadIdx.y; task < total; task += stride) {
+        const int u = task / ff_dim;
+        const int row = task - u * ff_dim;
+        const int slot_row = plan->u_miss_row[u];
+        const uint8_t* g_row = gate_exps + size_t(slot_row) * g_exp_bytes + size_t(row) * g_row_bytes;
+        const uint8_t* u_row = up_exps + size_t(slot_row) * u_exp_bytes + size_t(row) * u_row_bytes;
+        moe_grouped_gate_up_exec<Q, MAX_NT>(g_row, u_row, hidden, plan->u_miss_slots + u * kSmallBatch,
+                                            plan->u_miss_count[u], moe_mid, row, K, ff_dim, k_used, threadIdx.x, share_input);
+    }
+}
+
+template <Quant Q, int MAX_NT>
+__global__ void moe_fused_gate_up_grouped_miss_kernel(const uint8_t* __restrict__ gate_up_exps, size_t row_bytes, size_t exp_bytes,
+                                                      const float* __restrict__ hidden,
+                                                      const MoeLayerPlan* __restrict__ plan,
+                                                      float* __restrict__ moe_mid,
+                                                      int K, int ff_dim, int k_used, bool share_input) {
+    const int n_u = plan->n_unique_misses;
+    if (n_u == 0) return;
+    const int total = n_u * ff_dim;
+    const int stride = gridDim.x * blockDim.y;
+    for (int task = blockIdx.x * blockDim.y + threadIdx.y; task < total; task += stride) {
+        const int u = task / ff_dim;
+        const int row = task - u * ff_dim;
+        const uint8_t* base = gate_up_exps + size_t(plan->u_miss_row[u]) * exp_bytes;
+        moe_grouped_gate_up_exec<Q, MAX_NT>(base + size_t(row) * row_bytes, base + size_t(row + ff_dim) * row_bytes,
+                                            hidden, plan->u_miss_slots + u * kSmallBatch,
+                                            plan->u_miss_count[u], moe_mid, row, K, ff_dim, k_used, threadIdx.x, share_input);
+    }
+}
+
+template <Quant Q, int MAX_NT>
+__global__ void moe_down_parts_grouped_miss_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t exp_bytes,
+                                                   const float* __restrict__ moe_mid,
+                                                   const MoeLayerPlan* __restrict__ plan,
+                                                   float* __restrict__ down_parts,
+                                                   int ff_dim, int width) {
+    const int n_u = plan->n_unique_misses;
+    if (n_u == 0) return;
+    const int total = n_u * width;
+    const int stride = gridDim.x * blockDim.y;
+    for (int task = blockIdx.x * blockDim.y + threadIdx.y; task < total; task += stride) {
+        const int u = task / width;
+        const int row = task - u * width;
+        const uint8_t* w_row = down_exps + size_t(plan->u_miss_row[u]) * exp_bytes + size_t(row) * row_bytes;
+        moe_grouped_down_exec<Q, MAX_NT>(w_row, moe_mid, plan->u_miss_slots + u * kSmallBatch,
+                                         plan->u_miss_count[u], down_parts, row, ff_dim, width, threadIdx.x);
+    }
+}
+
 template <Quant Q, bool WANT_HIT>
 __global__ void moe_sep_gate_up_swiglu_filtered_kernel(const uint8_t* __restrict__ gate_exps, size_t g_row_bytes, size_t g_exp_bytes,
                                                        const uint8_t* __restrict__ up_exps, size_t u_row_bytes, size_t u_exp_bytes,
@@ -8094,10 +8719,27 @@ struct GpuModel::Impl {
     // Capture lazily for each projection mode so stock graphs contain only stock kernels.
     cudaGraphExec_t decode_graph[2] = {};
     cudaGraphExec_t verify_graph[2][kSmallBatch + 1] = {};
+    cudaGraphExec_t doorbell_verify_graph[2][kSmallBatch + 1] = {};
+    cudaGraphExec_t mtp_graph_exec[3] = {};
     bool can_use_graph = false;
     bool can_use_verify_graph = false;
+    bool can_use_cached_verify_graph = false;
     bool share_gate_up_input = env_flag("TINTERO_QWEN4_DUAL_GATE");
+    bool grouped_moe = env_flag_default_on("TINTERO_QWEN4_GROUPED_MOE");
+    bool use_doorbell_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL");
+    bool use_verify_graph_opt = env_flag_default_on("TINTERO_QWEN4_VERIFY_GRAPH");
+    bool use_mtp_graph_opt = env_flag_default_on("TINTERO_QWEN4_MTP_GRAPH");
+    bool doorbell_active_pass = false;
     bool d_pos_dirty = true;
+    GpuBuf d_moe_plan;
+    GpuBuf d_round_seq;
+    GpuBuf d_round_all_experts;
+    int* h_round_all_experts = nullptr;
+    RankedLogit* h_ranked_pinned = nullptr;
+    int* h_draft_id_pinned = nullptr;
+    HostDoorbell* h_doorbell = nullptr;
+    HostDoorbell* d_doorbell = nullptr;
+    uint32_t doorbell_seq = 0;
 
     // Decode graphs over the expert cache (TINTERO_QWEN4_CACHE_GRAPH=0 turns them off). A graph step is a bet
     // that every routed expert is already in VRAM: it saves the state a step overwrites, runs
@@ -8117,6 +8759,7 @@ struct GpuModel::Impl {
     // graph body uses, and nothing can be allocated while a stream is capturing.
     uint64_t host_step_generation[kSmallBatch + 1] = {};
     uint64_t graph_generation = 0;
+    uint64_t doorbell_generation = 0;
     long graph_steps = 0, graph_fallbacks = 0, graph_captures = 0;
     GpuBuf d_graph_rows, d_graph_status, d_graph_state, d_graph_ple_prev;
     int* h_graph_status = nullptr;   // pinned: miss flag, then the routed expert ids of each layer
@@ -8947,12 +9590,60 @@ struct GpuModel::Impl {
                 }
             }
         }
+        if (cache.total_rows > 0 && static_cast<int>(layers.size()) <= kMaxDoorbellLayers && k_used <= kMaxTopExperts) {
+            d_moe_plan.alloc(sizeof(MoeLayerPlan));
+            d_round_seq.alloc(sizeof(uint32_t));
+            const size_t round_exp_bytes = layers.size() * kMaxMoePlanSlots * sizeof(int);
+            d_round_all_experts.alloc(round_exp_bytes);
+            if (cudaMallocHost(&h_round_all_experts, round_exp_bytes) != cudaSuccess) {
+                h_round_all_experts = nullptr;
+                cudaGetLastError();
+            }
+            if (cudaMallocHost(&h_ranked_pinned, size_t(kSmallBatch) * shortlist * sizeof(RankedLogit)) != cudaSuccess) {
+                h_ranked_pinned = nullptr;
+                cudaGetLastError();
+            }
+            if (cudaMallocHost(&h_draft_id_pinned, sizeof(int)) != cudaSuccess) {
+                h_draft_id_pinned = nullptr;
+                cudaGetLastError();
+            }
+            void* hp = nullptr;
+            if (h_round_all_experts && cudaHostAlloc(&hp, sizeof(HostDoorbell), cudaHostAllocMapped) == cudaSuccess) {
+                void* dp = nullptr;
+                if (cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+                    h_doorbell = static_cast<HostDoorbell*>(hp);
+                    d_doorbell = static_cast<HostDoorbell*>(dp);
+                    std::memset(h_doorbell, 0, sizeof(HostDoorbell));
+                } else {
+                    cudaFreeHost(hp);
+                    cudaGetLastError();
+                }
+            } else {
+                cudaGetLastError();
+            }
+        }
+        // A cooperative partial host tier needs the host-driven demotion and DMA fences.
+        can_use_cached_verify_graph = all_gpu && split_hit_overlap && !(cache.coop_tier && host_store.active && !host_store.all_in_ram) &&
+                                      (cache.total_rows > 0) && use_doorbell_opt && use_verify_graph_opt &&
+                                      (h_doorbell != nullptr) && (has_mtp || has_dflash) &&
+                                      !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH") &&
+                                      tensor_cores && attention_splitkv_fits() &&
+                                      (!has_any_ple || d_ple_table != nullptr);
+        if (can_use_cached_verify_graph) {
+            for (int i = 0; i < n_layers; ++i) {
+                if (!layers[i].is_recurrent && !attention_mma_fits(layers[i])) {
+                    can_use_cached_verify_graph = false;
+                    break;
+                }
+            }
+        }
 
         const int M_init = (elastic_enabled && cache.total_rows > 0) ? kSmallBatch : std::max(prefill_chunk, kSmallBatch);
         const int ch = streams * width;
 
         if (has_mtp || has_dflash) {
-            verify_snap_slots = has_dflash ? (kSmallBatch - 1) : mtp_steps;
+            const int min_mtp_snaps = env_flag_default_on("TINTERO_QWEN4_SUFFIX_SNAPS") ? 3 : mtp_steps;
+            verify_snap_slots = has_dflash ? (kSmallBatch - 1) : std::max(mtp_steps, min_mtp_snaps);
             if (has_any_ple) d_ple_prev_first.alloc(size_t(verify_snap_slots) * d_ple_prev.bytes);
             for (GpuLayer& L : layers) {
                 if (L.is_recurrent) {
@@ -9023,8 +9714,8 @@ struct GpuModel::Impl {
         d_step_part_m.alloc(size_t(attn_heads) * kAttnSplitKVMax * sizeof(float));
         d_step_part_l.alloc(size_t(attn_heads) * kAttnSplitKVMax * sizeof(float));
         d_step_part_o.alloc(size_t(attn_heads) * kAttnSplitKVMax * attn_head_dim * sizeof(float));
-        if (can_use_verify_graph) {
-            const int v_max = has_dflash ? kSmallBatch : (mtp_steps + 1);
+        if (can_use_verify_graph || can_use_cached_verify_graph) {
+            const int v_max = kSmallBatch;
             verify2_score_stride = max_qsa_pools + 2;
             const int v2_sel_stride = std::max(16, step_cap);
             const size_t v2_slots = size_t(v_max) * attn_heads * size_t(kAttnSplitKVMax);
@@ -9234,10 +9925,12 @@ struct GpuModel::Impl {
         d_shexp_u.alloc(size_t(M) * sh_ff_dim * sizeof(float));
         d_shexp_logit.alloc(size_t(M) * sizeof(float));
         d_shexp_out.alloc(size_t(M) * width * sizeof(float));
+        if (M != alloc_scratch_M) destroy_graphs();
         alloc_scratch_M = M;
     }
 
     void release_prefill_scratch() {
+        destroy_graphs();
         d_win_res.free();
         d_win_tokens.free();
         d_wy_W.free();
@@ -9275,6 +9968,7 @@ struct GpuModel::Impl {
 
     void shrink_activation_scratch(int M) {
         if (alloc_scratch_M <= M) return;
+        destroy_graphs();
         d_tokens.free();
         d_residual.free();
         d_norm.free();
@@ -9436,9 +10130,15 @@ struct GpuModel::Impl {
     void destroy_graphs() {
         for (int mode = 0; mode < 2; ++mode) {
             if (decode_graph[mode]) cudaGraphExecDestroy(std::exchange(decode_graph[mode], nullptr));
+            for (auto& exec : doorbell_verify_graph[mode]) {
+                if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+            }
             for (auto& exec : verify_graph[mode]) {
                 if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
             }
+        }
+        for (auto& exec : mtp_graph_exec) {
+            if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
         }
     }
 
@@ -9456,6 +10156,10 @@ struct GpuModel::Impl {
         if (h_route_w) cudaFreeHost(h_route_w);
         if (h_row_updates) cudaFreeHost(h_row_updates);
         if (h_graph_status) cudaFreeHost(h_graph_status);
+        if (h_round_all_experts) cudaFreeHost(h_round_all_experts);
+        if (h_ranked_pinned) cudaFreeHost(h_ranked_pinned);
+        if (h_draft_id_pinned) cudaFreeHost(h_draft_id_pinned);
+        if (h_doorbell) cudaFreeHost(h_doorbell);
         for (int i = 0; i < kFenceSlots; ++i) {
             if (dma_fences[i]) cudaEventDestroy(dma_fences[i]);
         }
@@ -10683,7 +11387,9 @@ struct GpuModel::Impl {
         }
 
         if (use_splitkv) {
-            const int n_splits = std::clamp(96 / (M * attn_kv_heads), 1, kAttnSplitKVMax);
+            const int n_splits = (M >= 2 && M <= kSmallBatch)
+                ? std::clamp(96 / (2 * attn_kv_heads), 1, kAttnSplitKVMax)
+                : std::clamp(96 / (M * attn_kv_heads), 1, kAttnSplitKVMax);
             const size_t slots = rows * size_t(n_splits);
             if (!graph_mode) {
                 partm_buf.alloc(slots * sizeof(float));
@@ -11026,11 +11732,15 @@ struct GpuModel::Impl {
         const int* slots_of = graph_rows ? d_graph_rows.as<int>() : L.slot_of();
         const bool expert_lora = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora;
         const bool cold_prune = use_cache && !graph_mode && cold_prune_for_layer(L.id, M);
+        const bool use_doorbell = doorbell_active_pass && use_cache && !expert_lora && !cold_prune &&
+                                  (M <= kSmallBatch) && (h_doorbell != nullptr) && (L.id < kMaxDoorbellLayers);
         // A cache-mode graph runs the hit pass alone, so its arithmetic is that of a step
         // without misses on the host-driven path.
-        const bool use_overlap = cached && !expert_lora && (M <= kSmallBatch) &&
+        const bool use_overlap = !use_doorbell && cached && !expert_lora && (M <= kSmallBatch) &&
                                  (graph_rows ? split_hit_overlap
                                              : (!graph_mode && (cold_prune || (split_hit_overlap && !batch_decode))));
+        const bool use_grouped_overlap = grouped_moe && !batch_decode && !graph_rows && !cold_prune && (M >= 2) && (M <= kSmallBatch) &&
+                                         (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts);
         auto project = [&](const TensorView& tv, const float* x, float* y) {
             // Keep the serial projection arithmetic for routing and the shared expert.
             if (batch_decode) {
@@ -11072,16 +11782,28 @@ struct GpuModel::Impl {
                 d_graph_status.as<int>() + 1 + size_t(L.id) * kGraphRouteStride, d_graph_status.as<int>(),
                 static_cast<int>(count), n_experts);
         }
-        if (use_overlap) {
-            const int snap_threads = static_cast<int>(((count + 31) / 32) * 32);
-            moe_snapshot_hits_kernel<<<1, snap_threads, 0, stream>>>(
-                d_exp_ids.as<int>(), L.slot_of(), d_hit_rows.as<int>(), static_cast<int>(count));
+        if (use_doorbell) {
+            moe_plan_hits_doorbell_kernel<<<1, 64, 0, stream>>>(
+                d_exp_ids.as<int>(), L.slot_of(), d_hit_rows.as<int>(),
+                d_round_all_experts.as<int>() + size_t(L.id) * kMaxMoePlanSlots,
+                d_moe_plan.as<MoeLayerPlan>(), &d_doorbell->layers[L.id],
+                d_round_seq.as<uint32_t>(), static_cast<int>(count));
+        } else if (use_overlap) {
+            if (use_grouped_overlap) {
+                moe_plan_hits_doorbell_kernel<<<1, 64, 0, stream>>>(
+                    d_exp_ids.as<int>(), L.slot_of(), d_hit_rows.as<int>(), nullptr,
+                    d_moe_plan.as<MoeLayerPlan>(), nullptr, nullptr, static_cast<int>(count));
+            } else {
+                const int snap_threads = static_cast<int>(((count + 31) / 32) * 32);
+                moe_snapshot_hits_kernel<<<1, snap_threads, 0, stream>>>(
+                    d_exp_ids.as<int>(), L.slot_of(), d_hit_rows.as<int>(), static_cast<int>(count));
+            }
         }
 
         // Start copying routed expert IDs (and weights if cold pruning) to host immediately on
         // copy_stream so the GPU runs the shared expert + VRAM-resident hits in parallel while
         // the CPU schedules miss uploads.
-        if (use_cache) {
+        if (use_cache && !use_doorbell) {
             if (count > route_ids_capacity) {
                 if (h_route_ids) cudaFreeHost(h_route_ids);
                 check_cuda(cudaMallocHost(&h_route_ids, count * sizeof(int)), "allocate routed expert ids");
@@ -11149,36 +11871,149 @@ struct GpuModel::Impl {
             project(L.down_shexp, d_shexp_g.as<float>(), d_shexp_out.as<float>());
         }
 
+        auto launch_grouped_hit = [&](int slots) {
+            auto run_for = [&](auto max_nt_tag) {
+                constexpr int MAX_NT = decltype(max_nt_tag)::value;
+                if (L.moe_fused) {
+                    dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
+                        moe_fused_gate_up_grouped_hit_kernel<decltype(tag)::value, MAX_NT>
+                            <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(),
+                                width, ff_dim, k_used, share_gate_up_input);
+                    });
+                } else {
+                    dispatch_quant(L.gate_exps.type, [&](auto tag) {
+                        moe_sep_gate_up_grouped_hit_kernel<decltype(tag)::value, MAX_NT>
+                            <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
+                                L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(),
+                                width, ff_dim, k_used, share_gate_up_input);
+                    });
+                }
+                dispatch_quant(L.down_exps.type, [&](auto tag) {
+                    moe_down_parts_grouped_hit_kernel<decltype(tag)::value, MAX_NT>
+                        <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                            d_moe_mid.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_down_parts.as<float>(),
+                            ff_dim, width);
+                });
+            };
+            if (M <= 2) run_for(std::integral_constant<int, 2>{});
+            else run_for(std::integral_constant<int, 4>{});
+        };
+
+        auto launch_grouped_miss = [&]() {
+            auto run_for = [&](auto max_nt_tag) {
+                constexpr int MAX_NT = decltype(max_nt_tag)::value;
+                if (L.moe_fused) {
+                    dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
+                        moe_fused_gate_up_grouped_miss_kernel<decltype(tag)::value, MAX_NT>
+                            <<<kMissGridBlocks, dim3(32, 4), 0, stream>>>(
+                                L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(),
+                                width, ff_dim, k_used, share_gate_up_input);
+                    });
+                } else {
+                    dispatch_quant(L.gate_exps.type, [&](auto tag) {
+                        moe_sep_gate_up_grouped_miss_kernel<decltype(tag)::value, MAX_NT>
+                            <<<kMissGridBlocks, dim3(32, 4), 0, stream>>>(
+                                L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
+                                L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(),
+                                width, ff_dim, k_used, share_gate_up_input);
+                    });
+                }
+                dispatch_quant(L.down_exps.type, [&](auto tag) {
+                    moe_down_parts_grouped_miss_kernel<decltype(tag)::value, MAX_NT>
+                        <<<kMissGridBlocks, dim3(32, 4), 0, stream>>>(
+                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                            d_moe_mid.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_down_parts.as<float>(),
+                            ff_dim, width);
+                });
+            };
+            if (M <= 2) run_for(std::integral_constant<int, 2>{});
+            else run_for(std::integral_constant<int, 4>{});
+        };
+
+        if (use_doorbell) {
+            const int slots = k_used * M;
+            if (use_grouped_overlap) {
+                launch_grouped_hit(slots);
+            } else {
+                if (L.moe_fused) {
+                    dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
+                        moe_fused_gate_up_swiglu_filtered_kernel<decltype(tag)::value, true>
+                            <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
+                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
+                    });
+                } else {
+                    dispatch_quant(L.gate_exps.type, [&](auto tag) {
+                        moe_sep_gate_up_swiglu_filtered_kernel<decltype(tag)::value, true>
+                            <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
+                                L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
+                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
+                    });
+                }
+                dispatch_quant(L.down_exps.type, [&](auto tag) {
+                    moe_down_parts_filtered_kernel<decltype(tag)::value, true>
+                        <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                            d_moe_mid.as<float>(), d_exp_ids.as<int>(), nullptr,
+                            d_hit_rows.as<int>(), L.slot_of(), d_moe_down_parts.as<float>(), ff_dim, width);
+                });
+            }
+            moe_wait_miss_doorbell_kernel<<<1, 32, 0, stream>>>(
+                d_exp_ids.as<int>(), d_hit_rows.as<int>(), d_row_of.as<int>(), L.slot_of(),
+                d_moe_plan.as<MoeLayerPlan>(), &d_doorbell->layers[L.id],
+                d_round_seq.as<uint32_t>(), static_cast<int>(count));
+            launch_grouped_miss();
+            moe_reduce_parts_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
+                d_moe_down_parts.as<float>(), d_exp_w.as<float>(),
+                d_shexp_out.as<float>(), d_shexp_logit.as<float>(),
+                d_block_out.as<float>(), width, k_used, M);
+            return;
+        }
+
         if (use_overlap) {
             // Queue VRAM-resident hit experts on `stream` immediately so both gate+up and down
             // overlap with PCIe miss uploads on `copy_stream`. Hits are never pruned, so passing
             // exp_w=nullptr avoids any concurrent read while copy_stream updates d_exp_w.
             const int slots = k_used * M;
-            if (L.moe_fused) {
-                dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
-                    moe_fused_gate_up_swiglu_filtered_kernel<decltype(tag)::value, true>
-                        <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
-                            L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
-                            d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
-                            d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
-                });
+            if (use_grouped_overlap) {
+                launch_grouped_hit(slots);
             } else {
-                dispatch_quant(L.gate_exps.type, [&](auto tag) {
-                    moe_sep_gate_up_swiglu_filtered_kernel<decltype(tag)::value, true>
-                        <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
-                            L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
-                            L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
-                            d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
-                            d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
+                if (L.moe_fused) {
+                    dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
+                        moe_fused_gate_up_swiglu_filtered_kernel<decltype(tag)::value, true>
+                            <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
+                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
+                    });
+                } else {
+                    dispatch_quant(L.gate_exps.type, [&](auto tag) {
+                        moe_sep_gate_up_swiglu_filtered_kernel<decltype(tag)::value, true>
+                            <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
+                                L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
+                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
+                    });
+                }
+                dispatch_quant(L.down_exps.type, [&](auto tag) {
+                    moe_down_parts_filtered_kernel<decltype(tag)::value, true>
+                        <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                            d_moe_mid.as<float>(), d_exp_ids.as<int>(), nullptr,
+                            d_hit_rows.as<int>(), L.slot_of(), d_moe_down_parts.as<float>(), ff_dim, width);
                 });
             }
-            dispatch_quant(L.down_exps.type, [&](auto tag) {
-                moe_down_parts_filtered_kernel<decltype(tag)::value, true>
-                    <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
-                        L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                        d_moe_mid.as<float>(), d_exp_ids.as<int>(), nullptr,
-                        d_hit_rows.as<int>(), L.slot_of(), d_moe_down_parts.as<float>(), ff_dim, width);
-            });
 
             int used_bypass_bank = -1;
             BypassClears bypass_clears;
@@ -11411,6 +12246,8 @@ struct GpuModel::Impl {
         std::vector<int> offload_to_layer; // dense index [0..n_offloaded) -> layer id
         std::vector<int> row_of;           // layer * n_experts + expert -> row in its pool, or -1
         std::vector<uint8_t> seen_freq;    // decayed decode sighting counter for VRAM admission filter
+        std::vector<uint32_t> prefill_freq; // cumulative prefill routing count for scan-resistant LFU eviction
+        bool prefill_lfu = env_flag_default_on("TINTERO_QWEN4_PREFILL_LFU");
         uint32_t call = 0;
         int total_rows = 0;
         size_t max_row_bytes = 0;
@@ -11718,6 +12555,7 @@ struct GpuModel::Impl {
         cache.offload_to_layer.clear();
         cache.row_of.assign(layers.size() * n_experts, -1);
         cache.seen_freq.assign(layers.size() * n_experts, 0);
+        cache.prefill_freq.assign(layers.size() * n_experts, 0);
 
         std::map<size_t, std::vector<int>> by_sb;
         size_t max_sb = 0;
@@ -12007,6 +12845,40 @@ struct GpuModel::Impl {
             }
         }
         if (is_prefill) {
+            if (cache.prefill_lfu) {
+                if (P.free_rows > 0) {
+                    for (int step = 0; step < nrows; ++step) {
+                        const int r = P.prefill_hand;
+                        P.prefill_hand = base + ((r - base + 1) % nrows);
+                        if (P.owner[r] < 0) return r;
+                    }
+                }
+                int best = -1;
+                uint64_t best_rank = std::numeric_limits<uint64_t>::max();
+                const int start = P.prefill_hand - base;
+                for (int step = 0; step < nrows; ++step) {
+                    const int r = base + ((start + step) % nrows);
+                    if (P.owner[r] < 0) {
+                        P.prefill_hand = base + ((r - base + 1) % nrows);
+                        return r;
+                    }
+                    if (P.stamp[r] == cur_call) continue;
+                    const int owner = P.owner[r];
+                    const uint64_t has_decode = (P.score[r] > 0) ? 1ULL : 0ULL;
+                    const uint64_t same_layer = ((owner / n_experts) == cur_layer) ? 1ULL : 0ULL;
+                    const uint64_t rank = (has_decode << 41) | (same_layer << 40) |
+                                          (uint64_t(P.score[r]) << 24) | uint64_t(cache.prefill_freq[owner] & 0xFFFFFFu);
+                    if (rank < best_rank) {
+                        best_rank = rank;
+                        best = r;
+                        if (rank == 0) break;
+                    }
+                }
+                if (best >= 0) {
+                    P.prefill_hand = base + ((best - base + 1) % nrows);
+                    return best;
+                }
+            }
             // Pass 1: prefer empty or cold/prefill slots (score == 0) from OTHER layers so both
             // decode-hot experts AND already-loaded experts of the current layer-major window survive!
             for (int step = 0; step < nrows; ++step) {
@@ -12037,6 +12909,29 @@ struct GpuModel::Impl {
             }
             if (best >= 0) return best;
         } else {
+            if (cache.prefill_lfu && P.free_rows == 0) {
+                int best = -1;
+                uint32_t best_freq = std::numeric_limits<uint32_t>::max();
+                const int start = P.hand - base;
+                for (int step = 0; step < nrows; ++step) {
+                    const int r = base + ((start + step) % nrows);
+                    if (P.owner[r] < 0) {
+                        P.hand = base + ((r - base + 1) % nrows);
+                        return r;
+                    }
+                    if (P.stamp[r] == cur_call || P.score[r] > 0) continue;
+                    const uint32_t f = cache.prefill_freq[P.owner[r]];
+                    if (f < best_freq) {
+                        best_freq = f;
+                        best = r;
+                        if (f == 0) break;
+                    }
+                }
+                if (best >= 0) {
+                    P.hand = base + ((best - base + 1) % nrows);
+                    return best;
+                }
+            }
             // Decode ClassLRU clock: scan up to 8 threshold buckets, preferring empty and lowest decayed score.
             if (P.free_rows > 0) {
                 for (int step = 0; step < nrows; ++step) {
@@ -12093,6 +12988,7 @@ struct GpuModel::Impl {
         for (size_t i = 0; i < count; ++i) {
             const int expert = route_ids[i];
             const int key = L.id * n_experts + expert;
+            if (!is_decode && cache.prefill_lfu && cache.prefill_freq[key] < 0xFFFFFFu) ++cache.prefill_freq[key];
             const int row = cache.row_of[key];
             if (row >= 0) {
                 if (P.stamp[row] != cache.call) {
@@ -12432,6 +13328,196 @@ struct GpuModel::Impl {
         }
     }
 
+    void account_doorbell_hits_layer(int layer_id, int count) {
+        GpuLayer& L = layers[layer_id];
+        if (L.slot_of()) stamp_routed_hits(L, count / k_used, h_round_all_experts + size_t(layer_id) * kMaxMoePlanSlots);
+    }
+
+    void service_doorbell_misses_layer(int layer_id, uint32_t round_seq) {
+        GpuLayer& L = layers[layer_id];
+        DoorbellLayerSlot& slot = h_doorbell->layers[layer_id];
+        if (L.slot_of() == nullptr) {
+            slot.n_updates = 0;
+            std::atomic_ref(slot.host_done).store(round_seq, std::memory_order_release);
+            return;
+        }
+        const int pi = cache.layer_pool[L.id];
+        VramPool& P = cache.pools[pi];
+        cache.missed.clear();
+        cache.row_updates.clear();
+        stamp_routed_hits(L, slot.all_count / k_used, slot.all_experts);
+
+        try {
+            // Pass 2: allocate victim rows for each unique missed expert.
+            const int nm = slot.n_misses;
+            for (int j = 0; j < nm; ++j) {
+                const int expert = slot.miss_experts[j];
+                const int key = L.id * n_experts + expert;
+                if (cache.row_of[key] >= 0) continue;
+                if (cache.seen_freq[key] < 255) ++cache.seen_freq[key];
+                ++cache.misses;
+                ++cache.decode_misses;
+                const int row = pick_vram_victim(P, /*is_prefill=*/false, L.id);
+                const int old_owner = P.owner[row];
+                if (old_owner >= 0) {
+                    cache.row_of[old_owner] = -1;
+                    cache.row_updates.push_back(make_int2(old_owner, -1));
+                    set_occupied_score(P, row, 64);
+                } else {
+                    --P.free_rows;
+                    ++P.score_buckets[score_bucket(64)];
+                }
+                P.owner[row] = key;
+                cache.row_of[key] = row;
+                P.score[row] = 64;
+                P.stamp[row] = cache.call;
+                cache.row_updates.push_back(make_int2(key, row));
+                cache.missed.push_back({expert, row});
+            }
+
+            if (!cache.missed.empty()) {
+                if (host_store.active) {
+                    const int ol = cache.offload_layer[L.id];
+                    static constexpr size_t kHostBank = 32;
+                    const size_t batch = host_store.all_in_ram ? size_t(ExpertCache::kStagingRows) : kHostBank;
+                    auto& items = cache.batch_items;
+                    items.reserve(batch);
+                    for (size_t first = 0; first < cache.missed.size(); first += batch) {
+                        const size_t n = std::min(batch, cache.missed.size() - first);
+                        items.resize(n);
+                        for (size_t i = 0; i < n; ++i) items[i] = {ol, cache.missed[first + i].expert};
+                        const int bank = cache.stage_buf_idx;
+                        if (!host_store.all_in_ram && cache.stage_ev[bank]) {
+                            check_cuda(cudaEventSynchronize(cache.stage_ev[bank]), "sync host stage bank");
+                        }
+                        const uint64_t seq = ++dma_fence_seq;
+                        const uint64_t disk_b0 = host_store.disk_bytes, disk_n0 = host_store.disk_hits;
+                        const bool used_stage = host_store.fetch_batch(
+                            items.data(), static_cast<int>(n), seq,
+                            [&](int idx, const uint8_t* host_ptr, size_t nbytes) {
+                                uint8_t* dst = P.pool.as<uint8_t>() + size_t(cache.missed[first + idx].row) * P.row_bytes;
+                                check_cuda(cudaMemcpyAsync(dst, host_ptr, nbytes, cudaMemcpyHostToDevice, copy_stream),
+                                           "upload doorbell expert from host store");
+                                cache.upload_bytes[1] += nbytes;
+                            },
+                            /*allow_evict=*/true,
+                            /*stage_offset=*/bank * static_cast<int>(kHostBank),
+                            /*init_freq=*/uint8_t(4));
+                        cache.disk_bytes[1] += host_store.disk_bytes - disk_b0;
+                        cache.disk_reads[1] += long(host_store.disk_hits - disk_n0);
+                        check_cuda(cudaEventRecord(dma_fences[seq % kFenceSlots], copy_stream), "record dma fence");
+                        if (used_stage) {
+                            check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record host stage bank");
+                            cache.stage_buf_idx ^= 1;
+                        }
+                    }
+                } else {
+                    const std::vector<TensorView*> tensors = expert_tensors(L);
+                    const size_t batch = ExpertCache::kStagingRows;
+                    size_t exact_bytes = 0;
+                    for (size_t b : L.expert_host_bytes) exact_bytes += b;
+                    for (size_t first = 0; first < cache.missed.size(); first += batch) {
+                        const int buf_id = cache.stage_buf_idx;
+                        cache.stage_buf_idx ^= 1;
+                        check_cuda(cudaEventSynchronize(cache.stage_ev[buf_id]), "sync doorbell stage");
+                        const size_t n = std::min(batch, cache.missed.size() - first);
+                        constexpr size_t kPiece = size_t(256) << 10;
+                        const size_t pieces = (exact_bytes + kPiece - 1) / kPiece;
+                        uint8_t* stage_base = static_cast<uint8_t*>(cache.staging[buf_id]);
+                        cache.copiers.run(n * pieces, [&](size_t job) {
+                            const size_t i = job / pieces;
+                            const size_t begin = (job % pieces) * kPiece, end = std::min(begin + kPiece, exact_bytes);
+                            uint8_t* staging = stage_base + i * P.row_bytes;
+                            size_t offset = 0;
+                            for (size_t t = 0; t < tensors.size(); ++t) {
+                                const size_t bytes = L.expert_host_bytes[t];
+                                const size_t from = std::max(begin, offset), to = std::min(end, offset + bytes);
+                                if (from < to) {
+                                    const uint8_t* source = tensors[t]->host + size_t(cache.missed[first + i].expert) * bytes;
+                                    std::memcpy(staging + from, source + (from - offset), to - from);
+                                }
+                                offset += bytes;
+                            }
+                        });
+                        for (size_t i = 0; i < n; ++i) {
+                            check_cuda(cudaMemcpyAsync(P.pool.as<uint8_t>() + size_t(cache.missed[first + i].row) * P.row_bytes,
+                                                       stage_base + i * P.row_bytes, exact_bytes,
+                                                       cudaMemcpyHostToDevice, copy_stream), "upload doorbell expert");
+                        }
+                        cache.upload_bytes[1] += n * exact_bytes;
+                        check_cuda(cudaEventRecord(cache.stage_ev[buf_id], copy_stream), "record doorbell stage_ev");
+                    }
+                }
+                check_cuda(cudaStreamSynchronize(copy_stream), "sync doorbell miss upload");
+            }
+            const int nu = static_cast<int>(cache.row_updates.size());
+            slot.n_updates = nu;
+            for (int i = 0; i < nu; ++i) slot.updates[i] = cache.row_updates[i];
+            std::atomic_ref(slot.host_done).store(round_seq, std::memory_order_release);
+        } catch (...) {
+            // Subsequent layers in the already queued graph must also be able to leave their wait.
+            for (auto& layer : h_doorbell->layers)
+                std::atomic_ref(layer.host_done).store(kDoorbellError, std::memory_order_release);
+            cudaStreamSynchronize(copy_stream);
+            cudaStreamSynchronize(stream);
+            for (const auto& m : cache.missed) {
+                if (m.row >= P.bypass_rows) {
+                    if (P.owner[m.row] >= 0) {
+                        cache.row_of[P.owner[m.row]] = -1;
+                        --P.score_buckets[score_bucket(P.score[m.row])];
+                        ++P.free_rows;
+                    }
+                    P.owner[m.row] = -1;
+                    P.score[m.row] = 0;
+                    P.stamp[m.row] = 0;
+                }
+            }
+            sync_d_row_of_full();
+            std::memset(h_doorbell, 0, sizeof(HostDoorbell));
+            throw;
+        }
+    }
+
+    void run_doorbell_loop_range(uint32_t round_seq, int count_slots, int start_layer, int end_layer) {
+        bool serviced[kMaxDoorbellLayers] = {};
+        unsigned polls = 0;
+        int scan_from = start_layer;
+        while (true) {
+            bool handled = false;
+            for (int l = scan_from; l < end_layer; ++l) {
+                if (std::atomic_ref(h_doorbell->layers[l].gpu_seq).load(std::memory_order_acquire) == round_seq) {
+                    service_doorbell_misses_layer(l, round_seq);
+                    serviced[l] = true;
+                    scan_from = l + 1;
+                    handled = true;
+                    break;
+                }
+            }
+            if (handled) continue;
+            if (std::atomic_ref(h_doorbell->finish_seq).load(std::memory_order_acquire) == round_seq) {
+                for (int l = start_layer; l < end_layer; ++l) {
+                    if (!serviced[l]) account_doorbell_hits_layer(l, count_slots);
+                }
+                break;
+            }
+            // Surface asynchronous launch failures even if no device flag can be written.
+            if ((++polls & 0x3fffu) == 0) {
+                const auto status = cudaStreamQuery(stream);
+                if (status != cudaErrorNotReady) check_cuda(status, "wait for routed experts");
+            }
+#if defined(__x86_64__) && !defined(_MSC_VER)
+            asm volatile("pause" ::: "memory");
+#else
+            std::this_thread::yield();
+#endif
+        }
+        moe_done_recorded = false;
+    }
+
+    void run_doorbell_loop(uint32_t round_seq, int count_slots) {
+        run_doorbell_loop_range(round_seq, count_slots, 0, n_layers);
+    }
+
     // FP16 tensor-core path for a prefill chunk. Returns false when the layer needs the FP32 kernels.
     bool run_moe_mma(GpuLayer& L, int M, const int* slots_of) {
         const TensorView& gate = L.moe_fused ? L.gate_up_exps : L.gate_exps;
@@ -12628,6 +13714,10 @@ struct GpuModel::Impl {
     void launch_verify_body_gpu(int M) {
         const int ch = streams * width;
         begin_cache_graph_body();
+        combine_pending = false;
+        hidden_f16_valid = false;
+        hidden_bf16_valid = false;
+        hidden_q8_valid = false;
         dispatch_quant(token_embd.type, [&](auto tag) {
             embed_broadcast_kernel<decltype(tag)::value><<<M, 256, 0, stream>>>(
                 token_embd.data, token_embd.row_bytes, d_tokens.as<int>(), d_residual.as<float>(), width, streams, M);
@@ -12636,7 +13726,7 @@ struct GpuModel::Impl {
             GpuLayer& L = layers[i];
             if (L.has_ple) {
                 flush_combine(M);
-                if (ple_on_host) apply_ple(L, M);
+                if (ple_on_host && !doorbell_active_pass) apply_ple(L, M);
                 else run_ple(L, M);
             }
             run_mixer_read(L.attn_mixer, M);
@@ -12825,12 +13915,16 @@ struct GpuModel::Impl {
     }
 
     template <class Body>
-    void launch_graph(cudaGraphExec_t& exec, Body body) {
+    void launch_graph(cudaGraphExec_t& exec, Body body, bool doorbell = false) {
+        if (doorbell && doorbell_generation != GpuBuf::generation) {
+            destroy_graphs();
+            doorbell_generation = GpuBuf::generation;
+        }
         while (!exec) {
             const uint64_t generation = GpuBuf::generation;
             cudaGraph_t graph = nullptr;
             check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin Qwen4 graph capture");
-            capturing_cache_graph = cache_graph;
+            capturing_cache_graph = cache_graph && !doorbell;
             body();
             capturing_cache_graph = false;
             check_cuda(cudaStreamEndCapture(stream, &graph), "end Qwen4 graph capture");
@@ -12839,9 +13933,10 @@ struct GpuModel::Impl {
             check_cuda(result, "instantiate Qwen4 graph");
             ++graph_captures;
             // A body that grew a scratch buffer moved it under every graph captured so far.
-            if (cache_graph && generation != GpuBuf::generation) {
+            if ((cache_graph || doorbell) && generation != GpuBuf::generation) {
                 destroy_graphs();
                 graph_generation = GpuBuf::generation;
+                doorbell_generation = GpuBuf::generation;
             }
         }
         check_cuda(cudaGraphLaunch(exec, stream), "launch Qwen4 graph");
@@ -12993,6 +14088,9 @@ struct GpuModel::Impl {
             tick(kDraft, M);
         }
         if (M <= kSmallBatch) host_step_generation[M] = GpuBuf::generation + 1;
+        if (M > kSmallBatch && host_store.active) {
+            host_store.maybe_start_bg_warm();
+        }
         return out_logits;
     }
 
@@ -13179,6 +14277,82 @@ struct GpuModel::Impl {
     // When save_chain_h is true, saves the last token's MTP residual into d_mtp_chain_h for chained drafting.
     int run_mtp(const int* tokens, int M, int start_pos, bool want_draft, bool save_chain_h = false) {
         const int ch = streams * width;
+        const bool can_mtp_graph = want_draft && !save_chain_h && (M == 1 || M == 2) &&
+                                   use_mtp_graph_opt && can_use_cached_verify_graph &&
+                                   (h_draft_id_pinned != nullptr) &&
+                                   active_draft_proxy && active_draft_proxy->ready() && mtp_output.on_gpu &&
+                                   (layers[n_layers].id < kMaxDoorbellLayers) &&
+                                   image_prompt.images.empty() && !ablate && !active_lora_generation && sequences.size() <= 1 &&
+                                   (expert_lora_rank == 0) &&
+                                   (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
+        if (can_mtp_graph) {
+            ++doorbell_seq;
+            if (doorbell_seq == 0 || doorbell_seq == kDoorbellError) doorbell_seq = 1;
+            const uint32_t round_seq = doorbell_seq;
+            if (width % 32 == 0) {
+                d_hidden_q8.alloc(size_t(kSmallBatch) * width * sizeof(int8_t));
+                d_hidden_ds.alloc(size_t(kSmallBatch) * (width >> 5) * sizeof(__half2));
+            }
+            const int eh_k = mtp_eh_proj.width;
+            if (eh_k % 32 == 0) {
+                d_small_q8.alloc(size_t(kSmallBatch) * eh_k * sizeof(int8_t));
+                d_small_ds.alloc(size_t(kSmallBatch) * (eh_k >> 5) * sizeof(__half2));
+            }
+            check_cuda(cudaMemcpyAsync(d_pos.ptr, &start_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload MTP graph pos");
+            check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(M) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload MTP graph tokens");
+            check_cuda(cudaMemcpyAsync(d_round_seq.ptr, &round_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "upload MTP round_seq");
+            d_pos_dirty = true;
+            launch_graph(mtp_graph_exec[M], [&] {
+                dispatch_quant(mtp_token_embd.type, [&](auto tag) {
+                    embed_broadcast_kernel<decltype(tag)::value><<<M, 256, 0, stream>>>(
+                        mtp_token_embd.data, mtp_token_embd.row_bytes, d_tokens.as<int>(), d_residual.as<float>(), width, streams, M);
+                });
+                mtp_input_kernel<<<dim3(streams, M), 256, 0, stream>>>(
+                    d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
+                if (M * streams <= kSmallBatch || M > kSmallBatch) {
+                    launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>(), d_residual.as<float>(), M * streams,
+                                  d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds);
+                } else {
+                    for (int m = 0; m < M; ++m) {
+                        launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>() + size_t(m) * 2 * ch,
+                                      d_residual.as<float>() + size_t(m) * ch, streams,
+                                      d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds);
+                    }
+                }
+                GpuLayer& L = layers[n_layers];
+                const bool was_verifying = verifying;
+                verifying = false;
+                run_mixer_read(L.attn_mixer, M);
+                run_attention(L, M, 0, true);
+                run_combine(L.id, M);
+                run_mixer_read(L.ffn_mixer, M);
+                doorbell_active_pass = true;
+                run_moe(L, M, true);
+                doorbell_active_pass = false;
+                run_combine(L.id, M);
+                flush_combine(M);
+                verifying = was_verifying;
+                if (M > 1) {
+                    check_cuda(cudaMemcpyAsync(d_residual.ptr, d_residual.as<float>() + size_t(M - 1) * ch,
+                                               size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "select last MTP residual");
+                }
+                run_mixer_read(mtp_head, 1);
+                active_draft_proxy->shortlist_candidates(d_hidden.as<float>(), stream);
+                dispatch_quant(mtp_output.type, [&](auto tag) {
+                    head_exact_candidates_kernel<decltype(tag)::value><<<(active_draft_proxy->k_cand + 3) / 4, dim3(32, 4), 0, stream>>>(
+                        mtp_output.data, mtp_output.row_bytes, d_hidden.as<float>(), active_draft_proxy->d_cand_ids,
+                        active_draft_proxy->d_aux, active_draft_proxy->k_cand, mtp_output.width, active_draft_proxy->d_cand_scores);
+                });
+                active_draft_proxy->argmax_candidates(d_draft_id.as<int>(), stream);
+                check_cuda(cudaMemcpyAsync(h_draft_id_pinned, d_draft_id.ptr, sizeof(int), cudaMemcpyDeviceToHost, stream), "copy MTP graph draft id");
+                check_cuda(cudaMemcpyAsync(h_round_all_experts + size_t(n_layers) * kMaxMoePlanSlots,
+                                           d_round_all_experts.as<int>() + size_t(n_layers) * kMaxMoePlanSlots,
+                                           size_t(M * k_used) * sizeof(int), cudaMemcpyDeviceToHost, stream), "copy MTP routed experts");
+                doorbell_finish_kernel<<<1, 1, 0, stream>>>(d_doorbell, d_round_seq.as<uint32_t>());
+            }, true);
+            run_doorbell_loop_range(round_seq, M * k_used, n_layers, n_layers + 1);
+            return *h_draft_id_pinned;
+        }
         check_cuda(cudaMemcpyAsync(d_pos.ptr, &start_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload MTP position");
         check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(M) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload MTP tokens");
         d_pos_dirty = true;
@@ -13304,7 +14478,11 @@ struct GpuModel::Impl {
         verify_count = count;
         verify_tokens.assign(tokens, tokens + count);
         const bool has_snaps = (count - 1 <= verify_snap_slots);
-        if (count >= 2 && can_use_verify_graph && has_snaps && image_prompt.images.empty() && graph_step_ready(count)) {
+        const bool can_doorbell_verify = (count >= 2) && can_use_cached_verify_graph && has_snaps &&
+                                         image_prompt.images.empty() && !ablate && !active_lora_generation && sequences.size() <= 1 &&
+                                   (expert_lora_rank == 0) &&
+                                         (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
+        if (!can_doorbell_verify && count >= 2 && can_use_verify_graph && has_snaps && image_prompt.images.empty() && graph_step_ready(count)) {
             check_cuda(cudaMemcpyAsync(d_pos.ptr, &pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify pos");
             check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(count) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify tokens");
             prepare_graph_step(count);
@@ -13317,6 +14495,58 @@ struct GpuModel::Impl {
                 verifying = false;
                 return logits;
             }
+        }
+        if (can_doorbell_verify) {
+            ++doorbell_seq;
+            if (doorbell_seq == 0 || doorbell_seq == kDoorbellError) doorbell_seq = 1;
+            const uint32_t round_seq = doorbell_seq;
+            const bool inline_top20 = (compact != nullptr) && (h_ranked_pinned != nullptr);
+            const size_t round_exp_bytes = size_t(n_layers) * kMaxMoePlanSlots * sizeof(int);
+            if (width % 32 == 0) {
+                d_hidden_q8.alloc(size_t(kSmallBatch) * width * sizeof(int8_t));
+                d_hidden_ds.alloc(size_t(kSmallBatch) * (width >> 5) * sizeof(__half2));
+            }
+            if (inline_top20) {
+                const size_t scratch = top20_scratch_bytes(kSmallBatch, vocab);
+                top_keys[0].alloc(scratch);
+                top_keys[1].alloc(scratch);
+                ranked.alloc(size_t(kSmallBatch) * shortlist * sizeof(RankedLogit));
+            }
+            check_cuda(cudaMemcpyAsync(d_pos.ptr, &pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify pos");
+            check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(count) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify tokens");
+            check_cuda(cudaMemcpyAsync(d_round_seq.ptr, &round_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "upload round_seq");
+            auto emit_doorbell_body = [&]() {
+                doorbell_active_pass = true;
+                launch_verify_body_gpu(count);
+                doorbell_active_pass = false;
+                if (inline_top20) {
+                    select_top20(d_logits.as<float>(), count, vocab, top_keys[0].as<uint64_t>(),
+                                 top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
+                    check_cuda(cudaMemcpyAsync(h_ranked_pinned, ranked.ptr, size_t(count) * shortlist * sizeof(RankedLogit),
+                                               cudaMemcpyDeviceToHost, stream), "copy graph top20");
+                }
+                check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
+                                           cudaMemcpyDeviceToHost, stream), "copy round routed experts");
+                doorbell_finish_kernel<<<1, 1, 0, stream>>>(d_doorbell, d_round_seq.as<uint32_t>());
+            };
+            launch_graph(doorbell_verify_graph[inline_top20][count], emit_doorbell_body, true);
+            run_doorbell_loop(round_seq, count * k_used);
+            pos += count;
+            d_pos_dirty = true;
+            verifying = false;
+            if (inline_top20) {
+                compact->assign(count, {});
+                for (int row = 0; row < count; ++row) {
+                    if (h_ranked_pinned[size_t(row) * shortlist].id < 0) continue;
+                    for (int j = 0; j < std::min(vocab, shortlist); ++j) {
+                        const auto entry = h_ranked_pinned[size_t(row) * shortlist + j];
+                        if (entry.id < 0) break;
+                        (*compact)[row].emplace_back(entry.score, entry.id);
+                    }
+                }
+                return {};
+            }
+            return read_logits(count, compact);
         }
         if (count > 1 && !has_snaps) {
             d_verify_pre.alloc(prefix_state_bytes());
@@ -13619,6 +14849,7 @@ struct GpuModel::Impl {
                 tick(kDraft, W);
             }
         }
+        if (host_store.active) host_store.maybe_start_bg_warm();
         if (ckpt) ckpt->position = win_start + checkpoint_at;
         return out_logits;
     }
