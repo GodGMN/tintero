@@ -7485,7 +7485,7 @@ struct GpuModel::Impl {
     bool can_use_verify_graph = false;
     bool d_pos_dirty = true;
 
-    // Opt-in decode graphs over the expert cache (TINTERO_QWEN4_CACHE_GRAPH=1). A graph step is a bet
+    // Decode graphs over the expert cache (TINTERO_QWEN4_CACHE_GRAPH=0 turns them off). A graph step is a bet
     // that every routed expert is already in VRAM: it saves the state a step overwrites, runs
     // without the host and reports misses in d_graph_status[0]. On a miss the host restores the
     // state and repeats the step on the path that uploads experts. The bet is only placed
@@ -8311,7 +8311,7 @@ struct GpuModel::Impl {
             for (GpuLayer& L : layers) {
                 for (const TensorView* view : expert_tensors(L)) experts_gpu = experts_gpu && view->on_gpu;
             }
-            cache_graph = experts_gpu && k_used <= 32 && env_flag("TINTERO_QWEN4_CACHE_GRAPH");
+            cache_graph = experts_gpu && k_used <= 32 && env_flag_default_on("TINTERO_QWEN4_CACHE_GRAPH");
             experts_gpu = cache_graph;
         }
         can_use_graph = all_gpu && experts_gpu && !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH");

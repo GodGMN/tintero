@@ -131,7 +131,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_ELASTIC` | Elastic CUDA VMM for KV caches and VRAM expert pools (auto on when VMM is supported and full KV exceeds 128 MiB; 0 disables, 1 forces on). |
 | `TINTERO_QWEN4_KV` | KV cache format: `f16` (default, lossless), `q8` (symmetric per-32 Q8_0), or `q4` (asymmetric per-32 Q4_0, 3.2x smaller than FP16 for 512K-1M context). `TINTERO_QWEN4_KV_Q8=1` and `TINTERO_QWEN4_KV_Q4=1` also work. |
 | `TINTERO_QWEN4_HIT_OVERLAP` | Overlap VRAM-resident decode expert compute with PCIe miss uploads (default 1; 0 disables). Bit-exact. |
-| `TINTERO_QWEN4_CACHE_GRAPH=1` | Opt-in: run decode and MTP verify steps as CUDA graphs while the expert cache is in use. A graph step that routes to an expert outside VRAM is discarded and repeated on the normal path, so the tokens do not change. Graphs start after 16 steps in a row without a miss (`TINTERO_QWEN4_CACHE_GRAPH_AFTER`). On an L4 this measured within 1% of the normal path. |
+| `TINTERO_QWEN4_CACHE_GRAPH` | Run decode and MTP verify steps as CUDA graphs while the expert cache is in use (default 1; 0 disables). A graph step that routes to an expert outside VRAM is discarded and repeated on the normal path, so the tokens do not change. Graphs start after 16 steps in a row without a miss (`TINTERO_QWEN4_CACHE_GRAPH_AFTER`). |
 | `TINTERO_QWEN4_NO_GRAPH=1` | Never run decode as a CUDA graph. |
 | `TINTERO_QWEN4_MTP_STEPS` | Number of chained MTP draft tokens proposed per verify step, from 1 to 3 (default 1). |
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |
@@ -194,7 +194,16 @@ Once the experts a reply uses are in VRAM, cache mode decodes as fast as residen
 
 The first round is slower because each expert is read from disk the first time it is routed to: 4.5 MiB per token over the round, against none in the second. A 60,000-token prompt at `--ctx 65536` reads at 1,450 tokens/s without the head and 1,150 with it, and the reply after it decodes at 50 and 68 tokens/s.
 
-With every expert resident the decode step is a CUDA graph, which is worth about 3% on the L4 (56 against 54.6 tokens/s). In cache mode it is not, unless `TINTERO_QWEN4_CACHE_GRAPH=1` is set: on the L4 the graph over the cache gave 53.8 against 54.0 tokens/s without the head and 79.8 against 78.8 with it, because saving the state to undo a step costs what the graph saves. A faster card may gain more.
+Decode and MTP verify steps run as CUDA graphs, also in cache mode once 16 steps in a row found every expert in VRAM. The graph saves host time, so it pays on a fast card and not on the L4. Second-round decode with the graph and with `TINTERO_QWEN4_NO_GRAPH=1` (resident) or `TINTERO_QWEN4_CACHE_GRAPH=0` (cache):
+
+| Q4_K_M, `--ctx 8192` | L4, graph | L4, no graph | A100 40 GB, graph | A100 40 GB, no graph |
+|---|---:|---:|---:|---:|
+| Every expert resident | 56.0 | 54.5 | 96 | 87 |
+| Every expert resident, MTP head | does not fit | does not fit | 183 | 161 |
+| Cache mode | 53.8 | 54.0 | 92 | 86 |
+| Cache mode, MTP head | 79.8 | 78.8 | 168 | 154 |
+
+The L4 cache row without the head is at `--ctx 65536`. The A100 cache rows force the cache with `TINTERO_QWEN4_EXPERT_CACHE_MIB=16384`.
 
 Suggested settings for a 24 GB card and 16 GB of RAM:
 
