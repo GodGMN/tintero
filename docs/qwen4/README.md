@@ -1,6 +1,38 @@
 # Native Qwen4 chat
 
-## Native CUDA engine
+## Run a CUDA release
+
+Use a CUDA release that includes `docs/qwen4/native-q4-k-m.json`. The presets load the tokenizer and chat template from your Qwen4 GGUF. Supply the model and any optional draft weights yourself. Native Qwen4 requires CUDA. The HIP and Metal packages serve Inkling, and Qwen4's Turing support (including Tesla T4) requires a source build.
+
+**Linux tarball.** Extract the CUDA tarball on Ubuntu 24.04 with the CUDA 13.1 runtime libraries and an NVIDIA driver. Run these commands from the extracted directory.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json TINTERO_HOST=127.0.0.1 TINTERO_PORT=8085 \
+  ./entrypoint.sh --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
+```
+
+**Linux container.** Put the model in `models/` and set `TAG` to the release tag for the CUDA image.
+
+```sh
+docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
+  -v "$PWD/models:/opt/tintero/models:ro" \
+  -e TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json \
+  -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M.gguf \
+  "ghcr.io/godgmn/tintero:${TAG}-cuda"
+```
+
+**Windows ZIP.** The x86-64 archive bundles the CUDA 12.8 runtime DLLs for RTX 30/40/50. Use an NVIDIA driver compatible with CUDA 12.8. The Qwen4 text launcher is experimental on Windows. The GPU measurements in this guide are from Linux.
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r docker\requirements.txt
+.\START-TINTERO.bat --config docs\qwen4\native-q4-k-m.json --model "C:\Models\Qwen4-35B-A3B-Q4_K_M.gguf" --port 8085
+```
+
+## Build the native CUDA engine
 
 From the repository root, build `tintero` for your installed GPU. For a Tesla T4, select compute capability 7.5.
 
@@ -12,7 +44,7 @@ cmake --build build --target tintero -j
   --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
-The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. Both native presets serve one text request at a time with an 8,192-token context budget including the reply. They default to high reasoning and the [Qwen thinking-mode sampling settings](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices): temperature 1.0, top-p 0.95, top-k 20, min-p 0, presence penalty 0 and repetition penalty 1. Set `"temperature": 0` in a request for greedy decoding.
+The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. The native presets serve one text request at a time with an 8,192-token context budget including the reply. They default to high reasoning and the [Qwen thinking-mode sampling settings](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices): temperature 1.0, top-p 0.95, top-k 20, min-p 0, presence penalty 0 and repetition penalty 1. Set `"temperature": 0` in a request for greedy decoding.
 
 ```sh
 curl -sS http://127.0.0.1:8085/v1/chat/completions \
@@ -139,7 +171,7 @@ python3 tools/qwen4_expert_cap_sweep.py --engine build/tintero \
 
 It writes `results.jsonl`, `steady.jsonl` and `summary.md`. `TINTERO_QWEN4_PROFILE=1` slows decode, so its timings are not decode speed. For speed, rerun with `--extra-env TINTERO_QWEN4_PROFILE=0` and read `decode_ms` in `results.jsonl`.
 
-To check the GPU engine against the FP32 host reference on a small synthetic model, including the tensor-core kernels and the expert cache:
+From a source checkout, check the GPU engine against the FP32 host reference on a small synthetic model, including the tensor-core kernels and the expert cache:
 
 ```sh
 python3 tools/qwen4_gpu_parity.py build/tintero
@@ -153,7 +185,9 @@ For independent performance comparisons, see the [llama.cpp coding benchmarks](C
 
 The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. With `TINTERO_QWEN4_PREFIX=1`, a conversation that keeps sending the same pictures reads only its new tokens each turn. The server caches each picture's embeddings by its hash, and the engine compares the embedding rows and grid coordinates of every picture in the shared part of the prompt. A different picture reads on from the last checkpoint before it. Video, the CPU reference language model and MTP are unsupported in this profile.
 
-Build the helper with the following llama.cpp revision. Use a separate source directory so other vision builds can keep their existing revision.
+The CUDA packages include the preset and the helper sources in `tools/vision/`. To use the vision preset on Linux, build the helper separately and download the projector. The documented vision procedure is for Linux.
+
+Build the helper with the following llama.cpp revision on the host. Run the commands from the package or repository root. For a container, build for the container's CPU architecture and mount the resulting executable read-only at `/opt/tintero/build-vision/bin/tintero-vision`. Put the projector under the mounted `models/` directory and set `TINTERO_CONFIG=docs/qwen4/native-q4-k-m-vision.json`.
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp.git third_party/llama-qwen4-vision
