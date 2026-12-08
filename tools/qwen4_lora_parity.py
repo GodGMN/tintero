@@ -55,7 +55,7 @@ def check_startup(engine: Path, root: Path):
     print("PASS invalid adapter stack rejected by the native CLI before CUDA")
 
 
-def make_models(root: Path, *, width: int = 256):
+def make_models(root: Path, *, width: int = 256, with_ple=True):
     rng = np.random.default_rng(202606)
     targets = {
         "blk.0.ssm_out.weight",
@@ -110,8 +110,8 @@ def make_models(root: Path, *, width: int = 256):
     base_dir, ref_dir = root / "base", root / "reference"
     base_dir.mkdir()
     ref_dir.mkdir()
-    base, split, _ = build_mini_qwen4(base_dir, width=width, transform_tensors=add_factors)
-    reference, _, _ = build_mini_qwen4(ref_dir, width=width, transform_tensors=fold)
+    base, split, _ = build_mini_qwen4(base_dir, width=width, with_ple=with_ple, transform_tensors=add_factors)
+    reference, _, _ = build_mini_qwen4(ref_dir, width=width, with_ple=with_ple, transform_tensors=fold)
     files = []
     for i, (_, alpha, scale, _, factors) in enumerate(stacks):
         path = root / f"synthetic adapter {i}.gguf"

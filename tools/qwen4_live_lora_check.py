@@ -211,7 +211,7 @@ def check_projection(exe, root, with_draft):
     from qwen4_gpu_parity import build_mini_dflash2
 
     width = 2048
-    base, _, _, (a, b) = make_models(root, width=width)
+    base, _, _, (a, b) = make_models(root, width=width, with_ple=False)
     draft = build_mini_dflash2(root, width=width) if with_draft else None
     directions = root / "synthetic directions.f32"
     np.random.default_rng(42).standard_normal((4, 2, width)).astype("<f4").tofile(directions)

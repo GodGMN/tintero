@@ -282,7 +282,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
             pos += len(data)
 
 
-def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None):
+def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -458,6 +458,9 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
         add(p + "ffn_gate_inp_shexp.weight", (width, 1), GGML_F32, 0.1)
         add(p + "ffn_down_shexp.weight", (sh_ff_dim, width), GGML_IQ4_XS if (extra_quants and i == 2) else GGML_Q6_K, 0.04)
 
+    if not with_ple:
+        kvs = [entry for entry in kvs if not entry[0].startswith("qwen4exp.ple.")]
+        tensors = [entry for entry in tensors if not entry[0].startswith(("per_layer_token_embd.", "blk.1.ple_"))]
     if transform_tensors is not None:
         tensors = transform_tensors(tensors)
     single_path = tmpdir / "mini-qwen4.gguf"
@@ -931,7 +934,7 @@ def test_projection(engine, tmp, vision_model):
             "and write one sentence about each color.")
         prompt = [248053] + [248056] * 12 + [248054] + text
     else:
-        model, _, _ = build_mini_qwen4(tmp, width=width)
+        model, _, _ = build_mini_qwen4(tmp, width=width, with_ple=False)
         draft = build_mini_dflash2(tmp, width=width)
         layers, first_layer, end_layer = 4, 1, 4
         image = None
