@@ -9961,6 +9961,7 @@ struct GpuModel::Impl {
         struct Demote { int ol, expert, row; uint16_t old_score; };
         std::vector<Miss> missed;
         std::vector<Demote> demotes;
+        std::vector<ik2::tier::HostExpertStore::DemoteReservation> reserved_demotes;
         std::vector<int2> row_updates;
         std::vector<ik2::tier::HostExpertStore::BatchItem> batch_items;
         ParallelFor copiers;
@@ -10087,62 +10088,72 @@ struct GpuModel::Impl {
                 }
             }
 
-            if (cache.coop_tier && host_store.active && !host_store.all_in_ram && !dropped_rows.empty()) {
-                std::vector<uint8_t> row_dropped(P.rows, 0);
-                for (int r : dropped_rows) row_dropped[r] = 1;
-                auto shrink_vram_score = [&](int ol, int e) -> int {
-                    if (ol < 0 || ol >= static_cast<int>(cache.offload_to_layer.size())) return -1;
-                    const int lid = cache.offload_to_layer[ol];
-                    const int k = lid * n_experts + e;
-                    const int r = cache.row_of[k];
-                    if (r < 0) return -1;
-                    const VramPool& VP = cache.pools[cache.layer_pool[lid]];
-                    if (r < VP.bypass_rows) return -1;
-                    if (&VP == &P && (r >= new_rows || row_dropped[r])) return -1;
-                    return static_cast<int>(VP.score[r]);
-                };
-                for (int r : dropped_rows) {
-                    const int key = P.owner[r];
-                    if (key < 0) continue;
-                    const int ol = cache.offload_layer[key / n_experts];
-                    const int exp = key % n_experts;
-                    if (ol >= 0 && !host_store.has_in_ram(ol, exp)) {
-                        const uint16_t sc = P.score[r];
-                        auto ds = host_store.prepare_demote(ol, exp, /*fence_seq=*/0, shrink_vram_score,
-                                                            sc > 0 ? uint8_t(4) : uint8_t(1), sc > 0);
-                        if (ds.dst) {
-                            check_cuda(cudaMemcpyAsync(ds.dst, P.pool.as<uint8_t>() + size_t(r) * P.row_bytes,
-                                                       ds.bytes, cudaMemcpyDeviceToHost, stream),
-                                       "demote shrunk expert to host store");
+            std::vector<ik2::tier::HostExpertStore::DemoteReservation> shrink_demotes;
+            try {
+                if (cache.coop_tier && host_store.active && !host_store.all_in_ram && !dropped_rows.empty()) {
+                    std::vector<uint8_t> row_dropped(P.rows, 0);
+                    for (int r : dropped_rows) row_dropped[r] = 1;
+                    auto shrink_vram_score = [&](int ol, int e) -> int {
+                        if (ol < 0 || ol >= static_cast<int>(cache.offload_to_layer.size())) return -1;
+                        const int lid = cache.offload_to_layer[ol];
+                        const int k = lid * n_experts + e;
+                        const int r = cache.row_of[k];
+                        if (r < 0) return -1;
+                        const VramPool& VP = cache.pools[cache.layer_pool[lid]];
+                        if (r < VP.bypass_rows) return -1;
+                        if (&VP == &P && (r >= new_rows || row_dropped[r])) return -1;
+                        return static_cast<int>(VP.score[r]);
+                    };
+                    const uint64_t batch_tick = host_store.next_tick();
+                    for (int r : dropped_rows) {
+                        const int key = P.owner[r];
+                        if (key < 0) continue;
+                        const int ol = cache.offload_layer[key / n_experts];
+                        const int exp = key % n_experts;
+                        if (ol >= 0 && !host_store.has_in_ram(ol, exp)) {
+                            const uint16_t sc = P.score[r];
+                            auto res = host_store.reserve_demote(ol, exp, shrink_vram_score,
+                                                                 sc > 0 ? uint8_t(4) : uint8_t(1), sc > 0, batch_tick);
+                            if (res.dst) {
+                                shrink_demotes.push_back(res);
+                                check_cuda(cudaMemcpyAsync(res.dst, P.pool.as<uint8_t>() + size_t(r) * P.row_bytes,
+                                                           res.bytes, cudaMemcpyDeviceToHost, stream),
+                                           "demote shrunk expert to host store");
+                            }
                         }
                     }
                 }
-            }
 
-            for (const auto& mv : moves) {
-                const int key = P.owner[mv.src];
-                if (P.owner[mv.dst] >= 0) cache.row_of[P.owner[mv.dst]] = -1;
-                check_cuda(cudaMemcpyAsync(P.pool.as<uint8_t>() + size_t(mv.dst) * P.row_bytes,
-                                           P.pool.as<uint8_t>() + size_t(mv.src) * P.row_bytes,
-                                           P.row_bytes, cudaMemcpyDeviceToDevice, stream),
-                           "compact hot expert row");
-                P.owner[mv.dst] = key;
-                P.score[mv.dst] = P.score[mv.src];
-                P.stamp[mv.dst] = 0;
-                cache.row_of[key] = mv.dst;
-                P.owner[mv.src] = -1;
-                P.score[mv.src] = 0;
-                P.stamp[mv.src] = 0;
-            }
-            for (int r = new_rows; r < P.rows; ++r) {
-                if (P.owner[r] >= 0) {
-                    cache.row_of[P.owner[r]] = -1;
-                    P.owner[r] = -1;
-                    P.score[r] = 0;
-                    P.stamp[r] = 0;
+                for (const auto& mv : moves) {
+                    const int key = P.owner[mv.src];
+                    if (P.owner[mv.dst] >= 0) cache.row_of[P.owner[mv.dst]] = -1;
+                    check_cuda(cudaMemcpyAsync(P.pool.as<uint8_t>() + size_t(mv.dst) * P.row_bytes,
+                                               P.pool.as<uint8_t>() + size_t(mv.src) * P.row_bytes,
+                                               P.row_bytes, cudaMemcpyDeviceToDevice, stream),
+                               "compact hot expert row");
+                    P.owner[mv.dst] = key;
+                    P.score[mv.dst] = P.score[mv.src];
+                    P.stamp[mv.dst] = 0;
+                    cache.row_of[key] = mv.dst;
+                    P.owner[mv.src] = -1;
+                    P.score[mv.src] = 0;
+                    P.stamp[mv.src] = 0;
                 }
+                for (int r = new_rows; r < P.rows; ++r) {
+                    if (P.owner[r] >= 0) {
+                        cache.row_of[P.owner[r]] = -1;
+                        P.owner[r] = -1;
+                        P.score[r] = 0;
+                        P.stamp[r] = 0;
+                    }
+                }
+                check_cuda(cudaStreamSynchronize(stream), "sync after pool compaction");
+            } catch (...) {
+                cudaStreamSynchronize(stream);
+                for (const auto& res : shrink_demotes) host_store.abort_demote(res);
+                throw;
             }
-            check_cuda(cudaStreamSynchronize(stream), "sync after pool compaction");
+            for (const auto& res : shrink_demotes) host_store.commit_demote(res, /*fence_seq=*/0);
 
             const size_t before_mapped = P.pool.mapped;
             P.pool.resize(size_t(new_rows) * P.row_bytes);
@@ -10562,6 +10573,7 @@ struct GpuModel::Impl {
         ++cache.call;
         cache.missed.clear();
         cache.demotes.clear();
+        cache.reserved_demotes.clear();
         cache.row_updates.clear();
         if (used_bypass_bank_out) *used_bypass_bank_out = -1;
         if (bypass_clears_out) bypass_clears_out->count = 0;
@@ -10738,24 +10750,29 @@ struct GpuModel::Impl {
                         };
                     }
                     if (!cache.demotes.empty()) {
-                        const uint64_t dseq = dma_fence_seq + 1;
-                        bool any_d2h = false;
+                        const uint64_t batch_tick = host_store.next_tick();
                         for (const auto& dm : cache.demotes) {
-                            auto ds = host_store.prepare_demote(
-                                dm.ol, dm.expert, dseq, vram_score_fn,
+                            auto res = host_store.reserve_demote(
+                                dm.ol, dm.expert, vram_score_fn,
                                 /*init_freq=*/(dm.old_score > 0 ? uint8_t(4) : uint8_t(1)),
-                                /*allow_non_vram_evict=*/(is_decode && dm.old_score > 0));
-                            if (ds.dst) {
+                                /*allow_non_vram_evict=*/(is_decode && dm.old_score > 0),
+                                batch_tick);
+                            if (res.dst) {
+                                cache.reserved_demotes.push_back(res);
                                 const uint8_t* src = P.pool.as<uint8_t>() + size_t(dm.row) * P.row_bytes;
-                                check_cuda(cudaMemcpyAsync(ds.dst, src, ds.bytes, cudaMemcpyDeviceToHost, copy_stream),
+                                check_cuda(cudaMemcpyAsync(res.dst, src, res.bytes, cudaMemcpyDeviceToHost, copy_stream),
                                            "demote evicted expert to host store");
-                                any_d2h = true;
                             }
                         }
-                        if (any_d2h) {
-                            dma_fence_seq = dseq;
+                        if (!cache.reserved_demotes.empty()) {
+                            const uint64_t dseq = dma_fence_seq + 1;
                             check_cuda(cudaEventRecord(dma_fences[dseq % kFenceSlots], copy_stream),
                                        "record demote dma fence");
+                            dma_fence_seq = dseq;
+                            for (const auto& res : cache.reserved_demotes) {
+                                host_store.commit_demote(res, dseq);
+                            }
+                            cache.reserved_demotes.clear();
                         }
                     }
                     const int ol = cache.offload_layer[L.id];
@@ -10858,6 +10875,10 @@ struct GpuModel::Impl {
             return !cache.missed.empty();
         } catch (...) {
             cudaStreamSynchronize(copy_stream);
+            for (const auto& res : cache.reserved_demotes) {
+                host_store.abort_demote(res);
+            }
+            cache.reserved_demotes.clear();
             for (const auto& m : cache.missed) {
                 if (m.row >= P.bypass_rows) {
                     if (P.owner[m.row] >= 0) {

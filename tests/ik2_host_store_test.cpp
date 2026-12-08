@@ -225,7 +225,7 @@ int main() {
         }
     }
 
-    // 6. Test cooperative VRAM-aware RAM reclaim + prepare_demote (exclusive VRAM+RAM coverage).
+    // 6. Test cooperative VRAM-aware RAM reclaim + transactional reserve/commit/abort demotion.
     {
         ik2::tier::HostExpertStore store;
         const size_t sb0 = (eb_small[0] + eb_small[1] + eb_small[2] + 255) / 256 * 256;
@@ -249,50 +249,128 @@ int main() {
             return -1;
         };
 
-        // Demoting VRAM-only expert 7 must reclaim hot VRAM-duplicated expert 2 (NOT RAM-only 0 or 3!).
-        auto ds = store.prepare_demote(0, 7, 2, vram_score, 4, false);
+        // Regression test: reserve_demote must NOT publish loc/owner before commit_demote.
+        // Simulate an immediate cudaMemcpyAsync failure by scribbling poison bytes into dst and aborting.
+        const uint64_t bt_fail = store.next_tick();
+        auto r_fail = store.reserve_demote(0, 7, vram_score, 4, false, bt_fail);
         const size_t exp0_bytes = locs[0 * E + 7].slot_bytes();
-        if (!ds.dst || ds.bytes != exp0_bytes || store.has_in_ram(0, 2) || !store.has_in_ram(0, 0) ||
-            !store.has_in_ram(0, 3) || !store.has_in_ram(0, 7) || waited_fence < 1) {
-            std::fprintf(stderr, "prepare_demote reclaim failed (dst=%p has2=%d has0=%d has3=%d has7=%d fence=%llu)\n",
-                         (void*)ds.dst, (int)store.has_in_ram(0, 2), (int)store.has_in_ram(0, 0),
-                         (int)store.has_in_ram(0, 3), (int)store.has_in_ram(0, 7), (unsigned long long)waited_fence);
+        if (!r_fail.dst || r_fail.bytes != exp0_bytes || store.has_in_ram(0, 7) || store.has_in_ram(0, 2) ||
+            !store.has_in_ram(0, 0) || !store.has_in_ram(0, 3) || waited_fence < 1) {
+            std::fprintf(stderr, "reserve_demote failed pre-commit invariant (dst=%p has7=%d has2=%d fence=%llu)\n",
+                         (void*)r_fail.dst, (int)store.has_in_ram(0, 7), (int)store.has_in_ram(0, 2),
+                         (unsigned long long)waited_fence);
             fs::remove(tmp);
             return 14;
         }
-        // Simulate D2H writing expert 7's bytes into ds.dst.
-        store.read_expert_from_disk(0, 7, ds.dst);
-
-        // Demoting an expert already in RAM must be a no-op.
-        auto ds_noop = store.prepare_demote(0, 7, 3, vram_score, 4, false);
-        if (ds_noop.dst != nullptr) {
-            std::fprintf(stderr, "prepare_demote should skip expert already in RAM\n");
+        std::memset(r_fail.dst, 0xEE, r_fail.bytes); // simulate incomplete/corrupt buffer on copy error
+        store.abort_demote(r_fail);
+        if (store.has_in_ram(0, 7) || store.demotes != 0) {
+            std::fprintf(stderr, "abort_demote left expert published or counted\n");
             fs::remove(tmp);
             return 15;
         }
 
-        // Fetching expert 7 now must be a 100% RAM hit with verified bytes and 0 extra disk reads!
-        const uint64_t disk_before = store.disk_hits;
-        int ok7 = 0;
+        // Fetching expert 7 after the aborted demotion must miss RAM (disk_hits += 1, ram_hits unchanged)
+        // and return exact verified bytes from disk (never the poisoned RAM slot).
+        const uint64_t ram_before_retry = store.ram_hits;
+        const uint64_t disk_before_retry = store.disk_hits;
+        int ok7_retry = 0;
         ik2::tier::HostExpertStore::BatchItem hit7[] = {{0, 7}};
-        store.fetch_batch(hit7, 1, 3, [&](int, const uint8_t* ptr, size_t bytes) {
-            if (verify_expert(0, 7, ptr, bytes)) ++ok7;
+        store.fetch_batch(hit7, 1, 2, [&](int, const uint8_t* ptr, size_t bytes) {
+            if (verify_expert(0, 7, ptr, bytes)) ++ok7_retry;
         }, true, 0, 4, vram_score);
-        if (ok7 != 1 || store.disk_hits != disk_before) {
-            std::fprintf(stderr, "demoted expert fetch failed: ok7=%d d_disk=%llu\n",
-                         ok7, (unsigned long long)(store.disk_hits - disk_before));
+        if (ok7_retry != 1 || store.ram_hits != ram_before_retry || store.disk_hits != disk_before_retry + 1 ||
+            !store.has_in_ram(0, 7)) {
+            std::fprintf(stderr, "retry after aborted demotion read stale/corrupt RAM: ok=%d dram=%llu ddisk=%llu\n",
+                         ok7_retry, (unsigned long long)(store.ram_hits - ram_before_retry),
+                         (unsigned long long)(store.disk_hits - disk_before_retry));
             fs::remove(tmp);
             return 16;
         }
 
-        // When no VRAM-duplicated slots remain (only 1 left -> reclaimed; then none left),
-        // allow_non_vram_evict=false must refuse to evict RAM-only experts.
-        auto ds2 = store.prepare_demote(0, 6, 4, vram_score, 4, false); // reclaims expert 1
-        auto ds3 = store.prepare_demote(0, 5, 5, vram_score, 4, false); // no VRAM-dup slots left -> must skip!
-        if (!ds2.dst || ds3.dst != nullptr || !store.has_in_ram(0, 0) || !store.has_in_ram(0, 3) || !store.has_in_ram(0, 7)) {
-            std::fprintf(stderr, "prepare_demote vram_dup_only protection failed\n");
+        // Multi-reservation same-batch test with mid-batch injected failure:
+        // Reclaim expert 1 (VRAM-dup) + evict cold slot for a 2-item batch; 1st copy runs, 2nd throws ->
+        // aborting both must leave neither published and slots cleanly recycled for a subsequent commit.
+        auto vram_score_2 = [](int l, int e) -> int {
+            if (l != 0) return -1;
+            if (e == 1) return 256;
+            if (e == 0) return 128;
+            return -1;
+        };
+        const uint64_t bt_multi = store.next_tick();
+        std::vector<ik2::tier::HostExpertStore::DemoteReservation> batch_res;
+        bool threw = false;
+        try {
+            auto r1 = store.reserve_demote(0, 6, vram_score_2, 4, false, bt_multi);
+            auto r2 = store.reserve_demote(0, 5, vram_score_2, 4, false, bt_multi);
+            if (!r1.dst || !r2.dst || r1.slot == r2.slot) {
+                std::fprintf(stderr, "same-batch reservations collided or failed (s1=%d s2=%d)\n", r1.slot, r2.slot);
+                fs::remove(tmp);
+                return 17;
+            }
+            batch_res.push_back(r1);
+            batch_res.push_back(r2);
+            // Copy 1 succeeds, copy 2 fails mid-batch.
+            store.read_expert_from_disk(0, 6, r1.dst);
+            std::memset(r2.dst, 0xCC, r2.bytes);
+            throw std::runtime_error("injected D2H failure");
+        } catch (const std::runtime_error&) {
+            threw = true;
+            for (const auto& r : batch_res) store.abort_demote(r);
+            batch_res.clear();
+        }
+        if (!threw || store.has_in_ram(0, 6) || store.has_in_ram(0, 5) || store.demotes != 0) {
+            std::fprintf(stderr, "mid-batch abort invariant violated (has6=%d has5=%d demotes=%llu)\n",
+                         (int)store.has_in_ram(0, 6), (int)store.has_in_ram(0, 5),
+                         (unsigned long long)store.demotes);
             fs::remove(tmp);
-            return 17;
+            return 18;
+        }
+
+        // Now complete a full reserve -> copy -> commit cycle on the recycled free slots and verify
+        // zero extra disk reads on fetch + fence wait when the committed slot is later reclaimed.
+        const uint64_t bt_ok = store.next_tick();
+        auto rok1 = store.reserve_demote(0, 6, vram_score_2, 4, false, bt_ok);
+        auto rok2 = store.reserve_demote(0, 5, vram_score_2, 4, false, bt_ok);
+        if (!rok1.dst || !rok2.dst || rok1.slot == rok2.slot) {
+            std::fprintf(stderr, "recycled slot reservation failed (s1=%d s2=%d)\n", rok1.slot, rok2.slot);
+            fs::remove(tmp);
+            return 19;
+        }
+        store.read_expert_from_disk(0, 6, rok1.dst);
+        store.read_expert_from_disk(0, 5, rok2.dst);
+        store.commit_demote(rok1, 7);
+        store.commit_demote(rok2, 7);
+
+        // Reserving an already-committed expert must be a no-op.
+        auto r_noop = store.reserve_demote(0, 6, vram_score_2, 4, false, bt_ok);
+        if (r_noop.dst != nullptr || store.demotes != 2 || !store.has_in_ram(0, 6) || !store.has_in_ram(0, 5)) {
+            std::fprintf(stderr, "commit_demote state mismatch (demotes=%llu)\n", (unsigned long long)store.demotes);
+            fs::remove(tmp);
+            return 20;
+        }
+
+        const uint64_t disk_before_hit = store.disk_hits;
+        int ok56 = 0;
+        ik2::tier::HostExpertStore::BatchItem hit56[] = {{0, 6}, {0, 5}};
+        store.fetch_batch(hit56, 2, 8, [&](int i, const uint8_t* ptr, size_t bytes) {
+            if (verify_expert(hit56[i].l, hit56[i].e, ptr, bytes)) ++ok56;
+        }, true, 0, 4, vram_score_2);
+        if (ok56 != 2 || store.disk_hits != disk_before_hit) {
+            std::fprintf(stderr, "committed demoted experts fetch failed: ok=%d ddisk=%llu\n",
+                         ok56, (unsigned long long)(store.disk_hits - disk_before_hit));
+            fs::remove(tmp);
+            return 21;
+        }
+
+        // When no free or VRAM-dup slots remain, allow_non_vram_evict=false must refuse to evict RAM-only slots.
+        auto vram_none = [](int, int) -> int { return -1; };
+        auto r_refuse = store.reserve_demote(0, 4, vram_none, 4, false);
+        if (r_refuse.dst != nullptr || !store.has_in_ram(0, 3) || !store.has_in_ram(0, 7) ||
+            !store.has_in_ram(0, 6) || !store.has_in_ram(0, 5)) {
+            std::fprintf(stderr, "reserve_demote vram_dup_only protection failed\n");
+            fs::remove(tmp);
+            return 22;
         }
     }
 
