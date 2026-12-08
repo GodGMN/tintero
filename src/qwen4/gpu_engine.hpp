@@ -25,17 +25,45 @@ struct DraftBatch {
 
 class GpuModel {
 public:
-    explicit GpuModel(Weights& weights, int max_context = 0);
+    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
 
+    struct DecodeRow {
+        int slot;
+        int token;
+        Vec* logits;
+        CandidateRows* candidates;
+    };
+    int configure_slots(int requested);
+    void select_slot(int slot);
+    void decode_batch(const std::vector<DecodeRow>& rows);
+    size_t parked_prefix_bytes() const;
+    std::vector<uint8_t> park_prefix();
+    void unpark_prefix(const std::vector<uint8_t>& data);
+    void forget_prefix();
+
     void reset();
+    bool supports_ablate() const;
+    // Set before preparing a prompt. A change invalidates both saved checkpoints.
+    void set_ablate(bool enabled);
     // Checkpoints of a prompt: after its last token, and at a chunk boundary before it.
     // A later prompt that starts with the same tokens continues from one of them.
     enum class PrefixPoint { PromptEnd, ChunkBoundary };
     size_t save_prefix(PrefixPoint point);
     int restore_prefix(PrefixPoint point);
+    struct PrefixSnapshot {
+        std::vector<uint8_t> data;
+        int position = 0;
+        int boundary = 0;
+    };
+    size_t snapshot_bytes(int boundary);
+    PrefixSnapshot snapshot_prefix(int boundary);
+    void import_prefix(const PrefixSnapshot& snapshot);
+    void load_lora(uint64_t generation, const std::string& spec);
+    void select_lora(uint64_t generation);
+    void unload_lora(uint64_t generation);
     bool supports_images() const;
     void set_image_prompt(VisionPrompt prompt);
     Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);

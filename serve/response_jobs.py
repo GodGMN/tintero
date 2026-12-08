@@ -173,6 +173,7 @@ class BackgroundJobs:
                         error = str(exc)
                 with self._cv:
                     self._finish(job, terminal, error)
+                work = None
 
     def get(self, owner, response_id):
         with self._cv:

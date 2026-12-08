@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace qwen4 {
@@ -76,13 +77,19 @@ public:
 
     // GPU-resident engine accessors.
     // Uploads model weights to VRAM in priority order, leaving at least `reserve_bytes` free.
-    void prepare_gpu(size_t reserve_bytes);
+    // `resident_extra`: memory that must stay free beside fully resident routed experts (the elastic KV growth up to
+    // the context limit); when it does not fit, the experts go to the VRAM expert cache, which can give memory back.
+    void prepare_gpu(size_t reserve_bytes, size_t resident_extra = 0);
     // Returns descriptor for a tensor (data is a GPU pointer when on_gpu is true).
     TensorView view(const std::string& name) const;
     // Uploads a small tensor unpacked to FP32 on GPU (cached by name).
     const float* device_f32(const std::string& name);
 
     size_t gpu_bytes_used() const;
+    void load_lora(uint64_t generation, const std::string& spec);
+    void select_lora(uint64_t generation);
+    size_t unload_lora(uint64_t generation);
+    std::pair<int, int> lora_ranks(uint64_t generation) const;
     int dense_lora_rank() const;
     int expert_lora_rank() const;
     // Nonzero when the routed experts did not fit: the GPU memory left for a cache of them.
