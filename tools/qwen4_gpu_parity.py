@@ -935,7 +935,7 @@ def test_projection(engine, tmp, vision_model):
         draft = build_mini_dflash2(tmp, width=width)
         layers, first_layer, end_layer = 4, 1, 4
         image = None
-        prompt = [(i * 7 + 3) % 120 for i in range(40)]
+        prompt = list(b"The art club mixed red and blue paint.")
 
     direction = tmp / "fixture directions.f32"
     rng.standard_normal((layers, 2, width)).astype("<f4").tofile(direction)
@@ -958,14 +958,28 @@ def test_projection(engine, tmp, vision_model):
     stock_info, stock = serve_requests(engine, model, [request_line(short, image), request_line(long, image),
                                                        request_line(short, image, True)], tmp, common, draft)
     ok = compare_prefix("block projection toggle", [(name, reused, False) for name, _, _, reused in steps], cold, warm)
-    ok &= {"ablate=1", "ablate_per_request=1", "image_input=sve1" if image else "dflash=1"} <= set(info.split())
-    ok &= {"ablate=0", "ablate_per_request=0"} <= set(stock_info.split())
-    ok &= bool(stock[2]["error"]) and not stock[2]["ids"]
-    for warmed, baseline in ((warm[0], stock[0]), (warm[4], stock[1]), (warm[5], stock[1])):
-        ok &= all(warmed[key] == baseline[key] for key in ("logits", "ids", "drafted"))
-    ok &= warm[1]["logits"] != stock[0]["logits"] and warm[6]["logits"] != stock[1]["logits"]
+    checks = {
+        "configured capabilities": {"ablate=1", "ablate_per_request=1",
+                                    "image_input=sve1" if image else "dflash=1"} <= set(info.split()),
+        "stock capabilities": {"ablate=0", "ablate_per_request=0"} <= set(stock_info.split()),
+        "reject missing direction": bool(stock[2]["error"]) and not stock[2]["ids"],
+    }
+    for idx, baseline in ((1, 0), (6, 1)):
+        projected = np.frombuffer(warm[idx]["logits"], dtype=np.float32)
+        reference = np.frombuffer(stock[baseline]["logits"], dtype=np.float32)
+        checks[f"{steps[idx][0]} changes finite logits"] = (
+            projected.size > 0 and np.isfinite(projected).all() and np.isfinite(reference).all()
+            and not np.array_equal(projected, reference)
+        )
+    for idx, baseline in ((0, 0), (4, 1), (5, 1)):
+        for key in ("logits", "ids", "drafted"):
+            checks[f"{steps[idx][0]} stock {key}"] = warm[idx][key] == stock[baseline][key]
     if draft:
-        ok &= all(row["drafted"] > 0 for row in warm)
+        checks[f"DFlash2 drafted {[row['drafted'] for row in warm]}"] = all(row["drafted"] > 0 for row in warm)
+    for check, passed in checks.items():
+        if not passed:
+            print(f"  failed: {check}")
+    ok &= all(checks.values())
     print(f"[{'PASS' if ok else 'FAIL'}] projection capability, active logits and stock parity after switching off")
     return ok
 

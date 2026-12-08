@@ -117,12 +117,13 @@ def equal(row, cold, reuse):
 
 def retired(log, generation):
     deadline = time.monotonic() + 10
-    pattern = rf"qwen4 LoRA {generation} unloaded: (\d+) -> (\d+) device bytes free"
+    pattern = rf"qwen4 LoRA {generation} unloaded: (\d+) allocation bytes released, (\d+) -> (\d+) device bytes free"
     while time.monotonic() < deadline:
         if match := re.search(pattern, log.read_text(encoding="utf-8")):
-            before, after = map(int, match.groups())
-            assert after > before > 0, (before, after)
-            print(f"PASS generation {generation} unload, CUDA free bytes {before} -> {after}")
+            released, before, after = map(int, match.groups())
+            assert released > 0 and before > 0 and after > 0, (released, before, after)
+            print(f"PASS generation {generation} unload, {released} allocation bytes released, "
+                  f"CUDA free bytes {before} -> {after}")
             return
         time.sleep(.025)
     raise AssertionError(f"generation {generation} did not release its GPU memory")

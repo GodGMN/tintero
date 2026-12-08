@@ -86,7 +86,7 @@ public:
     size_t gpu_bytes_used() const;
     void load_lora(uint64_t generation, const std::string& spec);
     void select_lora(uint64_t generation);
-    void unload_lora(uint64_t generation);
+    size_t unload_lora(uint64_t generation);
     std::pair<int, int> lora_ranks(uint64_t generation) const;
     int dense_lora_rank() const;
     int expert_lora_rank() const;

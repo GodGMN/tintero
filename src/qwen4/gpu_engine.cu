@@ -8435,11 +8435,15 @@ struct GpuModel::Impl {
         size_t before = 0, after = 0, total = 0;
         if (cudaMemGetInfo(&before, &total) != cudaSuccess) before = 0;
         if (active_lora_generation == generation) select_lora(0);
-        live_lora_scratch.erase(generation);
-        weights.unload_lora(generation);
-        if (cudaMemGetInfo(&after, &total) == cudaSuccess)
-            std::fprintf(stderr, "qwen4 LoRA %llu unloaded: %zu -> %zu device bytes free\n",
-                         static_cast<unsigned long long>(generation), before, after);
+        size_t bytes = 0;
+        if (const auto it = live_lora_scratch.find(generation); it != live_lora_scratch.end()) {
+            bytes = it->second.low.bytes + it->second.moe.bytes;
+            live_lora_scratch.erase(it);
+        }
+        bytes += weights.unload_lora(generation);
+        if (cudaMemGetInfo(&after, &total) != cudaSuccess) after = 0;
+        std::fprintf(stderr, "qwen4 LoRA %llu unloaded: %zu allocation bytes released, %zu -> %zu device bytes free\n",
+                     static_cast<unsigned long long>(generation), bytes, before, after);
     }
 
     size_t lora_low_cols() const {

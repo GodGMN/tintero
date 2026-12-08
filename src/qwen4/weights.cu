@@ -225,6 +225,7 @@ public:
         check(cudaMalloc(&data, n), "allocate GPU weights or workspace");
         size_ = n;
     }
+    size_t size() const { return size_; }
     void* data = nullptr;
 private:
     size_t size_ = 0;
@@ -918,11 +919,14 @@ void Weights::select_lora(uint64_t generation) {
     impl_->active_lora = generation ? &impl_->live_loras.at(generation) : &impl_->startup_lora;
 }
 
-void Weights::unload_lora(uint64_t generation) {
+size_t Weights::unload_lora(uint64_t generation) {
     const auto found = impl_->live_loras.find(generation);
-    if (found == impl_->live_loras.end()) return;
+    if (found == impl_->live_loras.end()) return 0;
     if (&found->second == impl_->active_lora) throw std::logic_error("cannot unload the active LoRA");
+    size_t bytes = 0;
+    for (const auto& buffer : found->second.buffers) bytes += buffer->size();
     impl_->live_loras.erase(found);
+    return bytes;
 }
 
 std::pair<int, int> Weights::lora_ranks(uint64_t generation) const {
