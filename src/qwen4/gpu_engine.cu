@@ -7690,6 +7690,17 @@ struct GpuModel::Impl {
                              ? 100.0 * cache.decode_hits / double(cache.decode_hits + cache.decode_misses) : 0.0,
                          cache.decode_bypasses);
         }
+        for (int d = 1; d >= 0 && cache.total_rows; --d) {
+            if (!cache.tokens[d]) continue;
+            const long misses = d ? cache.decode_misses : (cache.misses - cache.decode_misses);
+            const double t = double(cache.tokens[d]);
+            std::fprintf(stderr, "qwen4 expert traffic, %s: %ld tokens, %.3f misses/token, %.3f MiB/token uploaded, "
+                                 "%.3f MiB/token from disk (%ld disk reads), %.2f GiB uploaded in total\n",
+                         d ? "decode" : "prefill", cache.tokens[d], misses / t,
+                         double(cache.upload_bytes[d]) / double(1 << 20) / t,
+                         double(cache.disk_bytes[d]) / double(1 << 20) / t, cache.disk_reads[d],
+                         double(cache.upload_bytes[d]) / double(size_t(1) << 30));
+        }
         if (cold_total_experts > 0 && cold_pruned_experts > 0) {
             std::fprintf(stderr, "qwen4 cold prune: %ld of %ld decode expert slots skipped (%.1f%%)\n",
                          cold_pruned_experts, cold_total_experts,
@@ -7903,7 +7914,10 @@ struct GpuModel::Impl {
         const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes +
                                lora_scratch_bytes(std::max(prefill_chunk, kSmallBatch));
 
-        w.prepare_gpu(reserve);
+        // Under elastic VMM only the KV floor is reserved. Resident experts could never give memory back, so they are
+        // made resident only when the KV for the whole context still fits beside them; otherwise the expert cache
+        // takes them and shrinks as the context grows.
+        w.prepare_gpu(reserve, elastic_enabled ? (kv_max_bytes - std::min(kv_max_bytes, kv_init_bytes)) : 0);
 
         token_embd = w.view("token_embd.weight");
         output_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
@@ -10350,6 +10364,18 @@ struct GpuModel::Impl {
         size_t max_row_bytes = 0;
         long hits = 0, misses = 0, decode_hits = 0, decode_misses = 0, decode_bypasses = 0;
         long decode_calls = 0;
+        // Expert traffic per phase ([0] prefill, [1] decode): layer-0 tokens, bytes uploaded to VRAM,
+        // and bytes and experts read from disk by the host store. Reported by TINTERO_QWEN4_PROFILE.
+        long tokens[2] = {};
+        int first_offloaded = 0;
+        size_t upload_bytes[2] = {};
+        size_t disk_bytes[2] = {};
+        long disk_reads[2] = {};
+        long trace_every = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_CACHE_TRACE");
+            return (v && *v) ? std::max(0L, std::atol(v)) : 0L;
+        }();
+        size_t cap_bytes = std::numeric_limits<size_t>::max();   // TINTERO_QWEN4_EXPERT_CACHE_MIB
         bool no_bypass = env_flag("TINTERO_QWEN4_NO_BYPASS");
         bool coop_tier = env_flag_default_on("TINTERO_QWEN4_COOP_TIER");
         int bypass_min_freq = []() {
@@ -10589,6 +10615,8 @@ struct GpuModel::Impl {
         const size_t keep_free = std::min(vram_headroom, size_t(512) << 20);
         if (free_b <= keep_free) return;
         size_t spare = free_b - keep_free;
+        size_t pool_bytes = 0;
+        for (const auto& P : cache.pools) pool_bytes += P.pool.mapped;
 
         bool any_changed = false;
         for (;;) {
@@ -10601,6 +10629,7 @@ struct GpuModel::Impl {
                 const int max_rows = P.n_layers * n_experts;
                 if (P.rows >= max_rows || P.pool.mapped >= P.pool.reserved) continue;
                 if (spare < P.pool.chunk) continue;
+                if (pool_bytes + P.pool.chunk > cache.cap_bytes) continue;   // honour TINTERO_QWEN4_EXPERT_CACHE_MIB
                 const double ratio = double(std::max(0, P.rows - P.bypass_rows)) / double(std::max(1, P.n_layers));
                 if (ratio < best_ratio) {
                     best_ratio = ratio;
@@ -10613,6 +10642,7 @@ struct GpuModel::Impl {
             const size_t target = std::min(P.pool.reserved, P.pool.mapped + P.pool.chunk);
             if (!P.pool.resize(target)) break;
             spare -= P.pool.chunk;
+            pool_bytes += P.pool.chunk;
             const int new_rows = std::min(max_rows, static_cast<int>(P.pool.mapped / P.row_bytes));
             if (new_rows > P.rows) {
                 P.free_rows += (new_rows - P.rows);
@@ -10653,6 +10683,10 @@ struct GpuModel::Impl {
         }
         if (n_offloaded == 0) return;
         cache.max_row_bytes = max_sb;
+        for (const GpuLayer& L : layers) {
+            if (!L.down_exps.on_gpu) { cache.first_offloaded = L.id; break; }
+        }
+        if (size_t cap = 0; parse_env_mib("TINTERO_QWEN4_EXPERT_CACHE_MIB", cap) && cap > 0) cache.cap_bytes = cap;
 
         // Check if every size class can hold at least one full layer (n_experts rows).
         // If VRAM budget is tight (e.g., synthetic unit test), fall back to a single unified pool.
@@ -10962,7 +10996,16 @@ struct GpuModel::Impl {
         // Wait ONLY for the tiny route_ids (and route_w if pruning) D2H copy.
         check_cuda(cudaEventSynchronize(route_d2h_ev), "sync route_d2h");
 
-        if (is_decode && L.id == 0) {
+        if (L.id == cache.first_offloaded) {
+            cache.tokens[is_decode] += M;
+            if (is_decode && cache.trace_every > 0 && ((cache.decode_calls + 1) % cache.trace_every) == 0) {
+                std::fprintf(stderr, "qwen4 cache trace: tokens=%ld misses=%ld uploaded_mib=%.1f disk_mib=%.1f rows=%d\n",
+                             cache.tokens[1], cache.decode_misses,
+                             double(cache.upload_bytes[1]) / double(1 << 20),
+                             double(cache.disk_bytes[1]) / double(1 << 20), cache.total_rows);
+            }
+        }
+        if (is_decode && L.id == cache.first_offloaded) {
             ++cache.decode_calls;
             if ((cache.decode_calls & 63) == 0) {
                 for (auto& pool : cache.pools) {
@@ -11192,17 +11235,21 @@ struct GpuModel::Impl {
                             check_cuda(cudaEventSynchronize(cache.stage_ev[bank]), "sync host stage bank");
                         }
                         const uint64_t seq = ++dma_fence_seq;
+                        const uint64_t disk_b0 = host_store.disk_bytes, disk_n0 = host_store.disk_hits;
                         const bool used_stage = host_store.fetch_batch(
                             items.data(), static_cast<int>(n), seq,
                             [&](int idx, const uint8_t* host_ptr, size_t nbytes) {
                                 uint8_t* dst = P.pool.as<uint8_t>() + size_t(cache.missed[first + idx].row) * P.row_bytes;
                                 check_cuda(cudaMemcpyAsync(dst, host_ptr, nbytes, cudaMemcpyHostToDevice, copy_stream),
                                            "upload expert from host store");
+                                cache.upload_bytes[is_decode] += nbytes;
                             },
                             /*allow_evict=*/is_decode,
                             /*stage_offset=*/bank * static_cast<int>(kHostBank),
                             /*init_freq=*/is_decode ? uint8_t(4) : uint8_t(0),
                             vram_score_fn);
+                        cache.disk_bytes[is_decode] += host_store.disk_bytes - disk_b0;
+                        cache.disk_reads[is_decode] += long(host_store.disk_hits - disk_n0);
                         check_cuda(cudaEventRecord(dma_fences[seq % kFenceSlots], copy_stream), "record dma fence");
                         if (used_stage) {
                             check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record host stage bank");
@@ -11243,6 +11290,7 @@ struct GpuModel::Impl {
                                                        stage_base + i * P.row_bytes, exact_bytes,
                                                        cudaMemcpyHostToDevice, copy_stream), "upload expert");
                         }
+                        cache.upload_bytes[is_decode] += n * exact_bytes;
                         check_cuda(cudaEventRecord(cache.stage_ev[buf_id], copy_stream), "record stage_ev");
                     }
                 }
