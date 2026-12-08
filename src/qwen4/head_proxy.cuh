@@ -282,6 +282,120 @@ __global__ void proxy_gemv_smem_kernel(const void* __restrict__ codes_v,
     }
 }
 
+// 8 warps/block = 256 threads, ~2.5 KB SMEM (100% occupancy on SM89).
+// Quantizes x per 32-element group to int8 and stores transposed sx_q8[b * n_groups + g]
+// so consecutive lanes access consecutive SMEM banks with zero bank conflicts.
+template <int BITS>
+__global__ void proxy_gemv_dp4a_kernel(const void* __restrict__ codes_v,
+                                       const __half* __restrict__ scales,
+                                       const float* __restrict__ x,
+                                       float* __restrict__ scores,
+                                       uint32_t* __restrict__ aux,
+                                       int K, int vocab) {
+#if !defined(STRATA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
+    extern __shared__ uint32_t smem_u32[];
+    const int n_groups = K >> 5;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    int32_t* sx_q8 = reinterpret_cast<int32_t*>(smem_u32);
+    float* sx_sc = reinterpret_cast<float*>(sx_q8 + 8 * n_groups);
+    int32_t* sx_qsum = reinterpret_cast<int32_t*>(sx_sc + n_groups);
+
+    for (int g = warp; g < n_groups; g += 8) {
+        const float xv = x[(g << 5) + lane];
+        float amax = fabsf(xv);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const bool fin = isfinite(amax);
+        const float inv = (fin && amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int32_t q = fin ? max(-127, min(127, __float2int_rn(xv * inv))) : 0;
+        int32_t qsum = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+        if (lane == 0) {
+            sx_sc[g] = fin ? (amax * (1.0f / 127.0f)) : amax;
+            sx_qsum[g] = qsum;
+        }
+        const int32_t q0 = q & 0xFF;
+        const int32_t q1 = __shfl_down_sync(0xffffffffu, q, 8) & 0xFF;
+        const int32_t q2 = __shfl_down_sync(0xffffffffu, q, 16) & 0xFF;
+        const int32_t q3 = __shfl_down_sync(0xffffffffu, q, 24) & 0xFF;
+        if (lane < 8) {
+            sx_q8[lane * n_groups + g] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+    }
+    __syncthreads();
+
+    float local_max = -INFINITY;
+    float local_min = INFINITY;
+    int local_nf = 0;
+
+    const int row_step = gridDim.x * 8;
+    for (int row = blockIdx.x * 8 + warp; row < vocab; row += row_step) {
+        float acc = 0.0f;
+        const size_t base = size_t(row) * n_groups;
+        for (int g = lane; g < n_groups; g += 32) {
+            const float sc = __half2float(scales[base + g]) * sx_sc[g];
+            const int32_t qsum = sx_qsum[g];
+            if constexpr (BITS == 1) {
+                const uint32_t m0 = static_cast<const uint32_t*>(codes_v)[base + g];
+                int32_t s0 = 0;
+                #pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    s0 = __dp4a(static_cast<int32_t>((m0 >> b) & 0x01010101u), sx_q8[b * n_groups + g], s0);
+                }
+                acc = fmaf(static_cast<float>(2 * s0 - qsum), sc, acc);
+            } else {
+                const uint2 m = static_cast<const uint2*>(codes_v)[base + g];
+                const uint32_t m0 = m.x, m1 = m.y;
+                int32_t s0 = 0, s1 = 0;
+                #pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    const int32_t xq = sx_q8[b * n_groups + g];
+                    s0 = __dp4a(static_cast<int32_t>((m0 >> b) & 0x01010101u), xq, s0);
+                    s1 = __dp4a(static_cast<int32_t>((m1 >> b) & 0x01010101u), xq, s1);
+                }
+                acc = fmaf(static_cast<float>(4 * s1 + 2 * s0 - 3 * qsum), sc, acc);
+            }
+        }
+        acc = wp_sum(acc);
+        if (lane == 0) {
+            scores[row] = acc;
+            if (isfinite(acc)) {
+                local_max = fmaxf(local_max, acc);
+                local_min = fminf(local_min, acc);
+            } else {
+                local_nf = 1;
+            }
+        }
+    }
+
+    __shared__ float sm_max[8], sm_min[8];
+    __shared__ int sm_nf[8];
+    if (lane == 0) {
+        sm_max[warp] = local_max;
+        sm_min[warp] = local_min;
+        sm_nf[warp] = local_nf;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bmax = -INFINITY, bmin = INFINITY;
+        int bnf = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            bmax = fmaxf(bmax, sm_max[w]);
+            bmin = fminf(bmin, sm_min[w]);
+            bnf |= sm_nf[w];
+        }
+        if (isfinite(bmax)) atomicMax(&aux[kAuxMaxOrd], f32_to_ord(bmax));
+        if (isfinite(bmin)) atomicMin(&aux[kAuxMinOrd], f32_to_ord(bmin));
+        if (bnf) atomicOr(&aux[kAuxNonFinite], 1u);
+    }
+#endif
+}
+
 inline int proxy_opt_tristate() {
     static const int v = []() {
         const char* p = std::getenv("TINTERO_QWEN4_OPT_PROXY");
@@ -538,6 +652,7 @@ struct HeadProxy {
     int vocab = 0;
     int k_cand = 0;
     int sm_count = 0;
+    bool use_dp4a = false;
     void* d_codes = nullptr;
     __half* d_scales = nullptr;
     float* d_proxy_scores = nullptr;
@@ -576,6 +691,7 @@ struct HeadProxy {
         fr(d_cand_ids);
         fr(d_cand_scores);
         bits = width = vocab = k_cand = 0;
+        use_dp4a = false;
         bytes = 0;
     }
 
@@ -601,6 +717,7 @@ struct HeadProxy {
         int cc_maj = 0, cc_min = 0;
         cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
+        use_dp4a = (cc_maj > 7 || (cc_maj == 7 && cc_min >= 5)) && (width % 32 == 0) && (width <= 4096);
         if (head_proxy_detail::proxy_carveout_enabled(cc_maj, cc_min)) {
             // 33 KB SMEM/CTA fits 3 CTAs/SM on SM89 with 100 KB carveout vs 1 CTA/SM at default 64 KB (bit-exact).
             if (bits == 1) {
@@ -670,16 +787,28 @@ struct HeadProxy {
         }
         head_proxy_detail::proxy_reset_aux_kernel<<<1, 256, 0, stream>>>(d_aux, d_hist);
         const int n_groups = width >> 5;
-        const size_t smem_bytes = (width <= 2048)
-            ? (size_t(n_groups) * 129 * sizeof(float))
-            : ((size_t(n_groups) * 33 + size_t(n_groups)) * sizeof(float));
-        const int grid = std::min((vocab + 3) / 4, sm_count * 12);
-        if (bits == 1) {
-            head_proxy_detail::proxy_gemv_smem_kernel<1><<<grid, 128, smem_bytes, stream>>>(
-                d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+        if (use_dp4a && head_proxy_detail::proxy_opt_enabled()) {
+            const size_t smem_bytes = size_t(n_groups) * (8 * sizeof(int32_t) + sizeof(float) + sizeof(int32_t));
+            const int grid = std::min((vocab + 7) / 8, sm_count * 12);
+            if (bits == 1) {
+                head_proxy_detail::proxy_gemv_dp4a_kernel<1><<<grid, 256, smem_bytes, stream>>>(
+                    d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+            } else {
+                head_proxy_detail::proxy_gemv_dp4a_kernel<2><<<grid, 256, smem_bytes, stream>>>(
+                    d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+            }
         } else {
-            head_proxy_detail::proxy_gemv_smem_kernel<2><<<grid, 128, smem_bytes, stream>>>(
-                d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+            const size_t smem_bytes = (width <= 2048)
+                ? (size_t(n_groups) * 129 * sizeof(float))
+                : ((size_t(n_groups) * 33 + size_t(n_groups)) * sizeof(float));
+            const int grid = std::min((vocab + 3) / 4, sm_count * 12);
+            if (bits == 1) {
+                head_proxy_detail::proxy_gemv_smem_kernel<1><<<grid, 128, smem_bytes, stream>>>(
+                    d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+            } else {
+                head_proxy_detail::proxy_gemv_smem_kernel<2><<<grid, 128, smem_bytes, stream>>>(
+                    d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+            }
         }
         const int hgrid = std::min((vocab + 255) / 256, sm_count * 4);
         head_proxy_detail::proxy_hist_kernel<<<hgrid, 256, 0, stream>>>(d_proxy_scores, d_aux, d_hist, vocab);
