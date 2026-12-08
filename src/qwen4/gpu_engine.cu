@@ -154,30 +154,50 @@ bool parse_env_mib(const char* name, size_t& out_bytes) {
     return true;
 }
 
-// Query effective cgroup v2 memory limit (minimum of memory.high and memory.max along the
-// cgroup hierarchy) on Linux so the pinned host expert pool stays below cgroup throttling.
-size_t query_cgroup_memory_limit() {
+// The expert pool uses the cgroup v2 ceiling. Host page registration also checks
+// the unused memory at each ancestor, including v1 memory controllers.
+size_t query_cgroup_memory_limit(size_t* available = nullptr) {
+    if (available) *available = std::numeric_limits<size_t>::max();
 #ifndef _WIN32
     std::ifstream cg("/proc/self/cgroup");
-    std::string line, rel;
+    std::string line, rel, memory_v1;
     while (std::getline(cg, line)) {
         if (line.rfind("0::", 0) == 0) {
             rel = line.substr(3);
-            break;
+        } else if (available) {
+            const size_t first = line.find(':');
+            const size_t last = line.find(':', first + 1);
+            if (last != std::string::npos && first < last) {
+                const std::string controllers = "," + line.substr(first + 1, last - first - 1) + ",";
+                if (controllers.find(",memory,") != std::string::npos) memory_v1 = line.substr(last + 1);
+            }
         }
     }
+    const bool v1 = !memory_v1.empty();
+    if (v1) rel = memory_v1;
     if (rel.empty()) return 0;
     size_t best = 0;
     std::string cur = rel;
     for (;;) {
-        const std::string dir = "/sys/fs/cgroup" + (cur == "/" ? std::string() : cur);
-        for (const char* fname : {"/memory.high", "/memory.max"}) {
+        std::string dir = "/sys/fs/cgroup";
+        if (v1) dir += "/memory";
+        if (cur != "/") dir += cur;
+        const char* hard_limit = v1 ? "/memory.limit_in_bytes" : "/memory.max";
+        const char* throttle = v1 ? nullptr : "/memory.high";
+        for (const char* fname : {hard_limit, throttle}) {
+            if (!fname) continue;
             std::ifstream f(dir + fname);
             std::string val;
             if (f >> val && val != "max") {
                 try {
                     const size_t bytes = static_cast<size_t>(std::stoull(val));
                     if (bytes > 0 && (best == 0 || bytes < best)) best = bytes;
+                    if (available) {
+                        size_t used = 0;
+                        std::ifstream usage(dir + (v1 ? "/memory.usage_in_bytes" : "/memory.current"));
+                        const size_t room = (usage >> used) && used < bytes ? bytes - used : 0;
+                        *available = std::min(*available, room);
+                    }
                 } catch (...) {}
             }
         }
@@ -8043,7 +8063,11 @@ struct GpuModel::Impl {
     GpuBuf d_df_gate, d_df_uniforms, d_df_steps;
 
     bool has_any_ple = false;
-    bool ple_gpu_gather = false;
+    struct UnregisterHost {
+        void operator()(uint8_t* p) const { cudaHostUnregister(p); }
+    };
+    std::unique_ptr<uint8_t, UnregisterHost> registered_ple;
+    const uint8_t* d_ple_table = nullptr;
     TensorView ple_table;
     float ple_table_scale = 1.0f;
     int ple_kernel = 0, ple_heads_per_ngram = 0, ple_head_dim = 0, ple_n_heads = 0, ple_dilation = 0, ple_hist_cap = 0;
@@ -8456,10 +8480,6 @@ struct GpuModel::Impl {
         if (!ple_layers.empty()) {
             has_any_ple = true;
             ple_table = w.view("per_layer_token_embd.weight");
-            ple_gpu_gather = ple_table.on_gpu &&
-                (ple_table.type == QUANT_Q5_0 || ple_table.type == QUANT_IQ4_NL ||
-                 ple_table.type == QUANT_Q8_0 || ple_table.type == QUANT_F16 ||
-                 ple_table.type == QUANT_BF16 || ple_table.type == QUANT_F32);
             if (w.has("per_layer_token_embd.scale")) ple_table_scale = w.tensor("per_layer_token_embd.scale").at(0);
             ple_kernel = static_cast<int>(w.integer("qwen4exp.ple.conv_kernel"));
             ple_heads_per_ngram = static_cast<int>(w.integer("qwen4exp.ple.heads_per_ngram"));
@@ -8479,19 +8499,9 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_ple_mults.ptr, mults.data(), mults.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "upload ple mults");
             check_cuda(cudaMemcpy(d_ple_offsets.ptr, offsets.data(), offsets.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "upload ple offsets");
             check_cuda(cudaMemcpy(d_ple_vocabs.ptr, vocabs.data(), vocabs.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "upload ple vocabs");
-            if (!ple_gpu_gather && ple_table.file_idx >= 0 && ple_table.file_idx < static_cast<int>(w.shard_paths().size())) {
-                try {
-                    ple_file.open(w.shard_paths()[ple_table.file_idx], true);
-                    const unsigned hw = std::thread::hardware_concurrency();
-                    ple_io.start(static_cast<int>(std::clamp<unsigned>(hw * 2, 4u, 16u)));
-                } catch (...) {
-                    ple_file.close();
-                }
-            }
         }
 
         bool all_gpu = token_embd.on_gpu && output_w.on_gpu && head_mixer.down.on_gpu && head_mixer.up.on_gpu;
-        if (has_any_ple && !ple_gpu_gather) all_gpu = false;
 
         if (has_mtp) {
             recurrent_flags.resize(n_layers);
@@ -8765,6 +8775,10 @@ struct GpuModel::Impl {
         if (const size_t bytes = w.expert_cache_bytes()) {
             init_expert_cache(bytes);
             all_gpu = false;   // The host picks cache rows between the router and the experts.
+        }
+        if (has_any_ple) {
+            init_ple_gather();
+            all_gpu = all_gpu && ple_table.on_gpu && d_ple_table;
         }
         can_use_graph = all_gpu && !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH");
         can_use_verify_graph = (has_mtp || has_dflash) && can_use_graph && tensor_cores && attention_splitkv_fits();
@@ -9961,6 +9975,74 @@ struct GpuModel::Impl {
         return verifying && M > 1 && (M - 1 <= verify_snap_slots);
     }
 
+    void init_ple_gather() {
+        const bool supported = ple_table.type == QUANT_Q5_0 || ple_table.type == QUANT_IQ4_NL ||
+                               ple_table.type == QUANT_Q8_0 || ple_table.type == QUANT_F16 ||
+                               ple_table.type == QUANT_BF16 || ple_table.type == QUANT_F32;
+        if (supported && ple_table.on_gpu) {
+            d_ple_table = ple_table.data;
+            return;
+        }
+        size_t budget = 0;
+        parse_env_mib("TINTERO_QWEN4_PLE_HOST_MIB", budget);
+        if (supported && !ple_table.on_gpu && budget >= ple_table.total_bytes && try_map_ple()) return;
+
+        if (ple_table.file_idx >= 0 && ple_table.file_idx < static_cast<int>(weights.shard_paths().size())) {
+            try {
+                ple_file.open(weights.shard_paths()[ple_table.file_idx], true);
+                const unsigned hw = std::thread::hardware_concurrency();
+                ple_io.start(static_cast<int>(std::clamp<unsigned>(hw * 2, 4u, 16u)));
+            } catch (...) {
+                ple_file.close();
+            }
+        }
+        if (budget) {
+            const char* path = ple_file.is_direct() ? "direct file reads" : ple_file.is_open() ? "file reads" : "the file mapping";
+            std::fprintf(stderr, "tintero: Qwen4 PLE using %s on the host\n", path);
+        }
+    }
+
+    bool try_map_ple() {
+        // The expert pool is already allocated. Check both the machine and the remaining
+        // cgroup budget before pinning file-backed pages for the lifetime of the model.
+        ik2::tier::HostRamInfo cg;
+        cg.total = query_cgroup_memory_limit(&cg.avail);
+        cg.total = std::min(cg.total, ik2::tier::query_host_ram().total);
+        if (ple_table.total_bytes > ik2::tier::default_host_ram_budget() ||
+            (cg.avail != std::numeric_limits<size_t>::max() && ple_table.total_bytes > ik2::tier::default_host_ram_budget(cg))) {
+            std::fprintf(stderr, "tintero: insufficient host RAM headroom to map the Qwen4 PLE table\n");
+            return false;
+        }
+        int read_only = 0;
+        cudaError_t status = cudaDeviceGetAttribute(&read_only, cudaDevAttrHostRegisterReadOnlySupported, device_id);
+        if (status != cudaSuccess) {
+            std::fprintf(stderr, "tintero: cannot query read-only host registration for PLE (%s)\n", cudaGetErrorString(status));
+            cudaGetLastError();
+            return false;
+        }
+        if (!read_only) {
+            std::fprintf(stderr, "tintero: CUDA device does not support read-only mapped PLE memory\n");
+            return false;
+        }
+        auto* host = const_cast<uint8_t*>(ple_table.host);
+        status = cudaHostRegister(host, ple_table.total_bytes, cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+        if (status == cudaSuccess) {
+            registered_ple.reset(host);
+            void* device = nullptr;
+            status = cudaHostGetDevicePointer(&device, host, 0);
+            if (status == cudaSuccess) {
+                d_ple_table = static_cast<const uint8_t*>(device);
+                std::fprintf(stderr, "tintero: Qwen4 PLE gathered from %.2f GiB of mapped host RAM\n",
+                             double(ple_table.total_bytes) / double(size_t(1) << 30));
+                return true;
+            }
+            registered_ple.reset();
+        }
+        std::fprintf(stderr, "tintero: Qwen4 PLE host registration unavailable (%s)\n", cudaGetErrorString(status));
+        cudaGetLastError();
+        return false;
+    }
+
     void run_ple(GpuLayer& L, int M) {
         if (M > kSmallBatch) {
             ple_hash_chunk_parallel_kernel<<<(M + 255) / 256, 256, 0, stream>>>(
@@ -9978,10 +10060,10 @@ struct GpuModel::Impl {
                 snap_verifying(M) ? d_ple_prev_first.as<int64_t>() : nullptr);
         }
 
-        if (ple_gpu_gather) {
+        if (d_ple_table) {
             dispatch_quant(ple_table.type, [&](auto tag) {
                 ple_gather_kernel<decltype(tag)::value><<<dim3(ple_n_heads, M), 128, 0, stream>>>(
-                    ple_table.data, ple_table.row_bytes, d_ple_indices.as<int64_t>(),
+                    d_ple_table, ple_table.row_bytes, d_ple_indices.as<int64_t>(),
                     d_ple_emb.as<float>(), ple_head_dim, ple_n_heads, width, ple_table_scale);
             });
         } else {
