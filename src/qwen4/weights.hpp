@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace qwen4 {
@@ -83,6 +84,10 @@ public:
     const float* device_f32(const std::string& name);
 
     size_t gpu_bytes_used() const;
+    void load_lora(uint64_t generation, const std::string& spec);
+    void select_lora(uint64_t generation);
+    size_t unload_lora(uint64_t generation);
+    std::pair<int, int> lora_ranks(uint64_t generation) const;
     int dense_lora_rank() const;
     int expert_lora_rank() const;
     // Nonzero when the routed experts did not fit: the GPU memory left for a cache of them.

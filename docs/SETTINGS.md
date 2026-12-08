@@ -207,10 +207,10 @@ report the engine's actual availability and effective default. With no direction
 requests use the stock model and an explicit `true` returns HTTP 400. Inkling keeps its
 startup setting for every request and rejects `false` when a direction is loaded.
 
-Qwen4 discards the saved prompt checkpoint when the projection mode changes. Repeated
-requests in the same mode can still reuse the prefix, subject to the existing token,
-image and position checks. When CUDA Graphs are enabled, the engine captures them on
-first use for each mode.
+Qwen4 keys each saved prompt by its effective projection mode. Live adapter serving can retain
+both modes up to its host RAM budget. Without live aliases, the single checkpoint is cleared
+when the mode changes. When CUDA Graphs are enabled, the engine captures them on first use
+for each mode and discards them when the adapter generation changes.
 
 ## Qwen4 GGUF LoRA
 
@@ -232,6 +232,45 @@ The default scale is `1`. Negative scales invert the contribution. A zero scale 
 Use GGUF LoRA files for the exact `qwen4exp` base. Supported targets are attention Q, K, V and output, recurrent SSM output, shared expert gate, up and down, and routed expert gate, up and down. An adapter for fused expert gate/up must target the fused tensor in the base. Factors may be F32, F16 or BF16.
 
 The adapter stack is fixed for the engine process. Prefill, decode and DFlash2 verification use the same stack. Routed factors stay in GPU memory and follow the model's expert IDs, including when the base expert weights use an offload cache. Resident CUDA Graphs reuse the same factors. Inkling retains its existing `--lora PATH` syntax.
+
+### Serve adapter aliases
+
+Set `lora_directory` in a native Qwen4 run config whose engine arguments load the base model. The directory must exist and be writable only by trusted operators. Live aliases require model management and a build that supports live LoRA. Startup `--lora` and live aliases are separate modes.
+
+```json
+{
+  "lora_directory": "/srv/tintero/adapters",
+  "lora_cache_mib": 256,
+  "model_management": true
+}
+```
+
+With the server running, load a local GGUF under that directory, list the models, and send the alias as `model`. Use the configured API key if the server requires one.
+
+```sh
+endpoint=http://127.0.0.1:8085
+curl -fsS "$endpoint/v1/load_lora_adapter" \
+  -H "Authorization: Bearer $TINTERO_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"lora_name":"qwen4-style","lora_path":"style.gguf","scale":0.5}'
+
+curl -fsS "$endpoint/v1/models" -H "Authorization: Bearer $TINTERO_API_KEY"
+
+curl -fsS "$endpoint/v1/chat/completions" \
+  -H "Authorization: Bearer $TINTERO_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-style","messages":[{"role":"user","content":"Name two colors."}],"max_tokens":64}'
+
+curl -fsS "$endpoint/v1/unload_lora_adapter" \
+  -H "Authorization: Bearer $TINTERO_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"lora_name":"qwen4-style"}'
+```
+
+Use the base model ID from `GET /v1/models` to return to the base. Chat Completions, Responses and Messages use the same IDs. The administration endpoints require a direct loopback connection and the server's usual API authentication. Keep these routes out of reverse proxy configurations.
+
+A successful load of an existing alias replaces it for subsequent requests. Tintero stages a private copy of the adapter before validating and uploading it. If validation or allocation fails, the previous alias remains available. Unload removes an alias from discovery immediately. Requests already accepted keep their original generation, including queued and streaming work. Tintero releases retired factors after the last such request finishes. Requests for an unknown model ID in live mode receive HTTP 404. Use an atomic file replacement when publishing a new GGUF to the directory.
+
+`lora_cache_mib` caps the saved prompt data in host RAM across all variants. The default is 256 MiB, and 0 disables live prefix reuse. Tintero retains the latest reusable prompt for each variant and evicts the least recently used entry when needed. It saves KV rows, recurrent state and prompt logits so a return to a variant can restore an exact prompt or continue at a saved chunk boundary. Replacing an adapter creates a new generation with its own scale and cache identity. Cache misses use normal prefill.
+
+Run the HTTP protocol fixture without CUDA using `python3 -m unittest serve.test_live_lora`. Run `python3 tools/qwen4_live_lora_check.py build/tintero` on a CUDA machine to check cold-process parity, cache reuse and eviction, and memory release with generated GGUFs. Pass `--dflash` to exercise a synthetic drafter or `--projection` to check cache reuse across per-request projection modes.
 
 ## Inkling-2-Small
 

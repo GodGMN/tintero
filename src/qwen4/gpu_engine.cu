@@ -23,6 +23,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <utility>
 #include <mutex>
 #include <thread>
 #include <cstdio>
@@ -8379,6 +8380,85 @@ struct GpuModel::Impl {
     int max_idx_k_cap = 256;
     int max_idx_q_cap = 1024;
 
+    struct LoraScratch {
+        GpuBuf low, moe;
+    };
+    std::map<uint64_t, LoraScratch> live_lora_scratch;
+    LoraScratch* active_lora_scratch = nullptr;
+    uint64_t active_lora_generation = 0;
+
+    void load_lora(uint64_t generation, const std::string& spec) {
+        try {
+            weights.load_lora(generation, spec);
+        } catch (...) {
+            cudaGetLastError();
+            throw;
+        }
+        try {
+            const auto [dense, expert] = weights.lora_ranks(generation);
+            LoraScratch scratch;
+            const size_t rows = std::max(prefill_chunk, kSmallBatch);
+            scratch.low.alloc(rows * std::max(size_t(dense), size_t(expert) * k_used) * sizeof(float));
+            if (expert) scratch.moe.alloc(rows * k_used * std::max(2 * ff_dim, width) * sizeof(float));
+            size_t free = 0, total = 0;
+            check_cuda(cudaMemGetInfo(&free, &total), "query LoRA memory");
+            if (free < std::min(vram_headroom / 2, size_t(256) << 20))
+                throw std::runtime_error("Qwen4 GPU: LoRA would consume working VRAM headroom");
+            live_lora_scratch.emplace(generation, std::move(scratch));
+            std::fprintf(stderr, "qwen4 LoRA %llu loaded: %zu device bytes free\n",
+                         static_cast<unsigned long long>(generation), free);
+        } catch (...) {
+            weights.unload_lora(generation);
+            cudaGetLastError();
+            throw;
+        }
+    }
+
+    void select_lora(uint64_t generation) {
+        if (generation == active_lora_generation) return;
+        auto* scratch = generation ? &live_lora_scratch.at(generation) : nullptr;
+        check_cuda(cudaStreamSynchronize(stream), "switch LoRA");
+        // Captured graphs contain both factor and scratch addresses.
+        destroy_graphs();
+        weights.select_lora(generation);
+        for (auto& layer : layers) {
+            const std::string prefix = "blk." + std::to_string(layer.id) + ".";
+            const auto bind = [&](TensorView& view, const char* target) {
+                if (view.host) view.lora = weights.view(prefix + target).lora;
+            };
+            bind(layer.attn_q, "attn_q.weight");
+            bind(layer.attn_k, "attn_k.weight");
+            bind(layer.attn_v, "attn_v.weight");
+            bind(layer.attn_o, "attn_output.weight");
+            bind(layer.ssm_out, "ssm_out.weight");
+            bind(layer.gate_shexp, "ffn_gate_shexp.weight");
+            bind(layer.up_shexp, "ffn_up_shexp.weight");
+            bind(layer.down_shexp, "ffn_down_shexp.weight");
+            bind(layer.gate_up_exps, "ffn_gate_up_exps.weight");
+            bind(layer.gate_exps, "ffn_gate_exps.weight");
+            bind(layer.up_exps, "ffn_up_exps.weight");
+            bind(layer.down_exps, "ffn_down_exps.weight");
+        }
+        active_lora_scratch = scratch;
+        active_lora_generation = generation;
+        for (auto& state : prefix_states) state.position = -1;
+    }
+
+    void unload_lora(uint64_t generation) {
+        size_t before = 0, after = 0, total = 0;
+        if (cudaMemGetInfo(&before, &total) != cudaSuccess) before = 0;
+        if (active_lora_generation == generation) select_lora(0);
+        size_t bytes = 0;
+        if (const auto it = live_lora_scratch.find(generation); it != live_lora_scratch.end()) {
+            bytes = it->second.low.bytes + it->second.moe.bytes;
+            live_lora_scratch.erase(it);
+        }
+        bytes += weights.unload_lora(generation);
+        if (cudaMemGetInfo(&after, &total) != cudaSuccess) after = 0;
+        std::fprintf(stderr, "qwen4 LoRA %llu unloaded: %zu allocation bytes released, %zu -> %zu device bytes free\n",
+                     static_cast<unsigned long long>(generation), bytes, before, after);
+    }
+
     size_t lora_low_cols() const {
         return std::max(size_t(dense_lora_rank), size_t(expert_lora_rank) * k_used);
     }
@@ -8641,6 +8721,15 @@ struct GpuModel::Impl {
         if (cache.total_rows > 0) grow_vram_pools();
     }
 
+    void destroy_graphs() {
+        for (int mode = 0; mode < 2; ++mode) {
+            if (decode_graph[mode]) cudaGraphExecDestroy(std::exchange(decode_graph[mode], nullptr));
+            for (auto& exec : verify_graph[mode]) {
+                if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+            }
+        }
+    }
+
     ~Impl() {
         report_profile();
         if (copy_stream) cudaStreamSynchronize(copy_stream);
@@ -8660,12 +8749,7 @@ struct GpuModel::Impl {
         if (route_d2h_ev) cudaEventDestroy(route_d2h_ev);
         if (upload_done_ev) cudaEventDestroy(upload_done_ev);
         if (moe_done_ev) cudaEventDestroy(moe_done_ev);
-        for (int mode = 0; mode < 2; ++mode) {
-            if (decode_graph[mode]) cudaGraphExecDestroy(decode_graph[mode]);
-            for (auto exec : verify_graph[mode]) {
-                if (exec) cudaGraphExecDestroy(exec);
-            }
-        }
+        destroy_graphs();
         if (cublas) cublasDestroy(cublas);
         if (copy_stream) cudaStreamDestroy(copy_stream);
         if (stream) cudaStreamDestroy(stream);
@@ -8754,6 +8838,70 @@ struct GpuModel::Impl {
         return pos;
     }
 
+    template <class Visit>
+    void prefix_kv(int position, Visit visit) {
+        const size_t rows = kv_data_bytes_per_layer(position);
+        const size_t scales = kv_scale_bytes_per_layer(position);
+        for (auto& layer : layers) {
+            if (layer.is_recurrent) continue;
+            visit(layer.d_k_cache.ptr, rows);
+            visit(layer.d_v_cache.ptr, rows);
+            visit(layer.d_k_scales.ptr, scales);
+            visit(layer.d_v_scales.ptr, scales);
+            if (layer.pool_size > 0) {
+                const size_t pools = position / layer.pool_size;
+                visit(layer.d_pooled_keys.ptr, pools * layer.index_dim * sizeof(__half));
+            }
+        }
+    }
+
+    size_t snapshot_bytes(int boundary) {
+        const auto& end = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)];
+        size_t bytes = prefix_state_bytes() * (boundary ? 2 : 1);
+        prefix_kv(end.position, [&](void*, size_t n) { bytes += n; });
+        return bytes;
+    }
+
+    template <class Copy>
+    void transfer_snapshot(const PrefixSnapshot& snapshot, Copy copy) {
+        copy(prefix_states[static_cast<int>(PrefixPoint::PromptEnd)].data.ptr, prefix_state_bytes());
+        if (snapshot.boundary) {
+            copy(prefix_states[static_cast<int>(PrefixPoint::ChunkBoundary)].data.ptr, prefix_state_bytes());
+        }
+        prefix_kv(snapshot.position, copy);
+        check_cuda(cudaStreamSynchronize(stream), "sync LoRA prefix");
+    }
+
+    PrefixSnapshot snapshot_prefix(int boundary) {
+        PrefixSnapshot snapshot;
+        snapshot.position = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)].position;
+        snapshot.boundary = boundary;
+        snapshot.data.resize(snapshot_bytes(boundary));
+        auto* data = snapshot.data.data();
+        transfer_snapshot(snapshot, [&](const void* device, size_t bytes) {
+            if (!bytes) return;
+            check_cuda(cudaMemcpyAsync(data, device, bytes, cudaMemcpyDeviceToHost, stream), "save LoRA prefix");
+            data += bytes;
+        });
+        return snapshot;
+    }
+
+    void import_prefix(const PrefixSnapshot& snapshot) {
+        ensure_kv_capacity(snapshot.position);
+        auto& end = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)];
+        auto& boundary = prefix_states[static_cast<int>(PrefixPoint::ChunkBoundary)];
+        end.data.alloc(prefix_state_bytes());
+        if (snapshot.boundary) boundary.data.alloc(prefix_state_bytes());
+        const auto* data = snapshot.data.data();
+        transfer_snapshot(snapshot, [&](void* device, size_t bytes) {
+            if (!bytes) return;
+            check_cuda(cudaMemcpyAsync(device, data, bytes, cudaMemcpyHostToDevice, stream), "load LoRA prefix");
+            data += bytes;
+        });
+        end.position = snapshot.position;
+        boundary.position = snapshot.boundary ? snapshot.boundary : -1;
+    }
+
     void reset() {
         image_prompt = {};
         combine_pending = false;
@@ -8813,7 +8961,7 @@ struct GpuModel::Impl {
     void add_lora(const TensorView& tv, const float* x, float* y, int out_stride,
                   int slots, int input_repeat = 1, const int* ids = nullptr) {
         if (!tv.lora) return;
-        auto* low = d_lora_low.as<float>();
+        auto* low = (active_lora_scratch ? active_lora_scratch->low : d_lora_low).as<float>();
         for (const LoraPair& pair : *tv.lora) {
             projection_rows<false>(pair.a.type, pair.a.data, pair.a.row_bytes, pair.a.row_bytes * pair.rank,
                                    x, low, tv.width, pair.rank, pair.rank, slots, input_repeat, ids, nullptr);
@@ -9670,7 +9818,7 @@ struct GpuModel::Impl {
         const int slots = M * k_used;
         const auto* ids = d_exp_ids.as<int>();
         const auto* hidden = d_hidden.as<float>();
-        auto* projected = d_lora_moe.as<float>();
+        auto* projected = (active_lora_scratch ? active_lora_scratch->moe : d_lora_moe).as<float>();
         auto* mid = d_moe_mid.as<float>();
         const auto project = [&](const TensorView& tv, const float* x, float* y, int stride, int repeat) {
             projection_rows<false>(tv.type, tv.data, tv.row_bytes, tv.expert_bytes, x, y,
@@ -11933,6 +12081,12 @@ bool GpuModel::supports_ablate() const { return impl_->d_ablate_directions.ptr !
 void GpuModel::set_ablate(bool enabled) { impl_->set_ablate(enabled); }
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
+size_t GpuModel::snapshot_bytes(int boundary) { return impl_->snapshot_bytes(boundary); }
+GpuModel::PrefixSnapshot GpuModel::snapshot_prefix(int boundary) { return impl_->snapshot_prefix(boundary); }
+void GpuModel::import_prefix(const PrefixSnapshot& snapshot) { impl_->import_prefix(snapshot); }
+void GpuModel::load_lora(uint64_t generation, const std::string& spec) { impl_->load_lora(generation, spec); }
+void GpuModel::select_lora(uint64_t generation) { impl_->select_lora(generation); }
+void GpuModel::unload_lora(uint64_t generation) { impl_->unload_lora(generation); }
 bool GpuModel::supports_images() const {
     const auto& m = *impl_;
     return !m.has_mtp && !m.has_dflash && m.width == 2048 && m.rope_pairs == 32 &&
