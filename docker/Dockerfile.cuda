@@ -19,6 +19,7 @@ COPY ref/ /ref/
 COPY tests/ /tests/
 COPY data/ /data/
 COPY docs/inkling2-mini/ /docs/inkling2-mini/
+COPY docs/qwen4/ /docs/qwen4/
 COPY docs/PRESETS.md /docs/
 COPY docker/requirements.txt docker/entrypoint.sh /
 COPY docker/prepare-config.py docker/healthcheck.py /docker/
