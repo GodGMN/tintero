@@ -733,7 +733,8 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 park(target);
             }
             if (!resident[target].session)
-                resident[target].session = std::make_unique<Session>(prototype);
+                resident[target].session = std::make_unique<Session>(
+                    prototype.weights, prototype.gpu_model, nullptr, prototype.context, prototype.eos);
             resident[target].used = ++clock;
             return target;
         } catch (...) {
