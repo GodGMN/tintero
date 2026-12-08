@@ -1669,6 +1669,8 @@ class StrataEngine:
         one it holds, so it gets MAYA_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout should exceed it)."""
         wait = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
+        if self.proc.poll() is not None:
+            return
         try:
             if self.multi:
                 self._multi_command("STOP\nQUIT" if self.can_stop else "QUIT")
@@ -1677,6 +1679,7 @@ class StrataEngine:
                     self.proc.stdin.write("STOP\n")         # alone lets it run to max_tokens before the engine ends
                 self.proc.stdin.write("QUIT\n")
                 self.proc.stdin.flush()
+            self.proc.stdin.close()  # Let the native stdin reader reach EOF before waiting for exit.
             end = time.monotonic() + wait
             src = getattr(self, "lines", None)          # after start-up the pump thread owns stdout: read its queue
             while self.proc.poll() is None and time.monotonic() < end:
