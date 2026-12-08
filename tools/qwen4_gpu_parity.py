@@ -766,6 +766,7 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
                     break
             else:
                 raise stopped("before READY")
+            seen = 0
             for request in lines:
                 dump.unlink(missing_ok=True)
                 proc.stdin.write(request + "\n")
@@ -779,8 +780,12 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
                     elif line.startswith("DONE "):
                         logits = dump.read_bytes() if dump.exists() else b""
                         done = line.split()
+                        err.flush()
+                        text = log.read_text()
                         rows.append({"ids": ids, "logits": logits, "reused": int(done[8]), "error": error,
-                                     "drafted": int(done[7])})
+                                     "drafted": int(done[7]),
+                                     "drafts": [l for l in text[seen:].splitlines() if l.startswith("qwen4 draft:")]})
+                        seen = len(text)
                         break
                 else:
                     raise stopped("during a request")
@@ -855,6 +860,37 @@ def test_prefix(engine, model, tmp, chunk, label, settings=None, draft=None):
     _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
     return compare_prefix(f"{label}, chunks of {c}", [(name, reuse, image is not None) for name, _, reuse, image in steps],
                           cold, warm)
+
+
+def test_mtp_window(engine, model, tmp, chunk, draft):
+    """With the experts in the cache, the prompt is read a layer at a time over a window of
+    chunks and the MTP block reads the window last. Logits, tokens and every MTP proposal must
+    match a prompt read chunk by chunk, cold and from both checkpoints."""
+    c = chunk
+    t = [(i * 7 + 3) % 120 for i in range(3 * c + 8)]
+    prompts = [t[:c + 3], t[:2 * c + 5], t[:3 * c], t[:3 * c + 8], [(x + 1) % 120 for x in t[:1]] + t[1:2 * c + 2]]
+    lines = [request_line(p) for p in prompts]
+    env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", "TINTERO_QWEN4_PREFILL_CHUNK": str(c),
+           "TINTERO_QWEN4_DRAFT_TRACE": "1", "TINTERO_QWEN4_MTP_STEPS": "2"}
+    ok = True
+    for prefix in ("0", "1"):
+        _, chunked = serve_requests(engine, model, lines, tmp,
+                                    dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW="0"), draft)
+        for window in (2 * c, 8 * c):
+            _, rows = serve_requests(engine, model, lines, tmp,
+                                     dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW=str(window)), draft)
+            problems = []
+            for i, (a, b) in enumerate(zip(chunked, rows)):
+                for key in ("ids", "logits", "reused", "error", "drafts"):
+                    if a[key] != b[key]:
+                        problems.append(f"request {i}: {key} differ")
+                if not b["drafts"] or not b["logits"]:
+                    problems.append(f"request {i}: nothing to compare")
+            good = not problems
+            ok &= good
+            print(f"[{'PASS' if good else 'FAIL'}] MTP prefill window of {window}, chunks of {c}, "
+                  f"checkpoints {'on' if prefix == '1' else 'off'}" + "".join(f"\n  {p}" for p in problems))
+    return ok
 
 
 def test_vision_prefix(engine, model, tmp):
@@ -1120,6 +1156,8 @@ def main():
                                           ("elastic VMM", {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
                 if not test_prefix(engine, split1, tmp, chunk, label, settings, head):
                     all_ok = False
+            if not test_mtp_window(engine, split1, tmp, chunk, draft):
+                all_ok = False
         sys.exit(0 if all_ok else 1)
 
 

@@ -125,6 +125,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 |---|---|
 | `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per causal subchunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). |
 | `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
+| `TINTERO_QWEN4_PREFILL_FARTHEST` | While reading a prompt, evict the cold expert of the layer read most recently, which is needed last (default 1; 0 evicts in load order). |
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the VRAM expert cache, including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
 | `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 1100 MiB). |
@@ -139,6 +140,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
 | `TINTERO_QWEN4_SPEC_STATS=1` | Print per-request speculative decoding acceptance, histogram and draft/verify/keep timings to stderr. |
+| `TINTERO_QWEN4_DRAFT_TRACE=1` | Print each MTP round to stderr: tokens read, the proposed tokens and how many the model accepted. |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
 | `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, the cache hits and misses, and the expert bytes uploaded and read from disk per token for prompt reading and decode, when the process exits. |
 | `TINTERO_QWEN4_CACHE_TRACE=N` | Every N decode steps, print the running decode misses, uploaded and disk bytes, and cache rows. |

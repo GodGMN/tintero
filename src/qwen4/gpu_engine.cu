@@ -8409,7 +8409,7 @@ struct GpuModel::Impl {
 
         const size_t kv_init_bytes = size_t(n_attn) * kv_total_bytes_per_layer(kv_mapped_ctx);
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
-        const size_t win_res_bytes = (!(has_mtp || has_dflash) && prefill_window > prefill_chunk)
+        const size_t win_res_bytes = (!has_dflash && prefill_window > prefill_chunk)
             ? size_t(prefill_window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
         vram_headroom = size_t(1100) << 20;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_VRAM_RESERVE_MIB", parsed)) {
@@ -9149,7 +9149,7 @@ struct GpuModel::Impl {
 
     void enter_prefill_mode(int W, int M) {
         if (M <= kSmallBatch) return;
-        const size_t need_win = (W > prefill_chunk && !has_mtp && !has_dflash)
+        const size_t need_win = (W > prefill_chunk && !has_dflash)
             ? size_t(W) * size_t(streams) * size_t(width) * sizeof(float) : 0;
         const size_t need_act = (alloc_scratch_M < M)
             ? size_t(M) * (size_t(380) << 10) + lora_scratch_bytes(M) : 0;
@@ -11124,6 +11124,8 @@ struct GpuModel::Impl {
         int rows = 0;
         int hand = 0;
         int prefill_hand = 0;
+        int far_layer = -1;          // layer the farthest-use scan below was started for
+        int far_next = 0;            // next (layer distance, expert) of that scan
         int bypass_per_bank = 0;     // streaming bypass slots per bank (0 when disabled)
         int bypass_rows = 0;         // [0 .. bypass_rows) reserved for double-buffered cold-miss bypass
         int bypass_bank = 0;         // alternating bank index (0 or 1)
@@ -11161,6 +11163,7 @@ struct GpuModel::Impl {
         size_t cap_bytes = std::numeric_limits<size_t>::max();   // TINTERO_QWEN4_EXPERT_CACHE_MIB
         bool no_bypass = env_flag("TINTERO_QWEN4_NO_BYPASS");
         bool coop_tier = env_flag_default_on("TINTERO_QWEN4_COOP_TIER");
+        bool prefill_farthest = env_flag_default_on("TINTERO_QWEN4_PREFILL_FARTHEST");
         int bypass_min_freq = []() {
             const char* v = std::getenv("TINTERO_QWEN4_BYPASS_MIN_FREQ");
             return (v && *v) ? std::max(1, std::atoi(v)) : 4;
@@ -11711,6 +11714,31 @@ struct GpuModel::Impl {
         const uint32_t cur_call = cache.call;
         const int base = P.bypass_rows;
         const int nrows = P.rows - base;
+        if (is_prefill && cache.prefill_farthest) {
+            // A prompt visits the layers in a cycle, so the cold expert needed last is one of the
+            // layer read just before this one, then of the layer before that. Evicting in load
+            // order instead drops every layer shortly before its turn comes round again.
+            if (P.free_rows > 0) {
+                for (int step = 0; step < nrows; ++step) {
+                    const int r = P.prefill_hand;
+                    P.prefill_hand = base + ((r - base + 1) % nrows);
+                    if (P.owner[r] < 0) return r;
+                }
+            }
+            const int blocks = static_cast<int>(layers.size());
+            if (P.far_layer != cur_layer) {
+                P.far_layer = cur_layer;
+                P.far_next = 0;
+            }
+            // Rows this scan passed stay unusable while the layer is read: decode-hot, or taken by it.
+            for (const int end = (blocks - 1) * n_experts; P.far_next < end; ++P.far_next) {
+                const int layer = ((cur_layer - 1 - P.far_next / n_experts) % blocks + blocks) % blocks;
+                const int pool = cache.layer_pool[layer];
+                if (pool < 0 || &cache.pools[pool] != &P) continue;
+                const int r = cache.row_of[layer * n_experts + P.far_next % n_experts];
+                if (r >= base && r < P.rows && P.stamp[r] != cur_call && P.score[r] == 0) return r;
+            }
+        }
         if (is_prefill) {
             // Pass 1: prefer empty or cold/prefill slots (score == 0) from OTHER layers so both
             // decode-hot experts AND already-loaded experts of the current layer-major window survive!
@@ -12984,7 +13012,7 @@ struct GpuModel::Impl {
     }
 
     int effective_prefill_window() const {
-        if (cache.total_rows > 0 && !has_mtp && !has_dflash && prefill_window > prefill_chunk) {
+        if (cache.total_rows > 0 && !has_dflash && prefill_window > prefill_chunk) {
             int w = prefill_window;
             if (elastic_enabled && w > kDefaultPrefillWindow) {
                 size_t free_b = 0, total_b = 0;
@@ -13012,9 +13040,9 @@ struct GpuModel::Impl {
     // Layer-major prefill window: runs each layer across W tokens in causal subchunks of
     // `prefill_chunk` so every layer's routed experts are uploaded to VRAM once per W tokens
     // instead of once per `prefill_chunk` tokens, while keeping scratch memory and arithmetic
-    // shapes identical to `run_chunk`.
+    // shapes identical to `run_chunk`. The MTP block reads the window last, in the same subchunks.
     Vec run_window(const int* tokens, int W, bool need_logits, int checkpoint_at = -1, CandidateRows* compact = nullptr) {
-        if (W <= prefill_chunk || cache.total_rows == 0 || has_mtp || has_dflash || verifying || prefill_window <= prefill_chunk) {
+        if (W <= prefill_chunk || cache.total_rows == 0 || has_dflash || verifying || prefill_window <= prefill_chunk) {
             Vec out;
             for (int off = 0; off < W; off += prefill_chunk) {
                 if (checkpoint_at > 0 && off == checkpoint_at) save_prefix(PrefixPoint::ChunkBoundary);
@@ -13080,9 +13108,10 @@ struct GpuModel::Impl {
             ckpt = &prefix_states[static_cast<int>(PrefixPoint::ChunkBoundary)];
             ckpt->position = -1;
             ckpt->data.alloc(prefix_state_bytes());
-            layer_ckpt_off.resize(n_layers);
-            size_t off = d_ple_prev.bytes;
-            for (int i = 0; i < n_layers; ++i) {
+            // The order of prefix_buffers().
+            layer_ckpt_off.resize(layers.size());
+            size_t off = d_ple_prev.bytes + (has_mtp ? row_bytes_f : 0);
+            for (size_t i = 0; i < layers.size(); ++i) {
                 layer_ckpt_off[i] = off;
                 for (GpuBuf* buf : {&layers[i].d_ple_hist, &layers[i].d_conv_state,
                                     &layers[i].d_ssm_state, &layers[i].d_pool_sum}) {
@@ -13157,7 +13186,6 @@ struct GpuModel::Impl {
             }
         }
 
-        if (ckpt) ckpt->position = win_start + checkpoint_at;
         pos += W;
         d_pos_dirty = true;
         Vec out_logits;
@@ -13173,6 +13201,36 @@ struct GpuModel::Impl {
             }
             tick(kHead, W);
         }
+
+        if (has_mtp) {
+            // The MTP block reads each token with the last-layer residual of the token before it.
+            // Row 0 of d_mtp_h holds the one the previous pass ended on.
+            GpuLayer& L = layers[n_layers];
+            for (int sub = 0; sub < W; sub += M) {
+                const int cnt = std::min(M, W - sub);
+                const float* rows = d_win_res.as<float>() + size_t(sub) * ch;
+                if (cnt > 1) {
+                    check_cuda(cudaMemcpyAsync(d_mtp_h.as<float>() + ch, rows, size_t(cnt - 1) * row_bytes_f,
+                                               cudaMemcpyDeviceToDevice, stream), "shift window residual rows");
+                }
+                run_mtp(tokens + sub, cnt, win_start + sub, false);
+                check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, rows + size_t(cnt - 1) * ch, row_bytes_f,
+                                           cudaMemcpyDeviceToDevice, stream), "keep window last residual");
+                if (ckpt && sub + cnt == checkpoint_at) {
+                    check_cuda(cudaMemcpyAsync(ckpt->data.as<uint8_t>() + d_ple_prev.bytes, d_mtp_h.ptr, row_bytes_f,
+                                               cudaMemcpyDeviceToDevice, stream), "save window MTP residual");
+                    size_t off = layer_ckpt_off[n_layers];
+                    for (GpuBuf* buf : {&L.d_ple_hist, &L.d_conv_state, &L.d_ssm_state, &L.d_pool_sum}) {
+                        if (!buf->bytes) continue;
+                        check_cuda(cudaMemcpyAsync(ckpt->data.as<uint8_t>() + off, buf->ptr, buf->bytes,
+                                                   cudaMemcpyDeviceToDevice, stream), "save window MTP prefix");
+                        off += buf->bytes;
+                    }
+                }
+                tick(kDraft, W);
+            }
+        }
+        if (ckpt) ckpt->position = win_start + checkpoint_at;
         return out_logits;
     }
 
