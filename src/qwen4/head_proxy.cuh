@@ -597,6 +597,7 @@ struct HeadProxy {
         vocab = vocab_;
         k_cand = std::clamp(k_cand_, 64, vocab_);
 
+#ifndef STRATA_USE_HIP
         int cc_maj = 0, cc_min = 0;
         cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
@@ -613,6 +614,7 @@ struct HeadProxy {
             }
             (void)cudaGetLastError();
         }
+#endif
         const size_t n_groups = static_cast<size_t>(width >> 5);
         const size_t code_bytes = size_t(vocab) * n_groups * (bits == 1 ? sizeof(uint32_t) : sizeof(uint2));
         const size_t scale_bytes = size_t(vocab) * n_groups * sizeof(__half);
