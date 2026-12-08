@@ -211,7 +211,9 @@ def native(args):
             widths = [int(x) for x in re.findall(r"gpu_batch_width=(\d+)", log.read_text())]
             if width > 1 and (max(widths, default=0) < width or not overlap(*results[:2])):
                 raise RuntimeError(f"B{width} did not reach width {width} with overlapping streams")
-            print(json.dumps({"width": width, "gpu_peak_width": max(widths, default=1), **summarize(results), **peaks}), flush=True)
+            serial_rate = summarize(serial[:width])["aggregate_tok_s"]
+            print(json.dumps({"width": width, "gpu_peak_width": max(widths, default=1),
+                              "serial_same_prompts_tok_s": serial_rate, **summarize(results), **peaks}), flush=True)
             if width == 2:
                 def cancelling(i, first):
                     return generate(engine, inputs[i], args.tokens, first, cancel_at=3 if i == 1 else None)
@@ -240,7 +242,7 @@ def native(args):
         histories = [tokens(prompt(i, args.long_lines)) for i in range(2)]
         if any(len(ids) + 2 > 131072 or len(ids) < 110000 for ids in histories):
             raise ValueError(f"adjust --long-lines to reach 110K–131K tokens: {[len(ids) for ids in histories]}")
-        engine, log = launch(args, 2, 131072, park=args.park_mib)
+        engine, log = launch(args, args.long_width, 131072, park=args.park_mib)
         try:
             with memory_peaks(engine.proc.pid, args.gpu) as peaks:
                 results = [generate(engine, histories[i], 2) for i in (0, 1, 0, 1)]
@@ -248,7 +250,8 @@ def native(args):
                 parity(results[i + 2], results[i])
                 if results[i + 2]["reused"] != len(histories[i]):
                     raise RuntimeError(f"long history {i} was reread after switching")
-            print(json.dumps({"context": 131072, "history_lengths": list(map(len, histories)), "active_slots": engine.multi,
+            print(json.dumps({"context": 131072, "history_lengths": list(map(len, histories)),
+                              "active_slots": engine.info["active_slots"], "cache_slots": engine.info["cache_slots"],
                               "park_bytes": list(map(int, re.findall(r"parked_bytes=(\d+) total", log.read_text()))),
                               **summarize(results), **peaks}), flush=True)
         finally:
@@ -268,6 +271,8 @@ def main():
     parser.add_argument("--logs", type=Path, default=Path("qwen4-batch-logs"))
     parser.add_argument("--gpu", type=int, default=0, help="nvidia-smi device index for VRAM measurements")
     parser.add_argument("--long-lines", type=int, default=0, help="Source lines per history, long-history test is opt-in")
+    parser.add_argument("--long-width", type=int, choices=(1, 2), default=2,
+                        help="Request one active slot to exercise host parking even when two fit")
     parser.add_argument("--park-mib", type=int, default=6144)
     args = parser.parse_args()
     if args.http:

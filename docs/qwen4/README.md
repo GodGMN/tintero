@@ -54,7 +54,7 @@ python3 tools/qwen4_batch_bench.py --engine build/tintero \
   --model /path/to/stock.gguf --logs /tmp/qwen4-batch-run
 ```
 
-To test two long prefixes, keep the Q8_0 and window settings above and add `--long-lines 6200 --park-mib 6144`. Adjust `--long-lines` if the tokenizer puts either history outside the benchmark's 110K–131K range. Native runs save the engine's actual batch-width and parking traces. VRAM is sampled across the selected NVIDIA device. Keep other GPU processes idle for comparable memory readings.
+To test two long prefixes, keep the Q8_0 and window settings above and add `--long-lines 4650 --park-mib 6144`. Add `--long-width 1` to exercise host parking even if the device can admit two active contexts. Adjust `--long-lines` if the tokenizer puts either history outside the benchmark's 110K–131K range. Native runs save the engine's actual batch-width and parking traces. VRAM is sampled across the selected NVIDIA device. Keep other GPU processes idle for comparable memory readings.
 
 To check the full HTTP path, start the server with batching enabled and run the staggered SSE workload:
 
