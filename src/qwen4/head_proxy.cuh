@@ -282,14 +282,26 @@ __global__ void proxy_gemv_smem_kernel(const void* __restrict__ codes_v,
     }
 }
 
-inline bool proxy_opt_enabled() {
-    static const bool v = []() {
+inline int proxy_opt_tristate() {
+    static const int v = []() {
         const char* p = std::getenv("TINTERO_QWEN4_OPT_PROXY");
-        if (p && p[0] != '\0') return std::string_view(p) != "0";
+        if (p && p[0] != '\0') return (std::string_view(p) != "0") ? 1 : 0;
         const char* m = std::getenv("TINTERO_QWEN4_DENSE_OPT");
-        return !m || m[0] == '\0' || std::string_view(m) != "0";
+        if (m && m[0] != '\0') return (std::string_view(m) != "0") ? 1 : 0;
+        return -1;
     }();
     return v;
+}
+
+inline bool proxy_opt_enabled() {
+    const int tri = proxy_opt_tristate();
+    return tri != 0;
+}
+
+inline bool proxy_carveout_enabled(int cc_major, int cc_minor) {
+    const int tri = proxy_opt_tristate();
+    if (tri >= 0) return tri != 0;
+    return cc_major == 8 && cc_minor == 9;
 }
 
 __global__ void proxy_hist_kernel(const float* __restrict__ scores,
@@ -585,7 +597,10 @@ struct HeadProxy {
         vocab = vocab_;
         k_cand = std::clamp(k_cand_, 64, vocab_);
 
-        if (head_proxy_detail::proxy_opt_enabled()) {
+        int cc_maj = 0, cc_min = 0;
+        cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
+        if (head_proxy_detail::proxy_carveout_enabled(cc_maj, cc_min)) {
             // 33 KB SMEM/CTA fits 3 CTAs/SM on SM89 with 100 KB carveout vs 1 CTA/SM at default 64 KB (bit-exact).
             if (bits == 1) {
                 (void)cudaFuncSetAttribute(head_proxy_detail::proxy_gemv_smem_kernel<1>,
