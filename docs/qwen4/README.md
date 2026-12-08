@@ -61,7 +61,38 @@ python3 tools/qwen4_native_check.py --engine build/tintero \
 
 The check compares all four prompts when you omit `--case`. Its default reference uses the llama.cpp model graph with FP32 activations and dequantized projections, matching the arithmetic of the native kernels. Use `--reference llama-cuda` to compare with the stock quantized CUDA path. In the raw arithmetic prompt those two references pick different fourth tokens.
 
-The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 1,024 tokens (2,048 on GPUs with at least 60 GiB of memory), with dense projections, Q4_K experts (`Q4_K × Q8_1` INT8 on Ampere and newer), GatedDeltaNet chunkwise WY updates and fused online-softmax attention on tensor cores. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded. Concurrent generation is not implemented.
+The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 1,024 tokens (2,048 on GPUs with at least 60 GiB of memory), with dense projections, Q4_K experts (`Q4_K × Q8_1` INT8 on Ampere and newer), GatedDeltaNet chunkwise WY updates and fused online-softmax attention on tensor cores. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded.
+
+## Concurrent requests and prefix slots
+
+Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step, each layer runs the attention or recurrence for each row and sends all rows through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.
+
+The default is one active request. Request 1–8 active contexts, each up to `--max-context` including the reply. The engine may admit fewer based on free VRAM, reclaimable expert cache and its VRAM reserve. The first context keeps elastic KV growth when enabled. Admission reserves full KV for each additional active context, so a smaller `--max-context` can admit more clients. When the HTTP server is running, `/health` reports `active_slots` and `cache_slots`. Requests above the active count wait in the HTTP queue.
+
+If the stock GGUF contains an MTP head, opting into batching or using extra host prefix slots disables that embedded head. You can also disable embedded MTP in serial mode with `TINTERO_QWEN4_MTP=0`. An explicit `--draft` MTP or DFlash2 keeps serial generation and logs the effective capacity. Live LoRA and a configured block projection also use one active slot.
+
+With `TINTERO_QWEN4_PREFIX=1`, each active slot can keep a reusable prompt. Set `TINTERO_QWEN4_CACHE_SLOTS` and `TINTERO_QWEN4_SLOT_PARK_MIB` to keep extra inactive prompts in RAM. The engine evicts the least recently used parked prompt to stay within the configured slot and payload limits. Restoring a prompt copies its KV and checkpoints back to the GPU. An alternating pair of conversations can reuse their prefixes even if only one fits actively. For example, to try the 131,072-token context preset on a memory-constrained card, launch the server with that context and these settings:
+
+```sh
+export TINTERO_QWEN4_BATCH=2 TINTERO_QWEN4_KV=q8 TINTERO_QWEN4_ELASTIC=1
+export TINTERO_QWEN4_PREFIX=1 TINTERO_QWEN4_CACHE_SLOTS=2 TINTERO_QWEN4_SLOT_PARK_MIB=6144
+export TINTERO_QWEN4_PREFILL_CHUNK=1024 TINTERO_QWEN4_PREFILL_WINDOW=32768
+```
+
+With a fresh log directory, the native benchmark uses the GGUF's tokenizer, compares generated token IDs to serial with embedded MTP disabled, and reports admitted widths, overlapping streams, targeted cancellation, slot reuse, time to first token, throughput and sampled memory. Run this with the HTTP server stopped so that both processes do not compete for VRAM:
+
+```sh
+python3 tools/qwen4_batch_bench.py --engine build/tintero \
+  --model /path/to/stock.gguf --logs /tmp/qwen4-batch-run
+```
+
+To test two long prefixes, keep the Q8_0 and window settings above and add `--long-lines 4650 --park-mib 6144`. Add `--long-width 1` to exercise host parking even if the device can admit two active contexts. Adjust `--long-lines` if the tokenizer puts either history outside the benchmark's 110K–131K range. Native runs save the engine's actual batch-width and parking traces. VRAM is sampled across the selected NVIDIA device. Keep other GPU processes idle for comparable memory readings.
+
+To check the full HTTP path, start the server with batching enabled and run the staggered SSE workload:
+
+```sh
+python3 tools/qwen4_batch_bench.py --http --url http://127.0.0.1:8085 --widths 2
+```
 
 ## Drafting with the MTP head
 
@@ -104,7 +135,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |
 | `TINTERO_QWEN4_HEAD_PROXY=1` | Opt-in 2-bit/1-bit shortlist + exact rescore proxy for target decode top-20 (default off). Configured with `TINTERO_QWEN4_HEAD_PROXY_BITS` (default 2) and `TINTERO_QWEN4_HEAD_PROXY_K` (default 4096). |
 | `TINTERO_QWEN4_COLD_MIN` | Opt-in cold-expert pruning during decode (default 0, off): keeps all VRAM hits and top cold misses up to at least `COLD_MIN` experts per token with L2-RMS weight renormalization. Optional bounds: `TINTERO_QWEN4_COLD_CAP`, `TINTERO_QWEN4_COLD_MASS`, `TINTERO_QWEN4_COLD_FIRST_LAYER` (default 2), `TINTERO_QWEN4_COLD_LAST_PAD` (default 2). |
-| `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of the last prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. A prompt with pictures continues from a checkpoint while its token IDs, image rows and rotary coordinates match the saved prompt. |
+| `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of each cached slot’s last prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. A prompt with pictures continues from a checkpoint while its token IDs, image rows and rotary coordinates match the saved prompt. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
 | `TINTERO_QWEN4_SPEC_STATS=1` | Print per-request speculative decoding acceptance, histogram and draft/verify/keep timings to stderr. |
