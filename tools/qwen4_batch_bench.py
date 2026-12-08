@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Check native Qwen4 token parity or exercise staggered HTTP clients against a local server."""
+import argparse
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from urllib.request import Request, urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve.server import StrataEngine, gguf_frontend
+
+
+def request(url, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    return urlopen(Request(url.rstrip("/") + path, data, {"Content-Type": "application/json"}), timeout=7200)
+
+
+def prompt(i, lines=0):
+    tasks = (
+        "Implement a Python CSV parser using only the standard library.",
+        "Implement a Python LRU cache with a doubly linked list.",
+        "Implement a Python topological sort with cycle detection.",
+        "Implement a Python merge of sorted iterators.",
+        "Implement a Python interval tree with search.",
+        "Implement a Python tokenizer for arithmetic expressions.",
+        "Implement a Python trie with prefix lookup.",
+        "Implement a Python union-find data structure.",
+    )
+    code = "\n".join(f"def fixture_{i}_{j}(x): return (x + {j}) % {37 + i}" for j in range(lines))
+    return f"{tasks[i]} Include a complete implementation and tests.\n\n{code}"
+
+
+def summarize(results):
+    first = min(r["start"] for r in results)
+    last = max(r["end"] for r in results)
+    rows = []
+    for r in results:
+        stats = {k: v for k, v in r.items() if k not in ("ids", "start", "end", "events")}
+        stats["ttft_s"] = round(r["events"][0] - r["start"], 4) if r["events"] else None
+        stats["tok_s"] = round(r["tokens"] / max(1e-6, r["end"] - r["start"]), 2)
+        stats["decode_tok_s"] = round((r["tokens"] - 1) / max(1e-6, r["end"] - r["events"][0]), 2) if r["events"] else None
+        rows.append(stats)
+    return {"aggregate_tok_s": round(sum(r["tokens"] for r in results) / (last - first), 2), "clients": rows}
+
+
+def overlap(a, b):
+    start, end = max(a["start"], b["start"]), min(a["end"], b["end"])
+    return all(any(start <= t < end for t in r["events"]) for r in (a, b))
+
+
+def concurrent(work, width, stagger):
+    started = threading.Event()
+    with ThreadPoolExecutor(width) as pool:
+        first = pool.submit(work, 0, started)
+        if width > 1 and stagger and not started.wait(timeout=600):
+            raise RuntimeError("first client did not stream a token within 600 s")
+        rest = [pool.submit(work, i, None) for i in range(1, width)]
+        return [first.result(), *(f.result() for f in rest)]
+
+
+def http(args):
+    with request(args.url, "/health") as response:
+        health = json.load(response)
+    width = args.widths[0]
+    active = health.get("active_slots", 1)
+    if width > active:
+        print(json.dumps({"http_requested": width, "active_slots": active, "skipped": "admission"}))
+        return
+    def work(i, first):
+        start = time.perf_counter()
+        events, usage, timings = [], {}, {}
+        data = {"model": health["model"], "messages": [{"role": "user", "content": prompt(i)}],
+                "temperature": 0, "max_tokens": args.tokens, "stream": True}
+        with request(args.url, "/v1/chat/completions", data) as response:
+            for line in response:
+                if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
+                    continue
+                chunk = json.loads(line[6:])
+                delta = (chunk.get("choices") or [{}])[0].get("delta", {})
+                if delta.get("content") or delta.get("reasoning_content"):
+                    events.append(time.perf_counter())
+                    if first:
+                        first.set()
+                usage = chunk.get("usage") or usage
+                timings = chunk.get("timings") or timings
+        return dict(start=start, end=time.perf_counter(), events=events, tokens=usage["completion_tokens"],
+                    reused=usage.get("prompt_tokens_details", {}).get("cached_tokens"), reread=timings.get("prompt_n"))
+    results = concurrent(work, width, stagger=True)
+    overlapped = width > 1 and overlap(*results[:2])
+    print(json.dumps({"http_width": width, "active_slots": active, "overlap": overlapped, **summarize(results)}))
+    if width > 1 and not overlapped:
+        raise RuntimeError("the two staggered HTTP clients never streamed while both were active")
+
+
+@contextmanager
+def memory_peaks(pid, gpu):
+    """Sample whole-device VRAM and read the engine's peak resident memory."""
+    finished = threading.Event()
+    peaks = {"peak_rss_mib": None, "sampled_peak_gpu_used_mib": None}
+    smi = shutil.which("nvidia-smi")
+
+    def sample():
+        while not finished.is_set():
+            try:
+                status = Path(f"/proc/{pid}/status").read_text()
+                rss = int(re.search(r"^VmHWM:\s+(\d+)", status, re.M)[1]) / 1024
+            except (OSError, TypeError):
+                try:
+                    import psutil
+                    info = psutil.Process(pid).memory_info()
+                    rss = getattr(info, "peak_wset", info.rss) / (1024 * 1024)
+                except (ImportError, OSError):
+                    rss = None
+            if rss is not None:
+                peaks["peak_rss_mib"] = round(max(rss, peaks["peak_rss_mib"] or 0), 2)
+            if smi:
+                try:
+                    value = subprocess.check_output(
+                        [smi, "-i", str(gpu), "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                        text=True, timeout=5, stderr=subprocess.DEVNULL,
+                    )
+                    used = int(value.strip())
+                    peaks["sampled_peak_gpu_used_mib"] = max(used, peaks["sampled_peak_gpu_used_mib"] or 0)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+            finished.wait(0.25)
+
+    thread = threading.Thread(target=sample)
+    thread.start()
+    try:
+        yield peaks
+    finally:
+        finished.set()
+        thread.join()
+
+
+def launch(args, width, context, park=0, draft=None):
+    args.logs.mkdir(parents=True, exist_ok=True)
+    log = args.logs / f"native-b{width}-ctx{context}-park{park}-draft{int(bool(draft))}.log"
+    log.touch(exist_ok=False)
+    env = {**os.environ, "TINTERO_QWEN4_BATCH": str(width),
+           "TINTERO_QWEN4_CACHE_SLOTS": str(max(width, 2 if park else 1)), "TINTERO_QWEN4_SLOT_PARK_MIB": str(park),
+           "TINTERO_QWEN4_PREFIX": "1", "TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_BATCH_TRACE": "1"}
+    config = ["--model", str(args.model), "--max-context", str(context)]
+    if draft:
+        config += ["--draft", str(draft)]
+    return StrataEngine(str(args.engine.resolve()), config, log=str(log), env=env), log
+
+
+def generate(engine, ids, limit, first=None, cancel_at=None):
+    cancel = threading.Event()
+    start = time.perf_counter()
+    out, events = [], []
+    for token in engine.generate(ids, limit, {"temperature": 0, "seed": 1}, cancel):
+        if token is not None:
+            out.append(int(token))
+            events.append(time.perf_counter())
+            if first:
+                first.set()
+            if cancel_at is not None and len(out) == cancel_at:
+                cancel.set()
+    last = engine.last
+    return dict(start=start, end=time.perf_counter(), events=events, tokens=len(out), ids=out,
+                finish=last.get("finish"), reused=last.get("reused", 0), reread=len(ids) - last.get("reused", 0))
+
+
+def parity(result, reference):
+    if result["ids"] != reference["ids"]:
+        raise RuntimeError("greedy token IDs differ from serial")
+
+
+def native(args):
+    tokenizer, template = gguf_frontend(args.model)
+
+    def tokens(text):
+        rendered = template.render([{"role": "user", "content": text}], enable_thinking=True)
+        return tokenizer.encode(rendered, parse_special=True)
+
+    inputs = [tokens(prompt(i)) for i in range(max(3, max(args.widths)))]
+    engine, _ = launch(args, 1, args.context)
+    try:
+        with memory_peaks(engine.proc.pid, args.gpu) as peaks:
+            serial = [generate(engine, ids, args.tokens) for ids in inputs]
+        print(json.dumps({"serial": {**summarize(serial), **peaks}}), flush=True)
+    finally:
+        engine.close()
+
+    for width in args.widths:
+        if width == 1:
+            continue
+        engine, log = launch(args, width, args.context)
+        try:
+            active = max(1, engine.multi)
+            print(json.dumps({"requested": width, "admitted": active, "cache_slots": engine.info["cache_slots"]}), flush=True)
+            if active < width:
+                continue
+            def many(i, first):
+                return generate(engine, inputs[i], args.tokens, first)
+            with memory_peaks(engine.proc.pid, args.gpu) as peaks:
+                results = concurrent(many, width, stagger=True)
+            for result, reference in zip(results, serial):
+                parity(result, reference)
+            widths = [int(x) for x in re.findall(r"gpu_batch_width=(\d+)", log.read_text())]
+            if width > 1 and (max(widths, default=0) < width or not overlap(*results[:2])):
+                raise RuntimeError(f"B{width} did not reach width {width} with overlapping streams")
+            serial_rate = summarize(serial[:width])["aggregate_tok_s"]
+            print(json.dumps({"width": width, "gpu_peak_width": max(widths, default=1),
+                              "serial_same_prompts_tok_s": serial_rate, **summarize(results), **peaks}), flush=True)
+            if width == 2:
+                def cancelling(i, first):
+                    return generate(engine, inputs[i], args.tokens, first, cancel_at=3 if i == 1 else None)
+                surviving, cancelled = concurrent(cancelling, width, stagger=True)
+                parity(surviving, serial[0])
+                if cancelled["tokens"] != 3 or cancelled["finish"] != "cancel":
+                    raise RuntimeError("directed cancellation failed")
+                parity(generate(engine, inputs[0], args.tokens), serial[0])
+                parity(generate(engine, inputs[2], args.tokens), serial[2])
+                print(json.dumps({"directed_cancel": "pass", "reuse_after_cancel": "pass"}), flush=True)
+        finally:
+            engine.close()
+
+    if args.draft:
+        engine, _ = launch(args, 2, args.context, draft=args.draft)
+        try:
+            draft_info = {key: engine.info[key] for key in ("active_slots", "mtp", "dflash")}
+            if engine.multi or draft_info["active_slots"] != 1 or not (draft_info["mtp"] or draft_info["dflash"]):
+                raise RuntimeError("explicit drafter did not stay in serial mode")
+            result = generate(engine, inputs[0], args.tokens)
+            print(json.dumps({"drafter_fallback": draft_info, **summarize([result])}), flush=True)
+        finally:
+            engine.close()
+
+    if args.long_lines:
+        histories = [tokens(prompt(i, args.long_lines)) for i in range(2)]
+        if any(len(ids) + 2 > 131072 or len(ids) < 110000 for ids in histories):
+            raise ValueError(f"adjust --long-lines to reach 110K–131K tokens: {[len(ids) for ids in histories]}")
+        engine, log = launch(args, args.long_width, 131072, park=args.park_mib)
+        try:
+            with memory_peaks(engine.proc.pid, args.gpu) as peaks:
+                results = [generate(engine, histories[i], 2) for i in (0, 1, 0, 1)]
+            for i in range(2):
+                parity(results[i + 2], results[i])
+                if results[i + 2]["reused"] != len(histories[i]):
+                    raise RuntimeError(f"long history {i} was reread after switching")
+            print(json.dumps({"context": 131072, "history_lengths": list(map(len, histories)),
+                              "active_slots": engine.info["active_slots"], "cache_slots": engine.info["cache_slots"],
+                              "park_bytes": list(map(int, re.findall(r"parked_bytes=(\d+) total", log.read_text()))),
+                              **summarize(results), **peaks}), flush=True)
+        finally:
+            engine.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", help="Local Tintero endpoint for --http")
+    parser.add_argument("--http", action="store_true", help="Run staggered SSE clients against the existing engine")
+    parser.add_argument("--engine", type=Path)
+    parser.add_argument("--model", type=Path, help="Stock GGUF")
+    parser.add_argument("--draft", type=Path, help="Check an explicit drafter's serial fallback")
+    parser.add_argument("--context", type=int, default=8192)
+    parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--widths", nargs="+", type=int, choices=(1, 2, 4, 8), default=[1, 2, 4, 8])
+    parser.add_argument("--logs", type=Path, default=Path("qwen4-batch-logs"))
+    parser.add_argument("--gpu", type=int, default=0, help="nvidia-smi device index for VRAM measurements")
+    parser.add_argument("--long-lines", type=int, default=0, help="Source lines per history, long-history test is opt-in")
+    parser.add_argument("--long-width", type=int, choices=(1, 2), default=2,
+                        help="Request one active slot to exercise host parking even when two fit")
+    parser.add_argument("--park-mib", type=int, default=6144)
+    args = parser.parse_args()
+    if args.http:
+        if not args.url:
+            parser.error("--url is required for --http")
+        http(args)
+    elif not args.engine or not args.model:
+        parser.error("--engine and --model are required for native token parity")
+    else:
+        native(args)
+
+
+if __name__ == "__main__":
+    main()
