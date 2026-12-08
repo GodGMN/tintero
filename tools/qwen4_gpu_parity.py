@@ -282,7 +282,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
             pos += len(data)
 
 
-def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None):
+def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -458,6 +458,9 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
         add(p + "ffn_gate_inp_shexp.weight", (width, 1), GGML_F32, 0.1)
         add(p + "ffn_down_shexp.weight", (sh_ff_dim, width), GGML_IQ4_XS if (extra_quants and i == 2) else GGML_Q6_K, 0.04)
 
+    if not with_ple:
+        kvs = [entry for entry in kvs if not entry[0].startswith("qwen4exp.ple.")]
+        tensors = [entry for entry in tensors if not entry[0].startswith(("per_layer_token_embd.", "blk.1.ple_"))]
     if transform_tensors is not None:
         tensors = transform_tensors(tensors)
     single_path = tmpdir / "mini-qwen4.gguf"
@@ -931,11 +934,11 @@ def test_projection(engine, tmp, vision_model):
             "and write one sentence about each color.")
         prompt = [248053] + [248056] * 12 + [248054] + text
     else:
-        model, _, _ = build_mini_qwen4(tmp, width=width)
+        model, _, _ = build_mini_qwen4(tmp, width=width, with_ple=False)
         draft = build_mini_dflash2(tmp, width=width)
         layers, first_layer, end_layer = 4, 1, 4
         image = None
-        prompt = [(i * 7 + 3) % 120 for i in range(40)]
+        prompt = list(b"The art club mixed red and blue paint.")
 
     direction = tmp / "fixture directions.f32"
     rng.standard_normal((layers, 2, width)).astype("<f4").tofile(direction)
@@ -958,14 +961,28 @@ def test_projection(engine, tmp, vision_model):
     stock_info, stock = serve_requests(engine, model, [request_line(short, image), request_line(long, image),
                                                        request_line(short, image, True)], tmp, common, draft)
     ok = compare_prefix("block projection toggle", [(name, reused, False) for name, _, _, reused in steps], cold, warm)
-    ok &= {"ablate=1", "ablate_per_request=1", "image_input=sve1" if image else "dflash=1"} <= set(info.split())
-    ok &= {"ablate=0", "ablate_per_request=0"} <= set(stock_info.split())
-    ok &= bool(stock[2]["error"]) and not stock[2]["ids"]
-    for warmed, baseline in ((warm[0], stock[0]), (warm[4], stock[1]), (warm[5], stock[1])):
-        ok &= all(warmed[key] == baseline[key] for key in ("logits", "ids", "drafted"))
-    ok &= warm[1]["logits"] != stock[0]["logits"] and warm[6]["logits"] != stock[1]["logits"]
+    checks = {
+        "configured capabilities": {"ablate=1", "ablate_per_request=1",
+                                    "image_input=sve1" if image else "dflash=1"} <= set(info.split()),
+        "stock capabilities": {"ablate=0", "ablate_per_request=0"} <= set(stock_info.split()),
+        "reject missing direction": bool(stock[2]["error"]) and not stock[2]["ids"],
+    }
+    for idx, baseline in ((1, 0), (6, 1)):
+        projected = np.frombuffer(warm[idx]["logits"], dtype=np.float32)
+        reference = np.frombuffer(stock[baseline]["logits"], dtype=np.float32)
+        checks[f"{steps[idx][0]} changes finite logits"] = (
+            projected.size > 0 and np.isfinite(projected).all() and np.isfinite(reference).all()
+            and not np.array_equal(projected, reference)
+        )
+    for idx, baseline in ((0, 0), (4, 1), (5, 1)):
+        for key in ("logits", "ids", "drafted"):
+            checks[f"{steps[idx][0]} stock {key}"] = warm[idx][key] == stock[baseline][key]
     if draft:
-        ok &= all(row["drafted"] > 0 for row in warm)
+        checks[f"DFlash2 drafted {[row['drafted'] for row in warm]}"] = all(row["drafted"] > 0 for row in warm)
+    for check, passed in checks.items():
+        if not passed:
+            print(f"  failed: {check}")
+    ok &= all(checks.values())
     print(f"[{'PASS' if ok else 'FAIL'}] projection capability, active logits and stock parity after switching off")
     return ok
 
