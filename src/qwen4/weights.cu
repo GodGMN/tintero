@@ -225,6 +225,7 @@ public:
         check(cudaMalloc(&data, n), "allocate GPU weights or workspace");
         size_ = n;
     }
+    size_t size() const { return size_; }
     void* data = nullptr;
 private:
     size_t size_ = 0;
@@ -382,23 +383,31 @@ struct Weights::Impl {
         if (dflash_file && tensors.count("dflash.selector_hidden.weight") == 0) {
             throw std::runtime_error("Qwen4: DFlash drafter is missing selector_hidden.weight (DFlash2 required)");
         }
-        if (!lora_args.empty()) {
-            const auto* auxiliary = files[0]->get("qwen4exp.nextn_predict_layers");
-            const int64_t blocks = as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count");
-            const int64_t draft = auxiliary ? as_integer(*auxiliary, "qwen4exp.nextn_predict_layers") : 0;
-            if (draft < 0 || draft >= blocks) throw std::runtime_error("Qwen4: invalid number of prediction layers");
-            lora = load_lora_adapters(lora_args, blocks - draft, [&](const std::string& name) -> const std::vector<uint64_t>* {
-                if (name.ends_with(".ffn_gate_exps.weight") || name.ends_with(".ffn_up_exps.weight")) {
-                    const auto prefix = name.substr(0, name.find('.', 4) + 1);
-                    if (tensors.count(prefix + "ffn_gate_up_exps.weight"))
-                        throw std::runtime_error("target " + name + " requires separate gate and up base tensors");
-                }
-                const auto it = tensors.find(name);
-                return it == tensors.end() ? nullptr : &it->second.info->shape;
-            });
-        }
+        if (!lora_args.empty()) startup_lora.host = read_lora(lora_args);
         cudaFuncAttributes attributes{};
         check(cudaFuncGetAttributes(&attributes, matvec<QUANT_F32>), "load native CUDA kernel for this GPU");
+    }
+
+    struct Adapter {
+        LoraAdapters host;
+        std::map<std::string, std::vector<LoraPair>> device;
+        std::vector<std::unique_ptr<DeviceBuffer>> buffers;
+    };
+
+    LoraAdapters read_lora(const std::vector<std::string>& lora_args) const {
+        const auto* auxiliary = files[0]->get("qwen4exp.nextn_predict_layers");
+        const int64_t blocks = as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count");
+        const int64_t draft = auxiliary ? as_integer(*auxiliary, "qwen4exp.nextn_predict_layers") : 0;
+        if (draft < 0 || draft >= blocks) throw std::runtime_error("Qwen4: invalid number of prediction layers");
+        return load_lora_adapters(lora_args, blocks - draft, [&](const std::string& name) -> const std::vector<uint64_t>* {
+            if (name.ends_with(".ffn_gate_exps.weight") || name.ends_with(".ffn_up_exps.weight")) {
+                const auto prefix = name.substr(0, name.find('.', 4) + 1);
+                if (tensors.count(prefix + "ffn_gate_up_exps.weight"))
+                    throw std::runtime_error("target " + name + " requires separate gate and up base tensors");
+            }
+            const auto it = tensors.find(name);
+            return it == tensors.end() ? nullptr : &it->second.info->shape;
+        });
     }
 
     const Tensor& get(const std::string& name) const {
@@ -563,36 +572,34 @@ struct Weights::Impl {
         return true;
     }
 
+    static void upload_lora(Adapter& adapter, size_t& budget) {
+        for (const auto& [name, stack] : adapter.host.projections) {
+            auto& device_stack = adapter.device[name];
+            for (auto pair : stack) {
+                for (auto* factor : {&pair.a, &pair.b}) {
+                    if (factor->bytes > budget)
+                        throw std::runtime_error("Qwen4: LoRA factors exceed VRAM budget at " + name);
+                    auto buf = std::make_unique<DeviceBuffer>();
+                    buf->reserve(factor->bytes);
+                    check(cudaMemcpy(buf->data, factor->data, factor->bytes, cudaMemcpyHostToDevice), "upload LoRA factor");
+                    factor->data = static_cast<const uint8_t*>(buf->data);
+                    budget -= factor->bytes;
+                    adapter.buffers.push_back(std::move(buf));
+                }
+                device_stack.push_back(pair);
+            }
+        }
+    }
+
     void prepare_gpu(size_t reserve_bytes) {
         if (gpu_prepared) return;
         size_t free_mem = 0, total_mem = 0;
         check(cudaMemGetInfo(&free_mem, &total_mem), "query available GPU memory");
         size_t budget = free_mem > reserve_bytes ? (free_mem - reserve_bytes) : 0;
 
-        if (device_lora.empty() && !lora.projections.empty()) {
-            std::map<std::string, std::vector<LoraPair>> uploaded;
-            std::vector<std::unique_ptr<DeviceBuffer>> buffers;
-            const size_t initial_budget = budget;
-            for (const auto& [name, stack] : lora.projections) {
-                auto& device_stack = uploaded[name];
-                for (auto pair : stack) {
-                    for (auto* factor : {&pair.a, &pair.b}) {
-                        if (factor->bytes > budget)
-                            throw std::runtime_error("Qwen4: LoRA factors exceed VRAM budget at " + name);
-                        auto buf = std::make_unique<DeviceBuffer>();
-                        buf->reserve(factor->bytes);
-                        check(cudaMemcpy(buf->data, factor->data, factor->bytes, cudaMemcpyHostToDevice), "upload LoRA factor");
-                        factor->data = static_cast<const uint8_t*>(buf->data);
-                        budget -= factor->bytes;
-                        buffers.push_back(std::move(buf));
-                    }
-                    device_stack.push_back(pair);
-                }
-            }
-            lora_buffers = std::move(buffers);
-            device_lora = std::move(uploaded);
-            gpu_bytes += initial_budget - budget;
-        }
+        const size_t initial_budget = budget;
+        upload_lora(startup_lora, budget);
+        gpu_bytes += initial_budget - budget;
 
         const int n_blocks = static_cast<int>(as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count")) + draft_blocks;
         total_exp_layers = n_blocks;
@@ -715,9 +722,9 @@ struct Weights::Impl {
     std::vector<std::unique_ptr<strata::GgufFile>> files;
     std::vector<std::string> file_paths;
     std::unordered_map<std::string, Tensor> tensors;
-    LoraAdapters lora;
-    std::map<std::string, std::vector<LoraPair>> device_lora;
-    std::vector<std::unique_ptr<DeviceBuffer>> lora_buffers;
+    Adapter startup_lora;
+    std::map<uint64_t, Adapter> live_loras;
+    const Adapter* active_lora = &startup_lora;
     std::vector<std::unique_ptr<DeviceBuffer>> gpu_buffers;
     std::unordered_map<std::string, std::unique_ptr<DeviceBuffer>> f32_cache;
     std::unordered_map<const strata::TensorInfo*, std::unique_ptr<DeviceBuffer>> dense_buffers;
@@ -855,7 +862,7 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     });
     check(cudaGetLastError(), "launch matvec");
     check(cudaMemcpy(result.data(), dy, rows * sizeof(float), cudaMemcpyDeviceToHost), "read matvec output");
-    if (const auto it = impl_->lora.projections.find(name); it != impl_->lora.projections.end()) {
+    if (const auto it = impl_->active_lora->host.projections.find(name); it != impl_->active_lora->host.projections.end()) {
         add_lora_reference(it->second, x, result, expert, [](uint32_t type, const uint8_t* row, const Vec& input) {
             float val = 0.0f;
             dispatch(type, [&](auto format) {
@@ -887,7 +894,7 @@ TensorView Weights::view(const std::string& name) const {
     tv.file_idx = t.file_idx;
     tv.file_offset = t.file_offset;
     tv.on_gpu = (t.gpu_data != nullptr);
-    if (const auto it = impl_->device_lora.find(name); it != impl_->device_lora.end()) tv.lora = &it->second;
+    if (const auto it = impl_->active_lora->device.find(name); it != impl_->active_lora->device.end()) tv.lora = &it->second;
     return tv;
 }
 
@@ -895,9 +902,41 @@ const float* Weights::device_f32(const std::string& name) {
     return impl_->device_f32(name);
 }
 
+void Weights::load_lora(uint64_t generation, const std::string& spec) {
+    if (!generation || impl_->live_loras.count(generation))
+        throw std::invalid_argument("invalid or duplicate LoRA generation");
+    Impl::Adapter adapter;
+    adapter.host = impl_->read_lora({spec});
+    if (impl_->gpu_prepared) {
+        size_t free = 0, total = 0;
+        check(cudaMemGetInfo(&free, &total), "query LoRA memory");
+        Impl::upload_lora(adapter, free);
+    }
+    impl_->live_loras.emplace(generation, std::move(adapter));
+}
+
+void Weights::select_lora(uint64_t generation) {
+    impl_->active_lora = generation ? &impl_->live_loras.at(generation) : &impl_->startup_lora;
+}
+
+size_t Weights::unload_lora(uint64_t generation) {
+    const auto found = impl_->live_loras.find(generation);
+    if (found == impl_->live_loras.end()) return 0;
+    if (&found->second == impl_->active_lora) throw std::logic_error("cannot unload the active LoRA");
+    size_t bytes = 0;
+    for (const auto& buffer : found->second.buffers) bytes += buffer->size();
+    impl_->live_loras.erase(found);
+    return bytes;
+}
+
+std::pair<int, int> Weights::lora_ranks(uint64_t generation) const {
+    const auto& host = impl_->live_loras.at(generation).host;
+    return {host.dense_rank, host.expert_rank};
+}
+
 size_t Weights::gpu_bytes_used() const { return impl_->gpu_bytes; }
-int Weights::dense_lora_rank() const { return impl_->lora.dense_rank; }
-int Weights::expert_lora_rank() const { return impl_->lora.expert_rank; }
+int Weights::dense_lora_rank() const { return impl_->active_lora->host.dense_rank; }
+int Weights::expert_lora_rank() const { return impl_->active_lora->host.expert_rank; }
 size_t Weights::expert_cache_bytes() const { return impl_->expert_cache; }
 int Weights::gpu_expert_layers() const { return impl_->gpu_exp_layers; }
 int Weights::total_expert_layers() const { return impl_->total_exp_layers; }

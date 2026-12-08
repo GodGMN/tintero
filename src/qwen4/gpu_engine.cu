@@ -23,6 +23,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <utility>
 #include <mutex>
 #include <thread>
 #include <cstdio>
@@ -4994,6 +4995,18 @@ __global__ void update_row_of_kernel(int* __restrict__ d_row_of,
     }
 }
 
+struct InlineRowUpdates {
+    int2 items[16];
+    int count = 0;
+};
+
+__global__ void update_row_of_inline_kernel(int* __restrict__ d_row_of, InlineRowUpdates u) {
+    const int i = threadIdx.x;
+    if (i < u.count) {
+        d_row_of[u.items[i].x] = u.items[i].y;
+    }
+}
+
 struct BypassClears {
     int keys[16];
     int count = 0;
@@ -7683,11 +7696,12 @@ struct GpuModel::Impl {
                          100.0 * double(cold_pruned_experts) / double(cold_total_experts));
         }
         if (host_store.active && (host_store.ram_hits + host_store.disk_hits) > 0) {
-            std::fprintf(stderr, "qwen4 host store: %llu ram hits, %llu disk reads (%.2f GiB from disk, %.1f%% ram hit)\n",
+            std::fprintf(stderr, "qwen4 host store: %llu ram hits, %llu disk reads (%.2f GiB from disk, %.1f%% ram hit, %llu demotes)\n",
                          static_cast<unsigned long long>(host_store.ram_hits),
                          static_cast<unsigned long long>(host_store.disk_hits),
                          double(host_store.disk_bytes) / double(size_t(1) << 30),
-                         100.0 * double(host_store.ram_hits) / double(host_store.ram_hits + host_store.disk_hits));
+                         100.0 * double(host_store.ram_hits) / double(host_store.ram_hits + host_store.disk_hits),
+                         static_cast<unsigned long long>(host_store.demotes));
         }
         static const char* names[kStages] = {"ple", "mixer", "recurrent", "attention", "combine", "moe", "upload", "head", "draft"};
         for (int mode = 0; mode < 2; ++mode) {
@@ -8371,6 +8385,85 @@ struct GpuModel::Impl {
     int max_idx_k_cap = 256;
     int max_idx_q_cap = 1024;
 
+    struct LoraScratch {
+        GpuBuf low, moe;
+    };
+    std::map<uint64_t, LoraScratch> live_lora_scratch;
+    LoraScratch* active_lora_scratch = nullptr;
+    uint64_t active_lora_generation = 0;
+
+    void load_lora(uint64_t generation, const std::string& spec) {
+        try {
+            weights.load_lora(generation, spec);
+        } catch (...) {
+            cudaGetLastError();
+            throw;
+        }
+        try {
+            const auto [dense, expert] = weights.lora_ranks(generation);
+            LoraScratch scratch;
+            const size_t rows = std::max(prefill_chunk, kSmallBatch);
+            scratch.low.alloc(rows * std::max(size_t(dense), size_t(expert) * k_used) * sizeof(float));
+            if (expert) scratch.moe.alloc(rows * k_used * std::max(2 * ff_dim, width) * sizeof(float));
+            size_t free = 0, total = 0;
+            check_cuda(cudaMemGetInfo(&free, &total), "query LoRA memory");
+            if (free < std::min(vram_headroom / 2, size_t(256) << 20))
+                throw std::runtime_error("Qwen4 GPU: LoRA would consume working VRAM headroom");
+            live_lora_scratch.emplace(generation, std::move(scratch));
+            std::fprintf(stderr, "qwen4 LoRA %llu loaded: %zu device bytes free\n",
+                         static_cast<unsigned long long>(generation), free);
+        } catch (...) {
+            weights.unload_lora(generation);
+            cudaGetLastError();
+            throw;
+        }
+    }
+
+    void select_lora(uint64_t generation) {
+        if (generation == active_lora_generation) return;
+        auto* scratch = generation ? &live_lora_scratch.at(generation) : nullptr;
+        check_cuda(cudaStreamSynchronize(stream), "switch LoRA");
+        // Captured graphs contain both factor and scratch addresses.
+        destroy_graphs();
+        weights.select_lora(generation);
+        for (auto& layer : layers) {
+            const std::string prefix = "blk." + std::to_string(layer.id) + ".";
+            const auto bind = [&](TensorView& view, const char* target) {
+                if (view.host) view.lora = weights.view(prefix + target).lora;
+            };
+            bind(layer.attn_q, "attn_q.weight");
+            bind(layer.attn_k, "attn_k.weight");
+            bind(layer.attn_v, "attn_v.weight");
+            bind(layer.attn_o, "attn_output.weight");
+            bind(layer.ssm_out, "ssm_out.weight");
+            bind(layer.gate_shexp, "ffn_gate_shexp.weight");
+            bind(layer.up_shexp, "ffn_up_shexp.weight");
+            bind(layer.down_shexp, "ffn_down_shexp.weight");
+            bind(layer.gate_up_exps, "ffn_gate_up_exps.weight");
+            bind(layer.gate_exps, "ffn_gate_exps.weight");
+            bind(layer.up_exps, "ffn_up_exps.weight");
+            bind(layer.down_exps, "ffn_down_exps.weight");
+        }
+        active_lora_scratch = scratch;
+        active_lora_generation = generation;
+        for (auto& state : prefix_states) state.position = -1;
+    }
+
+    void unload_lora(uint64_t generation) {
+        size_t before = 0, after = 0, total = 0;
+        if (cudaMemGetInfo(&before, &total) != cudaSuccess) before = 0;
+        if (active_lora_generation == generation) select_lora(0);
+        size_t bytes = 0;
+        if (const auto it = live_lora_scratch.find(generation); it != live_lora_scratch.end()) {
+            bytes = it->second.low.bytes + it->second.moe.bytes;
+            live_lora_scratch.erase(it);
+        }
+        bytes += weights.unload_lora(generation);
+        if (cudaMemGetInfo(&after, &total) != cudaSuccess) after = 0;
+        std::fprintf(stderr, "qwen4 LoRA %llu unloaded: %zu allocation bytes released, %zu -> %zu device bytes free\n",
+                     static_cast<unsigned long long>(generation), bytes, before, after);
+    }
+
     size_t lora_low_cols() const {
         return std::max(size_t(dense_lora_rank), size_t(expert_lora_rank) * k_used);
     }
@@ -8583,7 +8676,7 @@ struct GpuModel::Impl {
         if (!elastic_enabled || needed_ctx <= kv_mapped_ctx) return;
         const int grow_step = (max_ctx <= 4096)
             ? std::max(64, kv_mapped_ctx)
-            : std::max(4096, kv_mapped_ctx / 2);
+            : (cache.coop_tier ? std::clamp(kv_mapped_ctx / 8, 4096, 8192) : std::max(4096, kv_mapped_ctx / 2));
         const int target_ctx = std::min(max_ctx, std::max(needed_ctx, kv_mapped_ctx + grow_step));
         const size_t need = kv_short_bytes(target_ctx);
         if (need > 0 && cache.total_rows > 0) {
@@ -8633,6 +8726,15 @@ struct GpuModel::Impl {
         if (cache.total_rows > 0) grow_vram_pools();
     }
 
+    void destroy_graphs() {
+        for (int mode = 0; mode < 2; ++mode) {
+            if (decode_graph[mode]) cudaGraphExecDestroy(std::exchange(decode_graph[mode], nullptr));
+            for (auto& exec : verify_graph[mode]) {
+                if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+            }
+        }
+    }
+
     ~Impl() {
         report_profile();
         if (copy_stream) cudaStreamSynchronize(copy_stream);
@@ -8652,12 +8754,7 @@ struct GpuModel::Impl {
         if (route_d2h_ev) cudaEventDestroy(route_d2h_ev);
         if (upload_done_ev) cudaEventDestroy(upload_done_ev);
         if (moe_done_ev) cudaEventDestroy(moe_done_ev);
-        for (int mode = 0; mode < 2; ++mode) {
-            if (decode_graph[mode]) cudaGraphExecDestroy(decode_graph[mode]);
-            for (auto exec : verify_graph[mode]) {
-                if (exec) cudaGraphExecDestroy(exec);
-            }
-        }
+        destroy_graphs();
         if (cublas) cublasDestroy(cublas);
         if (copy_stream) cudaStreamDestroy(copy_stream);
         if (stream) cudaStreamDestroy(stream);
@@ -8922,6 +9019,70 @@ struct GpuModel::Impl {
         return pos;
     }
 
+    template <class Visit>
+    void prefix_kv(int position, Visit visit) {
+        const size_t rows = kv_data_bytes_per_layer(position);
+        const size_t scales = kv_scale_bytes_per_layer(position);
+        for (auto& layer : layers) {
+            if (layer.is_recurrent) continue;
+            visit(layer.d_k_cache.ptr, rows);
+            visit(layer.d_v_cache.ptr, rows);
+            visit(layer.d_k_scales.ptr, scales);
+            visit(layer.d_v_scales.ptr, scales);
+            if (layer.pool_size > 0) {
+                const size_t pools = position / layer.pool_size;
+                visit(layer.d_pooled_keys.ptr, pools * layer.index_dim * sizeof(__half));
+            }
+        }
+    }
+
+    size_t snapshot_bytes(int boundary) {
+        const auto& end = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)];
+        size_t bytes = prefix_state_bytes() * (boundary ? 2 : 1);
+        prefix_kv(end.position, [&](void*, size_t n) { bytes += n; });
+        return bytes;
+    }
+
+    template <class Copy>
+    void transfer_snapshot(const PrefixSnapshot& snapshot, Copy copy) {
+        copy(prefix_states[static_cast<int>(PrefixPoint::PromptEnd)].data.ptr, prefix_state_bytes());
+        if (snapshot.boundary) {
+            copy(prefix_states[static_cast<int>(PrefixPoint::ChunkBoundary)].data.ptr, prefix_state_bytes());
+        }
+        prefix_kv(snapshot.position, copy);
+        check_cuda(cudaStreamSynchronize(stream), "sync LoRA prefix");
+    }
+
+    PrefixSnapshot snapshot_prefix(int boundary) {
+        PrefixSnapshot snapshot;
+        snapshot.position = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)].position;
+        snapshot.boundary = boundary;
+        snapshot.data.resize(snapshot_bytes(boundary));
+        auto* data = snapshot.data.data();
+        transfer_snapshot(snapshot, [&](const void* device, size_t bytes) {
+            if (!bytes) return;
+            check_cuda(cudaMemcpyAsync(data, device, bytes, cudaMemcpyDeviceToHost, stream), "save LoRA prefix");
+            data += bytes;
+        });
+        return snapshot;
+    }
+
+    void import_prefix(const PrefixSnapshot& snapshot) {
+        ensure_kv_capacity(snapshot.position);
+        auto& end = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)];
+        auto& boundary = prefix_states[static_cast<int>(PrefixPoint::ChunkBoundary)];
+        end.data.alloc(prefix_state_bytes());
+        if (snapshot.boundary) boundary.data.alloc(prefix_state_bytes());
+        const auto* data = snapshot.data.data();
+        transfer_snapshot(snapshot, [&](void* device, size_t bytes) {
+            if (!bytes) return;
+            check_cuda(cudaMemcpyAsync(device, data, bytes, cudaMemcpyHostToDevice, stream), "load LoRA prefix");
+            data += bytes;
+        });
+        end.position = snapshot.position;
+        boundary.position = snapshot.boundary ? snapshot.boundary : -1;
+    }
+
     void reset() {
         image_prompt = {};
         combine_pending = false;
@@ -8981,7 +9142,7 @@ struct GpuModel::Impl {
     void add_lora(const TensorView& tv, const float* x, float* y, int out_stride,
                   int slots, int input_repeat = 1, const int* ids = nullptr) {
         if (!tv.lora) return;
-        auto* low = d_lora_low.as<float>();
+        auto* low = (active_lora_scratch ? active_lora_scratch->low : d_lora_low).as<float>();
         for (const LoraPair& pair : *tv.lora) {
             projection_rows<false>(pair.a.type, pair.a.data, pair.a.row_bytes, pair.a.row_bytes * pair.rank,
                                    x, low, tv.width, pair.rank, pair.rank, slots, input_repeat, ids, nullptr);
@@ -9838,7 +9999,7 @@ struct GpuModel::Impl {
         const int slots = M * k_used;
         const auto* ids = d_exp_ids.as<int>();
         const auto* hidden = d_hidden.as<float>();
-        auto* projected = d_lora_moe.as<float>();
+        auto* projected = (active_lora_scratch ? active_lora_scratch->moe : d_lora_moe).as<float>();
         auto* mid = d_moe_mid.as<float>();
         const auto project = [&](const TensorView& tv, const float* x, float* y, int stride, int repeat) {
             projection_rows<false>(tv.type, tv.data, tv.row_bytes, tv.expert_bytes, x, y,
@@ -10175,11 +10336,13 @@ struct GpuModel::Impl {
         std::vector<int> owner;      // row -> layer * n_experts + expert, or -1
         std::vector<uint16_t> score; // decayed decode frequency [0..512]; 0 = prefill/cold
         std::vector<uint32_t> stamp; // call that last required the row
+        uint32_t score_buckets[8] = {}; // occupied resident row counts per decode threshold bucket
     };
     struct ExpertCache {
         std::vector<VramPool> pools;
         std::vector<int> layer_pool;       // layer id -> index in pools, or -1 if resident
         std::vector<int> offload_layer;    // layer id -> dense index [0..n_offloaded) for HostExpertStore
+        std::vector<int> offload_to_layer; // dense index [0..n_offloaded) -> layer id
         std::vector<int> row_of;           // layer * n_experts + expert -> row in its pool, or -1
         std::vector<uint8_t> seen_freq;    // decayed decode sighting counter for VRAM admission filter
         uint32_t call = 0;
@@ -10188,6 +10351,7 @@ struct GpuModel::Impl {
         long hits = 0, misses = 0, decode_hits = 0, decode_misses = 0, decode_bypasses = 0;
         long decode_calls = 0;
         bool no_bypass = env_flag("TINTERO_QWEN4_NO_BYPASS");
+        bool coop_tier = env_flag_default_on("TINTERO_QWEN4_COOP_TIER");
         int bypass_min_freq = []() {
             const char* v = std::getenv("TINTERO_QWEN4_BYPASS_MIN_FREQ");
             return (v && *v) ? std::max(1, std::atoi(v)) : 4;
@@ -10197,7 +10361,10 @@ struct GpuModel::Impl {
         cudaEvent_t stage_ev[2] = {nullptr, nullptr};
         int stage_buf_idx = 0;
         struct Miss { int expert, row; };
+        struct Demote { int ol, expert, row; uint16_t old_score; };
         std::vector<Miss> missed;
+        std::vector<Demote> demotes;
+        std::vector<ik2::tier::HostExpertStore::DemoteReservation> reserved_demotes;
         std::vector<int2> row_updates;
         std::vector<ik2::tier::HostExpertStore::BatchItem> batch_items;
         ParallelFor copiers;
@@ -10224,6 +10391,34 @@ struct GpuModel::Impl {
     static std::vector<TensorView*> expert_tensors(GpuLayer& L) {
         if (L.moe_fused) return {&L.gate_up_exps, &L.down_exps};
         return {&L.gate_exps, &L.up_exps, &L.down_exps};
+    }
+
+    static int score_bucket(uint16_t s) {
+        if (s == 0) return 0;
+        if (s <= 16) return 1;
+        if (s <= 32) return 2;
+        if (s <= 64) return 3;
+        if (s <= 128) return 4;
+        if (s <= 256) return 5;
+        if (s <= 384) return 6;
+        return 7;
+    }
+
+    static void rebuild_score_buckets(VramPool& P) {
+        std::memset(P.score_buckets, 0, sizeof(P.score_buckets));
+        for (int r = P.bypass_rows; r < P.rows; ++r) {
+            if (P.owner[r] >= 0) ++P.score_buckets[score_bucket(P.score[r])];
+        }
+    }
+
+    static void set_occupied_score(VramPool& P, int r, uint16_t new_score) {
+        const int old_b = score_bucket(P.score[r]);
+        const int new_b = score_bucket(new_score);
+        if (old_b != new_b) {
+            if (P.score_buckets[old_b] > 0) --P.score_buckets[old_b];
+            ++P.score_buckets[new_b];
+        }
+        P.score[r] = new_score;
     }
 
     void sync_d_row_of_full() {
@@ -10280,28 +10475,88 @@ struct GpuModel::Impl {
             }
             std::sort(srcs.begin(), srcs.end(), [&](int a, int b) { return P.score[a] > P.score[b]; });
 
+            // Plan compaction first so any VRAM-only expert being dropped can be demoted to pinned
+            // host RAM via D2H before its VRAM row is overwritten or unmapped.
+            struct MovePlan { int src, dst; };
+            std::vector<MovePlan> moves;
+            std::vector<int> dropped_rows;
             size_t di = 0;
             for (int src : srcs) {
-                const int key = P.owner[src];
                 if (di < dsts.size() && (P.owner[dsts[di]] < 0 || P.score[dsts[di]] < P.score[src])) {
                     const int dst = dsts[di++];
-                    if (P.owner[dst] >= 0) cache.row_of[P.owner[dst]] = -1;
-                    check_cuda(cudaMemcpyAsync(P.pool.as<uint8_t>() + size_t(dst) * P.row_bytes,
-                                               P.pool.as<uint8_t>() + size_t(src) * P.row_bytes,
+                    if (P.owner[dst] >= 0) dropped_rows.push_back(dst);
+                    moves.push_back({src, dst});
+                } else {
+                    dropped_rows.push_back(src);
+                }
+            }
+
+            std::vector<ik2::tier::HostExpertStore::DemoteReservation> shrink_demotes;
+            try {
+                if (cache.coop_tier && host_store.active && !host_store.all_in_ram && !dropped_rows.empty()) {
+                    std::vector<uint8_t> row_dropped(P.rows, 0);
+                    for (int r : dropped_rows) row_dropped[r] = 1;
+                    auto shrink_vram_score = [&](int ol, int e) -> int {
+                        if (ol < 0 || ol >= static_cast<int>(cache.offload_to_layer.size())) return -1;
+                        const int lid = cache.offload_to_layer[ol];
+                        const int k = lid * n_experts + e;
+                        const int r = cache.row_of[k];
+                        if (r < 0) return -1;
+                        const VramPool& VP = cache.pools[cache.layer_pool[lid]];
+                        if (r < VP.bypass_rows) return -1;
+                        if (&VP == &P && (r >= new_rows || row_dropped[r])) return -1;
+                        return static_cast<int>(VP.score[r]);
+                    };
+                    const uint64_t batch_tick = host_store.next_tick();
+                    for (int r : dropped_rows) {
+                        const int key = P.owner[r];
+                        if (key < 0) continue;
+                        const int ol = cache.offload_layer[key / n_experts];
+                        const int exp = key % n_experts;
+                        if (ol >= 0 && !host_store.has_in_ram(ol, exp)) {
+                            const uint16_t sc = P.score[r];
+                            auto res = host_store.reserve_demote(ol, exp, shrink_vram_score,
+                                                                 sc > 0 ? uint8_t(4) : uint8_t(1), sc > 0, batch_tick);
+                            if (res.dst) {
+                                shrink_demotes.push_back(res);
+                                check_cuda(cudaMemcpyAsync(res.dst, P.pool.as<uint8_t>() + size_t(r) * P.row_bytes,
+                                                           res.bytes, cudaMemcpyDeviceToHost, stream),
+                                           "demote shrunk expert to host store");
+                            }
+                        }
+                    }
+                }
+
+                for (const auto& mv : moves) {
+                    const int key = P.owner[mv.src];
+                    if (P.owner[mv.dst] >= 0) cache.row_of[P.owner[mv.dst]] = -1;
+                    check_cuda(cudaMemcpyAsync(P.pool.as<uint8_t>() + size_t(mv.dst) * P.row_bytes,
+                                               P.pool.as<uint8_t>() + size_t(mv.src) * P.row_bytes,
                                                P.row_bytes, cudaMemcpyDeviceToDevice, stream),
                                "compact hot expert row");
-                    P.owner[dst] = key;
-                    P.score[dst] = P.score[src];
-                    P.stamp[dst] = 0;
-                    cache.row_of[key] = dst;
-                } else {
-                    cache.row_of[key] = -1;
+                    P.owner[mv.dst] = key;
+                    P.score[mv.dst] = P.score[mv.src];
+                    P.stamp[mv.dst] = 0;
+                    cache.row_of[key] = mv.dst;
+                    P.owner[mv.src] = -1;
+                    P.score[mv.src] = 0;
+                    P.stamp[mv.src] = 0;
                 }
-                P.owner[src] = -1;
-                P.score[src] = 0;
-                P.stamp[src] = 0;
+                for (int r = new_rows; r < P.rows; ++r) {
+                    if (P.owner[r] >= 0) {
+                        cache.row_of[P.owner[r]] = -1;
+                        P.owner[r] = -1;
+                        P.score[r] = 0;
+                        P.stamp[r] = 0;
+                    }
+                }
+                check_cuda(cudaStreamSynchronize(stream), "sync after pool compaction");
+            } catch (...) {
+                cudaStreamSynchronize(stream);
+                for (const auto& res : shrink_demotes) host_store.abort_demote(res);
+                throw;
             }
-            check_cuda(cudaStreamSynchronize(stream), "sync after pool compaction");
+            for (const auto& res : shrink_demotes) host_store.commit_demote(res, /*fence_seq=*/0);
 
             const size_t before_mapped = P.pool.mapped;
             P.pool.resize(size_t(new_rows) * P.row_bytes);
@@ -10314,6 +10569,7 @@ struct GpuModel::Impl {
             for (int r = P.bypass_rows; r < P.rows; ++r) {
                 if (P.owner[r] < 0) ++P.free_rows;
             }
+            rebuild_score_buckets(P);
             P.hand = P.bypass_rows + ((std::max(0, P.hand - P.bypass_rows)) % res_rows);
             P.prefill_hand = P.bypass_rows + ((std::max(0, P.prefill_hand - P.bypass_rows)) % res_rows);
             freed += (before_mapped > P.pool.mapped) ? (before_mapped - P.pool.mapped) : 0;
@@ -10376,6 +10632,7 @@ struct GpuModel::Impl {
     void init_expert_cache(size_t bytes) {
         cache.layer_pool.assign(layers.size(), -1);
         cache.offload_layer.assign(layers.size(), -1);
+        cache.offload_to_layer.clear();
         cache.row_of.assign(layers.size() * n_experts, -1);
         cache.seen_freq.assign(layers.size() * n_experts, 0);
 
@@ -10391,6 +10648,7 @@ struct GpuModel::Impl {
             by_sb[sb].push_back(L.id);
             max_sb = std::max(max_sb, sb);
             cache.offload_layer[L.id] = n_offloaded++;
+            cache.offload_to_layer.push_back(L.id);
             total_offload_bytes += size_t(n_experts) * raw;
         }
         if (n_offloaded == 0) return;
@@ -10494,6 +10752,7 @@ struct GpuModel::Impl {
             P.owner.assign(P.rows, -1);
             P.score.assign(P.rows, 0);
             P.stamp.assign(P.rows, 0);
+            std::memset(P.score_buckets, 0, sizeof(P.score_buckets));
             cache.total_rows += P.rows;
             total_vram_bytes += P.pool.mapped;
         }
@@ -10667,8 +10926,17 @@ struct GpuModel::Impl {
             if (best >= 0) return best;
         } else {
             // Decode ClassLRU clock: scan up to 8 threshold buckets, preferring empty and lowest decayed score.
+            if (P.free_rows > 0) {
+                for (int step = 0; step < nrows; ++step) {
+                    const int r = P.hand;
+                    P.hand = base + ((r - base + 1) % nrows);
+                    if (P.owner[r] < 0) return r;
+                }
+            }
             static constexpr uint16_t kThresholds[8] = {0, 16, 32, 64, 128, 256, 384, 512};
-            for (uint16_t thresh : kThresholds) {
+            for (int b = 0; b < 8; ++b) {
+                if (cache.coop_tier && P.score_buckets[b] == 0) continue;
+                const uint16_t thresh = kThresholds[b];
                 for (int step = 0; step < nrows; ++step) {
                     const int r = P.hand;
                     P.hand = base + ((r - base + 1) % nrows);
@@ -10699,6 +10967,7 @@ struct GpuModel::Impl {
             if ((cache.decode_calls & 63) == 0) {
                 for (auto& pool : cache.pools) {
                     for (uint16_t& s : pool.score) s >>= 1;
+                    rebuild_score_buckets(pool);
                 }
                 for (uint8_t& f : cache.seen_freq) f >>= 1;
             }
@@ -10706,6 +10975,8 @@ struct GpuModel::Impl {
 
         ++cache.call;
         cache.missed.clear();
+        cache.demotes.clear();
+        cache.reserved_demotes.clear();
         cache.row_updates.clear();
         if (used_bypass_bank_out) *used_bypass_bank_out = -1;
         if (bypass_clears_out) bypass_clears_out->count = 0;
@@ -10722,7 +10993,7 @@ struct GpuModel::Impl {
                     ++cache.hits;
                     if (is_decode) {
                         ++cache.decode_hits;
-                        P.score[row] = static_cast<uint16_t>(std::min<int>(512, int(P.score[row]) + 64));
+                        set_occupied_score(P, row, static_cast<uint16_t>(std::min<int>(512, int(P.score[row]) + 64)));
                         if (cache.seen_freq[key] < 255) ++cache.seen_freq[key];
                     }
                     P.stamp[row] = cache.call;
@@ -10819,16 +11090,27 @@ struct GpuModel::Impl {
             } else {
                 row = pick_vram_victim(P, !is_decode, L.id);
                 const int old_owner = P.owner[row];
+                const uint16_t old_score = P.score[row];
                 if (old_owner >= 0) {
+                    if (cache.coop_tier && host_store.active && !host_store.all_in_ram) {
+                        const int old_l = old_owner / n_experts;
+                        const int old_e = old_owner % n_experts;
+                        const int old_ol = cache.offload_layer[old_l];
+                        if (old_ol >= 0 && !host_store.has_in_ram(old_ol, old_e)) {
+                            cache.demotes.push_back({old_ol, old_e, row, old_score});
+                        }
+                    }
                     cache.row_of[old_owner] = -1;
                     cache.row_updates.push_back(make_int2(old_owner, -1));
                     any_eviction = true;
                 } else {
                     --P.free_rows;
+                    ++P.score_buckets[score_bucket(is_decode ? 64 : 0)];
                 }
                 P.owner[row] = key;
                 cache.row_of[key] = row;
-                P.score[row] = is_decode ? 64 : 0;
+                if (old_owner >= 0) set_occupied_score(P, row, is_decode ? 64 : 0);
+                else P.score[row] = is_decode ? 64 : 0;
                 P.stamp[row] = cache.call;
             }
             cache.row_updates.push_back(make_int2(key, row));
@@ -10857,6 +11139,45 @@ struct GpuModel::Impl {
 
             if (!cache.missed.empty()) {
                 if (host_store.active) {
+                    ik2::tier::HostExpertStore::VramScoreFn vram_score_fn;
+                    if (cache.coop_tier && !host_store.all_in_ram) {
+                        vram_score_fn = [this](int ol, int e) -> int {
+                            if (ol < 0 || ol >= static_cast<int>(cache.offload_to_layer.size())) return -1;
+                            const int lid = cache.offload_to_layer[ol];
+                            const int key = lid * n_experts + e;
+                            const int r = cache.row_of[key];
+                            if (r < 0) return -1;
+                            const VramPool& VP = cache.pools[cache.layer_pool[lid]];
+                            if (r < VP.bypass_rows || VP.stamp[r] == cache.call) return -1;
+                            return static_cast<int>(VP.score[r]);
+                        };
+                    }
+                    if (!cache.demotes.empty()) {
+                        const uint64_t batch_tick = host_store.next_tick();
+                        for (const auto& dm : cache.demotes) {
+                            auto res = host_store.reserve_demote(
+                                dm.ol, dm.expert, vram_score_fn,
+                                /*init_freq=*/(dm.old_score > 0 ? uint8_t(4) : uint8_t(1)),
+                                /*allow_non_vram_evict=*/(is_decode && dm.old_score > 0),
+                                batch_tick);
+                            if (res.dst) {
+                                cache.reserved_demotes.push_back(res);
+                                const uint8_t* src = P.pool.as<uint8_t>() + size_t(dm.row) * P.row_bytes;
+                                check_cuda(cudaMemcpyAsync(res.dst, src, res.bytes, cudaMemcpyDeviceToHost, copy_stream),
+                                           "demote evicted expert to host store");
+                            }
+                        }
+                        if (!cache.reserved_demotes.empty()) {
+                            const uint64_t dseq = dma_fence_seq + 1;
+                            check_cuda(cudaEventRecord(dma_fences[dseq % kFenceSlots], copy_stream),
+                                       "record demote dma fence");
+                            dma_fence_seq = dseq;
+                            for (const auto& res : cache.reserved_demotes) {
+                                host_store.commit_demote(res, dseq);
+                            }
+                            cache.reserved_demotes.clear();
+                        }
+                    }
                     const int ol = cache.offload_layer[L.id];
                     static constexpr size_t kHostBank = 32;
                     const size_t batch = host_store.all_in_ram ? size_t(ExpertCache::kStagingRows) : kHostBank;
@@ -10880,7 +11201,8 @@ struct GpuModel::Impl {
                             },
                             /*allow_evict=*/is_decode,
                             /*stage_offset=*/bank * static_cast<int>(kHostBank),
-                            /*init_freq=*/is_decode ? uint8_t(4) : uint8_t(0));
+                            /*init_freq=*/is_decode ? uint8_t(4) : uint8_t(0),
+                            vram_score_fn);
                         check_cuda(cudaEventRecord(dma_fences[seq % kFenceSlots], copy_stream), "record dma fence");
                         if (used_stage) {
                             check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record host stage bank");
@@ -10932,23 +11254,34 @@ struct GpuModel::Impl {
             }
             if (!cache.row_updates.empty()) {
                 const size_t nu = cache.row_updates.size();
-                if (nu > row_updates_capacity) {
-                    if (h_row_updates) cudaFreeHost(h_row_updates);
-                    check_cuda(cudaMallocHost(&h_row_updates, nu * sizeof(int2)), "allocate h_row_updates");
-                    row_updates_capacity = nu;
+                if (cache.coop_tier && nu <= 16) {
+                    InlineRowUpdates u;
+                    u.count = static_cast<int>(nu);
+                    for (size_t i = 0; i < nu; ++i) u.items[i] = cache.row_updates[i];
+                    update_row_of_inline_kernel<<<1, 32, 0, copy_stream>>>(d_row_of.as<int>(), u);
+                } else {
+                    if (nu > row_updates_capacity) {
+                        if (h_row_updates) cudaFreeHost(h_row_updates);
+                        check_cuda(cudaMallocHost(&h_row_updates, nu * sizeof(int2)), "allocate h_row_updates");
+                        row_updates_capacity = nu;
+                    }
+                    d_row_updates.alloc(nu * sizeof(int2));
+                    std::memcpy(h_row_updates, cache.row_updates.data(), nu * sizeof(int2));
+                    check_cuda(cudaMemcpyAsync(d_row_updates.ptr, h_row_updates, nu * sizeof(int2),
+                                               cudaMemcpyHostToDevice, copy_stream), "upload row updates");
+                    update_row_of_kernel<<<static_cast<unsigned>((nu + 127) / 128), 128, 0, copy_stream>>>(
+                        d_row_of.as<int>(), d_row_updates.as<int2>(), static_cast<int>(nu));
                 }
-                d_row_updates.alloc(nu * sizeof(int2));
-                std::memcpy(h_row_updates, cache.row_updates.data(), nu * sizeof(int2));
-                check_cuda(cudaMemcpyAsync(d_row_updates.ptr, h_row_updates, nu * sizeof(int2),
-                                           cudaMemcpyHostToDevice, copy_stream), "upload row updates");
-                update_row_of_kernel<<<static_cast<unsigned>((nu + 127) / 128), 128, 0, copy_stream>>>(
-                    d_row_of.as<int>(), d_row_updates.as<int2>(), static_cast<int>(nu));
             }
             check_cuda(cudaEventRecord(upload_done_ev, copy_stream), "record upload_done");
             check_cuda(cudaStreamWaitEvent(stream, upload_done_ev, 0), "wait upload_done");
             return !cache.missed.empty();
         } catch (...) {
             cudaStreamSynchronize(copy_stream);
+            for (const auto& res : cache.reserved_demotes) {
+                host_store.abort_demote(res);
+            }
+            cache.reserved_demotes.clear();
             for (const auto& m : cache.missed) {
                 if (m.row >= P.bypass_rows) {
                     if (P.owner[m.row] >= 0) {
@@ -10960,6 +11293,7 @@ struct GpuModel::Impl {
                     P.stamp[m.row] = 0;
                 }
             }
+            rebuild_score_buckets(P);
             sync_d_row_of_full();
             throw;
         }
@@ -12040,6 +12374,12 @@ bool GpuModel::supports_ablate() const { return impl_->d_ablate_directions.ptr !
 void GpuModel::set_ablate(bool enabled) { impl_->set_ablate(enabled); }
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
+size_t GpuModel::snapshot_bytes(int boundary) { return impl_->snapshot_bytes(boundary); }
+GpuModel::PrefixSnapshot GpuModel::snapshot_prefix(int boundary) { return impl_->snapshot_prefix(boundary); }
+void GpuModel::import_prefix(const PrefixSnapshot& snapshot) { impl_->import_prefix(snapshot); }
+void GpuModel::load_lora(uint64_t generation, const std::string& spec) { impl_->load_lora(generation, spec); }
+void GpuModel::select_lora(uint64_t generation) { impl_->select_lora(generation); }
+void GpuModel::unload_lora(uint64_t generation) { impl_->unload_lora(generation); }
 bool GpuModel::supports_images() const {
     const auto& m = *impl_;
     return !m.has_mtp && !m.has_dflash && m.width == 2048 && m.rope_pairs == 32 &&

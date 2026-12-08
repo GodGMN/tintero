@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import codecs
 import itertools
+import ipaddress
 import json
 import math
 import os
@@ -57,6 +58,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
                             unmark_literals, LiteralMemo)
+from serve.live_lora import Adapter, LiveLora  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -890,6 +892,7 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
         self.protocol_ready = False
+        self._loaded_loras = set()
         if os.name == "nt" and not Path(exe).exists() and Path(exe + ".exe").exists():
             exe = exe + ".exe"
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died
@@ -1315,6 +1318,34 @@ class StrataEngine:
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
+    def _lora_command(self, command):
+        if self.info.get("live_lora") != 1 or self.multi:
+            raise EngineDied("the engine does not support live LoRA")
+        try:
+            self.proc.stdin.write(command + "\n")
+            self.proc.stdin.flush()
+            line = self.lines.get(timeout=request_timeout())
+        except (OSError, queue.Empty):
+            self._end("the engine did not answer a LoRA command")
+            raise EngineDied("the engine did not answer a LoRA command") from None
+        if line and line.startswith("LORA_ERR "):
+            print("[tintero] LoRA validation: " + line[9:].strip(), flush=True)
+            raise ValueError("the engine rejected the LoRA file or could not allocate its weights")
+        if not line or not line.startswith("LORA_OK "):
+            self._end("invalid LoRA reply from the engine")
+            raise EngineDied("invalid LoRA reply from the engine")
+
+    def ensure_lora(self, adapter):
+        if adapter.generation not in self._loaded_loras:
+            spec = f"{adapter.path}:{adapter.scale}"
+            self._lora_command(f"LORA_LOAD {adapter.generation} {spec.encode('utf-8').hex()}")
+            self._loaded_loras.add(adapter.generation)
+
+    def release_lora(self, generation):
+        if generation in self._loaded_loras and self.alive():
+            self._lora_command(f"LORA_UNLOAD {generation}")
+            self._loaded_loras.remove(generation)
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
@@ -1327,6 +1358,10 @@ class StrataEngine:
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         keys = self.sampling_keys(sampling or {}, ik2=is_ik2(self))
+        adapter = (sampling or {}).get("_live_lora")
+        if isinstance(adapter, Adapter):
+            self.ensure_lora(adapter)
+            keys += f" lora_generation={adapter.generation}"
         ablate = (sampling or {}).get("ablate")
         if isinstance(ablate, bool) and has_request_ablation(self):
             keys += f" ablate={int(ablate)}"
@@ -2334,6 +2369,8 @@ class InklingThinkingBudget:
 
 
 class Service:
+    live_lora = None
+
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
@@ -2427,6 +2464,10 @@ class Service:
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
+
+    def response_model(self, req: dict) -> str:
+        adapter = req.get("_live_lora")
+        return adapter.name if isinstance(adapter, Adapter) else self.model
 
     def ablate_state(self) -> dict:
         loaded = (getattr(self.engine, "info", None) or {}).get("ablate") == 1
@@ -2560,7 +2601,7 @@ class Service:
 
     def close_for_restart(self):
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
-        for part in (self.response_jobs, self.engine, self.vision, self.mcp):
+        for part in (self.response_jobs, self.engine, self.live_lora, self.vision, self.mcp):
             try:
                 if part is not None and hasattr(part, "close"):
                     part.close()
@@ -4470,7 +4511,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
 
     def chunk(delta, finish=None):
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.model,
+        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.response_model(req),
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
     yield chunk({"role": "assistant", "content": ""})
@@ -4619,7 +4660,7 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
-        "id": mid, "type": "message", "role": "assistant", "model": svc.model, "content": [],
+        "id": mid, "type": "message", "role": "assistant", "model": svc.response_model(req), "content": [],
         "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
     index, open_kind, used_tool = -1, None, False
 
@@ -5143,7 +5184,11 @@ def make_handler(svc: Service):
                                               ["text", "image", "video"] if svc.supports_video() else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
-                    self._json(200, {"object": "list", "data": [model] if loaded or svc.unloaded else []})
+                    models = [model] if loaded or svc.unloaded or svc.live_lora else []
+                    if svc.live_lora:
+                        models.extend({**model, "id": name, "parent": svc.model}
+                                      for name in svc.live_lora.names())
+                    self._json(200, {"object": "list", "data": models})
             elif path == "/props":
                 if self._authorized():
                     self._props()
@@ -5183,6 +5228,46 @@ def make_handler(svc: Service):
                 return
             self._json(code, {"error": {"type": kind, "message": message}})
 
+        def _lora_admin(self, load):
+            body = self._body()
+            registry = svc.live_lora
+            if registry is None or not svc.model_management:
+                return self._fail(404, "invalid_request_error", "live LoRA management is disabled")
+            peer = ipaddress.ip_address(self.client_address[0])
+            source = getattr(peer, "ipv4_mapped", None) or peer
+            host = urlsplit("//" + self.headers.get("Host", "")).hostname
+            try:
+                local_host = host == "localhost" or ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                local_host = False
+            if (not source.is_loopback or not local_host or
+                    any(self.headers.get(h) for h in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host"))):
+                return self._fail(403, "invalid_request_error", "live LoRA management requires a loopback connection")
+            if not self._own_page("LoRA aliases can be managed"):
+                return
+            req = json.loads(body or b"{}")
+            if not isinstance(req, dict):
+                raise ValueError("the request body must be a JSON object")
+            name = req.get("lora_name")
+            if load:
+                scale = req.get("scale", 1.0)
+                if type(scale) not in (int, float) or not -3.402823466e38 <= scale <= 3.402823466e38:
+                    raise ValueError("scale must be a finite float32 number")
+                registry.load(name, req.get("lora_path"), float(scale))
+            else:
+                try:
+                    registry.unload(name)
+                except KeyError:
+                    return self._fail(404, "invalid_request_error", "LoRA alias not found")
+            self._json(200, {"lora_name": name, "status": "loaded" if load else "unloaded"})
+
+        def _resolve_lora(self, req):
+            model = req.get("model", svc.model)
+            try:
+                return svc.live_lora.resolve(model)
+            except KeyError:
+                raise BadBody(404, "model not found") from None
+
         def do_POST(self):
             TURN.clear() if TURN_TRACE else None
             turn_mark("http")
@@ -5190,6 +5275,9 @@ def make_handler(svc: Service):
                 return
             path = self.path.split("?")[0].rstrip("/")   # Claude Code posts /v1/messages?beta=true
             try:
+                if path in ("/v1/load_lora_adapter", "/v1/unload_lora_adapter"):
+                    self._lora_admin(path == "/v1/load_lora_adapter")
+                    return
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
                     return
@@ -5361,6 +5449,8 @@ def make_handler(svc: Service):
                 return self._json(404, {"error": {"type": "invalid_request_error",
                                                  "message": "previous_response_id: stored response not found"}})
             sampling = normalize_request(req)
+            if svc.live_lora is not None:
+                sampling["_live_lora"] = self._resolve_lora(req)
             validation = sampling.pop("_response_validation")
             history = input_items(req["input"]) if req.get("store") else None
             sampling = svc.with_shared(sampling, "openai")
@@ -5368,7 +5458,7 @@ def make_handler(svc: Service):
             sampling["_responses"] = True
             svc.check_request(sampling)
             if req.get("background"):
-                initial = new_response(svc.model, req, status="queued")
+                initial = new_response(svc.response_model(sampling), req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
                 svc.response_jobs.store = svc.responses
                 out = svc.response_jobs.submit(owner, initial, history, work)
@@ -5421,7 +5511,7 @@ def make_handler(svc: Service):
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
                 save = (lambda out: svc.responses.put(owner, out, history)) if req.get("store") and persist else None
-                events = response_events(svc.model, config, run, len(ids), persist=save, response_id=response_id,
+                events = response_events(svc.response_model(sampling), config, run, len(ids), persist=save, response_id=response_id,
                                          validation=validation, cancel=cancel)
                 yield from events
             finally:
@@ -5430,6 +5520,8 @@ def make_handler(svc: Service):
                 svc.clear_embeddings()
 
         def _openai(self, req):
+            if svc.live_lora is not None:
+                req["_live_lora"] = self._resolve_lora(req)
             req = svc.with_shared(req, "openai")
             req["_api"] = "openai"
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
@@ -5447,6 +5539,8 @@ def make_handler(svc: Service):
             self._chat(req, messages, tools, kw, max_new, {t["name"] for t in extra} if use_mcp else None)
 
         def _anthropic(self, req):
+            if svc.live_lora is not None:
+                req["_live_lora"] = self._resolve_lora(req)
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
             svc.check_request(req)
@@ -6027,6 +6121,19 @@ def main(argv=None) -> int:
             args[model_index] = a.model
         model_path = Path(cfg.get("cwd") or ".") / args[model_index]
     apply_server_env(cfg)
+    lora_directory = None
+    if "lora_directory" in cfg:
+        try:
+            lora_directory = Path(cfg["lora_directory"]).resolve(strict=True)
+            if not lora_directory.is_dir():
+                raise ValueError()
+        except (TypeError, ValueError, OSError, RuntimeError):
+            ap.error("lora_directory must name an existing directory")
+        if a.engine != "tintero" or not model_management_setting(cfg):
+            ap.error("lora_directory requires the native Qwen4 engine and model_management")
+        cache_mib = cfg.get("lora_cache_mib", 256)
+        if type(cache_mib) is not int or not 0 <= cache_mib <= 16384:
+            ap.error("lora_cache_mib must be an integer from 0 to 16384")
     if a.engine == "tintero" and not cfg:
         ap.error("--engine tintero needs --config")
     if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [tintero] line, in the log too)
@@ -6072,6 +6179,9 @@ def main(argv=None) -> int:
     if a.engine == "tintero":
         vision = None
         env = child_env(cfg)
+        if lora_directory:
+            env["TINTERO_QWEN4_LIVE_LORA"] = "1"
+            env["TINTERO_QWEN4_LORA_CACHE_MIB"] = str(cache_mib)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
             sampling_defaults = {"temperature": 1.0, "top_p": 1.0, **sampling_defaults}
@@ -6118,6 +6228,11 @@ def main(argv=None) -> int:
             engine.close()
             vision.close()
             ap.error("Qwen4 image input requires an image-capable native CUDA engine without MTP")
+        if lora_directory and (engine.info.get("live_lora") != 1 or engine.multi):
+            engine.close()
+            if vision:
+                vision.close()
+            ap.error("lora_directory requires a native Qwen4 engine with live LoRA support")
         engine.load_s = round(time.time() - t0, 1)
         warn_tight_ram(engine.info.get("arena_mib"))
     else:
@@ -6153,6 +6268,8 @@ def main(argv=None) -> int:
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
     if svc.model_management:
         print("[tintero] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
+    if lora_directory:
+        svc.live_lora = LiveLora(svc, lora_directory)
     svc.loop_guard = loop_guard_setting(cfg)            # (MAYA_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[tintero] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
@@ -6232,6 +6349,8 @@ def main(argv=None) -> int:
         wrap_up(svc, engine)
         if hasattr(engine, "close"):
             engine.close()
+        if svc.live_lora:
+            svc.live_lora.close()
         if vision:
             vision.close()
         if hub is not None:
