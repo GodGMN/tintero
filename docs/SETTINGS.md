@@ -62,6 +62,35 @@ legacy `--parallel` flag; Inkling uses `--cache-slots`), and
 settings in the changelog have no Tintero alias. `MAYA_VERSION` is read from the
 `VERSION` file, and `MAYA_TOKENIZER` occurs only in tests.
 
+## Persistent image projections
+
+Add this `cache` object to the existing `vision` section of the run config to
+reuse image projections after restarting Tintero.
+
+```json
+"cache": {
+  "directory": "/home/me/.cache/tintero-image-projections",
+  "max_bytes": 536870912
+}
+```
+
+The cache is off when `vision.cache` is absent or `max_bytes` is zero. Use a
+dedicated directory whose parent already exists. Tintero creates the directory
+with private access. On Unix, an existing directory must belong to the server
+user and disallow group and other access. On Windows, use a new directory so
+Tintero can set its access control list.
+
+The limit includes each image projection's header and checksum. Tintero evicts
+entries by their last access on disk. The cache stores image projections
+only. Source images and video frames stay out of it. Use the same byte limit
+for servers that share a directory. To clear it, stop those servers and delete
+the directory.
+
+Startup reads the encoder executable, projector and model GGUF files, including
+all model shards, to fingerprint their contents. Changes to the image, these
+files or projection settings cause a cache miss. Restart Tintero after replacing
+model files. An unavailable cache falls back to regular image encoding.
+
 ## When the engine stops an answer
 
 An answer ends with `finish_reason` "length" (Anthropic: `stop_reason` "max_tokens"; Responses: status "incomplete"
