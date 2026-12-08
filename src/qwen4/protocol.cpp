@@ -453,6 +453,7 @@ struct Session {
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
         int drafted = 0, accepted = 0;
         int spec_rounds = 0;
+        const bool draft_trace = env_flag("TINTERO_QWEN4_DRAFT_TRACE");
         int acc_hist[8] = {};
         double spec_draft_ms = 0.0, spec_verify_ms = 0.0, spec_keep_ms = 0.0;
         const char* metrics_env = std::getenv("TINTERO_SPEC_METRICS");
@@ -696,6 +697,11 @@ struct Session {
             }
             drafted += usable_drafts;
             accepted += acc;
+            if (draft_trace) {
+                std::string ids;
+                for (int j = 0; j < usable_drafts; ++j) ids += (j ? "," : "") + std::to_string(batch[1 + j]);
+                std::fprintf(stderr, "qwen4 draft: read=%zu after=%d proposed=%s accepted=%d\n", read, id, ids.c_str(), acc);
+            }
             const auto t_k0 = Clock::now();
             gpu_model->keep(1 + acc);
             const auto t_k1 = Clock::now();
