@@ -77,6 +77,7 @@ ImageKey image_key(const ImageRows& image) {
 }
 
 struct Request {
+    bool ablate = false;
     std::string image_file;
     int limit = 0;
     std::vector<int> prompt, stops;
