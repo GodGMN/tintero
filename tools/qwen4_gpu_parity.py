@@ -659,7 +659,8 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK",
                  "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_ELASTIC",
                  "TINTERO_QWEN4_HIT_OVERLAP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_HEAD_PROXY",
-                 "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY"):
+                 "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY",
+                 "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER", "TINTERO_QWEN4_NO_BYPASS"):
         env.pop(name, None)
     env.update({k: v for k, v in (settings or {}).items() if k not in (DRAFT, DFLASH)})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump_path)
@@ -992,6 +993,7 @@ def test_projection(engine, tmp, vision_model):
 # activations to FP16, which can flip a near-tie in expert routing.
 DRAFT = "--draft"   # as a setting: pass the MTP GGUF built for the test
 DFLASH = "--dflash" # as a setting: pass the DFlash2 GGUF built for the test
+EAGER_GRAPH = {"TINTERO_QWEN4_CACHE_GRAPH": "1", "TINTERO_QWEN4_CACHE_GRAPH_AFTER": "0"}
 
 CONFIGS = [
     ("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
@@ -1000,6 +1002,17 @@ CONFIGS = [
     ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
     ("expert cache, no overlap", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_HIT_OVERLAP": "0"}, None),
     ("elastic VMM + expert cache", {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
+    # Decode graphs over the cache from the first step: most steps miss, so this exercises
+    # discarding a graph step and repeating it on the host-driven path.
+    ("expert cache, eager graph", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", **EAGER_GRAPH}, None),
+    ("expert cache, no overlap, eager graph",
+     {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_HIT_OVERLAP": "0", **EAGER_GRAPH}, None),
+    ("elastic VMM + expert cache, eager graph",
+     {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", **EAGER_GRAPH}, None),
+    # Without the bypass rows every missed expert stays in VRAM, so later graph steps are kept.
+    ("elastic VMM + expert cache, no bypass, eager graph",
+     {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_NO_BYPASS": "1",
+      **EAGER_GRAPH}, None),
     ("head proxy (2-bit)", {"TINTERO_QWEN4_HEAD_PROXY": "1", "TINTERO_QWEN4_HEAD_PROXY_K": "128"}, None),
     # The random MTP head is nearly always wrong, so this exercises undoing rejected drafts (1..3 steps).
     ("MTP drafts", {DRAFT: "1"}, None),
@@ -1007,11 +1020,18 @@ CONFIGS = [
     ("MTP drafts x3, expert cache", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
     ("MTP drafts, FP32 kernels", {DRAFT: "1", "TINTERO_QWEN4_FP32": "1"}, None),
     ("MTP drafts, expert cache", {DRAFT: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
+    ("MTP drafts x3, expert cache, eager graph",
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH}, None),
+    ("MTP drafts x3, elastic VMM + expert cache, no bypass, eager graph",
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4",
+      "TINTERO_QWEN4_NO_BYPASS": "1", **EAGER_GRAPH}, None),
     # Random DFlash2 drafter (block_size=8, max_draft=7) exercises multi-token O(1) rollback across all states.
     ("DFlash2 drafts", {DFLASH: "1"}, None),
     ("DFlash2 drafts, FP32 kernels", {DFLASH: "1", "TINTERO_QWEN4_FP32": "1"}, None),
     ("DFlash2 drafts, Q8_0 KV cache", {DFLASH: "1", "TINTERO_QWEN4_KV_Q8": "1"}, None),
     ("DFlash2 drafts, expert cache", {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
+    ("DFlash2 drafts, expert cache, eager graph",
+     {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH}, None),
 ]
 
 
