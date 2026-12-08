@@ -25,6 +25,10 @@ jobs:
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
       - name: Configure without a GPU SDK
         run: cmake -S . -B build-check -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF
+      - name: Qwen4 block projection direction fixture
+        run: |
+          c++ -std=c++20 tests/qwen4_block_projection_test.cpp -o build-check/qwen4_block_projection_test
+          build-check/qwen4_block_projection_test "$RUNNER_TEMP/qwen4-directions.f32"
       - name: Metal command dispatch with fake generation
         run: |
           c++ -std=c++20 -pthread -Isrc/ik2 tests/ik2_metal_dispatch_fixture.cpp -o build-check/ik2_metal_dispatch_fixture
