@@ -199,7 +199,7 @@ Decode and MTP verify steps run as CUDA graphs, also in cache mode once 16 steps
 | Q4_K_M, `--ctx 8192` | L4, graph | L4, no graph | A100 40 GB, graph | A100 40 GB, no graph |
 |---|---:|---:|---:|---:|
 | Every expert resident | 56.0 | 54.5 | 96 | 87 |
-| Every expert resident, MTP head | does not fit | does not fit | 183 | 161 |
+| Every expert resident, MTP head | not measured | not measured | 183 | 161 |
 | Cache mode | 53.8 | 54.0 | 92 | 86 |
 | Cache mode, MTP head | 79.8 | 78.8 | 168 | 154 |
 
