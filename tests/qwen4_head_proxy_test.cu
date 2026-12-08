@@ -144,11 +144,62 @@ static int test_proxy_case(int bits, int vocab, int width, int k_cand, int n_que
     return 0;
 }
 
+static int test_find_cut_parallel_parity() {
+    std::mt19937 rng(2026);
+    uint32_t* d_hist = nullptr;
+    uint32_t* d_aux_ref = nullptr;
+    uint32_t* d_aux_got = nullptr;
+    check(cudaMalloc(&d_hist, head_proxy_detail::kHistBins * sizeof(uint32_t)));
+    check(cudaMalloc(&d_aux_ref, head_proxy_detail::kAuxInts * sizeof(uint32_t)));
+    check(cudaMalloc(&d_aux_got, head_proxy_detail::kAuxInts * sizeof(uint32_t)));
+    std::vector<uint32_t> h_hist(head_proxy_detail::kHistBins);
+    uint32_t ref_aux[head_proxy_detail::kAuxInts], got_aux[head_proxy_detail::kAuxInts];
+    const int ks[] = {1, 64, 512, 2048, 4096, 248320};
+    for (int trial = 0; trial < 12; ++trial) {
+        std::fill(h_hist.begin(), h_hist.end(), 0u);
+        if (trial == 0) {
+            h_hist[head_proxy_detail::kHistBins - 1] = 5000;
+        } else if (trial == 1) {
+            h_hist[0] = 5000;
+        } else if (trial == 2) {
+            h_hist[512] = 100; // total < k_cand edge case
+        } else {
+            for (int b = 0; b < head_proxy_detail::kHistBins; ++b) {
+                h_hist[b] = (rng() % 5 == 0) ? (rng() % 400) : 0u;
+            }
+        }
+        check(cudaMemcpy(d_hist, h_hist.data(), h_hist.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        for (int k : ks) {
+            check(cudaMemset(d_aux_ref, 0, sizeof(ref_aux)));
+            check(cudaMemset(d_aux_got, 0, sizeof(got_aux)));
+            head_proxy_detail::proxy_find_cut_kernel<<<1, 1>>>(d_hist, d_aux_ref, k);
+            head_proxy_detail::proxy_find_cut_parallel_kernel<<<1, 256>>>(d_hist, d_aux_got, k);
+            check(cudaMemcpy(ref_aux, d_aux_ref, sizeof(ref_aux), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(got_aux, d_aux_got, sizeof(got_aux), cudaMemcpyDeviceToHost));
+            if (ref_aux[head_proxy_detail::kAuxCutBin] != got_aux[head_proxy_detail::kAuxCutBin] ||
+                ref_aux[head_proxy_detail::kAuxEqBudget] != got_aux[head_proxy_detail::kAuxEqBudget]) {
+                std::fprintf(stderr, "find_cut_parallel mismatch trial=%d k=%d ref=(%u,%u) got=(%u,%u)\n",
+                             trial, k,
+                             ref_aux[head_proxy_detail::kAuxCutBin], ref_aux[head_proxy_detail::kAuxEqBudget],
+                             got_aux[head_proxy_detail::kAuxCutBin], got_aux[head_proxy_detail::kAuxEqBudget]);
+                return 50;
+            }
+        }
+    }
+    cudaFree(d_hist);
+    cudaFree(d_aux_ref);
+    cudaFree(d_aux_got);
+    std::puts("head_proxy parallel find_cut bit-exact parity passed");
+    return 0;
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+    if (int rc = test_find_cut_parallel_parity()) return rc;
     if (int rc = test_proxy_case(1, 256, 256, 256, 4, 1.0)) return rc;
     if (int rc = test_proxy_case(1, 32768, 512, 2048, 8, 0.90)) return rc;
+    if (int rc = test_proxy_case(1, 32768, 2048, 2048, 4, 0.90)) return rc;
     if (int rc = test_proxy_case(2, 65536, 512, 4096, 8, 0.95)) return rc;
     std::puts("head_proxy 1-bit and 2-bit shortlist + exact rescore tests passed");
     return 0;
