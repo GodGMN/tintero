@@ -5531,6 +5531,78 @@ __global__ void moe_fused_gate_up_swiglu_filtered_kernel(const uint8_t* __restri
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
+struct QKScaleMin {
+    int scale, minimum;
+};
+
+__device__ __forceinline__ QKScaleMin qk_scale_min(const uint8_t* scales, int group) {
+    if (group < 4) return {scales[group] & 63, scales[group + 4] & 63};
+    return {(scales[group + 4] & 15) | ((scales[group - 4] >> 6) << 4),
+            (scales[group + 4] >> 4) | ((scales[group] >> 6) << 4)};
+}
+
+// Keep the FP32 accumulation order of the single-row dot product while reusing each activation block.
+template <Quant Q>
+__device__ __forceinline__ void dot_gate_up(const uint8_t* gate, const uint8_t* up, const float* x,
+                                            int K, int lane, float& gate_dot, float& up_dot) {
+    static_assert(Q == QUANT_Q4_K || Q == QUANT_Q5_K);
+    const uint8_t* weights[2] = {gate, up};
+    float accum[2] = {};
+    for (int b = 0; b < (K >> 8); ++b) {
+        const float* xb = x + (b << 8);
+        if constexpr (Q == QUANT_Q4_K) {
+            const int pair = lane >> 3;
+            const int offset = 64 * pair + (lane & 7) * 4;
+            const float4 low = *reinterpret_cast<const float4*>(xb + offset);
+            const float4 high = *reinterpret_cast<const float4*>(xb + offset + 32);
+            const float lo[4] = {low.x, low.y, low.z, low.w};
+            const float hi[4] = {high.x, high.y, high.z, high.w};
+            float x_lo = 0.0f, x_hi = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                x_lo += lo[i];
+                x_hi += hi[i];
+            }
+            #pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const uint8_t* blk = weights[w] + size_t(b) * 144;
+                const uint32_t q = *reinterpret_cast<const uint32_t*>(blk + 16 + 4 * lane);
+                float qx_lo = 0.0f, qx_hi = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    qx_lo = fmaf(float((q >> (8 * i)) & 15), lo[i], qx_lo);
+                    qx_hi = fmaf(float((q >> (8 * i + 4)) & 15), hi[i], qx_hi);
+                }
+                const QKScaleMin a = qk_scale_min(blk + 4, 2 * pair);
+                const QKScaleMin c = qk_scale_min(blk + 4, 2 * pair + 1);
+                const float d = load_half_u8(blk), dmin = load_half_u8(blk + 2);
+                accum[w] = fmaf(d * a.scale, qx_lo, accum[w]);
+                accum[w] = fmaf(d * c.scale, qx_hi, accum[w]);
+                accum[w] = fmaf(-dmin * a.minimum, x_lo, accum[w]);
+                accum[w] = fmaf(-dmin * c.minimum, x_hi, accum[w]);
+            }
+        } else {
+            #pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const uint8_t* blk = weights[w] + size_t(b) * 176;
+                const float d = load_half_u8(blk), dmin = load_half_u8(blk + 2);
+                const uint8_t high_bits = blk[16 + lane];
+                #pragma unroll
+                for (int group = 0; group < 8; ++group) {
+                    const uint8_t packed = blk[48 + 32 * (group >> 1) + lane];
+                    const int q = ((packed >> (4 * (group & 1))) & 15)
+                                  | (((high_bits >> group) & 1) << 4);
+                    const QKScaleMin scale = qk_scale_min(blk + 4, group);
+                    const float weight = fmaf(d * scale.scale, float(q), -dmin * scale.minimum);
+                    accum[w] = fmaf(weight, xb[32 * group + lane], accum[w]);
+                }
+            }
+        }
+    }
+    gate_dot = warp_reduce_sum(accum[0]);
+    up_dot = warp_reduce_sum(accum[1]);
+}
+
 template <Quant Q, bool WANT_HIT>
 __global__ void moe_sep_gate_up_swiglu_filtered_kernel(const uint8_t* __restrict__ gate_exps, size_t g_row_bytes, size_t g_exp_bytes,
                                                        const uint8_t* __restrict__ up_exps, size_t u_row_bytes, size_t u_exp_bytes,
@@ -5540,7 +5612,7 @@ __global__ void moe_sep_gate_up_swiglu_filtered_kernel(const uint8_t* __restrict
                                                        const int* __restrict__ hit_rows,
                                                        const int* __restrict__ layer_row_of,
                                                        float* __restrict__ moe_mid,
-                                                       int K, int ff_dim, int k_used) {
+                                                       int K, int ff_dim, int k_used, bool share_input) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     const int slot = blockIdx.y;
     if (row >= ff_dim) return;
@@ -5554,6 +5626,16 @@ __global__ void moe_sep_gate_up_swiglu_filtered_kernel(const uint8_t* __restrict
     const int slot_row = WANT_HIT ? hrow : layer_row_of[exp_ids[slot]];
     if (slot_row < 0) return;
     hidden += size_t(slot / k_used) * K;
+    if constexpr (Q == QUANT_Q4_K || Q == QUANT_Q5_K) {
+        if (share_input) {
+            const uint8_t* gate = gate_exps + size_t(slot_row) * g_exp_bytes + size_t(row) * g_row_bytes;
+            const uint8_t* up = up_exps + size_t(slot_row) * u_exp_bytes + size_t(row) * u_row_bytes;
+            float g, u;
+            dot_gate_up<Q>(gate, up, hidden, K, threadIdx.x, g, u);
+            if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
+            return;
+        }
+    }
     const float g = dot_quant_row_warp<Q>(gate_exps + size_t(slot_row) * g_exp_bytes + size_t(row) * g_row_bytes, hidden, K, threadIdx.x);
     const float u = dot_quant_row_warp<Q>(up_exps + size_t(slot_row) * u_exp_bytes + size_t(row) * u_row_bytes, hidden, K, threadIdx.x);
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
@@ -7983,6 +8065,7 @@ struct GpuModel::Impl {
     cudaGraphExec_t verify_graph[2][kSmallBatch + 1] = {};
     bool can_use_graph = false;
     bool can_use_verify_graph = false;
+    bool share_gate_up_input = env_flag("TINTERO_QWEN4_DUAL_GATE");
     bool d_pos_dirty = true;
 
     GpuBuf d_ablate_directions;
@@ -10989,7 +11072,7 @@ struct GpuModel::Impl {
                             L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
                             L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
                             d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
-                            d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
+                            d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
                 });
             }
             dispatch_quant(L.down_exps.type, [&](auto tag) {
@@ -11024,7 +11107,7 @@ struct GpuModel::Impl {
                                 L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
                                 L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
                                 d_hidden.as<float>(), d_exp_ids.as<int>(), w_filter,
-                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
+                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
                     });
                 }
                 dispatch_quant(L.down_exps.type, [&](auto tag) {
