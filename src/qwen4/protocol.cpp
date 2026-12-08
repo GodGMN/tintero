@@ -55,6 +55,7 @@ std::vector<int> token_ids(std::string_view csv) {
 struct Request {
     std::string image_file;
     int limit = 0;
+    bool ablate = false;
     std::vector<int> prompt, stops;
     SampleCfg sampling;
     int64_t seed = -1;
@@ -86,6 +87,7 @@ struct Session {
     // before the end (0 when the prompt is a single chunk). Empty when nothing can be restored.
     std::vector<int> prefix;
     size_t prefix_boundary = 0;
+    bool prefix_ablate = false;
     Vec prefix_logits;
     // What that prompt was read with besides its token IDs: rotary coordinates and a key per
     // picture (both empty for text).
@@ -93,7 +95,7 @@ struct Session {
     std::vector<ImageKey> prefix_images;
 
     // How many leading tokens of `prompt`, read with `plan`, give the model the same state as
-    // the saved prompt: the same token IDs, rotary coordinates and image rows. Image pads are
+    // the saved prompt, after the caller has checked its projection mode. Image pads are
     // one token ID for every picture, and a grid's shape moves the coordinates of the text
     // after it, so both are compared up to the first difference.
     size_t shared_prefix(const VisionPrompt& plan, const std::vector<ImageKey>& images,
@@ -129,8 +131,10 @@ struct Session {
     void ready() {
         const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
         const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=1 image_input=%s dflash=%d mtp=%d ctx=%d\n"
-                    "READY %d stop\n", image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, context, context);
+        const int has_ablate = (gpu_model && gpu_model->supports_ablate()) ? 1 : 0;
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=1 "
+                    "image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d ctx=%d\nREADY %d stop\n",
+                    image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, context, context);
         std::fflush(stdout);
     }
 
@@ -154,6 +158,8 @@ struct Session {
         }
         if (!req.image_file.empty() && !image_input_enabled())
             throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA without MTP");
+        if (req.ablate && (!gpu_model || !gpu_model->supports_ablate()))
+            throw std::invalid_argument("Qwen4 ablate: no block direction loaded");
         const auto start = Clock::now();
         const size_t total = req.prompt.size();
         const size_t chunk_sz = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
@@ -165,6 +171,7 @@ struct Session {
             if (!in) throw std::invalid_argument("cannot open image embeddings");
             plan = read_images(in, req.prompt, req.limit, static_cast<int>(weights.dims("token_embd.weight")[0]));
         }
+        if (gpu_model) gpu_model->set_ablate(req.ablate);
         CandidateRows candidates;
         const bool use_top20 = gpu_model && env_flag_default_on("TINTERO_QWEN4_TOP20") &&
                                !req.sampling.penalizes() && (req.sampling.temp <= 0 ||
@@ -180,7 +187,7 @@ struct Session {
         if (cache) {
             for (const ImageRows& image : plan.images) images.push_back(image_key(image));
         }
-        const size_t shared = !cache ? 0 : shared_prefix(plan, images, req.prompt);
+        const size_t shared = cache && prefix_ablate == req.ablate ? shared_prefix(plan, images, req.prompt) : 0;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
@@ -236,6 +243,7 @@ struct Session {
             if (cache && reused < total && read == total && !stop) {
                 const size_t bytes = gpu_model->save_prefix(Point::PromptEnd);
                 prefix = req.prompt;
+                prefix_ablate = req.ablate;
                 prefix_positions = std::move(positions);
                 prefix_images = std::move(images);
                 prefix_boundary = boundary;
@@ -560,7 +568,11 @@ struct Session {
                 const auto key = word.substr(0, eq), value = word.substr(eq + 1);
                 if (key == "stop_token") req.stops.push_back(parse_int(value));
                 else if (key == "seed") req.seed = std::stoll(value);
-                else req.sampling.read_key(key, value.c_str());
+                else if (key == "ablate") {
+                    if (value != "0" && value != "1")
+                        throw std::invalid_argument("Qwen4 ablate: expected 0 or 1");
+                    req.ablate = value == "1";
+                } else req.sampling.read_key(key, value.c_str());
             }
             if (image && req.image_file.empty()) throw std::invalid_argument("GENI requires an SVE1 file");
             req.prompt = token_ids(std::string_view(line).substr(last + 1, end - last));

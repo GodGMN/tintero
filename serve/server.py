@@ -677,6 +677,11 @@ def is_ik2(engine) -> bool:
     return info.get("engine_kind") == "ik2" or info.get("engine") in ("ik2", "ik2-metal")
 
 
+def has_request_ablation(engine) -> bool:
+    info = getattr(engine, "info", None) or {}
+    return info.get("ablate") == 1 and info.get("ablate_per_request") == 1
+
+
 def check_request_sampling(req: dict) -> None:
     """A request's sampling fields, read the way the run config's are, or a 400 (ValueError) that names the field.
     Some clients send numbers as strings ("temperature": "0.7"): read and used.  A value that cannot be read as its
@@ -1322,6 +1327,9 @@ class StrataEngine:
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         keys = self.sampling_keys(sampling or {}, ik2=is_ik2(self))
+        ablate = (sampling or {}).get("ablate")
+        if isinstance(ablate, bool) and has_request_ablation(self):
+            keys += f" ablate={int(ablate)}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
@@ -2421,9 +2429,11 @@ class Service:
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
 
     def ablate_state(self) -> dict:
-        """Tintero applies a loaded direction to every request."""
         loaded = (getattr(self.engine, "info", None) or {}).get("ablate") == 1
-        return {"available": loaded, "default": loaded,
+        default = loaded
+        if has_request_ablation(self.engine):
+            default = self.shared.get("ablate", self.sampling_defaults.get("ablate")) is True
+        return {"available": loaded, "default": default,
                 "why": "" if loaded else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
 
@@ -2447,9 +2457,10 @@ class Service:
         ablate = req.get("ablate")
         if ablate is not None and not isinstance(ablate, bool):
             raise ValueError("ablate: true or false")
-        if ablate is False and self.ablate_state()["available"]:
+        ablate_available = self.ablate_state()["available"]
+        if ablate is False and ablate_available and not has_request_ablation(self.engine):
             raise ValueError("ablate: ablation is set at engine start. Restart with IK2_ABLATE_MODE=off to disable it.")
-        if ablate is True and not self.ablate_state()["available"]:
+        if ablate is True and not ablate_available:
             raise ValueError("ablate: this model has no refusal direction loaded (the Models page: a direction file "
                              "for it, and the switch on)")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
@@ -5773,13 +5784,16 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[tintero] config sampling.experimental_speed_projection={value!r}: expected true or "
                                  "false (the default for requests that leave it out, when the engine has the vector)")
             out[key] = value
-        elif key == "ablate":   # (the Models page's refusal-ablation default: requests without `ablate` take it)
+        elif key == "ablate":
             if not isinstance(value, bool):
                 raise SystemExit(f"[tintero] config sampling.ablate={value!r}: expected true or false (the refusal "
                                  "ablation default for requests that leave it out, when the model has a direction)")
             out[key] = value
         else:
             print(f"[tintero] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
+    ablate = cfg.get("ablate")
+    if isinstance(ablate, dict) and isinstance(ablate.get("default"), bool):
+        out.setdefault("ablate", ablate["default"])
     return out
 
 
@@ -6058,9 +6072,7 @@ def main(argv=None) -> int:
         env = child_env(cfg)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
-            sampling_defaults = {"temperature": 1.0, "top_p": 1.0}
-        if isinstance(cfg.get("ablate"), dict) and cfg["ablate"].get("default") is True:
-            sampling_defaults = {**sampling_defaults, "ablate": True}
+            sampling_defaults = {"temperature": 1.0, "top_p": 1.0, **sampling_defaults}
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[tintero] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",

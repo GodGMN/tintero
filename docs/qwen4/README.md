@@ -1,6 +1,38 @@
 # Native Qwen4 chat
 
-## Native CUDA engine
+## Run a CUDA release
+
+Use a CUDA release that includes `docs/qwen4/native-q4-k-m.json`. The presets load the tokenizer and chat template from your Qwen4 GGUF. Supply the model and any optional draft weights yourself. Native Qwen4 requires CUDA. The HIP and Metal packages serve Inkling, and Qwen4's Turing support (including Tesla T4) requires a source build.
+
+**Linux tarball.** Extract the CUDA tarball on Ubuntu 24.04 with the CUDA 13.1 runtime libraries and an NVIDIA driver. Run these commands from the extracted directory.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json TINTERO_HOST=127.0.0.1 TINTERO_PORT=8085 \
+  ./entrypoint.sh --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
+```
+
+**Linux container.** Put the model in `models/` and set `TAG` to the release tag for the CUDA image.
+
+```sh
+docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
+  -v "$PWD/models:/opt/tintero/models:ro" \
+  -e TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json \
+  -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M.gguf \
+  "ghcr.io/godgmn/tintero:${TAG}-cuda"
+```
+
+**Windows ZIP.** The x86-64 archive bundles the CUDA 12.8 runtime DLLs for RTX 30/40/50. Use an NVIDIA driver compatible with CUDA 12.8. The Qwen4 text launcher is experimental on Windows. The GPU measurements in this guide are from Linux.
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r docker\requirements.txt
+.\START-TINTERO.bat --config docs\qwen4\native-q4-k-m.json --model "C:\Models\Qwen4-35B-A3B-Q4_K_M.gguf" --port 8085
+```
+
+## Build the native CUDA engine
 
 From the repository root, build `tintero` for your installed GPU. For a Tesla T4, select compute capability 7.5.
 
@@ -12,7 +44,7 @@ cmake --build build --target tintero -j
   --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
-The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. Both native presets serve one text request at a time with an 8,192-token context budget including the reply. They default to high reasoning and the [Qwen thinking-mode sampling settings](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices): temperature 1.0, top-p 0.95, top-k 20, min-p 0, presence penalty 0 and repetition penalty 1. Set `"temperature": 0` in a request for greedy decoding.
+The Python server reads the tokenizer and chat template from this GGUF and sends token IDs to the native CUDA executable. The native presets serve one text request at a time with an 8,192-token context budget including the reply. They default to high reasoning and the [Qwen thinking-mode sampling settings](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices): temperature 1.0, top-p 0.95, top-k 20, min-p 0, presence penalty 0 and repetition penalty 1. Set `"temperature": 0` in a request for greedy decoding.
 
 ```sh
 curl -sS http://127.0.0.1:8085/v1/chat/completions \
@@ -64,7 +96,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 |---|---|
 | `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per causal subchunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). |
 | `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
-| `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the VRAM expert cache. Setting it below the size of the experts also forces the cache on a card that could hold them. |
+| `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the VRAM expert cache, including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
 | `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 1100 MiB). |
 | `TINTERO_QWEN4_ELASTIC` | Elastic CUDA VMM for KV caches and VRAM expert pools (auto on when VMM is supported and full KV exceeds 128 MiB; 0 disables, 1 forces on). |
@@ -79,7 +111,8 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
 | `TINTERO_QWEN4_SPEC_STATS=1` | Print per-request speculative decoding acceptance, histogram and draft/verify/keep timings to stderr. |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
-| `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, and the cache hits and misses, when the process exits. |
+| `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, the cache hits and misses, and the expert bytes uploaded and read from disk per token for prompt reading and decode, when the process exits. |
+| `TINTERO_QWEN4_CACHE_TRACE=N` | Every N decode steps, print the running decode misses, uploaded and disk bytes, and cache rows. |
 
 Measured with Q4_K_M and greedy decoding. The prompt rows use the first tokens of `serve/frontend.py`; the code benchmark is `tools/ik2_http_bench.py --suite code --max-tokens 192` against the HTTP server.
 
@@ -102,7 +135,45 @@ With the MTP head loaded, prompts read about 2% slower, because its block reads 
 
 The T4 rows predate the faster decode and prompt kernels and the MTP head, which have only been measured on the DGX Spark.
 
-To check the GPU engine against the FP32 host reference on a small synthetic model, including the tensor-core kernels and the expert cache:
+### 24 GB cards with 16 GB of RAM
+
+With Q4_K_M, the routed experts take 16.9 GiB and the rest of the model 3.0 GiB, plus 1.9 GiB for the MTP head. On a 24 GB card the experts fit, but the KV cache gets only what is left: with the MTP head and `TINTERO_QWEN4_KV=q8`, about 60K tokens. Setting `TINTERO_QWEN4_EXPERT_CACHE_MIB` below 17,280 moves the experts into the VRAM expert cache and leaves the rest of the card to the KV cache.
+
+Under elastic VMM the cache is an upper limit. KV grows on demand and shrinks the cache when it needs room. When the context limit is set with `--ctx` and its KV does not fit beside resident experts, the engine starts in cache mode by itself, so a long prompt does not run out of memory halfway.
+
+The expert traffic below was counted on the DGX Spark. Prompts were the four `--suite code` prompts, run twice in one process, with greedy decoding, thinking off and a 512-token reply each. The host pool was limited to 8 GiB, roughly what a 16 GB machine gets. Steady state is the second round.
+
+| Cache cap | MTP head | Misses per token, steady | Uploaded per token | Read from disk per token |
+|---|---|---:|---:|---:|
+| 16 GiB | no / yes | 0 | 0 | 0 |
+| 14 GiB | no | 3.3 | 5.5 MiB | 0.16 MiB |
+| 14 GiB | yes | 1.6 | 2.7 MiB | 0.43 MiB |
+| 12 GiB | no | 8.0 | 13.5 MiB | 0.32 MiB |
+| 12 GiB | yes | 4.1 | 6.9 MiB | 2.6 MiB |
+
+The first request after start reads about 15 MiB per token from disk, because the host pool starts empty. A cold 16K-token prompt uploads 26 to 32 GiB and reads about 24 GiB from disk at every cap from 12 to 16 GiB: each 8,192-token prefill window uploads nearly every expert again. Right after that prompt, decode misses 18 times per token at 14 GiB and 34 times at 12 GiB until the decode set is back in VRAM.
+
+In cache mode the decode step is not a CUDA graph, and the MTP verify graph is off. On the Spark the MTP head then gave about 42 tokens/s instead of 58 to 68 with every expert resident. That loss is larger than the time spent uploading experts.
+
+Suggested settings for a 24 GB card and 16 GB of RAM:
+
+- Up to about 60K tokens: keep every expert resident, with the MTP head and `TINTERO_QWEN4_KV=q8`.
+- Up to about 240K tokens: keep every expert resident without the MTP head, with `TINTERO_QWEN4_KV=q8`. This is likely faster than capping the cache to keep the head.
+- Longer contexts: `TINTERO_QWEN4_EXPERT_CACHE_MIB=14336`, `TINTERO_QWEN4_KV=q8` and `--ctx` set to the context you need. That leaves room for about 500K tokens without the head.
+- Leave `TINTERO_QWEN4_HOST_CACHE_MIB` unset. On 16 GB the engine sizes the pinned pool from `MemAvailable` minus 3.5 GiB, about 8 GiB on an idle machine. Set it lower, for example 6144, if the desktop needs the memory.
+
+To repeat the counts on another card:
+
+```sh
+python3 tools/qwen4_expert_cap_sweep.py --engine build/tintero \
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
+  --draft /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  --caps full,16384,14336,12288 --host-mib auto --out sweep-out
+```
+
+It writes `results.jsonl`, `steady.jsonl` and `summary.md`. `TINTERO_QWEN4_PROFILE=1` slows decode, so its timings are not decode speed. For speed, rerun with `--extra-env TINTERO_QWEN4_PROFILE=0` and read `decode_ms` in `results.jsonl`.
+
+From a source checkout, check the GPU engine against the FP32 host reference on a small synthetic model, including the tensor-core kernels and the expert cache:
 
 ```sh
 python3 tools/qwen4_gpu_parity.py build/tintero
@@ -116,7 +187,9 @@ For independent performance comparisons, see the [llama.cpp coding benchmarks](C
 
 The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. With `TINTERO_QWEN4_PREFIX=1`, a conversation that keeps sending the same pictures reads only its new tokens each turn. The server caches each picture's embeddings by its hash, and the engine compares the embedding rows and grid coordinates of every picture in the shared part of the prompt. A different picture reads on from the last checkpoint before it. Video, the CPU reference language model and MTP are unsupported in this profile.
 
-Build the helper with the following llama.cpp revision. Use a separate source directory so other vision builds can keep their existing revision.
+The CUDA packages include the preset and the helper sources in `tools/vision/`. To use the vision preset on Linux, build the helper separately and download the projector. The documented vision procedure is for Linux.
+
+Build the helper with the following llama.cpp revision on the host. Run the commands from the package or repository root. For a container, build for the container's CPU architecture and mount the resulting executable read-only at `/opt/tintero/build-vision/bin/tintero-vision`. Put the projector under the mounted `models/` directory and set `TINTERO_CONFIG=docs/qwen4/native-q4-k-m-vision.json`.
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp.git third_party/llama-qwen4-vision

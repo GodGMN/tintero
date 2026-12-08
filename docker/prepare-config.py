@@ -88,7 +88,9 @@ def prepare(config, export=True, tokenizer_path=None):
     if overrides:
         cfg["env"] = {**env, **overrides}
 
-    tokenizer = resolve_tokenizer(cfg, config, args, model_index, tokenizer_path) if export else None
+    tokenizer = None
+    if export and cfg.get("tokenizer_from_model") is not True:
+        tokenizer = resolve_tokenizer(cfg, config, args, model_index, tokenizer_path)
     if tokenizer is not None:
         cfg["tokenizer"] = str(tokenizer)
 

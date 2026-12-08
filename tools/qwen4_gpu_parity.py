@@ -10,6 +10,8 @@ TINTERO_QWEN4_PREFIX=1 gives the logits and tokens of a cold prefill.
 
 The synthetic model cannot read images. --vision-model runs only the image check of the
 prefix checkpoints, on the real 35B-A3B GGUF with random image embeddings.
+--projection checks request toggling with synthetic directions. It uses a synthetic
+model and DFlash2 head, or GENI with fixture embeddings if --vision-model is set.
 """
 import argparse
 import math
@@ -280,12 +282,11 @@ def write_gguf(path: Path, kvs: list, tensors: list):
             pos += len(data)
 
 
-def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, transform_tensors=None):
+def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True):
     rng = np.random.default_rng(42)
 
-    width = 256
     streams = 4
-    ch = width * streams  # 1024
+    ch = width * streams
     rank = 64
     vocab = 128
     n_layers = 4
@@ -315,7 +316,7 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, transform_tens
     ple_ngram = 3
     ple_heads_per_ngram = 4
     ple_n_heads = (ple_ngram - 1) * ple_heads_per_ngram  # 8
-    ple_head_dim = width // ple_n_heads                  # 32
+    ple_head_dim = width // ple_n_heads
     ple_vocab_per_head = 64
     ple_total_rows = ple_n_heads * ple_vocab_per_head    # 512
     ple_multipliers = [1000003, 2000003, 3000017]
@@ -457,6 +458,9 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, transform_tens
         add(p + "ffn_gate_inp_shexp.weight", (width, 1), GGML_F32, 0.1)
         add(p + "ffn_down_shexp.weight", (sh_ff_dim, width), GGML_IQ4_XS if (extra_quants and i == 2) else GGML_Q6_K, 0.04)
 
+    if not with_ple:
+        kvs = [entry for entry in kvs if not entry[0].startswith("qwen4exp.ple.")]
+        tensors = [entry for entry in tensors if not entry[0].startswith(("per_layer_token_embd.", "blk.1.ple_"))]
     if transform_tensors is not None:
         tensors = transform_tensors(tensors)
     single_path = tmpdir / "mini-qwen4.gguf"
@@ -516,10 +520,9 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, transform_tens
     return single_path, s1, draft_path
 
 
-def build_mini_dflash2(tmpdir: Path):
-    """Build a small synthetic DFlash2 GGUF matching build_mini_qwen4 (width=256, vocab=128)."""
+def build_mini_dflash2(tmpdir: Path, *, width: int = 256):
+    """Build a synthetic DFlash2 GGUF matching build_mini_qwen4."""
     rng = np.random.default_rng(1337)
-    width = 256
     vocab = 128
     n_layers = 2
     heads = 4
@@ -742,7 +745,7 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
     dump, log = tmp / "serve.bin", tmp / "serve.err"
     env = os.environ.copy()
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_CPU_REF",
-                 "TINTERO_QWEN4_NO_GRAPH"):
+                 "TINTERO_QWEN4_NO_GRAPH", "QWEN4_ABLATE_VEC"):
         env.pop(name, None)
     env.update(settings or {})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump)
@@ -775,7 +778,9 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
                         error = line[4:].strip()
                     elif line.startswith("DONE "):
                         logits = dump.read_bytes() if dump.exists() else b""
-                        rows.append({"ids": ids, "logits": logits, "reused": int(line.split()[8]), "error": error})
+                        done = line.split()
+                        rows.append({"ids": ids, "logits": logits, "reused": int(done[8]), "error": error,
+                                     "drafted": int(done[7])})
                         break
                 else:
                     raise stopped("during a request")
@@ -786,11 +791,13 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
     return info, rows
 
 
-def request_line(prompt, image=None):
+def request_line(prompt, image=None, ablate=None):
     """A seeded sampling request for eight tokens, with the image embeddings of a GENI request."""
-    head = f"GENI 8 temperature=1 top_k=20 top_p=.95 seed=1729 penalty_freq=.1 {image}" if image else \
-        "GEN 8 temperature=1 top_k=20 top_p=.95 seed=1729 penalty_freq=.1"
-    return head + " " + ",".join(map(str, prompt))
+    command = "GENI" if image else "GEN"
+    projection = "" if ablate is None else f" ablate={int(ablate)}"
+    path = f" {image}" if image else ""
+    return f"{command} 8 temperature=1 top_k=20 top_p=.95 seed=1729 penalty_freq=.1{projection}{path} " + \
+        ",".join(map(str, prompt))
 
 
 def compare_prefix(label, steps, cold, warm):
@@ -907,6 +914,79 @@ def test_vision_prefix(engine, model, tmp):
     return ok
 
 
+def test_projection(engine, tmp, vision_model):
+    width = 2048
+    rng = np.random.default_rng(42)
+    if vision_model:
+        from gguf_reader import GGUFFile
+        from strata_tokenizer import Tokenizer
+
+        model = vision_model
+        metadata = GGUFFile(model).metadata
+        layers = metadata["qwen4exp.block_count"] - metadata.get("qwen4exp.nextn_predict_layers", 0)
+        first_layer, end_layer = 8, 36
+        draft = None
+        image = tmp / "fixture image.sve"
+        image.write_bytes(struct.pack("<5i", 0x31455653, 12, 4, 3, width) +
+                          (rng.standard_normal((12, width)) * .05).astype("<f4").tobytes())
+        text = Tokenizer.from_metadata(metadata).encode(
+            "I am making a table for a school art project. Please name the colors red and blue "
+            "and write one sentence about each color.")
+        prompt = [248053] + [248056] * 12 + [248054] + text
+    else:
+        model, _, _ = build_mini_qwen4(tmp, width=width, with_ple=False)
+        draft = build_mini_dflash2(tmp, width=width)
+        layers, first_layer, end_layer = 4, 1, 4
+        image = None
+        prompt = list(b"The art club mixed red and blue paint.")
+
+    direction = tmp / "fixture directions.f32"
+    rng.standard_normal((layers, 2, width)).astype("<f4").tofile(direction)
+    common = {"TINTERO_QWEN4_PREFILL_CHUNK": "16", "TINTERO_QWEN4_PREFIX": "1"}
+    configured = dict(common, QWEN4_ABLATE_VEC=str(direction), QWEN4_ABLATE_SITE="block", QWEN4_ABLATE_RANK="2",
+                      QWEN4_ABLATE_LAYERS=f"{first_layer}:{end_layer}", QWEN4_ABLATE_SCALE="1.55")
+    short, long = prompt[:19], prompt[:23]
+    steps = [
+        ("initial stock", short, False, 0),
+        ("projection on", short, True, 0),
+        ("projected extension", long, True, 16),
+        ("repeat projected prompt", long, True, 23),
+        ("projection off", long, False, 0),
+        ("stock default", long, None, 23),
+        ("projection on again", long, True, 0),
+    ]
+    lines = [request_line(tokens, image, mode) for _, tokens, mode, _ in steps]
+    info, warm = serve_requests(engine, model, lines, tmp, configured, draft)
+    _, cold = serve_requests(engine, model, lines, tmp, dict(configured, TINTERO_QWEN4_PREFIX="0"), draft)
+    stock_info, stock = serve_requests(engine, model, [request_line(short, image), request_line(long, image),
+                                                       request_line(short, image, True)], tmp, common, draft)
+    ok = compare_prefix("block projection toggle", [(name, reused, False) for name, _, _, reused in steps], cold, warm)
+    checks = {
+        "configured capabilities": {"ablate=1", "ablate_per_request=1",
+                                    "image_input=sve1" if image else "dflash=1"} <= set(info.split()),
+        "stock capabilities": {"ablate=0", "ablate_per_request=0"} <= set(stock_info.split()),
+        "reject missing direction": bool(stock[2]["error"]) and not stock[2]["ids"],
+    }
+    for idx, baseline in ((1, 0), (6, 1)):
+        projected = np.frombuffer(warm[idx]["logits"], dtype=np.float32)
+        reference = np.frombuffer(stock[baseline]["logits"], dtype=np.float32)
+        checks[f"{steps[idx][0]} changes finite logits"] = (
+            projected.size > 0 and np.isfinite(projected).all() and np.isfinite(reference).all()
+            and not np.array_equal(projected, reference)
+        )
+    for idx, baseline in ((0, 0), (4, 1), (5, 1)):
+        for key in ("logits", "ids", "drafted"):
+            checks[f"{steps[idx][0]} stock {key}"] = warm[idx][key] == stock[baseline][key]
+    if draft:
+        checks[f"DFlash2 drafted {[row['drafted'] for row in warm]}"] = all(row["drafted"] > 0 for row in warm)
+    for check, passed in checks.items():
+        if not passed:
+            print(f"  failed: {check}")
+    ok &= all(checks.values())
+    print(f"[{'PASS' if ok else 'FAIL'}] projection capability, active logits and stock parity after switching off")
+    return ok
+
+
 # Engine settings to compare with the FP32 host reference. Every setting must reproduce the
 # reference tokens. Only the FP32 kernels have a logit bound: the tensor-core kernels round
 # activations to FP16, which can flip a near-tie in expert routing.
@@ -969,10 +1049,13 @@ def main():
     parser.add_argument("engine", type=Path, help="path/to/tintero")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
+    parser.add_argument("--projection", action="store_true", help="check request projection with fixture directions")
     args = parser.parse_args()
     engine = args.engine
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.projection:
+            sys.exit(0 if test_projection(engine, tmp, args.vision_model) else 1)
         if args.vision_model:
             sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
         single, split1, draft = build_mini_qwen4(tmp)

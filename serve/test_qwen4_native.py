@@ -5,6 +5,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 from contextlib import redirect_stderr, redirect_stdout
 import unittest
 from pathlib import Path
@@ -42,6 +43,47 @@ def model_header(path):
 
 
 class NativeQwen4(unittest.TestCase):
+    def test_ablate_wire_key_requires_loaded_engine_capability(self):
+        from serve.test_multi import script_exe
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            script, commands = path / "qwen4_fixture.py", path / "commands"
+            script.write_text(f"#!{sys.executable}\n" + """
+import sys
+from pathlib import Path
+
+loaded = sys.argv[-1]
+print(f"INFO engine_kind=qwen4 ablate={loaded} ablate_per_request={loaded}", flush=True)
+print("READY 512 stop", flush=True)
+for line in sys.stdin:
+    if line.startswith("QUIT"):
+        break
+    if not line.startswith("GEN"):
+        continue
+    with Path(sys.argv[-2]).open("a", encoding="utf-8") as file:
+        file.write(line)
+    print("T 66", "DONE 1 2 0 0 length 0 0 0", sep="\\n", flush=True)
+""", encoding="utf-8")
+            script.chmod(0o755)
+            for loaded in ("1", "0"):
+                engine = server.StrataEngine(script_exe(script), [str(commands), loaded])
+                try:
+                    image = str(path / "fixture image.sve")
+                    for enabled, embeddings in ((True, None), (False, image), (None, None)):
+                        tokens = engine.generate([2, 3], 8, {"temperature": 0, "ablate": enabled}, threading.Event(),
+                                                 embeddings=embeddings)
+                        self.assertEqual(list(tokens), [66])
+                finally:
+                    engine.close()
+                    engine.proc.stdin.close()
+                    engine.proc.stdout.close()
+            self.assertEqual(commands.read_text().splitlines(), [
+                "GEN 8 temperature=0 ablate=1 2,3", f"GENI 8 temperature=0 ablate=0 {image} 2,3",
+                "GEN 8 temperature=0 2,3", "GEN 8 temperature=0 2,3",
+                f"GENI 8 temperature=0 {image} 2,3", "GEN 8 temperature=0 2,3",
+            ])
+
     def test_retired_preset_and_separate_tokenizer_diagnostics(self):
         cases = [
             ({"backend": "llama.cpp", "exe": "llama-server"}, "docs/qwen4/native-q4-k-m.json"),

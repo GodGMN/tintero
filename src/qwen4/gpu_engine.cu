@@ -1,4 +1,5 @@
 #include "gpu_engine.hpp"
+#include "block_projection.hpp"
 #include "dflash2.cuh"
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
@@ -480,6 +481,36 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
         v += __shfl_down_sync(0xffffffff, v, offset);
     }
     return v;
+}
+
+__global__ void project_block_kernel(float* __restrict__ output, const float* __restrict__ u0, float scale) {
+    constexpr int width = BlockProjection::width;
+    float* row = output + size_t(blockIdx.x) * width;
+    const float* u1 = u0 + width;
+    float dot0 = 0.0f, dot1 = 0.0f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        dot0 = fmaf(row[i], u0[i], dot0);
+        dot1 = fmaf(row[i], u1[i], dot1);
+    }
+    dot0 = warp_reduce_sum(dot0);
+    dot1 = warp_reduce_sum(dot1);
+    __shared__ float sums0[8], sums1[8], k0, k1;
+    if ((threadIdx.x & 31) == 0) {
+        sums0[threadIdx.x >> 5] = dot0;
+        sums1[threadIdx.x >> 5] = dot1;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const float total0 = warp_reduce_sum(threadIdx.x < 8 ? sums0[threadIdx.x] : 0.0f);
+        const float total1 = warp_reduce_sum(threadIdx.x < 8 ? sums1[threadIdx.x] : 0.0f);
+        if (threadIdx.x == 0) {
+            k0 = scale * total0;
+            k1 = scale * total1;
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        row[i] = row[i] - k0 * u0[i] - k1 * u1[i];
 }
 
 __device__ __forceinline__ float d_sigmoid(float x) {
@@ -7402,14 +7433,17 @@ struct GpuModel::Impl {
     cudaEvent_t dma_fences[kFenceSlots] = {};
     uint64_t dma_fence_seq = 0;
 
-    // CUDA Graphs for single-token decode and M=2..kSmallBatch verify (zero host syncs, zero launch overhead!)
-    cudaGraph_t decode_graph = nullptr;
-    cudaGraphExec_t decode_graph_exec = nullptr;
-    cudaGraph_t verify_graph[kSmallBatch + 1] = {};
-    cudaGraphExec_t verify_graph_exec[kSmallBatch + 1] = {};
+    // Capture lazily for each projection mode so stock graphs contain only stock kernels.
+    cudaGraphExec_t decode_graph[2] = {};
+    cudaGraphExec_t verify_graph[2][kSmallBatch + 1] = {};
     bool can_use_graph = false;
     bool can_use_verify_graph = false;
     bool d_pos_dirty = true;
+
+    GpuBuf d_ablate_directions;
+    int ablate_begin = 0, ablate_end = 0;
+    float ablate_scale = 0;
+    bool ablate = false;
 
     int device_id = 0;
     int width = 0;
@@ -7642,6 +7676,17 @@ struct GpuModel::Impl {
                              ? 100.0 * cache.decode_hits / double(cache.decode_hits + cache.decode_misses) : 0.0,
                          cache.decode_bypasses);
         }
+        for (int d = 1; d >= 0 && cache.total_rows; --d) {
+            if (!cache.tokens[d]) continue;
+            const long misses = d ? cache.decode_misses : (cache.misses - cache.decode_misses);
+            const double t = double(cache.tokens[d]);
+            std::fprintf(stderr, "qwen4 expert traffic, %s: %ld tokens, %.3f misses/token, %.3f MiB/token uploaded, "
+                                 "%.3f MiB/token from disk (%ld disk reads), %.2f GiB uploaded in total\n",
+                         d ? "decode" : "prefill", cache.tokens[d], misses / t,
+                         double(cache.upload_bytes[d]) / double(1 << 20) / t,
+                         double(cache.disk_bytes[d]) / double(1 << 20) / t, cache.disk_reads[d],
+                         double(cache.upload_bytes[d]) / double(size_t(1) << 30));
+        }
         if (cold_total_experts > 0 && cold_pruned_experts > 0) {
             std::fprintf(stderr, "qwen4 cold prune: %ld of %ld decode expert slots skipped (%.1f%%)\n",
                          cold_pruned_experts, cold_total_experts,
@@ -7669,6 +7714,27 @@ struct GpuModel::Impl {
     }
 
     Impl(Weights& w, int requested_ctx) : weights(w) {
+        width = static_cast<int>(w.integer("qwen4exp.embedding_length"));
+        n_layers = static_cast<int>(w.integer("qwen4exp.block_count"));
+        if (w.has("qwen4exp.nextn_predict_layers")) {
+            n_layers -= static_cast<int>(w.integer("qwen4exp.nextn_predict_layers"));
+        }
+        if (const char* path = std::getenv("QWEN4_ABLATE_VEC"); path && *path) {
+            if (const char* site = std::getenv("QWEN4_ABLATE_SITE"); site && *site && std::string_view(site) != "block")
+                throw std::invalid_argument("Qwen4 ablate: QWEN4_ABLATE_SITE must be block");
+            if (const char* rank = std::getenv("QWEN4_ABLATE_RANK"); rank && *rank && std::string_view(rank) != "2")
+                throw std::invalid_argument("Qwen4 ablate: QWEN4_ABLATE_RANK must be 2");
+            const char* range = std::getenv("QWEN4_ABLATE_LAYERS");
+            const char* scale = std::getenv("QWEN4_ABLATE_SCALE");
+            const auto projection = BlockProjection::load(path, width, n_layers, range && *range ? range : "8:36",
+                                                          scale && *scale ? scale : "1.55");
+            d_ablate_directions.alloc(projection.directions.size() * sizeof(float));
+            check_cuda(cudaMemcpy(d_ablate_directions.ptr, projection.directions.data(), d_ablate_directions.bytes,
+                                  cudaMemcpyHostToDevice), "upload Qwen4 block projection");
+            ablate_begin = projection.first_layer;
+            ablate_end = projection.end_layer;
+            ablate_scale = projection.scale;
+        }
         check_cuda(cudaStreamCreate(&stream), "create stream");
         check_cuda(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking), "create copy stream");
         check_cuda(cudaEventCreateWithFlags(&route_ready_ev, cudaEventDisableTiming), "create route_ready_ev");
@@ -7686,7 +7752,6 @@ struct GpuModel::Impl {
         // ten mantissa bits and runs them on tensor cores.
         if (tensor_cores) check_cublas(cublasSetMathMode(cublas, CUBLAS_TF32_TENSOR_OP_MATH), "set cublas math mode");
 
-        width = static_cast<int>(w.integer("qwen4exp.embedding_length"));
         streams = static_cast<int>(w.integer("qwen4exp.hyper_connection.count"));
         rank = static_cast<int>(w.integer("qwen4exp.hyper_connection.low_rank"));
         eps = w.number("qwen4exp.attention.layer_norm_rms_epsilon");
@@ -7695,11 +7760,6 @@ struct GpuModel::Impl {
 
         const auto emb_dims = w.dims("token_embd.weight");
         vocab = static_cast<int>(emb_dims.at(1));
-
-        n_layers = static_cast<int>(w.integer("qwen4exp.block_count"));
-        if (w.has("qwen4exp.nextn_predict_layers")) {
-            n_layers -= static_cast<int>(w.integer("qwen4exp.nextn_predict_layers"));
-        }
 
         attn_heads = static_cast<int>(w.integer("qwen4exp.attention.head_count"));
         attn_kv_heads = static_cast<int>(w.integer("qwen4exp.attention.head_count_kv"));
@@ -7839,7 +7899,10 @@ struct GpuModel::Impl {
         const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes +
                                lora_scratch_bytes(std::max(prefill_chunk, kSmallBatch));
 
-        w.prepare_gpu(reserve);
+        // Under elastic VMM only the KV floor is reserved. Resident experts could never give memory back, so they are
+        // made resident only when the KV for the whole context still fits beside them; otherwise the expert cache
+        // takes them and shrinks as the context grows.
+        w.prepare_gpu(reserve, elastic_enabled ? (kv_max_bytes - std::min(kv_max_bytes, kv_init_bytes)) : 0);
 
         token_embd = w.view("token_embd.weight");
         output_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
@@ -8602,12 +8665,12 @@ struct GpuModel::Impl {
         if (route_d2h_ev) cudaEventDestroy(route_d2h_ev);
         if (upload_done_ev) cudaEventDestroy(upload_done_ev);
         if (moe_done_ev) cudaEventDestroy(moe_done_ev);
-        for (int m = 0; m <= kSmallBatch; ++m) {
-            if (verify_graph_exec[m]) cudaGraphExecDestroy(verify_graph_exec[m]);
-            if (verify_graph[m]) cudaGraphDestroy(verify_graph[m]);
+        for (int mode = 0; mode < 2; ++mode) {
+            if (decode_graph[mode]) cudaGraphExecDestroy(decode_graph[mode]);
+            for (auto exec : verify_graph[mode]) {
+                if (exec) cudaGraphExecDestroy(exec);
+            }
         }
-        if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
-        if (decode_graph) cudaGraphDestroy(decode_graph);
         if (cublas) cublasDestroy(cublas);
         if (copy_stream) cudaStreamDestroy(copy_stream);
         if (stream) cudaStreamDestroy(stream);
@@ -8620,6 +8683,14 @@ struct GpuModel::Impl {
         int position = -1;
     };
     PrefixState prefix_states[2];
+
+    void set_ablate(bool enabled) {
+        if (enabled && !d_ablate_directions.ptr)
+            throw std::invalid_argument("Qwen4 ablate: no block direction loaded");
+        if (enabled == ablate) return;
+        ablate = enabled;
+        for (auto& state : prefix_states) state.position = -1;
+    }
 
     template <class Visit>
     void prefix_buffers(Visit visit) {
@@ -8971,7 +9042,14 @@ struct GpuModel::Impl {
             d_norm.as<float>(), d_gate.as<float>(), d_hidden.as<float>(), width, streams, M);
     }
 
-    void run_combine(int) { combine_pending = true; }
+    void run_combine(int layer, int M) {
+        if (ablate && layer >= ablate_begin && layer < ablate_end) {
+            const float* directions = d_ablate_directions.as<float>() +
+                                      size_t(layer) * BlockProjection::rank * BlockProjection::width;
+            project_block_kernel<<<M, 256, 0, stream>>>(d_block_out.as<float>(), directions, ablate_scale);
+        }
+        combine_pending = true;
+    }
 
     // Apply a pending residual update now, for a reader other than a mixer.
     void flush_combine(int M) {
@@ -9936,6 +10014,18 @@ struct GpuModel::Impl {
         size_t max_row_bytes = 0;
         long hits = 0, misses = 0, decode_hits = 0, decode_misses = 0, decode_bypasses = 0;
         long decode_calls = 0;
+        // Expert traffic per phase ([0] prefill, [1] decode): layer-0 tokens, bytes uploaded to VRAM,
+        // and bytes and experts read from disk by the host store. Reported by TINTERO_QWEN4_PROFILE.
+        long tokens[2] = {};
+        int first_offloaded = 0;
+        size_t upload_bytes[2] = {};
+        size_t disk_bytes[2] = {};
+        long disk_reads[2] = {};
+        long trace_every = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_CACHE_TRACE");
+            return (v && *v) ? std::max(0L, std::atol(v)) : 0L;
+        }();
+        size_t cap_bytes = std::numeric_limits<size_t>::max();   // TINTERO_QWEN4_EXPERT_CACHE_MIB
         bool no_bypass = env_flag("TINTERO_QWEN4_NO_BYPASS");
         int bypass_min_freq = []() {
             const char* v = std::getenv("TINTERO_QWEN4_BYPASS_MIN_FREQ");
@@ -10082,6 +10172,8 @@ struct GpuModel::Impl {
         const size_t keep_free = std::min(vram_headroom, size_t(512) << 20);
         if (free_b <= keep_free) return;
         size_t spare = free_b - keep_free;
+        size_t pool_bytes = 0;
+        for (const auto& P : cache.pools) pool_bytes += P.pool.mapped;
 
         bool any_changed = false;
         for (;;) {
@@ -10094,6 +10186,7 @@ struct GpuModel::Impl {
                 const int max_rows = P.n_layers * n_experts;
                 if (P.rows >= max_rows || P.pool.mapped >= P.pool.reserved) continue;
                 if (spare < P.pool.chunk) continue;
+                if (pool_bytes + P.pool.chunk > cache.cap_bytes) continue;   // honour TINTERO_QWEN4_EXPERT_CACHE_MIB
                 const double ratio = double(std::max(0, P.rows - P.bypass_rows)) / double(std::max(1, P.n_layers));
                 if (ratio < best_ratio) {
                     best_ratio = ratio;
@@ -10106,6 +10199,7 @@ struct GpuModel::Impl {
             const size_t target = std::min(P.pool.reserved, P.pool.mapped + P.pool.chunk);
             if (!P.pool.resize(target)) break;
             spare -= P.pool.chunk;
+            pool_bytes += P.pool.chunk;
             const int new_rows = std::min(max_rows, static_cast<int>(P.pool.mapped / P.row_bytes));
             if (new_rows > P.rows) {
                 P.free_rows += (new_rows - P.rows);
@@ -10144,6 +10238,10 @@ struct GpuModel::Impl {
         }
         if (n_offloaded == 0) return;
         cache.max_row_bytes = max_sb;
+        for (const GpuLayer& L : layers) {
+            if (!L.down_exps.on_gpu) { cache.first_offloaded = L.id; break; }
+        }
+        if (size_t cap = 0; parse_env_mib("TINTERO_QWEN4_EXPERT_CACHE_MIB", cap) && cap > 0) cache.cap_bytes = cap;
 
         // Check if every size class can hold at least one full layer (n_experts rows).
         // If VRAM budget is tight (e.g., synthetic unit test), fall back to a single unified pool.
@@ -10443,7 +10541,16 @@ struct GpuModel::Impl {
         // Wait ONLY for the tiny route_ids (and route_w if pruning) D2H copy.
         check_cuda(cudaEventSynchronize(route_d2h_ev), "sync route_d2h");
 
-        if (is_decode && L.id == 0) {
+        if (L.id == cache.first_offloaded) {
+            cache.tokens[is_decode] += M;
+            if (is_decode && cache.trace_every > 0 && ((cache.decode_calls + 1) % cache.trace_every) == 0) {
+                std::fprintf(stderr, "qwen4 cache trace: tokens=%ld misses=%ld uploaded_mib=%.1f disk_mib=%.1f rows=%d\n",
+                             cache.tokens[1], cache.decode_misses,
+                             double(cache.upload_bytes[1]) / double(1 << 20),
+                             double(cache.disk_bytes[1]) / double(1 << 20), cache.total_rows);
+            }
+        }
+        if (is_decode && L.id == cache.first_offloaded) {
             ++cache.decode_calls;
             if ((cache.decode_calls & 63) == 0) {
                 for (auto& pool : cache.pools) {
@@ -10620,16 +10727,20 @@ struct GpuModel::Impl {
                             check_cuda(cudaEventSynchronize(cache.stage_ev[bank]), "sync host stage bank");
                         }
                         const uint64_t seq = ++dma_fence_seq;
+                        const uint64_t disk_b0 = host_store.disk_bytes, disk_n0 = host_store.disk_hits;
                         const bool used_stage = host_store.fetch_batch(
                             items.data(), static_cast<int>(n), seq,
                             [&](int idx, const uint8_t* host_ptr, size_t nbytes) {
                                 uint8_t* dst = P.pool.as<uint8_t>() + size_t(cache.missed[first + idx].row) * P.row_bytes;
                                 check_cuda(cudaMemcpyAsync(dst, host_ptr, nbytes, cudaMemcpyHostToDevice, copy_stream),
                                            "upload expert from host store");
+                                cache.upload_bytes[is_decode] += nbytes;
                             },
                             /*allow_evict=*/is_decode,
                             /*stage_offset=*/bank * static_cast<int>(kHostBank),
                             /*init_freq=*/is_decode ? uint8_t(4) : uint8_t(0));
+                        cache.disk_bytes[is_decode] += host_store.disk_bytes - disk_b0;
+                        cache.disk_reads[is_decode] += long(host_store.disk_hits - disk_n0);
                         check_cuda(cudaEventRecord(dma_fences[seq % kFenceSlots], copy_stream), "record dma fence");
                         if (used_stage) {
                             check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record host stage bank");
@@ -10670,6 +10781,7 @@ struct GpuModel::Impl {
                                                        stage_base + i * P.row_bytes, exact_bytes,
                                                        cudaMemcpyHostToDevice, copy_stream), "upload expert");
                         }
+                        cache.upload_bytes[is_decode] += n * exact_bytes;
                         check_cuda(cudaEventRecord(cache.stage_ev[buf_id], copy_stream), "record stage_ev");
                     }
                 }
@@ -10805,11 +10917,11 @@ struct GpuModel::Impl {
             run_mixer_read(L.attn_mixer, 1);
             if (L.is_recurrent) run_recurrent(L, 1, 0);
             else run_attention(L, 1, 0, true);
-            run_combine(1);
+            run_combine(L.id, 1);
 
             run_mixer_read(L.ffn_mixer, 1);
             run_moe(L, 1);
-            run_combine(1);
+            run_combine(L.id, 1);
         }
         run_mixer_read(head_mixer, 1);
         launch_gemv(output_w, output_w.data, d_hidden.as<float>(), d_logits.as<float>(), stream);
@@ -10836,11 +10948,11 @@ struct GpuModel::Impl {
             }
             if (L.is_recurrent) run_recurrent(L, M, 0);
             else run_attention(L, M, 0, true);
-            run_combine(M);
+            run_combine(L.id, M);
 
             run_mixer_read(L.ffn_mixer, M);
             run_moe(L, M, true);
-            run_combine(M);
+            run_combine(L.id, M);
         }
         flush_combine(M);
         if (has_mtp) {
@@ -10920,6 +11032,20 @@ struct GpuModel::Impl {
         return id;
     }
 
+    template <class Body>
+    void launch_graph(cudaGraphExec_t& exec, Body body) {
+        if (!exec) {
+            cudaGraph_t graph = nullptr;
+            check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin Qwen4 graph capture");
+            body();
+            check_cuda(cudaStreamEndCapture(stream, &graph), "end Qwen4 graph capture");
+            const auto result = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            cudaGraphDestroy(graph);
+            check_cuda(result, "instantiate Qwen4 graph");
+        }
+        check_cuda(cudaGraphLaunch(exec, stream), "launch Qwen4 graph");
+    }
+
     Vec step_decode(int token, CandidateRows* compact = nullptr) {
         if (pos >= max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         if (token < 0 || token >= vocab) throw std::runtime_error("Qwen4 GPU: token ID outside vocabulary");
@@ -10933,13 +11059,7 @@ struct GpuModel::Impl {
         check_cuda(cudaMemcpyAsync(d_tokens.ptr, &token, sizeof(int), cudaMemcpyHostToDevice, stream), "upload token");
 
         if (can_use_graph && !(compact && decode_proxy.ready() && output_w.on_gpu)) {
-            if (!decode_graph_exec) {
-                check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin graph capture");
-                launch_decode_body_gpu();
-                check_cuda(cudaStreamEndCapture(stream, &decode_graph), "end graph capture");
-                check_cuda(cudaGraphInstantiate(&decode_graph_exec, decode_graph, nullptr, nullptr, 0), "instantiate graph");
-            }
-            check_cuda(cudaGraphLaunch(decode_graph_exec, stream), "launch decode graph");
+            launch_graph(decode_graph[ablate], [&] { launch_decode_body_gpu(); });
             ++pos;
             return read_logits(1, compact);
         }
@@ -11010,14 +11130,14 @@ struct GpuModel::Impl {
             }
             if (L.is_recurrent) { run_recurrent(L, M, start_pos); tick(kRecurrent, M); }
             else { run_attention(L, M, start_pos, false); tick(kAttention, M); }
-            run_combine(M);
+            run_combine(L.id, M);
             tick(kCombine, M);
 
             run_mixer_read(L.ffn_mixer, M);
             tick(kMixer, M);
             run_moe(L, M);
             tick(kMoe, M);
-            run_combine(M);
+            run_combine(L.id, M);
             tick(kCombine, M);
         }
 
@@ -11274,10 +11394,10 @@ struct GpuModel::Impl {
         verifying = false;   // Nothing the MTP block reads is ever undone by main-model verify.
         run_mixer_read(L.attn_mixer, M);
         run_attention(L, M, start_pos, false);
-        run_combine(M);
+        run_combine(L.id, M);
         run_mixer_read(L.ffn_mixer, M);
         run_moe(L, M);
-        run_combine(M);
+        run_combine(L.id, M);
         flush_combine(M);
         verifying = was_verifying;
         if (!want_draft) return -1;
@@ -11377,13 +11497,7 @@ struct GpuModel::Impl {
         if (count >= 2 && can_use_verify_graph && has_snaps && image_prompt.images.empty()) {
             check_cuda(cudaMemcpyAsync(d_pos.ptr, &pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify pos");
             check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(count) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify tokens");
-            if (!verify_graph_exec[count]) {
-                check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin verify graph capture");
-                launch_verify_body_gpu(count);
-                check_cuda(cudaStreamEndCapture(stream, &verify_graph[count]), "end verify graph capture");
-                check_cuda(cudaGraphInstantiate(&verify_graph_exec[count], verify_graph[count], nullptr, nullptr, 0), "instantiate verify graph");
-            }
-            check_cuda(cudaGraphLaunch(verify_graph_exec[count], stream), "launch verify graph");
+            launch_graph(verify_graph[ablate][count], [&] { launch_verify_body_gpu(count); });
             pos += count;
             d_pos_dirty = true;
             verifying = false;
@@ -11607,7 +11721,7 @@ struct GpuModel::Impl {
                 tick(kMixer, W);
                 if (L.is_recurrent) { run_recurrent(L, cnt, sub_pos); tick(kRecurrent, W); }
                 else { run_attention(L, cnt, sub_pos, false); tick(kAttention, W); }
-                run_combine(cnt);
+                run_combine(L.id, cnt);
                 flush_combine(cnt);
                 tick(kCombine, W);
                 if (ckpt && sub + cnt == checkpoint_at) {
@@ -11637,7 +11751,7 @@ struct GpuModel::Impl {
                 tick(kMixer, W);
                 run_moe(L, cnt);
                 tick(kMoe, W);
-                run_combine(cnt);
+                run_combine(L.id, cnt);
                 flush_combine(cnt);
                 tick(kCombine, W);
                 check_cuda(cudaMemcpyAsync(win_slice, d_residual.ptr, sub_bytes,
@@ -11681,6 +11795,8 @@ struct GpuModel::Impl {
 GpuModel::GpuModel(Weights& weights, int max_context) : impl_(std::make_unique<Impl>(weights, max_context)) {}
 GpuModel::~GpuModel() = default;
 void GpuModel::reset() { impl_->reset(); }
+bool GpuModel::supports_ablate() const { return impl_->d_ablate_directions.ptr != nullptr; }
+void GpuModel::set_ablate(bool enabled) { impl_->set_ablate(enabled); }
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
 bool GpuModel::supports_images() const {

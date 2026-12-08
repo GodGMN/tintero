@@ -176,6 +176,42 @@ same arguments and result: a note after it`, `maya:loop_guard_tool_repeats_total
 Off for the server: `TINTERO_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
 with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completions, Anthropic Messages).
 
+## Qwen4 block projection
+
+The native Qwen4 CUDA engine can load a rank-2 projection for the 2048-wide target model. It
+projects the attention or recurrent output and the MoE output before each is added to the
+residual stream. The same setting applies while reading the prompt, decoding and verifying drafts.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `QWEN4_ABLATE_VEC` | unset | Path to raw little-endian float32 directions in model layer order. Each layer has two consecutive 2048-float rows, including layers outside the selected range. The loader orthonormalizes each pair with Gram–Schmidt. An unset or empty path keeps the stock model. |
+| `QWEN4_ABLATE_LAYERS` | `8:36` | Half-open range of zero-based target layers, specified as `LO:HI`. |
+| `QWEN4_ABLATE_SCALE` | `1.55` | Positive finite scale applied to both directions. |
+| `QWEN4_ABLATE_RANK`, `QWEN4_ABLATE_SITE` | `2`, `block` | These are the supported rank and projection site. |
+
+Set the environment when starting the engine, or add it to a copy of a native Qwen4 preset.
+The stock presets leave projection off. For example, the following config fragment opts in
+by default once the engine loads the file.
+
+```json
+{
+  "env": {"QWEN4_ABLATE_VEC": "models/local-directions.f32"},
+  "sampling": {"ablate": true}
+}
+```
+
+In Chat Completions, Responses and Anthropic Messages, an explicit `"ablate": true` or
+`"ablate": false` wins over `sampling.ablate` and the preset's `ablate.default` fallback.
+Omission or `null` uses that default, which is off if neither is set. `/health` and `/props`
+report the engine's actual availability and effective default. With no direction loaded,
+requests use the stock model and an explicit `true` returns HTTP 400. Inkling keeps its
+startup setting for every request and rejects `false` when a direction is loaded.
+
+Qwen4 discards the saved prompt checkpoint when the projection mode changes. Repeated
+requests in the same mode can still reuse the prefix, subject to the existing token,
+image and position checks. When CUDA Graphs are enabled, the engine captures them on
+first use for each mode.
+
 ## Qwen4 GGUF LoRA
 
 On the native CUDA engine, use `--lora PATH[:SCALE]` for each startup adapter. For a server, add the same flags to the run config's `args` array.
