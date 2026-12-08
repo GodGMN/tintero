@@ -228,6 +228,8 @@ int main() {
     // 6. Test cooperative VRAM-aware RAM reclaim + prepare_demote (exclusive VRAM+RAM coverage).
     {
         ik2::tier::HostExpertStore store;
+        const size_t sb0 = (eb_small[0] + eb_small[1] + eb_small[2] + 255) / 256 * 256;
+        const size_t sb1 = (eb_large[0] + eb_large[1] + eb_large[2] + 255) / 256 * 256;
         const size_t budget = 4 * sb0 + 4 * sb1; // 4 RAM slots per layer; 4 + 4 VRAM = all 8 experts!
         uint64_t waited_fence = 0;
         store.init({tmp.string()}, n_layers, E, locs, budget, 2, true,
@@ -249,7 +251,8 @@ int main() {
 
         // Demoting VRAM-only expert 7 must reclaim hot VRAM-duplicated expert 2 (NOT RAM-only 0 or 3!).
         auto ds = store.prepare_demote(0, 7, 2, vram_score, 4, false);
-        if (!ds.dst || ds.bytes != sb0 || store.has_in_ram(0, 2) || !store.has_in_ram(0, 0) ||
+        const size_t exp0_bytes = locs[0 * E + 7].slot_bytes();
+        if (!ds.dst || ds.bytes != exp0_bytes || store.has_in_ram(0, 2) || !store.has_in_ram(0, 0) ||
             !store.has_in_ram(0, 3) || !store.has_in_ram(0, 7) || waited_fence < 1) {
             std::fprintf(stderr, "prepare_demote reclaim failed (dst=%p has2=%d has0=%d has3=%d has7=%d fence=%llu)\n",
                          (void*)ds.dst, (int)store.has_in_ram(0, 2), (int)store.has_in_ram(0, 0),
