@@ -225,6 +225,74 @@ int main() {
         }
     }
 
+    // 6. Test cooperative VRAM-aware RAM reclaim + prepare_demote (exclusive VRAM+RAM coverage).
+    {
+        ik2::tier::HostExpertStore store;
+        const size_t budget = 4 * sb0 + 4 * sb1; // 4 RAM slots per layer; 4 + 4 VRAM = all 8 experts!
+        uint64_t waited_fence = 0;
+        store.init({tmp.string()}, n_layers, E, locs, budget, 2, true,
+                   [](size_t n) { return static_cast<uint8_t*>(ik2::tier::aligned_alloc_bytes(64, n)); },
+                   [](uint8_t* p) { ik2::tier::aligned_free_bytes(p); },
+                   [&](uint64_t seq) { waited_fence = std::max(waited_fence, seq); }, 8);
+
+        // Fill all 4 RAM slots of layer 0 with experts {0, 1, 2, 3}.
+        ik2::tier::HostExpertStore::BatchItem init_b[] = {{0, 0}, {0, 1}, {0, 2}, {0, 3}};
+        store.fetch_batch(init_b, 4, 1, [](int, const uint8_t*, size_t) {});
+
+        // Pretend experts 1 (score 64) and 2 (score 320, hot!) are resident in VRAM; 0 and 3 are RAM-only.
+        auto vram_score = [](int l, int e) -> int {
+            if (l != 0) return -1;
+            if (e == 1) return 64;
+            if (e == 2) return 320;
+            return -1;
+        };
+
+        // Demoting VRAM-only expert 7 must reclaim hot VRAM-duplicated expert 2 (NOT RAM-only 0 or 3!).
+        auto ds = store.prepare_demote(0, 7, 2, vram_score, 4, false);
+        if (!ds.dst || ds.bytes != sb0 || store.has_in_ram(0, 2) || !store.has_in_ram(0, 0) ||
+            !store.has_in_ram(0, 3) || !store.has_in_ram(0, 7) || waited_fence < 1) {
+            std::fprintf(stderr, "prepare_demote reclaim failed (dst=%p has2=%d has0=%d has3=%d has7=%d fence=%llu)\n",
+                         (void*)ds.dst, (int)store.has_in_ram(0, 2), (int)store.has_in_ram(0, 0),
+                         (int)store.has_in_ram(0, 3), (int)store.has_in_ram(0, 7), (unsigned long long)waited_fence);
+            fs::remove(tmp);
+            return 14;
+        }
+        // Simulate D2H writing expert 7's bytes into ds.dst.
+        store.read_expert_from_disk(0, 7, ds.dst);
+
+        // Demoting an expert already in RAM must be a no-op.
+        auto ds_noop = store.prepare_demote(0, 7, 3, vram_score, 4, false);
+        if (ds_noop.dst != nullptr) {
+            std::fprintf(stderr, "prepare_demote should skip expert already in RAM\n");
+            fs::remove(tmp);
+            return 15;
+        }
+
+        // Fetching expert 7 now must be a 100% RAM hit with verified bytes and 0 extra disk reads!
+        const uint64_t disk_before = store.disk_hits;
+        int ok7 = 0;
+        ik2::tier::HostExpertStore::BatchItem hit7[] = {{0, 7}};
+        store.fetch_batch(hit7, 1, 3, [&](int, const uint8_t* ptr, size_t bytes) {
+            if (verify_expert(0, 7, ptr, bytes)) ++ok7;
+        }, true, 0, 4, vram_score);
+        if (ok7 != 1 || store.disk_hits != disk_before) {
+            std::fprintf(stderr, "demoted expert fetch failed: ok7=%d d_disk=%llu\n",
+                         ok7, (unsigned long long)(store.disk_hits - disk_before));
+            fs::remove(tmp);
+            return 16;
+        }
+
+        // When no VRAM-duplicated slots remain (only 1 left -> reclaimed; then none left),
+        // allow_non_vram_evict=false must refuse to evict RAM-only experts.
+        auto ds2 = store.prepare_demote(0, 6, 4, vram_score, 4, false); // reclaims expert 1
+        auto ds3 = store.prepare_demote(0, 5, 5, vram_score, 4, false); // no VRAM-dup slots left -> must skip!
+        if (!ds2.dst || ds3.dst != nullptr || !store.has_in_ram(0, 0) || !store.has_in_ram(0, 3) || !store.has_in_ram(0, 7)) {
+            std::fprintf(stderr, "prepare_demote vram_dup_only protection failed\n");
+            fs::remove(tmp);
+            return 17;
+        }
+    }
+
     fs::remove(tmp);
     std::puts("direct I/O and 3-tier host expert store passed");
     return 0;

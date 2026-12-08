@@ -592,12 +592,17 @@ struct HostExpertStore {
     using AllocFn = std::function<uint8_t*(size_t)>;
     using FreeFn = std::function<void(uint8_t*)>;
     using WaitFenceFn = std::function<void(uint64_t)>;
+    // Optional callback returning >= 0 (VRAM hotness score) if expert (l, e) is currently resident
+    // in VRAM and safe to reclaim from RAM, or -1 if it is not in VRAM.
+    using VramScoreFn = std::function<int(int, int)>;
 
     struct Pool {
         size_t slot_bytes = 0;
         int n_slots = 0;
         int n_layers = 0;
         int clock_hand = 0;
+        int vram_reclaim_hand = 0;
+        int free_slots = 0;
         uint8_t* data = nullptr;
         std::vector<int> owner;       // slot -> expert idx (l * E + e), -1 if free
         std::vector<uint8_t> freq;    // clock / LFU score [0..7]
@@ -613,6 +618,7 @@ struct HostExpertStore {
     uint64_t ram_hits = 0;
     uint64_t disk_hits = 0;
     uint64_t disk_bytes = 0;
+    uint64_t demotes = 0;
 
     std::vector<DirectFile> files;
     std::vector<DiskExpertLoc> disk;   // [n_layers * E]
@@ -753,6 +759,8 @@ struct HostExpertStore {
             P.freq.assign(P.n_slots, 0);
             P.stamp.assign(P.n_slots, 0);
             P.fence.assign(P.n_slots, 0);
+            P.free_slots = P.n_slots;
+            P.vram_reclaim_hand = 0;
         }
 
         // Allocate small staging ring if any pool has fewer slots than a batch (or caller wants streaming bypass).
@@ -805,6 +813,7 @@ struct HostExpertStore {
                 P.stamp[s] = 0;
                 P.fence[s] = 0;
                 loc[idx] = s;
+                if (P.free_slots > 0) --P.free_slots;
                 return true;
             }
         }
@@ -857,6 +866,8 @@ struct HostExpertStore {
                     }
                 }
                 P.clock_hand = 0;
+                P.vram_reclaim_hand = 0;
+                P.free_slots = P.n_slots;
             }
 
             std::vector<int> free_slots;
@@ -889,6 +900,7 @@ struct HostExpertStore {
                 P.stamp[s] = 0;
                 P.fence[s] = 0;
                 loc[idx] = s;
+                if (P.free_slots > 0) --P.free_slots;
                 const size_t sb = disk[idx].slot_bytes();
                 jobs.push_back({l, e, (int)p, s, P.data + (size_t)s * P.slot_bytes, sb});
                 res.bytes += sb;
@@ -965,24 +977,65 @@ struct HostExpertStore {
     }
 
     // Allocate or evict a RAM slot in pool `p` (never evicts slots touched in current `cur_tick`).
-    // When `allow_evict` is false, only empty slots are returned (prevents cyclic prefill scans
-    // from thrashing resident/decode-hot pinned RAM experts).
-    int alloc_ram_slot(Pool& P, uint64_t cur_tick, bool allow_evict = true) {
+    // When `vram_score` is supplied, prefers reclaiming RAM copies of experts currently resident
+    // in VRAM (favoring the hottest VRAM experts, which are least likely to be evicted back out)
+    // before touching any non-VRAM RAM expert. When `vram_dup_only` is true, stops if neither a
+    // free slot nor a VRAM-duplicated slot is available.
+    int alloc_ram_slot(Pool& P, uint64_t cur_tick, bool allow_evict = true,
+                       const VramScoreFn& vram_score = nullptr, bool vram_dup_only = false) {
         if (P.n_slots <= 0) return -1;
-        if (!allow_evict) {
+        if (P.free_slots > 0) {
             for (int step = 0; step < P.n_slots; ++step) {
                 const int s = P.clock_hand;
                 P.clock_hand = (P.clock_hand + 1) % P.n_slots;
-                if (P.owner[s] < 0) return s;
+                if (P.owner[s] < 0) {
+                    --P.free_slots;
+                    return s;
+                }
             }
-            return -1;
+            P.free_slots = 0;
         }
-        // Pass 1: find an empty slot or run LFU-clock scan.
+        if (vram_score && (allow_evict || vram_dup_only)) {
+            int best_s = -1;
+            int best_vs = -1;
+            const int window = std::min(P.n_slots, 64);
+            for (int step = 0; step < P.n_slots; ++step) {
+                const int s = P.vram_reclaim_hand;
+                P.vram_reclaim_hand = (P.vram_reclaim_hand + 1) % P.n_slots;
+                const int own = P.owner[s];
+                if (own < 0) {
+                    if (P.free_slots > 0) --P.free_slots;
+                    return s;
+                }
+                if (P.stamp[s] == cur_tick) continue;
+                const int vs = vram_score(own / E, own % E);
+                if (vs > best_vs) {
+                    best_vs = vs;
+                    best_s = s;
+                    if (best_vs >= 256) break;
+                }
+                if (step + 1 >= window && best_s >= 0) break;
+            }
+            if (best_s >= 0) {
+                if (P.fence[best_s] != 0 && wait_fence_fn) {
+                    wait_fence_fn(P.fence[best_s]);
+                    P.fence[best_s] = 0;
+                }
+                loc[P.owner[best_s]] = -1;
+                P.owner[best_s] = -1;
+                return best_s;
+            }
+        }
+        if (!allow_evict || vram_dup_only) return -1;
+        // Fallback: LFU-clock scan across non-VRAM RAM slots.
         for (int pass = 0; pass < 9; ++pass) {
             for (int step = 0; step < P.n_slots; ++step) {
                 const int s = P.clock_hand;
                 P.clock_hand = (P.clock_hand + 1) % P.n_slots;
-                if (P.owner[s] < 0) return s;
+                if (P.owner[s] < 0) {
+                    if (P.free_slots > 0) --P.free_slots;
+                    return s;
+                }
                 if (P.stamp[s] == cur_tick) continue;
                 if (P.freq[s] == 0) {
                     if (P.fence[s] != 0 && wait_fence_fn) {
@@ -999,6 +1052,34 @@ struct HostExpertStore {
         return -1;
     }
 
+    // Reserve a pinned host RAM slot to receive a D2H demotion of a VRAM-only expert about to be
+    // evicted from Tier 1. Returns dst==nullptr if the expert is already in RAM or no safe slot
+    // is available without displacing a hotter non-VRAM RAM expert.
+    struct DemoteSlot {
+        int pool_idx = -1;
+        int slot = -1;
+        uint8_t* dst = nullptr;
+        size_t bytes = 0;
+    };
+    DemoteSlot prepare_demote(int l, int e, uint64_t fence_seq, const VramScoreFn& vram_score,
+                              uint8_t init_freq = 1, bool allow_non_vram_evict = false) {
+        if (!active || all_in_ram || l < 0 || l >= n_layers || e < 0 || e >= E) return {};
+        const int idx = l * E + e;
+        if (loc[idx] >= 0) return {};
+        const int p = layer_pool[l];
+        Pool& P = pools[p];
+        const uint64_t cur_tick = ++tick;
+        const int s = alloc_ram_slot(P, cur_tick, allow_non_vram_evict, vram_score, !allow_non_vram_evict);
+        if (s < 0) return {};
+        P.owner[s] = idx;
+        P.stamp[s] = cur_tick;
+        P.freq[s] = init_freq;
+        P.fence[s] = fence_seq;
+        loc[idx] = s;
+        ++demotes;
+        return {p, s, P.data + (size_t)s * P.slot_bytes, disk[idx].slot_bytes()};
+    }
+
     // Batch fetch `n` experts (all VRAM misses) into host buffers and invoke `on_ready(i, host_ptr, slot_bytes)`
     // for each item so the caller can issue `cudaMemcpyAsync` immediately.
     // RAM hits are dispatched first without waiting for disk; disk misses are read in parallel!
@@ -1010,7 +1091,8 @@ struct HostExpertStore {
 
     template <typename ReadyFn>
     bool fetch_batch(const BatchItem* items, int n, uint64_t fence_seq, ReadyFn&& on_ready,
-                     bool allow_evict = true, int stage_offset = 0, uint8_t init_freq = 1) {
+                     bool allow_evict = true, int stage_offset = 0, uint8_t init_freq = 1,
+                     const VramScoreFn& vram_score = nullptr) {
         if (n <= 0) return false;
         const uint64_t cur_tick = ++tick;
 
@@ -1059,6 +1141,7 @@ struct HostExpertStore {
                         P.freq[J.slot] = 0;
                         P.fence[J.slot] = 0;
                         P.stamp[J.slot] = 0;
+                        ++P.free_slots;
                     }
                 }
             }
@@ -1074,7 +1157,7 @@ struct HostExpertStore {
                     J.dst = P.data + (size_t)J.slot * P.slot_bytes;
                     continue;
                 }
-                const int s = alloc_ram_slot(P, cur_tick, allow_evict);
+                const int s = alloc_ram_slot(P, cur_tick, allow_evict, vram_score, false);
                 if (s >= 0) {
                     P.owner[s] = idx;
                     P.stamp[s] = cur_tick;
