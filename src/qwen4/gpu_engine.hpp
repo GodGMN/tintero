@@ -25,10 +25,24 @@ struct DraftBatch {
 
 class GpuModel {
 public:
-    explicit GpuModel(Weights& weights, int max_context = 0);
+    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
+
+    struct DecodeRow {
+        int slot;
+        int token;
+        Vec* logits;
+        CandidateRows* candidates;
+    };
+    int configure_slots(int requested);
+    void select_slot(int slot);
+    void decode_batch(const std::vector<DecodeRow>& rows);
+    size_t parked_prefix_bytes() const;
+    std::vector<uint8_t> park_prefix();
+    void unpark_prefix(const std::vector<uint8_t>& data);
+    void forget_prefix();
 
     void reset();
     // Checkpoints of a prompt: after its last token, and at a chunk boundary before it.

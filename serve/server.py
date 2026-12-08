@@ -5069,14 +5069,16 @@ def make_handler(svc: Service):
                         svc.default_effort) or svc.default_effort
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
-                cache_slots = getattr(svc.engine, "info", {}).get("cache_slots")
+                engine_info = getattr(svc.engine, "info", {})
+                slot_info = {key: engine_info[key] for key in ("cache_slots", "active_slots", "slot_park_mib")
+                             if key in engine_info}
                 status = "updating" if svc.updater.busy() else "reloading" if svc.reloading() else "ok"
                 engine_ready = getattr(svc.engine, "ready", getattr(svc.engine, "alive", None))
                 ready = (status == "ok" and not svc.unloaded and svc.engine.max_context > 0
                          and (engine_ready is None or engine_ready()))
                 self._json(200, {"status": status, "ready": ready,
                                  "max_context": svc.engine.max_context, "model": svc.model,
-                                 **({"cache_slots": cache_slots} if cache_slots is not None else {}),
+                                 **slot_info,
                                  "max_text_file": text_file_limit(svc.engine.max_context),
                                  "model_label": svc.model_label,   # (the model first: "GLM-5.3-Flash · Maya-S24")
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
