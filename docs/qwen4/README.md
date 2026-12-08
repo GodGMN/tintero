@@ -194,18 +194,18 @@ Once the experts a reply uses are in VRAM, cache mode decodes as fast as residen
 |---|---:|---:|
 | `--ctx 8192`, every expert resident | 56 tokens/s | 56 tokens/s |
 | `--ctx 65536`, cache mode | 34, 48, 48 and 51 tokens/s | 54 tokens/s |
-| `--ctx 8192`, MTP head, cache mode | 45, 67, 69 and 71 tokens/s | 76 to 81 tokens/s |
+| `--ctx 8192`, MTP head, cache mode | 44, 67, 69 and 72 tokens/s | 77 to 82 tokens/s |
 
-The first round is slower because each expert is read from disk the first time it is routed to: 4.5 MiB per token over the round, against none in the second. A 60,000-token prompt at `--ctx 65536` reads at 1,450 tokens/s without the head and 1,150 with it, and the reply after it decodes at 50 and 68 tokens/s.
+The first round is slower because each expert is read from disk the first time it is routed to: 4.5 MiB per token over the round, against none in the second. A 60,000-token prompt at `--ctx 65536` reads at 1,480 tokens/s without the head and 1,400 with it, and the reply after it decodes at 50 and 64 tokens/s.
 
 Decode and MTP verify steps run as CUDA graphs, also in cache mode once 16 steps in a row found every expert in VRAM. The graph saves host time, so it pays on a fast card and not on the L4. Second-round decode with the graph and with `TINTERO_QWEN4_NO_GRAPH=1` (resident) or `TINTERO_QWEN4_CACHE_GRAPH=0` (cache):
 
 | Q4_K_M, `--ctx 8192` | L4, graph | L4, no graph | A100 40 GB, graph | A100 40 GB, no graph |
 |---|---:|---:|---:|---:|
-| Every expert resident | 56.0 | 54.5 | 96 | 87 |
+| Every expert resident | 56.1 | 54.8 | 96 | 87 |
 | Every expert resident, MTP head | not measured | not measured | 183 | 161 |
-| Cache mode | 53.8 | 54.0 | 92 | 86 |
-| Cache mode, MTP head | 79.8 | 78.8 | 168 | 154 |
+| Cache mode | 54.0 | 54.3 | 92 | 86 |
+| Cache mode, MTP head | 80.0 | 80.7 | 168 | 154 |
 
 The L4 cache row without the head is at `--ctx 65536`. The A100 cache rows force the cache with `TINTERO_QWEN4_EXPERT_CACHE_MIB=16384`.
 
