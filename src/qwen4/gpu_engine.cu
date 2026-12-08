@@ -154,30 +154,50 @@ bool parse_env_mib(const char* name, size_t& out_bytes) {
     return true;
 }
 
-// Query effective cgroup v2 memory limit (minimum of memory.high and memory.max along the
-// cgroup hierarchy) on Linux so the pinned host expert pool stays below cgroup throttling.
-size_t query_cgroup_memory_limit() {
+// The expert pool uses the cgroup v2 ceiling. Host page registration also checks
+// the unused memory at each ancestor, including v1 memory controllers.
+size_t query_cgroup_memory_limit(size_t* available = nullptr) {
+    if (available) *available = std::numeric_limits<size_t>::max();
 #ifndef _WIN32
     std::ifstream cg("/proc/self/cgroup");
-    std::string line, rel;
+    std::string line, rel, memory_v1;
     while (std::getline(cg, line)) {
         if (line.rfind("0::", 0) == 0) {
             rel = line.substr(3);
-            break;
+        } else if (available) {
+            const size_t first = line.find(':');
+            const size_t last = line.find(':', first + 1);
+            if (last != std::string::npos && first < last) {
+                const std::string controllers = "," + line.substr(first + 1, last - first - 1) + ",";
+                if (controllers.find(",memory,") != std::string::npos) memory_v1 = line.substr(last + 1);
+            }
         }
     }
+    const bool v1 = !memory_v1.empty();
+    if (v1) rel = memory_v1;
     if (rel.empty()) return 0;
     size_t best = 0;
     std::string cur = rel;
     for (;;) {
-        const std::string dir = "/sys/fs/cgroup" + (cur == "/" ? std::string() : cur);
-        for (const char* fname : {"/memory.high", "/memory.max"}) {
+        std::string dir = "/sys/fs/cgroup";
+        if (v1) dir += "/memory";
+        if (cur != "/") dir += cur;
+        const char* hard_limit = v1 ? "/memory.limit_in_bytes" : "/memory.max";
+        const char* throttle = v1 ? nullptr : "/memory.high";
+        for (const char* fname : {hard_limit, throttle}) {
+            if (!fname) continue;
             std::ifstream f(dir + fname);
             std::string val;
             if (f >> val && val != "max") {
                 try {
                     const size_t bytes = static_cast<size_t>(std::stoull(val));
                     if (bytes > 0 && (best == 0 || bytes < best)) best = bytes;
+                    if (available) {
+                        size_t used = 0;
+                        std::ifstream usage(dir + (v1 ? "/memory.usage_in_bytes" : "/memory.current"));
+                        const size_t room = (usage >> used) && used < bytes ? bytes - used : 0;
+                        *available = std::min(*available, room);
+                    }
                 } catch (...) {}
             }
         }
@@ -5511,6 +5531,78 @@ __global__ void moe_fused_gate_up_swiglu_filtered_kernel(const uint8_t* __restri
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
+struct QKScaleMin {
+    int scale, minimum;
+};
+
+__device__ __forceinline__ QKScaleMin qk_scale_min(const uint8_t* scales, int group) {
+    if (group < 4) return {scales[group] & 63, scales[group + 4] & 63};
+    return {(scales[group + 4] & 15) | ((scales[group - 4] >> 6) << 4),
+            (scales[group + 4] >> 4) | ((scales[group] >> 6) << 4)};
+}
+
+// Keep the FP32 accumulation order of the single-row dot product while reusing each activation block.
+template <Quant Q>
+__device__ __forceinline__ void dot_gate_up(const uint8_t* gate, const uint8_t* up, const float* x,
+                                            int K, int lane, float& gate_dot, float& up_dot) {
+    static_assert(Q == QUANT_Q4_K || Q == QUANT_Q5_K);
+    const uint8_t* weights[2] = {gate, up};
+    float accum[2] = {};
+    for (int b = 0; b < (K >> 8); ++b) {
+        const float* xb = x + (b << 8);
+        if constexpr (Q == QUANT_Q4_K) {
+            const int pair = lane >> 3;
+            const int offset = 64 * pair + (lane & 7) * 4;
+            const float4 low = *reinterpret_cast<const float4*>(xb + offset);
+            const float4 high = *reinterpret_cast<const float4*>(xb + offset + 32);
+            const float lo[4] = {low.x, low.y, low.z, low.w};
+            const float hi[4] = {high.x, high.y, high.z, high.w};
+            float x_lo = 0.0f, x_hi = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                x_lo += lo[i];
+                x_hi += hi[i];
+            }
+            #pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const uint8_t* blk = weights[w] + size_t(b) * 144;
+                const uint32_t q = *reinterpret_cast<const uint32_t*>(blk + 16 + 4 * lane);
+                float qx_lo = 0.0f, qx_hi = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    qx_lo = fmaf(float((q >> (8 * i)) & 15), lo[i], qx_lo);
+                    qx_hi = fmaf(float((q >> (8 * i + 4)) & 15), hi[i], qx_hi);
+                }
+                const QKScaleMin a = qk_scale_min(blk + 4, 2 * pair);
+                const QKScaleMin c = qk_scale_min(blk + 4, 2 * pair + 1);
+                const float d = load_half_u8(blk), dmin = load_half_u8(blk + 2);
+                accum[w] = fmaf(d * a.scale, qx_lo, accum[w]);
+                accum[w] = fmaf(d * c.scale, qx_hi, accum[w]);
+                accum[w] = fmaf(-dmin * a.minimum, x_lo, accum[w]);
+                accum[w] = fmaf(-dmin * c.minimum, x_hi, accum[w]);
+            }
+        } else {
+            #pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const uint8_t* blk = weights[w] + size_t(b) * 176;
+                const float d = load_half_u8(blk), dmin = load_half_u8(blk + 2);
+                const uint8_t high_bits = blk[16 + lane];
+                #pragma unroll
+                for (int group = 0; group < 8; ++group) {
+                    const uint8_t packed = blk[48 + 32 * (group >> 1) + lane];
+                    const int q = ((packed >> (4 * (group & 1))) & 15)
+                                  | (((high_bits >> group) & 1) << 4);
+                    const QKScaleMin scale = qk_scale_min(blk + 4, group);
+                    const float weight = fmaf(d * scale.scale, float(q), -dmin * scale.minimum);
+                    accum[w] = fmaf(weight, xb[32 * group + lane], accum[w]);
+                }
+            }
+        }
+    }
+    gate_dot = warp_reduce_sum(accum[0]);
+    up_dot = warp_reduce_sum(accum[1]);
+}
+
 template <Quant Q, bool WANT_HIT>
 __global__ void moe_sep_gate_up_swiglu_filtered_kernel(const uint8_t* __restrict__ gate_exps, size_t g_row_bytes, size_t g_exp_bytes,
                                                        const uint8_t* __restrict__ up_exps, size_t u_row_bytes, size_t u_exp_bytes,
@@ -5520,7 +5612,7 @@ __global__ void moe_sep_gate_up_swiglu_filtered_kernel(const uint8_t* __restrict
                                                        const int* __restrict__ hit_rows,
                                                        const int* __restrict__ layer_row_of,
                                                        float* __restrict__ moe_mid,
-                                                       int K, int ff_dim, int k_used) {
+                                                       int K, int ff_dim, int k_used, bool share_input) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     const int slot = blockIdx.y;
     if (row >= ff_dim) return;
@@ -5534,6 +5626,16 @@ __global__ void moe_sep_gate_up_swiglu_filtered_kernel(const uint8_t* __restrict
     const int slot_row = WANT_HIT ? hrow : layer_row_of[exp_ids[slot]];
     if (slot_row < 0) return;
     hidden += size_t(slot / k_used) * K;
+    if constexpr (Q == QUANT_Q4_K || Q == QUANT_Q5_K) {
+        if (share_input) {
+            const uint8_t* gate = gate_exps + size_t(slot_row) * g_exp_bytes + size_t(row) * g_row_bytes;
+            const uint8_t* up = up_exps + size_t(slot_row) * u_exp_bytes + size_t(row) * u_row_bytes;
+            float g, u;
+            dot_gate_up<Q>(gate, up, hidden, K, threadIdx.x, g, u);
+            if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
+            return;
+        }
+    }
     const float g = dot_quant_row_warp<Q>(gate_exps + size_t(slot_row) * g_exp_bytes + size_t(row) * g_row_bytes, hidden, K, threadIdx.x);
     const float u = dot_quant_row_warp<Q>(up_exps + size_t(slot_row) * u_exp_bytes + size_t(row) * u_row_bytes, hidden, K, threadIdx.x);
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
@@ -7963,6 +8065,7 @@ struct GpuModel::Impl {
     cudaGraphExec_t verify_graph[2][kSmallBatch + 1] = {};
     bool can_use_graph = false;
     bool can_use_verify_graph = false;
+    bool share_gate_up_input = env_flag("TINTERO_QWEN4_DUAL_GATE");
     bool d_pos_dirty = true;
 
     GpuBuf d_ablate_directions;
@@ -8043,7 +8146,11 @@ struct GpuModel::Impl {
     GpuBuf d_df_gate, d_df_uniforms, d_df_steps;
 
     bool has_any_ple = false;
-    bool ple_gpu_gather = false;
+    struct UnregisterHost {
+        void operator()(uint8_t* p) const { cudaHostUnregister(p); }
+    };
+    std::unique_ptr<uint8_t, UnregisterHost> registered_ple;
+    const uint8_t* d_ple_table = nullptr;
     TensorView ple_table;
     float ple_table_scale = 1.0f;
     int ple_kernel = 0, ple_heads_per_ngram = 0, ple_head_dim = 0, ple_n_heads = 0, ple_dilation = 0, ple_hist_cap = 0;
@@ -8456,10 +8563,6 @@ struct GpuModel::Impl {
         if (!ple_layers.empty()) {
             has_any_ple = true;
             ple_table = w.view("per_layer_token_embd.weight");
-            ple_gpu_gather = ple_table.on_gpu &&
-                (ple_table.type == QUANT_Q5_0 || ple_table.type == QUANT_IQ4_NL ||
-                 ple_table.type == QUANT_Q8_0 || ple_table.type == QUANT_F16 ||
-                 ple_table.type == QUANT_BF16 || ple_table.type == QUANT_F32);
             if (w.has("per_layer_token_embd.scale")) ple_table_scale = w.tensor("per_layer_token_embd.scale").at(0);
             ple_kernel = static_cast<int>(w.integer("qwen4exp.ple.conv_kernel"));
             ple_heads_per_ngram = static_cast<int>(w.integer("qwen4exp.ple.heads_per_ngram"));
@@ -8479,19 +8582,9 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_ple_mults.ptr, mults.data(), mults.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "upload ple mults");
             check_cuda(cudaMemcpy(d_ple_offsets.ptr, offsets.data(), offsets.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "upload ple offsets");
             check_cuda(cudaMemcpy(d_ple_vocabs.ptr, vocabs.data(), vocabs.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "upload ple vocabs");
-            if (!ple_gpu_gather && ple_table.file_idx >= 0 && ple_table.file_idx < static_cast<int>(w.shard_paths().size())) {
-                try {
-                    ple_file.open(w.shard_paths()[ple_table.file_idx], true);
-                    const unsigned hw = std::thread::hardware_concurrency();
-                    ple_io.start(static_cast<int>(std::clamp<unsigned>(hw * 2, 4u, 16u)));
-                } catch (...) {
-                    ple_file.close();
-                }
-            }
         }
 
         bool all_gpu = token_embd.on_gpu && output_w.on_gpu && head_mixer.down.on_gpu && head_mixer.up.on_gpu;
-        if (has_any_ple && !ple_gpu_gather) all_gpu = false;
 
         if (has_mtp) {
             recurrent_flags.resize(n_layers);
@@ -8765,6 +8858,10 @@ struct GpuModel::Impl {
         if (const size_t bytes = w.expert_cache_bytes()) {
             init_expert_cache(bytes);
             all_gpu = false;   // The host picks cache rows between the router and the experts.
+        }
+        if (has_any_ple) {
+            init_ple_gather();
+            all_gpu = all_gpu && ple_table.on_gpu && d_ple_table;
         }
         can_use_graph = all_gpu && !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH");
         can_use_verify_graph = (has_mtp || has_dflash) && can_use_graph && tensor_cores && attention_splitkv_fits();
@@ -9961,6 +10058,74 @@ struct GpuModel::Impl {
         return verifying && M > 1 && (M - 1 <= verify_snap_slots);
     }
 
+    void init_ple_gather() {
+        const bool supported = ple_table.type == QUANT_Q5_0 || ple_table.type == QUANT_IQ4_NL ||
+                               ple_table.type == QUANT_Q8_0 || ple_table.type == QUANT_F16 ||
+                               ple_table.type == QUANT_BF16 || ple_table.type == QUANT_F32;
+        if (supported && ple_table.on_gpu) {
+            d_ple_table = ple_table.data;
+            return;
+        }
+        size_t budget = 0;
+        parse_env_mib("TINTERO_QWEN4_PLE_HOST_MIB", budget);
+        if (supported && !ple_table.on_gpu && budget >= ple_table.total_bytes && try_map_ple()) return;
+
+        if (ple_table.file_idx >= 0 && ple_table.file_idx < static_cast<int>(weights.shard_paths().size())) {
+            try {
+                ple_file.open(weights.shard_paths()[ple_table.file_idx], true);
+                const unsigned hw = std::thread::hardware_concurrency();
+                ple_io.start(static_cast<int>(std::clamp<unsigned>(hw * 2, 4u, 16u)));
+            } catch (...) {
+                ple_file.close();
+            }
+        }
+        if (budget) {
+            const char* path = ple_file.is_direct() ? "direct file reads" : ple_file.is_open() ? "file reads" : "the file mapping";
+            std::fprintf(stderr, "tintero: Qwen4 PLE using %s on the host\n", path);
+        }
+    }
+
+    bool try_map_ple() {
+        // The expert pool is already allocated. Check both the machine and the remaining
+        // cgroup budget before pinning file-backed pages for the lifetime of the model.
+        ik2::tier::HostRamInfo cg;
+        cg.total = query_cgroup_memory_limit(&cg.avail);
+        cg.total = std::min(cg.total, ik2::tier::query_host_ram().total);
+        if (ple_table.total_bytes > ik2::tier::default_host_ram_budget() ||
+            (cg.avail != std::numeric_limits<size_t>::max() && ple_table.total_bytes > ik2::tier::default_host_ram_budget(cg))) {
+            std::fprintf(stderr, "tintero: insufficient host RAM headroom to map the Qwen4 PLE table\n");
+            return false;
+        }
+        int read_only = 0;
+        cudaError_t status = cudaDeviceGetAttribute(&read_only, cudaDevAttrHostRegisterReadOnlySupported, device_id);
+        if (status != cudaSuccess) {
+            std::fprintf(stderr, "tintero: cannot query read-only host registration for PLE (%s)\n", cudaGetErrorString(status));
+            cudaGetLastError();
+            return false;
+        }
+        if (!read_only) {
+            std::fprintf(stderr, "tintero: CUDA device does not support read-only mapped PLE memory\n");
+            return false;
+        }
+        auto* host = const_cast<uint8_t*>(ple_table.host);
+        status = cudaHostRegister(host, ple_table.total_bytes, cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+        if (status == cudaSuccess) {
+            registered_ple.reset(host);
+            void* device = nullptr;
+            status = cudaHostGetDevicePointer(&device, host, 0);
+            if (status == cudaSuccess) {
+                d_ple_table = static_cast<const uint8_t*>(device);
+                std::fprintf(stderr, "tintero: Qwen4 PLE gathered from %.2f GiB of mapped host RAM\n",
+                             double(ple_table.total_bytes) / double(size_t(1) << 30));
+                return true;
+            }
+            registered_ple.reset();
+        }
+        std::fprintf(stderr, "tintero: Qwen4 PLE host registration unavailable (%s)\n", cudaGetErrorString(status));
+        cudaGetLastError();
+        return false;
+    }
+
     void run_ple(GpuLayer& L, int M) {
         if (M > kSmallBatch) {
             ple_hash_chunk_parallel_kernel<<<(M + 255) / 256, 256, 0, stream>>>(
@@ -9978,10 +10143,10 @@ struct GpuModel::Impl {
                 snap_verifying(M) ? d_ple_prev_first.as<int64_t>() : nullptr);
         }
 
-        if (ple_gpu_gather) {
+        if (d_ple_table) {
             dispatch_quant(ple_table.type, [&](auto tag) {
                 ple_gather_kernel<decltype(tag)::value><<<dim3(ple_n_heads, M), 128, 0, stream>>>(
-                    ple_table.data, ple_table.row_bytes, d_ple_indices.as<int64_t>(),
+                    d_ple_table, ple_table.row_bytes, d_ple_indices.as<int64_t>(),
                     d_ple_emb.as<float>(), ple_head_dim, ple_n_heads, width, ple_table_scale);
             });
         } else {
@@ -10907,7 +11072,7 @@ struct GpuModel::Impl {
                             L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
                             L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
                             d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
-                            d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
+                            d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
                 });
             }
             dispatch_quant(L.down_exps.type, [&](auto tag) {
@@ -10942,7 +11107,7 @@ struct GpuModel::Impl {
                                 L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
                                 L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
                                 d_hidden.as<float>(), d_exp_ids.as<int>(), w_filter,
-                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
+                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
                     });
                 }
                 dispatch_quant(L.down_exps.type, [&](auto tag) {
