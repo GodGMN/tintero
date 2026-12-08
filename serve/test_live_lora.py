@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import shlex
 import sys
 import time
 import unittest
@@ -65,8 +66,13 @@ class LiveLoraHTTP(unittest.TestCase):
         (self.root / "outside.gguf").write_bytes(b"A")
         peer = self.root / "peer.py"
         peer.write_text("#!/usr/bin/env python3\nfrom serve.test_live_lora import protocol_peer\nprotocol_peer()\n")
-        peer.chmod(0o700)
-        self.engine = StrataEngine(script_exe(peer), [], cwd=str(ROOT),
+        launcher = script_exe(peer)
+        if os.name != "nt":
+            shell = self.root / "peer.sh"
+            shell.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(peer))} \"$@\"\n")
+            shell.chmod(0o700)
+            launcher = str(shell)
+        self.engine = StrataEngine(launcher, [], cwd=str(ROOT),
                                    env={**os.environ, "LORA_TEST_DIR": str(self.root), "PYTHONPATH": str(ROOT)})
         svc = Service(self.engine, ByteTokenizer(), ChatTemplate(source="{{ messages[0].content }}"),
                       model_name="base")
