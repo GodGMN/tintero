@@ -137,6 +137,7 @@ struct Session {
     // before the end (0 when the prompt is a single chunk). Empty when nothing can be restored.
     std::vector<int> prefix;
     size_t prefix_boundary = 0;
+    bool prefix_ablate = false;
     Vec prefix_logits;
     // What that prompt was read with besides its token IDs: rotary coordinates and a key per
     // picture (both empty for text).
@@ -144,7 +145,7 @@ struct Session {
     std::vector<ImageKey> prefix_images;
 
     // How many leading tokens of `prompt`, read with `plan`, give the model the same state as
-    // the saved prompt: the same token IDs, rotary coordinates and image rows. Image pads are
+    // the saved prompt, after the caller has checked its projection mode. Image pads are
     // one token ID for every picture, and a grid's shape moves the coordinates of the text
     // after it, so both are compared up to the first difference.
     size_t shared_prefix(const VisionPrompt& plan, const std::vector<ImageKey>& images,
@@ -180,8 +181,9 @@ struct Session {
     void ready(int active = 1, int cached = 1, int park_mib = 0, bool multi = false) const {
         const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
         const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ctx=%d\n",
-                    cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, context);
+        const int has_ablate = gpu_model && gpu_model->supports_ablate();
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d ctx=%d\n",
+                    cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, context);
         std::printf("READY %d stop", context);
         if (multi) std::printf(" multi=%d", active);
         std::putchar('\n');
@@ -206,6 +208,8 @@ struct Session {
         for (int id : req.prompt) {
             if (id < 0 || id >= vocab) throw std::invalid_argument("prompt token outside Qwen4 vocabulary");
         }
+        if (req.ablate && (!gpu_model || !gpu_model->supports_ablate()))
+            throw std::invalid_argument("Qwen4 ablate: no block direction loaded");
         if (!req.image_file.empty()) {
             if (!image_input_enabled())
                 throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA without MTP");
@@ -222,6 +226,7 @@ struct Session {
         const size_t total = req.prompt.size();
         const size_t chunk_sz = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
         const bool cache = stream && gpu_model && env_flag("TINTERO_QWEN4_PREFIX");
+        if (gpu_model) gpu_model->set_ablate(req.ablate);
         auto& plan = req.vision;
         auto& images = req.images;
         CandidateRows candidates;
@@ -235,7 +240,7 @@ struct Session {
         using Point = GpuModel::PrefixPoint;
         size_t reused = 0;
         Vec logits;
-        const size_t shared = !cache ? 0 : shared_prefix(plan, images, req.prompt);
+        const size_t shared = cache && prefix_ablate == req.ablate ? shared_prefix(plan, images, req.prompt) : 0;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
@@ -291,6 +296,7 @@ struct Session {
             if (cache && reused < total && read == total && !stop) {
                 const size_t bytes = gpu_model->save_prefix(Point::PromptEnd);
                 prefix = req.prompt;
+                prefix_ablate = req.ablate;
                 prefix_positions = std::move(positions);
                 prefix_images = std::move(images);
                 prefix_boundary = boundary;
@@ -615,7 +621,11 @@ struct Session {
             const auto key = word.substr(0, eq), value = word.substr(eq + 1);
             if (key == "stop_token") req.stops.push_back(parse_int(value));
             else if (key == "seed") req.seed = std::stoll(value);
-            else req.sampling.read_key(key, value.c_str());
+            else if (key == "ablate") {
+                if (value != "0" && value != "1")
+                    throw std::invalid_argument("Qwen4 ablate: expected 0 or 1");
+                req.ablate = value == "1";
+            } else req.sampling.read_key(key, value.c_str());
         }
         if (image && req.image_file.empty()) throw std::invalid_argument("GENI requires an SVE1 file");
         req.prompt = token_ids(std::string_view(line).substr(last + 1, end - last));
@@ -886,9 +896,11 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         const int requested = env_int("TINTERO_QWEN4_BATCH", 1, 8);
         const int park_mib = env_int("TINTERO_QWEN4_SLOT_PARK_MIB", 0, 65536);
         const int slots = env_int("TINTERO_QWEN4_CACHE_SLOTS", requested, 32);
+        const char* projection = std::getenv("QWEN4_ABLATE_VEC");
         const bool multi_requested = serve && (requested > 1 || (park_mib && slots > 1));
+        const bool batch_enabled = multi_requested && !(projection && *projection);
         const bool enable_mtp = !draft_path.empty() ||
-            (!multi_requested && env_flag_default_on("TINTERO_QWEN4_MTP"));
+            (!batch_enabled && env_flag_default_on("TINTERO_QWEN4_MTP"));
         const bool use_cpu_ref = env_flag("TINTERO_QWEN4_CPU_REF");
         std::unique_ptr<GpuModel> gpu_model;
         std::unique_ptr<Model> cpu_model;
@@ -903,7 +915,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
                      static_cast<long long>(weights.integer("qwen4exp.block_count")), context);
         if (serve) {
             if (session.eos.empty()) session.eos.push_back(static_cast<int>(weights.integer("tokenizer.ggml.eos_token_id")));
-            if (multi_requested && gpu_model && !gpu_model->has_draft()) {
+            if (batch_enabled && gpu_model && !gpu_model->has_draft()) {
                 const int active = gpu_model->configure_slots(requested);
                 const int cached = env_flag("TINTERO_QWEN4_PREFIX") && park_mib ? std::max(active, slots) : active;
                 std::fprintf(stderr, "qwen4: active_slots=%d requested=%d cache_slots=%d slot_park_mib=%d; embedded MTP disabled\n",
@@ -911,7 +923,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
                 serve_batch(session, std::cin, active, cached, cached > active ? park_mib : 0);
             } else {
                 if (multi_requested)
-                    std::fprintf(stderr, "qwen4: active_slots=1; CPU reference and explicit drafters use serial generation\n");
+                    std::fprintf(stderr, "qwen4: active_slots=1; CPU reference, block projection and explicit drafters use serial generation\n");
                 ik2_metal::serve(session, std::cin);
             }
         } else {

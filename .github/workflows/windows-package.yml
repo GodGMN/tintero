@@ -17,6 +17,11 @@ on:
       - START-MAYA.bat
       - tintero.py
       - maya.py
+      - CMakeLists.txt
+      - src/qwen4/**
+      - docs/qwen4/**
+      - tools/vision/**
+      - tests/cuda_package_smoke.py
 
 permissions:
   contents: read
@@ -78,6 +83,7 @@ jobs:
             ':!serve/test_*' ':!serve/fixtures' docker/requirements.txt `
             tools/strata_tokenizer.py tools/gguf_reader.py tools/maya_names.py `
             tools/ik2/chat_template.jinja docs/PRESETS.md docs/INKLING2-MINI.md docs/SETTINGS.md `
+            docs/qwen4 tools/vision tools/qwen4_native_check.py tests/qwen4_native_greedy.json `
             docs/inkling2-mini/cuda-12gb-tiered.json `
             docs/inkling2-mini/cuda-24gb-fp4.json `
             docs/inkling2-mini/cuda-80gb.json `
@@ -122,6 +128,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: windows-cuda-x86_64
@@ -178,6 +187,8 @@ jobs:
                 throw "Unexpected $launcher --help result (exit $LASTEXITCODE): $out"
               }
             }
+            & .\.venv\Scripts\python.exe "$env:GITHUB_WORKSPACE\tests\cuda_package_smoke.py" windows
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location
           }

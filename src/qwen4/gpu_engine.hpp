@@ -45,6 +45,9 @@ public:
     void forget_prefix();
 
     void reset();
+    bool supports_ablate() const;
+    // Set before preparing a prompt. A change invalidates both saved checkpoints.
+    void set_ablate(bool enabled);
     // Checkpoints of a prompt: after its last token, and at a chunk boundary before it.
     // A later prompt that starts with the same tokens continues from one of them.
     enum class PrefixPoint { PromptEnd, ChunkBoundary };
