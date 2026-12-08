@@ -212,6 +212,27 @@ requests in the same mode can still reuse the prefix, subject to the existing to
 image and position checks. When CUDA Graphs are enabled, the engine captures them on
 first use for each mode.
 
+## Qwen4 GGUF LoRA
+
+On the native CUDA engine, use `--lora PATH[:SCALE]` for each startup adapter. For a server, add the same flags to the run config's `args` array.
+
+```sh
+tintero --serve --model model.gguf --max-context 8192 --lora "adapters/style.gguf:0.5" --lora "adapters/domain.gguf"
+```
+
+```json
+{
+  "args": ["--serve", "--model", "model.gguf", "--max-context", "8192",
+           "--lora", "C:\\adapters\\style.gguf:0.5", "--lora", "C:\\adapters\\domain.gguf"]
+}
+```
+
+The default scale is `1`. Negative scales invert the contribution. A zero scale validates the file and skips its contribution. Tintero adds each adapter's `scale * alpha / rank * B(A(x))` in argument order. The rank comes from the tensor pair. A missing or zero GGUF alpha uses the user scale directly, as in llama.cpp. [llama.cpp projection code](https://github.com/ggml-org/llama.cpp/blob/2d4f84836/src/llama-graph.cpp#L2003-L2019)
+
+Use GGUF LoRA files for the exact `qwen4exp` base. Supported targets are attention Q, K, V and output, recurrent SSM output, shared expert gate, up and down, and routed expert gate, up and down. An adapter for fused expert gate/up must target the fused tensor in the base. Factors may be F32, F16 or BF16.
+
+The adapter stack is fixed for the engine process. Prefill, decode and DFlash2 verification use the same stack. Routed factors stay in GPU memory and follow the model's expert IDs, including when the base expert weights use an offload cache. Resident CUDA Graphs reuse the same factors. Inkling retains its existing `--lora PATH` syntax.
+
 ## Inkling-2-Small
 
 The `tintero` engine (`src/ik2`) runs [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) and [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26B looped) on NVIDIA CUDA (Linux and Windows, Ampere `sm_80` on) and AMD HIP (RDNA 3 and RDNA 3.5), reading GGUFs in place. For Inkling-2-Small, routed experts sit in pinned host memory (~323 GiB for UD-Q4_K_XL, ~260 GiB for UD-Q3_K_XL) with a cache in VRAM. For Inkling-2-Mini, all experts stay resident on 24 GB+ GPUs, and 12 GB CUDA cards stream experts from pinned RAM or a 3-tier VRAM/RAM/disk store. By default the server processes one request at a time; set `IK2_BATCH` for concurrent batching (2 to 32 slots, up to 8 with `--draft`) and attach `tintero-vision` for images. See [Inkling-2-Small](INKLING2.md#6-phase-2-the-engine-tintero) for the tokenizer and run config.

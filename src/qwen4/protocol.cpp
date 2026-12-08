@@ -588,9 +588,9 @@ struct Session {
 } // namespace
 
 int run(const std::string& path, const std::string& draft_path, const std::string& tokens, int generate,
-        int context, bool serve, const std::vector<int>& eos) {
+        int context, bool serve, const std::vector<int>& eos, const std::vector<std::string>& lora_args) {
     try {
-        Weights weights(path, draft_path);
+        Weights weights(path, draft_path, lora_args);
         const int64_t trained_context = weights.integer("qwen4exp.context_length");
         if (context > trained_context) throw std::invalid_argument("requested context exceeds Qwen4 model context");
         const bool use_cpu_ref = env_flag("TINTERO_QWEN4_CPU_REF");

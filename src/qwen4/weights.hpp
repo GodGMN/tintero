@@ -9,6 +9,7 @@
 namespace qwen4 {
 
 using Vec = std::vector<float>;
+struct LoraPair;
 
 // GGUF quant type IDs supported by native Qwen4 CUDA kernels.
 enum Quant : uint32_t {
@@ -40,6 +41,7 @@ struct TensorView {
     int file_idx = -1;             // index into Weights::shard_paths()
     uint64_t file_offset = 0;      // absolute byte offset inside shard_paths()[file_idx]
     bool on_gpu = false;
+    const std::vector<LoraPair>* lora = nullptr;
 };
 
 // GGUF dimensions are returned in file order. Dimension zero varies fastest.
@@ -48,7 +50,8 @@ public:
     // draft_path: the MTP head or DFlash2 drafter GGUF, or empty. An MTP head's block keeps its
     // name (blk.N after the main blocks) and its other tensors get the prefix "mtp.". A DFlash2
     // drafter's tensors all get the prefix "dflash.".
-    explicit Weights(const std::string& path, const std::string& draft_path = "");
+    explicit Weights(const std::string& path, const std::string& draft_path = "",
+                     const std::vector<std::string>& lora_args = {});
     ~Weights();
     Weights(const Weights&) = delete;
     Weights& operator=(const Weights&) = delete;
@@ -80,6 +83,8 @@ public:
     const float* device_f32(const std::string& name);
 
     size_t gpu_bytes_used() const;
+    int dense_lora_rank() const;
+    int expert_lora_rank() const;
     // Nonzero when the routed experts did not fit: the GPU memory left for a cache of them.
     size_t expert_cache_bytes() const;
     int gpu_expert_layers() const;
