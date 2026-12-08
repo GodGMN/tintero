@@ -647,7 +647,8 @@ def test_dflash2_sampling_distribution(engine: Path, model: Path, dflash_path: P
     return ok
 
 
-def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path, settings=None, draft=None):
+def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path,
+               settings=None, draft=None, *, context=320):
     env = os.environ.copy()
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK",
                  "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_ELASTIC",
@@ -667,7 +668,7 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
         "--model", str(model),
         "--tokens", ",".join(map(str, prompt)),
         "--gen", str(gen),
-        "--max-context", "320",
+        "--max-context", str(context),
     ]
     if draft and mode != "cpu":
         cmd += ["--draft", str(draft)]
@@ -958,6 +959,24 @@ CASES = [
 ]
 
 
+def compare_attention_rescale(engine, model, tmp, tokens, gen, settings, label, *, draft=None, context=320):
+    before_ids, before_logits, _, _ = run_engine(
+        engine, model, tokens, gen, "gpu", tmp / "before.bin",
+        {**settings, "TINTERO_QWEN4_SKIP_ATTN_RESCALE": "0"}, draft, context=context)
+    after_ids, after_logits, _, _ = run_engine(
+        engine, model, tokens, gen, "gpu", tmp / "after.bin",
+        {**settings, "TINTERO_QWEN4_SKIP_ATTN_RESCALE": "1"}, draft, context=context)
+    ids_match = len(before_ids) == gen and before_ids == after_ids
+    logits_match = (before_logits.size > 0 and np.isfinite(before_logits).all() and
+                    np.array_equal(before_logits.view(np.uint32), after_logits.view(np.uint32)))
+    ok = ids_match and logits_match
+    print(f"[{'PASS' if ok else 'FAIL'}] {label}. "
+          f"Greedy tokens match: {ids_match}. Prefill logits match: {logits_match}.")
+    if not logits_match and before_logits.size and before_logits.shape == after_logits.shape:
+        print(f"  Max absolute logit difference: {np.abs(before_logits - after_logits).max():.9g}")
+    return ok
+
+
 def test_attention_rescale(engine: Path, tmp: Path):
     # 64 visible keys from selected pools give sparse Flash-QSA multiple tiles.
     # With chunks of 32, prefill starts dense and ends sparse.
@@ -970,23 +989,19 @@ def test_attention_rescale(engine: Path, tmp: Path):
     for kv, no_flash, draft_path in cases:
         settings = {"TINTERO_QWEN4_PREFILL_CHUNK": "32", "TINTERO_QWEN4_KV": kv,
                     "TINTERO_QWEN4_NO_FLASH_ATTN": no_flash}
-        before_ids, before_logits, _, _ = run_engine(
-            engine, model, tokens, gen, "gpu", tmp / "before.bin",
-            {**settings, "TINTERO_QWEN4_SKIP_ATTN_RESCALE": "0"}, draft_path)
-        after_ids, after_logits, _, _ = run_engine(
-            engine, model, tokens, gen, "gpu", tmp / "after.bin",
-            {**settings, "TINTERO_QWEN4_SKIP_ATTN_RESCALE": "1"}, draft_path)
-        ids_match = len(before_ids) == gen and before_ids == after_ids
-        logits_match = (before_logits.size == 128 and np.isfinite(before_logits).all() and
-                        np.array_equal(before_logits.view(np.uint32), after_logits.view(np.uint32)))
-        case_ok = ids_match and logits_match
         route = "split-KV prefill" if no_flash == "1" else "Flash prefill"
         if draft_path:
             route += " with MTP verification"
-        print(f"[{'PASS' if case_ok else 'FAIL'}] {kv} {route}. "
-              f"Greedy tokens match: {ids_match}. Prefill logits match: {logits_match}.")
-        ok &= case_ok
+        ok &= compare_attention_rescale(engine, model, tmp, tokens, gen, settings, f"{kv} {route}", draft=draft_path)
     return ok
+
+
+def test_attention_rescale_model(engine: Path, tmp: Path, model: Path):
+    tokens = [1 + (i * i + 31 * i + 5) % 126 for i in range(768)]
+    settings = {name: os.environ[name] for name in ("TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_ELASTIC")
+                if name in os.environ}
+    settings.update(TINTERO_QWEN4_PREFILL_CHUNK="256", TINTERO_QWEN4_KV="f16", TINTERO_QWEN4_NO_FLASH_ATTN="0")
+    return compare_attention_rescale(engine, model, tmp, tokens, 48, settings, "real Qwen4 Flash prefill", context=1024)
 
 
 def main():
@@ -997,12 +1012,16 @@ def main():
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
     checks.add_argument("--attention-rescale", action="store_true",
                         help="compare native attention rescaling modes on the synthetic Qwen4 model")
+    checks.add_argument("--attention-rescale-model", type=Path,
+                        help="compare native attention rescaling modes on this Qwen4 GGUF")
     args = parser.parse_args()
     engine = args.engine
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         if args.attention_rescale:
             sys.exit(0 if test_attention_rescale(engine, tmp) else 1)
+        if args.attention_rescale_model:
+            sys.exit(0 if test_attention_rescale_model(engine, tmp, args.attention_rescale_model) else 1)
         if args.vision_model:
             sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
         single, split1, draft = build_mini_qwen4(tmp)

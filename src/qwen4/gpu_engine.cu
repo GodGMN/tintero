@@ -6479,7 +6479,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
                 s_probs[h][lane] = __float2half_rn(p);
                 if (lane == 0) {
                     s_m[h] = m_new;
-                    s_l[h] = keep_scale ? s_l[h] + p_sum : s_l[h] * alpha + p_sum;
+                    s_l[h] = keep_scale ? s_l[h] + p_sum : fmaf(s_l[h], alpha, p_sum);
                     s_alpha[h] = alpha;
                 }
             } else {
@@ -6679,7 +6679,7 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
                 s_probs[warp][h][lane] = __float2half_rn(p);
                 if (lane == 0) {
                     s_m[warp][h] = m_new;
-                    s_l[warp][h] = keep_scale ? s_l[warp][h] + p_sum : s_l[warp][h] * alpha + p_sum;
+                    s_l[warp][h] = keep_scale ? s_l[warp][h] + p_sum : fmaf(s_l[warp][h], alpha, p_sum);
                     s_alpha[warp][h] = alpha;
                 }
             }
