@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from spec_metrics import PREFIX, summarize
+from tools.spec_metrics import PREFIX, summarize
 
 
 def line(emitted, modes, engine="ik2", path="serve"):
