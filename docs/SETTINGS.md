@@ -62,6 +62,35 @@ legacy `--parallel` flag; Inkling uses `--cache-slots`), and
 settings in the changelog have no Tintero alias. `MAYA_VERSION` is read from the
 `VERSION` file, and `MAYA_TOKENIZER` occurs only in tests.
 
+## Persistent image projections
+
+Add this `cache` object to the existing `vision` section of the run config to
+reuse image projections after restarting Tintero.
+
+```json
+"cache": {
+  "directory": "/home/me/.cache/tintero-image-projections",
+  "max_bytes": 536870912
+}
+```
+
+The cache is off when `vision.cache` is absent or `max_bytes` is zero. Use a
+dedicated directory whose parent already exists. Tintero creates the directory
+with private access. On Unix, an existing directory must belong to the server
+user and disallow group and other access. On Windows, use a new directory so
+Tintero can set its access control list.
+
+The limit includes each image projection's header and checksum. Tintero evicts
+entries by their last access on disk. The cache stores image projections
+only. Source images and video frames stay out of it. Use the same byte limit
+for servers that share a directory. To clear it, stop those servers and delete
+the directory.
+
+Startup reads the encoder executable, projector and model GGUF files, including
+all model shards, to fingerprint their contents. Changes to the image, these
+files or projection settings cause a cache miss. Restart Tintero after replacing
+model files. An unavailable cache falls back to regular image encoding.
+
 ## When the engine stops an answer
 
 An answer ends with `finish_reason` "length" (Anthropic: `stop_reason` "max_tokens"; Responses: status "incomplete"
@@ -337,6 +366,7 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_DRAFT_WIDTH` | `5` CUDA, `8` HIP single; `7` batched | Verification window from 2 to 8 tokens, including the anchor. On HIP, single-stream defaults to `8` because the calibrated confidence-guided controller trims uncertain windows dynamically down to `2..7`. DFlash2 serves up to eight concurrent draft requests with `IK2_BATCH=2..8`. A lone active request uses the single-stream controller. |
 | `IK2_DRAFT_ADAPT`, `IK2_DRAFT_PROBE`, `IK2_DRAFT_DECAY` | `1`, `8`, `0.85` | the controller: for DFlash2, calibrated per-token confidence bins and depth-tracking window costs select the optimal verify width `2..IK2_DRAFT_WIDTH` each step (using unbiased top-16 peak probability for stochastic sampling); after `PROBE` plain tokens one window checks acceptance again; `DECAY` how fast acceptance is forgotten. `IK2_DRAFT_ADAPT=0`: always `IK2_DRAFT_WIDTH` wide |
 | `IK2_SPEC_SUFFIX` | `1` | Simultaneous O(1) trigram + 8-gram context suffix lookup alongside DFlash2 (lossless for greedy and stochastic sampling). Strong `>= 6`-token matches with calibrated acceptance `>= 0.85` fast-skip DFlash2 and sync DFlash2 context after verification. Set `0` to disable. |
+| `TINTERO_SPEC_METRICS` | `0` | Set to `1` to log [speculative decoding metrics](SPEC-METRICS.md) to stderr for native Inkling and Qwen4. |
 | `IK2_DF2_SCREEN` | `1` (HIP) | HIP only. Pack a 130 MiB 2-bit symmetric Lloyd-Max proxy of the planar Q8_0 LM head at load time, screen all 200k vocab rows with WMMA FP16, and rescore the top-256 candidates with exact Q8_0 for `active == 1` DFlash2 proposals. Set `0` to use the full Q8_0 head GEMM. |
 | `IK2_DF2_MV8`, `IK2_NVFP4_SUB`, `IK2_Q8_FDOT2` | `1`, `1`, `0` (HIP) | HIP RDNA3 A/B switches: `IK2_DF2_MV8` (`0` falls back) uses coalesced 8-weight/lane `v_dot2_f32_f16` for 8-row DFlash2 backbone GEMMs; `IK2_NVFP4_SUB` (`0` falls back) uses sub-wave NVFP4 block-verify experts (8 lanes/row down, 16 lanes/row fused-`x` gate/up); `IK2_Q8_FDOT2` (opt-in `1`, off by default to preserve FP32 accumulation precision) uses 8-weight/lane `v_dot2_f32_f16` for small-T planar Q8 projections. |
 | `IK2_KV_SLABS` | `1` (HIP) | HIP only. Allocates fixed 32,768-token global KV slabs lazily as context grows when running single-GPU, single-slot (`IK2_BATCH=1`), quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`), unmanaged KV and `--max-context > 32768`. Keeps device slab-table pointers stable for HIP graph replay and guards growth against Windows DXGI local VRAM availability (`IK2_DXGI_CLAMP`, default `1`). Set `IK2_KV_SLABS=0` to pre-allocate the full `--max-context` buffer upfront. |

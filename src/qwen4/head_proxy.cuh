@@ -5,10 +5,12 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstdlib>
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace qwen4 {
 
@@ -280,6 +282,28 @@ __global__ void proxy_gemv_smem_kernel(const void* __restrict__ codes_v,
     }
 }
 
+inline int proxy_opt_tristate() {
+    static const int v = []() {
+        const char* p = std::getenv("TINTERO_QWEN4_OPT_PROXY");
+        if (p && p[0] != '\0') return (std::string_view(p) != "0") ? 1 : 0;
+        const char* m = std::getenv("TINTERO_QWEN4_DENSE_OPT");
+        if (m && m[0] != '\0') return (std::string_view(m) != "0") ? 1 : 0;
+        return -1;
+    }();
+    return v;
+}
+
+inline bool proxy_opt_enabled() {
+    const int tri = proxy_opt_tristate();
+    return tri != 0;
+}
+
+inline bool proxy_carveout_enabled(int cc_major, int cc_minor) {
+    const int tri = proxy_opt_tristate();
+    if (tri >= 0) return tri != 0;
+    return cc_major == 8 && cc_minor == 9;
+}
+
 __global__ void proxy_hist_kernel(const float* __restrict__ scores,
                                   const uint32_t* __restrict__ aux,
                                   uint32_t* __restrict__ hist,
@@ -324,6 +348,66 @@ __global__ void proxy_find_cut_kernel(const uint32_t* __restrict__ hist,
     }
     aux[kAuxCutBin] = 0u;
     aux[kAuxEqBudget] = static_cast<uint32_t>(k_cand);
+}
+
+// Bit-exact parallel reverse prefix scan over kHistBins bins in 1 block of 256 threads.
+__global__ void proxy_find_cut_parallel_kernel(const uint32_t* __restrict__ hist,
+                                               uint32_t* __restrict__ aux,
+                                               int k_cand) {
+    static_assert(kHistBins % 256 == 0, "kHistBins must be a multiple of 256");
+    constexpr int kPerThread = kHistBins / 256;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    uint32_t csum = 0u;
+    #pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+        csum += hist[(kHistBins - 1) - (tid * kPerThread + i)];
+    }
+    uint32_t wsum = csum;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t up = __shfl_up_sync(0xffffffffu, wsum, off);
+        if (lane >= off) wsum += up;
+    }
+    __shared__ uint32_t sm_w[8];
+    __shared__ uint32_t sm_woff[8];
+    if (lane == 31) sm_w[warp] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t run = 0u;
+        for (int w = 0; w < 8; ++w) {
+            sm_woff[w] = run;
+            run += sm_w[w];
+        }
+    }
+    __syncthreads();
+    const uint32_t end_above = sm_woff[warp] + wsum;
+    const uint32_t start_above = end_above - csum;
+    const uint32_t target = static_cast<uint32_t>(k_cand);
+    if (target == 0u) {
+        if (tid == 0) {
+            aux[kAuxCutBin] = kHistBins - 1;
+            aux[kAuxEqBudget] = 0u;
+        }
+        return;
+    }
+    if (start_above < target && end_above >= target) {
+        uint32_t above = start_above;
+        for (int i = 0; i < kPerThread; ++i) {
+            const int b = (kHistBins - 1) - (tid * kPerThread + i);
+            const uint32_t c = hist[b];
+            if (above + c >= target) {
+                aux[kAuxCutBin] = static_cast<uint32_t>(b);
+                aux[kAuxEqBudget] = target - above;
+                return;
+            }
+            above += c;
+        }
+    } else if (tid == 255 && end_above < target) {
+        aux[kAuxCutBin] = 0u;
+        aux[kAuxEqBudget] = target;
+    }
 }
 
 __global__ void proxy_collect_kernel(const float* __restrict__ scores,
@@ -513,6 +597,24 @@ struct HeadProxy {
         vocab = vocab_;
         k_cand = std::clamp(k_cand_, 64, vocab_);
 
+#ifndef STRATA_USE_HIP
+        int cc_maj = 0, cc_min = 0;
+        cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
+        if (head_proxy_detail::proxy_carveout_enabled(cc_maj, cc_min)) {
+            // 33 KB SMEM/CTA fits 3 CTAs/SM on SM89 with 100 KB carveout vs 1 CTA/SM at default 64 KB (bit-exact).
+            if (bits == 1) {
+                (void)cudaFuncSetAttribute(head_proxy_detail::proxy_gemv_smem_kernel<1>,
+                                           cudaFuncAttributePreferredSharedMemoryCarveout,
+                                           cudaSharedmemCarveoutMaxShared);
+            } else {
+                (void)cudaFuncSetAttribute(head_proxy_detail::proxy_gemv_smem_kernel<2>,
+                                           cudaFuncAttributePreferredSharedMemoryCarveout,
+                                           cudaSharedmemCarveoutMaxShared);
+            }
+            (void)cudaGetLastError();
+        }
+#endif
         const size_t n_groups = static_cast<size_t>(width >> 5);
         const size_t code_bytes = size_t(vocab) * n_groups * (bits == 1 ? sizeof(uint32_t) : sizeof(uint2));
         const size_t scale_bytes = size_t(vocab) * n_groups * sizeof(__half);
@@ -581,7 +683,11 @@ struct HeadProxy {
         }
         const int hgrid = std::min((vocab + 255) / 256, sm_count * 4);
         head_proxy_detail::proxy_hist_kernel<<<hgrid, 256, 0, stream>>>(d_proxy_scores, d_aux, d_hist, vocab);
-        head_proxy_detail::proxy_find_cut_kernel<<<1, 1, 0, stream>>>(d_hist, d_aux, k_cand);
+        if (head_proxy_detail::proxy_opt_enabled()) {
+            head_proxy_detail::proxy_find_cut_parallel_kernel<<<1, 256, 0, stream>>>(d_hist, d_aux, k_cand);
+        } else {
+            head_proxy_detail::proxy_find_cut_kernel<<<1, 1, 0, stream>>>(d_hist, d_aux, k_cand);
+        }
         head_proxy_detail::proxy_collect_kernel<<<hgrid, 256, 0, stream>>>(d_proxy_scores, d_aux, d_cand_ids, vocab, k_cand);
     }
 

@@ -767,6 +767,7 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
                     break
             else:
                 raise stopped("before READY")
+            seen = 0
             for request in lines:
                 dump.unlink(missing_ok=True)
                 proc.stdin.write(request + "\n")
@@ -780,8 +781,12 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
                     elif line.startswith("DONE "):
                         logits = dump.read_bytes() if dump.exists() else b""
                         done = line.split()
+                        err.flush()
+                        text = log.read_text()
                         rows.append({"ids": ids, "logits": logits, "reused": int(done[8]), "error": error,
-                                     "drafted": int(done[7])})
+                                     "drafted": int(done[7]),
+                                     "drafts": [l for l in text[seen:].splitlines() if l.startswith("qwen4 draft:")]})
+                        seen = len(text)
                         break
                 else:
                     raise stopped("during a request")
@@ -856,6 +861,37 @@ def test_prefix(engine, model, tmp, chunk, label, settings=None, draft=None):
     _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
     return compare_prefix(f"{label}, chunks of {c}", [(name, reuse, image is not None) for name, _, reuse, image in steps],
                           cold, warm)
+
+
+def test_mtp_window(engine, model, tmp, chunk, draft):
+    """With the experts in the cache, the prompt is read a layer at a time over a window of
+    chunks and the MTP block reads the window last. Logits, tokens and every MTP proposal must
+    match a prompt read chunk by chunk, cold and from both checkpoints."""
+    c = chunk
+    t = [(i * 7 + 3) % 120 for i in range(3 * c + 8)]
+    prompts = [t[:c + 3], t[:2 * c + 5], t[:3 * c], t[:3 * c + 8], [(x + 1) % 120 for x in t[:1]] + t[1:2 * c + 2]]
+    lines = [request_line(p) for p in prompts]
+    env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", "TINTERO_QWEN4_PREFILL_CHUNK": str(c),
+           "TINTERO_QWEN4_DRAFT_TRACE": "1", "TINTERO_QWEN4_MTP_STEPS": "2"}
+    ok = True
+    for prefix in ("0", "1"):
+        _, chunked = serve_requests(engine, model, lines, tmp,
+                                    dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW="0"), draft)
+        for window in (2 * c, 8 * c):
+            _, rows = serve_requests(engine, model, lines, tmp,
+                                     dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW=str(window)), draft)
+            problems = []
+            for i, (a, b) in enumerate(zip(chunked, rows)):
+                for key in ("ids", "logits", "reused", "error", "drafts"):
+                    if a[key] != b[key]:
+                        problems.append(f"request {i}: {key} differ")
+                if not b["drafts"] or not b["logits"]:
+                    problems.append(f"request {i}: nothing to compare")
+            good = not problems
+            ok &= good
+            print(f"[{'PASS' if good else 'FAIL'}] MTP prefill window of {window}, chunks of {c}, "
+                  f"checkpoints {'on' if prefix == '1' else 'off'}" + "".join(f"\n  {p}" for p in problems))
+    return ok
 
 
 def test_vision_prefix(engine, model, tmp):
@@ -1035,6 +1071,56 @@ CONFIGS = [
 ]
 
 
+def test_shared_expert_input(engine, model, tmp):
+    """Compare seeded sampling and greedy decode with separate or shared expert input loads."""
+    prompt = "1,5,17,42,99,3,11,23"
+    lines = [f"GEN 24 temperature={t} top_k=20 top_p=0.95 seed=42 {prompt}" for t in (0, 1)]
+    reference = None
+    for shared in (0, 1):
+        _, rows = serve_requests(engine, model, lines, tmp, {
+            "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4096",
+            "TINTERO_QWEN4_HIT_OVERLAP": "1",
+            "TINTERO_QWEN4_DUAL_GATE": str(shared),
+        })
+        if "overlap=on" not in (tmp / "serve.err").read_text():
+            raise RuntimeError("The stock model did not use the routed expert-cache overlap path")
+        if len(rows) != len(lines) or any(row["error"] or len(row["ids"]) != 24 or not row["logits"] for row in rows):
+            raise RuntimeError(f"Incomplete expert-cache parity run with shared inputs set to {shared}")
+        outputs = [(r["ids"], r["logits"]) for r in rows]
+        if reference is not None and outputs != reference:
+            raise RuntimeError("Shared gate/up inputs changed the stock-model output")
+        reference = outputs
+    print("[PASS] separate and shared routed gate/up inputs")
+    return True
+
+
+def test_ple_host(engine, model, tmp):
+    """Check both PLE admission paths with the stock GGUF on a CUDA host that can map the table."""
+    prompt = "1,5,17,42,99,3,11,23"
+    lines = [f"GEN 24 temperature={t} top_k=20 top_p=0.95 seed=42 {prompt}" for t in (0, 1)]
+    reference = None
+    for budget in (0, 1, 12288):
+        # A partial expert cache also keeps PLE off the card when testing on a larger GPU.
+        _, rows = serve_requests(engine, model, lines, tmp, {
+            "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4096",
+            "TINTERO_QWEN4_PLE_HOST_MIB": str(budget),
+        })
+        log = (tmp / "serve.err").read_text()
+        if budget == 1 and "Qwen4 PLE using " not in log:
+            raise RuntimeError("The small PLE budget did not exercise the host reader")
+        if budget == 12288 and "Qwen4 PLE gathered from " not in log:
+            raise RuntimeError(f"The PLE mapping was unavailable on this host:\n{log}")
+        if len(rows) != len(lines) or any(row["error"] or not row["ids"] or not row["logits"] for row in rows):
+            raise RuntimeError(f"Incomplete PLE parity run with a {budget} MiB budget")
+        outputs = [(r["ids"], r["logits"]) for r in rows]
+        if reference is None:
+            reference = outputs
+        elif outputs != reference:
+            raise RuntimeError(f"PLE prompt logits or generated tokens differ with a {budget} MiB budget")
+    print("PLE host reader, memory-budget fallback and mapped table produce identical logits and tokens")
+    return True
+
+
 def test_kv_q4(engine: Path, model: Path, tmp: Path, ref_map: dict):
     """Verify Q4_0 KV cache produces finite logits with high cosine similarity vs FP32 reference."""
     ok = True
@@ -1070,12 +1156,20 @@ def main():
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
     parser.add_argument("--projection", action="store_true", help="check request projection with fixture directions")
+    parser.add_argument("--ple-model", type=Path,
+                        help="stock Qwen4 UD-Q4_K_XL GGUF for the host PLE mapping and fallback check")
+    parser.add_argument("--expert-gate-model", type=Path,
+                        help="stock Qwen4 UD-Q4_K_XL GGUF for the routed gate/up input-sharing check")
     args = parser.parse_args()
     engine = args.engine
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         if args.projection:
             sys.exit(0 if test_projection(engine, tmp, args.vision_model) else 1)
+        if args.expert_gate_model:
+            sys.exit(0 if test_shared_expert_input(engine, args.expert_gate_model, tmp) else 1)
+        if args.ple_model:
+            sys.exit(0 if test_ple_host(engine, args.ple_model, tmp) else 1)
         if args.vision_model:
             sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
         single, split1, draft = build_mini_qwen4(tmp)
@@ -1140,6 +1234,8 @@ def main():
                                           ("elastic VMM", {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
                 if not test_prefix(engine, split1, tmp, chunk, label, settings, head):
                     all_ok = False
+            if not test_mtp_window(engine, split1, tmp, chunk, draft):
+                all_ok = False
         sys.exit(0 if all_ok else 1)
 
 
