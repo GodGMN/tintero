@@ -11,6 +11,7 @@
 #include "ik2_lora.hpp"
 #include "ik2_sampler.hpp"
 #include "ik2_head_proxy.cuh"
+#include "../spec_metrics.hpp"
 #ifndef STRATA_USE_HIP
 #include "../qwen4/elastic_vmm.hpp"
 #endif
@@ -1443,6 +1444,10 @@ struct SuffixStats {
     int offered = 0;
     int accepted = 0;
 };
+struct SpecStepMetrics {
+    tintero::SpecWindow window;
+    bool lookup = false;
+};
 using RowSampler = std::function<int(const float*, int)>;
 
 unsigned long long* device_counts(int layer);
@@ -1503,7 +1508,7 @@ void block_rollback(int n);
 ik2::draft::Draws draft_draws(double temperature, int count, std::mt19937_64& rng);
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
                const std::vector<int>& stops, std::vector<int>& next, PenaltyHistory& penalties, SpecCtl* ctl = nullptr,
-               const std::vector<int>* hist = nullptr, int room = 0);
+               const std::vector<int>* hist = nullptr, int room = 0, SpecStepMetrics* metrics = nullptr);
 void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode out_mode, const std::string& dump,
              std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp, bool generation = false);
 int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigScratch& bs);
@@ -1514,7 +1519,8 @@ void rollback(Model& M, int n);
 void replace_expert_pools(Model& M, bool managed);
 void place_decode(Model& M, int depth);
 int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remaining, const std::vector<int>& stops,
-                  std::vector<int>& next, double& t_exp, SuffixStats& stats, const RowSampler& sample = {});
+                  std::vector<int>& next, double& t_exp, SuffixStats& stats, const RowSampler& sample = {},
+                  tintero::SpecWindow* metrics = nullptr);
 void embed_row(Model& M, int t, float* raw, float* out);
 
 }  // namespace ik2::engine

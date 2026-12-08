@@ -25,6 +25,10 @@ jobs:
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
       - name: Configure without a GPU SDK
         run: cmake -S . -B build-check -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF
+      - name: Speculative metrics record fixture
+        run: |
+          c++ -std=c++20 -Isrc tests/spec_metrics_test.cpp -o build-check/spec_metrics_test
+          build-check/spec_metrics_test
       - name: Qwen4 block projection direction fixture
         run: |
           c++ -std=c++20 tests/qwen4_block_projection_test.cpp -o build-check/qwen4_block_projection_test
@@ -39,7 +43,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/venv/bin/python" -m unittest \
             tools.test_ablate_fit tools.test_hip_compat tools.test_ik2_ablate_packaging \
-            tools.test_maya_names tools.test_strata_tokenizer tools.test_tintero_settings \
+            tools.test_maya_names tools.test_spec_metrics tools.test_strata_tokenizer tools.test_tintero_settings \
             tools.test_tokenizer_inkling
       - name: Docker startup and Compose profiles
         run: |

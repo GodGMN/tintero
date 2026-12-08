@@ -3,6 +3,7 @@
 #include "model.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
+#include "../spec_metrics.hpp"
 
 #include <algorithm>
 #include <array>
@@ -454,6 +455,15 @@ struct Session {
         int spec_rounds = 0;
         int acc_hist[8] = {};
         double spec_draft_ms = 0.0, spec_verify_ms = 0.0, spec_keep_ms = 0.0;
+        const char* metrics_env = std::getenv("TINTERO_SPEC_METRICS");
+        const bool spec_metrics_on = metrics_env && std::atoi(metrics_env) != 0;
+        tintero::SpecMetrics metrics;
+        tintero::PendingSpecEmission pending_metrics;
+        auto record_window = [&](const tintero::SpecWindow& window, bool finished) {
+            metrics.record(window);
+            metrics.emit_prefix(window, window.accepted);
+            if (!finished) pending_metrics.set(metrics, window, window.accepted);
+        };
         auto pick = [&](const float* row) {
             if (!std::all_of(row, row + vocab, [](float x) { return std::isfinite(x); }))
                 throw std::runtime_error("invalid Qwen4 output logits");
@@ -516,6 +526,7 @@ struct Session {
             }
         }
         while (id >= 0 && !stop) {
+            if (spec_metrics_on) pending_metrics.emit();
             if (!emit(id) || static_cast<int>(out.size()) >= limit) break;
             if (!drafting) {
                 if (rid.empty()) logits = step_model(id, true, compact);
@@ -535,7 +546,11 @@ struct Session {
                 const int n_draft = std::min({default_n, ctx_room, lim_room});
                 if (n_draft <= 0) {
                     const int one[1] = {id};
+                    const auto t_v0 = spec_metrics_on ? Clock::now() : Clock::time_point{};
                     const Vec rows = gpu_model->verify(one, 1, compact);
+                    if (spec_metrics_on)
+                        record_window({0, 0, false, 0.0,
+                                       std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count()}, false);
                     gpu_model->keep(1);
                     id = pick_row(rows, 0);
                     continue;
@@ -636,9 +651,13 @@ struct Session {
                 const auto t_k1 = Clock::now();
                 ++spec_rounds;
                 if (acc_this < 8) ++acc_hist[acc_this];
-                spec_draft_ms += std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
-                spec_verify_ms += std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+                const double draft_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+                const double verify_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+                spec_draft_ms += draft_ms;
+                spec_verify_ms += verify_ms;
                 spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
+                if (spec_metrics_on)
+                    record_window({got, acc_this, !finished && acc_this < got, draft_ms, verify_ms}, finished);
                 if (finished) break;
                 id = next_id;
                 continue;
@@ -682,9 +701,13 @@ struct Session {
             const auto t_k1 = Clock::now();
             ++spec_rounds;
             if (acc < 8) ++acc_hist[acc];
-            spec_draft_ms += std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
-            spec_verify_ms += std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+            const double draft_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+            const double verify_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+            spec_draft_ms += draft_ms;
+            spec_verify_ms += verify_ms;
             spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
+            if (spec_metrics_on)
+                record_window({usable_drafts, acc, !stopped && acc < usable_drafts, draft_ms, verify_ms}, stopped);
             if (stopped) break;
             id = next;
         }
@@ -704,6 +727,9 @@ struct Session {
         }
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
         const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - prefilled).count();
+        if (spec_metrics_on)
+            tintero::write_spec_metrics(stderr, "qwen4", stream ? "serve" : "cli", out.size(),
+                                       {{dflash_drafting ? "dflash2" : "mtp", &metrics}});
         if (stream) {
             write_line("DONE", rid, "%zu %zu %.3f %.3f %s %d %d %zu", out.size(), req.prompt.size(),
                        prompt_ms, decode_ms, reason, accepted, drafted, reused);
