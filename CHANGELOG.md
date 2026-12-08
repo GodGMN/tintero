@@ -5,6 +5,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- Ship the native Qwen4 presets and launch instructions in the Linux and Windows CUDA packages. Models, draft weights and the optional vision projector are separate downloads. Vision also requires a separately built helper.
+
 - Faster 12 GB CUDA decoding and prompts (`IK2_GPU_SERVED`). The VRAM hot set follows recent use instead of lifetime counts. Missed experts copy while the experts already in VRAM compute. Prompts read hot experts in place and stage only missing ones, which frees the 1 GiB prompt cache. The 12 GB preset uses 2,048-token chunks. On an RTX 4070 with 8.9 GiB of VRAM free, decode went from 16–18 to 28–30 tok/s and 16K prompts from 311 to 874 tok/s, with identical output tokens.
 - `--vram-gb` sizes its headroom from the simulated card.
 
