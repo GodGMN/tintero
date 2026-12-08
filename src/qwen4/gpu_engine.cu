@@ -11233,7 +11233,7 @@ struct GpuModel::Impl {
                 run_mixer_read(L.attn_mixer, 1);
                 if (L.is_recurrent) run_recurrent(L, 1, positions[r]);
                 else run_attention(L, 1, positions[r], false);
-                run_combine(1);
+                run_combine(L.id, 1);
                 run_mixer_read(L.ffn_mixer, 1);
                 copy(residual, d_residual.ptr, stride);
                 copy(batch_hidden.as<uint8_t>() + r * hidden_stride, d_hidden.ptr, hidden_stride);
@@ -11243,7 +11243,7 @@ struct GpuModel::Impl {
             copy(d_hidden.ptr, batch_hidden.ptr, count * hidden_stride);
             copy(d_scatter.ptr, batch_scatter.ptr, count * scatter_stride);
             run_moe(L, count, false, true);
-            run_combine(count);
+            run_combine(L.id, count);
             flush_combine(count);
             copy(batch_residual.ptr, d_residual.ptr, count * stride);
         }
