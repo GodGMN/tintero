@@ -37,3 +37,31 @@ expert store. It reuses the allocated VRAM slots and applies to CLI generation a
 by the server. The engine reports preload wall time separately from the first scalar decode step and the
 following steps it samples. The preload wall time includes waiting for the prefill streams and any host
 or disk fetches. Warmup starts only when a request enters decode after processing new prefill tokens.
+
+### RTX 4070 results
+
+The experiment used Inkling-2-Mini IQ4_NL on a 12 GB RTX 4070 with CUDA 13.5.37 (`sm_89`). The engine used
+5 GiB of expert cache in VRAM, 6 GiB in RAM, and direct I/O for disk misses. The preload limit was 64 MiB.
+
+Each variant ran in three fresh processes with the order rotated across rounds. A single representative text
+used 244 prefill tokens and generated 34 tokens. Timing used the arrival of flushed CLI tokens. The first
+decode measurement includes the preload, and the sustained measurement averages decode steps 2 through 32.
+
+| Variant | First decode, ms (median, range) | Following 31 steps, ms/step (median, range) |
+| --- | ---: | ---: |
+| Default | 64.1 (63.5–64.7) | 106.7 (106.0–107.7) |
+| Trace only | 63.2 (62.4–64.2) | 107.2 (106.5–109.6) |
+| Trace and preload | 68.5 (68.1–68.6) | 106.4 (106.4–107.1) |
+
+The preload made 13 H2D copies, moving 66,189,312 bytes and evicting the same number of VRAM slot bytes.
+It took a median of 10.1 ms. With preload timed separately, the first decode step took 58.3 ms with preload
+and 63.2 ms with trace only. Across 32 decode steps, the preload raised VRAM hits from
+10,285 to 10,306 and reduced both H2D traffic and evicted slot bytes by 34.2 MiB, including the preload itself.
+The handoff still added 4.4 ms to first decode compared with the default. Sustained latency ranges overlapped.
+
+All nine timed runs generated the same token IDs. Separate logit checks on synthetic input and the
+representative text found a maximum absolute difference of zero over 33 steps. On the synthetic input, the
+simulator matched the engine's 14 preload copies, 62,705,664 copied bytes, and 62,705,664 evicted slot bytes.
+It also matched the preload plan in each representative run. The five host simulator tests passed.
+
+The latency result applies to this model, text, and cache budget.
