@@ -10864,10 +10864,8 @@ struct GpuModel::Impl {
                 ple_file.close();
             }
         }
-        if (budget || ple_file.is_open()) {
-            const char* path = ple_file.is_direct() ? "direct file reads" : ple_file.is_open() ? "file reads" : "the file mapping";
-            std::fprintf(stderr, "tintero: Qwen4 PLE using %s on the host\n", path);
-        }
+        const char* path = ple_file.is_direct() ? "direct file reads" : ple_file.is_open() ? "buffered file reads" : "the file mapping";
+        std::fprintf(stderr, "tintero: Qwen4 PLE using %s on the host\n", path);
     }
 
     bool try_map_ple() {
