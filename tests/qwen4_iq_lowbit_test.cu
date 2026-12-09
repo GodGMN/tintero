@@ -186,6 +186,29 @@ __global__ void decode_kernel(const uint8_t* blocks, float* out, int nb) {
     if (i < nb * 256) out[i] = value<Q>(blocks + size_t(i / 256) * block_bytes(Q), i % 256);
 }
 
+template <uint32_t Q>
+__global__ void decode8_kernel(const uint8_t* blocks, float* out, int nb) {
+    const int b = blockIdx.x;
+    const int g8 = threadIdx.x;
+    if (b < nb && g8 < 32) {
+        float db, w[8];
+        decode8<Q>(blocks + size_t(b) * block_bytes(Q), g8, db, w);
+        float* dst = out + size_t(b) * 256 + g8 * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) dst[j] = db * w[j];
+    }
+}
+
+template <uint32_t Q>
+__global__ void unpack16_kernel(const uint8_t* blocks, __half* out, int nb) {
+    const int b = blockIdx.x;
+    const int g16 = threadIdx.x;
+    if (b < nb && g16 < 16) {
+        const int k = b * 256 + g16 * 16;
+        unpack16<Q>(blocks, k, out + k);
+    }
+}
+
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
         cudaError_t e_ = (x);                                                                      \
@@ -211,31 +234,52 @@ bool check(const char* name, Ref ref_row, std::mt19937& rng) {
             blk[1] = uint8_t(d >> 8);
         }
     }
-    std::vector<float> want(size_t(nb) * 256), host(want.size()), dev(want.size());
+    std::vector<float> want(size_t(nb) * 256), host(want.size()), dev(want.size()), dev8(want.size());
+    std::vector<uint16_t> dev16(want.size());
     ref_row(blocks.data(), want.data(), nb * 256);
     for (int i = 0; i < nb * 256; ++i) host[i] = value<Q>(blocks.data() + size_t(i / 256) * bb, i % 256);
     uint8_t* d_blocks;
     float* d_out;
+    float* d_out8;
+    __half* d_out16;
     CHECK(cudaMalloc(&d_blocks, blocks.size()));
     CHECK(cudaMalloc(&d_out, dev.size() * sizeof(float)));
+    CHECK(cudaMalloc(&d_out8, dev8.size() * sizeof(float)));
+    CHECK(cudaMalloc(&d_out16, dev16.size() * sizeof(__half)));
     CHECK(cudaMemcpy(d_blocks, blocks.data(), blocks.size(), cudaMemcpyHostToDevice));
     decode_kernel<Q><<<nb, 256>>>(d_blocks, d_out, nb);
+    decode8_kernel<Q><<<nb, 32>>>(d_blocks, d_out8, nb);
+    unpack16_kernel<Q><<<nb, 16>>>(d_blocks, d_out16, nb);
     CHECK(cudaGetLastError());
     CHECK(cudaMemcpy(dev.data(), d_out, dev.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(dev8.data(), d_out8, dev8.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(dev16.data(), d_out16, dev16.size() * sizeof(__half), cudaMemcpyDeviceToHost));
     CHECK(cudaFree(d_blocks));
     CHECK(cudaFree(d_out));
-    int bad_host = 0, bad_dev = 0, first = -1;
+    CHECK(cudaFree(d_out8));
+    CHECK(cudaFree(d_out16));
+    int bad_host = 0, bad_dev = 0, bad_dev8 = 0, bad_dev16 = 0, first = -1;
     for (size_t i = 0; i < want.size(); ++i) {
         const bool h = std::memcmp(&host[i], &want[i], sizeof(float)) != 0;
         const bool g = std::memcmp(&dev[i], &want[i], sizeof(float)) != 0;
+        const bool g8 = std::memcmp(&dev8[i], &want[i], sizeof(float)) != 0;
+        const __half want_h = __float2half_rn(want[i]);
+        uint16_t want_h_bits;
+        std::memcpy(&want_h_bits, &want_h, sizeof(uint16_t));
+        const bool g16 = dev16[i] != want_h_bits;
         bad_host += h;
         bad_dev += g;
-        if ((h || g) && first < 0) first = int(i);
+        bad_dev8 += g8;
+        bad_dev16 += g16;
+        if ((h || g || g8 || g16) && first < 0) first = int(i);
     }
-    const bool ok = !bad_host && !bad_dev;
-    std::printf("[%s] %-7s %d weights: host %d, GPU %d differ from ggml\n", ok ? "PASS" : "FAIL", name, nb * 256,
-                bad_host, bad_dev);
-    if (!ok) std::printf("  first at %d: ggml %.9g host %.9g GPU %.9g\n", first, want[first], host[first], dev[first]);
+    const bool ok = !bad_host && !bad_dev && !bad_dev8 && !bad_dev16;
+    std::printf("[%s] %-7s %d weights: host %d, GPU %d, decode8 %d, unpack16 %d differ from ggml\n",
+                ok ? "PASS" : "FAIL", name, nb * 256, bad_host, bad_dev, bad_dev8, bad_dev16);
+    if (!ok) {
+        std::printf("  first at %d: ggml %.9g host %.9g GPU %.9g decode8 %.9g\n",
+                    first, want[first], host[first], dev[first], dev8[first]);
+    }
     return ok;
 }
 

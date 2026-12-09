@@ -1250,17 +1250,27 @@ def main():
         extra_model, _, _ = build_mini_qwen4(extra_dir, extra_quants=True)
         lowbit_dir = tmp / "lowbit_quants"
         lowbit_dir.mkdir()
-        lowbit_model, _, _ = build_mini_qwen4(lowbit_dir, low_bit=True)
-        for qname, qmodel, qprompt, qgen in (
-                ("extra quants dense", extra_model, [1, 5, 17, 42, 99, 3], 12),
-                ("extra quants sparse", extra_model, [(i * 7 + 3) % 120 for i in range(40)], 16),
-                ("low-bit IQ dense", lowbit_model, [1, 5, 17, 42, 99, 3], 12),
-                ("low-bit IQ sparse", lowbit_model, [(i * 7 + 3) % 120 for i in range(40)], 16)):
+        lowbit_model, _, lowbit_draft = build_mini_qwen4(lowbit_dir, low_bit=True)
+        for qname, qmodel, qprompt, qgen, qdraft in (
+                ("extra quants dense", extra_model, [1, 5, 17, 42, 99, 3], 12, None),
+                ("extra quants sparse", extra_model, [(i * 7 + 3) % 120 for i in range(40)], 16, None),
+                ("low-bit IQ dense", lowbit_model, [1, 5, 17, 42, 99, 3], 12, lowbit_draft),
+                ("low-bit IQ sparse", lowbit_model, [(i * 7 + 3) % 120 for i in range(40)], 16, lowbit_draft),
+                ("low-bit IQ long prompt", lowbit_model, [(i * 11 + 5) % 120 for i in range(132)], 8, None)):
             cpu_ids, cpu_logits, _, _ = run_engine(engine, qmodel, qprompt, qgen, "cpu", extra_dir / "cpu.bin")
-            for qlabel, qset, qtol in (("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
-                                       ("tensor cores", {}, None),
-                                       ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
-                ids, logits, _, err = run_engine(engine, qmodel, qprompt, qgen, "gpu", extra_dir / "gpu.bin", qset)
+            qconfigs = [
+                ("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3, None),
+                ("tensor cores", {}, None, None),
+                ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None, None),
+            ]
+            if qdraft is not None:
+                qconfigs.extend([
+                    ("MTP FP32", {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"}, 2e-3, qdraft),
+                    ("MTP expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None, qdraft),
+                    ("MTP3 expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"}, None, qdraft),
+                ])
+            for qlabel, qset, qtol, qhead in qconfigs:
+                ids, logits, _, err = run_engine(engine, qmodel, qprompt, qgen, "gpu", extra_dir / "gpu.bin", qset, qhead)
                 worst = float(np.abs(cpu_logits - logits).max())
                 ok = ids == cpu_ids and (qtol is None or worst < qtol)
                 print(f"[{'PASS' if ok else 'FAIL'}] {qname} ({qlabel}): "
