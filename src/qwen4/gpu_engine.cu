@@ -3,6 +3,7 @@
 #include "dflash2.cuh"
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
+#include "iq_lowbit.cuh"
 #include "lora.hpp"
 #include "qsa_topk.cuh"
 #include "top20.cuh"
@@ -413,6 +414,23 @@ void unpack_host_row(uint32_t type, const uint8_t* row, int width, float scale, 
             }
             return;
         }
+        case QUANT_IQ2_XXS: case QUANT_IQ2_XS: case QUANT_IQ2_S: case QUANT_IQ3_S: case QUANT_IQ1_M: {
+            auto unpack = [&](auto tag) {
+                constexpr uint32_t Q = decltype(tag)::value;
+                for (int b = 0; b < width / 256; ++b) {
+                    const uint8_t* blk = row + size_t(b) * iq_lowbit::block_bytes(Q);
+                    for (int i = 0; i < 256; ++i) dst[b * 256 + i] = iq_lowbit::value<Q>(blk, i) * scale;
+                }
+            };
+            switch (type) {
+                case QUANT_IQ2_XXS: unpack(std::integral_constant<uint32_t, QUANT_IQ2_XXS>{}); break;
+                case QUANT_IQ2_XS: unpack(std::integral_constant<uint32_t, QUANT_IQ2_XS>{}); break;
+                case QUANT_IQ2_S: unpack(std::integral_constant<uint32_t, QUANT_IQ2_S>{}); break;
+                case QUANT_IQ3_S: unpack(std::integral_constant<uint32_t, QUANT_IQ3_S>{}); break;
+                default: unpack(std::integral_constant<uint32_t, QUANT_IQ1_M>{}); break;
+            }
+            return;
+        }
         default:
             throw std::runtime_error("Qwen4 GPU: unsupported host unpack type " + std::to_string(type));
     }
@@ -666,6 +684,16 @@ __device__ __forceinline__ float dot_quant_row_bytewise(const uint8_t* __restric
                 const int idx = (byte >> q_shift) & 15;
                 sum = fmaf(d * static_cast<float>(ls - 32) * static_cast<float>(kIQ4NLValues[idx]),
                            xb[(ib << 5) + lane], sum);
+            }
+        }
+    } else if constexpr (iq_lowbit::is_type(Q)) {
+        const int nb = K >> 8;
+        for (int b = start_b; b < nb; b += stride_b) {
+            const uint8_t* blk = row + size_t(b) * iq_lowbit::block_bytes(Q);
+            const float* xb = x + (b << 8);
+            #pragma unroll
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                sum = fmaf(iq_lowbit::value<Q>(blk, (ib32 << 5) + lane), xb[(ib32 << 5) + lane], sum);
             }
         }
     } else if constexpr (Q == QUANT_IQ3_XXS) {
@@ -1889,6 +1917,15 @@ __global__ void dequant_to_f32_kernel(const uint8_t* __restrict__ w, size_t row_
                 ob[(ib << 5) + lane] = d * static_cast<float>(ls - 32) * static_cast<float>(kIQ4NLValues[(byte >> q_shift) & 15]);
             }
         }
+    } else if constexpr (iq_lowbit::is_type(Q)) {
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + size_t(b) * iq_lowbit::block_bytes(Q);
+            #pragma unroll
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                dst[(b << 8) + (ib32 << 5) + lane] = iq_lowbit::value<Q>(blk, (ib32 << 5) + lane);
+            }
+        }
     } else if constexpr (Q == QUANT_IQ3_XXS) {
         const int nb = K >> 8;
         const int l = lane >> 3, j = lane & 7;
@@ -2041,6 +2078,11 @@ void dispatch_quant(uint32_t type, F&& f) {
         case QUANT_Q4_K: f(QTag<QUANT_Q4_K>{}); break;
         case QUANT_Q5_K: f(QTag<QUANT_Q5_K>{}); break;
         case QUANT_Q6_K: f(QTag<QUANT_Q6_K>{}); break;
+        case QUANT_IQ2_XXS: f(QTag<QUANT_IQ2_XXS>{}); break;
+        case QUANT_IQ2_XS: f(QTag<QUANT_IQ2_XS>{}); break;
+        case QUANT_IQ2_S: f(QTag<QUANT_IQ2_S>{}); break;
+        case QUANT_IQ3_S: f(QTag<QUANT_IQ3_S>{}); break;
+        case QUANT_IQ1_M: f(QTag<QUANT_IQ1_M>{}); break;
         case QUANT_IQ3_XXS: f(QTag<QUANT_IQ3_XXS>{}); break;
         case QUANT_IQ4_NL: f(QTag<QUANT_IQ4_NL>{}); break;
         case QUANT_IQ4_XS: f(QTag<QUANT_IQ4_XS>{}); break;
@@ -2123,6 +2165,20 @@ template <> struct MmaRows<QUANT_IQ4_XS> {
         return pack_halves(dl * kIQ4NLValues[(q[0] >> shift) & 15], dl * kIQ4NLValues[(q[1] >> shift) & 15]);
     }
 };
+
+template <Quant Q> struct MmaRowsIqLowbit {
+    static constexpr bool supported = true;
+    static __device__ __forceinline__ uint32_t pair(const uint8_t* row, int k) {
+        const uint8_t* block = row + size_t(k >> 8) * iq_lowbit::block_bytes(Q);
+        const int loc = k & 255;
+        return pack_halves(iq_lowbit::value<Q>(block, loc), iq_lowbit::value<Q>(block, loc + 1));
+    }
+};
+template <> struct MmaRows<QUANT_IQ2_XXS> : MmaRowsIqLowbit<QUANT_IQ2_XXS> {};
+template <> struct MmaRows<QUANT_IQ2_XS> : MmaRowsIqLowbit<QUANT_IQ2_XS> {};
+template <> struct MmaRows<QUANT_IQ2_S> : MmaRowsIqLowbit<QUANT_IQ2_S> {};
+template <> struct MmaRows<QUANT_IQ3_S> : MmaRowsIqLowbit<QUANT_IQ3_S> {};
+template <> struct MmaRows<QUANT_IQ1_M> : MmaRowsIqLowbit<QUANT_IQ1_M> {};
 
 template <> struct MmaRows<QUANT_IQ3_XXS> {
     static constexpr bool supported = true;
@@ -2330,6 +2386,15 @@ __global__ void dequant_to_f16_kernel(const uint8_t* __restrict__ w, size_t row_
                 const int ls = ((blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (int((sh >> (2 * ib)) & 3u) << 4);
                 const uint8_t byte = blk[8 + 16 * ib + q_off];
                 ob[(ib << 5) + lane] = __float2half_rn(d * static_cast<float>(ls - 32) * static_cast<float>(kIQ4NLValues[(byte >> q_shift) & 15]));
+            }
+        }
+    } else if constexpr (iq_lowbit::is_type(Q)) {
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + size_t(b) * iq_lowbit::block_bytes(Q);
+            #pragma unroll
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                dst[(b << 8) + (ib32 << 5) + lane] = __float2half_rn(iq_lowbit::value<Q>(blk, (ib32 << 5) + lane));
             }
         }
     } else if constexpr (Q == QUANT_IQ3_XXS) {
@@ -2552,6 +2617,16 @@ __global__ void embed_broadcast_kernel(const uint8_t* __restrict__ table, size_t
                 const uint8_t byte = blk[8 + 16 * ib + q_off];
                 const float v = d * static_cast<float>(ls - 32) * static_cast<float>(kIQ4NLValues[(byte >> q_shift) & 15]);
                 const int i = (b << 8) + (ib << 5) + lane;
+                for (int st = 0; st < streams; ++st) dst_base[st * width + i] = v;
+            }
+        }
+    } else if constexpr (iq_lowbit::is_type(Q)) {
+        const int nb = width >> 8;
+        for (int b = warp; b < nb; b += nwarps) {
+            const uint8_t* blk = src + size_t(b) * iq_lowbit::block_bytes(Q);
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const float v = iq_lowbit::value<Q>(blk, (ib32 << 5) + lane);
+                const int i = (b << 8) + (ib32 << 5) + lane;
                 for (int st = 0; st < streams; ++st) dst_base[st * width + i] = v;
             }
         }

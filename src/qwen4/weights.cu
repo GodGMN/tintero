@@ -1,4 +1,5 @@
 #include "weights.hpp"
+#include "iq_lowbit.cuh"
 #include "lora.hpp"
 #include "../ik2/gguf_reader.hpp"
 #include "../ik2/ik2_host_store.hpp"
@@ -94,6 +95,8 @@ __host__ __device__ float unpack(const uint8_t* row, int i) {
         const int ls = ((block[4 + ib / 2] >> (4 * (ib % 2))) & 15) | (int((sh >> (2 * ib)) & 3u) << 4);
         const uint8_t q = block[8 + 16 * ib + (j & 15)];
         return d * static_cast<float>(ls - 32) * static_cast<float>(kvalues_iq4nl[j < 16 ? (q & 15) : (q >> 4)]);
+    } else if constexpr (iq_lowbit::is_type(type)) {
+        return iq_lowbit::value<type>(row + size_t(i / 256) * iq_lowbit::block_bytes(type), i % 256);
     } else if constexpr (type == QUANT_IQ3_XXS) {
         const auto* block = row + size_t(i / 256) * 98;
         const int loc = i % 256;
@@ -196,6 +199,11 @@ template <typename F> void dispatch(uint32_t type, F&& f) {
         case QUANT_Q4_K: return f(Format<QUANT_Q4_K>{});
         case QUANT_Q5_K: return f(Format<QUANT_Q5_K>{});
         case QUANT_Q6_K: return f(Format<QUANT_Q6_K>{});
+        case QUANT_IQ2_XXS: return f(Format<QUANT_IQ2_XXS>{});
+        case QUANT_IQ2_XS: return f(Format<QUANT_IQ2_XS>{});
+        case QUANT_IQ2_S: return f(Format<QUANT_IQ2_S>{});
+        case QUANT_IQ3_S: return f(Format<QUANT_IQ3_S>{});
+        case QUANT_IQ1_M: return f(Format<QUANT_IQ1_M>{});
         case QUANT_IQ3_XXS: return f(Format<QUANT_IQ3_XXS>{});
         case QUANT_IQ4_NL: return f(Format<QUANT_IQ4_NL>{});
         case QUANT_IQ4_XS: return f(Format<QUANT_IQ4_XS>{});
