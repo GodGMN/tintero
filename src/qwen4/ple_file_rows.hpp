@@ -1,0 +1,189 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <future>
+#include <functional>
+#include <system_error>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace qwen4 {
+
+// One immutable GGUF tensor per cache. The caller serializes access between
+// demand reads and the optional next-chunk prefetch.
+class PleRowCache {
+public:
+    void init(size_t row_bytes, size_t byte_budget = 9u << 20) {
+        width_ = row_bytes;
+        const size_t sets = row_bytes ? std::min<size_t>(131072, byte_budget / row_bytes) / ways : 0;
+        keys_.assign(sets * ways, -1);
+        bytes_.resize(keys_.size() * width_);
+        victims_.assign(sets, 0);
+    }
+
+    bool enabled() const { return !keys_.empty(); }
+
+    const uint8_t* find(int64_t row) const {
+        if (!enabled()) return nullptr;
+        const size_t start = (size_t(row) % victims_.size()) * ways;
+        for (size_t i = start; i < start + ways; ++i) {
+            if (keys_[i] == row) return bytes_.data() + i * width_;
+        }
+        return nullptr;
+    }
+
+    void insert(int64_t row, const uint8_t* data) {
+        const size_t set = size_t(row) % victims_.size();
+        const size_t slot = set * ways + victims_[set];
+        victims_[set] = (victims_[set] + 1) % ways;
+        std::memcpy(bytes_.data() + slot * width_, data, width_);
+        keys_[slot] = row;
+    }
+
+private:
+    static constexpr size_t ways = 8;
+    size_t width_ = 0;
+    std::vector<int64_t> keys_;
+    std::vector<uint8_t> bytes_, victims_;
+};
+
+struct PleReadStats {
+    uint64_t rows = 0, hits = 0, reads = 0;
+};
+
+// Read each group of adjacent missing rows once. Each worker writes only its
+// assigned output slots. Cache entries become visible after all reads succeed.
+template<class ParallelFor, class Read, class Consume>
+void read_ple_rows(const int64_t* ids, size_t count, size_t width, PleRowCache& cache,
+                   ParallelFor parallel_for, Read read, Consume consume, PleReadStats* stats = nullptr) {
+    struct Item { int64_t row; size_t slot; };
+    std::vector<Item> misses;
+    misses.reserve(count);
+    for (size_t slot = 0; slot < count; ++slot) {
+        if (const auto* bytes = cache.find(ids[slot])) consume(slot, bytes);
+        else misses.push_back({ids[slot], slot});
+    }
+    if (stats) {
+        stats->rows += count;
+        stats->hits += count - misses.size();
+    }
+    if (misses.empty()) return;
+    std::sort(misses.begin(), misses.end(), [](const Item& a, const Item& b) { return a.row < b.row; });
+
+    // A row wider than the target span still forms one read.
+    const size_t rows_per_read = std::max<size_t>(1, 16384 / width);
+    std::vector<size_t> runs{0};
+    for (size_t i = 1; i < misses.size(); ++i) {
+        if (uint64_t(misses[i].row - misses[runs.back()].row) >= rows_per_read) runs.push_back(i);
+    }
+    runs.push_back(misses.size());
+    if (stats) stats->reads += runs.size() - 1;
+    std::vector<uint8_t> packed(cache.enabled() ? misses.size() * width : 0);
+    parallel_for(static_cast<int>(runs.size() - 1), [&](int r) {
+        const size_t first = runs[r], end = runs[r + 1];
+        const int64_t row = misses[first].row;
+        const size_t size = size_t(misses[end - 1].row - row + 1) * width;
+        thread_local std::vector<uint8_t> raw;
+        if (raw.size() < size) raw.resize(size);
+        read(row, size, raw.data());
+        for (size_t i = first; i < end; ++i) {
+            const auto* src = raw.data() + size_t(misses[i].row - row) * width;
+            consume(misses[i].slot, src);
+            if (!packed.empty() && (i == first || misses[i].row != misses[i - 1].row))
+                std::memcpy(packed.data() + i * width, src, width);
+        }
+    });
+    if (!packed.empty()) {
+        for (size_t i = 0; i < misses.size(); ++i) {
+            if (i == 0 || misses[i].row != misses[i - 1].row)
+                cache.insert(misses[i].row, packed.data() + i * width);
+        }
+    }
+}
+
+// The GPU uses its rolling history for the start of a chunk. The host only
+// requests rows with a complete local history and can pass nullptr there.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline void ple_chunk_hash(const int* tokens, int i, const int64_t* previous,
+                           const int64_t* mults, const int64_t* offsets, const int64_t* vocabs,
+                           int dilation, int heads_per_ngram, int64_t eos, int64_t* out) {
+    uint64_t mixed = uint64_t(tokens[i]) * uint64_t(mults[0]);
+    bool cut = false;
+    for (int back = 1; back < dilation; ++back) {
+        const int64_t prev = i >= back ? int64_t(tokens[i - back]) : previous[back - 1 - i];
+        cut = cut || prev == eos;
+        mixed ^= uint64_t(cut ? eos : prev) * uint64_t(mults[back]);
+        for (int g = 0; g < heads_per_ngram; ++g) {
+            const int h = (back - 1) * heads_per_ngram + g;
+            out[h] = offsets[h] + int64_t(mixed % uint64_t(vocabs[h]));
+        }
+    }
+}
+
+// Use only n-grams whose history is present in this prompt window. Demand
+// still uses the GPU's authoritative indices, including its restored history.
+struct PlePrefetchHash {
+    std::vector<int64_t> mults, offsets, vocabs;
+    int heads_per_ngram = 0;
+    int64_t eos = 0;
+
+    bool valid(int64_t table_rows) const {
+        if (heads_per_ngram <= 0 || mults.size() < 2 || vocabs.size() != offsets.size() ||
+            offsets.size() != (mults.size() - 1) * size_t(heads_per_ngram)) return false;
+        for (size_t h = 0; h < offsets.size(); ++h) {
+            if (vocabs[h] <= 0 || offsets[h] < 0 || offsets[h] > table_rows - vocabs[h]) return false;
+        }
+        return true;
+    }
+
+    std::vector<int64_t> rows(const int* tokens, int begin, int end) const {
+        const int first = std::max(begin, static_cast<int>(mults.size()) - 1);
+        std::vector<int64_t> result;
+        if (first >= end) return result;
+        result.resize(size_t(end - first) * offsets.size());
+        for (int i = first; i < end; ++i) {
+            ple_chunk_hash(tokens, i, nullptr, mults.data(), offsets.data(), vocabs.data(),
+                           static_cast<int>(mults.size()), heads_per_ngram, eos,
+                           result.data() + size_t(i - first) * offsets.size());
+        }
+        return result;
+    }
+};
+
+// Destruction also joins an in-flight read when a prefill unwinds early.
+struct PleReadAhead {
+    using Work = std::function<void(int, int)>;
+    Work read;
+    int next = 0, end = 0, chunk = 0;
+    std::future<void> pending;
+
+    void start_next() {
+        if (!read || next >= end) return;
+        const int begin = next;
+        next += std::min(chunk, end - next);
+        try {
+            pending = std::async(std::launch::async, read, begin, next);
+        } catch (const std::system_error&) {
+            read = {};
+        }
+    }
+
+    void wait() {
+        if (!pending.valid()) return;
+        try {
+            pending.get();
+        } catch (const std::exception&) {
+            // Advisory reads can fail. The synchronous reader retries required
+            // rows and propagates its own error if they are still unreadable.
+            read = {};
+        }
+    }
+};
+
+} // namespace qwen4
