@@ -4,6 +4,7 @@
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
 #include "lora.hpp"
+#include "ple_file_rows.hpp"
 #include "qsa_topk.cuh"
 #include "top20.cuh"
 
@@ -3380,19 +3381,8 @@ __global__ void ple_hash_chunk_parallel_kernel(const int* __restrict__ tokens, i
                                                int dilation, int heads_per_ngram, int n_heads, int64_t eos) {
     const int m = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= M) return;
-    const int tok = tokens[m];
-    uint64_t mixed = static_cast<uint64_t>(tok) * static_cast<uint64_t>(mults[0]);
-    bool cut = false;
-    int64_t* idx_m = out_indices + size_t(m) * n_heads;
-    for (int back = 1; back < dilation; ++back) {
-        int64_t prev = (m >= back) ? static_cast<int64_t>(tokens[m - back]) : ple_prev[back - 1 - m];
-        cut = cut || (prev == eos);
-        mixed ^= static_cast<uint64_t>(cut ? eos : prev) * static_cast<uint64_t>(mults[back]);
-        for (int g = 0; g < heads_per_ngram; ++g) {
-            const int h = (back - 1) * heads_per_ngram + g;
-            idx_m[h] = offsets[h] + static_cast<int64_t>(mixed % static_cast<uint64_t>(vocabs[h]));
-        }
-    }
+    ple_chunk_hash(tokens, m, ple_prev, mults, offsets, vocabs, dilation, heads_per_ngram, eos,
+                   out_indices + size_t(m) * n_heads);
 }
 
 __global__ void ple_advance_prev_kernel(const int* __restrict__ tokens, int M,
@@ -8855,6 +8845,10 @@ struct GpuModel::Impl {
     GpuBuf d_ple_mults, d_ple_offsets, d_ple_vocabs, d_ple_prev;
     ik2::tier::DirectFile ple_file;
     ik2::tier::IoPool ple_io;
+    PleRowCache ple_rows;
+    PleReadStats demand_stats, ahead_stats;
+    PlePrefetchHash ple_prefetch;
+    bool ple_read_ahead = false;
     int64_t* h_ple_idx = nullptr;
     size_t h_ple_idx_cap = 0;
     float* h_ple_emb = nullptr;
@@ -9000,6 +8994,14 @@ struct GpuModel::Impl {
     }
 
     void report_profile() const {
+        if (demand_stats.rows || ahead_stats.rows) {
+            for (const auto* stats : {&demand_stats, &ahead_stats}) {
+                std::fprintf(stderr, "qwen4 PLE %s: %llu rows, %llu cache hits, %llu grouped file reads\n",
+                             stats == &demand_stats ? "demand" : "read-ahead",
+                             static_cast<unsigned long long>(stats->rows), static_cast<unsigned long long>(stats->hits),
+                             static_cast<unsigned long long>(stats->reads));
+            }
+        }
         if (cache.total_rows && cache.hits + cache.misses) {
             std::fprintf(stderr, "qwen4 expert cache: %ld hits, %ld misses (%.1f%% hit), %ld decode hits, %ld decode misses (%.1f%% decode hit, %ld bypass)\n",
                          cache.hits, cache.misses,
@@ -9276,6 +9278,10 @@ struct GpuModel::Impl {
             ple_dilation = static_cast<int>(mults.size());
             ple_hist_cap = (ple_kernel - 1) * ple_dilation + 1;
 
+            if (env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) {
+                ple_prefetch = {mults, offsets, vocabs, ple_heads_per_ngram, ple_eos};
+                ple_read_ahead = ple_prefetch.valid(ple_table.rows);
+            }
             d_ple_mults.alloc(mults.size() * sizeof(int64_t));
             d_ple_offsets.alloc(offsets.size() * sizeof(int64_t));
             d_ple_vocabs.alloc(vocabs.size() * sizeof(int64_t));
@@ -9571,6 +9577,9 @@ struct GpuModel::Impl {
         }
         if (has_any_ple) {
             init_ple_gather();
+            if (ple_file.is_open() && (env_flag("TINTERO_QWEN4_PLE_ROW_CACHE") || ple_read_ahead)) {
+                ple_rows.init(ple_table.row_bytes);
+            }
             ple_on_host = !(ple_table.on_gpu && d_ple_table);
         }
         can_use_graph = all_gpu && experts_gpu && !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH");
@@ -10905,14 +10914,24 @@ struct GpuModel::Impl {
         return false;
     }
 
-    void run_ple(GpuLayer& L, int M) {
-        gather_ple(M);
+    template<class Consume>
+    void read_ple_file(const int64_t* ids, size_t count, PleReadStats& stats, Consume consume) {
+        read_ple_rows(ids, count, ple_table.row_bytes, ple_rows,
+            [&](int n, auto&& fn) { ple_io.parallel_for(n, fn); },
+            [&](int64_t row, size_t size, uint8_t* dst) {
+                ple_file.pread_exact(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size, dst);
+            }, consume, profile ? &stats : nullptr);
+    }
+
+    void run_ple(GpuLayer& L, int M, PleReadAhead* ahead = nullptr) {
+        gather_ple(M, ahead);
+        if (ahead) ahead->start_next();
         apply_ple(L, M);
     }
 
     // The per-layer token embeddings of M tokens, into d_ple_emb. They depend only on the token
     // IDs, so with the table on the host a decode graph gathers them before it launches.
-    void gather_ple(int M) {
+    void gather_ple(int M, PleReadAhead* ahead = nullptr) {
         if (M > kSmallBatch) {
             ple_hash_chunk_parallel_kernel<<<(M + 255) / 256, 256, 0, stream>>>(
                 d_tokens.as<int>(), M, d_ple_prev.as<int64_t>(),
@@ -10952,56 +10971,21 @@ struct GpuModel::Impl {
                                        cudaMemcpyDeviceToHost, stream), "copy ple indices");
             check_cuda(cudaStreamSynchronize(stream), "sync ple indices");
 
-            struct PleItem {
-                int64_t row;
-                int slot;
+            const auto unpack = [&](size_t slot, const uint8_t* src) {
+                unpack_host_row(ple_table.type, src, ple_head_dim, ple_table_scale,
+                                h_ple_emb + slot * ple_head_dim);
             };
-            std::vector<PleItem> items(n_rows);
-            for (size_t i = 0; i < n_rows; ++i) {
-                items[i] = {h_ple_idx[i], static_cast<int>(i)};
-            }
-            std::sort(items.begin(), items.end(), [](const PleItem& a, const PleItem& b) {
-                return a.row < b.row;
-            });
-
-            const size_t rb = ple_table.row_bytes;
             if (ple_file.is_open()) {
-                // Group nearby rows into coalesced <=16 KiB DirectFile reads so duplicates and
-                // same-sector neighbors issue one I/O and never pollute the OS page cache.
-                struct Run {
-                    size_t begin, end;
-                };
-                std::vector<Run> runs;
-                runs.reserve(n_rows);
-                constexpr size_t kMaxSpan = 16384;
-                for (size_t i = 0; i < n_rows;) {
-                    const int64_t r0 = items[i].row;
-                    size_t j = i + 1;
-                    while (j < n_rows && size_t(items[j].row - r0 + 1) * rb <= kMaxSpan) ++j;
-                    runs.push_back({i, j});
-                    i = j;
-                }
-                const uint64_t base_off = ple_table.file_offset;
-                ple_io.parallel_for(static_cast<int>(runs.size()), [&](int ri) {
-                    const Run& run = runs[ri];
-                    const int64_t r0 = items[run.begin].row;
-                    const int64_t r1 = items[run.end - 1].row;
-                    const size_t span = size_t(r1 - r0 + 1) * rb;
-                    thread_local std::vector<uint8_t> raw;
-                    if (raw.size() < span) raw.resize(span);
-                    ple_file.pread_exact(base_off + uint64_t(r0) * rb, span, raw.data());
-                    for (size_t k = run.begin; k < run.end; ++k) {
-                        const uint8_t* src = raw.data() + size_t(items[k].row - r0) * rb;
-                        unpack_host_row(ple_table.type, src, ple_head_dim, ple_table_scale,
-                                        h_ple_emb + size_t(items[k].slot) * ple_head_dim);
-                    }
-                });
+                if (ahead) ahead->wait();
+                read_ple_file(h_ple_idx, n_rows, demand_stats, unpack);
             } else {
-                for (size_t i = 0; i < n_rows; ++i) {
-                    const uint8_t* src = ple_table.host + size_t(items[i].row) * rb;
-                    unpack_host_row(ple_table.type, src, ple_head_dim, ple_table_scale,
-                                    h_ple_emb + size_t(items[i].slot) * ple_head_dim);
-                }
+                // Touch mmap-backed pages in file order as in the file path.
+                std::vector<std::pair<int64_t, size_t>> items;
+                items.reserve(n_rows);
+                for (size_t i = 0; i < n_rows; ++i) items.emplace_back(h_ple_idx[i], i);
+                std::sort(items.begin(), items.end());
+                for (const auto& item : items)
+                    unpack(item.second, ple_table.host + size_t(item.first) * ple_table.row_bytes);
             }
             check_cuda(cudaMemcpyAsync(d_ple_emb.ptr, h_ple_emb, n_floats * sizeof(float),
                                        cudaMemcpyHostToDevice, stream), "upload ple emb");
@@ -13967,7 +13951,7 @@ struct GpuModel::Impl {
         return run_chunk(&token, 1, true, compact);
     }
 
-    Vec run_chunk(const int* tokens, int M, bool need_logits, CandidateRows* compact = nullptr, bool skip_mtp = false) {
+    Vec run_chunk(const int* tokens, int M, bool need_logits, CandidateRows* compact = nullptr, bool skip_mtp = false, PleReadAhead* ahead = nullptr) {
         if (M <= 0) return {};
         if (pos + M > max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         for (int m = 0; m < M; ++m) {
@@ -14020,7 +14004,7 @@ struct GpuModel::Impl {
             GpuLayer& L = layers[i];
             if (L.has_ple) {
                 flush_combine(M);
-                run_ple(L, M);
+                run_ple(L, M, ahead);
                 tick(kPle, M);
             }
 
@@ -14661,13 +14645,25 @@ struct GpuModel::Impl {
     // instead of once per `prefill_chunk` tokens, while keeping scratch memory and arithmetic
     // shapes identical to `run_chunk`. The MTP block reads the window last, in the same subchunks.
     Vec run_window(const int* tokens, int W, bool need_logits, int checkpoint_at = -1, CandidateRows* compact = nullptr) {
+        PleReadAhead ahead;
+        PleReadAhead* reader = nullptr;
+        if (W > kSmallBatch && prefill_chunk > kSmallBatch && ple_read_ahead && ple_rows.enabled() && !verifying) {
+            ahead.end = W;
+            ahead.chunk = prefill_chunk;
+            ahead.read = [this, tokens](int begin, int end) {
+                const auto ids = ple_prefetch.rows(tokens, begin, end);
+                read_ple_file(ids.data(), ids.size(), ahead_stats, [](size_t, const uint8_t*) {});
+            };
+            ahead.start_next();
+            reader = &ahead;
+        }
         if (W <= prefill_chunk || cache.total_rows == 0 || has_dflash || verifying || prefill_window <= prefill_chunk) {
             Vec out;
             for (int off = 0; off < W; off += prefill_chunk) {
                 if (checkpoint_at > 0 && off == checkpoint_at) save_prefix(PrefixPoint::ChunkBoundary);
                 const int chunk = std::min(prefill_chunk, W - off);
                 const bool is_last = (off + chunk == W);
-                out = run_chunk(tokens + off, chunk, need_logits && is_last, is_last ? compact : nullptr);
+                out = run_chunk(tokens + off, chunk, need_logits && is_last, is_last ? compact : nullptr, false, reader);
             }
             return out;
         }
@@ -14760,7 +14756,7 @@ struct GpuModel::Impl {
                 if (L.has_ple) {
                     check_cuda(cudaMemcpyAsync(d_tokens.ptr, d_win_tokens.as<int>() + sub, size_t(cnt) * sizeof(int),
                                                cudaMemcpyDeviceToDevice, stream), "load window ple tokens");
-                    run_ple(L, cnt);
+                    run_ple(L, cnt, reader);
                     tick(kPle, W);
                 }
                 run_mixer_read(L.attn_mixer, cnt);

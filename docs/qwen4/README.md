@@ -124,6 +124,8 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | Environment variable | Effect |
 |---|---|
 | `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per causal subchunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). |
+| `TINTERO_QWEN4_PLE_ROW_CACHE` | Set to 1 to cache packed rows of file-backed per-layer embeddings in host RAM during prefill and decode. The cache holds up to 9 MiB of row data plus an index. Default 0. |
+| `TINTERO_QWEN4_PLE_READ_AHEAD` | Set to 1 to read rows for one upcoming prompt chunk while the GPU processes the prompt. Enables the row cache. Default 0. Both options apply only when the engine reads this table from a file. |
 | `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
 | `TINTERO_QWEN4_PREFILL_FARTHEST` | While reading a prompt, evict the cold expert of the layer read most recently, which is needed last (default 1; 0 evicts in load order). |
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the VRAM expert cache, including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |
