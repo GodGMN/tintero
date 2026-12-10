@@ -591,7 +591,9 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
-__global__ void project_block_kernel(float* __restrict__ output, const float* __restrict__ u0, float scale) {
+__global__ void project_block_kernel(float* __restrict__ output, const float* __restrict__ u0, float scale,
+                                     const uint8_t* __restrict__ row_mask = nullptr) {
+    if (row_mask && !row_mask[blockIdx.x]) return;
     constexpr int width = BlockProjection::width;
     float* row = output + size_t(blockIdx.x) * width;
     const float* u1 = u0 + width;
@@ -12056,10 +12058,11 @@ struct GpuModel::Impl {
         PrefixState checkpoints[2];
         int position = 0;
         int mapped_ctx = 0;
+        bool ablate = false;
     };
     std::vector<Sequence> sequences;
     int selected_slot = 0;
-    GpuBuf batch_residual, batch_hidden, batch_scatter, batch_tokens;
+    GpuBuf batch_residual, batch_hidden, batch_scatter, batch_tokens, batch_ablate;
 
     template<class Visit>
     static void sequence_buffers(GpuLayer& live, GpuLayer& slot, Visit visit) {
@@ -12085,6 +12088,7 @@ struct GpuModel::Impl {
             std::swap(prefix_states, seq.checkpoints);
             std::swap(pos, seq.position);
             std::swap(kv_mapped_ctx, seq.mapped_ctx);
+            std::swap(ablate, seq.ablate);
         };
         swap_state(sequences[selected_slot]);
         swap_state(sequences[slot]);
@@ -12702,6 +12706,15 @@ struct GpuModel::Impl {
             const float* directions = d_ablate_directions.as<float>() +
                                       size_t(layer) * BlockProjection::rank * BlockProjection::width;
             project_block_kernel<<<M, 256, 0, stream>>>(d_block_out.as<float>(), directions, ablate_scale);
+        }
+        combine_pending = true;
+    }
+
+    void run_combine_masked(int layer, int M, const uint8_t* row_mask) {
+        if (row_mask && layer >= ablate_begin && layer < ablate_end) {
+            const float* directions = d_ablate_directions.as<float>() +
+                                      size_t(layer) * BlockProjection::rank * BlockProjection::width;
+            project_block_kernel<<<M, 256, 0, stream>>>(d_block_out.as<float>(), directions, ablate_scale, row_mask);
         }
         combine_pending = true;
     }
@@ -16383,12 +16396,16 @@ struct GpuModel::Impl {
         }
         enter_decode_mode();
         std::array<int, kSmallBatch> tokens{}, positions{};
+        std::array<uint8_t, kSmallBatch> row_ablate{};
+        bool any_ablate = false;
         for (int r = 0; r < count; ++r) {
             select_slot(rows[r].slot);
             if (pos >= max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
             ensure_kv_capacity(pos + 1);
             tokens[r] = rows[r].token;
             positions[r] = pos;
+            row_ablate[r] = ablate ? 1 : 0;
+            any_ablate |= ablate;
         }
         const size_t hidden_stride = size_t(width) * sizeof(float);
         const size_t scatter_stride = size_t(streams) * sizeof(float);
@@ -16402,6 +16419,11 @@ struct GpuModel::Impl {
         };
         check_cuda(cudaMemcpyAsync(batch_tokens.ptr, tokens.data(), count * sizeof(int),
                                    cudaMemcpyHostToDevice, stream), "upload batch tokens");
+        if (any_ablate) {
+            batch_ablate.alloc(count * sizeof(uint8_t));
+            check_cuda(cudaMemcpyAsync(batch_ablate.ptr, row_ablate.data(), count * sizeof(uint8_t),
+                                       cudaMemcpyHostToDevice, stream), "upload batch ablation mask");
+        }
         if (token_embd.on_gpu) {
             dispatch_quant(token_embd.type, [&](auto tag) {
                 embed_broadcast_kernel<decltype(tag)::value><<<count, 256, 0, stream>>>(
@@ -16442,7 +16464,7 @@ struct GpuModel::Impl {
             copy(d_hidden.ptr, batch_hidden.ptr, count * hidden_stride);
             copy(d_scatter.ptr, batch_scatter.ptr, count * scatter_stride);
             run_moe(L, count, false, true);
-            run_combine(L.id, count);
+            run_combine_masked(L.id, count, any_ablate ? batch_ablate.as<uint8_t>() : nullptr);
             flush_combine(count);
             copy(batch_residual.ptr, d_residual.ptr, count * stride);
         }

@@ -1156,8 +1156,10 @@ std::vector<float> g_abl_c;
 int g_abl_vis = -1;   // the visit being run (set by each path's visit loop)
 // IK2_ABLATE_PREFILL_ONLY=1: project only while a prompt is read (forward / forward_prefill_sup), not on the tokens
 // a request generates (the resident token and block paths)
+bool g_abl_active = false;
 bool g_abl_decode = true;
 bool g_abl_in_decode = false;
+bool g_abl_use_srow = false;
 // IK2_ABLATE_DECODE_TOKENS=N (the batch server): on generated tokens, project only a request's first N; each decode
 // row's strength is read from g_abl_srow (set by the scheduler before every step, so recorded graphs follow it)
 int g_abl_tokens = -1;
@@ -1170,14 +1172,15 @@ float* g_abl_srow_h = nullptr;   // pinned mirror
 // rows y[0 .. T) ([T][C], on the current GPU's stream); kind 0 the embedding, 1 a visit's attention state, 2 its
 // MoE state (the visit: g_abl_vis)
 void abl(float* y, int T, int C, int kind) {
-    if (g_abl_r.empty() || T <= 0 || (g_abl_in_decode && !g_abl_decode)) return;
+    if (!g_abl_active || g_abl_r.empty() || T <= 0 || (g_abl_in_decode && !g_abl_decode)) return;
     if (kind == 0 ? g_abl_lo > 0 : (g_abl_vis < g_abl_lo || g_abl_vis >= g_abl_hi)) return;
     const int site = kind == 0 ? 0 : 1 + 2 * g_abl_vis + (kind - 1);
     const float c = g_abl_c.empty() ? 0.0f : g_abl_c.at((size_t) site);
     const float s = kind != 0 && !g_abl_vs.empty() ? g_abl_vs.at((size_t) g_abl_vis) : g_abl_s;
     if (s == 0.0f) return;
-    k::project_out(y, g_abl_r[g_cur], s, c, T, C, g_s,
-                   g_abl_in_decode && g_abl_tokens >= 0 && T <= kAblRows ? g_abl_srow : nullptr, g_abl_keep_norm);
+    const float* srow =
+        g_abl_in_decode && (g_abl_use_srow || g_abl_tokens >= 0) && T <= kAblRows ? g_abl_srow : nullptr;
+    k::project_out(y, g_abl_r[g_cur], s, c, T, C, g_s, srow, g_abl_keep_norm);
 }
 
 Cand g_cand;
@@ -1734,6 +1737,7 @@ int main(int argc, char** argv) {
         if (getenv("IK2_ABLATE_SCALE")) g_abl_s = (float) std::atof(getenv("IK2_ABLATE_SCALE"));
         if (!(g_abl_s >= 0.0f) || !std::isfinite(g_abl_s)) die("IK2_ABLATE_SCALE: 0 or a positive number");
         g_abl_r.resize(1);
+        g_abl_active = true;
         CU(cudaSetDevice(0));
         device_allocated += r.size() * sizeof(float);
         CU(cudaMalloc(&g_abl_r[0], r.size() * sizeof(float)));
@@ -3189,6 +3193,7 @@ int main(int argc, char** argv) {
             std::vector<Snap> snaps;
             int snap_next = 0;
             uint64_t used = 0;
+            bool ablate = false;
 
             int checkpoint(size_t shared, size_t length) const {
                 int best = -1;
@@ -3261,6 +3266,7 @@ int main(int argc, char** argv) {
             slot.hist_sig.clear();
             slot.last.clear();
             slot.used = 0;
+            slot.ablate = false;
         };
         auto reset = [&](Conversation& slot) {
             clear_meta(slot);
@@ -3297,8 +3303,9 @@ int main(int argc, char** argv) {
         // 0 0 <reused>" out; "STOP" mid-request ends it at the next token (or between the prompt's passes), "QUIT"
         // ends the engine.  The tokens a request ends at: --eos, else the GGUF's eos and <|endoftext|>.
         if (serve_maya) {
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d slot_park_mib=%zu\n",
-                        kv_format_name(), ctx, n_gpu, cache_slots, g_abl_r.empty() ? 0 : 1,
+            const int has_ablate = g_abl_r.empty() ? 0 : 1;
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu\n",
+                        kv_format_name(), ctx, n_gpu, cache_slots, has_ablate, has_ablate,
                         slot_storage.host_park ? slot_park_mib : 0);
             std::printf("READY %d stop\n", ctx);
         } else {
@@ -3369,6 +3376,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             std::vector<int> stops;
+            bool req_ablate = !serve_maya && !g_abl_r.empty();
+            std::string ablate_err;
             if (serve_maya) {
                 stops = eos_ids;
                 in >> max_new;
@@ -3385,13 +3394,24 @@ int main(int argc, char** argv) {
                     const std::string k = w.substr(0, eq), v = w.substr(eq + 1);
                     if (k == "seed") seed = std::atoll(v.c_str());
                     else if (k == "stop_token") stops.push_back(std::atoi(v.c_str()));
-                    else sc.read_key(k, v.c_str());
+                    else if (k == "ablate") {
+                        if (v == "0") req_ablate = false;
+                        else if (v == "1") req_ablate = true;
+                        else ablate_err = "IK2_ABLATE: expected ablate=0 or ablate=1";
+                    } else sc.read_key(k, v.c_str());
                 }
+                if (ablate_err.empty() && req_ablate && g_abl_r.empty())
+                    ablate_err = "IK2_ABLATE: no refusal direction loaded";
             } else {
                 in >> max_new >> sc.temp >> sc.top_p >> seed >> stops_s >> ids_s;
                 stops = parse_ints(stops_s);
             }
             const std::vector<int> ids = parse_ints(ids_s);
+            if (!ablate_err.empty()) {
+                std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n", ablate_err.c_str(), ids.size());
+                std::fflush(stdout);
+                continue;
+            }
             if (ids.empty() || (int) ids.size() + max_new > ctx) {
                 if (serve_maya)
                     std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n",
@@ -3416,12 +3436,14 @@ int main(int argc, char** argv) {
             }
             g_cancel = 0;
             busy = true;
+            g_abl_active = req_ablate;
+            g_abl_use_srow = false;
             if (seed >= 0) rng.seed((uint64_t) seed);
             size_t L = 0, best_reusable = 0;
             int selected = active_slot, restore = -1;
             for (int i = 0; i < cache_slots; ++i) {
                 const auto& candidate = conversations[i];
-                const bool live = i == active_slot || slot_storage.kept(i);
+                const bool live = (i == active_slot || slot_storage.kept(i)) && candidate.ablate == req_ablate;
                 size_t shared = 0;
                 if (live) {
                     while (shared < candidate.hist.size() && shared < ids.size() && candidate.hist[shared] == ids[shared] &&
@@ -3469,6 +3491,7 @@ int main(int argc, char** argv) {
                     L = checkpoint.pos;
                     empty->hist.assign(source.hist.begin(), source.hist.begin() + L);
                     empty->hist_sig.assign(source.hist_sig.begin(), source.hist_sig.begin() + std::min(L, source.hist_sig.size()));
+                    empty->ablate = source.ablate;
                     empty->last.clear();
                     for (auto& sn : empty->snaps) sn.pos = -1;
                     if (!slot_storage.kept(selected)) clear_meta(source);
@@ -3484,7 +3507,7 @@ int main(int argc, char** argv) {
             if (L < hist.size() || L == ids.size()) {
                 // back to the latest snapshot at or before L that leaves a token to run (one past it is dropped:
                 // its position's state follows from a prefix the request does not share)
-                if (L == hist.size() && L == ids.size() && !last.empty()) {
+                if (L == hist.size() && L == ids.size() && !last.empty() && slot.ablate == req_ablate) {
                     // (the same tokens again: the last logits answer)
                 } else if (restore >= 0) {
                     const int sp = snaps[restore].pos;
@@ -3500,6 +3523,7 @@ int main(int argc, char** argv) {
                     reset(slot), L = 0;
                 }
             }
+            slot.ablate = req_ablate;
             const int cached = (int) L;
             const double t0 = now();
             const uint64_t miss0 = dev_cache(0).misses, bytes0 = dev_cache(0).bytes_up;

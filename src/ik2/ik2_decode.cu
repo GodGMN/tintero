@@ -21,7 +21,7 @@ int g_attn_mma = 1;         // IK2_ATTN_MMA=0 uses scalar kernels; 2 uses tensor
 int g_mma_split = 1;        // its blocks a K / V head (k::attn_decode_mma_blocks: the device filled once)
 bool tier_active = false;
 bool stage_cold = false;
-FastGraph g_fgraph[2][4]; // by OutMode
+FastGraph g_fgraph[2][2][4]; // by ablation, host/tiered, and OutMode
 
 HostExpertPlan host_plan;
 
@@ -101,10 +101,12 @@ void prepare_host_experts(Model& model, size_t bytes_needed, int depth) {
     // A captured host node owns a stable pointer to each selected packed layer.
     // Synchronize before replacing the graph for a different placement.
     CU(cudaStreamSynchronize(g_s));
-    for (auto& graph : g_fgraph[1]) {
-        if (graph.exec) CU(cudaGraphExecDestroy(graph.exec));
-        if (graph.graph) CU(cudaGraphDestroy(graph.graph));
-        graph = {};
+    for (int ab = 0; ab < 2; ++ab) {
+        for (auto& graph : g_fgraph[ab][1]) {
+            if (graph.exec) CU(cudaGraphExecDestroy(graph.exec));
+            if (graph.graph) CU(cudaGraphDestroy(graph.graph));
+            graph = {};
+        }
     }
     host_plan.active = std::move(active);
     if (!threads) host_plan.packed.clear();
@@ -577,15 +579,16 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     if (!g_graph) {
         fast_token_launches(M, W, out_mode, attention_bucket, sparse);
     } else {
+        const int abl_idx = g_abl_active && !g_abl_r.empty() && g_abl_decode ? 1 : 0;
         FastGraph& G =
-            g_fgraph[(tier_active && (stage_cold || !host_plan.active.empty())) || host_plan.forced][(int)out_mode];
+            g_fgraph[abl_idx][(tier_active && (stage_cold || !host_plan.active.empty())) || host_plan.forced][(int)out_mode];
 #ifdef STRATA_USE_HIP
         // A chat server can alternate between short and long requests on successive turns.
-        static FastGraph previous[4];
+        static FastGraph previous[2][4];
         static const bool keep_pair = getenv("IK2_GRAPH_PAIR") && atoi(getenv("IK2_GRAPH_PAIR"));
         if (keep_pair && G.exec && (G.attention_bucket != attention_bucket || G.sparse != sparse) && !g_managed_experts &&
             !tier_active && !host_plan.forced && !stage_cold)
-            std::swap(G, previous[(int)out_mode]);
+            std::swap(G, previous[abl_idx][(int)out_mode]);
 #endif
         if (G.exec && (G.attention_bucket != attention_bucket || G.sparse != sparse)) {
             CU(cudaGraphExecDestroy(G.exec));
@@ -632,7 +635,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
 // window's queries, the convs' histories and inputs kept for a rollback - and its launches replayed as one CUDA graph
 // a window size.  The dense products are the tensor cores' (q8_tile, the prompt path's arithmetic).
 BlockBufs g_blk;
-FastGraph g_bgraph[kBlockMax + 1][4][7];   // by window size, OutMode, and attention depth bucket (6 = sparse)
+FastGraph g_bgraph[2][kBlockMax + 1][4][7];   // by ablation, window size, OutMode, and attention depth bucket (6 = sparse)
 
 void block_init(Model& M) {
     if (g_blk.ready) return;
@@ -1198,7 +1201,8 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     if (!g_graph || (g_blk.zero_slots && g_attn_mma == 3)) {
         fast_block_launches(M, W, T, out_mode, g_blk, g_blk.zero_slots ? &rows : nullptr, attn_bkt);
     } else {
-        FastGraph& G = g_bgraph[T][(int) out_mode][attn_bkt];
+        const int abl_idx = g_abl_active && !g_abl_r.empty() && g_abl_decode ? 1 : 0;
+        FastGraph& G = g_bgraph[abl_idx][T][(int) out_mode][attn_bkt];
         if (!G.exec) {
             g_last_block_captured = true;
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeGlobal));

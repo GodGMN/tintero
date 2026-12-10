@@ -1549,7 +1549,11 @@ class StrataEngine:
             self._routes[rid] = q
         self.progress = None
         self.prefill_tok_s_mean = None
-        keys = self.sampling_keys(sampling or {}, ik2=is_ik2(self)) + f" rid={rid}"
+        keys = self.sampling_keys(sampling or {}, ik2=is_ik2(self))
+        ablate = (sampling or {}).get("ablate")
+        if isinstance(ablate, bool) and has_request_ablation(self):
+            keys += f" ablate={int(ablate)}"
+        keys += f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:

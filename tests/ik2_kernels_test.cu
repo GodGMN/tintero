@@ -252,6 +252,31 @@ void test_project_out() {
         expect("project_out (norm kept)", host(dy, want.size()), want, 2e-5, 1e-4);
         release({dy});
     }
+    {   // mixed batch mask with keep_norm and non-zero target: srow[t] == 0 leaves row t bit-identical
+        std::vector<float> srow(T);
+        for (int t = 0; t < T; ++t) srow[t] = (t % 2 == 0) ? 0.0f : 1.0f;
+        float *dy = dev(x), *ds = dev(srow);
+        k::project_out(dy, dr, 1.3f, 2.5f, T, D, 0, ds, true);
+        const auto got = host(dy, (size_t) T * D);
+        std::vector<double> want((size_t) T * D);
+        for (int t = 0; t < T; ++t) {
+            if (srow[t] == 0.0f) {
+                expect_true("project_out masked zero row is bit-identical",
+                            std::memcmp(got.data() + (size_t) t * D, x.data() + (size_t) t * D, (size_t) D * sizeof(float)) == 0);
+                for (int e = 0; e < D; ++e) want[(size_t) t * D + e] = x[(size_t) t * D + e];
+            } else {
+                double d = 0, n0 = 0, n1 = 0;
+                for (int e = 0; e < D; ++e) d += (double) r[e] * x[(size_t) t * D + e], n0 += (double) x[(size_t) t * D + e] * x[(size_t) t * D + e];
+                for (int e = 0; e < D; ++e) {
+                    want[(size_t) t * D + e] = x[(size_t) t * D + e] - 1.3 * (d - 2.5) * r[e];
+                    n1 += want[(size_t) t * D + e] * want[(size_t) t * D + e];
+                }
+                for (int e = 0; e < D; ++e) want[(size_t) t * D + e] *= std::sqrt(n0 / n1);
+            }
+        }
+        expect("project_out (mixed mask + norm kept)", got, want, 2e-5, 1e-4);
+        release({dy, ds});
+    }
     k::project_out(nullptr, dr, 1.0f, 0.0f, 0, D, 0);   // T 0: nothing
     release({dr});
 }

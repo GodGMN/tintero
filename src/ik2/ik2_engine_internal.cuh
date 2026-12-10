@@ -888,8 +888,10 @@ float* dev_f32(const std::vector<float>& v);
 
 extern std::vector<float*> g_abl_r;
 extern int g_abl_vis;
+extern bool g_abl_active;
 extern bool g_abl_decode;
 extern bool g_abl_in_decode;
+extern bool g_abl_use_srow;
 extern int g_abl_tokens;
 
 constexpr int kAblRows = 256;

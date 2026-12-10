@@ -233,13 +233,14 @@ In Chat Completions, Responses and Anthropic Messages, an explicit `"ablate": tr
 `"ablate": false` wins over `sampling.ablate` and the preset's `ablate.default` fallback.
 Omission or `null` uses that default, which is off if neither is set. `/health` and `/props`
 report the engine's actual availability and effective default. With no direction loaded,
-requests use the stock model and an explicit `true` returns HTTP 400. Inkling keeps its
-startup setting for every request and rejects `false` when a direction is loaded.
+requests use the stock model and an explicit `true` returns HTTP 400. Both Qwen4 and Inkling
+support per-request toggling in serial and batched serving when a direction is loaded.
 
-Qwen4 keys each saved prompt by its effective projection mode. Live adapter serving can retain
-both modes up to its host RAM budget. Without live aliases, the single checkpoint is cleared
-when the mode changes. When CUDA Graphs are enabled, the engine captures them on first use
-for each mode and discards them when the adapter generation changes.
+Qwen4 and Inkling both partition saved prefix reuse by effective ablation mode so ablated and
+non-ablated prefixes never mix. In Qwen4, batched serving (`TINTERO_QWEN4_BATCH > 1`) supports
+mixed ablated and stock requests in the same decode step and isolates resident and parked slots
+by mode. Live adapter serving can retain both modes up to its host RAM budget. When CUDA Graphs
+are enabled, each engine captures graphs per mode on first use.
 
 ## Qwen4 GGUF LoRA
 

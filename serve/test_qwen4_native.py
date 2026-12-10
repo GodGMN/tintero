@@ -48,41 +48,62 @@ class NativeQwen4(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             path = Path(tmp)
-            script, commands = path / "qwen4_fixture.py", path / "commands"
+            script, commands = path / "ablate_fixture.py", path / "commands"
             script.write_text(f"#!{sys.executable}\n" + """
 import sys
 from pathlib import Path
 
-loaded = sys.argv[-1]
-print(f"INFO engine_kind=qwen4 ablate={loaded} ablate_per_request={loaded}", flush=True)
-print("READY 512 stop", flush=True)
+out_path, engine_kind, loaded, multi = sys.argv[-4:]
+print(f"INFO engine_kind={engine_kind} ablate={loaded} ablate_per_request={loaded}", flush=True)
+ready = f"READY 512 stop multi={multi}" if int(multi) > 1 else "READY 512 stop"
+print(ready, flush=True)
 for line in sys.stdin:
     if line.startswith("QUIT"):
         break
     if not line.startswith("GEN"):
         continue
-    with Path(sys.argv[-2]).open("a", encoding="utf-8") as file:
+    with Path(out_path).open("a", encoding="utf-8") as file:
         file.write(line)
-    print("T 66", "DONE 1 2 0 0 length 0 0 0", sep="\\n", flush=True)
+    rid = next((tok.split("=", 1)[1] for tok in line.split() if tok.startswith("rid=")), None)
+    if rid is not None:
+        print(f"T {rid} 66", f"DONE {rid} 1 2 0 0 length 0 0 0", sep="\\n", flush=True)
+    else:
+        print("T 66", "DONE 1 2 0 0 length 0 0 0", sep="\\n", flush=True)
 """, encoding="utf-8")
             script.chmod(0o755)
-            for loaded in ("1", "0"):
-                engine = server.StrataEngine(script_exe(script), [str(commands), loaded])
-                try:
-                    image = str(path / "fixture image.sve")
-                    for enabled, embeddings in ((True, None), (False, image), (None, None)):
-                        tokens = engine.generate([2, 3], 8, {"temperature": 0, "ablate": enabled}, threading.Event(),
-                                                 embeddings=embeddings)
-                        self.assertEqual(list(tokens), [66])
-                finally:
-                    engine.close()
-                    engine.proc.stdin.close()
-                    engine.proc.stdout.close()
-            self.assertEqual(commands.read_text().splitlines(), [
-                "GEN 8 temperature=0 ablate=1 2,3", f"GENI 8 temperature=0 ablate=0 {image} 2,3",
-                "GEN 8 temperature=0 2,3", "GEN 8 temperature=0 2,3",
-                f"GENI 8 temperature=0 {image} 2,3", "GEN 8 temperature=0 2,3",
-            ])
+            image = str(path / "fixture image.sve")
+            for engine_kind in ("qwen4", "ik2"):
+                for multi in ("1", "2"):
+                    commands.write_text("", encoding="utf-8")
+                    for loaded in ("1", "0"):
+                        engine = server.StrataEngine(script_exe(script),
+                                                     [str(commands), engine_kind, loaded, multi])
+                        try:
+                            for enabled, embeddings in ((True, None), (False, image), (None, None)):
+                                tokens = engine.generate([2, 3], 8, {"temperature": 0, "ablate": enabled},
+                                                         threading.Event(), embeddings=embeddings)
+                                self.assertEqual(list(tokens), [66])
+                        finally:
+                            engine.close()
+                            engine.proc.stdin.close()
+                            engine.proc.stdout.close()
+                    if multi == "1":
+                        expected = [
+                            "GEN 8 temperature=0 ablate=1 2,3", f"GENI 8 temperature=0 ablate=0 {image} 2,3",
+                            "GEN 8 temperature=0 2,3", "GEN 8 temperature=0 2,3",
+                            f"GENI 8 temperature=0 {image} 2,3", "GEN 8 temperature=0 2,3",
+                        ]
+                    else:
+                        expected = [
+                            "GEN 8 temperature=0 ablate=1 rid=1 2,3",
+                            f"GENI 8 temperature=0 ablate=0 rid=2 {image} 2,3",
+                            "GEN 8 temperature=0 rid=3 2,3",
+                            "GEN 8 temperature=0 rid=1 2,3",
+                            f"GENI 8 temperature=0 rid=2 {image} 2,3",
+                            "GEN 8 temperature=0 rid=3 2,3",
+                        ]
+                    with self.subTest(engine_kind=engine_kind, multi=multi):
+                        self.assertEqual(commands.read_text().splitlines(), expected)
 
     def test_retired_preset_and_separate_tokenizer_diagnostics(self):
         cases = [

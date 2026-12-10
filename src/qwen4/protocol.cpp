@@ -1034,6 +1034,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 parked.erase(restore);
                 parked_bytes -= saved.parked.size();
                 park(target);
+                gpu.set_ablate(saved.session->prefix_ablate);
                 gpu.unpark_prefix(saved.parked);
                 if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
                     std::fprintf(stderr, "qwen4 prefix: restored_bytes=%zu total_parked_bytes=%zu\n",
@@ -1208,9 +1209,8 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         const int requested = env_int("TINTERO_QWEN4_BATCH", 1, 8);
         const int park_mib = env_int("TINTERO_QWEN4_SLOT_PARK_MIB", 0, 65536);
         const int slots = env_int("TINTERO_QWEN4_CACHE_SLOTS", requested, 32);
-        const char* projection = std::getenv("QWEN4_ABLATE_VEC");
         const bool multi_requested = serve && (requested > 1 || (park_mib && slots > 1));
-        const bool batch_enabled = multi_requested && !live_lora && !(projection && *projection);
+        const bool batch_enabled = multi_requested && !live_lora;
         const bool enable_mtp = !draft_path.empty() ||
             (!batch_enabled && env_flag_default_on("TINTERO_QWEN4_MTP"));
         const bool use_cpu_ref = env_flag("TINTERO_QWEN4_CPU_REF");
@@ -1237,7 +1237,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
                 serve_batch(session, std::cin, active, cached, cached > active ? park_mib : 0);
             } else {
                 if (multi_requested)
-                    std::fprintf(stderr, "qwen4: active_slots=1; CPU reference, live LoRA, block projection and explicit drafters use serial generation\n");
+                    std::fprintf(stderr, "qwen4: active_slots=1; CPU reference, live LoRA and explicit drafters use serial generation\n");
                 ik2_metal::serve(session, std::cin);
             }
         } else {

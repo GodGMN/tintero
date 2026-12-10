@@ -969,7 +969,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     const Config& c = M.c;
     const int C = c.C;
     // A one-token prompt chunk uses prompt ablation, even just after a masked decode row.
-    const bool prompt_ablation = !generation && !g_abl_r.empty() && (!g_abl_decode || g_abl_tokens >= 0);
+    const bool prompt_ablation = !generation && g_abl_active && !g_abl_r.empty() &&
+                                 (!g_abl_decode || g_abl_tokens >= 0 || g_abl_use_srow);
     if (g_fast && !prompt_ablation && T == 1 && dump.empty() && !g_prof && !g_rec && !g_trace && !host_profile() && g_img.at(pos0) < 0) {
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out, generation);
         return;
