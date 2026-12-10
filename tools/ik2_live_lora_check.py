@@ -20,8 +20,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from gguf_reader import GGUFFile
 from gguf_writer import GGUFWriter
+from strata_tokenizer import Tokenizer
 from serve.live_lora import LiveLora
-from serve.server import ByteTokenizer, ChatTemplate, Service, StrataEngine, serve
+from serve.server import ChatTemplate, Service, StrataEngine, serve
 
 PROMPT = "The art club mixed red and blue paint."
 EXTENSION = " Draw it."
@@ -50,13 +51,17 @@ def build_adapters(base_path: Path, root: Path):
     meta = model.metadata
     arch = meta["general.architecture"]
     prefix = "inkling2_loop." if arch == "inkling2_loop" else "inkling2."
-    last = int(meta[prefix + "block_count"]) - 1
-    C = int(meta[prefix + "embedding_length"])
-    H = int(meta[prefix + "attention.head_count"])
-    D = int(meta[prefix + "attention.key_length"])
+    def meta_int(name: str) -> int:
+        val = meta[prefix + name]
+        return int(val[0] if isinstance(val, (list, tuple)) else val)
+
+    last = meta_int("block_count") - 1
+    C = meta_int("embedding_length")
+    H = meta_int("attention.head_count")
+    D = meta_int("attention.key_length")
     HD = H * D
-    F = int(meta[prefix + "expert_feed_forward_length"])
-    E = int(meta[prefix + "expert_count"])
+    F = meta_int("expert_feed_forward_length")
+    E = meta_int("expert_count")
 
     adapters = []
     for idx, (seed, scale, alpha) in enumerate([(101, 0.75, 4.0), (202, -0.5, 4.0)]):
@@ -92,7 +97,7 @@ def build_adapters(base_path: Path, root: Path):
 
 
 @contextmanager
-def server(exe: Path, base: Path, root: Path, adapter=None, cache_mib=None, ctx=512):
+def server(exe: Path, base: Path, root: Path, tok, adapter=None, cache_mib=None, ctx=512):
     dump = root / "prompt-logits.bin"
     log = root / "engine.log"
     log.unlink(missing_ok=True)
@@ -113,7 +118,7 @@ def server(exe: Path, base: Path, root: Path, adapter=None, cache_mib=None, ctx=
     engine = RecordingEngine(str(exe), args, env=env, log=str(log))
     engine.stream_gate = None
     engine.first_token = threading.Event()
-    svc = Service(engine, ByteTokenizer(), ChatTemplate(source="{{ messages[0].content }}"), model_name="base")
+    svc = Service(engine, tok, ChatTemplate(source="{{ messages[0].content }}"), model_name="base")
     svc.loop_guard = False
     svc.api_key = "ik2-live-fixture"
     svc.model_management = True
@@ -198,19 +203,25 @@ def wait_retired(log: Path, generation: int):
 
 
 def run_check(base: Path, exe: Path, root: Path, bench_tokens: int):
+    tok = Tokenizer.from_metadata(GGUFFile(base).metadata)
+    prompt_ids = tok.encode(PROMPT)
+    ext_ids = tok.encode(PROMPT + EXTENSION)
+    assert ext_ids[:len(prompt_ids)] == prompt_ids, (prompt_ids, ext_ids)
+    prompt_len = len(prompt_ids)
+    ext_len = len(ext_ids)
     a, b = build_adapters(base, root)
     expected = {}
     for alias, adapter in (("base", None), ("a", a), ("b", b)):
-        with server(exe, base, root, adapter=adapter) as isolated:
+        with server(exe, base, root, tok, adapter=adapter) as isolated:
             expected[alias] = chat(isolated, "base")
             if alias == "a":
                 extended = chat(isolated, "base", PROMPT + EXTENSION)
     diff_ba = float(np.max(np.abs(expected["base"][1] - expected["a"][1])))
     diff_ab = float(np.max(np.abs(expected["a"][1] - expected["b"][1])))
-    print(f"cold logit diffs: max|base-A|={diff_ba:.4f}, max|A-B|={diff_ab:.4f}", flush=True)
+    print(f"cold logit diffs: max|base-A|={diff_ba:.4f}, max|A-B|={diff_ab:.4f} (prompt_len={prompt_len})", flush=True)
     assert diff_ba > 1e-2 and diff_ab > 1e-2
 
-    with server(exe, base, root, cache_mib=128) as active:
+    with server(exe, base, root, tok, cache_mib=128) as active:
         engine, request, _, log = active
         assert engine.info.get("live_lora") == 1, engine.info
         pid = engine.proc.pid
@@ -222,19 +233,19 @@ def run_check(base: Path, exe: Path, root: Path, bench_tokens: int):
         assert status == 200 and [m["id"] for m in models["data"]] == ["base", "a", "b"], models
 
         # Alternate across generations: cold first time per generation, then cached on return!
-        for alias, reused in (("a", 0), ("b", 0), ("a", len(PROMPT)), ("base", len(PROMPT))):
+        for alias, reused in (("a", 0), ("b", 0), ("a", prompt_len), ("base", prompt_len)):
             equal(chat(active, alias), expected[alias], reused)
             print(f"PASS {alias} parity, {reused} cached tokens", flush=True)
 
-        # Prompt extension on A reuses exact len(PROMPT) checkpoint and prefills only EXTENSION
-        equal(chat(active, "a", PROMPT + EXTENSION), extended, len(PROMPT))
-        print(f"PASS extension on A reused {len(PROMPT)} tokens", flush=True)
+        # Prompt extension on A reuses exact prompt_len checkpoint and prefills only EXTENSION
+        equal(chat(active, "a", PROMPT + EXTENSION), extended, prompt_len)
+        print(f"PASS extension on A reused {prompt_len} tokens", flush=True)
 
         # Invalid GGUF load must fail with 400 and leave alias A intact
         invalid = root / "invalid.gguf"
         invalid.write_bytes(a[0].read_bytes()[:64])
         load(active, "a", (invalid, 1.0), status=400)
-        equal(chat(active, "a", PROMPT + EXTENSION), extended, len(PROMPT + EXTENSION))
+        equal(chat(active, "a", PROMPT + EXTENSION), extended, ext_len)
 
         # Replacing alias A atomically with B's weights creates a new generation & retires gen 1
         stock_a = a[0].read_bytes()
@@ -242,7 +253,7 @@ def run_check(base: Path, exe: Path, root: Path, bench_tokens: int):
         replacement.write_bytes(b[0].read_bytes())
         replacement.replace(a[0])
         # Old staged copy still serves before reload
-        equal(chat(active, "a", PROMPT + EXTENSION), extended, len(PROMPT + EXTENSION))
+        equal(chat(active, "a", PROMPT + EXTENSION), extended, ext_len)
         load(active, "a", (a[0], b[1]))
         equal(chat(active, "a"), expected["b"], 0)
         wait_retired(log, 1)
@@ -285,8 +296,8 @@ def run_check(base: Path, exe: Path, root: Path, bench_tokens: int):
         assert used and 0 < max(used) <= (128 << 20), used
         print(f"PASS archived prefix bytes: peak {max(used)} / {128 << 20}", flush=True)
 
-    # Tight budget LRU eviction check: one archived prefix (~12 MiB) fits, two do not.
-    with server(exe, base, root, cache_mib=16) as tight:
+    # Tight budget LRU eviction check: one archived prefix fits, two do not.
+    with server(exe, base, root, tok, cache_mib=16) as tight:
         load(tight, "a", a)
         load(tight, "b", b)
         for alias, reused in (("a", 0), ("b", 0), ("base", 0), ("a", 0)):
@@ -294,7 +305,7 @@ def run_check(base: Path, exe: Path, root: Path, bench_tokens: int):
         print("PASS tight 16 MiB budget evicts LRU prefix", flush=True)
 
     # Budget eviction check: cache_mib=0 disables prefix reuse completely
-    with server(exe, base, root, cache_mib=0) as nocache:
+    with server(exe, base, root, tok, cache_mib=0) as nocache:
         load(nocache, "a", a)
         equal(chat(nocache, "a"), expected["a"], 0)
         equal(chat(nocache, "a"), expected["a"], 0)
