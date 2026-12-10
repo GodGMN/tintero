@@ -35,10 +35,20 @@ public:
         int token;
         Vec* logits;
         CandidateRows* candidates;
+        uint64_t lora_generation = 0;
+    };
+    struct VerifyRow {
+        int slot;
+        const int* tokens;
+        int count;
+        Vec* logits;
+        CandidateRows* candidates;
+        uint64_t lora_generation = 0;
     };
     int configure_slots(int requested);
     void select_slot(int slot);
     void decode_batch(const std::vector<DecodeRow>& rows);
+    void verify_batch(const std::vector<VerifyRow>& rows);
     size_t parked_prefix_bytes() const;
     std::vector<uint8_t> park_prefix();
     void unpark_prefix(const std::vector<uint8_t>& data);

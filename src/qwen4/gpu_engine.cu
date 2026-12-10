@@ -10781,6 +10781,7 @@ struct GpuModel::Impl {
     const float* d_mtp_hnorm = nullptr;
     GpuMixer mtp_head;
     GpuBuf d_last_residual;   // the residual the main model left for each token of its last pass
+    GpuBuf d_verify_residual; // per-slot residual rows from batched verify (kSmallBatch rows)
     GpuBuf d_mtp_h;           // residual rows the next MTP pass reads, one a token
     GpuBuf d_mtp_chain_h;     // chained MTP residual for multi-step drafting (steps j >= 1)
     GpuBuf d_mtp_pool_sum_save; // saved MTP block pool_sum before chained draft steps
@@ -10794,6 +10795,7 @@ struct GpuModel::Impl {
     int verify_start = 0, verify_count = 0;
     std::vector<int> verify_tokens;
     bool verifying = false;
+    bool verify_from_batch = false;
 
     // Native DFlash2 drafter state (separate 5-layer sliding-window block diffusion + conditional lattice selector).
     struct DFlashLayer {
@@ -10824,6 +10826,7 @@ struct GpuModel::Impl {
     const float* d_df_out_norm = nullptr;
     std::vector<DFlashLayer> df_layers;
     GpuBuf d_df_taps;           // [max(M, kSmallBatch), df_n_taps * width]
+    GpuBuf d_verify_df_taps;    // per-slot taps from batched verify [kSmallBatch, df_n_taps * width]
     GpuBuf d_df_g;              // [max(M, kSmallBatch), width]
     GpuBuf d_df_tokens;         // [kSmallBatch]
     GpuBuf d_df_x, d_df_h, d_df_conv_out, d_df_dyn;
@@ -11208,14 +11211,18 @@ struct GpuModel::Impl {
             draft_proxy_k = std::clamp(std::atoi(v), 64, vocab);
         }
 
-        // Elastic CUDA VMM: auto ON when VMM is supported and full KV exceeds 128 MiB (or forced via env).
+        // Elastic CUDA VMM: auto ON when VMM is supported and full KV exceeds 128 MiB,
+        // or when multi-slot batching / live LoRA needs a shrinkable VRAM expert cache.
         const size_t kv_max_bytes = size_t(n_attn) * kv_total_bytes_per_layer(max_ctx);
         const bool vmm_ok = ElasticBuf::supported(device_id);
         if (vmm_ok) vmm_gran = ElasticBuf::min_granularity(device_id);
+        const char* batch_env = std::getenv("TINTERO_QWEN4_BATCH");
+        const bool batch_multi_env = batch_env && *batch_env && std::atoi(batch_env) > 1;
+        const bool want_elastic_pool = batch_multi_env || env_flag("TINTERO_QWEN4_LIVE_LORA");
         if (const char* el_env = std::getenv("TINTERO_QWEN4_ELASTIC")) {
             elastic_enabled = vmm_ok && (el_env[0] != '\0' && std::string_view(el_env) != "0");
         } else {
-            elastic_enabled = vmm_ok && (kv_max_bytes > (size_t(128) << 20));
+            elastic_enabled = vmm_ok && (kv_max_bytes > (size_t(128) << 20) || want_elastic_pool);
         }
 
         if (elastic_enabled) {
@@ -11251,10 +11258,22 @@ struct GpuModel::Impl {
         const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes +
                                lora_scratch_bytes(std::max(prefill_chunk, kSmallBatch));
 
+        const int req_batch = batch_env && *batch_env ? std::clamp(std::atoi(batch_env), 1, kSmallBatch) : 1;
+        const size_t est_checkpoint_bytes = 2 * rec_bytes + (size_t(32) << 20);
+        const size_t est_slot_bytes = kv_max_bytes + rec_bytes + est_checkpoint_bytes +
+            (has_dflash ? (size_t(kSmallBatch - 1) * rec_bytes + (size_t(64) << 20))
+                        : (has_mtp ? (size_t(std::max(mtp_steps, 3)) * rec_bytes + (size_t(16) << 20)) : 0));
+        const size_t batch_slot_reserve = (req_batch > 1)
+            ? (size_t(req_batch - 1) * est_slot_bytes + est_checkpoint_bytes +
+               ((has_mtp || has_dflash) ? (size_t(32) << 20) : 0))
+            : 0;
+        const size_t live_lora_reserve = env_flag("TINTERO_QWEN4_LIVE_LORA") ? (size_t(256) << 20) : 0;
+        const size_t elastic_kv_extra = elastic_enabled ? (kv_max_bytes - std::min(kv_max_bytes, kv_init_bytes)) : 0;
+
         // Under elastic VMM only the KV floor is reserved. Resident experts could never give memory back, so they are
-        // made resident only when the KV for the whole context still fits beside them; otherwise the expert cache
-        // takes them and shrinks as the context grows.
-        w.prepare_gpu(reserve, elastic_enabled ? (kv_max_bytes - std::min(kv_max_bytes, kv_init_bytes)) : 0);
+        // made resident only when the KV for the whole context and any extra batch/live-LoRA headroom still fit
+        // beside them; otherwise the expert cache takes them and shrinks as needed.
+        w.prepare_gpu(reserve, elastic_kv_extra + batch_slot_reserve + live_lora_reserve);
 
         token_embd = w.view("token_embd.weight");
         output_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
@@ -11694,6 +11713,7 @@ struct GpuModel::Impl {
         if (has_mtp) {
             const size_t rows = static_cast<size_t>(std::max(prefill_chunk, kSmallBatch));
             d_last_residual.alloc(rows * ch * sizeof(float));
+            d_verify_residual.alloc(size_t(kSmallBatch) * ch * sizeof(float));
             d_mtp_h.alloc(rows * ch * sizeof(float));
             d_mtp_h.zero(stream);
             d_mtp_chain_h.alloc(size_t(ch) * sizeof(float));
@@ -11711,6 +11731,7 @@ struct GpuModel::Impl {
             const int df_kvdim = df_kv_heads * df_head_dim;
             const int df_dyn_dim = 2 * df_conv_k * (width / df_conv_g);
             d_df_taps.alloc(inject_rows * size_t(df_n_taps) * width * sizeof(float));
+            d_verify_df_taps.alloc(blk_rows * size_t(df_n_taps) * width * sizeof(float));
             d_df_g.alloc(inject_rows * width * sizeof(float));
             d_df_tokens.alloc(blk_rows * sizeof(int));
             d_df_x.alloc(blk_rows * width * sizeof(float));
@@ -11823,6 +11844,7 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_iota.ptr, iota.data(), size_t(kSmallBatch) * sizeof(int), cudaMemcpyHostToDevice), "init d_iota");
             iota_cap = kSmallBatch;
         }
+        layer_lora_gen.assign(layers.size(), 0);
         reset();
     }
 
@@ -11832,11 +11854,76 @@ struct GpuModel::Impl {
     struct LoraScratch {
         GpuBuf low, moe;
     };
-    std::map<uint64_t, LoraScratch> live_lora_scratch;
+    struct LayerLoraViews {
+        const std::vector<LoraPair>* attn_q = nullptr;
+        const std::vector<LoraPair>* attn_k = nullptr;
+        const std::vector<LoraPair>* attn_v = nullptr;
+        const std::vector<LoraPair>* attn_o = nullptr;
+        const std::vector<LoraPair>* ssm_out = nullptr;
+        const std::vector<LoraPair>* gate_shexp = nullptr;
+        const std::vector<LoraPair>* up_shexp = nullptr;
+        const std::vector<LoraPair>* down_shexp = nullptr;
+        const std::vector<LoraPair>* gate_up_exps = nullptr;
+        const std::vector<LoraPair>* gate_exps = nullptr;
+        const std::vector<LoraPair>* up_exps = nullptr;
+        const std::vector<LoraPair>* down_exps = nullptr;
+        bool has_shexp_lora = false;
+        bool has_expert_lora = false;
+    };
+    struct LoraBinding {
+        LoraScratch scratch;
+        int dense_rank = 0;
+        int expert_rank = 0;
+        int scratch_rows = 0;
+        std::vector<LayerLoraViews> per_layer;
+    };
+    std::map<uint64_t, LoraBinding> live_lora_bindings;
+    std::vector<uint64_t> layer_lora_gen;
+    LoraBinding* active_lora_binding = nullptr;
     LoraScratch* active_lora_scratch = nullptr;
     uint64_t active_lora_generation = 0;
+    bool layers_lora_mixed = false;
+    bool multi_session = false;
+
+    void ensure_lora_scratch(LoraBinding* binding, int M) {
+        if (!binding || M <= binding->scratch_rows) return;
+        const size_t rows = static_cast<size_t>(M);
+        binding->scratch.low.alloc(rows * std::max(size_t(binding->dense_rank), size_t(binding->expert_rank) * k_used) * sizeof(float));
+        if (binding->expert_rank) {
+            binding->scratch.moe.alloc(rows * k_used * std::max(2 * ff_dim, width) * sizeof(float));
+        }
+        binding->scratch_rows = M;
+    }
+
+    void bind_layer_lora(GpuLayer& L, uint64_t generation, LoraBinding* binding) {
+        active_lora_binding = binding;
+        active_lora_scratch = binding ? &binding->scratch : nullptr;
+        if (layer_lora_gen[L.id] == generation) return;
+        const LayerLoraViews empty{};
+        const LayerLoraViews& v = binding ? binding->per_layer[L.id] : empty;
+        L.attn_q.lora = v.attn_q;
+        L.attn_k.lora = v.attn_k;
+        L.attn_v.lora = v.attn_v;
+        L.attn_o.lora = v.attn_o;
+        L.ssm_out.lora = v.ssm_out;
+        L.gate_shexp.lora = v.gate_shexp;
+        L.up_shexp.lora = v.up_shexp;
+        L.down_shexp.lora = v.down_shexp;
+        L.gate_up_exps.lora = v.gate_up_exps;
+        L.gate_exps.lora = v.gate_exps;
+        L.up_exps.lora = v.up_exps;
+        L.down_exps.lora = v.down_exps;
+        layer_lora_gen[L.id] = generation;
+    }
 
     void load_lora(uint64_t generation, const std::string& spec) {
+        if (elastic_enabled && cache.total_rows > 0) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const size_t want_free = std::max(vram_headroom, size_t(512) << 20);
+                if (free_b < want_free) shrink_vram_pools(want_free - free_b);
+            }
+        }
         try {
             weights.load_lora(generation, spec);
         } catch (...) {
@@ -11845,15 +11932,46 @@ struct GpuModel::Impl {
         }
         try {
             const auto [dense, expert] = weights.lora_ranks(generation);
-            LoraScratch scratch;
-            const size_t rows = std::max(prefill_chunk, kSmallBatch);
-            scratch.low.alloc(rows * std::max(size_t(dense), size_t(expert) * k_used) * sizeof(float));
-            if (expert) scratch.moe.alloc(rows * k_used * std::max(2 * ff_dim, width) * sizeof(float));
+            LoraBinding binding;
+            binding.dense_rank = dense;
+            binding.expert_rank = expert;
+            const int rows = std::max({prefill_chunk, kSmallBatch, decode_scratch_rows()});
+            ensure_lora_scratch(&binding, rows);
             size_t free = 0, total = 0;
             check_cuda(cudaMemGetInfo(&free, &total), "query LoRA memory");
             if (free < std::min(vram_headroom / 2, size_t(256) << 20))
                 throw std::runtime_error("Qwen4 GPU: LoRA would consume working VRAM headroom");
-            live_lora_scratch.emplace(generation, std::move(scratch));
+
+            binding.per_layer.resize(layers.size());
+            weights.select_lora(generation);
+            try {
+                for (const auto& layer : layers) {
+                    LayerLoraViews& v = binding.per_layer[layer.id];
+                    const std::string prefix = "blk." + std::to_string(layer.id) + ".";
+                    const auto grab = [&](const TensorView& view, const char* target) -> const std::vector<LoraPair>* {
+                        return view.host ? weights.view(prefix + target).lora : nullptr;
+                    };
+                    v.attn_q = grab(layer.attn_q, "attn_q.weight");
+                    v.attn_k = grab(layer.attn_k, "attn_k.weight");
+                    v.attn_v = grab(layer.attn_v, "attn_v.weight");
+                    v.attn_o = grab(layer.attn_o, "attn_output.weight");
+                    v.ssm_out = grab(layer.ssm_out, "ssm_out.weight");
+                    v.gate_shexp = grab(layer.gate_shexp, "ffn_gate_shexp.weight");
+                    v.up_shexp = grab(layer.up_shexp, "ffn_up_shexp.weight");
+                    v.down_shexp = grab(layer.down_shexp, "ffn_down_shexp.weight");
+                    v.gate_up_exps = grab(layer.gate_up_exps, "ffn_gate_up_exps.weight");
+                    v.gate_exps = grab(layer.gate_exps, "ffn_gate_exps.weight");
+                    v.up_exps = grab(layer.up_exps, "ffn_up_exps.weight");
+                    v.down_exps = grab(layer.down_exps, "ffn_down_exps.weight");
+                    v.has_shexp_lora = v.gate_shexp || v.up_shexp || v.down_shexp;
+                    v.has_expert_lora = v.gate_up_exps || v.gate_exps || v.up_exps || v.down_exps;
+                }
+            } catch (...) {
+                weights.select_lora(active_lora_generation);
+                throw;
+            }
+            weights.select_lora(active_lora_generation);
+            live_lora_bindings.emplace(generation, std::move(binding));
             std::fprintf(stderr, "qwen4 LoRA %llu loaded: %zu device bytes free\n",
                          static_cast<unsigned long long>(generation), free);
         } catch (...) {
@@ -11864,43 +11982,47 @@ struct GpuModel::Impl {
     }
 
     void select_lora(uint64_t generation) {
-        if (generation == active_lora_generation) return;
-        auto* scratch = generation ? &live_lora_scratch.at(generation) : nullptr;
-        check_cuda(cudaStreamSynchronize(stream), "switch LoRA");
-        // Captured graphs contain both factor and scratch addresses.
-        destroy_graphs();
-        weights.select_lora(generation);
-        for (auto& layer : layers) {
-            const std::string prefix = "blk." + std::to_string(layer.id) + ".";
-            const auto bind = [&](TensorView& view, const char* target) {
-                if (view.host) view.lora = weights.view(prefix + target).lora;
-            };
-            bind(layer.attn_q, "attn_q.weight");
-            bind(layer.attn_k, "attn_k.weight");
-            bind(layer.attn_v, "attn_v.weight");
-            bind(layer.attn_o, "attn_output.weight");
-            bind(layer.ssm_out, "ssm_out.weight");
-            bind(layer.gate_shexp, "ffn_gate_shexp.weight");
-            bind(layer.up_shexp, "ffn_up_shexp.weight");
-            bind(layer.down_shexp, "ffn_down_shexp.weight");
-            bind(layer.gate_up_exps, "ffn_gate_up_exps.weight");
-            bind(layer.gate_exps, "ffn_gate_exps.weight");
-            bind(layer.up_exps, "ffn_up_exps.weight");
-            bind(layer.down_exps, "ffn_down_exps.weight");
+        if (!layers_lora_mixed && generation == active_lora_generation) return;
+        LoraBinding* binding = generation ? &live_lora_bindings.at(generation) : nullptr;
+        if (sequences.size() <= 1) {
+            check_cuda(cudaStreamSynchronize(stream), "switch LoRA");
+            // Captured graphs contain both factor and scratch addresses.
+            destroy_graphs();
         }
-        active_lora_scratch = scratch;
+        weights.select_lora(generation);
+        for (auto& layer : layers) bind_layer_lora(layer, generation, binding);
+        active_lora_binding = binding;
+        active_lora_scratch = binding ? &binding->scratch : nullptr;
         active_lora_generation = generation;
-        for (auto& state : prefix_states) state.position = -1;
+        layers_lora_mixed = false;
+        if (!multi_session) {
+            for (auto& state : prefix_states) state.position = -1;
+        }
     }
 
     void unload_lora(uint64_t generation) {
+        check_cuda(cudaStreamSynchronize(stream), "unload LoRA");
         size_t before = 0, after = 0, total = 0;
         if (cudaMemGetInfo(&before, &total) != cudaSuccess) before = 0;
-        if (active_lora_generation == generation) select_lora(0);
+        if (active_lora_generation == generation) {
+            select_lora(0);
+        } else {
+            for (auto& layer : layers) {
+                if (layer_lora_gen[layer.id] == generation) bind_layer_lora(layer, 0, nullptr);
+            }
+            if (active_lora_binding && active_lora_generation == 0) {
+                active_lora_binding = nullptr;
+                active_lora_scratch = nullptr;
+            }
+        }
         size_t bytes = 0;
-        if (const auto it = live_lora_scratch.find(generation); it != live_lora_scratch.end()) {
-            bytes = it->second.low.bytes + it->second.moe.bytes;
-            live_lora_scratch.erase(it);
+        if (const auto it = live_lora_bindings.find(generation); it != live_lora_bindings.end()) {
+            bytes = it->second.scratch.low.bytes + it->second.scratch.moe.bytes;
+            if (active_lora_binding == &it->second) {
+                active_lora_binding = nullptr;
+                active_lora_scratch = nullptr;
+            }
+            live_lora_bindings.erase(it);
         }
         bytes += weights.unload_lora(generation);
         if (cudaMemGetInfo(&after, &total) != cudaSuccess) after = 0;
@@ -12103,6 +12225,14 @@ struct GpuModel::Impl {
         in_prefill_mode = true;
     }
 
+    int decode_scratch_rows() const {
+        if (sequences.size() > 1 && (has_mtp || has_dflash)) {
+            const int per_slot = has_dflash ? (df_max_n + 1) : std::max(mtp_steps + 1, 4);
+            return std::max(kSmallBatch, static_cast<int>(sequences.size()) * per_slot);
+        }
+        return kSmallBatch;
+    }
+
     void enter_decode_mode() {
         if (!in_prefill_mode) return;
         in_prefill_mode = false;
@@ -12117,7 +12247,7 @@ struct GpuModel::Impl {
         check_cuda(cudaStreamSynchronize(stream), "sync before decode mode");
         flush_win_offs_to_prefill_freq();
         release_prefill_scratch();
-        shrink_activation_scratch(kSmallBatch);
+        shrink_activation_scratch(decode_scratch_rows());
         grow_vram_pools();
         if (zero_copy_slabs_ready) {
             fill_free_vram_rows_from_host();
@@ -12282,7 +12412,15 @@ struct GpuModel::Impl {
 
     struct Sequence {
         std::vector<GpuLayer> state;
-        GpuBuf ple_prev, image_positions;
+        GpuBuf ple_prev, ple_prev_first, image_positions;
+        GpuBuf mtp_h, verify_residual;
+        std::vector<int> mtp_backlog;
+        std::vector<GpuBuf> df_k_rings, df_v_rings;
+        GpuBuf verify_df_taps;
+        int df_ctx_len = 0;
+        int verify_start = 0, verify_count = 0;
+        std::vector<int> verify_tokens;
+        bool verify_from_batch = false;
         VisionPrompt image;
         PrefixState checkpoints[2];
         int position = 0;
@@ -12295,9 +12433,13 @@ struct GpuModel::Impl {
     template<class Visit>
     static void sequence_buffers(GpuLayer& live, GpuLayer& slot, Visit visit) {
         visit(live.d_conv_state, slot.d_conv_state);
+        visit(live.d_conv_state_snaps, slot.d_conv_state_snaps);
         visit(live.d_ssm_state, slot.d_ssm_state);
+        visit(live.d_ssm_state_first, slot.d_ssm_state_first);
         visit(live.d_ple_hist, slot.d_ple_hist);
+        visit(live.d_ple_hist_snaps, slot.d_ple_hist_snaps);
         visit(live.d_pool_sum, slot.d_pool_sum);
+        visit(live.d_pool_sum_first, slot.d_pool_sum_first);
         visit(live.d_k_cache, slot.d_k_cache);
         visit(live.d_v_cache, slot.d_v_cache);
         visit(live.d_k_scales, slot.d_k_scales);
@@ -12308,9 +12450,25 @@ struct GpuModel::Impl {
     void select_slot(int slot) {
         if (slot == selected_slot) return;
         auto swap_state = [&](Sequence& seq) {
-            for (int i = 0; i < n_layers; ++i)
+            for (size_t i = 0; i < layers.size(); ++i)
                 sequence_buffers(layers[i], seq.state[i], [](auto& a, auto& b) { std::swap(a, b); });
             std::swap(d_ple_prev, seq.ple_prev);
+            std::swap(d_ple_prev_first, seq.ple_prev_first);
+            std::swap(d_mtp_h, seq.mtp_h);
+            std::swap(d_verify_residual, seq.verify_residual);
+            std::swap(mtp_backlog, seq.mtp_backlog);
+            if (has_dflash) {
+                for (int il = 0; il < df_n_layers; ++il) {
+                    std::swap(df_layers[il].d_k_ring, seq.df_k_rings[il]);
+                    std::swap(df_layers[il].d_v_ring, seq.df_v_rings[il]);
+                }
+                std::swap(d_verify_df_taps, seq.verify_df_taps);
+                std::swap(df_ctx_len, seq.df_ctx_len);
+            }
+            std::swap(verify_start, seq.verify_start);
+            std::swap(verify_count, seq.verify_count);
+            std::swap(verify_tokens, seq.verify_tokens);
+            std::swap(verify_from_batch, seq.verify_from_batch);
             std::swap(d_image_positions, seq.image_positions);
             std::swap(image_prompt, seq.image);
             std::swap(prefix_states, seq.checkpoints);
@@ -12324,13 +12482,22 @@ struct GpuModel::Impl {
     }
 
     int configure_slots(int requested) {
-        if (has_mtp || has_dflash || requested <= 1) return 1;
+        multi_session = true;
+        if (requested <= 1) return 1;
         requested = std::min(requested, kSmallBatch);
         size_t device_free = 0, total = 0;
         check_cuda(cudaMemGetInfo(&device_free, &total), "batch VRAM budget");
         const size_t checkpoint_bytes = 2 * prefix_state_bytes();
-        const size_t reserve = vram_headroom + kv_short_bytes(max_ctx) + checkpoint_bytes;
-        size_t sequence_bytes = d_ple_prev.bytes + checkpoint_bytes;
+        const size_t spec_extra_reserve = (has_mtp || has_dflash) ? (size_t(32) << 20) : 0;
+        const size_t reserve = vram_headroom + kv_short_bytes(max_ctx) + checkpoint_bytes + spec_extra_reserve;
+        size_t sequence_bytes = d_ple_prev.bytes + d_ple_prev_first.bytes + checkpoint_bytes;
+        if (has_mtp) sequence_bytes += d_mtp_h.bytes + d_verify_residual.bytes;
+        if (has_dflash) {
+            sequence_bytes += d_verify_df_taps.bytes;
+            for (const DFlashLayer& DL : df_layers) {
+                sequence_bytes += DL.d_k_ring.bytes + DL.d_v_ring.bytes;
+            }
+        }
         for (GpuLayer& L : layers) {
             sequence_buffers(L, L, [&](auto& a, auto&) {
                 using Buffer = std::remove_reference_t<decltype(a)>;
@@ -12351,14 +12518,33 @@ struct GpuModel::Impl {
         if (required > device_free) shrink_vram_pools(required - device_free);
         sequences.reserve(admitted);
         sequences.emplace_back();
-        sequences[0].state.resize(n_layers);
+        sequences[0].state.resize(layers.size());
+        if (has_dflash) {
+            sequences[0].df_k_rings.resize(df_n_layers);
+            sequences[0].df_v_rings.resize(df_n_layers);
+        }
         for (int slot = 1; slot < admitted; ++slot) {
             try {
                 Sequence seq;
-                seq.state.resize(n_layers);
+                seq.state.resize(layers.size());
                 seq.ple_prev.alloc(d_ple_prev.bytes);
+                if (d_ple_prev_first.bytes) seq.ple_prev_first.alloc(d_ple_prev_first.bytes);
+                if (has_mtp) {
+                    seq.mtp_h.alloc(d_mtp_h.bytes);
+                    seq.mtp_h.zero(stream);
+                    seq.verify_residual.alloc(d_verify_residual.bytes);
+                }
+                if (has_dflash) {
+                    seq.df_k_rings.resize(df_n_layers);
+                    seq.df_v_rings.resize(df_n_layers);
+                    for (int il = 0; il < df_n_layers; ++il) {
+                        seq.df_k_rings[il].alloc(df_layers[il].d_k_ring.bytes);
+                        seq.df_v_rings[il].alloc(df_layers[il].d_v_ring.bytes);
+                    }
+                    seq.verify_df_taps.alloc(d_verify_df_taps.bytes);
+                }
                 seq.mapped_ctx = max_ctx;
-                for (int i = 0; i < n_layers; ++i) {
+                for (size_t i = 0; i < layers.size(); ++i) {
                     sequence_buffers(layers[i], seq.state[i], [&](auto& a, auto& b) {
                         using Buffer = std::remove_reference_t<decltype(a)>;
                         if constexpr (std::is_same_v<Buffer, GpuBuf>) b.alloc(a.bytes);
@@ -12371,8 +12557,14 @@ struct GpuModel::Impl {
                 break;
             }
         }
-        // Graphs embed pointers to the currently selected sequence.
-        if (sequences.size() > 1) can_use_graph = false;
+        // Single-sequence CUDA graphs embed pointers to the currently selected sequence.
+        if (sequences.size() > 1) {
+            can_use_graph = false;
+            can_use_verify_graph = false;
+            can_use_cached_verify_graph = false;
+            can_use_slab_verify_graph = false;
+            destroy_graphs();
+        }
         return static_cast<int>(sequences.size());
     }
 
@@ -12527,6 +12719,7 @@ struct GpuModel::Impl {
         mtp_backlog.clear();
         verify_count = 0;
         verifying = false;
+        verify_from_batch = false;
         df_ctx_len = pos;
         return pos;
     }
@@ -12599,7 +12792,9 @@ struct GpuModel::Impl {
         image_prompt = {};
         combine_pending = false;
         mtp_backlog.clear();
+        verify_count = 0;
         verifying = false;
+        verify_from_batch = false;
         hidden_f16_valid = false;
         hidden_bf16_valid = false;
         hidden_q8_valid = false;
@@ -13850,7 +14045,7 @@ struct GpuModel::Impl {
             d_block_out.as<float>(), width, k_used, M);
     }
 
-    void run_moe(GpuLayer& L, int M, bool graph_mode = false, bool batch_decode = false) {
+    void run_moe(GpuLayer& L, int M, bool graph_mode = false, bool batch_decode = false, bool batch_verify = false) {
         const bool cached = (cache.total_rows > 0 && L.slot_of() != nullptr);
         // While a cache-mode graph is captured the host is out of the loop: see moe_graph_rows_kernel.
         const bool graph_rows = cached && capturing_cache_graph;
@@ -13858,29 +14053,34 @@ struct GpuModel::Impl {
         const int* slots_of = graph_rows ? d_graph_rows.as<int>() : L.slot_of();
         const bool expert_lora = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora;
         const bool cold_prune = use_cache && !graph_mode && cold_prune_for_layer(L.id, M);
-        const bool use_slab = zero_copy_slabs_ready && use_cache && !expert_lora && !cold_prune && !batch_decode &&
+        const bool use_slab = zero_copy_slabs_ready && use_cache && !expert_lora && !cold_prune && !batch_decode && !batch_verify &&
                               (M <= kSmallBatch) && (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts) &&
                               (L.id < kMaxDoorbellLayers) &&
                               (L.moe_fused || L.gate_exps.type == L.up_exps.type);
-        const bool use_doorbell = !use_slab && doorbell_active_pass && use_cache && !expert_lora && !cold_prune &&
+        const bool use_doorbell = !use_slab && doorbell_active_pass && use_cache && !expert_lora && !cold_prune && !batch_verify &&
                                   (M <= kSmallBatch) && (h_doorbell != nullptr) && (L.id < kMaxDoorbellLayers);
         // A cache-mode graph runs the hit pass alone, so its arithmetic is that of a step
         // without misses on the host-driven path.
-        const bool use_overlap = !use_slab && !use_doorbell && cached && !expert_lora && (M <= kSmallBatch) &&
+        const bool use_overlap = !use_slab && !use_doorbell && cached && !expert_lora && !batch_verify && (M <= kSmallBatch) &&
                                  (graph_rows ? split_hit_overlap
                                              : (!graph_mode && (cold_prune || (split_hit_overlap && !batch_decode))));
-        const bool use_grouped_overlap = grouped_moe && !batch_decode && !graph_rows && !cold_prune && (M >= 2) && (M <= kSmallBatch) &&
+        const bool use_grouped_overlap = grouped_moe && !batch_decode && !batch_verify && !graph_rows && !cold_prune && (M >= 2) && (M <= kSmallBatch) &&
                                          (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts);
         auto project = [&](const TensorView& tv, const float* x, float* y) {
             // Keep the serial projection arithmetic for routing and the shared expert.
             if (batch_decode) {
                 for (int row = 0; row < M; ++row)
                     dense_linear(tv, x + row * tv.width, y + row * tv.rows, 1);
+            } else if (batch_verify && M > kSmallBatch) {
+                for (int off = 0; off < M; off += kSmallBatch) {
+                    const int cnt = std::min(kSmallBatch, M - off);
+                    dense_linear(tv, x + size_t(off) * tv.width, y + size_t(off) * tv.rows, cnt);
+                }
             } else {
                 dense_linear(tv, x, y, M);
             }
         };
-        const bool fuse_router_shexp = !batch_decode && dense_opt_qfuse(is_sm89()) && M >= 2 && M <= kSmallBatch &&
+        const bool fuse_router_shexp = !batch_decode && !batch_verify && dense_opt_qfuse(is_sm89()) && M >= 2 && M <= kSmallBatch &&
                                        L.gate_inp.on_gpu && L.gate_inp_shexp.on_gpu &&
                                        L.gate_inp.type == L.gate_inp_shexp.type &&
                                        L.gate_inp.width == L.gate_inp_shexp.width &&
@@ -13974,7 +14174,7 @@ struct GpuModel::Impl {
                         d_hidden.as<float>() + row * width, d_shexp_g.as<float>() + row * sh_ff_dim, width, sh_ff_dim);
                 }
             });
-        } else if (!batch_decode && dense_opt_qfuse(is_sm89()) && M >= 2 && M <= kSmallBatch && tensor_cores && cc_major >= 8 &&
+        } else if (!batch_decode && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kSmallBatch || batch_verify) && tensor_cores && cc_major >= 8 &&
                    !L.gate_shexp.lora && !L.up_shexp.lora &&
                    L.gate_shexp.on_gpu && L.up_shexp.on_gpu &&
                    L.gate_shexp.type == QUANT_Q8_0 && L.up_shexp.type == QUANT_Q8_0 &&
@@ -13982,27 +14182,47 @@ struct GpuModel::Impl {
                    ((reinterpret_cast<uintptr_t>(L.gate_shexp.data) & 3) == 0) &&
                    ((reinterpret_cast<uintptr_t>(L.up_shexp.data) & 3) == 0)) {
             ensure_hidden_q8(M);
-            with_exact_token_count_2_8(M, [&](auto nt) {
-                shexp_fused_gate_up_swiglu_q8_multi_kernel<decltype(nt)::value><<<sh_ff_dim, dim3(32, 4), 0, stream>>>(
-                    L.gate_shexp.data, L.gate_shexp.row_bytes,
-                    L.up_shexp.data, L.up_shexp.row_bytes,
-                    d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                    d_shexp_g.as<float>(), width, sh_ff_dim);
-            });
+            for (int off = 0; off < M; off += kSmallBatch) {
+                const int cnt = std::min(kSmallBatch, M - off);
+                if (cnt >= 2) {
+                    with_exact_token_count_2_8(cnt, [&](auto nt) {
+                        shexp_fused_gate_up_swiglu_q8_multi_kernel<decltype(nt)::value><<<sh_ff_dim, dim3(32, 4), 0, stream>>>(
+                            L.gate_shexp.data, L.gate_shexp.row_bytes,
+                            L.up_shexp.data, L.up_shexp.row_bytes,
+                            d_hidden_q8.as<int8_t>() + size_t(off) * width,
+                            d_hidden_ds.as<__half2>() + size_t(off) * (width >> 5),
+                            d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
+                    });
+                } else {
+                    const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
+                    shexp_fused_gate_up_swiglu_kernel<QUANT_Q8_0><<<sh_ff_dim, dim3(32, nwarps), 0, stream>>>(
+                        L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
+                        d_hidden.as<float>() + size_t(off) * width, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
+                }
+            }
         } else {
             project(L.gate_shexp, d_hidden.as<float>(), d_shexp_g.as<float>());
             project(L.up_shexp, d_hidden.as<float>(), d_shexp_u.as<float>());
             const int n_sh = M * sh_ff_dim;
             swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
         }
-        if (!batch_decode && dense_opt_qfuse(is_sm89()) && M >= 2 && M <= kSmallBatch && tensor_cores && cc_major >= 8 &&
+        if (!batch_decode && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kSmallBatch || batch_verify) && tensor_cores && cc_major >= 8 &&
             !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
             L.down_shexp.width == 512) {
-            with_exact_token_count_2_8(M, [&](auto nt) {
-                shexp_down_q8_smem_multi_kernel<decltype(nt)::value><<<(L.down_shexp.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
-                    L.down_shexp.data, L.down_shexp.row_bytes,
-                    d_shexp_g.as<float>(), d_shexp_out.as<float>(), L.down_shexp.rows);
-            });
+            for (int off = 0; off < M; off += kSmallBatch) {
+                const int cnt = std::min(kSmallBatch, M - off);
+                if (cnt >= 2) {
+                    with_exact_token_count_2_8(cnt, [&](auto nt) {
+                        shexp_down_q8_smem_multi_kernel<decltype(nt)::value><<<(L.down_shexp.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
+                            L.down_shexp.data, L.down_shexp.row_bytes,
+                            d_shexp_g.as<float>() + size_t(off) * sh_ff_dim,
+                            d_shexp_out.as<float>() + size_t(off) * width, L.down_shexp.rows);
+                    });
+                } else {
+                    dense_linear(L.down_shexp, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim,
+                                 d_shexp_out.as<float>() + size_t(off) * width, 1);
+                }
+            }
         } else {
             project(L.down_shexp, d_shexp_g.as<float>(), d_shexp_out.as<float>());
         }
@@ -14437,7 +14657,7 @@ struct GpuModel::Impl {
                 d_exp_ids.as<int>(), d_exp_w.as<float>(), M, k_used, n_experts,
                 d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_bucket_w.as<float>(), d_bucket_pos.as<int>(),
                 d_active_experts.as<int>(), d_n_active.as<int>());
-            if (run_moe_mma(L, M, slots_of)) {
+            if (!batch_decode && !batch_verify && run_moe_mma(L, M, slots_of)) {
                 if (use_cache) {
                     check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
                     moe_done_recorded = true;
@@ -14449,7 +14669,7 @@ struct GpuModel::Impl {
             if (!graph_mode) slot_buf.alloc(pairs * width * sizeof(float));
 
             const int max_active = std::min(n_experts, M * k_used);
-            const bool use_q4k_dp4a = !batch_decode && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+            const bool use_q4k_dp4a = !batch_decode && !batch_verify && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
                                       gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
                                       L.down_exps.type == QUANT_Q4_K &&
                                       (width % 256 == 0) && (ff_dim % 256 == 0);
@@ -14514,6 +14734,23 @@ struct GpuModel::Impl {
                             }
                         }
                     });
+                } else if (q4k_dp4a_gate_up) {
+                    ensure_hidden_q8(M);
+                    if (M == 2) {
+                        moe_grouped_gate_up_q4k_q8_kernel<2><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
+                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                            up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
+                            width, ff_dim, slots_of, d_active_experts.as<int>(), d_n_active.as<int>());
+                    } else {
+                        moe_grouped_gate_up_q4k_q8_kernel<4><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
+                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                            up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
+                            width, ff_dim, slots_of, d_active_experts.as<int>(), d_n_active.as<int>());
+                    }
                 } else if (L.moe_fused) {
                     dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
                         moe_grouped_fused_gate_up_kernel<decltype(tag)::value><<<dim3((ff_dim + 3) / 4, max_active), dim3(32, 4), 0, stream>>>(
@@ -17223,25 +17460,120 @@ struct GpuModel::Impl {
         return pick;
     }
 
+    uint64_t effective_moe_lora_gen(int layer_id, uint64_t gen, const LoraBinding* binding) const {
+        if (!gen || !binding) return 0;
+        const LayerLoraViews& v = binding->per_layer[layer_id];
+        return (v.has_shexp_lora || v.has_expert_lora) ? gen : 0;
+    }
+
+    void run_batch_moe_layer(GpuLayer& L, int S, const int* row_offs, const int* row_cnts,
+                             const uint64_t* row_gens, LoraBinding* const* slot_bindings,
+                             int total_M, size_t stride, size_t hidden_stride, size_t scatter_stride,
+                             bool batch_verify) {
+        auto copy = [&](void* dst, const void* src, size_t bytes) {
+            check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream), "copy batch row");
+        };
+        const uint64_t first_eff = effective_moe_lora_gen(L.id, row_gens[0], slot_bindings[0]);
+        bool homogeneous = true;
+        for (int r = 1; r < S; ++r) {
+            if (effective_moe_lora_gen(L.id, row_gens[r], slot_bindings[r]) != first_eff) {
+                homogeneous = false;
+                break;
+            }
+        }
+        if (homogeneous) {
+            LoraBinding* b = first_eff ? slot_bindings[0] : nullptr;
+            if (first_eff) {
+                for (int r = 0; r < S; ++r) {
+                    if (row_gens[r] == first_eff) { b = slot_bindings[r]; break; }
+                }
+            }
+            if (!live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed) {
+                bind_layer_lora(L, first_eff, b);
+                ensure_lora_scratch(b, total_M);
+                if (first_eff != active_lora_generation) layers_lora_mixed = true;
+            }
+            copy(d_residual.ptr, batch_residual.ptr, size_t(total_M) * stride);
+            copy(d_hidden.ptr, batch_hidden.ptr, size_t(total_M) * hidden_stride);
+            copy(d_scatter.ptr, batch_scatter.ptr, size_t(total_M) * scatter_stride);
+            hidden_f16_valid = false;
+            hidden_bf16_valid = false;
+            hidden_q8_valid = false;
+            run_moe(L, total_M, false, !batch_verify, batch_verify);
+            run_combine(L.id, total_M);
+            flush_combine(total_M);
+            copy(batch_residual.ptr, d_residual.ptr, size_t(total_M) * stride);
+            return;
+        }
+        layers_lora_mixed = true;
+        std::vector<uint64_t> groups;
+        groups.reserve(S);
+        for (int r = 0; r < S; ++r) {
+            const uint64_t eg = effective_moe_lora_gen(L.id, row_gens[r], slot_bindings[r]);
+            if (std::find(groups.begin(), groups.end(), eg) == groups.end()) groups.push_back(eg);
+        }
+        for (uint64_t g : groups) {
+            LoraBinding* b = nullptr;
+            int g_M = 0;
+            for (int r = 0; r < S; ++r) {
+                if (effective_moe_lora_gen(L.id, row_gens[r], slot_bindings[r]) != g) continue;
+                if (g && !b) b = slot_bindings[r];
+                const int m_r = row_cnts[r];
+                copy(d_residual.as<uint8_t>() + size_t(g_M) * stride,
+                     batch_residual.as<uint8_t>() + size_t(row_offs[r]) * stride, size_t(m_r) * stride);
+                copy(d_hidden.as<uint8_t>() + size_t(g_M) * hidden_stride,
+                     batch_hidden.as<uint8_t>() + size_t(row_offs[r]) * hidden_stride, size_t(m_r) * hidden_stride);
+                copy(d_scatter.as<uint8_t>() + size_t(g_M) * scatter_stride,
+                     batch_scatter.as<uint8_t>() + size_t(row_offs[r]) * scatter_stride, size_t(m_r) * scatter_stride);
+                g_M += m_r;
+            }
+            bind_layer_lora(L, g, b);
+            ensure_lora_scratch(b, g_M);
+            hidden_f16_valid = false;
+            hidden_bf16_valid = false;
+            hidden_q8_valid = false;
+            run_moe(L, g_M, false, !batch_verify, batch_verify);
+            run_combine(L.id, g_M);
+            flush_combine(g_M);
+            int off = 0;
+            for (int r = 0; r < S; ++r) {
+                if (effective_moe_lora_gen(L.id, row_gens[r], slot_bindings[r]) != g) continue;
+                const int m_r = row_cnts[r];
+                copy(batch_residual.as<uint8_t>() + size_t(row_offs[r]) * stride,
+                     d_residual.as<uint8_t>() + size_t(off) * stride, size_t(m_r) * stride);
+                off += m_r;
+            }
+        }
+    }
+
     void decode_batch(const std::vector<GpuModel::DecodeRow>& rows) {
         const int count = static_cast<int>(rows.size());
         if (count == 0) return;
+        const bool any_live_lora = !live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed;
         if (count == 1) {
             const auto& row = rows.front();
             select_slot(row.slot);
+            if (any_live_lora || row.lora_generation != 0) select_lora(row.lora_generation);
             *row.logits = (can_use_graph || can_use_slab_verify_graph) && image_prompt.images.empty()
                 ? step_decode(row.token, row.candidates)
                 : run_chunk(&row.token, 1, true, row.candidates);
             return;
         }
         enter_decode_mode();
-        std::array<int, kSmallBatch> tokens{}, positions{};
+        std::array<int, kSmallBatch> tokens{}, positions{}, row_offs{}, row_cnts{};
+        std::array<uint64_t, kSmallBatch> row_gens{};
+        std::array<LoraBinding*, kSmallBatch> slot_bindings{};
         for (int r = 0; r < count; ++r) {
             select_slot(rows[r].slot);
             if (pos >= max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
             ensure_kv_capacity(pos + 1);
             tokens[r] = rows[r].token;
             positions[r] = pos;
+            row_offs[r] = r;
+            row_cnts[r] = 1;
+            row_gens[r] = rows[r].lora_generation;
+            slot_bindings[r] = row_gens[r] ? &live_lora_bindings.at(row_gens[r]) : nullptr;
+            if (row_gens[r] != active_lora_generation) layers_lora_mixed = true;
         }
         const size_t hidden_stride = size_t(width) * sizeof(float);
         const size_t scatter_stride = size_t(streams) * sizeof(float);
@@ -17276,6 +17608,10 @@ struct GpuModel::Impl {
             GpuLayer& L = layers[i];
             for (int r = 0; r < count; ++r) {
                 select_slot(rows[r].slot);
+                if (any_live_lora || row_gens[r] != 0) {
+                    bind_layer_lora(L, row_gens[r], slot_bindings[r]);
+                    ensure_lora_scratch(slot_bindings[r], 1);
+                }
                 auto* residual = batch_residual.as<uint8_t>() + r * stride;
                 copy(d_residual.ptr, residual, stride);
                 copy(d_tokens.ptr, batch_tokens.as<int>() + r, sizeof(int));
@@ -17291,13 +17627,8 @@ struct GpuModel::Impl {
                 copy(batch_hidden.as<uint8_t>() + r * hidden_stride, d_hidden.ptr, hidden_stride);
                 copy(batch_scatter.as<uint8_t>() + r * scatter_stride, d_scatter.ptr, scatter_stride);
             }
-            copy(d_residual.ptr, batch_residual.ptr, count * stride);
-            copy(d_hidden.ptr, batch_hidden.ptr, count * hidden_stride);
-            copy(d_scatter.ptr, batch_scatter.ptr, count * scatter_stride);
-            run_moe(L, count, false, true);
-            run_combine(L.id, count);
-            flush_combine(count);
-            copy(batch_residual.ptr, d_residual.ptr, count * stride);
+            run_batch_moe_layer(L, count, row_offs.data(), row_cnts.data(), row_gens.data(),
+                                slot_bindings.data(), count, stride, hidden_stride, scatter_stride, false);
         }
         for (int r = 0; r < count; ++r) {
             select_slot(rows[r].slot);
@@ -17317,10 +17648,141 @@ struct GpuModel::Impl {
             std::fprintf(stderr, "qwen4 decode: gpu_batch_width=%d\n", count);
     }
 
+    void verify_batch(const std::vector<GpuModel::VerifyRow>& rows) {
+        const int S = static_cast<int>(rows.size());
+        if (S == 0) return;
+        const bool any_live_lora = !live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed;
+        if (S == 1) {
+            const auto& row = rows.front();
+            select_slot(row.slot);
+            if (any_live_lora || row.lora_generation != 0) select_lora(row.lora_generation);
+            *row.logits = verify(row.tokens, row.count, row.candidates);
+            return;
+        }
+        enter_decode_mode();
+        wait_adapt_pending();
+        std::vector<int> row_offs(S), row_cnts(S), positions(S), flat_tokens;
+        std::vector<uint64_t> row_gens(S);
+        std::vector<LoraBinding*> slot_bindings(S, nullptr);
+        int total_M = 0;
+        for (int r = 0; r < S; ++r) {
+            const int m_r = rows[r].count;
+            if (m_r < 1 || m_r > kSmallBatch)
+                throw std::invalid_argument("Qwen4 GPU: invalid batched verify token count");
+            if (m_r > 1 && m_r - 1 > verify_snap_slots)
+                throw std::invalid_argument("Qwen4 GPU: batched verify count exceeds snapshot capacity");
+            select_slot(rows[r].slot);
+            if (pos + m_r > max_ctx)
+                throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
+            for (int k = 0; k < m_r; ++k) {
+                if (rows[r].tokens[k] < 0 || rows[r].tokens[k] >= vocab)
+                    throw std::runtime_error("Qwen4 GPU: token ID outside vocabulary");
+            }
+            ensure_kv_capacity(pos + m_r);
+            row_offs[r] = total_M;
+            row_cnts[r] = m_r;
+            positions[r] = pos;
+            row_gens[r] = rows[r].lora_generation;
+            slot_bindings[r] = row_gens[r] ? &live_lora_bindings.at(row_gens[r]) : nullptr;
+            if (row_gens[r] != active_lora_generation) layers_lora_mixed = true;
+            flat_tokens.insert(flat_tokens.end(), rows[r].tokens, rows[r].tokens + m_r);
+            verify_start = pos;
+            verify_count = m_r;
+            verify_tokens.assign(rows[r].tokens, rows[r].tokens + m_r);
+            verify_from_batch = true;
+            total_M += m_r;
+        }
+        alloc_activation_scratch(total_M);
+        const size_t hidden_stride = size_t(width) * sizeof(float);
+        const size_t scatter_stride = size_t(streams) * sizeof(float);
+        const size_t stride = size_t(streams) * hidden_stride;
+        batch_residual.alloc(size_t(total_M) * stride);
+        batch_hidden.alloc(size_t(total_M) * hidden_stride);
+        batch_scatter.alloc(size_t(total_M) * scatter_stride);
+        batch_tokens.alloc(size_t(total_M) * sizeof(int));
+        auto copy = [&](void* dst, const void* src, size_t bytes) {
+            check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream), "copy batch verify row");
+        };
+        check_cuda(cudaMemcpyAsync(batch_tokens.ptr, flat_tokens.data(), size_t(total_M) * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream), "upload batch verify tokens");
+        if (token_embd.on_gpu) {
+            dispatch_quant(token_embd.type, [&](auto tag) {
+                embed_broadcast_kernel<decltype(tag)::value><<<total_M, 256, 0, stream>>>(
+                    token_embd.data, token_embd.row_bytes, batch_tokens.as<int>(),
+                    batch_residual.as<float>(), width, streams, total_M);
+            });
+        } else {
+            Vec embeddings(size_t(total_M) * streams * width);
+            for (int t = 0; t < total_M; ++t) {
+                const Vec emb = weights.row("token_embd.weight", flat_tokens[t]);
+                for (int st = 0; st < streams; ++st)
+                    std::copy(emb.begin(), emb.end(), embeddings.begin() + (size_t(t) * streams + st) * width);
+            }
+            check_cuda(cudaMemcpyAsync(batch_residual.ptr, embeddings.data(), size_t(total_M) * stride,
+                                       cudaMemcpyHostToDevice, stream), "upload batch verify embeddings");
+        }
+
+        for (int i = 0; i < n_layers; ++i) {
+            GpuLayer& L = layers[i];
+            verifying = true;
+            for (int r = 0; r < S; ++r) {
+                const int m_r = row_cnts[r];
+                select_slot(rows[r].slot);
+                if (any_live_lora || row_gens[r] != 0) {
+                    bind_layer_lora(L, row_gens[r], slot_bindings[r]);
+                    ensure_lora_scratch(slot_bindings[r], m_r);
+                }
+                auto* residual = batch_residual.as<uint8_t>() + size_t(row_offs[r]) * stride;
+                copy(d_residual.ptr, residual, size_t(m_r) * stride);
+                copy(d_tokens.ptr, batch_tokens.as<int>() + row_offs[r], size_t(m_r) * sizeof(int));
+                check_cuda(cudaMemcpyAsync(d_pos.ptr, positions.data() + r, sizeof(int),
+                                           cudaMemcpyHostToDevice, stream), "upload batch verify position");
+                if (L.has_ple) run_ple(L, m_r);
+                run_mixer_read(L.attn_mixer, m_r);
+                if (has_dflash && L.dflash_tap_idx >= 0) {
+                    dflash2_k::capture_tap_kernel<<<dim3((width + 255) / 256, m_r), 256, 0, stream>>>(
+                        d_hidden.as<float>(), d_verify_df_taps.as<float>(), m_r, width, df_n_taps, L.dflash_tap_idx);
+                }
+                if (L.is_recurrent) run_recurrent(L, m_r, positions[r]);
+                else run_attention(L, m_r, positions[r], false);
+                run_combine(L.id, m_r);
+                run_mixer_read(L.ffn_mixer, m_r);
+                copy(residual, d_residual.ptr, size_t(m_r) * stride);
+                copy(batch_hidden.as<uint8_t>() + size_t(row_offs[r]) * hidden_stride, d_hidden.ptr, size_t(m_r) * hidden_stride);
+                copy(batch_scatter.as<uint8_t>() + size_t(row_offs[r]) * scatter_stride, d_scatter.ptr, size_t(m_r) * scatter_stride);
+            }
+            verifying = false;
+            run_batch_moe_layer(L, S, row_offs.data(), row_cnts.data(), row_gens.data(),
+                                slot_bindings.data(), total_M, stride, hidden_stride, scatter_stride, true);
+        }
+
+        for (int r = 0; r < S; ++r) {
+            const int m_r = row_cnts[r];
+            select_slot(rows[r].slot);
+            copy(d_residual.ptr, batch_residual.as<uint8_t>() + size_t(row_offs[r]) * stride, size_t(m_r) * stride);
+            if (has_mtp) {
+                copy(d_verify_residual.ptr, d_residual.ptr, size_t(m_r) * stride);
+            }
+            run_mixer_read(head_mixer, m_r);
+            if (m_r == 1 && rows[r].candidates && decode_proxy.ready() && output_w.on_gpu) {
+                run_head_proxy_top20(decode_proxy, output_w, d_hidden.as<float>(), rows[r].candidates);
+                rows[r].logits->clear();
+            } else {
+                dense_linear(output_w, d_hidden.as<float>(), d_logits.as<float>(), m_r);
+                *rows[r].logits = read_logits(m_r, rows[r].candidates);
+            }
+            pos += m_r;
+            d_pos_dirty = true;
+        }
+        if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
+            std::fprintf(stderr, "qwen4 verify: gpu_batch_width=%d total_tokens=%d\n", S, total_M);
+    }
+
     template <class Body>
     void launch_graph(cudaGraphExec_t& exec, Body body, bool doorbell = false) {
-        if (doorbell && doorbell_generation != GpuBuf::generation) {
+        if (graph_generation != GpuBuf::generation || (doorbell && doorbell_generation != GpuBuf::generation)) {
             destroy_graphs();
+            graph_generation = GpuBuf::generation;
             doorbell_generation = GpuBuf::generation;
         }
         while (!exec) {
@@ -17336,7 +17798,7 @@ struct GpuModel::Impl {
             check_cuda(result, "instantiate Qwen4 graph");
             ++graph_captures;
             // A body that grew a scratch buffer moved it under every graph captured so far.
-            if ((cache_graph || doorbell) && generation != GpuBuf::generation) {
+            if (generation != GpuBuf::generation) {
                 destroy_graphs();
                 graph_generation = GpuBuf::generation;
                 doorbell_generation = GpuBuf::generation;
@@ -17438,6 +17900,7 @@ struct GpuModel::Impl {
             enter_prefill_mode(M, M);
         }
         ensure_kv_capacity(pos + M);
+        ensure_lora_scratch(active_lora_binding, M);
 
         const int start_pos = pos;
         check_cuda(cudaMemcpyAsync(d_pos.ptr, &start_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload start_pos");
@@ -17561,7 +18024,7 @@ struct GpuModel::Impl {
 
     // Fuse captured target taps [0..count-1] at positions [start_pos..start_pos+count-1]
     // and inject K/V into each DFlash2 layer's sliding-window ring buffer.
-    void dflash_inject(int start_pos, int count) {
+    void dflash_inject(int start_pos, int count, const float* taps_base = nullptr) {
         if (!has_dflash || count <= 0) return;
         int skip = 0;
         if (df_window > 0 && count > df_window) {
@@ -17569,7 +18032,8 @@ struct GpuModel::Impl {
         }
         const int n = count - skip;
         const int pos0 = start_pos + skip;
-        const float* taps_ptr = d_df_taps.as<float>() + size_t(skip) * size_t(df_n_taps) * width;
+        const float* base = taps_base ? taps_base : d_df_taps.as<float>();
+        const float* taps_ptr = base + size_t(skip) * size_t(df_n_taps) * width;
         launch_linear(cublas, df_fc, taps_ptr, d_df_g.as<float>(), n,
                       d_dequant_ws, d_dense_stage, stream, tile_ws(n), cc_major, &d_small_q8, &d_small_ds);
         dflash2_k::rmsnorm_rows_kernel<<<n, 256, 0, stream>>>(
@@ -17946,6 +18410,7 @@ struct GpuModel::Impl {
         enter_decode_mode();
         ensure_kv_capacity(pos + count);
         verifying = true;
+        verify_from_batch = false;
         verify_start = pos;
         verify_count = count;
         verify_tokens.assign(tokens, tokens + count);
@@ -18140,10 +18605,11 @@ struct GpuModel::Impl {
             }
         }
         if (has_dflash) {
-            dflash_inject(verify_start, kept);
+            dflash_inject(verify_start, kept, verify_from_batch ? d_verify_df_taps.as<float>() : d_df_taps.as<float>());
         } else if (has_mtp) {
             // The MTP block still has to read the kept tokens after the first, then the next one.
-            check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_last_residual.ptr, size_t(kept) * ch * sizeof(float),
+            const void* res_src = verify_from_batch ? d_verify_residual.ptr : d_last_residual.ptr;
+            check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, res_src, size_t(kept) * ch * sizeof(float),
                                        cudaMemcpyDeviceToDevice, stream), "queue residual rows");
             mtp_backlog.assign(verify_tokens.begin() + 1, verify_tokens.begin() + kept);
         }
@@ -18219,6 +18685,7 @@ struct GpuModel::Impl {
         }
         enter_prefill_mode(W, prefill_chunk);
         ensure_kv_capacity(pos + W);
+        ensure_lora_scratch(active_lora_binding, prefill_chunk);
 
         const int win_start = pos;
         const int ch = streams * width;
@@ -18461,6 +18928,7 @@ GpuModel::GpuModel(Weights& weights, int max_context, bool enable_mtp)
 int GpuModel::configure_slots(int requested) { return impl_->configure_slots(requested); }
 void GpuModel::select_slot(int slot) { impl_->select_slot(slot); }
 void GpuModel::decode_batch(const std::vector<DecodeRow>& rows) { impl_->decode_batch(rows); }
+void GpuModel::verify_batch(const std::vector<VerifyRow>& rows) { impl_->verify_batch(rows); }
 size_t GpuModel::parked_prefix_bytes() const { return impl_->parked_prefix_bytes(); }
 std::vector<uint8_t> GpuModel::park_prefix() { return impl_->park_prefix(); }
 void GpuModel::unpark_prefix(const std::vector<uint8_t>& data) { impl_->unpark_prefix(data); }

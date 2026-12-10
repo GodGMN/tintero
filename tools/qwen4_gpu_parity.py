@@ -1184,6 +1184,73 @@ def test_kv_q4(engine: Path, model: Path, tmp: Path, ref_map: dict):
             ok = False
     return ok
 
+def test_batch_spec(engine: Path, model: Path, draft: Path, tmp: Path, label: str, settings: dict,
+                    prompts: list[list[int]], gen: int = 20):
+    """Concurrent batched speculative decoding (MTP or DFlash2) matches serial token-for-token."""
+    from concurrent.futures import ThreadPoolExecutor
+    import re
+    import threading
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from serve.server import StrataEngine
+
+    def run_set(batch_width: int, sampling: dict):
+        log = tmp / f"batch-spec-{label.replace(' ', '_')}-b{batch_width}.log"
+        log.unlink(missing_ok=True)
+        env = {**os.environ, "TINTERO_QWEN4_BATCH": str(batch_width), "TINTERO_QWEN4_BATCH_TRACE": "1",
+               "TINTERO_QWEN4_PREFIX": "1", **settings}
+        args = ["--model", str(model), "--max-context", "320", "--draft", str(draft)]
+        eng = StrataEngine(str(engine), args, log=str(log), env=env)
+        try:
+            info = dict(eng.info)
+            if batch_width > 1:
+                if eng.multi < batch_width or info.get("active_slots", 1) < batch_width:
+                    raise RuntimeError(f"expected active_slots>={batch_width}, got multi={eng.multi} info={info}")
+                if not (info.get("mtp") or info.get("dflash")):
+                    raise RuntimeError(f"expected mtp or dflash enabled in batch mode, got {info}")
+
+            def one(ids, gate=None):
+                toks = []
+                for tok in eng.generate(ids, gen, sampling, threading.Event()):
+                    if tok is not None:
+                        toks.append(int(tok))
+                        if gate is not None:
+                            gate.set()
+                return toks, dict(eng.last)
+
+            if batch_width == 1:
+                res = [one(p) for p in prompts]
+            else:
+                first_tok = threading.Event()
+                with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+                    f0 = pool.submit(one, prompts[0], first_tok)
+                    first_tok.wait(timeout=30)
+                    rest = [pool.submit(one, p) for p in prompts[1:]]
+                    res = [f0.result(), *(f.result() for f in rest)]
+            return res, info, log.read_text(encoding="utf-8", errors="replace")
+        finally:
+            eng.close()
+
+    greedy = {"temperature": 0, "seed": 7}
+    serial, _, _ = run_set(1, greedy)
+    batched, info, log_text = run_set(len(prompts), greedy)
+    widths = [int(x) for x in re.findall(r"gpu_batch_width=(\d+)", log_text)]
+    ok = True
+    for i, ((s_toks, _), (b_toks, b_last)) in enumerate(zip(serial, batched)):
+        if s_toks != b_toks:
+            print(f"[FAIL] batched {label} slot {i}: serial={s_toks} batched={b_toks}")
+            ok = False
+        if b_last.get("drafts_offered", 0) <= 0:
+            print(f"[FAIL] batched {label} slot {i}: no drafts offered ({b_last})")
+            ok = False
+    if max(widths, default=0) < 2:
+        print(f"[FAIL] batched {label}: never reached gpu_batch_width >= 2 (widths={widths})")
+        ok = False
+    if ok:
+        print(f"[PASS] batched {label} (B={len(prompts)}, peak_width={max(widths)}, "
+              f"mtp={info.get('mtp')}, dflash={info.get('dflash')})")
+    return ok
+
+
 CASES = [
     # name, split GGUF, prompt, generated tokens
     ("short dense", False, [1, 5, 17, 42, 99, 3], 12),
@@ -1286,6 +1353,20 @@ def main():
         if not test_serve_reset(engine, split1, p1, p2, e1, e2):
             all_ok = False
         if not test_dflash2_sampling_distribution(engine, split1, dflash, tmp):
+            all_ok = False
+        batch_prompts = [
+            [(i * 5 + 1) % 120 for i in range(12)],
+            [(i * 7 + 3) % 120 for i in range(40)],
+            [(i * 11 + 5) % 120 for i in range(24)],
+        ]
+        if not test_batch_spec(engine, single, draft, tmp, "MTP FP32",
+                               {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"}, batch_prompts):
+            all_ok = False
+        if not test_batch_spec(engine, single, dflash, tmp, "DFlash2",
+                               {"TINTERO_QWEN4_FP32": "0"}, batch_prompts):
+            all_ok = False
+        if not test_batch_spec(engine, single, draft, tmp, "MTP expert cache",
+                               {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"}, batch_prompts):
             all_ok = False
         # Chunks of 10 and 130 end inside an index pool of four tokens. 130 tokens take the
         # tensor-core path of a real prompt chunk.
