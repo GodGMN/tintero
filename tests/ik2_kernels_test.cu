@@ -1830,65 +1830,267 @@ void test_sequence_kernels() {
 }
 
 void test_sparse_decode() {
-    // Different landmark keys win for each KV head. The last page has one live token.
-    constexpr int H = 4, KV = 2, D = 128, n = 32769, page_size = 64;
-    constexpr int budget = k::kSparsePages, total = (n + page_size - 1) / page_size;
-    std::vector<uint8_t> keys(size_t(n) * KV * D), values(keys.size());
-    std::vector<uint16_t> q(H * D);
-    for (int h = 0; h < H; ++h) q[h * D + h % 2] = f2h_host(1.f);
-    for (int t = 0; t < n; ++t) {
-        for (int kv = 0; kv < KV; ++kv) {
-            const int page = t / page_size;
-            const size_t row = (size_t(t) * KV + kv) * D;
-            if (page % 3 == kv && t % page_size == (kv ? 48 : 16)) keys[row + kv] = 0x48; // 4
-            values[row] = (page % 3 == kv || t == n - 1) ? 0x40 : 0xb8; // 2 or -1
-        }
-    }
-    auto* dq = dev(q);
-    auto* dk = dev(keys);
-    auto* dv = dev(values);
-    auto* pos = dev(std::vector<int>{n - 1});
-    auto* rel = dev(std::vector<float>(H, 1.f));
-    auto* projection = dev(std::vector<float>{4.f, 2.f});
-    auto* sink = dev(std::vector<float>(H, 8.f));
-    auto* pages = dev_n<int>(KV * budget);
-    auto* out = dev_n<float>(H * D);
-    auto* scratch = dev_n<float>(k::attn_decode_mma_scratch(H, 64));
-    k::sparse_decode(dq, rel, sink, dk, dv, k::Fp8KvLayout(0), H, KV, pos, 1.f, 1.f, projection, 1, 2,
-                            pages, scratch, out, nullptr, nullptr, nullptr);
-    const auto actual = host(pages, KV * budget);
-    std::vector<int> selected(KV * budget);
-    std::vector<double> expected(H * D);
-    for (int kv = 0; kv < KV; ++kv) {
-        double z[2] = {std::exp(8.), std::exp(8.)}, sum[2] = {}; // sink
-        for (int slot = 0; slot < budget; ++slot) {
-            int page = slot;
-            if (slot >= budget - 24) page = total - budget + slot;
-            else if (slot >= 2) {
-                const int begin = 2 + (slot - 2) * (total - 26) / (budget - 26);
-                const int end = 2 + (slot - 1) * (total - 26) / (budget - 26);
-                page = begin;
-                for (int candidate = begin; candidate < end; ++candidate)
-                    if (candidate % 3 == kv) { page = candidate; break; }
-            }
-            selected[kv * budget + slot] = page;
-            for (int t = page * page_size; t < std::min(n, (page + 1) * page_size); ++t) {
+    // 1. Original landmark check (FP8): different landmark keys win for each KV head, partial last page.
+    {
+        constexpr int H = 4, KV = 2, D = 128, n = 32769, page_size = 64;
+        constexpr int budget = k::kSparsePages, total = (n + page_size - 1) / page_size;
+        std::vector<uint8_t> keys(size_t(n) * KV * D), values(keys.size());
+        std::vector<uint16_t> q(H * D);
+        for (int h = 0; h < H; ++h) q[h * D + h % 2] = f2h_host(1.f);
+        for (int t = 0; t < n; ++t) {
+            for (int kv = 0; kv < KV; ++kv) {
+                const int page = t / page_size;
                 const size_t row = (size_t(t) * KV + kv) * D;
-                for (int h = 0; h < 2; ++h) {
-                    const double bias = t == n - 1 ? 4. : t == n - 2 ? 2. : 0.;
-                    const double w = std::exp((keys[row + h] ? 4. : 0.) + bias);
-                    z[h] += w;
-                    sum[h] += w * (values[row] == 0x40 ? 2. : -1.);
+                if (page % 3 == kv && t % page_size == (kv ? 48 : 16)) keys[row + kv] = 0x48; // 4
+                values[row] = (page % 3 == kv || t == n - 1) ? 0x40 : 0xb8; // 2 or -1
+            }
+        }
+        auto* dq = dev(q);
+        auto* dk = dev(keys);
+        auto* dv = dev(values);
+        auto* pos = dev(std::vector<int>{n - 1});
+        auto* rel = dev(std::vector<float>(H, 1.f));
+        auto* projection = dev(std::vector<float>{4.f, 2.f});
+        auto* sink = dev(std::vector<float>(H, 8.f));
+        auto* pages = dev_n<int>(KV * budget);
+        auto* out = dev_n<float>(H * D);
+        auto* scratch = dev_n<float>(k::attn_decode_mma_scratch(H, 64));
+        k::sparse_decode(dq, rel, sink, dk, dv, k::Fp8KvLayout(0), H, KV, pos, 1.f, 1.f, projection, 1, 2,
+                         pages, scratch, out, nullptr, nullptr, nullptr);
+        const auto actual = host(pages, KV * budget);
+        std::vector<int> selected(KV * budget);
+        std::vector<double> expected(H * D);
+        for (int kv = 0; kv < KV; ++kv) {
+            double z[2] = {std::exp(8.), std::exp(8.)}, sum[2] = {}; // sink
+            for (int slot = 0; slot < budget; ++slot) {
+                int page = slot;
+                if (slot >= budget - 24) page = total - budget + slot;
+                else if (slot >= 2) {
+                    const int begin = 2 + (slot - 2) * (total - 26) / (budget - 26);
+                    const int end = 2 + (slot - 1) * (total - 26) / (budget - 26);
+                    page = begin;
+                    for (int candidate = begin; candidate < end; ++candidate)
+                        if (candidate % 3 == kv) { page = candidate; break; }
+                }
+                selected[kv * budget + slot] = page;
+                for (int t = page * page_size; t < std::min(n, (page + 1) * page_size); ++t) {
+                    const size_t row = (size_t(t) * KV + kv) * D;
+                    for (int h = 0; h < 2; ++h) {
+                        const double bias = t == n - 1 ? 4. : t == n - 2 ? 2. : 0.;
+                        const double w = std::exp((keys[row + h] ? 4. : 0.) + bias);
+                        z[h] += w;
+                        sum[h] += w * (values[row] == 0x40 ? 2. : -1.);
+                    }
                 }
             }
+            for (int h = 0; h < 2; ++h) expected[(kv * 2 + h) * D] = sum[h] / z[h];
         }
-        for (int h = 0; h < 2; ++h) expected[(kv * 2 + h) * D] = sum[h] / z[h];
+        expect_true("sparse page ids by KV head", actual == selected);
+        expect("sparse decode vs selected-key FP64", host(out, H * D), expected, 2e-3, 5e-5);
+        CU(cudaFree(dq)); CU(cudaFree(dk)); CU(cudaFree(dv)); CU(cudaFree(pos));
+        CU(cudaFree(rel)); CU(cudaFree(projection)); CU(cudaFree(sink));
+        CU(cudaFree(pages)); CU(cudaFree(out)); CU(cudaFree(scratch));
     }
-    expect_true("sparse page ids by KV head", actual == selected);
-    expect("sparse decode vs selected-key FP64", host(out, H * D), expected, 2e-3, 5e-5);
-    CU(cudaFree(dq)); CU(cudaFree(dk)); CU(cudaFree(dv)); CU(cudaFree(pos));
-    CU(cudaFree(rel)); CU(cudaFree(projection)); CU(cudaFree(sink));
-    CU(cudaFree(pages)); CU(cudaFree(out)); CU(cudaFree(scratch));
+
+    // 2. Single-token and block sparse decode for both FP8 and FP4-global against CPU reference on dequantized keys.
+    {
+        constexpr int H = 6, KV = 2, R = H / KV, D = 128, dr = 16, extent = 96;
+        constexpr int page_size = k::kSparsePageSize, budget = k::kSparsePages;
+        constexpr int max_n = 32836;
+        const float qscale = (1.f / std::sqrt((float)D)) / 16.f;
+        const float v_inv = 1.f / 32.f;
+
+        auto ref_select = [&](const std::vector<uint16_t>& q, const std::vector<float>& k_deq, int pos0, int T) {
+            const int total = (pos0 + T - 1) / page_size + 1;
+            std::vector<int> sel(KV * budget);
+            constexpr int bins = budget - k::kSparseFirst - k::kSparseRecent;
+            const int middle = total - k::kSparseFirst - k::kSparseRecent;
+            for (int kv = 0; kv < KV; ++kv) {
+                for (int slot = 0; slot < budget; ++slot) {
+                    if (slot < k::kSparseFirst) { sel[kv * budget + slot] = slot; continue; }
+                    if (slot >= budget - k::kSparseRecent) { sel[kv * budget + slot] = total - budget + slot; continue; }
+                    const int bin = slot - k::kSparseFirst;
+                    const int lo = k::kSparseFirst + int((int64_t)bin * middle / bins);
+                    const int hi = k::kSparseFirst + int((int64_t)(bin + 1) * middle / bins);
+                    double best = -1e30;
+                    int chosen = lo;
+                    for (int page = lo; page < hi; ++page) {
+                        for (int sample = 16; sample < page_size; sample += 32) {
+                            const int tok = page * page_size + sample;
+                            const float* kp = k_deq.data() + ((size_t)tok * KV + kv) * D;
+                            for (int t = 0; t < T; ++t) {
+                                for (int r = 0; r < R; ++r) {
+                                    const uint16_t* qp = q.data() + ((size_t)t * H + kv * R + r) * D;
+                                    double dot = 0.;
+                                    for (int d = 0; d < D; ++d) dot += (double)h2f_host(qp[d]) * (double)kp[d];
+                                    if (dot > best) { best = dot; chosen = page; }
+                                }
+                            }
+                        }
+                    }
+                    sel[kv * budget + slot] = chosen;
+                }
+            }
+            return sel;
+        };
+
+        auto ref_attn = [&](const std::vector<uint16_t>& q, const std::vector<float>& r_in, int r_ld,
+                            const std::vector<float>& sink_in, const std::vector<float>& k_deq,
+                            const std::vector<float>& v_deq, const std::vector<float>& proj_in,
+                            const std::vector<float>& gate_in, int gate_ld, const std::vector<int>& sel,
+                            int pos0, int T) {
+            std::vector<double> out((size_t)T * H * D, 0.);
+            for (int t = 0; t < T; ++t) {
+                const int qpos = pos0 + t;
+                for (int h = 0; h < H; ++h) {
+                    const int kv = h / R;
+                    const uint16_t* qp = q.data() + ((size_t)t * H + h) * D;
+                    const float* rp = r_in.data() + (size_t)t * r_ld + (size_t)h * dr;
+                    double m = sink_in[(size_t)t * H + h];
+                    std::vector<double> scores;
+                    std::vector<int> toks;
+                    scores.reserve(budget * page_size);
+                    toks.reserve(budget * page_size);
+                    for (int slot = 0; slot < budget; ++slot) {
+                        const int page = sel[kv * budget + slot];
+                        const int k_end = std::min(qpos + 1, (page + 1) * page_size);
+                        for (int k = page * page_size; k < k_end; ++k) {
+                            const float* kp = k_deq.data() + ((size_t)k * KV + kv) * D;
+                            double s = 0.;
+                            for (int d = 0; d < D; ++d) s += (double)h2f_host(qp[d]) * (double)kp[d];
+                            s *= qscale;
+                            const int dist = qpos - k;
+                            if (dist >= 0 && dist < extent) {
+                                const float* pp = proj_in.data() + (size_t)dist * dr;
+                                double b = 0.;
+                                for (int e = 0; e < dr; ++e) b += (double)rp[e] * (double)pp[e];
+                                s += b;
+                            }
+                            m = std::max(m, s);
+                            scores.push_back(s);
+                            toks.push_back(k);
+                        }
+                    }
+                    double den = std::exp((double)sink_in[(size_t)t * H + h] - m);
+                    double acc[D] = {};
+                    for (size_t i = 0; i < toks.size(); ++i) {
+                        const double w = std::exp(scores[i] - m);
+                        den += w;
+                        const float* vp = v_deq.data() + ((size_t)toks[i] * KV + kv) * D;
+                        for (int d = 0; d < D; ++d) acc[d] += w * (double)vp[d];
+                    }
+                    for (int d = 0; d < D; ++d) {
+                        double val = (acc[d] / den) * v_inv;
+                        const double g = gate_in[(size_t)t * gate_ld + (size_t)h * D + d];
+                        val *= 1.0 / (1.0 + std::exp(-g));
+                        out[((size_t)t * H + h) * D + d] = val;
+                    }
+                }
+            }
+            return out;
+        };
+
+        auto proj = fvec(extent * dr, 0.25f);
+        auto* dproj = dev(proj);
+        for (bool use_fp4 : {false, true}) {
+            std::vector<uint8_t> kb, vb;
+            std::vector<float> kd((size_t)max_n * KV * D), vd(kd.size());
+            if (use_fp4) {
+                fp4_fixture(kb, kd);
+                fp4_fixture(vb, vd);
+            } else {
+                kb.resize(kd.size());
+                vb.resize(vd.size());
+                for (size_t i = 0; i < kd.size(); ++i) {
+                    uint8_t bk = uint8_t(rng() & 0xffu);
+                    uint8_t bv = uint8_t(rng() & 0xffu);
+                    if ((bk & 0x7fu) >= 0x60u) bk &= 0xdfu; // magnitudes under 32, as a clipped K times 16
+                    if ((bv & 0x7fu) >= 0x60u) bv &= 0xdfu;
+                    kb[i] = bk;
+                    vb[i] = bv;
+                    kd[i] = e4m3fn_to_f32_host(bk);
+                    vd[i] = e4m3fn_to_f32_host(bv);
+                }
+            }
+            const auto layout = use_fp4 ? k::Fp8KvLayout::global_fp4() : k::Fp8KvLayout(0);
+            auto* dk = dev(kb);
+            auto* dv = dev(vb);
+            auto* pages = dev_n<int>(KV * budget);
+
+            // Single-token sparse_decode at pos = 32769 (partial last page).
+            {
+                const int pos0 = 32769;
+                auto qf = fvec(H * D, 1.5f);
+                std::vector<uint16_t> q(H * D);
+                for (size_t i = 0; i < q.size(); ++i) q[i] = f2h_host(qf[i]);
+                auto r = fvec(H * dr, 0.5f), sink = fvec(H, 1.f), gate = fvec(H * D, 1.f);
+                auto* dq = dev(q);
+                auto* dpos = dev(std::vector<int>{pos0});
+                auto *dr_d = dev(r), *dsink = dev(sink), *dgate = dev(gate);
+                auto *out = dev_n<float>(H * D), *scratch = dev_n<float>(k::attn_decode_mma_scratch(H, 64));
+                auto *out16 = dev_n<uint16_t>(H * D);
+                k::sparse_decode(dq, dr_d, dsink, dk, dv, layout, H, KV, dpos, qscale, v_inv, dproj, dr, extent,
+                                 pages, scratch, out, dgate, out16, nullptr);
+                const auto actual_pages = host(pages, KV * budget);
+                const auto expected_pages = ref_select(q, kd, pos0, 1);
+                const auto expected_out = ref_attn(q, r, H * dr, sink, kd, vd, proj, gate, H * D, expected_pages, pos0, 1);
+                const auto actual_out = host(out, H * D);
+                const auto actual_out16 = host(out16, H * D);
+                std::vector<float> actual_out16_f(H * D);
+                for (size_t i = 0; i < actual_out16_f.size(); ++i) actual_out16_f[i] = h2f_host(actual_out16[i]);
+                expect_true(use_fp4 ? "sparse_decode FP4 page ids vs CPU" : "sparse_decode FP8 page ids vs CPU",
+                            actual_pages == expected_pages);
+                expect(use_fp4 ? "sparse_decode FP4 vs FP64" : "sparse_decode FP8 vs FP64",
+                       actual_out, expected_out, 2e-3, 5e-5);
+                expect(use_fp4 ? "sparse_decode FP4 out16 vs FP64" : "sparse_decode FP8 out16 vs FP64",
+                       actual_out16_f, expected_out, 5e-3, 5e-3);
+                CU(cudaFree(dq)); CU(cudaFree(dpos)); CU(cudaFree(dr_d)); CU(cudaFree(dsink));
+                CU(cudaFree(dgate)); CU(cudaFree(out)); CU(cudaFree(scratch)); CU(cudaFree(out16));
+            }
+
+            // Block sparse decode (attn_block_fp8 with sparse_pages) across NT=1, 2, 3 and page-boundary crossings.
+            struct BlockCase { int pos0, T; const char* tag; };
+            const BlockCase block_cases[] = {
+                {32768, 2, "T=2 (NT=1)"},
+                {32830, 5, "T=5 page-crossing (NT=2)"},
+                {32828, 8, "T=8 page-crossing (NT=3)"},
+            };
+            for (const auto& bc : block_cases) {
+                const int T = bc.T, pos0 = bc.pos0;
+                const int r_ld = H * dr + 4, gate_ld = H * D + 8;
+                auto qf = fvec((size_t)T * H * D, 1.5f);
+                std::vector<uint16_t> q(qf.size());
+                for (size_t i = 0; i < q.size(); ++i) q[i] = f2h_host(qf[i]);
+                auto r = fvec((size_t)T * r_ld, 0.5f), sink = fvec((size_t)T * H, 1.f), gate = fvec((size_t)T * gate_ld, 1.f);
+                std::vector<int> pos_v(T);
+                for (int t = 0; t < T; ++t) pos_v[t] = pos0 + t;
+                auto* dq = dev(q);
+                auto* dpos = dev(pos_v);
+                auto *dr_d = dev(r), *dsink = dev(sink), *dgate = dev(gate);
+                auto *out = dev_n<float>((size_t)T * H * D);
+                auto *out16 = dev_n<uint16_t>((size_t)T * H * D);
+                auto *scratch = dev_n<float>((size_t)T * k::attn_decode_mma_scratch(H, 64));
+                k::attn_block_fp8(dq, dr_d, r_ld, dsink, dk, dv, layout, H, KV, dpos, T, 64, qscale, v_inv,
+                                  dproj, dr, extent, 1 << 30, scratch, out, dgate, gate_ld, out16, nullptr, pages);
+                const auto actual_pages = host(pages, KV * budget);
+                const auto expected_pages = ref_select(q, kd, pos0, T);
+                const auto expected_out = ref_attn(q, r, r_ld, sink, kd, vd, proj, gate, gate_ld, expected_pages, pos0, T);
+                const auto actual_out = host(out, (size_t)T * H * D);
+                const auto actual_out16 = host(out16, (size_t)T * H * D);
+                std::vector<float> actual_out16_f(actual_out16.size());
+                for (size_t i = 0; i < actual_out16_f.size(); ++i) actual_out16_f[i] = h2f_host(actual_out16[i]);
+                const std::string pfx = std::string("sparse block ") + (use_fp4 ? "FP4 " : "FP8 ") + bc.tag;
+                expect_true((pfx + " page ids vs CPU").c_str(), actual_pages == expected_pages);
+                expect((pfx + " vs FP64").c_str(), actual_out, expected_out, 2e-3, 5e-5);
+                expect((pfx + " out16 vs FP64").c_str(), actual_out16_f, expected_out, 5e-3, 5e-3);
+                CU(cudaFree(dq)); CU(cudaFree(dpos)); CU(cudaFree(dr_d)); CU(cudaFree(dsink));
+                CU(cudaFree(dgate)); CU(cudaFree(out)); CU(cudaFree(out16)); CU(cudaFree(scratch));
+            }
+
+            CU(cudaFree(dk)); CU(cudaFree(dv)); CU(cudaFree(pages));
+        }
+        CU(cudaFree(dproj));
+    }
 }
 
 // Each captured launch owns one sequence slot and reads its position on replay.
