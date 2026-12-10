@@ -11666,8 +11666,8 @@ struct GpuModel::Impl {
                 cudaGetLastError();
             }
         }
-        // A cooperative partial host tier needs the host-driven demotion and DMA fences.
-        can_use_cached_verify_graph = all_gpu && split_hit_overlap && !(cache.coop_tier && host_store.active && !host_store.all_in_ram) &&
+        // service_doorbell_misses_layer handles partial host stores via fetch_batch and DMA fences.
+        can_use_cached_verify_graph = all_gpu && split_hit_overlap &&
                                       (cache.total_rows > 0) && use_doorbell_opt && use_verify_graph_opt &&
                                       (h_doorbell != nullptr) && (has_mtp || has_dflash) &&
                                       !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH") &&
