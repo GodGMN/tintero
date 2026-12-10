@@ -167,7 +167,7 @@ def chat(active, alias, prompt=PROMPT, max_tokens=8, **extra):
     assert status == 200 and body["model"] == alias, (status, body)
     scores = np.fromfile(dump, dtype=np.float32)
     assert scores.size > 0 and np.isfinite(scores).all()
-    return engine.tokens[:], scores, engine.last["reused"], engine.last["gen_ms"], engine.last["gen"]
+    return engine.tokens[:], scores, engine.last["reused"], engine.last["decode_ms"], engine.last["generated"]
 
 
 def load(active, alias, adapter, status=200):
@@ -277,10 +277,21 @@ def run_check(base: Path, exe: Path, root: Path, bench_tokens: int):
         _, _, _, base_ms, base_n = chat(active, "base", max_tokens=bench_tokens)
         chat(active, "a", max_tokens=4)
         _, _, _, lora_ms, lora_n = chat(active, "a", max_tokens=bench_tokens)
-        base_tps = (base_n - 1) / max(base_ms / 1e3, 1e-6)
-        lora_tps = (lora_n - 1) / max(lora_ms / 1e3, 1e-6)
-        print(f"BENCH decode tok/s ({bench_tokens} tokens): base={base_tps:.1f} tok/s ({base_ms:.1f} ms), "
+        base_tps = max(base_n - 1, 1) / max(base_ms / 1e3, 1e-6)
+        lora_tps = max(lora_n - 1, 1) / max(lora_ms / 1e3, 1e-6)
+        print(f"BENCH decode tok/s (base={base_n} tok, lora={lora_n} tok): base={base_tps:.1f} tok/s ({base_ms:.1f} ms), "
               f"live-lora={lora_tps:.1f} tok/s ({lora_ms:.1f} ms), ratio={lora_tps / base_tps:.3f}x", flush=True)
+        used = [int(n) for n in re.findall(r"ik2 live prefix: \d+ reused, (\d+)/", log.read_text(encoding="utf-8", errors="replace"))]
+        assert used and 0 < max(used) <= (128 << 20), used
+        print(f"PASS archived prefix bytes: peak {max(used)} / {128 << 20}", flush=True)
+
+    # Tight budget LRU eviction check: one archived prefix (~12 MiB) fits, two do not.
+    with server(exe, base, root, cache_mib=16) as tight:
+        load(tight, "a", a)
+        load(tight, "b", b)
+        for alias, reused in (("a", 0), ("b", 0), ("base", 0), ("a", 0)):
+            equal(chat(tight, alias), expected[alias], reused)
+        print("PASS tight 16 MiB budget evicts LRU prefix", flush=True)
 
     # Budget eviction check: cache_mib=0 disables prefix reuse completely
     with server(exe, base, root, cache_mib=0) as nocache:
