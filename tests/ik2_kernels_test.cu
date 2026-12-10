@@ -2024,7 +2024,8 @@ void test_sparse_decode() {
                 std::vector<uint16_t> q(H * D);
                 for (size_t i = 0; i < q.size(); ++i) q[i] = f2h_host(qf[i]);
                 auto r = fvec(H * dr, 0.5f), sink = fvec(H, 1.f), gate = fvec(H * D, 1.f);
-                auto *dq = dev(q), *dpos = dev(std::vector<int>{pos0});
+                auto* dq = dev(q);
+                auto* dpos = dev(std::vector<int>{pos0});
                 auto *dr_d = dev(r), *dsink = dev(sink), *dgate = dev(gate);
                 auto *out = dev_n<float>(H * D), *scratch = dev_n<float>(k::attn_decode_mma_scratch(H, 64));
                 auto *out16 = dev_n<uint16_t>(H * D);
@@ -2063,7 +2064,8 @@ void test_sparse_decode() {
                 auto r = fvec((size_t)T * r_ld, 0.5f), sink = fvec((size_t)T * H, 1.f), gate = fvec((size_t)T * gate_ld, 1.f);
                 std::vector<int> pos_v(T);
                 for (int t = 0; t < T; ++t) pos_v[t] = pos0 + t;
-                auto *dq = dev(q), *dpos = dev(pos_v);
+                auto* dq = dev(q);
+                auto* dpos = dev(pos_v);
                 auto *dr_d = dev(r), *dsink = dev(sink), *dgate = dev(gate);
                 auto *out = dev_n<float>((size_t)T * H * D);
                 auto *out16 = dev_n<uint16_t>((size_t)T * H * D);
