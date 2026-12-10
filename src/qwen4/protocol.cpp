@@ -338,6 +338,7 @@ struct Session {
                 break;
             }
         }
+        if (gpu_model && gpu_model->has_draft() && prefix.images.empty() != images.empty()) return 0;
         // Pictures are in prompt order, so the first one that differs ends the shared part.
         for (size_t k = 0; k < std::max(prefix.images.size(), images.size()); ++k) {
             const ImageKey* a = k < prefix.images.size() ? &prefix.images[k] : nullptr;
@@ -388,7 +389,7 @@ struct Session {
             throw std::invalid_argument("Qwen4 ablate: no block direction loaded");
         if (!req.image_file.empty()) {
             if (!image_input_enabled())
-                throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA without MTP");
+                throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA");
             std::ifstream in(req.image_file, std::ios::binary);
             if (!in) throw std::invalid_argument("cannot open image embeddings");
             req.vision = read_images(in, req.prompt, req.limit, static_cast<int>(weights.dims("token_embd.weight")[0]));
@@ -456,6 +457,7 @@ struct Session {
                 reset_model();
             }
         }
+        const bool has_images = !images.empty();
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
         if (req.seed >= 0) {
             rng.seed(static_cast<uint64_t>(req.seed));
@@ -533,7 +535,7 @@ struct Session {
         }
         std::vector<int> out;
         const char* reason = "length";
-        const bool drafting = gpu_model && gpu_model->has_draft();
+        const bool drafting = gpu_model && gpu_model->has_draft() && !has_images;
         const bool dflash_drafting = gpu_model && gpu_model->has_dflash();
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
         const int suffix_min_prompt = std::max(0, env_int("TINTERO_QWEN4_SUFFIX_MIN_PROMPT", 256));
