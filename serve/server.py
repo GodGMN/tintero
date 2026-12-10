@@ -1008,7 +1008,9 @@ class StrataEngine:
             return
         self.ended = True                               # its output closed: it is gone, even before the OS says so
         lines.put(None)
-        self._lora_replies.put(None)
+        lora_replies = getattr(self, "_lora_replies", None)
+        if lora_replies is not None:
+            lora_replies.put(None)
         with self._routes_lock:
             for q in self._routes.values():
                 q.put(None)
@@ -1029,7 +1031,9 @@ class StrataEngine:
                 return line.startswith(("T ", "PP ", "DONE "))   # a request already gone: dropped
             return False
         if line.startswith(("LORA_OK ", "LORA_ERR ")):
-            self._lora_replies.put(line)
+            lora_replies = getattr(self, "_lora_replies", None)
+            if lora_replies is not None:
+                lora_replies.put(line)
             return True
         if line.startswith("NOTE "):
             print("[tintero] " + line[5:].strip(), flush=True)
