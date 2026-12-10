@@ -47,13 +47,14 @@ def check(base, exe, folder, target, chunk=1, gen=4, dtype="f32"):
     folder.mkdir(parents=True)
     tensor = next(t for t in model.tensors if t.name == layer)
     width, rows = tensor.shape
-    assert tensor.type_name == "Q8_0" and width % 32 == 0
+    type_name = tensor.type_name
+    assert type_name in BLOCKS and width % 32 == 0, f"{layer}: {type_name} is not a fixture type"
+    type_id, block_bytes = BLOCKS[type_name]
     # Rank two. Even rows copy one original projection row, odd rows copy the negative
     # of another. Flipping the stored FP16 scale sign is exact, including -128 codes.
-    blocks = np.memmap(base, "u1", "r", model.data_start + tensor.offset, (rows, width // 32, 34))
+    blocks = np.memmap(base, "u1", "r", model.data_start + tensor.offset, (rows, width // 32, block_bytes))
     sources = np.array(blocks[[10, 37]])
-    scales = sources[:, :, :2].copy().view("<f2").astype("f4")
-    a = (scales * sources[:, :, 2:].view("i1")).reshape(2, width)
+    a = block_values(sources, type_name).reshape(2, width)
     b = np.zeros((rows, 2), dtype="f4")
     b[::2, 0], b[1::2, 1] = 0.5, -0.5
     adapter = folder / "rank-two.gguf"
@@ -66,9 +67,9 @@ def check(base, exe, folder, target, chunk=1, gen=4, dtype="f32"):
     for suffix, matrix in [("a", a), ("b", b)]:
         add(f"{layer}.lora_{suffix}", matrix, gguf_shape=list(reversed(matrix.shape)))
     writer.write(adapter)
-    base_fixture = overlay(folder / "zero", base, layer, tensor.shape, np.zeros_like(blocks))
+    base_fixture = overlay(folder / "zero", base, layer, tensor.shape, np.zeros_like(blocks), type_id)
     sources[1, :, 1] ^= 128
-    golden = overlay(folder / "reference", base, layer, tensor.shape, sources[np.arange(rows) % 2])
+    golden = overlay(folder / "reference", base, layer, tensor.shape, sources[np.arange(rows) % 2], type_id)
 
     prompt = "4651,195615,590,149922,151314,173752,149922,152385,167894,590,149922,155164"
     run_and_compare(folder, base_fixture, golden, adapter, exe, target, prompt, chunk, gen)
@@ -322,11 +323,12 @@ def check_stacked(base, exe, folder, target="output", chunk=1, gen=4, dtype="f32
     folder.mkdir(parents=True)
     tensor = next(t for t in model.tensors if t.name == layer)
     width, rows = tensor.shape
-    assert tensor.type_name == "Q8_0" and width % 32 == 0
-    blocks = np.memmap(base, "u1", "r", model.data_start + tensor.offset, (rows, width // 32, 34))
+    type_name = tensor.type_name
+    assert type_name in BLOCKS and width % 32 == 0, f"{layer}: {type_name} is not a fixture type"
+    type_id, block_bytes = BLOCKS[type_name]
+    blocks = np.memmap(base, "u1", "r", model.data_start + tensor.offset, (rows, width // 32, block_bytes))
     sources = np.array(blocks[[10, 37]])
-    scales = sources[:, :, :2].copy().view("<f2").astype("f4")
-    a = (scales * sources[:, :, 2:].view("i1")).reshape(2, width)
+    a = block_values(sources, type_name).reshape(2, width)
     b0 = np.zeros((rows, 1), dtype="f4")
     b1 = np.zeros((rows, 1), dtype="f4")
     b0[::2, 0] = 1.0
@@ -344,9 +346,9 @@ def check_stacked(base, exe, folder, target="output", chunk=1, gen=4, dtype="f32
         add(f"{layer}.lora_b", b_col, gguf_shape=list(reversed(b_col.shape)))
         writer.write(path)
         adapters.append(f"{path}:{user_scale}")
-    base_fixture = overlay(folder / "zero", base, layer, tensor.shape, np.zeros_like(blocks))
+    base_fixture = overlay(folder / "zero", base, layer, tensor.shape, np.zeros_like(blocks), type_id)
     sources[1, :, 1] ^= 128
-    golden = overlay(folder / "reference", base, layer, tensor.shape, sources[np.arange(rows) % 2])
+    golden = overlay(folder / "reference", base, layer, tensor.shape, sources[np.arange(rows) % 2], type_id)
     prompt = "4651,195615,590,149922,151314,173752,149922,152385,167894,590,149922,155164"
     run_and_compare(folder, base_fixture, golden, adapters, exe, f"stack-{target}", prompt, chunk, gen)
 
