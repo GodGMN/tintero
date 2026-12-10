@@ -566,8 +566,8 @@ struct Session {
         }
         std::vector<int> out;
         const char* reason = "length";
-        const bool drafting = gpu_model && gpu_model->has_draft() && !has_images;
         const bool dflash_drafting = gpu_model && gpu_model->has_dflash();
+        const bool drafting = gpu_model && gpu_model->has_draft() && (!has_images || !dflash_drafting);
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
         const int suffix_min_prompt = std::max(0, env_int("TINTERO_QWEN4_SUFFIX_MIN_PROMPT", 256));
         const bool use_suffix = drafting && !dflash_drafting && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT") &&

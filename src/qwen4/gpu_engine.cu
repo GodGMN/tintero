@@ -10750,6 +10750,7 @@ struct GpuModel::Impl {
     uint64_t host_step_generation[kSmallBatch + 1] = {};
     uint64_t graph_generation = 0;
     uint64_t doorbell_generation = 0;
+    const int* graph_image_positions_ptr = nullptr;
     long graph_steps = 0, graph_fallbacks = 0, graph_captures = 0;
     GpuBuf d_graph_rows, d_graph_status, d_graph_state, d_graph_ple_prev;
     int* h_graph_status = nullptr;   // pinned: miss flag, then the routed expert ids of each layer
@@ -10867,6 +10868,13 @@ struct GpuModel::Impl {
     GpuBuf d_rope_freq, d_image_positions;
     VisionPrompt image_prompt;
     const int* image_positions() const { return image_prompt.images.empty() ? nullptr : d_image_positions.as<int>(); }
+    bool range_has_images(int start_pos, int count) const {
+        for (const ImageRows& image : image_prompt.images) {
+            if (std::max(start_pos, image.first) < std::min(start_pos + count, image.first + image.count))
+                return true;
+        }
+        return false;
+    }
     std::vector<GpuLayer> layers;
 
     // LM-head shortlist proxies (opt-in 2-bit/4096 for target decode; default 1-bit/2048 lossless for MTP draft)
@@ -17237,13 +17245,15 @@ struct GpuModel::Impl {
         if (!cache_graph) return true;
         if (cache_clean_steps < cache_graph_after) return false;
         // Elastic scratch moves between prompt reading and decode; graphs keep the old addresses.
-        if (graph_generation != GpuBuf::generation || !d_graph_state.ptr) {
+        const int* cur_img_pos = image_positions();
+        if (graph_generation != GpuBuf::generation || graph_image_positions_ptr != cur_img_pos || !d_graph_state.ptr) {
             destroy_graphs();
             size_t bytes = 0;
             graph_state_buffers([&](void*, size_t n) { bytes += n; });
             d_graph_state.alloc(bytes);
             d_graph_ple_prev.alloc(d_ple_prev.bytes);
             graph_generation = GpuBuf::generation;
+            graph_image_positions_ptr = cur_img_pos;
         }
         return host_step_generation[M] == GpuBuf::generation + 1;
     }
@@ -17780,10 +17790,14 @@ struct GpuModel::Impl {
 
     template <class Body>
     void launch_graph(cudaGraphExec_t& exec, Body body, bool doorbell = false) {
-        if (graph_generation != GpuBuf::generation || (doorbell && doorbell_generation != GpuBuf::generation)) {
+        const int* cur_img_pos = image_positions();
+        if (graph_generation != GpuBuf::generation ||
+            (doorbell && doorbell_generation != GpuBuf::generation) ||
+            graph_image_positions_ptr != cur_img_pos) {
             destroy_graphs();
             graph_generation = GpuBuf::generation;
             doorbell_generation = GpuBuf::generation;
+            graph_image_positions_ptr = cur_img_pos;
         }
         while (!exec) {
             const uint64_t generation = GpuBuf::generation;
@@ -17802,6 +17816,7 @@ struct GpuModel::Impl {
                 destroy_graphs();
                 graph_generation = GpuBuf::generation;
                 doorbell_generation = GpuBuf::generation;
+                graph_image_positions_ptr = cur_img_pos;
             }
         }
         check_cuda(cudaGraphLaunch(exec, stream), "launch Qwen4 graph");
@@ -18000,7 +18015,7 @@ struct GpuModel::Impl {
             adapt_vram_cache_after_round(M);
         }
 
-        if (has_mtp && !verifying && !skip_mtp && image_prompt.images.empty()) {
+        if (has_mtp && !verifying && !skip_mtp) {
             // Prompt tokens: the MTP block reads each with the residual of the token before it.
             // Row 0 of d_mtp_h holds the residual of the last token of the previous pass.
             if (M > 1) {
@@ -18212,7 +18227,7 @@ struct GpuModel::Impl {
                                    (h_draft_pick_pinned != nullptr) &&
                                    active_draft_proxy && active_draft_proxy->ready() && mtp_output.on_gpu &&
                                    (layers[n_layers].id < kMaxDoorbellLayers) &&
-                                   image_prompt.images.empty() && !ablate && !active_lora_generation && sequences.size() <= 1 &&
+                                   !range_has_images(start_pos, M) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
                                    (expert_lora_rank == 0) &&
                                    (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         if (can_mtp_graph) {
@@ -18282,6 +18297,7 @@ struct GpuModel::Impl {
             } else {
                 run_doorbell_loop_range(round_seq, M * k_used, n_layers, n_layers + 1);
             }
+            mtp_warm_gen[M] = GpuBuf::generation + 1;
             return *h_draft_pick_pinned;
         }
         check_cuda(cudaMemcpyAsync(d_pos.ptr, &start_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload MTP position");
@@ -18289,6 +18305,18 @@ struct GpuModel::Impl {
         stage_token_embd(mtp_token_embd, tokens, M);
         d_pos_dirty = true;
         launch_embed_broadcast(mtp_token_embd, d_tokens.as<int>(), d_residual.as<float>(), M);
+        for (const ImageRows& image : image_prompt.images) {
+            const int begin = std::max(start_pos, image.first);
+            const int end = std::min(start_pos + M, image.first + image.count);
+            if (begin >= end) continue;
+            const size_t row_bytes = size_t(width) * sizeof(float);
+            const float* src = image.values.data() + size_t(begin - image.first) * width;
+            float* dst = d_residual.as<float>() + size_t(begin - start_pos) * streams * width;
+            for (int st = 0; st < streams; ++st)
+                check_cuda(cudaMemcpy2DAsync(dst + st * width, streams * row_bytes, src, row_bytes,
+                                             row_bytes, end - begin, cudaMemcpyHostToDevice, stream),
+                           "upload MTP image embeddings");
+        }
         mtp_input_kernel<<<dim3(streams, M), 256, 0, stream>>>(
             d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
         if (M * streams <= kSmallBatch || M > kSmallBatch) {
@@ -18416,11 +18444,11 @@ struct GpuModel::Impl {
         verify_tokens.assign(tokens, tokens + count);
         const bool has_snaps = (count - 1 <= verify_snap_slots);
         const bool can_slab_verify = (count >= 2) && can_use_slab_verify_graph && has_snaps &&
-                                     image_prompt.images.empty() && !ablate && !active_lora_generation && sequences.size() <= 1 &&
+                                     !range_has_images(pos, count) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
                                      (expert_lora_rank == 0) &&
                                      (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         const bool can_doorbell_verify = !can_slab_verify && (count >= 2) && can_use_cached_verify_graph && has_snaps &&
-                                         image_prompt.images.empty() && !ablate && !active_lora_generation && sequences.size() <= 1 &&
+                                         !range_has_images(pos, count) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
                                          (expert_lora_rank == 0) &&
                                          (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         if (can_slab_verify) {
@@ -18472,7 +18500,7 @@ struct GpuModel::Impl {
                 return read_logits(count, compact);
             }
         }
-        if (!can_slab_verify && !can_doorbell_verify && count >= 2 && can_use_verify_graph && has_snaps && image_prompt.images.empty() && graph_step_ready(count)) {
+        if (!can_slab_verify && !can_doorbell_verify && count >= 2 && can_use_verify_graph && has_snaps && !range_has_images(pos, count) && graph_step_ready(count)) {
             check_cuda(cudaMemcpyAsync(d_pos.ptr, &pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify pos");
             check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(count) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify tokens");
             stage_token_embd(token_embd, tokens, count);
@@ -18876,7 +18904,7 @@ struct GpuModel::Impl {
             tick(kHead, W);
         }
 
-        if (has_mtp && image_prompt.images.empty()) {
+        if (has_mtp) {
             // The MTP block reads each token with the last-layer residual of the token before it.
             // Row 0 of d_mtp_h holds the one the previous pass ended on.
             GpuLayer& L = layers[n_layers];
@@ -18961,7 +18989,16 @@ void GpuModel::set_image_prompt(VisionPrompt prompt) {
     if (prompt.positions.size() < static_cast<size_t>(m.pos))
         throw std::invalid_argument("Qwen4 image plan is shorter than the restored prefix");
     m.image_prompt = std::move(prompt);
-    const auto& positions = m.image_prompt.positions;
+    // Pad trailing linear coordinates so speculative draft/verify near the generation limit
+    // never reads past d_image_positions.
+    auto positions = m.image_prompt.positions;
+    if (!positions.empty()) {
+        int next_pos = std::max({positions.back()[0], positions.back()[1], positions.back()[2]}) + 1;
+        constexpr int kSpecPad = kSmallBatch + kMaxMtpSteps + 4;
+        positions.reserve(positions.size() + kSpecPad);
+        for (int i = 0; i < kSpecPad; ++i, ++next_pos)
+            positions.push_back({next_pos, next_pos, next_pos});
+    }
     const size_t bytes = positions.size() * sizeof(positions.front());
     m.d_image_positions.alloc(bytes);
     check_cuda(cudaMemcpyAsync(m.d_image_positions.ptr, positions.data(), bytes,
