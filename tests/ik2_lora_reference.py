@@ -76,14 +76,16 @@ def check(base, exe, folder, target, chunk=1, gen=4, dtype="f32"):
 
 def run_and_compare(folder, zero_fixture, golden_fixture, adapter, exe, label, prompt, chunk, gen, env_extra=None,
                     ctx=128):
-    """Runs the spliced model, the zeroed model plus the adapter and the zeroed model alone; the
-    adapter must reproduce the splice to within a tenth of the delta's own effect."""
+    """Runs the spliced model, the zeroed model plus the adapter (or list of --lora specs) and the
+    zeroed model alone; the adapter must reproduce the splice to within a tenth of the delta's own effect."""
     forced = folder / "force.txt"
     forced.write_text("4651,195615,590,149922")
     preset = Path(__file__).resolve().parents[1] / "docs/inkling2-mini/ik2-mini-gfx1100.json"
+    lora_specs = adapter if isinstance(adapter, (list, tuple)) else [str(adapter)]
+    lora_args = [item for spec in lora_specs for item in ("--lora", str(spec))]
     results = {}
     for case, weights, args in [("reference", golden_fixture, []),
-                                ("native", zero_fixture, ["--lora", str(adapter)]),
+                                ("native", zero_fixture, lora_args),
                                 ("disabled", zero_fixture, [])]:
         logits = folder / (case + ".f32")
         prefill = folder / (case + "-prompt.f32")
@@ -311,6 +313,53 @@ def check_adapter(base, adapter_path, exe, directory):
         raise ValueError("GPU projection disagrees with CPU base + scaled B(A(x))")
 
 
+def check_stacked(base, exe, folder, target="output", chunk=1, gen=4, dtype="f32"):
+    """Split a rank-2 attention projection fixture into two rank-1 adapters with distinct user scales
+    (0.5 and -0.5) passed via two `--lora path:scale` arguments; their sum must reproduce the splice."""
+    model = GGUFFile(base)
+    last = model.metadata["inkling2_loop.block_count"] - 1
+    layer = f"blk.{last}.attn_{target}.weight"
+    folder.mkdir(parents=True)
+    tensor = next(t for t in model.tensors if t.name == layer)
+    width, rows = tensor.shape
+    assert tensor.type_name == "Q8_0" and width % 32 == 0
+    blocks = np.memmap(base, "u1", "r", model.data_start + tensor.offset, (rows, width // 32, 34))
+    sources = np.array(blocks[[10, 37]])
+    scales = sources[:, :, :2].copy().view("<f2").astype("f4")
+    a = (scales * sources[:, :, 2:].view("i1")).reshape(2, width)
+    b0 = np.zeros((rows, 1), dtype="f4")
+    b1 = np.zeros((rows, 1), dtype="f4")
+    b0[::2, 0] = 1.0
+    b1[1::2, 0] = 1.0
+    adapters = []
+    for idx, (a_row, b_col, user_scale) in enumerate([(a[0:1], b0, "0.5"), (a[1:2], b1, "-0.5")]):
+        path = folder / f"rank-one-{idx}.gguf"
+        writer = GGUFWriter()
+        writer.add("general.type", "adapter")
+        writer.add("adapter.type", "lora")
+        writer.add("general.architecture", model.metadata["general.architecture"])
+        writer.add("adapter.lora.alpha", 2.0, "f32")
+        add = writer.add_f16 if dtype == "f16" else writer.add_f32
+        add(f"{layer}.lora_a", a_row, gguf_shape=list(reversed(a_row.shape)))
+        add(f"{layer}.lora_b", b_col, gguf_shape=list(reversed(b_col.shape)))
+        writer.write(path)
+        adapters.append(f"{path}:{user_scale}")
+    base_fixture = overlay(folder / "zero", base, layer, tensor.shape, np.zeros_like(blocks))
+    sources[1, :, 1] ^= 128
+    golden = overlay(folder / "reference", base, layer, tensor.shape, sources[np.arange(rows) % 2])
+    prompt = "4651,195615,590,149922,151314,173752,149922,152385,167894,590,149922,155164"
+    run_and_compare(folder, base_fixture, golden, adapters, exe, f"stack-{target}", prompt, chunk, gen)
+
+
+def check_expert_stacked(base, exe, folder, group="gate_up_exps", chunk=1, gen=4, dtype="f16"):
+    """Split a rank-2 routed-expert fixture into two rank-1 adapters stacked via `--lora a:0.4 --lora b:0.6`
+    (with alpha=1 on each part so their scaled sum reproduces the exact spliced expert matrix)."""
+    base_fixture, golden, adapter, prompt = expert_fixture(base, folder, group, dtype)
+    # Two scaled copies of the exact adapter summing to scale 1.0: 0.4 + 0.6 = 1.0.
+    adapters = [f"{adapter}:0.4", f"{adapter}:0.6"]
+    run_and_compare(folder, base_fixture, golden, adapters, exe, f"stack-{group}", prompt, chunk, gen)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("base", type=Path)
@@ -323,12 +372,20 @@ if __name__ == "__main__":
                    help="only the routed-expert groups of the base's own type, at blk.0, the loop core's blk.6 "
                         "and the last layer (runs on an IQ4_NL model, whose attention weights these Q8_0 "
                         "attention fixtures do not splice)")
+    p.add_argument("--stack-only", action="store_true",
+                   help="only check stacking two --lora path:scale adapters (attention + routed experts)")
     opts = p.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         if opts.adapter:
             check_adapter(opts.base.resolve(), opts.adapter.resolve(), opts.exe.resolve(), Path(directory))
         elif opts.experts_only:
             check_expert_layers(opts.base.resolve(), opts.exe.resolve(), Path(directory))
+        elif opts.stack_only:
+            check_stacked(opts.base.resolve(), opts.exe.resolve(), Path(directory) / "stack-attn", "output", chunk=1, gen=4)
+            check_expert_stacked(opts.base.resolve(), opts.exe.resolve(), Path(directory) / "stack-gu", "gate_up_exps",
+                                 chunk=1, gen=4, dtype="f16")
+            check_expert_stacked(opts.base.resolve(), opts.exe.resolve(), Path(directory) / "stack-dn", "down_exps",
+                                 chunk=64, gen=1, dtype="f16")
         else:
             # One exact fixture per attention target. Chunk 1 keeps both sides on the engine's F32
             # projection input, so B(A x) must reproduce the spliced rows exactly in the prompt and in

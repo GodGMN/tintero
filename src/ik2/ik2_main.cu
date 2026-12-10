@@ -23,6 +23,7 @@
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_engine_internal.cuh"
 #include <cerrno>
+#include <list>
 #ifdef TINTERO_QWEN4_CUDA
 #include "../qwen4/protocol.hpp"
 #endif
@@ -477,40 +478,79 @@ static void add_lora_delta(const LoraRef& p, const float* x, int tokens, float* 
                    &p.scale, p.b, p.rank, low, p.rank, &one, out, out_ld));
 }
 
-// A call site's deltas in one launch: at a rank of 8 the two dots are a few thousand multiplies a group, so
+// A call site's deltas in argument order: at a rank of 8 the two dots are a few thousand multiplies a group, so
 // the launch of a GEMM pair (five groups a visit, and their sync) cost far more than the arithmetic did.
+// Across stacked adapters, layer idx runs sequentially on g_s so two adapters targeting the same output never race;
+// within one slice idx, every job writes a distinct target slice and jobs sharing (rank, half) batch in one launch.
 void add_lora_deltas(std::initializer_list<LoraDelta> list, int tokens, float* low) {
-    const LoraRef* first = nullptr;
-    int n = 0;
+    size_t max_depth = 0;
     for (const LoraDelta& d : list)
-        if (d.p->rank) {
-            if (!first) first = d.p;
-            ++n;
+        if (d.p && d.p->size() > max_depth) max_depth = d.p->size();
+    if (!max_depth) return;
+    struct Entry {
+        const LoraRef* ref;
+        const float* x;
+        float* out;
+        int out_ld;
+    };
+    Entry items[k::LoraRows::kMax];
+    for (size_t idx = 0; idx < max_depth; ++idx) {
+        int n = 0;
+        for (const LoraDelta& d : list) {
+            if (!d.p || idx >= d.p->size()) continue;
+            const LoraRef& ref = (*d.p)[idx];
+            if (!ref.rank || ref.scale == 0.0f) continue;
+            if (n < k::LoraRows::kMax) {
+                items[n++] = {&ref, d.x, d.out, d.out_ld};
+            } else if (!ref.half && ref.rank > 8) {
+                add_lora_delta(ref, d.x, tokens, low, d.out, d.out_ld);
+            } else {
+                k::LoraRows single;
+                single.half = ref.half;
+                single.job[single.n++] = {ref.a, ref.b, d.x, d.out, ref.scale, ref.in, ref.out, d.out_ld};
+                k::lora_rows(single, ref.rank, tokens, g_s);
+            }
         }
-    if (!first) return;   // (a layer without this call site's targets: no launch, as before)
-    // the device path: a rank its RANK covers, and every present group on that one rank (the adapter's own)
-    bool device = n <= k::LoraRows::kMax && first->rank <= 8;
-    for (const LoraDelta& d : list) device = device && (!d.p->rank || d.p->rank == first->rank);
-    if (!device) {   // (a rank past 8, or groups that disagree: the two GEMMs each, exactly as before)
-        for (const LoraDelta& d : list) add_lora_delta(*d.p, d.x, tokens, low, d.out, d.out_ld);
-        return;
+        bool done[k::LoraRows::kMax] = {};
+        for (int i = 0; i < n; ++i) {
+            if (done[i]) continue;
+            const Entry& ei = items[i];
+            if (!ei.ref->half && ei.ref->rank > 8) {
+                add_lora_delta(*ei.ref, ei.x, tokens, low, ei.out, ei.out_ld);
+                done[i] = true;
+                continue;
+            }
+            k::LoraRows rows;
+            rows.half = ei.ref->half;
+            const int rank = ei.ref->rank;
+            for (int j = i; j < n; ++j) {
+                if (done[j]) continue;
+                const Entry& ej = items[j];
+                if (ej.ref->rank == rank && ej.ref->half == rows.half) {
+                    rows.job[rows.n++] = {ej.ref->a, ej.ref->b, ej.x, ej.out, ej.ref->scale, ej.ref->in, ej.ref->out, ej.out_ld};
+                    done[j] = true;
+                }
+            }
+            k::lora_rows(rows, rank, tokens, g_s);
+        }
     }
-    k::LoraRows rows;
-    rows.half = first->half;
-    for (const LoraDelta& d : list)
-        if (d.p->rank) rows.job[rows.n++] = {d.p->a, d.p->b, d.x, d.out, d.p->scale, d.p->in, d.p->out, d.out_ld};
-    k::lora_rows(rows, first->rank, tokens, g_s);
 }
 
 void add_expert_lora(const Layer& layer, bool down, const float* x, const int* tok, const int* eid, int e0,
                      int rows, const int* orow, int b0, int out_dim, float* out, int out_ld) {
-    const k::ExpertLora& p = down ? layer.lora.down : layer.lora.gate_up;
-    k::lora_expert_rows(x, tok, eid, e0, rows, orow, p, b0, out_dim, out, out_ld, g_s);
+    const auto& stack = down ? layer.lora.down : layer.lora.gate_up;
+    const float* sc_lo = down ? layer.tab_sc[2] : layer.tab_sc[0];
+    const float* sc_hi = down ? nullptr : layer.tab_sc[1];
+    for (const k::ExpertLora& p : stack)
+        k::lora_expert_rows(x, tok, eid, e0, rows, orow, p, b0, out_dim, out, out_ld, g_s, sc_lo, sc_hi);
 }
 void add_expert_lora_h16(const Layer& layer, bool down, const uint16_t* x, const int* tok, const int* eid, int e0,
                          int rows, const int* orow, int b0, int out_dim, float* out, int out_ld) {
-    const k::ExpertLora& p = down ? layer.lora.down : layer.lora.gate_up;
-    k::lora_expert_rows_h16(x, tok, eid, e0, rows, orow, p, b0, out_dim, out, out_ld, g_s);
+    const auto& stack = down ? layer.lora.down : layer.lora.gate_up;
+    const float* sc_lo = down ? layer.tab_sc[2] : layer.tab_sc[0];
+    const float* sc_hi = down ? nullptr : layer.tab_sc[1];
+    for (const k::ExpertLora& p : stack)
+        k::lora_expert_rows_h16(x, tok, eid, e0, rows, orow, p, b0, out_dim, out, out_ld, g_s, sc_lo, sc_hi);
 }
 
 struct SegPack {
@@ -1599,7 +1639,33 @@ int main(int argc, char** argv) {
         die("native Qwen4 requires a CUDA build");
 #endif
     }
-    const std::string lora_path = lora_args.empty() ? "" : lora_args.back();
+    auto live_env = [](const char* primary, const char* alt) -> const char* {
+        if (const char* v = getenv(primary); v && *v) return v;
+        if (const char* v = getenv(alt); v && *v) return v;
+        return nullptr;
+    };
+    const bool live_lora_want = [&] {
+        const char* v = live_env("IK2_LIVE_LORA", "TINTERO_IK2_LIVE_LORA");
+        return v && std::atoi(v) != 0;
+    }();
+    const bool live_lora = serve && serve_maya && live_lora_want;
+    if (live_lora_want && !serve) die("live LoRA requires --serve");
+    if (live_lora_want && !serve_maya) die("live LoRA requires --serve (Maya/Tintero protocol)");
+    if (live_lora && !lora_args.empty()) die("live LoRA requires a base model without startup --lora");
+    if (live_lora && batch_width > 1) die("live LoRA requires IK2_BATCH=1");
+    if (live_lora && n_gpu != 1) die("live LoRA requires a single-GPU server");
+    size_t lora_cache_budget = size_t(256) << 20;
+    if (live_lora) {
+        if (const char* v = live_env("IK2_LORA_CACHE_MIB", "TINTERO_IK2_LORA_CACHE_MIB")) {
+            char* end = nullptr;
+            errno = 0;
+            const long long mib = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || errno == ERANGE || mib < 0 || mib > 16384)
+                die("IK2_LORA_CACHE_MIB must be an integer from 0 to 16384");
+            lora_cache_budget = size_t(mib) << 20;
+        }
+    }
+    const std::string arch_name = arch ? arch->s : "";
     Model M;
     Config& c = M.c;
     const bool physical_layers = arch && arch->s == "inkling2_loop";
@@ -1980,27 +2046,23 @@ int main(int argc, char** argv) {
             for (auto& x : w) x *= 1.0f / std::sqrt(9.0f);
         return w;
     };
-    std::unique_ptr<strata::GgufFile> lora_file;
-    std::vector<ik2::LayerLora> lora_layers;
+    std::vector<ik2::ParsedLora> lora_stack;
     int max_lora_rank = 0;
-    if (!lora_path.empty()) {
+    bool startup_lora_experts = false;
+    if (!lora_args.empty()) {
         try {
-            lora_file = std::make_unique<strata::GgufFile>(lora_path);
-            lora_layers = ik2::layer_lora_pairs(*lora_file, arch ? arch->s : "", c.n_layer,
-                                                {(int) C, (int) HD, (int) KD, c.F, c.E});
+            lora_stack = ik2::load_lora_stack(lora_args, arch_name, c.n_layer,
+                                              {(int) C, (int) HD, (int) KD, c.F, c.E});
         } catch (const std::exception& e) {
-            die("--lora " + lora_path + ": " + e.what());
+            die(e.what());
         }
-        // The routed experts' delta is wired on the unfused one-GPU paths.  Refuse a mode whose expert kernel
-        // fuses the activation or reads the adapter's arrays from another GPU, rather than skip the group.
-        const bool exp = std::any_of(lora_layers.begin(), lora_layers.end(),
-                                     [](const ik2::LayerLora& L) { return L.experts(); });
-        if (exp) {
+        // The routed experts' delta is wired on the unfused one-GPU paths (both CUDA and HIP).
+        startup_lora_experts = std::any_of(lora_stack.begin(), lora_stack.end(),
+                                           [](const ik2::ParsedLora& item) { return item.has_experts(); });
+        if (startup_lora_experts) {
 #ifdef STRATA_USE_HIP
             if (getenv("IK2_EXPERT_MMA") && std::atoi(getenv("IK2_EXPERT_MMA")))
                 die("--lora: the experts' adapter cannot ride the tensor-core decode (IK2_EXPERT_MMA)");
-#else
-            die("--lora: the routed experts' adapter is wired on the HIP build only");
 #endif
             if (g_tp || g_ep)
                 die("--lora: the routed experts' adapter needs the one-GPU expert paths (IK2_TP / IK2_EP off)");
@@ -2128,29 +2190,33 @@ int main(int argc, char** argv) {
             }
         }
         Ly.wo = load_mat(S, b + "attn_output.weight", (int) C, (int) HD);
-        if (lora_file) {
+        for (int r = 0; r < 3; ++r)
+            if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+        for (const ik2::ParsedLora& item : lora_stack) {
             // an F16 adapter stays F16 in VRAM (half the bytes); its tensors only ever feed the delta kernels
             auto copy = [&](const strata::TensorInfo& t) {
-                // F16: the same call the F32 path makes, rounded up to a whole float so dalloc's element
-                // count covers the halves (65536 of them a MiB, and the adapter's VRAM halves with it)
                 float* dst = dalloc<float>((t.elements() * (t.type ? 2 : 4) + 3) / 4);
-                CU(cudaMemcpy(dst, lora_file->tensor_data(t), t.elements() * (t.type ? 2 : 4), cudaMemcpyHostToDevice));
+                CU(cudaMemcpy(dst, item.file->tensor_data(t), t.elements() * (t.type ? 2 : 4), cudaMemcpyHostToDevice));
                 return dst;
             };
-            auto upload = [&](const ik2::LoraPair& pair) -> LoraRef {
-                if (!pair.present()) return {};
-                max_lora_rank = std::max(max_lora_rank, pair.rank);
-                return {copy(*pair.a), copy(*pair.b), pair.rank, pair.in, pair.out, pair.scale, pair.half};
+            auto upload = [&](const ik2::LoraPair& pair, std::vector<LoraRef>& dst) {
+                if (!pair.present() || pair.scale == 0.0f) return;
+                if (!pair.half && pair.rank > 8) max_lora_rank = std::max(max_lora_rank, pair.rank);
+                dst.push_back({copy(*pair.a), copy(*pair.b), pair.rank, pair.in, pair.out, pair.scale, pair.half});
             };
             // an expert group is one cudaMemcpy a tensor: the GGUF's expert-major slabs are how the kernel reads it
-            auto upload_experts = [&](const ik2::ExpertPair& pair) -> k::ExpertLora {
-                if (!pair.present()) return {};
-                return {copy(*pair.a), copy(*pair.b), pair.rank, pair.in, pair.out, pair.experts, pair.scale, pair.half};
+            auto upload_experts = [&](const ik2::ExpertPair& pair, std::vector<k::ExpertLora>& dst) {
+                if (!pair.present() || pair.scale == 0.0f) return;
+                dst.push_back({copy(*pair.a), copy(*pair.b), pair.rank, pair.in, pair.out, pair.experts, pair.scale, pair.half});
             };
-            const ik2::LayerLora& L = lora_layers[l];
-            Ly.lora = {upload(L.q), upload(L.k), upload(L.v), upload(L.gate), upload(L.o),
-                       upload_experts(L.gate_up), upload_experts(L.down)};
-            max_lora_rank = std::max({max_lora_rank, L.gate_up.rank, L.down.rank});
+            const ik2::LayerLora& L = item.layers[l];
+            upload(L.q, Ly.lora.q);
+            upload(L.k, Ly.lora.k);
+            upload(L.v, Ly.lora.v);
+            upload(L.gate, Ly.lora.gate);
+            upload(L.o, Ly.lora.o);
+            upload_experts(L.gate_up, Ly.lora.gate_up);
+            upload_experts(L.down, Ly.lora.down);
         }
         Ly.router16 = load_f16(S, b + "ffn_gate_inp.weight", (size_t) c.E * C);
         Ly.probs_b = load_f32(S, b + "exp_probs_b.bias", c.E);
@@ -2324,44 +2390,49 @@ int main(int argc, char** argv) {
         Vi.h_mlp = dalloc<float>(batch_width * 3 * C);
     }
     c.n_rows = (int) (S.info("output.weight")->elements() / C);
-    if (lora_file) {
-        // one log line a target group (its tensors and bytes), then the adapter's total and its rank and scale
-        struct Group {
-            const char* name;
+    if (!lora_stack.empty()) {
+        for (const ik2::ParsedLora& item : lora_stack) {
+            struct Group {
+                const char* name;
+                size_t tensors = 0, bytes = 0;
+            };
+            Group groups[] = {{"attn_q"}, {"attn_k"}, {"attn_v"}, {"attn_output"}, {"attn_gate"},
+                              {"ffn_gate_up_exps"}, {"ffn_down_exps"}};
+            int exp_layers = 0, item_rank = 0;
+            float scale = item.spec.scale;
+            const char* dtype = "F32";
+            for (const ik2::LayerLora& L : item.layers) {
+                const ik2::LoraPair* attn[5] = {&L.q, &L.k, &L.v, &L.o, &L.gate};
+                const ik2::ExpertPair* experts[2] = {&L.gate_up, &L.down};
+                for (int i = 0; i < 5; ++i)
+                    if (attn[i]->present() && attn[i]->scale != 0.0f)
+                        groups[i].tensors += 2, scale = attn[i]->scale, item_rank = std::max(item_rank, attn[i]->rank),
+                        dtype = attn[i]->half ? "F16" : "F32",
+                        groups[i].bytes += (attn[i]->a->elements() + attn[i]->b->elements()) * (attn[i]->half ? 2 : 4);
+                for (int i = 0; i < 2; ++i)
+                    if (experts[i]->present() && experts[i]->scale != 0.0f)
+                        groups[5 + i].tensors += 2, scale = experts[i]->scale,
+                        item_rank = std::max(item_rank, experts[i]->rank),
+                        dtype = experts[i]->half ? "F16" : "F32",
+                        groups[5 + i].bytes += (experts[i]->a->elements() + experts[i]->b->elements()) * (experts[i]->half ? 2 : 4);
+                if ((L.gate_up.present() && L.gate_up.scale != 0.0f) || (L.down.present() && L.down.scale != 0.0f))
+                    ++exp_layers;
+            }
             size_t tensors = 0, bytes = 0;
-        };
-        Group groups[] = {{"attn_q"}, {"attn_k"}, {"attn_v"}, {"attn_output"}, {"attn_gate"},
-                          {"ffn_gate_up_exps"}, {"ffn_down_exps"}};
-        int exp_layers = 0;
-        float scale = 1.0f;
-        const char* dtype = "F32";
-        for (const ik2::LayerLora& L : lora_layers) {
-            const ik2::LoraPair* attn[5] = {&L.q, &L.k, &L.v, &L.o, &L.gate};
-            const ik2::ExpertPair* experts[2] = {&L.gate_up, &L.down};
-            for (int i = 0; i < 5; ++i)
-                if (attn[i]->present())
-                    groups[i].tensors += 2, scale = attn[i]->scale, dtype = attn[i]->half ? "F16" : "F32",
-                    groups[i].bytes += (attn[i]->a->elements() + attn[i]->b->elements()) * (attn[i]->half ? 2 : 4);
-            for (int i = 0; i < 2; ++i)
-                if (experts[i]->present())
-                    groups[5 + i].tensors += 2, scale = experts[i]->scale, dtype = experts[i]->half ? "F16" : "F32",
-                    groups[5 + i].bytes += (experts[i]->a->elements() + experts[i]->b->elements()) * (experts[i]->half ? 2 : 4);
-            if (L.experts()) ++exp_layers;
+            std::fprintf(stderr, "loaded LoRA %s (rank %d, scale %.2f, %s in VRAM)\n", item.arg.c_str(), item_rank,
+                         scale, dtype);
+            for (const Group& g : groups) {
+                if (!g.tensors) continue;
+                std::fprintf(stderr, "  %-18s %3zu tensors %8.1f MiB\n", g.name, g.tensors, g.bytes / 1048576.0);
+                tensors += g.tensors, bytes += g.bytes;
+            }
+            const size_t expert_bytes = groups[5].bytes + groups[6].bytes;
+            std::fprintf(stderr, "  total %zu tensors, %.2f GiB\n", tensors, bytes / 1073741824.0);
+            if (exp_layers)
+                std::fprintf(stderr, "expert LoRA %d layers, r=%d, %.2f GiB\n", exp_layers, item_rank,
+                             expert_bytes / 1073741824.0);
         }
-        size_t tensors = 0, bytes = 0, expert_bytes = 0;
-        std::fprintf(stderr, "loaded LoRA %s (rank %d, scale %.2f, %s in VRAM)\n", lora_path.c_str(), max_lora_rank,
-                     scale, dtype);
-        for (const Group& g : groups) {
-            if (!g.tensors) continue;
-            std::fprintf(stderr, "  %-18s %3zu tensors %8.1f MiB\n", g.name, g.tensors, g.bytes / 1048576.0);
-            tensors += g.tensors, bytes += g.bytes;
-        }
-        expert_bytes = groups[5].bytes + groups[6].bytes;
-        std::fprintf(stderr, "  total %zu tensors, %.2f GiB\n", tensors, bytes / 1073741824.0);
-        if (exp_layers)
-            std::fprintf(stderr, "expert LoRA %d layers, r=%d, %.2f GiB\n", exp_layers, max_lora_rank,
-                         expert_bytes / 1073741824.0);
-        lora_file.reset();
+        lora_stack.clear();
     }
     M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
     if (g_dense_q8) {   // (a layer's largest; the head's logits go a token at a time over its blocks)
@@ -2593,7 +2664,11 @@ int main(int argc, char** argv) {
     const size_t Tm = W.Tm, S8 = Tm * c.K;
     const size_t T_buf = std::max(Tm, (size_t) W.T_sup), S_buf = T_buf * c.K;
     W.blk_ld = T_buf;
-    if (max_lora_rank) W.attn_lora_tmp = work_alloc<float>(T_buf * max_lora_rank);
+    W.attn_lora_tmp_tokens = T_buf;
+    if (max_lora_rank) {
+        W.attn_lora_tmp = work_alloc<float>(T_buf * max_lora_rank);
+        W.attn_lora_tmp_rank = max_lora_rank;
+    }
     for (float** p : {&W.h, &W.r, &W.tmp})
         *p = work_alloc<float>(T_buf * C);
     for (float** p : {&W.res, &W.a, &W.xq, &W.xk, &W.xv})
@@ -2664,8 +2739,7 @@ int main(int argc, char** argv) {
     W.blob = work_alloc<const uint8_t*>(S8), W.tok = work_alloc<int>(token_entries);
     // (the expert adapter's pre-activation rows are sized below, once rg_slots - the widest prompt the
     // grouped route takes - is known: sizing them here read it before its own assignment)
-    const bool lora_experts = std::any_of(lora_layers.begin(), lora_layers.end(),
-                                          [](const ik2::LayerLora& L) { return L.experts(); });
+    const bool lora_experts = startup_lora_experts || live_lora;
     if (lora_experts) W.lora_eid = work_alloc<int>(S_buf);   // the sorted rows' expert ids
     for (int i = 0; i < Work::kPackRing; ++i) {
         CU(cudaHostAlloc(&W.pack_h[i], 8192, cudaHostAllocPortable));
@@ -3059,7 +3133,7 @@ int main(int argc, char** argv) {
                 CU(cudaMemcpy(Ly.tab_blob, tab.data(), (size_t) c.E * sizeof(void*), cudaMemcpyHostToDevice));
                 Ly.tab_h = tab;
                 for (int r = 0; r < 3; ++r)
-                    if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+                    if (!Ly.tab_sc[r] && !Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
             }
             EC.misses = m0, EC.bytes_up = b0;
             g_fast = true;
@@ -3181,6 +3255,8 @@ int main(int argc, char** argv) {
             int pos = -1;
             std::vector<float*> h;   // [layer * 4 + conv]
             std::vector<std::vector<uint8_t>> kv_k, kv_v;
+            std::vector<float> logits;
+            std::vector<float> draft_rnn;
         };
         struct Conversation {
             std::vector<int> hist;
@@ -3189,12 +3265,14 @@ int main(int argc, char** argv) {
             std::vector<Snap> snaps;
             int snap_next = 0;
             uint64_t used = 0;
+            uint64_t lora_generation = 0;
 
             int checkpoint(size_t shared, size_t length) const {
                 int best = -1;
                 for (size_t i = 0; i < snaps.size(); ++i) {
                     const auto pos = snaps[i].pos;
-                    if (pos >= 0 && (size_t)pos <= shared && (size_t)pos < length &&
+                    const bool exact = (size_t)pos == length && !snaps[i].logits.empty();
+                    if (pos >= 0 && (size_t)pos <= shared && ((size_t)pos < length || exact) &&
                         (best < 0 || pos > snaps[best].pos)) best = (int)i;
                 }
                 return best;
@@ -3253,14 +3331,31 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (drafter && !dflash) {
+                use_dev(0);
+                for (const auto& span : ik2::draft::cache_spans(drafter)) {
+                    if (span.rows != 1) continue;
+                    if (save) sn.draft_rnn.resize(span.row_bytes / sizeof(float));
+                    if (!sn.draft_rnn.empty())
+                        CU(cudaMemcpyAsync(save ? (void*) sn.draft_rnn.data() : span.ptr,
+                                           save ? span.ptr : (const void*) sn.draft_rnn.data(),
+                                           span.row_bytes, kv_dir, g_s));
+                    break;
+                }
+            }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
         };
         auto clear_meta = [](Conversation& slot) {
-            for (auto& sn : slot.snaps) sn.pos = -1;
+            for (auto& sn : slot.snaps) {
+                sn.pos = -1;
+                sn.logits.clear();
+                sn.draft_rnn.clear();
+            }
             slot.hist.clear();
             slot.hist_sig.clear();
             slot.last.clear();
             slot.used = 0;
+            slot.lora_generation = 0;
         };
         auto reset = [&](Conversation& slot) {
             clear_meta(slot);
@@ -3273,6 +3368,373 @@ int main(int argc, char** argv) {
                 CU(cudaMemset(Ly.h_mlp, 0, 3 * C * 4));
             }
             shrink_kv_slabs(M, 1);
+        };
+
+        // Live LoRA registry and per-generation host-RAM LRU prefix archive (single-GPU --serve).
+        struct LiveLoraEntry {
+            std::vector<LayerLoraRef> layers;
+            std::vector<void*> allocs;
+            size_t bytes = 0;
+            int max_high_rank = 0;
+            bool has_experts = false;
+
+            LiveLoraEntry() = default;
+            LiveLoraEntry(const LiveLoraEntry&) = delete;
+            LiveLoraEntry& operator=(const LiveLoraEntry&) = delete;
+            LiveLoraEntry(LiveLoraEntry&& o) noexcept
+                : layers(std::move(o.layers)), allocs(std::move(o.allocs)), bytes(o.bytes),
+                  max_high_rank(o.max_high_rank), has_experts(o.has_experts) {
+                o.bytes = 0;
+            }
+            LiveLoraEntry& operator=(LiveLoraEntry&& o) noexcept {
+                if (this != &o) {
+                    release();
+                    layers = std::move(o.layers);
+                    allocs = std::move(o.allocs);
+                    bytes = o.bytes;
+                    max_high_rank = o.max_high_rank;
+                    has_experts = o.has_experts;
+                    o.bytes = 0;
+                }
+                return *this;
+            }
+            void release() {
+                for (void* p : allocs) {
+                    if (p) (void) cudaFree(p);
+                }
+                allocs.clear();
+                layers.clear();
+                bytes = 0;
+            }
+            ~LiveLoraEntry() { release(); }
+        };
+        struct LiveRegion {
+            uint8_t* active = nullptr;
+            size_t rows = 0, stride = 0, page = 1;
+            size_t bytes(size_t length) const {
+                if (rows == 1) return stride;
+                return std::min(rows, (length + page - 1) / page * page) * stride;
+            }
+        };
+        std::vector<LiveRegion> live_regions;
+        size_t live_snap_conv_bytes = 0;
+        if (live_lora) {
+            for (const Visit& v : M.V) {
+                const size_t page = M.L[v.l].paged_kv ? 16 : 1;
+                const size_t row = kv_row_bytes(KD, M.L[v.l].sliding);
+                live_regions.push_back({v.kc8 ? v.kc8 : (uint8_t*) v.kc, (size_t) v.kv_cap, row, page});
+                live_regions.push_back({v.vc8 ? v.vc8 : (uint8_t*) v.vc, (size_t) v.kv_cap, row, page});
+                for (auto* h : {v.h_k, v.h_v}) live_regions.push_back({(uint8_t*) h, 1, 3 * KD * sizeof(float), 1});
+                for (auto* h : {v.h_attn, v.h_mlp}) live_regions.push_back({(uint8_t*) h, 1, 3 * C * sizeof(float), 1});
+                live_snap_conv_bytes += (2 * 3 * KD + 2 * 3 * C) * sizeof(float);
+            }
+            if (drafter)
+                for (const auto& span : ik2::draft::cache_spans(drafter))
+                    live_regions.push_back({(uint8_t*) span.ptr, span.rows, span.row_bytes, 1});
+        }
+        struct ArchivedPrefix {
+            uint64_t lora_generation = 0;
+            std::vector<int> hist;
+            std::vector<uint64_t> hist_sig;
+            std::vector<float> last;
+            std::vector<uint8_t> data;
+            int snap_pos = -1;
+            std::vector<float> snap_logits;
+            std::vector<float> snap_draft_rnn;
+            std::vector<uint8_t> snap_conv;
+            std::vector<std::vector<uint8_t>> snap_kv_k, snap_kv_v;
+
+            size_t bytes() const {
+                size_t b = sizeof(ArchivedPrefix) + hist.capacity() * sizeof(int) +
+                           hist_sig.capacity() * sizeof(uint64_t) + last.capacity() * sizeof(float) +
+                           data.capacity() + snap_logits.capacity() * sizeof(float) +
+                           snap_draft_rnn.capacity() * sizeof(float) + snap_conv.capacity();
+                for (const auto& v : snap_kv_k) b += v.capacity();
+                for (const auto& v : snap_kv_v) b += v.capacity();
+                return b;
+            }
+        };
+        std::map<uint64_t, LiveLoraEntry> live_loras;
+        std::list<ArchivedPrefix> live_prefix_archive;
+        uint64_t active_lora_generation = 0;
+        auto saved_prefix_bytes = [&]() -> size_t {
+            size_t b = 0;
+            for (const auto& e : live_prefix_archive) b += e.bytes();
+            return b;
+        };
+        auto parse_generation = [](const std::string& text) -> uint64_t {
+            if (text.empty()) throw std::invalid_argument("missing LoRA generation");
+            for (char ch : text)
+                if (ch < '0' || ch > '9') throw std::invalid_argument("invalid LoRA generation: " + text);
+            uint64_t val = 0;
+            const auto r = std::from_chars(text.data(), text.data() + text.size(), val);
+            if (r.ec != std::errc{} || r.ptr != text.data() + text.size())
+                throw std::invalid_argument("invalid LoRA generation: " + text);
+            return val;
+        };
+        auto select_live_lora = [&](uint64_t generation) {
+            if (generation == active_lora_generation) return;
+            if (generation != 0 && !live_loras.count(generation))
+                throw std::invalid_argument("unknown LoRA generation");
+            use_dev(0);
+            CU(cudaStreamSynchronize(g_s));
+            destroy_decode_graphs();
+            if (generation == 0) {
+                for (int l = 0; l < c.n_layer; ++l) M.L[l].lora = {};
+            } else {
+                const auto& entry = live_loras.at(generation);
+                for (int l = 0; l < c.n_layer; ++l) M.L[l].lora = entry.layers[l];
+            }
+            active_lora_generation = generation;
+        };
+        auto load_live_lora = [&](uint64_t generation, const std::string& spec_str) {
+            if (!generation || live_loras.count(generation))
+                throw std::invalid_argument("invalid or duplicate LoRA generation");
+            const ik2::LoraSpec spec = ik2::parse_lora_spec(spec_str);
+            strata::GgufFile file(spec.path);
+            const auto parsed = ik2::layer_lora_pairs(file, arch_name, c.n_layer,
+                                                      {(int) C, (int) HD, (int) KD, c.F, c.E}, spec.scale);
+            bool has_exp = false;
+            size_t needed_bytes = 0;
+            int high_rank = 0;
+            for (const ik2::LayerLora& L : parsed) {
+                for (const ik2::LoraPair* p : {&L.q, &L.k, &L.v, &L.gate, &L.o}) {
+                    if (!p->present() || p->scale == 0.0f) continue;
+                    const size_t el = p->half ? 2 : 4;
+                    needed_bytes += ((p->a->elements() * el + 3) / 4) * 4 + ((p->b->elements() * el + 3) / 4) * 4;
+                    if (!p->half && p->rank > 8) high_rank = std::max(high_rank, p->rank);
+                }
+                for (const ik2::ExpertPair* p : {&L.gate_up, &L.down}) {
+                    if (!p->present() || p->scale == 0.0f) continue;
+                    has_exp = true;
+                    const size_t el = p->half ? 2 : 4;
+                    needed_bytes += ((p->a->elements() * el + 3) / 4) * 4 + ((p->b->elements() * el + 3) / 4) * 4;
+                }
+            }
+            if (has_exp) {
+#ifdef STRATA_USE_HIP
+                if (getenv("IK2_EXPERT_MMA") && std::atoi(getenv("IK2_EXPERT_MMA")))
+                    throw std::runtime_error("expert LoRA cannot ride tensor-core decode (IK2_EXPERT_MMA)");
+#endif
+                if (g_tp || g_ep)
+                    throw std::runtime_error("expert LoRA requires single-GPU expert paths (IK2_TP / IK2_EP off)");
+            }
+            use_dev(0);
+            Work& W0 = dev_work(0);
+            const size_t extra_tmp = high_rank > W0.attn_lora_tmp_rank
+                                         ? W0.attn_lora_tmp_tokens * (size_t) high_rank * sizeof(float)
+                                         : 0;
+            if (needed_bytes + extra_tmp > 0) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    throw std::runtime_error("could not query GPU memory for live LoRA");
+                }
+                constexpr size_t kHeadroom = 64ULL << 20;
+                if (needed_bytes + extra_tmp + kHeadroom > free_b)
+                    throw std::runtime_error("insufficient VRAM for live LoRA (" +
+                                             std::to_string((needed_bytes + extra_tmp) >> 20) + " MiB needed, " +
+                                             std::to_string(free_b >> 20) + " MiB free)");
+            }
+            LiveLoraEntry entry;
+            entry.layers.resize(c.n_layer);
+            entry.max_high_rank = high_rank;
+            entry.has_experts = has_exp;
+            auto copy_tensor = [&](const strata::TensorInfo& t) -> float* {
+                const size_t raw_bytes = t.elements() * (t.type ? 2 : 4);
+                const size_t alloc_bytes = ((raw_bytes + 3) / 4) * 4;
+                void* dst = nullptr;
+                cudaError_t err = cudaMalloc(&dst, alloc_bytes);
+                if (err != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    throw std::runtime_error(std::string("cudaMalloc failed for live LoRA: ") + cudaGetErrorString(err));
+                }
+                entry.allocs.push_back(dst);
+                entry.bytes += alloc_bytes;
+                err = cudaMemcpy(dst, file.tensor_data(t), raw_bytes, cudaMemcpyHostToDevice);
+                if (err != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    throw std::runtime_error(std::string("cudaMemcpy failed for live LoRA: ") + cudaGetErrorString(err));
+                }
+                return static_cast<float*>(dst);
+            };
+            for (int l = 0; l < c.n_layer; ++l) {
+                const ik2::LayerLora& L = parsed[l];
+                LayerLoraRef& dst = entry.layers[l];
+                auto add_attn = [&](const ik2::LoraPair& pair, std::vector<LoraRef>& out) {
+                    if (!pair.present() || pair.scale == 0.0f) return;
+                    out.push_back({copy_tensor(*pair.a), copy_tensor(*pair.b), pair.rank, pair.in, pair.out, pair.scale,
+                                   pair.half});
+                };
+                auto add_exp = [&](const ik2::ExpertPair& pair, std::vector<k::ExpertLora>& out) {
+                    if (!pair.present() || pair.scale == 0.0f) return;
+                    out.push_back({copy_tensor(*pair.a), copy_tensor(*pair.b), pair.rank, pair.in, pair.out,
+                                   pair.experts, pair.scale, pair.half});
+                };
+                add_attn(L.q, dst.q);
+                add_attn(L.k, dst.k);
+                add_attn(L.v, dst.v);
+                add_attn(L.gate, dst.gate);
+                add_attn(L.o, dst.o);
+                add_exp(L.gate_up, dst.gate_up);
+                add_exp(L.down, dst.down);
+            }
+            if (high_rank > W0.attn_lora_tmp_rank) {
+                float* next_tmp = nullptr;
+                const cudaError_t err = cudaMalloc(&next_tmp, extra_tmp);
+                if (err != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    throw std::runtime_error(std::string("cudaMalloc failed for LoRA scratch: ") +
+                                             cudaGetErrorString(err));
+                }
+                CU(cudaStreamSynchronize(g_s));
+                destroy_decode_graphs();
+                if (W0.attn_lora_tmp) (void) cudaFree(W0.attn_lora_tmp);
+                W0.attn_lora_tmp = next_tmp;
+                W0.attn_lora_tmp_rank = high_rank;
+            }
+            const size_t loaded_bytes = entry.bytes;
+            live_loras.emplace(generation, std::move(entry));
+            size_t free_after = 0, total_after = 0;
+            if (cudaMemGetInfo(&free_after, &total_after) != cudaSuccess) {
+                free_after = 0;
+                (void) cudaGetLastError();
+            }
+            std::fprintf(stderr, "ik2 LoRA %llu loaded: %zu allocation bytes, %zu device bytes free\n",
+                         static_cast<unsigned long long>(generation), loaded_bytes, free_after);
+        };
+        auto unload_live_lora = [&](uint64_t generation) {
+            use_dev(0);
+            size_t before = 0, after = 0, total = 0;
+            if (cudaMemGetInfo(&before, &total) != cudaSuccess) {
+                before = 0;
+                (void) cudaGetLastError();
+            }
+            if (active_lora_generation == generation) select_live_lora(0);
+            size_t released = 0;
+            if (auto it = live_loras.find(generation); it != live_loras.end()) {
+                released = it->second.bytes;
+                live_loras.erase(it);
+            }
+            for (int i = 0; i < cache_slots; ++i) {
+                if (conversations[i].lora_generation == generation) {
+                    if (i == active_slot) reset(conversations[i]);
+                    else {
+                        clear_meta(conversations[i]);
+                        if (slot_storage.host_park && i < (int) slot_storage.valid.size()) slot_storage.valid[i] = 0;
+                    }
+                }
+            }
+            live_prefix_archive.remove_if([&](const ArchivedPrefix& e) { return e.lora_generation == generation; });
+            if (cudaMemGetInfo(&after, &total) != cudaSuccess) {
+                after = 0;
+                (void) cudaGetLastError();
+            }
+            std::fprintf(stderr, "ik2 LoRA %llu unloaded: %zu allocation bytes released, %zu -> %zu device bytes free\n",
+                         static_cast<unsigned long long>(generation), released, before, after);
+        };
+        auto archive_active_prefix = [&](Conversation& slot) {
+            if (!live_lora || lora_cache_budget == 0 || slot.hist.empty()) return;
+            const size_t len = slot.hist.size();
+            size_t data_bytes = 0;
+            for (const LiveRegion& r : live_regions) data_bytes += r.bytes(len);
+            int best_snap = -1;
+            for (int i = 0; i < (int) slot.snaps.size(); ++i)
+                if (slot.snaps[i].pos >= 0 && (best_snap < 0 || slot.snaps[i].pos > slot.snaps[best_snap].pos))
+                    best_snap = i;
+            ArchivedPrefix entry;
+            entry.lora_generation = slot.lora_generation;
+            entry.hist = slot.hist;
+            entry.hist_sig = slot.hist_sig;
+            entry.last = slot.last;
+            size_t approx = sizeof(ArchivedPrefix) + data_bytes + entry.hist.size() * sizeof(int) +
+                            entry.hist_sig.size() * sizeof(uint64_t) + entry.last.size() * sizeof(float);
+            if (best_snap >= 0) {
+                approx += live_snap_conv_bytes + slot.snaps[best_snap].logits.size() * sizeof(float) +
+                          slot.snaps[best_snap].draft_rnn.size() * sizeof(float);
+                for (const auto& v : slot.snaps[best_snap].kv_k) approx += v.size();
+                for (const auto& v : slot.snaps[best_snap].kv_v) approx += v.size();
+            }
+            live_prefix_archive.remove_if(
+                [&](const ArchivedPrefix& e) { return e.lora_generation == slot.lora_generation; });
+            if (approx > lora_cache_budget) return;
+            entry.data.resize(data_bytes);
+            use_dev(0);
+            size_t off = 0;
+            for (const LiveRegion& r : live_regions) {
+                const size_t b = r.bytes(len);
+                if (b) CU(cudaMemcpyAsync(entry.data.data() + off, r.active, b, cudaMemcpyDeviceToHost, g_s));
+                off += b;
+            }
+            if (best_snap >= 0) {
+                const Snap& sn = slot.snaps[best_snap];
+                entry.snap_pos = sn.pos;
+                entry.snap_logits = sn.logits;
+                entry.snap_draft_rnn = sn.draft_rnn;
+                entry.snap_kv_k = sn.kv_k;
+                entry.snap_kv_v = sn.kv_v;
+                entry.snap_conv.resize(live_snap_conv_bytes);
+                const size_t cc[4] = {KD, KD, C, C};
+                size_t coff = 0;
+                for (size_t l = 0; l < M.V.size(); ++l) {
+                    for (int i = 0; i < 4; ++i) {
+                        const size_t nb_c = 3 * cc[i] * sizeof(float);
+                        CU(cudaMemcpyAsync(entry.snap_conv.data() + coff, sn.h[l * 4 + i], nb_c,
+                                           cudaMemcpyDeviceToHost, g_s));
+                        coff += nb_c;
+                    }
+                }
+            }
+            CU(cudaStreamSynchronize(g_s));
+            if (entry.bytes() > lora_cache_budget) return;
+            while (!live_prefix_archive.empty() && saved_prefix_bytes() + entry.bytes() > lora_cache_budget)
+                live_prefix_archive.pop_back();
+            live_prefix_archive.push_front(std::move(entry));
+        };
+        auto restore_archived_prefix = [&](uint64_t generation, Conversation& slot) -> bool {
+            if (!live_lora || lora_cache_budget == 0) return false;
+            const auto it = std::find_if(live_prefix_archive.begin(), live_prefix_archive.end(),
+                                         [&](const ArchivedPrefix& e) { return e.lora_generation == generation; });
+            if (it == live_prefix_archive.end()) return false;
+            ArchivedPrefix entry = std::move(*it);
+            live_prefix_archive.erase(it);
+            clear_meta(slot);
+            const size_t len = entry.hist.size();
+            ensure_kv_slabs(M, (int) len);
+            use_dev(0);
+            size_t off = 0;
+            for (const LiveRegion& r : live_regions) {
+                const size_t b = r.bytes(len);
+                if (b) CU(cudaMemcpyAsync(r.active, entry.data.data() + off, b, cudaMemcpyHostToDevice, g_s));
+                off += b;
+            }
+            slot.hist = std::move(entry.hist);
+            slot.hist_sig = std::move(entry.hist_sig);
+            slot.last = std::move(entry.last);
+            slot.lora_generation = generation;
+            if (entry.snap_pos >= 0 && !slot.snaps.empty()) {
+                Snap& sn = slot.snaps[0];
+                sn.pos = entry.snap_pos;
+                sn.logits = std::move(entry.snap_logits);
+                sn.draft_rnn = std::move(entry.snap_draft_rnn);
+                sn.kv_k = std::move(entry.snap_kv_k);
+                sn.kv_v = std::move(entry.snap_kv_v);
+                const size_t cc[4] = {KD, KD, C, C};
+                size_t coff = 0;
+                for (size_t l = 0; l < M.V.size(); ++l) {
+                    for (int i = 0; i < 4; ++i) {
+                        const size_t nb_c = 3 * cc[i] * sizeof(float);
+                        CU(cudaMemcpyAsync(sn.h[l * 4 + i], entry.snap_conv.data() + coff, nb_c,
+                                           cudaMemcpyHostToDevice, g_s));
+                        coff += nb_c;
+                    }
+                }
+                slot.snap_next = slot.snaps.size() > 1 ? 1 : 0;
+            } else {
+                slot.snap_next = 0;
+            }
+            CU(cudaStreamSynchronize(g_s));
+            return true;
         };
         auto parse_ints = [](const std::string& t) {
             std::vector<int> v;
@@ -3297,9 +3759,9 @@ int main(int argc, char** argv) {
         // 0 0 <reused>" out; "STOP" mid-request ends it at the next token (or between the prompt's passes), "QUIT"
         // ends the engine.  The tokens a request ends at: --eos, else the GGUF's eos and <|endoftext|>.
         if (serve_maya) {
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d slot_park_mib=%zu\n",
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d slot_park_mib=%zu live_lora=%d\n",
                         kv_format_name(), ctx, n_gpu, cache_slots, g_abl_r.empty() ? 0 : 1,
-                        slot_storage.host_park ? slot_park_mib : 0);
+                        slot_storage.host_park ? slot_park_mib : 0, live_lora ? 1 : 0);
             std::printf("READY %d stop\n", ctx);
         } else {
             std::printf("@READY ctx %d\n", ctx);
@@ -3356,7 +3818,37 @@ int main(int argc, char** argv) {
             long long seed = -1;
             in >> cmd;
             if (cmd == "QUIT") {
+                if (live_lora) {
+                    use_dev(0);
+                    CU(cudaStreamSynchronize(g_s));
+                    destroy_decode_graphs();
+                }
                 break;
+            }
+            if (serve_maya && (cmd == "LORA_LOAD" || cmd == "LORA_UNLOAD")) {
+                try {
+                    if (!live_lora) throw std::invalid_argument("live LoRA is disabled");
+                    std::string id, encoded, extra;
+                    if (!(in >> id)) throw std::invalid_argument("missing LoRA generation");
+                    const uint64_t generation = parse_generation(id);
+                    if (!generation) throw std::invalid_argument("LoRA generation 0 is reserved");
+                    if (cmd == "LORA_LOAD") {
+                        if (!(in >> encoded) || (in >> extra))
+                            throw std::invalid_argument("expected an encoded LoRA spec");
+                        load_live_lora(generation, ik2::decode_lora_spec_hex(encoded));
+                    } else {
+                        if (in >> extra) throw std::invalid_argument("unexpected LoRA unload argument");
+                        unload_live_lora(generation);
+                    }
+                    std::printf("LORA_OK %zu\n", saved_prefix_bytes());
+                } catch (const std::exception& e) {
+                    std::string msg(e.what());
+                    std::replace(msg.begin(), msg.end(), '\n', ' ');
+                    std::replace(msg.begin(), msg.end(), '\r', ' ');
+                    std::printf("LORA_ERR %s\n", msg.c_str());
+                }
+                std::fflush(stdout);
+                continue;
             }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
             // the image encoder's rows (SVE1 records back to back), one row an image token of the ids in order
@@ -3369,6 +3861,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             std::vector<int> stops;
+            uint64_t req_lora_gen = 0;
+            std::string lora_parse_err;
             if (serve_maya) {
                 stops = eos_ids;
                 in >> max_new;
@@ -3385,13 +3879,29 @@ int main(int argc, char** argv) {
                     const std::string k = w.substr(0, eq), v = w.substr(eq + 1);
                     if (k == "seed") seed = std::atoll(v.c_str());
                     else if (k == "stop_token") stops.push_back(std::atoi(v.c_str()));
-                    else sc.read_key(k, v.c_str());
+                    else if (k == "lora_generation" && live_lora) {
+                        try {
+                            req_lora_gen = parse_generation(v);
+                        } catch (const std::exception& e) {
+                            lora_parse_err = e.what();
+                        }
+                    } else sc.read_key(k, v.c_str());
                 }
             } else {
                 in >> max_new >> sc.temp >> sc.top_p >> seed >> stops_s >> ids_s;
                 stops = parse_ints(stops_s);
             }
             const std::vector<int> ids = parse_ints(ids_s);
+            if (!lora_parse_err.empty()) {
+                std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n", lora_parse_err.c_str(), ids.size());
+                std::fflush(stdout);
+                continue;
+            }
+            if (live_lora && req_lora_gen != 0 && !live_loras.count(req_lora_gen)) {
+                std::printf("ERR unknown LoRA generation\nDONE 0 %zu 0 0 cancel 0 0 0\n", ids.size());
+                std::fflush(stdout);
+                continue;
+            }
             if (ids.empty() || (int) ids.size() + max_new > ctx) {
                 if (serve_maya)
                     std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n",
@@ -3414,6 +3924,19 @@ int main(int argc, char** argv) {
                     continue;
                 }
             }
+            if (live_lora) {
+                select_live_lora(req_lora_gen);
+                if (lora_cache_budget == 0) {
+                    reset(conversations[active_slot]);
+                    conversations[active_slot].lora_generation = req_lora_gen;
+                } else if (cache_slots == 1 && conversations[active_slot].lora_generation != req_lora_gen) {
+                    archive_active_prefix(conversations[active_slot]);
+                    if (!restore_archived_prefix(req_lora_gen, conversations[active_slot])) {
+                        reset(conversations[active_slot]);
+                        conversations[active_slot].lora_generation = req_lora_gen;
+                    }
+                }
+            }
             g_cancel = 0;
             busy = true;
             if (seed >= 0) rng.seed((uint64_t) seed);
@@ -3421,7 +3944,8 @@ int main(int argc, char** argv) {
             int selected = active_slot, restore = -1;
             for (int i = 0; i < cache_slots; ++i) {
                 const auto& candidate = conversations[i];
-                const bool live = i == active_slot || slot_storage.kept(i);
+                const bool live = (i == active_slot || slot_storage.kept(i)) &&
+                                  (!live_lora || candidate.lora_generation == req_lora_gen);
                 size_t shared = 0;
                 if (live) {
                     while (shared < candidate.hist.size() && shared < ids.size() && candidate.hist[shared] == ids[shared] &&
@@ -3469,8 +3993,10 @@ int main(int argc, char** argv) {
                     L = checkpoint.pos;
                     empty->hist.assign(source.hist.begin(), source.hist.begin() + L);
                     empty->hist_sig.assign(source.hist_sig.begin(), source.hist_sig.begin() + std::min(L, source.hist_sig.size()));
-                    empty->last.clear();
-                    for (auto& sn : empty->snaps) sn.pos = -1;
+                    empty->lora_generation = source.lora_generation;
+                    if (L == ids.size() && !checkpoint.logits.empty()) empty->last = checkpoint.logits;
+                    else empty->last.clear();
+                    for (auto& sn : empty->snaps) { sn.pos = -1; sn.logits.clear(); sn.draft_rnn.clear(); }
                     if (!slot_storage.kept(selected)) clear_meta(source);
                     active_slot = target;
                 }
@@ -3481,26 +4007,41 @@ int main(int argc, char** argv) {
             auto& last = slot.last;
             auto& snaps = slot.snaps;
             auto& snap_next = slot.snap_next;
+            if (live_lora && slot.lora_generation != req_lora_gen) {
+                reset(slot);
+                slot.lora_generation = req_lora_gen;
+                L = 0;
+                restore = -1;
+            }
             if (L < hist.size() || L == ids.size()) {
-                // back to the latest snapshot at or before L that leaves a token to run (one past it is dropped:
-                // its position's state follows from a prefix the request does not share)
+                // back to the latest snapshot at or before L that leaves a token to run (or an exact prompt-end
+                // snapshot that holds the last logits)
                 if (L == hist.size() && L == ids.size() && !last.empty()) {
                     // (the same tokens again: the last logits answer)
                 } else if (restore >= 0) {
                     const int sp = snaps[restore].pos;
                     snap_copy(snaps[restore], false);
+                    if (sp == (int) ids.size() && !snaps[restore].logits.empty()) {
+                        last = snaps[restore].logits;
+                    } else {
+                        last.clear();
+                    }
                     for (auto& sn : snaps)
-                        if (sn.pos > sp) sn.pos = -1;
+                        if (sn.pos > sp) { sn.pos = -1; sn.logits.clear(); sn.draft_rnn.clear(); }
                     hist.resize(sp);
                     if (hist_sig.size() > (size_t) sp) hist_sig.resize(sp);
-                    last.clear();
                     L = sp;
                     shrink_kv_slabs(M, std::max(1, (std::max(sp, (int)ids.size()) + k::kKvSlabTokens - 1) / k::kKvSlabTokens));
                 } else {
                     reset(slot), L = 0;
+                    slot.lora_generation = req_lora_gen;
                 }
             }
             const int cached = (int) L;
+            if (live_lora && lora_cache_budget > 0) {
+                std::fprintf(stderr, "ik2 live prefix: %d reused, %zu/%zu archived bytes\n",
+                             cached, saved_prefix_bytes(), lora_cache_budget);
+            }
             const double t0 = now();
             const uint64_t miss0 = dev_cache(0).misses, bytes0 = dev_cache(0).bytes_up;
             for (auto& v : g_cnt_hist) v = 0;
@@ -3574,16 +4115,25 @@ int main(int argc, char** argv) {
                 hist_sig = sig;
                 // Branching invalidates newer snapshots. Reuse an empty slot before evicting a shared prefix.
                 for (size_t i = 0; i < snaps.size(); ++i) {
-                    const int slot = (snap_next + (int)i) % (int)snaps.size();
-                    if (snaps[slot].pos < 0) {
-                        snap_next = slot;
+                    const int s_idx = (snap_next + (int)i) % (int)snaps.size();
+                    if (snaps[s_idx].pos < 0) {
+                        snap_next = s_idx;
                         break;
                     }
                 }
                 Snap& sn = snaps[snap_next];
                 snap_next = (snap_next + 1) % (int) snaps.size();
                 sn.pos = (int) hist.size();
+                sn.logits = last;
                 snap_copy(sn, true);
+            }
+            slot.lora_generation = req_lora_gen;
+            if (const char* dump_logits = std::getenv("IK2_SERVE_DUMP_LOGITS");
+                dump_logits && *dump_logits && !last.empty()) {
+                if (FILE* lf = std::fopen(dump_logits, "wb")) {
+                    std::fwrite(last.data(), sizeof(float), last.size(), lf);
+                    std::fclose(lf);
+                }
             }
             place_decode(M, (int)ids.size());
             slot.used = ++request_order;

@@ -20,8 +20,8 @@ LOAD = "/v1/load_lora_adapter"
 UNLOAD = "/v1/unload_lora_adapter"
 
 
-def protocol_peer():
-    print("INFO engine_kind=qwen4 live_lora=1", flush=True)
+def protocol_peer(engine_kind="qwen4"):
+    print(f"INFO engine_kind={engine_kind} live_lora=1", flush=True)
     print("READY 4096 stop", flush=True)
     weights = {}
     for line in sys.stdin:
@@ -54,6 +54,8 @@ def protocol_peer():
 
 
 class LiveLoraHTTP(unittest.TestCase):
+    engine_kind = "qwen4"
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -65,7 +67,10 @@ class LiveLoraHTTP(unittest.TestCase):
         (self.dir / "bad.gguf").write_bytes(b"invalid")
         (self.root / "outside.gguf").write_bytes(b"A")
         peer = self.root / "peer.py"
-        peer.write_text("#!/usr/bin/env python3\nfrom serve.test_live_lora import protocol_peer\nprotocol_peer()\n")
+        peer.write_text(
+            f"#!/usr/bin/env python3\nfrom serve.test_live_lora import protocol_peer\n"
+            f"protocol_peer({self.engine_kind!r})\n"
+        )
         launcher = script_exe(peer)
         if os.name != "nt":
             shell = self.root / "peer.sh"
@@ -250,6 +255,10 @@ class LiveLoraHTTP(unittest.TestCase):
             status, out = self.chat("compatibility-name")
             self.assertEqual(status, 200, out)
             self.assertEqual(out["model"], "base")
+
+
+class LiveLoraInklingHTTP(LiveLoraHTTP):
+    engine_kind = "ik2"
 
 
 if __name__ == "__main__":
