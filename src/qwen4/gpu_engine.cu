@@ -11009,14 +11009,18 @@ struct GpuModel::Impl {
             draft_proxy_k = std::clamp(std::atoi(v), 64, vocab);
         }
 
-        // Elastic CUDA VMM: auto ON when VMM is supported and full KV exceeds 128 MiB (or forced via env).
+        // Elastic CUDA VMM: auto ON when VMM is supported and full KV exceeds 128 MiB,
+        // or when multi-slot batching / live LoRA needs a shrinkable VRAM expert cache.
         const size_t kv_max_bytes = size_t(n_attn) * kv_total_bytes_per_layer(max_ctx);
         const bool vmm_ok = ElasticBuf::supported(device_id);
         if (vmm_ok) vmm_gran = ElasticBuf::min_granularity(device_id);
+        const char* batch_env = std::getenv("TINTERO_QWEN4_BATCH");
+        const bool batch_multi_env = batch_env && *batch_env && std::atoi(batch_env) > 1;
+        const bool want_elastic_pool = batch_multi_env || env_flag("TINTERO_QWEN4_LIVE_LORA");
         if (const char* el_env = std::getenv("TINTERO_QWEN4_ELASTIC")) {
             elastic_enabled = vmm_ok && (el_env[0] != '\0' && std::string_view(el_env) != "0");
         } else {
-            elastic_enabled = vmm_ok && (kv_max_bytes > (size_t(128) << 20));
+            elastic_enabled = vmm_ok && (kv_max_bytes > (size_t(128) << 20) || want_elastic_pool);
         }
 
         if (elastic_enabled) {
@@ -16868,8 +16872,9 @@ struct GpuModel::Impl {
 
     template <class Body>
     void launch_graph(cudaGraphExec_t& exec, Body body, bool doorbell = false) {
-        if (doorbell && doorbell_generation != GpuBuf::generation) {
+        if (graph_generation != GpuBuf::generation || (doorbell && doorbell_generation != GpuBuf::generation)) {
             destroy_graphs();
+            graph_generation = GpuBuf::generation;
             doorbell_generation = GpuBuf::generation;
         }
         while (!exec) {
@@ -16885,7 +16890,7 @@ struct GpuModel::Impl {
             check_cuda(result, "instantiate Qwen4 graph");
             ++graph_captures;
             // A body that grew a scratch buffer moved it under every graph captured so far.
-            if ((cache_graph || doorbell) && generation != GpuBuf::generation) {
+            if (generation != GpuBuf::generation) {
                 destroy_graphs();
                 graph_generation = GpuBuf::generation;
                 doorbell_generation = GpuBuf::generation;
