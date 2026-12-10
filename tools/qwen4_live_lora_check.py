@@ -27,11 +27,15 @@ UNLOAD = "/v1/unload_lora_adapter"
 
 class RecordingEngine(StrataEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        self.tokens = []
+        tokens = []
+        self.tokens = tokens
+        adapter = (sampling or {}).get("_live_lora")
+        alias = adapter.name if adapter is not None else "base"
+        gate_alias = getattr(self, "stream_gate_alias", None)
         for token in super().generate(ids, max_new, sampling, cancel, embeddings):
             if token is not None:
-                self.tokens.append(int(token))
-                if len(self.tokens) == 1 and self.stream_gate is not None:
+                tokens.append(int(token))
+                if len(tokens) == 1 and self.stream_gate is not None and (gate_alias is None or gate_alias == alias):
                     self.first_token.set()
                     if not self.stream_gate.wait(15):
                         raise RuntimeError("test did not release its stream")
@@ -272,6 +276,7 @@ def check_batch(exe, root, with_draft):
             return list(body["choices"][0]["message"]["content"].encode("latin1"))
 
         # Concurrent base + adapter A while live-loading adapter B mid-stream, then running all 3 concurrently.
+        engine.stream_gate_alias = "a"
         engine.stream_gate = threading.Event()
         conn_a, resp_a = request("/v1/chat/completions", payload("a", stream=True), stream=True)
         try:
@@ -289,6 +294,8 @@ def check_batch(exe, root, with_draft):
             assert request("/v1/chat/completions", payload("a"))[0] == 404
         finally:
             engine.stream_gate.set()
+            engine.stream_gate = None
+            engine.stream_gate_alias = None
         with resp_a:
             raw_a = resp_a.read()
         conn_a.close()
