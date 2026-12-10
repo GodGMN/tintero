@@ -241,7 +241,7 @@ For independent performance comparisons, see the [llama.cpp coding benchmarks](C
 
 ## Still images
 
-The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. With `TINTERO_QWEN4_PREFIX=1`, a conversation that keeps sending the same pictures reads only its new tokens each turn. The server caches each picture's embeddings by its hash, and the engine compares the embedding rows and grid coordinates of every picture in the shared part of the prompt. A different picture reads on from the last checkpoint before it. Video, the CPU reference language model and MTP are unsupported in this profile.
+The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. With `TINTERO_QWEN4_PREFIX=1`, a conversation that keeps sending the same pictures reads only its new tokens each turn. The server caches each picture's embeddings by its hash, and the engine compares the embedding rows and grid coordinates of every picture in the shared part of the prompt. A different picture reads on from the last checkpoint before it. When a model includes MTP or `--draft`, text-only turns keep speculative drafting and turns containing images decode directly without drafting. Video and the CPU reference language model remain unsupported in this profile.
 
 The CUDA packages include the preset and the helper sources in `tools/vision/`. To use the vision preset on Linux, build the helper separately and download the projector. The documented vision procedure is for Linux.
 
