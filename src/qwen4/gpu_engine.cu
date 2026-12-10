@@ -14882,7 +14882,7 @@ struct GpuModel::Impl {
     // Bulk-seed free VRAM pool rows (and optionally replace cold score==0 prefill tail rows)
     // with the highest-hotness offloaded experts from pinned RAM over copy_stream.
     void warm_vram_cache_for_decode(bool allow_replace_cold) {
-        if (!hot_seed_opt || zero_copy_slabs_ready || !host_store.active || !host_store.all_in_ram || cache.total_rows == 0) return;
+        if (!hot_seed_opt || zero_copy_slabs_ready || !host_store.active || cache.total_rows == 0) return;
         size_t total_copied = 0;
         int total_seeded = 0;
         struct HotCand {
@@ -15645,17 +15645,37 @@ struct GpuModel::Impl {
             }
         }
 
-        // Preload pinned RAM when all offloaded experts fit in host memory, then map host slabs
-        // for zero-copy PCIe miss reads and pre-fill the VRAM cache from RAM.
-        if (host_store.active && host_store.all_in_ram && host_preload_opt) {
+        // Load persisted hot-expert profile before RAM/VRAM preloading so partial host stores
+        // prioritize hot experts in sequential startup reads and seed VRAM immediately.
+        if (host_store.active) {
+            load_expert_profile();
+        }
+
+        // Preload pinned RAM (all offloaded experts when they fit, or the hottest subset when
+        // host memory is partial), then map zero-copy slabs or pre-fill the VRAM cache from RAM.
+        if (host_store.active && host_preload_opt) {
+            std::vector<uint64_t> ram_counts;
+            if (!host_store.all_in_ram && !cache.profile_hot.empty()) {
+                ram_counts.assign(size_t(n_offloaded) * n_experts, 0);
+                bool any_hot = false;
+                for (int ol = 0; ol < n_offloaded; ++ol) {
+                    const int lid = cache.offload_to_layer[ol];
+                    for (int e = 0; e < n_experts; ++e) {
+                        const uint64_t h = cache.profile_hot[size_t(lid) * n_experts + e];
+                        ram_counts[size_t(ol) * n_experts + e] = h;
+                        if (h > 0) any_hot = true;
+                    }
+                }
+                if (!any_hot) ram_counts.clear();
+            }
             const auto t0 = std::chrono::steady_clock::now();
-            const auto wr = host_store.warm_ram({});
+            const auto wr = host_store.warm_ram(ram_counts);
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::fprintf(stderr, "tintero: Qwen4 host RAM preloaded: %d experts (%.2f GiB) in %.2f s (%.1f GB/s)\n",
                          wr.loaded, double(wr.bytes) / double(size_t(1) << 30), sec,
                          sec > 1e-6 ? (double(wr.bytes) / 1e9 / sec) : 0.0);
 
-            if (zero_copy_opt && wr.loaded == n_offloaded * n_experts) {
+            if (zero_copy_opt && host_store.all_in_ram && wr.loaded == n_offloaded * n_experts) {
                 host_pool_dev_ptrs.assign(host_store.pools.size(), nullptr);
                 bool all_mapped = !host_store.pools.empty();
                 for (size_t p = 0; p < host_store.pools.size(); ++p) {
@@ -15696,8 +15716,7 @@ struct GpuModel::Impl {
                     }
                 }
             }
-            if (!zero_copy_slabs_ready && wr.loaded == n_offloaded * n_experts) {
-                load_expert_profile();
+            if (!zero_copy_slabs_ready && wr.loaded > 0) {
                 const auto tf0 = std::chrono::steady_clock::now();
                 warm_vram_cache_for_decode(/*allow_replace_cold=*/false);
                 int seeded = 0;
