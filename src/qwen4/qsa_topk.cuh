@@ -294,7 +294,7 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
     }
 }
 
-// Multi-token QSA pool scorer + 12-bit histogram for M in [3, kSmallBatch] (blockIdx.y = token m).
+// Multi-token QSA pool scorer + 12-bit histogram for M in [3, kMaxVerifyTokens] (blockIdx.y = token m).
 __global__ void qsa_score_pools_chunk_hist_kernel(const float* __restrict__ iq,
                                                   const __half* __restrict__ pooled_keys,
                                                   float* __restrict__ scores,
