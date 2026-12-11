@@ -51,7 +51,7 @@ constexpr int kDefaultPrefillWindow = 8192;
 // for all of them. A draft being verified is this short.
 constexpr int kSmallBatch = 8;
 constexpr int kMaxTopExperts = 16;
-constexpr int kMaxMtpSteps = 3;
+constexpr int kMaxMtpSteps = kSmallBatch - 1;
 
 enum class KvMode : int {
     F16 = 0,
@@ -10616,8 +10616,8 @@ struct GpuModel::Impl {
     cudaGraphExec_t doorbell_verify_graph[2][kSmallBatch + 1] = {};
     cudaGraphExec_t slab_decode_graph[2] = {};
     cudaGraphExec_t slab_verify_graph[2][kSmallBatch + 1] = {};
-    cudaGraphExec_t mtp_graph_exec[5] = {};
-    uint64_t mtp_warm_gen[5] = {};
+    cudaGraphExec_t mtp_graph_exec[kSmallBatch + 1] = {};
+    uint64_t mtp_warm_gen[kSmallBatch + 1] = {};
     struct DraftPick {
         int id;
         float prob;
@@ -11149,12 +11149,22 @@ struct GpuModel::Impl {
         has_dflash = w.has_dflash();
         const std::string mtp_prefix = "blk." + std::to_string(n_layers) + ".";
         has_mtp = enable_mtp && !has_dflash && w.has(mtp_prefix + "nextn.eh_proj.weight");
+        int mtp_snap_slots = 0;
         if (has_mtp) {
             ++n_attn;
             mtp_steps = 3;
-            if (const char* v = std::getenv("TINTERO_QWEN4_MTP_STEPS")) {
+            if (const char* v = std::getenv("TINTERO_QWEN4_MTP_STEPS"); v && *v) {
                 mtp_steps = std::clamp(std::atoi(v), 1, kMaxMtpSteps);
             }
+            int suffix_snaps = 0;
+            if (env_flag_default_on("TINTERO_QWEN4_SUFFIX_SNAPS") && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT")) {
+                int max_extra = 2;
+                if (const char* v = std::getenv("TINTERO_QWEN4_SUFFIX_MAX_EXTRA"); v && *v) {
+                    max_extra = std::clamp(std::atoi(v), 1, kMaxMtpSteps - 1);
+                }
+                suffix_snaps = 1 + max_extra;
+            }
+            mtp_snap_slots = std::clamp(std::max(mtp_steps, suffix_snaps), 1, kMaxMtpSteps);
         }
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
@@ -11242,7 +11252,7 @@ struct GpuModel::Impl {
         }
         const size_t spec_snap_bytes = has_dflash
             ? (rec_bytes + (size_t(128) << 20))
-            : (has_mtp ? (rec_bytes + (size_t(20) << 20)) : 0);
+            : (has_mtp ? (rec_bytes + size_t(mtp_snap_slots) * (size_t(6) << 20) + (size_t(4) << 20)) : 0);
         size_t proxy_reserve = 0;
         if (want_decode_proxy) proxy_reserve += HeadProxy::estimate_bytes(decode_proxy_bits, width, vocab, decode_proxy_k);
         if (want_draft_proxy && !want_decode_proxy) proxy_reserve += HeadProxy::estimate_bytes(1, width, vocab, draft_proxy_k);
@@ -11262,7 +11272,7 @@ struct GpuModel::Impl {
         const size_t est_checkpoint_bytes = 2 * rec_bytes + (size_t(32) << 20);
         const size_t est_slot_bytes = kv_max_bytes + rec_bytes + est_checkpoint_bytes +
             (has_dflash ? (size_t(kSmallBatch - 1) * rec_bytes + (size_t(64) << 20))
-                        : (has_mtp ? (size_t(std::max(mtp_steps, 3)) * rec_bytes + (size_t(16) << 20)) : 0));
+                        : (has_mtp ? (rec_bytes + size_t(mtp_snap_slots) * (size_t(6) << 20) + (size_t(48) << 20)) : 0));
         const size_t batch_slot_reserve = (req_batch > 1)
             ? (size_t(req_batch - 1) * est_slot_bytes + est_checkpoint_bytes +
                ((has_mtp || has_dflash) ? (size_t(32) << 20) : 0))
@@ -11695,8 +11705,7 @@ struct GpuModel::Impl {
         const int ch = streams * width;
 
         if (has_mtp || has_dflash) {
-            const int min_mtp_snaps = env_flag_default_on("TINTERO_QWEN4_SUFFIX_SNAPS") ? 3 : mtp_steps;
-            verify_snap_slots = has_dflash ? (kSmallBatch - 1) : std::max(mtp_steps, min_mtp_snaps);
+            verify_snap_slots = has_dflash ? (kSmallBatch - 1) : mtp_snap_slots;
             if (has_any_ple) d_ple_prev_first.alloc(size_t(verify_snap_slots) * d_ple_prev.bytes);
             const int ssm_ch_alloc = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
             for (GpuLayer& L : layers) {
@@ -12227,7 +12236,7 @@ struct GpuModel::Impl {
 
     int decode_scratch_rows() const {
         if (sequences.size() > 1 && (has_mtp || has_dflash)) {
-            const int per_slot = has_dflash ? (df_max_n + 1) : std::max(mtp_steps + 1, 4);
+            const int per_slot = has_dflash ? (df_max_n + 1) : std::max(verify_snap_slots + 1, mtp_steps + 1);
             return std::max(kSmallBatch, static_cast<int>(sequences.size()) * per_slot);
         }
         return kSmallBatch;
@@ -18205,7 +18214,7 @@ struct GpuModel::Impl {
     DraftPick run_mtp_pick(const int* tokens, int M, int start_pos, bool want_draft, bool save_chain_h = false) {
         const int ch = streams * width;
         const bool mtp_is_resident = (layers[n_layers].slot_of() == nullptr);
-        const bool can_mtp_graph = want_draft && (M >= 1 && M <= 4) &&
+        const bool can_mtp_graph = want_draft && (M >= 1 && M <= kSmallBatch) &&
                                    use_mtp_graph_opt &&
                                    (can_use_cached_verify_graph || (can_use_slab_verify_graph && mtp_is_resident)) &&
                                    (mtp_warm_gen[M] == GpuBuf::generation + 1) &&
@@ -18333,7 +18342,7 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpyAsync(&pick.id, d_draft_id.ptr, sizeof(int), cudaMemcpyDeviceToHost, stream), "copy draft");
             check_cuda(cudaStreamSynchronize(stream), "sync draft");
         }
-        if (M >= 1 && M <= 4) mtp_warm_gen[M] = GpuBuf::generation + 1;
+        if (M >= 1 && M <= kSmallBatch) mtp_warm_gen[M] = GpuBuf::generation + 1;
         return pick;
     }
 

@@ -703,7 +703,9 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
     env = os.environ.copy()
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK",
                  "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_ELASTIC",
-                 "TINTERO_QWEN4_HIT_OVERLAP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_HEAD_PROXY",
+                 "TINTERO_QWEN4_HIT_OVERLAP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_MTP_MIN_P",
+                 "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_SNAPS", "TINTERO_QWEN4_SUFFIX_MAX_EXTRA",
+                 "TINTERO_QWEN4_SUFFIX_MIN_PROMPT", "TINTERO_QWEN4_HEAD_PROXY",
                  "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY",
                  "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER", "TINTERO_QWEN4_NO_BYPASS"):
         env.pop(name, None)
@@ -1095,10 +1097,18 @@ CONFIGS = [
      {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_NO_BYPASS": "1",
       **EAGER_GRAPH}, None),
     ("head proxy (2-bit)", {"TINTERO_QWEN4_HEAD_PROXY": "1", "TINTERO_QWEN4_HEAD_PROXY_K": "128"}, None),
-    # The random MTP head is nearly always wrong, so this exercises undoing rejected drafts (1..3 steps).
+    # The random MTP head is nearly always wrong, so this exercises undoing rejected drafts (1..7 steps).
     ("MTP drafts", {DRAFT: "1"}, None),
     ("MTP drafts x2", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "2"}, None),
     ("MTP drafts x3, expert cache", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
+    ("MTP drafts x4", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "4"}, None),
+    ("MTP drafts x5, expert cache", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "5", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
+    ("MTP drafts x6, expert cache, eager graph",
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "6", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH}, None),
+    ("MTP drafts x7, suffix extra x6",
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "7", "TINTERO_QWEN4_SUFFIX_MAX_EXTRA": "6", "TINTERO_QWEN4_SUFFIX_MIN_PROMPT": "4"}, None),
+    ("MTP drafts x1, suffix extra x6",
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "1", "TINTERO_QWEN4_SUFFIX_MAX_EXTRA": "6", "TINTERO_QWEN4_SUFFIX_MIN_PROMPT": "4"}, None),
     ("MTP drafts, FP32 kernels", {DRAFT: "1", "TINTERO_QWEN4_FP32": "1"}, None),
     ("MTP drafts, expert cache", {DRAFT: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
     ("MTP drafts x3, expert cache, eager graph",
