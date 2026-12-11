@@ -2651,7 +2651,6 @@ int main(int argc, char** argv) {
     W.sg = work_alloc<float>(S_buf), W.su = work_alloc<float>(S_buf), W.wt = work_alloc<float>(S_buf);
     W.gidx = work_alloc<int>(S_buf), W.inv = work_alloc<int>(S_buf);
     size_t token_entries = S8;
-#ifndef STRATA_USE_HIP
     const char* group_moe = getenv("IK2_BATCH_GROUP_MOE");
     if (batch_draft || (batch_width > 1 && group_moe && std::atoi(group_moe))) {
         W.batch_group_mma = group_moe && std::atoi(group_moe) == 2;
@@ -2659,7 +2658,6 @@ int main(int argc, char** argv) {
         token_entries = std::max(token_entries, entries);
         W.batch_group_row = work_alloc<int>(entries);
     }
-#endif
     W.blob = work_alloc<const uint8_t*>(S8), W.tok = work_alloc<int>(token_entries);
     // (the expert adapter's pre-activation rows are sized below, once rg_slots - the widest prompt the
     // grouped route takes - is known: sizing them here read it before its own assignment)

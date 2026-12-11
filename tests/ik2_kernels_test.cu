@@ -998,8 +998,10 @@ void test_iq4nl_gate_cancellation() {
 
 #ifdef STRATA_USE_HIP
 // Replay the same graph with skewed and spread routes. Compare each pick before the final reduction.
-void test_indexed_verify(int type) {
-    constexpr int C = 2304, F = 1152, T = 28, K = 8, S = T * K, E = 128;
+void test_indexed_verify(int type, int T = 28) {
+    constexpr int C = 2304, F = 1152, K = 8, E = 128;
+    const int S = T * K;
+    expect_true("rdna3_indexed_experts_fit", k::rdna3_indexed_experts_fit(type, type, type, C, F, E, S));
     constexpr int stored = 4;
     auto weights = rand_blocks(type, size_t(stored) * 3 * C * F);
     const size_t matrix = weights.size() / (stored * 3);
@@ -4455,7 +4457,6 @@ void set_test_env(const char* name, const char* value) {
     }
 }
 
-#ifndef STRATA_USE_HIP
 void check_q8_down(int C, int F, size_t matrix, const std::vector<int>& picks,
                    const std::vector<uint8_t>& weights, const std::vector<float>& hidden,
                    const std::vector<double>& reference, const std::vector<float>& direct,
@@ -4610,12 +4611,119 @@ void test_batch_groups(int T, int ty) {
         }
         release({refs, rt});
     }
-    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(stream);
+    CU(cudaGraphExecDestroy(exec)); CU(cudaGraphDestroy(graph)); CU(cudaStreamDestroy(stream));
     release({pool, tab, scale, w, top, blobs, n});
     release({tok, row, sg, su, wt, inv, x, x16});
     release({h, y, href, yref});
 }
 
+#ifdef STRATA_USE_HIP
+// Replay group_route + rdna3_experts_block_{gu,down} + moe_combine_f32 in one HIP graph across
+// worst-case tight group counts and skewed hot-expert batches (IK2_BATCH_GROUP_MOE=2 path).
+void test_rdna3_batch_group_block(int T, int ty, int C = 256, int F = 128) {
+    constexpr int K = 8;
+    const int S = T * K, E = std::min(S + 3, 128);
+    const int distinct = std::min(E, S);
+    const int groups = distinct + (S - distinct) / k::kGroupMax;
+    const size_t matrix = (size_t)C * F / k::block_values(ty) * k::block_bytes(ty);
+    std::mt19937 gen(20261169 + T * 17 + ty + C);
+    auto samples = [&](size_t count) {
+        std::vector<float> values(count);
+        for (auto& v : values) v = float(int(gen() >> 8) - (1 << 23)) * 0x1p-23f;
+        return values;
+    };
+    std::vector<uint8_t> weights((size_t)E * 3 * matrix);
+    for (auto& byte : weights) byte = uint8_t(gen());
+    for (size_t off = 0; off < weights.size(); off += k::block_bytes(ty)) {
+        if (ty == k::kNVFP4) std::fill_n(weights.data() + off, 4, uint8_t(0x18));
+        else {
+            const uint16_t scale = ty == k::kQ8_0 ? f2h_host((128 + (gen() & 255)) * 0x1p-16f) : f2h_host(1.f / 256);
+            std::memcpy(weights.data() + off, &scale, 2);
+        }
+    }
+    auto* pool = dev(weights);
+    std::vector<const uint8_t*> table(E);
+    for (int e = 0; e < E; ++e) table[e] = pool + (size_t)e * 3 * matrix;
+    auto** tab = dev(table);
+    auto scales = samples(E), weights_in = samples(S);
+    auto* scale = dev(scales);
+    auto* w = dev(weights_in);
+    auto* top = dev_n<int>(S);
+    auto** blobs = dev_n<const uint8_t*>(S);
+    auto* n = dev_n<int>(S);
+    auto* tok = dev_n<int>((size_t)S * k::kGroupMax);
+    auto* row = dev_n<int>((size_t)S * k::kGroupMax);
+    auto* sg = dev_n<float>(S);
+    auto* su = dev_n<float>(S);
+    auto* wt = dev_n<float>(S);
+    auto* inv = dev_n<int>(S);
+    auto input = samples((size_t)T * C);
+    for (auto& v : input) v = h2f_host(f2h_host(v));
+    auto* x = dev(input);
+    auto* x16 = dev_n<uint16_t>((size_t)T * C);
+    k::to_f16(x, (size_t)T * C, x16, 0);
+    auto* h = dev_n<uint16_t>((size_t)S * F);
+    auto* y = dev_n<float>((size_t)S * C);
+    auto* out = dev_n<float>((size_t)T * C);
+    auto* href = dev_n<uint16_t>((size_t)S * F);
+    auto* yref = dev_n<float>((size_t)S * C);
+    auto* outref = dev_n<float>((size_t)T * C);
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CU(cudaStreamCreate(&stream));
+    CU(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    k::group_route(top, w, S, K, tab, scale, nullptr, scale, blobs, n, tok, row, sg, su, wt, inv, stream);
+    k::rdna3_experts_block_gu(ty, blobs, n, tok, row, groups, T, matrix, C, F, x16, sg, su, 20.f, 20.f, h, stream);
+    k::rdna3_experts_block_down(ty, blobs, n, row, groups, T, 2 * matrix, C, F, h, y, stream);
+    k::moe_combine_f32(y, inv, wt, T, K, C, out, false, stream);
+    CU(cudaStreamEndCapture(stream, &graph));
+    CU(cudaGraphInstantiate(&exec, graph, 0));
+    for (bool skew : {false, true}) {
+        std::vector<int> picks(S), tokens(S);
+        std::vector<const uint8_t*> per_slot(S);
+        for (int i = 0; i < S; ++i) {
+            const int t = i / K, rank = i % K;
+            const int e = skew ? (rank ? (rank % E) : (t < 19 ? E - 1 : (t + K) % E)) : (i < distinct ? i : 0);
+            picks[i] = e;
+            per_slot[i] = table[e];
+            tokens[i] = t;
+        }
+        CU(cudaMemcpy(top, picks.data(), S * sizeof(int), cudaMemcpyHostToDevice));
+        CU(cudaGraphLaunch(exec, stream));
+        CU(cudaStreamSynchronize(stream));
+        auto** refs = dev(per_slot);
+        auto* rt = dev(tokens);
+        k::experts_gate_up_swiglu(refs, rt, S, ty, ty, matrix, x, C, F, sg, su, 20.f, 20.f, href, 0);
+        k::experts_down(refs, S, ty, 2 * matrix, href, C, F, yref, 0);
+        k::moe_combine_f32(yref, inv, wt, T, K, C, outref, false, 0);
+        const auto actual_h = host(h, (size_t)S * F), ref_h = host(href, (size_t)S * F);
+        const auto actual_y = host(y, (size_t)S * C), ref_y = host(yref, (size_t)S * C);
+        const auto actual_out = host(out, (size_t)T * C), ref_out = host(outref, (size_t)T * C);
+        std::vector<float> hidden(actual_h.size());
+        std::vector<double> reference(ref_h.size());
+        std::transform(actual_h.begin(), actual_h.end(), hidden.begin(), h2f_host);
+        std::transform(ref_h.begin(), ref_h.end(), reference.begin(), h2f_host);
+        char label[96];
+        const char* tname = ty == k::kNVFP4 ? "NVFP4" : ty == k::kQ8_0 ? "Q8_0" : "IQ4_NL";
+        std::snprintf(label, sizeof(label), "RDNA3 batch grouped %s SwiGLU (T=%d, C=%d)", tname, T, C);
+        expect(label, hidden, reference, 5e-3, 5e-3);
+        std::snprintf(label, sizeof(label), "RDNA3 batch grouped %s down (T=%d, C=%d)", tname, T, C);
+        expect(label, actual_y, std::vector<double>(ref_y.begin(), ref_y.end()), 5e-3, 5e-2);
+        std::snprintf(label, sizeof(label), "RDNA3 batch grouped %s combine (T=%d, C=%d)", tname, T, C);
+        expect(label, actual_out, std::vector<double>(ref_out.begin(), ref_out.end()), 5e-3, 5e-2);
+        release({refs, rt});
+    }
+    CU(cudaGraphExecDestroy(exec));
+    CU(cudaGraphDestroy(graph));
+    CU(cudaStreamDestroy(stream));
+    release({pool, tab, scale, w, top, blobs, n});
+    release({tok, row, sg, su, wt, inv, x, x16});
+    release({h, y, out, href, yref, outref});
+}
+#endif
+
+#ifndef STRATA_USE_HIP
 // An expert spanning five tiles, two empty experts, and a different pick order on alternate tokens.
 void test_blackwell_prefill_routes() {
     constexpr int T = 129, K = 2, S = T*K, E = 5, C = 64;
@@ -4925,7 +5033,17 @@ int main(int argc, char** argv) {
     if (argc == 2 && !std::strcmp(argv[1], "--indexed-verify")) {
         set_test_env("IK2_IQ4_MV", "1");
         set_test_env("IK2_Q8_MV", "1");
-        for (int type : {k::kIQ4_NL, k::kQ8_0}) test_indexed_verify(type);
+        for (int T : {4, 28})
+            for (int type : {k::kIQ4_NL, k::kQ8_0}) test_indexed_verify(type, T);
+        return g_fail ? 1 : 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--batch-group")) {
+        for (int T : {2, 4, 16, 32, 64})
+            for (int ty : {k::kIQ4_NL, k::kQ8_0, k::kNVFP4}) {
+                test_batch_groups(T, ty);
+                test_rdna3_batch_group_block(T, ty);
+            }
+        test_rdna3_batch_group_block(16, k::kNVFP4, 320, 64);
         return g_fail ? 1 : 0;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--fp4-batch")) {
@@ -5046,9 +5164,12 @@ int main(int argc, char** argv) {
     test_sequence_kernels();
     test_window_rollback();
     test_sparse_decode();
-#ifndef STRATA_USE_HIP
     for (int T : {16, 32, 64})
         for (int ty : {k::kIQ4_NL, k::kQ8_0, k::kNVFP4}) test_batch_groups(T, ty);
+#ifdef STRATA_USE_HIP
+    for (int T : {4, 16, 32, 64})
+        for (int ty : {k::kIQ4_NL, k::kQ8_0, k::kNVFP4}) test_rdna3_batch_group_block(T, ty);
+    test_rdna3_batch_group_block(16, k::kNVFP4, 320, 64);
 #endif
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;

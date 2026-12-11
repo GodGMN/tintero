@@ -1675,7 +1675,6 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
     float acc[N_CAP];
 #pragma unroll
     for (int t = 0; t < N_CAP; ++t) acc[t] = 0.0f;
-#ifndef STRATA_USE_HIP
     // Match iq4nl_rows' lane assignment, block scaling and reduction order.
     if (type == kIQ4_NL) {
         const int word = lane & 3;
@@ -1695,7 +1694,6 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
             }
         }
     } else
-#endif
     if (type == kNVFP4) {
         const int nsub = K / 16;
         for (int sb = lane; sb < nsub; sb += 32) {
@@ -3760,7 +3758,7 @@ void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStrea
 
 #ifdef STRATA_USE_HIP
 bool rdna3_indexed_experts_fit(int gate, int up, int down, int C, int F, int E, int S) {
-    return C == 2304 && F == 1152 && E == 128 && S > 64 && S <= 1024 &&
+    return C == 2304 && F == 1152 && E == 128 && S > 0 && S <= 1024 &&
            gate == up && gate == down && rdna3_token_mv_enabled(gate);
 }
 
