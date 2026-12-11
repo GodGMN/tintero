@@ -12439,6 +12439,8 @@ struct GpuModel::Impl {
         visit(live.d_conv_state_snaps, slot.d_conv_state_snaps);
         visit(live.d_ssm_state, slot.d_ssm_state);
         visit(live.d_ssm_state_first, slot.d_ssm_state_first);
+        visit(live.d_ssm_verify_qkv, slot.d_ssm_verify_qkv);
+        visit(live.d_ssm_verify_ba, slot.d_ssm_verify_ba);
         visit(live.d_ple_hist, slot.d_ple_hist);
         visit(live.d_ple_hist_snaps, slot.d_ple_hist_snaps);
         visit(live.d_pool_sum, slot.d_pool_sum);
@@ -12716,9 +12718,7 @@ struct GpuModel::Impl {
         pos = state.position;
         d_pos_dirty = true;
         combine_pending = false;
-        hidden_f16_valid = false;
-        hidden_bf16_valid = false;
-        hidden_q8_valid = false;
+        invalidate_hidden_cache();
         image_prompt = {};
         mtp_backlog.clear();
         verify_count = 0;
@@ -12799,9 +12799,7 @@ struct GpuModel::Impl {
         verify_count = 0;
         verifying = false;
         verify_from_batch = false;
-        hidden_f16_valid = false;
-        hidden_bf16_valid = false;
-        hidden_q8_valid = false;
+        invalidate_hidden_cache();
         if (has_mtp) d_mtp_h.zero(stream);
         df_ctx_len = 0;
         pos = 0;
@@ -12826,17 +12824,23 @@ struct GpuModel::Impl {
     // Tensor-core scratch for mid-sized tiled GEMM and large-chunk FP16/BF16 cuBLAS.
     GpuBuf d_linear_half;
     GpuBuf d_hidden_f16, d_hidden_bf16;
-    bool hidden_f16_valid = false, hidden_bf16_valid = false, hidden_q8_valid = false;
+    int hidden_f16_rows = 0, hidden_bf16_rows = 0, hidden_q8_rows = 0;
     GpuBuf* tile_ws(int M) { return tensor_cores ? &d_linear_half : nullptr; }
 
+    void invalidate_hidden_cache() {
+        hidden_f16_rows = 0;
+        hidden_bf16_rows = 0;
+        hidden_q8_rows = 0;
+    }
+
     void ensure_hidden_q8(int M) {
-        if (hidden_q8_valid) return;
+        if (hidden_q8_rows >= M) return;
         const int h_blks = M * (width >> 5);
         d_hidden_q8.alloc(size_t(M) * width * sizeof(int8_t));
         d_hidden_ds.alloc(size_t(h_blks) * sizeof(__half2));
         quantize_to_q8_1_kernel<float><<<(h_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
             d_hidden.as<float>(), d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), h_blks);
-        hidden_q8_valid = true;
+        hidden_q8_rows = M;
     }
 
     template <bool Add>
@@ -12918,10 +12922,10 @@ struct GpuModel::Impl {
             const size_t x_count = size_t(M) * K;
             const float alpha = 1.0f, beta = 0.0f;
             if (tv.type == QUANT_BF16 && cc_major >= 8 && d_x == d_hidden.as<float>()) {
-                if (!hidden_bf16_valid) {
+                if (hidden_bf16_rows < M) {
                     d_hidden_bf16.alloc(x_count * sizeof(__nv_bfloat16));
                     launch_float_to_bf16(d_x, d_hidden_bf16.as<__nv_bfloat16>(), x_count, stream);
-                    hidden_bf16_valid = true;
+                    hidden_bf16_rows = M;
                 }
                 check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                                           tv.data, CUDA_R_16BF, K, d_hidden_bf16.ptr, CUDA_R_16BF, K,
@@ -12932,10 +12936,10 @@ struct GpuModel::Impl {
             const void* d_wh = get_f16_weight(tv);
             const void* d_xh = nullptr;
             if (d_x == d_hidden.as<float>()) {
-                if (!hidden_f16_valid) {
+                if (hidden_f16_rows < M) {
                     d_hidden_f16.alloc(x_count * sizeof(__half));
                     launch_float_to_half(d_x, d_hidden_f16.as<__half>(), x_count, stream);
-                    hidden_f16_valid = true;
+                    hidden_f16_rows = M;
                 }
                 d_xh = d_hidden_f16.ptr;
             } else {
@@ -12956,9 +12960,7 @@ struct GpuModel::Impl {
     bool combine_pending = false;
 
     void run_mixer_read(const GpuMixer& mx, int M) {
-        hidden_f16_valid = false;
-        hidden_bf16_valid = false;
-        hidden_q8_valid = false;
+        invalidate_hidden_cache();
         const int down_rows = mx.down.rows;
         const bool can_compact_chunk = tensor_cores && M > 2 * kTileTokens && mx.down.on_gpu && mx.up.on_gpu &&
             (mx.merged || !mx.has_inject) && (width & 3) == 0 &&
@@ -13082,7 +13084,7 @@ struct GpuModel::Impl {
                             mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(),
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), width, streams);
                     });
-                    hidden_q8_valid = true;
+                    hidden_q8_rows = M;
                 } else if (can_smem_up) {
                     with_exact_token_count_2_8(M, [&](auto nt) {
                         hc_up_reduce_q8_smem_kernel<decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
@@ -17297,9 +17299,7 @@ struct GpuModel::Impl {
         }
         d_pos_dirty = true;
         combine_pending = false;
-        hidden_f16_valid = false;
-        hidden_bf16_valid = false;
-        hidden_q8_valid = false;
+        invalidate_hidden_cache();
         cache_clean_steps = 0;
         ++graph_fallbacks;
         return false;
@@ -17370,9 +17370,7 @@ struct GpuModel::Impl {
         const int ch = streams * width;
         begin_cache_graph_body();
         combine_pending = false;
-        hidden_f16_valid = false;
-        hidden_bf16_valid = false;
-        hidden_q8_valid = false;
+        invalidate_hidden_cache();
         launch_embed_broadcast(token_embd, d_tokens.as<int>(), d_residual.as<float>(), M);
         for (int i = 0; i < n_layers; ++i) {
             GpuLayer& L = layers[i];
@@ -17510,9 +17508,7 @@ struct GpuModel::Impl {
             copy(d_residual.ptr, batch_residual.ptr, size_t(total_M) * stride);
             copy(d_hidden.ptr, batch_hidden.ptr, size_t(total_M) * hidden_stride);
             copy(d_scatter.ptr, batch_scatter.ptr, size_t(total_M) * scatter_stride);
-            hidden_f16_valid = false;
-            hidden_bf16_valid = false;
-            hidden_q8_valid = false;
+            invalidate_hidden_cache();
             run_moe(L, total_M, false, !batch_verify, batch_verify);
             run_combine_masked(L.id, total_M, any_ablate ? batch_ablate.as<uint8_t>() : nullptr);
             flush_combine(total_M);
@@ -17556,9 +17552,7 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(batch_group_ablate.ptr, group_ablate.data(), size_t(g_M) * sizeof(uint8_t),
                                            cudaMemcpyHostToDevice, stream), "upload batch group ablation mask");
             }
-            hidden_f16_valid = false;
-            hidden_bf16_valid = false;
-            hidden_q8_valid = false;
+            invalidate_hidden_cache();
             run_moe(L, g_M, false, !batch_verify, batch_verify);
             run_combine_masked(L.id, g_M, group_any_ablate ? batch_group_ablate.as<uint8_t>() : nullptr);
             flush_combine(g_M);
@@ -18646,9 +18640,7 @@ struct GpuModel::Impl {
                 pos = verify_start;
                 d_pos_dirty = true;
                 combine_pending = false;
-                hidden_f16_valid = false;
-                hidden_bf16_valid = false;
-                hidden_q8_valid = false;
+                invalidate_hidden_cache();
                 run_chunk(verify_tokens.data(), kept, false, nullptr, true);
             }
         }
