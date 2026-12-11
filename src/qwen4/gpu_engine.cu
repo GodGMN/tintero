@@ -157,8 +157,8 @@ bool parse_env_mib(const char* name, size_t& out_bytes) {
     return true;
 }
 
-// The expert pool uses the cgroup v2 ceiling. Host page registration also checks
-// the unused memory at each ancestor, including v1 memory controllers.
+// The expert pool uses the cgroup ceiling and live non-reclaimable usage. Host page
+// registration also checks the unused memory at each ancestor, including v1 memory controllers.
 size_t query_cgroup_memory_limit(size_t* available = nullptr) {
     if (available) *available = std::numeric_limits<size_t>::max();
 #ifndef _WIN32
@@ -167,9 +167,9 @@ size_t query_cgroup_memory_limit(size_t* available = nullptr) {
     while (std::getline(cg, line)) {
         if (line.rfind("0::", 0) == 0) {
             rel = line.substr(3);
-        } else if (available) {
+        } else {
             const size_t first = line.find(':');
-            const size_t last = line.find(':', first + 1);
+            const size_t last = (first != std::string::npos) ? line.find(':', first + 1) : std::string::npos;
             if (last != std::string::npos && first < last) {
                 const std::string controllers = "," + line.substr(first + 1, last - first - 1) + ",";
                 if (controllers.find(",memory,") != std::string::npos) memory_v1 = line.substr(last + 1);
@@ -179,6 +179,33 @@ size_t query_cgroup_memory_limit(size_t* available = nullptr) {
     const bool v1 = !memory_v1.empty();
     if (v1) rel = memory_v1;
     if (rel.empty()) return 0;
+    auto read_effective_usage = [v1](const std::string& dir, size_t raw_used) -> size_t {
+        std::ifstream st(dir + "/memory.stat");
+        if (!st) return raw_used;
+        std::string key;
+        size_t val = 0;
+        size_t inactive_file = 0, total_inactive_file = 0;
+        size_t file_dirty = 0, file_writeback = 0;
+        size_t anon = 0, shmem = 0, kernel = 0, rss = 0, total_rss = 0;
+        bool has_total_inactive = false, has_total_rss = false;
+        while (st >> key >> val) {
+            if (key == "inactive_file") inactive_file = val;
+            else if (key == "total_inactive_file") { total_inactive_file = val; has_total_inactive = true; }
+            else if (key == "file_dirty") file_dirty = val;
+            else if (key == "file_writeback") file_writeback = val;
+            else if (key == "anon") anon = val;
+            else if (key == "shmem") shmem = val;
+            else if (key == "kernel") kernel = val;
+            else if (key == "rss") rss = val;
+            else if (key == "total_rss") { total_rss = val; has_total_rss = true; }
+        }
+        const size_t inact = (v1 && has_total_inactive) ? total_inactive_file : inactive_file;
+        const size_t dirty = file_dirty + file_writeback;
+        const size_t reclaimable = inact > dirty ? (inact - dirty) : 0;
+        size_t eff = raw_used > reclaimable ? (raw_used - reclaimable) : 0;
+        const size_t non_reclaim_floor = v1 ? (has_total_rss ? total_rss : rss) : (anon + shmem + kernel);
+        return std::max(eff, non_reclaim_floor);
+    };
     size_t best = 0;
     std::string cur = rel;
     for (;;) {
@@ -198,8 +225,11 @@ size_t query_cgroup_memory_limit(size_t* available = nullptr) {
                     if (available) {
                         size_t used = 0;
                         std::ifstream usage(dir + (v1 ? "/memory.usage_in_bytes" : "/memory.current"));
-                        const size_t room = (usage >> used) && used < bytes ? bytes - used : 0;
-                        *available = std::min(*available, room);
+                        if (usage >> used) {
+                            const size_t eff = read_effective_usage(dir, used);
+                            const size_t room = (eff < bytes) ? (bytes - eff) : 0;
+                            *available = std::min(*available, room);
+                        }
                     }
                 } catch (...) {}
             }
@@ -11666,8 +11696,8 @@ struct GpuModel::Impl {
                 cudaGetLastError();
             }
         }
-        // A cooperative partial host tier needs the host-driven demotion and DMA fences.
-        can_use_cached_verify_graph = all_gpu && split_hit_overlap && !(cache.coop_tier && host_store.active && !host_store.all_in_ram) &&
+        // Doorbell verify supports both full-RAM and cooperative partial-RAM tiers with D2H demotes and DMA fences.
+        can_use_cached_verify_graph = all_gpu && split_hit_overlap &&
                                       (cache.total_rows > 0) && use_doorbell_opt && use_verify_graph_opt &&
                                       (h_doorbell != nullptr) && (has_mtp || has_dflash) &&
                                       !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH") &&
@@ -14810,6 +14840,7 @@ struct GpuModel::Impl {
         int prefill_hand = 0;
         int far_layer = -1;          // layer the farthest-use scan below was started for
         int far_next = 0;            // next (layer distance, expert) of that scan
+        bool far_ram_only = false;   // prefer RAM-backed farthest victims before VRAM-only rows
         int bypass_per_bank = 0;     // streaming bypass slots per bank (0 when disabled)
         int bypass_rows = 0;         // [0 .. bypass_rows) reserved for double-buffered cold-miss bypass
         int bypass_bank = 0;         // alternating bank index (0 or 1)
@@ -14852,6 +14883,7 @@ struct GpuModel::Impl {
         size_t cap_bytes = std::numeric_limits<size_t>::max();   // TINTERO_QWEN4_EXPERT_CACHE_MIB
         bool no_bypass = env_flag("TINTERO_QWEN4_NO_BYPASS");
         bool coop_tier = env_flag_default_on("TINTERO_QWEN4_COOP_TIER");
+        bool all_in_memory = false; // true when VRAM + pinned RAM covers 100% of offloaded experts (0 disk spill)
         bool prefill_farthest = env_flag_default_on("TINTERO_QWEN4_PREFILL_FARTHEST");
         int bypass_min_freq = []() {
             const char* v = std::getenv("TINTERO_QWEN4_BYPASS_MIN_FREQ");
@@ -15189,6 +15221,10 @@ struct GpuModel::Impl {
                 cold_rows.reserve(P.score_buckets[0]);
                 for (int r = P.bypass_rows; r < P.rows; ++r) {
                     if (P.owner[r] >= 0 && P.score[r] == 0) {
+                        if (cache.coop_tier && !host_store.all_in_ram) {
+                            const int old_ol = cache.offload_layer[P.owner[r] / n_experts];
+                            if (old_ol >= 0 && !host_store.has_in_ram(old_ol, P.owner[r] % n_experts)) continue;
+                        }
                         cold_rows.push_back({r, expert_hotness(P.owner[r])});
                     }
                 }
@@ -15825,18 +15861,20 @@ struct GpuModel::Impl {
         static constexpr int kHostStageTotal = kHostStageBankSize * 2;
         size_t host_budget = 0;
         bool host_cache_enabled = true;
+        bool host_budget_stretched = false;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_HOST_CACHE_MIB", parsed)) {
             if (parsed == 0) host_cache_enabled = false;
             else host_budget = std::min(parsed, total_offload_bytes);
         } else {
             const auto ram = ik2::tier::query_host_ram();
-            const size_t cg = query_cgroup_memory_limit();
-            const size_t sys_b = ram.avail > (size_t(2048) << 20) ? (ram.avail - (size_t(2048) << 20)) : 0;
-            // Reserve ~2.5 GiB inside cgroup for Python + vision mmproj (~0.9 GiB) + pinned stage + prompt overhead.
-            const size_t cg_b = (cg > 0)
-                ? (cg > (size_t(2560) << 20) ? (cg - (size_t(2560) << 20)) : 0)
-                : std::numeric_limits<size_t>::max();
-            host_budget = std::min({sys_b, cg_b, total_offload_bytes});
+            size_t cg_avail = std::numeric_limits<size_t>::max();
+            const size_t cg_limit = query_cgroup_memory_limit(&cg_avail);
+            const size_t proc_rss = ik2::tier::query_process_rss_bytes();
+            const size_t partial_stage_bytes = size_t(kHostStageTotal) * max_sb;
+            const auto ab = ik2::tier::compute_adaptive_host_ram_budget(
+                ram, cg_limit, cg_avail, proc_rss, total_offload_bytes, partial_stage_bytes);
+            host_budget = ab.budget;
+            host_budget_stretched = ab.stretched_to_fit;
         }
 
         if (can_direct_io && host_cache_enabled && host_budget >= max_sb * 64) {
@@ -15888,80 +15926,250 @@ struct GpuModel::Impl {
             load_expert_profile();
         }
 
-        // Preload pinned RAM (all offloaded experts when they fit, or the hottest subset when
-        // host memory is partial), then map zero-copy slabs or pre-fill the VRAM cache from RAM.
+        // Preload pinned RAM (all offloaded experts when they fit, or a disjoint VRAM U RAM layout
+        // when host RAM is partial), then map zero-copy slabs or pre-fill the VRAM cache from RAM.
+        cache.all_in_memory = false;
+        int resident_union_startup = 0;
         if (host_store.active && host_preload_opt) {
-            std::vector<uint64_t> ram_counts;
-            if (!host_store.all_in_ram && !cache.profile_hot.empty()) {
-                ram_counts.assign(size_t(n_offloaded) * n_experts, 0);
+            if (host_store.all_in_ram) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto wr = host_store.warm_ram({});
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::fprintf(stderr, "tintero: Qwen4 host RAM preloaded: %d experts (%.2f GiB) in %.2f s (%.1f GB/s)\n",
+                             wr.loaded, double(wr.bytes) / double(size_t(1) << 30), sec,
+                             sec > 1e-6 ? (double(wr.bytes) / 1e9 / sec) : 0.0);
+                resident_union_startup = wr.loaded;
+                cache.all_in_memory = (wr.loaded == n_offloaded * n_experts);
+
+                if (zero_copy_opt && wr.loaded == n_offloaded * n_experts) {
+                    host_pool_dev_ptrs.assign(host_store.pools.size(), nullptr);
+                    bool all_mapped = !host_store.pools.empty();
+                    for (size_t p = 0; p < host_store.pools.size(); ++p) {
+                        if (!host_store.pools[p].data) { all_mapped = false; break; }
+                        void* dp = nullptr;
+                        if (cudaHostGetDevicePointer(&dp, host_store.pools[p].data, 0) != cudaSuccess || !dp) {
+                            cudaGetLastError();
+                            all_mapped = false;
+                            break;
+                        }
+                        host_pool_dev_ptrs[p] = static_cast<const uint8_t*>(dp);
+                    }
+                    if (all_mapped) {
+                        host_pools_mapped = true;
+                        h_host_slab_dev.assign(layers.size() * n_experts, nullptr);
+                        bool all_valid = true;
+                        for (int ol = 0; ol < n_offloaded; ++ol) {
+                            const int lid = cache.offload_to_layer[ol];
+                            const int hp = host_store.layer_pool[ol];
+                            const auto& HP = host_store.pools[hp];
+                            for (int e = 0; e < n_experts; ++e) {
+                                const int hslot = host_store.loc[size_t(ol) * n_experts + e];
+                                if (hslot < 0) { all_valid = false; break; }
+                                h_host_slab_dev[size_t(lid) * n_experts + e] =
+                                    host_pool_dev_ptrs[hp] + size_t(hslot) * HP.slot_bytes;
+                            }
+                            if (!all_valid) break;
+                        }
+                        if (all_valid) {
+                            d_slab_ptrs.alloc(layers.size() * n_experts * sizeof(const uint8_t*));
+                            zero_copy_slabs_ready = true;
+                            const auto tf0 = std::chrono::steady_clock::now();
+                            fill_free_vram_rows_from_host();
+                            sync_d_row_of_full();
+                            const double fsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
+                            std::fprintf(stderr, "tintero: Qwen4 zero-copy mapped slabs: on (VRAM prefilled in %.2f s, adapt=%d/%d/%d, down_q8=%s)\n",
+                                         fsec, adapt_every, adapt_min_freq, adapt_max_swaps, down_q8_opt ? "on" : "off");
+                        }
+                    }
+                }
+                if (!zero_copy_slabs_ready && wr.loaded > 0) {
+                    const auto tf0 = std::chrono::steady_clock::now();
+                    warm_vram_cache_for_decode(/*allow_replace_cold=*/false);
+                    int seeded = 0;
+                    for (const auto& P : cache.pools) seeded += (P.rows - P.bypass_rows) - P.free_rows;
+                    if (seeded > 0) {
+                        const double fsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
+                        std::fprintf(stderr, "tintero: Qwen4 expert cache seeded from profile: %d rows in %.2f s\n", seeded, fsec);
+                    }
+                }
+            } else {
+                // Partial pinned RAM: seed VRAM directly from disk first (backing the coldest VRAM
+                // rows into any surplus RAM slots at zero extra I/O), then fill remaining RAM slots
+                // strictly disjoint from VRAM so VRAM U RAM covers up to 100% of the model.
+                std::vector<uint64_t> ram_counts;
                 bool any_hot = false;
+                if (!cache.profile_hot.empty()) {
+                    ram_counts.assign(size_t(n_offloaded) * n_experts, 0);
+                    for (int ol = 0; ol < n_offloaded; ++ol) {
+                        const int lid = cache.offload_to_layer[ol];
+                        for (int e = 0; e < n_experts; ++e) {
+                            const uint64_t h = cache.profile_hot[size_t(lid) * n_experts + e];
+                            ram_counts[size_t(ol) * n_experts + e] = h;
+                            if (h > 0) any_hot = true;
+                        }
+                    }
+                    if (!any_hot) ram_counts.clear();
+                }
+
+                const auto t0 = std::chrono::steady_clock::now();
+                size_t vram_disk_bytes = 0;
+                int vram_seeded = 0;
+                int surplus_backed = 0;
+                const size_t n_hpools = host_store.pools.size();
+                std::vector<int> ram_deficit(n_hpools, 0);
+                for (size_t hp = 0; hp < n_hpools; ++hp) {
+                    const int total_hp = host_store.pools[hp].n_layers * n_experts;
+                    ram_deficit[hp] = std::max(0, total_hp - host_store.pools[hp].n_slots);
+                }
+
+                for (size_t pi = 0; pi < cache.pools.size(); ++pi) {
+                    VramPool& P = cache.pools[pi];
+                    const int vram_cap = std::max(0, P.rows - P.bypass_rows);
+                    if (vram_cap <= 0) continue;
+
+                    struct SeedCand {
+                        int ol;
+                        int e;
+                        int hp;
+                        uint64_t hot;
+                    };
+                    std::vector<SeedCand> cands;
+                    cands.reserve(size_t(P.n_layers) * n_experts);
+                    std::vector<uint8_t> hp_in_pi(n_hpools, 0);
+                    for (int ol = 0; ol < n_offloaded; ++ol) {
+                        const int lid = cache.offload_to_layer[ol];
+                        if (cache.layer_pool[lid] != static_cast<int>(pi)) continue;
+                        const int hp = host_store.layer_pool[ol];
+                        hp_in_pi[hp] = 1;
+                        for (int e = 0; e < n_experts; ++e) {
+                            const uint64_t h = any_hot ? cache.profile_hot[size_t(lid) * n_experts + e] : 0;
+                            cands.push_back({ol, e, hp, h});
+                        }
+                    }
+                    if (cands.empty()) continue;
+
+                    // Sort hottest first; break ties by (e, ol) so cold starts balance evenly across layers.
+                    std::sort(cands.begin(), cands.end(), [](const SeedCand& a, const SeedCand& b) {
+                        if (a.hot != b.hot) return a.hot > b.hot;
+                        if (a.e != b.e) return a.e < b.e;
+                        return a.ol < b.ol;
+                    });
+
+                    int total_deficit_pi = 0;
+                    for (size_t hp = 0; hp < n_hpools; ++hp) {
+                        if (hp_in_pi[hp]) total_deficit_pi += ram_deficit[hp];
+                    }
+
+                    std::vector<SeedCand> selected;
+                    selected.reserve(std::min<size_t>(cands.size(), size_t(vram_cap)));
+                    std::vector<int> picked_in_hp(n_hpools, 0);
+                    if (total_deficit_pi > 0 && total_deficit_pi <= vram_cap) {
+                        std::vector<uint8_t> taken(cands.size(), 0);
+                        for (size_t ci = 0; ci < cands.size(); ++ci) {
+                            const int hp = cands[ci].hp;
+                            if (picked_in_hp[hp] < ram_deficit[hp]) {
+                                selected.push_back(cands[ci]);
+                                ++picked_in_hp[hp];
+                                taken[ci] = 1;
+                            }
+                        }
+                        for (size_t ci = 0; ci < cands.size() && static_cast<int>(selected.size()) < vram_cap; ++ci) {
+                            if (taken[ci]) continue;
+                            selected.push_back(cands[ci]);
+                            ++picked_in_hp[cands[ci].hp];
+                        }
+                        // Keep selected sorted hottest-first so the coldest VRAM experts are at the back.
+                        std::sort(selected.begin(), selected.end(), [](const SeedCand& a, const SeedCand& b) {
+                            if (a.hot != b.hot) return a.hot > b.hot;
+                            if (a.e != b.e) return a.e < b.e;
+                            return a.ol < b.ol;
+                        });
+                    } else {
+                        const size_t take = std::min<size_t>(cands.size(), size_t(vram_cap));
+                        for (size_t ci = 0; ci < take; ++ci) {
+                            selected.push_back(cands[ci]);
+                            ++picked_in_hp[cands[ci].hp];
+                        }
+                    }
+
+                    // Mark the coldest `surplus_hp` VRAM experts of each RAM pool for zero-I/O RAM backup.
+                    std::vector<int> rem_surplus(n_hpools, 0);
+                    for (size_t hp = 0; hp < n_hpools; ++hp) {
+                        if (!hp_in_pi[hp]) continue;
+                        const int non_vram = std::max(0, host_store.pools[hp].n_layers * n_experts - picked_in_hp[hp]);
+                        rem_surplus[hp] = std::max(0, host_store.pools[hp].n_slots - non_vram);
+                    }
+                    std::vector<uint8_t> backup_to_ram(selected.size(), 0);
+                    for (size_t idx = selected.size(); idx > 0; --idx) {
+                        const int hp = selected[idx - 1].hp;
+                        if (rem_surplus[hp] > 0) {
+                            backup_to_ram[idx - 1] = 1;
+                            --rem_surplus[hp];
+                        }
+                    }
+
+                    std::vector<std::pair<int, int>> stream_items;
+                    stream_items.reserve(selected.size());
+                    for (const auto& sc : selected) stream_items.emplace_back(sc.ol, sc.e);
+
+                    host_store.stream_from_disk(
+                        stream_items,
+                        [&](int idx, const uint8_t* hp_buf, size_t nbytes) {
+                            const int r = P.bypass_rows + idx;
+                            uint8_t* dst = P.pool.as<uint8_t>() + size_t(r) * P.row_bytes;
+                            check_cuda(cudaMemcpyAsync(dst, hp_buf, nbytes, cudaMemcpyHostToDevice, copy_stream),
+                                       "preload partial vram expert");
+                            vram_disk_bytes += nbytes;
+                            if (backup_to_ram[idx]) {
+                                if (host_store.insert_free_ram(selected[idx].ol, selected[idx].e, hp_buf, 1)) {
+                                    ++surplus_backed;
+                                }
+                            }
+                        },
+                        [&]() {
+                            check_cuda(cudaStreamSynchronize(copy_stream), "sync partial vram preload chunk");
+                        });
+
+                    for (size_t idx = 0; idx < selected.size(); ++idx) {
+                        const int r = P.bypass_rows + static_cast<int>(idx);
+                        const int lid = cache.offload_to_layer[selected[idx].ol];
+                        const int key = lid * n_experts + selected[idx].e;
+                        const uint16_t init_sc = (selected[idx].hot > 0) ? uint16_t(1) : uint16_t(0);
+                        P.owner[r] = key;
+                        P.score[r] = init_sc;
+                        P.stamp[r] = 0;
+                        ++P.score_buckets[score_bucket(init_sc)];
+                        --P.free_rows;
+                        cache.row_of[key] = r;
+                        ++vram_seeded;
+                    }
+                }
+                if (vram_seeded > 0) sync_d_row_of_full();
+
+                const auto wr = host_store.warm_ram(
+                    ram_counts,
+                    [&](int ol, int e) {
+                        return cache.row_of[size_t(cache.offload_to_layer[ol]) * n_experts + e] >= 0;
+                    },
+                    /*preserve_existing=*/(surplus_backed > 0));
+
                 for (int ol = 0; ol < n_offloaded; ++ol) {
                     const int lid = cache.offload_to_layer[ol];
                     for (int e = 0; e < n_experts; ++e) {
-                        const uint64_t h = cache.profile_hot[size_t(lid) * n_experts + e];
-                        ram_counts[size_t(ol) * n_experts + e] = h;
-                        if (h > 0) any_hot = true;
-                    }
-                }
-                if (!any_hot) ram_counts.clear();
-            }
-            const auto t0 = std::chrono::steady_clock::now();
-            const auto wr = host_store.warm_ram(ram_counts);
-            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::fprintf(stderr, "tintero: Qwen4 host RAM preloaded: %d experts (%.2f GiB) in %.2f s (%.1f GB/s)\n",
-                         wr.loaded, double(wr.bytes) / double(size_t(1) << 30), sec,
-                         sec > 1e-6 ? (double(wr.bytes) / 1e9 / sec) : 0.0);
-
-            if (zero_copy_opt && host_store.all_in_ram && wr.loaded == n_offloaded * n_experts) {
-                host_pool_dev_ptrs.assign(host_store.pools.size(), nullptr);
-                bool all_mapped = !host_store.pools.empty();
-                for (size_t p = 0; p < host_store.pools.size(); ++p) {
-                    if (!host_store.pools[p].data) { all_mapped = false; break; }
-                    void* dp = nullptr;
-                    if (cudaHostGetDevicePointer(&dp, host_store.pools[p].data, 0) != cudaSuccess || !dp) {
-                        cudaGetLastError();
-                        all_mapped = false;
-                        break;
-                    }
-                    host_pool_dev_ptrs[p] = static_cast<const uint8_t*>(dp);
-                }
-                if (all_mapped) {
-                    host_pools_mapped = true;
-                    h_host_slab_dev.assign(layers.size() * n_experts, nullptr);
-                    bool all_valid = true;
-                    for (int ol = 0; ol < n_offloaded; ++ol) {
-                        const int lid = cache.offload_to_layer[ol];
-                        const int hp = host_store.layer_pool[ol];
-                        const auto& HP = host_store.pools[hp];
-                        for (int e = 0; e < n_experts; ++e) {
-                            const int hslot = host_store.loc[size_t(ol) * n_experts + e];
-                            if (hslot < 0) { all_valid = false; break; }
-                            h_host_slab_dev[size_t(lid) * n_experts + e] =
-                                host_pool_dev_ptrs[hp] + size_t(hslot) * HP.slot_bytes;
+                        if (cache.row_of[size_t(lid) * n_experts + e] >= 0 || host_store.has_in_ram(ol, e)) {
+                            ++resident_union_startup;
                         }
-                        if (!all_valid) break;
-                    }
-                    if (all_valid) {
-                        d_slab_ptrs.alloc(layers.size() * n_experts * sizeof(const uint8_t*));
-                        zero_copy_slabs_ready = true;
-                        const auto tf0 = std::chrono::steady_clock::now();
-                        fill_free_vram_rows_from_host();
-                        sync_d_row_of_full();
-                        const double fsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
-                        std::fprintf(stderr, "tintero: Qwen4 zero-copy mapped slabs: on (VRAM prefilled in %.2f s, adapt=%d/%d/%d, down_q8=%s)\n",
-                                     fsec, adapt_every, adapt_min_freq, adapt_max_swaps, down_q8_opt ? "on" : "off");
                     }
                 }
-            }
-            if (!zero_copy_slabs_ready && wr.loaded > 0) {
-                const auto tf0 = std::chrono::steady_clock::now();
-                warm_vram_cache_for_decode(/*allow_replace_cold=*/false);
-                int seeded = 0;
-                for (const auto& P : cache.pools) seeded += (P.rows - P.bypass_rows) - P.free_rows;
-                if (seeded > 0) {
-                    const double fsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
-                    std::fprintf(stderr, "tintero: Qwen4 expert cache seeded from profile: %d rows in %.2f s\n", seeded, fsec);
-                }
+                cache.all_in_memory = (resident_union_startup == n_offloaded * n_experts);
+                const size_t total_disk_b = vram_disk_bytes + wr.bytes;
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::fprintf(stderr,
+                             "tintero: Qwen4 VRAM+RAM preloaded: %d/%d resident (VRAM=%d, RAM=%d, backed=%d, %.2f GiB) in %.2f s (%.1f GB/s)\n",
+                             resident_union_startup, n_offloaded * n_experts,
+                             vram_seeded, wr.loaded + surplus_backed, surplus_backed,
+                             double(total_disk_b) / double(size_t(1) << 30), sec,
+                             sec > 1e-6 ? (double(total_disk_b) / 1e9 / sec) : 0.0);
             }
         }
 
@@ -15971,11 +16179,15 @@ struct GpuModel::Impl {
                      cache.pools.size(), cache.pools.size() == 1 ? "class" : "classes",
                      split_hit_overlap ? "on" : "off");
         if (host_store.active) {
-            std::fprintf(stderr, "tintero: Qwen4 pinned host expert pool: %d of %d experts, %.2f GiB (direct=%s, threads=%d)\n",
-                         host_store.total_ram_slots(), n_offloaded * n_experts,
+            const int total_exp = n_offloaded * n_experts;
+            const char* tier_mode = host_store.all_in_ram
+                ? (host_budget_stretched ? "all-in-ram (adaptive)" : "all-in-ram")
+                : (cache.all_in_memory ? "vram+ram (0 disk)" : "partial-ram (disk spill)");
+            std::fprintf(stderr, "tintero: Qwen4 pinned host expert pool: %d of %d experts, %.2f GiB (direct=%s, threads=%d, tier=%s)\n",
+                         host_store.total_ram_slots(), total_exp,
                          double(host_store.total_ram_bytes()) / double(size_t(1) << 30),
                          (!host_store.files.empty() && host_store.files[0].is_direct()) ? "on" : "off",
-                         host_store.io_pool.size());
+                         host_store.io_pool.size(), tier_mode);
         }
     }
 
@@ -15983,6 +16195,11 @@ struct GpuModel::Impl {
         const uint32_t cur_call = cache.call;
         const int base = P.bypass_rows;
         const int nrows = P.rows - base;
+        const bool prefer_ram_backed = cache.coop_tier && host_store.active && !host_store.all_in_ram;
+        auto is_ram_backed = [&](int owner) -> bool {
+            const int ol = cache.offload_layer[owner / n_experts];
+            return ol >= 0 && host_store.has_in_ram(ol, owner % n_experts);
+        };
         if (is_prefill && cache.prefill_farthest) {
             // A prompt visits the layers in a cycle, so the cold expert needed last is one of the
             // layer read just before this one, then of the layer before that. Evicting in load
@@ -15998,14 +16215,27 @@ struct GpuModel::Impl {
             if (P.far_layer != cur_layer) {
                 P.far_layer = cur_layer;
                 P.far_next = 0;
+                P.far_ram_only = prefer_ram_backed;
             }
             // Rows this scan passed stay unusable while the layer is read: decode-hot, or taken by it.
-            for (const int end = (blocks - 1) * n_experts; P.far_next < end; ++P.far_next) {
-                const int layer = ((cur_layer - 1 - P.far_next / n_experts) % blocks + blocks) % blocks;
-                const int pool = cache.layer_pool[layer];
-                if (pool < 0 || &cache.pools[pool] != &P) continue;
-                const int r = cache.row_of[layer * n_experts + P.far_next % n_experts];
-                if (r >= base && r < P.rows && P.stamp[r] != cur_call && P.score[r] <= 1) return r;
+            // Under partial cooperative RAM, prefer evicting RAM-backed farthest rows first to avoid
+            // D2H demotions and keep VRAM-only experts resident.
+            const int end = (blocks - 1) * n_experts;
+            for (int pass = 0; pass < 2; ++pass) {
+                for (; P.far_next < end; ++P.far_next) {
+                    const int layer = ((cur_layer - 1 - P.far_next / n_experts) % blocks + blocks) % blocks;
+                    const int pool = cache.layer_pool[layer];
+                    if (pool < 0 || &cache.pools[pool] != &P) continue;
+                    const int r = cache.row_of[layer * n_experts + P.far_next % n_experts];
+                    if (r >= base && r < P.rows && P.stamp[r] != cur_call && P.score[r] <= 1) {
+                        if (P.far_ram_only && !is_ram_backed(P.owner[r])) continue;
+                        ++P.far_next;
+                        return r;
+                    }
+                }
+                if (!P.far_ram_only) break;
+                P.far_ram_only = false;
+                P.far_next = 0;
             }
         }
         if (is_prefill) {
@@ -16108,12 +16338,20 @@ struct GpuModel::Impl {
             for (int b = 0; b < 8; ++b) {
                 if (cache.coop_tier && P.score_buckets[b] == 0) continue;
                 const uint16_t thresh = kThresholds[b];
+                int fallback_r = -1;
                 for (int step = 0; step < nrows; ++step) {
                     const int r = P.hand;
                     P.hand = base + ((r - base + 1) % nrows);
                     if (P.owner[r] < 0) return r;
                     if (P.stamp[r] == cur_call) continue;
-                    if (P.score[r] <= thresh) return r;
+                    if (P.score[r] <= thresh) {
+                        if (!prefer_ram_backed || is_ram_backed(P.owner[r])) return r;
+                        if (fallback_r < 0) fallback_r = r;
+                    }
+                }
+                if (fallback_r >= 0) {
+                    P.hand = base + ((fallback_r - base + 1) % nrows);
+                    return fallback_r;
                 }
             }
         }
@@ -16512,6 +16750,8 @@ struct GpuModel::Impl {
         const int pi = cache.layer_pool[L.id];
         VramPool& P = cache.pools[pi];
         cache.missed.clear();
+        cache.demotes.clear();
+        cache.reserved_demotes.clear();
         cache.row_updates.clear();
         stamp_routed_hits(L, slot.all_count / k_used, slot.all_experts);
 
@@ -16554,7 +16794,16 @@ struct GpuModel::Impl {
                     if (row < 0) row = pick_vram_victim(P, /*is_prefill=*/false, L.id);
                     const uint16_t new_score = static_cast<uint16_t>(std::clamp<int>(int(cache.seen_freq[key]) * 64, 64, 512));
                     const int old_owner = P.owner[row];
+                    const uint16_t old_score = P.score[row];
                     if (old_owner >= 0) {
+                        if (cache.coop_tier && host_store.active && !host_store.all_in_ram) {
+                            const int old_l = old_owner / n_experts;
+                            const int old_e = old_owner % n_experts;
+                            const int old_ol = cache.offload_layer[old_l];
+                            if (old_ol >= 0 && !host_store.has_in_ram(old_ol, old_e)) {
+                                cache.demotes.push_back({old_ol, old_e, row, old_score});
+                            }
+                        }
                         cache.row_of[old_owner] = -1;
                         cache.row_updates.push_back(make_int2(old_owner, -1));
                         set_occupied_score(P, row, new_score);
@@ -16599,6 +16848,45 @@ struct GpuModel::Impl {
                             ++host_store.ram_hits;
                         }
                     } else {
+                        ik2::tier::HostExpertStore::VramScoreFn vram_score_fn;
+                        if (cache.coop_tier && !host_store.all_in_ram) {
+                            vram_score_fn = [this](int check_ol, int check_e) -> int {
+                                if (check_ol < 0 || check_ol >= static_cast<int>(cache.offload_to_layer.size())) return -1;
+                                const int lid = cache.offload_to_layer[check_ol];
+                                const int k = lid * n_experts + check_e;
+                                const int r = cache.row_of[k];
+                                if (r < 0) return -1;
+                                const VramPool& VP = cache.pools[cache.layer_pool[lid]];
+                                if (r < VP.bypass_rows || VP.stamp[r] == cache.call) return -1;
+                                return static_cast<int>(VP.score[r]);
+                            };
+                        }
+                        if (!cache.demotes.empty()) {
+                            const uint64_t batch_tick = host_store.next_tick();
+                            for (const auto& dm : cache.demotes) {
+                                auto res = host_store.reserve_demote(
+                                    dm.ol, dm.expert, vram_score_fn,
+                                    /*init_freq=*/(dm.old_score > 0 ? uint8_t(4) : uint8_t(1)),
+                                    /*allow_non_vram_evict=*/(dm.old_score > 0),
+                                    batch_tick);
+                                if (res.dst) {
+                                    cache.reserved_demotes.push_back(res);
+                                    const uint8_t* src = P.pool.as<uint8_t>() + size_t(dm.row) * P.row_bytes;
+                                    check_cuda(cudaMemcpyAsync(res.dst, src, res.bytes, cudaMemcpyDeviceToHost, copy_stream),
+                                               "demote doorbell evicted expert to host store");
+                                }
+                            }
+                            if (!cache.reserved_demotes.empty()) {
+                                const uint64_t dseq = dma_fence_seq + 1;
+                                check_cuda(cudaEventRecord(dma_fences[dseq % kFenceSlots], copy_stream),
+                                           "record doorbell demote dma fence");
+                                dma_fence_seq = dseq;
+                                for (const auto& res : cache.reserved_demotes) {
+                                    host_store.commit_demote(res, dseq);
+                                }
+                                cache.reserved_demotes.clear();
+                            }
+                        }
                         static constexpr size_t kHostBank = 32;
                         const size_t batch = host_store.all_in_ram ? size_t(ExpertCache::kStagingRows) : kHostBank;
                         auto& items = cache.batch_items;
@@ -16623,7 +16911,8 @@ struct GpuModel::Impl {
                                 },
                                 /*allow_evict=*/true,
                                 /*stage_offset=*/bank * static_cast<int>(kHostBank),
-                                /*init_freq=*/uint8_t(4));
+                                /*init_freq=*/uint8_t(4),
+                                vram_score_fn);
                             cache.disk_bytes[1] += host_store.disk_bytes - disk_b0;
                             cache.disk_reads[1] += long(host_store.disk_hits - disk_n0);
                             check_cuda(cudaEventRecord(dma_fences[seq % kFenceSlots], copy_stream), "record dma fence");
@@ -16698,11 +16987,14 @@ struct GpuModel::Impl {
                 std::atomic_ref(layer.host_done).store(kDoorbellError, std::memory_order_release);
             cudaStreamSynchronize(copy_stream);
             cudaStreamSynchronize(stream);
+            for (const auto& res : cache.reserved_demotes) {
+                host_store.abort_demote(res);
+            }
+            cache.reserved_demotes.clear();
             for (const auto& m : cache.missed) {
                 if (m.row >= P.bypass_rows) {
                     if (P.owner[m.row] >= 0) {
                         cache.row_of[P.owner[m.row]] = -1;
-                        --P.score_buckets[score_bucket(P.score[m.row])];
                         ++P.free_rows;
                     }
                     P.owner[m.row] = -1;
@@ -16710,6 +17002,7 @@ struct GpuModel::Impl {
                     P.stamp[m.row] = 0;
                 }
             }
+            rebuild_score_buckets(P);
             sync_d_row_of_full();
             std::memset(h_doorbell, 0, sizeof(HostDoorbell));
             throw;
@@ -16860,28 +17153,120 @@ struct GpuModel::Impl {
         return true;
     }
 
-    // Asynchronously prefetch all missing experts of layer L onto copy_stream so Phase 1
-    // (PLE + Attention/Recurrent) overlaps 100% with PCIe expert uploads during run_window.
-    bool prefetch_layer_experts_for_window(GpuLayer& L, int W) {
-        if (cache.total_rows == 0 || !L.slot_of() || !host_store.active || !host_store.all_in_ram ||
+    struct WindowLayerPrefetch {
+        int pool_idx = -1;
+        int ol = -1;
+        bool active = false;
+        bool all_resident = false;   // true when all n_experts of layer L will be resident in VRAM for Phase 2
+        bool any_uploaded = false;   // true when copy_stream has uploads/row_updates that stream must wait on
+        bool pending_finish = false; // true when disk_missed still need fetch_batch + row_updates upload
+        std::vector<ExpertCache::Miss> ram_missed;
+        std::vector<ExpertCache::Miss> disk_missed;
+    };
+
+    void upload_prefetch_row_updates_and_record() {
+        if (prefetch_upload_pending) {
+            check_cuda(cudaEventSynchronize(upload_done_ev), "sync prev prefetch upload_done");
+            prefetch_upload_pending = false;
+        }
+        if (!cache.row_updates.empty()) {
+            const size_t nu = cache.row_updates.size();
+            const size_t cap_need = std::max(nu, size_t(2) * size_t(n_experts));
+            if (cap_need > row_updates_capacity) {
+                if (h_row_updates) cudaFreeHost(h_row_updates);
+                check_cuda(cudaMallocHost(&h_row_updates, cap_need * sizeof(int2)), "allocate h_row_updates");
+                row_updates_capacity = cap_need;
+            }
+            d_row_updates.alloc(cap_need * sizeof(int2));
+            std::memcpy(h_row_updates, cache.row_updates.data(), nu * sizeof(int2));
+            check_cuda(cudaMemcpyAsync(d_row_updates.ptr, h_row_updates, nu * sizeof(int2),
+                                       cudaMemcpyHostToDevice, copy_stream), "upload prefetch row updates");
+            update_row_of_kernel<<<static_cast<unsigned>((nu + 127) / 128), 128, 0, copy_stream>>>(
+                d_row_of.as<int>(), d_row_updates.as<int2>(), static_cast<int>(nu));
+        }
+        check_cuda(cudaEventRecord(upload_done_ev, copy_stream), "record prefetch upload_done");
+        prefetch_upload_pending = true;
+    }
+
+    void rollback_window_prefetch(WindowLayerPrefetch& pf) {
+        if (!pf.pending_finish || pf.pool_idx < 0) return;
+        pf.pending_finish = false;
+        cudaStreamSynchronize(copy_stream);
+        for (const auto& res : cache.reserved_demotes) {
+            host_store.abort_demote(res);
+        }
+        cache.reserved_demotes.clear();
+        VramPool& P = cache.pools[pf.pool_idx];
+        auto invalidate = [&](const std::vector<ExpertCache::Miss>& list) {
+            for (const auto& m : list) {
+                if (m.row >= P.bypass_rows && m.row < P.rows) {
+                    if (P.owner[m.row] >= 0) {
+                        cache.row_of[P.owner[m.row]] = -1;
+                        ++P.free_rows;
+                    }
+                    P.owner[m.row] = -1;
+                    P.score[m.row] = 0;
+                    P.stamp[m.row] = 0;
+                }
+            }
+        };
+        invalidate(pf.ram_missed);
+        invalidate(pf.disk_missed);
+        rebuild_score_buckets(P);
+        sync_d_row_of_full();
+    }
+
+    // Asynchronously prefetch missing experts of layer L onto copy_stream before Phase 1
+    // (PLE + Attention/Recurrent) so PCIe uploads overlap with Phase 1 during run_window.
+    // Works for both full-RAM and partial-RAM tiers:
+    // - Experts already in pinned RAM start DMA immediately before Phase 1 (with cooperative D2H
+    //   demotion of evicted VRAM-only rows so VRAM U RAM stays 100% resident with 0 disk I/O).
+    // - When some experts of layer L are on disk and W is large enough that virtually all experts
+    //   will be routed, their VRAM rows are reserved now and disk reads run in finish_prefetch
+    //   after Phase 1 launches, keeping run_moe_window_batched enabled.
+    // - For small windows with disk-cold experts, only RAM-resident experts are prefetched so
+    //   unrouted experts are never read from disk.
+    WindowLayerPrefetch begin_prefetch_layer_experts_for_window(GpuLayer& L, int W) {
+        WindowLayerPrefetch pf;
+        if (cache.total_rows == 0 || !L.slot_of() || !host_store.active ||
             zero_copy_slabs_ready || env_flag("TINTERO_QWEN4_NO_PREFILL_PREFETCH")) {
-            return false;
+            return pf;
         }
         const int pi = cache.layer_pool[L.id];
-        if (pi < 0) return false;
-        VramPool& P = cache.pools[pi];
         const int ol = cache.offload_layer[L.id];
-        if (ol < 0) return false;
-        const auto& HP = host_store.pools[host_store.layer_pool[ol]];
+        if (pi < 0 || ol < 0) return pf;
+        VramPool& P = cache.pools[pi];
+        if (P.rows - P.bypass_rows < n_experts) return pf;
+        auto& HP = host_store.pools[host_store.layer_pool[ol]];
+
+        std::vector<int> ram_miss_e;
+        std::vector<int> disk_miss_e;
+        ram_miss_e.reserve(n_experts);
+        disk_miss_e.reserve(n_experts);
         for (int e = 0; e < n_experts; ++e) {
-            if (cache.row_of[L.id * n_experts + e] < 0 && host_store.loc[size_t(ol) * n_experts + e] < 0) {
-                return false;
-            }
+            if (cache.row_of[L.id * n_experts + e] >= 0) continue;
+            if (host_store.loc[size_t(ol) * n_experts + e] >= 0) ram_miss_e.push_back(e);
+            else disk_miss_e.push_back(e);
         }
 
-        if (L.id == cache.first_offloaded) cache.tokens[0] += W;
+        const bool allow_disk_prefetch = (size_t(W) * size_t(k_used) >= size_t(n_experts) * 4);
+        const bool fetch_disk = !disk_miss_e.empty() && allow_disk_prefetch;
+        const bool all_resident = disk_miss_e.empty() || fetch_disk;
+        if (!all_resident && ram_miss_e.empty()) {
+            // Nothing in RAM to prefetch and window is too small to prefetch disk-cold experts.
+            return pf;
+        }
+
+        pf.pool_idx = pi;
+        pf.ol = ol;
+        pf.active = true;
+        pf.all_resident = all_resident;
+
+        if (all_resident && L.id == cache.first_offloaded) cache.tokens[0] += W;
         ++cache.call;
         cache.missed.clear();
+        cache.demotes.clear();
+        cache.reserved_demotes.clear();
         cache.row_updates.clear();
 
         // Pass 1: stamp all currently-resident experts of layer L so none can be evicted.
@@ -16890,20 +17275,30 @@ struct GpuModel::Impl {
             const int r = cache.row_of[key];
             if (r >= 0) {
                 P.stamp[r] = cache.call;
-                ++cache.hits;
+                if (all_resident) ++cache.hits;
             }
         }
 
-        // Pass 2: allocate VRAM rows for all missing experts of layer L.
-        for (int e = 0; e < n_experts; ++e) {
+        // Pass 2: allocate VRAM rows for RAM-missing experts (and disk-missing experts when fetch_disk).
+        bool any_eviction = false;
+        auto alloc_miss = [&](int e, std::vector<ExpertCache::Miss>& out_list) {
             const int key = L.id * n_experts + e;
-            if (cache.row_of[key] >= 0) continue;
             const int r = pick_vram_victim(P, /*is_prefill=*/true, L.id);
             const int old_owner = P.owner[r];
+            const uint16_t old_score = P.score[r];
             if (old_owner >= 0) {
+                if (cache.coop_tier && !host_store.all_in_ram) {
+                    const int old_l = old_owner / n_experts;
+                    const int old_e = old_owner % n_experts;
+                    const int old_ol = cache.offload_layer[old_l];
+                    if (old_ol >= 0 && !host_store.has_in_ram(old_ol, old_e)) {
+                        cache.demotes.push_back({old_ol, old_e, r, old_score});
+                    }
+                }
                 cache.row_of[old_owner] = -1;
                 cache.row_updates.push_back(make_int2(old_owner, -1));
                 set_occupied_score(P, r, 0);
+                any_eviction = true;
             } else {
                 --P.free_rows;
                 P.score[r] = 0;
@@ -16913,48 +17308,173 @@ struct GpuModel::Impl {
             cache.row_of[key] = r;
             P.stamp[r] = cache.call;
             cache.row_updates.push_back(make_int2(key, r));
+            out_list.push_back({e, r});
             cache.missed.push_back({e, r});
             ++cache.misses;
+        };
+
+        pf.ram_missed.reserve(ram_miss_e.size());
+        for (int e : ram_miss_e) alloc_miss(e, pf.ram_missed);
+        if (fetch_disk) {
+            pf.disk_missed.reserve(disk_miss_e.size());
+            for (int e : disk_miss_e) alloc_miss(e, pf.disk_missed);
         }
 
-        if (!cache.missed.empty()) {
-            if (prefetch_upload_pending) {
-                check_cuda(cudaEventSynchronize(upload_done_ev), "sync prev prefetch upload_done");
-                prefetch_upload_pending = false;
-            }
-            if (moe_done_recorded) {
+        pf.any_uploaded = !pf.ram_missed.empty() || !pf.disk_missed.empty();
+        if (!pf.any_uploaded) {
+            return pf;
+        }
+
+        pf.pending_finish = true;
+        try {
+            if (any_eviction && moe_done_recorded) {
                 check_cuda(cudaStreamWaitEvent(copy_stream, moe_done_ev, 0), "prefetch wait moe_done");
             }
-            for (const auto& m : cache.missed) {
-                const size_t idx = size_t(ol) * n_experts + m.expert;
-                const int hslot = host_store.loc[idx];
-                const uint8_t* host_ptr = HP.data + size_t(hslot) * HP.slot_bytes;
-                const size_t nbytes = host_store.disk[idx].slot_bytes();
-                uint8_t* dst = P.pool.as<uint8_t>() + size_t(m.row) * P.row_bytes;
-                check_cuda(cudaMemcpyAsync(dst, host_ptr, nbytes, cudaMemcpyHostToDevice, copy_stream),
-                           "prefetch window expert");
-                cache.upload_bytes[0] += nbytes;
-                ++host_store.ram_hits;
-            }
-            if (!cache.row_updates.empty()) {
-                const size_t nu = cache.row_updates.size();
-                const size_t cap_need = std::max(nu, size_t(2) * size_t(n_experts));
-                if (cap_need > row_updates_capacity) {
-                    if (h_row_updates) cudaFreeHost(h_row_updates);
-                    check_cuda(cudaMallocHost(&h_row_updates, cap_need * sizeof(int2)), "allocate h_row_updates");
-                    row_updates_capacity = cap_need;
+
+            // Demote evicted VRAM-only victims to pinned RAM before overwriting their VRAM rows.
+            if (cache.coop_tier && !host_store.all_in_ram && !cache.demotes.empty()) {
+                auto vram_score_fn = [this](int check_ol, int check_e) -> int {
+                    if (check_ol < 0 || check_ol >= static_cast<int>(cache.offload_to_layer.size())) return -1;
+                    const int lid = cache.offload_to_layer[check_ol];
+                    const int k = lid * n_experts + check_e;
+                    const int r = cache.row_of[k];
+                    if (r < 0) return -1;
+                    const VramPool& VP = cache.pools[cache.layer_pool[lid]];
+                    if (r < VP.bypass_rows || VP.stamp[r] == cache.call) return -1;
+                    return static_cast<int>(VP.score[r]);
+                };
+                const uint64_t batch_tick = host_store.next_tick();
+                for (const auto& dm : cache.demotes) {
+                    auto res = host_store.reserve_demote(
+                        dm.ol, dm.expert, vram_score_fn,
+                        /*init_freq=*/(dm.old_score > 0 ? uint8_t(4) : uint8_t(1)),
+                        /*allow_non_vram_evict=*/false,
+                        batch_tick);
+                    if (res.dst) {
+                        cache.reserved_demotes.push_back(res);
+                        const uint8_t* src = P.pool.as<uint8_t>() + size_t(dm.row) * P.row_bytes;
+                        check_cuda(cudaMemcpyAsync(res.dst, src, res.bytes, cudaMemcpyDeviceToHost, copy_stream),
+                                   "demote prefetch evicted expert to host store");
+                    }
                 }
-                d_row_updates.alloc(cap_need * sizeof(int2));
-                std::memcpy(h_row_updates, cache.row_updates.data(), nu * sizeof(int2));
-                check_cuda(cudaMemcpyAsync(d_row_updates.ptr, h_row_updates, nu * sizeof(int2),
-                                           cudaMemcpyHostToDevice, copy_stream), "upload prefetch row updates");
-                update_row_of_kernel<<<static_cast<unsigned>((nu + 127) / 128), 128, 0, copy_stream>>>(
-                    d_row_of.as<int>(), d_row_updates.as<int2>(), static_cast<int>(nu));
+                if (!cache.reserved_demotes.empty()) {
+                    const uint64_t dseq = dma_fence_seq + 1;
+                    check_cuda(cudaEventRecord(dma_fences[dseq % kFenceSlots], copy_stream),
+                               "record prefetch demote dma fence");
+                    dma_fence_seq = dseq;
+                    for (const auto& res : cache.reserved_demotes) {
+                        host_store.commit_demote(res, dseq);
+                    }
+                    cache.reserved_demotes.clear();
+                }
             }
-            check_cuda(cudaEventRecord(upload_done_ev, copy_stream), "record prefetch upload_done");
-            prefetch_upload_pending = true;
+
+            if (!pf.ram_missed.empty()) {
+                const bool need_fence = !host_store.all_in_ram;
+                const uint64_t rtick = need_fence ? host_store.next_tick() : 0;
+                const uint64_t rseq = need_fence ? (dma_fence_seq + 1) : 0;
+                for (const auto& m : pf.ram_missed) {
+                    const size_t idx = size_t(ol) * n_experts + m.expert;
+                    const int hslot = host_store.loc[idx];
+                    const uint8_t* host_ptr = HP.data + size_t(hslot) * HP.slot_bytes;
+                    const size_t nbytes = host_store.disk[idx].slot_bytes();
+                    uint8_t* dst = P.pool.as<uint8_t>() + size_t(m.row) * P.row_bytes;
+                    check_cuda(cudaMemcpyAsync(dst, host_ptr, nbytes, cudaMemcpyHostToDevice, copy_stream),
+                               "prefetch window expert");
+                    if (need_fence) {
+                        HP.stamp[hslot] = rtick;
+                        HP.fence[hslot] = rseq;
+                    }
+                    cache.upload_bytes[0] += nbytes;
+                    ++host_store.ram_hits;
+                }
+                if (need_fence) {
+                    check_cuda(cudaEventRecord(dma_fences[rseq % kFenceSlots], copy_stream),
+                               "record prefetch ram dma fence");
+                    dma_fence_seq = rseq;
+                }
+            }
+
+            if (pf.disk_missed.empty()) {
+                upload_prefetch_row_updates_and_record();
+                pf.pending_finish = false;
+            }
+        } catch (...) {
+            rollback_window_prefetch(pf);
+            throw;
         }
-        return true;
+        return pf;
+    }
+
+    // Complete any deferred disk-cold prefetch reads (overlapping with Phase 1 execution on GPU)
+    // and synchronize `stream` with `upload_done_ev`. Returns true iff all n_experts of layer L
+    // are resident in VRAM for Phase 2.
+    bool finish_prefetch_layer_experts_for_window(GpuLayer& L, int W, WindowLayerPrefetch& pf) {
+        if (!pf.active) return false;
+        if (!pf.disk_missed.empty()) {
+            VramPool& P = cache.pools[pf.pool_idx];
+            const int ol = pf.ol;
+            try {
+                ik2::tier::HostExpertStore::VramScoreFn vram_score_fn;
+                if (cache.coop_tier && !host_store.all_in_ram) {
+                    vram_score_fn = [this](int check_ol, int check_e) -> int {
+                        if (check_ol < 0 || check_ol >= static_cast<int>(cache.offload_to_layer.size())) return -1;
+                        const int lid = cache.offload_to_layer[check_ol];
+                        const int k = lid * n_experts + check_e;
+                        const int r = cache.row_of[k];
+                        if (r < 0) return -1;
+                        const VramPool& VP = cache.pools[cache.layer_pool[lid]];
+                        if (r < VP.bypass_rows || VP.stamp[r] == cache.call) return -1;
+                        return static_cast<int>(VP.score[r]);
+                    };
+                }
+                static constexpr size_t kHostBank = 32;
+                const size_t batch = kHostBank;
+                auto& items = cache.batch_items;
+                items.reserve(batch);
+                for (size_t first = 0; first < pf.disk_missed.size(); first += batch) {
+                    const size_t n = std::min(batch, pf.disk_missed.size() - first);
+                    items.resize(n);
+                    for (size_t i = 0; i < n; ++i) items[i] = {ol, pf.disk_missed[first + i].expert};
+                    const int bank = cache.stage_buf_idx;
+                    if (!host_store.all_in_ram && cache.stage_ev[bank]) {
+                        check_cuda(cudaEventSynchronize(cache.stage_ev[bank]), "sync prefetch stage bank");
+                    }
+                    const uint64_t seq = ++dma_fence_seq;
+                    const uint64_t disk_b0 = host_store.disk_bytes, disk_n0 = host_store.disk_hits;
+                    const bool used_stage = host_store.fetch_batch(
+                        items.data(), static_cast<int>(n), seq,
+                        [&](int idx, const uint8_t* host_ptr, size_t nbytes) {
+                            uint8_t* dst = P.pool.as<uint8_t>() + size_t(pf.disk_missed[first + idx].row) * P.row_bytes;
+                            check_cuda(cudaMemcpyAsync(dst, host_ptr, nbytes, cudaMemcpyHostToDevice, copy_stream),
+                                       "prefetch window disk expert");
+                            cache.upload_bytes[0] += nbytes;
+                        },
+                        /*allow_evict=*/false,
+                        /*stage_offset=*/bank * static_cast<int>(kHostBank),
+                        /*init_freq=*/uint8_t(0),
+                        vram_score_fn);
+                    cache.disk_bytes[0] += host_store.disk_bytes - disk_b0;
+                    cache.disk_reads[0] += long(host_store.disk_hits - disk_n0);
+                    check_cuda(cudaEventRecord(dma_fences[seq % kFenceSlots], copy_stream), "record prefetch disk fence");
+                    if (used_stage) {
+                        check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record prefetch stage bank");
+                        cache.stage_buf_idx ^= 1;
+                    }
+                }
+                upload_prefetch_row_updates_and_record();
+                pf.pending_finish = false;
+            } catch (...) {
+                rollback_window_prefetch(pf);
+                throw;
+            }
+        }
+        if (pf.any_uploaded) {
+            check_cuda(cudaStreamWaitEvent(stream, upload_done_ev, 0), "wait window layer prefetch");
+            tick(kExpertUpload, W);
+        }
+        (void)L;
+        return pf.all_resident;
     }
 
     // Window-wide batched Phase 2 MoE: runs mixer + router + shared expert in subchunks into
@@ -18768,9 +19288,18 @@ struct GpuModel::Impl {
         };
         ScopedF16CacheFlag f16_cache_guard(use_win_f16_cache, win_f16_cache);
 
+        struct ScopedPrefetchRollback {
+            Impl* self;
+            WindowLayerPrefetch& pf;
+            ~ScopedPrefetchRollback() {
+                if (pf.pending_finish) self->rollback_window_prefetch(pf);
+            }
+        };
+
         for (int i = 0; i < n_layers; ++i) {
             GpuLayer& L = layers[i];
-            const bool layer_prefetched = prefetch_layer_experts_for_window(L, W);
+            WindowLayerPrefetch pf = begin_prefetch_layer_experts_for_window(L, W);
+            ScopedPrefetchRollback pf_rollback{this, pf};
             // Phase 1: PLE + Attention/Recurrent in causal subchunk order across the window.
             // Operates directly in-place on d_win_res (zero D2D copies), overlapped with layer i expert DMA.
             win_f16_cache.clear_keys();
@@ -18812,10 +19341,7 @@ struct GpuModel::Impl {
                     }
                 }
             }
-            if (layer_prefetched && !cache.missed.empty()) {
-                check_cuda(cudaStreamWaitEvent(stream, upload_done_ev, 0), "wait window layer prefetch");
-                tick(kExpertUpload, W);
-            }
+            const bool layer_prefetched = finish_prefetch_layer_experts_for_window(L, W, pf);
             // Phase 2: FFN/MoE across the window while layer i's experts stay hot in VRAM.
             win_f16_cache.clear_keys();
             ScopedPrefetchFlag pf_guard(window_layer_prefetched);
