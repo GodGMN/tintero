@@ -94,7 +94,8 @@ if(TINTERO_ENABLE_HIP)
   set_source_files_properties(${ik2_kernel_sources} ${ik2_engine_sources}
     src/ik2/ik2_draft.cu tests/ik2_kernels_test.cu tests/ik2_dflash2_test.cu ${qwen4_gpu_sources}
     tests/qwen4_mma_emulation_test.cu tests/qwen4_top20_test.cu tests/qwen4_head_proxy_test.cu
-    tests/qwen4_elastic_vmm_test.cu PROPERTIES LANGUAGE HIP)
+    tests/qwen4_elastic_vmm_test.cu tests/qwen4_iq_lowbit_test.cu tests/qwen4_qsa_topk_test.cu
+    PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     if(DEFINED ENV{CUDAARCHS})
@@ -255,8 +256,10 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_mma_emulation_test COMMAND qwen4_mma_emulation_test)
   set_tests_properties(qwen4_mma_emulation_test PROPERTIES SKIP_RETURN_CODE 77)
   if(STRATA_ENABLE_HIP)
-    # The Qwen4 kernel tests the CUDA block above builds, through the HIP shim.
-    foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test)
+    # The Qwen4 kernel tests the CUDA block above builds, through the HIP shim. qwen4_iq_lowbit_test is the
+    # GSQ-RCO decoder's ggml parity check and qwen4_qsa_topk_test the top-k selection one.
+    foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test
+            qwen4_iq_lowbit_test qwen4_qsa_topk_test)
       add_executable(${test} tests/${test}.cu)
       target_link_libraries(${test} PRIVATE ik2_kernels)
       add_test(NAME ${test} COMMAND ${test})
