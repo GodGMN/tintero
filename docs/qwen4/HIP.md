@@ -19,7 +19,7 @@ To run the emulated products on NVIDIA, build with `-DCMAKE_CUDA_FLAGS=-DQWEN4_E
 
 ## Build
 
-Linux with ROCm under `/opt/rocm`: the release container uses ROCm 7.2; the verification below used the ROCm 7.0 Ubuntu 24.04 development image with CMake and Ninja.
+Linux with ROCm under `/opt/rocm`: the release container is `rocm/dev-ubuntu-24.04:7.2-complete` (ROCm 7.2.0, clang 22). The tests and measurements below were run in that image, and the same test set also passes on the ROCm 7.0.0 and 7.2.4 development images.
 
 ```sh
 cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -45,7 +45,7 @@ To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and se
 
 - `qwen4_iq_lowbit_test`: GPU decode matched ggml for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S and IQ1_M; `qwen4_qsa_topk_test` also passed.
 - Two split synthetic models, covering the newer low-bit formats and IQ3_XXS/IQ4_XS, matched the CPU reference on all eight greedy tokens in both FP32 and Q8 KV runs. The FP32 max logit delta was below 0.0007 in each case.
-- The two-shard Qwen4-35B-A3B GSQ-RCO IQ3_XXS model loaded 14.46 GiB of weights on the GPU and kept PLE on host mmap. For the same 8,192 prompt IDs at 32,768 context (Q8 KV, graphs/prefix reuse/MTP off, 32 generated), HIP with native MoE tiles alone measured **1,533 prefill / 105 decode tok/s**. With the new default recurrent scan and native dense projections it measured **2,418 / 105 tok/s** (three runs per configuration, medians). All 32 greedy output IDs matched the previous HIP run. The same prompt in llama.cpp Vulkan `b13186` measured **2,155 / 91 tok/s** in one run. This is a throughput comparison for this shape, not a long-context quality evaluation.
+- The two-shard Qwen4-35B-A3B GSQ-RCO IQ3_XXS model loaded 14.46 GiB of weights on the GPU and kept PLE on host mmap. For the same 8,192 prompt IDs at 32,768 context (Q8 KV, graphs/prefix reuse/MTP off, 32 generated), HIP with the native MoE tiles alone (`TINTERO_QWEN4_NO_WY=1 TINTERO_QWEN4_DENSE_WMMA=0`) measured **1,781 prefill / 102.7 decode tok/s**; with the defaults it measured **2,511 / 103.1 tok/s** (two runs each, medians). All 32 greedy output IDs matched the previous HIP run. The same prompt in llama.cpp Vulkan `b13186` measured **2,213 / 95.0 tok/s** (median of two runs). This is a throughput comparison for this shape, not a long-context quality evaluation. At 65,536 / 131,072 / 262,144 context the default configuration measured 2,387 / 2,293 / 2,075 prefill and 101.9 / 100.9 / 98.2 decode tok/s.
 - `qwen4_mma_wmma_parity_test` and `qwen4_dense_wmma_parity_test` checked the native products against dense host references. Additional split-model checks matched the CPU reference's greedy output with both resident and cached experts.
 
 ## Test kit
