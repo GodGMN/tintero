@@ -261,11 +261,11 @@ The default scale is `1`. Negative scales invert the contribution. A zero scale 
 
 Use GGUF LoRA files for the exact `qwen4exp` base. Supported targets are attention Q, K, V and output, recurrent SSM output, shared expert gate, up and down, and routed expert gate, up and down. An adapter for fused expert gate/up must target the fused tensor in the base. Factors may be F32, F16 or BF16.
 
-The adapter stack is fixed for the engine process. Prefill, decode and DFlash2 verification use the same stack. Routed factors stay in GPU memory and follow the model's expert IDs, including when the base expert weights use an offload cache. Resident CUDA Graphs reuse the same factors. Inkling retains its existing `--lora PATH` syntax.
+The adapter stack is fixed for the engine process. Prefill, decode and DFlash2 verification use the same stack. Routed factors stay in GPU memory and follow the model's expert IDs, including when the base expert weights use an offload cache. Resident CUDA Graphs reuse the same factors. Inkling uses the same repeatable `--lora PATH[:SCALE]` syntax for attention projections (`attn_q`, `attn_k`, `attn_v`, `attn_gate`, `attn_output`) and routed experts (`ffn_gate_up_exps`, `ffn_down_exps`) on both CUDA and HIP builds.
 
 ### Serve adapter aliases
 
-Set `lora_directory` in a native Qwen4 run config whose engine arguments load the base model. The directory must exist and be writable only by trusted operators. Live aliases require model management and a build that supports live LoRA. Startup `--lora` and live aliases are separate modes.
+Set `lora_directory` in a native Qwen4 or Inkling run config whose engine arguments load the base model. The directory must exist and be writable only by trusted operators. Live aliases require model management, a build that supports live LoRA, and single-slot serving on Inkling (`IK2_BATCH=1`; Qwen4 also supports multi-slot live LoRA). Startup `--lora` and live aliases are separate modes.
 
 ```json
 {
@@ -300,7 +300,7 @@ A successful load of an existing alias replaces it for subsequent requests. Tint
 
 `lora_cache_mib` caps the saved prompt data in host RAM across all variants. The default is 256 MiB, and 0 disables live prefix reuse. Tintero retains the latest reusable prompt for each variant and evicts the least recently used entry when needed. It saves KV rows, recurrent state and prompt logits so a return to a variant can restore an exact prompt or continue at a saved chunk boundary. Replacing an adapter creates a new generation with its own scale and cache identity. Cache misses use normal prefill.
 
-Run the HTTP protocol fixture without CUDA using `python3 -m unittest serve.test_live_lora`. Run `python3 tools/qwen4_live_lora_check.py build/tintero` on a CUDA machine to check cold-process parity, cache reuse and eviction, and memory release with generated GGUFs. Pass `--batch` to test concurrent multi-slot live LoRA with live load/unload while serving, `--dflash` to exercise a synthetic drafter, or `--projection` to check cache reuse across per-request projection modes.
+Run the HTTP protocol fixture without CUDA using `python3 -m unittest serve.test_live_lora`. On a CUDA machine, run `python3 tools/qwen4_live_lora_check.py build/tintero` for Qwen4 or `python3 tools/ik2_live_lora_check.py <model.gguf> build/tintero` for Inkling to check cold-process parity, cache reuse and eviction, and memory release. Pass `--batch` to `qwen4_live_lora_check.py` to test concurrent multi-slot live LoRA with live load/unload while serving, `--dflash` to exercise a synthetic drafter, or `--projection` to check cache reuse across per-request projection modes.
 
 ## Inkling-2-Small
 

@@ -181,9 +181,11 @@ struct ExpertLora {
 /// is a + e * a_ld, B_e is b + e * b_ld with b0 the first row of B_e a tensor-parallel GPU owns.  No-op when
 /// p.rank is zero.  rank <= 8.  The _h16 form takes the FP16 rows the paths store their activation of h in.
 void lora_expert_rows(const float* x, const int* tok, const int* eid, int e0, int rows, const int* orow,
-                      const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s);
+                      const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s,
+                      const float* sc_lo = nullptr, const float* sc_hi = nullptr);
 void lora_expert_rows_h16(const uint16_t* x, const int* tok, const int* eid, int e0, int rows, const int* orow,
-                          const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s);
+                          const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s,
+                          const float* sc_lo = nullptr, const float* sc_hi = nullptr);
 /// One visit's attention-adapter deltas as one launch: `n` of the layer's projections, each
 /// out[t][out_ld] += scale * B (A x[t]) with A [in][rank] and B [out_dim][rank] row-major F32 (the GGUF's two
 /// GEMM operands).  The jobs ride in the kernel's parameters, so a visit's q, k, v and gate cost one launch

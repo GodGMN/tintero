@@ -13180,22 +13180,17 @@ struct GpuModel::Impl {
 
         if (ple_table.file_idx >= 0 && ple_table.file_idx < static_cast<int>(weights.shard_paths().size())) {
             try {
-#ifdef _WIN32
-                const bool ple_direct = env_flag_default_on("TINTERO_QWEN4_PLE_DIRECT");
-#else
-                const bool ple_direct = env_flag("TINTERO_QWEN4_PLE_DIRECT");
-#endif
-                ple_file.open(weights.shard_paths()[ple_table.file_idx], ple_direct);
+                // On Windows, unbuffered reads from an already mapped shard can serialize.
+                const bool direct = env_flag("TINTERO_QWEN4_PLE_DIRECT");
+                ple_file.open(weights.shard_paths()[ple_table.file_idx], direct);
                 const unsigned hw = std::thread::hardware_concurrency();
                 ple_io.start(static_cast<int>(std::clamp<unsigned>(hw * 2, 4u, 16u)));
             } catch (...) {
                 ple_file.close();
             }
         }
-        if (budget) {
-            const char* path = ple_file.is_direct() ? "direct file reads" : ple_file.is_open() ? "file reads" : "the file mapping";
-            std::fprintf(stderr, "tintero: Qwen4 PLE using %s on the host\n", path);
-        }
+        const char* path = ple_file.is_direct() ? "direct file reads" : ple_file.is_open() ? "buffered file reads" : "the file mapping";
+        std::fprintf(stderr, "tintero: Qwen4 PLE using %s on the host\n", path);
     }
 
     bool try_map_ple() {

@@ -673,8 +673,9 @@ struct Session {
                 const int ctx_room = static_cast<int>(static_cast<size_t>(context) - read) - 1;
                 const int lim_room = limit - static_cast<int>(out.size()) - 1;
                 const bool draft_n_override = std::getenv("TINTERO_QWEN4_DRAFT_N") != nullptr;
+                static const int sampled_n = std::clamp(env_int("TINTERO_QWEN4_DRAFT_N_SAMPLED", 5), 1, 7);
                 const int default_n = (!draft_n_override && req.sampling.temp > 0.0)
-                    ? std::min(gpu_model->draft_max_tokens(), 5)
+                    ? std::min(gpu_model->draft_max_tokens(), sampled_n)
                     : gpu_model->draft_max_tokens();
                 const int n_draft = std::min({default_n, ctx_room, lim_room});
                 if (n_draft <= 0) {

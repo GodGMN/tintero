@@ -255,7 +255,7 @@ struct ServedExperts {
             build_table(ly, s, c.E);
             ly.tab_blob = device + offset;
             for (int r = 0; r < 3; ++r)
-                if (!ly.scale[r].empty()) ly.tab_sc[r] = dev_f32(ly.scale[r]);
+                if (!ly.tab_sc[r] && !ly.scale[r].empty()) ly.tab_sc[r] = dev_f32(ly.scale[r]);
             offset += c.E + reserve;
         }
         CU(cudaMemcpy(device, host, entries * sizeof(*host), cudaMemcpyHostToDevice));
