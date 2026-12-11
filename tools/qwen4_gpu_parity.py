@@ -524,6 +524,7 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     write_gguf(s1, kvs + [("split.count", GGUF_TYPE_UINT32, 3), ("split.no", GGUF_TYPE_UINT32, 0)], [])
     write_gguf(s2, [("split.count", GGUF_TYPE_UINT32, 3), ("split.no", GGUF_TYPE_UINT32, 1)], tensors[:mid])
     write_gguf(s3, [("split.count", GGUF_TYPE_UINT32, 3), ("split.no", GGUF_TYPE_UINT32, 2)], tensors[mid:])
+    base_tensors = list(tensors)
 
     # An MTP head for the same model: one more sparse attention block and its own embedding,
     # projection and output matrices.
@@ -562,10 +563,21 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     draft_path = tmpdir / "mini-qwen4-mtp.gguf"
     write_gguf(draft_path, kvs, tensors)
 
+    emb_kvs = [
+        (k, vt, (n_layers + 1) if k == "qwen4exp.block_count" else v)
+        for (k, vt, v) in kvs
+    ] + [
+        ("qwen4exp.nextn_predict_layers", GGUF_TYPE_UINT32, 1),
+        ("qwen4exp.attention.recurrent_layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_BOOL, flags)),
+    ]
+    write_gguf(tmpdir / "mini-qwen4-emb-mtp.gguf", emb_kvs,
+               base_tensors + [t for t in tensors if t[0].startswith("blk.")])
+
     return single_path, s1, draft_path
 
 
-def build_mini_dflash2(tmpdir: Path, *, width: int = 256):
+def build_mini_dflash2(tmpdir: Path, *, width: int = 256, block_size: int = 8,
+                       filename: str = "mini_qwen4_dflash2.gguf"):
     """Build a synthetic DFlash2 GGUF matching build_mini_qwen4."""
     rng = np.random.default_rng(1337)
     vocab = 128
@@ -582,7 +594,6 @@ def build_mini_dflash2(tmpdir: Path, *, width: int = 256):
     sel_rank = 64
     sel_topk = 16
     target_layers = [1, 3]
-    block_size = 8
     window = 32
     mask_id = 126
 
@@ -639,9 +650,70 @@ def build_mini_dflash2(tmpdir: Path, *, width: int = 256):
         add(p + "ffn_up.weight", (width, ff), GGML_Q8_0, 0.05)
         add(p + "ffn_down.weight", (ff, width), GGML_Q8_0, 0.05)
 
-    out_path = tmpdir / "mini_qwen4_dflash2.gguf"
+    out_path = tmpdir / filename
     write_gguf(out_path, kvs, tensors)
     return out_path
+
+
+def test_dflash2_block16_and_skip_mtp(engine: Path, single: Path, dflash16: Path, tmp: Path):
+    """Verify DFlash2 block_size=16 (max_draft=15, M=16 verify) and embedded blk.N MTP VRAM skip."""
+    ok = True
+    for p_label, prompt, gen in (
+        ("dense->sparse", [(i * 5 + 1) % 120 for i in range(12)], 24),
+        ("sparse", [(i * 7 + 3) % 120 for i in range(36)], 20),
+    ):
+        cpu_ids, _, _, _ = run_engine(engine, single, prompt, gen, "cpu", tmp / f"df16_{p_label}_cpu.bin")
+        for label, mode, env_extra in (
+            ("resident", "gpu", {}),
+            ("resident, no graph", "gpu_nograph", {}),
+            ("Q8_0 KV", "gpu", {"TINTERO_QWEN4_KV_Q8": "1"}),
+            ("expert cache", "gpu", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}),
+            ("expert cache, eager graph", "gpu", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH}),
+        ):
+            ids, _, _, err = run_engine(engine, single, prompt, gen, mode, tmp / "df16_gpu.bin", env_extra, dflash16)
+            has_max15 = "block=16, max_draft=15" in err
+            case_ok = (ids == cpu_ids) and has_max15
+            print(f"[{'PASS' if case_ok else 'FAIL'}] DFlash2@16 {p_label} ({label}, gen={gen}): "
+                  f"{sum(a == b for a, b in zip(cpu_ids, ids))}/{gen} tokens, max_draft15={has_max15}")
+            if not case_ok:
+                print("  reference:", cpu_ids)
+                print("  engine:   ", ids)
+                print("  stderr:", err.strip())
+                ok = False
+
+    prompt = [(i * 5 + 1) % 120 for i in range(12)]
+    gen = 24
+    cpu_ids, _, _, _ = run_engine(engine, single, prompt, gen, "cpu", tmp / "df16_emb_cpu.bin")
+
+    # Verify probabilistic sampling at full block 16 (n_draft=15) completes cleanly with valid tokens.
+    csv = ",".join(map(str, prompt))
+    _, rows = serve_requests(
+        engine, single,
+        [f"GEN 24 temperature=0.8 top_k=20 top_p=0.95 seed={42 + i} {csv}" for i in range(4)],
+        tmp, {"TINTERO_QWEN4_DRAFT_N": "15"}, dflash16,
+    )
+    samp_ok = len(rows) == 4 and all(
+        not r["error"]
+        and 1 <= len(r["ids"]) <= 24
+        and (len(r["ids"]) == 24 or r["ids"][-1] == 127)
+        and all(0 <= t < 128 for t in r["ids"])
+        for r in rows
+    )
+    print(f"[{'PASS' if samp_ok else 'FAIL'}] DFlash2@16 sampling (TINTERO_QWEN4_DRAFT_N=15, 4 runs, lens={[len(r['ids']) for r in rows]})")
+    if not samp_ok:
+        ok = False
+
+    # Verify embedded MTP block (blk.4) is skipped from GPU upload when DFlash2 replaces it.
+    emb_mtp = single.parent / "mini-qwen4-emb-mtp.gguf"
+    ids_emb, _, _, err_emb = run_engine(engine, emb_mtp, prompt, gen, "gpu", tmp / "df16_emb.bin", {}, dflash16)
+    skipped = ("embedded MTP skipped" in err_emb) and ("4/4 MoE expert layers GPU-resident" in err_emb)
+    emb_ok = (ids_emb == cpu_ids) and skipped
+    print(f"[{'PASS' if emb_ok else 'FAIL'}] DFlash2@16 skips embedded MTP block upload: "
+          f"{sum(a == b for a, b in zip(cpu_ids, ids_emb))}/{gen} tokens, skipped={skipped}")
+    if not emb_ok:
+        print("  stderr:", err_emb.strip())
+        ok = False
+    return ok
 
 
 def test_dflash2_sampling_distribution(engine: Path, model: Path, dflash_path: Path, tmp: Path):
@@ -705,9 +777,10 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
                  "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_ELASTIC",
                  "TINTERO_QWEN4_HIT_OVERLAP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_HEAD_PROXY",
                  "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY",
-                 "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER", "TINTERO_QWEN4_NO_BYPASS"):
+                 "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER", "TINTERO_QWEN4_NO_BYPASS",
+                 "TINTERO_QWEN4_DRAFT_N"):
         env.pop(name, None)
-    env.update({k: v for k, v in (settings or {}).items() if k not in (DRAFT, DFLASH)})
+    env.update({k: v for k, v in (settings or {}).items() if k not in (DRAFT, DFLASH, DFLASH16)})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump_path)
     env.pop("TINTERO_QWEN4_CPU_REF", None)
     env.pop("TINTERO_QWEN4_NO_GRAPH", None)
@@ -1072,8 +1145,9 @@ def test_projection(engine, tmp, vision_model):
 # Engine settings to compare with the FP32 host reference. Every setting must reproduce the
 # reference tokens. Only the FP32 kernels have a logit bound: the tensor-core kernels round
 # activations to FP16, which can flip a near-tie in expert routing.
-DRAFT = "--draft"   # as a setting: pass the MTP GGUF built for the test
-DFLASH = "--dflash" # as a setting: pass the DFlash2 GGUF built for the test
+DRAFT = "--draft"       # as a setting: pass the MTP GGUF built for the test
+DFLASH = "--dflash"     # as a setting: pass the DFlash2 (block_size=8) GGUF built for the test
+DFLASH16 = "--dflash16" # as a setting: pass the DFlash2 (block_size=16) GGUF built for the test
 EAGER_GRAPH = {"TINTERO_QWEN4_CACHE_GRAPH": "1", "TINTERO_QWEN4_CACHE_GRAPH_AFTER": "0"}
 
 CONFIGS = [
@@ -1113,6 +1187,10 @@ CONFIGS = [
     ("DFlash2 drafts, expert cache", {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
     ("DFlash2 drafts, expert cache, eager graph",
      {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH}, None),
+    # Random DFlash2 drafter (block_size=16, max_draft=15) exercises M=9..16 verify, graphs, and rollback.
+    # Tensor-core/Q8KV/cache/eager-graph M=16 checks run in test_dflash2_block16_and_skip_mtp so FP16
+    # routing near-ties on the 8-token synthetic prompt do not mask real regressions.
+    ("DFlash2@16 drafts, FP32 kernels", {DFLASH16: "1", "TINTERO_QWEN4_FP32": "1"}, None),
 ]
 
 
@@ -1286,6 +1364,7 @@ def main():
             sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
         single, split1, draft = build_mini_qwen4(tmp)
         dflash = build_mini_dflash2(tmp)
+        dflash16 = build_mini_dflash2(tmp, block_size=16, filename="mini_qwen4_dflash2_16.gguf")
         all_ok = True
         expected = {}
         for name, split, prompt, gen in CASES:
@@ -1294,7 +1373,8 @@ def main():
             expected[name] = (prompt, cpu_ids, cpu_logits)
             for label, settings, tolerance in CONFIGS:
                 for mode in ("gpu", "gpu_nograph"):
-                    head = dflash if DFLASH in settings else (draft if DRAFT in settings else None)
+                    head = (dflash16 if DFLASH16 in settings else
+                            (dflash if DFLASH in settings else (draft if DRAFT in settings else None)))
                     ids, logits, _, err = run_engine(engine, model, prompt, gen, mode, tmp / "gpu.bin", settings, head)
                     worst = float(np.abs(cpu_logits - logits).max())
                     ok = ids == cpu_ids and (tolerance is None or worst < tolerance)
@@ -1353,6 +1433,8 @@ def main():
         if not test_serve_reset(engine, split1, p1, p2, e1, e2):
             all_ok = False
         if not test_dflash2_sampling_distribution(engine, split1, dflash, tmp):
+            all_ok = False
+        if not test_dflash2_block16_and_skip_mtp(engine, single, dflash16, tmp):
             all_ok = False
         batch_prompts = [
             [(i * 5 + 1) % 120 for i in range(12)],

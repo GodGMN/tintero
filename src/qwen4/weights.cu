@@ -456,6 +456,8 @@ struct Weights::Impl {
         std::vector<const Tensor*> experts;
         for (const auto& [name, t] : tensors) {
             if (t.gpu_data) continue;
+            const int blk = parse_block_index(name);
+            if (blk >= total_exp_layers) continue;
             if (is_routed_expert_tensor(name)) experts.push_back(&t);
         }
         if (experts.empty()) return;
@@ -599,7 +601,7 @@ struct Weights::Impl {
         }
     }
 
-    void prepare_gpu(size_t reserve_bytes, size_t resident_extra) {
+    void prepare_gpu(size_t reserve_bytes, size_t resident_extra, bool skip_mtp) {
         if (gpu_prepared) return;
         size_t free_mem = 0, total_mem = 0;
         check(cudaMemGetInfo(&free_mem, &total_mem), "query available GPU memory");
@@ -614,7 +616,8 @@ struct Weights::Impl {
         const int total_blocks_in_file = static_cast<int>(as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count"));
         const int n_blocks = total_blocks_in_file + draft_blocks;
         const int trunk_blocks = total_blocks_in_file - embedded_draft;
-        const int active_blocks = dflash_file ? trunk_blocks : n_blocks;
+        const bool drop_mtp = (dflash_file != nullptr) || skip_mtp;
+        const int active_blocks = drop_mtp ? trunk_blocks : n_blocks;
         total_exp_layers = active_blocks;
 
         // Priority 1: all dense 2D weights, norms, biases, attention, recurrent, shared experts, output head,
@@ -656,7 +659,7 @@ struct Weights::Impl {
                 if (name.rfind("v.", 0) == 0 || name.rfind("mm.", 0) == 0) continue;
                 const int blk = parse_block_index(name);
                 if (blk >= active_blocks) continue;
-                if (dflash_file && name.find("nextn.") != std::string::npos) continue;
+                if (drop_mtp && (name.find("nextn.") != std::string::npos || name.rfind("mtp.", 0) == 0)) continue;
                 dense_names.push_back(name);
                 total_dense_bytes += kv.second.total_bytes;
             }
@@ -738,11 +741,12 @@ struct Weights::Impl {
         flush_uploads();
         warm_host_tensors();
         gpu_prepared = true;
-        std::fprintf(stderr, "tintero: Qwen4 GPU weights loaded: %.2f GiB on GPU (%d/%d MoE expert layers GPU-resident, embd on %s, PLE on %s)\n",
+        std::fprintf(stderr, "tintero: Qwen4 GPU weights loaded: %.2f GiB on GPU (%d/%d MoE expert layers GPU-resident, embd on %s, PLE on %s%s)\n",
                      double(gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
                      gpu_exp_layers, total_exp_layers,
                      (tensors.count("token_embd.weight") && get("token_embd.weight").gpu_data != nullptr) ? "GPU" : "host",
-                     (!ple_embd_name.empty() && get(ple_embd_name).gpu_data != nullptr) ? "GPU" : "host-mmap");
+                     (!ple_embd_name.empty() && get(ple_embd_name).gpu_data != nullptr) ? "GPU" : "host-mmap",
+                     (drop_mtp && embedded_draft > 0) ? ", embedded MTP skipped" : "");
     }
 
     const float* device_f32(const std::string& name) {
@@ -944,8 +948,8 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     return result;
 }
 
-void Weights::prepare_gpu(size_t reserve_bytes, size_t resident_extra) {
-    impl_->prepare_gpu(reserve_bytes, resident_extra);
+void Weights::prepare_gpu(size_t reserve_bytes, size_t resident_extra, bool skip_mtp) {
+    impl_->prepare_gpu(reserve_bytes, resident_extra, skip_mtp);
 }
 
 TensorView Weights::view(const std::string& name) const {
