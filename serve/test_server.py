@@ -1673,38 +1673,42 @@ class SharedSettings(unittest.TestCase):
         self.assertIn("no refusal direction loaded", body["error"]["message"])
         self.assertEqual(self.chat(ablate="yes")[0], 400)
 
-    def test_qwen4_ablate_across_apis(self):
+    def test_request_ablate_across_apis(self):
         messages = [{"role": "user", "content": "What is 2 + 2?"}]
         apis = {
             "/v1/chat/completions": {"messages": messages, "max_tokens": 64},
             "/v1/responses": {"input": messages, "max_output_tokens": 64},
             "/v1/messages": {"messages": messages, "max_tokens": 64},
         }
-        capable = {"engine_kind": "qwen4", "ablate": 1, "ablate_per_request": 1}
-        with unittest.mock.patch.dict(self.engine.info, capable):
-            self.assertFalse(self.svc.ablate_state()["default"])
-            for default in (False, True):
-                with unittest.mock.patch.dict(self.svc.sampling_defaults, {"ablate": default}):
-                    for endpoint in ("/health", "/props"):
-                        with urllib.request.urlopen(self.base + endpoint, timeout=10) as resp:
-                            self.assertEqual(json.load(resp)["ablate"],
-                                             {"available": True, "default": default, "why": ""})
-                    for endpoint, body in apis.items():
-                        for override in ({}, {"ablate": None}, {"ablate": not default}, {"ablate": default}):
-                            with self.subTest(endpoint=endpoint, default=default, override=override):
-                                status, response = self.req(endpoint, {**body, **override})
-                                self.assertEqual(status, 200, response)
-                                expected = override.get("ablate")
-                                self.assertIs(self.engine.last_sampling["ablate"], default if expected is None else expected)
-                        self.assertEqual(self.req(endpoint, {**body, "ablate": 1})[0], 400)
+        for engine_kind in ("qwen4", "ik2"):
+            capable = {"engine_kind": engine_kind, "ablate": 1, "ablate_per_request": 1}
+            with unittest.mock.patch.dict(self.engine.info, capable):
+                self.assertFalse(self.svc.ablate_state()["default"])
+                for default in (False, True):
+                    with unittest.mock.patch.dict(self.svc.sampling_defaults, {"ablate": default}):
+                        for endpoint in ("/health", "/props"):
+                            with urllib.request.urlopen(self.base + endpoint, timeout=10) as resp:
+                                self.assertEqual(json.load(resp)["ablate"],
+                                                 {"available": True, "default": default, "why": ""})
+                        for endpoint, body in apis.items():
+                            for override in ({}, {"ablate": None}, {"ablate": not default}, {"ablate": default}):
+                                with self.subTest(engine_kind=engine_kind, endpoint=endpoint, default=default,
+                                                  override=override):
+                                    status, response = self.req(endpoint, {**body, **override})
+                                    self.assertEqual(status, 200, response)
+                                    expected = override.get("ablate")
+                                    self.assertIs(self.engine.last_sampling["ablate"],
+                                                  default if expected is None else expected)
+                            self.assertEqual(self.req(endpoint, {**body, "ablate": 1})[0], 400)
 
-        with unittest.mock.patch.dict(self.engine.info, {"engine_kind": "qwen4", "ablate": 0, "ablate_per_request": 0}), \
-                unittest.mock.patch.dict(self.svc.sampling_defaults, {"ablate": True}):
-            for endpoint, body in apis.items():
-                self.assertEqual(self.req(endpoint, body)[0], 200)
-                self.assertEqual(self.req(endpoint, {**body, "ablate": False})[0], 200)
-                self.assertEqual(self.req(endpoint, {**body, "ablate": True})[0], 400)
-            self.assertFalse(self.svc.ablate_state()["default"])
+            with unittest.mock.patch.dict(self.engine.info,
+                                          {"engine_kind": engine_kind, "ablate": 0, "ablate_per_request": 0}), \
+                    unittest.mock.patch.dict(self.svc.sampling_defaults, {"ablate": True}):
+                for endpoint, body in apis.items():
+                    self.assertEqual(self.req(endpoint, body)[0], 200)
+                    self.assertEqual(self.req(endpoint, {**body, "ablate": False})[0], 200)
+                    self.assertEqual(self.req(endpoint, {**body, "ablate": True})[0], 400)
+                self.assertFalse(self.svc.ablate_state()["default"])
 
     def test_other_apps_get_the_chat_settings(self):
         d = {"temperature": 0.3, "top_p": 0.9, "top_k": 10, "min_p": 0.05, "seed": 7, "max_tokens": 77,

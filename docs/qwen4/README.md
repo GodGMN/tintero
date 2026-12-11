@@ -94,6 +94,8 @@ To check the full HTTP path, start the server with batching enabled and run the 
 python3 tools/qwen4_batch_bench.py --http --url http://127.0.0.1:8085 --widths 2
 ```
 
+AMD RDNA 3 cards build the same engine through HIP; see [HIP.md](HIP.md).
+
 ## Drafting with the MTP head
 
 Download `mtp-Qwen4-35B-A3B-Q8_0.gguf` from the same repository and start the server with the MTP preset, or pass the file to the engine with `--draft`:
@@ -115,11 +117,11 @@ echo '1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a  models/d
   --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
-At each step DFlash2 reads the target model's pre-attention mixed hidden states from layers 20, 24, 28, 32 and 36, runs its five-layer sliding-window block and conditional lattice selector to propose up to seven tokens, and verifies the block in a single CUDA-graphed target pass with per-token state rollback. When sampling is active (`temperature > 0`), the drafter proposes from its conditional distribution and verifies with exact lossless rejection sampling against the target distribution after top-k, top-p, min-p and penalties. By default, sampled requests draft 5 tokens and greedy requests draft 7; set `TINTERO_QWEN4_DRAFT_N` (1 to 7) to override.
+At each step DFlash2 reads the target model's pre-attention mixed hidden states from layers 20, 24, 28, 32 and 36, runs its five-layer sliding-window block and conditional lattice selector to propose up to seven tokens, and verifies the block in a single CUDA-graphed target pass with per-token state rollback. When sampling is active (`temperature > 0`), the drafter proposes from its conditional distribution and verifies with exact lossless rejection sampling against the target distribution after top-k, top-p, min-p and penalties. By default, sampled requests draft 5 tokens (`TINTERO_QWEN4_DRAFT_N_SAMPLED`) and greedy requests draft 7; set `TINTERO_QWEN4_DRAFT_N` (1 to 7) to override both.
 
 On the DGX Spark (GB10) with Q4_K_M weights, high reasoning, temperature 1.0, top-p 0.95 and top-k 20 across five executable coding tasks (including a 12K-token codebase edit) and three alternating seeds, native DFlash2 reached 96.1 tokens/s pooled decode at width 5 (107.0 tokens/s across the four completed tasks, 98.5 tokens/s on the 12K edit), compared with 77.8 tokens/s for MTP (79.0 completed, 76.4 at 12K) and 58.2 tokens/s for target-only (58.4 completed, 57.2 at 12K). Width 7 measured 90.5 tokens/s pooled (99.9 completed, 93.8 at 12K) under high-reasoning sampling and 138 to 175 tokens/s under greedy decoding.
 
-On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engine uses a two-tier cache: a size-classed, decode-protected VRAM expert cache backed by a pinned host-RAM expert pool (`O_DIRECT` parallel NVMe reads for cold experts, avoiding OS page-cache/cgroup thrashing). During decode, VRAM-resident experts run concurrently with PCIe miss uploads (`TINTERO_QWEN4_HIT_OVERLAP=1`). When CUDA Virtual Memory Management is supported and full KV exceeds 128 MiB, KV caches and VRAM expert pools resize elastically so unused context capacity and transient prefill scratch convert directly into extra VRAM expert slots during decode. By default, the engine gathers offloaded per-layer token embeddings (`per_layer_token_embd.weight`) with offset-sorted `O_DIRECT` reads. Prefill runs layer-major across a window of tokens (`TINTERO_QWEN4_PREFILL_WINDOW`) in causal subchunks of `TINTERO_QWEN4_PREFILL_CHUNK` so each layer's routed experts are uploaded once per window instead of once per subchunk. The loader supports FP32, FP16, BF16, Q8_0, Q5_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS and IQ4_XS tensors, including Unsloth dynamic quants.
+On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engine uses a two-tier cache: a size-classed, decode-protected VRAM expert cache backed by a pinned host-RAM expert pool (`O_DIRECT` parallel NVMe reads for cold experts, avoiding OS page-cache/cgroup thrashing). During decode, VRAM-resident experts run concurrently with PCIe miss uploads (`TINTERO_QWEN4_HIT_OVERLAP=1`). When CUDA Virtual Memory Management is supported and full KV exceeds 128 MiB, KV caches and VRAM expert pools resize elastically so unused context capacity and transient prefill scratch convert directly into extra VRAM expert slots during decode. By default, the engine gathers offloaded per-layer token embeddings (`per_layer_token_embd.weight`) with offset-sorted reads. File-backed PLE reads use the OS file cache by default. Prefill runs layer-major across a window of tokens (`TINTERO_QWEN4_PREFILL_WINDOW`) in causal subchunks of `TINTERO_QWEN4_PREFILL_CHUNK` so each layer's routed experts are uploaded once per window instead of once per subchunk. The loader supports FP32, FP16, BF16, Q8_0, Q5_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS and IQ4_XS tensors, including Unsloth dynamic quants.
 
 | Environment variable | Effect |
 |---|---|
@@ -131,6 +133,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the VRAM expert cache, including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
 | `TINTERO_QWEN4_PLE_HOST_MIB` | Host RAM available to pin the offloaded per-layer embedding table (MiB, default 0). CUDA can then gather its rows directly during prefill and decode. The complete table must fit within this ceiling and the remaining system and cgroup memory budgets. |
+| `TINTERO_QWEN4_PLE_DIRECT` | Set to `1` to request direct reads of the mapped GGUF shard (default `0`). The startup log reports the selected reader. |
 | `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 1100 MiB). |
 | `TINTERO_QWEN4_ELASTIC` | Elastic CUDA VMM for KV caches and VRAM expert pools (auto on when VMM is supported and full KV exceeds 128 MiB; 0 disables, 1 forces on). |
 | `TINTERO_QWEN4_KV` | KV cache format: `f16` (default, lossless), `q8` (symmetric per-32 Q8_0), or `q4` (asymmetric per-32 Q4_0, 3.2x smaller than FP16 for 512K-1M context). `TINTERO_QWEN4_KV_Q8=1` and `TINTERO_QWEN4_KV_Q4=1` also work. |
@@ -138,13 +141,15 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_CACHE_GRAPH` | Run decode and MTP verify steps as CUDA graphs while the expert cache is in use (default 1; 0 disables). A graph step that routes to an expert outside VRAM is discarded and repeated on the normal path, so the tokens do not change. Graphs start after 16 steps in a row without a miss (`TINTERO_QWEN4_CACHE_GRAPH_AFTER`). |
 | `TINTERO_QWEN4_NO_GRAPH=1` | Never run decode as a CUDA graph. |
 | `TINTERO_QWEN4_DUAL_GATE` | Set to 1 to share FP32 activation loads between separate Q4_K or Q5_K routed gate and up projections in the expert-cache decode path. Default 0. |
-| `TINTERO_QWEN4_MTP_STEPS` | Number of chained MTP draft tokens proposed per verify step, from 1 to 3 (default 1). |
+| `TINTERO_QWEN4_MTP_STEPS` | Maximum chained MTP draft tokens proposed per verify step, from 1 to 7 (default 3). Chaining stops early when the top-1 draft probability drops below `TINTERO_QWEN4_MTP_MIN_P` (default 0.55; 0 disables gating). |
+| `TINTERO_QWEN4_SUFFIX_MAX_EXTRA` | Extra n-gram suffix draft tokens added after a single MTP proposal on long prompts (`TINTERO_QWEN4_SUFFIX_DRAFT=1`), from 1 to 6 (default 2). |
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |
 | `TINTERO_QWEN4_HEAD_PROXY=1` | Opt-in 2-bit/1-bit shortlist + exact rescore proxy for target decode top-20 (default off). Configured with `TINTERO_QWEN4_HEAD_PROXY_BITS` (default 2) and `TINTERO_QWEN4_HEAD_PROXY_K` (default 4096). |
 | `TINTERO_QWEN4_COLD_MIN` | Opt-in cold-expert pruning during decode (default 0, off): keeps all VRAM hits and top cold misses up to at least `COLD_MIN` experts per token with L2-RMS weight renormalization. Optional bounds: `TINTERO_QWEN4_COLD_CAP`, `TINTERO_QWEN4_COLD_MASS`, `TINTERO_QWEN4_COLD_FIRST_LAYER` (default 2), `TINTERO_QWEN4_COLD_LAST_PAD` (default 2). |
 | `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of each cached slot’s last prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. A prompt with pictures continues from a checkpoint while its token IDs, image rows and rotary coordinates match the saved prompt. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
+| `TINTERO_QWEN4_DRAFT_N_SAMPLED` | DFlash2 draft tokens per round when `temperature > 0` and `TINTERO_QWEN4_DRAFT_N` is unset, from 1 to 7 (default 5). |
 | `TINTERO_QWEN4_SPEC_STATS=1` | Print per-request speculative decoding acceptance, histogram and draft/verify/keep timings to stderr. |
 | `TINTERO_QWEN4_DRAFT_TRACE=1` | Print each MTP round to stderr: tokens read, the proposed tokens and how many the model accepted. |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
@@ -171,6 +176,28 @@ With the MTP head loaded, prompts read about 2% slower, because its block reads 
 | Decode | 24 tokens/s |
 
 The T4 rows predate the faster decode and prompt kernels and the MTP head, which have only been measured on the DGX Spark.
+
+### DGX Spark presets
+
+| Preset | Drafter | Settings |
+|---|---|---|
+| `dgx-spark.json` | none | `TINTERO_QWEN4_HEAD_PROXY=1` |
+| `dgx-spark-mtp.json` | MTP head | `TINTERO_QWEN4_HEAD_PROXY=1`, `TINTERO_QWEN4_MTP_STEPS=2` |
+| `dgx-spark-dflash2.json` | DFlash2 | `TINTERO_QWEN4_HEAD_PROXY=1`, `TINTERO_QWEN4_DRAFT_N_SAMPLED=4` |
+
+Each preset reserves 131,072 positions. The head proxy left greedy tokens unchanged and raised plain decode from 59 to 64 tokens/s. The table gives decode tokens/s on GB10 with Q4_K_M, high reasoning and the preset sampling settings. Short prompts are four coding questions with seeds 1–4, 1,536 tokens each, pooled over a second round. Long prompts are the first 16,384 and 65,536 tokens of `src/qwen4/gpu_engine.cu` followed by two coding tasks, 2,048 tokens each.
+
+| Drafter setting | Short prompts | 16K and 64K prompts |
+|---|---:|---:|
+| None | 64 | 62 |
+| MTP, 1 step | 84 | 82 |
+| MTP, 2 steps | 89 | 82 |
+| MTP, 3 steps | 82 | not measured |
+| DFlash2, 4 tokens | 102 | 79 |
+| DFlash2, 5 tokens | 93 | 76 |
+| DFlash2, 7 tokens | 80 | 74 |
+
+The drafter rows measured the same with and without the head proxy. DFlash2 is faster on short prompts and MTP on long ones. With greedy decoding, thinking off and 512-token replies, DFlash2 measured 116 tokens/s at 4 and 119 at 5.
 
 ### 24 GB cards with 16 GB of RAM
 

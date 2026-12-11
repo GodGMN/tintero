@@ -76,8 +76,8 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     auto blk = [&](int i) { return W.blocks + ((size_t) i * W.blk_ld + blk_off) * C; };
 
     // the F32 normed inputs the adapters' GEMMs read (besides the one the resident token path needs)
-    const bool need_x32 = (g_dense_q8 && T == 1) || Ly.lora.q.rank || Ly.lora.k.rank || Ly.lora.v.rank ||
-                          Ly.lora.gate.rank;
+    const bool need_x32 = (g_dense_q8 && T == 1) || !Ly.lora.q.empty() || !Ly.lora.k.empty() || !Ly.lora.v.empty() ||
+                          !Ly.lora.gate.empty();
     const uint16_t* xk16 = W.x16;
     const uint16_t* xv16 = W.x16;
     const float *in_q = h_in, *in_k = h_in, *in_v = h_in;
@@ -396,9 +396,9 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             ts += Tq;
         }
     }
-    k::gate_mul_f16(W.o, gate_p, (size_t) T * HD, W.x16, (g_dense_q8 && T == 1) || Ly.lora.o.rank, g_s);
+    k::gate_mul_f16(W.o, gate_p, (size_t) T * HD, W.x16, (g_dense_q8 && T == 1) || !Ly.lora.o.empty(), g_s);
     matmul(Ly.wo, W.o, W.x16, T, W.tmp, C);
-    if (Ly.lora.o.rank) add_lora_deltas({{&Ly.lora.o, W.o, W.tmp, C}}, T, W.attn_lora_tmp);
+    if (!Ly.lora.o.empty()) add_lora_deltas({{&Ly.lora.o, W.o, W.tmp, C}}, T, W.attn_lora_tmp);
     conv_rec(Ly, 2, W.tmp, Ly.h_attn, T, C);
     if (l % c.block == 0) {
         CU(cudaMemcpyAsync(blk(nb), h_in, TC * 4, cudaMemcpyDeviceToDevice, g_s));
@@ -598,7 +598,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         g_pf.lap(g_pf.upload);
 
 #ifndef STRATA_USE_HIP
-        const bool blackwell = k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F) &&
+        const bool blackwell = !Ly.lora.experts() && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F) &&
                                blackwell_prefill_enabled();
         auto* packed_x = reinterpret_cast<k::BlackwellActivation*>(X.ex16);
         auto* packed_h = reinterpret_cast<k::BlackwellActivation*>(X.gu32);
@@ -890,7 +890,7 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
 #ifndef STRATA_USE_HIP
 bool resident_expert_prefill(const Config& c, const Layer& ly, int T, Work& w, double& t_exp) {
     const int C = c.C, F = c.F, S = T * c.K;
-    if (!g_fast || T < 2 || !ly.tab_blob || c.E > 1024 ||
+    if (!g_fast || T < 2 || !ly.tab_blob || c.E > 1024 || ly.lora.experts() ||
         !k::experts_mma_fits(ly.ty[0], ly.ty[1], ly.ty[2], C, F) ||
         !blackwell_prefill_enabled()) return false;
     const int groups = k::blackwell_group_capacity(S, c.E);
@@ -969,7 +969,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     const Config& c = M.c;
     const int C = c.C;
     // A one-token prompt chunk uses prompt ablation, even just after a masked decode row.
-    const bool prompt_ablation = !generation && !g_abl_r.empty() && (!g_abl_decode || g_abl_tokens >= 0);
+    const bool prompt_ablation = !generation && g_abl_active && !g_abl_r.empty() &&
+                                 (!g_abl_decode || g_abl_tokens >= 0 || g_abl_use_srow);
     if (g_fast && !prompt_ablation && T == 1 && dump.empty() && !g_prof && !g_rec && !g_trace && !host_profile() && g_img.at(pos0) < 0) {
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out, generation);
         return;
@@ -1087,7 +1088,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 std::fwrite(last.data(), sizeof(float), C, file) != (size_t) C || std::fclose(file))
                 die("cannot write attention residual capture");
         }
-        if (!dump.empty() && Ly.lora.o.rank) {
+        if (!dump.empty() && !Ly.lora.o.empty()) {
             const std::string prefix = "blk." + std::to_string(vis) + ".lora.";
             dump_f(prefix + "input", W.o, (size_t) T * Ly.wo.K);
             dump_f(prefix + "output", W.tmp, TC);
