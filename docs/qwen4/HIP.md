@@ -1,6 +1,6 @@
 # Native Qwen4 on AMD (HIP)
 
-The native Qwen4 engine targets RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. Support is experimental. The mixed-quant port was built with ROCm 7.0 and run on an RX 7900 XT (`gfx1100`). Other AMD targets, HIP graphs and speculative decoding were not covered by this run.
+The native Qwen4 engine targets RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. Support is experimental. The mixed-quant port was built with ROCm 7.2 and run on an RX 7900 XT (`gfx1100`). Other AMD targets, HIP graphs and speculative decoding were not covered by this run.
 
 ## What differs from CUDA
 
@@ -19,7 +19,7 @@ To run the emulated products on NVIDIA, build with `-DCMAKE_CUDA_FLAGS=-DQWEN4_E
 
 ## Build
 
-Linux with ROCm under `/opt/rocm`: the release container is `rocm/dev-ubuntu-24.04:7.2-complete` (ROCm 7.2.0, clang 22). The tests and measurements below were run in that image, and the same test set also passes on the ROCm 7.0.0 and 7.2.4 development images.
+Linux with ROCm under `/opt/rocm`: the release container uses ROCm 7.2, which is what the verification below used.
 
 ```sh
 cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
