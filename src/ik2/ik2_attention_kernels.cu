@@ -1852,23 +1852,26 @@ __device__ __forceinline__ int wa_active_block(int pos0, int T, int window, int 
 // attn_decode_mma_kernel for the T tokens of a window: the B columns are (token, head) pairs of the K / V head -
 // column c is token c / R, head g R + c % R - so that the tokens' queries read a key's K and V rows once; NT tiles of
 // 8 columns (T R <= 8 NT).  A column's keys: its token's (causal, its own window); the bias by its own distance.
-template <class KVT, int NT>
+template <class KVT, int NT, bool Sparse = false>
 __global__ void __launch_bounds__(kWaNW * 32, NT == 1 ? 4 : 2)
 attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ kc, const KVT* __restrict__ vc,
                       int kv_cap, int H, int Hkv, const int* __restrict__ pos_d, int T, float qk_scale,
                       const float* __restrict__ r, int r_ld, const float* __restrict__ proj, int d_rel, bool rel4,
-                      int extent, int window, int n_split, float* __restrict__ o_part, float2* __restrict__ ml_part) {
+                      int extent, int window, int n_split, float* __restrict__ o_part, float2* __restrict__ ml_part,
+                      const int* pages = nullptr) {
     constexpr bool F8 = sizeof(KVT) == 1;
     const int pos0 = *pos_d;
     const int lane = threadIdx.x & 31, gr = lane >> 2, tq = lane & 3;
     const int g = blockIdx.x, R = H / Hkv, KD = Hkv * kFaD, NC = T * R;
     const int w = blockIdx.y * kWaNW + (threadIdx.x >> 5);
+    const int qlast = pos0 + T - 1;
     int k_lo, n_steps;
-    const int n_act = wa_active_block(pos0, T, window, n_split * kWaNW, k_lo, n_steps);
+    const int n_act = Sparse
+        ? wa_active((kSparsePages - 1) * kSparsePageSize + qlast % kSparsePageSize, 1 << 30, n_split * kWaNW, k_lo, n_steps)
+        : wa_active_block(pos0, T, window, n_split * kWaNW, k_lo, n_steps);
     if (w >= n_act) return;
     const int per = (n_steps + n_act - 1) / n_act;
     const int st0 = min(n_steps, w * per), st1 = min(n_steps, st0 + per);
-    const int qlast = pos0 + T - 1;
     uint32_t qf[NT][kFaD / 16][2];
     int qpa[NT], qpb[NT];             // the positions of the lane's columns a = 2 tq, b = 2 tq + 1 (-1: none)
     const float* ra[NT];
@@ -1907,7 +1910,10 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
     const bool windowed = window < (1 << 30);
 
     for (int st = st0; st < st1; ++st) {
-        const int kt = k_lo + st * 16, kmax = qlast - kt;
+        int kt = k_lo + st * 16;
+        if constexpr (Sparse)
+            kt = pages[g * kSparsePages + kt / kSparsePageSize] * kSparsePageSize + kt % kSparsePageSize;
+        const int kmax = qlast - kt;
         const int row0 = kv_cap > 0 ? kt % kv_cap : kt;
         auto row = [&](int key) {
             int rw = row0 + min(key, kmax);
@@ -1939,7 +1945,7 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
             }
         }
         const int k0 = kt + gr, k1 = k0 + 8;
-        const bool near = qlast - (kt + 15) < extent;
+        const bool near = pos0 - (kt + 15) < extent;
         uint32_t pb0[NT], pb1[NT];
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
@@ -2078,12 +2084,15 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
 __global__ void attn_block_combine_kernel(const float* __restrict__ o_part, const float2* __restrict__ ml_part,
                                           int n_split, int H, int T, const float* __restrict__ sink, float v_inv,
                                           const int* pos_d, int window, const float* __restrict__ gate, int gate_ld,
-                                          float* out, uint16_t* out16) {
+                                          float* out, uint16_t* out16, bool sparse = false) {
     extern __shared__ float cm_sm[];
     float* red = cm_sm;
     float* cw = cm_sm + kFaD;
+    const int pos0 = *pos_d;
     int k_lo, n_steps;
-    const int n_act = wa_active_block(*pos_d, T, window, n_split * kWaNW, k_lo, n_steps);
+    const int n_act = sparse
+        ? wa_active((kSparsePages - 1) * kSparsePageSize + (pos0 + T - 1) % kSparsePageSize, 1 << 30, n_split * kWaNW, k_lo, n_steps)
+        : wa_active_block(pos0, T, window, n_split * kWaNW, k_lo, n_steps);
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x, TH = T * H, ix = t * H + h;
     const float sk = sink[ix] * kLog2e;
     float m = d == 0 ? sk : -INFINITY;
@@ -2670,8 +2679,13 @@ void sparse_decode(const uint16_t* q, const float* r, const float* sink, const u
     constexpr int warps = splits * kWaNW;
     float2* ml = reinterpret_cast<float2*>(scratch + size_t(warps) * H * kFaD);
     const bool rel4 = dr % 4 == 0 && (((uintptr_t)r | (uintptr_t)proj) & 15) == 0;
-    attn_decode_mma_kernel<uint8_t, true><<<dim3(Hkv, splits), kWaNW * 32, 0, stream>>>(
-        q, kc, vc, 0, H, Hkv, pos, 0, qscale, r, proj, dr, rel4, extent, 1 << 30, splits, scratch, ml, pages);
+    if (layout.fp4)
+        attn_decode_mma_kernel<Fp4KvBlock, true><<<dim3(Hkv, splits), kWaNW * 32, 0, stream>>>(
+            q, reinterpret_cast<const Fp4KvBlock*>(kc), reinterpret_cast<const Fp4KvBlock*>(vc), 0, H, Hkv, pos, 0,
+            qscale, r, proj, dr, rel4, extent, 1 << 30, splits, scratch, ml, pages);
+    else
+        attn_decode_mma_kernel<uint8_t, true><<<dim3(Hkv, splits), kWaNW * 32, 0, stream>>>(
+            q, kc, vc, 0, H, Hkv, pos, 0, qscale, r, proj, dr, rel4, extent, 1 << 30, splits, scratch, ml, pages);
     check("sparse attention");
     // Even a partial last page leaves more than one tile for every warp.
     attn_decode_mma_combine_kernel<<<H, kFaD, (kFaD + warps) * sizeof(float), stream>>>(
@@ -2792,23 +2806,23 @@ void unpack_kv_fp8_to_f16(const uint8_t* kc, const uint8_t* vc, Fp8KvLayout layo
 }
 
 #ifndef STRATA_USE_HIP
-template <int NT, class KV>
+template <int NT, bool Sparse = false, class KV>
 static void attn_block_launch(const uint16_t* q16, const float* r, int r_ld, const float* sink, const KV* kc,
                               const KV* vc, int kv_cap, int H, int Hkv, const int* pos, int T, int n_split,
                               float qk_scale, float v_inv, const float* proj, int d_rel, int extent, int window,
                               float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
-                              cudaStream_t s) {
+                              cudaStream_t s, const int* sparse_pages = nullptr) {
     float* o_part = scratch;
     float2* ml_part = (float2*) (o_part + (size_t) n_split * kWaNW * T * H * kFaD);
     const bool rel4 = d_rel % 4 == 0 && r_ld % 4 == 0 && (((uintptr_t) r | (uintptr_t) proj) & 15) == 0;
-    attn_block_mma_kernel<KV, NT><<<dim3((unsigned) Hkv, (unsigned) n_split), kWaNW * 32, 0, s>>>(
+    attn_block_mma_kernel<KV, NT, Sparse><<<dim3((unsigned) Hkv, (unsigned) n_split), kWaNW * 32, 0, s>>>(
         q16, kc, vc, kv_cap, H, Hkv, pos, T, qk_scale, r, r_ld, proj, d_rel, rel4, extent, window, n_split, o_part,
-        ml_part);
-    check("attn_block_mma");
+        ml_part, sparse_pages);
+    check(Sparse ? "attn_block_mma_sparse" : "attn_block_mma");
     attn_block_combine_kernel<<<dim3((unsigned) H, (unsigned) T), kFaD,
                                 (size_t) (kFaD + n_split * kWaNW) * sizeof(float), s>>>(
-        o_part, ml_part, n_split, H, T, sink, v_inv, pos, window, gate, gate_ld, out, out16);
-    check("attn_block_mma (combine)");
+        o_part, ml_part, n_split, H, T, sink, v_inv, pos, window, gate, gate_ld, out, out16, Sparse);
+    check(Sparse ? "attn_block_mma_sparse (combine)" : "attn_block_mma (combine)");
 }
 #endif
 template <class KV>
@@ -2907,6 +2921,35 @@ static void attn_block_impl(const uint16_t* q16, const float* r, int r_ld, const
         std::fprintf(stderr, "ik2::k::attn_block: %d heads on %d, %d tokens, %d splits, a cache of %d\n", H, Hkv, T,
                      n_split, kv_cap);
         std::abort();
+    }
+    if constexpr (sizeof(KV) == 1) {
+        if (sparse_pages) {
+            constexpr int splits = 64;
+            if (layout.fp4)
+                select_sparse_pages<true><<<dim3(kSparsePages, Hkv), 32, 0, s>>>(
+                    q16, kc, R, Hkv, pos, sparse_pages, T, H * 128, layout.paged, layout.slab_shift, layout.k_slabs);
+            else
+                select_sparse_pages<false><<<dim3(kSparsePages, Hkv), 32, 0, s>>>(
+                    q16, kc, R, Hkv, pos, sparse_pages, T, H * 128, false, layout.slab_shift, layout.k_slabs);
+            check("select_sparse_pages");
+            auto launch_sparse = [&](auto keys, auto values) {
+                if (NC <= 8)
+                    attn_block_launch<1, true>(q16, r, r_ld, sink, keys, values, 0, H, Hkv, pos, T, splits, qk_scale, v_inv,
+                                               proj, d_rel, extent, 1 << 30, scratch, out, gate, gate_ld, out16, s,
+                                               sparse_pages);
+                else if (NC <= 16)
+                    attn_block_launch<2, true>(q16, r, r_ld, sink, keys, values, 0, H, Hkv, pos, T, splits, qk_scale, v_inv,
+                                               proj, d_rel, extent, 1 << 30, scratch, out, gate, gate_ld, out16, s,
+                                               sparse_pages);
+                else
+                    attn_block_launch<3, true>(q16, r, r_ld, sink, keys, values, 0, H, Hkv, pos, T, splits, qk_scale, v_inv,
+                                               proj, d_rel, extent, 1 << 30, scratch, out, gate, gate_ld, out16, s,
+                                               sparse_pages);
+            };
+            if (layout.fp4) launch_sparse(reinterpret_cast<const Fp4KvBlock*>(kc), reinterpret_cast<const Fp4KvBlock*>(vc));
+            else launch_sparse(kc, vc);
+            return;
+        }
     }
     auto launch = [&](auto keys, auto values) {
         if (NC <= 8)

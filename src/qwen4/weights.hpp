@@ -23,9 +23,14 @@ enum Quant : uint32_t {
     QUANT_Q4_K    = 12,
     QUANT_Q5_K    = 13,
     QUANT_Q6_K    = 14,
+    QUANT_IQ2_XXS = 16,
+    QUANT_IQ2_XS  = 17,
     QUANT_IQ3_XXS = 18,
     QUANT_IQ4_NL  = 20,
+    QUANT_IQ3_S   = 21,
+    QUANT_IQ2_S   = 22,
     QUANT_IQ4_XS  = 23,
+    QUANT_IQ1_M   = 29,
     QUANT_BF16    = 30,
 };
 

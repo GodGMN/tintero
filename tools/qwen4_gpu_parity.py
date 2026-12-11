@@ -43,10 +43,20 @@ GGML_Q3_K = 11
 GGML_Q4_K = 12
 GGML_Q5_K = 13
 GGML_Q6_K = 14
+GGML_IQ2_XXS = 16
+GGML_IQ2_XS = 17
 GGML_IQ3_XXS = 18
 GGML_IQ4_NL = 20
+GGML_IQ3_S = 21
+GGML_IQ2_S = 22
 GGML_IQ4_XS = 23
+GGML_IQ1_M = 29
 GGML_BF16 = 30
+
+# Low-bit IQ formats that GSQ-RCO GGUFs mix into the experts: block bytes and the FP16 d range that gives weights
+# of the size of the other formats here (their grids and scales differ).
+LOWBIT_IQ = {GGML_IQ2_XXS: (66, 0.0004, 0.0015), GGML_IQ2_XS: (74, 0.0004, 0.0015),
+             GGML_IQ2_S: (82, 0.0004, 0.0015), GGML_IQ3_S: (110, 0.00005, 0.0002)}
 
 ALIGN = 32
 
@@ -206,6 +216,25 @@ def make_quant_bytes(rng: np.random.Generator, shape_ne: tuple, qtype: int, scal
             buf[off + 96:off + 108] = sc[i].tobytes()
             buf[off + 108:off + 110] = d[i].tobytes()
         return bytes(buf)
+    if qtype in LOWBIT_IQ:
+        assert width % 256 == 0
+        nb = rows * (width // 256)
+        bb, lo, hi = LOWBIT_IQ[qtype]
+        blocks = rng.integers(0, 256, size=(nb, bb), dtype=np.uint8)
+        d = (rng.uniform(lo, hi, size=nb) * (scale / 0.05)).astype(np.float16)
+        blocks[:, 0:2] = d.view(np.uint8).reshape(nb, 2)
+        return blocks.tobytes()
+    if qtype == GGML_IQ1_M:
+        # No d field: its FP16 bits are the top nibbles of the four u16 scale words at bytes 48..55.
+        assert width % 256 == 0
+        nb = rows * (width // 256)
+        blocks = rng.integers(0, 256, size=(nb, 56), dtype=np.uint8)
+        d = (rng.uniform(0.002, 0.006, size=nb) * (scale / 0.05)).astype(np.float16).view(np.uint16)
+        sc = blocks[:, 48:56].copy().view(np.uint16) & np.uint16(0x0FFF)
+        for k in range(4):
+            sc[:, k] |= ((d >> np.uint16(4 * k)) & np.uint16(15)) << np.uint16(12)
+        blocks[:, 48:56] = sc.view(np.uint8)
+        return blocks.tobytes()
     if qtype == GGML_IQ3_XXS:
         assert width % 256 == 0
         nb = rows * (width // 256)
@@ -282,7 +311,8 @@ def write_gguf(path: Path, kvs: list, tensors: list):
             pos += len(data)
 
 
-def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True):
+def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
+                     low_bit: bool = False):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -439,8 +469,20 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
 
         # MoE: layer 1 uses separate gate_exps + up_exps, others use fused gate_up_exps.
         # When extra_quants=True, mix Q2_K, Q3_K, IQ3_XXS and IQ4_XS across shared/routed experts.
+        # When low_bit=True, the IQ2_XXS / IQ2_XS / IQ2_S / IQ3_S / IQ1_M formats of GSQ-RCO files, IQ1_M on layer 1's
+        # separate gate and up experts as in ISTA's Qwen4 IQ3_XXS.
         add(p + "ffn_gate_inp.weight", (width, n_experts), GGML_F32, 0.2)
-        if i == 1:
+        if low_bit and i == 1:
+            add(p + "ffn_gate_exps.weight", (width, ff_dim, n_experts), GGML_IQ1_M, 0.04)
+            add(p + "ffn_up_exps.weight", (width, ff_dim, n_experts), GGML_IQ1_M, 0.04)
+            add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_IQ3_S, 0.04)
+        elif low_bit and i == 0:
+            add(p + "ffn_gate_up_exps.weight", (width, 2 * ff_dim, n_experts), GGML_IQ2_S, 0.04)
+            add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_IQ2_XXS, 0.04)
+        elif low_bit and i == 2:
+            add(p + "ffn_gate_up_exps.weight", (width, 2 * ff_dim, n_experts), GGML_IQ2_XS, 0.04)
+            add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_IQ3_S, 0.04)
+        elif i == 1:
             add(p + "ffn_gate_exps.weight", (width, ff_dim, n_experts), GGML_Q5_K, 0.04)
             add(p + "ffn_up_exps.weight", (width, ff_dim, n_experts), GGML_Q5_K, 0.04)
             add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_Q6_K, 0.04)
@@ -453,10 +495,13 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
         else:
             add(p + "ffn_gate_up_exps.weight", (width, 2 * ff_dim, n_experts), GGML_Q4_K, 0.04)
             add(p + "ffn_down_exps.weight", (ff_dim, width, n_experts), GGML_Q6_K, 0.04)
-        add(p + "ffn_gate_shexp.weight", (width, sh_ff_dim), GGML_Q2_K if (extra_quants and i == 0) else GGML_Q4_K, 0.04)
-        add(p + "ffn_up_shexp.weight", (width, sh_ff_dim), GGML_Q3_K if (extra_quants and i == 0) else GGML_Q5_K, 0.04)
+        add(p + "ffn_gate_shexp.weight", (width, sh_ff_dim),
+            GGML_IQ1_M if (low_bit and i == 0) else GGML_Q2_K if (extra_quants and i == 0) else GGML_Q4_K, 0.04)
+        add(p + "ffn_up_shexp.weight", (width, sh_ff_dim),
+            GGML_IQ2_XS if (low_bit and i == 0) else GGML_Q3_K if (extra_quants and i == 0) else GGML_Q5_K, 0.04)
         add(p + "ffn_gate_inp_shexp.weight", (width, 1), GGML_F32, 0.1)
-        add(p + "ffn_down_shexp.weight", (sh_ff_dim, width), GGML_IQ4_XS if (extra_quants and i == 2) else GGML_Q6_K, 0.04)
+        add(p + "ffn_down_shexp.weight", (sh_ff_dim, width),
+            GGML_IQ2_S if (low_bit and i == 2) else GGML_IQ4_XS if (extra_quants and i == 2) else GGML_Q6_K, 0.04)
 
     if not with_ple:
         kvs = [entry for entry in kvs if not entry[0].startswith("qwen4exp.ple.")]
@@ -1139,6 +1184,73 @@ def test_kv_q4(engine: Path, model: Path, tmp: Path, ref_map: dict):
             ok = False
     return ok
 
+def test_batch_spec(engine: Path, model: Path, draft: Path, tmp: Path, label: str, settings: dict,
+                    prompts: list[list[int]], gen: int = 20):
+    """Concurrent batched speculative decoding (MTP or DFlash2) matches serial token-for-token."""
+    from concurrent.futures import ThreadPoolExecutor
+    import re
+    import threading
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from serve.server import StrataEngine
+
+    def run_set(batch_width: int, sampling: dict):
+        log = tmp / f"batch-spec-{label.replace(' ', '_')}-b{batch_width}.log"
+        log.unlink(missing_ok=True)
+        env = {**os.environ, "TINTERO_QWEN4_BATCH": str(batch_width), "TINTERO_QWEN4_BATCH_TRACE": "1",
+               "TINTERO_QWEN4_PREFIX": "1", **settings}
+        args = ["--model", str(model), "--max-context", "320", "--draft", str(draft)]
+        eng = StrataEngine(str(engine), args, log=str(log), env=env)
+        try:
+            info = dict(eng.info)
+            if batch_width > 1:
+                if eng.multi < batch_width or info.get("active_slots", 1) < batch_width:
+                    raise RuntimeError(f"expected active_slots>={batch_width}, got multi={eng.multi} info={info}")
+                if not (info.get("mtp") or info.get("dflash")):
+                    raise RuntimeError(f"expected mtp or dflash enabled in batch mode, got {info}")
+
+            def one(ids, gate=None):
+                toks = []
+                for tok in eng.generate(ids, gen, sampling, threading.Event()):
+                    if tok is not None:
+                        toks.append(int(tok))
+                        if gate is not None:
+                            gate.set()
+                return toks, dict(eng.last)
+
+            if batch_width == 1:
+                res = [one(p) for p in prompts]
+            else:
+                first_tok = threading.Event()
+                with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+                    f0 = pool.submit(one, prompts[0], first_tok)
+                    first_tok.wait(timeout=30)
+                    rest = [pool.submit(one, p) for p in prompts[1:]]
+                    res = [f0.result(), *(f.result() for f in rest)]
+            return res, info, log.read_text(encoding="utf-8", errors="replace")
+        finally:
+            eng.close()
+
+    greedy = {"temperature": 0, "seed": 7}
+    serial, _, _ = run_set(1, greedy)
+    batched, info, log_text = run_set(len(prompts), greedy)
+    widths = [int(x) for x in re.findall(r"gpu_batch_width=(\d+)", log_text)]
+    ok = True
+    for i, ((s_toks, _), (b_toks, b_last)) in enumerate(zip(serial, batched)):
+        if s_toks != b_toks:
+            print(f"[FAIL] batched {label} slot {i}: serial={s_toks} batched={b_toks}")
+            ok = False
+        if b_last.get("drafts_offered", 0) <= 0:
+            print(f"[FAIL] batched {label} slot {i}: no drafts offered ({b_last})")
+            ok = False
+    if max(widths, default=0) < 2:
+        print(f"[FAIL] batched {label}: never reached gpu_batch_width >= 2 (widths={widths})")
+        ok = False
+    if ok:
+        print(f"[PASS] batched {label} (B={len(prompts)}, peak_width={max(widths)}, "
+              f"mtp={info.get('mtp')}, dflash={info.get('dflash')})")
+    return ok
+
+
 CASES = [
     # name, split GGUF, prompt, generated tokens
     ("short dense", False, [1, 5, 17, 42, 99, 3], 12),
@@ -1198,17 +1310,34 @@ def main():
         if not test_kv_q4(engine, single, tmp, expected):
             all_ok = False
 
-        # Dedicated check for Q2_K, Q3_K, IQ3_XXS and IQ4_XS dense + MoE kernels against CPU reference.
+        # Dedicated checks for Q2_K, Q3_K, IQ3_XXS and IQ4_XS, then the low-bit IQ formats of GSQ-RCO files, dense + MoE
+        # kernels against the CPU reference.
         extra_dir = tmp / "extra_quants"
         extra_dir.mkdir()
         extra_model, _, _ = build_mini_qwen4(extra_dir, extra_quants=True)
-        for qname, qprompt, qgen in (("extra quants dense", [1, 5, 17, 42, 99, 3], 12),
-                                     ("extra quants sparse", [(i * 7 + 3) % 120 for i in range(40)], 16)):
-            cpu_ids, cpu_logits, _, _ = run_engine(engine, extra_model, qprompt, qgen, "cpu", extra_dir / "cpu.bin")
-            for qlabel, qset, qtol in (("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
-                                       ("tensor cores", {}, None),
-                                       ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None)):
-                ids, logits, _, err = run_engine(engine, extra_model, qprompt, qgen, "gpu", extra_dir / "gpu.bin", qset)
+        lowbit_dir = tmp / "lowbit_quants"
+        lowbit_dir.mkdir()
+        lowbit_model, _, lowbit_draft = build_mini_qwen4(lowbit_dir, low_bit=True)
+        for qname, qmodel, qprompt, qgen, qdraft in (
+                ("extra quants dense", extra_model, [1, 5, 17, 42, 99, 3], 12, None),
+                ("extra quants sparse", extra_model, [(i * 7 + 3) % 120 for i in range(40)], 16, None),
+                ("low-bit IQ dense", lowbit_model, [1, 5, 17, 42, 99, 3], 12, lowbit_draft),
+                ("low-bit IQ sparse", lowbit_model, [(i * 7 + 3) % 120 for i in range(40)], 16, lowbit_draft),
+                ("low-bit IQ long prompt", lowbit_model, [(i * 11 + 5) % 120 for i in range(132)], 8, None)):
+            cpu_ids, cpu_logits, _, _ = run_engine(engine, qmodel, qprompt, qgen, "cpu", extra_dir / "cpu.bin")
+            qconfigs = [
+                ("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3, None),
+                ("tensor cores", {}, None, None),
+                ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None, None),
+            ]
+            if qdraft is not None:
+                qconfigs.extend([
+                    ("MTP FP32", {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"}, 2e-3, qdraft),
+                    ("MTP expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None, qdraft),
+                    ("MTP3 expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"}, None, qdraft),
+                ])
+            for qlabel, qset, qtol, qhead in qconfigs:
+                ids, logits, _, err = run_engine(engine, qmodel, qprompt, qgen, "gpu", extra_dir / "gpu.bin", qset, qhead)
                 worst = float(np.abs(cpu_logits - logits).max())
                 ok = ids == cpu_ids and (qtol is None or worst < qtol)
                 print(f"[{'PASS' if ok else 'FAIL'}] {qname} ({qlabel}): "
@@ -1224,6 +1353,20 @@ def main():
         if not test_serve_reset(engine, split1, p1, p2, e1, e2):
             all_ok = False
         if not test_dflash2_sampling_distribution(engine, split1, dflash, tmp):
+            all_ok = False
+        batch_prompts = [
+            [(i * 5 + 1) % 120 for i in range(12)],
+            [(i * 7 + 3) % 120 for i in range(40)],
+            [(i * 11 + 5) % 120 for i in range(24)],
+        ]
+        if not test_batch_spec(engine, single, draft, tmp, "MTP FP32",
+                               {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"}, batch_prompts):
+            all_ok = False
+        if not test_batch_spec(engine, single, dflash, tmp, "DFlash2",
+                               {"TINTERO_QWEN4_FP32": "0"}, batch_prompts):
+            all_ok = False
+        if not test_batch_spec(engine, single, draft, tmp, "MTP expert cache",
+                               {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"}, batch_prompts):
             all_ok = False
         # Chunks of 10 and 130 end inside an index pool of four tokens. 130 tokens take the
         # tensor-core path of a real prompt chunk.

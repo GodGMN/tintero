@@ -1539,13 +1539,8 @@ int main(int argc, char** argv) {
         g_sparse_decode = std::string(v) == "1";
     }
     if (g_sparse_decode) {
-#ifdef STRATA_USE_HIP
         if (batch_width != 1 || (getenv("IK2_SUFFIX") && atoi(getenv("IK2_SUFFIX"))))
-            die("IK2_SPARSE_DECODE on HIP requires single-stream decode without suffix speculation");
-#else
-        if (batch_width != 1 || !draft_path.empty() || (getenv("IK2_SUFFIX") && atoi(getenv("IK2_SUFFIX"))))
-            die("IK2_SPARSE_DECODE requires single-stream decode without speculation");
-#endif
+            die("IK2_SPARSE_DECODE requires single-stream decode without suffix speculation");
     }
     if (batch_width < 1 || batch_width > 32) die("IK2_BATCH must be between 1 and 32");
     const bool batch_draft = batch_width > 1 && !draft_path.empty();
@@ -2229,8 +2224,8 @@ int main(int argc, char** argv) {
     if (g_sparse_decode && (!byte_cache(false) || (paged_kv && !packed_cache(false)) || c.D != 128 || g_attn_mma != 3))
         die("IK2_SPARSE_DECODE on HIP requires quantized global KV (fp8/fp4/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
 #else
-    if (g_sparse_decode && (paged_kv || g_kv_precision != KVPrecision::fp8 || c.D != 128 || g_attn_mma != 3))
-        die("IK2_SPARSE_DECODE requires token-major IK2_KV=fp8 and IK2_ATTN_MMA=3 with 128-wide heads");
+    if (g_sparse_decode && (paged_kv || !byte_cache(false) || c.D != 128 || g_attn_mma != 3))
+        die("IK2_SPARSE_DECODE requires token-major quantized global KV (fp8/fp8-global/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
 #endif
     if (packed_cache(false) && c.D != 128)
         die("FP4 KV requires 128-wide heads");
@@ -2652,7 +2647,6 @@ int main(int argc, char** argv) {
     W.sg = work_alloc<float>(S_buf), W.su = work_alloc<float>(S_buf), W.wt = work_alloc<float>(S_buf);
     W.gidx = work_alloc<int>(S_buf), W.inv = work_alloc<int>(S_buf);
     size_t token_entries = S8;
-#ifndef STRATA_USE_HIP
     const char* group_moe = getenv("IK2_BATCH_GROUP_MOE");
     if (batch_draft || (batch_width > 1 && group_moe && std::atoi(group_moe))) {
         W.batch_group_mma = group_moe && std::atoi(group_moe) == 2;
@@ -2660,7 +2654,6 @@ int main(int argc, char** argv) {
         token_entries = std::max(token_entries, entries);
         W.batch_group_row = work_alloc<int>(entries);
     }
-#endif
     W.blob = work_alloc<const uint8_t*>(S8), W.tok = work_alloc<int>(token_entries);
     // (the expert adapter's pre-activation rows are sized below, once rg_slots - the widest prompt the
     // grouped route takes - is known: sizing them here read it before its own assignment)
@@ -3984,7 +3977,7 @@ int main(int argc, char** argv) {
                 const double ts = now();
                 std::vector<float> lo;
                 std::vector<int> ag;
-                forward(M, &anchor, 1, P, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
+                forward(M, &anchor, 1, P, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp, true);
                 ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, P);
                 ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
                 CU(cudaStreamSynchronize(g_s));

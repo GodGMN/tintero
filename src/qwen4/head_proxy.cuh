@@ -569,7 +569,8 @@ __global__ void proxy_argmax_candidates_kernel(const int* __restrict__ cand_ids,
                                                const float* __restrict__ cand_scores,
                                                const uint32_t* __restrict__ aux,
                                                int k_cap,
-                                               int* __restrict__ out_id) {
+                                               int* __restrict__ out_id,
+                                               float* __restrict__ out_prob = nullptr) {
     const int n_cand = min(static_cast<int>(aux[kAuxOutCount]), k_cap);
     float best_v = -INFINITY;
     int best_id = 0x7fffffff;
@@ -597,7 +598,27 @@ __global__ void proxy_argmax_candidates_kernel(const int* __restrict__ cand_ids,
         }
         __syncthreads();
     }
-    if (threadIdx.x == 0) {
+    if (out_prob) {
+        const float max_v = sv[0];
+        float sum_exp = 0.0f;
+        if (isfinite(max_v)) {
+            for (int i = threadIdx.x; i < n_cand; i += blockDim.x) {
+                const float v = cand_scores[i];
+                if (isfinite(v)) sum_exp += __expf(v - max_v);
+            }
+        }
+        __syncthreads();
+        sv[threadIdx.x] = sum_exp;
+        __syncthreads();
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride) sv[threadIdx.x] += sv[threadIdx.x + stride];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            *out_id = (si[0] == 0x7fffffff) ? 0 : si[0];
+            *out_prob = (sv[0] > 0.0f && isfinite(sv[0])) ? (1.0f / sv[0]) : 0.0f;
+        }
+    } else if (threadIdx.x == 0) {
         *out_id = (si[0] == 0x7fffffff) ? 0 : si[0];
     }
 }
@@ -820,9 +841,9 @@ struct HeadProxy {
         head_proxy_detail::proxy_collect_kernel<<<hgrid, 256, 0, stream>>>(d_proxy_scores, d_aux, d_cand_ids, vocab, k_cand);
     }
 
-    void argmax_candidates(int* d_out_id, cudaStream_t stream) const {
+    void argmax_candidates(int* d_out_id, cudaStream_t stream, float* d_out_prob = nullptr) const {
         head_proxy_detail::proxy_argmax_candidates_kernel<<<1, 256, 0, stream>>>(
-            d_cand_ids, d_cand_scores, d_aux, k_cand, d_out_id);
+            d_cand_ids, d_cand_scores, d_aux, k_cand, d_out_id, d_out_prob);
     }
 
     void top20_candidates(uint64_t* keys, uint64_t* next, RankedLogit* out, cudaStream_t stream) const {
