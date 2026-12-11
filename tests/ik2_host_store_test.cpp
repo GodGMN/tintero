@@ -374,6 +374,113 @@ int main() {
         }
     }
 
+    // 7. Test prefill cooperative RAM reclaim: fetch_batch with allow_evict=false + vram_score
+    //    must reclaim VRAM-duplicated RAM slots (growing VRAM U RAM) without evicting RAM-only slots.
+    {
+        ik2::tier::HostExpertStore store;
+        const size_t sb0 = (eb_small[0] + eb_small[1] + eb_small[2] + 255) / 256 * 256;
+        const size_t sb1 = (eb_large[0] + eb_large[1] + eb_large[2] + 255) / 256 * 256;
+        const size_t budget = 4 * sb0 + 4 * sb1;
+        store.init({tmp.string()}, n_layers, E, locs, budget, 2, true,
+                   [](size_t n) { return static_cast<uint8_t*>(ik2::tier::aligned_alloc_bytes(64, n)); },
+                   [](uint8_t* p) { ik2::tier::aligned_free_bytes(p); }, nullptr, 8, /*always_stage=*/true);
+
+        // Fill layer 0 RAM slots with {0, 1, 2, 3}.
+        ik2::tier::HostExpertStore::BatchItem init_b[] = {{0, 0}, {0, 1}, {0, 2}, {0, 3}};
+        store.fetch_batch(init_b, 4, 1, [](int, const uint8_t*, size_t) {});
+
+        // Only expert 1 is duplicated in VRAM (prefill score 0); {0, 2, 3} are RAM-only.
+        auto vram_one = [](int l, int e) -> int { return (l == 0 && e == 1) ? 0 : -1; };
+        ik2::tier::HostExpertStore::BatchItem prefill_miss[] = {{0, 6}, {0, 7}};
+        int ok = 0;
+        const bool used_stage = store.fetch_batch(
+            prefill_miss, 2, 2,
+            [&](int i, const uint8_t* ptr, size_t bytes) {
+                if (verify_expert(prefill_miss[i].l, prefill_miss[i].e, ptr, bytes)) ++ok;
+            },
+            /*allow_evict=*/false, 0, 0, vram_one);
+        // Expert 6 should reclaim VRAM-dup slot 1; expert 7 should spill to stage_buf without evicting {0, 2, 3}.
+        if (ok != 2 || !used_stage || !store.has_in_ram(0, 6) || store.has_in_ram(0, 1) || store.has_in_ram(0, 7) ||
+            !store.has_in_ram(0, 0) || !store.has_in_ram(0, 2) || !store.has_in_ram(0, 3)) {
+            std::fprintf(stderr,
+                         "prefill cooperative reclaim failed: ok=%d stage=%d has6=%d has1=%d has7=%d has023=%d%d%d\n",
+                         ok, (int)used_stage, (int)store.has_in_ram(0, 6), (int)store.has_in_ram(0, 1),
+                         (int)store.has_in_ram(0, 7), (int)store.has_in_ram(0, 0), (int)store.has_in_ram(0, 2),
+                         (int)store.has_in_ram(0, 3));
+            fs::remove(tmp);
+            return 23;
+        }
+    }
+
+    // 8. Test adaptive host RAM budget calculation across Linux, cgroup, and Windows scenarios.
+    {
+        constexpr size_t MiB = size_t(1) << 20;
+        constexpr size_t GiB = size_t(1) << 30;
+        constexpr size_t kNoCg = std::numeric_limits<size_t>::max();
+        const size_t stage_b = 80 * MiB;
+
+        // 8a. 32 GiB Linux desktop with apps open: 13.5 GiB avail, 11.8 GiB model -> fits 100% without stretching.
+        {
+            ik2::tier::HostRamInfo ram{32 * GiB, 13500 * MiB};
+            auto b = ik2::tier::compute_adaptive_host_ram_budget(ram, 0, kNoCg, 400 * MiB, 11800 * MiB, stage_b, false);
+            if (b.budget != 11800 * MiB || b.stretched_to_fit) {
+                std::fprintf(stderr, "adaptive budget 8a failed: budget=%zu stretched=%d\n", b.budget, (int)b.stretched_to_fit);
+                fs::remove(tmp);
+                return 24;
+            }
+        }
+        // 8b. 32 GiB Linux desktop tighter: 12.9 GiB avail, 11.8 GiB model -> stretches into [1.0, 1.29] GiB band, keeps 1.1 GiB free.
+        {
+            ik2::tier::HostRamInfo ram{32 * GiB, 12900 * MiB};
+            auto b = ik2::tier::compute_adaptive_host_ram_budget(ram, 0, kNoCg, 400 * MiB, 11800 * MiB, stage_b, false);
+            if (b.budget != 11800 * MiB || !b.stretched_to_fit) {
+                std::fprintf(stderr, "adaptive budget 8b failed: budget=%zu stretched=%d\n", b.budget, (int)b.stretched_to_fit);
+                fs::remove(tmp);
+                return 25;
+            }
+        }
+        // 8c. 32 GiB Linux desktop too tight: 12.5 GiB avail, 11.8 GiB model -> refuses to breach 1.0 GiB floor, deducts stage_b.
+        {
+            ik2::tier::HostRamInfo ram{32 * GiB, 12500 * MiB};
+            auto b = ik2::tier::compute_adaptive_host_ram_budget(ram, 0, kNoCg, 400 * MiB, 11800 * MiB, stage_b, false);
+            if (b.budget >= 11800 * MiB || b.stretched_to_fit || (ram.avail - b.budget) < 1024 * MiB) {
+                std::fprintf(stderr, "adaptive budget 8c failed: budget=%zu headroom=%zu\n", b.budget, ram.avail - b.budget);
+                fs::remove(tmp);
+                return 26;
+            }
+        }
+        // 8d. 16 GiB Linux cgroup without vision (0.5 GiB used -> 15.5 GiB avail), 14.2 GiB model -> fits with 1.3 GiB room.
+        {
+            ik2::tier::HostRamInfo ram{64 * GiB, 40 * GiB};
+            auto b = ik2::tier::compute_adaptive_host_ram_budget(ram, 16 * GiB, 15500 * MiB, 500 * MiB, 14200 * MiB, stage_b, false);
+            if (b.budget != 14200 * MiB || !b.stretched_to_fit) {
+                std::fprintf(stderr, "adaptive budget 8d failed: budget=%zu stretched=%d\n", b.budget, (int)b.stretched_to_fit);
+                fs::remove(tmp);
+                return 27;
+            }
+        }
+        // 8e. 16 GiB Linux cgroup with heavy sibling (4.5 GiB used -> 11.5 GiB avail) -> caps below 11.5 GiB, never OOMs.
+        {
+            ik2::tier::HostRamInfo ram{64 * GiB, 40 * GiB};
+            auto b = ik2::tier::compute_adaptive_host_ram_budget(ram, 16 * GiB, 11500 * MiB, 500 * MiB, 14000 * MiB, stage_b, false);
+            if (b.budget > 10500 * MiB || (11500 * MiB - b.budget) < 768 * MiB) {
+                std::fprintf(stderr, "adaptive budget 8e failed: budget=%zu\n", b.budget);
+                fs::remove(tmp);
+                return 28;
+            }
+        }
+        // 8f. Windows desktop safety floor: 13.0 GiB avail, 11.8 GiB model -> keeps >= 1.5 GiB free (does not stretch).
+        {
+            ik2::tier::HostRamInfo ram{32 * GiB, 13000 * MiB};
+            auto b = ik2::tier::compute_adaptive_host_ram_budget(ram, 0, kNoCg, 0, 11800 * MiB, stage_b, true);
+            if (b.budget >= 11800 * MiB || (ram.avail - b.budget) < 1536 * MiB) {
+                std::fprintf(stderr, "adaptive budget 8f failed: budget=%zu headroom=%zu\n", b.budget, ram.avail - b.budget);
+                fs::remove(tmp);
+                return 29;
+            }
+        }
+    }
+
     fs::remove(tmp);
     std::puts("direct I/O and 3-tier host expert store passed");
     return 0;
