@@ -20,6 +20,8 @@
 // cuBLAS' pedantic mode keeps F32 GEMMs in F32 (no TF32); hipBLAS' default math already does (XF32 is opt-in), and
 // HIPBLAS_DEFAULT_MATH exists in every hipBLAS the build supports.
 #define CUBLAS_PEDANTIC_MATH HIPBLAS_DEFAULT_MATH
+// RDNA 3 has no TF32 (XF32) path; FP32 GEMMs stay FP32, as on Ampere with TF32 off.
+#define CUBLAS_TF32_TENSOR_OP_MATH HIPBLAS_DEFAULT_MATH
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 // hipBLAS selects the available matrix instructions with its default algorithm.
 #define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT

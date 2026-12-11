@@ -191,8 +191,10 @@ Settings worth knowing (the model-specific ones are in [SETTINGS.md](SETTINGS.md
   400 that lists the accepted ones. Without the field the preset's default applies.
 - `thinking_budget`: a per-request cap on thinking tokens (0 removes the cap).
 - `loop_guard`: boolean override for the repetition guard on this request.
-- `ablate`: boolean checked against the engine's startup ablation state (enabling or disabling
-  ablation requires starting the engine with or without `IK2_ABLATE*` / `IK2_ABLATE_MODE`).
+- `ablate`: per-request boolean toggle when the engine loaded a refusal direction (`IK2_ABLATE*`
+  or `QWEN4_ABLATE_VEC`). When omitted or `null`, the preset's `sampling.ablate` or
+  `ablate.default` value applies (off by default). Passing `true` without a loaded direction
+  returns HTTP 400.
 - `max_tokens` / `max_completion_tokens`: unset, 0 or -1 means "whatever the context has left".
 - `tools` and `tool_choice`, and image parts when the preset has vision (`"images": true` in
   `/health`).

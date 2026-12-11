@@ -1,0 +1,28 @@
+{
+  "backend": "cuda",
+  "exe": "build/tintero",
+  "args": [
+    "--model",
+    "models/Qwen4-35B-A3B-Q4_K_M.gguf",
+    "--draft",
+    "models/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+    "--max-context",
+    "131072"
+  ],
+  "env": {
+    "TINTERO_QWEN4_HEAD_PROXY": "1",
+    "TINTERO_QWEN4_DRAFT_N_SAMPLED": "4"
+  },
+  "tokenizer_from_model": true,
+  "model_name": "qwen4",
+  "reasoning_effort": "high",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "thinking_budget": 0
+}

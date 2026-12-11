@@ -1572,6 +1572,9 @@ class StrataEngine:
         keys = self.sampling_keys(sampling or {}, ik2=is_ik2(self))
         if isinstance(adapter, Adapter):
             keys += f" lora_generation={adapter.generation}"
+        ablate = (sampling or {}).get("ablate")
+        if isinstance(ablate, bool) and has_request_ablation(self):
+            keys += f" ablate={int(ablate)}"
         keys += f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
@@ -6217,7 +6220,7 @@ def main(argv=None) -> int:
         except (TypeError, ValueError, OSError, RuntimeError):
             ap.error("lora_directory must name an existing directory")
         if a.engine != "tintero" or not model_management_setting(cfg):
-            ap.error("lora_directory requires the native Qwen4 engine and model_management")
+            ap.error("lora_directory requires the native engine and model_management")
         cache_mib = cfg.get("lora_cache_mib", 256)
         if type(cache_mib) is not int or not 0 <= cache_mib <= 16384:
             ap.error("lora_cache_mib must be an integer from 0 to 16384")
@@ -6269,6 +6272,8 @@ def main(argv=None) -> int:
         if lora_directory:
             env["TINTERO_QWEN4_LIVE_LORA"] = "1"
             env["TINTERO_QWEN4_LORA_CACHE_MIB"] = str(cache_mib)
+            env["IK2_LIVE_LORA"] = "1"
+            env["IK2_LORA_CACHE_MIB"] = str(cache_mib)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
             sampling_defaults = {"temperature": 1.0, "top_p": 1.0, **sampling_defaults}
@@ -6325,7 +6330,7 @@ def main(argv=None) -> int:
             engine.close()
             if vision:
                 vision.close()
-            ap.error("lora_directory requires a native Qwen4 engine with live LoRA support")
+            ap.error("lora_directory requires a native engine with live LoRA support")
         engine.load_s = round(time.time() - t0, 1)
         warn_tight_ram(engine.info.get("arena_mib"))
     else:

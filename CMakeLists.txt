@@ -65,6 +65,20 @@ set(ik2_engine_sources
   src/ik2/ik2_decode.cu
 )
 
+set(qwen4_gpu_sources
+  src/qwen4/weights.cu
+  src/qwen4/gpu_engine.cu
+)
+set(qwen4_sources
+  ${qwen4_gpu_sources}
+  src/qwen4/attention.cpp
+  src/qwen4/recurrent.cpp
+  src/qwen4/ple.cpp
+  src/qwen4/moe.cpp
+  src/qwen4/model.cpp
+  src/qwen4/protocol.cpp
+)
+
 if(TINTERO_ENABLE_HIP)
   set(CMAKE_HIP_ARCHITECTURES "gfx1100;gfx1151" CACHE STRING "HIP targets")
   foreach(arch IN LISTS CMAKE_HIP_ARCHITECTURES)
@@ -78,7 +92,9 @@ if(TINTERO_ENABLE_HIP)
   find_package(hipblas CONFIG REQUIRED)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   set_source_files_properties(${ik2_kernel_sources} ${ik2_engine_sources}
-    src/ik2/ik2_draft.cu tests/ik2_kernels_test.cu tests/ik2_dflash2_test.cu PROPERTIES LANGUAGE HIP)
+    src/ik2/ik2_draft.cu tests/ik2_kernels_test.cu tests/ik2_dflash2_test.cu ${qwen4_gpu_sources}
+    tests/qwen4_mma_emulation_test.cu tests/qwen4_top20_test.cu tests/qwen4_head_proxy_test.cu
+    tests/qwen4_elastic_vmm_test.cu tests/qwen4_iq_lowbit_test.cu PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     if(DEFINED ENV{CUDAARCHS})
@@ -130,16 +146,12 @@ if(TINTERO_ENABLE_HIP)
   target_compile_definitions(ik2_kernels PUBLIC STRATA_USE_HIP=1)
   target_link_libraries(ik2_kernels PUBLIC hip::host)
   target_link_libraries(ik2_draft PUBLIC roc::hipblas)
+  # The native Qwen4 engine compiles its CUDA sources through the same shim (TINTERO_QWEN4_CUDA names the
+  # engine, not the vendor).
+  target_sources(tintero PRIVATE ${qwen4_sources})
+  target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
 else()
-  target_sources(tintero PRIVATE
-    src/qwen4/weights.cu
-    src/qwen4/gpu_engine.cu
-    src/qwen4/attention.cpp
-    src/qwen4/recurrent.cpp
-    src/qwen4/ple.cpp
-    src/qwen4/moe.cpp
-    src/qwen4/model.cpp
-    src/qwen4/protocol.cpp)
+  target_sources(tintero PRIVATE ${qwen4_sources})
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
   target_link_libraries(tintero PRIVATE CUDA::cuda_driver)
   if(MSVC)
@@ -174,6 +186,9 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_ple_file_rows_test COMMAND qwen4_ple_file_rows_test)
   add_executable(qwen4_lora_test tests/qwen4_lora_test.cpp)
   add_test(NAME qwen4_lora_test COMMAND qwen4_lora_test)
+  add_executable(ik2_lora_test tests/ik2_lora_test.cpp)
+  target_include_directories(ik2_lora_test PRIVATE src/ik2)
+  add_test(NAME ik2_lora_test COMMAND ik2_lora_test)
   add_executable(ik2_sampler_test tests/ik2_sampler_test.cpp)
   target_include_directories(ik2_sampler_test PRIVATE src/ik2)
   add_test(NAME ik2_sampler_test COMMAND ik2_sampler_test)
@@ -237,6 +252,20 @@ if(STRATA_BUILD_TESTS)
         set_tests_properties(ik2_cuda_startup_recovery PROPERTIES TIMEOUT 60)
       endif()
     endif()
+  endif()
+  add_executable(qwen4_mma_emulation_test tests/qwen4_mma_emulation_test.cu)
+  target_include_directories(qwen4_mma_emulation_test PRIVATE src/ik2)
+  target_link_libraries(qwen4_mma_emulation_test PRIVATE ik2_kernels)
+  add_test(NAME qwen4_mma_emulation_test COMMAND qwen4_mma_emulation_test)
+  set_tests_properties(qwen4_mma_emulation_test PROPERTIES SKIP_RETURN_CODE 77)
+  if(STRATA_ENABLE_HIP)
+    # The Qwen4 kernel tests the CUDA block above builds, through the HIP shim.
+    foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test)
+      add_executable(${test} tests/${test}.cu)
+      target_link_libraries(${test} PRIVATE ik2_kernels)
+      add_test(NAME ${test} COMMAND ${test})
+      set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
   endif()
   set_tests_properties(ik2_kernels_test PROPERTIES TIMEOUT 300)
 endif()

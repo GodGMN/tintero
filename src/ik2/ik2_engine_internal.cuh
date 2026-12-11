@@ -138,11 +138,11 @@ struct LoraRef {
     bool half = false;   // a / b are F16 arrays on the device (the adapter's own export)
 };
 
-// One layer's adapter: the five attention projections and the two routed-expert groups it may adapt.
+// One layer's adapter stack: the five attention projections and the two routed-expert groups it may adapt.
 struct LayerLoraRef {
-    LoraRef q, k, v, gate, o;
-    k::ExpertLora gate_up, down;
-    bool experts() const { return gate_up.any() || down.any(); }
+    std::vector<LoraRef> q, k, v, gate, o;
+    std::vector<k::ExpertLora> gate_up, down;
+    bool experts() const { return !gate_up.empty() || !down.empty(); }
 };
 
 struct Layer {
@@ -780,6 +780,8 @@ struct Work {
     uint16_t *kv_k16 = nullptr, *kv_v16 = nullptr;
     int kv_tmp_cap = 0;
     float* attn_lora_tmp = nullptr;
+    int attn_lora_tmp_rank = 0;
+    size_t attn_lora_tmp_tokens = 0;
     // a loaded expert adapter's scratch: the pre-activation gate|up rows of the paths that only ever
     // produced the activation ([lora_gu_rows][2 F]), and one layer's sorted rows' expert ids ([S])
     float* lora_gu = nullptr;
@@ -888,8 +890,10 @@ float* dev_f32(const std::vector<float>& v);
 
 extern std::vector<float*> g_abl_r;
 extern int g_abl_vis;
+extern bool g_abl_active;
 extern bool g_abl_decode;
 extern bool g_abl_in_decode;
+extern bool g_abl_use_srow;
 extern int g_abl_tokens;
 
 constexpr int kAblRows = 256;
@@ -1465,7 +1469,7 @@ void place_tails(bool host);
 // whose pair is absent is skipped, so a layer without an adapter launches nothing.  low: the two-GEMM scratch
 // an adapter whose rank the kernel does not cover still takes.
 struct LoraDelta {
-    const LoraRef* p;
+    const std::vector<LoraRef>* p;
     const float* x;
     float* out;
     int out_ld;
@@ -1503,6 +1507,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                          const SequenceRows* rows = nullptr, int attn_bkt = 2);
 void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std::vector<float>& logits_out,
                 std::vector<int>* argmax_out);
+void destroy_decode_graphs();
 bool block_cands(const int* candidates, int t, std::vector<std::pair<float, int>>& cd);
 void block_rollback(int n);
 ik2::draft::Draws draft_draws(double temperature, int count, std::mt19937_64& rng);

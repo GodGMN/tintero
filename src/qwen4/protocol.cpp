@@ -197,12 +197,15 @@ struct Request {
     std::vector<ImageKey> images;
 };
 
+constexpr int kMaxVerifyTokens = 16;
+constexpr int kMaxMtpDrafts = 7;
+
 struct BatchYield {
     enum class Kind { Prefill, Decode, Verify };
     Kind kind = Kind::Prefill;
     int slot = -1;
     uint64_t lora_generation = 0;
-    int tokens[8] = {};
+    int tokens[kMaxVerifyTokens] = {};
     int count = 0;
     Vec* logits = nullptr;
     CandidateRows* candidates = nullptr;
@@ -574,7 +577,7 @@ struct Session {
                                 static_cast<int>(req.prompt.size()) >= suffix_min_prompt;
         const int suffix_min_confirm = std::max(4, env_int("TINTERO_QWEN4_SUFFIX_MIN_CONFIRM", 6));
         const int suffix_min_direct = env_int("TINTERO_QWEN4_SUFFIX_MIN_DIRECT", 7);
-        const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, 2);
+        const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, kMaxMtpDrafts - 1);
         SuffixDraft suffix;
         int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
         if (use_suffix) {
@@ -674,8 +677,9 @@ struct Session {
                 const int ctx_room = static_cast<int>(static_cast<size_t>(context) - read) - 1;
                 const int lim_room = limit - static_cast<int>(out.size()) - 1;
                 const bool draft_n_override = std::getenv("TINTERO_QWEN4_DRAFT_N") != nullptr;
+                static const int sampled_n = std::clamp(env_int("TINTERO_QWEN4_DRAFT_N_SAMPLED", 5), 1, 7);
                 const int default_n = (!draft_n_override && req.sampling.temp > 0.0)
-                    ? std::min(gpu_model->draft_max_tokens(), 5)
+                    ? std::min(gpu_model->draft_max_tokens(), sampled_n)
                     : gpu_model->draft_max_tokens();
                 const int n_draft = std::min({default_n, ctx_room, lim_room});
                 if (n_draft <= 0) {
@@ -806,9 +810,11 @@ struct Session {
             }
             // The MTP head proposes up to `draft_steps` tokens after `id`. The model reads them
             // together, and every matching prefix stands. When suffix drafting is enabled, exact
-            // n-gram continuations from prompt+output extend the batch up to width 4.
+            // n-gram continuations from prompt+output extend the batch up to width `kMaxVerifyTokens`.
             const size_t read = req.prompt.size() + out.size() - 1;
-            const int max_total_drafts = use_suffix ? std::min(3, std::max(draft_steps, 1 + suffix_max_extra)) : draft_steps;
+            const int max_total_drafts = use_suffix
+                ? std::min(kMaxMtpDrafts, std::max(draft_steps, 1 + suffix_max_extra))
+                : std::min(kMaxMtpDrafts, draft_steps);
             const int max_ctx_drafts = static_cast<int>(std::min<size_t>(
                 static_cast<size_t>(max_total_drafts),
                 (static_cast<size_t>(context) > read + 1) ? (static_cast<size_t>(context) - read - 1) : 0));
@@ -818,10 +824,10 @@ struct Session {
             const auto t_d0 = Clock::now();
             const std::vector<int> proposed = gpu_model->draft_multi(id, std::max(1, want_mtp));
             const auto t_d1 = Clock::now();
-            int batch[4];
+            int batch[kMaxVerifyTokens];
             batch[0] = id;
             int usable_drafts = 0;
-            for (int j = 0; j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < 3; ++j) {
+            for (int j = 0; j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < kMaxMtpDrafts; ++j) {
                 const int d = proposed[j];
                 if (d < 0 || d >= vocab) break;
                 batch[1 + usable_drafts++] = d;
@@ -829,7 +835,7 @@ struct Session {
             int suffix_extra = 0;
             if (use_suffix && usable_drafts == 1 && want_total > 1) {
                 const int room = std::min(suffix_max_extra, want_total - 1);
-                int ext[3];
+                int ext[kMaxMtpDrafts];
                 const int got = suffix.extend_confirmed(batch[1], ext, room, suffix_min_confirm);
                 if (got > 0) {
                     for (int j = 0; j < got; ++j) {
@@ -1087,6 +1093,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 parked.erase(restore);
                 parked_bytes -= saved.parked.size();
                 park(target);
+                gpu.set_ablate(saved.session->prefix_ablate);
                 gpu.unpark_prefix(saved.parked);
                 if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
                     std::fprintf(stderr, "qwen4 prefix: restored_bytes=%zu total_parked_bytes=%zu\n",
@@ -1355,9 +1362,8 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         const int requested = env_int("TINTERO_QWEN4_BATCH", 1, 8);
         const int park_mib = env_int("TINTERO_QWEN4_SLOT_PARK_MIB", 0, 65536);
         const int slots = env_int("TINTERO_QWEN4_CACHE_SLOTS", requested, 32);
-        const char* projection = std::getenv("QWEN4_ABLATE_VEC");
         const bool multi_requested = serve && (requested > 1 || (park_mib && slots > 1));
-        const bool batch_enabled = multi_requested && !(projection && *projection);
+        const bool batch_enabled = multi_requested;
         const bool enable_mtp = !draft_path.empty() || env_flag_default_on("TINTERO_QWEN4_MTP");
         const bool use_cpu_ref = env_flag("TINTERO_QWEN4_CPU_REF");
         std::unique_ptr<GpuModel> gpu_model;
@@ -1389,7 +1395,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
                 serve_batch(session, std::cin, active, cached, cached > active ? effective_park_mib : 0);
             } else {
                 if (multi_requested)
-                    std::fprintf(stderr, "qwen4: active_slots=1; CPU reference and block projection use serial generation\n");
+                    std::fprintf(stderr, "qwen4: active_slots=1; CPU reference uses serial generation\n");
                 ik2_metal::serve(session, std::cin);
             }
         } else {
