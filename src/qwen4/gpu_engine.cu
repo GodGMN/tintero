@@ -20079,7 +20079,7 @@ void GpuModel::set_image_prompt(VisionPrompt prompt) {
     auto positions = m.image_prompt.positions;
     if (!positions.empty()) {
         int next_pos = std::max({positions.back()[0], positions.back()[1], positions.back()[2]}) + 1;
-        constexpr int kSpecPad = kSmallBatch + kMaxMtpSteps + 4;
+        constexpr int kSpecPad = kMaxVerifyTokens + kMaxMtpSteps + 4;
         positions.reserve(positions.size() + kSpecPad);
         for (int i = 0; i < kSpecPad; ++i, ++next_pos)
             positions.push_back({next_pos, next_pos, next_pos});
