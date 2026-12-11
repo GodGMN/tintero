@@ -562,6 +562,12 @@ int decode_bucket(int pos) {
                                  pos < 131072 ? 4 : pos < 262144 ? 5 : 6;
 }
 
+static void report_sparse_active(int pos) {
+    static bool reported = false;
+    if (!reported) std::fprintf(stderr, "sparse global decode active at position %d\n", pos);
+    reported = true;
+}
+
 void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& logits_out,
                 std::vector<int>* argmax_out, bool generation) {
     const Config& c = M.c;
@@ -571,11 +577,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     W.pos_h[0] = pos;
     const int attention_bucket = decode_bucket(pos);
     const bool sparse = generation && g_sparse_decode && pos >= 32768;
-    if (sparse) {
-        static bool reported = false;
-        if (!reported) std::fprintf(stderr, "sparse global decode active at position %d\n", pos);
-        reported = true;
-    }
+    if (sparse) report_sparse_active(pos);
     if (!g_graph) {
         fast_token_launches(M, W, out_mode, attention_bucket, sparse);
     } else {
@@ -664,7 +666,7 @@ void block_init(Model& M) {
     g_blk.recs = dalloc<k::ConvRec>(recs.size());
     CU(cudaMemcpy(g_blk.recs, recs.data(), recs.size() * sizeof(k::ConvRec), cudaMemcpyHostToDevice));
 #ifndef STRATA_USE_HIP
-    if (g_taps && getenv("IK2_BLACKWELL_NVFP4") && !atoi(getenv("IK2_BLACKWELL_NVFP4"))) {
+    if (g_taps && !g_sparse_decode && getenv("IK2_BLACKWELL_NVFP4") && !atoi(getenv("IK2_BLACKWELL_NVFP4"))) {
         g_blk.zero_slots = dalloc<int>(kBlockMax);
         CU(cudaMemset(g_blk.zero_slots, 0, kBlockMax * sizeof(int)));
     }
@@ -936,9 +938,9 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             const int window = Ly.sliding ? c.window : (1 << 30);
             const int ring = Ly.sliding ? Ly.kv_cap : 0;
             const int ns_full = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
+            const bool sparse_blk = attn_bkt == 6 && !Ly.sliding && W.sparse_pages != nullptr;
 #ifdef STRATA_USE_HIP
             int ns = ns_full;
-            const bool sparse_blk = attn_bkt == 6 && !Ly.sliding && W.sparse_pages != nullptr;
             if (Ly.sliding) {
                 static const int sl_env = getenv("IK2_SL_SPLITS") ? atoi(getenv("IK2_SL_SPLITS")) : 0;
                 const int sl_cap = sl_env > 0 ? sl_env : 32;
@@ -949,7 +951,6 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                 ns = std::min(hip_splits[std::min(attn_bkt, 5)], max_splits);
             }
 #else
-            const bool sparse_blk = false;
             const int ns = attn_bkt == 0 ? std::min(ns_full, 2) : (attn_bkt == 1 ? std::min(ns_full, 8) : ns_full);
 #endif
             uint16_t* q16 = W.x16;
@@ -1189,8 +1190,10 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     const int attn_bkt = (g_sparse_decode && pos0 >= 32768) ? 6
                        : (p_end < 256 ? 0 : (p_end < 1024 ? 1 : (p_end < 16384 ? 2 : (p_end < 65536 ? 3 : (p_end < 131072 ? 4 : 5)))));
 #else
-    const int attn_bkt = (pos0 + T) < 256 ? 0 : ((pos0 + T) < 1024 ? 1 : 2);
+    const int attn_bkt = (g_sparse_decode && pos0 >= 32768) ? 6
+                       : ((pos0 + T) < 256 ? 0 : ((pos0 + T) < 1024 ? 1 : 2));
 #endif
+    if (attn_bkt == 6) report_sparse_active(pos0);
     SequenceRows rows;
     if (g_blk.zero_slots) {
         rows.window = T;

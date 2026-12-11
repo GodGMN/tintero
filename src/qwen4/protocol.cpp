@@ -197,17 +197,42 @@ struct Request {
     std::vector<ImageKey> images;
 };
 
+struct BatchYield {
+    enum class Kind { Prefill, Decode, Verify };
+    Kind kind = Kind::Prefill;
+    int slot = -1;
+    uint64_t lora_generation = 0;
+    int tokens[8] = {};
+    int count = 0;
+    Vec* logits = nullptr;
+    CandidateRows* candidates = nullptr;
+
+    static BatchYield prefill(int slot, uint64_t lora_gen) {
+        return {Kind::Prefill, slot, lora_gen, {}, 0, nullptr, nullptr};
+    }
+    static BatchYield decode(int slot, uint64_t lora_gen, int token, Vec* logits, CandidateRows* candidates) {
+        BatchYield y{Kind::Decode, slot, lora_gen, {}, 1, logits, candidates};
+        y.tokens[0] = token;
+        return y;
+    }
+    static BatchYield verify(int slot, uint64_t lora_gen, const int* toks, int count, Vec* logits, CandidateRows* candidates) {
+        BatchYield y{Kind::Verify, slot, lora_gen, {}, count, logits, candidates};
+        std::copy_n(toks, count, y.tokens);
+        return y;
+    }
+};
+
 struct Generation {
     struct promise_type {
-        GpuModel::DecodeRow row{-1, -1, nullptr, nullptr};
+        BatchYield step;
         std::exception_ptr failure;
         Generation get_return_object() {
             return Generation{std::coroutine_handle<promise_type>::from_promise(*this)};
         }
         std::suspend_always initial_suspend() noexcept { return {}; }
         std::suspend_always final_suspend() noexcept { return {}; }
-        std::suspend_always yield_value(GpuModel::DecodeRow next) noexcept {
-            row = next;
+        std::suspend_always yield_value(BatchYield next) noexcept {
+            step = next;
             return {};
         }
         void return_void() noexcept {}
@@ -269,6 +294,7 @@ struct Session {
         bool operator==(const Variant&) const = default;
     };
     bool prefix_ablate = false;
+    uint64_t prefix_lora_generation = 0;
     std::list<std::pair<Variant, Prefix>> saved_prefixes;
     std::optional<Variant> resident_prefix;
     uint64_t cpu_lora_generation = 0;
@@ -338,6 +364,7 @@ struct Session {
                 break;
             }
         }
+        if (gpu_model && gpu_model->has_draft() && prefix.images.empty() != images.empty()) return 0;
         // Pictures are in prompt order, so the first one that differs ends the shared part.
         for (size_t k = 0; k < std::max(prefix.images.size(), images.size()); ++k) {
             const ImageKey* a = k < prefix.images.size() ? &prefix.images[k] : nullptr;
@@ -388,7 +415,7 @@ struct Session {
             throw std::invalid_argument("Qwen4 ablate: no block direction loaded");
         if (!req.image_file.empty()) {
             if (!image_input_enabled())
-                throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA without MTP");
+                throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA");
             std::ifstream in(req.image_file, std::ios::binary);
             if (!in) throw std::invalid_argument("cannot open image embeddings");
             req.vision = read_images(in, req.prompt, req.limit, static_cast<int>(weights.dims("token_embd.weight")[0]));
@@ -401,8 +428,9 @@ struct Session {
         const auto start = Clock::now();
         const size_t total = req.prompt.size();
         const size_t chunk_sz = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
-        const bool archive = live_lora && lora_cache_budget > 0;
-        const bool cache = stream && gpu_model && (live_lora ? archive : env_flag("TINTERO_QWEN4_PREFIX"));
+        const bool archive = rid.empty() && live_lora && lora_cache_budget > 0;
+        const bool cache = stream && gpu_model &&
+            (live_lora ? (lora_cache_budget > 0 || env_flag("TINTERO_QWEN4_PREFIX")) : env_flag("TINTERO_QWEN4_PREFIX"));
         auto& plan = req.vision;
         auto& images = req.images;
         if (gpu_model) gpu_model->set_ablate(req.ablate);
@@ -427,7 +455,9 @@ struct Session {
         using Point = GpuModel::PrefixPoint;
         size_t reused = 0;
         Vec logits;
-        const size_t shared = cache && (archive || prefix_ablate == req.ablate) ? shared_prefix(plan, images, req.prompt) : 0;
+        const size_t shared = cache &&
+            (archive || (prefix_ablate == req.ablate && prefix_lora_generation == req.lora_generation))
+            ? shared_prefix(plan, images, req.prompt) : 0;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
@@ -456,6 +486,7 @@ struct Session {
                 reset_model();
             }
         }
+        const bool has_images = !images.empty();
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
         if (req.seed >= 0) {
             rng.seed(static_cast<uint64_t>(req.seed));
@@ -469,6 +500,7 @@ struct Session {
             const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
             size_t read = reused;
             for (size_t off = reused; off < total && !stop; off += step_w) {
+                if (live_lora) select_lora(req.lora_generation);
                 if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
                 const size_t n = std::min(step_w, total - off);
                 const bool is_last = (off + n == total);
@@ -481,13 +513,14 @@ struct Session {
                     const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
                     write_line("PP", rid, "%zu %zu %.3f %.1f %zu", read, total, ms, 1000. * (read - reused) / ms, reused);
                 }
-                if (!rid.empty() && !is_last && !stop) co_yield GpuModel::DecodeRow{slot, -1, nullptr, nullptr};
+                if (!rid.empty() && !is_last && !stop) co_yield BatchYield::prefill(slot, req.lora_generation);
             }
             if (stream && reused == total) write_line("PP", rid, "%zu %zu 0 0 %zu", total, total, reused);
             if (cache && reused < total && read == total && !stop) {
                 const size_t bytes = gpu_model->save_prefix(Point::PromptEnd);
                 prefix.tokens = req.prompt;
                 prefix_ablate = req.ablate;
+                prefix_lora_generation = req.lora_generation;
                 prefix.positions = std::move(positions);
                 prefix.images = std::move(images);
                 prefix.boundary = boundary;
@@ -533,7 +566,7 @@ struct Session {
         }
         std::vector<int> out;
         const char* reason = "length";
-        const bool drafting = gpu_model && gpu_model->has_draft();
+        const bool drafting = gpu_model && gpu_model->has_draft() && !has_images;
         const bool dflash_drafting = gpu_model && gpu_model->has_dflash();
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
         const int suffix_min_prompt = std::max(0, env_int("TINTERO_QWEN4_SUFFIX_MIN_PROMPT", 256));
@@ -624,12 +657,13 @@ struct Session {
                 id = pick(logits.data());
             }
         }
+        Vec verify_rows;
         while (id >= 0 && !stop) {
             if (spec_metrics_on) pending_metrics.emit();
             if (!emit(id) || static_cast<int>(out.size()) >= limit) break;
             if (!drafting) {
                 if (rid.empty()) logits = step_model(id, true, compact);
-                else co_yield GpuModel::DecodeRow{slot, id, &logits, compact};
+                else co_yield BatchYield::decode(slot, req.lora_generation, id, &logits, compact);
                 if (stop) break;
                 id = pick_row(logits, 0);
                 continue;
@@ -646,12 +680,16 @@ struct Session {
                 if (n_draft <= 0) {
                     const int one[1] = {id};
                     const auto t_v0 = spec_metrics_on ? Clock::now() : Clock::time_point{};
-                    const Vec rows = gpu_model->verify(one, 1, compact);
+                    if (rid.empty()) verify_rows = gpu_model->verify(one, 1, compact);
+                    else {
+                        co_yield BatchYield::verify(slot, req.lora_generation, one, 1, &verify_rows, compact);
+                        if (stop) break;
+                    }
                     if (spec_metrics_on)
                         record_window({0, 0, false, 0.0,
                                        std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count()}, false);
                     gpu_model->keep(1);
-                    id = pick_row(rows, 0);
+                    id = pick_row(verify_rows, 0);
                     continue;
                 }
                 const bool sample_draft = (req.sampling.temp > 0.0) && !env_flag("TINTERO_QWEN4_DFLASH_GREEDY");
@@ -668,7 +706,11 @@ struct Session {
                 int seq[9];
                 seq[0] = id;
                 for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
-                const Vec rows = gpu_model->verify(seq, got + 1, compact);
+                if (rid.empty()) verify_rows = gpu_model->verify(seq, got + 1, compact);
+                else {
+                    co_yield BatchYield::verify(slot, req.lora_generation, seq, got + 1, &verify_rows, compact);
+                    if (stop) break;
+                }
                 const auto t_v1 = Clock::now();
 
                 int kept = 1;
@@ -677,7 +719,7 @@ struct Session {
                 int acc_this = 0;
                 if (req.sampling.temp <= 0.0) {
                     for (int j = 0; j < got; ++j) {
-                        const int target_tok = pick_row(rows, j);
+                        const int target_tok = pick_row(verify_rows, j);
                         ++drafted;
                         if (target_tok != seq[j + 1]) {
                             next_id = target_tok;
@@ -691,10 +733,10 @@ struct Session {
                             break;
                         }
                     }
-                    if (!finished && next_id < 0) next_id = pick_row(rows, got);
+                    if (!finished && next_id < 0) next_id = pick_row(verify_rows, got);
                 } else {
                     for (int j = 0; j < got; ++j) {
-                        auto p = dist_row(rows, j);
+                        auto p = dist_row(verify_rows, j);
                         ++drafted;
                         const int d_tok = seq[j + 1];
                         double pd = 0.0;
@@ -741,7 +783,7 @@ struct Session {
                         }
                     }
                     if (!finished && next_id < 0) {
-                        auto p_bonus = dist_row(rows, got);
+                        auto p_bonus = dist_row(verify_rows, got);
                         next_id = sample_from_dist(p_bonus, rng);
                     }
                 }
@@ -812,10 +854,14 @@ struct Session {
                 }
                 suffix_extra_proposed += suffix_extra;
             }
-            const Vec rows = gpu_model->verify(batch, 1 + usable_drafts, compact);
+            if (rid.empty()) verify_rows = gpu_model->verify(batch, 1 + usable_drafts, compact);
+            else {
+                co_yield BatchYield::verify(slot, req.lora_generation, batch, 1 + usable_drafts, &verify_rows, compact);
+                if (stop) break;
+            }
             const auto t_v1 = Clock::now();
             int acc = 0;
-            int next = pick_row(rows, 0);
+            int next = pick_row(verify_rows, 0);
             bool stopped = false;
             while (acc < usable_drafts && next == batch[1 + acc]) {
                 ++acc;
@@ -823,7 +869,7 @@ struct Session {
                     stopped = true;
                     break;
                 }
-                next = pick_row(rows, acc);
+                next = pick_row(verify_rows, acc);
             }
             if (suffix_extra > 0) suffix_extra_accepted += std::max(0, acc - 1);
             drafted += usable_drafts;
@@ -963,10 +1009,12 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     struct Job {
         Command command;
         Generation generation;
+        uint64_t lora_generation = 0;
     };
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<Command> pending;
+    std::deque<std::string> control_pending;
     std::map<std::string, Stop> stops;
     bool closed = false;
     std::vector<Slot> resident(active);
@@ -1002,7 +1050,8 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     };
     auto bind = [&](const Request& req) {
         auto shared = [&](const Slot& slot) -> size_t {
-            if (!slot.session || slot.session->prefix_ablate != req.ablate) return 0;
+            if (!slot.session || slot.session->prefix_ablate != req.ablate ||
+                slot.session->prefix_lora_generation != req.lora_generation) return 0;
             const auto& prefix = slot.session->prefix;
             const size_t same = slot.session->shared_prefix(req.vision, req.images, req.prompt);
             if (same == prefix.tokens.size() && same == req.prompt.size()) return same;
@@ -1044,9 +1093,12 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             } else if (!best) {
                 park(target);
             }
-            if (!resident[target].session)
+            if (!resident[target].session) {
                 resident[target].session = std::make_unique<Session>(
                     prototype.weights, prototype.gpu_model, nullptr, prototype.context, prototype.eos);
+                resident[target].session->live_lora = prototype.live_lora;
+                resident[target].session->lora_cache_budget = prototype.lora_cache_budget;
+            }
             resident[target].used = ++clock;
             return target;
         } catch (...) {
@@ -1054,8 +1106,54 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             throw;
         }
     };
-    std::vector<GpuModel::DecodeRow> rows;
-    rows.reserve(active);
+    auto handle_lora_control = [&](const std::string& line) {
+        try {
+            if (!prototype.live_lora) throw std::invalid_argument("live LoRA is disabled");
+            std::istringstream in(line);
+            std::string command, id, encoded, extra;
+            in >> command >> id;
+            const auto generation = parse_generation(id);
+            if (!generation) throw std::invalid_argument("LoRA generation 0 is reserved");
+            if (command == "LORA_LOAD") {
+                if (!(in >> encoded) || (in >> extra))
+                    throw std::invalid_argument("expected an encoded LoRA path");
+                const auto spec = decode_lora_spec(encoded);
+                gpu.load_lora(generation, spec);
+            } else {
+                if (in >> extra) throw std::invalid_argument("unexpected LoRA unload argument");
+                for (int s = 0; s < active; ++s) {
+                    if (running[s] && running[s]->lora_generation == generation)
+                        throw std::runtime_error("LoRA generation is in use by an active slot");
+                }
+                for (int s = 0; s < active; ++s) {
+                    if (!running[s] && resident[s].session &&
+                        resident[s].session->prefix_lora_generation == generation) {
+                        forget(s);
+                    }
+                }
+                for (auto it = parked.begin(); it != parked.end(); ) {
+                    if (it->session && it->session->prefix_lora_generation == generation) {
+                        parked_bytes -= it->parked.size();
+                        it = parked.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                gpu.unload_lora(generation);
+            }
+            std::printf("LORA_OK %zu\n", parked_bytes);
+        } catch (const std::exception& e) {
+            std::string message(e.what());
+            std::replace(message.begin(), message.end(), '\n', ' ');
+            std::replace(message.begin(), message.end(), '\r', ' ');
+            std::printf("LORA_ERR %s\n", message.c_str());
+        }
+        std::fflush(stdout);
+    };
+    std::vector<GpuModel::DecodeRow> decode_rows;
+    std::vector<GpuModel::VerifyRow> verify_rows;
+    decode_rows.reserve(active);
+    verify_rows.reserve(active);
     prototype.ready(active, cached, park_mib, true);
     std::thread reader([&] {
         try {
@@ -1073,6 +1171,9 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                     } else {
                         for (auto& [id, stop] : stops) stop->store(true);
                     }
+                } else if (op == "LORA_LOAD" || op == "LORA_UNLOAD") {
+                    control_pending.push_back(std::move(line));
+                    changed.notify_one();
                 } else if (op == "GEN" || op == "GENI") {
                     words >> word;  // generation limit
                     while (words >> word && word.find('=') != std::string::npos && word.find_first_of("/\\") > word.find('=')) {
@@ -1109,11 +1210,23 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     int jobs = 0;
     int prefill_cursor = 0;
     for (;;) {
+        for (;;) {
+            std::string ctrl;
+            {
+                std::unique_lock lock(mutex);
+                if (!jobs && pending.empty() && control_pending.empty()) {
+                    changed.wait(lock, [&] { return closed || !pending.empty() || !control_pending.empty(); });
+                }
+                if (control_pending.empty()) break;
+                ctrl = std::move(control_pending.front());
+                control_pending.pop_front();
+            }
+            handle_lora_control(ctrl);
+        }
         while (jobs < active) {
             Command cmd;
             {
                 std::unique_lock lock(mutex);
-                if (!jobs) changed.wait(lock, [&] { return closed || !pending.empty(); });
                 if (closed || pending.empty()) break;
                 cmd = std::move(pending.front());
                 pending.pop_front();
@@ -1126,35 +1239,48 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             try {
                 auto req = prototype.parse(cmd.line);
                 prototype.prepare(req);
+                const uint64_t lora_gen = req.lora_generation;
                 const int slot = bind(req);
                 auto generation = resident[slot].session->generate(std::move(req), *cmd.stop, true, cmd.rid, slot);
-                running[slot].emplace(Job{std::move(cmd), std::move(generation)});
+                running[slot].emplace(Job{std::move(cmd), std::move(generation), lora_gen});
                 ++jobs;
             } catch (const std::exception& e) {
                 write_line("ERR", cmd.rid, "%s", e.what());
                 release(cmd.rid);
             }
         }
-        if (!jobs) break;
-        rows.clear();
+        if (!jobs) {
+            std::lock_guard lock(mutex);
+            if (closed && pending.empty() && control_pending.empty()) break;
+            continue;
+        }
+        decode_rows.clear();
+        verify_rows.clear();
         bool prefilled = false;
         for (int offset = 0; offset < active; ++offset) {
             const int slot = (prefill_cursor + offset) % active;
             auto& job = running[slot];
             if (!job) continue;
-            const auto before = job->generation.task.promise().row;
-            if (before.token < 0 && prefilled && !*job->command.stop) continue;
+            const auto before = job->generation.task.promise().step;
+            if (before.kind == BatchYield::Kind::Prefill && prefilled && !*job->command.stop) continue;
             try {
                 gpu.select_slot(slot);
+                if (prototype.live_lora) gpu.select_lora(job->lora_generation);
                 job->generation.advance();
                 if (job->generation.task.done()) {
                     release(job->command.rid);
                     job.reset();
                     --jobs;
                 } else {
-                    if (before.token < 0) prefilled = true;
-                    auto row = job->generation.task.promise().row;
-                    if (row.token >= 0) rows.push_back(row);
+                    if (before.kind == BatchYield::Kind::Prefill) prefilled = true;
+                    const auto& step = job->generation.task.promise().step;
+                    if (step.kind == BatchYield::Kind::Decode) {
+                        decode_rows.push_back(GpuModel::DecodeRow{
+                            step.slot, step.tokens[0], step.logits, step.candidates, step.lora_generation});
+                    } else if (step.kind == BatchYield::Kind::Verify) {
+                        verify_rows.push_back(GpuModel::VerifyRow{
+                            step.slot, step.tokens, step.count, step.logits, step.candidates, step.lora_generation});
+                    }
                 }
             } catch (const std::exception& e) {
                 write_line("ERR", job->command.rid, "%s", e.what());
@@ -1165,15 +1291,32 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             }
         }
         prefill_cursor = (prefill_cursor + 1) % active;
-        rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const auto& row) {
+        decode_rows.erase(std::remove_if(decode_rows.begin(), decode_rows.end(), [&](const auto& row) {
             return running[row.slot]->command.stop->load();
-        }), rows.end());
-        if (!rows.empty()) {
+        }), decode_rows.end());
+        verify_rows.erase(std::remove_if(verify_rows.begin(), verify_rows.end(), [&](const auto& row) {
+            return running[row.slot]->command.stop->load();
+        }), verify_rows.end());
+        if (!decode_rows.empty()) {
             try {
-                gpu.decode_batch(rows);
+                gpu.decode_batch(decode_rows);
             } catch (const std::exception& e) {
                 // A failed layer can have advanced mutable state in any row of this step.
-                for (const auto& row : rows) {
+                for (const auto& row : decode_rows) {
+                    auto& job = running[row.slot];
+                    write_line("ERR", job->command.rid, "%s", e.what());
+                    release(job->command.rid);
+                    job.reset();
+                    forget(row.slot);
+                    --jobs;
+                }
+            }
+        }
+        if (!verify_rows.empty()) {
+            try {
+                gpu.verify_batch(verify_rows);
+            } catch (const std::exception& e) {
+                for (const auto& row : verify_rows) {
                     auto& job = running[row.slot];
                     write_line("ERR", job->command.rid, "%s", e.what());
                     release(job->command.rid);
@@ -1210,9 +1353,8 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         const int park_mib = env_int("TINTERO_QWEN4_SLOT_PARK_MIB", 0, 65536);
         const int slots = env_int("TINTERO_QWEN4_CACHE_SLOTS", requested, 32);
         const bool multi_requested = serve && (requested > 1 || (park_mib && slots > 1));
-        const bool batch_enabled = multi_requested && !live_lora;
-        const bool enable_mtp = !draft_path.empty() ||
-            (!batch_enabled && env_flag_default_on("TINTERO_QWEN4_MTP"));
+        const bool batch_enabled = multi_requested;
+        const bool enable_mtp = !draft_path.empty() || env_flag_default_on("TINTERO_QWEN4_MTP");
         const bool use_cpu_ref = env_flag("TINTERO_QWEN4_CPU_REF");
         std::unique_ptr<GpuModel> gpu_model;
         std::unique_ptr<Model> cpu_model;
@@ -1229,15 +1371,21 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
                      static_cast<long long>(weights.integer("qwen4exp.block_count")), context);
         if (serve) {
             if (session.eos.empty()) session.eos.push_back(static_cast<int>(weights.integer("tokenizer.ggml.eos_token_id")));
-            if (batch_enabled && gpu_model && !gpu_model->has_draft()) {
+            if (batch_enabled && gpu_model) {
                 const int active = gpu_model->configure_slots(requested);
-                const int cached = env_flag("TINTERO_QWEN4_PREFIX") && park_mib ? std::max(active, slots) : active;
-                std::fprintf(stderr, "qwen4: active_slots=%d requested=%d cache_slots=%d slot_park_mib=%d; embedded MTP disabled\n",
-                             active, requested, cached, cached > active ? park_mib : 0);
-                serve_batch(session, std::cin, active, cached, cached > active ? park_mib : 0);
+                const int effective_park_mib = park_mib ? park_mib
+                    : (live_lora ? static_cast<int>(lora_cache_budget >> 20) : 0);
+                const bool prefix_enabled = env_flag("TINTERO_QWEN4_PREFIX") || (live_lora && lora_cache_budget > 0);
+                const int cached = (prefix_enabled && effective_park_mib)
+                    ? std::max(std::max(active, slots), live_lora ? active + 8 : active)
+                    : active;
+                std::fprintf(stderr, "qwen4: active_slots=%d requested=%d cache_slots=%d slot_park_mib=%d dflash=%d mtp=%d live_lora=%d\n",
+                             active, requested, cached, cached > active ? effective_park_mib : 0,
+                             int(gpu_model->has_dflash()), int(gpu_model->has_draft() && !gpu_model->has_dflash()), int(live_lora));
+                serve_batch(session, std::cin, active, cached, cached > active ? effective_park_mib : 0);
             } else {
                 if (multi_requested)
-                    std::fprintf(stderr, "qwen4: active_slots=1; CPU reference, live LoRA and explicit drafters use serial generation\n");
+                    std::fprintf(stderr, "qwen4: active_slots=1; CPU reference uses serial generation\n");
                 ik2_metal::serve(session, std::cin);
             }
         } else {

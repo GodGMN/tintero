@@ -142,13 +142,13 @@ def memory_peaks(pid, gpu):
         thread.join()
 
 
-def launch(args, width, context, park=0, draft=None):
+def launch(args, width, context, park=0, draft=None, mtp=False):
     args.logs.mkdir(parents=True, exist_ok=True)
-    log = args.logs / f"native-b{width}-ctx{context}-park{park}-draft{int(bool(draft))}.log"
-    log.touch(exist_ok=False)
+    log = args.logs / f"native-b{width}-ctx{context}-park{park}-draft{int(bool(draft))}-mtp{int(mtp)}.log"
+    log.unlink(missing_ok=True)
     env = {**os.environ, "TINTERO_QWEN4_BATCH": str(width),
            "TINTERO_QWEN4_CACHE_SLOTS": str(max(width, 2 if park else 1)), "TINTERO_QWEN4_SLOT_PARK_MIB": str(park),
-           "TINTERO_QWEN4_PREFIX": "1", "TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_BATCH_TRACE": "1"}
+           "TINTERO_QWEN4_PREFIX": "1", "TINTERO_QWEN4_MTP": "1" if mtp else "0", "TINTERO_QWEN4_BATCH_TRACE": "1"}
     config = ["--model", str(args.model), "--max-context", str(context)]
     if draft:
         config += ["--draft", str(draft)]
@@ -185,21 +185,23 @@ def native(args):
         return tokenizer.encode(rendered, parse_special=True)
 
     inputs = [tokens(prompt(i)) for i in range(max(3, max(args.widths)))]
-    engine, _ = launch(args, 1, args.context)
+    engine, _ = launch(args, 1, args.context, draft=args.draft, mtp=args.mtp)
     try:
         with memory_peaks(engine.proc.pid, args.gpu) as peaks:
             serial = [generate(engine, ids, args.tokens) for ids in inputs]
-        print(json.dumps({"serial": {**summarize(serial), **peaks}}), flush=True)
+        print(json.dumps({"serial": {**summarize(serial), **peaks},
+                          "mtp": engine.info.get("mtp", 0), "dflash": engine.info.get("dflash", 0)}), flush=True)
     finally:
         engine.close()
 
     for width in args.widths:
         if width == 1:
             continue
-        engine, log = launch(args, width, args.context)
+        engine, log = launch(args, width, args.context, draft=args.draft, mtp=args.mtp)
         try:
             active = max(1, engine.multi)
-            print(json.dumps({"requested": width, "admitted": active, "cache_slots": engine.info["cache_slots"]}), flush=True)
+            print(json.dumps({"requested": width, "admitted": active, "cache_slots": engine.info["cache_slots"],
+                              "mtp": engine.info.get("mtp", 0), "dflash": engine.info.get("dflash", 0)}), flush=True)
             if active < width:
                 continue
             def many(i, first):
@@ -224,17 +226,6 @@ def native(args):
                 parity(generate(engine, inputs[0], args.tokens), serial[0])
                 parity(generate(engine, inputs[2], args.tokens), serial[2])
                 print(json.dumps({"directed_cancel": "pass", "reuse_after_cancel": "pass"}), flush=True)
-        finally:
-            engine.close()
-
-    if args.draft:
-        engine, _ = launch(args, 2, args.context, draft=args.draft)
-        try:
-            draft_info = {key: engine.info[key] for key in ("active_slots", "mtp", "dflash")}
-            if engine.multi or draft_info["active_slots"] != 1 or not (draft_info["mtp"] or draft_info["dflash"]):
-                raise RuntimeError("explicit drafter did not stay in serial mode")
-            result = generate(engine, inputs[0], args.tokens)
-            print(json.dumps({"drafter_fallback": draft_info, **summarize([result])}), flush=True)
         finally:
             engine.close()
 
@@ -264,7 +255,8 @@ def main():
     parser.add_argument("--http", action="store_true", help="Run staggered SSE clients against the existing engine")
     parser.add_argument("--engine", type=Path)
     parser.add_argument("--model", type=Path, help="Stock GGUF")
-    parser.add_argument("--draft", type=Path, help="Check an explicit drafter's serial fallback")
+    parser.add_argument("--draft", type=Path, help="Optional explicit MTP or DFlash2 drafter GGUF")
+    parser.add_argument("--mtp", action="store_true", help="Enable embedded MTP during batching")
     parser.add_argument("--context", type=int, default=8192)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--widths", nargs="+", type=int, choices=(1, 2, 4, 8), default=[1, 2, 4, 8])
