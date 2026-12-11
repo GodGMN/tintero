@@ -1368,6 +1368,46 @@ def main():
         if not test_batch_spec(engine, single, draft, tmp, "MTP expert cache",
                                {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"}, batch_prompts):
             all_ok = False
+        # Intermediate chunk sizes M = 10, 12, 16, 20, 24, 31 exercise run_moe_mma (including non-multiple-of-16
+        # padding/masks, Q4_K, IQ3_XXS/IQ4_XS/IQ3_S/IQ2_*/IQ1_M, both resident and expert-cache slots_of).
+        q4k_dir = tmp / "pure_q4k"
+        q4k_dir.mkdir()
+        def _to_pure_q4k(tensors):
+            rng_q4 = np.random.default_rng(99)
+            return [
+                (name, shape_ne, GGML_Q4_K, make_quant_bytes(rng_q4, shape_ne, GGML_Q4_K, 0.04))
+                if any(k in name for k in ("ffn_down_exps.weight", "ffn_gate_up_exps.weight",
+                                           "ffn_gate_exps.weight", "ffn_up_exps.weight"))
+                else (name, shape_ne, qtype, data)
+                for name, shape_ne, qtype, data in tensors
+            ]
+        q4k_model, _, _ = build_mini_qwen4(q4k_dir, transform_tensors=_to_pure_q4k)
+        for m_chunk in (10, 12, 16, 20, 24, 31):
+            m_prompt = [(i * 5 + 1) % 120 for i in range(m_chunk)]
+            for qname, qmodel in (("Q4_K", q4k_model), ("Q4_K/Q5_K/Q6_K", single),
+                                  ("IQ3_XXS/IQ4_XS/Q2_K/Q3_K", extra_model), ("IQ2_*/IQ3_S/IQ1_M", lowbit_model)):
+                base_env = {"TINTERO_QWEN4_PREFILL_CHUNK": str(m_chunk), "TINTERO_QWEN4_PREFILL_WINDOW": "0"}
+                ref_ids, ref_logits, _, _ = run_engine(
+                    engine, qmodel, m_prompt, 8, "gpu", tmp / "ref_small_m.bin",
+                    dict(base_env, TINTERO_QWEN4_MOE_MMA_MIN_M="64"))
+                res_ids, res_logits, _, res_err = run_engine(
+                    engine, qmodel, m_prompt, 8, "gpu", tmp / "res_small_m.bin", base_env)
+                cache_ids, cache_logits, _, cache_err = run_engine(
+                    engine, qmodel, m_prompt, 8, "gpu", tmp / "cache_small_m.bin",
+                    dict(base_env, TINTERO_QWEN4_EXPERT_CACHE_MIB="3"))
+                worst = float(np.abs(ref_logits - res_logits).max())
+                denom = float(np.linalg.norm(ref_logits) * np.linalg.norm(res_logits))
+                cos = float(np.dot(ref_logits, res_logits) / denom) if denom > 0 else 0.0
+                cache_diff = float(np.abs(res_logits - cache_logits).max())
+                ok = (bool(np.all(np.isfinite(res_logits))) and cos > 0.999 and
+                      res_ids == cache_ids and cache_diff == 0.0)
+                print(f"[{'PASS' if ok else 'FAIL'}] small-M={m_chunk} {qname} (mma vs gemv & cache): "
+                      f"cos={cos:.6f}, max_diff={worst:.2e}, res_vs_cache={cache_diff:.2e}")
+                if not ok:
+                    print("  gemv:", ref_ids, "mma:", res_ids, "cache:", cache_ids)
+                    print("  stderr:", (res_err + cache_err).strip())
+                    all_ok = False
+
         # Chunks of 10 and 130 end inside an index pool of four tokens. 130 tokens take the
         # tensor-core path of a real prompt chunk.
         for chunk in (10, 40, 130):
