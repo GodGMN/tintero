@@ -10455,17 +10455,16 @@ void launch_gemv_q8_0_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
 }
 
 // With half_ws:
-// - for M in [2, kGemvMaxTokens] and Q8_0 (when small_q8/small_ds provided), runs Q8_0 x Q8_1 __dp4a GEMV;
+// - for M in [2, kGemvMaxTokens] and Q8_0/K-quant/IQ4_XS (when small_q8/small_ds provided and K % 256 == 0), runs Q8_1 __dp4a GEMV;
 // - for M in (kGemvMaxTokens, 2*kTileTokens], runs the fused tiled tensor-core kernel;
 // - for M > 2*kTileTokens, runs FP16/BF16 Tensor Core cuBLAS (2x less dequant traffic and 2x TFLOPS vs TF32).
 // When half_ws is null (TINTERO_QWEN4_FP32=1), dequantizes to FP32 and runs cublasSgemm.
 static inline bool dense_k_q8_enabled(int K) {
-    static const int mode = []() {
+    static const bool enabled = []() {
         const char* v = std::getenv("TINTERO_QWEN4_DENSE_Q8");
-        if (!v || !*v) return -1;
-        return (std::atoi(v) != 0) ? 1 : 0;
+        return !v || !*v || std::atoi(v) != 0;
     }();
-    return (mode >= 0) ? (mode != 0) : (K >= 2048);
+    return enabled && (K > 0) && ((K % 256) == 0);
 }
 
 void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x, float* d_y,
@@ -11927,7 +11926,7 @@ struct GpuModel::Impl {
             d_verify2_moe_slot_out.alloc(size_t(v_max) * k_used * width * sizeof(float));
         }
 
-        const int max_small_K = std::max({ch, ssm_val_heads * ssm_dim, attn_heads * attn_head_dim, 2 * width, 256,
+        const int max_small_K = std::max({ch, ssm_val_heads * ssm_dim, attn_heads * attn_head_dim, 2 * width, sh_ff_dim, 256,
                                           has_dflash ? df_ff : 0, has_dflash ? (df_n_taps * width) : 0});
         d_small_q8.alloc(size_t(kGemvMaxTokens) * max_small_K * sizeof(int8_t));
         d_small_ds.alloc(size_t(kGemvMaxTokens) * ((max_small_K + 31) >> 5) * sizeof(__half2));
@@ -17248,9 +17247,8 @@ struct GpuModel::Impl {
         const uint8_t* up_data = L.moe_fused ? up.data + size_t(ff_dim) * up.row_bytes : up.data;
         const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
-        const bool real_i8 = dense_k_q8_enabled(width);
-        const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (real_i8 && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
-        const bool down_i8 = allow_i8 && (q4k_pair_i8 || (real_i8 && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
+        const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
+        const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
         const dim3 q8_block(256);
         const dim3 f16_block(kTileRows * 2);
 
@@ -17678,9 +17676,8 @@ struct GpuModel::Impl {
 
         const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
-        const bool real_i8 = dense_k_q8_enabled(width);
-        const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (real_i8 && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
-        const bool down_i8 = allow_i8 && (q4k_pair_i8 || (real_i8 && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
+        const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
+        const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
 
         const int ch = streams * width;
         const size_t row_bytes_f = size_t(ch) * sizeof(float);
