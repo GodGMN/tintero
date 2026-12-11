@@ -648,7 +648,8 @@ def test_dflash2_sampling_distribution(engine: Path, model: Path, dflash_path: P
     """Verify exact lossless speculative sampling vs target distribution after temp/top_k/top_p."""
     prompt = [1, 5, 17, 42, 99, 3, 11, 23]
     dump = tmp / "samp_logits.bin"
-    _, logits0, _, _ = run_engine(engine, model, prompt, 1, "gpu", dump, {"TINTERO_QWEN4_TOP20": "0"})
+    _, logits0, _, _ = run_engine(engine, model, prompt, 1, "gpu", dump,
+                                  {"TINTERO_QWEN4_TOP20": "0", "TINTERO_QWEN4_DENSE_Q8": "0"})
 
     temp, top_k, top_p = 1.0, 20, 0.95
     order0 = np.argsort(-logits0, kind="stable")[:top_k]
@@ -665,8 +666,10 @@ def test_dflash2_sampling_distribution(engine: Path, model: Path, dflash_path: P
     n_trials = 600
     csv = ",".join(map(str, prompt))
     lines = [f"GEN 3 temperature={temp} top_p={top_p} top_k={top_k} seed={1000 + i} {csv}" for i in range(n_trials)]
-    _, base_rows = serve_requests(engine, model, lines, tmp, {"TINTERO_QWEN4_PREFIX": "1"}, None)
-    _, df_rows = serve_requests(engine, model, lines, tmp, {"TINTERO_QWEN4_PREFIX": "1"}, dflash_path)
+    _, base_rows = serve_requests(engine, model, lines, tmp,
+                                  {"TINTERO_QWEN4_PREFIX": "1", "TINTERO_QWEN4_DENSE_Q8": "0"}, None)
+    _, df_rows = serve_requests(engine, model, lines, tmp,
+                                {"TINTERO_QWEN4_PREFIX": "1", "TINTERO_QWEN4_DENSE_Q8": "0"}, dflash_path)
 
     counts_base, counts_df = {}, {}
     n_base, n_df = 0, 0
@@ -701,11 +704,11 @@ def test_dflash2_sampling_distribution(engine: Path, model: Path, dflash_path: P
 def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dump_path: Path, settings=None, draft=None,
                *, lora=()):
     env = os.environ.copy()
-    for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_PREFILL_CHUNK",
-                 "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_ELASTIC",
-                 "TINTERO_QWEN4_HIT_OVERLAP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_MTP_MIN_P",
-                 "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_SNAPS", "TINTERO_QWEN4_SUFFIX_MAX_EXTRA",
-                 "TINTERO_QWEN4_SUFFIX_MIN_PROMPT", "TINTERO_QWEN4_HEAD_PROXY",
+    for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_DENSE_Q8", "TINTERO_QWEN4_EXPERT_CACHE_MIB",
+                 "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4",
+                 "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_HIT_OVERLAP", "TINTERO_QWEN4_MTP_STEPS",
+                 "TINTERO_QWEN4_MTP_MIN_P", "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_SNAPS",
+                 "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_MIN_PROMPT", "TINTERO_QWEN4_HEAD_PROXY",
                  "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY",
                  "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER", "TINTERO_QWEN4_NO_BYPASS"):
         env.pop(name, None)
@@ -737,9 +740,11 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
 
 def test_serve_reset(engine: Path, model: Path, prompt1: list, prompt2: list, expected1: list, expected2: list):
     """Test two consecutive GEN calls over --serve (verifies reset() + CUDA Graph reuse!)."""
+    env = os.environ.copy()
+    env["TINTERO_QWEN4_DENSE_Q8"] = "0"
     proc = subprocess.Popen(
         [str(engine), "--model", str(model), "--max-context", "320", "--serve"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
     )
     try:
         while True:
@@ -792,8 +797,8 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
     the generated tokens, the dumped prompt logits, the reused prompt tokens and any error."""
     dump, log = tmp / "serve.bin", tmp / "serve.err"
     env = os.environ.copy()
-    for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_CPU_REF",
-                 "TINTERO_QWEN4_NO_GRAPH", "QWEN4_ABLATE_VEC"):
+    for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_DENSE_Q8", "TINTERO_QWEN4_EXPERT_CACHE_MIB",
+                 "TINTERO_QWEN4_CPU_REF", "TINTERO_QWEN4_NO_GRAPH", "QWEN4_ABLATE_VEC"):
         env.pop(name, None)
     env.update(settings or {})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump)
@@ -1072,57 +1077,64 @@ def test_projection(engine, tmp, vision_model):
 
 
 # Engine settings to compare with the FP32 host reference. Every setting must reproduce the
-# reference tokens. Only the FP32 kernels have a logit bound: the tensor-core kernels round
-# activations to FP16, which can flip a near-tie in expert routing.
+# reference tokens. Strict token parity disables Q8_1 activation quantization (NO_DENSE_Q8);
+# test_dense_q8 separately covers the default Q8_1 paths with bounded logit error and cosine
+# similarity against the FP32 reference. Only the FP32 kernels have a tight logit bound: the
+# tensor-core kernels round activations to FP16, which can flip a near-tie in expert routing.
 DRAFT = "--draft"   # as a setting: pass the MTP GGUF built for the test
 DFLASH = "--dflash" # as a setting: pass the DFlash2 GGUF built for the test
+NO_DENSE_Q8 = {"TINTERO_QWEN4_DENSE_Q8": "0"}
 EAGER_GRAPH = {"TINTERO_QWEN4_CACHE_GRAPH": "1", "TINTERO_QWEN4_CACHE_GRAPH_AFTER": "0"}
 
 CONFIGS = [
     ("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
-    ("tensor cores", {}, None),
-    ("Q8_0 KV cache", {"TINTERO_QWEN4_KV_Q8": "1"}, None),
-    ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
-    ("expert cache, no overlap", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_HIT_OVERLAP": "0"}, None),
-    ("elastic VMM + expert cache", {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None),
+    ("tensor cores", {**NO_DENSE_Q8}, None),
+    ("Q8_0 KV cache", {"TINTERO_QWEN4_KV_Q8": "1", **NO_DENSE_Q8}, None),
+    ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", **NO_DENSE_Q8}, None),
+    ("expert cache, no overlap", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_HIT_OVERLAP": "0", **NO_DENSE_Q8}, None),
+    ("elastic VMM + expert cache", {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", **NO_DENSE_Q8}, None),
     # Decode graphs over the cache from the first step: most steps miss, so this exercises
     # discarding a graph step and repeating it on the host-driven path.
-    ("expert cache, eager graph", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", **EAGER_GRAPH}, None),
+    ("expert cache, eager graph", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", **EAGER_GRAPH, **NO_DENSE_Q8}, None),
     ("expert cache, no overlap, eager graph",
-     {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_HIT_OVERLAP": "0", **EAGER_GRAPH}, None),
+     {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_HIT_OVERLAP": "0", **EAGER_GRAPH, **NO_DENSE_Q8}, None),
     ("elastic VMM + expert cache, eager graph",
-     {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", **EAGER_GRAPH}, None),
+     {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", **EAGER_GRAPH, **NO_DENSE_Q8}, None),
     # Without the bypass rows every missed expert stays in VRAM, so later graph steps are kept.
     ("elastic VMM + expert cache, no bypass, eager graph",
      {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_NO_BYPASS": "1",
-      **EAGER_GRAPH}, None),
-    ("head proxy (2-bit)", {"TINTERO_QWEN4_HEAD_PROXY": "1", "TINTERO_QWEN4_HEAD_PROXY_K": "128"}, None),
+      **EAGER_GRAPH, **NO_DENSE_Q8}, None),
+    ("head proxy (2-bit)", {"TINTERO_QWEN4_HEAD_PROXY": "1", "TINTERO_QWEN4_HEAD_PROXY_K": "128", **NO_DENSE_Q8}, None),
     # The random MTP head is nearly always wrong, so this exercises undoing rejected drafts (1..7 steps).
-    ("MTP drafts", {DRAFT: "1"}, None),
-    ("MTP drafts x2", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "2"}, None),
-    ("MTP drafts x3, expert cache", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
-    ("MTP drafts x4", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "4"}, None),
-    ("MTP drafts x5, expert cache", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "5", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
+    ("MTP drafts", {DRAFT: "1", **NO_DENSE_Q8}, None),
+    ("MTP drafts x2", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "2", **NO_DENSE_Q8}, None),
+    ("MTP drafts x3, expert cache",
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **NO_DENSE_Q8}, None),
+    ("MTP drafts x4", {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "4", **NO_DENSE_Q8}, None),
+    ("MTP drafts x5, expert cache",
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "5", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **NO_DENSE_Q8}, None),
     ("MTP drafts x6, expert cache, eager graph",
-     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "6", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH}, None),
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "6", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH, **NO_DENSE_Q8}, None),
     ("MTP drafts x7, suffix extra x6",
-     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "7", "TINTERO_QWEN4_SUFFIX_MAX_EXTRA": "6", "TINTERO_QWEN4_SUFFIX_MIN_PROMPT": "4"}, None),
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "7", "TINTERO_QWEN4_SUFFIX_MAX_EXTRA": "6",
+      "TINTERO_QWEN4_SUFFIX_MIN_PROMPT": "4", **NO_DENSE_Q8}, None),
     ("MTP drafts x1, suffix extra x6",
-     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "1", "TINTERO_QWEN4_SUFFIX_MAX_EXTRA": "6", "TINTERO_QWEN4_SUFFIX_MIN_PROMPT": "4"}, None),
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "1", "TINTERO_QWEN4_SUFFIX_MAX_EXTRA": "6",
+      "TINTERO_QWEN4_SUFFIX_MIN_PROMPT": "4", **NO_DENSE_Q8}, None),
     ("MTP drafts, FP32 kernels", {DRAFT: "1", "TINTERO_QWEN4_FP32": "1"}, None),
-    ("MTP drafts, expert cache", {DRAFT: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
+    ("MTP drafts, expert cache", {DRAFT: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **NO_DENSE_Q8}, None),
     ("MTP drafts x3, expert cache, eager graph",
-     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH}, None),
+     {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH, **NO_DENSE_Q8}, None),
     ("MTP drafts x3, elastic VMM + expert cache, no bypass, eager graph",
      {DRAFT: "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4",
-      "TINTERO_QWEN4_NO_BYPASS": "1", **EAGER_GRAPH}, None),
+      "TINTERO_QWEN4_NO_BYPASS": "1", **EAGER_GRAPH, **NO_DENSE_Q8}, None),
     # Random DFlash2 drafter (block_size=8, max_draft=7) exercises multi-token O(1) rollback across all states.
-    ("DFlash2 drafts", {DFLASH: "1"}, None),
+    ("DFlash2 drafts", {DFLASH: "1", **NO_DENSE_Q8}, None),
     ("DFlash2 drafts, FP32 kernels", {DFLASH: "1", "TINTERO_QWEN4_FP32": "1"}, None),
-    ("DFlash2 drafts, Q8_0 KV cache", {DFLASH: "1", "TINTERO_QWEN4_KV_Q8": "1"}, None),
-    ("DFlash2 drafts, expert cache", {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"}, None),
+    ("DFlash2 drafts, Q8_0 KV cache", {DFLASH: "1", "TINTERO_QWEN4_KV_Q8": "1", **NO_DENSE_Q8}, None),
+    ("DFlash2 drafts, expert cache", {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **NO_DENSE_Q8}, None),
     ("DFlash2 drafts, expert cache, eager graph",
-     {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH}, None),
+     {DFLASH: "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", **EAGER_GRAPH, **NO_DENSE_Q8}, None),
 ]
 
 
@@ -1182,7 +1194,7 @@ def test_kv_q4(engine: Path, model: Path, tmp: Path, ref_map: dict):
     for name in ("short dense", "sparse attention in the prompt", "prompt of 160 tokens"):
         prompt, cpu_ids, cpu_logits = ref_map[name]
         ids, logits, _, err = run_engine(engine, model, prompt, len(cpu_ids), "gpu", tmp / "q4.bin",
-                                         {"TINTERO_QWEN4_KV_Q4": "1"})
+                                         {"TINTERO_QWEN4_KV_Q4": "1", **NO_DENSE_Q8})
         finite = bool(np.all(np.isfinite(logits)))
         denom = float(np.linalg.norm(cpu_logits) * np.linalg.norm(logits))
         cos = float(np.dot(cpu_logits, logits) / denom) if denom > 0 else 0.0
@@ -1191,6 +1203,108 @@ def test_kv_q4(engine: Path, model: Path, tmp: Path, ref_map: dict):
               f"cosine={cos:.5f}, {sum(a == b for a, b in zip(cpu_ids, ids))}/{len(cpu_ids)} tokens")
         if not case_ok:
             print("  stderr:", err.strip())
+            ok = False
+    return ok
+
+
+def detect_gpu_cc_major() -> int:
+    """Return the first GPU's major compute capability, or 0 if unavailable."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        return int(out.splitlines()[0].split(".")[0]) if out else 0
+    except Exception:
+        return 0
+
+
+def test_dense_q8(engine: Path, tmp: Path, single: Path, draft: Path, dflash: Path,
+                  extra_model: Path, lowbit_model: Path, lowbit_draft: Path,
+                  ref_map: dict, extra_refs: dict):
+    """Verify default and explicit Q8_1 dense/MoE/MMA paths stay close to the FP32 reference."""
+    ok = True
+    require_active = detect_gpu_cc_major() >= 8
+    dump_q8 = tmp / "dense_q8.bin"
+    dump_cmp = tmp / "dense_q8_cmp.bin"
+
+    # (case_name, model, ref_entry, label, settings, mode, head, check_active_vs_off, check_default_eq_on)
+    cases = [
+        ("short dense", single, ref_map["short dense"], "Q8_1 default", {}, "gpu", None, True, True),
+        ("short dense", single, ref_map["short dense"], "Q8_1 default, no graph", {}, "gpu_nograph", None, False, False),
+        ("short dense", single, ref_map["short dense"], "Q8_1 expert cache",
+         {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, "gpu", None, False, False),
+        ("short dense", single, ref_map["short dense"], "Q8_1 MTP drafts",
+         {"TINTERO_QWEN4_DENSE_Q8": "1"}, "gpu", draft, False, False),
+        ("short dense", single, ref_map["short dense"], "Q8_1 MTP drafts x3, expert cache",
+         {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"},
+         "gpu", draft, False, False),
+        ("short dense", single, ref_map["short dense"], "Q8_1 DFlash2 drafts",
+         {"TINTERO_QWEN4_DENSE_Q8": "1"}, "gpu", dflash, False, False),
+        ("sparse attention in the prompt", single, ref_map["sparse attention in the prompt"],
+         "Q8_1 MoE MMA default", {}, "gpu", None, True, True),
+        ("sparse attention in the prompt", single, ref_map["sparse attention in the prompt"],
+         "Q8_1 MoE MMA expert cache",
+         {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, "gpu", None, False, False),
+        ("prompt of 160 tokens", single, ref_map["prompt of 160 tokens"],
+         "Q8_1 MoE MMA 160", {"TINTERO_QWEN4_DENSE_Q8": "1"}, "gpu", None, False, False),
+        ("extra quants dense", extra_model, extra_refs["extra quants dense"],
+         "Q8_1 IQ4_XS/Q4_K default", {}, "gpu", None, True, True),
+        ("extra quants dense", extra_model, extra_refs["extra quants dense"],
+         "Q8_1 IQ4_XS/Q4_K expert cache",
+         {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, "gpu", None, False, False),
+        ("extra quants sparse", extra_model, extra_refs["extra quants sparse"],
+         "Q8_1 IQ4_XS/IQ3_XXS MMA default", {}, "gpu", None, True, True),
+        ("extra quants sparse", extra_model, extra_refs["extra quants sparse"],
+         "Q8_1 IQ4_XS/IQ3_XXS MMA expert cache",
+         {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, "gpu", None, False, False),
+        ("low-bit IQ dense", lowbit_model, extra_refs["low-bit IQ dense"],
+         "Q8_1 low-bit dense", {"TINTERO_QWEN4_DENSE_Q8": "1"}, "gpu", None, False, False),
+        ("low-bit IQ dense", lowbit_model, extra_refs["low-bit IQ dense"],
+         "Q8_1 low-bit MTP expert cache",
+         {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, "gpu", lowbit_draft, False, False),
+        ("low-bit IQ sparse", lowbit_model, extra_refs["low-bit IQ sparse"],
+         "Q8_1 low-bit MMA default", {}, "gpu", None, True, True),
+        ("low-bit IQ long prompt", lowbit_model, extra_refs["low-bit IQ long prompt"],
+         "Q8_1 low-bit MMA 132", {"TINTERO_QWEN4_DENSE_Q8": "1"}, "gpu", None, False, False),
+    ]
+
+    for name, model, (prompt, cpu_ids, cpu_logits), label, settings, mode, head, check_active, check_default in cases:
+        ids, logits, _, err = run_engine(engine, model, prompt, len(cpu_ids), mode, dump_q8, settings, head)
+        finite = bool(np.all(np.isfinite(logits)))
+        cpu_norm = float(np.linalg.norm(cpu_logits))
+        denom = float(cpu_norm * np.linalg.norm(logits))
+        cos = float(np.dot(cpu_logits, logits) / denom) if denom > 0 else 0.0
+        rel_l2 = float(np.linalg.norm(cpu_logits - logits) / cpu_norm) if cpu_norm > 0 else float("inf")
+        worst = float(np.abs(cpu_logits - logits).max())
+        problems = []
+        if not finite or len(ids) != len(cpu_ids):
+            problems.append("non-finite logits or short generation")
+        if cos <= 0.99:
+            problems.append(f"cosine {cos:.5f} <= 0.99")
+        if rel_l2 >= 0.15:
+            problems.append(f"rel L2 {rel_l2:.4f} >= 0.15")
+        if worst >= 1.6:
+            problems.append(f"max logit diff {worst:.2e} >= 1.6")
+        if check_default:
+            on_ids, on_logits, _, _ = run_engine(engine, model, prompt, len(cpu_ids), mode, dump_cmp,
+                                                 {**settings, "TINTERO_QWEN4_DENSE_Q8": "1"}, head)
+            if ids != on_ids or not np.array_equal(logits, on_logits):
+                problems.append("default unset did not match TINTERO_QWEN4_DENSE_Q8=1")
+        if check_active and require_active:
+            _, off_logits, _, _ = run_engine(engine, model, prompt, len(cpu_ids), mode, dump_cmp,
+                                             {**settings, "TINTERO_QWEN4_DENSE_Q8": "0"}, head)
+            if np.array_equal(logits, off_logits):
+                problems.append("Q8_1 path did not change logits vs TINTERO_QWEN4_DENSE_Q8=0")
+        case_ok = not problems
+        print(f"[{'PASS' if case_ok else 'FAIL'}] {name} ({label}): "
+              f"cosine={cos:.5f}, rel_l2={rel_l2:.4f}, max logit difference {worst:.2e}, "
+              f"{sum(a == b for a, b in zip(cpu_ids, ids))}/{len(cpu_ids)} tokens")
+        if not case_ok:
+            for p in problems:
+                print(f"  {p}")
+            if err.strip():
+                print("  stderr:", err.strip())
             ok = False
     return ok
 
@@ -1328,6 +1442,7 @@ def main():
         lowbit_dir = tmp / "lowbit_quants"
         lowbit_dir.mkdir()
         lowbit_model, _, lowbit_draft = build_mini_qwen4(lowbit_dir, low_bit=True)
+        extra_refs = {}
         for qname, qmodel, qprompt, qgen, qdraft in (
                 ("extra quants dense", extra_model, [1, 5, 17, 42, 99, 3], 12, None),
                 ("extra quants sparse", extra_model, [(i * 7 + 3) % 120 for i in range(40)], 16, None),
@@ -1335,16 +1450,18 @@ def main():
                 ("low-bit IQ sparse", lowbit_model, [(i * 7 + 3) % 120 for i in range(40)], 16, lowbit_draft),
                 ("low-bit IQ long prompt", lowbit_model, [(i * 11 + 5) % 120 for i in range(132)], 8, None)):
             cpu_ids, cpu_logits, _, _ = run_engine(engine, qmodel, qprompt, qgen, "cpu", extra_dir / "cpu.bin")
+            extra_refs[qname] = (qprompt, cpu_ids, cpu_logits)
             qconfigs = [
                 ("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3, None),
-                ("tensor cores", {}, None, None),
-                ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None, None),
+                ("tensor cores", {**NO_DENSE_Q8}, None, None),
+                ("expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", **NO_DENSE_Q8}, None, None),
             ]
             if qdraft is not None:
                 qconfigs.extend([
                     ("MTP FP32", {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"}, 2e-3, qdraft),
-                    ("MTP expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, None, qdraft),
-                    ("MTP3 expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"}, None, qdraft),
+                    ("MTP expert cache", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", **NO_DENSE_Q8}, None, qdraft),
+                    ("MTP3 expert cache",
+                     {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3", **NO_DENSE_Q8}, None, qdraft),
                 ])
             for qlabel, qset, qtol, qhead in qconfigs:
                 ids, logits, _, err = run_engine(engine, qmodel, qprompt, qgen, "gpu", extra_dir / "gpu.bin", qset, qhead)
@@ -1357,6 +1474,10 @@ def main():
                     print("  engine:   ", ids)
                     print("  stderr:", err.strip())
                     all_ok = False
+
+        if not test_dense_q8(engine, tmp, single, draft, dflash, extra_model, lowbit_model, lowbit_draft,
+                             expected, extra_refs):
+            all_ok = False
 
         p1, e1, _ = expected["dense to sparse attention while decoding"]
         p2, e2, _ = expected["sparse attention in the prompt"]
