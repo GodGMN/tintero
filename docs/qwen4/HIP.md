@@ -6,7 +6,7 @@ The native Qwen4 engine targets RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`
 
 | Piece | CUDA | HIP |
 |---|---|---|
-| Tensor-core products (`mma.sync` m16n8k16 FP16 and m16n8k32 INT8) in the MoE prompt tiles, the INT8 Q4_K experts, GatedDeltaNet chunks and prompt attention | PTX instructions | [`src/qwen4/mma_emulation.cuh`](../../src/qwen4/mma_emulation.cuh): each lane gathers its rows and columns with DPP and `ds_bpermute` and multiplies with `v_dot2_f32_f16` or `v_dot4_i32_iu8`. Same fragments and results, slower than a native WMMA kernel. |
+| Tensor-core products (`mma.sync` m16n8k16 FP16 and m16n8k32 INT8) in the MoE prompt tiles, the INT8 Q4_K experts, GatedDeltaNet chunks and prompt attention | PTX instructions | [`src/qwen4/mma_emulation.cuh`](../../src/qwen4/mma_emulation.cuh): each lane gathers its rows and columns with DPP and `ds_bpermute` and multiplies with `v_dot2_f32_f16` or `v_dot4_i32_iu8`. Same fragments and results. On `gfx1100`, FP16 routed-expert prompt tiles bypass this emulation and use native wave32 WMMA directly. |
 | `__dp4a` INT8 decode kernels | native | `v_dot4_i32_iu8` (existing shim) |
 | bfloat16 conversions | `cuda_bf16.h` | `hip_bf16.h` |
 | Top-20 and head-proxy block sorts | CUB | hipCUB |
@@ -27,8 +27,11 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
 cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20_test \
-  qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test qwen4_qsa_topk_test
+  qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test qwen4_qsa_topk_test \
+  qwen4_mma_wmma_parity_test
 ```
+
+`TINTERO_QWEN4_RDNA3_WMMA` is on by default for HIP. The fast path is limited to `gfx1100`; other targets keep the emulation. Configure with `-DTINTERO_QWEN4_RDNA3_WMMA=OFF` to compare or revert.
 
 `gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS.
 
@@ -40,7 +43,8 @@ To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and se
 
 - `qwen4_iq_lowbit_test`: GPU decode matched ggml for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S and IQ1_M; `qwen4_qsa_topk_test` also passed.
 - Two split synthetic models, covering the newer low-bit formats and IQ3_XXS/IQ4_XS, matched the CPU reference on all eight greedy tokens in both FP32 and Q8 KV runs. The FP32 max logit delta was below 0.0007 in each case.
-- The two-shard Qwen4-35B-A3B GSQ-RCO IQ3_XXS model loaded 14.46 GiB of weights on the GPU and kept PLE on host mmap. At 32,768 context, Q8 KV, with graphs, prefix reuse and MTP off, the 8,192-token request measured 514 prefill tok/s and 104 decode tok/s (32 generated tokens, a single run). The same prompt token IDs in llama.cpp Vulkan `b13186` measured 2,155 and 91 tok/s, respectively. This is a throughput comparison, not a long-context quality evaluation.
+- The two-shard Qwen4-35B-A3B GSQ-RCO IQ3_XXS model loaded 14.46 GiB of weights on the GPU and kept PLE on host mmap. For the same 8,192 prompt IDs at 32,768 context (Q8 KV, graphs/prefix reuse/MTP off, 32 generated), the old HIP path measured **509 prefill / 105 decode tok/s**; native WMMA measured **1,533 / 105 tok/s** (medians of two and three runs). All 32 greedy output IDs matched. The same prompt in llama.cpp Vulkan `b13186` measured **2,155 / 91 tok/s** in one run. This is a throughput comparison, not a long-context quality evaluation.
+- `qwen4_mma_wmma_parity_test` checked the native product against a dense host reference. Additional split-model checks matched the CPU reference's greedy output with both resident and cached experts.
 
 ## Test kit
 

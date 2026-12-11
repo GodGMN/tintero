@@ -8007,6 +8007,17 @@ __global__ void moe_grouped_down_slot_q4k_q8_kernel(const uint8_t* __restrict__ 
 // into shared memory as FP16, once for the whole tile, and each warp then multiplies its
 // 16 rows by the token groups.
 constexpr int kTileRows = 64, kTileTokens = 64, kTileColumns = 32;
+
+// The MoE expert tiles stage one 16-value row of weights per line and one 16-value row of tokens per line,
+// which is exactly the operand layout of the RDNA 3 matrix core: lane & 15 is both the weight row of A and
+// the token of B's column. Those kernels therefore hand the staged lines to the WMMA product directly
+// instead of building PTX mma16816 fragments; every other Qwen4 kernel keeps the emulation through
+// ik2::k::mma16816.
+#if defined(QWEN4_MMA_RDNA3_WMMA) && QWEN4_HAS_RDNA3_WMMA
+#define QWEN4_MOE_WMMA 1
+#else
+#define QWEN4_MOE_WMMA 0
+#endif
 // Rows of the staged tiles are 72 bytes apart: at 64, the threads of a warp would write the
 // same few shared-memory banks.
 constexpr int kTileStride = kTileColumns + 4;
@@ -8166,12 +8177,53 @@ __global__ void moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, c
 
     for (int t0 = 0; t0 < count; t0 += kTileTokens) {
         const int tokens = min(kTileTokens, count - t0);
+#if QWEN4_MOE_WMMA
+        const int groups = (tokens + 15) / 16;   // one WMMA tile carries 16 tokens
+#else
         const int groups = (tokens + 7) / 8;
+#endif
         const int token = t0 + stage_row;
         const __half* x = token < count ? hidden + size_t(bucket_tok[start + token]) * K : nullptr;
         const bool live_row = row0 + stage_row < ff_dim;
         const uint8_t* gate = gate_exps + base + size_t(row0 + stage_row) * row_bytes;
         const uint8_t* up = up_exps + base + size_t(row0 + stage_row) * row_bytes;
+#if QWEN4_MOE_WMMA
+        // Lane & 15 selects the weight row of A and the token of B's column, so a staged line feeds the
+        // matrix core with one 32-byte load. The Float8 accumulators live across the whole K loop and D
+        // element i is weight row 2 i + (lane >> 4) of token lane & 15, as the hardware lays it out.
+        qwen4::mma_emu::WmmaFloat8 cg[kTileTokens / 16] = {}, cu[kTileTokens / 16] = {};
+        const int tile_row = warp * 16 + (lane & 15);
+        for (int k = 0; k < K; k += kTileColumns) {
+            stage_weights<Q>(gate, k + stage_half, live_row, &s_gate[stage_row][stage_half]);
+            stage_weights<Q>(up, k + stage_half, live_row, &s_up[stage_row][stage_half]);
+            stage_activations(x ? x + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
+            __syncthreads();
+            #pragma unroll
+            for (int column = 0; column < kTileColumns; column += 16) {
+                const __half* gate_col = &s_gate[tile_row][column];
+                const __half* up_col = &s_up[tile_row][column];
+                #pragma unroll
+                for (int g = 0; g < kTileTokens / 16; ++g) {
+                    if (g >= groups) break;
+                    const __half* token_col = &s_x[g * 16 + (lane & 15)][column];
+                    qwen4::mma_emu::wmma_product_16(gate_col, token_col, cg[g]);
+                    qwen4::mma_emu::wmma_product_16(up_col, token_col, cu[g]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int g = 0; g < kTileTokens / 16; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = t0 + g * 16 + (lane & 15);
+                const int row = row0 + warp * 16 + 2 * i + (lane >> 4);
+                if (idx >= count || row >= ff_dim) continue;
+                const float v = cg[g][i];
+                mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu[g][i]);
+            }
+        }
+#else
         float cg[8][4] = {}, cu[8][4] = {};
         for (int k = 0; k < K; k += kTileColumns) {
             stage_weights<Q>(gate, k + stage_half, live_row, &s_gate[stage_row][stage_half]);
@@ -8205,6 +8257,7 @@ __global__ void moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, c
                 mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu[g][i]);
             }
         }
+#endif
     }
 }
 
@@ -8229,11 +8282,46 @@ __global__ void moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size
 
     for (int t0 = 0; t0 < count; t0 += kTileTokens) {
         const int tokens = min(kTileTokens, count - t0);
+#if QWEN4_MOE_WMMA
+        const int groups = (tokens + 15) / 16;   // one WMMA tile carries 16 tokens
+#else
         const int groups = (tokens + 7) / 8;
+#endif
         const int token = t0 + stage_row;
         const __half* x = token < count ? mid + size_t(out_start + token) * ff_dim : nullptr;
         const bool live_row = row0 + stage_row < width;
         const uint8_t* down = down_exps + base + size_t(row0 + stage_row) * row_bytes;
+#if QWEN4_MOE_WMMA
+        // Same operand layout as the gate/up tile: lane & 15 is the weight row of A and the token of B's
+        // column, and the FP32 result i is weight row 2 i + (lane >> 4) of that token, so it lands in the
+        // slice's output without a cross-lane move.
+        qwen4::mma_emu::WmmaFloat8 c[kTileTokens / 16] = {};
+        const int tile_row = warp * 16 + (lane & 15);
+        for (int k = 0; k < ff_dim; k += kTileColumns) {
+            stage_weights<Q>(down, k + stage_half, live_row, &s_down[stage_row][stage_half]);
+            stage_activations(x ? x + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
+            __syncthreads();
+            #pragma unroll
+            for (int column = 0; column < kTileColumns; column += 16) {
+                const __half* down_col = &s_down[tile_row][column];
+                #pragma unroll
+                for (int g = 0; g < kTileTokens / 16; ++g) {
+                    if (g >= groups) break;
+                    qwen4::mma_emu::wmma_product_16(down_col, &s_x[g * 16 + (lane & 15)][column], c[g]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int g = 0; g < kTileTokens / 16; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = t0 + g * 16 + (lane & 15);
+                const int row = row0 + warp * 16 + 2 * i + (lane >> 4);
+                if (idx < count && row < width) out[size_t(out_start + idx) * width + row] = c[g][i];
+            }
+        }
+#else
         float c[8][4] = {};
         for (int k = 0; k < ff_dim; k += kTileColumns) {
             stage_weights<Q>(down, k + stage_half, live_row, &s_down[stage_row][stage_half]);
@@ -8261,6 +8349,7 @@ __global__ void moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size
                 if (idx < count && row < width) out[size_t(out_start + idx) * width + row] = c[g][i];
             }
         }
+#endif
     }
 }
 
