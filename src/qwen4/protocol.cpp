@@ -197,12 +197,15 @@ struct Request {
     std::vector<ImageKey> images;
 };
 
+constexpr int kMaxVerifyTokens = 16;
+constexpr int kMaxMtpDrafts = 7;
+
 struct BatchYield {
     enum class Kind { Prefill, Decode, Verify };
     Kind kind = Kind::Prefill;
     int slot = -1;
     uint64_t lora_generation = 0;
-    int tokens[8] = {};
+    int tokens[kMaxVerifyTokens] = {};
     int count = 0;
     Vec* logits = nullptr;
     CandidateRows* candidates = nullptr;
@@ -574,7 +577,7 @@ struct Session {
                                 static_cast<int>(req.prompt.size()) >= suffix_min_prompt;
         const int suffix_min_confirm = std::max(4, env_int("TINTERO_QWEN4_SUFFIX_MIN_CONFIRM", 6));
         const int suffix_min_direct = env_int("TINTERO_QWEN4_SUFFIX_MIN_DIRECT", 7);
-        const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, 2);
+        const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, kMaxMtpDrafts - 1);
         SuffixDraft suffix;
         int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
         if (use_suffix) {
@@ -584,7 +587,8 @@ struct Session {
         int drafted = 0, accepted = 0;
         int spec_rounds = 0;
         const bool draft_trace = env_flag("TINTERO_QWEN4_DRAFT_TRACE");
-        int acc_hist[8] = {};
+        constexpr int kMaxDflashVerify = 16;
+        int acc_hist[kMaxDflashVerify] = {};
         double spec_draft_ms = 0.0, spec_verify_ms = 0.0, spec_keep_ms = 0.0;
         const char* metrics_env = std::getenv("TINTERO_SPEC_METRICS");
         const bool spec_metrics_on = metrics_env && std::atoi(metrics_env) != 0;
@@ -694,7 +698,7 @@ struct Session {
                     continue;
                 }
                 const bool sample_draft = (req.sampling.temp > 0.0) && !env_flag("TINTERO_QWEN4_DFLASH_GREEDY");
-                double uniforms[8] = {};
+                double uniforms[kMaxDflashVerify] = {};
                 if (sample_draft) {
                     std::uniform_real_distribution<double> udist(0.0, 1.0);
                     for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(draft_rng);
@@ -704,7 +708,7 @@ struct Session {
                     id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
                 const auto t_d1 = Clock::now();
                 const int got = static_cast<int>(batch.steps.size());
-                int seq[9];
+                int seq[kMaxDflashVerify + 1];
                 seq[0] = id;
                 for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
                 if (rid.empty()) verify_rows = gpu_model->verify(seq, got + 1, compact);
@@ -792,7 +796,7 @@ struct Session {
                 gpu_model->keep(kept);
                 const auto t_k1 = Clock::now();
                 ++spec_rounds;
-                if (acc_this < 8) ++acc_hist[acc_this];
+                if (acc_this < kMaxDflashVerify) ++acc_hist[acc_this];
                 const double draft_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
                 const double verify_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
                 spec_draft_ms += draft_ms;
@@ -806,9 +810,11 @@ struct Session {
             }
             // The MTP head proposes up to `draft_steps` tokens after `id`. The model reads them
             // together, and every matching prefix stands. When suffix drafting is enabled, exact
-            // n-gram continuations from prompt+output extend the batch up to width 4.
+            // n-gram continuations from prompt+output extend the batch up to width `kMaxVerifyTokens`.
             const size_t read = req.prompt.size() + out.size() - 1;
-            const int max_total_drafts = use_suffix ? std::min(3, std::max(draft_steps, 1 + suffix_max_extra)) : draft_steps;
+            const int max_total_drafts = use_suffix
+                ? std::min(kMaxMtpDrafts, std::max(draft_steps, 1 + suffix_max_extra))
+                : std::min(kMaxMtpDrafts, draft_steps);
             const int max_ctx_drafts = static_cast<int>(std::min<size_t>(
                 static_cast<size_t>(max_total_drafts),
                 (static_cast<size_t>(context) > read + 1) ? (static_cast<size_t>(context) - read - 1) : 0));
@@ -818,10 +824,10 @@ struct Session {
             const auto t_d0 = Clock::now();
             const std::vector<int> proposed = gpu_model->draft_multi(id, std::max(1, want_mtp));
             const auto t_d1 = Clock::now();
-            int batch[4];
+            int batch[kMaxVerifyTokens];
             batch[0] = id;
             int usable_drafts = 0;
-            for (int j = 0; j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < 3; ++j) {
+            for (int j = 0; j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < kMaxMtpDrafts; ++j) {
                 const int d = proposed[j];
                 if (d < 0 || d >= vocab) break;
                 batch[1 + usable_drafts++] = d;
@@ -829,7 +835,7 @@ struct Session {
             int suffix_extra = 0;
             if (use_suffix && usable_drafts == 1 && want_total > 1) {
                 const int room = std::min(suffix_max_extra, want_total - 1);
-                int ext[3];
+                int ext[kMaxMtpDrafts];
                 const int got = suffix.extend_confirmed(batch[1], ext, room, suffix_min_confirm);
                 if (got > 0) {
                     for (int j = 0; j < got; ++j) {
@@ -903,16 +909,19 @@ struct Session {
             std::fflush(stderr);
         }
         if (spec_rounds > 0 && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
+            const int hist_n = std::clamp(dflash_drafting ? (gpu_model->draft_max_tokens() + 1) : 8, 8, kMaxDflashVerify);
             std::fprintf(stderr,
                          "qwen4 spec: mode=%s rounds=%d drafted=%d accepted=%d acc_per_step=%.3f "
-                         "t_draft_ms=%.3f t_verify_ms=%.3f t_keep_ms=%.3f hist=%d,%d,%d,%d,%d,%d,%d,%d\n",
+                         "t_draft_ms=%.3f t_verify_ms=%.3f t_keep_ms=%.3f hist=",
                          dflash_drafting ? "dflash2" : "mtp", spec_rounds, drafted, accepted,
                          double(accepted) / double(spec_rounds),
                          spec_draft_ms / double(spec_rounds),
                          spec_verify_ms / double(spec_rounds),
-                         spec_keep_ms / double(spec_rounds),
-                         acc_hist[0], acc_hist[1], acc_hist[2], acc_hist[3],
-                         acc_hist[4], acc_hist[5], acc_hist[6], acc_hist[7]);
+                         spec_keep_ms / double(spec_rounds));
+            for (int i = 0; i < hist_n; ++i) {
+                std::fprintf(stderr, "%s%d", i ? "," : "", acc_hist[i]);
+            }
+            std::fprintf(stderr, "\n");
             std::fflush(stderr);
         }
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
@@ -1084,6 +1093,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 parked.erase(restore);
                 parked_bytes -= saved.parked.size();
                 park(target);
+                gpu.set_ablate(saved.session->prefix_ablate);
                 gpu.unpark_prefix(saved.parked);
                 if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
                     std::fprintf(stderr, "qwen4 prefix: restored_bytes=%zu total_parked_bytes=%zu\n",
@@ -1352,9 +1362,8 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         const int requested = env_int("TINTERO_QWEN4_BATCH", 1, 8);
         const int park_mib = env_int("TINTERO_QWEN4_SLOT_PARK_MIB", 0, 65536);
         const int slots = env_int("TINTERO_QWEN4_CACHE_SLOTS", requested, 32);
-        const char* projection = std::getenv("QWEN4_ABLATE_VEC");
         const bool multi_requested = serve && (requested > 1 || (park_mib && slots > 1));
-        const bool batch_enabled = multi_requested && !(projection && *projection);
+        const bool batch_enabled = multi_requested;
         const bool enable_mtp = !draft_path.empty() || env_flag_default_on("TINTERO_QWEN4_MTP");
         const bool use_cpu_ref = env_flag("TINTERO_QWEN4_CPU_REF");
         std::unique_ptr<GpuModel> gpu_model;
@@ -1386,7 +1395,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
                 serve_batch(session, std::cin, active, cached, cached > active ? effective_park_mib : 0);
             } else {
                 if (multi_requested)
-                    std::fprintf(stderr, "qwen4: active_slots=1; CPU reference and block projection use serial generation\n");
+                    std::fprintf(stderr, "qwen4: active_slots=1; CPU reference uses serial generation\n");
                 ik2_metal::serve(session, std::cin);
             }
         } else {

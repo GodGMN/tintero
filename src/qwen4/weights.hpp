@@ -84,7 +84,7 @@ public:
     // Uploads model weights to VRAM in priority order, leaving at least `reserve_bytes` free.
     // `resident_extra`: memory that must stay free beside fully resident routed experts (the elastic KV growth up to
     // the context limit); when it does not fit, the experts go to the VRAM expert cache, which can give memory back.
-    void prepare_gpu(size_t reserve_bytes, size_t resident_extra = 0);
+    void prepare_gpu(size_t reserve_bytes, size_t resident_extra = 0, bool skip_mtp = false);
     // Returns descriptor for a tensor (data is a GPU pointer when on_gpu is true).
     TensorView view(const std::string& name) const;
     // Uploads a small tensor unpacked to FP32 on GPU (cached by name).

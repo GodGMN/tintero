@@ -91,6 +91,92 @@ inline HostRamInfo query_host_ram() {
     return info;
 }
 
+// Query current process resident set size (VmRSS) on POSIX. Returns 0 if unavailable.
+inline size_t query_process_rss_bytes() {
+#ifndef _WIN32
+    FILE* f = std::fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    size_t rss = 0;
+    char line[256];
+    while (std::fgets(line, sizeof(line), f)) {
+        unsigned long long kb = 0;
+        if (std::sscanf(line, "VmRSS: %llu kB", &kb) == 1) {
+            rss = static_cast<size_t>(kb) * 1024;
+            break;
+        }
+    }
+    std::fclose(f);
+    return rss;
+#else
+    return 0;
+#endif
+}
+
+// Adaptive pinned host RAM budget for expert caching.
+// Accounts for live host MemAvailable and remaining non-reclaimable cgroup room (which already
+// reflects this process RSS, the server, and any loaded vision encoder) using bounded proportional
+// reserves instead of fixed 2-2.5 GiB deductions. When the full offloaded model fits above the
+// strict safety floor, stretches into that band (also saving the pinned staging ring) instead of
+// spilling the last few percent unnecessarily.
+struct AdaptiveHostBudget {
+    size_t budget = 0;
+    size_t sys_cap = 0;
+    size_t cg_cap = 0;
+    bool stretched_to_fit = false;
+};
+
+inline AdaptiveHostBudget compute_adaptive_host_ram_budget(
+    const HostRamInfo& ram,
+    size_t cg_limit,
+    size_t cg_avail,
+    size_t proc_rss,
+    size_t total_offload_bytes,
+    size_t partial_stage_bytes,
+    bool is_windows =
+#ifdef _WIN32
+        true
+#else
+        false
+#endif
+) {
+    AdaptiveHostBudget out{};
+    if (ram.avail == 0 || total_offload_bytes == 0) return out;
+
+    const size_t sys_min_res = is_windows ? (size_t(1536) << 20) : (size_t(1024) << 20);
+    const size_t sys_max_res = is_windows ? (size_t(3072) << 20) : (size_t(2048) << 20);
+    const size_t sys_normal_res = std::clamp(ram.avail / (is_windows ? 8 : 10), sys_min_res, sys_max_res);
+    const size_t sys_normal = ram.avail > sys_normal_res ? (ram.avail - sys_normal_res) : 0;
+    const size_t sys_floor = ram.avail > sys_min_res ? (ram.avail - sys_min_res) : 0;
+
+    size_t cg_normal = std::numeric_limits<size_t>::max();
+    size_t cg_floor = std::numeric_limits<size_t>::max();
+    if (cg_limit > 0) {
+        const size_t avail_room = (cg_avail != std::numeric_limits<size_t>::max())
+            ? cg_avail
+            : (cg_limit > proc_rss ? (cg_limit - proc_rss) : 0);
+        constexpr size_t kCgMinReserve = size_t(768) << 20;
+        constexpr size_t kCgMaxReserve = size_t(1536) << 20;
+        const size_t cg_normal_res = std::clamp(avail_room / 10, kCgMinReserve, kCgMaxReserve);
+        cg_normal = avail_room > cg_normal_res ? (avail_room - cg_normal_res) : 0;
+        cg_floor = avail_room > kCgMinReserve ? (avail_room - kCgMinReserve) : 0;
+    }
+
+    const size_t normal_cap = std::min(sys_normal, cg_normal);
+    const size_t floor_cap = std::min(sys_floor, cg_floor);
+    out.sys_cap = sys_normal;
+    out.cg_cap = cg_normal;
+
+    if (total_offload_bytes <= normal_cap) {
+        out.budget = total_offload_bytes;
+    } else if (total_offload_bytes <= floor_cap) {
+        out.budget = total_offload_bytes;
+        out.stretched_to_fit = true;
+    } else {
+        out.budget = normal_cap > partial_stage_bytes ? (normal_cap - partial_stage_bytes) : 0;
+    }
+    return out;
+}
+
 // Default RAM budget for experts when auto-sizing: leave OS & desktop headroom so the machine stays responsive.
 inline size_t default_host_ram_budget(const HostRamInfo& info = query_host_ram()) {
     if (info.avail == 0) return 0;
@@ -1026,7 +1112,7 @@ struct HostExpertStore {
             }
             P.free_slots = 0;
         }
-        if (vram_score && (allow_evict || vram_dup_only)) {
+        if (vram_score) {
             int best_s = -1;
             int best_vs = -1;
             const int window = std::min(P.n_slots, 64);

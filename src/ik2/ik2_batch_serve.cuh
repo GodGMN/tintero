@@ -9,6 +9,7 @@ inline uint64_t serve_base_seed() {
 // One line from the Maya frontend owns one slot until DONE. Only the scheduler touches GPU state.
 struct BatchRequest {
     int rid = 0, limit = 0, generated = 0, pos = 0, token = 0;
+    bool ablate = false;
     std::vector<int> ids, stops;
     std::string image_path;
     SampleCfg sampling;
@@ -99,7 +100,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         std::vector<int> slots, buckets;
         OutMode mode = OutMode::kNone;
     };
-    VerifyGraph verify_graphs[kBlockMax + 1][3];  // lone-slot width and attention depth bucket
+    VerifyGraph verify_graphs[kBlockMax + 1][3][2];  // lone-slot width, attention depth bucket, and ablation active
     auto inbox = std::make_shared<BatchInbox>();
     std::thread([inbox] {
         std::string line;
@@ -163,6 +164,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         r.rng.seed(seeds());
         in >> r.limit;
         std::string word, ids;
+        bool ablate_ok = true;
         while (in >> word) {
             const size_t eq = word.find('=');
             if (eq == std::string::npos) {
@@ -175,7 +177,11 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             if (key == "rid") r.rid = std::atoi(value);
             else if (key == "seed" && std::atoll(value) >= 0) { r.rng.seed(std::atoll(value)); r.seeded = true; }
             else if (key == "stop_token") r.stops.push_back(std::atoi(value));
-            else r.sampling.read_key(key, value);
+            else if (key == "ablate") {
+                if (std::strcmp(value, "0") == 0) r.ablate = false;
+                else if (std::strcmp(value, "1") == 0) r.ablate = true;
+                else ablate_ok = false;
+            } else r.sampling.read_key(key, value);
         }
         bool valid = !ids.empty();
         for (const char* p = ids.c_str(); *p && valid;) {
@@ -186,6 +192,14 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             p = *end ? end + 1 : end;
         }
         const auto free = std::find(slots.begin(), slots.end(), nullptr);
+        if (!ablate_ok) {
+            std::printf("ERR %d IK2_ABLATE: expected ablate=0 or ablate=1\n", r.rid);
+            return;
+        }
+        if (r.ablate && g_abl_r.empty()) {
+            std::printf("ERR %d IK2_ABLATE: no refusal direction loaded\n", r.rid);
+            return;
+        }
         if (!valid || !r.rid || r.limit < 0 || r.ids.size() + r.limit > (size_t)ctx || (!drafter && free == slots.end())) {
             std::printf("ERR %d %s\n", r.rid, free == slots.end() ? "all slots busy" : "invalid prompt or context length");
             return;
@@ -196,8 +210,9 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         else *free = std::move(request);
     };
 
-    std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=1 cache_slots=%d\n",
-                kv_format_name(), ctx, width);
+    const int has_ablate = g_abl_r.empty() ? 0 : 1;
+    std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=1 cache_slots=%d ablate=%d ablate_per_request=%d\n",
+                kv_format_name(), ctx, width, has_ablate, has_ablate);
     std::printf("READY %d stop multi=%d\n", ctx, width);
     std::fflush(stdout);
     int next_prefill = 0;
@@ -260,6 +275,8 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             // A one-token prefill must use this slot's addresses, including after a slot change.
             const bool graphs = g_graph;
             g_graph = false;
+            g_abl_active = r.ablate;
+            g_abl_use_srow = false;
             forward(M, r.ids.data() + r.pos, n, r.pos, false, (last || (drafter && n == 1)) ? OutMode::kLogits : OutMode::kNone,
                     {}, logits, nullptr, t_exp);
             g_graph = graphs;
@@ -358,15 +375,21 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             else fast_block_launches(M, W, T, mode, buf, &rows);
         };
         CU(cudaMemcpyAsync(rows.device_slots, rows.slots.data(), T * sizeof(int), cudaMemcpyHostToDevice, g_s));
-        if (g_abl_tokens >= 0 && g_abl_srow && T <= kAblRows) {   // each row's ablation strength by its generated tokens
+        bool any_ablate = false;
+        if (!g_abl_r.empty() && g_abl_decode && g_abl_srow && T <= kAblRows) {
             for (int t = 0; t < T; ++t) {
                 const BatchRequest& r = *slots[rows.slots[t]];
-                g_abl_srow_h[t] = W.pos_h[t] - (int) r.ids.size() < g_abl_tokens ? 1.0f : 0.0f;
+                const bool on = r.ablate && (g_abl_tokens < 0 || W.pos_h[t] - (int) r.ids.size() < g_abl_tokens);
+                g_abl_srow_h[t] = on ? 1.0f : 0.0f;
+                any_ablate |= on;
             }
-            CU(cudaMemcpyAsync(g_abl_srow, g_abl_srow_h, T * sizeof(float), cudaMemcpyHostToDevice, g_s));
+            if (any_ablate)
+                CU(cudaMemcpyAsync(g_abl_srow, g_abl_srow_h, T * sizeof(float), cudaMemcpyHostToDevice, g_s));
         }
+        g_abl_active = any_ablate;
+        g_abl_use_srow = any_ablate;
         if (g_graph) {
-            auto& cached = verify_graphs[solo ? B : 0][std::max(0, block_bucket)];
+            auto& cached = verify_graphs[solo ? B : 0][std::max(0, block_bucket)][any_ablate ? 1 : 0];
             auto& graph = cached.graph;
             if (!graph.exec || cached.slots != rows.slots || cached.buckets != rows.buckets || cached.mode != mode) {
                 if (graph.exec) {
