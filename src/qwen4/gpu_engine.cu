@@ -7491,8 +7491,8 @@ __global__ void moe_gate_up_slab_iq_q8_kernel(size_t up_off, size_t g_rb, size_t
     const uint8_t* slab = plan->u_slab[u];
     const uint8_t* g_src = slab + size_t(row) * g_rb;
     const uint8_t* u_src = slab + up_off + size_t(row) * u_rb;
-    __shared__ __align__(16) uint8_t s_g[4][kMaxSmemGateUpRowBytes];
-    __shared__ __align__(16) uint8_t s_u[4][kMaxSmemGateUpRowBytes];
+    __shared__ alignas(16) uint8_t s_g[4][kMaxSmemGateUpRowBytes];
+    __shared__ alignas(16) uint8_t s_u[4][kMaxSmemGateUpRowBytes];
     const bool stage = plan->u_is_host[u] &&
                        g_rb <= kMaxSmemGateUpRowBytes && u_rb <= kMaxSmemGateUpRowBytes &&
                        ((g_rb & 3) == 0) && ((u_rb & 3) == 0) &&
@@ -7524,8 +7524,8 @@ __global__ void moe_gate_up_slab_q4k_q8_kernel(size_t up_off, size_t g_rb, size_
     const uint8_t* slab = plan->u_slab[u];
     const uint8_t* g_src = slab + size_t(row) * g_rb;
     const uint8_t* u_src = slab + up_off + size_t(row) * u_rb;
-    __shared__ __align__(16) uint8_t s_g[4][kMaxSmemGateUpRowBytes];
-    __shared__ __align__(16) uint8_t s_u[4][kMaxSmemGateUpRowBytes];
+    __shared__ alignas(16) uint8_t s_g[4][kMaxSmemGateUpRowBytes];
+    __shared__ alignas(16) uint8_t s_u[4][kMaxSmemGateUpRowBytes];
     const bool stage = plan->u_is_host[u] &&
                        g_rb <= kMaxSmemGateUpRowBytes && u_rb <= kMaxSmemGateUpRowBytes &&
                        ((g_rb & 3) == 0) && ((u_rb & 3) == 0) &&
@@ -7557,8 +7557,8 @@ __global__ void moe_gate_up_slab_f32_kernel(size_t up_off, size_t g_rb, size_t u
     const uint8_t* slab = plan->u_slab[u];
     const uint8_t* g_src = slab + size_t(row) * g_rb;
     const uint8_t* u_src = slab + up_off + size_t(row) * u_rb;
-    __shared__ __align__(16) uint8_t s_g[4][kMaxSmemGateUpRowBytes];
-    __shared__ __align__(16) uint8_t s_u[4][kMaxSmemGateUpRowBytes];
+    __shared__ alignas(16) uint8_t s_g[4][kMaxSmemGateUpRowBytes];
+    __shared__ alignas(16) uint8_t s_u[4][kMaxSmemGateUpRowBytes];
     const bool stage = plan->u_is_host[u] &&
                        g_rb <= kMaxSmemGateUpRowBytes && u_rb <= kMaxSmemGateUpRowBytes &&
                        ((g_rb & 3) == 0) && ((u_rb & 3) == 0) &&
@@ -7587,7 +7587,7 @@ __global__ void moe_down_slab_iq_q8_kernel(size_t dn_off, size_t d_rb,
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= width) return;
     const uint8_t* w_src = plan->u_slab[u] + dn_off + size_t(row) * d_rb;
-    __shared__ __align__(16) uint8_t s_w[8][kMaxSmemDownRowBytes];
+    __shared__ alignas(16) uint8_t s_w[8][kMaxSmemDownRowBytes];
     const bool stage = plan->u_is_host[u] &&
                        d_rb <= kMaxSmemDownRowBytes && ((d_rb & 3) == 0) &&
                        ((reinterpret_cast<uintptr_t>(w_src) & 3) == 0);
@@ -7611,7 +7611,7 @@ __global__ void moe_down_slab_q4k_q8_kernel(size_t dn_off, size_t d_rb,
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= width) return;
     const uint8_t* w_src = plan->u_slab[u] + dn_off + size_t(row) * d_rb;
-    __shared__ __align__(16) uint8_t s_w[8][kMaxSmemDownRowBytes];
+    __shared__ alignas(16) uint8_t s_w[8][kMaxSmemDownRowBytes];
     const bool stage = plan->u_is_host[u] &&
                        d_rb <= kMaxSmemDownRowBytes && ((d_rb & 3) == 0) &&
                        ((reinterpret_cast<uintptr_t>(w_src) & 3) == 0);
@@ -7635,7 +7635,7 @@ __global__ void moe_down_slab_f32_kernel(size_t dn_off, size_t d_rb,
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= width) return;
     const uint8_t* w_src = plan->u_slab[u] + dn_off + size_t(row) * d_rb;
-    __shared__ __align__(16) uint8_t s_w[4][kMaxSmemDownRowBytes];
+    __shared__ alignas(16) uint8_t s_w[4][kMaxSmemDownRowBytes];
     const bool stage = plan->u_is_host[u] &&
                        d_rb <= kMaxSmemDownRowBytes && ((d_rb & 3) == 0) &&
                        ((reinterpret_cast<uintptr_t>(w_src) & 3) == 0);
