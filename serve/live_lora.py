@@ -84,14 +84,23 @@ class LiveLora:
         adapter = Adapter(name, next(self.ids), Path(workdir.name) / "adapter.gguf", scale)
         try:
             self._copy(path, adapter.path)
-            with self.service.fifo:
+            engine = self.service.engine
+            if getattr(engine, "multi", 0) and engine.alive():
                 if self.service.stopping:
                     raise ValueError("the server is stopping")
-                self.service.ensure_engine()
-                self.service.engine.ensure_lora(adapter)
+                engine.ensure_lora(adapter)
                 weakref.finalize(adapter, self.retired.put, (adapter.generation, workdir))
                 with self.lock:
                     self.aliases[name] = adapter
+            else:
+                with self.service.fifo:
+                    if self.service.stopping:
+                        raise ValueError("the server is stopping")
+                    self.service.ensure_engine()
+                    self.service.engine.ensure_lora(adapter)
+                    weakref.finalize(adapter, self.retired.put, (adapter.generation, workdir))
+                    with self.lock:
+                        self.aliases[name] = adapter
         except BaseException:
             workdir.cleanup()
             raise
@@ -106,8 +115,12 @@ class LiveLora:
         while (item := self.retired.get()) is not None:
             generation, workdir = item
             try:
-                with self.service.fifo:
-                    self.service.engine.release_lora(generation)
+                engine = self.service.engine
+                if getattr(engine, "multi", 0):
+                    engine.release_lora(generation)
+                else:
+                    with self.service.fifo:
+                        engine.release_lora(generation)
                 workdir.cleanup()
             except (OSError, RuntimeError, ValueError) as error:
                 print(f"[tintero] could not retire LoRA generation {generation}: {error}", flush=True)

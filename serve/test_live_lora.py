@@ -161,10 +161,14 @@ class LiveLoraHTTP(unittest.TestCase):
         self.load("a", "A.gguf")
         gate = self.root / "hold"
         gate.touch()
-        conn, resp = self.chat("a", raw=True)
-        self.addCleanup(conn.close)
-        while b'"content": "A"' not in resp.readline():
-            self.assertFalse(resp.isclosed(), "stream closed before its first token")
+        slots = max(1, self.engine.multi)
+        streams = []
+        for _ in range(slots):
+            conn, resp = self.chat("a", raw=True)
+            self.addCleanup(conn.close)
+            while b'"content": "A"' not in resp.readline():
+                self.assertFalse(resp.isclosed(), "stream closed before its first token")
+            streams.append(resp)
         errors = []
 
         def queued_chat():
@@ -186,7 +190,8 @@ class LiveLoraHTTP(unittest.TestCase):
             self.assertTrue(self.engine._loaded_loras)
         finally:
             gate.unlink(missing_ok=True)
-        self.assertEqual(resp.read().count(b'"content": "A"'), 2)
+        for resp in streams:
+            self.assertEqual(resp.read().count(b'"content": "A"'), 2)
         pending.join(timeout=10)
         self.assertFalse(pending.is_alive())
         self.assertEqual(errors, [])
@@ -259,6 +264,161 @@ class LiveLoraHTTP(unittest.TestCase):
 
 class LiveLoraInklingHTTP(LiveLoraHTTP):
     engine_kind = "ik2"
+
+
+def protocol_peer_multi():
+    import threading
+
+    print("INFO engine_kind=qwen4 live_lora=1 active_slots=3", flush=True)
+    print("READY 4096 stop multi=3", flush=True)
+    lock = threading.Lock()
+    out_lock = threading.Lock()
+    weights = {}
+    stops = {}
+
+    def emit(text):
+        with out_lock:
+            print(text, flush=True)
+
+    def run_gen(rid, count, prompt_len, generation, stop_ev):
+        with lock:
+            token = weights[generation] if generation is not None else ord("X")
+        gate = Path(os.environ["LORA_TEST_DIR"]) / f"hold_{generation or 'base'}"
+        global_gate = Path(os.environ["LORA_TEST_DIR"]) / "hold"
+        emitted = 0
+        for i in range(count):
+            if stop_ev.is_set():
+                break
+            emit(f"T {rid} {token}")
+            emitted += 1
+            if i == 0:
+                deadline = time.monotonic() + 8
+                while (gate.exists() or global_gate.exists()) and not stop_ev.is_set() and time.monotonic() < deadline:
+                    time.sleep(.01)
+        reason = "cancel" if stop_ev.is_set() else "length"
+        emit(f"DONE {rid} {emitted} {prompt_len} 1 1 {reason} 0 0 0")
+        with lock:
+            stops.pop(rid, None)
+
+    workers = []
+    for line in sys.stdin:
+        op, *args = line.split()
+        if op == "LORA_LOAD":
+            path, scale = bytes.fromhex(args[1]).decode().rsplit(":", 1)
+            token = Path(path).read_bytes()
+            if token not in (b"A", b"B"):
+                emit("LORA_ERR invalid fixture")
+                continue
+            with lock:
+                weights[args[0]] = ord(token) if float(scale) else ord("X")
+            emit("LORA_OK 0")
+        elif op == "LORA_UNLOAD":
+            with lock:
+                weights.pop(args[0], None)
+            emit("LORA_OK 0")
+        elif op == "STOP":
+            with lock:
+                if args:
+                    ev = stops.get(args[0])
+                    if ev:
+                        ev.set()
+                else:
+                    for ev in stops.values():
+                        ev.set()
+        elif op == "GEN":
+            rid = next(arg.split("=")[1] for arg in args if arg.startswith("rid="))
+            generation = next((arg.split("=")[1] for arg in args if arg.startswith("lora_generation=")), None)
+            count = min(int(args[0]), 3)
+            prompt_len = len(args[-1].split(","))
+            stop_ev = threading.Event()
+            with lock:
+                stops[rid] = stop_ev
+            t = threading.Thread(target=run_gen, args=(rid, count, prompt_len, generation, stop_ev), daemon=True)
+            t.start()
+            workers.append(t)
+        elif op == "QUIT":
+            break
+    for t in workers:
+        t.join(timeout=5)
+
+
+class LiveLoraMultiHTTP(LiveLoraHTTP):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dir = self.root / "adapter space"
+        self.dir.mkdir()
+        (self.dir / "A.gguf").write_bytes(b"A")
+        (self.dir / "B.gguf").write_bytes(b"B")
+        (self.dir / "bad.gguf").write_bytes(b"invalid")
+        (self.root / "outside.gguf").write_bytes(b"A")
+        peer = self.root / "peer_multi.py"
+        peer.write_text("#!/usr/bin/env python3\nfrom serve.test_live_lora import protocol_peer_multi\nprotocol_peer_multi()\n")
+        launcher = script_exe(peer)
+        if os.name != "nt":
+            shell = self.root / "peer_multi.sh"
+            shell.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(peer))} \"$@\"\n")
+            shell.chmod(0o700)
+            launcher = str(shell)
+        self.engine = StrataEngine(launcher, [], cwd=str(ROOT),
+                                   env={**os.environ, "LORA_TEST_DIR": str(self.root), "PYTHONPATH": str(ROOT)})
+        self.assertEqual(self.engine.multi, 3)
+        svc = Service(self.engine, ByteTokenizer(), ChatTemplate(source="{{ messages[0].content }}"),
+                      model_name="base")
+        svc.fifo.set_capacity(self.engine.multi)
+        svc.api_key = "fixture"
+        svc.model_management = True
+        svc.live_lora = LiveLora(svc, self.dir)
+        self.svc = svc
+        self.httpd = serve(svc, port=0)
+        self.addCleanup(self.close)
+
+    def close(self):
+        for name in ("hold", "hold_base", "hold_1", "hold_2", "hold_3", "hold_4"):
+            (self.root / name).unlink(missing_ok=True)
+        super().close()
+
+    def test_concurrent_base_and_adapters_plus_live_load_unload_while_streaming(self):
+        self.load("a", "A.gguf")
+        # Hold adapter A (generation 1) mid-stream while loading B and serving base + B concurrently.
+        gate_a = self.root / "hold_1"
+        gate_base = self.root / "hold_base"
+        gate_a.touch()
+        gate_base.touch()
+        try:
+            conn_a, resp_a = self.chat("a", raw=True)
+            self.addCleanup(conn_a.close)
+            while b'"content": "A"' not in resp_a.readline():
+                self.assertFalse(resp_a.isclosed(), "stream A closed before first token")
+
+            conn_base, resp_base = self.chat("base", raw=True)
+            self.addCleanup(conn_base.close)
+            while b'"content": "X"' not in resp_base.readline():
+                self.assertFalse(resp_base.isclosed(), "stream base closed before first token")
+
+            # Live LORA_LOAD must complete immediately even while A and base are streaming.
+            self.load("b", "B.gguf")
+            self.chat("b", "BBB")
+
+            # Live LORA_UNLOAD of A while A and base are still streaming.
+            self.assertEqual(self.request(UNLOAD, {"lora_name": "a"})[0], 200)
+            self.assertEqual(self.chat("a")[0], 404)
+            self.assertIn(1, self.engine._loaded_loras)
+        finally:
+            gate_a.unlink(missing_ok=True)
+
+        # Finish A while base is STILL streaming: A's generation must retire promptly without waiting for base.
+        self.assertEqual(resp_a.read().count(b'"content": "A"'), 2)
+        deadline = time.monotonic() + 5
+        while 1 in self.engine._loaded_loras and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertNotIn(1, self.engine._loaded_loras)
+        self.assertIn(2, self.engine._loaded_loras)
+
+        gate_base.unlink(missing_ok=True)
+        self.assertEqual(resp_base.read().count(b'"content": "X"'), 2)
+        self.chat("b", "BBB")
 
 
 if __name__ == "__main__":

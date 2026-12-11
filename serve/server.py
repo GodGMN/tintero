@@ -894,6 +894,8 @@ class StrataEngine:
                  env: dict | None = None):
         self.protocol_ready = False
         self._loaded_loras = set()
+        self._lora_lock = threading.Lock()
+        self._lora_replies: queue.Queue = queue.Queue()
         if os.name == "nt" and not Path(exe).exists() and Path(exe + ".exe").exists():
             exe = exe + ".exe"
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died
@@ -1006,6 +1008,9 @@ class StrataEngine:
             return
         self.ended = True                               # its output closed: it is gone, even before the OS says so
         lines.put(None)
+        lora_replies = getattr(self, "_lora_replies", None)
+        if lora_replies is not None:
+            lora_replies.put(None)
         with self._routes_lock:
             for q in self._routes.values():
                 q.put(None)
@@ -1025,6 +1030,11 @@ class StrataEngine:
                     return True
                 return line.startswith(("T ", "PP ", "DONE "))   # a request already gone: dropped
             return False
+        if line.startswith(("LORA_OK ", "LORA_ERR ")):
+            lora_replies = getattr(self, "_lora_replies", None)
+            if lora_replies is not None:
+                lora_replies.put(line)
+            return True
         if line.startswith("NOTE "):
             print("[tintero] " + line[5:].strip(), flush=True)
             return True
@@ -1126,6 +1136,7 @@ class StrataEngine:
         except (OSError, subprocess.TimeoutExpired):
             pass
         wait_gpu_release(self.proc.pid)
+        self._lora_replies.put(None)
         with self._routes_lock:                         # requests still waiting on the dead one: it is gone
             for q in self._routes.values():
                 q.put(None)
@@ -1320,12 +1331,16 @@ class StrataEngine:
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def _lora_command(self, command):
-        if self.info.get("live_lora") != 1 or self.multi:
+        if self.info.get("live_lora") != 1:
             raise EngineDied("the engine does not support live LoRA")
         try:
-            self.proc.stdin.write(command + "\n")
-            self.proc.stdin.flush()
-            line = self.lines.get(timeout=request_timeout())
+            if self.multi:
+                self._multi_command(command)
+                line = self._lora_replies.get(timeout=request_timeout())
+            else:
+                self.proc.stdin.write(command + "\n")
+                self.proc.stdin.flush()
+                line = self.lines.get(timeout=request_timeout())
         except (OSError, queue.Empty):
             self._end("the engine did not answer a LoRA command")
             raise EngineDied("the engine did not answer a LoRA command") from None
@@ -1337,15 +1352,17 @@ class StrataEngine:
             raise EngineDied("invalid LoRA reply from the engine")
 
     def ensure_lora(self, adapter):
-        if adapter.generation not in self._loaded_loras:
-            spec = f"{adapter.path}:{adapter.scale}"
-            self._lora_command(f"LORA_LOAD {adapter.generation} {spec.encode('utf-8').hex()}")
-            self._loaded_loras.add(adapter.generation)
+        with self._lora_lock:
+            if adapter.generation not in self._loaded_loras:
+                spec = f"{adapter.path}:{adapter.scale}"
+                self._lora_command(f"LORA_LOAD {adapter.generation} {spec.encode('utf-8').hex()}")
+                self._loaded_loras.add(adapter.generation)
 
     def release_lora(self, generation):
-        if generation in self._loaded_loras and self.alive():
-            self._lora_command(f"LORA_UNLOAD {generation}")
-            self._loaded_loras.remove(generation)
+        with self._lora_lock:
+            if generation in self._loaded_loras and self.alive():
+                self._lora_command(f"LORA_UNLOAD {generation}")
+                self._loaded_loras.remove(generation)
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -1542,6 +1559,9 @@ class StrataEngine:
     def _generate_multi(self, ids, max_new, sampling, cancel, embeddings=None):
         """generate() on an engine that runs several conversations: this request's GEN carries rid=<id>, its lines come
         back through its own queue (_route), and STOP <id> ends it alone."""
+        adapter = (sampling or {}).get("_live_lora")
+        if isinstance(adapter, Adapter):
+            self.ensure_lora(adapter)
         rid = next(self._rids)
         ends0 = self._asked_end()                         # (_ended_itself: what the server asked of the engine)
         q: queue.Queue = queue.Queue()
@@ -1549,7 +1569,10 @@ class StrataEngine:
             self._routes[rid] = q
         self.progress = None
         self.prefill_tok_s_mean = None
-        keys = self.sampling_keys(sampling or {}, ik2=is_ik2(self)) + f" rid={rid}"
+        keys = self.sampling_keys(sampling or {}, ik2=is_ik2(self))
+        if isinstance(adapter, Adapter):
+            keys += f" lora_generation={adapter.generation}"
+        keys += f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:
@@ -6300,7 +6323,7 @@ def main(argv=None) -> int:
             engine.close()
             vision.close()
             ap.error("Qwen4 image input requires an image-capable native CUDA engine without MTP")
-        if lora_directory and (engine.info.get("live_lora") != 1 or engine.multi):
+        if lora_directory and engine.info.get("live_lora") != 1:
             engine.close()
             if vision:
                 vision.close()
