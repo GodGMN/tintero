@@ -923,6 +923,12 @@ __global__ void rdna3_block_gu_nvfp4_kernel(const uint8_t* const* __restrict__ b
     const uint8_t* bl = blob[g];
     const int* tok_g = tok + g * kGroupMax;
     const int* row_g = row + g * kGroupMax;
+    int tg[MaxT], rg[MaxT];
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) {
+        tg[t] = t < ng ? tok_g[t] : 0;
+        rg[t] = t < ng ? row_g[t] : 0;
+    }
     const size_t rb = (size_t)(C / 64) * 36;
     const uint8_t* wg = bl + (size_t)r * rb;
     const uint8_t* wu = wg + off_up;
@@ -944,7 +950,7 @@ __global__ void rdna3_block_gu_nvfp4_kernel(const uint8_t* const* __restrict__ b
 #pragma unroll
             for (int t = 0; t < MaxT; ++t) {
                 if (t >= ng) break;
-                const uint16_t* xp = x16 + (size_t)tok_g[t] * C + koff;
+                const uint16_t* xp = x16 + (size_t)tg[t] * C + koff;
                 const uint4 x0 = *(const uint4*)(xp + 0);
                 const uint4 x1 = *(const uint4*)(xp + 8);
                 float a = ag[t];
@@ -967,7 +973,7 @@ __global__ void rdna3_block_gu_nvfp4_kernel(const uint8_t* const* __restrict__ b
 #pragma unroll
             for (int t = 0; t < MaxT; ++t) {
                 if (t >= ng) break;
-                const uint16_t* xp = x16 + (size_t)tok_g[t] * C + koff;
+                const uint16_t* xp = x16 + (size_t)tg[t] * C + koff;
                 const uint4 x0 = *(const uint4*)(xp + 0);
                 const uint4 x1 = *(const uint4*)(xp + 8);
                 float a = au[t];
@@ -985,7 +991,7 @@ __global__ void rdna3_block_gu_nvfp4_kernel(const uint8_t* const* __restrict__ b
         const float vg = wsum32(ag[t]);
         const float vu = wsum32(au[t]);
         if (lane == 0) {
-            const int slot = row_g[t];
+            const int slot = rg[t];
             const float g_val = vg * (sg ? sg[slot] : 1.0f);
             const float u_val = vu * (su ? su[slot] : 1.0f);
             const float v = gcap * tanhf(g_val / gcap) * (1.f / (1.f + expf(-g_val))) * ucap * tanhf(u_val / ucap);
@@ -1007,6 +1013,9 @@ __global__ void rdna3_block_down_nvfp4_kernel(const uint8_t* const* __restrict__
     if (r >= C) return;
     const uint8_t* w = blob[g] + off_down;
     const int* row_g = row + g * kGroupMax;
+    int rg[MaxT];
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) rg[t] = t < ng ? row_g[t] : 0;
     const size_t rb = (size_t)(F / 64) * 36;
     const uint8_t* wr = w + (size_t)r * rb;
     float acc[MaxT] = {};
@@ -1025,7 +1034,7 @@ __global__ void rdna3_block_down_nvfp4_kernel(const uint8_t* const* __restrict__
 #pragma unroll
         for (int t = 0; t < MaxT; ++t) {
             if (t >= ng) break;
-            const uint16_t* hp = h + (size_t)row_g[t] * F + koff;
+            const uint16_t* hp = h + (size_t)rg[t] * F + koff;
             const uint4 x0 = *(const uint4*)(hp + 0);
             const uint4 x1 = *(const uint4*)(hp + 8);
             float a = acc[t];
@@ -1040,7 +1049,7 @@ __global__ void rdna3_block_down_nvfp4_kernel(const uint8_t* const* __restrict__
     for (int t = 0; t < MaxT; ++t) {
         if (t >= ng) break;
         const float v = wsum32(acc[t]);
-        if (lane == 0) y[(size_t)row_g[t] * C + r] = v;
+        if (lane == 0) y[(size_t)rg[t] * C + r] = v;
     }
 }
 
@@ -1081,6 +1090,12 @@ __global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob
     const uint8_t* bl = blob[g];
     const int* tok_g = tok + g * kGroupMax;
     const int* row_g = row + g * kGroupMax;
+    int tg[MaxT], rg[MaxT];
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) {
+        tg[t] = t < ng ? tok_g[t] : 0;
+        rg[t] = t < ng ? row_g[t] : 0;
+    }
     const size_t rb = (size_t)(C / 32) * kBlkBytes;
     const uint8_t* wg = bl + (size_t)r * rb;
     const uint8_t* wu = wg + off_up;
@@ -1105,7 +1120,7 @@ __global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob
 #pragma unroll
             for (int t = 0; t < MaxT; ++t) {
                 if (t >= ng) break;
-                const uint16_t* xp = x16 + (size_t)tok_g[t] * C + koff;
+                const uint16_t* xp = x16 + (size_t)tg[t] * C + koff;
                 ag[t] = fmaf(dg, weights.dot(xp), ag[t]);
             }
         }
@@ -1127,7 +1142,7 @@ __global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob
 #pragma unroll
             for (int t = 0; t < MaxT; ++t) {
                 if (t >= ng) break;
-                const uint16_t* xp = x16 + (size_t)tok_g[t] * C + koff;
+                const uint16_t* xp = x16 + (size_t)tg[t] * C + koff;
                 au[t] = fmaf(du, weights.dot(xp), au[t]);
             }
         }
@@ -1138,7 +1153,7 @@ __global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob
         const float vg = wsum32(ag[t]);
         const float vu = wsum32(au[t]);
         if (lane == 0) {
-            const int slot = row_g[t];
+            const int slot = rg[t];
             const float g_val = vg * (sg ? sg[slot] : 1.0f);
             const float u_val = vu * (su ? su[slot] : 1.0f);
             const float v = gcap * tanhf(g_val / gcap) * (1.f / (1.f + expf(-g_val))) * ucap * tanhf(u_val / ucap);
@@ -1162,6 +1177,9 @@ __global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ bl
     if (r >= C) return;
     const uint8_t* w = blob[g] + off_down;
     const int* row_g = row + g * kGroupMax;
+    int rg[MaxT];
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) rg[t] = t < ng ? row_g[t] : 0;
     const size_t rb = (size_t)(F / 32) * kBlkBytes;
     const uint8_t* wr = w + (size_t)r * rb;
     float acc[MaxT] = {};
@@ -1184,7 +1202,7 @@ __global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ bl
 #pragma unroll
         for (int t = 0; t < MaxT; ++t) {
             if (t >= ng) break;
-            const uint16_t* hp = h + (size_t)row_g[t] * F + koff;
+            const uint16_t* hp = h + (size_t)rg[t] * F + koff;
             acc[t] = fmaf(d, weights.dot(hp), acc[t]);
         }
     }
@@ -1192,7 +1210,7 @@ __global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ bl
     for (int t = 0; t < MaxT; ++t) {
         if (t >= ng) break;
         const float v = wsum32(acc[t]);
-        if (lane == 0) y[(size_t)row_g[t] * C + r] = v;
+        if (lane == 0) y[(size_t)rg[t] * C + r] = v;
     }
 }
 

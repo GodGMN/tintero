@@ -131,12 +131,21 @@ __device__ __forceinline__ void mma16832_s8(int32_t* d, const uint32_t* a, uint3
     d[3] = s[3];
 }
 
+__device__ __forceinline__ void mma16816_s8(int32_t* d, uint32_t a0, uint32_t a1, uint32_t b0) {
+    // A K16 fragment is the low half of K32, with the same lane and row mapping.
+    const uint32_t a[4] = {a0, a1, 0, 0};
+    mma16832_s8(d, a, b0, 0);
+}
+
 }  // namespace qwen4::mma_emu
 
 #if defined(STRATA_USE_HIP)
 // The Qwen4 kernels call the PTX helpers of ik2_cuda_mma.cuh, which the HIP build compiles out.
 namespace ik2::k {
 namespace {
+__device__ __forceinline__ void mma16816_s8(int32_t* d, uint32_t a0, uint32_t a1, uint32_t b0) {
+    qwen4::mma_emu::mma16816_s8(d, a0, a1, b0);
+}
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     qwen4::mma_emu::mma16816(c, a, b0, b1);
 }
@@ -150,6 +159,9 @@ __device__ __forceinline__ void mma16832_s8(int32_t* d, const uint32_t* a, uint3
 // run the emulation the HIP build uses instead of the PTX instructions.
 namespace ik2::k {
 namespace {
+__device__ __forceinline__ void mma16816_s8_emulated(int32_t* d, uint32_t a0, uint32_t a1, uint32_t b0) {
+    qwen4::mma_emu::mma16816_s8(d, a0, a1, b0);
+}
 __device__ __forceinline__ void mma16816_emulated(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     qwen4::mma_emu::mma16816(c, a, b0, b1);
 }
@@ -160,4 +172,5 @@ __device__ __forceinline__ void mma16832_s8_emulated(int32_t* d, const uint32_t*
 }  // namespace ik2::k
 #define mma16816 mma16816_emulated
 #define mma16832_s8 mma16832_s8_emulated
+#define mma16816_s8 mma16816_s8_emulated
 #endif

@@ -237,15 +237,17 @@ __global__ void lora_expert_rows_kernel(const void* __restrict__ x, const int* _
                                         const int* __restrict__ eid, int e0, int rows, const int* __restrict__ orow,
                                         const float* __restrict__ a, int a_ld, const float* __restrict__ b,
                                         int b_ld, int b0, int in, int out_dim, float scale,
-                                        float* __restrict__ addto, int out_ld) {
+                                        float* __restrict__ addto, int out_ld,
+                                        const float* __restrict__ sc_lo, const float* __restrict__ sc_hi) {
     const int r = blockIdx.x;
     if (r >= rows) return;
     const int t = threadIdx.x, nt = blockDim.x, lane = t & 31, warp = t >> 5, nwarp = nt >> 5;
     const size_t xr = (size_t) (tok ? tok[r] : r) * in;
     const float* xs = (const float*) x + xr;
     const uint16_t* hs = (const uint16_t*) x + xr;
-    const float* ar = a + (size_t) (eid ? eid[r] : e0) * a_ld;
-    const uint16_t* ar16 = reinterpret_cast<const uint16_t*>(a) + (size_t) (eid ? eid[r] : e0) * a_ld;
+    const int e = eid ? eid[r] : e0;
+    const float* ar = a + (size_t) e * a_ld;
+    const uint16_t* ar16 = reinterpret_cast<const uint16_t*>(a) + (size_t) e * a_ld;
     __shared__ float red[RANK][32];
     for (int k = 0; k < RANK; ++k) {   // low[k] = A_e[k] . x[r]
         const float* ak = ar + (size_t) k * in;
@@ -273,9 +275,12 @@ __global__ void lora_expert_rows_kernel(const void* __restrict__ x, const int* _
         for (int w = 1; w < nwarp; ++w) v += red[k][w];
         low[k] = v;
     }
-    const float* br = b + (size_t) (eid ? eid[r] : e0) * b_ld + (size_t) b0 * RANK;
-    const uint16_t* br16 = reinterpret_cast<const uint16_t*>(b) + (size_t) (eid ? eid[r] : e0) * b_ld +
+    const float* br = b + (size_t) e * b_ld + (size_t) b0 * RANK;
+    const uint16_t* br16 = reinterpret_cast<const uint16_t*>(b) + (size_t) e * b_ld +
                            (size_t) b0 * RANK;
+    const float inv_lo = (sc_lo && sc_lo[e] != 0.f) ? (scale / sc_lo[e]) : scale;
+    const float inv_hi = (sc_hi && sc_hi[e] != 0.f) ? (scale / sc_hi[e]) : inv_lo;
+    const int half_out = out_dim >> 1;
     float* out = addto + (size_t) (orow ? orow[r] : r) * out_ld;
     for (int m = t; m < out_dim; m += nt) {   // out[m] += scale * B_e[m] . low
         const float* bm = br + (size_t) m * RANK;
@@ -283,7 +288,7 @@ __global__ void lora_expert_rows_kernel(const void* __restrict__ x, const int* _
         float v = 0.f;
 #pragma unroll
         for (int k = 0; k < RANK; ++k) v += (HalfAB ? h2f(bm16[k]) : bm[k]) * low[k];
-        out[m] += scale * v;
+        out[m] += (sc_hi && m >= half_out ? inv_hi : inv_lo) * v;
     }
 }
 
@@ -1675,7 +1680,6 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
     float acc[N_CAP];
 #pragma unroll
     for (int t = 0; t < N_CAP; ++t) acc[t] = 0.0f;
-#ifndef STRATA_USE_HIP
     // Match iq4nl_rows' lane assignment, block scaling and reduction order.
     if (type == kIQ4_NL) {
         const int word = lane & 3;
@@ -1695,7 +1699,6 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
             }
         }
     } else
-#endif
     if (type == kNVFP4) {
         const int nsub = K / 16;
         for (int sb = lane; sb < nsub; sb += 32) {
@@ -3213,42 +3216,44 @@ void swiglu_cap_f32(const float* gu, int n, int F, const float* sg, const float*
 template <bool HalfX, bool HalfAB, int RANK>
 static void launch_lora_expert_rows(const void* x, const int* tok, const int* eid, int e0, int rows, const int* orow,
                                     const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld,
-                                    cudaStream_t s) {
+                                    cudaStream_t s, const float* sc_lo, const float* sc_hi) {
     lora_expert_rows_kernel<HalfX, HalfAB, RANK><<<rows, 512, 0, s>>>(x, tok, eid, e0, rows, orow, p.a, p.rank * p.in, p.b,
                                                                      p.out * p.rank, b0, p.in, out_dim, p.scale, addto,
-                                                                     out_ld);
+                                                                     out_ld, sc_lo, sc_hi);
     check("lora_expert_rows");
 }
 template <bool HalfX, bool HalfAB>
 static void dispatch_lora_expert_rows(const void* x, const int* tok, const int* eid, int e0, int rows,
                                      const int* orow, const ExpertLora& p, int b0, int out_dim, float* addto,
-                                     int out_ld, cudaStream_t s) {
+                                     int out_ld, cudaStream_t s, const float* sc_lo, const float* sc_hi) {
     if (rows <= 0 || !p.any() || out_dim <= 0) return;
     switch (p.rank) {   // (the rank is a compile-time constant of the inner dots: <= 8, the loader's limit)
-        case 1: launch_lora_expert_rows<HalfX, HalfAB, 1>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
-        case 2: launch_lora_expert_rows<HalfX, HalfAB, 2>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
-        case 3: launch_lora_expert_rows<HalfX, HalfAB, 3>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
-        case 4: launch_lora_expert_rows<HalfX, HalfAB, 4>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
-        case 5: launch_lora_expert_rows<HalfX, HalfAB, 5>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
-        case 6: launch_lora_expert_rows<HalfX, HalfAB, 6>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
-        case 7: launch_lora_expert_rows<HalfX, HalfAB, 7>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
-        default: launch_lora_expert_rows<HalfX, HalfAB, 8>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s); break;
+        case 1: launch_lora_expert_rows<HalfX, HalfAB, 1>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi); break;
+        case 2: launch_lora_expert_rows<HalfX, HalfAB, 2>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi); break;
+        case 3: launch_lora_expert_rows<HalfX, HalfAB, 3>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi); break;
+        case 4: launch_lora_expert_rows<HalfX, HalfAB, 4>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi); break;
+        case 5: launch_lora_expert_rows<HalfX, HalfAB, 5>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi); break;
+        case 6: launch_lora_expert_rows<HalfX, HalfAB, 6>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi); break;
+        case 7: launch_lora_expert_rows<HalfX, HalfAB, 7>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi); break;
+        default: launch_lora_expert_rows<HalfX, HalfAB, 8>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi); break;
     }
 }
 template <bool HalfX>
 static void dispatch_lora_expert_rows(const void* x, const int* tok, const int* eid, int e0, int rows,
                                      const int* orow, const ExpertLora& p, int b0, int out_dim, float* addto,
-                                     int out_ld, cudaStream_t s) {
-    if (p.half) dispatch_lora_expert_rows<HalfX, true>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s);
-    else dispatch_lora_expert_rows<HalfX, false>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s);
+                                     int out_ld, cudaStream_t s, const float* sc_lo, const float* sc_hi) {
+    if (p.half) dispatch_lora_expert_rows<HalfX, true>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi);
+    else dispatch_lora_expert_rows<HalfX, false>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi);
 }
 void lora_expert_rows(const float* x, const int* tok, const int* eid, int e0, int rows, const int* orow,
-                      const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s) {
-    dispatch_lora_expert_rows<false>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s);
+                      const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s,
+                      const float* sc_lo, const float* sc_hi) {
+    dispatch_lora_expert_rows<false>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi);
 }
 void lora_expert_rows_h16(const uint16_t* x, const int* tok, const int* eid, int e0, int rows, const int* orow,
-                          const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s) {
-    dispatch_lora_expert_rows<true>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s);
+                          const ExpertLora& p, int b0, int out_dim, float* addto, int out_ld, cudaStream_t s,
+                          const float* sc_lo, const float* sc_hi) {
+    dispatch_lora_expert_rows<true>(x, tok, eid, e0, rows, orow, p, b0, out_dim, addto, out_ld, s, sc_lo, sc_hi);
 }
 template <int RANK, bool HalfAB = false>
 static void launch_lora_rows(const LoraRows& jobs, int tokens, int splits, cudaStream_t s) {
@@ -3760,7 +3765,7 @@ void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStrea
 
 #ifdef STRATA_USE_HIP
 bool rdna3_indexed_experts_fit(int gate, int up, int down, int C, int F, int E, int S) {
-    return C == 2304 && F == 1152 && E == 128 && S > 64 && S <= 1024 &&
+    return C == 2304 && F == 1152 && E == 128 && S > 0 && S <= 1024 &&
            gate == up && gate == down && rdna3_token_mv_enabled(gate);
 }
 

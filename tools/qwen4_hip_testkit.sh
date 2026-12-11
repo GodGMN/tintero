@@ -103,7 +103,7 @@ if [ $do_build -eq 1 ] || [ ! -x "$engine" ]; then
         -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="$rocm" \
         -DCMAKE_HIP_COMPILER="$rocm/llvm/bin/clang++" -DCMAKE_HIP_ARCHITECTURES="$arch" -DGPU_TARGETS="$arch"
     run build 5400 cmake --build "$build_dir" -j"$(nproc)" --target tintero qwen4_mma_emulation_test \
-        qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test
+        qwen4_top20_test qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test
 fi
 if [ ! -x "$engine" ]; then
     note "no engine at $engine; stopping"
@@ -112,7 +112,7 @@ if [ ! -x "$engine" ]; then
 fi
 
 # ---------------------------------------------------------------- step 1: unit tests
-for test in qwen4_mma_emulation_test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test; do
+for test in qwen4_mma_emulation_test qwen4_top20_test qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test; do
     if [ -x "$build_dir/$test" ]; then
         run "1-$test" 300 "$build_dir/$test"
     else

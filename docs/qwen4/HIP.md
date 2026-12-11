@@ -1,6 +1,6 @@
 # Native Qwen4 on AMD (HIP)
 
-The native Qwen4 engine targets RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. The mixed-quant port was built with ROCm 7.0 and run on an RX 7900 XT (`gfx1100`). Other AMD targets, HIP graphs and speculative decoding were not covered by this run.
+The native Qwen4 engine targets RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. Support is experimental. The mixed-quant port was built with ROCm 7.0 and run on an RX 7900 XT (`gfx1100`). Other AMD targets, HIP graphs and speculative decoding were not covered by this run.
 
 ## What differs from CUDA
 
@@ -37,7 +37,7 @@ On `gfx1100`, prefill chunks of 128 tokens or more default to the ordinary chunk
 
 `gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS.
 
-Windows HIP (ROCm 7.2 SDK) is untested for Qwen4. The Inkling engine builds there with the same options, but the Qwen4 elastic pools need the HIP virtual memory calls; if they fail, set `TINTERO_QWEN4_ELASTIC=0`.
+Windows HIP uses fixed KV allocations by default. On an RX 7900 XTX with ROCm 7.2, growing a virtual mapping failed the data-preservation test and the synthetic parity fixture crashed. The real model ran with fixed allocations. Set `TINTERO_QWEN4_ELASTIC=1` to test virtual memory on another driver.
 
 To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and set `"backend": "hip"` and `"exe": "build-hip/tintero"`, so the server reads the AMD card's memory from sysfs instead of NVML.
 
