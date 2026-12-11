@@ -348,6 +348,7 @@ __global__ void rollback_block_kernel(const ConvRec* __restrict__ recs, int n) {
 
 __global__ void project_out_kernel(float* __restrict__ y, const float* __restrict__ r, float s, float c, int D,
                                    const float* __restrict__ srow, bool keep_norm) {
+    if (srow && srow[blockIdx.x] == 0.0f) return;
     float* row = y + (size_t) blockIdx.x * D;
     __shared__ float part[256], part2[256];
     float d = 0.0f, n2 = 0.0f;

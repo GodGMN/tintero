@@ -1572,6 +1572,9 @@ class StrataEngine:
         keys = self.sampling_keys(sampling or {}, ik2=is_ik2(self))
         if isinstance(adapter, Adapter):
             keys += f" lora_generation={adapter.generation}"
+        ablate = (sampling or {}).get("ablate")
+        if isinstance(ablate, bool) and has_request_ablation(self):
+            keys += f" ablate={int(ablate)}"
         keys += f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False

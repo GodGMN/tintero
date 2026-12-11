@@ -596,7 +596,9 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
-__global__ void project_block_kernel(float* __restrict__ output, const float* __restrict__ u0, float scale) {
+__global__ void project_block_kernel(float* __restrict__ output, const float* __restrict__ u0, float scale,
+                                     const uint8_t* __restrict__ row_mask = nullptr) {
+    if (row_mask && !row_mask[blockIdx.x]) return;
     constexpr int width = BlockProjection::width;
     float* row = output + size_t(blockIdx.x) * width;
     const float* u1 = u0 + width;
@@ -12527,10 +12529,11 @@ struct GpuModel::Impl {
         PrefixState checkpoints[2];
         int position = 0;
         int mapped_ctx = 0;
+        bool ablate = false;
     };
     std::vector<Sequence> sequences;
     int selected_slot = 0;
-    GpuBuf batch_residual, batch_hidden, batch_scatter, batch_tokens, batch_positions;
+    GpuBuf batch_residual, batch_hidden, batch_scatter, batch_tokens, batch_positions, batch_ablate, batch_group_ablate;
 
     template<class Visit>
     static void sequence_buffers(GpuLayer& live, GpuLayer& slot, Visit visit) {
@@ -12538,6 +12541,8 @@ struct GpuModel::Impl {
         visit(live.d_conv_state_snaps, slot.d_conv_state_snaps);
         visit(live.d_ssm_state, slot.d_ssm_state);
         visit(live.d_ssm_state_first, slot.d_ssm_state_first);
+        visit(live.d_ssm_verify_qkv, slot.d_ssm_verify_qkv);
+        visit(live.d_ssm_verify_ba, slot.d_ssm_verify_ba);
         visit(live.d_ple_hist, slot.d_ple_hist);
         visit(live.d_ple_hist_snaps, slot.d_ple_hist_snaps);
         visit(live.d_pool_sum, slot.d_pool_sum);
@@ -12576,6 +12581,7 @@ struct GpuModel::Impl {
             std::swap(prefix_states, seq.checkpoints);
             std::swap(pos, seq.position);
             std::swap(kv_mapped_ctx, seq.mapped_ctx);
+            std::swap(ablate, seq.ablate);
         };
         swap_state(sequences[selected_slot]);
         swap_state(sequences[slot]);
@@ -12814,9 +12820,7 @@ struct GpuModel::Impl {
         pos = state.position;
         d_pos_dirty = true;
         combine_pending = false;
-        hidden_f16_valid = false;
-        hidden_bf16_valid = false;
-        hidden_q8_valid = false;
+        invalidate_hidden_cache();
         image_prompt = {};
         mtp_backlog.clear();
         verify_count = 0;
@@ -12897,9 +12901,7 @@ struct GpuModel::Impl {
         verify_count = 0;
         verifying = false;
         verify_from_batch = false;
-        hidden_f16_valid = false;
-        hidden_bf16_valid = false;
-        hidden_q8_valid = false;
+        invalidate_hidden_cache();
         if (has_mtp) d_mtp_h.zero(stream);
         df_ctx_len = 0;
         pos = 0;
@@ -12924,17 +12926,23 @@ struct GpuModel::Impl {
     // Tensor-core scratch for mid-sized tiled GEMM and large-chunk FP16/BF16 cuBLAS.
     GpuBuf d_linear_half;
     GpuBuf d_hidden_f16, d_hidden_bf16;
-    bool hidden_f16_valid = false, hidden_bf16_valid = false, hidden_q8_valid = false;
+    int hidden_f16_rows = 0, hidden_bf16_rows = 0, hidden_q8_rows = 0;
     GpuBuf* tile_ws(int M) { return tensor_cores ? &d_linear_half : nullptr; }
 
+    void invalidate_hidden_cache() {
+        hidden_f16_rows = 0;
+        hidden_bf16_rows = 0;
+        hidden_q8_rows = 0;
+    }
+
     void ensure_hidden_q8(int M) {
-        if (hidden_q8_valid) return;
+        if (hidden_q8_rows >= M) return;
         const int h_blks = M * (width >> 5);
         d_hidden_q8.alloc(size_t(M) * width * sizeof(int8_t));
         d_hidden_ds.alloc(size_t(h_blks) * sizeof(__half2));
         quantize_to_q8_1_kernel<float><<<(h_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
             d_hidden.as<float>(), d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), h_blks);
-        hidden_q8_valid = true;
+        hidden_q8_rows = M;
     }
 
     template <bool Add>
@@ -13020,10 +13028,10 @@ struct GpuModel::Impl {
             const size_t x_count = size_t(M) * K;
             const float alpha = 1.0f, beta = 0.0f;
             if (tv.type == QUANT_BF16 && cc_major >= 8 && d_x == d_hidden.as<float>()) {
-                if (!hidden_bf16_valid) {
+                if (hidden_bf16_rows < M) {
                     d_hidden_bf16.alloc(x_count * sizeof(__nv_bfloat16));
                     launch_float_to_bf16(d_x, d_hidden_bf16.as<__nv_bfloat16>(), x_count, stream);
-                    hidden_bf16_valid = true;
+                    hidden_bf16_rows = M;
                 }
                 check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                                           tv.data, CUDA_R_16BF, K, d_hidden_bf16.ptr, CUDA_R_16BF, K,
@@ -13034,10 +13042,10 @@ struct GpuModel::Impl {
             const void* d_wh = get_f16_weight(tv);
             const void* d_xh = nullptr;
             if (d_x == d_hidden.as<float>()) {
-                if (!hidden_f16_valid) {
+                if (hidden_f16_rows < M) {
                     d_hidden_f16.alloc(x_count * sizeof(__half));
                     launch_float_to_half(d_x, d_hidden_f16.as<__half>(), x_count, stream);
-                    hidden_f16_valid = true;
+                    hidden_f16_rows = M;
                 }
                 d_xh = d_hidden_f16.ptr;
             } else {
@@ -13062,9 +13070,7 @@ struct GpuModel::Impl {
     bool exact_rows = false;
 
     void run_mixer_read(const GpuMixer& mx, int M) {
-        hidden_f16_valid = false;
-        hidden_bf16_valid = false;
-        hidden_q8_valid = false;
+        invalidate_hidden_cache();
         const int down_rows = mx.down.rows;
         const bool can_compact_chunk = tensor_cores && M > 2 * kTileTokens && mx.down.on_gpu && mx.up.on_gpu &&
             (mx.merged || !mx.has_inject) && (width & 3) == 0 &&
@@ -13188,7 +13194,7 @@ struct GpuModel::Impl {
                             mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(),
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), width, streams);
                     });
-                    hidden_q8_valid = true;
+                    hidden_q8_rows = M;
                 } else if (can_smem_up) {
                     with_exact_token_count_2_8(M, [&](auto nt) {
                         hc_up_reduce_q8_smem_kernel<decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
@@ -13244,6 +13250,15 @@ struct GpuModel::Impl {
             const float* directions = d_ablate_directions.as<float>() +
                                       size_t(layer) * BlockProjection::rank * BlockProjection::width;
             project_block_kernel<<<M, 256, 0, stream>>>(d_block_out.as<float>(), directions, ablate_scale);
+        }
+        combine_pending = true;
+    }
+
+    void run_combine_masked(int layer, int M, const uint8_t* row_mask) {
+        if (row_mask && layer >= ablate_begin && layer < ablate_end) {
+            const float* directions = d_ablate_directions.as<float>() +
+                                      size_t(layer) * BlockProjection::rank * BlockProjection::width;
+            project_block_kernel<<<M, 256, 0, stream>>>(d_block_out.as<float>(), directions, ablate_scale, row_mask);
         }
         combine_pending = true;
     }
@@ -17434,9 +17449,7 @@ struct GpuModel::Impl {
         }
         d_pos_dirty = true;
         combine_pending = false;
-        hidden_f16_valid = false;
-        hidden_bf16_valid = false;
-        hidden_q8_valid = false;
+        invalidate_hidden_cache();
         cache_clean_steps = 0;
         ++graph_fallbacks;
         return false;
@@ -17507,9 +17520,7 @@ struct GpuModel::Impl {
         const int ch = streams * width;
         begin_cache_graph_body();
         combine_pending = false;
-        hidden_f16_valid = false;
-        hidden_bf16_valid = false;
-        hidden_q8_valid = false;
+        invalidate_hidden_cache();
         launch_embed_broadcast(token_embd, d_tokens.as<int>(), d_residual.as<float>(), M);
         for (int i = 0; i < n_layers; ++i) {
             GpuLayer& L = layers[i];
@@ -17619,6 +17630,7 @@ struct GpuModel::Impl {
 
     void run_batch_moe_layer(GpuLayer& L, int S, const int* row_offs, const int* row_cnts,
                              const uint64_t* row_gens, LoraBinding* const* slot_bindings,
+                             const uint8_t* slot_ablate, bool any_ablate,
                              int total_M, size_t stride, size_t hidden_stride, size_t scatter_stride,
                              bool batch_verify) {
         auto copy = [&](void* dst, const void* src, size_t bytes) {
@@ -17647,11 +17659,9 @@ struct GpuModel::Impl {
             copy(d_residual.ptr, batch_residual.ptr, size_t(total_M) * stride);
             copy(d_hidden.ptr, batch_hidden.ptr, size_t(total_M) * hidden_stride);
             copy(d_scatter.ptr, batch_scatter.ptr, size_t(total_M) * scatter_stride);
-            hidden_f16_valid = false;
-            hidden_bf16_valid = false;
-            hidden_q8_valid = false;
+            invalidate_hidden_cache();
             run_moe(L, total_M, false, !batch_verify, batch_verify);
-            run_combine(L.id, total_M);
+            run_combine_masked(L.id, total_M, any_ablate ? batch_ablate.as<uint8_t>() : nullptr);
             flush_combine(total_M);
             copy(batch_residual.ptr, d_residual.ptr, size_t(total_M) * stride);
             return;
@@ -17663,9 +17673,13 @@ struct GpuModel::Impl {
             const uint64_t eg = effective_moe_lora_gen(L.id, row_gens[r], slot_bindings[r]);
             if (std::find(groups.begin(), groups.end(), eg) == groups.end()) groups.push_back(eg);
         }
+        std::vector<uint8_t> group_ablate;
+        if (any_ablate) group_ablate.reserve(total_M);
         for (uint64_t g : groups) {
             LoraBinding* b = nullptr;
             int g_M = 0;
+            bool group_any_ablate = false;
+            group_ablate.clear();
             for (int r = 0; r < S; ++r) {
                 if (effective_moe_lora_gen(L.id, row_gens[r], slot_bindings[r]) != g) continue;
                 if (g && !b) b = slot_bindings[r];
@@ -17676,15 +17690,22 @@ struct GpuModel::Impl {
                      batch_hidden.as<uint8_t>() + size_t(row_offs[r]) * hidden_stride, size_t(m_r) * hidden_stride);
                 copy(d_scatter.as<uint8_t>() + size_t(g_M) * scatter_stride,
                      batch_scatter.as<uint8_t>() + size_t(row_offs[r]) * scatter_stride, size_t(m_r) * scatter_stride);
+                if (any_ablate) {
+                    group_ablate.insert(group_ablate.end(), m_r, slot_ablate[r]);
+                    group_any_ablate |= (slot_ablate[r] != 0);
+                }
                 g_M += m_r;
             }
             bind_layer_lora(L, g, b);
             ensure_lora_scratch(b, g_M);
-            hidden_f16_valid = false;
-            hidden_bf16_valid = false;
-            hidden_q8_valid = false;
+            if (group_any_ablate) {
+                batch_group_ablate.alloc(size_t(g_M) * sizeof(uint8_t));
+                check_cuda(cudaMemcpyAsync(batch_group_ablate.ptr, group_ablate.data(), size_t(g_M) * sizeof(uint8_t),
+                                           cudaMemcpyHostToDevice, stream), "upload batch group ablation mask");
+            }
+            invalidate_hidden_cache();
             run_moe(L, g_M, false, !batch_verify, batch_verify);
-            run_combine(L.id, g_M);
+            run_combine_masked(L.id, g_M, group_any_ablate ? batch_group_ablate.as<uint8_t>() : nullptr);
             flush_combine(g_M);
             int off = 0;
             for (int r = 0; r < S; ++r) {
@@ -17714,6 +17735,8 @@ struct GpuModel::Impl {
         std::array<int, kSmallBatch> tokens{}, positions{}, row_offs{}, row_cnts{};
         std::array<uint64_t, kSmallBatch> row_gens{};
         std::array<LoraBinding*, kSmallBatch> slot_bindings{};
+        std::array<uint8_t, kSmallBatch> row_ablate{};
+        bool any_ablate = false;
         for (int r = 0; r < count; ++r) {
             select_slot(rows[r].slot);
             if (pos >= max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
@@ -17725,6 +17748,8 @@ struct GpuModel::Impl {
             row_gens[r] = rows[r].lora_generation;
             slot_bindings[r] = row_gens[r] ? &live_lora_bindings.at(row_gens[r]) : nullptr;
             if (row_gens[r] != active_lora_generation) layers_lora_mixed = true;
+            row_ablate[r] = ablate ? 1 : 0;
+            any_ablate |= ablate;
         }
         const size_t hidden_stride = size_t(width) * sizeof(float);
         const size_t scatter_stride = size_t(streams) * sizeof(float);
@@ -17738,6 +17763,11 @@ struct GpuModel::Impl {
         };
         check_cuda(cudaMemcpyAsync(batch_tokens.ptr, tokens.data(), count * sizeof(int),
                                    cudaMemcpyHostToDevice, stream), "upload batch tokens");
+        if (any_ablate) {
+            batch_ablate.alloc(count * sizeof(uint8_t));
+            check_cuda(cudaMemcpyAsync(batch_ablate.ptr, row_ablate.data(), count * sizeof(uint8_t),
+                                       cudaMemcpyHostToDevice, stream), "upload batch ablation mask");
+        }
         static const bool batch_rows = env_flag_default_on("TINTERO_QWEN4_BATCH_ROWS");
         batch_positions.alloc(count * sizeof(int));
         check_cuda(cudaMemcpyAsync(batch_positions.ptr, positions.data(), count * sizeof(int),
@@ -17792,7 +17822,8 @@ struct GpuModel::Impl {
                     copy(batch_scatter.as<uint8_t>() + r * scatter_stride, d_scatter.ptr, scatter_stride);
                 }
                 run_batch_moe_layer(L, count, row_offs.data(), row_cnts.data(), row_gens.data(),
-                                    slot_bindings.data(), count, stride, hidden_stride, scatter_stride, false);
+                                    slot_bindings.data(), row_ablate.data(), any_ablate,
+                                    count, stride, hidden_stride, scatter_stride, false);
             }
         } else {
         // Each layer reads its weights once for all rows: the projections and mixers run as M-row products with
@@ -17848,11 +17879,12 @@ struct GpuModel::Impl {
                 }
                 dense_linear(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), count);
             }
-            run_combine(L.id, count);
+            const uint8_t* ablate_mask = any_ablate ? batch_ablate.as<uint8_t>() : nullptr;
+            run_combine_masked(L.id, count, ablate_mask);
             run_mixer_read(L.ffn_mixer, count);
             exact_rows = false;
             run_moe(L, count, false, true);
-            run_combine(L.id, count);
+            run_combine_masked(L.id, count, ablate_mask);
             flush_combine(count);
         }
         copy(batch_residual.ptr, d_residual.ptr, count * stride);
@@ -17910,6 +17942,8 @@ struct GpuModel::Impl {
         std::vector<int> row_offs(S), row_cnts(S), positions(S), flat_tokens;
         std::vector<uint64_t> row_gens(S);
         std::vector<LoraBinding*> slot_bindings(S, nullptr);
+        std::vector<uint8_t> slot_ablate(S, 0), flat_ablate;
+        bool any_ablate = false;
         int total_M = 0;
         for (int r = 0; r < S; ++r) {
             const int m_r = rows[r].count;
@@ -17931,6 +17965,9 @@ struct GpuModel::Impl {
             row_gens[r] = rows[r].lora_generation;
             slot_bindings[r] = row_gens[r] ? &live_lora_bindings.at(row_gens[r]) : nullptr;
             if (row_gens[r] != active_lora_generation) layers_lora_mixed = true;
+            slot_ablate[r] = ablate ? 1 : 0;
+            any_ablate |= ablate;
+            flat_ablate.insert(flat_ablate.end(), m_r, slot_ablate[r]);
             flat_tokens.insert(flat_tokens.end(), rows[r].tokens, rows[r].tokens + m_r);
             verify_start = pos;
             verify_count = m_r;
@@ -17951,6 +17988,11 @@ struct GpuModel::Impl {
         };
         check_cuda(cudaMemcpyAsync(batch_tokens.ptr, flat_tokens.data(), size_t(total_M) * sizeof(int),
                                    cudaMemcpyHostToDevice, stream), "upload batch verify tokens");
+        if (any_ablate) {
+            batch_ablate.alloc(size_t(total_M) * sizeof(uint8_t));
+            check_cuda(cudaMemcpyAsync(batch_ablate.ptr, flat_ablate.data(), size_t(total_M) * sizeof(uint8_t),
+                                       cudaMemcpyHostToDevice, stream), "upload batch verify ablation mask");
+        }
         if (token_embd.on_gpu) {
             dispatch_quant(token_embd.type, [&](auto tag) {
                 embed_broadcast_kernel<decltype(tag)::value><<<total_M, 256, 0, stream>>>(
@@ -17999,7 +18041,8 @@ struct GpuModel::Impl {
             }
             verifying = false;
             run_batch_moe_layer(L, S, row_offs.data(), row_cnts.data(), row_gens.data(),
-                                slot_bindings.data(), total_M, stride, hidden_stride, scatter_stride, true);
+                                slot_bindings.data(), slot_ablate.data(), any_ablate,
+                                total_M, stride, hidden_stride, scatter_stride, true);
         }
 
         for (int r = 0; r < S; ++r) {
@@ -18844,9 +18887,7 @@ struct GpuModel::Impl {
                 pos = verify_start;
                 d_pos_dirty = true;
                 combine_pending = false;
-                hidden_f16_valid = false;
-                hidden_bf16_valid = false;
-                hidden_q8_valid = false;
+                invalidate_hidden_cache();
                 run_chunk(verify_tokens.data(), kept, false, nullptr, true);
             }
         }
