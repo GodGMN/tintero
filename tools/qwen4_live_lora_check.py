@@ -27,11 +27,15 @@ UNLOAD = "/v1/unload_lora_adapter"
 
 class RecordingEngine(StrataEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        self.tokens = []
+        tokens = []
+        self.tokens = tokens
+        adapter = (sampling or {}).get("_live_lora")
+        alias = adapter.name if adapter is not None else "base"
+        gate_alias = getattr(self, "stream_gate_alias", None)
         for token in super().generate(ids, max_new, sampling, cancel, embeddings):
             if token is not None:
-                self.tokens.append(int(token))
-                if len(self.tokens) == 1 and self.stream_gate is not None:
+                tokens.append(int(token))
+                if len(tokens) == 1 and self.stream_gate is not None and (gate_alias is None or gate_alias == alias):
                     self.first_token.set()
                     if not self.stream_gate.wait(15):
                         raise RuntimeError("test did not release its stream")
@@ -39,13 +43,15 @@ class RecordingEngine(StrataEngine):
 
 
 @contextmanager
-def server(exe, base, root, settings, adapter=None, cache=None, draft=None):
+def server(exe, base, root, settings, adapter=None, cache=None, draft=None, batch=1):
     dump = root / "prompt-logits.bin"
     log = root / "engine.log"
     log.unlink(missing_ok=True)
     env = {**os.environ, **settings, "TINTERO_QWEN4_DUMP_LOGITS": str(dump),
            "TINTERO_QWEN4_LIVE_LORA": str(int(cache is not None)),
-           "TINTERO_QWEN4_LORA_CACHE_MIB": str(cache or 0)}
+           "TINTERO_QWEN4_LORA_CACHE_MIB": str(cache or 0),
+           "TINTERO_QWEN4_BATCH": str(batch),
+           "TINTERO_QWEN4_BATCH_TRACE": "1" if batch > 1 else "0"}
     args = ["--model", str(base), "--max-context", "320"]
     if adapter:
         path, scale = adapter
@@ -56,6 +62,8 @@ def server(exe, base, root, settings, adapter=None, cache=None, draft=None):
     engine.stream_gate = None
     engine.first_token = threading.Event()
     svc = Service(engine, ByteTokenizer(), ChatTemplate(source="{{ messages[0].content }}"), model_name="base")
+    if getattr(engine, "multi", 0) > 1:
+        svc.fifo.set_capacity(engine.multi)
     svc.loop_guard = False
     svc.api_key = "synthetic-fixture"
     svc.model_management = True
@@ -234,14 +242,87 @@ def check_projection(exe, root, with_draft):
         print("PASS LoRA generations and projection modes keep independent prefixes and graphs")
 
 
+def check_batch(exe, root, with_draft):
+    from concurrent.futures import ThreadPoolExecutor
+    from qwen4_gpu_parity import build_mini_dflash2
+
+    base, _, _, (a, b) = make_models(root)
+    draft = build_mini_dflash2(root) if with_draft else None
+    settings = dict(SETTINGS, TINTERO_QWEN4_FP32=str(int(not with_draft)))
+    prompts = {
+        "base": PROMPT,
+        "a": PROMPT,
+        "b": PROMPT,
+        "alt": PROMPT + EXTENSION,
+    }
+    expected = {}
+    for alias, adapter in (("base", None), ("a", a), ("b", b)):
+        with server(exe, base, root, settings, adapter=adapter, draft=draft) as isolated:
+            expected[alias] = chat(isolated, "base", prompts[alias])[0]
+            if alias == "a":
+                expected["a_ext"] = chat(isolated, "base", prompts["alt"])[0]
+    assert expected["base"] != expected["a"] or expected["a"] != expected["b"], expected
+
+    with server(exe, base, root, settings, cache=16, draft=draft, batch=3) as active:
+        engine, request, _, log = active
+        assert engine.multi == 3 and engine.info.get("active_slots") == 3 and engine.info.get("live_lora") == 1, engine.info
+        if with_draft:
+            assert engine.info.get("dflash") == 1, engine.info
+        load(active, "a", a)
+
+        def call_chat(alias, prompt=PROMPT):
+            status, body = request("/v1/chat/completions", payload(alias, prompt))
+            assert status == 200 and body["model"] == alias, (alias, status, body)
+            return list(body["choices"][0]["message"]["content"].encode("latin1"))
+
+        # Concurrent base + adapter A while live-loading adapter B mid-stream, then running all 3 concurrently.
+        engine.stream_gate_alias = "a"
+        engine.stream_gate = threading.Event()
+        conn_a, resp_a = request("/v1/chat/completions", payload("a", stream=True), stream=True)
+        try:
+            assert engine.first_token.wait(10)
+            load(active, "b", b)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fb = pool.submit(call_chat, "b")
+                fx = pool.submit(call_chat, "base")
+                got_b = fb.result(timeout=30)
+                got_base = fx.result(timeout=30)
+            assert got_b == expected["b"], (got_b, expected["b"])
+            assert got_base == expected["base"], (got_base, expected["base"])
+            code, _ = request(UNLOAD, {"lora_name": "a"})
+            assert code == 200
+            assert request("/v1/chat/completions", payload("a"))[0] == 404
+        finally:
+            engine.stream_gate.set()
+            engine.stream_gate = None
+            engine.stream_gate_alias = None
+        with resp_a:
+            raw_a = resp_a.read()
+        conn_a.close()
+        assert b"[DONE]" in raw_a
+        retired(log, 1)
+
+        # Reload A and run all 3 variants concurrently with identical prompts (verifies strict prefix isolation).
+        load(active, "a", a)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [(alias, pool.submit(call_chat, alias)) for alias in ("base", "a", "b")]
+            for alias, fut in futs:
+                got = fut.result(timeout=30)
+                assert got == expected[alias], (alias, got, expected[alias])
+        widths = [int(x) for x in re.findall(r"gpu_batch_width=(\d+)", log.read_text(encoding="utf-8"))]
+        assert max(widths, default=0) >= 2, f"batched live LoRA never reached gpu_batch_width>=2: {widths}"
+        print(f"PASS batched live LoRA (B=3, dflash={int(with_draft)}, peak_width={max(widths)})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engine", type=Path)
     parser.add_argument("--dflash", action="store_true", help="repeat checks with a synthetic DFlash2 drafter")
     parser.add_argument("--projection", action="store_true", help="check request projection with generated directions")
+    parser.add_argument("--batch", action="store_true", help="check concurrent batched live LoRA (with live load/unload)")
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="qwen4-live-lora-check-") as directory:
-        run = check_projection if opts.projection else check
+        run = check_projection if opts.projection else (check_batch if opts.batch else check)
         run(opts.engine.resolve(), Path(directory), opts.dflash)
 
 

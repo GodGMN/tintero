@@ -25,6 +25,10 @@ jobs:
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
       - name: Configure without a GPU SDK
         run: cmake -S . -B build-check -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF
+      - name: Speculative metrics record fixture
+        run: |
+          c++ -std=c++20 -Isrc tests/spec_metrics_test.cpp -o build-check/spec_metrics_test
+          build-check/spec_metrics_test
       - name: Qwen4 block projection direction fixture
         run: |
           c++ -std=c++20 tests/qwen4_block_projection_test.cpp -o build-check/qwen4_block_projection_test
@@ -39,7 +43,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/venv/bin/python" -m unittest \
             tools.test_ablate_fit tools.test_hip_compat tools.test_ik2_ablate_packaging \
-            tools.test_maya_names tools.test_strata_tokenizer tools.test_tintero_settings \
+            tools.test_maya_names tools.test_spec_metrics tools.test_strata_tokenizer tools.test_tintero_settings \
             tools.test_tokenizer_inkling
       - name: Docker startup and Compose profiles
         run: |
@@ -77,11 +81,12 @@ jobs:
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-cuda --parallel 2 --target \
             tintero ik2_kernels_test ik2_dflash2_test ik2_host_ref_test \
-            ik2_served_policy_test ik2_host_store_test ik2_sampler_test qwen4_lora_test
+            ik2_served_policy_test ik2_host_store_test ik2_sampler_test qwen4_lora_test qwen4_ple_file_rows_test
           build-cuda/ik2_sampler_test
           build-cuda/ik2_served_policy_test
           build-cuda/ik2_host_store_test
           build-cuda/qwen4_lora_test
+          build-cuda/qwen4_ple_file_rows_test
           mkdir -p cuda-stubs
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so cuda-stubs/libcuda.so.1
           LD_LIBRARY_PATH="$PWD/cuda-stubs:${LD_LIBRARY_PATH:-}" python3 /src/tools/qwen4_lora_parity.py build-cuda/tintero --validate-only
@@ -106,5 +111,7 @@ jobs:
           ik2_sampler_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_lora_test.cpp /Fe:qwen4_lora_test.exe || exit /b 1
           qwen4_lora_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_ple_file_rows_test.cpp /Fe:qwen4_ple_file_rows_test.exe || exit /b 1
+          qwen4_ple_file_rows_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /openmp /arch:AVX2 /fp:precise /Isrc\ik2 /c src\ik2\ik2_cpu_deep.cpp || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 /c src\ik2\ik2_cpu.cpp || exit /b 1

@@ -1539,13 +1539,8 @@ int main(int argc, char** argv) {
         g_sparse_decode = std::string(v) == "1";
     }
     if (g_sparse_decode) {
-#ifdef STRATA_USE_HIP
         if (batch_width != 1 || (getenv("IK2_SUFFIX") && atoi(getenv("IK2_SUFFIX"))))
-            die("IK2_SPARSE_DECODE on HIP requires single-stream decode without suffix speculation");
-#else
-        if (batch_width != 1 || !draft_path.empty() || (getenv("IK2_SUFFIX") && atoi(getenv("IK2_SUFFIX"))))
-            die("IK2_SPARSE_DECODE requires single-stream decode without speculation");
-#endif
+            die("IK2_SPARSE_DECODE requires single-stream decode without suffix speculation");
     }
     if (batch_width < 1 || batch_width > 32) die("IK2_BATCH must be between 1 and 32");
     const bool batch_draft = batch_width > 1 && !draft_path.empty();
@@ -2229,8 +2224,8 @@ int main(int argc, char** argv) {
     if (g_sparse_decode && (!byte_cache(false) || (paged_kv && !packed_cache(false)) || c.D != 128 || g_attn_mma != 3))
         die("IK2_SPARSE_DECODE on HIP requires quantized global KV (fp8/fp4/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
 #else
-    if (g_sparse_decode && (paged_kv || g_kv_precision != KVPrecision::fp8 || c.D != 128 || g_attn_mma != 3))
-        die("IK2_SPARSE_DECODE requires token-major IK2_KV=fp8 and IK2_ATTN_MMA=3 with 128-wide heads");
+    if (g_sparse_decode && (paged_kv || !byte_cache(false) || c.D != 128 || g_attn_mma != 3))
+        die("IK2_SPARSE_DECODE requires token-major quantized global KV (fp8/fp8-global/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
 #endif
     if (packed_cache(false) && c.D != 128)
         die("FP4 KV requires 128-wide heads");
@@ -3147,6 +3142,9 @@ int main(int argc, char** argv) {
         return v;
     };
 
+    const bool spec_metrics_on = env_enabled("TINTERO_SPEC_METRICS");
+    const bool dflash = ik2::draft::is_dflash2(drafter);
+    const char* draft_mode = dflash ? "dflash2" : "mtp";
     if (serve) {
         if (eos_ids.empty()) {
             if (const auto* e = S.get("tokenizer.ggml.eos_token_id")) eos_ids.push_back((int) e->u);
@@ -3558,8 +3556,10 @@ int main(int argc, char** argv) {
             }
             if (cancelled) {
                 reset(slot);
-                if (serve_maya) std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d\n", ids.size(), (now() - t0) * 1e3, cached);
-                else std::printf("@END cancelled %zu %d %.3f %.3f\n", ids.size(), cached, now() - t0, 0.0);
+                const double elapsed = now() - t0;
+                if (spec_metrics_on) tintero::write_spec_metrics(stderr, "ik2", "serve", 0, {});
+                if (serve_maya) std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d\n", ids.size(), elapsed * 1e3, cached);
+                else std::printf("@END cancelled %zu %d %.3f %.3f\n", ids.size(), cached, elapsed, 0.0);
                 std::fflush(stdout);
                 busy = false;
                 continue;
@@ -3624,6 +3624,13 @@ int main(int argc, char** argv) {
             };
             int suffix_at = 0;
             SuffixStats suffix_stats;
+            tintero::SpecMetrics draft_metrics, lookup_metrics, suffix_metrics;
+            tintero::PendingSpecEmission pending_metrics;
+            auto record_window = [&](tintero::SpecMetrics& metrics, const tintero::SpecWindow& window, int emitted) {
+                metrics.record(window);
+                metrics.emit_prefix(window, emitted);
+                pending_metrics.set(metrics, window, emitted);
+            };
             if (spec_on) {
                 sctl.reset_request(!greedy);
                 if (sctl.suffix_on) sctl.suffix.sync(hist.data(), hist.size(), /*verify_prefix=*/true);
@@ -3644,6 +3651,7 @@ int main(int argc, char** argv) {
                                                       : pick(last.data());
                 pending_sample = -1;
                 ++n_out;
+                if (spec_metrics_on) pending_metrics.emit();
                 std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", tok);
                 std::fflush(stdout);
                 if (std::find(stops.begin(), stops.end(), tok) != stops.end()) {
@@ -3654,8 +3662,10 @@ int main(int argc, char** argv) {
                 if (suffix_window && i >= suffix_at) {
                     ensure_kv_slabs(M, (int)hist.size() + suffix_window + 1);
                     std::vector<int> next;
+                    tintero::SpecWindow window;
                     const int n =
-                        verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample);
+                        verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample,
+                                      spec_metrics_on ? &window : nullptr);
                     if (n) {
                         hist.push_back(tok);
                         for (int j = 0; j < n - 1; ++j) {
@@ -3664,6 +3674,7 @@ int main(int argc, char** argv) {
                         }
                         std::fflush(stdout);
                         n_out += n - 1;
+                        if (spec_metrics_on) record_window(suffix_metrics, window, n - 1);
                         i += n - 1;
                         if (greedy)
                             greedy_tok = next.back();
@@ -3683,7 +3694,9 @@ int main(int argc, char** argv) {
                 if (B >= 2) {
                     ensure_kv_slabs(M, (int)hist.size() + std::min(sctl.wmax, room));
                     std::vector<int> next;
-                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next, penalties, &sctl, &hist, room);
+                    SpecStepMetrics metrics;
+                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next, penalties, &sctl, &hist, room,
+                              spec_metrics_on ? &metrics : nullptr);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
@@ -3691,6 +3704,8 @@ int main(int argc, char** argv) {
                     }
                     std::fflush(stdout);
                     n_out += (int) next.size() - 1;
+                    if (spec_metrics_on)
+                        record_window(metrics.lookup ? lookup_metrics : draft_metrics, metrics.window, (int) next.size() - 1);
                     i += (int) next.size() - 1;
                     if (greedy) greedy_tok = next.back();
                     else pending_sample = next.back();
@@ -3742,12 +3757,17 @@ int main(int argc, char** argv) {
                              sctl.c[2] * 1e3, sctl.c[3] * 1e3, sctl.c[4] * 1e3, sctl.c[5] * 1e3,
                              sctl.c[6] * 1e3, sctl.c[7] * 1e3, sctl.c[8] * 1e3,
                              sctl.c_plain * 1e3);
+            const double decode_end = now();
+            if (spec_metrics_on)
+                tintero::write_spec_metrics(stderr, "ik2", "serve", n_out,
+                                           {{draft_mode, &draft_metrics}, {"adaptive_suffix", &lookup_metrics},
+                                            {"suffix", &suffix_metrics}});
             if (serve_maya)
                 std::printf("DONE %d %zu %.1f %.1f %s %d %d %d\n", n_out, ids.size(), (t1 - t0) * 1e3,
-                            (now() - t1) * 1e3, std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
+                            (decode_end - t1) * 1e3, std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
                             suffix_stats.accepted, suffix_stats.offered, cached);
             else
-                std::printf("@END %s %zu %d %.3f %.3f\n", reason, ids.size(), cached, t1 - t0, now() - t1);
+                std::printf("@END %s %zu %d %.3f %.3f\n", reason, ids.size(), cached, t1 - t0, decode_end - t1);
             std::fflush(stdout);
             busy = false;
         }
@@ -3873,6 +3893,8 @@ int main(int argc, char** argv) {
     if (use_suffix) suffix_hist = prompt;
     int suffix_at = 0;
     SuffixStats suffix_stats;
+    tintero::SpecMetrics draft_metrics, lookup_metrics, suffix_metrics;
+    tintero::PendingSpecEmission pending_metrics;
     int next_placement = kPlacementInterval;
     for (int i = 0, best = first_best; i < gen && !drafter; ++i) {
         if (g_managed_experts && i >= next_placement) {
@@ -3882,14 +3904,17 @@ int main(int argc, char** argv) {
         const int tok = i < (int) force.size() ? force[i] : best;
         if (i < (int) force.size()) agree += best == force[i];
         out.push_back(tok);
+        if (spec_metrics_on) pending_metrics.emit();
         std::printf("%d%s", tok, i + 1 < gen ? "," : "\n");
         std::fflush(stdout);
         if (i + 1 == gen) break;
         if (use_suffix) {
             ensure_kv_slabs(M, (int)suffix_hist.size() + suffix_window + 1);
             std::vector<int> next;
+            tintero::SpecWindow window;
             const int n =
-                i < suffix_at ? 0 : verify_suffix(M, suffix_hist, tok, gen - i - 1, {}, next, t_exp, suffix_stats);
+                i < suffix_at ? 0 : verify_suffix(M, suffix_hist, tok, gen - i - 1, {}, next, t_exp, suffix_stats, {},
+                                                 spec_metrics_on ? &window : nullptr);
             suffix_hist.push_back(tok);
             if (n) {
                 for (int j = 0; j < n - 1; ++j) {
@@ -3898,6 +3923,11 @@ int main(int argc, char** argv) {
                     std::printf("%d,", next[j]);
                 }
                 i += n - 1;
+                if (spec_metrics_on) {
+                    suffix_metrics.record(window);
+                    suffix_metrics.emit_prefix(window, n - 1);
+                    pending_metrics.set(suffix_metrics, window, n - 1);
+                }
                 best = next.back();
                 if (n < 8) suffix_at = i + 16;
                 continue;
@@ -3949,7 +3979,7 @@ int main(int argc, char** argv) {
                 const double ts = now();
                 std::vector<float> lo;
                 std::vector<int> ag;
-                forward(M, &anchor, 1, P, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
+                forward(M, &anchor, 1, P, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp, true);
                 ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, P);
                 ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
                 CU(cudaStreamSynchronize(g_s));
@@ -3959,10 +3989,18 @@ int main(int argc, char** argv) {
                 out.push_back(anchor);
                 continue;
             }
-            spec_step(M, drafter, anchor, P, B, sc, std::vector<int>{}, next, penalties, &ctl, &spec_hist, room);
+            SpecStepMetrics metrics;
+            spec_step(M, drafter, anchor, P, B, sc, std::vector<int>{}, next, penalties, &ctl, &spec_hist, room,
+                      spec_metrics_on ? &metrics : nullptr);
             spec_hist.push_back(anchor);
             for (size_t j = 0; j + 1 < next.size(); ++j) spec_hist.push_back(next[j]);
+            const size_t before = out.size();
             for (int j = 0; j < (int) next.size() && (int) out.size() < gen; ++j) out.push_back(next[j]);
+            if (spec_metrics_on) {
+                auto& mode = metrics.lookup ? lookup_metrics : draft_metrics;
+                mode.record(metrics.window);
+                mode.emit_prefix(metrics.window, (int)(out.size() - before));
+            }
             P += (int) next.size();
             anchor = next.back();
         }
@@ -4036,6 +4074,7 @@ int main(int argc, char** argv) {
             else
                 forward(M, tk, B, P, true, need_logits ? OutMode::kLogits : OutMode::kArgmax, std::string(), logits,
                         &ag, t_exp);
+            const double verify_end = spec_metrics_on ? now() : 0.0;
             if (n_steps < verify_check) {
                 // the same window again through each other path (the convs' history taken back first): the
                 // logits' largest difference and the argmax disagreements against the grouped run
@@ -4091,6 +4130,7 @@ int main(int argc, char** argv) {
             }
             ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n + 1, P);
             ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n);
+            const size_t before = out.size();
             for (int j = 0; j < n && (int) out.size() < gen; ++j) out.push_back(dr[j]);
             if ((int) out.size() < gen) out.push_back(g[n]);
             anchor = g[n];
@@ -4099,10 +4139,21 @@ int main(int argc, char** argv) {
             ++acc_hist[n];
             t_draft += t1 - t0;
             t_verify += now() - t1;
+            if (spec_metrics_on) {
+                const tintero::SpecWindow window{B - 1, n, n < B - 1, (t1 - t0) * 1e3, (verify_end - t1) * 1e3};
+                draft_metrics.record(window);
+                draft_metrics.emit_prefix(window, (int)(out.size() - before));
+            }
         }
         for (size_t j = 0; j < out.size(); ++j) std::printf("%d%s", out[j], j + 1 < out.size() ? "," : "\n");
     }
     const double gen_s = now() - tg;
+    if (spec_metrics_on) {
+        const char* mode = g_fast && g_block ? draft_mode : dflash ? "dflash2_forward" : "mtp_forward";
+        tintero::write_spec_metrics(stderr, "ik2", "cli", out.size(),
+                                   {{mode, &draft_metrics},
+                                    {"adaptive_suffix", &lookup_metrics}, {"suffix", &suffix_metrics}});
+    }
     if (drafter && (ctl.steps || ctl.plain)) {
         std::printf("speculative: %llu windows (%llu drafts, %llu accepted: %.2f tokens a window; accepted drafts:",
                     (unsigned long long) ctl.steps, (unsigned long long) ctl.drafted, (unsigned long long) ctl.accepted,

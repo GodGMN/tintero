@@ -34,7 +34,8 @@ def prepare(args):
         (args.fixtures / (name + ".request")).write_bytes(data)
         cases.append(dict(name=name, depth=len(ids), expected=expected, limit=limit, direct=direct, sha256=sha(data)))
 
-    for depth in (8192, 32769, 131072, 258048):
+    depths = [int(d) for d in args.depths.split(",") if d.strip()]
+    for depth in depths:
         for percent in (5, 50, 95):
             expected, ids = next(requests(tok, [depth], percent, corpus, True))
             save(f"phrase-{depth}-{percent}", ids, expected, 64, True)
@@ -79,13 +80,21 @@ def score_log(log, case, tok):
 def compare(args):
     manifest = json.loads((args.fixtures / "manifest.json").read_text())
     tok = Tokenizer.from_dir(args.tokenizer)
-    preset = ROOT / "docs/inkling2-mini/ik2-mini-gfx1100.json"
+    preset = args.preset if args.preset else ROOT / "docs/inkling2-mini/ik2-mini-gfx1100.json"
+    preset_env = dict(json.loads(preset.read_text())["env"])
+    if args.kv:
+        preset_env["IK2_KV"] = args.kv
+    preset_env.setdefault("IK2_ATTN_MMA", "3")
+    if args.draft and args.draft_ctx:
+        preset_env["IK2_DRAFT_CTX"] = str(args.draft_ctx)
     env = {k: v for k, v in os.environ.items() if not k.startswith("IK2_")}
-    env.update(json.loads(preset.read_text())["env"])
+    env.update(preset_env)
     cmd = [str(args.engine.resolve()), "--model", str(args.model.resolve()), "--serve-ik2",
            "--ctx", str(manifest["context"]), "--chunk", "1024"]
+    if args.draft:
+        cmd.extend(["--draft", str(args.draft.resolve())])
     args.output.mkdir(parents=True, exist_ok=False)
-    (args.output / "settings.json").write_text(json.dumps(dict(command=cmd, preset_env=json.loads(preset.read_text())["env"],
+    (args.output / "settings.json").write_text(json.dumps(dict(command=cmd, preset=str(preset), preset_env=preset_env,
         engine_sha256=sha(args.engine.read_bytes()), fixtures_sha256=sha((args.fixtures / "manifest.json").read_bytes())), indent=2))
     rows = []
     for i, case in enumerate(manifest["cases"]):
@@ -140,8 +149,13 @@ if __name__ == "__main__":
     prep.add_argument("--data", required=True, type=Path)
     prep.add_argument("--mrcr", nargs="*", type=Path, default=[])
     prep.add_argument("--context", type=int, default=393216)
+    prep.add_argument("--depths", default="8192,32769,131072,258048")
     run.add_argument("--engine", required=True, type=Path)
     run.add_argument("--model", required=True, type=Path)
     run.add_argument("--output", required=True, type=Path)
+    run.add_argument("--preset", type=Path, default=None)
+    run.add_argument("--kv", default=None)
+    run.add_argument("--draft", type=Path, default=None)
+    run.add_argument("--draft-ctx", type=int, default=None)
     args = parser.parse_args()
     raise SystemExit(prepare(args) if args.action == "prepare" else compare(args))

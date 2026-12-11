@@ -560,6 +560,12 @@ int decode_bucket(int pos) {
                                  pos < 131072 ? 4 : pos < 262144 ? 5 : 6;
 }
 
+static void report_sparse_active(int pos) {
+    static bool reported = false;
+    if (!reported) std::fprintf(stderr, "sparse global decode active at position %d\n", pos);
+    reported = true;
+}
+
 void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& logits_out,
                 std::vector<int>* argmax_out, bool generation) {
     const Config& c = M.c;
@@ -569,11 +575,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     W.pos_h[0] = pos;
     const int attention_bucket = decode_bucket(pos);
     const bool sparse = generation && g_sparse_decode && pos >= 32768;
-    if (sparse) {
-        static bool reported = false;
-        if (!reported) std::fprintf(stderr, "sparse global decode active at position %d\n", pos);
-        reported = true;
-    }
+    if (sparse) report_sparse_active(pos);
     if (!g_graph) {
         fast_token_launches(M, W, out_mode, attention_bucket, sparse);
     } else {
@@ -661,7 +663,7 @@ void block_init(Model& M) {
     g_blk.recs = dalloc<k::ConvRec>(recs.size());
     CU(cudaMemcpy(g_blk.recs, recs.data(), recs.size() * sizeof(k::ConvRec), cudaMemcpyHostToDevice));
 #ifndef STRATA_USE_HIP
-    if (g_taps && getenv("IK2_BLACKWELL_NVFP4") && !atoi(getenv("IK2_BLACKWELL_NVFP4"))) {
+    if (g_taps && !g_sparse_decode && getenv("IK2_BLACKWELL_NVFP4") && !atoi(getenv("IK2_BLACKWELL_NVFP4"))) {
         g_blk.zero_slots = dalloc<int>(kBlockMax);
         CU(cudaMemset(g_blk.zero_slots, 0, kBlockMax * sizeof(int)));
     }
@@ -933,9 +935,9 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             const int window = Ly.sliding ? c.window : (1 << 30);
             const int ring = Ly.sliding ? Ly.kv_cap : 0;
             const int ns_full = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
+            const bool sparse_blk = attn_bkt == 6 && !Ly.sliding && W.sparse_pages != nullptr;
 #ifdef STRATA_USE_HIP
             int ns = ns_full;
-            const bool sparse_blk = attn_bkt == 6 && !Ly.sliding && W.sparse_pages != nullptr;
             if (Ly.sliding) {
                 static const int sl_env = getenv("IK2_SL_SPLITS") ? atoi(getenv("IK2_SL_SPLITS")) : 0;
                 const int sl_cap = sl_env > 0 ? sl_env : 32;
@@ -946,7 +948,6 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                 ns = std::min(hip_splits[std::min(attn_bkt, 5)], max_splits);
             }
 #else
-            const bool sparse_blk = false;
             const int ns = attn_bkt == 0 ? std::min(ns_full, 2) : (attn_bkt == 1 ? std::min(ns_full, 8) : ns_full);
 #endif
             uint16_t* q16 = W.x16;
@@ -1186,8 +1187,10 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     const int attn_bkt = (g_sparse_decode && pos0 >= 32768) ? 6
                        : (p_end < 256 ? 0 : (p_end < 1024 ? 1 : (p_end < 16384 ? 2 : (p_end < 65536 ? 3 : (p_end < 131072 ? 4 : 5)))));
 #else
-    const int attn_bkt = (pos0 + T) < 256 ? 0 : ((pos0 + T) < 1024 ? 1 : 2);
+    const int attn_bkt = (g_sparse_decode && pos0 >= 32768) ? 6
+                       : ((pos0 + T) < 256 ? 0 : ((pos0 + T) < 1024 ? 1 : 2));
 #endif
+    if (attn_bkt == 6) report_sparse_active(pos0);
     SequenceRows rows;
     if (g_blk.zero_slots) {
         rows.window = T;
@@ -1248,8 +1251,8 @@ ik2::draft::Draws draft_draws(double temperature, int count, std::mt19937_64& rn
 // the cache, the convs' histories taken back to them and the drafter's context written for them.
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
                const std::vector<int>& stops, std::vector<int>& next, PenaltyHistory& penalties, SpecCtl* ctl,
-               const std::vector<int>* hist, int room) {
-    const double t0 = ctl ? now() : 0.0;
+               const std::vector<int>* hist, int room, SpecStepMetrics* metrics) {
+    const double t0 = ctl || metrics ? now() : 0.0;
     const Config& c = M.c;
     static float *raw = nullptr, *anchor_h = nullptr;
     if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
@@ -1331,15 +1334,18 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     for (int j = 1; j < used_B; ++j) tk[j] = dr[j - 1];
     next.clear();
     std::vector<float> lo;
-    if (sc.temp <= 0 && !sc.penalizes()) {
-        std::vector<int> g;
-        fast_block(M, tk, used_B, P, OutMode::kArgmax, lo, &g);
+    std::vector<int> g;
+    const bool greedy = sc.temp <= 0 && !sc.penalizes();
+    const auto mode = greedy ? OutMode::kArgmax : sc.penalizes() ? OutMode::kLogits : OutMode::kCand;
+    const double verify_start = metrics ? now() : 0.0;
+    fast_block(M, tk, used_B, P, mode, lo, greedy ? &g : nullptr);
+    const double verify_end = metrics ? now() : 0.0;
+    if (greedy) {
         int n = 0;
         while (n < used_B - 1 && dr[n] == g[n]) ++n;
         for (int j = 0; j < n; ++j) next.push_back(dr[j]);
         next.push_back(g[n]);
     } else {
-        fast_block(M, tk, used_B, P, sc.penalizes() ? OutMode::kLogits : OutMode::kCand, lo, nullptr);
         for (int j = 0; j < used_B; ++j) {
             std::vector<std::pair<float, int>> cd;
             if (sc.penalizes()) {
@@ -1386,6 +1392,13 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         CU(cudaStreamSynchronize(g_s));
         ctl->took_spec(used_B, m - 1, now() - t0, (use_conf && !used_lookup) ? conf : nullptr, used_lookup, suf_match,
                        skipped_draft, g_last_block_captured);
+    }
+    if (metrics) {
+        int accepted = 0;
+        while (accepted < used_B - 1 && accepted < m && next[accepted] == dr[accepted]) ++accepted;
+        metrics->lookup = used_lookup;
+        metrics->window = {used_B - 1, accepted, accepted < used_B - 1 && accepted < m,
+                           (verify_start - t0) * 1e3, (verify_end - verify_start) * 1e3};
     }
 }
 
@@ -1554,10 +1567,12 @@ void place_decode(Model& M, int depth) {
 // token is checked against the full target; the first mismatch supplies the next anchor.
 int suffix_window = 0;
 int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remaining, const std::vector<int>& stops,
-                  std::vector<int>& next, double& t_exp, SuffixStats& stats, const RowSampler& sample) {
+                  std::vector<int>& next, double& t_exp, SuffixStats& stats, const RowSampler& sample,
+                  tintero::SpecWindow* metrics) {
     constexpr int match = 12;
     const int end = (int)hist.size();
     if (!g_fast || !suffix_window || remaining < match || end < 2 * match) return 0;
+    const double draft_start = metrics ? now() : 0.0;
     int src = end - match;
     const int floor = std::max(match - 1, end - 65536);
     for (; src >= floor; --src) {
@@ -1581,18 +1596,26 @@ int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remain
     ++stats.forwards;
     stats.offered += n - 1;
     const auto mode = sample ? OutMode::kLogits : OutMode::kArgmax;
+    const double verify_start = metrics ? now() : 0.0;
     if (use_block) fast_block(M, hist.data() + src, n, end, mode, logits, &predicted);
     else {
         g_rec = true;
         forward(M, hist.data() + src, n, end, true, mode, std::string(), logits, &predicted, t_exp);
         g_rec = false;
     }
+    const double verify_end = metrics ? now() : 0.0;
+    const int accepted_before = stats.accepted;
+    bool rejected = false;
     // Sample from the target once per committed next token. No random numbers
     // are consumed for positions beyond a rejected proposal.
     for (int i = 0; i < n; ++i) {
         const int picked = sample ? sample(logits.data() + (size_t)i * M.c.n_vocab, hist[src + i]) : predicted[i];
         next.push_back(picked);
-        if (g_cancel || i + 1 == n || picked != hist[src + i + 1]) break;
+        if (g_cancel || i + 1 == n) break;
+        if (picked != hist[src + i + 1]) {
+            rejected = true;
+            break;
+        }
         ++stats.accepted;
         if (std::find(stops.begin(), stops.end(), picked) != stops.end()) break;
     }
@@ -1602,6 +1625,9 @@ int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remain
         if (use_block) block_rollback(used);
         else rollback(M, used);
     }
+    if (metrics)
+        *metrics = {n - 1, stats.accepted - accepted_before, rejected,
+                    (verify_start - draft_start) * 1e3, (verify_end - verify_start) * 1e3};
     return used;
 }
 

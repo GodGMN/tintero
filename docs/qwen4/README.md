@@ -69,7 +69,7 @@ Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The schedul
 
 The default is one active request. Request 1–8 active contexts, each up to `--max-context` including the reply. The engine may admit fewer based on free VRAM, reclaimable expert cache and its VRAM reserve. The first context keeps elastic KV growth when enabled. Admission reserves full KV for each additional active context, so a smaller `--max-context` can admit more clients. When the HTTP server is running, `/health` reports `active_slots` and `cache_slots`. Requests above the active count wait in the HTTP queue.
 
-If the stock GGUF contains an MTP head, opting into batching or using extra host prefix slots disables that embedded head. You can also disable embedded MTP in serial mode with `TINTERO_QWEN4_MTP=0`. An explicit `--draft` MTP or DFlash2 keeps serial generation and logs the effective capacity. Live LoRA and a configured block projection also use one active slot.
+Concurrent batching works with embedded MTP, explicit `--draft` MTP or DFlash2 drafters, and live LoRA (`TINTERO_QWEN4_LIVE_LORA=1`). You can disable embedded MTP with `TINTERO_QWEN4_MTP=0`. A configured block projection currently uses one active slot.
 
 With `TINTERO_QWEN4_PREFIX=1`, each active slot can keep a reusable prompt. Set `TINTERO_QWEN4_CACHE_SLOTS` and `TINTERO_QWEN4_SLOT_PARK_MIB` to keep extra inactive prompts in RAM. The engine evicts the least recently used parked prompt to stay within the configured slot and payload limits. Restoring a prompt copies its KV and checkpoints back to the GPU. An alternating pair of conversations can reuse their prefixes even if only one fits actively. For example, to try the 131,072-token context preset on a memory-constrained card, launch the server with that context and these settings:
 
@@ -121,18 +121,25 @@ At each step DFlash2 reads the target model's pre-attention mixed hidden states 
 
 On the DGX Spark (GB10) with Q4_K_M weights, high reasoning, temperature 1.0, top-p 0.95 and top-k 20 across five executable coding tasks (including a 12K-token codebase edit) and three alternating seeds, native DFlash2 reached 96.1 tokens/s pooled decode at width 5 (107.0 tokens/s across the four completed tasks, 98.5 tokens/s on the 12K edit), compared with 77.8 tokens/s for MTP (79.0 completed, 76.4 at 12K) and 58.2 tokens/s for target-only (58.4 completed, 57.2 at 12K). Width 7 measured 90.5 tokens/s pooled (99.9 completed, 93.8 at 12K) under high-reasoning sampling and 138 to 175 tokens/s under greedy decoding.
 
-On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engine uses a two-tier cache: a size-classed, decode-protected VRAM expert cache backed by a pinned host-RAM expert pool (`O_DIRECT` parallel NVMe reads for cold experts, avoiding OS page-cache/cgroup thrashing). During decode, VRAM-resident experts run concurrently with PCIe miss uploads (`TINTERO_QWEN4_HIT_OVERLAP=1`). When CUDA Virtual Memory Management is supported and full KV exceeds 128 MiB, KV caches and VRAM expert pools resize elastically so unused context capacity and transient prefill scratch convert directly into extra VRAM expert slots during decode. Per-layer token embeddings (`per_layer_token_embd.weight`) are gathered on demand via offset-sorted `O_DIRECT` reads. Prefill runs layer-major across a window of tokens (`TINTERO_QWEN4_PREFILL_WINDOW`) in causal subchunks of `TINTERO_QWEN4_PREFILL_CHUNK` so each layer's routed experts are uploaded once per window instead of once per subchunk. The loader supports FP32, FP16, BF16, Q8_0, Q5_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS and IQ4_XS tensors, including Unsloth dynamic quants.
+On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engine uses a two-tier cache: a size-classed, decode-protected VRAM expert cache backed by a pinned host-RAM expert pool (`O_DIRECT` parallel NVMe reads for cold experts, avoiding OS page-cache/cgroup thrashing). During decode, VRAM-resident experts run concurrently with PCIe miss uploads (`TINTERO_QWEN4_HIT_OVERLAP=1`). When CUDA Virtual Memory Management is supported and full KV exceeds 128 MiB, KV caches and VRAM expert pools resize elastically so unused context capacity and transient prefill scratch convert directly into extra VRAM expert slots during decode. By default, the engine gathers offloaded per-layer token embeddings (`per_layer_token_embd.weight`) with offset-sorted `O_DIRECT` reads. Prefill runs layer-major across a window of tokens (`TINTERO_QWEN4_PREFILL_WINDOW`) in causal subchunks of `TINTERO_QWEN4_PREFILL_CHUNK` so each layer's routed experts are uploaded once per window instead of once per subchunk. The loader supports FP32, FP16, BF16, Q8_0, Q5_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS and IQ4_XS tensors, including Unsloth dynamic quants.
 
 | Environment variable | Effect |
 |---|---|
 | `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per causal subchunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). |
+| `TINTERO_QWEN4_PLE_ROW_CACHE` | Set to 1 to cache packed rows of file-backed per-layer embeddings in host RAM during prefill and decode. The cache holds up to 9 MiB of row data plus an index. Default 0. |
+| `TINTERO_QWEN4_PLE_READ_AHEAD` | Set to 1 to read rows for one upcoming prompt chunk while the GPU processes the prompt. Enables the row cache. Default 0. Both options apply only when the engine reads this table from a file. |
 | `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
+| `TINTERO_QWEN4_PREFILL_FARTHEST` | While reading a prompt, evict the cold expert of the layer read most recently, which is needed last (default 1; 0 evicts in load order). |
 | `TINTERO_QWEN4_EXPERT_CACHE_MIB` | Upper limit for the VRAM expert cache, including when elastic VMM grows it during decode. Setting it below the size of the experts also forces the cache on a card that could hold them. |
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
+| `TINTERO_QWEN4_PLE_HOST_MIB` | Host RAM available to pin the offloaded per-layer embedding table (MiB, default 0). CUDA can then gather its rows directly during prefill and decode. The complete table must fit within this ceiling and the remaining system and cgroup memory budgets. |
 | `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 1100 MiB). |
 | `TINTERO_QWEN4_ELASTIC` | Elastic CUDA VMM for KV caches and VRAM expert pools (auto on when VMM is supported and full KV exceeds 128 MiB; 0 disables, 1 forces on). |
 | `TINTERO_QWEN4_KV` | KV cache format: `f16` (default, lossless), `q8` (symmetric per-32 Q8_0), or `q4` (asymmetric per-32 Q4_0, 3.2x smaller than FP16 for 512K-1M context). `TINTERO_QWEN4_KV_Q8=1` and `TINTERO_QWEN4_KV_Q4=1` also work. |
 | `TINTERO_QWEN4_HIT_OVERLAP` | Overlap VRAM-resident decode expert compute with PCIe miss uploads (default 1; 0 disables). Bit-exact. |
+| `TINTERO_QWEN4_CACHE_GRAPH` | Run decode and MTP verify steps as CUDA graphs while the expert cache is in use (default 1; 0 disables). A graph step that routes to an expert outside VRAM is discarded and repeated on the normal path, so the tokens do not change. Graphs start after 16 steps in a row without a miss (`TINTERO_QWEN4_CACHE_GRAPH_AFTER`). |
+| `TINTERO_QWEN4_NO_GRAPH=1` | Never run decode as a CUDA graph. |
+| `TINTERO_QWEN4_DUAL_GATE` | Set to 1 to share FP32 activation loads between separate Q4_K or Q5_K routed gate and up projections in the expert-cache decode path. Default 0. |
 | `TINTERO_QWEN4_MTP_STEPS` | Number of chained MTP draft tokens proposed per verify step, from 1 to 3 (default 1). |
 | `TINTERO_QWEN4_DRAFT_PROXY` | 1-bit shortlist + exact rescore proxy for the MTP draft LM head (default 1, lossless on output; 0 disables). `TINTERO_QWEN4_DRAFT_PROXY_K` sets shortlist size (default 2048). |
 | `TINTERO_QWEN4_HEAD_PROXY=1` | Opt-in 2-bit/1-bit shortlist + exact rescore proxy for target decode top-20 (default off). Configured with `TINTERO_QWEN4_HEAD_PROXY_BITS` (default 2) and `TINTERO_QWEN4_HEAD_PROXY_K` (default 4096). |
@@ -141,6 +148,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
 | `TINTERO_QWEN4_SPEC_STATS=1` | Print per-request speculative decoding acceptance, histogram and draft/verify/keep timings to stderr. |
+| `TINTERO_QWEN4_DRAFT_TRACE=1` | Print each MTP round to stderr: tokens read, the proposed tokens and how many the model accepted. |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
 | `TINTERO_QWEN4_PROFILE=1` | Print the time spent in each stage, the cache hits and misses, and the expert bytes uploaded and read from disk per token for prompt reading and decode, when the process exits. |
 | `TINTERO_QWEN4_CACHE_TRACE=N` | Every N decode steps, print the running decode misses, uploaded and disk bytes, and cache rows. |
@@ -184,12 +192,31 @@ The expert traffic below was counted on the DGX Spark. Prompts were the four `--
 
 The first request after start reads about 15 MiB per token from disk, because the host pool starts empty. A cold 16K-token prompt uploads 26 to 32 GiB and reads about 24 GiB from disk at every cap from 12 to 16 GiB: each 8,192-token prefill window uploads nearly every expert again. Right after that prompt, decode misses 18 times per token at 14 GiB and 34 times at 12 GiB until the decode set is back in VRAM.
 
-In cache mode the decode step is not a CUDA graph, and the MTP verify graph is off. On the Spark the MTP head then gave about 42 tokens/s instead of 58 to 68 with every expert resident. That loss is larger than the time spent uploading experts.
+Once the experts a reply uses are in VRAM, cache mode decodes as fast as resident experts. Measured on an L4 (24 GB, PCIe Gen3, 52 GB of RAM) with the four `--suite code` prompts run twice in one process, greedy decoding, thinking off and 192 tokens per reply:
+
+| L4, Q4_K_M | Decode, first round | Decode, second round |
+|---|---:|---:|
+| `--ctx 8192`, every expert resident | 56 tokens/s | 56 tokens/s |
+| `--ctx 65536`, cache mode | 34, 48, 48 and 51 tokens/s | 54 tokens/s |
+| `--ctx 8192`, MTP head, cache mode | 44, 67, 69 and 72 tokens/s | 77 to 82 tokens/s |
+
+The first round is slower because each expert is read from disk the first time it is routed to: 4.5 MiB per token over the round, against none in the second. A 60,000-token prompt at `--ctx 65536` reads at 1,480 tokens/s without the head and 1,400 with it, and the reply after it decodes at 50 and 64 tokens/s.
+
+Decode and MTP verify steps run as CUDA graphs, also in cache mode once 16 steps in a row found every expert in VRAM. The graph saves host time, so it pays on a fast card and not on the L4. Second-round decode with the graph and with `TINTERO_QWEN4_NO_GRAPH=1` (resident) or `TINTERO_QWEN4_CACHE_GRAPH=0` (cache):
+
+| Q4_K_M, `--ctx 8192` | L4, graph | L4, no graph | A100 40 GB, graph | A100 40 GB, no graph |
+|---|---:|---:|---:|---:|
+| Every expert resident | 56.1 | 54.8 | 96 | 87 |
+| Every expert resident, MTP head | not measured | not measured | 183 | 161 |
+| Cache mode | 54.0 | 54.3 | 92 | 86 |
+| Cache mode, MTP head | 80.0 | 80.7 | 168 | 154 |
+
+The L4 cache row without the head is at `--ctx 65536`. The A100 cache rows force the cache with `TINTERO_QWEN4_EXPERT_CACHE_MIB=16384`.
 
 Suggested settings for a 24 GB card and 16 GB of RAM:
 
-- Up to about 60K tokens: keep every expert resident, with the MTP head and `TINTERO_QWEN4_KV=q8`.
-- Up to about 240K tokens: keep every expert resident without the MTP head, with `TINTERO_QWEN4_KV=q8`. This is likely faster than capping the cache to keep the head.
+- Load the MTP head. It decodes at 76 to 81 tokens/s in cache mode on the L4, against 56 with resident experts and no head, and the engine picks cache mode by itself when the head and the KV cache of `--ctx` do not fit beside the experts.
+- Set `--ctx` to the context you need and `TINTERO_QWEN4_KV=q8` for long ones. Up to about 240K tokens the experts stay resident without the head.
 - Longer contexts: `TINTERO_QWEN4_EXPERT_CACHE_MIB=14336`, `TINTERO_QWEN4_KV=q8` and `--ctx` set to the context you need. That leaves room for about 500K tokens without the head.
 - Leave `TINTERO_QWEN4_HOST_CACHE_MIB` unset. On 16 GB the engine sizes the pinned pool from `MemAvailable` minus 3.5 GiB, about 8 GiB on an idle machine. Set it lower, for example 6144, if the desktop needs the memory.
 
@@ -216,7 +243,7 @@ For independent performance comparisons, see the [llama.cpp coding benchmarks](C
 
 ## Still images
 
-The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. With `TINTERO_QWEN4_PREFIX=1`, a conversation that keeps sending the same pictures reads only its new tokens each turn. The server caches each picture's embeddings by its hash, and the engine compares the embedding rows and grid coordinates of every picture in the shared part of the prompt. A different picture reads on from the last checkpoint before it. Video, the CPU reference language model and MTP are unsupported in this profile.
+The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. With `TINTERO_QWEN4_PREFIX=1`, a conversation that keeps sending the same pictures reads only its new tokens each turn. The server caches each picture's embeddings by its hash, and the engine compares the embedding rows and grid coordinates of every picture in the shared part of the prompt. A different picture reads on from the last checkpoint before it. When a model includes MTP or `--draft`, text-only turns keep speculative drafting and turns containing images decode directly without drafting. Video and the CPU reference language model remain unsupported in this profile.
 
 The CUDA packages include the preset and the helper sources in `tools/vision/`. To use the vision preset on Linux, build the helper separately and download the projector. The documented vision procedure is for Linux.
 

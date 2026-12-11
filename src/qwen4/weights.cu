@@ -1,5 +1,6 @@
 #include "weights.hpp"
 #include "device_arch.cuh"
+#include "iq_lowbit.cuh"
 #include "lora.hpp"
 #include "../ik2/gguf_reader.hpp"
 #include "../ik2/ik2_host_store.hpp"
@@ -95,6 +96,8 @@ __host__ __device__ float unpack(const uint8_t* row, int i) {
         const int ls = ((block[4 + ib / 2] >> (4 * (ib % 2))) & 15) | (int((sh >> (2 * ib)) & 3u) << 4);
         const uint8_t q = block[8 + 16 * ib + (j & 15)];
         return d * static_cast<float>(ls - 32) * static_cast<float>(kvalues_iq4nl[j < 16 ? (q & 15) : (q >> 4)]);
+    } else if constexpr (iq_lowbit::is_type(type)) {
+        return iq_lowbit::value<type>(row + size_t(i / 256) * iq_lowbit::block_bytes(type), i % 256);
     } else if constexpr (type == QUANT_IQ3_XXS) {
         const auto* block = row + size_t(i / 256) * 98;
         const int loc = i % 256;
@@ -197,6 +200,11 @@ template <typename F> void dispatch(uint32_t type, F&& f) {
         case QUANT_Q4_K: return f(Format<QUANT_Q4_K>{});
         case QUANT_Q5_K: return f(Format<QUANT_Q5_K>{});
         case QUANT_Q6_K: return f(Format<QUANT_Q6_K>{});
+        case QUANT_IQ2_XXS: return f(Format<QUANT_IQ2_XXS>{});
+        case QUANT_IQ2_XS: return f(Format<QUANT_IQ2_XS>{});
+        case QUANT_IQ2_S: return f(Format<QUANT_IQ2_S>{});
+        case QUANT_IQ3_S: return f(Format<QUANT_IQ3_S>{});
+        case QUANT_IQ1_M: return f(Format<QUANT_IQ1_M>{});
         case QUANT_IQ3_XXS: return f(Format<QUANT_IQ3_XXS>{});
         case QUANT_IQ4_NL: return f(Format<QUANT_IQ4_NL>{});
         case QUANT_IQ4_XS: return f(Format<QUANT_IQ4_XS>{});
@@ -602,33 +610,96 @@ struct Weights::Impl {
         upload_lora(startup_lora, budget);
         gpu_bytes += initial_budget - budget;
 
-        const int n_blocks = static_cast<int>(as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count")) + draft_blocks;
-        total_exp_layers = n_blocks;
+        const auto* nextn = files[0]->get("qwen4exp.nextn_predict_layers");
+        const int embedded_draft = (nextn && nextn->is_num()) ? static_cast<int>(nextn->u) : 0;
+        const int total_blocks_in_file = static_cast<int>(as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count"));
+        const int n_blocks = total_blocks_in_file + draft_blocks;
+        const int trunk_blocks = total_blocks_in_file - embedded_draft;
+        const int active_blocks = dflash_file ? trunk_blocks : n_blocks;
+        total_exp_layers = active_blocks;
 
-        // Priority 1: all dense 2D weights, norms, biases, attention, recurrent, shared experts, output head, token_embd,
-        // and the experts of the MTP block, which every round uses and which may differ in size from the rest.
+        // Priority 1: all dense 2D weights, norms, biases, attention, recurrent, shared experts, output head,
+        // and (optionally) token_embd and the MTP block's experts.
         // Skip routed experts and the large PLE embedding table for later priority passes.
         std::vector<std::string> dense_names;
-        std::vector<std::vector<std::string>> expert_by_layer(n_blocks);
+        std::vector<std::vector<std::string>> expert_by_layer(active_blocks);
+        std::vector<std::string> mtp_expert_names;
         std::string ple_embd_name;
+
+        const char* host_embd_env = std::getenv("TINTERO_QWEN4_HOST_EMBD");
+        const bool host_embd_force_on = host_embd_env && host_embd_env[0] != '\0' && std::strcmp(host_embd_env, "0") != 0;
+        const bool host_embd_force_off = host_embd_env && std::strcmp(host_embd_env, "0") == 0;
+        const bool has_separate_output = tensors.count("output.weight") > 0;
+        const char* mtp_res_env = std::getenv("TINTERO_QWEN4_MTP_RESIDENT");
+        const bool want_mtp_resident = !(mtp_res_env && std::strcmp(mtp_res_env, "0") == 0);
+
+        size_t total_trunk_exp_bytes = 0;
+        size_t total_dense_bytes = 0;
+        size_t mtp_exp_bytes = 0;
+        size_t token_embd_bytes = tensors.count("token_embd.weight") ? get("token_embd.weight").total_bytes : 0;
 
         for (auto& kv : tensors) {
             const std::string& name = kv.first;
             if (name == "per_layer_token_embd.weight") {
                 ple_embd_name = name;
-            } else if (is_routed_expert_tensor(name) && parse_block_index(name) < n_blocks - draft_blocks) {
+            } else if (is_routed_expert_tensor(name)) {
                 const int blk = parse_block_index(name);
-                if (blk >= 0) {
+                if (blk < 0 || blk >= active_blocks) continue;
+                if (blk < trunk_blocks) {
                     expert_by_layer[blk].push_back(name);
+                    total_trunk_exp_bytes += kv.second.total_bytes;
+                } else {
+                    mtp_expert_names.push_back(name);
+                    mtp_exp_bytes += kv.second.total_bytes;
                 }
             } else {
                 // Skip auxiliary MTP/vision tensors not needed by the text transformer
                 if (name.rfind("v.", 0) == 0 || name.rfind("mm.", 0) == 0) continue;
                 const int blk = parse_block_index(name);
-                if (blk >= n_blocks) continue;
+                if (blk >= active_blocks) continue;
+                if (dflash_file && name.find("nextn.") != std::string::npos) continue;
                 dense_names.push_back(name);
+                total_dense_bytes += kv.second.total_bytes;
             }
         }
+
+        // Check whether routed experts will overflow VRAM into the expert cache.
+        size_t cache_limit = std::numeric_limits<size_t>::max();
+        if (const char* mib = std::getenv("TINTERO_QWEN4_EXPERT_CACHE_MIB")) {
+            cache_limit = static_cast<size_t>(std::strtod(mib, nullptr) * double(1 << 20));
+        }
+        const size_t approx_after_dense = budget > total_dense_bytes ? (budget - total_dense_bytes) : 0;
+        const size_t approx_resident_budget = approx_after_dense > resident_extra ? (approx_after_dense - resident_extra) : 0;
+        const bool experts_will_cache = (total_trunk_exp_bytes > std::min(approx_resident_budget, cache_limit));
+
+        // Keep large untied token_embd.weight on host when experts use the VRAM cache:
+        // decode/verify only reads M rows (4-32 KiB) per step, freeing up to ~1 GiB VRAM for hot experts!
+        const bool keep_embd_on_host = !host_embd_force_off && has_separate_output &&
+            (host_embd_force_on || (experts_will_cache && token_embd_bytes >= (size_t(64) << 20)));
+        if (keep_embd_on_host) {
+            dense_names.erase(std::remove_if(dense_names.begin(), dense_names.end(), [](const std::string& n) {
+                return n == "token_embd.weight" || n == "mtp.token_embd.weight";
+            }), dense_names.end());
+        }
+
+        // Keep MTP block's routed experts GPU-resident when budget leaves enough room for the trunk cache,
+        // otherwise place them in expert_by_layer so the expert cache serves them.
+        const size_t dense_bytes_actual = [&]() {
+            size_t s = 0;
+            for (const auto& n : dense_names) s += get(n).total_bytes;
+            return s;
+        }();
+        const bool mtp_exps_resident = !mtp_expert_names.empty() && want_mtp_resident &&
+            (budget > dense_bytes_actual + mtp_exp_bytes + (size_t(1536) << 20));
+        if (mtp_exps_resident) {
+            for (const auto& n : mtp_expert_names) dense_names.push_back(n);
+        } else {
+            for (const auto& n : mtp_expert_names) {
+                const int blk = parse_block_index(n);
+                if (blk >= 0 && blk < active_blocks) expert_by_layer[blk].push_back(n);
+            }
+        }
+
         std::sort(dense_names.begin(), dense_names.end(), [&](const std::string& a, const std::string& b) {
             const Tensor& ta = get(a);
             const Tensor& tb = get(b);
@@ -645,14 +716,10 @@ struct Weights::Impl {
         for (const auto& layer : expert_by_layer) {
             for (const auto& name : layer) expert_bytes += get(name).total_bytes;
         }
-        size_t cache_limit = std::numeric_limits<size_t>::max();
-        if (const char* mib = std::getenv("TINTERO_QWEN4_EXPERT_CACHE_MIB")) {
-            cache_limit = static_cast<size_t>(std::strtod(mib, nullptr) * double(1 << 20));
-        }
-        gpu_exp_layers = 0;
+        gpu_exp_layers = mtp_exps_resident ? (active_blocks - trunk_blocks) : 0;
         const size_t resident_budget = budget > resident_extra ? budget - resident_extra : 0;
         if (expert_bytes <= std::min(resident_budget, cache_limit)) {
-            for (int blk = 0; blk < n_blocks; ++blk) {
+            for (int blk = 0; blk < active_blocks; ++blk) {
                 for (const auto& name : expert_by_layer[blk]) try_upload_tensor(get_mut(name), budget);
                 if (!expert_by_layer[blk].empty()) ++gpu_exp_layers;
             }
@@ -672,9 +739,10 @@ struct Weights::Impl {
         flush_uploads();
         warm_host_tensors();
         gpu_prepared = true;
-        std::fprintf(stderr, "tintero: Qwen4 GPU weights loaded: %.2f GiB on GPU (%d/%d MoE expert layers GPU-resident, PLE on %s)\n",
+        std::fprintf(stderr, "tintero: Qwen4 GPU weights loaded: %.2f GiB on GPU (%d/%d MoE expert layers GPU-resident, embd on %s, PLE on %s)\n",
                      double(gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
                      gpu_exp_layers, total_exp_layers,
+                     (tensors.count("token_embd.weight") && get("token_embd.weight").gpu_data != nullptr) ? "GPU" : "host",
                      (!ple_embd_name.empty() && get(ple_embd_name).gpu_data != nullptr) ? "GPU" : "host-mmap");
     }
 
