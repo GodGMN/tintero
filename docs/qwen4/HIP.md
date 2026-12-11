@@ -33,6 +33,8 @@ cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20
 
 `TINTERO_QWEN4_RDNA3_WMMA` is on by default for HIP. The fast path is limited to `gfx1100`; other targets keep the emulation. Configure with `-DTINTERO_QWEN4_RDNA3_WMMA=OFF` to compare or revert.
 
+On `gfx1100`, prefill chunks of 128 tokens or more default to the ordinary chunked recurrent scan: it was faster than the emulated WY path at 512, 8,192 and 16,384 prompt tokens. Set `TINTERO_QWEN4_NO_WY=0` to re-enable WY, or `=1` to disable it regardless of device and chunk size.
+
 `gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS.
 
 Windows HIP (ROCm 7.2 SDK) is untested for Qwen4. The Inkling engine builds there with the same options, but the Qwen4 elastic pools need the HIP virtual memory calls; if they fail, set `TINTERO_QWEN4_ELASTIC=0`.

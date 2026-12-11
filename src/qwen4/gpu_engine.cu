@@ -11019,6 +11019,8 @@ struct GpuModel::Impl {
     GpuBuf d_qsa_raw_dots;
     int cc_major = 0;
     int cc_minor = 0;
+    int no_wy_override = -1;
+    bool prefer_chunked_recurrent = false;
     int qsa_gt_stride = 1;
     int qsa_eq_stride = 1;
     bool is_sm89() const { return cc_major == 8 && cc_minor == 9; }
@@ -11194,6 +11196,15 @@ struct GpuModel::Impl {
         check_cuda(cudaGetDevice(&device_id), "get device");
         check_cuda(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device_id), "get cc major");
         check_cuda(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device_id), "get cc minor");
+        no_wy_override = env_tristate("TINTERO_QWEN4_NO_WY");
+#if defined(STRATA_USE_HIP)
+        // On gfx1100 the ordinary chunked scan beats the emulated WY matrix products for prefill.
+        cudaDeviceProp prop{};
+        if (no_wy_override < 0 && cudaGetDeviceProperties(&prop, device_id) == cudaSuccess) {
+            const std::string_view arch(prop.gcnArchName);
+            prefer_chunked_recurrent = arch.substr(0, arch.find(':')) == "gfx1100";
+        }
+#endif
         check_cublas(cublasCreate(&cublas), "create cublas");
         check_cublas(cublasSetStream(cublas, stream), "set cublas stream");
         // The dense products of a prompt chunk go through cuBLAS. TF32 rounds their inputs to
@@ -13491,7 +13502,8 @@ struct GpuModel::Impl {
             }
             recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, M), 32, 0, stream>>>(
                 qkv_base, qkv_stride, ssm_dim, ssm_key_heads, eps);
-            if (tensor_cores && ssm_dim == 128 && M >= 32 && !verifying && !env_flag("TINTERO_QWEN4_NO_WY")) {
+            const bool skip_wy = no_wy_override >= 0 ? no_wy_override != 0 : (prefer_chunked_recurrent && M >= 128);
+            if (tensor_cores && ssm_dim == 128 && M >= 32 && !verifying && !skip_wy) {
                 const int n_chunks = (M + 31) / 32;
                 const size_t mat_elems = size_t(ssm_val_heads) * n_chunks * 32 * 128;
                 const size_t m_elems = size_t(ssm_val_heads) * n_chunks * 32 * 32;
