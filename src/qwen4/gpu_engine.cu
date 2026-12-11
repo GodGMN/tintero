@@ -1,5 +1,6 @@
 #include "gpu_engine.hpp"
 #include "block_projection.hpp"
+#include "dense_rdna3_wmma.cuh"
 #include "dflash2.cuh"
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
@@ -10431,6 +10432,12 @@ void launch_gemv_q8_0_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
 // - for M in (kSmallBatch, 2*kTileTokens], runs the fused tiled tensor-core kernel;
 // - for M > 2*kTileTokens, runs FP16/BF16 Tensor Core cuBLAS (2x less dequant traffic and 2x TFLOPS vs TF32).
 // When half_ws is null (TINTERO_QWEN4_FP32=1), dequantizes to FP32 and runs cublasSgemm.
+// The launcher declines unsupported devices and shapes; =0 also keeps the BLAS product on gfx1100.
+static inline bool dense_wmma_enabled() {
+    static const bool on = env_flag_default_on("TINTERO_QWEN4_DENSE_WMMA");
+    return on;
+}
+
 static inline bool dense_k_q8_enabled(int K) {
     static const int mode = []() {
         const char* v = std::getenv("TINTERO_QWEN4_DENSE_Q8");
@@ -13043,6 +13050,12 @@ struct GpuModel::Impl {
                 launch_float_to_half(d_x, d_linear_half.as<__half>(), x_count, stream);
                 d_xh = d_linear_half.ptr;
             }
+            // The same halves, the same FP32 accumulation and the same output stride as the call below; only
+            // the summation order differs, so an unavailable tile falls back without a numerics change.
+            if (in_prefill_mode && !verifying && dense_wmma_enabled() &&
+                qwen4::dense_wmma::launch_gemm(d_wh, d_xh, d_y, M, N, K, stream)) {
+                return;
+            }
             check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                                       d_wh, CUDA_R_16F, K, d_xh, CUDA_R_16F, K,
                                       &beta, d_y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
@@ -13081,11 +13094,15 @@ struct GpuModel::Impl {
                              "cublasGemmEx bf16 hc_down");
             } else {
                 const void* d_wh = get_f16_weight(mx.down);
-                check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, down_rows, M, ch, &alpha,
-                                          d_wh, CUDA_R_16F, ch, d_norm.ptr, CUDA_R_16F, ch,
-                                          &beta, d_down_out.ptr, CUDA_R_32F, down_rows, CUBLAS_COMPUTE_32F,
-                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                             "cublasGemmEx fp16 hc_down");
+                // Same FP16 operands, FP32 accumulation and output stride as the hipBLAS call below.
+                if (!(in_prefill_mode && !verifying && dense_wmma_enabled() &&
+                      qwen4::dense_wmma::launch_gemm(d_wh, d_norm.ptr, d_down_out.as<float>(), M, down_rows, ch, stream))) {
+                    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, down_rows, M, ch, &alpha,
+                                              d_wh, CUDA_R_16F, ch, d_norm.ptr, CUDA_R_16F, ch,
+                                              &beta, d_down_out.ptr, CUDA_R_32F, down_rows, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                 "cublasGemmEx fp16 hc_down");
+                }
             }
 
             const int n_tot = M * down_rows;

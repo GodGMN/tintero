@@ -23,9 +23,9 @@ tintero_option(TINTERO_ENABLE_METAL "Build for Apple Silicon with Metal" OFF
   MAYA_ENABLE_METAL STRATA_ENABLE_METAL)
 tintero_option(TINTERO_BUILD_TESTS "Build numerical reference tests" ON
   MAYA_BUILD_TESTS STRATA_BUILD_TESTS BUILD_TESTING)
-# Use native wave32 WMMA for Qwen4 FP16 routed-expert prompt tiles on gfx1100.
-# Other targets and -DTINTERO_QWEN4_RDNA3_WMMA=OFF keep the emulated path.
-tintero_option(TINTERO_QWEN4_RDNA3_WMMA "MoE expert tiles on the RDNA 3 matrix core" ON
+# Use native wave32 WMMA for Qwen4 FP16 prompt tiles on gfx1100.
+# Other targets and -DTINTERO_QWEN4_RDNA3_WMMA=OFF keep the portable paths.
+tintero_option(TINTERO_QWEN4_RDNA3_WMMA "Qwen4 prompt tiles on the RDNA 3 matrix core" ON
   QWEN4_MMA_RDNA3_WMMA)
 
 # The test block below still uses these names.
@@ -99,7 +99,7 @@ if(TINTERO_ENABLE_HIP)
     src/ik2/ik2_draft.cu tests/ik2_kernels_test.cu tests/ik2_dflash2_test.cu ${qwen4_gpu_sources}
     tests/qwen4_mma_emulation_test.cu tests/qwen4_top20_test.cu tests/qwen4_head_proxy_test.cu
     tests/qwen4_elastic_vmm_test.cu tests/qwen4_iq_lowbit_test.cu tests/qwen4_qsa_topk_test.cu
-    tests/qwen4_mma_wmma_parity_test.cu
+    tests/qwen4_mma_wmma_parity_test.cu tests/qwen4_dense_wmma_parity_test.cu
     PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -267,7 +267,8 @@ if(STRATA_BUILD_TESTS)
     # The Qwen4 kernel tests the CUDA block above builds, through the HIP shim. qwen4_iq_lowbit_test is the
     # GSQ-RCO decoder's ggml parity check and qwen4_qsa_topk_test the top-k selection one.
     foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test
-            qwen4_iq_lowbit_test qwen4_qsa_topk_test qwen4_mma_wmma_parity_test)
+            qwen4_iq_lowbit_test qwen4_qsa_topk_test qwen4_mma_wmma_parity_test
+            qwen4_dense_wmma_parity_test)
       add_executable(${test} tests/${test}.cu)
       target_link_libraries(${test} PRIVATE ik2_kernels)
       add_test(NAME ${test} COMMAND ${test})

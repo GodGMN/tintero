@@ -11,7 +11,7 @@ The native Qwen4 engine targets RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`
 | bfloat16 conversions | `cuda_bf16.h` | `hip_bf16.h` |
 | Top-20 and head-proxy block sorts | CUB | hipCUB |
 | Elastic KV and expert pools | CUDA driver VMM (`cuMem*`) | `hipMem*` with the same calls |
-| Dense GEMMs | cuBLAS, TF32 allowed | hipBLAS, FP32 stays FP32 |
+| Dense GEMMs | cuBLAS, TF32 allowed | On `gfx1100`, large aligned FP16 prompt projections use native WMMA with FP32 accumulation and output. BF16, small shapes, verify/decode, and unsupported devices keep hipBLAS. |
 | Low-bit IQ expert tiles (IQ2_XXS/XS/S, IQ3_S/XXS, IQ4_XS, mixed into GSQ-RCO GGUFs) | PTX `mma.sync` m16n8k16 INT8 over the `iq_lowbit` decoders | not ported yet: `QWEN4_IQ_I8_TILES_PORTED` (in [`device_arch.cuh`](../../src/qwen4/device_arch.cuh)) keeps the FP16 tile kernels for those formats, which decode the same blocks through `iq_lowbit.cuh` and the emulated FP16 product. The Q4_K INT8 tiles are ported. |
 | Decode and verify graphs | CUDA graphs | HIP graphs (stream capture) |
 
@@ -28,10 +28,10 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
 cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20_test \
   qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test qwen4_qsa_topk_test \
-  qwen4_mma_wmma_parity_test
+  qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
 ```
 
-`TINTERO_QWEN4_RDNA3_WMMA` is on by default for HIP. The fast path is limited to `gfx1100`; other targets keep the emulation. Configure with `-DTINTERO_QWEN4_RDNA3_WMMA=OFF` to compare or revert.
+`TINTERO_QWEN4_RDNA3_WMMA` is on by default for HIP. The fast path is limited to `gfx1100`; other targets keep the portable paths. Configure with `-DTINTERO_QWEN4_RDNA3_WMMA=OFF` to turn off all native WMMA tiles, or set `TINTERO_QWEN4_DENSE_WMMA=0` to disable only the dense projection tiles at runtime.
 
 On `gfx1100`, prefill chunks of 128 tokens or more default to the ordinary chunked recurrent scan: it was faster than the emulated WY path at 512, 8,192 and 16,384 prompt tokens. Set `TINTERO_QWEN4_NO_WY=0` to re-enable WY, or `=1` to disable it regardless of device and chunk size.
 
@@ -45,8 +45,8 @@ To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and se
 
 - `qwen4_iq_lowbit_test`: GPU decode matched ggml for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S and IQ1_M; `qwen4_qsa_topk_test` also passed.
 - Two split synthetic models, covering the newer low-bit formats and IQ3_XXS/IQ4_XS, matched the CPU reference on all eight greedy tokens in both FP32 and Q8 KV runs. The FP32 max logit delta was below 0.0007 in each case.
-- The two-shard Qwen4-35B-A3B GSQ-RCO IQ3_XXS model loaded 14.46 GiB of weights on the GPU and kept PLE on host mmap. For the same 8,192 prompt IDs at 32,768 context (Q8 KV, graphs/prefix reuse/MTP off, 32 generated), the old HIP path measured **509 prefill / 105 decode tok/s**; native WMMA measured **1,533 / 105 tok/s** (medians of two and three runs). All 32 greedy output IDs matched. The same prompt in llama.cpp Vulkan `b13186` measured **2,155 / 91 tok/s** in one run. This is a throughput comparison, not a long-context quality evaluation.
-- `qwen4_mma_wmma_parity_test` checked the native product against a dense host reference. Additional split-model checks matched the CPU reference's greedy output with both resident and cached experts.
+- The two-shard Qwen4-35B-A3B GSQ-RCO IQ3_XXS model loaded 14.46 GiB of weights on the GPU and kept PLE on host mmap. For the same 8,192 prompt IDs at 32,768 context (Q8 KV, graphs/prefix reuse/MTP off, 32 generated), HIP with native MoE tiles alone measured **1,533 prefill / 105 decode tok/s**. With the new default recurrent scan and native dense projections it measured **2,418 / 105 tok/s** (three runs per configuration, medians). All 32 greedy output IDs matched the previous HIP run. The same prompt in llama.cpp Vulkan `b13186` measured **2,155 / 91 tok/s** in one run. This is a throughput comparison for this shape, not a long-context quality evaluation.
+- `qwen4_mma_wmma_parity_test` and `qwen4_dense_wmma_parity_test` checked the native products against dense host references. Additional split-model checks matched the CPU reference's greedy output with both resident and cached experts.
 
 ## Test kit
 
