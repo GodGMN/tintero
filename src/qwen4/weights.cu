@@ -1,4 +1,5 @@
 #include "weights.hpp"
+#include "device_arch.cuh"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
 #include "../ik2/gguf_reader.hpp"
@@ -27,7 +28,7 @@ __device__ const uint32_t d_q4_iq3xxs_grid[256] = {IK2_IQ3XXS_GRID};
 [[maybe_unused]] static const uint32_t h_q4_iq3xxs_grid[256] = {IK2_IQ3XXS_GRID};
 
 __host__ __device__ __forceinline__ uint32_t q4_iq3xxs_grid_at(int idx) {
-#if defined(__CUDA_ARCH__)
+#if QWEN4_DEVICE_PASS
     return __ldg(d_q4_iq3xxs_grid + idx);
 #else
     return h_q4_iq3xxs_grid[idx];
@@ -35,7 +36,7 @@ __host__ __device__ __forceinline__ uint32_t q4_iq3xxs_grid_at(int idx) {
 }
 
 __host__ __device__ __forceinline__ uint32_t q4_iq_signs8(uint32_t s7) {
-#if defined(__CUDA_ARCH__)
+#if QWEN4_DEVICE_PASS
     return s7 | (static_cast<uint32_t>(__popc(s7) & 1) << 7);
 #else
     uint32_t p = s7 ^ (s7 >> 4);
