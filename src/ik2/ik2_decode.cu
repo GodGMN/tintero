@@ -22,6 +22,9 @@ int g_mma_split = 1;        // its blocks a K / V head (k::attn_decode_mma_block
 bool tier_active = false;
 bool stage_cold = false;
 FastGraph g_fgraph[2][4]; // by OutMode
+#ifdef STRATA_USE_HIP
+FastGraph g_fgraph_prev[4];
+#endif
 
 HostExpertPlan host_plan;
 
@@ -285,7 +288,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
 #endif
         // An adapter's k/v delta goes through the short conv (the conv is part of the projection), so a
         // layer that adapts them cannot use the product's fused conv epilogue: the convs run apart.
-        const bool lora_kv = Ly.lora.k.rank || Ly.lora.v.rank;
+        const bool lora_kv = !Ly.lora.k.empty() || !Ly.lora.v.empty();
         if (Ly.sliding) {
             const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
             q_p = W.qkv, k_p = q_p + HD, v_p = k_p + KD, r_p = v_p + KD, gate_p = r_p + HR;
@@ -330,7 +333,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
             }
             // k and v: the short conv is inside mv1c, so an adapted projection is taken apart into the
             // product, its delta (with q's and gate's, one launch) and then the conv (prefill's order)
-            const bool lora_k = Ly.lora.k.rank, lora_v = Ly.lora.v.rank;
+            const bool lora_k = !Ly.lora.k.empty(), lora_v = !Ly.lora.v.empty();
             if (lora_k) mv1(Ly.wk, W.xk, k_p);
             else mv1c(Ly.wk, W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv});
             if (lora_v) mv1(Ly.wv, W.xv, v_p);
@@ -347,7 +350,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
         // stream joins the blocks and starts again)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, Cb, cudaMemcpyDeviceToDevice, g_s));
-        if (Ly.lora.o.rank) {
+        if (!Ly.lora.o.empty()) {
             mv1(Ly.wo, W.o, W.tmp);
             add_lora_deltas({{&Ly.lora.o, W.o, W.tmp, C}}, 1, W.attn_lora_tmp);
             k::conv4_res(W.tmp, Ly.h_attn, Ly.sc_attn, nullptr, 0, 1, C, first ? nullptr : W.h, W.r, g_s);
@@ -583,11 +586,10 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
             g_fgraph[(tier_active && (stage_cold || !host_plan.active.empty())) || host_plan.forced][(int)out_mode];
 #ifdef STRATA_USE_HIP
         // A chat server can alternate between short and long requests on successive turns.
-        static FastGraph previous[4];
         static const bool keep_pair = getenv("IK2_GRAPH_PAIR") && atoi(getenv("IK2_GRAPH_PAIR"));
         if (keep_pair && G.exec && (G.attention_bucket != attention_bucket || G.sparse != sparse) && !g_managed_experts &&
             !tier_active && !host_plan.forced && !stage_cold)
-            std::swap(G, previous[(int)out_mode]);
+            std::swap(G, g_fgraph_prev[(int)out_mode]);
 #endif
         if (G.exec && (G.attention_bucket != attention_bucket || G.sparse != sparse)) {
             CU(cudaGraphExecDestroy(G.exec));
@@ -974,7 +976,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             tile_rows(Ly.wo, 0, C, W.x16, T, W.tmp, C);
         } else if (rows) sequence_product(Ly.wo, W.o, T, W.tmp, C);
         else tile_rows(Ly.wo, 0, C, W.x16, T, W.tmp, C);
-        if (Ly.lora.o.rank) add_lora_deltas({{&Ly.lora.o, W.o, W.tmp, C}}, T, W.attn_lora_tmp);
+        if (!Ly.lora.o.empty()) add_lora_deltas({{&Ly.lora.o, W.o, W.tmp, C}}, T, W.attn_lora_tmp);
         if (rows) sequence_conv(*rows, W.tmp, C,
                                     {0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first ? nullptr : W.h, W.r}, M.V[vis], 2);
         else k::conv_block(W.tmp, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, 0, T, C, first ? nullptr : W.h, C, W.r, C,
@@ -1044,7 +1046,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                 k::experts_down_g(buf.blob, buf.n, buf.row, groups, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32,
                                   g_s);
 #else
-        if (rows && rows->native_fp4 && blackwell_verify_enabled() &&
+        if (!Ly.lora.experts() && rows && rows->native_fp4 && blackwell_verify_enabled() &&
             k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F)) {
             auto batch = k::blackwell_prefill_groups(rtop, rw, S, c.K, c.E, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1],
                                                      Ly.tab_sc[2], W.w16, buf.sg, buf.su, buf.wt, buf.inv, g_s);
@@ -1055,7 +1057,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                                         c.gate_cap, c.up_cap, W.h16, nullptr, g_s, h);
             k::blackwell_expert_product(false, batch, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, h,
                                         nullptr, nullptr, 0, 0, nullptr, W.y32, g_s);
-        } else if (!rows || (buf.row && S <= k::kGroupRouteSlots)) {
+        } else if (!Ly.lora.experts() && (!rows || (buf.row && S <= k::kGroupRouteSlots))) {
             k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
                            buf.tok, buf.row, buf.sg, buf.su, buf.wt, buf.inv, g_s);
             // Each distinct expert needs one pick, and each additional chunk needs eight.
@@ -1129,7 +1131,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             }
             k::experts_down(buf.blob, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
             // (an expert adapter only: the scatter above made W.lora_eid the picks' experts by row)
-            add_expert_lora_h16(Ly, true, W.h16, nullptr, W.lora_eid, 0, S, nullptr, 0, C, W.y32, C);
+            if (Ly.lora.experts())
+                add_expert_lora_h16(Ly, true, W.h16, nullptr, W.lora_eid, 0, S, nullptr, 0, C, W.y32, C);
         }
         k::moe_combine_f32(W.y32, buf.inv, buf.wt, T, c.K, C, W.tmp, false, g_s);
         if (rows) sequence_conv(*rows, W.tmp, C,
@@ -1223,6 +1226,22 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     } else if (out_mode == OutMode::kLogits) {
         logits_out.insert(logits_out.end(), g_blk.logits_h, g_blk.logits_h + (size_t) T * c.n_vocab);
     }
+}
+
+void destroy_decode_graphs() {
+    auto clear = [](FastGraph& G) {
+        if (G.exec) CU(cudaGraphExecDestroy(G.exec));
+        if (G.graph) CU(cudaGraphDestroy(G.graph));
+        G = {};
+    };
+    for (auto& tier : g_fgraph)
+        for (auto& G : tier) clear(G);
+#ifdef STRATA_USE_HIP
+    for (auto& G : g_fgraph_prev) clear(G);
+#endif
+    for (auto& w : g_bgraph)
+        for (auto& m : w)
+            for (auto& G : m) clear(G);
 }
 // row t's candidates of the last kCand window (logit, token); false: more than kept (the row's logits then)
 bool block_cands(const int* candidates, int t, std::vector<std::pair<float, int>>& cd) {
