@@ -115,7 +115,7 @@ echo '1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a  models/d
   --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
-At each step DFlash2 reads the target model's pre-attention mixed hidden states from layers 20, 24, 28, 32 and 36, runs its five-layer sliding-window block and conditional lattice selector to propose up to seven tokens, and verifies the block in a single CUDA-graphed target pass with per-token state rollback. When sampling is active (`temperature > 0`), the drafter proposes from its conditional distribution and verifies with exact lossless rejection sampling against the target distribution after top-k, top-p, min-p and penalties. By default, sampled requests draft 5 tokens and greedy requests draft 7; set `TINTERO_QWEN4_DRAFT_N` (1 to 7) to override.
+At each step DFlash2 reads the target model's pre-attention mixed hidden states from layers 20, 24, 28, 32 and 36, runs its five-layer sliding-window block and conditional lattice selector to propose up to seven tokens, and verifies the block in a single CUDA-graphed target pass with per-token state rollback. When sampling is active (`temperature > 0`), the drafter proposes from its conditional distribution and verifies with exact lossless rejection sampling against the target distribution after top-k, top-p, min-p and penalties. By default, sampled requests draft 5 tokens (`TINTERO_QWEN4_DRAFT_N_SAMPLED`) and greedy requests draft 7; set `TINTERO_QWEN4_DRAFT_N` (1 to 7) to override both.
 
 On the DGX Spark (GB10) with Q4_K_M weights, high reasoning, temperature 1.0, top-p 0.95 and top-k 20 across five executable coding tasks (including a 12K-token codebase edit) and three alternating seeds, native DFlash2 reached 96.1 tokens/s pooled decode at width 5 (107.0 tokens/s across the four completed tasks, 98.5 tokens/s on the 12K edit), compared with 77.8 tokens/s for MTP (79.0 completed, 76.4 at 12K) and 58.2 tokens/s for target-only (58.4 completed, 57.2 at 12K). Width 7 measured 90.5 tokens/s pooled (99.9 completed, 93.8 at 12K) under high-reasoning sampling and 138 to 175 tokens/s under greedy decoding.
 
@@ -145,6 +145,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of each cached slot’s last prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. A prompt with pictures continues from a checkpoint while its token IDs, image rows and rotary coordinates match the saved prompt. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
+| `TINTERO_QWEN4_DRAFT_N_SAMPLED` | DFlash2 draft tokens per round when `temperature > 0` and `TINTERO_QWEN4_DRAFT_N` is unset, from 1 to 7 (default 5). |
 | `TINTERO_QWEN4_SPEC_STATS=1` | Print per-request speculative decoding acceptance, histogram and draft/verify/keep timings to stderr. |
 | `TINTERO_QWEN4_DRAFT_TRACE=1` | Print each MTP round to stderr: tokens read, the proposed tokens and how many the model accepted. |
 | `TINTERO_QWEN4_FP32=1` | Use the FP32 kernels everywhere. Slower, and the closest match to the reference tokens. |
@@ -171,6 +172,28 @@ With the MTP head loaded, prompts read about 2% slower, because its block reads 
 | Decode | 24 tokens/s |
 
 The T4 rows predate the faster decode and prompt kernels and the MTP head, which have only been measured on the DGX Spark.
+
+### DGX Spark presets
+
+| Preset | Drafter | Settings |
+|---|---|---|
+| `dgx-spark.json` | none | `TINTERO_QWEN4_HEAD_PROXY=1` |
+| `dgx-spark-mtp.json` | MTP head | `TINTERO_QWEN4_HEAD_PROXY=1`, `TINTERO_QWEN4_MTP_STEPS=2` |
+| `dgx-spark-dflash2.json` | DFlash2 | `TINTERO_QWEN4_HEAD_PROXY=1`, `TINTERO_QWEN4_DRAFT_N_SAMPLED=4` |
+
+Each preset reserves 131,072 positions. The head proxy left greedy tokens unchanged and raised plain decode from 59 to 64 tokens/s. The table gives decode tokens/s on GB10 with Q4_K_M, high reasoning and the preset sampling settings. Short prompts are four coding questions with seeds 1–4, 1,536 tokens each, pooled over a second round. Long prompts are the first 16,384 and 65,536 tokens of `src/qwen4/gpu_engine.cu` followed by two coding tasks, 2,048 tokens each.
+
+| Drafter setting | Short prompts | 16K and 64K prompts |
+|---|---:|---:|
+| None | 64 | 62 |
+| MTP, 1 step | 84 | 82 |
+| MTP, 2 steps | 89 | 82 |
+| MTP, 3 steps | 82 | not measured |
+| DFlash2, 4 tokens | 102 | 79 |
+| DFlash2, 5 tokens | 93 | 76 |
+| DFlash2, 7 tokens | 80 | 74 |
+
+The drafter rows measured the same with and without the head proxy. DFlash2 is faster on short prompts and MTP on long ones. With greedy decoding, thinking off and 512-token replies, DFlash2 measured 116 tokens/s at 4 and 119 at 5.
 
 ### 24 GB cards with 16 GB of RAM
 
