@@ -94,6 +94,8 @@ To check the full HTTP path, start the server with batching enabled and run the 
 python3 tools/qwen4_batch_bench.py --http --url http://127.0.0.1:8085 --widths 2
 ```
 
+AMD RDNA 3 cards build the same engine through HIP; see [HIP.md](HIP.md).
+
 ## Drafting with the MTP head
 
 Download `mtp-Qwen4-35B-A3B-Q8_0.gguf` from the same repository and start the server with the MTP preset, or pass the file to the engine with `--draft`:

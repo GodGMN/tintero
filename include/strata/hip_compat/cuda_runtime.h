@@ -75,6 +75,7 @@ inline hipError_t cudaHostGetDevicePointer(T** device, void* host, unsigned int 
 }
 #define cudaHostRegister hipHostRegister
 #define cudaHostRegisterMapped hipHostRegisterMapped
+#define cudaHostRegisterReadOnly hipHostRegisterReadOnly
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaHostUnregister hipHostUnregister
 #define cudaLaunchHostFunc hipLaunchHostFunc
@@ -128,6 +129,11 @@ inline hipError_t malloc_host(T** pointer, size_t bytes) {
 }
 }  // namespace strata::hip_compat
 
+#define cudaFuncAttributes hipFuncAttributes
+template <typename Kernel>
+inline hipError_t cudaFuncGetAttributes(hipFuncAttributes* attributes, Kernel kernel) {
+    return hipFuncGetAttributes(attributes, reinterpret_cast<const void*>(kernel));
+}
 template <typename Kernel>
 inline hipError_t cudaFuncSetAttribute(Kernel kernel, hipFuncAttribute attribute, int value) {
     return hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), attribute, value);

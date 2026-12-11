@@ -15,6 +15,10 @@
 #include <cuda_runtime.h>
 
 #include "../ik2/ik2_cuda_mma.cuh"
+#include "device_arch.cuh"
+#if defined(STRATA_USE_HIP) || defined(QWEN4_EMULATE_MMA)
+#include "mma_emulation.cuh"
+#endif
 #include "../ik2/ik2_host_store.hpp"
 #include "../ik2/ik2_iq_tables.h"
 
@@ -2503,7 +2507,7 @@ __global__ void float_to_bf16_vec4_kernel(const float* __restrict__ src, __nv_bf
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n4) return;
     const float4 v = reinterpret_cast<const float4*>(src)[idx];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if QWEN4_DEVICE_SM80
     const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
     const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
     uint2 out;
@@ -3034,7 +3038,7 @@ __global__ void hc_rmsnorm_kernel(float* __restrict__ residual, const float* __r
             yh[idx0] = u0;
             yh[idx1] = u1;
         } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if QWEN4_DEVICE_SM80
             uint2* yb = reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(normalized) + base);
             const __nv_bfloat162 b00 = __floats2bfloat162_rn(r0.x, r0.y), b01 = __floats2bfloat162_rn(r0.z, r0.w);
             const __nv_bfloat162 b10 = __floats2bfloat162_rn(r1.x, r1.y), b11 = __floats2bfloat162_rn(r1.z, r1.w);
@@ -3159,7 +3163,7 @@ __device__ __forceinline__ float4 load_vec4_16(const void* base, size_t idx4) {
         const float2 f1 = __half22float2(h1);
         return make_float4(f0.x, f0.y, f1.x, f1.y);
     } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if QWEN4_DEVICE_SM80
         __nv_bfloat162 b0, b1;
         memcpy(&b0, &u.x, 4);
         memcpy(&b1, &u.y, 4);
@@ -6814,7 +6818,11 @@ __device__ __forceinline__ void ldcs_row_to_smem(const uint8_t* __restrict__ src
     uint32_t* d32 = reinterpret_cast<uint32_t*>(dst);
     const int n32 = row_bytes >> 2;
     for (int i = lane; i < n32; i += 32) {
+#ifdef STRATA_USE_HIP
+        d32[i] = __builtin_nontemporal_load(s32 + i);
+#else
         d32[i] = __ldcs(s32 + i);
+#endif
     }
     __syncwarp();
 }
@@ -8358,7 +8366,7 @@ __global__ void moe_tile_gate_up_q4k_q8_kernel(const uint8_t* __restrict__ gate_
                                                const int* __restrict__ exp_offsets, const int* __restrict__ bucket_tok,
                                                __half* __restrict__ mid, int K, int ff_dim,
                                                const int* __restrict__ slot_of, int exp_begin = 0, int slot_base = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if QWEN4_DEVICE_SM80
     const int expert = exp_begin + blockIdx.y;
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
@@ -8511,7 +8519,7 @@ __global__ void moe_tile_down_q4k_q8_kernel(const uint8_t* __restrict__ down_exp
                                             const int* __restrict__ exp_offsets, float* __restrict__ out,
                                             int ff_dim, int width, const int* __restrict__ slot_of,
                                             int exp_begin = 0, int slot_base = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if QWEN4_DEVICE_SM80
     const int expert = exp_begin + blockIdx.y;
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
@@ -8678,7 +8686,7 @@ __global__ void moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_e
                                               const int* __restrict__ exp_offsets, const int* __restrict__ bucket_tok,
                                               __half* __restrict__ mid, int K, int ff_dim,
                                               const int* __restrict__ slot_of, int exp_begin = 0, int slot_base = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if QWEN4_DEVICE_SM80
     const int expert = exp_begin + blockIdx.y;
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
@@ -8845,7 +8853,7 @@ __global__ void moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps
                                            const int* __restrict__ exp_offsets, float* __restrict__ out,
                                            int ff_dim, int width, const int* __restrict__ slot_of,
                                            int exp_begin = 0, int slot_base = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if QWEN4_DEVICE_SM80
     const int expert = exp_begin + blockIdx.y;
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
@@ -11217,12 +11225,17 @@ struct GpuModel::Impl {
         const bool vmm_ok = ElasticBuf::supported(device_id);
         if (vmm_ok) vmm_gran = ElasticBuf::min_granularity(device_id);
         const char* batch_env = std::getenv("TINTERO_QWEN4_BATCH");
-        const bool batch_multi_env = batch_env && *batch_env && std::atoi(batch_env) > 1;
-        const bool want_elastic_pool = batch_multi_env || env_flag("TINTERO_QWEN4_LIVE_LORA");
         if (const char* el_env = std::getenv("TINTERO_QWEN4_ELASTIC")) {
             elastic_enabled = vmm_ok && (el_env[0] != '\0' && std::string_view(el_env) != "0");
         } else {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+            // ROCm 7.2 on Windows can report VMM support but lose data when a mapping grows.
+            elastic_enabled = false;
+#else
+            const bool batch_multi_env = batch_env && *batch_env && std::atoi(batch_env) > 1;
+            const bool want_elastic_pool = batch_multi_env || env_flag("TINTERO_QWEN4_LIVE_LORA");
             elastic_enabled = vmm_ok && (kv_max_bytes > (size_t(128) << 20) || want_elastic_pool);
+#endif
         }
 
         if (elastic_enabled) {
@@ -13190,7 +13203,13 @@ struct GpuModel::Impl {
             return false;
         }
         int read_only = 0;
+#ifdef STRATA_USE_HIP
+        cudaDeviceProp prop{};
+        cudaError_t status = cudaGetDeviceProperties(&prop, device_id);
+        read_only = prop.hostRegisterReadOnlySupported;
+#else
         cudaError_t status = cudaDeviceGetAttribute(&read_only, cudaDevAttrHostRegisterReadOnlySupported, device_id);
+#endif
         if (status != cudaSuccess) {
             std::fprintf(stderr, "tintero: cannot query read-only host registration for PLE (%s)\n", cudaGetErrorString(status));
             cudaGetLastError();
