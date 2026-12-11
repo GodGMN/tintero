@@ -1,6 +1,6 @@
 # Native Qwen4 on AMD (HIP)
 
-The native Qwen4 engine builds for RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. This port has been compiled for `gfx1100` with ROCm 7.0 and 7.2 but has not yet run on AMD hardware. The first run uses the test kit below.
+The native Qwen4 engine targets RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. The mixed-quant port was built with ROCm 7.0 and run on an RX 7900 XT (`gfx1100`). Other AMD targets, HIP graphs and speculative decoding were not covered by this run.
 
 ## What differs from CUDA
 
@@ -19,7 +19,7 @@ To run the emulated products on NVIDIA, build with `-DCMAKE_CUDA_FLAGS=-DQWEN4_E
 
 ## Build
 
-Linux with ROCm 7.2 under `/opt/rocm`, the same toolchain as the Inkling HIP build in the [README](../../README.md):
+Linux with ROCm under `/opt/rocm`: the release container uses ROCm 7.2; the verification below used the ROCm 7.0 Ubuntu 24.04 development image with CMake and Ninja.
 
 ```sh
 cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -35,6 +35,12 @@ cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20
 Windows HIP (ROCm 7.2 SDK) is untested for Qwen4. The Inkling engine builds there with the same options, but the Qwen4 elastic pools need the HIP virtual memory calls; if they fail, set `TINTERO_QWEN4_ELASTIC=0`.
 
 To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and set `"backend": "hip"` and `"exe": "build-hip/tintero"`, so the server reads the AMD card's memory from sysfs instead of NVML.
+
+## RX 7900 XT verification
+
+- `qwen4_iq_lowbit_test`: GPU decode matched ggml for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S and IQ1_M; `qwen4_qsa_topk_test` also passed.
+- Two split synthetic models, covering the newer low-bit formats and IQ3_XXS/IQ4_XS, matched the CPU reference on all eight greedy tokens in both FP32 and Q8 KV runs. The FP32 max logit delta was below 0.0007 in each case.
+- The two-shard Qwen4-35B-A3B GSQ-RCO IQ3_XXS model loaded 14.46 GiB of weights on the GPU and kept PLE on host mmap. At 32,768 context, Q8 KV, with graphs, prefix reuse and MTP off, the 8,192-token request measured 514 prefill tok/s and 104 decode tok/s (32 generated tokens, a single run). The same prompt token IDs in llama.cpp Vulkan `b13186` measured 2,155 and 91 tok/s, respectively. This is a throughput comparison, not a long-context quality evaluation.
 
 ## Test kit
 
