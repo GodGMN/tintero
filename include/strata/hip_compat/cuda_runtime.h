@@ -19,7 +19,18 @@
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaDevAttrCanUseHostPointerForRegisteredMem hipDeviceAttributeCanUseHostPointerForRegisteredMem
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
-#define cudaDeviceGetAttribute hipDeviceGetAttribute
+// CUDA exposes read-only host registration as a device attribute; HIP reports the same fact only on
+// hipDeviceProp_t::hostRegisterReadOnlySupported, so the shim answers that one query from the properties.
+#define cudaDevAttrHostRegisterReadOnlySupported (static_cast<hipDeviceAttribute_t>(0x7FFF0001))
+inline hipError_t cudaDeviceGetAttribute(int* value, hipDeviceAttribute_t attribute, int device) {
+    if (attribute == static_cast<hipDeviceAttribute_t>(0x7FFF0001)) {
+        hipDeviceProp_t properties{};
+        const hipError_t status = hipGetDeviceProperties(&properties, device);
+        if (status == hipSuccess) *value = properties.hostRegisterReadOnlySupported ? 1 : 0;
+        return status;
+    }
+    return ::hipDeviceGetAttribute(value, attribute, device);
+}
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
@@ -75,6 +86,7 @@ inline hipError_t cudaHostGetDevicePointer(T** device, void* host, unsigned int 
 }
 #define cudaHostRegister hipHostRegister
 #define cudaHostRegisterMapped hipHostRegisterMapped
+#define cudaHostRegisterReadOnly hipHostRegisterReadOnly
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaHostUnregister hipHostUnregister
 #define cudaLaunchHostFunc hipLaunchHostFunc
