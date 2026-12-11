@@ -37,6 +37,8 @@ For llama.cpp, LM Studio or Ollama, we publish ready-to-run GGUFs of [Inkling-2-
 | 32 GB | `Inkling-2-Mini-Cyber-Q6_K.gguf` (24.7 GB) |
 | 48 GB+ | `Inkling-2-Mini-Cyber-Q8_0.gguf` (27.8 GB) |
 
+[`scripts/mlx/convert_mlx.ipynb`](scripts/mlx/convert_mlx.ipynb) converts [Qwen4-35B-A3B-Cyber](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber) to 4-, 6- and 8-bit MLX for Apple Silicon on a Colab runtime.
+
 ## Quick start
 
 The Docker steps below are for Linux with a **24 GB+** GPU, which holds the whole model in VRAM. You need Docker Engine 25+, Docker Compose 2.30+, and the NVIDIA Container Toolkit for CUDA or the ROCm drivers for AMD. The `IQ4_NL` download is about 18 GB. Install the Hugging Face CLI (`hf`) to download it.

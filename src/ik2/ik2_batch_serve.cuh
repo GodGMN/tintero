@@ -17,6 +17,7 @@ struct BatchRequest {
     double start = 0, decode_start = 0;
     bool ready = false, seeded = false;
     int draft_windows = 0, verified_tokens = 0;
+    tintero::SpecMetrics solo_metrics, shared_metrics;
 
     int pick(const float* logits, int vocab) {
         if (sampling.temp <= 0 && !sampling.penalizes()) return std::max_element(logits, logits + vocab) - logits;
@@ -80,10 +81,8 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     buf.emb_h = W.emb_h; buf.pos_h = W.pos_h; buf.lp_msg = W.lp_msg_all;
     buf.blob = W.blob; buf.tok = W.tok; buf.inv = W.inv;
     buf.sg = W.sg; buf.su = W.su; buf.wt = W.wt;
-#ifndef STRATA_USE_HIP
     buf.row = W.batch_group_row;
     if (buf.row) buf.n = W.gidx;
-#endif
     CU(cudaHostAlloc(&buf.logits_h, (size_t)max_rows * c.n_vocab * sizeof(float), cudaHostAllocPortable));
     const size_t candidate_ints = (size_t)max_rows * (2 + 2 * kCandCap);
     buf.cand_d = dalloc<int>(candidate_ints);
@@ -123,10 +122,16 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         ctl.adapt = !getenv("IK2_DRAFT_ADAPT") || atoi(getenv("IK2_DRAFT_ADAPT"));
     }
     const bool stats = env_enabled("IK2_STATS");
+    const bool spec_metrics_on = env_enabled("TINTERO_SPEC_METRICS");
+    const bool dflash = ik2::draft::is_dflash2(drafter);
     auto done = [&](BatchRequest& r, const char* reason) {
         if (stats && r.draft_windows)
             std::fprintf(stderr, "draft request %d: %d tokens in %d windows\n", r.rid, r.verified_tokens, r.draft_windows);
         const double t = now(), start = r.ready ? r.decode_start : t;
+        if (spec_metrics_on)
+            tintero::write_spec_metrics(stderr, "ik2", "batch", r.generated,
+                                       {{dflash ? "dflash2_solo" : "mtp_solo", &r.solo_metrics},
+                                        {dflash ? "dflash2_shared" : "mtp_shared", &r.shared_metrics}});
         std::printf("DONE %d %d %zu %.1f %.1f %s 0 0 0\n", r.rid, r.generated, r.ids.size(),
                     (start - r.start) * 1e3, (t - start) * 1e3, reason);
     };
@@ -140,14 +145,15 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         done(*slots[s], reason);
         slots[s].reset();
     };
-    auto emit = [&](int s, int token) {
+    auto emit = [&](int s, int token) -> const char* {
         BatchRequest& r = *slots[s];
         r.token = token;
         r.penalties.push(token);
         ++r.generated;
         std::printf("T %d %d\n", r.rid, token);
-        if (std::find(r.stops.begin(), r.stops.end(), token) != r.stops.end()) finish(s, "stop");
-        else if (r.generated == r.limit) finish(s, "length");
+        if (std::find(r.stops.begin(), r.stops.end(), token) != r.stops.end()) return "stop";
+        if (r.generated == r.limit) return "length";
+        return nullptr;
     };
     std::mt19937_64 seeds(serve_base_seed());
     auto admit = [&](std::istringstream& in, bool image) {
@@ -269,7 +275,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 r.decode_start = now();
                 r.ready = true;
                 if (r.limit == 0) finish(s, "length");
-                else emit(s, r.pick(logits.data(), c.n_vocab));
+                else if (const char* reason = emit(s, r.pick(logits.data(), c.n_vocab))) finish(s, reason);
             }
             break;
         }
@@ -314,6 +320,8 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         const size_t rb = (size_t)c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
         ik2::draft::DraftMass mass[kBlockMax * (kBlockMax-1)];
         const bool sample = B > 1 && stochastic && ik2::draft::probabilistic(drafter);
+        const bool measure_window = spec_metrics_on && B > 1;
+        const double draft_start = measure_window ? now() : 0.0;
         if (B > 1) {
             const int count = active.size();
             for (int i = 0; i < count; ++i)
@@ -335,6 +343,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             ik2::draft::propose_batch(drafter, count, active.data(), positions.data(), W.xq,
                                       draft_head, c.n_rows, c.n_vocab, B, tokens.data(), sample ? draws : nullptr, sample ? mass : nullptr);
         }
+        const double verify_start = measure_window ? now() : 0.0;
         for (int t = 0; t < T; ++t)
             k::decode_host(M.embd_type, M.embd + (size_t)tokens[t] * rb, c.C, W.emb_h + (size_t)t * c.C);
         const bool single = T == 1;
@@ -375,6 +384,8 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             CU(cudaGraphLaunch(graph.exec, g_s));
         } else launch();
         CU(cudaStreamSynchronize(g_s));
+        const double verify_end = measure_window ? now() : 0.0;
+        const double ms_per_slot = measure_window ? 1e3 / active.size() : 0.0;
         auto target_token = [&](BatchRequest& r, int t) {
             if (r.sampling.temp <= 0) {
                 if (!r.sampling.penalizes()) return W.argmax_h[t];
@@ -402,18 +413,32 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         std::vector<ik2::draft::ContextWindow> commits;
         for (int first = 0; first < T; first += B) {
             const int s = rows.slots[first];
-            const int start = slots[s]->pos;
+            auto& r = *slots[s];
+            const int start = r.pos;
             int kept = 0;
-            if (B > 1 && stats) ++slots[s]->draft_windows;
+            bool matched = false;
+            const char* reason = nullptr;
+            if (B > 1 && stats) ++r.draft_windows;
             while (kept < B) {
-                const int token = target_token(*slots[s], first + kept);
+                const int token = target_token(r, first + kept);
                 ++kept;
-                ++slots[s]->pos;
-                if (B > 1 && stats) ++slots[s]->verified_tokens;
-                emit(s, token);
-                if (!slots[s] || kept == B || token != tokens[first + kept]) break;
+                ++r.pos;
+                if (B > 1 && stats) ++r.verified_tokens;
+                reason = emit(s, token);
+                matched = kept < B && token == tokens[first + kept];
+                if (reason || !matched) break;
             }
-            if (drafter && slots[s]) {
+            if (measure_window) {
+                auto& metrics = solo ? r.solo_metrics : r.shared_metrics;
+                const int accepted = matched ? kept : kept - 1;
+                const tintero::SpecWindow window{B - 1, accepted, !matched && kept < B,
+                                                 (verify_start - draft_start) * ms_per_slot,
+                                                 (verify_end - verify_start) * ms_per_slot};
+                metrics.record(window);
+                metrics.emit_prefix(window, kept);
+            }
+            if (reason) finish(s, reason);
+            else if (drafter) {
                 if (kept < B) {
                     const int count = 4 * c.n_visit;
                     k::rollback_block(rollback + s * count, count, kept, g_s);

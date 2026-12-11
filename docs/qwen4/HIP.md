@@ -1,6 +1,6 @@
 # Native Qwen4 on AMD (HIP)
 
-The native Qwen4 engine builds for RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. This port has been compiled for `gfx1100` with ROCm 7.2 but has not yet run on AMD hardware. The first run uses the test kit below.
+The native Qwen4 engine builds for RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. Support is experimental. An earlier build ran Qwen4 on a Windows RX 7900 XTX using fixed KV allocations. Use the test kit below to check your driver and build.
 
 ## What differs from CUDA
 
@@ -26,12 +26,12 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
 cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20_test \
-  qwen4_head_proxy_test qwen4_elastic_vmm_test
+  qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test
 ```
 
 `gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS.
 
-Windows HIP (ROCm 7.2 SDK) is untested for Qwen4. The Inkling engine builds there with the same options, but the Qwen4 elastic pools need the HIP virtual memory calls; if they fail, set `TINTERO_QWEN4_ELASTIC=0`.
+Windows HIP uses fixed KV allocations by default. On an RX 7900 XTX with ROCm 7.2, growing a virtual mapping failed the data-preservation test and the synthetic parity fixture crashed. The real model ran with fixed allocations. Set `TINTERO_QWEN4_ELASTIC=1` to test virtual memory on another driver.
 
 To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and set `"backend": "hip"` and `"exe": "build-hip/tintero"`, so the server reads the AMD card's memory from sysfs instead of NVML.
 

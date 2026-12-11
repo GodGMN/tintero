@@ -69,7 +69,7 @@ __global__ void f16_kernel(const __half* a_all, const __half* b_all, const float
 }
 
 // A is 16x32 row-major, B is 32x8 stored as B[k][n].
-template <bool Native>
+template <bool Native, bool SplitK = false>
 __global__ void s8_kernel(const int8_t* a_all, const int8_t* b_all, const int32_t* c_all, int32_t* d_all) {
     const int warp = threadIdx.y;
     const int lane = threadIdx.x;
@@ -86,10 +86,21 @@ __global__ void s8_kernel(const int8_t* a_all, const int8_t* b_all, const int32_
     const int32_t* C = c_all + warp * 128;
     int32_t d[4] = {C[g * 8 + 2 * t], C[g * 8 + 2 * t + 1], C[(g + 8) * 8 + 2 * t], C[(g + 8) * 8 + 2 * t + 1]};
 #ifndef STRATA_USE_HIP
-    if constexpr (Native) ik2::k::mma16832_s8(d, a, b0, b1);
-    else
+    if constexpr (Native) {
+        if constexpr (SplitK) {
+            ik2::k::mma16816_s8(d, a[0], a[1], b0);
+            ik2::k::mma16816_s8(d, a[2], a[3], b1);
+        } else {
+            ik2::k::mma16832_s8(d, a, b0, b1);
+        }
+    } else
 #endif
+    if constexpr (SplitK) {
+        qwen4::mma_emu::mma16816_s8(d, a[0], a[1], b0);
+        qwen4::mma_emu::mma16816_s8(d, a[2], a[3], b1);
+    } else {
         qwen4::mma_emu::mma16832_s8(d, a, b0, b1);
+    }
     int32_t* D = d_all + warp * 128;
     D[g * 8 + 2 * t] = d[0];
     D[g * 8 + 2 * t + 1] = d[1];
@@ -190,12 +201,16 @@ void test_s8(std::mt19937& rng) {
         for (size_t i = 0; i < out.size(); ++i) worst = std::max(worst, std::fabs(double(out[i]) - ref[i]));
         report(name, worst, 0.0);
     };
+    run(s8_kernel<false, true>, "mma16816_s8 emulation");
     run(s8_kernel<false>, "mma16832_s8 emulation");
 #ifndef STRATA_USE_HIP
     int major = 0, device = 0;
     check(cudaGetDevice(&device), "cudaGetDevice");
     check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "compute capability");
-    if (major >= 8) run(s8_kernel<true>, "mma16832_s8 PTX");
+    if (major >= 8) {
+        run(s8_kernel<true, true>, "mma16816_s8 PTX");
+        run(s8_kernel<true>, "mma16832_s8 PTX");
+    }
 #endif
     cudaFree(da);
     cudaFree(db);

@@ -20,6 +20,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from serve import server as SV  # noqa: E402
+from serve.test_multi import script_exe  # noqa: E402
 
 try:
     import psutil
@@ -151,6 +152,27 @@ def descendants(pid: int) -> list:
         return [c.pid for c in psutil.Process(pid).children(recursive=True)]
     except psutil.Error:
         return []
+
+
+class EngineShutdown(unittest.TestCase):
+    def test_quit_closes_input_so_a_waiting_reader_can_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / (Path(directory).name + "-quit.py")
+            script.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                'print("READY 4096 stop", flush=True)\n'
+                'commands = sys.stdin.read().splitlines()\n'
+                'sys.exit(0 if commands == ["STOP", "QUIT"] else 1)\n',
+                encoding="utf-8",
+            )
+            script.chmod(0o700)
+            engine = SV.StrataEngine(script_exe(script), [])
+            self.addCleanup(engine.proc.stdout.close)
+            self.addCleanup(engine.proc.stdin.close)
+            with patch.dict(os.environ, {"MAYA_ENGINE_QUIT_S": "2"}):
+                engine.close()
+            self.assertEqual(engine.proc.wait(timeout=5), 0)
 
 
 class WatchParent(unittest.TestCase):
