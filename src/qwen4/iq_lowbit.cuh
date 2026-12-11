@@ -25,7 +25,7 @@ static __device__ const uint64_t d_iq1s_grid[2048] = {Q4_IQ1S_GRID};
 [[maybe_unused]] static const uint32_t h_iq3s_grid[512] = {Q4_IQ3S_GRID};
 [[maybe_unused]] static const uint64_t h_iq1s_grid[2048] = {Q4_IQ1S_GRID};
 
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 #define Q4_IQ_GRID(name, i) __ldg(d_##name + (i))
 #else
 #define Q4_IQ_GRID(name, i) h_##name[i]
@@ -41,7 +41,7 @@ __host__ __device__ constexpr int block_bytes(uint32_t q) {
 }
 
 __host__ __device__ __forceinline__ float half_bits_to_float(uint16_t bits) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __half2float(__ushort_as_half(bits));
 #else
     const uint32_t sign = uint32_t(bits >> 15) << 31;
@@ -71,7 +71,7 @@ __host__ __device__ __forceinline__ uint32_t u32_at(const uint8_t* p) { return u
 
 // ggml's ksigns_iq2xs: seven sign bits and an eighth that makes the count even.
 __host__ __device__ __forceinline__ uint32_t signs8(uint32_t s7) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return s7 | (static_cast<uint32_t>(__popc(s7) & 1) << 7);
 #else
     uint32_t p = s7 ^ (s7 >> 4);
@@ -83,7 +83,7 @@ __host__ __device__ __forceinline__ uint32_t signs8(uint32_t s7) {
 
 __host__ __device__ __forceinline__ uint32_t grid_byte(uint64_t g, int j) { return uint32_t(g >> (8 * j)) & 0xFFu; }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 
 __device__ __forceinline__ uint32_t ld_u16_aligned2(const uint8_t* p) {
     return *reinterpret_cast<const uint16_t*>(p);
@@ -321,7 +321,7 @@ __device__ __forceinline__ void unpack16(const uint8_t* __restrict__ row, int k,
     }
 }
 
-#endif  // __CUDACC__
+#endif  // __CUDACC__ || __HIPCC__
 
 // Weight `loc` (0..255) of the block at `blk`.
 template <uint32_t Q>
