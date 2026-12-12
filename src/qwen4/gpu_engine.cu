@@ -1,5 +1,6 @@
 #include "gpu_engine.hpp"
 #include "block_projection.hpp"
+#include "dense_rdna3_wmma.cuh"
 #include "dflash2.cuh"
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
@@ -8105,6 +8106,20 @@ __global__ void moe_grouped_down_slot_q4k_q8_kernel(const uint8_t* __restrict__ 
 // into shared memory as FP16, once for the whole tile, and each warp then multiplies its
 // 16 rows by the token groups.
 constexpr int kTileRows = 64, kTileTokens = 64, kTileColumns = 32;
+
+// The MoE expert tiles stage one 16-value row of weights per line and one 16-value row of tokens per line,
+// which is exactly the operand layout of the RDNA 3 matrix core: lane & 15 is both the weight row of A and
+// the token of B's column. Those kernels therefore hand the staged lines to the WMMA product directly
+// instead of building PTX mma16816 fragments. The prefill attention kernels stage one 16-value row of keys
+// per line and one 16-value query per line, which is the same layout for S = K @ Q^T, so they take the same
+// route; their value product and every other Qwen4 kernel keep the emulation through ik2::k::mma16816.
+#if defined(QWEN4_MMA_RDNA3_WMMA) && QWEN4_HAS_RDNA3_WMMA
+#define QWEN4_MOE_WMMA 1
+#define QWEN4_ATTN_WMMA 1
+#else
+#define QWEN4_MOE_WMMA 0
+#define QWEN4_ATTN_WMMA 0
+#endif
 // Rows of the staged tiles are 72 bytes apart: at 64, the threads of a warp would write the
 // same few shared-memory banks.
 constexpr int kTileStride = kTileColumns + 4;
@@ -8270,12 +8285,53 @@ __global__ void moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, c
 
     for (int t0 = 0; t0 < count; t0 += kTileTokens) {
         const int tokens = min(kTileTokens, count - t0);
+#if QWEN4_MOE_WMMA
+        const int groups = (tokens + 15) / 16;   // one WMMA tile carries 16 tokens
+#else
         const int groups = (tokens + 7) / 8;
+#endif
         const int token = t0 + stage_row;
         const __half* x = token < count ? hidden + size_t(bucket_tok[start + token]) * K : nullptr;
         const bool live_row = row0 + stage_row < ff_dim;
         const uint8_t* gate = gate_exps + base + size_t(row0 + stage_row) * row_bytes;
         const uint8_t* up = up_exps + base + size_t(row0 + stage_row) * row_bytes;
+#if QWEN4_MOE_WMMA
+        // Lane & 15 selects the weight row of A and the token of B's column, so a staged line feeds the
+        // matrix core with one 32-byte load. The Float8 accumulators live across the whole K loop and D
+        // element i is weight row 2 i + (lane >> 4) of token lane & 15, as the hardware lays it out.
+        qwen4::mma_emu::WmmaFloat8 cg[kTileTokens / 16] = {}, cu[kTileTokens / 16] = {};
+        const int tile_row = warp * 16 + (lane & 15);
+        for (int k = 0; k < K; k += kTileColumns) {
+            stage_weights<Q>(gate, k + stage_half, live_row, &s_gate[stage_row][stage_half]);
+            stage_weights<Q>(up, k + stage_half, live_row, &s_up[stage_row][stage_half]);
+            stage_activations(x ? x + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
+            __syncthreads();
+            #pragma unroll
+            for (int column = 0; column < kTileColumns; column += 16) {
+                const __half* gate_col = &s_gate[tile_row][column];
+                const __half* up_col = &s_up[tile_row][column];
+                #pragma unroll
+                for (int g = 0; g < kTileTokens / 16; ++g) {
+                    if (g >= groups) break;
+                    const __half* token_col = &s_x[g * 16 + (lane & 15)][column];
+                    qwen4::mma_emu::wmma_product_16(gate_col, token_col, cg[g]);
+                    qwen4::mma_emu::wmma_product_16(up_col, token_col, cu[g]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int g = 0; g < kTileTokens / 16; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = t0 + g * 16 + (lane & 15);
+                const int row = row0 + warp * 16 + 2 * i + (lane >> 4);
+                if (idx >= count || row >= ff_dim) continue;
+                const float v = cg[g][i];
+                mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu[g][i]);
+            }
+        }
+#else
         float cg[8][4] = {}, cu[8][4] = {};
         for (int k = 0; k < K; k += kTileColumns) {
             stage_weights<Q>(gate, k + stage_half, live_row, &s_gate[stage_row][stage_half]);
@@ -8309,6 +8365,7 @@ __global__ void moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, c
                 mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu[g][i]);
             }
         }
+#endif
     }
 }
 
@@ -8339,11 +8396,46 @@ __global__ void moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size
 
     for (int t0 = 0; t0 < count; t0 += kTileTokens) {
         const int tokens = min(kTileTokens, count - t0);
+#if QWEN4_MOE_WMMA
+        const int groups = (tokens + 15) / 16;   // one WMMA tile carries 16 tokens
+#else
         const int groups = (tokens + 7) / 8;
+#endif
         const int token = t0 + stage_row;
         const __half* x = token < count ? mid + size_t(out_start + token) * ff_dim : nullptr;
         const bool live_row = row0 + stage_row < width;
         const uint8_t* down = down_exps + base + size_t(row0 + stage_row) * row_bytes;
+#if QWEN4_MOE_WMMA
+        // Same operand layout as the gate/up tile: lane & 15 is the weight row of A and the token of B's
+        // column, and the FP32 result i is weight row 2 i + (lane >> 4) of that token, so it lands in the
+        // slice's output without a cross-lane move.
+        qwen4::mma_emu::WmmaFloat8 c[kTileTokens / 16] = {};
+        const int tile_row = warp * 16 + (lane & 15);
+        for (int k = 0; k < ff_dim; k += kTileColumns) {
+            stage_weights<Q>(down, k + stage_half, live_row, &s_down[stage_row][stage_half]);
+            stage_activations(x ? x + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
+            __syncthreads();
+            #pragma unroll
+            for (int column = 0; column < kTileColumns; column += 16) {
+                const __half* down_col = &s_down[tile_row][column];
+                #pragma unroll
+                for (int g = 0; g < kTileTokens / 16; ++g) {
+                    if (g >= groups) break;
+                    qwen4::mma_emu::wmma_product_16(down_col, &s_x[g * 16 + (lane & 15)][column], c[g]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int g = 0; g < kTileTokens / 16; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = t0 + g * 16 + (lane & 15);
+                const int row = row0 + warp * 16 + 2 * i + (lane >> 4);
+                if (idx < count && row < width) out[size_t(out_start + idx) * width + row] = c[g][i];
+            }
+        }
+#else
         float c[8][4] = {};
         for (int k = 0; k < ff_dim; k += kTileColumns) {
             stage_weights<Q>(down, k + stage_half, live_row, &s_down[stage_row][stage_half]);
@@ -8371,6 +8463,7 @@ __global__ void moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size
                 if (idx < count && row < width) out[size_t(out_start + idx) * width + row] = c[g][i];
             }
         }
+#endif
     }
 }
 
@@ -10066,7 +10159,23 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         }
         __syncthreads();
 
-        // 2. Compute S = K @ Q^T via mma16816 (warps split keys 0..15/16..31 and head_dim halves).
+        // 2. Compute S = K @ Q^T (warps split keys 0..15/16..31 and head_dim halves).
+#if QWEN4_ATTN_WMMA
+        // RDNA 3 matrix core: lane & 15 is both the key row of A (s_kv) and the query head of B's column
+        // (s_q), so each staged line is one 32-byte load and D element i is key 2 i + (lane >> 4) of head
+        // lane & 15, the layout this tile stores. Heads past per_kv read query row 0 and are dropped below.
+        qwen4::mma_emu::WmmaFloat8 sw = {};
+        const int wp = lane & 15;
+        const int q_row = wp < per_kv ? wp : 0;
+        for (int k = d_begin; k < d_end; k += 16) {
+            qwen4::mma_emu::wmma_product_16(&s_kv[key_half * 16 + wp][k], &s_q[q_row][k], sw);
+        }
+        float (*dst_s)[32] = d_half ? s_partial : s_scores;
+        if (wp < per_kv) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dst_s[wp][key_half * 16 + 2 * i + (lane >> 4)] = sw[i];
+        }
+#else
         float sc[4] = {};
         const int r0 = key_half * 16 + group;
         for (int k = d_begin; k < d_end; k += 16) {
@@ -10087,6 +10196,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
             const int h_loc = 2 * tig + (i & 1);
             dst_s[h_loc][key_loc] = sc[i];
         }
+#endif
         __syncthreads();
 
         // 3. Online softmax: each warp handles 2 query heads, 32 lanes = 32 keys.
@@ -10137,6 +10247,9 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         __syncthreads();
 
         // 5. Accumulate O += V^T @ P^T via mma16816 over 32 keys, and prefetch next tile's s_pos.
+        // This product contracts over keys, so the matrix-core fragment would need V gathered along that axis
+        // (or staged transposed); measured on gfx1100, either form loses the ~1% the same product gains from
+        // the emulation it replaces, so the value product stays emulated while S = K @ Q^T is native.
         for (int t = 0, dt = warp; dt < n_dtiles; ++t, dt += 4) {
             const int d0 = dt * 16 + group;
             #pragma unroll
@@ -10271,6 +10384,20 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
         if (j0 < my_count) {
             #pragma unroll
             for (int kh = 0; kh < 2; ++kh) {
+#if QWEN4_ATTN_WMMA
+                // Same operand layout as the sparse kernel: lane & 15 is the key row of A and the head of B's
+                // column, so each staged line feeds the matrix core with one 32-byte load.
+                qwen4::mma_emu::WmmaFloat8 sw = {};
+                const int wp = lane & 15;
+                const int q_row = wp < per_kv ? wp : 0;
+                for (int k = 0; k < head_dim; k += 16) {
+                    qwen4::mma_emu::wmma_product_16(&s_kv[kh * 16 + wp][k], &s_q[warp][q_row][k], sw);
+                }
+                if (wp < per_kv) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) s_scores[warp][wp][kh * 16 + 2 * i + (lane >> 4)] = sw[i];
+                }
+#else
                 float sc[4] = {};
                 const int r0 = kh * 16 + group;
                 for (int k = 0; k < head_dim; k += 16) {
@@ -10288,6 +10415,7 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
                 for (int i = 0; i < 4; ++i) {
                     s_scores[warp][2 * tig + (i & 1)][kh * 16 + group + (i >> 1) * 8] = sc[i];
                 }
+#endif
             }
             __syncwarp();
 
@@ -10631,6 +10759,12 @@ void launch_gemv_q8_0_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
 // - for M in (kGemvMaxTokens, 2*kTileTokens], runs the fused tiled tensor-core kernel;
 // - for M > 2*kTileTokens, runs FP16/BF16 Tensor Core cuBLAS (2x less dequant traffic and 2x TFLOPS vs TF32).
 // When half_ws is null (TINTERO_QWEN4_FP32=1), dequantizes to FP32 and runs cublasSgemm.
+// The launcher declines unsupported devices and shapes; =0 also keeps the BLAS product on gfx1100.
+static inline bool dense_wmma_enabled() {
+    static const bool on = env_flag_default_on("TINTERO_QWEN4_DENSE_WMMA");
+    return on;
+}
+
 static inline bool dense_k_q8_enabled(int K) {
     static const bool enabled = []() {
         const char* v = std::getenv("TINTERO_QWEN4_DENSE_Q8");
@@ -11227,6 +11361,8 @@ struct GpuModel::Impl {
     GpuBuf d_qsa_raw_dots;
     int cc_major = 0;
     int cc_minor = 0;
+    int no_wy_override = -1;
+    bool prefer_chunked_recurrent = false;
     int qsa_gt_stride = 1;
     int qsa_eq_stride = 1;
     bool is_sm89() const { return cc_major == 8 && cc_minor == 9; }
@@ -11402,6 +11538,15 @@ struct GpuModel::Impl {
         check_cuda(cudaGetDevice(&device_id), "get device");
         check_cuda(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device_id), "get cc major");
         check_cuda(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device_id), "get cc minor");
+        no_wy_override = env_tristate("TINTERO_QWEN4_NO_WY");
+#if defined(STRATA_USE_HIP)
+        // On gfx1100 the ordinary chunked scan beats the emulated WY matrix products for prefill.
+        cudaDeviceProp prop{};
+        if (no_wy_override < 0 && cudaGetDeviceProperties(&prop, device_id) == cudaSuccess) {
+            const std::string_view arch(prop.gcnArchName);
+            prefer_chunked_recurrent = arch.substr(0, arch.find(':')) == "gfx1100";
+        }
+#endif
         check_cublas(cublasCreate(&cublas), "create cublas");
         check_cublas(cublasSetStream(cublas, stream), "set cublas stream");
         // The dense products of a prompt chunk go through cuBLAS. TF32 rounds their inputs to
@@ -11477,8 +11622,11 @@ struct GpuModel::Impl {
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
         } else {
+            // The largest chunk is worth 5-6 % of prompt throughput on a 20 GiB card (measured on gfx1100 at
+            // 8,192 and 32,672 tokens), so the card only has to be big enough for the extra activations; the
+            // 1024 default stays for the 12 GiB class it was tuned on.
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(60) << 30)) {
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(16) << 30)) {
                 prefill_chunk = kMaxPrefillChunk;
             }
         }
@@ -11894,8 +12042,9 @@ struct GpuModel::Impl {
                 });
             });
             if (proxy.ready()) {
-                std::fprintf(stderr, "tintero: Qwen4 %s head proxy: %d-bit, k=%d (%.1f MiB)\n",
-                             label, proxy.bits, proxy.k_cand, double(proxy.bytes) / double(size_t(1) << 20));
+                std::fprintf(stderr, "tintero: Qwen4 %s head proxy: %d-bit, k=%d, %s screen (%.1f MiB)\n",
+                             label, proxy.bits, proxy.k_cand, proxy.screen(),
+                             double(proxy.bytes) / double(size_t(1) << 20));
             }
         };
         if (want_decode_proxy && output_w.on_gpu) {
@@ -13267,6 +13416,12 @@ struct GpuModel::Impl {
                 launch_float_to_half(d_x, d_linear_half.as<__half>(), x_count, stream);
                 d_xh = d_linear_half.ptr;
             }
+            // The same halves, the same FP32 accumulation and the same output stride as the call below; only
+            // the summation order differs, so an unavailable tile falls back without a numerics change.
+            if (in_prefill_mode && !verifying && dense_wmma_enabled() &&
+                qwen4::dense_wmma::launch_gemm(d_wh, d_xh, d_y, M, N, K, stream)) {
+                return;
+            }
             check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                                       d_wh, CUDA_R_16F, K, d_xh, CUDA_R_16F, K,
                                       &beta, d_y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
@@ -13307,11 +13462,15 @@ struct GpuModel::Impl {
                              "cublasGemmEx bf16 hc_down");
             } else {
                 const void* d_wh = get_f16_weight(mx.down);
-                check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, down_rows, M, ch, &alpha,
-                                          d_wh, CUDA_R_16F, ch, d_norm.ptr, CUDA_R_16F, ch,
-                                          &beta, d_down_out.ptr, CUDA_R_32F, down_rows, CUBLAS_COMPUTE_32F,
-                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                             "cublasGemmEx fp16 hc_down");
+                // Same FP16 operands, FP32 accumulation and output stride as the hipBLAS call below.
+                if (!(in_prefill_mode && !verifying && dense_wmma_enabled() &&
+                      qwen4::dense_wmma::launch_gemm(d_wh, d_norm.ptr, d_down_out.as<float>(), M, down_rows, ch, stream))) {
+                    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, down_rows, M, ch, &alpha,
+                                              d_wh, CUDA_R_16F, ch, d_norm.ptr, CUDA_R_16F, ch,
+                                              &beta, d_down_out.ptr, CUDA_R_32F, down_rows, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                 "cublasGemmEx fp16 hc_down");
+                }
             }
 
             const int n_tot = M * down_rows;
@@ -13748,7 +13907,8 @@ struct GpuModel::Impl {
             }
             recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, M), 32, 0, stream>>>(
                 qkv_base, qkv_stride, ssm_dim, ssm_key_heads, eps);
-            if (tensor_cores && ssm_dim == 128 && M >= 32 && !verifying && !env_flag("TINTERO_QWEN4_NO_WY")) {
+            const bool skip_wy = no_wy_override >= 0 ? no_wy_override != 0 : (prefer_chunked_recurrent && M >= 128);
+            if (tensor_cores && ssm_dim == 128 && M >= 32 && !verifying && !skip_wy) {
                 const int n_chunks = (M + 31) / 32;
                 const size_t mat_elems = size_t(ssm_val_heads) * n_chunks * 32 * 128;
                 const size_t m_elems = size_t(ssm_val_heads) * n_chunks * 32 * 32;
@@ -17466,8 +17626,12 @@ struct GpuModel::Impl {
         const uint8_t* up_data = L.moe_fused ? up.data + size_t(ff_dim) * up.row_bytes : up.data;
         const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
-        const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
-        const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
+        // The IQ INT8 expert tiles are not ported to HIP yet (device_arch.cuh), and their bodies compile away
+        // there: keep the FP16 tile kernels for those formats so the launch is never an empty no-op.
+        const bool gate_i8 = allow_i8 &&
+            (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || (QWEN4_IQ_I8_TILES_PORTED && is_iq_mma_i8_type(gate.type)))));
+        const bool down_i8 = allow_i8 &&
+            (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || (QWEN4_IQ_I8_TILES_PORTED && is_iq_mma_i8_type(down.type)))));
         const bool grouped_gate_i8 = gate_i8 && (M < moe_mma_gate_min_m(gate.type));
         if (!grouped_gate_i8 || !down_i8) {
             d_moe_mid_half.alloc(pairs * ff_dim * sizeof(__half));
@@ -17942,8 +18106,12 @@ struct GpuModel::Impl {
 
         const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
-        const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
-        const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
+        // The IQ INT8 expert tiles are not ported to HIP yet (device_arch.cuh), and their bodies compile away
+        // there: keep the FP16 tile kernels for those formats so the launch is never an empty no-op.
+        const bool gate_i8 = allow_i8 &&
+            (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || (QWEN4_IQ_I8_TILES_PORTED && is_iq_mma_i8_type(gate.type)))));
+        const bool down_i8 = allow_i8 &&
+            (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || (QWEN4_IQ_I8_TILES_PORTED && is_iq_mma_i8_type(down.type)))));
 
         const int ch = streams * width;
         const size_t row_bytes_f = size_t(ch) * sizeof(float);

@@ -285,6 +285,8 @@ __global__ void proxy_gemv_smem_kernel(const void* __restrict__ codes_v,
 // 8 warps/block = 256 threads, ~2.5 KB SMEM (100% occupancy on SM89).
 // Quantizes x per 32-element group to int8 and stores transposed sx_q8[b * n_groups + g]
 // so consecutive lanes access consecutive SMEM banks with zero bank conflicts.
+// Portable to the HIP build: the shim maps __dp4a to AMD's packed signed dot product and every shuffle here
+// is a full-wave 0xffffffff mask, which is what require_full_wave_mask accepts on wave32 RDNA.
 template <int BITS>
 __global__ void proxy_gemv_dp4a_kernel(const void* __restrict__ codes_v,
                                        const __half* __restrict__ scales,
@@ -292,7 +294,7 @@ __global__ void proxy_gemv_dp4a_kernel(const void* __restrict__ codes_v,
                                        float* __restrict__ scores,
                                        uint32_t* __restrict__ aux,
                                        int K, int vocab) {
-#if !defined(STRATA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     extern __shared__ uint32_t smem_u32[];
     const int n_groups = K >> 5;
     const int tid = threadIdx.x;
@@ -690,6 +692,12 @@ struct HeadProxy {
 
     bool ready() const { return d_codes != nullptr && bits > 0; }
 
+    // Which screen shortlist_candidates() launches: the packed dp4a GEMV or the portable shared-memory one.
+    // Printed with the proxy's startup line so a run records which kernel it measured.
+    const char* screen() const {
+        return (use_dp4a && head_proxy_detail::proxy_opt_enabled()) ? "dp4a" : "smem";
+    }
+
     static size_t estimate_bytes(int bits_, int width_, int vocab_, int k_cand_) {
         const size_t n_groups = static_cast<size_t>(width_ >> 5);
         const size_t code_bytes = size_t(vocab_) * n_groups * (bits_ == 1 ? sizeof(uint32_t) : sizeof(uint2));
@@ -734,11 +742,14 @@ struct HeadProxy {
         vocab = vocab_;
         k_cand = std::clamp(k_cand_, 64, vocab_);
 
-#ifndef STRATA_USE_HIP
         int cc_maj = 0, cc_min = 0;
         cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
+        // The packed signed dot product is native on RDNA 3 and reported as gfx1100 = 11.0 by hipcc, so the
+        // same sm_75-and-later gate selects the dp4a screen on the HIP build instead of leaving every draft
+        // and decode shortlist on proxy_gemv_smem_kernel.
         use_dp4a = (cc_maj > 7 || (cc_maj == 7 && cc_min >= 5)) && (width % 32 == 0) && (width <= 4096);
+#ifndef STRATA_USE_HIP
         if (head_proxy_detail::proxy_carveout_enabled(cc_maj, cc_min)) {
             // 33 KB SMEM/CTA fits 3 CTAs/SM on SM89 with 100 KB carveout vs 1 CTA/SM at default 64 KB (bit-exact).
             if (bits == 1) {
@@ -752,7 +763,7 @@ struct HeadProxy {
             }
             (void)cudaGetLastError();
         }
-#endif
+#endif  // !STRATA_USE_HIP
         const size_t n_groups = static_cast<size_t>(width >> 5);
         const size_t code_bytes = size_t(vocab) * n_groups * (bits == 1 ? sizeof(uint32_t) : sizeof(uint2));
         const size_t scale_bytes = size_t(vocab) * n_groups * sizeof(__half);

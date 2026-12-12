@@ -121,6 +121,14 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
 
 }  // namespace strata::hip_compat
 
+// CUDA's streaming ("last use") load. HIP only declares the __half and __half2 forms (hip_fp16.h), which stay
+// visible and win overload resolution for those types; kernels loading ordinary words get AMD's nontemporal load,
+// the same "do not retain this line" hint.
+template <typename T>
+__device__ __forceinline__ T __ldcs(const T* pointer) {
+    return __builtin_nontemporal_load(pointer);
+}
+
 #define __dp4a(a, b, c) (::strata::hip_compat::dp4a((a), (b), (c)))
 #define __byte_perm(x, y, s) (::strata::hip_compat::byte_perm((x), (y), (s)))
 #define __vsub4(a, b) (::strata::hip_compat::vsub4((a), (b)))
