@@ -8110,12 +8110,15 @@ constexpr int kTileRows = 64, kTileTokens = 64, kTileColumns = 32;
 // The MoE expert tiles stage one 16-value row of weights per line and one 16-value row of tokens per line,
 // which is exactly the operand layout of the RDNA 3 matrix core: lane & 15 is both the weight row of A and
 // the token of B's column. Those kernels therefore hand the staged lines to the WMMA product directly
-// instead of building PTX mma16816 fragments; every other Qwen4 kernel keeps the emulation through
-// ik2::k::mma16816.
+// instead of building PTX mma16816 fragments. The prefill attention kernels stage one 16-value row of keys
+// per line and one 16-value query per line, which is the same layout for S = K @ Q^T, so they take the same
+// route; their value product and every other Qwen4 kernel keep the emulation through ik2::k::mma16816.
 #if defined(QWEN4_MMA_RDNA3_WMMA) && QWEN4_HAS_RDNA3_WMMA
 #define QWEN4_MOE_WMMA 1
+#define QWEN4_ATTN_WMMA 1
 #else
 #define QWEN4_MOE_WMMA 0
+#define QWEN4_ATTN_WMMA 0
 #endif
 // Rows of the staged tiles are 72 bytes apart: at 64, the threads of a warp would write the
 // same few shared-memory banks.
@@ -10156,7 +10159,23 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         }
         __syncthreads();
 
-        // 2. Compute S = K @ Q^T via mma16816 (warps split keys 0..15/16..31 and head_dim halves).
+        // 2. Compute S = K @ Q^T (warps split keys 0..15/16..31 and head_dim halves).
+#if QWEN4_ATTN_WMMA
+        // RDNA 3 matrix core: lane & 15 is both the key row of A (s_kv) and the query head of B's column
+        // (s_q), so each staged line is one 32-byte load and D element i is key 2 i + (lane >> 4) of head
+        // lane & 15, the layout this tile stores. Heads past per_kv read query row 0 and are dropped below.
+        qwen4::mma_emu::WmmaFloat8 sw = {};
+        const int wp = lane & 15;
+        const int q_row = wp < per_kv ? wp : 0;
+        for (int k = d_begin; k < d_end; k += 16) {
+            qwen4::mma_emu::wmma_product_16(&s_kv[key_half * 16 + wp][k], &s_q[q_row][k], sw);
+        }
+        float (*dst_s)[32] = d_half ? s_partial : s_scores;
+        if (wp < per_kv) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dst_s[wp][key_half * 16 + 2 * i + (lane >> 4)] = sw[i];
+        }
+#else
         float sc[4] = {};
         const int r0 = key_half * 16 + group;
         for (int k = d_begin; k < d_end; k += 16) {
@@ -10177,6 +10196,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
             const int h_loc = 2 * tig + (i & 1);
             dst_s[h_loc][key_loc] = sc[i];
         }
+#endif
         __syncthreads();
 
         // 3. Online softmax: each warp handles 2 query heads, 32 lanes = 32 keys.
@@ -10227,6 +10247,9 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         __syncthreads();
 
         // 5. Accumulate O += V^T @ P^T via mma16816 over 32 keys, and prefetch next tile's s_pos.
+        // This product contracts over keys, so the matrix-core fragment would need V gathered along that axis
+        // (or staged transposed); measured on gfx1100, either form loses the ~1% the same product gains from
+        // the emulation it replaces, so the value product stays emulated while S = K @ Q^T is native.
         for (int t = 0, dt = warp; dt < n_dtiles; ++t, dt += 4) {
             const int d0 = dt * 16 + group;
             #pragma unroll
@@ -10361,6 +10384,20 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
         if (j0 < my_count) {
             #pragma unroll
             for (int kh = 0; kh < 2; ++kh) {
+#if QWEN4_ATTN_WMMA
+                // Same operand layout as the sparse kernel: lane & 15 is the key row of A and the head of B's
+                // column, so each staged line feeds the matrix core with one 32-byte load.
+                qwen4::mma_emu::WmmaFloat8 sw = {};
+                const int wp = lane & 15;
+                const int q_row = wp < per_kv ? wp : 0;
+                for (int k = 0; k < head_dim; k += 16) {
+                    qwen4::mma_emu::wmma_product_16(&s_kv[kh * 16 + wp][k], &s_q[warp][q_row][k], sw);
+                }
+                if (wp < per_kv) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) s_scores[warp][wp][kh * 16 + 2 * i + (lane >> 4)] = sw[i];
+                }
+#else
                 float sc[4] = {};
                 const int r0 = kh * 16 + group;
                 for (int k = 0; k < head_dim; k += 16) {
@@ -10378,6 +10415,7 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
                 for (int i = 0; i < 4; ++i) {
                     s_scores[warp][2 * tig + (i & 1)][kh * 16 + group + (i >> 1) * 8] = sc[i];
                 }
+#endif
             }
             __syncwarp();
 
