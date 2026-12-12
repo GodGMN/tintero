@@ -80,9 +80,21 @@ hipcc --offload-arch=gfx1100 -O2 -DSTRATA_USE_HIP -o /tmp/wmma_i8_layout \
 The probe mirrors each 16-byte input fragment in both halves of a wave32.
 It records the two operands in separate ranges, checks that their mappings
 and the 256 accumulator slots cover the tile exactly once, then compares
-four dense signed products with a scalar reference. The earlier probe
-overwrote half the results, so its reported eight-slot mismatch needs a
-fresh hardware run. An exit code of 77 indicates a skipped test.
+four dense signed products with a scalar reference. An exit code of 77
+indicates a skipped test.
+
+Run on an RX 7900 XT (ROCm 7.2.0) it passes: `layout discovered and 4 dense
+signed trials match the host reference exactly`. The map it verifies is the one
+the kernel port would have to pack for, and it is not the f16 WMMA shape:
+
+| Fragment | Layout |
+| --- | --- |
+| `A` | tile row `r` in lane `2r` for `r < 8` and lane `2(r - 8) + 17` for `r >= 8`, its 16 bytes being `A[r][0..15]`; odd lanes below 16 and even lanes from 16 up carry nothing |
+| `B` | tile column `c` in lanes `c` and `c + 16`, both carrying `B[0..15][c]` |
+| `D` | slot (lane `L`, int `i`) is `D[i + 8 * (L >= 16)][L & 15]` |
+
+so the instruction is two 8-row halves that share one `B`, and half of an `A`
+fragment is padding.
 
 ## Test kit
 
