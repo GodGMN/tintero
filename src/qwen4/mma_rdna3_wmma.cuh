@@ -22,8 +22,7 @@
 // accumulator repack was wrong (45.2 relative worst case, see that test's history for the review) and by then
 // the direct path had replaced every caller.
 //
-// mma16832_s8 keeps the emulation: it feeds the IQ INT8 expert tiles, which the HIP build does not select
-// (QWEN4_IQ_I8_TILES_PORTED).
+// IQ INT8 expert tiles use the signed integer products in mma_emulation.cuh.
 
 // Only gfx1100 is validated on hardware (see the parity test's results in the commit that enabled this by
 // default); gfx1101 and gfx1102 keep the emulation until someone runs the unit on them.

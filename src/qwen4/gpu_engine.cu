@@ -11614,11 +11614,8 @@ struct GpuModel::Impl {
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
         } else {
-            // The largest chunk is worth 5-6 % of prompt throughput on a 20 GiB card (measured on gfx1100 at
-            // 8,192 and 32,672 tokens), so the card only has to be big enough for the extra activations; the
-            // 1024 default stays for the 12 GiB class it was tuned on.
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(16) << 30)) {
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(60) << 30)) {
                 prefill_chunk = kMaxPrefillChunk;
             }
         }
@@ -17618,12 +17615,8 @@ struct GpuModel::Impl {
         const uint8_t* up_data = L.moe_fused ? up.data + size_t(ff_dim) * up.row_bytes : up.data;
         const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
-        // The IQ INT8 expert tiles are not ported to HIP yet (device_arch.cuh), and their bodies compile away
-        // there: keep the FP16 tile kernels for those formats so the launch is never an empty no-op.
-        const bool gate_i8 = allow_i8 &&
-            (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || (QWEN4_IQ_I8_TILES_PORTED && is_iq_mma_i8_type(gate.type)))));
-        const bool down_i8 = allow_i8 &&
-            (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || (QWEN4_IQ_I8_TILES_PORTED && is_iq_mma_i8_type(down.type)))));
+        const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
+        const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
         const bool grouped_gate_i8 = gate_i8 && (M < moe_mma_gate_min_m(gate.type));
         if (!grouped_gate_i8 || !down_i8) {
             d_moe_mid_half.alloc(pairs * ff_dim * sizeof(__half));
@@ -18098,12 +18091,8 @@ struct GpuModel::Impl {
 
         const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
-        // The IQ INT8 expert tiles are not ported to HIP yet (device_arch.cuh), and their bodies compile away
-        // there: keep the FP16 tile kernels for those formats so the launch is never an empty no-op.
-        const bool gate_i8 = allow_i8 &&
-            (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || (QWEN4_IQ_I8_TILES_PORTED && is_iq_mma_i8_type(gate.type)))));
-        const bool down_i8 = allow_i8 &&
-            (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || (QWEN4_IQ_I8_TILES_PORTED && is_iq_mma_i8_type(down.type)))));
+        const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
+        const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
 
         const int ch = streams * width;
         const size_t row_bytes_f = size_t(ch) * sizeof(float);

@@ -13,7 +13,7 @@ The native Qwen4 engine targets RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`
 | LM-head shortlist screen (`proxy_gemv_dp4a_kernel`, the MTP draft head and the opt-in 2-bit decode proxy) | `__dp4a` over the packed 1-bit/2-bit proxy, one int8 quantization of the activation per block | same kernel: the shim maps `__dp4a` to `v_dot4_i32_iu8`, and hipcc reports `gfx1100` as 11.0, so the sm_75 gate that guards the kernel body selects it. The startup line prints `dp4a screen` or `smem screen`. |
 | Elastic KV and expert pools | CUDA driver VMM (`cuMem*`) | `hipMem*` with the same calls |
 | Dense GEMMs | cuBLAS, TF32 allowed | On `gfx1100`, large aligned FP16 prompt projections use native WMMA with FP32 accumulation and output. BF16, small shapes, verify/decode, and unsupported devices keep hipBLAS. |
-| Low-bit IQ expert tiles (IQ2_XXS/XS/S, IQ3_S/XXS, IQ4_XS, mixed into GSQ-RCO GGUFs) | PTX `mma.sync` m16n8k16 INT8 over the `iq_lowbit` decoders | not ported yet: `QWEN4_IQ_I8_TILES_PORTED` (in [`device_arch.cuh`](../../src/qwen4/device_arch.cuh)) keeps the FP16 tile kernels for those formats, which decode the same blocks through `iq_lowbit.cuh` and the emulated FP16 product. The Q4_K INT8 tiles are ported. gfx11 does have an INT8 tensor instruction, but at 16x16x16 with a different fragment layout: see [the RDNA 3 INT8 tile note](#rdna-3-int8-tiles) and [`src/qwen4/rdna3_wmma_iu8.cuh`](../../src/qwen4/rdna3_wmma_iu8.cuh). |
+| Low-bit IQ expert tiles (IQ2_XXS/XS/S, IQ3_S/XXS, IQ4_XS) | Signed INT8 tensor-core products | The same dispatch rules as CUDA, with signed products from [the HIP emulation](../../src/qwen4/mma_emulation.cuh). See [RDNA 3 INT8 tiles](#rdna-3-int8-tiles). |
 | Decode and verify graphs | CUDA graphs | HIP graphs (stream capture). Measured on `gfx1100`: disabling them costs 3.2 % of non-speculative decode and 8 % of MTP decode, so capture works and pays. |
 
 To run the emulated products on NVIDIA, build with `-DCMAKE_CUDA_FLAGS=-DQWEN4_EMULATE_MMA`. The parity script passes with that build on the DGX Spark, so the kernels and the emulation agree. The synthetic model never has Q4_K gate and down experts together, so the INT8 prompt tiles (`mma16832_s8`) only run on the real GGUF; their emulation is checked exactly against the PTX instruction by `qwen4_mma_emulation_test`. What only an AMD GPU can test is the DPP lane exchange, hipCUB, `hipMem*`, HIP graphs and hipBLAS.
@@ -44,12 +44,16 @@ To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and se
 
 ## RX 7900 XT verification
 
+These measurements predate restoration of the shared IQ INT8 dispatch and the
+60 GiB threshold for automatic 2,048-token chunks. Recheck speed and generated
+IDs on the same weights before applying the numbers to the current build.
+
 - `qwen4_iq_lowbit_test`: GPU decode matched ggml for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S and IQ1_M; `qwen4_qsa_topk_test` also passed.
 - Two split synthetic models, covering the newer low-bit formats and IQ3_XXS/IQ4_XS, matched the CPU reference on all eight greedy tokens in both FP32 and Q8 KV runs. The FP32 max logit delta was below 0.0007 in each case.
 - The two-shard Qwen4-35B-A3B GSQ-RCO IQ3_XXS model loaded 14.46 GiB of weights on the GPU and kept PLE on host mmap. For the same 8,192 prompt IDs at 32,768 context (Q8 KV, graphs/prefix reuse/MTP off, 32 generated), HIP with the native MoE tiles alone (`TINTERO_QWEN4_NO_WY=1 TINTERO_QWEN4_DENSE_WMMA=0`) measured **1,776 prefill / 102.8 decode tok/s**; with the defaults it measured **2,504 / 103.0 tok/s** (two runs each, medians). All 32 greedy output IDs matched the previous HIP run. The same prompt in llama.cpp Vulkan `b13186` measured **2,213 / 95.0 tok/s** (median of two runs). This is a throughput comparison for this shape, not a long-context quality evaluation. At 65,536 / 131,072 / 262,144 context the default configuration measured 2,351 / 2,291 / 2,074 prefill and 101.7 / 100.8 / 98.7 decode tok/s (run-to-run spread on this card is about ±0.5 %).
 - `qwen4_mma_wmma_parity_test` and `qwen4_dense_wmma_parity_test` checked the native products against dense host references. Additional split-model checks matched the CPU reference's greedy output with both resident and cached experts.
 - **Speculative decoding runs on HIP.** The GSQ-RCO IQ3_XXS GGUF carries an embedded MTP block, and with it the engine accepts 2.94 tokens per verify round (16 rounds, 47 of 47 drafts accepted, 0.002 ms of kept-token work) — enough that decode is dominated by the verify pass rather than the draft. Same 8,192-token prompt, Q8 KV, graphs on, 128 greedy tokens: **216.6 tok/s** at the default `TINTERO_QWEN4_MTP_STEPS=3`, **267.8 at 7**, and 268.2 at 11 and 15, i.e. the confidence gate stops chaining at about seven and deeper ceilings buy nothing. Non-speculative (`TINTERO_QWEN4_MTP=0`) is 106.9 tok/s. All arms produce identical IDs. The published comparison table quotes the non-speculative numbers on both engines, so it understates what serving this model looks like.
-- **Prefill chunk.** The engine now takes the largest chunk on cards from 16 GiB up (`src/qwen4/gpu_engine.cu`), which is worth 5-6 % of prompt throughput on this card: 2,428 -> 2,591 tok/s at 32,672 tokens, 2,387 -> 2,516 at 8,192, identical IDs. 3,072 and 4,096 measured the same as 2,048.
+- **Prefill chunk.** The 20 GiB RX 7900 XT measured 2,428 → 2,591 tok/s at 32,672 tokens and 2,387 → 2,516 at 8,192 tokens with identical IDs when moving from 1,024 to 2,048 tokens. Set `TINTERO_QWEN4_PREFILL_CHUNK=2048` to try the larger chunk on this card. The default below 60 GiB is 1,024 to leave more room for experts.
 - Where a 32,672-token prefill spends its time (`TINTERO_QWEN4_PROFILE=1`): MoE 32 %, recurrent scan 26.5 %, attention 24.6 %, mixer 13.9 %, PLE 2.9 %. Decode at the same context, non-speculative: MoE 28.8 %, mixer 27.6 %, recurrent 22 %, attention 13.9 %, head 5.1 %. The two largest shares are therefore a decode-bound low-bit MoE staging path and a serial recurrent scan, not the tensor-core products.
 - **The WY scan is not product-bound, so native WMMA does not rescue it.** `recurrent_wy_scan_wmma_kernel` (written on `perf/qwen4-rdna3-wy`, host layout test `qwen4_wy_wmma_layout_test` passing at 7.2e-4 of the operand size for `V_new` and 8.9e-5 for the output) runs the same chunk walk as the `mma16816` scan on the matrix core. Measured at 8,192 tokens: native WMMA 2,133 prefill tok/s, the `mma16816` scan 2,139 (`TINTERO_QWEN4_WY_PTX=1`), the default chunked recurrent scan 2,556 — so the two WY forms are indistinguishable and both are 16 % behind the chunked scan, which is what the default keeps. That branch was not merged: the scan's cost is its serial per-token dependency, not the four products per chunk.
 - Knobs measured and left alone on this card: `TINTERO_QWEN4_MOE_MMA_MIN_M=2` costs 18 % of MTP decode (the sm_89 crossover at M=9 is right for RDNA 3 too, the multi-token `__dp4a` GEMV wins below it); `TINTERO_QWEN4_DENSE_OPT=1` (the sm_89-scoped fusions) adds 0.2 %; `TINTERO_QWEN4_PREFILL_WINDOW` 0..32,768 changes nothing at 32 K; Q8 KV against FP16 KV is 0.5 % at most, so Q8 stays for the memory.
@@ -57,45 +61,28 @@ To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and se
 
 ## <a name="rdna-3-int8-tiles"></a>RDNA 3 INT8 tiles
 
-The low-bit IQ expert tiles (`moe_tile_gate_up_iq_q8_kernel`, `moe_tile_down_iq_q8_kernel` in `src/qwen4/gpu_engine.cu`) issue `mma.sync.aligned.m16n8k16` s8 PTX, so on HIP their bodies compile away and `QWEN4_IQ_I8_TILES_PORTED` stays 0: those formats keep the FP16 tiles. A native INT8 path does exist on gfx11 and is what the emulated `v_dot4_i32_iu8` product would be replaced with. Measured stage split of an 8,192-token prefill of the mixed GSQ-RCO model on the RX 7900 XT is MoE 1.452 ms/token of 1.975 (73.5%), recurrent 0.315 (15.9%), attention 0.130 (6.6%), mixer 0.071 (3.6%), host staging/upload 0, so these tiles are where a native product pays off; prefill was 508-511 tok/s at chunk 1024 and ~502 at 2048, so block size alone is not the lever.
+For eligible shapes, the IQ gate/up and down tiles use the signed integer
+products in `mma_emulation.cuh` on HIP. Both chunked and windowed prefill
+retain this path with native FP16 WMMA disabled. To compare against FP16
+expert tiles, run the same model and prompt with `TINTERO_QWEN4_MOE_FP16=1`.
+Keep the chunk size fixed for this comparison.
 
-The instruction is not a drop-in for `m16n8k16`: `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32` (ROCm 7.0) is warp-wide 16x16x16, carries 8 int32 of accumulator per lane instead of 4, and takes a 16-byte A and B fragment per lane instead of the 4 bytes the PTX layout implies, so the tile shape, the k grouping that the IQ scales apply per 16 and 32 weights, the two-half-scale correction terms and the tile store all change. Signed operands come from the `neg_a`/`neg_b` bits, which make the hardware read the operands as two's complement; both are compile-time constants (a runtime bool is rejected with `must be a constant integer`).
-
-[`src/qwen4/rdna3_wmma_iu8.cuh`](../../src/qwen4/rdna3_wmma_iu8.cuh) holds the wrapper. Compiling it for gfx1100 with both flags set emits, so the hardware path is real and not an emulation:
-
-```
-v_wmma_i32_16x16x16_iu8 v[0:7], v[8:11], v[12:15], v[0:7] neg_lo:[1,1,0]
-```
-
-8 accumulator vgprs, 4 each for A and B, and `neg_lo` carrying `[neg_a, neg_b, clamp]`. The header is included by nothing and no dispatch selects it, so no launch can reach a kernel body that is empty. On a non-gfx11 HIP device pass it fails to compile instead of silently leaving the accumulator unchanged; a `gfx1030` build of the unit below errors out as intended.
-
-[`tests/qwen4_rdna3_wmma_iu8_layout.hip`](../../tests/qwen4_rdna3_wmma_iu8_layout.hip) is the unit that decides the remaining question, the fragment layout, from the card itself rather than from a guess. Phase 1 feeds one-hot fragments, one lane and one byte at a time, and derives which slot of a lane stands for which `(row, k)` of A, `(k, col)` of B and `(row, col)` of D; it fails if any of the 256 pairs is unreachable, if a slot is ambiguous, or if the tile is not 16x16. Phase 2 packs four dense signed random 16x16 matrices through the discovered slots and compares every int32 output with a scalar host reference, which is what proves the signed semantics, the k grouping and the absence of saturation. It is not in CMake because it needs a card, and it exits 77 without one:
+The [native INT8 wrapper](../../src/qwen4/rdna3_wmma_iu8.cuh) is experimental.
+Only the [standalone layout probe](../../tests/qwen4_rdna3_wmma_iu8_layout.hip)
+uses it. Run the probe on a matching GPU with the following commands.
 
 ```sh
 hipcc --offload-arch=gfx1100 -O2 -DSTRATA_USE_HIP -o /tmp/wmma_i8_layout \
-  tests/qwen4_rdna3_wmma_iu8_layout.hip -I src
+  tests/qwen4_rdna3_wmma_iu8_layout.hip
 /tmp/wmma_i8_layout
 ```
 
-It has now been run on an RX 7900 XT (ROCm 7.2.0) and it **fails on its own first assumption**: with `B` all ones and one byte of `A` set, lane 0 byte 0 lights 8 accumulator slots, not the 16 a 16x16x16 tile implies, so the discovery phase stops before it can label `k`:
-
-```
-device: AMD Radeon RX 7900 XT (gfx1100)
-FAIL: A lane 0 byte 0 lights 8 entries, expected 16
-```
-
-A direct probe of the instruction (`/tmp/probe_i8.hip` in that session, same wrapper) says why, and gives the layout that a corrected unit has to derive:
-
-| Probe | Result |
-| --- | --- |
-| `A` one-hot at lane 0 byte 0, `B` all ones | lanes 0-15 light accumulator 0 (16 entries), lanes 16-31 stay zero |
-| `A` one-hot at lane 16 byte 0 | nothing lights: **`A` is read from lanes 0-15 only** |
-| `B` one-hot at lane 0 byte 0, `A` all ones | lane 0's eight accumulators light, all other lanes zero |
-| `B` one-hot at lane 16 byte 0 | lane 16's eight accumulators light |
-
-So the `v_wmma_i32_16x16x16_iu8` fragment is not the f16 WMMA shape this unit assumed: `A`'s 16 bytes of lanes 0-15 are the tile rows (lanes 16-31 are dead), one `B` lane feeds the eight accumulators of the *same* lane, and the 32 lanes × 8 int32 are the 16x16 output with a row or column half per lane group. Deriving which, and where `k` sits in `A`'s 16 bytes, is what the unit still has to answer; its discovery phase must record all 256 slots per configuration instead of assuming 16 per byte.
-
-Until that passes, `QWEN4_IQ_I8_TILES_PORTED` stays 0 and the IQ formats keep the FP16 tiles. Nothing in the engine includes the wrapper.
+The probe mirrors each 16-byte input fragment in both halves of a wave32.
+It records the two operands in separate ranges, checks that their mappings
+and the 256 accumulator slots cover the tile exactly once, then compares
+four dense signed products with a scalar reference. The earlier probe
+overwrote half the results, so its reported eight-slot mismatch needs a
+fresh hardware run. An exit code of 77 indicates a skipped test.
 
 ## Test kit
 
@@ -107,7 +94,7 @@ PYTHON=.venv/bin/python tools/qwen4_hip_testkit.sh --build \
   --model /nvme/Qwen4-35B-A3B-Q4_K_M.gguf --mtp /nvme/mtp-Qwen4-35B-A3B-Q8_0.gguf
 ```
 
-1. Unit tests of the ported pieces (seconds): the mma emulation against a host reference, top-20, head proxy, elastic VMM, the QSA top-k selection, and `qwen4_iq_lowbit_test`, which checks the low-bit block decoder against ggml's `dequantize_row_*` on the host and on the GPU for every IQ2/IQ3/IQ1 format.
+1. Unit tests of the ported pieces (seconds): the MMA emulation and both native FP16 WMMA products against host references, top-20, head proxy, elastic VMM, the QSA top-k selection, and `qwen4_iq_lowbit_test`, which checks the low-bit block decoder against ggml's `dequantize_row_*` on the host and on the GPU for every IQ2/IQ3/IQ1 format.
 2. `tools/qwen4_gpu_parity.py` on a synthetic model of a few megabytes, no download: every weight format, FP32 and tensor-core kernels, expert cache, elastic VMM, decode graph, MTP and DFlash2 heads. This is the quickest full signal.
 3. With `--model`: `tools/qwen4_native_check.py`, greedy tokens against the reference. The reference belongs to [ggml-org's single-file Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (36,007,915,136 bytes); with any other GGUF the kit only generates 64 tokens with the tensor-core and FP32 kernels so they can be compared by eye. A failed check repeats on the code prompt with each fallback below, so the logs show which piece breaks.
 4. Prompt reading at 4,096 and 16,384 tokens and 256 decoded tokens, KV `f16` and `q8`, with and without the MTP head; one profiled run and one without the decode graph. The prompts are fixed pseudo-random token IDs, so speeds compare across machines but not with the README tables, which read source code.

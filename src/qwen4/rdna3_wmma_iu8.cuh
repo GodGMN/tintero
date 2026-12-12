@@ -2,16 +2,10 @@
 
 // RDNA 3 (gfx1100-gfx1103) signed INT8 matrix product on the real WMMA hardware: v_wmma_i32_16x16x16_iu8.
 //
-// The IQ INT8 expert tiles in gpu_engine.cu issue mma.sync.aligned.m16n8k16 s8 PTX, which HIP cannot express.
-// gfx11 does have an INT8 tensor instruction, but with a different shape (16x16x16, not 16x8x16), a wider
-// accumulator (8 int32 per lane, not 4) and a 16-byte A/B fragment per lane. Signed semantics come from the
-// instruction's neg_a/neg_b bits, which make the hardware read both operands as two's complement; both must be
-// compile-time constants (a runtime bool is rejected: "must be a constant integer").
-//
-// This header is NOT included by gpu_engine.cu and nothing selects it, so no launch can hit a no-op and
-// QWEN4_IQ_I8_TILES_PORTED stays 0 for HIP in device_arch.cuh. It exists so the one hardware question the port
-// still needs answered - how the 16 A bytes, 16 B bytes and 8 D ints of a lane map onto rows, k and columns - is
-// asked of the GPU by tests/qwen4_rdna3_wmma_iu8_layout.hip before any kernel body is rewritten.
+// The production HIP backend emulates the IQ INT8 products in mma_emulation.cuh.
+// Only the standalone layout probe uses this native 16x16x16 instruction. Each
+// wave32 operand repeats its sixteen 16-byte fragments in the upper half-wave.
+// Both signedness flags must be compile-time constants.
 //
 // Compile proof (ROCm 7.0.0, hipcc --offload-arch=gfx1100 -O3 -S), this wrapper with both neg flags set:
 //   v_wmma_i32_16x16x16_iu8 v[0:7], v[8:11], v[12:15], v[0:7] neg_lo:[1,1,0]

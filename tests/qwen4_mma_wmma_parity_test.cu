@@ -18,6 +18,7 @@
 //
 // The host decides by the opt-in CMake macro (-DTINTERO_QWEN4_RDNA3_WMMA) and the device's own gcnArchName;
 // the architecture macros only exist in the device pass, so gating main on them silently skipped every run.
+#include "../src/qwen4/dense_rdna3_wmma.cuh"
 #include "../src/qwen4/mma_emulation.cuh"
 
 #include <cuda_runtime.h>
@@ -27,7 +28,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
-#include <string>
 #include <vector>
 
 namespace {
@@ -127,20 +127,8 @@ bool compare(const char* what, const std::vector<float>& got, const std::vector<
 }  // namespace
 
 int main() {
-#if !defined(QWEN4_MMA_RDNA3_WMMA)
-    std::printf("qwen4_mma_wmma_parity_test: not built with -DTINTERO_QWEN4_RDNA3_WMMA, skipping\n");
-    return 77;
-#else
-    int devices = 0;
-    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) {
-        std::printf("qwen4_mma_wmma_parity_test: no device, skipping\n");
-        return 77;
-    }
-    cudaDeviceProp prop{};
-    check(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
-    const std::string arch(prop.gcnArchName);
-    if (arch.rfind("gfx1100", 0) != 0 && arch.rfind("gfx1101", 0) != 0 && arch.rfind("gfx1102", 0) != 0) {
-        std::printf("qwen4_mma_wmma_parity_test: %s has no WMMA instruction, skipping\n", arch.c_str());
+    if (!qwen4::dense_wmma::available()) {
+        std::printf("qwen4_mma_wmma_parity_test: native product unavailable, skipping\n");
         return 77;
     }
 
@@ -174,7 +162,7 @@ int main() {
         return want;
     };
 
-    std::printf("qwen4_mma_wmma_parity_test: %s, %d chained products\n", arch.c_str(), kProducts);
+    std::printf("qwen4_mma_wmma_parity_test: %d chained products\n", kProducts);
     bool ok = true;
 
     // direct: the production call, A row p and B column p from memory, 16x16 dense output.
@@ -241,5 +229,4 @@ int main() {
     }
     std::printf("qwen4_mma_wmma_parity_test: ok\n");
     return 0;
-#endif
 }
