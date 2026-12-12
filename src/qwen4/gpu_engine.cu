@@ -11614,8 +11614,11 @@ struct GpuModel::Impl {
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
         } else {
+            // The largest chunk is worth 5-6 % of prompt throughput on a 20 GiB card (measured on gfx1100 at
+            // 8,192 and 32,672 tokens), so the card only has to be big enough for the extra activations; the
+            // 1024 default stays for the 12 GiB class it was tuned on.
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(60) << 30)) {
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(16) << 30)) {
                 prefill_chunk = kMaxPrefillChunk;
             }
         }
