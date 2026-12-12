@@ -11993,8 +11993,9 @@ struct GpuModel::Impl {
                 });
             });
             if (proxy.ready()) {
-                std::fprintf(stderr, "tintero: Qwen4 %s head proxy: %d-bit, k=%d (%.1f MiB)\n",
-                             label, proxy.bits, proxy.k_cand, double(proxy.bytes) / double(size_t(1) << 20));
+                std::fprintf(stderr, "tintero: Qwen4 %s head proxy: %d-bit, k=%d, %s screen (%.1f MiB)\n",
+                             label, proxy.bits, proxy.k_cand, proxy.screen(),
+                             double(proxy.bytes) / double(size_t(1) << 20));
             }
         };
         if (want_decode_proxy && output_w.on_gpu) {
