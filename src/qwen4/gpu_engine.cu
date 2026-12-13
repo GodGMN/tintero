@@ -11631,6 +11631,33 @@ struct GpuModel::Impl {
         stage_start = now;
     }
 
+    GpuModel::ExpertResidency expert_residency() const {
+        GpuModel::ExpertResidency r;
+        const bool cached = !cache.row_of.empty();
+        for (const GpuLayer& L : layers) {
+            if (L.down_exps.experts <= 1 || !L.down_exps.expert_bytes) continue;
+            r.total += n_experts;
+            if (L.down_exps.on_gpu) {
+                r.vram += n_experts;
+                continue;
+            }
+            const int ol = cached ? cache.offload_layer[L.id] : -1;
+            for (int e = 0; e < n_experts; ++e) {
+                if (cached && cache.row_of[size_t(L.id) * n_experts + e] >= 0) ++r.vram;
+                else if (ol >= 0 && host_store.has_in_ram(ol, e)) ++r.ram;
+                else ++r.disk;
+            }
+        }
+        for (const auto& P : cache.pools) r.cache_bytes += P.pool.mapped;
+        if (host_store.active) r.host_pool_bytes = host_store.total_ram_bytes();
+        return r;
+    }
+
+    GpuModel::ExpertCounters expert_counters() const {
+        return {cache.decode_hits, cache.decode_hits + cache.decode_misses,
+                cache.upload_bytes[0] + cache.upload_bytes[1], cache.disk_bytes[0] + cache.disk_bytes[1]};
+    }
+
     void report_profile() const {
         if (demand_stats.rows || ahead_stats.rows) {
             for (const auto* stats : {&demand_stats, &ahead_stats}) {
@@ -21111,6 +21138,8 @@ DraftBatch GpuModel::draft_block(int token, int max_draft, double temperature, c
 }
 Vec GpuModel::verify(const int* tokens, int count, CandidateRows* compact) { return impl_->verify(tokens, count, compact); }
 void GpuModel::keep(int kept) { impl_->keep(kept); }
+GpuModel::ExpertResidency GpuModel::expert_residency() const { return impl_->expert_residency(); }
+GpuModel::ExpertCounters GpuModel::expert_counters() const { return impl_->expert_counters(); }
 int GpuModel::max_context() const { return impl_->max_ctx; }
 int GpuModel::position() const { return impl_->pos; }
 int GpuModel::prefill_chunk_size() const { return impl_->prefill_chunk; }

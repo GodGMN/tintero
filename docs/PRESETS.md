@@ -121,6 +121,30 @@ Measured on a Linux host with a Tesla T4 15 GB (`sm_75`, driver 580.82.07), 50 G
 
 Greedy parity matched 64/64 exact token IDs comparing Turing MMA on vs off (`IK2_ATTN_MMA=0 IK2_EXPERT_MMA=0`), and matched 64/64 exact token IDs with `IK2_KV=fp8 IK2_FLASH=1`, confirming the cuBLAS prefill override. Live HTTP serving via `serve/server.py` with `cuda-12gb-tiered.json` used 14,023 / 15,360 MiB VRAM.
 
+### RTX 3090 24 GB (Linux, CUDA 13.2)
+
+Measured on a Linux host with an RTX 3090 24 GB FE (`sm_86`, driver 595.99.02, 240 W power limit), Ryzen 9 5950X and 121 GiB system RAM, on Tintero v0.3.0 using the `cuda-24gb-fp4.json` settings (`IK2_KV=fp4-global`, `IK2_FAST_LOAD=1`, `IK2_BATCH_PREFILL=1`, `--ctx 262144`, `--chunk 1024`), which keeps every expert resident in VRAM. Each row is the median of three runs generating 129 tokens (128 timed decode steps).
+
+| Input tokens | Prefill (tok/s) | Decode (tok/s) |
+| ---: | ---: | ---: |
+| 512 | 1,021.96 | 100.16 |
+| 4,096 | 1,608.80 | 96.97 |
+| 131,072 | 1,317.07 | 66.08 |
+| 254,000 | 1,046.30 | 49.69 |
+
+The same card with the `cuda-24gb-fp4.json` settings plus DFlash2 (`--draft` on `incoai/Inkling-2-Mini-DFlash2`, `IK2_DFLASH2_QUANT=q8`, `IK2_DFLASH2_SAMPLE=prob`) and `UD-Q4_K_XL` weights:
+
+| Input tokens | Prefill (tok/s) | Decode (tok/s) |
+| ---: | ---: | ---: |
+| 512 | 1,343.83 | 185.78 |
+| 4,096 | 1,964.51 | 224.56 |
+| 131,072 | 1,505.52 | 170.67 |
+| 254,000 | 1,151.11 | 133.47 |
+
+The drafter gain is smaller on real text than in this table, because the benchmark cycles eight token IDs and the draft is almost always right. A 254,103-token chat prompt on the same card measured 966 tok/s prefill and 90.4–95.6 tok/s decode with DFlash2, and 810 tok/s prefill with 51.2 tok/s decode without it.
+
+Peak VRAM was 20,950 MiB, sampled at 1 Hz. The 240 W limit held (237.7 W mean), the core stayed at or below 73 C and the fan at or below 56 %. The `--chunk 128` of the [speed benchmark](BENCHMARK.md) example cuts prefill by 2.4–3.7x on this card, worst at 4,096 tokens, and leaves decode unchanged. The [speed report](https://github.com/GodGMN/tintero/issues/147) has the per-repeat tables and the two commands.
+
 ## Run a preset
 
 Put the matching GGUF in `models/` and export its tokenizer from the package root.

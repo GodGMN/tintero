@@ -17,6 +17,7 @@ ServedExperts served;
 bool g_sparse_decode = false;
 bool g_graph = true;        // IK2_GRAPH=0: the resident path's launches one by one
 bool g_block = true;        // IK2_BLOCK=0: a verify window through forward() instead of the block path
+uint64_t g_block_windows = 0;   // windows through fast_block (they skip the GPU-served hit counters)
 int g_attn_mma = 1;         // IK2_ATTN_MMA=0 uses scalar kernels; 2 uses tensor cores only without a window.
 int g_mma_split = 1;        // its blocks a K / V head (k::attn_decode_mma_blocks: the device filled once)
 bool tier_active = false;
@@ -1185,6 +1186,7 @@ static bool g_last_block_captured = false;
 void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std::vector<float>& logits_out,
                 std::vector<int>* argmax_out) {
     g_last_block_captured = false;
+    ++g_block_windows;
     const Config& c = M.c;
     if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. 8 tokens");
     if (!g_blk.ready) block_init(M);

@@ -1877,7 +1877,7 @@ class DiscoveryAndMetrics(unittest.TestCase):
         self.assertEqual(health["max_text_file"], text_file_limit(health["max_context"]))
 
     def test_legacy_dashboard_routes_are_gone(self):
-        for path in ("/", "/web/app.js", "/api/catalog", "/api/models", "/api/savings", "/api/turbo",
+        for path in ("/api/catalog", "/api/models", "/api/savings", "/api/turbo",
                      "/api/report", "/api/port", "/settings", "/v1/strata/stream"):
             with self.subTest(method="GET", path=path):
                 self.assertEqual(self.get(path)[0], 404)
@@ -2561,6 +2561,84 @@ class FailedRestartKeepsContext(unittest.TestCase):
                 eng.restart()
             self.assertEqual(eng.max_context, 4096)
             self.assertFalse(eng.alive())               # (so the next request's ensure_engine tries again)
+
+
+@unittest.skipUnless(os.name == "posix", "the fake engine is a script with a #! line")
+class ExpertCacheMetrics(unittest.TestCase):
+    """The engines' INFO experts_* keys become /metrics' `experts`; DONE fields 9-12 (decode hits, lookups, MiB
+    uploaded, MiB read from disk) the requests' hit_rate and the session's.  An older engine's 8-field DONE still
+    reads, and counts in no hit rate."""
+
+    ENGINE = r'''
+import sys
+dones = ["DONE 2 10 1.0 2.0 stop 3 4 0 90 100 12.5 2.0",     # an engine with the expert traffic fields
+         "DONE 2 10 1.0 2.0 stop 0 0 0 45 50",               # hits and lookups only
+         "DONE 2 10 1.0 2.0 stop 0 0 0"]                     # an older engine
+print("INFO engine=ik2 engine_kind=ik2 kv=fp8 dflash=1 mtp=0 lookup=0 experts_total=2048 experts_vram=600 "
+      "experts_ram=1400 experts_disk=48 expert_cache_mib=5120 host_pool_mib=9000", flush=True)
+print("READY 4096 stop", flush=True)
+n = 0
+for line in sys.stdin:
+    if line.startswith("GEN"):
+        print("T 104", "T 105", dones[n % 3], sep="\n", flush=True)
+        n += 1
+'''
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        exe = Path(self.tmp.name) / "engine"
+        exe.write_text(f"#!{sys.executable}\n" + self.ENGINE)
+        exe.chmod(0o755)
+        self.eng = StrataEngine(str(exe), [])
+        self.svc = Service(self.eng, ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+    def tearDown(self):
+        self.eng.proc.kill()
+        self.eng.proc.wait()
+        self.tmp.cleanup()
+
+    def test_parse_done_lengths(self):
+        self.eng._parse_done("DONE 2 10 1.0 2.0 stop")
+        self.assertEqual(self.eng.last, {"generated": 2, "prompt_tokens": 10, "prompt_ms": 1.0, "decode_ms": 2.0,
+                                         "finish": "stop"})
+        self.eng._parse_done("DONE 2 10 1.0 2.0 stop 3 4 7 90 100 12.5 2.0")
+        self.assertEqual((self.eng.last["drafts_accepted"], self.eng.last["drafts_offered"], self.eng.last["reused"]),
+                         (3, 4, 7))
+        self.assertEqual((self.eng.last["hits"], self.eng.last["lookups"]), (90, 100))
+        self.assertEqual((self.eng.last["upload_mib"], self.eng.last["disk_mib"]), (12.5, 2.0))
+
+    def test_metrics(self):
+        httpd = serve(self.svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        for _ in range(3):
+            body = {"model": "x", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}
+            req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                self.assertEqual(r.status, 200)
+        with urllib.request.urlopen(base + "/metrics", timeout=30) as r:
+            m = json.loads(r.read())
+        self.assertEqual(m["engine"]["speculation"], ["DFlash2"])
+        self.assertEqual(m["experts"], {"total": 2048, "vram": 600, "ram": 1400, "disk": 48, "cache_mib": 5120,
+                                        "host_pool_mib": 9000, "hit_rate_session": 0.9, "lookups_session": 150,
+                                        "upload_mib_session": 12.5, "disk_mib_session": 2.0})
+        self.assertEqual(m["totals"]["expert_hit_rate"], 0.9)
+        rows = m["requests"]                       # (newest first)
+        self.assertEqual([r["hit_rate"] for r in rows], [None, 0.9, 0.9])
+        self.assertEqual([r["expert_upload_mib"] for r in rows], [None, None, 12.5])
+        self.assertEqual(rows[2]["drafts_accepted"], 3)
+        for gone in ("tiers", "gpu_map", "storage", "savings"):
+            self.assertNotIn(gone, m)
+        with urllib.request.urlopen(base + "/metrics/prometheus", timeout=30) as r:
+            text = r.read().decode()
+        self.assertIn("maya:expert_cache_decode_lookups_total 150", text)
+
+    def test_no_experts_from_an_engine_that_says_nothing(self):
+        from serve.server import expert_residency
+        self.assertIsNone(expert_residency({"engine": "glm"}, {}))
 
 
 @unittest.skipUnless(os.name == "posix", "the fake engine is a script with a #! line")

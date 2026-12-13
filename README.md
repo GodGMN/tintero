@@ -28,6 +28,8 @@ Tintero is a local inference server for **[Qwen4-35B-A3B](https://huggingface.co
 | DGX Spark GB10 | IQ4_NL quality preset, one stream | 45.04 median decode |
 | DGX Spark GB10 | UD-Q4_K_XL + Q8 DFlash2, 8 active coding streams | 121.07–128.71 aggregate |
 | RTX 4070 12 GB (Windows 10) | IQ4_NL, FP4-global, `IK2_GPU_SERVED=1` (16 GiB RAM) | 874 prefill (16K) / 28.3–28.8 decode |
+| RTX 3090 24 GB (Linux) | IQ4_NL, FP4-global, `cuda-24gb-fp4`, one stream, 4K prompt | 1,608.80 prefill / 96.97 decode |
+| RTX 3090 24 GB (Linux) | UD-Q4_K_XL + Q8 DFlash2, FP4-global, one stream, 254K prompt (synthetic) | 1,151.11 prefill / 133.47 decode (90.4–95.6 chat) |
 | Tesla T4 15 GB (Linux) | IQ4_NL, FP4-global, `IK2_GPU_SERVED=1`, 4K prompt | 620.32 prefill / 29.73 decode |
 | A100-SXM4-80GB (historical) | IQ4_NL, FP8, one stream | 2,155–2,184 prefill / 98.8 decode |
 
@@ -78,6 +80,8 @@ curl -fsS http://127.0.0.1:8085/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 17 + 25? Answer with the number only."}],"max_tokens":512}'
 ```
+
+Or open http://127.0.0.1:8085 in a browser to chat and watch speed, VRAM and requests live.
 
 See [docs/qwen4/README.md](docs/qwen4/README.md) for 12 GB `IQ3_XXS` presets, MTP/DFlash2, Linux/Windows releases, source builds and vision.
 
@@ -195,6 +199,8 @@ curl -fsS http://127.0.0.1:8085/v1/chat/completions \
 ```
 
 The answer is in `choices[0].message.content`. To connect a client, set its base URL to `http://127.0.0.1:8085/v1` and its model to `inkling-2-mini`.
+
+The web app at http://127.0.0.1:8085 has a chat, a live monitor (decode and prefill speed, VRAM, the last requests) and the server's settings.
 
 If you set an API key, add it as a Bearer token. See [authentication](docs/API.md#authentication) for both accepted headers.
 

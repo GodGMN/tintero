@@ -18,6 +18,8 @@ struct ServedExperts {
     int *records = nullptr, *published = nullptr;
     int entries = 0;
     uint64_t hits = 0, misses = 0, copies = 0, refills = 0, loop_reuses = 0, miss_bytes = 0;
+    int hot_slots = 0;           // experts placed in VRAM hot slots at startup
+    size_t vram_bytes = 0;       // VRAM for the hot slots and the miss arena / visit reserves at startup
     uint64_t d2d_promos = 0, h2d_promos = 0, pruned = 0;
     bool core_pinned = false, decayed = true;
     bool arena_mode = true;
@@ -261,9 +263,12 @@ struct ServedExperts {
         CU(cudaMemcpy(device, host, entries * sizeof(*host), cudaMemcpyHostToDevice));
         size_t hot_bytes = 0;
         for (int l = 0; l < c.n_layer; ++l) hot_bytes += size_t(hot_per_layer[l]) * layer_sb[l];
+        hot_slots = hot_total;
         if (arena_mode) {
-            const double pool_gib = double(std::max(c.K + arena_cap, staged_prompts ? (kStageBatch * kStageRing) : 0)) *
-                                    double(arena_slot_stride) / 1073741824.0;
+            const size_t pool_bytes = size_t(std::max(c.K + arena_cap, staged_prompts ? (kStageBatch * kStageRing) : 0)) *
+                                      arena_slot_stride;
+            vram_bytes = hot_bytes + pool_bytes;
+            const double pool_gib = double(pool_bytes) / 1073741824.0;
             std::printf("GPU-served experts: %d hot slots (%d..%d/layer, %s, %.2f GiB), shared arena%s (%d arena + %d scratch, %.2f GiB%s); %s\n",
                         hot_total, hot_min, hot_max, have_profile ? "warmed from profile" : "cold",
                         hot_bytes / 1073741824.0, vmm_enabled ? " + VMM" : "", arena_cap, c.K, pool_gib,
@@ -276,6 +281,7 @@ struct ServedExperts {
         } else {
             int n_reserve = 0;
             for (const auto& s : layers) n_reserve += int(s.slots.reserve.size());
+            vram_bytes = hot_bytes + reserve_bytes;
             std::printf("GPU-served experts: %d hot slots (%d..%d per layer, %s, %.2f GiB), %d visit reserves (%.2f GiB)%s; %s\n",
                         hot_total, hot_min, hot_max, have_profile ? "warmed from profile" : "cold", hot_bytes / 1073741824.0,
                         n_reserve, reserve_bytes / 1073741824.0, core_pinned ? ", looped core pinned" : "",

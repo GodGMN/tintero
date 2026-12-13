@@ -18,6 +18,7 @@ struct BatchRequest {
     double start = 0, decode_start = 0;
     bool ready = false, seeded = false;
     int draft_windows = 0, verified_tokens = 0;
+    int drafts_offered = 0, drafts_accepted = 0;
     tintero::SpecMetrics solo_metrics, shared_metrics;
 
     int pick(const float* logits, int vocab) {
@@ -133,8 +134,10 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             tintero::write_spec_metrics(stderr, "ik2", "batch", r.generated,
                                        {{dflash ? "dflash2_solo" : "mtp_solo", &r.solo_metrics},
                                         {dflash ? "dflash2_shared" : "mtp_shared", &r.shared_metrics}});
-        std::printf("DONE %d %d %zu %.1f %.1f %s 0 0 0\n", r.rid, r.generated, r.ids.size(),
-                    (start - r.start) * 1e3, (t - start) * 1e3, reason);
+        // Fields 6-7: the drafter's drafts accepted / offered. The slots keep no conversation cache (reused 0).
+        // Requests share every step here, so no per-request expert-cache fields.
+        std::printf("DONE %d %d %zu %.1f %.1f %s %d %d 0\n", r.rid, r.generated, r.ids.size(),
+                    (start - r.start) * 1e3, (t - start) * 1e3, reason, r.drafts_accepted, r.drafts_offered);
     };
     auto finish = [&](int s, const char* reason) {
         // Keep this slot's measured kernel times. Acceptance and probe history belong to the request.
@@ -211,8 +214,9 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     };
 
     const int has_ablate = g_abl_r.empty() ? 0 : 1;
-    std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=1 cache_slots=%d ablate=%d ablate_per_request=%d\n",
-                kv_format_name(), ctx, width, has_ablate, has_ablate);
+    std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=1 cache_slots=%d ablate=%d ablate_per_request=%d dflash=%d mtp=%d%s\n",
+                kv_format_name(), ctx, width, has_ablate, has_ablate, drafter && dflash ? 1 : 0, drafter && !dflash ? 1 : 0,
+                g_expert_info.c_str());
     std::printf("READY %d stop multi=%d\n", ctx, width);
     std::fflush(stdout);
     int next_prefill = 0;
@@ -450,6 +454,10 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 reason = emit(s, token);
                 matched = kept < B && token == tokens[first + kept];
                 if (reason || !matched) break;
+            }
+            if (B > 1) {
+                r.drafts_offered += B - 1;
+                r.drafts_accepted += matched ? kept : kept - 1;
             }
             if (measure_window) {
                 auto& metrics = solo ? r.solo_metrics : r.shared_metrics;
