@@ -17,6 +17,8 @@ on:
       - tintero.sh
       - maya.py
       - maya.sh
+      - tools/ik2_ablate/directions/**
+      - tools/qwen4_ablate/directions/**
 
 permissions:
   contents: read
@@ -52,7 +54,8 @@ jobs:
           git archive HEAD VERSION 'LICENSE*' tintero.py tintero.sh maya.py maya.sh serve \
             ':!serve/test_*' ':!serve/fixtures' docker/requirements.txt \
             tools/strata_tokenizer.py tools/gguf_reader.py tools/maya_names.py tools/spec_metrics.py \
-            tools/ik2/chat_template.jinja docs/METAL.md docs/DOCTOR.md \
+            tools/ik2/chat_template.jinja tools/ik2_ablate/directions tools/qwen4_ablate/directions \
+            docs/METAL.md docs/DOCTOR.md \
             docs/inkling2-mini/metal-apple-silicon.json tests/ik2_metal_smoke.py | tar -x -C "$bundle"
           cp build-metal/tintero "$bundle/build-metal/"
           cp third_party/llama.cpp/LICENSE "$bundle/licenses/llama.cpp/"
@@ -93,4 +96,8 @@ jobs:
           for launcher in tintero.sh maya.sh; do
             "./$launcher" --help | grep '^usage: tintero.py'
           done
+          test -f tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.f32
+          test -f tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.json
+          test -f tools/ik2_ablate/directions/v21-pc4.f32
+          test -f tools/ik2_ablate/directions/v21-pc4.json
           ./tintero.sh doctor --help | grep '^usage: tintero.py doctor'

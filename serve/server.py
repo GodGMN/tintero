@@ -2145,7 +2145,141 @@ def engine_args(cfg: dict) -> list[str]:
     return args
 
 
-def child_env(cfg: dict) -> dict:
+QWEN4_BUNDLED_ABLATE_REL = Path("tools") / "qwen4_ablate" / "directions" / "r2_perlayer_mean2k_pc3.f32"
+IK2_BUNDLED_ABLATE_RELS = (
+    Path("tools") / "ik2_ablate" / "directions" / "v21-pc4.f32",
+    Path("ablate") / "v21-pc4.f32",
+)
+IK2_BUNDLED_ABLATE_DEFAULTS = {
+    "IK2_ABLATE_SCALE": "1.6",
+    "IK2_ABLATE_VISITS": "22:48",
+    "IK2_ABLATE_KEEP_NORM": "1",
+}
+IK2_ABLATE_OFF_VALUES = frozenset({"0", "off", "false", "none"})
+IK2_ABLATE_ON_VALUES = frozenset({"1", "on", "true", "cyber", "v21-pc4-kn"})
+
+
+def parse_ik2_ablate_mode(value: str | None) -> str:
+    """Normalize IK2_ABLATE_MODE to 'auto', 'off', or 'on'."""
+    if value is None:
+        return "auto"
+    raw = str(value).strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in IK2_ABLATE_OFF_VALUES:
+        return "off"
+    if raw in IK2_ABLATE_ON_VALUES:
+        return "on"
+    raise ValueError(f"Unknown IK2_ABLATE_MODE={value!r} (expected auto|off|on|cyber|v21-pc4-kn)")
+
+
+def bundled_qwen4_direction(root: Path = ROOT) -> Path | None:
+    path = root / QWEN4_BUNDLED_ABLATE_REL
+    return path if path.is_file() else None
+
+
+def bundled_ik2_direction(root: Path = ROOT) -> Path | None:
+    for rel in IK2_BUNDLED_ABLATE_RELS:
+        path = root / rel
+        if path.is_file():
+            return path
+    return None
+
+
+def _resolve_ablate_path(value: str, cwd: str | None, root: Path = ROOT) -> str:
+    path = Path(value)
+    if path.is_absolute():
+        return value
+    base = Path(cwd) if cwd else Path(".")
+    if (base / path).is_file():
+        return value
+    candidate = root / path
+    return str(candidate) if candidate.is_file() else value
+
+
+def _engine_gpu_count(cfg: dict) -> int:
+    args = engine_args(cfg) if cfg.get("args") is not None else []
+    for i, arg in enumerate(args[:-1]):
+        if arg == "--gpus" and str(args[i + 1]).isdigit():
+            return int(args[i + 1])
+    return max(1, len(gpu_list(cfg)))
+
+
+def detect_ablation_target(cfg: dict) -> str | None:
+    """Return 'qwen4' or 'ik2' when cfg targets a model matching a bundled refusal direction."""
+    if not isinstance(cfg, dict) or cfg.get("backend") == "metal":
+        return None
+    args = cfg.get("args") or []
+    if "--model" in args[:-1]:
+        model_path = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
+        if model_path.is_file():
+            try:
+                from gguf_reader import GGUFFile
+                md = GGUFFile(model_path).metadata
+            except (OSError, ValueError, KeyError, struct.error):
+                return None
+            arch = md.get("general.architecture")
+            if arch == "qwen4exp":
+                width = md.get("qwen4exp.embedding_length")
+                blocks = md.get("qwen4exp.block_count")
+                nextn = md.get("qwen4exp.nextn_predict_layers", 0)
+                if isinstance(blocks, int) and isinstance(nextn, int) and width == 2048 and blocks - nextn == 40:
+                    return "qwen4"
+                return None
+            if arch in ("inkling2_loop", "inkling2"):
+                return "ik2" if md.get(f"{arch}.embedding_length") == 2304 else None
+            return None
+    name = str(cfg.get("model_name") or "").lower()
+    if cfg.get("tokenizer_from_model") is True or name.startswith("qwen4"):
+        return "qwen4"
+    tok = str(cfg.get("tokenizer") or "").replace("\\", "/")
+    env_keys = cfg.get("env") or {}
+    if "inkling-2-mini" in name or tok.endswith("ik2/tokenizer") or any(str(k).startswith("IK2_") for k in env_keys):
+        return "ik2"
+    return None
+
+
+def apply_ablation_env(cfg: dict, env: dict, root: Path = ROOT) -> dict:
+    """Apply bundled refusal-direction defaults and unified IK2_ABLATE_MODE semantics."""
+    cwd = cfg.get("cwd") if isinstance(cfg, dict) else None
+    target = detect_ablation_target(cfg)
+    if target == "qwen4":
+        if "QWEN4_ABLATE_VEC" not in env:
+            bundled = bundled_qwen4_direction(root)
+            if bundled is not None:
+                env["QWEN4_ABLATE_VEC"] = str(bundled)
+        elif env["QWEN4_ABLATE_VEC"]:
+            env["QWEN4_ABLATE_VEC"] = _resolve_ablate_path(env["QWEN4_ABLATE_VEC"], cwd, root)
+    elif target == "ik2":
+        mode = parse_ik2_ablate_mode(env.get("IK2_ABLATE_MODE"))
+        if mode == "off":
+            env.pop("IK2_ABLATE", None)
+        elif mode == "on":
+            if not env.get("IK2_ABLATE"):
+                bundled = bundled_ik2_direction(root)
+                if bundled is not None:
+                    env["IK2_ABLATE"] = str(bundled)
+            else:
+                env["IK2_ABLATE"] = _resolve_ablate_path(env["IK2_ABLATE"], cwd, root)
+            if env.get("IK2_ABLATE"):
+                for key, default in IK2_BUNDLED_ABLATE_DEFAULTS.items():
+                    if not env.get(key):
+                        env[key] = default
+        else:
+            if "IK2_ABLATE" not in env:
+                if _engine_gpu_count(cfg) == 1:
+                    bundled = bundled_ik2_direction(root)
+                    if bundled is not None:
+                        env["IK2_ABLATE"] = str(bundled)
+                        for key, default in IK2_BUNDLED_ABLATE_DEFAULTS.items():
+                            if not env.get(key):
+                                env[key] = default
+            elif env["IK2_ABLATE"]:
+                env["IK2_ABLATE"] = _resolve_ablate_path(env["IK2_ABLATE"], cwd, root)
+    return env
+
+
+def child_env(cfg: dict, *, root: Path = ROOT) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
     env = dict(os.environ)
@@ -2157,6 +2291,7 @@ def child_env(cfg: dict) -> dict:
     # engine settings the config carries (AMD: the GEMM tuning table), under BOTH names: env_in left the config with the
     # older STRATA_ one, and some of the engines' settings are read by their MAYA_ name alone
     maya_names.export_env(env, cfg.get("env"))
+    apply_ablation_env(cfg, env, root=root)
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -2632,8 +2767,7 @@ class Service:
         if ablate is False and ablate_available and not has_request_ablation(self.engine):
             raise ValueError("ablate: ablation is set at engine start. Restart with IK2_ABLATE_MODE=off to disable it.")
         if ablate is True and not ablate_available:
-            raise ValueError("ablate: this model has no refusal direction loaded (the Models page: a direction file "
-                             "for it, and the switch on)")
+            raise ValueError("ablate: no refusal direction loaded for this model")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
         ignore = req.get("ignore_eos")
@@ -6045,7 +6179,7 @@ def checked_config_effort(cfg: dict, template, maya: bool) -> dict:
     return cfg
 
 
-def sampling_defaults_from_config(cfg: dict) -> dict:
+def sampling_defaults_from_config(cfg: dict, env: dict | None = None) -> dict:
     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
     a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
     presence_penalty, repetition_penalty, frequency_penalty, penalty_last_n, seed.  The request's own fields
@@ -6109,6 +6243,8 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     ablate = cfg.get("ablate")
     if isinstance(ablate, dict) and isinstance(ablate.get("default"), bool):
         out.setdefault("ablate", ablate["default"])
+    if env is not None and detect_ablation_target(cfg) == "ik2" and parse_ik2_ablate_mode(env.get("IK2_ABLATE_MODE")) == "on":
+        out.setdefault("ablate", True)
     return out
 
 
@@ -6401,13 +6537,16 @@ def main(argv=None) -> int:
     hub = hub_from_config(cfg, a.mcp_config)
     if a.engine == "tintero":
         vision = None
-        env = child_env(cfg)
+        try:
+            env = child_env(cfg)
+        except ValueError as exc:
+            ap.error(str(exc))
         if lora_directory:
             env["TINTERO_QWEN4_LIVE_LORA"] = "1"
             env["TINTERO_QWEN4_LORA_CACHE_MIB"] = str(cache_mib)
             env["IK2_LIVE_LORA"] = "1"
             env["IK2_LORA_CACHE_MIB"] = str(cache_mib)
-        sampling_defaults = sampling_defaults_from_config(cfg)
+        sampling_defaults = sampling_defaults_from_config(cfg, env)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
             sampling_defaults = {"temperature": 1.0, "top_p": 1.0, **sampling_defaults}
         if sampling_defaults:

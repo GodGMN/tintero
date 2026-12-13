@@ -25,6 +25,7 @@ services:
       - TINTERO_MODEL
       - TINTERO_API_KEY
       - IK2_ABLATE_MODE
+      - QWEN4_ABLATE_VEC
 
   hip:
     <<: *tintero
@@ -40,6 +41,7 @@ services:
       - TINTERO_MODEL
       - TINTERO_API_KEY
       - IK2_ABLATE_MODE
+      - QWEN4_ABLATE_VEC
 
 volumes:
   tokenizer-cache:

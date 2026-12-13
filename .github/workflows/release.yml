@@ -114,6 +114,10 @@ jobs:
         run: |
           docker buildx build -f "docker/Dockerfile.$BACKEND" --target bundle \
             --output "type=local,dest=$RUNNER_TEMP/bundle" .
+          test -f "$RUNNER_TEMP/bundle/tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.f32"
+          test -f "$RUNNER_TEMP/bundle/tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.json"
+          test -f "$RUNNER_TEMP/bundle/tools/ik2_ablate/directions/v21-pc4.f32"
+          test -f "$RUNNER_TEMP/bundle/tools/ik2_ablate/directions/v21-pc4.json"
           mkdir dist
           tar -C "$RUNNER_TEMP/bundle" -czf "dist/$STEM.tar.gz" .
       - name: Build runtime image
