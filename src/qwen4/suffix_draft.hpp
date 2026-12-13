@@ -26,13 +26,36 @@ class SuffixDraft {
     Edit edits_[4]{};
     int count_ = 0;
     int resume_ = -1, pending_ = 0;
+    int mismatch_ = -1, origin_ = -1;
 
-    // Learn replacements only from committed tokens, anchored by seven
-    // unchanged tokens on the left and three on the right.
+    bool try_edit(int from, int change, int added, int i) {
+        for (int removed = 1; removed <= 4 && from + removed + 3 <= source_end_; ++removed) {
+            if (tokens_[from + removed - 1] == tokens_[i - 3]) continue;
+            if (!std::equal(tokens_.begin() + i - 2, tokens_.begin() + i + 1,
+                            tokens_.begin() + from + removed)) continue;
+            int slot = 0;
+            while (slot < count_ && (edits_[slot].removed != removed ||
+                   !std::equal(tokens_.begin() + from, tokens_.begin() + from + removed,
+                               tokens_.begin() + edits_[slot].from))) ++slot;
+            if (slot == count_ && count_ < 4) ++count_;
+            for (int k = std::min(slot, count_ - 1); k > 0; --k) edits_[k] = edits_[k - 1];
+            edits_[0] = {from, change, removed, added};
+            resume_ = from + removed + 3;
+            pending_ = 0;
+            mismatch_ = -1;
+            return true;
+        }
+        return false;
+    }
+
+    // A verified copy already identifies the source position. Nearby changes
+    // need only the three matching tokens on the right to resume that copy.
     void learn_edit(int i) {
         for (int added = 1; added <= 4; ++added) {
             const int change = i - 2 - added;
             if (change < source_end_ || change < 7) break;
+            if (change == mismatch_ && tokens_[origin_] != tokens_[change] &&
+                try_edit(origin_, change, added, i)) return;
             auto it = head_.find(key4(tokens_[change - 4], tokens_[change - 3], tokens_[change - 2], tokens_[change - 1]));
             if (it == head_.end()) continue;
             int probes = 0;
@@ -40,21 +63,7 @@ class SuffixDraft {
                 if (j + 4 >= source_end_) continue;
                 if (!std::equal(tokens_.begin() + change - 7, tokens_.begin() + change, tokens_.begin() + j - 6)) continue;
                 if (tokens_[j + 1] == tokens_[change]) return;
-                for (int removed = 1; removed <= 4 && j + removed + 3 < source_end_; ++removed) {
-                    if (tokens_[j + removed] == tokens_[i - 3]) continue;
-                    if (!std::equal(tokens_.begin() + i - 2, tokens_.begin() + i + 1,
-                                    tokens_.begin() + j + removed + 1)) continue;
-                    int slot = 0;
-                    while (slot < count_ && (edits_[slot].removed != removed ||
-                           !std::equal(tokens_.begin() + j + 1, tokens_.begin() + j + 1 + removed,
-                                       tokens_.begin() + edits_[slot].from))) ++slot;
-                    if (slot == count_ && count_ < 4) ++count_;
-                    for (int k = std::min(slot, count_ - 1); k > 0; --k) edits_[k] = edits_[k - 1];
-                    edits_[0] = {j + 1, change, removed, added};
-                    resume_ = j + removed + 4;
-                    pending_ = 0;
-                    return;
-                }
+                if (try_edit(j + 1, change, added, i)) return;
             }
         }
     }
@@ -77,6 +86,10 @@ class SuffixDraft {
         if (resume_ < 0 || resume_ >= source_end_) return;
         const Edit* edit = replacement(resume_);
         if (token != tokens_[edit ? edit->to + pending_ : resume_]) {
+            if (!pending_) {
+                mismatch_ = static_cast<int>(tokens_.size()) - 1;
+                origin_ = resume_;
+            }
             resume_ = -1;
             pending_ = 0;
         } else if (edit && pending_ + 1 < edit->added) {
@@ -120,7 +133,7 @@ class SuffixDraft {
         if (i < 3) return;
         if (source_end_) {
             advance(token);
-            learn_edit(i);
+            if (resume_ < 0 || resume_ >= source_end_) learn_edit(i);
         }
         auto [it, inserted] = head_.try_emplace(key4(tokens_[i - 3], tokens_[i - 2], tokens_[i - 1], token), i);
         if (!inserted) {

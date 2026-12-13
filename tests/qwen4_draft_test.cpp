@@ -83,6 +83,44 @@ static void check_split_edit(bool mismatch) {
         throw std::runtime_error("failed to resume after replacement");
 }
 
+static void check_nearby_edits() {
+    qwen4::SuffixDraft draft;
+    for (int id : {1, 2, 3, 4, 5, 6, 7, 20, 8, 9, 10, 30, 31, 11, 12, 13, 30, 31, 20, 14, 15, 16, 17, 18})
+        draft.append(id);
+    draft.enable_edit_tracking();
+    for (int id : {1, 2, 3, 4, 5, 6, 7, 50, 51, 8, 9, 10, 60, 11, 12}) draft.append(id);
+    int ids[7] = {};
+    if (draft.propose_direct(ids, 7, 7))
+        throw std::runtime_error("resumed before confirming the right context");
+    draft.append(13);
+    const int expected[] = {60, 50, 51, 14, 15, 16, 17};
+    if (draft.propose_direct(ids, 7, 7) != 7 || !std::equal(ids, ids + 7, expected))
+        throw std::runtime_error("lost nearby edits during a verified copy");
+}
+
+static void check_repeated_signature() {
+    qwen4::SuffixDraft draft;
+    auto signature = [&] {
+        for (int id = 100; id < 107; ++id) draft.append(id);
+    };
+    auto start = [&](int name) {
+        for (int id = 1; id <= 7; ++id) draft.append(id);
+        draft.append(name);
+        for (int id : {8, 9, 10}) draft.append(id);
+        signature();
+    };
+    start(20);
+    for (int id : {30, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21}) draft.append(id);
+    signature();
+    for (int id : {40, 11, 12, 13, 50, 51, 52, 53, 54, 55, 56}) draft.append(id);
+    draft.enable_edit_tracking();
+    start(60);
+    for (int id : {30, 11, 12, 13}) draft.append(id);
+    int ids[7] = {};
+    if (draft.propose_direct(ids, 7, 7) != 7 || ids[0] != 14 || ids[6] != 21)
+        throw std::runtime_error("repeated signature displaced an active copy");
+}
+
 static void check_prompt_end() {
     qwen4::SuffixDraft draft;
     for (int id : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 8, 9, 10, 11}) draft.append(id);
@@ -100,6 +138,8 @@ int main() {
                 check_edit(removed, added, room, true);
     check_edit(1, 3, 7, false);
     check_prompt_end();
+    check_repeated_signature();
+    check_nearby_edits();
     check_recent_edits();
     check_split_edit(false);
     check_split_edit(true);
