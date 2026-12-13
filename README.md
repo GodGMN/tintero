@@ -55,6 +55,10 @@ Cybersecurity fine-tunes ready for Tintero, llama.cpp, LM Studio or Ollama:
 
 ## Quick start
 
+### Guided native installer for Linux and Windows
+
+Clone this repository and run `./install.sh` on Linux or double-click `INSTALL-TINTERO.bat` on Windows. You need Python 3.10+ with venv and a working GPU driver. Use `--check` for a read-only compatibility report. The [installer guide](docs/INSTALLER.md) covers runtime libraries, source builds, model sizes and unattended installation.
+
 ### Qwen4-35B-A3B (CUDA)
 
 Put a Qwen4 GGUF (from [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) or [Qwen4-35B-A3B-Cyber-GGUF](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF)) in `models/` and start the `v0.4.0` CUDA image (tokenizer and chat template are loaded from the GGUF):

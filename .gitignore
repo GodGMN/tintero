@@ -81,3 +81,6 @@ build-vision.bat
 /tools/ik2_ablate/refm.py
 /tools/ik2_ablate/sweep.sh
 /tools/ik2_sparse_trial.sh
+
+# Local automatic installer environment and generated profile
+/.tintero/

@@ -9,6 +9,26 @@ permissions:
   contents: read
 
 jobs:
+  installer-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Offline installer tests
+        run: python -m unittest serve.test_installer
+      - name: Check Windows launcher without a GPU
+        shell: pwsh
+        run: |
+          $report = .\INSTALL-TINTERO.bat --check --json
+          if ($LASTEXITCODE -notin @(0, 2)) { throw "Installer failed" }
+          $info = ($report -join "`n") | ConvertFrom-Json
+          if ($info.hardware.system -ne "Windows") { throw "Invalid inventory" }
+          if (Test-Path .tintero) { throw "Diagnostic created an installation" }
+          exit 0
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 20
