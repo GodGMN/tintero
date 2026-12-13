@@ -34,6 +34,7 @@ struct Routes {
     std::array<int, 8> ids{};
     size_t count = 1;
     bool separate_inputs = false;
+    bool subgroup32 = false;
 };
 
 // One row-major matrix per expert. The default selects a single dense matrix.

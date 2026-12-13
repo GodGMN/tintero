@@ -125,34 +125,47 @@ Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentSta
     }
 
     const size_t state_size = product(value_width, dim);
-    if (state.memory.empty()) {
-        state.memory.resize(state_size);
-    }
-    check_size(state.memory, state_size, "delta state");
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(dim));
-    Vec output(value_width);
+    Vec output(value_width), decays(value_heads), updates(value_heads);
     for (size_t head = 0; head < value_heads; ++head) {
-        const float* q = qkv.data() + (head % key_heads) * dim;
-        const float* k = q + key_width;
+        decays[head] = std::exp(a[head] * softplus(alpha[head] + dt[head]));
+        updates[head] = sigmoid(beta[head]);
+    }
+#ifdef TINTERO_SYCL
+    if (dim != 128 || !weights.delta_step(state.device_memory, qkv, key_heads, decays, updates, output))
+#endif
+    {
+        if (state.memory.empty()) state.memory.resize(state_size);
+        check_size(state.memory, state_size, "delta state");
+        for (size_t head = 0; head < value_heads; ++head) {
+            const float* q = qkv.data() + (head % key_heads) * dim;
+            const float* k = q + key_width;
+            const size_t offset = head * dim;
+            const float* v = qkv.data() + 2 * key_width + offset;
+            const float decay = decays[head];
+            const float update = updates[head];
+            for (size_t j = 0; j < dim; ++j) {
+                float* row = state.memory.data() + (offset + j) * dim;
+                float predicted = 0.0f;
+                for (size_t i = 0; i < dim; ++i) {
+                    row[i] *= decay;
+                    predicted += row[i] * k[i];
+                }
+                const float delta = (v[j] - predicted) * update;
+                float value = 0.0f;
+                for (size_t i = 0; i < dim; ++i) {
+                    row[i] += delta * k[i];
+                    value += row[i] * q[i];
+                }
+                output[offset + j] = value;
+            }
+        }
+    }
+    for (size_t head = 0; head < value_heads; ++head) {
         const size_t offset = head * dim;
-        const float* v = qkv.data() + 2 * key_width + offset;
-        const float decay = std::exp(a[head] * softplus(alpha[head] + dt[head]));
-        const float update = sigmoid(beta[head]);
         float squares = 0.0f;
         for (size_t j = 0; j < dim; ++j) {
-            float* row = state.memory.data() + (offset + j) * dim;
-            float predicted = 0.0f;
-            for (size_t i = 0; i < dim; ++i) {
-                row[i] *= decay;
-                predicted += row[i] * k[i];
-            }
-            const float delta = (v[j] - predicted) * update;
-            float value = 0.0f;
-            for (size_t i = 0; i < dim; ++i) {
-                row[i] += delta * k[i];
-                value += row[i] * q[i];
-            }
-            value *= q_scale;
+            const float value = output[offset + j] * q_scale;
             output[offset + j] = value;
             squares += value * value;
         }

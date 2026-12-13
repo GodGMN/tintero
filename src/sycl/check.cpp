@@ -56,7 +56,8 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
     DeviceBuffer<float> input(queue, width), result(queue, rows);
     queue.memcpy(weights.data(), data, rows * stride).wait_and_throw();
     queue.memcpy(input.data(), x.data(), width * sizeof(float)).wait_and_throw();
-    tintero::intel::project(queue, type, width, {weights.data(), weights.size()}, input, result, rows).wait_and_throw();
+    tintero::intel::project(queue, type, width, {weights.data(), weights.size()}, input, result, rows,
+                            {.subgroup32 = tintero::intel::supports_subgroup32(queue.get_device())}).wait_and_throw();
     std::vector<float> actual(rows);
     queue.memcpy(actual.data(), result.data(), rows * sizeof(float)).wait_and_throw();
     double max_error = 0;
@@ -82,6 +83,10 @@ void fixture(sycl::queue& queue, uint32_t type) {
         auto* p = data.data() + b * bytes;
         p[0] = 17;
         p[1] = b % 3 == 0 ? 0x00 : (b % 3 == 1 ? 0x9c : 0x1b);
+        if (type == qwen4::QUANT_Q6_K) {
+            p[208] = p[0];
+            p[209] = p[1];
+        }
         if (type == qwen4::QUANT_Q4_K) {
             p[2] = 51;
             p[3] = 0x24;
@@ -100,6 +105,7 @@ void check_routes(sycl::queue& queue) {
     queue.memcpy(weights.data(), matrices, sizeof(matrices)).wait_and_throw();
     queue.memcpy(input.data(), x, sizeof(x)).wait_and_throw();
     Routes routes{{2, 0}, 2};
+    routes.subgroup32 = supports_subgroup32(queue.get_device());
     auto run = [&] {
         project(queue, qwen4::QUANT_F32, 1, {weights.data(), weights.size()},
                 input, output, 2, routes).wait_and_throw();
@@ -152,6 +158,7 @@ int main(int argc, char** argv) try {
         check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);
         fixture(queue, qwen4::QUANT_Q4_K);
+        fixture(queue, qwen4::QUANT_Q6_K);
     } else {
         check_file(queue, argv[first], argv[first+1]);
     }

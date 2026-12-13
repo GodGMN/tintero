@@ -16,6 +16,7 @@ struct Weights::Impl {
     std::vector<std::unique_ptr<strata::GgufFile>> files;
     std::unordered_map<std::string, Tensor> tensors;
     std::optional<sycl::queue> queue;
+    bool subgroup32 = false;
 
     // Cache one matrix per entry, including only the selected slices of routed experts.
     // Copy directly from the file mapping. Keeping host mirrors would exhaust small systems.
@@ -69,6 +70,7 @@ struct Weights::Impl {
         if (options.scalar_reference) return;
         queue.emplace(tintero::intel::make_queue(options.cpu));
         const auto device = queue->get_device();
+        subgroup32 = tintero::intel::supports_subgroup32(device);
         const size_t memory = device.get_info<sycl::info::device::global_mem_size>();
         const size_t max_alloc = device.get_info<sycl::info::device::max_mem_alloc_size>();
         constexpr size_t mib = 1u << 20;
@@ -174,10 +176,83 @@ Weights::~Weights() = default;
 
 #include "qwen4/weight_accessors.inc"
 
+// Allocate per sequence so Model::reset also discards the device state.
+struct SyclDeltaState {
+    DeviceBuffer<float> memory;
+    SyclDeltaState(sycl::queue& queue, size_t count) : memory(queue, count) {
+        queue.fill(memory.data(), 0.0f, count).wait_and_throw();
+    }
+};
+
+bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
+                         size_t key_heads, const Vec& decay, const Vec& update,
+                         Vec& output) {
+    if (!impl_->queue) return false;
+    constexpr size_t dim = 128, lanes = 32;
+    const size_t heads = decay.size();
+    if (!heads || !key_heads || update.size() != heads || heads % key_heads ||
+        output.size() != product(heads, dim, "delta output") ||
+        qkv.size() != 2 * key_heads * dim + output.size())
+        throw std::runtime_error("Invalid SYCL delta dimensions");
+    auto& q = *impl_->queue;
+    const size_t cells = product(output.size(), dim, "delta state");
+    if (!state) state = std::make_shared<SyclDeltaState>(q, cells);
+    if (state->memory.size() != cells) throw std::runtime_error("Invalid SYCL delta state");
+    auto& input = impl_->input;
+    auto& result = impl_->output;
+    const size_t n = qkv.size() + 2 * heads;
+    if (!input || input->size() < n) input.emplace(q, n);
+    if (!result || result->size() < output.size()) result.emplace(q, output.size());
+    auto* memory = state->memory.data();
+    auto* x = input->data();
+    auto* y = result->data();
+    auto* d = x + qkv.size();
+    auto* u = d + heads;
+    try {
+        q.memcpy(x, qkv.data(), qkv.size() * sizeof(float));
+        q.memcpy(d, decay.data(), heads * sizeof(float));
+        q.memcpy(u, update.data(), heads * sizeof(float));
+        // A group owns a full state row and retains the decayed values across
+        // both reductions. Each lane loads four entries and writes them once.
+        q.parallel_for(sycl::nd_range<1>(output.size() * lanes, lanes), [=](sycl::nd_item<1> item) {
+            const size_t row = item.get_group(0);
+            const size_t lane = item.get_local_id(0);
+            const size_t h = row / dim;
+            const auto* query = x + (h % key_heads) * dim;
+            const auto* key = query + key_heads * dim;
+            auto* values = memory + row * dim;
+            float local[dim / lanes];
+            float prediction = 0;
+            for (size_t j = 0; j < dim / lanes; ++j) {
+                const size_t i = lane + j * lanes;
+                local[j] = values[i] * d[h];
+                prediction += local[j] * key[i];
+            }
+            prediction = sycl::reduce_over_group(item.get_group(), prediction, sycl::plus<float>());
+            const float delta = (x[2 * key_heads * dim + row] - prediction) * u[h];
+            float sum = 0;
+            for (size_t j = 0; j < dim / lanes; ++j) {
+                const size_t i = lane + j * lanes;
+                const float value = local[j] + delta * key[i];
+                values[i] = value;
+                sum += value * query[i];
+            }
+            sum = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>());
+            if (lane == 0) y[row] = sum;
+        });
+        q.memcpy(output.data(), y, output.size() * sizeof(float)).wait_and_throw();
+    } catch (...) {
+        q.wait();
+        throw;
+    }
+    return true;
+}
+
 bool Weights::routed_experts(const std::string& prefix, const Vec& x,
                              const std::vector<int>& ids, Vec& outputs) {
     tintero::intel::Routes routes;
     if (impl_->resident.empty() || ids.size() > routes.ids.size()) return false;
+    routes.subgroup32 = impl_->subgroup32;
     routes.count = ids.size();
     std::copy(ids.begin(), ids.end(), routes.ids.begin());
     const bool fused = has(prefix + "gate_up_exps.weight");
@@ -278,7 +353,8 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
             const auto* device = fixed == impl_->resident.end()
                 ? impl_->matrix(src, bytes).data()
                 : fixed->second.data() + (src - t.data);
-            tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input, *output, n);
+            tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input, *output, n,
+                                     {.subgroup32 = impl_->subgroup32});
             queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
         }
     } catch (...) {

@@ -16,6 +16,55 @@ float scale(const uint8_t* p) {
     return bits & 0x8000 ? -value : value;
 }
 
+// Each lane consumes eight values per Q6_K block in column order. Reuse
+// the half scale and packed low/high bits across groups of 32 columns.
+float q6_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
+    float sum = 0;
+    for (size_t b = 0; b < width / 256; ++b) {
+        const auto* p = data + b * 210;
+        const float d = scale(p + 208);
+        for (int half = 0; half < 2; ++half) {
+            const int lo0 = p[half * 64 + lane];
+            const int lo1 = p[half * 64 + 32 + lane];
+            const int hi = p[128 + half * 32 + lane];
+            for (int g = 0; g < 4; ++g) {
+                const int group = half * 4 + g;
+                const int low = ((g % 2 ? lo1 : lo0) >> (4 * (g / 2))) & 15;
+                const int high = (hi >> (2 * g)) & 3;
+                const int s = static_cast<int8_t>(p[192 + 2 * group + lane / 16]);
+                sum += d * s * ((low | (high << 4)) - 32) * x[b * 256 + group * 32 + lane];
+            }
+        }
+    }
+    return sum;
+}
+
+// Four immediate words avoid a divergent table load for every IQ4 nibble.
+constexpr uint32_t pack4(int a, int b, int c, int d) {
+    return uint32_t(uint8_t(a)) | (uint32_t(uint8_t(b)) << 8) |
+           (uint32_t(uint8_t(c)) << 16) | (uint32_t(uint8_t(d)) << 24);
+}
+
+float iq4_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
+    float sum = 0;
+    for (size_t base = 0; base < width; base += 256) {
+        const auto* blk = data + (base / 256) * 136;
+        const float d = scale(blk);
+        const int high = blk[2] | (blk[3] << 8);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int s = ((blk[4 + g / 2] >> (4 * (g % 2))) & 15) | (((high >> (2 * g)) & 3) << 4);
+            const int idx = (blk[8 + 16 * g + lane % 16] >> (4 * (lane / 16))) & 15;
+            const uint32_t word = idx < 8
+                ? (idx < 4 ? pack4(-127, -104, -83, -65) : pack4(-49, -35, -22, -10))
+                : (idx < 12 ? pack4(1, 13, 25, 38) : pack4(53, 69, 89, 113));
+            const int v = static_cast<int8_t>(word >> (8 * (idx % 4)));
+            sum += d * (s - 32) * v * x[base + g * 32 + lane];
+        }
+    }
+    return sum;
+}
+
 template<bool q4>
 float block_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
     constexpr size_t block = q4 ? 256 : 32;
@@ -67,8 +116,8 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
     qwen4::dispatch(type, [&](auto format) {
         constexpr auto quant = decltype(format)::value;
         constexpr size_t lanes = 32;
-        done = queue.parallel_for(sycl::nd_range<2>({rows * lanes, routes.count}, {lanes, 1}),
-                                  [=](sycl::nd_item<2> item) {
+        const sycl::nd_range<2> range({rows * lanes, routes.count}, {lanes, 1});
+        auto project_row = [=](sycl::nd_item<2> item, auto group) {
             const size_t row = item.get_group(0);
             const size_t lane = item.get_local_id(0);
             const size_t slot = item.get_group(1);
@@ -77,12 +126,37 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             float sum = 0;
             if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q8_0) {
                 sum = block_dot<quant == qwen4::QUANT_Q4_K>(p, x, width, lane);
+            } else if constexpr (quant == qwen4::QUANT_Q6_K) {
+                sum = q6_dot(p, x, width, lane);
+            } else if constexpr (quant == qwen4::QUANT_IQ4_XS) {
+                sum = iq4_dot(p, x, width, lane);
+            } else if constexpr (quant == qwen4::QUANT_IQ3_XXS || quant == qwen4::QUANT_Q5_K ||
+                                 qwen4::iq_lowbit::is_type(quant)) {
+                for (size_t base = 0; base < width; base += 256) {
+#pragma unroll
+                    for (int g = 0; g < 8; ++g) {
+                        const size_t i = base + g * lanes + lane;
+                        sum += qwen4::unpack<quant>(p, int(i)) * x[i];
+                    }
+                }
             } else {
                 for (size_t i = lane; i < width; i += lanes)
                     sum += qwen4::unpack<quant>(p, int(i)) * x[i];
             }
-            const float dot = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>());
+            const float dot = sycl::reduce_over_group(group, sum, sycl::plus<float>());
             if (lane == 0) y[slot * rows + row] = dot;
+        };
+        // One subgroup per row avoids a work-group barrier on Battlemage.
+        if constexpr (quant != qwen4::QUANT_Q8_0) {
+            if (routes.subgroup32) {
+                done = queue.parallel_for(range, [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(32)]] {
+                    project_row(item, item.get_sub_group());
+                });
+                return;
+            }
+        }
+        done = queue.parallel_for(range, [=](sycl::nd_item<2> item) {
+            project_row(item, item.get_group());
         });
     });
     return done;

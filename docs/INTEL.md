@@ -3,8 +3,16 @@
 The initial target is the Intel Arc Pro B50. The hybrid Qwen4 engine uses SYCL
 for dense, shared-expert and routed-expert matrix-vector products. The existing
 Qwen4 reference model runs the remaining work on the host, including attention,
-KV state, recurrence, routing, normalization and sampling. Dense projections
-synchronize with the host after copying back each output chunk.
+KV state, routing, normalization and sampling. Dense projections synchronize
+with the host after copying back each output chunk.
+
+For recurrent layers with 128 channels per head, the SYCL engine keeps the
+delta state on the device. Each group updates one row and computes its
+query dot product before returning the result to the host. Convolution,
+normalization and decay computation stay on the host. The state belongs
+to the sequence and is released on reset. It needs an additional 60 MiB
+outside the weight cache for the 30 recurrent layers of the 35B test model.
+Other head sizes and scalar reference mode use the host recurrence.
 
 The engine supports serial text generation. Image inputs, LoRA, speculative
 decoding, concurrent slots, Intel GPU telemetry and Inkling inference are outside
@@ -98,10 +106,12 @@ build-intel/tintero-sycl-check models/model.gguf output.weight
 
 It checks up to 64 rows against a scalar reference with a deterministic input.
 The width limit is 1,048,576 elements. Non-finite results and absolute errors
-above `1e-4 * (1 + abs(reference))` fail. Q8_0 and Q4_K have specialized kernels.
+above `1e-4 * (1 + abs(reference))` fail. Q8_0, Q4_K, Q6_K and IQ4_XS have specialized kernels.
 The general kernel shares the Qwen4 scalar decoders for F32, F16, BF16, Q5_0,
-Q2_K, Q3_K, Q5_K, Q6_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
-IQ4_NL and IQ4_XS.
+Q2_K, Q3_K, Q5_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_NL.
+On GPUs advertising 32-wide subgroups, each row uses a single subgroup
+for reduction except Q8_0, which measured faster with the default work-group
+reduction. Devices without this capability use work-group reductions throughout.
 
 ## Development without an Intel GPU
 
@@ -199,3 +209,22 @@ first token. All twelve runs emitted the same token IDs.
 The final version improved median decode throughput by 42% on this prompt.
 These measurements include CPU work and transfers. They do not predict
 performance at other PCIe link widths or with a different CPU.
+
+### Recurrent state and quantized projections
+
+After enabling the integrated Vega as the primary display, we repeated the
+same resident benchmark with GitLab stopped. The B50 still negotiated PCIe
+3.0 ×1. We reran the previous executable as a control with the same BIOS
+settings. The three builds produced identical token IDs across 12 runs.
+
+| Implementation | Median warm prompt | Median warm decode |
+| --- | ---: | ---: |
+| Previous binary (f16e1af2) | 5.07 s | 6.88 tok/s |
+| Device delta state and Q6_K block decoding | 4.81 s | 7.32 tok/s |
+| Also use packed IQ4_XS lookups, unrolled blocks and 32-wide subgroups | 3.96 s | 8.99 tok/s |
+
+The final build improved median warm decode by 31% and reduced prompt time
+by 22% versus the control. Its three warm runs ranged from 8.988 to 9.002
+tok/s. The first request after loading took 22.87 s for the prompt and
+decoded at 7.74 tok/s. Greedy token agreement on this prompt does not
+guarantee bit-identical logits when parallel reductions change summation order.

@@ -1,5 +1,6 @@
 #pragma once
 #include <sycl/sycl.hpp>
+#include <algorithm>
 #include <stdexcept>
 
 namespace tintero::intel {
@@ -10,6 +11,12 @@ inline sycl::device select_device(bool cpu) {
         if (d.get_info<sycl::info::device::vendor_id>() == 0x8086) return d;
     }
     throw std::runtime_error("No Intel GPU visible to SYCL. Check sycl-ls or use --cpu for validation.");
+}
+
+inline bool supports_subgroup32(const sycl::device& device) {
+    if (!device.is_gpu()) return false;
+    const auto sizes = device.get_info<sycl::info::device::sub_group_sizes>();
+    return std::find(sizes.begin(), sizes.end(), 32) != sizes.end();
 }
 
 inline sycl::queue make_queue(bool cpu) {

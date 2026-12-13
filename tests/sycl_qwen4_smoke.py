@@ -106,10 +106,11 @@ def main():
                 check_server(split, expected)
                 # Cross the 16-token sparse attention budget and compare the next five steps.
                 prompt = list(range(1, 25))
-                ids, actual = run(split, *DEVICE, prompt=prompt, count=5)
                 reference, logits = run(oracle, "--scalar-reference", prompt=prompt, count=5)
-                if ids != reference or np.max(np.abs(actual - logits)) > 0.01:
-                    raise AssertionError("Sparse attention mismatch")
+                for flags in ([], ["--preload-experts"]):
+                    ids, actual = run(split, *DEVICE, *flags, prompt=prompt, count=5)
+                    if ids != reference or np.max(np.abs(actual - logits)) > 0.01:
+                        raise AssertionError(f"Long recurrent and sparse attention mismatch {flags}")
             with model.open("r+b") as f:
                 f.truncate(model.stat().st_size // 2)
             result = subprocess.run([ENGINE, "--model", str(model), "--tokens", "1", *DEVICE],

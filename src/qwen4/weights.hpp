@@ -11,6 +11,7 @@ namespace qwen4 {
 
 using Vec = std::vector<float>;
 struct LoraPair;
+struct SyclDeltaState;
 
 // GGUF quant type IDs used by the Qwen4 weight decoders.
 enum Quant : uint32_t {
@@ -61,6 +62,8 @@ public:
         size_t cache_mib = 512;
     };
     Weights(const std::string& path, SyclOptions options);
+    bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
+                    size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
     bool routed_experts(const std::string& prefix, const Vec& x,
                         const std::vector<int>& ids, Vec& outputs);
 #else
