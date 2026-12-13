@@ -28,6 +28,8 @@ struct Weights::Impl {
         DeviceBuffer<uint8_t> buffer;
     };
     std::optional<DeviceBuffer<float>> input, output, gate, up, activated;
+    struct Candidate { float score; int id; };
+    std::optional<DeviceBuffer<Candidate>> maxima;
     std::optional<DeviceBuffer<uint8_t>> transient;
     std::unordered_map<const uint8_t*, DeviceBuffer<uint8_t>> resident;
     std::list<Entry> cache;
@@ -521,6 +523,79 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
         throw;
     }
     return shared ? ExpertBatch::complete : ExpertBatch::routed;
+}
+
+// A cached vocabulary projection can reduce each tile on the GPU and
+// return all partial maxima in one copy. Cold and streaming projections
+// retain the regular chunked path so no in-flight weights can be evicted.
+int Weights::greedy(const std::string& name, const Vec& x) {
+    const auto& t = impl_->get(name);
+    if (t.info->shape.size() != 2 || x.size() != size_t(t.width) || t.rows > INT32_MAX)
+        throw std::runtime_error("Invalid vocabulary projection: " + name);
+    const size_t batch = impl_->chunk / t.row_bytes;
+    const auto cached = [&] {
+        if (!impl_->queue || !batch) return false;
+        for (size_t r = 0; r < t.rows; r += batch)
+            if (!impl_->index.contains(t.data + r * t.row_bytes)) return false;
+        return true;
+    };
+    if (!cached()) {
+        const auto logits = mul(name, x);
+        if (logits.empty() || !std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }))
+            throw std::runtime_error("Invalid Qwen4 logits");
+        return int(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+
+    constexpr size_t lanes = 128, tile = lanes * 8;
+    auto& q = *impl_->queue;
+    impl_->reserve(impl_->input, x.size());
+    impl_->reserve(impl_->output, std::min(batch, t.rows));
+    const size_t capacity = t.rows / tile + t.rows / batch + 1;
+    if (!impl_->maxima || impl_->maxima->size() < capacity) impl_->maxima.emplace(q, capacity);
+    auto* partial = impl_->maxima->data();
+    const auto* logits = impl_->output->data();
+    std::vector<Impl::Candidate> best(capacity);
+    size_t offset = 0;
+    try {
+        q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        for (size_t start = 0; start < t.rows; start += batch) {
+            const size_t n = std::min(batch, t.rows - start);
+            const auto& w = impl_->matrix(t.data + start * t.row_bytes, n * t.row_bytes);
+            tintero::intel::project(q, t.info->type, x.size(), {w.data(), w.size()}, *impl_->input,
+                                    *impl_->output, n, {.subgroup32 = impl_->subgroup32});
+            const size_t groups = (n + tile - 1) / tile;
+            q.parallel_for(sycl::nd_range<1>(groups * lanes, lanes), [=](sycl::nd_item<1> it) {
+                const size_t group = it.get_group(0), lane = it.get_local_id(0);
+                const float inf = std::numeric_limits<float>::infinity();
+                float score = -inf;
+                int id = INT32_MAX;
+                for (size_t j = group * tile + lane; j < n && j < (group + 1) * tile; j += lanes) {
+                    // Propagate any non-finite value to the host, even a losing logit.
+                    const float value = sycl::isfinite(logits[j]) ? logits[j] : inf;
+                    if (value > score) {
+                        score = value;
+                        id = int(start + j);
+                    }
+                }
+                const float peak = sycl::reduce_over_group(it.get_group(), score, sycl::maximum<float>());
+                const int winner = sycl::reduce_over_group(it.get_group(), score == peak ? id : INT32_MAX,
+                                                           sycl::minimum<int>());
+                if (!lane) partial[offset + group] = {peak, winner};
+            });
+            offset += groups;
+        }
+        q.memcpy(best.data(), partial, offset * sizeof(Impl::Candidate)).wait_and_throw();
+    } catch (...) {
+        q.wait();
+        throw;
+    }
+    // Tiles are ordered by token ID. Keep the first maximum across ties.
+    auto winner = best.front();
+    for (size_t i = 0; i < offset; ++i) {
+        if (!std::isfinite(best[i].score)) throw std::runtime_error("Invalid Qwen4 logits");
+        if (best[i].score > winner.score) winner = best[i];
+    }
+    return winner.id;
 }
 
 Vec Weights::mul(const std::string& name, const Vec& x, int expert) {

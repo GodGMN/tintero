@@ -63,6 +63,7 @@ public:
         size_t cache_mib = 512;
     };
     Weights(const std::string& path, SyclOptions options);
+    int greedy(const std::string& name, const Vec& x);
     bool attention_block(const std::string& prefix, const Vec& x,
                          const std::vector<int>& selected, AttentionState& state, Vec& output);
     bool recurrent_block(const std::string& prefix, const Vec& x,

@@ -16,6 +16,9 @@ public:
 
     // Prompt tokens before the last one need only update the sequence state.
     Vec step(int token, bool logits = true);
+#ifdef TINTERO_SYCL
+    int greedy_step(int token);
+#endif
     void reset();
 
 private:

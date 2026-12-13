@@ -217,7 +217,7 @@ struct Model::Impl {
         }
     }
 
-    Vec step(int token, bool logits) {
+    Vec advance(int token, bool read_head) {
         if (token < 0 || token >= vocab) {
             throw std::runtime_error("Qwen4 token ID outside vocabulary");
         }
@@ -245,7 +245,7 @@ struct Model::Impl {
             combine(residual, moe(weights, i, ffn.hidden), ffn);
         }
         ++position;
-        return logits ? weights.mul(output, head.read(weights, residual).hidden) : Vec{};
+        return read_head ? head.read(weights, residual).hidden : Vec{};
     }
 };
 
@@ -259,6 +259,14 @@ void Model::reset() {
         layer.ple_state = {};
     }
 }
-Vec Model::step(int token, bool logits) { return impl_->step(token, logits); }
+Vec Model::step(int token, bool logits) {
+    auto hidden = impl_->advance(token, logits);
+    return logits ? impl_->weights.mul(impl_->output, hidden) : Vec{};
+}
+#ifdef TINTERO_SYCL
+int Model::greedy_step(int token) {
+    return impl_->weights.greedy(impl_->output, impl_->advance(token, true));
+}
+#endif
 
 } // namespace qwen4

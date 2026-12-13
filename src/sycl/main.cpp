@@ -64,9 +64,16 @@ struct Session {
         history.reset(req.sampling, req.prompt);
         auto start = Clock::now();
         qwen4::Vec logits;
+        const bool greedy = req.sampling.temp <= 0 && !req.sampling.penalizes() && !dump.is_open();
+        int id = -1;
+        auto predict = [&](int token) {
+            if (greedy) id = model.greedy_step(token);
+            else logits = model.step(token);
+        };
         auto progress = start;
         for (size_t i = 0; i < req.prompt.size() && !stop; ++i) {
-            logits = model.step(req.prompt[i], i + 1 == req.prompt.size());
+            if (i + 1 == req.prompt.size()) predict(req.prompt[i]);
+            else model.step(req.prompt[i], false);
             if (stream && Clock::now() - progress >= std::chrono::seconds(2)) {
                 progress = Clock::now();
                 const double ms = std::chrono::duration<double, std::milli>(progress - start).count();
@@ -78,13 +85,15 @@ struct Session {
         std::vector<int> out;
         const char* reason = "length";
         for (int i = 0; i < req.limit && !stop; ++i) {
-            if (i) logits = model.step(out.back());
+            if (i) predict(out.back());
             if (stop) break;
-            if (logits.empty() || !std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }))
-                throw std::runtime_error("Invalid Qwen4 logits");
-            if (dump.is_open()) dump.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
-            auto candidates = ik2::engine::logit_candidates(logits.data(), int(logits.size()), req.sampling, history);
-            const auto id = ik2::engine::pick_weighted(candidates, req.sampling, req.rng);
+            if (!greedy) {
+                if (logits.empty() || !std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }))
+                    throw std::runtime_error("Invalid Qwen4 logits");
+                if (dump.is_open()) dump.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+                auto candidates = ik2::engine::logit_candidates(logits.data(), int(logits.size()), req.sampling, history);
+                id = ik2::engine::pick_weighted(candidates, req.sampling, req.rng);
+            }
             out.push_back(id);
             if (stream) std::cout << "T " << id << std::endl;
             if (std::find(req.stops.begin(), req.stops.end(), id) != req.stops.end()) {

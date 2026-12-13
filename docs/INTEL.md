@@ -2,9 +2,16 @@
 
 The initial target is the Intel Arc Pro B50. The hybrid Qwen4 engine uses SYCL
 for dense, shared-expert and routed-expert matrix-vector products. The existing
-Qwen4 reference model handles sparse position selection, routing and sampling
-on the host. Standalone dense projections synchronize with the host after
-copying back each output chunk.
+Qwen4 reference model handles sparse position selection, routing and
+stochastic sampling on the host. Standalone dense projections synchronize
+with the host after copying back each output chunk.
+
+For greedy decoding without penalties or logit dumps, the GPU reduces
+cached vocabulary projections to a score and token ID per tile. The host
+resolves the final maximum, preferring the lowest ID on ties and rejecting
+non-finite scores. At 248,320 Q6_K rows of width 2,048 and 64 MiB chunks
+this returns 249 pairs (1,992 bytes) per step in place of 993,280 bytes of
+logits. Cold or uncached output weights use the full projection.
 
 On devices with FP16 and work-groups of at least 256, attention with
 256-channel heads runs on the device when all four projections fit in
@@ -335,3 +342,21 @@ the longer input. The first cold short request took 18.81 s for the
 prompt and decoded at 11.10 tok/s. All seven requests matched the
 corresponding host-attention token IDs. The 129-token miniature test
 on the B50 had maximum absolute logit error 0.000273.
+
+### Cached greedy selection
+
+With the same Q6_K output head and resident preset, the short-input warm
+decode samples were 14.573, 14.555 and 14.916 tok/s. The median was
+14.57 tok/s with 2.45 s for the prompt, up from 14.21 tok/s on 47d78f8e.
+The cold request after model loading took 19.44 s for the prompt and
+decoded at 11.47 tok/s. Temperature, penalties and logit dumps affect
+which path runs. The smoke test checks ties across tiles and verifies
+that a presence penalty still changes the selected IDs.
+
+The three 256-token requests measured 13.523, 14.686 and 14.690 tok/s
+with a median prompt time of 15.04 s. All seven requests matched the
+corresponding 48 token IDs from the device-attention run. Two-second
+samples of the engine's DRM counters reached 13.39 GiB of resident VRAM.
+The upstream port reported 8 GT/s ×1 throughout sampling. A separate
+llama-server process appeared in six of 75 samples, including during
+the benchmark. Treat small throughput differences as indicative.

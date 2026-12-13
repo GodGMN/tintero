@@ -65,7 +65,7 @@ def compare(model, split, oracle):
     return expected
 
 
-def check_server(model, expected):
+def check_server(model, expected, *, tied=False):
     config = json.loads((ROOT / "docs/qwen4/sycl-b50.json").read_text())
     args = engine_args(config)
     args[args.index("--model") + 1] = str(model)
@@ -80,6 +80,10 @@ def check_server(model, expected):
 
         if generate({"temperature": 0}) != expected:
             raise AssertionError("Server and CLI tokens differ")
+        if tied:
+            if generate({"temperature": 0, "presence_penalty": 1.0}) != [0, 2, 4, 5]:
+                raise AssertionError("Greedy decoding bypassed the requested penalty")
+            return
         sampling = {"temperature": 0.8, "top_k": 8, "seed": 123}
         if generate(sampling) != generate(sampling):
             raise AssertionError("Seeded sampling did not repeat")
@@ -103,6 +107,16 @@ def check_attention_growth(directory):
     print("attention growth", ids, "max_abs_error", error, flush=True)
     if ids != expected or error > 0.01:
         raise AssertionError(f"Attention cache mismatch: expected {expected}, got {ids}, error {error}")
+
+
+def check_greedy_ties(directory):
+    # Two reduction tiles, including a partial tile, must agree on the lowest ID.
+    def zero_head(tensors):
+        return [(name, shape, kind, bytes(len(data)) if name == "output.weight" else data)
+                for name, shape, kind, data in tensors]
+
+    model, _, _ = build_mini_qwen4(directory, vocab=1152, transform_tensors=zero_head)
+    check_server(model, [0] * 4, tied=True)
 
 
 def main():
@@ -131,6 +145,7 @@ def main():
             if result.returncode != 1 or "past end of GGUF" not in result.stderr:
                 raise AssertionError(f"Truncated model: {result.stderr}")
         check_attention_growth(directory)
+        check_greedy_ties(directory)
 
 
 if __name__ == "__main__":
