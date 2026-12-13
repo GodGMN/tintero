@@ -150,6 +150,14 @@ def main(engine, mock):
                ready=False, fallback=True, error="mock CUDA cudaMalloc failed during mmap startup",
                cleanup=(unregistered, 1),
                attempts=("cudaHostRegister", 2))
+        launch("pre-check rejects low VRAM before loading",
+               {"IK2_TEST_VRAM_TOTAL_MIB": "12288", "IK2_TEST_VRAM_FREE_MIB": "400"},
+               ready=False, error="insufficient memory for the selected plan before loading weights",
+               attempts=("cudaHostRegister", 0))
+        launch("pre-check rejects insufficient host RAM before loading",
+               {"IK2_RAM_MARGIN_MIB": "1048576"},
+               ready=False, error="Host RAM: need",
+               attempts=("cudaHostRegister", 0))
 
 
 if __name__ == "__main__":

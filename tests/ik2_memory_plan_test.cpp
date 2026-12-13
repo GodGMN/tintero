@@ -1,0 +1,507 @@
+#include "gguf_reader.hpp"
+#include "ik2_memory_plan.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace ik2::memplan;
+
+namespace {
+
+// Realistic Inkling-2-Mini IQ4_NL geometry (24 physical layers, 48 visits with 3x looped core 6..17).
+MemoryPlanInputs make_inkling2_mini_inputs() {
+    MemoryPlanInputs in{};
+    in.n_layer = 24;
+    in.n_visit = 48;
+    in.n_pass = 3;
+    in.core0 = 6;
+    in.core1 = 18;
+    in.rank = 128;
+    in.C = 2304;
+    in.H = 32;
+    in.KV = 8;
+    in.D = 128;
+    in.E = 128;
+    in.K = 8;
+    in.F = 1152;
+    in.window = 1024;
+    in.d_rel = 16;
+    in.extent = 1024;
+    in.extent_swa = 1024;
+    in.block = 6;
+    in.n_vocab = 200058;
+    in.n_rows = 201024;
+
+    // 40 sliding visits + 8 global visits (every 6th layer is global: 5, 11, 17, 23).
+    // IQ4_NL expert: 3 * (2304 * 1152 / 32 * 18) = 4,478,976 bytes (~4.27 MiB);
+    // Inkling-2-Mini total experts across 24 * 128 = 3,072 experts -> ~14.7 GiB (~5.0 MiB/expert).
+    constexpr size_t kExpertBytes = 5120ULL * 1024ULL;  // ~5.0 MiB/expert -> 15.0 GiB total
+    in.layers.resize(in.n_layer);
+    for (int l = 0; l < in.n_layer; ++l) {
+        auto& ly = in.layers[l];
+        ly.dev = 0;
+        ly.sliding = ((l % 6) != 5);
+        ly.is_core = (l >= in.core0 && l < in.core1);
+        ly.visits = ly.is_core ? in.n_pass : 1;
+        ly.raw_slot_bytes = kExpertBytes;
+    }
+
+    in.n_gpu = 1;
+    in.gpu_index = 0;
+    in.dense_vram_bytes = size_t(2250) << 20;  // ~2.20 GiB planar Q8 dense + head + norms + loop gates
+    in.embd_bytes = size_t(470) << 20;
+
+    in.ctx = 32768;
+    in.user_ctx = 32768;
+    in.chunk = 2048;
+    in.batch_width = 1;
+    in.batch_rows = 1;
+    in.cache_slots = 1;
+    in.kv_format = "fp4-global";
+    // Sliding: FP8 (1 byte/elem * 8 * 128 = 1024 B); Global: FP4 (1024/32 * 18 = 576 B)
+    in.kv_row_bytes_sliding = 1024;
+    in.kv_row_bytes_global = 576;
+    in.kv_vmm_enabled = true;
+    in.kv_vmm_floor = 4096;
+    in.byte_cache_global = true;
+
+    in.dense_q8 = true;
+    in.fast_want = true;
+    in.flash_only = true;
+    in.use_relb = true;
+    in.is_windows = true;
+    in.fits_all_experts = false;
+    in.gpu_served = true;
+    in.served_arena = true;
+    in.served_stage = true;
+    in.use_host_store = false;
+    in.host_mmap = false;
+    in.serve_mode = true;
+    in.cand_scratch_ints = 4096;
+    return in;
+}
+
+void append_u32(std::vector<uint8_t>& out, uint32_t v) {
+    const size_t p = out.size();
+    out.resize(p + 4);
+    std::memcpy(out.data() + p, &v, 4);
+}
+
+void append_u64(std::vector<uint8_t>& out, uint64_t v) {
+    const size_t p = out.size();
+    out.resize(p + 8);
+    std::memcpy(out.data() + p, &v, 8);
+}
+
+void append_str(std::vector<uint8_t>& out, const std::string& s) {
+    append_u64(out, s.size());
+    out.insert(out.end(), s.begin(), s.end());
+}
+
+// Build a synthetic GGUF v3 file with `n_layers` F32 tensors of `layer_bytes` each + 1 sentinel tensor.
+bool write_synthetic_gguf(const fs::path& path, int n_layers, size_t layer_bytes) {
+    const uint64_t n_tensors = static_cast<uint64_t>(n_layers) + 1;
+    std::vector<uint8_t> hdr;
+    append_u32(hdr, 0x46554747u);  // "GGUF"
+    append_u32(hdr, 3u);           // version 3
+    append_u64(hdr, n_tensors);
+    append_u64(hdr, 1u);           // 1 KV entry: general.architecture
+    append_str(hdr, "general.architecture");
+    append_u32(hdr, 8u);           // STRING
+    append_str(hdr, "inkling2");
+
+    uint64_t offset = 0;
+    for (int l = 0; l < n_layers; ++l) {
+        append_str(hdr, "blk." + std::to_string(l) + ".attn_q.weight");
+        append_u32(hdr, 1u);                     // ndims
+        append_u64(hdr, layer_bytes / 4);        // F32 elements
+        append_u32(hdr, 0u);                     // F32
+        append_u64(hdr, offset);
+        offset += layer_bytes;
+    }
+    constexpr size_t kSentinelBytes = 4096;
+    append_str(hdr, "token_embd.weight");
+    append_u32(hdr, 1u);
+    append_u64(hdr, kSentinelBytes / 4);
+    append_u32(hdr, 0u);
+    append_u64(hdr, offset);
+
+    const size_t pad = (32 - (hdr.size() % 32)) % 32;
+    hdr.insert(hdr.end(), pad, 0);
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+
+    std::vector<uint8_t> buf(layer_bytes);
+    for (int l = 0; l < n_layers; ++l) {
+        const uint8_t tag = static_cast<uint8_t>(0x31u + l);
+        for (size_t i = 0; i < layer_bytes; ++i) buf[i] = static_cast<uint8_t>(tag ^ (i & 0xFFu));
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+    std::vector<uint8_t> sentinel(kSentinelBytes, 0xA5u);
+    out.write(reinterpret_cast<const char*>(sentinel.data()), static_cast<std::streamsize>(sentinel.size()));
+    out.flush();
+    return static_cast<bool>(out);
+}
+
+int test_memory_plan_scenarios() {
+    // 1a. Healthy RTX 4070 12 GB (Windows) with cuda-12gb-tiered.json (GPU-served, 32K FP4-global).
+    {
+        auto in = make_inkling2_mini_inputs();
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(18500) << 20};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (!res.ok) {
+            std::fprintf(stderr, "1a expected pass on healthy 4070, got error:\n%s\n", res.error.c_str());
+            return 1;
+        }
+    }
+
+    // 1b. Second instance on RTX 4070 (only 1.2 GiB VRAM free) -> fails fast with shortfall & hints.
+    {
+        auto in = make_inkling2_mini_inputs();
+        DeviceMemoryInfo dev{size_t(1200) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(18500) << 20};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (res.ok || res.vram_ok || res.vram_shortfall == 0 ||
+            res.error.find("--ctx") == std::string::npos ||
+            res.error.find("IK2_KV") == std::string::npos ||
+            res.error.find("another running Tintero instance") == std::string::npos) {
+            std::fprintf(stderr, "1b expected clear VRAM failure for 2nd instance, got ok=%d err:\n%s\n",
+                         (int)res.ok, res.error.c_str());
+            return 2;
+        }
+    }
+
+    // 1c. Excessive --ctx 262144 with IK2_KV=f16 on RTX 4070 (even with elastic VMM enabled!) -> fails fast.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.ctx = 262144;
+        in.user_ctx = 262144;
+        in.kv_format = "f16";
+        in.kv_row_bytes_sliding = 2048;
+        in.kv_row_bytes_global = 2048;
+        in.byte_cache_global = false;
+        in.kv_vmm_enabled = true;
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(20) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (res.ok || res.vram_ok ||
+            res.error.find("262144") == std::string::npos ||
+            res.error.find("IK2_KV=fp8") == std::string::npos) {
+            std::fprintf(stderr, "1c expected --ctx 262144 f16 to fail on 4070, got ok=%d err:\n%s\n",
+                         (int)res.ok, res.error.c_str());
+            return 3;
+        }
+    }
+
+    // 1d. Same --ctx 262144 with IK2_KV=fp4-global on RTX 4070 -> passes!
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.ctx = 262144;
+        in.user_ctx = 262144;
+        in.kv_format = "fp4-global";
+        in.kv_row_bytes_sliding = 1024;
+        in.kv_row_bytes_global = 576;
+        in.kv_vmm_enabled = true;
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(20) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (!res.ok) {
+            std::fprintf(stderr, "1d expected --ctx 262144 fp4-global to fit on 4070, got error:\n%s\n",
+                         res.error.c_str());
+            return 4;
+        }
+    }
+
+    // 1e. Excessive pinned host RAM (--ram-gb 16 on 16 GB PC with 10 GiB avail) -> fails fast with --ram-gb hint.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.ram_limit = size_t(16) << 30;
+        in.ram_limit_set = true;
+        in.host_ram_budget = in.ram_limit;
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(16) << 30, size_t(10) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (res.ok || !res.vram_ok || res.ram_ok || res.ram_shortfall == 0 ||
+            res.error.find("--ram-gb") == std::string::npos) {
+            std::fprintf(stderr, "1e expected host RAM failure with --ram-gb hint, got ok=%d err:\n%s\n",
+                         (int)res.ok, res.error.c_str());
+            return 5;
+        }
+    }
+
+    // 1f. 3-tier tiered store with 6 GiB RAM budget on 10 GiB avail RAM -> passes (6 + work + 2 GiB <= 10 GiB).
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.gpu_served = false;
+        in.use_host_store = true;
+        in.host_ram_budget = size_t(6) << 30;
+        in.ram_limit = in.host_ram_budget;
+        in.ram_limit_set = true;
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(16) << 30, size_t(10) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (!res.ok) {
+            std::fprintf(stderr, "1f expected 3-tier 6 GiB RAM budget to pass, got error:\n%s\n", res.error.c_str());
+            return 6;
+        }
+    }
+
+    // 1g. 3-tier with tight explicit --ram-gb 9 on 10 GiB avail -> fails because of 2 GiB safety margin.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.gpu_served = false;
+        in.use_host_store = true;
+        in.host_ram_budget = size_t(9) << 30;
+        in.ram_limit = in.host_ram_budget;
+        in.ram_limit_set = true;
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(16) << 30, size_t(10) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (res.ok || res.ram_ok || res.estimate.ram_margin != kDefaultHostPinnedMargin) {
+            std::fprintf(stderr, "1g expected 2 GiB host margin to reject --ram-gb 9 on 10 GiB avail\n");
+            return 7;
+        }
+    }
+
+    // 1h. Explicit --ram-gb 0 (pure disk streaming) on 1.2 GiB avail RAM -> allowed (minimal 512 MiB margin).
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.gpu_served = false;
+        in.use_host_store = true;
+        in.host_ram_budget = 0;
+        in.ram_limit = 0;
+        in.ram_limit_set = true;
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(16) << 30, size_t(1200) << 20};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (!res.ok || res.estimate.ram_margin != kDefaultHostMinimalMargin) {
+            std::fprintf(stderr, "1h expected explicit --ram-gb 0 to pass on 1.2 GiB avail, got error:\n%s\n",
+                         res.error.c_str());
+            return 8;
+        }
+    }
+
+    // 1i. Auto mode (ram_limit_set=false) with 1.2 GiB avail RAM -> fails (requires 2 GiB margin).
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.gpu_served = false;
+        in.use_host_store = true;
+        in.host_ram_budget = 0;
+        in.ram_limit_set = false;
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(16) << 30, size_t(1200) << 20};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (res.ok || res.ram_ok) {
+            std::fprintf(stderr, "1i expected auto mode on starved 1.2 GiB host to fail\n");
+            return 9;
+        }
+    }
+
+    // 2a. 24 GB RTX 3090 resident (ik2-mini.json: 262K FP8 KV + MTP drafter) -> passes!
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.is_windows = false;
+        in.fits_all_experts = true;
+        in.gpu_served = false;
+        in.host_mmap = true;
+        in.use_host_store = false;
+        in.use_fast_load = true;
+        // Real Inkling-2-Mini UD-Q4_K_XL experts are 14.7 GiB total (~4.90 MiB/expert).
+        for (auto& ly : in.layers) ly.raw_slot_bytes = 5017ULL * 1024ULL;
+        in.dense_vram_bytes = size_t(2100) << 20;
+        in.has_drafter = true;
+        in.drafter_vram_bytes = size_t(950) << 20;
+        in.ctx = 262144;
+        in.user_ctx = 262144;
+        in.kv_format = "fp8";
+        in.kv_row_bytes_sliding = 1024;
+        in.kv_row_bytes_global = 1024;
+        in.kv_vmm_enabled = true;
+        DeviceMemoryInfo dev{size_t(24400) << 20, size_t(24576) << 20, false, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(16) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (!res.ok) {
+            std::fprintf(stderr, "2a expected 24 GB resident ik2-mini.json to pass, got error:\n%s\n",
+                         res.error.c_str());
+            return 10;
+        }
+    }
+
+    // 2b. RX 7900 XTX HIP (24 GiB, 524K FP4-global + MTP drafter) -> passes; 786K -> fails!
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.is_windows = false;
+        in.is_hip = true;
+        in.fits_all_experts = true;
+        in.gpu_served = false;
+        in.host_mmap = true;
+        in.use_host_store = false;
+        in.kv_vmm_enabled = false;
+        in.kv_slabs_enabled = true;
+        for (auto& ly : in.layers) ly.raw_slot_bytes = 5017ULL * 1024ULL;
+        in.dense_vram_bytes = size_t(2100) << 20;
+        in.has_drafter = true;
+        in.drafter_vram_bytes = size_t(950) << 20;
+        in.ctx = 524288;
+        in.user_ctx = 524288;
+        in.kv_format = "fp4-global";
+        in.kv_row_bytes_sliding = 1024;
+        in.kv_row_bytes_global = 576;
+        DeviceMemoryInfo dev{size_t(24400) << 20, size_t(24576) << 20, false, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(16) << 30};
+        const auto ok524 = check_memory_plan(in, dev, ram);
+        if (!ok524.ok) {
+            std::fprintf(stderr, "2b expected 524K HIP resident to pass, got error:\n%s\n", ok524.error.c_str());
+            return 11;
+        }
+        in.ctx = 786432;
+        in.user_ctx = 786432;
+        const auto fail786 = check_memory_plan(in, dev, ram);
+        if (fail786.ok || fail786.vram_ok) {
+            std::fprintf(stderr, "2b expected 786K HIP resident to fail VRAM check\n");
+            return 12;
+        }
+    }
+
+    // 2c. --cache-gb smaller than minimum expert cache -> fails with cache_limit_ok=false.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.cache_limit = size_t(16) << 20;  // 16 MiB < 24 slots * 5 MiB = 120 MiB
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(20) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (res.ok || res.cache_limit_ok || res.error.find("--cache-gb") == std::string::npos) {
+            std::fprintf(stderr, "2c expected --cache-gb failure, got ok=%d err:\n%s\n",
+                         (int)res.ok, res.error.c_str());
+            return 13;
+        }
+    }
+
+    return 0;
+}
+
+int test_gguf_page_release_and_rss() {
+    constexpr int kLayers = 8;
+    constexpr size_t kLayerBytes = size_t(8) << 20;  // 8 MiB/layer -> 64 MiB total
+    const fs::path tmp = fs::temp_directory_path() / "ik2_gguf_page_release_test.gguf";
+    if (!write_synthetic_gguf(tmp, kLayers, kLayerBytes)) {
+        std::fprintf(stderr, "failed to write synthetic GGUF fixture\n");
+        return 20;
+    }
+
+    auto touch_layer = [](const strata::GgufFile& f, int l, uint64_t& checksum) {
+        const auto* ti = f.find("blk." + std::to_string(l) + ".attn_q.weight");
+        if (!ti) return false;
+        const uint8_t* p = f.tensor_data(*ti);
+        const size_t pg = strata::GgufFile::os_page_size();
+        const uint8_t tag = static_cast<uint8_t>(0x31u + l);
+        for (size_t i = 0; i < kLayerBytes; i += pg) {
+            const uint8_t v = p[i];
+            if (v != static_cast<uint8_t>(tag ^ (i & 0xFFu))) return false;
+            checksum += v;
+        }
+        return true;
+    };
+
+    // Baseline ("before"): touch all layers without releasing GGUF pages.
+    size_t rss_before_base = 0, rss_before_peak = 0;
+    uint64_t sum_before = 0;
+    {
+        strata::GgufFile f(tmp.string());
+        rss_before_base = ik2::tier::query_process_rss_bytes();
+        rss_before_peak = rss_before_base;
+        for (int l = 0; l < kLayers; ++l) {
+            if (!touch_layer(f, l, sum_before)) {
+                fs::remove(tmp);
+                return 21;
+            }
+            rss_before_peak = std::max(rss_before_peak, ik2::tier::query_process_rss_bytes());
+        }
+    }
+
+    // After: touch each layer and release its mapped pages immediately after upload.
+    size_t rss_after_base = 0, rss_after_peak = 0, rss_after_end = 0;
+    size_t total_released = 0;
+    uint64_t sum_after = 0;
+    {
+        strata::GgufFile f(tmp.string());
+        rss_after_base = ik2::tier::query_process_rss_bytes();
+        rss_after_peak = rss_after_base;
+        for (int l = 0; l < kLayers; ++l) {
+            if (!touch_layer(f, l, sum_after)) {
+                fs::remove(tmp);
+                return 22;
+            }
+            // Measure true mid-load peak right before releasing this layer's pages.
+            rss_after_peak = std::max(rss_after_peak, ik2::tier::query_process_rss_bytes());
+            const auto* ti = f.find("blk." + std::to_string(l) + ".attn_q.weight");
+            total_released += f.release_pages(f.data_start() + ti->offset, kLayerBytes);
+        }
+        rss_after_end = ik2::tier::query_process_rss_bytes();
+
+        // Verify sentinel tensor (token_embd.weight) and previously released layer 0 are still readable & intact.
+        const auto* sent = f.find("token_embd.weight");
+        if (!sent || f.tensor_data(*sent)[0] != 0xA5u || f.tensor_data(*sent)[4095] != 0xA5u) {
+            std::fprintf(stderr, "sentinel tensor corrupted after release_pages\n");
+            fs::remove(tmp);
+            return 23;
+        }
+        uint64_t re_sum = 0;
+        if (!touch_layer(f, 0, re_sum) || re_sum == 0) {
+            std::fprintf(stderr, "released layer 0 failed re-read integrity check\n");
+            fs::remove(tmp);
+            return 24;
+        }
+    }
+
+    fs::remove(tmp);
+
+    if (sum_before != sum_after) {
+        std::fprintf(stderr, "checksum mismatch between baseline and page-release passes\n");
+        return 25;
+    }
+    const size_t min_expected_release = (kLayers * kLayerBytes) - (kLayers * 2 * strata::GgufFile::os_page_size());
+    if (total_released < min_expected_release) {
+        std::fprintf(stderr, "release_pages released too few bytes: %zu < %zu\n", total_released, min_expected_release);
+        return 26;
+    }
+
+#ifndef _WIN32
+    const size_t delta_before = rss_before_peak > rss_before_base ? (rss_before_peak - rss_before_base) : 0;
+    const size_t delta_after_peak = rss_after_peak > rss_after_base ? (rss_after_peak - rss_after_base) : 0;
+    const size_t delta_after_end = rss_after_end > rss_after_base ? (rss_after_end - rss_after_base) : 0;
+    std::printf("GGUF 64 MiB RSS delta: without release=%.1f MiB peak, with per-layer release=%.1f MiB peak / %.1f MiB end (advised %.1f MiB)\n",
+                delta_before / 1048576.0, delta_after_peak / 1048576.0, delta_after_end / 1048576.0,
+                total_released / 1048576.0);
+    // Without release, all 64 MiB stay resident; with per-layer release, peak RSS delta must stay well under half.
+    if (delta_before < (size_t(48) << 20)) {
+        std::fprintf(stderr, "unexpected low baseline RSS delta (%.1f MiB)\n", delta_before / 1048576.0);
+        return 27;
+    }
+    if (delta_after_peak >= (size_t(24) << 20) || delta_after_end >= (size_t(8) << 20)) {
+        std::fprintf(stderr, "per-layer release did not keep RSS bounded: peak=%.1f MiB end=%.1f MiB\n",
+                     delta_after_peak / 1048576.0, delta_after_end / 1048576.0);
+        return 28;
+    }
+#else
+    std::printf("GGUF 64 MiB page release passed on Windows (advised %.1f MiB)\n", total_released / 1048576.0);
+#endif
+    return 0;
+}
+
+}  // namespace
+
+int main() {
+    if (int rc = test_memory_plan_scenarios(); rc != 0) return rc;
+    if (int rc = test_gguf_page_release_and_rss(); rc != 0) return rc;
+    std::puts("memory pre-check planner and GGUF per-layer page release passed");
+    return 0;
+}
