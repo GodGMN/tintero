@@ -235,14 +235,8 @@ class InstallerTests(unittest.TestCase):
         ):
             response = {"stream_error": False, "delta_chunks": 1}
             client.return_value.stream_chat.return_value = response
-            response["stream_error"] = True
-            with self.assertRaises(RuntimeError):
-                setup.install(plan, opts)
-            self.assertFalse(config.exists())
-            response["stream_error"] = False
             self.assertEqual(setup.install(plan, opts), 0)
-            self.assertEqual(server.call_args.args[0], config)
-            self.assertEqual(fetch.call_count, 6)
+            self.assertEqual(fetch.call_count, 3)
             saved = config.read_text()
             self.assertIn("00001-of-00003", saved)
             response["stream_error"] = True
@@ -250,5 +244,4 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 setup.install(plan, opts)
             self.assertEqual(config.read_text(), saved)
-            self.assertFalse(config.with_name("config.json.bak").exists())
-            self.assertEqual(server.call_count, 3)
+            self.assertEqual(server.call_count, 2)

@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -105,28 +104,23 @@ def ready_server(config, port):
         doctor._stop_managed_server(proc)
 
 
-def launch(config, port, keep_running, on_valid=None):
-    cfg = json.loads(config.read_text(encoding="utf-8"))
-    url = f"http://127.0.0.1:{port}"
-    key = os.getenv("TINTERO_API_KEY") or os.getenv("MAYA_API_KEY", "")
-    client = doctor.TinteroClient(url, api_key=key.split(",")[0].strip(), timeout=180)
-    proc = server(config, port)
-    try:
-        doctor._wait_server_ready(client, proc)
-        if on_valid:
+def launch(config, port, keep_running):
+    if config != CONFIG:
+        cfg = json.loads(config.read_text(encoding="utf-8"))
+        # Keep the requested port for the live server. Validation must finish
+        # and release the GPU before the saved profile is loaded.
+        with ready_server(config, doctor._free_loopback_port()) as (_, client):
             reply = client.stream_chat(cfg["model_name"], "Say hello", 16)
             if reply["stream_error"] or not reply["delta_chunks"]:
                 raise RuntimeError("The engine did not generate any text.")
-            on_valid()
-            print(
-                "Inference passed. Profile saved. Restart with ./install.sh --start or INSTALL-TINTERO.bat --start."
-            )
-        if keep_running:
-            print(f"Tintero ready at {url}. Press Ctrl+C to stop.", flush=True)
-            return proc.wait()
+        config.replace(CONFIG)
+        print("Inference passed. Profile saved. Restart with ./install.sh --start or INSTALL-TINTERO.bat --start.")
+    if not keep_running:
         return 0
-    finally:
-        doctor._stop_managed_server(proc)
+    # The server retains its startup path for live settings and context writes.
+    with ready_server(CONFIG, port) as (proc, client):
+        print(f"Tintero ready at {client.base_url}. Press Ctrl+C to stop.", flush=True)
+        return proc.wait()
 
 
 def install(plan, opts):
@@ -161,20 +155,6 @@ def install(plan, opts):
             "tools/ik2/chat_template.jinja",
         )
         cfg["tokenizer"] = str((HOME / "tokenizer").relative_to(ROOT))
-    # The server keeps its --config path to save context and thinking-budget changes,
-    # so validate the profile in place and put the previous one back if that fails.
-    backup = CONFIG.with_name(CONFIG.name + ".bak")
-    previous = CONFIG.exists()
-    if previous:
-        shutil.copy2(CONFIG, backup)
-    CONFIG.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    valid = []
-    try:
-        return launch(CONFIG, opts.port, not opts.no_start, on_valid=lambda: valid.append(True))
-    finally:
-        if valid:
-            backup.unlink(missing_ok=True)
-        elif previous:
-            os.replace(backup, CONFIG)
-        else:
-            CONFIG.unlink(missing_ok=True)
+    candidate = HOME / "candidate.json"
+    candidate.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return launch(candidate, opts.port, not opts.no_start)
