@@ -21,12 +21,15 @@ def load(path):
     return runs
 
 
-def compare(left, right):
+def compare(left, right, reference_load=None):
     if left.keys() != right.keys():
         raise ValueError("different concurrency or pass numbers")
     result = {}
     for key in sorted(left):
-        a, b = left[key], right[key]
+        reference = key if reference_load is None else (reference_load, key[1])
+        if reference not in left:
+            raise ValueError(f"missing reference load for pass {key[1]}")
+        a, b = left[reference], right[key]
         for field in ("width", "requests", "tokens", "prompt_offset"):
             if a[field] != b[field]:
                 raise ValueError(f"different {field} at {key}")
@@ -75,10 +78,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("left", type=Path)
     parser.add_argument("right", type=Path)
+    parser.add_argument("--reference-load", type=int, choices=(1, 2, 4, 8),
+                        help="compare every right-hand load against this left-hand load at the same pass")
     parser.add_argument("--captures", action="store_true", help="compare sibling .attn and .layer files")
     args = parser.parse_args()
     left, right = load(args.left), load(args.right)
-    report = dict(decode=compare(left, right))
+    if args.captures and args.reference_load is not None:
+        parser.error("capture order includes load-specific warmups, compare those at matched loads")
+    report = dict(decode=compare(left, right, args.reference_load))
     if args.captures:
         if list(left) != list(right):
             parser.error("capture order differs")

@@ -27,6 +27,18 @@ class RepeatTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compare(load(self.a), load(self.b))
 
+    def test_reference_load_matches_pass_and_prompt(self):
+        def row(ids):
+            return dict(width=8, requests=2, tokens=2, prompt_offset=4, ids=ids)
+        runs = {(1, 1): row([[2, 4], [3, 5]]), (2, 1): row([[2, 4], [3, 6]]),
+                (1, 2): row([[8, 1], [3, 5]]), (2, 2): row([[8, 1], [3, 5]])}
+        result = compare(runs, runs, reference_load=1)
+        self.assertEqual(result[1]["exact"], 4)
+        self.assertEqual(result[2]["exact"], 3)
+        self.assertEqual(result[2]["differences"], [dict(pass_number=1, prompt=5, token=2, left=5, right=6)])
+        with self.assertRaises(ValueError):
+            compare(runs, runs, reference_load=8)
+
     def test_captures(self):
         def row(visit, x, pos=7):
             return struct.pack("=iiiff", visit, pos, 2, x, 1)

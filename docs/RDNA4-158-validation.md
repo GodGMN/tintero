@@ -685,3 +685,182 @@ its multiplication. All 16 open responses stopped normally, 16/16
 short seeded repeats matched, and 3/3 long-context phrases matched.
 These tests do not compare full stochastic distributions. A seeded
 repeat within one process does not test independent server scheduling.
+
+## Why concurrency changes greedy answers
+
+### Reproducing the difference
+
+Here the reference is the **same lesson in the same pass at another
+load**. Each sweep uses one eight-slot server, the deterministic
+controller, hipBLASLt disabled and greedy 128-token output. The eight
+lessons in pin1 and pin2 each match between processes at the same load.
+Only two of eight lessons per pass match between one and eight active
+requests. At two, four and eight active requests every sequence matches
+the fixed-seven reference. At one active request the first different
+output token for each lesson was 114, unchanged, 99, 56, 107, unchanged,
+112 and 110 respectively.
+
+```bash
+python tests/ik2_repeat_compare.py pin1.jsonl pin1.jsonl --reference-load 1
+python tests/ik2_repeat_compare.py pin1.jsonl pin1.jsonl --reference-load 8
+python tests/ik2_repeat_compare.py pinfixed.jsonl pinfixed.jsonl --reference-load 1
+```
+
+The option uses the specified load from the left file and compares it
+with every load in the right file. Keep the same pass numbers, prompts,
+slot capacity and tokenizer. The last prefill token captures include
+load-dependent warmups, so compare those separately at matched loads.
+
+### Target path experiment
+
+In `ik2_batch_serve.cuh`, the scheduler selects a common verification
+width when multiple slots are ready. When one remains, its controller
+can choose width one to pause drafting. The target evaluates
+`T = active × width` rows. At T=1 it binds the slot and calls
+`fast_token_launches`. At T>1 on this HIP build it uses
+`fast_block_launches` with sequence rows. A wave can enter the solo
+path as it starts or drains.
+
+A temporary diagnostic build recorded the request, output position,
+active slots, width, row, input token, draft proposal and the IDs and
+raw logits of the two highest-scoring target tokens. Read back the
+row of `W.logits` after synchronization, before emitting the greedy
+choice. Disable target graphs for this trace. The eight standard
+continuations at each of the four loads matched the corresponding
+graph-enabled pin1 sequences. Diagnostic timings are excluded.
+
+The counterfactual keeps the controller enabled but evaluates a lone
+row through the block path. For a test build, replace the local
+`single` definition in the batch scheduler as follows. Keep this
+switch constant for a server process when graphs are enabled.
+
+```cpp
+const bool single = T == 1 && !(solo && getenv("IK2_TEST_BLOCK_ONE"));
+```
+
+This switch belongs to the diagnostic build only. It is absent from
+the shipped engine. The comparison below changes only the target path
+at the first width-one step. The entire recorded trace up to that step
+matched between the two solo runs, including the accepted prefix.
+Both evaluated the same input token at the step. The top-two target
+scores first changed there on all eight lessons, before any emitted
+token differed.
+
+| Lesson (1-based) | First width-one step and score change | First different output token |
+|---:|---:|---:|
+| 1 | 60 | 114 |
+| 2 | 73 | — |
+| 3 | 79 | 99 |
+| 4 | 51 | 56 |
+| 5 | 80 | 107 |
+| 6 | 65 | — |
+| 7 | 68 | 112 |
+| 8 | 91 | 110 |
+
+For lesson 4 the two routes still emitted the same token at step 51.
+By step 56 both paths were evaluating a block. The ordinary solo run
+chose token 8 over 11, while the eight-active reference chose 11 over
+8. Looking only at the width at the first differing output would miss
+the earlier numeric divergence.
+
+In separate controls, widths 2, 4, 7 and 8, a minimum width of two
+where the remaining budget allowed it, and using the block path even
+at width one all matched the eight-active reference on 8/8 lessons.
+The draft proposals themselves sometimes changed earlier without any
+change to the two target scores. Equal token output does not imply
+identical logits.
+
+### Graph-enabled cross-load control
+
+Use one executable built with the diagnostic switch above for both
+processes. Put the switch in the second preset because the sweep removes
+inherited `IK2_*` environment variables. Leave the graph setting at its
+default. Each pass uses the first 32 lesson prompts, one 32-token warmup
+wave per load and 128 generated tokens per measured request. Compare
+exact token IDs in prompt order, independent of which slot finishes first.
+
+```bash
+export ROCBLAS_USE_HIPBLASLT=0
+jq '.env.IK2_TEST_BLOCK_ONE = "1"' policy.json >block.json
+for variant in policy block; do
+    python tests/ik2_spec_sweep.py --engine "$DIAGNOSTIC" --draft "$DRAFT" \
+        --preset "$variant.json" --width 8 --count 32 --repeat 1 \
+        >"$variant.jsonl"
+    python tests/ik2_repeat_compare.py "$variant.jsonl" "$variant.jsonl" --reference-load 1
+done
+python tests/ik2_repeat_compare.py policy.jsonl block.jsonl
+```
+
+Both runs used the same gfx1201 binary built against revision
+`1a1e8e02` with the switch above. The first two numeric columns compare
+each run to its own single-active output. The third compares the two
+runs at the **same** load. Rates are aggregate, including prefill.
+
+| Active | Ordinary vs 1 | Block vs 1 | Same load, across runs | Ordinary tok/s | Block tok/s |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 32/32 | 32/32 | 16/32 | 89.00 | 83.21 |
+| 2 | 16/32 | 32/32 | 32/32 | 85.08 | 84.77 |
+| 4 | 16/32 | 32/32 | 32/32 | 91.54 | 91.36 |
+| 8 | 16/32 | 32/32 | 32/32 | 99.18 | 98.90 |
+
+The ordinary 2, 4 and 8 waves agreed with one another on every token.
+The same 16 prompts changed at the same positions relative to solo
+(first differences at generated tokens 56–122). Routing the lone row
+through the block path removed all 48 observed sequence mismatches.
+It also reduced one-active throughput by 6.5% in this single pass.
+Small differences at the other loads are inconclusive. The 96 cross-load
+comparisons reuse the same 32 prompts. These are short greedy prefixes,
+not independent quality samples or a guarantee for other batch shapes,
+sampling settings, contexts, backends or the dedicated one-slot server.
+
+### Isolating the small projections
+
+A separate graph-disabled diagnostic ran seven variants on the first
+eight prompts (56 solo requests). At each request's **first** width-one
+step, copy these FP32 buffers after their producer on each of 48 visits:
+normalized input, projected query before clipping, sink, convolved K/V,
+gated attention output, residual after the output projection and
+post-expert hidden state. Compare against the one-row block run.
+At visit 0 the query, relative projection, gate and convolved K/V
+matched. Ignore the raw K/V slices of the fused projection buffer:
+`mv_q8p_row` skips the store to `y[row]` when `mv_conv_row` handles it.
+
+On all eight prompts the first measured difference was the attention
+sink at visit 0. Per-prompt maximum absolute differences ranged from
+9.54e-7 to 1.43e-6 for the sink, 1.19e-7 to 2.98e-7 for attention,
+2.38e-7 to 5.96e-7 for the residual and 3.10e-6 to 2.10e-5 after
+the experts. These are differences between paths, not errors relative
+to a higher precision reference.
+
+| Width-one implementation | First differing buffer vs block (all eight) | Exact 128-token outputs vs block |
+|---|---|---:|
+| Ordinary token path | Sink, visit 0 | 2/8 |
+| Block with per-row attention | None captured | 8/8 |
+| Token with row-based sink only | Post-expert state, visit 0 | 3/8 |
+| Token with row-based router only | Sink, visit 0 | 2/8 |
+| Token with row-based sink and router | Convolved K, visit 5 | 8/8 |
+| Token with row-based sink, router and dynamic K/V projections | None captured | 8/8 |
+
+To reproduce the controls in `ik2_decode.cu`, for the block control
+disable `use_batch` in `sequence_attention` only at T=1. For the token
+controls retain `fast_token_launches` and substitute the corresponding
+`k::mv_f16_rows` calls from the sequence path with T=1, input stride C
+and output stride equal to the projection's row count:
+
+- Recompute `Ly.sink16` from `W.xq` into `W.sink` before
+  `decode_attention`, clearing `sink_after_projection`.
+- Replace the `Ly.router16` product before `route_token`.
+- On non-sliding visits recompute `Ly.sc_k_dyn16` and `Ly.sc_v_dyn16`
+  from `W.xk` and `W.xv` into `kd_p` and `vd_p` before convolution.
+
+The fused token projection uses `rdna3_f16_dot_2304` in
+`ik2_matmul_kernels.cu`. Each lane accumulates elements 32 apart.
+The aligned `mv_f16_rows_vec_kernel` groups four adjacent elements
+per lane with a different FMA order. Floating-point sums can differ
+even with identical weights and inputs. Matching the projection paths
+removed the observed differences without switching the entire token
+step to block execution. This isolates a numerical mechanism on this
+profile. It does not show slot contamination or establish which answer
+is better. A narrower production fix would need graph-enabled validation
+on the larger corpus and throughput measurements. No diagnostic dispatch
+or projection override ships with this investigation.

@@ -1749,9 +1749,12 @@ class SharedSettings(unittest.TestCase):
                                                       sampling_defaults=sampling_defaults_from_config(cfg)):
                         self.assertEqual(self.chat()[0], 200)
                         self.assertIn(high, self.engine.tok.decode(self.engine.last_prompt))
-                        self.assertEqual({k: self.engine.last_sampling.get(k) for k in expected}, expected)
-                        self.assertEqual(self.chat(temperature=0, reasoning_effort="low")[0], 200)
-                        self.assertEqual(self.engine.last_sampling["temperature"], 0)
+                        repro = preset.name == "ik2-mini-gfx1201-dflash2-repro.json"
+                        defaults = dict(expected, temperature=0.0) if repro else expected
+                        self.assertEqual({k: self.engine.last_sampling.get(k) for k in defaults}, defaults)
+                        override = 1.0 if repro else 0.0
+                        self.assertEqual(self.chat(temperature=override, reasoning_effort="low")[0], 200)
+                        self.assertEqual(self.engine.last_sampling["temperature"], override)
                         self.assertIn(low, self.engine.tok.decode(self.engine.last_prompt))
 
     def test_top_k_and_min_p_off_win_over_the_run_config(self):
