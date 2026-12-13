@@ -139,11 +139,11 @@ curl -fsS "$BASE/health"
 (`max_context` is the preset's context, set by `--max-context` in its `args`. Fields vary a
 little with the model and config.)
 
-- `status` is `ok`, `reloading` (the model is restarting after a context change) or `updating`.
-  The HTTP status stays 200 in all three. `ready` is false during reload, update, unload or engine failure.
+- `status` is `ok` or `reloading` (the model is restarting after a context change).
+  The HTTP status stays 200 in both. `ready` is false during reload, unload or engine failure.
 - `unloaded: true` means idle unload freed the GPU. The next generation request loads the model
   again, which takes about as long as a start.
-- While `reloading` or `updating`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`
+- While `reloading`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`
   return 503 with `Retry-After: 30` and `{"error": {"type": "overloaded_error", ...}}`.
 
 ## Models
@@ -342,8 +342,10 @@ automatically after a quiet period.
   `{"max_context": N}` reloads the model at a new size, for every client.
 - `GET /api/thinking-budget` reports the budget; `POST` with `{"budget": N}` changes it without a
   restart (`"supported": false` when the engine has no cap).
-- `GET /api/update` reports the running version and whether a newer release exists
-  (`"enabled": false` when `TINTERO_UPDATE_CHECK=0`).
+- `GET /api/update` reports the running version (`current`), the latest GitHub release
+  (`latest`), whether it is `newer`, and `by_hand`: how to install it for this copy (a git
+  checkout, a Docker container or a release archive). The server does not update itself.
+  `"enabled": false` when `TINTERO_UPDATE_CHECK=0`.
 
 Both POSTs need `application/json` and no foreign `Origin`, the same rule as MCP. They change the
 server for everyone, so protect them with a key.

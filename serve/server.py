@@ -2389,7 +2389,7 @@ class Service:
         self.idle_unload_s = 0.0
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
-        self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
+        self.updater = Updater(MAYA_VERSION)             # About > Updates: is a newer release out
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
         # encodes to its TEXT pieces, whose ids occur inside ordinary answers -
         # stopping on them would cut generation at any '<'.  Only single-token (real special) encodings count.
@@ -2559,15 +2559,6 @@ class Service:
             return None
         tag = hashlib.sha256(self.template.source.encode("utf-8")).hexdigest()
         return Qwen4SystemPrefix(len(prefix), tag)
-
-    def close_for_restart(self):
-        """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
-        for part in (self.response_jobs, self.engine, self.live_lora, self.vision, self.mcp):
-            try:
-                if part is not None and hasattr(part, "close"):
-                    part.close()
-            except Exception as e:  # noqa: BLE001 - ending anyway
-                print(f"[tintero] stopping {type(part).__name__}: {e}", flush=True)
 
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
@@ -5071,7 +5062,7 @@ def make_handler(svc: Service):
                 engine_info = getattr(svc.engine, "info", {})
                 slot_info = {key: engine_info[key] for key in ("cache_slots", "active_slots", "slot_park_mib")
                              if key in engine_info}
-                status = "updating" if svc.updater.busy() else "reloading" if svc.reloading() else "ok"
+                status = "reloading" if svc.reloading() else "ok"
                 engine_ready = getattr(svc.engine, "ready", getattr(svc.engine, "alive", None))
                 ready = (status == "ok" and not svc.unloaded and svc.engine.max_context > 0
                          and (engine_ready is None or engine_ready()))
@@ -5095,8 +5086,8 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, svc.think_budget_info())
             elif path == "/api/update":
-                # About > Updates: the latest release (GitHub, cached six hours; ?force=1 asks now) and whether this
-                # folder can update itself
+                # About > Updates: the latest release (GitHub, cached six hours; ?force=1 asks now) and how to
+                # install it
                 if self._authorized():
                     self._json(200, svc.updater.check(force="force=1" in self.path))
             elif path == "/status":
@@ -5258,10 +5249,9 @@ def make_handler(svc: Service):
                 if path == "/detokenize":
                     self._json(200, svc.detokenize(req))
                     return
-                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and (svc.reloading() or svc.updater.busy()):
-                    # a context change is reloading the model, or Maya is updating: say so, and when to try again
-                    why = ("Tintero is updating and starts again in a few minutes" if svc.updater.busy() else
-                           "the model is reloading with a new context size; try again in a minute")
+                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and svc.reloading():
+                    # a context change is reloading the model: say so, and when to try again
+                    why = "the model is reloading with a new context size; try again in a minute"
                     body = json.dumps({"error": {"type": "overloaded_error", "message": why}}).encode()
                     self.send_response(503)
                     self.send_header("Content-Type", "application/json")

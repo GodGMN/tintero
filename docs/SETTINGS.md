@@ -53,8 +53,7 @@ work. `IK2_*` names in the [Inkling engine settings](#inkling-2-small) keep
 their names.
 
 The `MAYA_MOCK_*`, `MAYA_TEST_*`, `MAYA_DEBUG` and `MAYA_TURN_TRACE` variables
-are test or developer controls. `MAYA_RESTART_ON_UPDATE` is the installer's
-supervision signal. Two server variables keep their older spellings:
+are test or developer controls. Two server variables keep their older spellings:
 `MAYA_GLM_THINK_RESERVE` (the answer room, in tokens, a thinking budget keeps
 when `max_tokens` is 1,024 or less; default 1,024) and `MAYA_VIDEO_MAX_FRAMES`
 (the frame limit of the external vision path; default 240). Removed native
