@@ -16,6 +16,7 @@ model and DFlash2 head, or GENI with fixture embeddings if --vision-model is set
 import argparse
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -312,7 +313,8 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 
 
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
-                     low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128):
+                     low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
+                     n_experts: int = 16):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -351,7 +353,6 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     ple_vocab_sizes = [ple_vocab_per_head] * ple_n_heads
 
     # MoE
-    n_experts = 16
     k_used = 4
     ff_dim = 256
     sh_ff_dim = 256
@@ -807,6 +808,43 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
     ids = [int(x) for x in gen_line.split(":")[1].split()]
     logits = np.fromfile(dump_path, dtype=np.float32)
     return ids, logits, res.stdout, res.stderr
+
+
+def test_cpu_miss(engine: Path, tmp: Path):
+    # 128 experts allow both full and partial host pools above the 64-slot minimum.
+    model, _, draft = build_mini_qwen4(tmp, n_experts=32)
+    prompt = [1, 5, 17, 42, 99, 3]
+    settings = {
+        "TINTERO_QWEN4_EXPERT_CACHE_MIB": "6", "TINTERO_QWEN4_ELASTIC": "0",
+        "TINTERO_QWEN4_CPU_MISS_CHECK": "1", "TINTERO_QWEN4_CPU_MISS_THREADS": "4",
+        "TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_PROFILE": "1",
+        "TINTERO_QWEN4_MTP_MIN_P": "0", "TINTERO_QWEN4_EXPERT_PROFILE": "0",
+    }
+    reference = None
+    for name, enabled, preload, mib, head in (
+        ("off", 0, 1, 32, draft), ("cold", 1, 0, 32, draft),
+        ("full", 1, 1, 32, draft), ("partial", 1, 1, 10, draft),
+        ("single-token with promotion", 1, 1, 10, None),
+    ):
+        settings.update(TINTERO_QWEN4_CPU_MISS=str(enabled), TINTERO_QWEN4_HOST_PRELOAD=str(preload),
+                        TINTERO_QWEN4_HOST_CACHE_MIB=str(mib), TINTERO_QWEN4_CPU_MISS_PROMOTE="24" if head else "1")
+        ids, _, _, log = run_engine(engine, model, prompt, 16, "gpu", tmp / "logits.bin", settings, head)
+        if reference is None:
+            reference = ids
+        rows = re.search(r"host rows read back from the device: ([1-9]\d*) rows, .*max (\S+)", log)
+        pool = re.search(r"pinned host expert pool: (\d+) of (\d+) experts", log)
+        ok = ids == reference and len(ids) == 16 and bool(rows) == bool(enabled and preload)
+        ok &= pool is not None and (pool[1] == pool[2]) == (mib == 32)
+        if not head:
+            ok &= bool(re.search(r", [1-9]\d* uploaded instead", log))
+        ok &= f"qwen4 profile, prefill: {len(prompt)} tokens," in log and "qwen4 profile, decode:" in log
+        if rows:
+            ok &= float(rows[2]) == 0.0
+        print(f"[{'PASS' if ok else 'FAIL'}] CPU miss {name}, {len(ids)} tokens, {rows[1] if rows else 0} host rows")
+        if not ok:
+            print(log)
+            return False
+    return True
 
 
 def test_invalid_cache_limit(engine, model):
@@ -1672,7 +1710,6 @@ def test_batch_spec(engine: Path, model: Path, draft: Path, tmp: Path, label: st
                     prompts: list[list[int]], gen: int = 20):
     """Concurrent batched speculative decoding (MTP or DFlash2) matches serial token-for-token."""
     from concurrent.futures import ThreadPoolExecutor
-    import re
     import threading
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from serve.server import StrataEngine
@@ -1751,6 +1788,7 @@ def main():
     parser.add_argument("engine", type=Path, help="path/to/tintero")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
+    parser.add_argument("--cpu-miss", action="store_true", help="check full, partial and cold CPU expert pools on x86-64 CUDA")
     parser.add_argument("--draft-vocab", action="store_true", help="check the MTP draft vocabulary limit")
     parser.add_argument("--window-residual", action="store_true",
                         help="check 2048-wide elastic prefill windows against chunked prefill")
@@ -1763,6 +1801,8 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.cpu_miss:
+            sys.exit(0 if test_cpu_miss(engine, tmp) else 1)
         if args.draft_vocab:
             sys.exit(0 if test_draft_vocab(engine, tmp) else 1)
         if args.window_residual:

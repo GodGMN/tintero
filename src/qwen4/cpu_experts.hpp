@@ -33,6 +33,8 @@ struct LayerDesc {
 
 #ifdef TINTERO_QWEN4_CPU_EXPERTS
 
+bool available();
+
 // ggml type ids of the block formats implemented here.
 bool supported(uint32_t ggml_type);
 size_t row_bytes(uint32_t ggml_type, int K);
@@ -59,6 +61,7 @@ double self_check(uint32_t ggml_type, const uint8_t* w, size_t row_bytes, int K,
 #else
 
 // Not built for this platform or backend: the engine keeps the upload path.
+inline bool available() { return false; }
 inline bool supported(uint32_t) { return false; }
 inline void run_layer(const LayerDesc&, const ExpertJob*, int, const float*, int, float*, int, int = 2000) {}
 inline double self_check(uint32_t, const uint8_t*, size_t, int, int) { return 0.0; }

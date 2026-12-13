@@ -183,7 +183,7 @@ public:
         for (int i = static_cast<int>(workers_.size()); i < want; ++i) workers_.emplace_back([this] { loop(); });
     }
 
-    void set_spin_us(int us) { spin_us_ = us; }
+    void set_spin_us(int us) { spin_us_.store(us, std::memory_order_relaxed); }
 
     template <class F>
     void run(int n, F&& f) {
@@ -229,7 +229,7 @@ private:
             }
             _mm_pause();
             if ((++spins & 255) != 0) continue;
-            if (std::chrono::steady_clock::now() - idle_since < std::chrono::microseconds(spin_us_)) continue;
+            if (std::chrono::steady_clock::now() - idle_since < std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed))) continue;
             const uint32_t w = wake_.load(std::memory_order_acquire);
             sleepers_.fetch_add(1, std::memory_order_acq_rel);
             const uint64_t t = ticket_.load(std::memory_order_acquire);
@@ -247,7 +247,7 @@ private:
     std::atomic<bool> stop_{false};
     void (*fn_)(void*, int) = nullptr;
     void* ctx_ = nullptr;
-    int spin_us_ = 2000;
+    std::atomic<int> spin_us_{2000};
 };
 
 SpinPool& pool() {
