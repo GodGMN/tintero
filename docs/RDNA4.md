@@ -263,19 +263,22 @@ Prompts are short. These numbers exclude model load, HTTP, tokenization and netw
 
 ### Repeatable adaptive DFlash2 checks on the R9700
 
-Use the optional [greedy single-slot preset](inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json)
-to compare runs of the same executable with the same prompts. It sets
-`IK2_DRAFT_DETERMINISTIC=1` to keep width selection independent of
-measured GPU times, `ROCBLAS_USE_HIPBLASLT=0` to control the BLAS
-backend and temperature zero for greedy requests. Rebuild the engine
-before using it. Existing profiles keep their timing-based controller.
-If a client overrides temperature, request zero explicitly for this check.
+The [greedy reproducibility preset](inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json)
+sets `IK2_DRAFT_DETERMINISTIC=1`, `ROCBLAS_USE_HIPBLASLT=0` and
+temperature zero. It defaults to a dedicated single slot. Rebuild
+the engine and restart the process after changing presets.
 
-Keep the same concurrency and request order. The shared batch path and
-the single-request path can produce different continuations. For an
-independent check across loads, use fixed width seven instead. See the
-[controller tests and measurements](RDNA4-158-validation.md#deterministic-adaptive-controller)
-for limits and performance.
+On gfx1201 this preset also selects `IK2_DECODE_PROJ=2`. When the
+adaptive verifier falls back to one row, the attention sink, dynamic
+K/V projections and router use the same FP32 summation order as in a
+block. This changes some greedy responses compared with mode 1.
+The standard performance profiles still use mode 1.
+
+For cross-load checks, keep the same eight-slot server and compare
+waves of 1, 2, 4 and 8 requests. Use temperature zero explicitly
+if the client overrides it. The dedicated one-slot loop, stochastic
+sampling and other context lengths can give different results. See
+[projection measurements and reproduction](RDNA4-158-validation.md#matching-single-row-projections-on-gfx1201).
 
 ### R9700 results on 00ccbb12
 

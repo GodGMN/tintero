@@ -864,3 +864,120 @@ profile. It does not show slot contamination or establish which answer
 is better. A narrower production fix would need graph-enabled validation
 on the larger corpus and throughput measurements. No diagnostic dispatch
 or projection override ships with this investigation.
+
+## Matching single-row projections on gfx1201
+
+`IK2_DECODE_PROJ=2` selects row-ordered FP16 products on the R9700.
+Mode 1 retains the existing fused projections. The ordinary presets
+keep mode 1. Set the mode before starting the process so graph capture
+and replay use the same kernels.
+
+In the Q8 projection kernel, each aligned FP16 side job now has the
+option to use the same inlined accumulation as a verification row.
+This covers the attention sink and both dynamic K/V projections.
+It preserves the fused launch and Q8 row calculation. The router and
+unfused dynamic projections use `mv_f16_rows` with T=1. These products
+take precedence over `IK2_F16_MV` at K=2304 and N=32 or 128 in mode 2
+on gfx1201. The other HIP targets keep the earlier fused implementation.
+The option has no CUDA dispatch.
+
+### Reproduce the comparison
+
+Run the HIP projection test on the card. It compares all three side
+jobs and both small matrix sizes, bit for bit, against the fourth row
+of a seven-row product. The numerical references for the Q8 and FP16
+products run alongside these checks.
+
+```bash
+cmake --build build-ik2 --target tintero ik2_kernels_test
+ctest --test-dir build-ik2 -R '^ik2_projection_parity$' --output-on-failure
+```
+
+Use the same target-only `policy.json` as in the controller tests.
+The native sweep sets the slot count and forces greedy sampling.
+Keep the default HIP graphs enabled and use the same executable for
+both modes. With one slot the server uses its dedicated decode loop.
+With eight slots the server runs waves of 1, 2, 4 and 8 requests.
+
+```bash
+export ROCBLAS_USE_HIPBLASLT=0
+jq '.env.IK2_DECODE_PROJ = "2"' policy.json >rows.json
+run_projections() {
+    local tag=$1 profile=$2 slots=$3 count=$4 passes=$5
+    python tests/ik2_spec_sweep.py --engine build-ik2/tintero --draft "$DRAFT" \
+        --preset "$profile" --width "$slots" --count "$count" --repeat "$passes" \
+        >"$tag.jsonl" 2>"$tag.log"
+}
+run_projections rows rows.json 8 32 1
+run_projections control policy.json 8 32 1
+python tests/ik2_repeat_compare.py control.jsonl control.jsonl --reference-load 1
+python tests/ik2_repeat_compare.py rows.jsonl rows.jsonl --reference-load 1
+python tests/ik2_repeat_compare.py control.jsonl rows.jsonl
+run_projections solo_control policy.json 1 8 3
+run_projections solo_rows rows.json 1 8 3
+python tests/ik2_repeat_compare.py solo_control.jsonl solo_rows.jsonl
+```
+
+### Eight-slot results
+
+The R9700 ran Inkling-2-Mini IQ4_NL with FP8 KV, DFlash2 probe 2,
+the deterministic controller, hipBLASLt off and HIP graphs on.
+The order was previous binary (mode 1), updated binary (mode 2),
+then updated binary (mode 1). The updated binary's SHA-256 was
+`f59786f9d01f0b2e4ec64bfbe1edab03d7380ae6e6d7586c8fa115255e4d33b9`.
+Each process ran a single sweep of the same 32 prompts at each load,
+128 generated tokens each, after a warmup wave. Rates include prefill
+and exclude model load. Deltas compare modes on the **same binary**.
+
+| Active | Previous tok/s | Mode 1 tok/s | Mode 2 tok/s | Mode 2 vs 1 | Mode 1 exact vs solo | Mode 2 exact vs solo |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 89.14 | 88.99 | 88.51 | −0.54% | 32/32 | 32/32 |
+| 2 | 85.34 | 85.15 | 85.14 | −0.02% | 16/32 | 32/32 |
+| 4 | 91.93 | 91.67 | 91.46 | −0.22% | 16/32 | 32/32 |
+| 8 | 99.28 | 99.11 | 99.23 | +0.12% | 16/32 | 32/32 |
+
+Mode 1 matched the previous binary on all 128 continuations at the
+corresponding loads. Mode 2 changed 16 solo continuations and preserved
+every continuation at 2, 4 and 8 active requests. All three of these
+waves matched the new solo output (96/96 comparisons on 32 prompts).
+With one active request, median decode throughput excluding the first
+token was 102.48 tok/s in mode 1 and 102.33 tok/s in mode 2.
+
+This test did not reproduce the 6.5% solo cost of switching the entire
+step to the block path. A single sweep cannot resolve sub-percent effects.
+The outputs also change draft acceptance and the amount of work done.
+These are end-to-end measurements, not isolated kernel timings.
+
+### Dedicated single-slot results
+
+Each mode used one fresh process and three timed passes over the same
+eight prompts, with a warmup before each pass. The table reports mean
+aggregate rate and the means of the per-pass median decode rate and
+time to first token. The control ran first.
+
+| Mode | Aggregate tok/s | Decode tok/s | TTFT ms |
+|---|---:|---:|---:|
+| 1 | 103.31 | 122.77 | 196.00 |
+| 2 | 103.38 | 121.93 | 195.96 |
+
+Mode 2 measured +0.07% aggregate and −0.68% decode. All eight prompts
+repeated within each mode on every pass. Only two of eight matched
+between modes per pass. In mode 2 just one of these eight matched the
+corresponding 128-token output from the eight-slot server. Changing
+server capacity is a different experiment from varying the number of
+active requests on one server. This change addresses the latter.
+There is no claim of improved quality, exact stochastic sampling or
+parity across server implementations.
+
+The [reproducibility preset](inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json)
+opts into mode 2. Performance presets retain mode 1. The measurements
+above isolate the projection option under controlled BLAS and controller
+settings. They do not measure the total cost of changing from the
+ordinary performance preset to the reproducibility preset.
+
+The R9700 passed 20 checks in the focused projection run, including
+five bitwise comparisons. The full HIP kernel suite passed 970 checks
+with the default environment, 972 under the control and 975 with the
+row-ordered projections. Both modified HIP translation units passed
+syntax checks for gfx1100, gfx1151, gfx1200 and gfx1201. Only gfx1201
+was tested on hardware.

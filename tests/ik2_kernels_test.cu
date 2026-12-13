@@ -1439,6 +1439,28 @@ void test_attn_f16() {
     for (float* p : {dq, dr, ds, dp, scratch, out, one}) release({p});
 }
 
+#ifdef STRATA_USE_HIP
+bool match_projection_rows() {
+    const char* mode = std::getenv("IK2_DECODE_PROJ");
+    if (!mode || std::atoi(mode) != 2) return false;
+    cudaDeviceProp p{};
+    CU(cudaGetDeviceProperties(&p, 0));
+    return !std::strncmp(p.gcnArchName, "gfx1201", 7) && (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
+}
+
+// Compare against a real seven-row verification launch, including a nonzero row.
+void expect_projection_rows(const char* label, const uint16_t* w, int n, const float* x, const float* actual) {
+    constexpr int K = 2304, T = 7, row = 3;
+    auto* inputs = dev_n<float>(T * K);
+    auto* outputs = dev_n<float>(T * n);
+    CU(cudaMemcpy(inputs + row * K, x, K * sizeof(float), cudaMemcpyDeviceToDevice));
+    k::mv_f16_rows(w, n, K, inputs, K, T, outputs, n, 0);
+    const auto a = host(actual, n), b = host(outputs + row * n, n);
+    expect_true(label, !std::memcmp(a.data(), b.data(), n * sizeof(float)));
+    release({inputs, outputs});
+}
+#endif
+
 // The resident token path's kernels: the planar Q8 product (with a short conv on some rows, with rows that take
 // another input) and the FP16 one against a double reference; the launches that stand for several - rms_multi,
 // attn_res_jobs, moe_combine_conv, the sinks in the clips' launch - against the ones they replace, to the bit; a
@@ -1530,6 +1552,11 @@ void test_token_path() {
                     for (int i = 0; i < K; ++i)
                         reference[r] += (double)h2f_host(wf[(size_t)(base + r) * K + i]) * inputs[j][i];
                 expect("attention side projection", host(side.job[j].output, reference.size()), reference, 2e-4, 1e-3);
+                if (match_projection_rows()) {
+                    const auto& job = side.job[j];
+                    expect_projection_rows("fused side projection matches verification", job.weights, job.rows,
+                                           job.input, job.output);
+                }
                 base += side.job[j].rows;
             }
             std::vector<double> main_rows(N);
@@ -3758,7 +3785,9 @@ void test_rdna3_small_dense() {
         k::mv_f16(dw, rows, K, dx, dy, 0);
         expect("RDNA3 small dense matvec", host(dy, rows), std::vector<double>(ref.begin(), ref.begin() + rows),
                2e-4, 1e-3);
-        if (std::getenv("IK2_F16_MV") && std::atoi(std::getenv("IK2_F16_MV")) == 2) {
+        if (match_projection_rows()) {
+            expect_projection_rows("router / dynamic taps match verification", dw, rows, dx, dy);
+        } else if (std::getenv("IK2_F16_MV") && std::atoi(std::getenv("IK2_F16_MV")) == 2) {
             const auto actual = host(dy, rows);
             bool exact = true;
             for (int r = 0; r < rows; ++r) {
@@ -5108,6 +5137,13 @@ int main(int argc, char** argv) {
     CU(cudaGetDeviceProperties(&p, 0));
 #ifdef STRATA_USE_HIP
     std::printf("ik2_kernels_test on %s (%s)\n", p.name, p.gcnArchName);
+    if (argc == 2 && !std::strcmp(argv[1], "--projection-parity")) {
+        set_test_env("IK2_F16_MV", "2");
+        set_test_env("IK2_DECODE_PROJ", "2");
+        test_token_path();
+        test_rdna3_small_dense();
+        return g_fail ? 1 : 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--indexed-verify")) {
         set_test_env("IK2_IQ4_MV", "1");
         set_test_env("IK2_Q8_MV", "1");

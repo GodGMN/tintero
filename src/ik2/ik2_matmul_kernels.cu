@@ -2237,7 +2237,35 @@ __global__ void mv_f16_kernel(const uint16_t* __restrict__ W, int N, int K, cons
     if (lane == 0) y[row] = a;
 }
 
+// Keep the FP32 accumulation order identical for a fused token projection and a row of a block.
+template <int TFixed>
+__device__ __forceinline__ void mv_f16_vec_row(const uint16_t* W, int K, const float* x, int x_ld,
+                                               float* y, int y_ld, int row, int lane) {
+    const uint16_t* w = W + (size_t) row * K;
+    float acc[TFixed] = {};
+    for (int i = lane * 4; i < K; i += 128) {
+        const uint2 wh = *(const uint2*)(w + i);
+        const float2 w01 = u32_to_f2(wh.x), w23 = u32_to_f2(wh.y);
+#pragma unroll
+        for (int t = 0; t < TFixed; ++t) {
+            const float4 xv = *(const float4*)(x + (size_t) t * x_ld + i);
+            acc[t] = fmaf(w01.x, xv.x, fmaf(w01.y, xv.y, fmaf(w23.x, xv.z, fmaf(w23.y, xv.w, acc[t]))));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TFixed; ++t) {
+        const float a = wsum(acc[t]);
+        if (lane == 0) y[(size_t) t * y_ld + row] = a;
+    }
+}
+
 #ifdef STRATA_USE_HIP
+// Mode 2 keeps the fused Q8 launch but gives the small FP16 products the sequence path's sums.
+inline bool match_sequence_projections() {
+    static const bool enabled = getenv("IK2_DECODE_PROJ") && atoi(getenv("IK2_DECODE_PROJ")) == 2 && is_gfx1201();
+    return enabled;
+}
+
 // Keep the original 32-lane accumulation order while giving each row its own workgroup.
 __device__ __forceinline__ float rdna3_f16_dot_2304(const uint16_t* weights, const float* x, int lane) {
     constexpr int K = 2304, batch = 8;
@@ -2436,6 +2464,7 @@ __global__ void mv_q8p_kernel(const int8_t* q, const uint16_t* d, int N, int K, 
 }
 
 #ifdef STRATA_USE_HIP
+template <bool MatchRows>
 __global__ void rdna3_attention_projections(const int8_t* q, const uint16_t* d, int N, const float* x, float* y,
                                            MvConv c0, MvConv c1, MvAlt a0, MvAlt a1, MvF16Jobs side) {
     int row = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -2444,6 +2473,12 @@ __global__ void rdna3_attention_projections(const int8_t* q, const uint16_t* d, 
     for (int i = 0; i < 3; ++i) {
         const MvF16Job& job = side.job[i];
         if (row < job.rows) {
+            if constexpr (MatchRows) {
+                if (((uintptr_t)job.weights & 7) == 0 && ((uintptr_t)job.input & 15) == 0) {
+                    mv_f16_vec_row<1>(job.weights, 2304, job.input, 2304, job.output, job.rows, row, lane);
+                    return;
+                }
+            }
             const float sum = rdna3_f16_dot_2304(job.weights + (size_t)row * 2304, job.input, lane);
             if (!lane) job.output[row] = sum;
             return;
@@ -2834,22 +2869,7 @@ __global__ void mv_f16_rows_vec_kernel(const uint16_t* __restrict__ W, int N, in
     constexpr int WARPS = 4;
     const int row = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= N) return;
-    const uint16_t* w = W + (size_t) row * K;
-    float acc[TFixed] = {};
-    for (int i = lane * 4; i < K; i += 128) {
-        const uint2 wh = *(const uint2*)(w + i);
-        const float2 w01 = u32_to_f2(wh.x), w23 = u32_to_f2(wh.y);
-#pragma unroll
-        for (int t = 0; t < TFixed; ++t) {
-            const float4 xv = *(const float4*)(x + (size_t) t * x_ld + i);
-            acc[t] = fmaf(w01.x, xv.x, fmaf(w01.y, xv.y, fmaf(w23.x, xv.z, fmaf(w23.y, xv.w, acc[t]))));
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < TFixed; ++t) {
-        const float a = wsum(acc[t]);
-        if (lane == 0) y[(size_t) t * y_ld + row] = a;
-    }
+    mv_f16_vec_row<TFixed>(W, K, x, x_ld, y, y_ld, row, lane);
 }
 
 // x [T][C] as two FP16 limbs a token, out [T][2][C] (hi, lo; x = hi + lo)
@@ -3713,7 +3733,11 @@ void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* 
     if (extras) {
 #ifdef STRATA_USE_HIP
         if (K == 2304) {
-            rdna3_attention_projections<<<(extras + N + 3) / 4, 128, 0, s>>>(q, d, N, x, y, c0, c1, a0, a1, side);
+            const int blocks = (extras + N + 3) / 4;
+            if (match_sequence_projections())
+                rdna3_attention_projections<true><<<blocks, 128, 0, s>>>(q, d, N, x, y, c0, c1, a0, a1, side);
+            else
+                rdna3_attention_projections<false><<<blocks, 128, 0, s>>>(q, d, N, x, y, c0, c1, a0, a1, side);
             check("attention projections");
             return;
         }
@@ -3774,6 +3798,11 @@ void mv_candidates(int type, const uint8_t* raw, const int8_t* q8, const uint16_
 void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStream_t s) {
     if (N <= 0) return;
 #ifdef STRATA_USE_HIP
+    // Router and unfused dynamic K/V projections. mv_f16_rows handles unaligned inputs too.
+    if (K == 2304 && (N == 32 || N == 128) && match_sequence_projections()) {
+        mv_f16_rows(W, N, K, x, K, 1, y, N, s);
+        return;
+    }
     static const int mode = getenv("IK2_F16_MV") ? atoi(getenv("IK2_F16_MV")) : 0;
     if (mode == 2 && K == 2304 && (N == 32 || N == 128)) {
         rdna3_mv_f16_exact<<<N, 32, 0, s>>>(W, x, y);
