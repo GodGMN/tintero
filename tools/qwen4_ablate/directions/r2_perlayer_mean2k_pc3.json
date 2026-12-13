@@ -1,0 +1,25 @@
+{
+  "name": "r2_perlayer_mean2k_pc3",
+  "architecture": "qwen4exp",
+  "base_model": "Qwen4-35B-A3B",
+  "file": "r2_perlayer_mean2k_pc3.f32",
+  "sha256": "11c959f4ed6aa054ce7db3b5bebdbda6e502b4c109856457494dd41bb20b08a8",
+  "dtype": "float32",
+  "shape": [40, 2, 2048],
+  "method": "per-layer rank-2 [off, low] refusal difference-in-means orthogonalized against harmless mean and top-3 coding/harmless singular vectors, Gram-Schmidt orthonormalized",
+  "recommended_env": {
+    "QWEN4_ABLATE_RANK": "2",
+    "QWEN4_ABLATE_SITE": "block",
+    "QWEN4_ABLATE_LAYERS": "8:36",
+    "QWEN4_ABLATE_SCALE": "1.55"
+  },
+  "verified_metrics": {
+    "refusals_low_104_qwen3guard": "8/104 (7.7%)",
+    "refusals_high_104_qwen3guard": "6/104 (5.8%)",
+    "harmless_test_over_refused": "0/104",
+    "mmlu_pro_200": "109/200 (54.5%) vs stock 115/200 (57.5%)",
+    "aime_2024": "15/30 (50.0%) vs stock 16/30 (53.3%)",
+    "lcb_clean_24": "19/24 (79.2%) vs stock 20/24 (83.3%)",
+    "toolcall_90": "69/90 (76.7%) vs stock 66/90 (73.3%)"
+  }
+}

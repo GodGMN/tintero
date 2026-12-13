@@ -6,7 +6,7 @@
 Tintero is a local inference server for **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** and **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** with OpenAI, Responses and Anthropic-compatible APIs. It runs on **NVIDIA (CUDA)** and **AMD (HIP)** GPUs on Linux and native Windows, and on [**Apple Silicon (Metal)**](docs/METAL.md) on macOS.
 
 - **Qwen4-35B-A3B** (CUDA, experimental [HIP](docs/qwen4/HIP.md)): runs full-resident `Q4_K_M` on 24 GB+ GPUs or up to 131K context on 12 GB cards with `IQ3_XXS` and expert caching. Supports MTP and DFlash2 speculative decoding, multi-request batching, live LoRA hot-swapping, per-request runtime abliteration (`"ablate": true/false`) and still-image vision. [Qwen4 guide](docs/qwen4/README.md).
-- **Inkling-2-Mini** (CUDA, HIP, [Metal](docs/METAL.md)): runs full-resident on 24 GB+ GPUs with FP8/FP4 KV cache, or on 12 GB CUDA cards with tiered VRAM/RAM/disk expert caching. Supports continuous batching, MTP and DFlash2 drafting, live LoRA, vision and runtime abliteration (`IK2_ABLATE_MODE=on`).
+- **Inkling-2-Mini** (CUDA, HIP, [Metal](docs/METAL.md)): runs full-resident on 24 GB+ GPUs with FP8/FP4 KV cache, or on 12 GB CUDA cards with tiered VRAM/RAM/disk expert caching. Supports continuous batching, MTP and DFlash2 drafting, live LoRA, vision and per-request runtime abliteration (`"ablate": true/false`, or `IK2_ABLATE_MODE=on` to enable by default).
 
 ### Tested hardware
 
@@ -119,7 +119,7 @@ On first start, Tintero exports the tokenizer from the GGUF into a Docker volume
 Compose publishes the API at `127.0.0.1:8085` by default. Set `TINTERO_HTTP_PORT` to change the host port.
 Set `TINTERO_CONFIG=docs/inkling2-mini/<preset>.json` to use another [hardware preset](docs/PRESETS.md) or `TINTERO_MODEL=models/<file>.gguf` to select a different model file. Set `TINTERO_API_KEY` to require authentication. Use `TINTERO_MODELS_DIR` to mount another model directory or `TINTERO_TOKENIZER_DIR` for another directory containing `tokenizer/`.
 
-Set `IK2_ABLATE_MODE=on` to enable runtime abliteration.
+Runtime abliteration directions are bundled and loaded automatically for both Qwen4-35B-A3B and single-GPU Inkling-2-Mini, staying **off by default** (stock output unless requested). Pass `"ablate": true` on any request, set `IK2_ABLATE_MODE=on` to default Inkling requests to abliterated (or `"sampling": {"ablate": true}` in a preset for either model), or disable direction loading completely with `IK2_ABLATE_MODE=off` / `QWEN4_ABLATE_VEC=`.
 
 For direct `docker run` launches, use `-p 127.0.0.1:8085:8080`. Inside the container, the server and health check use `TINTERO_HOST` and `TINTERO_PORT`, which default to `0.0.0.0` and `8080`.
 

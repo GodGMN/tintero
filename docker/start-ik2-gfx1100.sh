@@ -13,8 +13,25 @@ elif [ "${IK2_CACHE_SLOTS:-1}" = 1 ] && [ -f ik2-mini-gfx1100-hip-vision.json ];
     preset=ik2-mini-gfx1100-hip-vision.json
 fi
 
-case "${IK2_ABLATE_MODE:-off}" in
-    ""|0|off|false|none) ;;
+case "${IK2_ABLATE_MODE:-auto}" in
+    ""|auto)
+        if [ -z "${IK2_ABLATE+x}" ]; then
+            if [ -r /opt/tintero/models/v21-pc4.f32 ]; then
+                export IK2_ABLATE=/opt/tintero/models/v21-pc4.f32
+            elif [ -r /opt/tintero/ablate/v21-pc4.f32 ]; then
+                export IK2_ABLATE=/opt/tintero/ablate/v21-pc4.f32
+            fi
+            if [ -n "${IK2_ABLATE:-}" ]; then
+                export IK2_ABLATE_SCALE="${IK2_ABLATE_SCALE:-1.6}"
+                export IK2_ABLATE_VISITS="${IK2_ABLATE_VISITS:-22:48}"
+                export IK2_ABLATE_KEEP_NORM="${IK2_ABLATE_KEEP_NORM:-1}"
+            fi
+        fi
+        ;;
+    0|off|false|none)
+        unset IK2_ABLATE || true
+        export IK2_ABLATE_MODE=off
+        ;;
     1|on|true|cyber|v21-pc4-kn)
         if [ -z "${IK2_ABLATE:-}" ]; then
             if [ -r /opt/tintero/models/v21-pc4.f32 ]; then
@@ -27,9 +44,10 @@ case "${IK2_ABLATE_MODE:-off}" in
         export IK2_ABLATE_SCALE="${IK2_ABLATE_SCALE:-1.6}"
         export IK2_ABLATE_VISITS="${IK2_ABLATE_VISITS:-22:48}"
         export IK2_ABLATE_KEEP_NORM="${IK2_ABLATE_KEEP_NORM:-1}"
+        export IK2_ABLATE_MODE
         ;;
     *)
-        echo "Unknown IK2_ABLATE_MODE=${IK2_ABLATE_MODE} (expected off|cyber|v21-pc4-kn)" >&2
+        echo "Unknown IK2_ABLATE_MODE=${IK2_ABLATE_MODE} (expected auto|off|on|cyber|v21-pc4-kn)" >&2
         exit 1
         ;;
 esac
