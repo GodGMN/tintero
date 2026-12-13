@@ -19,7 +19,7 @@ function load() {
 function save() {
   // pictures stay in memory only: a few of them would fill the browser's storage
   const slim = chats.filter((c) => c.messages.length).map((c) => ({...c, messages: c.messages.map(({node, thinkOpen, thinkSpan, ...m}) => ({
-    ...m, files: (m.files || []).map((f) => (f.kind === "image" ? {name: f.name, kind: "image"} : f)),
+    ...m, files: (m.files || []).map((f) => (f.kind === "image" || f.kind === "file" ? {name: f.name, kind: f.kind} : f)),
   }))}));
   try { localStorage.setItem(STORE, JSON.stringify(slim)); } catch { /* full: this session keeps them */ }
 }
@@ -48,6 +48,8 @@ export function mount(root) {
     el.ablate, "Ablate");
   el.mcp = h("input", {type: "checkbox", onchange: () => prefs.set({mcp: el.mcp.checked})});
   el.mcpWrap = h("label", {class: "toggle", hidden: true, title: "Let the model call the server's MCP tools"}, el.mcp, "Tools");
+  el.model = h("select", {"aria-label": "Model", hidden: true, title: "The base model or one of its LoRA adapters",
+    onchange: () => prefs.set({model: el.model.value})});
   el.send = h("button", {class: "btn primary", type: "button", onclick: () => (running ? stop() : send())}, "Send");
   el.hintLeft = h("span");
   el.hintRight = h("span");
@@ -60,9 +62,9 @@ export function mount(root) {
       h("div", {class: "composer"},
         h("div", {class: "composer-box"}, el.attached, el.input,
           h("div", {class: "row"},
-            h("button", {class: "btn small quiet", type: "button", title: "Attach text files or pictures",
+            h("button", {class: "btn small quiet", type: "button", title: "Attach files: text, code, PDF, Office documents or pictures",
               onclick: () => el.file.click()}, "Attach"),
-            el.file, el.effort, el.ablateWrap, el.mcpWrap, h("span", {class: "grow"}), el.send)),
+            el.file, el.model, el.effort, el.ablateWrap, el.mcpWrap, h("span", {class: "grow"}), el.send)),
         h("div", {class: "hint"}, el.hintLeft, el.hintRight))));
   el.messages.addEventListener("dragover", (e) => e.preventDefault());
   el.messages.addEventListener("drop", (e) => { e.preventDefault(); attach([...(e.dataTransfer?.files || [])]); });
@@ -80,8 +82,14 @@ export function update() {
   const p = prefs.get();
   el.effort.value = p.thinking || hl.defaults?.reasoning_effort || "auto";
   if (!EFFORTS.includes(el.effort.value)) el.effort.value = "auto";
-  el.ablateWrap.hidden = !hl.ablate?.available;
+  el.ablateWrap.hidden = !perRequestAblation();
   el.ablate.checked = p.ablate ?? !!hl.ablate?.default;
+  const models = (S.models || []).map((x) => x.id);
+  el.model.hidden = models.length < 2;
+  if (models.length > 1 && el.model.options.length !== models.length) {
+    el.model.replaceChildren(...models.map((id) => h("option", {value: id}, id)));
+  }
+  if (models.length > 1) el.model.value = models.includes(p.model) ? p.model : models[0];
   el.mcpWrap.hidden = !hl.mcp_tools;
   el.mcp.checked = !!p.mcp;
   const ready = hl.ready && S.conn === "ok";
@@ -89,6 +97,9 @@ export function update() {
     : hl.unloaded ? "The model is unloaded: the next message loads it" : "The model is not ready yet");
   setText(el.hintRight, "Enter sends · Shift+Enter new line");
 }
+
+// the switch only when the engine takes ablate per request: otherwise false is a 400 (it is set at start)
+const perRequestAblation = () => !!S.health?.ablate?.available && S.metrics?.engine?.ablate_per_request === 1;
 
 function grow() {
   el.input.style.height = "auto";
@@ -165,6 +176,7 @@ function paint(m, i = cur.messages.indexOf(m)) {
       d.addEventListener("toggle", () => { if (d.open !== want) m.thinkOpen = d.open; });
       parts.push(d);
     }
+    if (m.tools?.length) parts.push(toolLines(m.tools));
     const body = h("div", {class: "md"});
     body.append(render(m.content));
     if (m === running?.msg) body.classList.add("cursor");
@@ -173,6 +185,23 @@ function paint(m, i = cur.messages.indexOf(m)) {
     if (m.stats && m !== running?.msg) parts.push(statsView(m.stats));
   }
   node.replaceChildren(...parts);
+}
+
+// the server's MCP tool calls in this answer: which tool, and how it went
+function toolLines(events) {
+  const calls = new Map();
+  for (const e of events) {
+    if (e.event === "call") calls.set(e.id, {name: e.name, server: e.server});
+    if (e.event === "result" && calls.has(e.id)) Object.assign(calls.get(e.id), {done: e});
+  }
+  const lines = [...calls.values()].map((c) => {
+    const r = c.done;
+    const how = !r ? "running…" : r.skipped ? "not run" : r.ok === false ? "failed" : `${int(r.chars)} chars · ${secs(r.ms / 1000)}`;
+    return h("div", {class: `tool-line${r && r.ok === false ? " bad" : ""}`}, "tool ", h("b", null, c.name),
+      c.server ? ` (${c.server})` : "", ` · ${how}`);
+  });
+  if (events.some((e) => e.event === "limit")) lines.push(h("div", {class: "tool-line bad"}, "stopped at the tool-round limit"));
+  return h("div", null, lines);
 }
 
 function statsView(s) {
@@ -216,7 +245,11 @@ async function attach(files) {
       continue;
     }
     const text = await readAs(f, "text");
-    if (text.includes("\u0000")) { alert(`${f.name}: only text files and pictures can be attached.`); continue; }
+    if (text.includes("\u0000") || /\.(pdf|docx?|xlsx?|pptx?|od[tsp]|epub|rtf)$/i.test(f.name)) {
+      // the server reads these (PDF, Word, Excel, PowerPoint, OpenDocument, EPUB, RTF) and says why when it cannot
+      pending.push({name: f.name, kind: "file", url: await readAs(f, "url")});
+      continue;
+    }
     const cut = text.length > limit;
     pending.push({name: f.name + (cut ? " (cut)" : ""), kind: "text", text: cut ? text.slice(0, limit) : text});
   }
@@ -242,11 +275,13 @@ function wire(m) {
   const files = m.files || [];
   const texts = files.filter((f) => f.kind === "text").map((f) => `File: ${f.name}\n\`\`\`\n${f.text}\n\`\`\``);
   const text = [m.content, ...texts].filter(Boolean).join("\n\n");
-  const images = files.filter((f) => f.kind === "image");
-  if (!images.length) return {role: "user", content: text};
-  return {role: "user", content: [{type: "text", text: text || " "},
-    ...images.map((f) => (f.url ? {type: "image_url", image_url: {url: f.url}}
-      : {type: "text", text: `[picture ${f.name}: not kept after reloading the page]`}))]};
+  const others = files.filter((f) => f.kind === "image" || f.kind === "file");
+  if (!others.length) return {role: "user", content: text};
+  return {role: "user", content: [{type: "text", text: text || " "}, ...others.map((f) => {
+    if (!f.url) return {type: "text", text: `[${f.name}: not kept after reloading the page]`};
+    return f.kind === "image" ? {type: "image_url", image_url: {url: f.url}}
+      : {type: "file", file: {filename: f.name, file_data: f.url}};
+  })]};
 }
 
 function body() {
@@ -255,13 +290,13 @@ function body() {
   const msgs = [];
   if (p.system?.trim()) msgs.push({role: "system", content: p.system.trim()});
   for (const m of cur.messages) if (m !== running?.msg) msgs.push(wire(m));
-  const req = {model: hl.model, messages: msgs, stream: true, stream_options: {include_usage: true}};
+  const req = {model: el.model.hidden ? hl.model : el.model.value, messages: msgs, stream: true, stream_options: {include_usage: true}};
   const effort = el.effort.value;
   if (effort && effort !== "auto") req.reasoning_effort = effort;
   for (const k of ["temperature", "top_p", "top_k", "min_p", "max_tokens"]) {
     if (p[k] !== undefined && p[k] !== null && p[k] !== "") req[k] = Number(p[k]);
   }
-  if (hl.ablate?.available) req.ablate = el.ablate.checked;
+  if (perRequestAblation()) req.ablate = el.ablate.checked;
   if (hl.mcp_tools && el.mcp.checked) req.strata_mcp = true;
   return req;
 }
@@ -344,6 +379,7 @@ async function answer() {
           if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
           if (j.usage) usage = j.usage;
           if (j.timings) timings = j.timings;
+          if (j.strata_mcp) { (msg.tools ||= []).push(j.strata_mcp); repaint(); }
           const c = j.choices?.[0];
           if (!c) continue;
           if (c.finish_reason) finish = c.finish_reason;

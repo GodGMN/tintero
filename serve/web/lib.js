@@ -29,7 +29,7 @@ export async function api(path, {method = "GET", body, signal} = {}) {
 }
 
 // ---------------------------------------------------------------- state shared by the pages
-export const S = {health: null, metrics: null, conn: "connecting", mcp: null};
+export const S = {health: null, metrics: null, conn: "connecting", mcp: null, status: null, live: null, models: null};
 const listeners = new Set();
 export const onChange = (f) => { listeners.add(f); return () => listeners.delete(f); };
 export const emit = () => listeners.forEach((f) => f());

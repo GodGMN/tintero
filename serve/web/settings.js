@@ -127,16 +127,17 @@ export function update() {
     ...fact("Model", hl.model_label || hl.model || "–"),
     ...fact("Version", hl.version ? `v${hl.version}` : "–"),
     ...fact("Context", hl.max_context ? `${int(hl.max_context)} tokens` : "–"),
-    ...fact("Conversations at once", hl.cache_slots ?? 1),
+    ...fact("Conversations at once", S.status?.concurrency?.serving || hl.active_slots || 1),
     ...fact("Pictures", hl.images ? "yes" : "no"),
     ...fact("API key", hl.api_key ? "required" : "not set"),
-    ...(hl.ablate?.available ? fact("Ablation", hl.ablate.default ? "on by default" : "available, off by default") : []));
+    ...(hl.ablate?.available ? fact("Ablation", S.metrics?.engine?.ablate_per_request !== 1 ? "on for every request"
+      : hl.ablate.default ? "on by default, per request" : "off by default, per request") : []));
   if (c) {
     el.ctxIn.min = c.min;
     el.ctxIn.max = c.max;
     const tested = c.tested && c.tested < c.max ? ` Tested up to ${ctx(c.tested)}.` : "";
-    const kv = c.kv_gb ? ` The cache for ${ctx(c.kv_ctx || c.context)} takes ${c.kv_gb} GB.` : "";
-    setText(el.ctxHelp, `Tokens, from ${ctx(c.min)} to ${ctx(c.max)}. Changing it reloads the model.${tested}${kv}`);
+    const load = c.load_s ? ` The last load took ${Math.round(c.load_s)} s.` : "";
+    setText(el.ctxHelp, `Tokens, from ${ctx(c.min)} to ${ctx(c.max)}. Changing it reloads the model.${tested}${load}`);
   }
   el.budget.hidden = !(S.budget && S.budget.supported);
   for (const [k, i] of Object.entries(el.sampling || {})) {

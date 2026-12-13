@@ -317,3 +317,11 @@ details.thinking .think-body { margin-top: 6px; color: var(--ink-soft); font-siz
   .setting { grid-template-columns: 1fr; }
   .setting .control input[type="text"], .setting .control input[type="password"] { width: 100%; }
 }
+.now pre.tail {
+  margin: 10px 0 0; padding: 8px 10px; max-height: 96px; overflow-y: auto;
+  border-left: 2px solid var(--cobalt-soft); background: var(--paper);
+  font: 12px/1.45 var(--mono); color: var(--ink-soft); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.msg .tool-line { margin: 4px 0; font: 12px/1.4 var(--mono); color: var(--ink-soft); }
+.msg .tool-line b { color: var(--cobalt); }
+.msg .tool-line.bad b { color: var(--bad); }

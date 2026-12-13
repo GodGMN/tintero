@@ -1,13 +1,11 @@
 // Monitor: decode and prefill speed, what the server is doing now, the hardware, totals and the last requests.
-import {S, api, bar, clear, clock, ctx, gib, h, int, n1, secs, setText, since, spark, tokens} from "./lib.js";
+import {S, bar, clear, clock, ctx, gib, h, int, n1, secs, setText, since, spark, tokens} from "./lib.js";
 import {serverState, stateLabel} from "./app.js";
 
 let all = false;
 export const showAll = () => all && !document.getElementById("page-monitor").hidden;
 
 const el = {};
-let lastStatus = 0;
-
 function figure(key, title, unit) {
   const value = h("div", {class: "value idle"}, "–");
   const sub = h("div", {class: "sub"});
@@ -33,6 +31,7 @@ export function mount(root) {
   el.nowTitle = h("h3", null, "–");
   el.nowBar = bar("cobalt");
   el.nowLines = h("div");
+  el.tail = h("pre", {class: "tail", hidden: true, "aria-label": "What the model is writing"});
   el.hwName = h("div", {class: "hw-name"});
   el.totals = h("div", {class: "totals"});
   el.guard = h("p", {class: "muted", hidden: true, style: {fontSize: "13px", marginTop: "10px"}});
@@ -46,11 +45,12 @@ export function mount(root) {
     h("div", {class: "mon-top"},
       figure("decode", "Decode", "tokens/s"),
       figure("prefill", "Prefill", "tokens/s"),
-      h("div", {class: "panel now"}, h("p", {class: "kicker"}, "Now"), el.nowTitle, el.nowBar, el.nowLines)),
+      h("div", {class: "panel now"}, h("p", {class: "kicker"}, "Now"), el.nowTitle, el.nowBar, el.nowLines, el.tail)),
     h("div", {class: "mon-mid"},
       h("section", null, h("h2", {class: "section"}, "Hardware", h("span", {class: "aside"}, "last minute")),
         h("div", {class: "hw"}, el.hwName, meter("vram", "VRAM"), meter("gpu", "GPU"), meter("ram", "RAM"),
-          meter("cpu", "CPU"), meter("temp", "Temperature"), meter("power", "Power"))),
+          meter("cpu", "CPU"), meter("temp", "Temperature"), meter("power", "Power"),
+          meter("pcie", "PCIe in"), meter("disk", "Disk read"))),
       h("section", null, h("h2", {class: "section"}, "Since start", el.sinceAside = h("span", {class: "aside"})),
         el.totals, el.guard)),
     h("section", null,
@@ -95,8 +95,7 @@ export function update() {
   d.facts.replaceChildren(
     h("div", null, h("b", null, n1(tot.peak_decode && (tot.peak_decode.tok_s ?? tot.peak_decode))), h("span", null, "peak")),
     h("div", null, h("b", null, n1(decodeMean)), h("span", null, "average")),
-    h("div", null, h("b", null, (m.engine && m.engine.speculation && m.engine.speculation.length)
-      ? m.engine.speculation.join(" + ") : "off"), h("span", null, "drafting")));
+    drafting(m));
 
   // --- prefill
   const p = el.prefill;
@@ -134,13 +133,23 @@ export function update() {
     if (live.generated != null) line("Written", `${int(live.generated)}${live.max_tokens ? ` of ${int(live.max_tokens)}` : ""} tokens`);
     line("Running for", secs(live.elapsed_s));
   }
-  line("Conversations at once", `${live.active || 0} answering · ${live.queued || 0} waiting`);
+  const places = S.status?.concurrency?.serving || S.health?.active_slots || 1;
+  const waited = S.status?.activity?.queue?.first_waited_s;
+  line("Conversations at once", `${live.active || 0} of ${places} answering · ${live.queued || 0} waiting` +
+    (live.queued && waited ? ` (${secs(waited)})` : ""));
   line("Context", `${ctx(m.engine && m.engine.max_context)} tokens`);
   const rl = m.reload;
   if (rl && (rl.state === "waiting" || rl.state === "running")) line("Reload", `${tokens(rl.from)} → ${tokens(rl.to)}`);
   if (rl && rl.state === "failed" && rl.error) line("Last reload", "failed");
   for (const mp of live.media_preparation || []) line("Preparing media", `${mp.stage || ""} · ${secs(mp.elapsed_s)}`);
   el.nowLines.replaceChildren(...lines);
+  // the end of what the running request writes, whichever client sent it (an agent's tool call too)
+  const tail = (state === "generating" || state === "reading") && S.live && S.live.tail;
+  el.tail.hidden = !tail;
+  if (tail) {
+    setText(el.tail, (S.live.tool ? `[${S.live.tool}] ` : "") + tail.replace(/^\s+/, ""));
+    el.tail.scrollTop = el.tail.scrollHeight;
+  }
 
   // --- hardware
   const gpuName = st.gpu_name ? `${st.gpu_name}${st.gpu_count > 1 ? ` × ${st.gpu_count}` : ""}` : "No GPU telemetry";
@@ -166,6 +175,9 @@ export function update() {
   setText(el.power.detail, hw.gpu_power_limit ? `of ${Math.round(hw.gpu_power_limit)} W` : "");
   el.power.bar.set(hw.gpu_power_limit ? hw.gpu_power / hw.gpu_power_limit : 0);
   el.power.line.draw(hist.gpu_power, hw.gpu_power_limit);
+  // experts that do not fit in VRAM come over PCIe (NVIDIA reports it) or from the disk
+  traffic(el.pcie, hw.gpu_pcie_rx_mb, hist.gpu_pcie_rx_mb);
+  traffic(el.disk, hw.disk_read_mb, hist.disk_read_mb);
 
   // --- totals
   setText(el.sinceAside, tot.since ? `${since(tot.since)}` : "");
@@ -199,12 +211,26 @@ export function update() {
   el.allBtn.hidden = !m.requests_kept || m.requests_kept <= 12;
   setText(el.allBtn, all ? "Show last 12" : "Show all");
 
-  // the Windows page-file warning lives in /v1/status: asked every 30 s
-  if (Date.now() - lastStatus > 30000) {
-    lastStatus = Date.now();
-    api("v1/status").then((s) => {
-      el.memnote.hidden = !s.memory_note;
-      setText(el.memnote, s.memory_note || "");
-    }).catch(() => {});
-  }
+  const note = S.status && S.status.memory_note;
+  el.memnote.hidden = !note;
+  setText(el.memnote, note || "");
+}
+
+// drafted tokens the model kept, over the requests shown; which drafter, when the engine says
+function drafting(m) {
+  let offered = 0, kept = 0;
+  for (const r of m.requests || []) { offered += r.drafts_offered || 0; kept += r.drafts_accepted || 0; }
+  const modes = (m.engine && m.engine.speculation) || [];
+  const label = modes.length ? `drafts kept · ${modes.join(" + ")}` : "drafts kept";
+  return h("div", null, h("b", null, offered ? `${Math.round((100 * kept) / offered)}%` : "–"), h("span", null, label));
+}
+
+function traffic(meter, now, series) {
+  const known = (series || []).some((x) => typeof x === "number") || typeof now === "number";
+  meter.val.parentElement.parentElement.hidden = !known;
+  if (!known) return;
+  setText(meter.val, typeof now === "number" ? `${now >= 100 ? Math.round(now) : now.toFixed(1)} MB/s` : "–");
+  const top = Math.max(1, ...(series || []).map((x) => x || 0));
+  meter.bar.set((now || 0) / top);
+  meter.line.draw(series);
 }

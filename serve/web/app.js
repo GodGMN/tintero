@@ -41,13 +41,20 @@ async function pollHealth() {
   setTimeout(pollHealth, busy || S.conn === "down" ? 1500 : 5000);
 }
 
-let metricFails = 0;
+let metricFails = 0, tick = 0;
 async function pollMetrics() {
   if (document.visibilityState === "visible" && S.conn !== "down") {
     try {
       S.metrics = await api(monitor.showAll() ? "metrics?requests=all" : "metrics");
       metricFails = 0;
       if (S.conn === "key") S.conn = "ok";
+      const state = S.metrics.live && S.metrics.live.state;
+      // what a running request is writing (any client's: an agent's tool call too) - only while one runs
+      S.live = state === "generating" || state === "reading" ? await api("status").catch(() => null) : null;
+      // capacity and queue, and the models a request can name (LoRA aliases): they change rarely
+      if (tick % 5 === 0) S.status = await api("v1/status").catch(() => S.status);
+      if (tick % 30 === 0) S.models = await api("v1/models").then((r) => r.data || []).catch(() => S.models);
+      tick++;
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) S.conn = "key";
       else if (++metricFails >= 3) S.conn = "down";
