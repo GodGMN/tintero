@@ -37,7 +37,12 @@ that setting, including when the two sources use different spellings.
 | `TINTERO_PROMPT_MEMO` | Yes | On | Reuses tokenization work for repeated parts of prompts. Set to `0` to disable it. |
 | `TINTERO_SERVER_LOG` | Yes | The run config's `log` path, if present | Mirrors server output to this file. Empty or `0` keeps output on the terminal. |
 | `TINTERO_UPDATE_CHECK` | Yes | On | Set to `0` to disable release lookups from `GET /api/update`. |
-| `TINTERO_GLM_RESPONSES_*` | Yes | [Responses limits](RESPONSES.md#settings-and-metrics) | Sets storage, job and event retention limits for `/v1/responses`. The `GLM` part of the name is historical. |
+| `TINTERO_RESPONSES_*` | Yes | [Responses limits](RESPONSES.md#settings-and-metrics) | Sets storage, job and event retention limits for `/v1/responses`. The older `TINTERO_GLM_RESPONSES_*` and `MAYA_GLM_RESPONSES_*` names still work. |
+| `TINTERO_THINK_RESERVE` | Yes | 1024 | Answer room, in tokens, that a thinking budget keeps when `max_tokens` is 1,024 or less. Also `MAYA_GLM_THINK_RESERVE`. |
+| `TINTERO_VIDEO_MAX_FRAMES` | | 240 | Frame limit of a video on the external vision path. Also `MAYA_VIDEO_MAX_FRAMES`. |
+| `TINTERO_DEBUG` | | Off | Developer control: one compact log line per request, for diagnosing empty turns. Also `MAYA_DEBUG`. |
+| `TINTERO_TURN_TRACE` | Yes | Off | Developer control: timing marks for each turn's preparation. Also `MAYA_TURN_TRACE`. |
+| `TINTERO_MOCK_TOK_S` | | Unthrottled | Test control: tokens per second of `--engine mock`. Also `MAYA_MOCK_TOK_S`. |
 
 `TINTERO_CONFIG`, `TINTERO_MODEL`, `TINTERO_HOST` and `TINTERO_PORT` are
 [container settings](PRESETS.md#run-a-preset) already using the Tintero prefix.
@@ -52,12 +57,8 @@ GPU backend per build directory. The `MAYA_*` and `STRATA_*` equivalents still
 work. `IK2_*` names in the [Inkling engine settings](#inkling-2-small) keep
 their names.
 
-The `MAYA_MOCK_*`, `MAYA_TEST_*`, `MAYA_DEBUG` and `MAYA_TURN_TRACE` variables
-are test or developer controls. Two server variables keep their older spellings:
-`MAYA_GLM_THINK_RESERVE` (the answer room, in tokens, a thinking budget keeps
-when `max_tokens` is 1,024 or less; default 1,024) and `MAYA_VIDEO_MAX_FRAMES`
-(the frame limit of the external vision path; default 240). Removed native
-engine settings in the changelog have no Tintero alias. `MAYA_VERSION` is read from the
+The other `MAYA_MOCK_*` and the `MAYA_TEST_*` variables are test controls.
+Removed native engine settings in the changelog have no Tintero alias. `MAYA_VERSION` is read from the
 `VERSION` file, and `MAYA_TOKENIZER` occurs only in tests.
 
 ## Persistent image projections
@@ -166,14 +167,14 @@ and again until `max_tokens`. The server watches every answer for one, in both t
   "continue" / "proceed" / "ok" does not start the count over, and the model is told at once which calls stay blocked.
   Within a row of the same call, a result that differs only in numbers or garbled bytes counts as the same (not for a
   wait with `sleep`). Blocks count in `/metrics`
-  `loop_guard.tool_blocked` and `maya:loop_guard_tool_blocked_total`.
+  `loop_guard.tool_blocked` and `tintero:loop_guard_tool_blocked_total`.
 - **A conversation that repeats itself:** once one piece of the model's own text turns up in 3 of its messages (or
   one call with the same result has run 3 times), the prompt leaves out what the model already wrote: a sentence of
   its reasoning or a paragraph of its answer text that it wrote before, and a tool round whose calls and results all
   repeat earlier ones with nothing new said. The model then reads what it found once, not dozens of copies of the
   same thoughts to go on from (GLM-5.3 had one sentence 543 times in an 88K prompt). Only the prompt changes, and each
   message depends only on the ones before it, so the next request's prompt starts the same and the cache holds.
-  Counted in `loop_guard.collapsed` and `maya:loop_guard_collapsed_total`.
+  Counted in `loop_guard.collapsed` and `tintero:loop_guard_collapsed_total`.
 - **An answer that ends the turn with nothing new:** in a conversation that repeats itself a model can end its turn
   with its own words about the loop ("OK - the loop guard is right. Break out: use what I have") or with what it
   already said - and the agent stops there while the work is not done. Such an answer goes on: a short user message,
@@ -184,7 +185,7 @@ and again until `max_tokens`. The server watches every answer for one, in both t
   answering the user, and a sentence said again across user turns is the user asking the same kind of thing again,
   not a loop (#921). The reasoning is not re-opened: it was closed before the answer went out, so the model goes on
   in the answer's own channel (a client sees the answer continue, not its thinking rewritten, with a paragraph break
-  before the continuation). Counted in `loop_guard.kept_going` and `maya:loop_guard_kept_going_total`.
+  before the continuation). Counted in `loop_guard.kept_going` and `tintero:loop_guard_kept_going_total`.
 - **A turn-end marker inside the thinking:** a model that quotes these markers, or writes about them, wrote them in its
   thinking - and there the server ended the turn (or the engine itself, at its EOS token): the thinking was cut off
   and the answer never came. Inside the thinking such a marker is the model's text, not the turn's end: the server
@@ -197,8 +198,8 @@ and again until `max_tokens`. The server watches every answer for one, in both t
 The server window gets a line for each loop broken (`[tintero] loop guard: a 19-token block 5 times in the answer at
 token 1,763: repeats dropped, a short repetition penalty`); `/metrics` marks that request (Loop guard,
 on hover what it did) and counts the loops since the start, as do `/metrics` (`loop_guard`) and
-`/metrics/prometheus` (`maya:loop_guard_*_total`; the notes across turns: `[tintero] loop guard: `bash` 3 times with the
-same arguments and result: a note after it`, `maya:loop_guard_tool_repeats_total`).
+`/metrics/prometheus` (`tintero:loop_guard_*_total`, also under the older `maya:` prefix for one release; the notes across turns: `[tintero] loop guard: `bash` 3 times with the
+same arguments and result: a note after it`, `tintero:loop_guard_tool_repeats_total`).
 
 Off for the server: `TINTERO_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
 with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completions, Anthropic Messages).

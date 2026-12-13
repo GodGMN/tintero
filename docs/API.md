@@ -235,7 +235,7 @@ curl -fsS -X DELETE "$BASE/v1/responses/$ID" -H "Authorization: Bearer $KEY"
 ```
 
 Unknown, expired, deleted and other-key ids all return 404. Unsupported parameters return 400
-before generation (`conversation` and `strata_mcp` among them).
+before generation (`conversation` and `tintero_mcp` / `strata_mcp` among them).
 
 ## Anthropic Messages
 
@@ -276,8 +276,10 @@ mirror llama.cpp's: context size, template and slot activity.
 `GET /metrics/prometheus` is the stable scraping route (`text/plain; version=0.0.4`). It carries
 llama.cpp's counters (`llamacpp:prompt_tokens_total`, `llamacpp:tokens_predicted_total`,
 `llamacpp:predicted_tokens_seconds`, `llamacpp:requests_processing`, ...) and Tintero's own
-(`maya:requests_total`, `maya:engine_alive`, `maya:loop_guard_*`, `maya:responses_cache_*`,
-`maya:responses_jobs_*`). None contain prompts or key material. A scrape job with a key:
+(`tintero:requests_total`, `tintero:engine_alive`, `tintero:loop_guard_*`,
+`tintero:responses_cache_*`, `tintero:responses_jobs_*`). Each `tintero:` series is also sent
+under its older `maya:` name for one release; move dashboards to the new prefix. None contain
+prompts or key material. A scrape job with a key:
 
 ```yaml
 scrape_configs:
@@ -302,20 +304,23 @@ The server starts them in the background and names each tool `<server>__<tool>`.
 curl -fsS "$BASE/mcp" -H "Authorization: Bearer $KEY"
 ```
 
-Tools are offered only when a Chat Completions request asks for them with `"strata_mcp": true`;
+Tools are offered only when a Chat Completions request asks for them with `"tintero_mcp": true`
+(the older `"strata_mcp": true` still works);
 every other request behaves as if no MCP server existed. The server then runs the tool loop
 itself (at most 8 rounds, tool output capped at 20,000 characters) and the response message
-carries a `strata_mcp` list describing each call.
+carries a `tintero_mcp` list describing each call (and the same list as `strata_mcp`, for older
+clients; streamed chunks carry both fields too).
 
 ```sh
 curl -fsS "$BASE/v1/chat/completions" \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Add 2 and 3."}],"strata_mcp":true,"max_tokens":128}'
+  -d '{"messages":[{"role":"user","content":"Add 2 and 3."}],"tintero_mcp":true,"max_tokens":128}'
 ```
 
 Scope and limits:
 
-- Chat Completions only. `/v1/responses` rejects `strata_mcp` with 400; `/v1/messages` ignores it.
+- Chat Completions only. `/v1/responses` rejects `tintero_mcp` and `strata_mcp` with 400;
+  `/v1/messages` ignores them.
 - The request must be `application/json` (415 otherwise) and carry no foreign `Origin` (403), so a
   web page elsewhere cannot trigger tools.
 - Tools run on the host with the server's own permissions. Anyone who can reach the port with a

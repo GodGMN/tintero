@@ -967,7 +967,8 @@ def probe_build(root: Path = ROOT, config: dict[str, Any] | None = None,
     if not version and isinstance(server_health, dict):
         version = server_health.get("version")
     if not version and isinstance(server_metrics, dict):
-        version = (server_metrics.get("engine") or {}).get("maya_version")
+        engine = server_metrics.get("engine") or {}
+        version = engine.get("tintero_version") or engine.get("maya_version")   # (maya_version: older servers)
 
     git_commit = None
     git_dirty = None

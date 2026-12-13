@@ -533,9 +533,11 @@ class Responses(ResponseCase):
 
 class BackgroundDeadlineConfig(unittest.TestCase):
     def test_job_timeout_default_and_environment_overrides(self):
-        public = "TINTERO_GLM_RESPONSES_JOB_TIMEOUT_S"
+        public = "TINTERO_RESPONSES_JOB_TIMEOUT_S"
+        older = "TINTERO_GLM_RESPONSES_JOB_TIMEOUT_S"
         legacy = "MAYA_GLM_RESPONSES_JOB_TIMEOUT_S"
-        for env, expected in (({}, 1800), ({legacy: "600"}, 600), ({public: "1200", legacy: "600"}, 1200)):
+        for env, expected in (({}, 1800), ({legacy: "600"}, 600), ({public: "1200", legacy: "600"}, 1200),
+                              ({older: "900", legacy: "600"}, 900), ({public: "1200", older: "900"}, 1200)):
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
                 self.assertEqual(limits_from_env()["JOB_TIMEOUT_S"], expected)
 

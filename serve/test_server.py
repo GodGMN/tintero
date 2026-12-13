@@ -852,7 +852,8 @@ class PrometheusMetrics(unittest.TestCase):
                 self.assertTrue(r.headers["Content-Type"].startswith("text/plain; version=0.0.4"))
                 text = r.read().decode()
             lines = dict(l.split(" ", 1) for l in text.splitlines() if not l.startswith("#"))
-            self.assertEqual(lines["maya:requests_total"], "1")
+            self.assertEqual(lines["tintero:requests_total"], "1")
+            self.assertEqual(lines["maya:requests_total"], "1")                 # (the older name, one release)
             self.assertGreater(int(lines["llamacpp:tokens_predicted_total"]), 0)
             self.assertEqual(lines["llamacpp:requests_deferred"], "0")
             self.assertIn("# TYPE llamacpp:prompt_tokens_total counter", text)
@@ -1954,7 +1955,7 @@ class DiscoveryAndMetrics(unittest.TestCase):
         try:
             props = json.loads(self.get("/props")[2])
             self.assertEqual(props["model_path"], engine.model_path)
-            self.assertEqual(props["build_info"], "Strata 0.1.21")
+            self.assertEqual(props["build_info"], "Tintero 0.1.21")
             for busy in (True, False):
                 with self.svc.status_lock:
                     self.svc.status["busy"] = busy
