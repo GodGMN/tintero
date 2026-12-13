@@ -68,6 +68,7 @@ from serve.live_lora import Adapter, LiveLora  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
+from serve.response_schema import with_system_note  # noqa: E402
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
@@ -3395,22 +3396,40 @@ class Service:
         kwargs.pop("_qwen4_system", None)
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
+        inkling = getattr(self.template, "inkling", False)
+        required_any = False
         if force is not None and tools:
-            kwargs["enable_thinking"] = False
+            if inkling and not force:
+                only = ((tools[0].get("function") if isinstance(tools[0].get("function"), dict) else tools[0]).get("name")
+                        if len(tools) == 1 and isinstance(tools[0], dict) else "")
+                if isinstance(only, str) and only:
+                    force = only
+                else:
+                    # Inkling puts the tool name before <|content_invoke_tool_json|>, so a bare <|message_model|>
+                    # cannot force a call when several tools are offered (it leaves <|content_thinking|> open and
+                    # traps thinking_off in empty-thinking loops). Keep thinking intact and instruct a tool call.
+                    required_any = True
+            if not required_any:
+                kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **effort_kwargs(self.default_effort)}
+        if required_any:
+            messages = with_system_note(
+                messages,
+                "You must call one of the available tools to answer this request. Do not respond with plain text alone.",
+            )
         prefill = ""
-        if force is not None and tools:
-            if getattr(self.template, "inkling", False):
+        if force is not None and tools and not required_any:
+            if inkling:
                 # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
                 # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
-                prefill = "<|message_model|>" + (force + "<|content_invoke_tool_json|>" if force else "")
+                prefill = "<|message_model|>" + force + "<|content_invoke_tool_json|>"
             else:
                 if "<arg_key>" in self.template.source:
                     prefill = CALL_START + (force or "")
                 else:
                     prefill = CALL_START + "\n" + (f"<function={force}>\n" if force else "")
-        if getattr(self.template, "inkling", False) and (
+        if inkling and (
                 kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") in ("none", 0)):
             if not self.native_inkling_guard:
                 raise ValueError("disabling Inkling thinking requires single-token segment markers")
@@ -3425,7 +3444,6 @@ class Service:
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         self.embeddings.path = None
         media = media_of(messages)
-        inkling = getattr(self.template, "inkling", False)
         if media:
             if self.vision is None and inkling:
                 # Inkling 2: tintero has no vision tower of its own (the GGUF leaves it out); with a "vision" entry in
@@ -4281,7 +4299,7 @@ class Service:
                 if self.native_inkling_guard and (not thinking or think_budget > 0):
                     # Disabling reasoning takes precedence over any token allowance.
                     ink_budget = InklingThinkingBudget(self.inkling_marks, think_budget if thinking else 0,
-                                                       max_new, allow_tools=bool(tools) and not thinking)
+                                                       max_new, allow_tools=bool(tools))
                 budgeted = in_think and think_budget > 0   # (0 = no budget: the end token is still tracked)
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a

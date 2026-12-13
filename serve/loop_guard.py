@@ -308,7 +308,7 @@ class InklingGuard(ToolSafeGuard):
         self.markers = frozenset(marks.values())
         self.close_tokens = (marks[INK_END], marks[INK_MODEL], marks[INK_TEXT])
         self.empty_frame = (marks[INK_MODEL], self.think, self.think_end)
-        self.empty_span = 0
+        self.empty_span = int(prompt_tail == self.empty_frame[0])
         self.empty_recovered = False
         if prompt_tail is not None:
             self._follow(prompt_tail)
