@@ -13,7 +13,7 @@ The native Qwen4 engine targets RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`
 | LM-head shortlist screen (`proxy_gemv_dp4a_kernel`, the MTP draft head and the opt-in 2-bit decode proxy) | `__dp4a` over the packed 1-bit/2-bit proxy, one int8 quantization of the activation per block | same kernel: the shim maps `__dp4a` to `v_dot4_i32_iu8`, and hipcc reports `gfx1100` as 11.0, so the sm_75 gate that guards the kernel body selects it. The startup line prints `dp4a screen` or `smem screen`. |
 | Elastic KV and expert pools | CUDA driver VMM (`cuMem*`) | `hipMem*` with the same calls |
 | Dense GEMMs | cuBLAS, TF32 allowed | On `gfx1100`, large aligned FP16 prompt projections use native WMMA with FP32 accumulation and output. BF16, small shapes, verify/decode, and unsupported devices keep hipBLAS. |
-| Low-bit IQ expert tiles (IQ2_XXS/XS/S, IQ3_S/XXS, IQ4_XS) | Signed INT8 tensor-core products | The same dispatch rules as CUDA, with signed products from [the HIP emulation](../../src/qwen4/mma_emulation.cuh). See [RDNA 3 INT8 tiles](#rdna-3-int8-tiles). |
+| Low-bit IQ expert tiles (IQ2_XXS/XS/S, IQ3_S/XXS, IQ4_XS) | Signed INT8 tensor-core products | Kept on the FP16 expert tiles by default (`QWEN4_IQ_I8_TILES_PORTED = 0`, using native wave32 WMMA FP16 on `gfx1100`), because emulated `mma16832_s8` measured 2.1× slower on `gfx1100`. Set `TINTERO_QWEN4_IQ_I8=1` to run the emulated INT8 tiles. See [RDNA 3 INT8 tiles](#rdna-3-int8-tiles). |
 | Decode and verify graphs | CUDA graphs | HIP graphs (stream capture). Measured on `gfx1100`: disabling them costs 3.2 % of non-speculative decode and 8 % of MTP decode, so capture works and pays. |
 
 To run the emulated products on NVIDIA, build with `-DCMAKE_CUDA_FLAGS=-DQWEN4_EMULATE_MMA`. The parity script passes with that build on the DGX Spark, so the kernels and the emulation agree. The synthetic model never has Q4_K gate and down experts together, so the INT8 prompt tiles (`mma16832_s8`) only run on the real GGUF; their emulation is checked exactly against the PTX instruction by `qwen4_mma_emulation_test`. What only an AMD GPU can test is the DPP lane exchange, hipCUB, `hipMem*`, HIP graphs and hipBLAS.
@@ -44,9 +44,9 @@ To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and se
 
 ## RX 7900 XT verification
 
-These measurements predate restoration of the shared IQ INT8 dispatch and the
-60 GiB threshold for automatic 2,048-token chunks. Recheck speed and generated
-IDs on the same weights before applying the numbers to the current build.
+These measurements use the default FP16 IQ expert tiles on HIP (`QWEN4_IQ_I8_TILES_PORTED = 0`)
+and predate the latest `main` merge. The automatic 2,048-token prefill chunk stays gated at
+60 GiB (matching `main`); set `TINTERO_QWEN4_PREFILL_CHUNK=2048` to opt in on 20–24 GiB RDNA 3 cards.
 
 - `qwen4_iq_lowbit_test`: GPU decode matched ggml for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S and IQ1_M; `qwen4_qsa_topk_test` also passed.
 - Two split synthetic models, covering the newer low-bit formats and IQ3_XXS/IQ4_XS, matched the CPU reference on all eight greedy tokens in both FP32 and Q8 KV runs. The FP32 max logit delta was below 0.0007 in each case.
@@ -61,11 +61,13 @@ IDs on the same weights before applying the numbers to the current build.
 
 ## <a name="rdna-3-int8-tiles"></a>RDNA 3 INT8 tiles
 
-For eligible shapes, the IQ gate/up and down tiles use the signed integer
-products in `mma_emulation.cuh` on HIP. Both chunked and windowed prefill
-retain this path with native FP16 WMMA disabled. To compare against FP16
-expert tiles, run the same model and prompt with `TINTERO_QWEN4_MOE_FP16=1`.
-Keep the chunk size fixed for this comparison.
+By default, HIP keeps the low-bit IQ gate/up and down tiles on the FP16 tile
+path (`QWEN4_IQ_I8_TILES_PORTED = 0`, which runs native wave32 WMMA FP16 on
+`gfx1100`). Enabling the emulated signed INT8 products (`mma16832_s8` via
+`v_dot4_i32_iu8`) measured 2.1× slower on an RX 7900 XT (2,651 → 1,245 prefill
+tok/s at 8,192 tokens and 2,595 → 1,228 at 32,672, identical greedy IDs). Set
+`TINTERO_QWEN4_IQ_I8=1` to force the emulated INT8 IQ tiles on any backend for
+A/B comparison; keep the chunk size fixed when comparing.
 
 The [native INT8 wrapper](../../src/qwen4/rdna3_wmma_iu8.cuh) is experimental.
 Only the [standalone layout probe](../../tests/qwen4_rdna3_wmma_iu8_layout.hip)
@@ -125,7 +127,7 @@ Estimates, not yet measured: the Q4_K_M weights the engine keeps on the GPU take
 |---|---|
 | Crash or wrong tokens only with the decode graph (parity case "... graph", or `native-check-no-graph` passes) | `TINTERO_QWEN4_NO_GRAPH=1` |
 | Error in `hipMem*`, "VMM", or growing the KV cache | `TINTERO_QWEN4_ELASTIC=0` (fixed KV for the whole context; lower `--ctx`) |
-| Wrong tokens in long prompts, right with `TINTERO_QWEN4_MOE_FP16=1` | INT8 Q4_K expert kernels (emulated `mma16832_s8` or `__dp4a`). The low-bit IQ formats never take an INT8 tile on HIP, so they are not affected. |
+| Wrong tokens in long prompts, right with `TINTERO_QWEN4_MOE_FP16=1` | INT8 Q4_K expert kernels (emulated `mma16832_s8` or `__dp4a`). By default the low-bit IQ formats use the FP16 tiles on HIP (unless `TINTERO_QWEN4_IQ_I8=1` is set), so they are not affected. |
 | Wrong tokens, right with `TINTERO_QWEN4_NO_WY=1` | GatedDeltaNet chunk kernels |
 | Wrong tokens, right only with `TINTERO_QWEN4_FP32=1` | an emulated FP16 product or hipBLAS; FP32 avoids every emulated product |
 | Wrong top tokens with sampling | `TINTERO_QWEN4_TOP20=0` (hipCUB block sort) |

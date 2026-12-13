@@ -62,8 +62,8 @@ __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __
                                                                float* __restrict__ y,
                                                                int M, int N, int K) {
     constexpr int kTokens = (Warps / 4) * 64;   // 64 tokens per four warps
-    __shared__ __half s_w[kRows][kStride];
-    __shared__ __half s_x[kTokens][kStride];
+    __shared__ __align__(16) __half s_w[kRows][kStride];
+    __shared__ __align__(16) __half s_x[kTokens][kStride];
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int row0 = blockIdx.x * kRows, tok0 = blockIdx.y * kTokens;
