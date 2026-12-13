@@ -44,7 +44,7 @@ float block_dot(const uint8_t* data, const float* x, size_t width, size_t lane) 
 } // namespace
 
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
-                    const DeviceBuffer<uint8_t>& weights, const DeviceBuffer<float>& input,
+                    std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
                     DeviceBuffer<float>& output, size_t rows) {
     int block, bytes;
     if (!strata::block_geometry(type, block, bytes) || !rows || rows > INT32_MAX ||

@@ -50,12 +50,18 @@ def unpack_tensors(tensors):
 
 def compare(model, split, oracle):
     expected, ref = run(oracle, "--scalar-reference")
-    for path, budget in [(model, "512"), (split, "1"), (model, "0")]:
-        ids, logits = run(path, *DEVICE, "--cache-mib", budget)
+    for path, budget, flags in [(model, "512", []), (split, "1", []), (model, "0", []),
+                                (split, "512", ["--preload-experts"])]:
+        ids, logits = run(path, *DEVICE, "--cache-mib", budget, *flags)
         error = np.max(np.abs(logits - ref))
-        print(path.name, budget, ids, "max_abs_error", error, flush=True)
+        print(path.name, budget, *flags, ids, "max_abs_error", error, flush=True)
         if ids != expected or error > 0.01:
             raise AssertionError(f"Expected {expected}, got {ids}, logit error {error}")
+    too_small = subprocess.run([ENGINE, "--model", str(model), *DEVICE, "--tokens", "1",
+                                "--cache-mib", "1", "--preload-experts"],
+                               capture_output=True, text=True, timeout=30)
+    if too_small.returncode != 1 or "Experts exceed" not in too_small.stderr:
+        raise AssertionError(f"Expected preload budget failure: {too_small.stderr}")
     return expected
 
 

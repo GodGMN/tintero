@@ -3,6 +3,7 @@
 #include <sycl/sycl.hpp>
 #include <cstdint>
 #include <stdexcept>
+#include <span>
 #include <utility>
 
 namespace tintero::intel {
@@ -29,7 +30,7 @@ public:
 
 // One dense GGUF matrix, row-major. Use the same queue for copies and projection.
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
-                    const DeviceBuffer<uint8_t>& weights, const DeviceBuffer<float>& input,
+                    std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
                     DeviceBuffer<float>& output, size_t rows);
 
 } // namespace tintero::intel

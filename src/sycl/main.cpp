@@ -156,13 +156,14 @@ int main(int argc, char** argv) try {
             if (size < 0) throw std::invalid_argument("Invalid cache size");
             options.cache_mib = size;
         } else if (arg == "--cpu") options.cpu = true;
+        else if (arg == "--preload-experts") options.preload_experts = true;
         else if (arg == "--scalar-reference") options.scalar_reference = true;
         else if (arg == "--serve") serve = true;
         else throw std::invalid_argument("Unknown argument: " + std::string(arg));
     }
-    if (path.empty() || (serve && !req.prompt.empty()) || (!serve && req.prompt.empty()) || (options.cpu && options.scalar_reference))
+    if (path.empty() || (serve && !req.prompt.empty()) || (!serve && req.prompt.empty()) || ((options.cpu || options.preload_experts) && options.scalar_reference))
         throw std::invalid_argument("Usage: tintero-qwen4-sycl --model FILE (--tokens IDS [--gen N] | --serve) "
-                                    "[--cpu | --scalar-reference] [--max-context N] [--cache-mib N]");
+                                    "[--cpu | --scalar-reference] [--max-context N] [--cache-mib N] [--preload-experts]");
     qwen4::Weights weights(path, options);
     const auto maximum = weights.integer("qwen4exp.context_length");
     if (maximum < 1 || maximum > INT32_MAX || context > maximum)

@@ -25,6 +25,7 @@ struct Weights::Impl {
     };
     std::optional<DeviceBuffer<float>> input, output;
     std::optional<DeviceBuffer<uint8_t>> transient;
+    std::unordered_map<const uint8_t*, DeviceBuffer<uint8_t>> resident;
     std::list<Entry> cache;
     std::unordered_map<const uint8_t*, std::list<Entry>::iterator> index;
     size_t budget = 0, cached = 0, chunk = 0;
@@ -71,10 +72,53 @@ struct Weights::Impl {
         const size_t memory = device.get_info<sycl::info::device::global_mem_size>();
         const size_t max_alloc = device.get_info<sycl::info::device::max_mem_alloc_size>();
         constexpr size_t mib = 1u << 20;
-        budget = std::min(options.cache_mib, (memory / mib) * 3 / 4) * mib;
+        const size_t cap = options.preload_experts ? memory / 8 * 7 : memory / 4 * 3;
+        budget = std::min(options.cache_mib, cap / mib) * mib;
         chunk = std::min(64 * mib, max_alloc);
         std::cerr << "SYCL " << (options.cpu ? "CPU " : "Intel GPU ")
                   << device.get_info<sycl::info::device::name>() << " cache_mib=" << budget / mib << '\n';
+        if (options.preload_experts) preload(max_alloc);
+    }
+
+    // Read expert tensors in physical file order. A single device allocation per
+    // tensor avoids thousands of small allocations and unaligned disk accesses.
+    void preload(size_t max_alloc) {
+        const auto blocks = as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count");
+        const auto* auxiliary = files.front()->get("qwen4exp.nextn_predict_layers");
+        const auto drafts = auxiliary ? as_integer(*auxiliary, "qwen4exp.nextn_predict_layers") : 0;
+        if (blocks < 1 || blocks > INT32_MAX || drafts < 0 || drafts >= blocks)
+            throw std::runtime_error("Invalid Qwen4 block count");
+        size_t required = 0;
+        std::vector<const Tensor*> selected;
+        for (const auto& file : files) {
+            const size_t first = selected.size();
+            for (const auto& info : file->tensors()) {
+                if (info.shape.size() != 3 || !info.name.ends_with("_exps.weight")) continue;
+                if (drafts && info.name.starts_with("blk.")) {
+                    const auto end = info.name.find('.', 4);
+                    if (std::stoi(info.name.substr(4, end - 4)) >= blocks - drafts) continue;
+                }
+                const auto& t = get(info.name);
+                if (t.total_bytes > max_alloc || t.total_bytes > budget - required)
+                    throw std::runtime_error("Experts exceed SYCL allocation or --cache-mib limit");
+                required += t.total_bytes;
+                selected.push_back(&t);
+            }
+            std::sort(selected.begin() + first, selected.end(), [](const Tensor* a, const Tensor* b) {
+                return a->info->offset < b->info->offset;
+            });
+        }
+        if (selected.empty()) throw std::runtime_error("No routed expert tensors found");
+        for (const auto* t : selected) {
+            auto& dst = resident.try_emplace(t->data, *queue, t->total_bytes).first->second;
+            if (dst.size() != t->total_bytes) throw std::runtime_error("Conflicting expert lengths");
+            for (size_t offset = 0; offset < t->total_bytes; offset += chunk) {
+                queue->memcpy(dst.data() + offset, t->data + offset,
+                              std::min(chunk, t->total_bytes - offset)).wait_and_throw();
+            }
+        }
+        budget -= required;
+        std::cerr << "SYCL resident_expert_bytes=" << required << " remaining_cache_bytes=" << budget << '\n';
     }
 
     const DeviceBuffer<uint8_t>& matrix(const uint8_t* data, size_t bytes) {
@@ -160,10 +204,15 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     if (!input || input->size() < x.size()) input.emplace(queue, x.size());
     if (!output || output->size() < std::min(batch, rows)) output.emplace(queue, std::min(batch, rows));
     queue.memcpy(input->data(), x.data(), x.size() * sizeof(float)).wait_and_throw();
+    const auto fixed = impl_->resident.find(t.data);
     for (size_t start = 0; start < rows; start += batch) {
         const auto n = std::min(batch, rows - start);
-        const auto& weights = impl_->matrix(data + start * t.row_bytes, n * t.row_bytes);
-        tintero::intel::project(queue, t.info->type, x.size(), weights, *input, *output, n).wait_and_throw();
+        const auto bytes = n * t.row_bytes;
+        const auto* src = data + start * t.row_bytes;
+        const auto* device = fixed == impl_->resident.end()
+            ? impl_->matrix(src, bytes).data()
+            : fixed->second.data() + (src - t.data);
+        tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input, *output, n).wait_and_throw();
         queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
     }
     return result;

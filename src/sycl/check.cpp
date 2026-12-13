@@ -56,7 +56,7 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
     DeviceBuffer<float> input(queue, width), result(queue, rows);
     queue.memcpy(weights.data(), data, rows * stride).wait_and_throw();
     queue.memcpy(input.data(), x.data(), width * sizeof(float)).wait_and_throw();
-    tintero::intel::project(queue, type, width, weights, input, result, rows).wait_and_throw();
+    tintero::intel::project(queue, type, width, {weights.data(), weights.size()}, input, result, rows).wait_and_throw();
     std::vector<float> actual(rows);
     queue.memcpy(actual.data(), result.data(), rows * sizeof(float)).wait_and_throw();
     double max_error = 0;

@@ -57,6 +57,7 @@ public:
     struct SyclOptions {
         bool cpu = false;
         bool scalar_reference = false;
+        bool preload_experts = false;
         size_t cache_mib = 512;
     };
     Weights(const std::string& path, SyclOptions options);

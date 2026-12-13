@@ -51,11 +51,34 @@ python3 -m serve.server --engine tintero --config docs/qwen4/sycl-b50.json
 The preset starts at 2,048 context tokens and an 8 GiB weight cache. These
 are trial settings. The CLI default is 512 MiB. The cache holds compressed
 matrix chunks of up to 64 MiB each and uses least-recently-used eviction.
-Only selected expert slices are staged. The weight budget is capped at 75%
+Only selected expert slices are staged. By default the weight budget is capped at 75%
 of reported device memory. It excludes runtime allocations, host copies and
 KV state. Set `--cache-mib 0` to stream all matrices. On exit, the engine prints
 cache hits, misses and byte counts. Staged bytes count buffers created on
 cache misses, not measured PCIe traffic.
+
+### Optional expert preload
+
+The [resident preset](qwen4/sycl-b50-resident.json) disables thinking by default
+and preloads the routed experts. Run it from the repository root with
+
+```sh
+python3 -m serve.server --engine tintero --config docs/qwen4/sycl-b50-resident.json
+```
+
+For the CLI, try `--preload-experts --cache-mib 13824` in place of
+`--cache-mib 8192` on a dedicated 16 GiB B50 with the IQ3_XXS checkpoint.
+This mode raises the budget ceiling to 87.5% of reported memory and reserves
+space for all routed expert tensors in the main model. The remainder caches
+dense projections. The command checks the budget and maximum allocation size
+before copying tensors in file order. If allocation fails, omit
+`--preload-experts` to return to on-demand loading.
+
+Preloading trades a longer startup for fewer random reads during decoding.
+The embedding tables still use host file mappings. The 21.76 GB n-gram shard
+supplies only selected rows per token, so page cache misses on that file can
+still affect latency. Compare the first request with a repeat in the same
+engine process and record the time to load the model separately.
 
 ## Numerical checks
 
@@ -105,3 +128,34 @@ system). During transfers it sustained 0.83 GB/s to the GPU and 0.91 GB/s back
 using 16 synchronous 64 MiB copies per direction from pinned host memory.
 Check the upstream bridge under load before comparing results on another system.
 A separate device allocation test wrote and verified a 12 GiB pattern.
+
+
+### Qwen4-35B-A3B IQ3_XXS, 2,048-token context
+
+The test used the ISTA GSQ-RCO IQ3_XXS first shard on a mechanical disk and
+the Q8_0 n-gram shard on a SATA SSD. The engine received the five tokens for
+`La capital de España es` and generated six tokens greedily, twice in the
+same process. All four outputs had identical token IDs. Decode speed counts
+the five steps after the first token. Engine setup and prompt time are separate.
+
+| Mode | Engine setup | First prompt | First decode | Repeated prompt | Repeated decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| On demand, 8 GiB | 3.7 s | 110.3 s | 0.15 tok/s | 2.50 s | 4.24 tok/s |
+| Preloaded, 13.5 GiB | 66.3 s | 16.0 s | 3.73 tok/s | 1.12 s | 4.30 tok/s |
+
+The preloaded process used 13.31 GiB of resident VRAM after the first request.
+It decoded a different code completion at 4.11 tok/s and a short chat at
+4.08 tok/s. These are individual runs. The OS page cache was shared across
+runs, so startup timings depend on which file pages were already cached.
+
+To isolate storage, we read 16 mapped Q8_0 rows per input token for the same
+32 tokens on each disk. With cold file pages the 512 reads took 26.05 s on the
+HDD and 0.277 s on the SSD. Repeats took less than 1 ms on both. This measures
+row retrieval alone. A symlink from the second shard name beside the main GGUF
+to the n-gram file on the SSD is sufficient.
+
+The resident preset also served two streaming chat completions over loopback.
+After a 73 s server startup, the first answer was “Madrid” (22.5 s to first
+content, including the initial dense weight uploads). The second prompt used
+41 input tokens and generated 69 tokens in Spanish at a server-reported
+4.4 tok/s. First content arrived after 8.7 s and the request took 24.4 s total.
