@@ -5,6 +5,8 @@
 #include "dflash2.cuh"
 #include "doorbell.cuh"
 #include "elastic_vmm.hpp"
+#include "allocation_retry.hpp"
+#include "prefill_defaults.hpp"
 #include "head_proxy.cuh"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
@@ -549,13 +551,6 @@ private:
     size_t count_ = 0, round_ = 0, busy_ = 0;
     std::atomic<size_t> next_{0};
     bool stop_ = false;
-};
-
-struct GpuAllocationFailure : std::runtime_error {
-    explicit GpuAllocationFailure(size_t n)
-        : std::runtime_error(std::string("Qwen4 GPU: cudaMalloc: ") + cudaGetErrorString(cudaErrorMemoryAllocation)),
-          requested(n) {}
-    size_t requested;
 };
 
 struct GpuBuf {
@@ -11844,19 +11839,21 @@ struct GpuModel::Impl {
             }
             mtp_snap_slots = std::clamp(std::max(mtp_steps, suffix_snaps), 1, kMaxVerifyTokens - 1);
         }
-        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
+        size_t initial_free = 0, initial_total = 0;
+        if (cudaMemGetInfo(&initial_free, &initial_total) != cudaSuccess)
+            initial_free = initial_total = 0;
+#ifdef STRATA_USE_HIP
+        const bool desktop_35b = false;
+#else
+        const bool desktop_35b = width == 2048 && n_layers == 40 && n_experts == 256;
+#endif
+        const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b);
+        prefill_chunk = defaults.chunk;
+        prefill_window = defaults.window;
+        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK"))
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
-        } else {
-            size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(60) << 30)) {
-                prefill_chunk = kMaxPrefillChunk;
-            }
-        }
-        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_WINDOW")) {
+        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_WINDOW"))
             prefill_window = std::clamp(std::atoi(v), 0, kMaxPrefillWindow);
-        } else {
-            prefill_window = kDefaultPrefillWindow;
-        }
         if (prefill_window > prefill_chunk) {
             prefill_window = (prefill_window / prefill_chunk) * prefill_chunk;
         }
@@ -11946,7 +11943,7 @@ struct GpuModel::Impl {
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
         const size_t win_res_bytes = (!has_dflash && prefill_window > prefill_chunk)
             ? size_t(prefill_window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
-        vram_headroom = size_t(640) << 20;
+        vram_headroom = size_t(defaults.reserve_mib) << 20;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_VRAM_RESERVE_MIB", parsed)) {
             vram_headroom = parsed;
         }
@@ -12422,20 +12419,7 @@ struct GpuModel::Impl {
         verify_snap_slots = has_dflash ? df_max_n : mtp_snap_slots;
         max_idx_k_cap = max_idx_k;
         max_idx_q_cap = max_idx_q;
-        try {
-            alloc_startup_scratch(min_pool_size, max_sel_pos);
-        } catch (const GpuAllocationFailure& failure) {
-            // The desktop can consume VRAM while experts are being staged on the host.
-            // Retry once, keeping the buffers that already fit and the per-pool floors.
-            const size_t available = shrinkable_pool_bytes();
-            if (!available) throw;
-            cudaGetLastError();
-            const size_t reclaim = std::min(available, failure.requested + vram_headroom);
-            shrink_vram_pools(reclaim);
-            std::fprintf(stderr, "qwen4: retrying startup scratch after reclaiming %.1f MiB from experts\n",
-                         double(available - shrinkable_pool_bytes()) / (1 << 20));
-            alloc_startup_scratch(min_pool_size, max_sel_pos);
-        }
+        with_expert_reclaim([&] { alloc_startup_scratch(min_pool_size, max_sel_pos); });
 
         if (elastic_enabled || kv_mode != KvMode::F16) {
             size_t kv_b = 0;
@@ -12978,6 +12962,20 @@ struct GpuModel::Impl {
                W > prefill_chunk && window_supported() && cache.total_rows > 0;
     }
 
+    template<class Allocate>
+    void with_expert_reclaim(Allocate allocate) {
+        allocate_with_reclaim(allocate, [&] { return shrinkable_pool_bytes(); }, [&](size_t bytes) {
+            const size_t before = shrinkable_pool_bytes();
+            shrink_vram_pools(bytes);
+            std::fprintf(stderr, "qwen4: reclaimed %.1f MiB from experts after GPU allocation failure\n",
+                         double(before - shrinkable_pool_bytes()) / (1 << 20));
+        }, vram_headroom);
+    }
+
+    void alloc_prompt(GpuBuf& buffer, size_t bytes) {
+        with_expert_reclaim([&] { buffer.alloc(bytes); });
+    }
+
     void enter_prefill_mode(int W, int M) {
         if (M <= kMaxVerifyTokens) return;
         const size_t need_win = (W > prefill_chunk && window_supported())
@@ -13000,7 +12998,7 @@ struct GpuModel::Impl {
         retain_short = retain_graphs && W == M && M <= 64 && pos == 0 &&
                        host_store.all_in_ram && elastic_enabled && cache.total_rows > 0 &&
                        sequences.size() <= 1 && has_mtp && !has_dflash && !zero_copy_slabs_ready;
-        alloc_activation_scratch(M);
+        with_expert_reclaim([&] { alloc_activation_scratch(M); });
         in_prefill_mode = true;
     }
 
@@ -13505,7 +13503,7 @@ struct GpuModel::Impl {
             throw std::logic_error("Qwen4 GPU: a prefix is saved between the chunks of a prompt");
         PrefixState& state = prefix_states[static_cast<int>(point)];
         state.position = -1;
-        state.data.alloc(prefix_state_bytes());
+        alloc_prompt(state.data, prefix_state_bytes());
         copy_prefix(state.data, true);
         check_cuda(cudaStreamSynchronize(stream), "save prefix");
         state.position = pos;
@@ -13632,8 +13630,8 @@ struct GpuModel::Impl {
         ensure_kv_capacity(snapshot.position);
         auto& end = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)];
         auto& boundary = prefix_states[static_cast<int>(PrefixPoint::ChunkBoundary)];
-        end.data.alloc(prefix_state_bytes());
-        if (snapshot.boundary) boundary.data.alloc(prefix_state_bytes());
+        alloc_prompt(end.data, prefix_state_bytes());
+        if (snapshot.boundary) alloc_prompt(boundary.data, prefix_state_bytes());
         const auto* data = snapshot.data.data();
         transfer_snapshot(snapshot, [&](void* device, size_t bytes) {
             if (!bytes) return;
@@ -20767,8 +20765,8 @@ struct GpuModel::Impl {
         const int win_start = pos;
         const int ch = streams * width;
         const size_t row_bytes_f = size_t(ch) * sizeof(float);
-        d_win_tokens.alloc(size_t(W) * sizeof(int));
-        d_win_res.alloc(size_t(W) * row_bytes_f);
+        alloc_prompt(d_win_tokens, size_t(W) * sizeof(int));
+        alloc_prompt(d_win_res, size_t(W) * row_bytes_f);
         check_cuda(cudaMemcpyAsync(d_win_tokens.ptr, tokens, size_t(W) * sizeof(int),
                                    cudaMemcpyHostToDevice, stream), "upload window tokens");
 
@@ -20778,7 +20776,7 @@ struct GpuModel::Impl {
                     token_embd.data, token_embd.row_bytes, d_win_tokens.as<int>(), d_win_res.as<float>(), width, streams, W);
             });
         } else {
-            stage_token_embd(token_embd, tokens, W);
+            with_expert_reclaim([&] { stage_token_embd(token_embd, tokens, W); });
             launch_embed_broadcast(token_embd, d_win_tokens.as<int>(), d_win_res.as<float>(), W);
         }
 
@@ -20805,7 +20803,7 @@ struct GpuModel::Impl {
                 throw std::logic_error("Qwen4 GPU: in-window prefix checkpoint must align to prefill_chunk");
             auto& state = prefix_states[static_cast<int>(point)];
             state.position = -1;
-            state.data.alloc(prefix_state_bytes());
+            alloc_prompt(state.data, prefix_state_bytes());
             return &state;
         };
         auto* boundary = prepare_checkpoint(checkpoint_at, PrefixPoint::ChunkBoundary);
@@ -20836,11 +20834,11 @@ struct GpuModel::Impl {
 
         const int draft_start = first_draft_chunk(W);
         const size_t tap_stride = size_t(df_n_taps) * width;
-        if (has_dflash) d_win_df_taps.alloc(draft_window_bytes(W));
+        if (has_dflash) alloc_prompt(d_win_df_taps, draft_window_bytes(W));
         const bool fused = fuse_window_residual(W);
         if (fused) {
-            d_win_block_out.alloc(size_t(W) * width * sizeof(float));
-            d_win_scatter.alloc(size_t(W) * streams * sizeof(float));
+            alloc_prompt(d_win_block_out, size_t(W) * width * sizeof(float));
+            alloc_prompt(d_win_scatter, size_t(W) * streams * sizeof(float));
         }
         struct ScopedPrefetchFlag {
             bool& flag;
@@ -21081,7 +21079,7 @@ void GpuModel::set_image_prompt(VisionPrompt prompt) {
             positions.push_back({next_pos, next_pos, next_pos});
     }
     const size_t bytes = positions.size() * sizeof(positions.front());
-    m.d_image_positions.alloc(bytes);
+    m.alloc_prompt(m.d_image_positions, bytes);
     check_cuda(cudaMemcpyAsync(m.d_image_positions.ptr, positions.data(), bytes,
                                cudaMemcpyHostToDevice, m.stream), "upload rotary positions");
 }
