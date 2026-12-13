@@ -1,7 +1,10 @@
+import argparse
 import io
 import pathlib
-from types import SimpleNamespace
+import struct
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -19,11 +22,30 @@ class DraftWarmup(unittest.TestCase):
             with patch.object(pathlib.Path, "read_text", side_effect=PermissionError):
                 self.assertIsNone(bench.storage_read_bytes(99))
 
+    def test_expert_profile_is_isolated_across_processes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = pathlib.Path(tmp) / "profile"
+            data = struct.pack("=6I", 0x54494550, 1, 1, 2, 17, 29)
+            profile.write_bytes(data)
+            snapshot = bench.read_expert_profile(profile)
+            for _ in range(2):
+                env = {}
+                with patch.object(bench.subprocess, "Popen"), bench.benchmark_process([], env, snapshot):
+                    private = pathlib.Path(env["TINTERO_QWEN4_EXPERT_PROFILE"])
+                    self.assertEqual(private.read_bytes(), data)
+                    private.write_bytes(b"engine update")
+                self.assertFalse(private.exists())
+                self.assertEqual(profile.read_bytes(), data)
+            for invalid in [data[:-1], data[1:], b"bad", bytes(len(data))]:
+                profile.write_bytes(invalid)
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    bench.read_expert_profile(profile)
+
     def test_prime_starts_fresh_processes_and_keeps_measured_repeats(self):
         import json
-        import tempfile
 
         def process(*args, env, **kwargs):
+            self.assertEqual(env["TINTERO_QWEN4_EXPERT_PROFILE"], "0")
             proc = MagicMock(pid=123)
             proc.__enter__.return_value = proc
             proc.wait.return_value = 0
@@ -53,6 +75,8 @@ class DraftWarmup(unittest.TestCase):
                                      [3, "6,7", "6,7"], [5, "6,7", "6,7"]])
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual([x["steps"] for x in rows], [0, 0, 3, 3, 5, 5])
+        self.assertTrue(all(not x["expert_profile_supplied"] for x in rows))
+        self.assertTrue(all(0 <= x["startup_ms"] <= x["process_elapsed_ms"] for x in rows))
         self.assertTrue(all(x["storage_read_bytes"] == 4096 for x in rows))
 
 

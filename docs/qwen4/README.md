@@ -324,6 +324,10 @@ Use `--code-suite` to run four source completions (Python, Rust, TypeScript and 
 
 When comparing draft policies, add `--prime-drafts` to read the n-gram rows touched by rejected proposals before timing any draft policy. The serial reference runs first as usual. Each policy then processes all prompts once in a separate process with the same parity checks. Only the reference and the measured runs appear in JSONL. The warmup writes diagnostics to stderr. Each measured process starts with fresh in-memory expert and prefix caches. File pages can still be evicted between runs.
 
+The benchmark disables saved expert profiles by default. To measure a restart, pass `--expert-profile FILE` with a profile from the same model and configuration. The benchmark reads it once and gives every process a private copy, including the reference and warmup. `expert_profile_supplied` records this choice. Check the engine log for the number of rows seeded. Incompatible layer or expert counts can prevent loading.
+
+`startup_ms` measures time from launching the process to `READY`. It repeats on each row for that process. `process_elapsed_ms` runs from the same start through the current response, including earlier requests and benchmark work between requests. Compare the last row of matching sequences to include startup costs. `total_ms` still covers only prompt processing and decode for one request.
+
 On Linux, `storage_read_bytes` reports the change in the engine's `/proc/<pid>/io` read_bytes counter from immediately before each request through DONE. It covers the whole request and all engine threads, including reads unrelated to n-grams. A value of zero can include reads served from the OS cache. The field is null when the counter is unavailable.
 
 The native benchmark stops at the engine's EOS by default. To include other turn boundaries, pass `--stop-token ID` once per additional token. For example, `--stop-token 248044` adds `<|endoftext|>` for the ISTA IQ3_XXS tokenizer. The reference and speculative runs both count the stop token. Compare the same stop settings and check `generated` and `finish` before comparing rates.

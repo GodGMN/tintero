@@ -4,12 +4,15 @@ Pass one comma-separated token ID file per prompt. Each configuration uses a
 fresh native process. The first run of each prompt is included in the output.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -64,6 +67,34 @@ def storage_read_bytes(pid):
     return None
 
 
+def read_expert_profile(path):
+    try:
+        data = Path(path).read_bytes()
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    header = struct.Struct("=4I")
+    if len(data) >= header.size:
+        magic, version, layers, experts = header.unpack_from(data)
+        if (magic, version) == (0x54494550, 1) and layers and experts and len(data) == header.size + 4 * layers * experts:
+            return data
+    raise argparse.ArgumentTypeError(f"invalid Qwen4 expert profile: {path}")
+
+
+@contextmanager
+def benchmark_process(cmd, env, profile):
+    # The engine writes the updated profile at shutdown. Each policy must
+    # start with the same snapshot, including after a draft warmup.
+    workspace = tempfile.TemporaryDirectory() if profile is not None else nullcontext()
+    with workspace as directory:
+        if profile is not None:
+            path = Path(directory) / "experts.bin"
+            path.write_bytes(profile)
+            env["TINTERO_QWEN4_EXPERT_PROFILE"] = str(path)
+        start = time.perf_counter_ns()
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
+            yield proc, start
+
+
 def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces=None, *, prime=False):
     env = dict(os.environ, TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
                TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
@@ -85,7 +116,7 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
         env["TINTERO_QWEN4_DRAFT_N"] = str(steps)
         cmd.extend(["--draft", str(args.dflash)])
     ok = True
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
+    with benchmark_process(cmd, env, args.expert_profile) as (proc, start):
         try:
             info = {}
             for line in proc.stdout:
@@ -95,6 +126,7 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                     break
             else:
                 raise RuntimeError("engine exited before READY")
+            startup_ms = (time.perf_counter_ns() - start) / 1e6
             if steps and info.get(mode) != "1":
                 raise RuntimeError(f"requested {mode} head is inactive")
             limit = int(info.get("suffix_limit", 7))
@@ -106,6 +138,7 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                     before = storage_read_bytes(proc.pid)
                     result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix,
                                       args.stop_token, arrivals=arrivals)
+                    process_elapsed_ms = (time.perf_counter_ns() - start) / 1e6
                     after = storage_read_bytes(proc.pid)
                     reads = after - before if before is not None and after is not None and after >= before else None
                     if not result["tokens"] or (not steps and result["offered"]):
@@ -130,6 +163,8 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                               f"storage_read_bytes={reads}", file=sys.stderr, flush=True)
                         continue
                     print(json.dumps(dict(prompt=name, repeat=rep, mode=mode, steps=steps,
+                                          startup_ms=startup_ms, process_elapsed_ms=process_elapsed_ms,
+                                          expert_profile_supplied=args.expert_profile is not None,
                                           storage_read_bytes=reads,
                                           stop_tokens=args.stop_token, serial_verify=args.serial_verify,
                                           sampled=args.sampled, seed=args.seed,
@@ -395,6 +430,8 @@ def main():
     policy.add_argument("--dflash", type=Path, help="DFlash2 GGUF to sweep instead of embedded MTP")
     parser.add_argument("--length", type=int, default=256)
     parser.add_argument("--repeat", type=int, default=2)
+    parser.add_argument("--expert-profile", type=read_expert_profile, metavar="FILE",
+                        help="start each process with a private copy of a saved Qwen4 expert profile")
     parser.add_argument("--prime-drafts", action="store_true",
                         help="run each draft policy once in a separate process before timing the sweep")
     parser.add_argument("--context", type=int, default=131072)
