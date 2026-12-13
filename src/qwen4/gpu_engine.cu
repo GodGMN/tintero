@@ -8678,6 +8678,23 @@ __host__ __device__ constexpr bool is_iq_mma_i8_type(uint32_t q) {
            q == QUANT_IQ2_XS || q == QUANT_IQ2_S;
 }
 
+// Gate/up types that moe_tile_gate_up_iq_q8_kernel<QG, QU> is instantiated for in layers mixing
+// them (Ora-style GGUFs pair IQ2_XS/IQ2_S, IQ3_XXS/IQ3_S and IQ2_S/IQ3_XXS).
+__host__ __device__ constexpr bool is_iq_mixed_tile_type(uint32_t q) {
+    return q == QUANT_IQ2_XS || q == QUANT_IQ2_S || q == QUANT_IQ3_XXS || q == QUANT_IQ3_S;
+}
+
+template <typename F>
+void dispatch_iq_mixed_tile(uint32_t type, F&& f) {
+    switch (type) {
+        case QUANT_IQ2_XS: f(QTag<QUANT_IQ2_XS>{}); break;
+        case QUANT_IQ2_S: f(QTag<QUANT_IQ2_S>{}); break;
+        case QUANT_IQ3_XXS: f(QTag<QUANT_IQ3_XXS>{}); break;
+        case QUANT_IQ3_S: f(QTag<QUANT_IQ3_S>{}); break;
+        default: throw std::runtime_error("Qwen4 GPU: no mixed gate/up tile for quant type " + std::to_string(type));
+    }
+}
+
 template <Quant Q>
 __device__ __forceinline__ void stage_iq_qs64_i8(const uint8_t* __restrict__ blk, int s64, bool live, int half_id,
                                                  int8_t* __restrict__ dst_w, float* __restrict__ dst_d) {
@@ -15265,11 +15282,9 @@ struct GpuModel::Impl {
         // The grouped, overlap, doorbell and single-row kernels instantiate one quant type for both gate and up.
         // A GGUF can store them in different types (e.g. Q4_K gate with Q6_K up), so such layers take the
         // per-tensor projections of the adapter path, which dispatch each tensor on its own type.
-        const bool mixed_gate_up = !L.moe_fused && (L.gate_exps.type != L.up_exps.type ||
-                                                    L.gate_exps.row_bytes != L.up_exps.row_bytes ||
-                                                    L.gate_exps.expert_bytes != L.up_exps.expert_bytes);
+        const bool mixed_types = mixed_gate_up(L);
         const bool per_tensor_experts = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora ||
-                                        mixed_gate_up;
+                                        mixed_types;
         const bool cold_prune = use_cache && !graph_mode && cold_prune_for_layer(L.id, M);
         const bool use_slab = zero_copy_slabs_ready && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
                               (M <= kMaxVerifyTokens) && (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts) &&
@@ -15283,6 +15298,9 @@ struct GpuModel::Impl {
         // when a short chunk is already large enough for tensor cores.
         const bool prefill_mma = !verifying && !batch_decode && !batch_verify && !cold_prune &&
                                  tensor_cores && M >= moe_mma_min_m(L.down_exps.type);
+        // Mixed gate/up types stay per tensor for the slab, doorbell and overlap paths; a prompt
+        // chunk can still run them through run_moe_mma (see mixed_gate_up_tiles).
+        const bool mixed_tiles = mixed_types && prefill_mma && mixed_gate_up_tiles(L);
         const bool use_overlap = !prefill_mma && !use_slab && !use_doorbell && cached && !per_tensor_experts && !batch_verify && (M <= kMaxVerifyTokens) &&
                                  (graph_rows ? split_hit_overlap
                                              : (!graph_mode && (cold_prune || (split_hit_overlap && !batch_decode))));
@@ -15880,7 +15898,7 @@ struct GpuModel::Impl {
             tick(kExpertUpload);
         }
 
-        if (per_tensor_experts) {
+        if (per_tensor_experts && !mixed_tiles) {
             run_adapted_experts(L, M, slots_of);
         } else if (M == 1) {
             if (L.moe_fused) {
@@ -15912,6 +15930,15 @@ struct GpuModel::Impl {
                 d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_bucket_w.as<float>(), d_bucket_pos.as<int>(),
                 d_active_experts.as<int>(), d_n_active.as<int>());
             if (!batch_decode && !batch_verify && run_moe_mma(L, M, slots_of)) {
+                if (use_cache) {
+                    check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
+                    moe_done_recorded = true;
+                }
+                return;
+            }
+            if (mixed_tiles) {
+                // The grouped kernels below read gate and up in one type.
+                run_adapted_experts(L, M, slots_of);
                 if (use_cache) {
                     check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
                     moe_done_recorded = true;
@@ -18519,17 +18546,52 @@ struct GpuModel::Impl {
         }
     }
 
+    static bool mixed_gate_up(const GpuLayer& L) {
+        return !L.moe_fused && (L.gate_exps.type != L.up_exps.type || L.gate_exps.row_bytes != L.up_exps.row_bytes ||
+                                L.gate_exps.expert_bytes != L.up_exps.expert_bytes);
+    }
+
+    // On RDNA 2 a layer mixing two IQ types in gate and up runs its prompt chunks through the INT8
+    // tile kernel, which stages each projection in its own type. Elsewhere (untested there), and for
+    // LoRA, other pairs or the FP16 MoE, such layers keep the per-tensor projections.
+    // TINTERO_QWEN4_RDNA2_MIXED_TILES=0 keeps them per tensor on RDNA 2 too.
+    bool mixed_gate_up_tiles(const GpuLayer& L) const {
+        static const bool enabled = env_flag_default_on("TINTERO_QWEN4_RDNA2_MIXED_TILES");
+        return enabled && is_rdna2() && mixed_gate_up(L) && tensor_cores && (cc_major >= 8) &&
+               is_iq_mixed_tile_type(L.gate_exps.type) && is_iq_mixed_tile_type(L.up_exps.type) &&
+               !L.gate_exps.lora && !L.up_exps.lora && !L.down_exps.lora &&
+               !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0) &&
+               dense_k_q8_enabled(width);
+    }
+
+    void launch_mixed_gate_up_tile(const GpuLayer& L, dim3 grid, const int8_t* hidden_q, const __half2* hidden_ds,
+                                   const int* bucket_tok, const int* slots_of, int exp_begin, int slot_base,
+                                   const int* act_ptr, const int* n_act_ptr) {
+        const TensorView& gate = L.gate_exps;
+        const TensorView& up = L.up_exps;
+        dispatch_iq_mixed_tile(gate.type, [&](auto g) {
+            dispatch_iq_mixed_tile(up.type, [&](auto u) {
+                moe_tile_gate_up_iq_q8_kernel<decltype(g)::value, decltype(u)::value><<<grid, dim3(256), 0, stream>>>(
+                    gate.data, up.data, gate.row_bytes, gate.expert_bytes, up.row_bytes, up.expert_bytes,
+                    hidden_q, hidden_ds, d_exp_offsets.as<int>(), bucket_tok, d_moe_mid_half.as<__half>(),
+                    width, ff_dim, slots_of, exp_begin, slot_base, act_ptr, n_act_ptr);
+            });
+        });
+    }
+
     // INT8/FP16 tensor-core MoE path for intermediate and prefill chunks. Returns false when the layer needs the GEMV kernels.
     bool run_moe_mma(GpuLayer& L, int M, const int* slots_of) {
         const TensorView& gate = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up = L.moe_fused ? L.gate_up_exps : L.up_exps;
         const TensorView& down = L.down_exps;
-        if (!tensor_cores || M < moe_mma_min_m(down.type) || width % kTileColumns || ff_dim % kTileColumns || gate.type != up.type ||
-            gate.row_bytes != up.row_bytes || gate.expert_bytes != up.expert_bytes) {
+        const bool mixed = mixed_gate_up(L);
+        if (!tensor_cores || M < moe_mma_min_m(down.type) || width % kTileColumns || ff_dim % kTileColumns ||
+            (mixed && !mixed_gate_up_tiles(L))) {
             return false;
         }
         bool supported = true;
         dispatch_quant(gate.type, [&](auto tag) { supported &= mma_rows_supported<decltype(tag)::value>(); });
+        dispatch_quant(up.type, [&](auto tag) { supported &= mma_rows_supported<decltype(tag)::value>(); });
         dispatch_quant(down.type, [&](auto tag) { supported &= mma_rows_supported<decltype(tag)::value>(); });
         if (!supported) return false;
 
@@ -18546,7 +18608,8 @@ struct GpuModel::Impl {
         const bool down_i8 = allow_i8 && !short_iq3 &&
                              (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) &&
                                               (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
-        const bool grouped_gate_i8 = gate_i8 && (M < moe_mma_gate_min_m(gate.type));
+        // The grouped __dp4a gate+up kernel reads both projections in one type.
+        const bool grouped_gate_i8 = gate_i8 && !mixed && (M < moe_mma_gate_min_m(gate.type));
         if (!grouped_gate_i8 || !down_i8) {
             d_moe_mid_half.alloc(pairs * ff_dim * sizeof(__half));
         }
@@ -18582,7 +18645,11 @@ struct GpuModel::Impl {
             }
         } else if (gate_i8) {
             ensure_hidden_q8(M);
-            if (gate.type == QUANT_Q4_K) {
+            if (mixed) {
+                launch_mixed_gate_up_tile(L, dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, 1, grid_y),
+                                          d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_bucket_tok.as<int>(),
+                                          slots_of, 0, 0, act_ptr, n_act_ptr);
+            } else if (gate.type == QUANT_Q4_K) {
                 moe_tile_gate_up_q4k_q8_kernel<<<dim3((ff_dim + kQ8TileRows - 1) / kQ8TileRows, grid_y), q8_block, 0, stream>>>(
                     gate.data, up_data, gate.row_bytes, gate.expert_bytes,
                     d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
@@ -19039,12 +19106,14 @@ struct GpuModel::Impl {
         const bool any_lora = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora ||
                               L.gate_inp.lora || L.gate_inp_shexp.lora ||
                               L.gate_shexp.lora || L.up_shexp.lora || L.down_shexp.lora;
+        const bool mixed = mixed_gate_up(L);
         if (!tensor_cores || any_lora || BM < 2 * sub_chunk || width % kTileColumns || ff_dim % kTileColumns ||
-            gate.type != up.type || gate.row_bytes != up.row_bytes || gate.expert_bytes != up.expert_bytes) {
+            (mixed && !mixed_gate_up_tiles(L))) {
             return false;
         }
         bool supported = true;
         dispatch_quant(gate.type, [&](auto tag) { supported &= mma_rows_supported<decltype(tag)::value>(); });
+        dispatch_quant(up.type, [&](auto tag) { supported &= mma_rows_supported<decltype(tag)::value>(); });
         dispatch_quant(down.type, [&](auto tag) { supported &= mma_rows_supported<decltype(tag)::value>(); });
         if (!supported) return false;
 
@@ -19162,7 +19231,11 @@ struct GpuModel::Impl {
             if (slice_pairs > 0) {
                 d_moe_mid_half.alloc(size_t(slice_pairs) * ff_dim * sizeof(__half));
                 d_moe_slot_out.alloc(size_t(slice_pairs) * width * sizeof(float));
-                if (gate_i8) {
+                if (gate_i8 && mixed) {
+                    launch_mixed_gate_up_tile(L, dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, tile_splits(kQ8TileTokens), ne),
+                                              d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
+                                              d_win_bucket_tok.as<int>(), slots_of, e0, slot_base, nullptr, nullptr);
+                } else if (gate_i8) {
                     if (gate.type == QUANT_Q4_K) {
                         moe_tile_gate_up_q4k_q8_kernel<<<dim3((ff_dim + kQ8TileRows - 1) / kQ8TileRows, ne), q8_block, 0, stream>>>(
                             gate.data, up_data, gate.row_bytes, gate.expert_bytes,
