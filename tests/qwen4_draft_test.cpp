@@ -29,6 +29,30 @@ static void check_edit(int removed, int added, int room, bool enabled) {
     }
 }
 
+static void check_recent_edits() {
+    qwen4::SuffixDraft draft;
+    auto anchor = [&](int index) {
+        for (int j = 0; j < 8; ++j) draft.append(100 + index * 10 + j);
+    };
+    const int keys[] = {1, 2, 3, 4, 2, 5};
+    for (int i = 0; i < 6; ++i) {
+        anchor(i);
+        draft.append(keys[i]);
+    }
+    anchor(6);
+    for (int id : {1, 2, 3, 4, 5, 6, 7}) draft.append(id);
+    draft.enable_edit_tracking();
+    for (int i = 0; i < 6; ++i) {
+        anchor(i);
+        draft.append(20 + i);
+    }
+    anchor(6);
+    int ids[7] = {};
+    const int expected[] = {1, 24, 22, 23, 25, 6, 7};
+    if (draft.propose_direct(ids, 7, 7) != 7 || !std::equal(ids, ids + 7, expected))
+        throw std::runtime_error("incorrect suffix edit update or eviction");
+}
+
 static void check_prompt_end() {
     qwen4::SuffixDraft draft;
     for (int id : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 8, 9, 10, 11}) draft.append(id);
@@ -46,6 +70,7 @@ int main() {
                 check_edit(removed, added, room, true);
     check_edit(1, 3, 7, false);
     check_prompt_end();
+    check_recent_edits();
 
     qwen4::DraftBatch batch;
     auto check = [&](double cutoff, int expected) {

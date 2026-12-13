@@ -19,8 +19,12 @@ class SuffixDraft {
         return h;
     }
 
-    int source_end_ = 0, replace_from_ = -1, replace_to_ = -1;
-    int removed_ = 0, added_ = 0;
+    struct Edit {
+        int from, to, removed, added;
+    };
+    int source_end_ = 0;
+    Edit edits_[4]{};
+    int count_ = 0;
     int resume_ = -1, resume_at_ = -1;
 
     // Learn replacements only from committed tokens, anchored by seven
@@ -40,10 +44,13 @@ class SuffixDraft {
                     if (tokens_[j + removed] == tokens_[i - 3]) continue;
                     if (!std::equal(tokens_.begin() + i - 2, tokens_.begin() + i + 1,
                                     tokens_.begin() + j + removed + 1)) continue;
-                    replace_from_ = j + 1;
-                    replace_to_ = change;
-                    removed_ = removed;
-                    added_ = added;
+                    int slot = 0;
+                    while (slot < count_ && (edits_[slot].removed != removed ||
+                           !std::equal(tokens_.begin() + j + 1, tokens_.begin() + j + 1 + removed,
+                                       tokens_.begin() + edits_[slot].from))) ++slot;
+                    if (slot == count_ && count_ < 4) ++count_;
+                    for (int k = std::min(slot, count_ - 1); k > 0; --k) edits_[k] = edits_[k - 1];
+                    edits_[0] = {j + 1, change, removed, added};
                     resume_ = j + removed + 4;
                     resume_at_ = i + 1;
                     return;
@@ -55,13 +62,21 @@ class SuffixDraft {
     int copy_edit(int first, int* dest, int room) const {
         int n = 0;
         while (n < room && first < source_end_) {
-            if (removed_ && removed_ <= source_end_ - first &&
-                std::equal(tokens_.begin() + first, tokens_.begin() + first + removed_,
-                           tokens_.begin() + replace_from_)) {
-                const int count = std::min(room - n, added_);
-                std::copy_n(tokens_.begin() + replace_to_, count, dest + n);
+            const Edit* match = nullptr;
+            for (int k = 0; k < count_; ++k) {
+                const auto& edit = edits_[k];
+                if (edit.removed <= source_end_ - first &&
+                    std::equal(tokens_.begin() + first, tokens_.begin() + first + edit.removed,
+                               tokens_.begin() + edit.from)) {
+                    match = &edit;
+                    break;
+                }
+            }
+            if (match) {
+                const int count = std::min(room - n, match->added);
+                std::copy_n(tokens_.begin() + match->to, count, dest + n);
                 n += count;
-                first += removed_;
+                first += match->removed;
             } else {
                 dest[n++] = tokens_[first++];
             }
@@ -136,7 +151,7 @@ class SuffixDraft {
             if (best >= 24) break;
         }
         if (pos < 0) return 0;
-        if (replace_from_ >= 0 && pos + room < source_end_) return copy_edit(pos + 1, dest, room);
+        if (count_ > 0 && pos + room < source_end_) return copy_edit(pos + 1, dest, room);
         std::copy_n(tokens_.begin() + pos + 1, room, dest);
         return room;
     }
