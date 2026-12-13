@@ -143,7 +143,7 @@ The same card with the `dflash2-24gb.json` settings (`--draft` on `incoai/Inklin
 
 The drafter gain is smaller on real text than in this table, because the benchmark cycles eight token IDs and the draft is almost always right. A 254,103-token chat prompt on the same card measured 966 tok/s prefill and 90.4–95.6 tok/s decode with DFlash2, and 810 tok/s prefill with 51.2 tok/s decode without it.
 
-Peak VRAM was 20,950 MiB, sampled at 1 Hz. The 240 W limit held (237.7 W mean), the core stayed at or below 73 C and the fan at or below 56 %. The `--chunk 128` of the [speed benchmark](BENCHMARK.md) example roughly halves prefill on this card and leaves decode unchanged. The [speed report](https://github.com/GodGMN/tintero/issues/147) has the per-repeat tables and the two commands.
+Peak VRAM was 20,950 MiB, sampled at 1 Hz. The 240 W limit held (237.7 W mean), the core stayed at or below 73 C and the fan at or below 56 %. The `--chunk 128` of the [speed benchmark](BENCHMARK.md) example cuts prefill by 2.4–3.7x on this card, worst at 4,096 tokens, and leaves decode unchanged. The [speed report](https://github.com/GodGMN/tintero/issues/147) has the per-repeat tables and the two commands.
 
 ## Run a preset
 
