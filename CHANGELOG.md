@@ -5,6 +5,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- Fix the `TINTERO_QWEN4_PROFILE=1` decode table with MTP or DFlash2: verify passes were counted as prompt reading.
+
 ## v0.4.0 - 2026-12-13
 
 - Run [Qwen4-35B-A3B](docs/qwen4/README.md) natively on CUDA with the tokenizer and chat template from the GGUF. Linux and Windows CUDA packages include Q4_K_M presets for text, MTP, DFlash2 and vision. The Windows text launcher is experimental.

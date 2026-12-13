@@ -11581,7 +11581,8 @@ struct GpuModel::Impl {
         if (!profile) return;
         check_cuda(cudaStreamSynchronize(stream), "profile sync");
         const auto now = std::chrono::steady_clock::now();
-        stage_ms[M > 1][stage] += std::chrono::duration<double, std::milli>(now - stage_start).count();
+        // A verify pass reads 2..kMaxVerifyTokens tokens and is decode work, as the expert cache counts it.
+        stage_ms[M > kMaxVerifyTokens][stage] += std::chrono::duration<double, std::milli>(now - stage_start).count();
         stage_start = now;
     }
 
@@ -19658,7 +19659,7 @@ struct GpuModel::Impl {
         if (profile) {
             check_cuda(cudaStreamSynchronize(stream), "profile sync");
             stage_start = std::chrono::steady_clock::now();
-            profiled_tokens[M > 1] += M;
+            profiled_tokens[M > kMaxVerifyTokens] += M;
         }
         const long misses_before = cache.misses;
         for (int i = 0; i < n_layers; ++i) {
