@@ -271,13 +271,48 @@ the live request and recent request timings as JSON (`?requests=all` keeps every
 shape follows the Monitor and can change between releases. `GET /props` and `GET /slots`
 mirror llama.cpp's: context size, template and slot activity.
 
+### Experts in `/metrics`
+
+On the Qwen4 and Inkling engines, `/metrics` has an `experts` object that shows where the routed
+experts are and how well the VRAM expert cache works. Engines that say nothing about experts
+give `"experts": null`.
+
+| Field | Meaning |
+|---|---|
+| `total` | Routed experts, one per (layer, expert) pair |
+| `vram`, `ram`, `disk` | Each expert counted once, where its fastest copy was at startup: in VRAM (a resident layer or a cache slot), in pinned host RAM, or only in the model file |
+| `cache_mib` | VRAM held for the expert cache (Inkling GPU-served: the hot slots plus the miss arena or visit reserves) |
+| `host_pool_mib` | Pinned host RAM that holds experts. `null` when the experts are read from the mapped file |
+| `hit_rate_session` | Decode lookups that found the expert in VRAM, over the requests that reported them. `null` before the first one |
+| `lookups_session` | Those decode lookups |
+| `upload_mib_session`, `disk_mib_session` | Expert MiB copied to VRAM, and read from disk, by the requests (prompt and decode) |
+
+The cache counts only the layers it serves, so a fully resident model has no lookups and a
+`null` hit rate. Each row in `requests` has `hit_rate`, `expert_upload_mib` and
+`expert_disk_mib` for that request. When several requests run at once on Qwen4
+(`--parallel`), each request's figures cover every step taken while it ran. `totals` sums
+`expert_hits`, `expert_lookups`, `expert_upload_mib` and `expert_disk_mib`, and gives
+`expert_hit_rate`.
+
+`engine.speculation` lists the drafters in use. Inkling reports `DFlash2` or `MTP`, and
+`Lookup` for suffix drafts. On Inkling, a request's `drafts_offered` and `drafts_accepted` count
+the drafter's windows plus `IK2_SUFFIX` suffix verification. In `IK2_BATCH` mode they count the
+drafter's windows only.
+
+The engine line protocol carries these figures. INFO adds `experts_total`, `experts_vram`,
+`experts_ram`, `experts_disk`, `expert_cache_mib` and `host_pool_mib`, and on Inkling `dflash`,
+`mtp` and `lookup`. Fields 9 to 12 of DONE hold the request's decode hits and lookups and
+the MiB it uploaded and read from disk. The server still accepts DONE lines with 5, 8 or 10
+fields.
+
 ### Metrics
 
 `GET /metrics/prometheus` is the stable scraping route (`text/plain; version=0.0.4`). It carries
 llama.cpp's counters (`llamacpp:prompt_tokens_total`, `llamacpp:tokens_predicted_total`,
 `llamacpp:predicted_tokens_seconds`, `llamacpp:requests_processing`, ...) and Tintero's own
 (`maya:requests_total`, `maya:engine_alive`, `maya:loop_guard_*`, `maya:responses_cache_*`,
-`maya:responses_jobs_*`). None contain prompts or key material. A scrape job with a key:
+`maya:responses_jobs_*`, `maya:expert_cache_decode_hits_total`, `maya:expert_cache_decode_lookups_total`,
+`maya:expert_upload_mib_total`, `maya:expert_disk_read_mib_total`). None contain prompts or key material. A scrape job with a key:
 
 ```yaml
 scrape_configs:
