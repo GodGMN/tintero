@@ -15,7 +15,7 @@ function(tintero_option name description default)
   set(${name} "${${name}}" PARENT_SCOPE)
 endfunction()
 
-tintero_option(TINTERO_ENABLE_HIP "Build for AMD RDNA 3, 3.5 and 4" OFF
+tintero_option(TINTERO_ENABLE_HIP "Build for AMD RDNA 2, 3, 3.5 and 4" OFF
   MAYA_ENABLE_HIP STRATA_ENABLE_HIP)
 tintero_option(TINTERO_ENABLE_CUDA "Build for NVIDIA Turing or newer" OFF
   MAYA_ENABLE_CUDA STRATA_ENABLE_CUDA)
@@ -86,8 +86,8 @@ set(qwen4_sources
 if(TINTERO_ENABLE_HIP)
   set(CMAKE_HIP_ARCHITECTURES "gfx1100;gfx1151" CACHE STRING "HIP targets")
   foreach(arch IN LISTS CMAKE_HIP_ARCHITECTURES)
-    if(NOT arch MATCHES "^gfx(110[0-3]|115[01]|120[01])$")
-      message(FATAL_ERROR "Unsupported HIP target '${arch}'. Select an RDNA 3, 3.5 or 4 Wave32 target.")
+    if(NOT arch MATCHES "^gfx(103[0-6]|110[0-3]|115[01]|120[01])$")
+      message(FATAL_ERROR "Unsupported HIP target '${arch}'. Select an RDNA 2, 3, 3.5 or 4 Wave32 target.")
     endif()
   endforeach()
   enable_language(HIP)
