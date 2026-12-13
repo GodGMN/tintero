@@ -1455,6 +1455,32 @@ void shrink_kv_slabs(Model& M, int keep_slabs = 1) {
 #endif
 }
 
+// INFO keys on where the experts are at startup (main fills it before serving; both serve loops print it).
+std::string g_expert_info;
+
+// The expert-cache counters a request's DONE reports as differences: VRAM hits and lookups in decode,
+// and the expert bytes uploaded to VRAM and read from disk. GPU-served decode counts its hot-slot hits;
+// otherwise the VRAM cache's hits, summed over the GPUs. All host-side counters, read without a sync.
+struct ExpertTraffic {
+    uint64_t hits = 0, lookups = 0, upload_bytes = 0, disk_bytes = 0;
+    static ExpertTraffic now() {
+        ExpertTraffic t;
+        if (gpu_served) {
+            t.hits = served.hits;
+            t.lookups = served.hits + served.misses;
+            t.upload_bytes = served.miss_bytes + served.stage_bytes;
+        } else {
+            for (const auto& D : g_dev) {
+                t.hits += D.EC.hits;
+                t.lookups += D.EC.hits + D.EC.misses;
+                t.upload_bytes += D.EC.bytes_up;
+            }
+        }
+        if (g_host_store.active) t.disk_bytes = g_host_store.disk_bytes;
+        return t;
+    }
+};
+
 #include "ik2_batch_serve.cuh"
 
 }  // namespace ik2::engine
@@ -3223,6 +3249,38 @@ int main(int argc, char** argv) {
     const bool dflash = ik2::draft::is_dflash2(drafter);
     const char* draft_mode = dflash ? "dflash2" : "mtp";
     if (serve) {
+        // Where each (layer, expert) is, counted once at its fastest place: VRAM (a cache slot on any GPU,
+        // or a GPU-served hot slot), else host RAM (the pinned copy or the 3-tier store's RAM slots), else
+        // only the model file (IK2_HOST=mmap or the 3-tier store's disk tier).
+        const int total = c.n_layer * c.E;
+        int vram = 0, ram = 0;
+        size_t cache_bytes = 0, pool_bytes = 0;
+        if (gpu_served) {
+            vram = std::min(total, served.hot_slots);
+            ram = total - vram;
+            cache_bytes = served.vram_bytes;
+            pool_bytes = host_total;
+        } else {
+            for (const auto& D : g_dev) cache_bytes += D.EC.total_bytes();
+            for (int l = 0; l < c.n_layer; ++l) {
+                for (int e = 0; e < c.E; ++e) {
+                    bool in_vram = false;
+                    for (const auto& D : g_dev)
+                        in_vram = in_vram || (D.EC.loc.size() == (size_t) total && D.EC.has(l, e));
+                    if (in_vram) ++vram;
+                    else if (g_host_store.active ? g_host_store.has_in_ram(l, e) : !host_mmap) ++ram;
+                }
+            }
+            if (g_host_store.active) pool_bytes = g_host_store.total_ram_bytes();
+            else if (!host_mmap) pool_bytes = host_total;
+        }
+        char buf[256];
+        std::snprintf(buf, sizeof buf, " experts_total=%d experts_vram=%d experts_ram=%d experts_disk=%d expert_cache_mib=%zu",
+                      total, vram, ram, total - vram - ram, cache_bytes >> 20);
+        g_expert_info = buf;
+        if (pool_bytes) g_expert_info += " host_pool_mib=" + std::to_string(pool_bytes >> 20);
+    }
+    if (serve) {
         if (eos_ids.empty()) {
             if (const auto* e = S.get("tokenizer.ggml.eos_token_id")) eos_ids.push_back((int) e->u);
             eos_ids.push_back(199999);   // (Inkling 2's <|endoftext|>)
@@ -3766,9 +3824,15 @@ int main(int argc, char** argv) {
         // ends the engine.  The tokens a request ends at: --eos, else the GGUF's eos and <|endoftext|>.
         if (serve_maya) {
             const int has_ablate = g_abl_r.empty() ? 0 : 1;
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu live_lora=%d\n",
+            // dflash= / mtp=: the drafter the request loop uses (as the Qwen4 engine says it); lookup=: suffix
+            // drafts from the conversation (IK2_SUFFIX, or the drafter's adaptive suffix)
+            const bool drafts = drafter && g_fast && g_block;   // (the request loop's spec_on)
+            const bool adaptive_suffix = !getenv("IK2_SPEC_SUFFIX") || atoi(getenv("IK2_SPEC_SUFFIX"));   // (SpecCtl::suffix_on)
+            const int lookup = suffix_window > 0 || (drafts && adaptive_suffix) ? 1 : 0;
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu live_lora=%d dflash=%d mtp=%d lookup=%d%s\n",
                         kv_format_name(), ctx, n_gpu, cache_slots, has_ablate, has_ablate,
-                        slot_storage.host_park ? slot_park_mib : 0, live_lora ? 1 : 0);
+                        slot_storage.host_park ? slot_park_mib : 0, live_lora ? 1 : 0, drafts && dflash ? 1 : 0,
+                        drafts && !dflash ? 1 : 0, lookup, g_expert_info.c_str());
             std::printf("READY %d stop\n", ctx);
         } else {
             std::printf("@READY ctx %d\n", ctx);
@@ -4072,6 +4136,7 @@ int main(int argc, char** argv) {
                              cached, saved_prefix_bytes(), lora_cache_budget);
             }
             const double t0 = now();
+            const ExpertTraffic traffic0 = ExpertTraffic::now();
             const uint64_t miss0 = dev_cache(0).misses, bytes0 = dev_cache(0).bytes_up;
             for (auto& v : g_cnt_hist) v = 0;
             for (auto& v : g_src_hist) v = 0;
@@ -4167,6 +4232,7 @@ int main(int argc, char** argv) {
             place_decode(M, (int)ids.size());
             slot.used = ++request_order;
             const double t1 = now();
+            const ExpertTraffic decode0 = ExpertTraffic::now();
             if (env_enabled("IK2_STATS"))
                 std::printf("prefill stats: %zu tokens run, %llu expert copies (%.1f GiB) in %.2f s; experts that ran 1 / 2 / 3-7 / 8+ "
                             "tokens: %llu / %llu / %llu / %llu\n",
@@ -4346,10 +4412,21 @@ int main(int argc, char** argv) {
                 tintero::write_spec_metrics(stderr, "ik2", "serve", n_out,
                                            {{draft_mode, &draft_metrics}, {"adaptive_suffix", &lookup_metrics},
                                             {"suffix", &suffix_metrics}});
+            // Fields 6-7: drafts accepted / offered by the drafter (DFlash2 or MTP, its adaptive suffix windows
+            // included) plus IK2_SUFFIX's suffix verification; the two never draft the same token.
+            // Fields 9-12: the request's expert-cache decode hits and lookups, then the MiB of experts it
+            // uploaded to VRAM and read from disk (prompt and decode).
+            const ExpertTraffic traffic1 = ExpertTraffic::now();
             if (serve_maya)
-                std::printf("DONE %d %zu %.1f %.1f %s %d %d %d\n", n_out, ids.size(), (t1 - t0) * 1e3,
-                            (decode_end - t1) * 1e3, std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
-                            suffix_stats.accepted, suffix_stats.offered, cached);
+                std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %d %llu %llu %.1f %.1f\n", n_out, ids.size(),
+                            (t1 - t0) * 1e3, (decode_end - t1) * 1e3,
+                            std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
+                            (unsigned long long) (sctl.accepted + suffix_stats.accepted),
+                            (unsigned long long) (sctl.drafted + suffix_stats.offered), cached,
+                            (unsigned long long) (traffic1.hits - decode0.hits),
+                            (unsigned long long) (traffic1.lookups - decode0.lookups),
+                            (traffic1.upload_bytes - traffic0.upload_bytes) / 1048576.0,
+                            (traffic1.disk_bytes - traffic0.disk_bytes) / 1048576.0);
             else
                 std::printf("@END %s %zu %d %.3f %.3f\n", reason, ids.size(), cached, t1 - t0, decode_end - t1);
             std::fflush(stdout);

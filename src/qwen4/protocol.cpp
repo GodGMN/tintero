@@ -446,10 +446,20 @@ struct Session {
         const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
         const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
         const int has_ablate = gpu_model && gpu_model->supports_ablate();
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d ctx=%d system_prefix=%d suffix_limit=%d\n",
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d ctx=%d system_prefix=%d suffix_limit=%d",
                     cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
                     systems.budget ? gpu_model->prefill_chunk_size() : 0,
                     is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
+        if (gpu_model) {
+            // Where the routed experts are at startup (GpuModel::expert_residency).
+            const auto r = gpu_model->expert_residency();
+            if (r.total) {
+                std::printf(" experts_total=%d experts_vram=%d experts_ram=%d experts_disk=%d expert_cache_mib=%zu",
+                            r.total, r.vram, r.ram, r.disk, r.cache_bytes >> 20);
+                if (r.host_pool_bytes) std::printf(" host_pool_mib=%zu", r.host_pool_bytes >> 20);
+            }
+        }
+        std::putchar('\n');
         std::printf("READY %d stop", context);
         if (multi) std::printf(" multi=%d", active);
         std::putchar('\n');
@@ -489,6 +499,7 @@ struct Session {
     Generation generate(Request req, const std::atomic_bool& stop, bool stream, std::string rid = {}, int slot = -1) {
         const auto vocab = weights.dims("token_embd.weight").at(1);
         const auto start = Clock::now();
+        const GpuModel::ExpertCounters experts0 = gpu_model ? gpu_model->expert_counters() : GpuModel::ExpertCounters{};
         const size_t total = req.prompt.size();
         const size_t chunk_sz = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
         const bool archive = rid.empty() && live_lora && lora_cache_budget > 0;
@@ -1138,8 +1149,15 @@ struct Session {
             tintero::write_spec_metrics(stderr, "qwen4", stream ? "serve" : "cli", out.size(),
                                        {{dflash_drafting ? "dflash2" : "mtp", &metrics}});
         if (stream) {
-            write_line("DONE", rid, "%zu %zu %.3f %.3f %s %d %d %zu", out.size(), req.prompt.size(),
-                       prompt_ms, decode_ms, reason, accepted, drafted, reused);
+            // Fields 9-12: this request's expert-cache decode hits and lookups, and the MiB of experts it
+            // uploaded to VRAM and read from disk. With several slots the counters cover every slot's
+            // steps while this request ran.
+            const auto experts1 = gpu_model ? gpu_model->expert_counters() : GpuModel::ExpertCounters{};
+            write_line("DONE", rid, "%zu %zu %.3f %.3f %s %d %d %zu %ld %ld %.1f %.1f", out.size(), req.prompt.size(),
+                       prompt_ms, decode_ms, reason, accepted, drafted, reused,
+                       experts1.decode_hits - experts0.decode_hits, experts1.decode_lookups - experts0.decode_lookups,
+                       double(experts1.upload_bytes - experts0.upload_bytes) / double(1 << 20),
+                       double(experts1.disk_bytes - experts0.disk_bytes) / double(1 << 20));
         } else {
             const double pp_tps = prompt_ms > 0 ? 1000.0 * req.prompt.size() / prompt_ms : 0.0;
             const double dec_steps = out.size() > 1 ? static_cast<double>(out.size() - 1) : 0.0;

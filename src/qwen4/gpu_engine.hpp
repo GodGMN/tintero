@@ -123,6 +123,22 @@ public:
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
     void keep(int kept);
 
+    // Where the routed experts are, counted once per (layer, expert): VRAM (a resident layer or a
+    // cache row), else pinned host RAM, else only in the model file. host_pool_bytes is 0 without
+    // a pinned host store.
+    struct ExpertResidency {
+        int total = 0, vram = 0, ram = 0, disk = 0;
+        size_t cache_bytes = 0, host_pool_bytes = 0;
+    };
+    ExpertResidency expert_residency() const;
+    // Running expert-cache totals since load. Callers take differences around a request.
+    // Lookups count only the layers that go through the cache, so resident layers add nothing.
+    struct ExpertCounters {
+        long decode_hits = 0, decode_lookups = 0;
+        size_t upload_bytes = 0, disk_bytes = 0;
+    };
+    ExpertCounters expert_counters() const;
+
     int max_context() const;
     int position() const;
     int prefill_chunk_size() const;
