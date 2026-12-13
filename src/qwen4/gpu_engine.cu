@@ -6,6 +6,7 @@
 #include "doorbell.cuh"
 #include "elastic_vmm.hpp"
 #include "allocation_retry.hpp"
+#include "prefill_defaults.hpp"
 #include "head_proxy.cuh"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
@@ -11838,19 +11839,21 @@ struct GpuModel::Impl {
             }
             mtp_snap_slots = std::clamp(std::max(mtp_steps, suffix_snaps), 1, kMaxVerifyTokens - 1);
         }
-        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
+        size_t initial_free = 0, initial_total = 0;
+        if (cudaMemGetInfo(&initial_free, &initial_total) != cudaSuccess)
+            initial_free = initial_total = 0;
+#ifdef STRATA_USE_HIP
+        const bool desktop_35b = false;
+#else
+        const bool desktop_35b = width == 2048 && n_layers == 40 && n_experts == 256;
+#endif
+        const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b);
+        prefill_chunk = defaults.chunk;
+        prefill_window = defaults.window;
+        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK"))
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
-        } else {
-            size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(60) << 30)) {
-                prefill_chunk = kMaxPrefillChunk;
-            }
-        }
-        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_WINDOW")) {
+        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_WINDOW"))
             prefill_window = std::clamp(std::atoi(v), 0, kMaxPrefillWindow);
-        } else {
-            prefill_window = kDefaultPrefillWindow;
-        }
         if (prefill_window > prefill_chunk) {
             prefill_window = (prefill_window / prefill_chunk) * prefill_chunk;
         }
@@ -11940,7 +11943,7 @@ struct GpuModel::Impl {
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
         const size_t win_res_bytes = (!has_dflash && prefill_window > prefill_chunk)
             ? size_t(prefill_window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
-        vram_headroom = size_t(640) << 20;
+        vram_headroom = size_t(defaults.reserve_mib) << 20;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_VRAM_RESERVE_MIB", parsed)) {
             vram_headroom = parsed;
         }
