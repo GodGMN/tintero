@@ -287,3 +287,16 @@ from 10.61 tok/s (76c5a8f7) to 11.39 tok/s. The three warm runs measured
 11.130, 11.387 and 11.386 tok/s with median prompt time 3.09 s.
 The first request took 19.98 s for the prompt and decoded at 8.88 tok/s.
 All four requests reproduced the previous build's 48 greedy token IDs.
+
+### Q5_K block decoding
+
+The Q5_K projection now reads the block's two half scales and each lane's
+high bits once for eight groups of 32 columns. This checkpoint uses Q5_K
+in 14 of 30 merged recurrent input projections and 16 of 30 recurrent
+output projections.
+
+On the same resident benchmark the warm runs measured 13.293, 13.287 and
+12.869 tok/s. Median prompt time was 2.50 s and median decode improved
+by 17% over ef9a88a6. The first request took 19.60 s for the prompt and
+decoded at 10.14 tok/s. All four generated token sequences matched the
+previous benchmark.

@@ -65,24 +65,31 @@ float iq4_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
     return sum;
 }
 
-template<bool q4, size_t lanes = 32>
+template<qwen4::Quant quant, size_t lanes = 32>
 float block_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
-    constexpr size_t block = q4 ? 256 : 32;
-    constexpr size_t bytes = q4 ? 144 : 34;
+    constexpr bool q8 = quant == qwen4::QUANT_Q8_0;
+    constexpr bool q5 = quant == qwen4::QUANT_Q5_K;
+    static_assert(q8 || ((q5 || quant == qwen4::QUANT_Q4_K) && lanes == 32));
+    constexpr size_t block = q8 ? 32 : 256;
+    constexpr size_t bytes = q8 ? 34 : (q5 ? 176 : 144);
     float sum = 0;
     for (size_t b = lane / 32; b < width / block; b += lanes / 32) {
         const auto* p = data + b * bytes;
         const float d = scale(p);
-        if constexpr (!q4) {
+        if constexpr (q8) {
             sum += d * static_cast<int8_t>(p[2 + lane % 32]) * x[b * block + lane % 32];
         } else {
             const float m = scale(p + 2);
             const auto* s = p + 4;
+            const auto* low = p + (q5 ? 48 : 16);
+            const int high = q5 ? p[16 + lane] : 0;
+#pragma unroll
             for (int g = 0; g < 8; ++g) {
-                // Q4_K stores the high two bits of groups 4..7 in groups 0..3.
+                // Q4_K and Q5_K share the same six-bit scales and minima.
                 const int a = g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
                 const int z = g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
-                const int q = (p[16 + (g / 2) * 32 + lane] >> (4 * (g % 2))) & 15;
+                int q = (low[(g / 2) * 32 + lane] >> (4 * (g % 2))) & 15;
+                if constexpr (q5) q |= ((high >> g) & 1) << 4;
                 sum += (d * a * q - m * z) * x[b * block + g * 32 + lane];
             }
         }
@@ -124,7 +131,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                 done = queue.parallel_for(sycl::nd_range<1>(rows * 256, 256), [=](sycl::nd_item<1> item) {
                     const size_t row = item.get_group(0);
                     const size_t lane = item.get_local_id(0);
-                    const float sum = block_dot<false, 256>(first + row * stride, inputs, width, lane);
+                    const float sum = block_dot<quant, 256>(first + row * stride, inputs, width, lane);
                     const float dot = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>());
                     if (lane == 0) y[row] = dot;
                 });
@@ -140,14 +147,14 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             const auto* p = data + (size_t(routes.ids[slot]) * rows + row) * stride;
             const auto* x = inputs + (routes.separate_inputs ? slot * width : 0);
             float sum = 0;
-            if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q8_0) {
-                sum = block_dot<quant == qwen4::QUANT_Q4_K>(p, x, width, lane);
+            if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K ||
+                          quant == qwen4::QUANT_Q8_0) {
+                sum = block_dot<quant>(p, x, width, lane);
             } else if constexpr (quant == qwen4::QUANT_Q6_K) {
                 sum = q6_dot(p, x, width, lane);
             } else if constexpr (quant == qwen4::QUANT_IQ4_XS) {
                 sum = iq4_dot(p, x, width, lane);
-            } else if constexpr (quant == qwen4::QUANT_IQ3_XXS || quant == qwen4::QUANT_Q5_K ||
-                                 qwen4::iq_lowbit::is_type(quant)) {
+            } else if constexpr (quant == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(quant)) {
                 for (size_t base = 0; base < width; base += 256) {
 #pragma unroll
                     for (int g = 0; g < 8; ++g) {
