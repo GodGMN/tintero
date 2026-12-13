@@ -25,7 +25,7 @@ class SuffixDraft {
     int source_end_ = 0;
     Edit edits_[4]{};
     int count_ = 0;
-    int resume_ = -1, resume_at_ = -1;
+    int resume_ = -1, pending_ = 0;
 
     // Learn replacements only from committed tokens, anchored by seven
     // unchanged tokens on the left and three on the right.
@@ -52,31 +52,51 @@ class SuffixDraft {
                     for (int k = std::min(slot, count_ - 1); k > 0; --k) edits_[k] = edits_[k - 1];
                     edits_[0] = {j + 1, change, removed, added};
                     resume_ = j + removed + 4;
-                    resume_at_ = i + 1;
+                    pending_ = 0;
                     return;
                 }
             }
         }
     }
 
-    int copy_edit(int first, int* dest, int room) const {
+    const Edit* replacement(int first) const {
+        for (int k = 0; k < count_; ++k) {
+            const auto& edit = edits_[k];
+            if (edit.removed <= source_end_ - first &&
+                std::equal(tokens_.begin() + first, tokens_.begin() + first + edit.removed,
+                           tokens_.begin() + edit.from)) {
+                return &edit;
+            }
+        }
+        return nullptr;
+    }
+
+    // Follow the prompt only while committed tokens agree, even when a
+    // verification round ends partway through a replacement.
+    void advance(int token) {
+        if (resume_ < 0 || resume_ >= source_end_) return;
+        const Edit* edit = replacement(resume_);
+        if (token != tokens_[edit ? edit->to + pending_ : resume_]) {
+            resume_ = -1;
+            pending_ = 0;
+        } else if (edit && pending_ + 1 < edit->added) {
+            ++pending_;
+        } else {
+            resume_ += edit ? edit->removed : 1;
+            pending_ = 0;
+        }
+    }
+
+    int copy_edit(int first, int* dest, int room, int skip = 0) const {
         int n = 0;
         while (n < room && first < source_end_) {
-            const Edit* match = nullptr;
-            for (int k = 0; k < count_; ++k) {
-                const auto& edit = edits_[k];
-                if (edit.removed <= source_end_ - first &&
-                    std::equal(tokens_.begin() + first, tokens_.begin() + first + edit.removed,
-                               tokens_.begin() + edit.from)) {
-                    match = &edit;
-                    break;
-                }
-            }
+            const Edit* match = replacement(first);
             if (match) {
-                const int count = std::min(room - n, match->added);
-                std::copy_n(tokens_.begin() + match->to, count, dest + n);
+                const int count = std::min(room - n, match->added - skip);
+                std::copy_n(tokens_.begin() + match->to + skip, count, dest + n);
                 n += count;
                 first += match->removed;
+                skip = 0;
             } else {
                 dest[n++] = tokens_[first++];
             }
@@ -98,7 +118,10 @@ class SuffixDraft {
         tokens_.push_back(token);
         previous_.push_back(-1);
         if (i < 3) return;
-        if (source_end_) learn_edit(i);
+        if (source_end_) {
+            advance(token);
+            learn_edit(i);
+        }
         auto [it, inserted] = head_.try_emplace(key4(tokens_[i - 3], tokens_[i - 2], tokens_[i - 1], token), i);
         if (!inserted) {
             previous_[i] = it->second;
@@ -132,10 +155,8 @@ class SuffixDraft {
     int propose_direct(int* dest, int room, int min_match) const {
         const int n = static_cast<int>(tokens_.size());
         if (n < 4 || room <= 0 || min_match < 4) return 0;
-        const int offset = n - resume_at_;
-        if (resume_ >= 0 && offset >= 0 && offset < min_match - 3 && resume_ + offset + room <= source_end_ &&
-            std::equal(tokens_.begin() + resume_at_, tokens_.end(), tokens_.begin() + resume_))
-            return copy_edit(resume_ + offset, dest, room);
+        if (resume_ >= 0 && room <= source_end_ - resume_)
+            return copy_edit(resume_, dest, room, pending_);
         auto it = head_.find(key4(tokens_[n - 4], tokens_[n - 3], tokens_[n - 2], tokens_[n - 1]));
         if (it == head_.end()) return 0;
         int best = 0, pos = -1, probes = 0;

@@ -53,6 +53,36 @@ static void check_recent_edits() {
         throw std::runtime_error("incorrect suffix edit update or eviction");
 }
 
+static void check_split_edit(bool mismatch) {
+    qwen4::SuffixDraft draft;
+    auto anchor = [&] {
+        for (int id = 1; id <= 7; ++id) draft.append(id);
+    };
+    anchor();
+    for (int id : {20, 21, 30, 31, 32, 20, 21, 40, 41, 42, 43, 44, 45, 46, 47})
+        draft.append(id);
+    draft.enable_edit_tracking();
+    anchor();
+    for (int id : {50, 51, 52, 30, 31, 32}) draft.append(id);
+
+    int ids[8] = {};
+    if (draft.propose_direct(ids, 1, 7) != 1 || ids[0] != 50)
+        throw std::runtime_error("expected first token of replacement");
+    draft.append(50);
+    const int rest[] = {51, 52, 40, 41, 42, 43, 44};
+    if (draft.propose_direct(ids, 7, 7) != 7 || !std::equal(ids, ids + 7, rest))
+        throw std::runtime_error("lost partial replacement across rounds");
+    draft.append(mismatch ? 99 : 51);
+    if (mismatch) {
+        if (draft.propose_direct(ids, 7, 7) != 0)
+            throw std::runtime_error("continued replacement after mismatch");
+        return;
+    }
+    draft.append(52);
+    if (draft.propose_direct(ids, 7, 7) != 7 || ids[0] != 40 || ids[6] != 46)
+        throw std::runtime_error("failed to resume after replacement");
+}
+
 static void check_prompt_end() {
     qwen4::SuffixDraft draft;
     for (int id : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 8, 9, 10, 11}) draft.append(id);
@@ -71,6 +101,8 @@ int main() {
     check_edit(1, 3, 7, false);
     check_prompt_end();
     check_recent_edits();
+    check_split_edit(false);
+    check_split_edit(true);
 
     qwen4::DraftBatch batch;
     auto check = [&](double cutoff, int expected) {
