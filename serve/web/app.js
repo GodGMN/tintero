@@ -67,14 +67,13 @@ async function pollMetrics() {
 // ---------------------------------------------------------------- masthead
 const STATES = {
   idle: "Ready", generating: "Writing", reading: "Reading the prompt", unloaded: "Model unloaded",
-  reloading: "Reloading the model", updating: "Updating", loading: "Loading the model",
+  reloading: "Reloading the model", loading: "Loading the model",
   down: "Server unreachable", key: "API key needed", connecting: "Connecting",
 };
 export function serverState() {
   if (S.conn === "down" || S.conn === "key" || S.conn === "connecting") return S.conn;
   const h = S.health;
   if (h && h.status === "reloading") return "reloading";
-  if (h && h.status === "updating") return "updating";
   if (h && h.unloaded) return "unloaded";
   if (h && !h.ready) return "loading";
   return (S.metrics && S.metrics.live && S.metrics.live.state) || "idle";

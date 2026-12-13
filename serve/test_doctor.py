@@ -139,7 +139,6 @@ class _FakeTinteroState:
                 "hit_rate": 0.99,
                 "drafts_offered": 100,
                 "drafts_accepted": 99,
-                "spec_off": False,
                 "secret_note": "SECRET_PRIOR_SESSION_DATA",
             }
         ]
@@ -188,7 +187,6 @@ def start_fake_server(state: _FakeTinteroState):
                     "ready": True,
                     "max_context": state.max_context,
                     "model": state.model,
-                    "model_label": "Qwen4-35B-A3B",
                     "images": False,
                     "api_key": bool(state.api_key),
                     "defaults": {
@@ -216,7 +214,6 @@ def start_fake_server(state: _FakeTinteroState):
                     "model": state.model,
                     "engine": "qwen4-native",
                     "context": {"native": state.max_context, "max_positions": state.max_context},
-                    "memory_note": None,
                 })
                 return
             if path == "/props":
@@ -238,8 +235,7 @@ def start_fake_server(state: _FakeTinteroState):
                 self._send_json(200, {
                     "engine": {
                         "model": state.model,
-                        "model_label": "Qwen4-35B-A3B",
-                        "max_context": state.max_context,
+                            "max_context": state.max_context,
                         "trained_context": 262144,
                         "maya_version": "0.4.0",
                         "version": "qwen4-native",
@@ -364,7 +360,6 @@ def start_fake_server(state: _FakeTinteroState):
                 "hit_rate": state.hit_rate,
                 "drafts_offered": d_off,
                 "drafts_accepted": d_acc,
-                "spec_off": False,
             }
             state.requests.append(row)
 

@@ -133,7 +133,7 @@ class Dashboard(unittest.TestCase):
 
     def test_metrics_list_the_drafters_that_run(self):
         # the Monitor's Speculation: the drafters this engine runs with, per model engine; empty = drafting is off
-        from serve.server import request_spec_off, speculation_modes
+        from serve.server import speculation_modes
         cases = [
             ({"engine_kind": "glm-fast", "mtp": 1, "dflash": 0}, {}, ["MTP"]),
             ({"engine_kind": "glm-fast", "mtp": 1, "dflash": 1}, {}, ["DFlash2"]),      # (DFlash decode takes the request first)
@@ -152,10 +152,6 @@ class Dashboard(unittest.TestCase):
         for info, kw, want in cases:
             with self.subTest(info=info, kw=kw):
                 self.assertEqual(speculation_modes(info, **kw), want)
-        self.assertTrue(request_spec_off({"strata_tune": {"spec": 1}}))
-        self.assertFalse(request_spec_off({"strata_tune": {"spec": 4}}))
-        self.assertFalse(request_spec_off({}))
-        self.assertFalse(request_spec_off(None))
         s, _, b = self.req("GET", "/metrics")
         self.assertEqual(json.loads(b)["engine"]["speculation"], [])               # (the mock engine drafts nothing)
         self.engine.info.update(mtp=1)
@@ -167,8 +163,6 @@ class Dashboard(unittest.TestCase):
         self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
         row = json.loads(self.req("GET", "/metrics")[2])["requests"][0]
         self.assertIn("drafts_offered", row)
-        self.assertIn("spec_off", row)
-        self.assertFalse(row["spec_off"])
 
     def test_chat_gets_503_while_reloading(self):
         os.environ["MAYA_MOCK_RELOAD_S"] = "1.5"

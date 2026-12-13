@@ -141,11 +141,11 @@ curl -fsS "$BASE/health"
 (`max_context` is the preset's context, set by `--max-context` in its `args`. Fields vary a
 little with the model and config.)
 
-- `status` is `ok`, `reloading` (the model is restarting after a context change) or `updating`.
-  The HTTP status stays 200 in all three. `ready` is false during reload, update, unload or engine failure.
+- `status` is `ok` or `reloading` (the model is restarting after a context change).
+  The HTTP status stays 200 in both. `ready` is false during reload, unload or engine failure.
 - `unloaded: true` means idle unload freed the GPU. The next generation request loads the model
   again, which takes about as long as a start.
-- While `reloading` or `updating`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`
+- While `reloading`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`
   return 503 with `Retry-After: 30` and `{"error": {"type": "overloaded_error", ...}}`.
 
 ## Models
@@ -183,11 +183,12 @@ Settings worth knowing (the model-specific ones are in [SETTINGS.md](SETTINGS.md
 - Sampling: `temperature`, `top_p`, `top_k` (0 to 1,000; 0 disables the cut), `min_p` (0 to 1),
   `seed`, `repetition_penalty` (or llama.cpp's `repeat_penalty`, > 0), `frequency_penalty`,
   `presence_penalty`, and `penalty_last_n` (or `repeat_last_n`: `-1` for the full context, `0` to
-  disable penalties, or a positive token count). On the native `tintero` engine, `logprobs`,
-  `top_logprobs`, `logit_bias`, `ignore_eos`, `think_*` / `_think_*`, and legacy GLM/DeepSeek
-  tuning parameters (`cvec`, `strata_tune`, `experimental_speed_projection`, `pcie_frac`, `spec`,
+  disable penalties, or a positive token count). `logprobs`, `top_logprobs`, `logit_bias`,
+  `ignore_eos`, `think_*` / `_think_*`, and the tuning parameters of engines Tintero no longer
+  has (`cvec`, `strata_tune`, `experimental_speed_projection`, `pcie_frac`, `spec`,
   `spec_min_p`, `spec_cum`, `spec_n_min`, `suffix_draft`, `lookup_trust`, `cpu_threads`,
-  `read_chunks`, `miss_skip_w`, `miss_skip_from`, `_restore`) are rejected with HTTP 400.
+  `read_chunks`, `miss_skip_w`, `miss_skip_from`, `_restore`) are rejected with HTTP 400 on
+  both Inkling and Qwen4.
 - `reasoning_effort`: `none` (also `off` and `minimal`) turns thinking off, `low`, `medium`,
   `high`, `xhigh` and `max` pick a level, and `auto` uses the model's default. Any other word is a
   400 that lists the accepted ones. Without the field the preset's default applies.
@@ -381,8 +382,10 @@ automatically after a quiet period.
   `{"max_context": N}` reloads the model at a new size, for every client.
 - `GET /api/thinking-budget` reports the budget; `POST` with `{"budget": N}` changes it without a
   restart (`"supported": false` when the engine has no cap).
-- `GET /api/update` reports the running version and whether a newer release exists
-  (`"enabled": false` when `TINTERO_UPDATE_CHECK=0`).
+- `GET /api/update` reports the running version (`current`), the latest GitHub release
+  (`latest`), whether it is `newer`, and `by_hand`: how to install it for this copy (a git
+  checkout, a Docker container or a release archive). The server does not update itself.
+  `"enabled": false` when `TINTERO_UPDATE_CHECK=0`.
 
 Both POSTs need `application/json` and no foreign `Origin`, the same rule as MCP. They change the
 server for everyone, so protect them with a key.

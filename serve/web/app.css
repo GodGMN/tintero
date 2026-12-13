@@ -86,7 +86,7 @@ code, pre, kbd { font-family: var(--mono); font-size: 0.9em; }
 .state-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-muted); }
 .state[data-s="idle"] .state-dot { background: var(--good); }
 .state[data-s="generating"] .state-dot, .state[data-s="reading"] .state-dot { background: var(--cobalt); }
-.state[data-s="reloading"] .state-dot, .state[data-s="updating"] .state-dot, .state[data-s="unloaded"] .state-dot { background: var(--warn); }
+.state[data-s="reloading"] .state-dot, .state[data-s="unloaded"] .state-dot { background: var(--warn); }
 .state[data-s="down"] .state-dot, .state[data-s="key"] .state-dot { background: var(--bad); }
 
 .notice {

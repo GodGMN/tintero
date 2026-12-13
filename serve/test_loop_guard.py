@@ -291,21 +291,6 @@ class ToolCalls(unittest.TestCase):
         bodies = re.findall(r"<arg_value>(.*?)</arg_value>", kept)
         self.assertEqual([json.loads(b) for b in bodies], [json.loads(args)] * 4)
 
-    def test_calls_of_the_other_families(self):
-        ns = "]<]minimax[>["
-        mm = (f'{ns}<tool_call>{ns}<invoke name="read_file">{ns}<path>/src/main.py{ns}</path>{ns}</invoke>'
-              f"{ns}</tool_call>")
-        one = ('<｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="path" string="true">/src/main.py'
-               "</｜DSML｜ parameter></｜DSML｜ invoke>")
-        dsml = "<｜DSML｜ calls>" + one * 3 + "</｜DSML｜ calls>"
-        for text in ("Reading.\n" + (mm + "\n") * 3 + "Done.", "Reading.\n" + dsml + "\nDone.",
-                     "Reading.\n" + (dsml + "\n") * 3 + "Done."):
-            g = self.guard()
-            acts, kept = self.feed(g, text)
-            self.assertEqual(kept, text)
-            self.assertTrue(all(a.kind == LG.PENALTY and a.drop == 0 for a in acts), acts)
-            self.assertEqual(g.hits, {"thinking": 0, "answer": 0})
-
     def test_a_loop_in_prose_is_still_cut(self):
         text = "Reading the files.\n" + self.PROSE
         acts, kept = self.feed(self.guard(), text)
@@ -1123,18 +1108,16 @@ class RequestFigures(unittest.TestCase):
                                                                                       100.0))
 
 
-# DeepSeek-V4.1's turn markers, as its vocabulary has them (one CONTROL token each): built from code points, so this
-# file never spells them out (an agent's own stream through the server must not read as the marker)
-DS_USER = chr(0x3c) + chr(0xff5c) + "User" + chr(0xff5c) + chr(0x3e)
-DS_EOS = chr(0x3c) + chr(0xff5c) + "end" + chr(0x2581) + "of" + chr(0x2581) + "sentence" + chr(0xff5c) + chr(0x3e)
+# The engine's own end (<|endoftext|> here), built from code points so this file never spells it out (an agent's own
+# stream through the server must not read as the marker), and a stop marker that is not the engine's end (<|im_end|>)
+EOS_MARK = chr(0x3c) + "|endoftext|" + chr(0x3e)
+STOP_MARK = IM_END
 
 
-class DeepTok(Tok):
-    """Tok, with DeepSeek's two full-width turn markers as one token each (the only ones its vocabulary has as one;
-    the ASCII ones are spelled out of ordinary pieces there)."""
+class EosTok(Tok):
+    """Tok, with <|endoftext|> as the engine's end: <|im_end|> is then a stop marker the engine does not end at."""
 
-    SPECIALS = Tok.SPECIALS + [DS_USER, DS_EOS]
-    special_ids = {"eos": 256 + len(SPECIALS) - 1}     # (DS_EOS: the engine's --eos, default the tokenizer's)
+    special_ids = {"eos": 256 + Tok.SPECIALS.index(EOS_MARK)}
 
 
 class SeqEngine:
@@ -1161,7 +1144,7 @@ class ThinkingMarkers(unittest.TestCase):
 
     def answer(self, *seqs, tok=None, stop=None, budget=None):
         from serve.frontend import openai_to_messages
-        tok = tok or DeepTok()
+        tok = tok or EosTok()
         eng = SeqEngine(tok, *seqs)
         svc = Server().service(eng)
         if budget is not None:
@@ -1184,19 +1167,19 @@ class ThinkingMarkers(unittest.TestCase):
 
     def test_a_user_marker_in_the_thinking_is_text(self):
         # its token is skipped, not fed: the thinking goes on and the answer follows
-        tok = DeepTok()
-        mark = tok.encode(DS_USER, parse_special=True)[0]
+        tok = EosTok()
+        mark = tok.encode(STOP_MARK, parse_special=True)[0]
         seq = tok.encode("thinking `", parse_special=True) + [mark] + \
             tok.encode("` still thinking.\n</think>\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertEqual((len(eng.prompts), done["finish"]), (1, "stop"))
         self.assertIn("ANSWER OK", text)
-        self.assertNotIn(DS_USER, reason)                  # (the marker is the turn's token, not the thinking's text)
+        self.assertNotIn(STOP_MARK, reason)                  # (the marker is the turn's token, not the thinking's text)
 
     def test_no_budget_still_closes_the_thinking_at_its_end_token(self):
-        # thinking_budget 0 and DeepSeek's token-only end: the end token is tracked all the same, the reasoning
+        # thinking_budget 0 and a token-only end: the end token is tracked all the same, the reasoning
         # closes there and the answer is the content - no "</think>" in the reasoning, no restart
-        tok = DeepTok()
+        tok = EosTok()
         seq = tok.encode("thinking.</think>" + chr(10) * 2 + "ANSWER OK", parse_special=True)
         for budget in (0, 32768):
             svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, budget=budget)
@@ -1206,8 +1189,8 @@ class ThinkingMarkers(unittest.TestCase):
             self.assertIn("thinking.", reason)
 
     def test_the_engine_eos_in_the_thinking_resumes_it(self):
-        tok = DeepTok()
-        eos = tok.encode(DS_EOS, parse_special=True)[0]
+        tok = EosTok()
+        eos = tok.encode(EOS_MARK, parse_special=True)[0]
         self.assertEqual(tok.special_ids["eos"], eos)
         first = tok.encode("thinking about ", parse_special=True) + [eos]
         second = tok.encode("</think>\n\nANSWER OK", parse_special=True)
@@ -1219,55 +1202,55 @@ class ThinkingMarkers(unittest.TestCase):
         self.assertIn(LG.keep_steer(1), said)
 
     def test_the_resume_is_capped(self):
-        tok = DeepTok()
-        eos = tok.encode(DS_EOS, parse_special=True)[0]
+        tok = EosTok()
+        eos = tok.encode(EOS_MARK, parse_special=True)[0]
         seq = tok.encode("thinking ", parse_special=True) + [eos]
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertEqual((len(eng.prompts), done["finish"], text), (1 + THINK_RESTARTS, "stop", ""))
 
     def test_a_marker_in_code_or_a_call_in_the_answer_is_text(self):
-        tok = DeepTok()
-        user = tok.encode(DS_USER, parse_special=True)[0]
+        tok = EosTok()
+        user = tok.encode(STOP_MARK, parse_special=True)[0]
         code = tok.encode("</think>\n\nThe marker is `", parse_special=True) + [user] + \
             tok.encode("` in the docs.\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(code, tok=tok)
         self.assertEqual((len(eng.prompts), done["finish"]), (1, "stop"))
         self.assertIn("ANSWER OK", text)
-        self.assertIn(DS_USER, text)                       # (kept as the answer's text)
+        self.assertIn(STOP_MARK, text)                       # (kept as the answer's text)
         fence = tok.encode("</think>\n\n```\n", parse_special=True) + [user] + \
             tok.encode("\n```\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(fence, tok=tok)
         self.assertIn("ANSWER OK", text)
-        call = tok.encode("</think>\n\n" + call_text("cat `" + DS_USER + "`") +
+        call = tok.encode("</think>\n\n" + call_text("cat `" + STOP_MARK + "`") +
                           "\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(call, tok=tok)
         self.assertEqual((len(eng.prompts), calls, done["finish"]), (1, ["bash"], "stop"))
         self.assertIn("ANSWER OK", text)
 
     def test_a_marker_in_the_answer_prose_ends_the_turn(self):
-        tok = DeepTok()
-        eos = tok.encode(DS_EOS, parse_special=True)[0]
+        tok = EosTok()
+        eos = tok.encode(EOS_MARK, parse_special=True)[0]
         seq = tok.encode("</think>\n\nIt said ", parse_special=True) + [eos] + \
             tok.encode(" here.\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertEqual(done["finish"], "stop")
         self.assertNotIn("ANSWER OK", text)
         # spelled out in ordinary pieces, in the answer's prose: the text scan ends it too
-        seq = tok.encode("</think>\n\nIt said ", parse_special=True) + tok.encode(DS_EOS, parse_special=False) + \
+        seq = tok.encode("</think>\n\nIt said ", parse_special=True) + tok.encode(EOS_MARK, parse_special=False) + \
             tok.encode(" here.\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertNotIn("ANSWER OK", text)
         # ... but in inline code the pieces are text
-        seq = tok.encode("</think>\n\n`", parse_special=True) + tok.encode(DS_EOS, parse_special=False) + \
+        seq = tok.encode("</think>\n\n`", parse_special=True) + tok.encode(EOS_MARK, parse_special=False) + \
             tok.encode("`\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertEqual((len(eng.prompts), done["finish"]), (1, "stop"))
         self.assertIn("ANSWER OK", text)
 
     def test_a_gguf_named_tokenizer_resumes_at_every_turn_end_the_engine_stops_at(self):
-        # GLM's pack tokenizer names its ids by their GGUF keys (no "eos"), and the GLM engine ends at every turn-end
-        # token (<|endoftext|>, <|user|>, <|observation|>): a turn end in the thinking ended the engine there, and the
-        # server, waiting for an "eos" it never knew, closed the answer as "length" mid-thinking
+        # a tokenizer that names its ids by their GGUF keys (no "eos"): the engine ends at every turn-end token, so a
+        # turn end in the thinking ended the engine there, and the server, waiting for an "eos" it never knew, closed
+        # the answer as "length" mid-thinking
         class GgufTok(Tok):
             special_ids = {"tokenizer.ggml.eos_token_id": 256 + 2}
         tok = GgufTok()
@@ -1280,7 +1263,7 @@ class ThinkingMarkers(unittest.TestCase):
 
     def test_a_client_stop_string_stops_inside_code(self):
         # the quoted-marker rule is for the server's own markers: a client's stop string stops wherever it is
-        tok = DeepTok()
+        tok = EosTok()
         seq = tok.encode("</think>\n\n```\nx = 1\nEND\ny = 2\n```\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, stop=["END"])
         self.assertEqual(done["finish"], "stop")

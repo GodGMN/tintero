@@ -53,13 +53,11 @@ work. `IK2_*` names in the [Inkling engine settings](#inkling-2-small) keep
 their names.
 
 The `MAYA_MOCK_*`, `MAYA_TEST_*`, `MAYA_DEBUG` and `MAYA_TURN_TRACE` variables
-are test or developer controls. `MAYA_RESTART_ON_UPDATE` is the installer's
-supervision signal. Legacy server variables that `serve/` still reads keep their
-existing spellings: `MAYA_DS4_KEEP_THINKING`, `MAYA_DS4_RESTORE_POINTS`,
-`MAYA_DS4_RESTORE_TAIL`, `MAYA_GLM_THINK_RESERVE`, `MAYA_PAR_MAX` (caps the
-legacy `--parallel` flag; Inkling uses `--cache-slots`), and
-`MAYA_VIDEO_MAX_FRAMES` (legacy external vision path). Removed native engine
-settings in the changelog have no Tintero alias. `MAYA_VERSION` is read from the
+are test or developer controls. Two server variables keep their older spellings:
+`MAYA_GLM_THINK_RESERVE` (the answer room, in tokens, a thinking budget keeps
+when `max_tokens` is 1,024 or less; default 1,024) and `MAYA_VIDEO_MAX_FRAMES`
+(the frame limit of the external vision path; default 240). Removed native
+engine settings in the changelog have no Tintero alias. `MAYA_VERSION` is read from the
 `VERSION` file, and `MAYA_TOKENIZER` occurs only in tests.
 
 ## Persistent image projections
