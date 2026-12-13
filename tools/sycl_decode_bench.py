@@ -14,6 +14,7 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("docs/qwen4/sycl-b50-resident.json"))
     parser.add_argument("--exe", help="Override the executable from the preset")
     parser.add_argument("--prompt", default="Explica en español cómo se forma un arcoíris en unas 60 palabras.")
+    parser.add_argument("--pad-to", type=int, help="Prepend synthetic context to reach this many input tokens")
     parser.add_argument("--tokens", type=int, default=48)
     parser.add_argument("--runs", type=int, default=3, help="Timed repetitions after one warm-up")
     options = parser.parse_args()
@@ -24,6 +25,14 @@ def main():
     tokenizer, template = gguf_frontend(Path(args[args.index("--model") + 1]))
     prompt = template.render([dict(role="user", content=options.prompt)], **effort_kwargs("none"))
     ids = tokenizer.encode(prompt, parse_special=True)
+    if options.pad_to is not None:
+        extra = options.pad_to - len(ids)
+        if extra < 0:
+            parser.error(f"The rendered prompt already has {len(ids)} tokens")
+        if "--max-context" in args and options.pad_to + options.tokens - 1 > int(args[args.index("--max-context") + 1]):
+            parser.error("Padded prompt and generation exceed the configured context")
+        block = tokenizer.encode("La luz del sol se refleja en las gotas de lluvia. " * 32, parse_special=False)
+        ids = (block * ((extra + len(block) - 1) // len(block)))[:extra] + ids
     engine = StrataEngine(options.exe or cfg["exe"], args)
     speeds, prompts = [], []
     try:

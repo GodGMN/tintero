@@ -7,9 +7,16 @@
 
 namespace qwen4 {
 
+#ifdef TINTERO_SYCL
+struct SyclAttentionState;
+#endif
+
 // One layer's sequence state. KV rows are stored in [position, kv head, channel] order.
 struct AttentionState {
     std::vector<uint16_t> keys, values, pooled_keys;
+#ifdef TINTERO_SYCL
+    std::shared_ptr<SyclAttentionState> device;
+#endif
     Vec pool_sum, q_norm, k_norm, index_q_norm, index_k_norm, rope_freq;
     int positions = 0;
     int heads = 0, kv_heads = 0, head_dim = 0;

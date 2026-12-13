@@ -2,9 +2,18 @@
 
 The initial target is the Intel Arc Pro B50. The hybrid Qwen4 engine uses SYCL
 for dense, shared-expert and routed-expert matrix-vector products. The existing
-Qwen4 reference model handles attention, KV state, routing and sampling on
-the host. Standalone dense projections synchronize with the host after
+Qwen4 reference model handles sparse position selection, routing and sampling
+on the host. Standalone dense projections synchronize with the host after
 copying back each output chunk.
+
+On devices with FP16 and work-groups of at least 256, attention with
+256-channel heads runs on the device when all four projections fit in
+the cache and each fits in one chunk. The host indexer sends selected
+positions for sparse attention. Each layer stores keys and values in FP16
+and doubles its capacity as the sequence grows, starting at 16 positions.
+At 2,048 tokens the 35B test model uses 40 MiB of KV memory across ten
+layers, in addition to the weight cache. Reset releases the sequence's KV
+storage. Other configurations use the host attention path.
 
 For recurrent layers with 128 channels per head, the SYCL engine keeps the
 delta state on the device. Layers with merged QKV/gate and beta/alpha
@@ -119,9 +128,9 @@ build-intel/tintero-sycl-check models/model.gguf output.weight
 
 It checks up to 64 rows against a scalar reference with a deterministic input.
 The width limit is 1,048,576 elements. Non-finite results and absolute errors
-above `1e-4 * (1 + abs(reference))` fail. Q8_0, Q4_K, Q6_K and IQ4_XS have specialized kernels.
+above `1e-4 * (1 + abs(reference))` fail. Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS have specialized kernels.
 The general kernel shares the Qwen4 scalar decoders for F32, F16, BF16, Q5_0,
-Q2_K, Q3_K, Q5_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_NL.
+Q2_K, Q3_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_NL.
 On GPUs advertising 32-wide subgroups, each row uses a single subgroup
 for reduction except Q8_0, which measured faster with the default work-group
 reduction. Wide single-matrix Q8_0 projections with at least 4,096 columns
@@ -140,7 +149,9 @@ The Qwen4 smoke test generates two miniature mixed-quantization models, expands
 their weights independently with Python's gguf package and compares greedy
 tokens and logits against the expanded FP32 models. It exercises split files,
 cache eviction, sparse attention and the server's StrataEngine protocol,
-including cancellation and subsequent requests.
+including cancellation and subsequent requests. A separate 129-token test
+crosses KV growth and softmax boundaries, then checks the transition to
+sparse selection against the scalar engine.
 
 If `ocloc` is available during CPU test configuration, CTest also invokes
 the Intel offline compiler for PCI ID `0xe212`. For versioned executables,
@@ -300,3 +311,27 @@ On the same resident benchmark the warm runs measured 13.293, 13.287 and
 by 17% over ef9a88a6. The first request took 19.60 s for the prompt and
 decoded at 10.14 tok/s. All four generated token sequences matched the
 previous benchmark.
+
+### Attention and device KV cache
+
+The B50 ran the same short test and a 256-token context test with 48
+greedy output tokens each. To reproduce the longer input, add
+`--pad-to 256` to `python3 -m tools.sycl_decode_bench`. The padding
+is a synthetic prefix of 215 token IDs before the original chat template.
+Each request starts a new sequence. The measurements below are medians
+of three warm requests per case.
+
+| Implementation | Input tokens | Prompt time | Decode |
+| --- | ---: | ---: | ---: |
+| Host attention (cd6dd2aa) | 41 | 2.50 s | 13.29 tok/s |
+| Device attention | 41 | 2.47 s | 14.21 tok/s |
+| Host attention (cd6dd2aa) | 256 | 18.54 s | 10.08 tok/s |
+| Device attention | 256 | 15.50 s | 13.95 tok/s |
+
+With device attention the three warm decode samples were 14.252, 14.213
+and 14.205 tok/s for the short input and 12.906, 13.950 and 13.966 tok/s
+for the longer one. The short input ran first and warmed the model for
+the longer input. The first cold short request took 18.81 s for the
+prompt and decoded at 11.10 tok/s. All seven requests matched the
+corresponding host-attention token IDs. The 129-token miniature test
+on the B50 had maximum absolute logit error 0.000273.

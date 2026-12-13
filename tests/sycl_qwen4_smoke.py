@@ -92,6 +92,19 @@ def check_server(model, expected):
         engine.close()
 
 
+def check_attention_growth(directory):
+    # Cross multiple KV reallocations and the 128-lane softmax boundary before
+    # selecting sparse pools. Compare later positions against the host cache.
+    model, _, _ = build_mini_qwen4(directory, idx_top_k=128)
+    prompt = [i % 96 + 1 for i in range(129)]
+    expected, ref = run(model, "--scalar-reference", prompt=prompt, count=6)
+    ids, actual = run(model, *DEVICE, "--preload-experts", prompt=prompt, count=6)
+    error = np.max(np.abs(actual - ref))
+    print("attention growth", ids, "max_abs_error", error, flush=True)
+    if ids != expected or error > 0.01:
+        raise AssertionError(f"Attention cache mismatch: expected {expected}, got {ids}, error {error}")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
@@ -117,6 +130,7 @@ def main():
                                     capture_output=True, text=True, timeout=30)
             if result.returncode != 1 or "past end of GGUF" not in result.stderr:
                 raise AssertionError(f"Truncated model: {result.stderr}")
+        check_attention_growth(directory)
 
 
 if __name__ == "__main__":

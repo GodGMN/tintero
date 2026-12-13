@@ -185,6 +185,14 @@ Vec attention(Weights& weights, int layer, const Vec& hidden, int position, Atte
     if (position == 0) configure(weights, prefix, layer, state);
     const size_t d = state.head_dim;
     const size_t kv_stride = d * state.kv_heads;
+    const auto selected = select_positions(weights, prefix, hidden, position, state);
+#ifdef TINTERO_SYCL
+    Vec projected;
+    if (weights.attention_block(prefix, hidden, selected, state, projected)) {
+        ++state.positions;
+        return projected;
+    }
+#endif
     Vec qg = weights.mul(prefix + "attn_q.weight", hidden);
     Vec k = weights.mul(prefix + "attn_k.weight", hidden);
     const Vec v = weights.mul(prefix + "attn_v.weight", hidden);
@@ -192,7 +200,6 @@ Vec attention(Weights& weights, int layer, const Vec& hidden, int position, Atte
     expect_size(k, kv_stride, prefix + "attn_k");
     expect_size(v, kv_stride, prefix + "attn_v");
 
-    const auto selected = select_positions(weights, prefix, hidden, position, state);
     for (int h = 0; h < state.kv_heads; ++h) normalize_rotate(k.data() + h*d, state.k_norm, state, position);
     append_half(state.keys, k);
     append_half(state.values, v);

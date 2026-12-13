@@ -12,6 +12,7 @@ namespace qwen4 {
 using Vec = std::vector<float>;
 struct LoraPair;
 struct SyclDeltaState;
+struct AttentionState;
 
 // GGUF quant type IDs used by the Qwen4 weight decoders.
 enum Quant : uint32_t {
@@ -62,6 +63,8 @@ public:
         size_t cache_mib = 512;
     };
     Weights(const std::string& path, SyclOptions options);
+    bool attention_block(const std::string& prefix, const Vec& x,
+                         const std::vector<int>& selected, AttentionState& state, Vec& output);
     bool recurrent_block(const std::string& prefix, const Vec& x,
                          size_t key_heads, size_t heads, float eps,
                          std::shared_ptr<SyclDeltaState>& state, Vec& output);

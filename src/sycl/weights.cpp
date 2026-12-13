@@ -1,3 +1,4 @@
+#include "attention_block.hpp"
 #include "intel_device.hpp"
 #include "projection.hpp"
 #include "recurrent.hpp"
@@ -18,6 +19,7 @@ struct Weights::Impl {
     std::unordered_map<std::string, Tensor> tensors;
     std::optional<sycl::queue> queue;
     bool subgroup32 = false;
+    bool half_attention = false;
 
     // Cache one matrix per entry, including only the selected slices of routed experts.
     // Copy directly from the file mapping. Keeping host mirrors would exhaust small systems.
@@ -72,6 +74,8 @@ struct Weights::Impl {
         queue.emplace(tintero::intel::make_queue(options.cpu));
         const auto device = queue->get_device();
         subgroup32 = tintero::intel::supports_subgroup32(device);
+        half_attention = device.has(sycl::aspect::fp16) &&
+            device.get_info<sycl::info::device::max_work_group_size>() >= SyclAttentionState::dim;
         const size_t memory = device.get_info<sycl::info::device::global_mem_size>();
         const size_t max_alloc = device.get_info<sycl::info::device::max_mem_alloc_size>();
         constexpr size_t mib = 1u << 20;
@@ -156,6 +160,28 @@ struct Weights::Impl {
         if (!buffer || buffer->size() < count) buffer.emplace(*queue, count);
     }
 
+    // A chain must fit even on a cold cache. Touch every matrix in order
+    // before submitting any work, so that later misses cannot evict its inputs.
+    bool fits(std::initializer_list<const Tensor*> chain) const {
+        size_t available = budget;
+        for (auto* t : chain) {
+            if (t->total_bytes > std::min(available, chunk)) return false;
+            available -= t->total_bytes;
+        }
+        return true;
+    }
+
+    static void check_projection(const Tensor& t, size_t columns, size_t rows) {
+        if (t.info->shape.size() != 2 || size_t(t.width) != columns || t.rows != rows)
+            throw std::runtime_error("Invalid SYCL projection: " + t.info->name);
+    }
+
+    void project(const Tensor& t, const DeviceBuffer<uint8_t>& w,
+                 const DeviceBuffer<float>& src, DeviceBuffer<float>& dst) {
+        tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()},
+                                src, dst, t.rows, {.subgroup32 = subgroup32});
+    }
+
     bool cached_matrix(const Tensor& t) const {
         auto hit = index.find(t.data);
         return hit != index.end() && hit->second->buffer.size() == t.total_bytes;
@@ -167,8 +193,7 @@ struct Weights::Impl {
         auto entry = index.at(t.data);
         ++hits;
         cache.splice(cache.begin(), cache, entry);
-        tintero::intel::project(*queue, t.info->type, t.width, {entry->buffer.data(), t.total_bytes},
-                                src, dst, t.rows, {.subgroup32 = subgroup32});
+        project(t, entry->buffer, src, dst);
     }
 
     ~Impl() {
@@ -196,6 +221,51 @@ Weights::~Weights() = default;
 
 #include "qwen4/weight_accessors.inc"
 
+bool Weights::attention_block(const std::string& prefix, const Vec& x,
+                              const std::vector<int>& selected, AttentionState& state, Vec& output) {
+    constexpr size_t dim = SyclAttentionState::dim;
+    if (!impl_->half_attention || state.head_dim != dim) return false;
+    const auto& query = impl_->get(prefix + "attn_q.weight");
+    const auto& key = impl_->get(prefix + "attn_k.weight");
+    const auto& value = impl_->get(prefix + "attn_v.weight");
+    const auto& out = impl_->get(prefix + "attn_output.weight");
+    if (!impl_->fits({&query, &key, &value, &out})) return false;
+    const size_t width = dim * state.heads, kv_width = dim * state.kv_heads;
+    Impl::check_projection(query, x.size(), 2 * width);
+    Impl::check_projection(key, x.size(), kv_width);
+    Impl::check_projection(value, x.size(), kv_width);
+    Impl::check_projection(out, width, x.size());
+
+    auto& q = *impl_->queue;
+    if (!state.device) state.device = std::make_shared<SyclAttentionState>(q, state);
+    state.device->reserve(q, state, selected.size());
+    const auto& wq = impl_->matrix(query.data, query.total_bytes);
+    const auto& wk = impl_->matrix(key.data, key.total_bytes);
+    const auto& wv = impl_->matrix(value.data, value.total_bytes);
+    const auto& wo = impl_->matrix(out.data, out.total_bytes);
+    const size_t visible = selected.empty() ? size_t(state.positions) + 1 : selected.size();
+    impl_->reserve(impl_->input, std::max(x.size(), width));
+    impl_->reserve(impl_->gate, 2 * width);
+    impl_->reserve(impl_->up, kv_width);
+    impl_->reserve(impl_->activated, kv_width);
+    impl_->reserve(impl_->output, std::max(x.size(), visible * state.heads));
+    output.resize(x.size());
+    try {
+        q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        impl_->project(query, wq, *impl_->input, *impl_->gate);
+        impl_->project(key, wk, *impl_->input, *impl_->up);
+        impl_->project(value, wv, *impl_->input, *impl_->activated);
+        state.device->attend(q, state, selected, impl_->gate->data(), impl_->up->data(),
+                             impl_->activated->data(), impl_->input->data(), impl_->output->data());
+        impl_->project(out, wo, *impl_->input, *impl_->output);
+        q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
+    } catch (...) {
+        q.wait();
+        throw;
+    }
+    return true;
+}
+
 bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
                               size_t key_heads, size_t heads, float eps,
                               std::shared_ptr<SyclDeltaState>& state, Vec& output) {
@@ -205,23 +275,13 @@ bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
     const auto& qkv = impl_->get(prefix + "attn_qkv_gate.weight");
     const auto& ba = impl_->get(prefix + "ssm_beta_alpha.weight");
     const auto& out = impl_->get(prefix + "ssm_out.weight");
-    // Select a stable path for the whole sequence. Each step brings all
-    // three complete matrices to the front of the LRU before submitting work.
-    size_t available = impl_->budget;
-    for (auto* t : {&qkv, &ba, &out}) {
-        if (t->total_bytes > std::min(available, impl_->chunk)) return false;
-        available -= t->total_bytes;
-    }
+    if (!impl_->fits({&qkv, &ba, &out})) return false;
     const size_t width = product(heads, dim, prefix);
     if (!key_heads || heads % key_heads || width > INT32_MAX) return false;
     const size_t channels = 2 * key_heads * dim + width;
-    auto check = [](const Tensor& t, size_t columns, size_t rows) {
-        if (t.info->shape.size() != 2 || size_t(t.width) != columns || t.rows != rows)
-            throw std::runtime_error("Invalid recurrent projection: " + t.info->name);
-    };
-    check(qkv, x.size(), channels + width);
-    check(ba, x.size(), 2 * heads);
-    check(out, width, x.size());
+    Impl::check_projection(qkv, x.size(), channels + width);
+    Impl::check_projection(ba, x.size(), 2 * heads);
+    Impl::check_projection(out, width, x.size());
     auto& q = *impl_->queue;
     if (!state) {
         Vec params;
@@ -248,17 +308,13 @@ bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
     impl_->reserve(impl_->activated, width);
     impl_->reserve(impl_->output, x.size());
     output.resize(x.size());
-    auto project = [&](const Tensor& t, const auto& w, const auto& src, auto& dst) {
-        tintero::intel::project(q, t.info->type, t.width, {w.data(), w.size()}, *src, *dst,
-                                t.rows, {.subgroup32 = impl_->subgroup32});
-    };
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
-        project(qkv, wq, impl_->input, impl_->gate);
-        project(ba, wb, impl_->input, impl_->up);
+        impl_->project(qkv, wq, *impl_->input, *impl_->gate);
+        impl_->project(ba, wb, *impl_->input, *impl_->up);
         state->step(q, key_heads, heads, eps, impl_->gate->data(), impl_->up->data(),
                     impl_->activated->data());
-        project(out, wo, impl_->activated, impl_->output);
+        impl_->project(out, wo, *impl_->activated, *impl_->output);
         q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
     } catch (...) {
         q.wait();
