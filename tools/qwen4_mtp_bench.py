@@ -95,7 +95,23 @@ def benchmark_process(cmd, env, profile):
             yield proc, start
 
 
-def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces=None, *, prime=False):
+def chat_delivery(tokenizer, tokens, arrivals, finish):
+    """Measure delivery after the thinking boundary using client arrival times."""
+    close, = tokenizer.encode("</think>", parse_special=True)
+    end, = tokenizer.encode("<|im_end|>", parse_special=True)
+    boundary = tokens.index(close) if close in tokens else None
+    start = boundary + 1 if boundary is not None else len(tokens)
+    stop = tokens.index(end, start) if end in tokens[start:] else len(tokens)
+    count = stop - start
+    elapsed = arrivals[stop - 1] - arrivals[boundary] if count else None
+    return dict(think_closed=boundary is not None, answer_tokens=count,
+                answer_first_ms=arrivals[start] if count else None,
+                answer_ms=elapsed,
+                answer_tok_s=count * 1000 / elapsed if elapsed and elapsed > 0 else None,
+                answer_complete=bool(count and stop < len(tokens) and finish == "stop"))
+
+
+def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces=None, *, prime=False, chats=()):
     env = dict(os.environ, TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
                TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
                TINTERO_QWEN4_MTP_STEPS=str(max(1, steps)), TINTERO_QWEN4_MTP_MIN_P=str(threshold),
@@ -134,7 +150,8 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                 raise RuntimeError(f"requested {suffix_cap} suffix proposals, engine supports {limit}")
             for rep in range(1 if prime else args.repeat):
                 for name, prompt in prompts.items():
-                    arrivals = [] if edit_checks and name in edit_checks else None
+                    check_edit = edit_checks and name in edit_checks
+                    arrivals = [] if check_edit or name in chats else None
                     before = storage_read_bytes(proc.pid)
                     result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix,
                                       args.stop_token, arrivals=arrivals)
@@ -147,7 +164,10 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                         raise RuntimeError("no drafts offered")
                     mismatch = first_mismatch(reference.setdefault(name, result["tokens"]), result["tokens"])
                     ok &= mismatch is None
-                    if arrivals is not None:
+                    if name in chats:
+                        result.update(chat_delivery(bench_frontend(args.model)[0], result["tokens"],
+                                                    arrivals, result["finish"]))
+                    if check_edit:
                         tokenizer, prefix, edits = edit_checks[name]
                         result.update(edit_delivery(tokenizer, result["tokens"], prefix, arrivals, edits))
                     if workspaces and name in workspaces:
@@ -477,7 +497,9 @@ def main():
         if len(ids) + args.length > args.context or min(ids) < 0:
             parser.error(f"invalid token or context exceeded in {path}")
         prompts[str(path)] = ",".join(map(str, ids))
+    chats = set()
     if args.code_suite:
+        chats.update(("code-go", "code-pychat"))
         for name, ids in code_prompts(args.model).items():
             if len(ids) + args.length > args.context:
                 parser.error(f"code prompt {name} and output must fit the context")
@@ -500,6 +522,7 @@ def main():
             ids = agent_prompt(args.model, args.agent_tokens)
         except ValueError as exc:
             parser.error(str(exc))
+        chats.add(f"agent-edit-{len(ids)}")
         edit_checks[f"agent-edit-{len(ids)}"] = (bench_frontend(args.model)[0], None, SINGLE_EDIT)
         prompts[f"agent-edit-{len(ids)}"] = ",".join(map(str, ids))
     workspaces = {}
@@ -510,19 +533,20 @@ def main():
             for i, (ids, expected) in enumerate(rust_workspace(args.model, args.workspace_tokens)):
                 name = f"rust-workspace-{len(ids)}-{i}"
                 prompts[name] = ",".join(map(str, ids))
+                chats.add(name)
                 workspaces[name] = expected
         except ValueError as exc:
             parser.error(str(exc))
     reference = {}
-    ok = run(args, prompts, 0, 0, reference, edit_checks, workspaces)
+    ok = run(args, prompts, 0, 0, reference, edit_checks, workspaces, chats=chats)
     policies = [(steps, threshold) for steps in args.steps for threshold in args.min_p]
     if args.prime_drafts:
         # Rejected drafts can touch PLE rows the serial reference never reads.
         # Restart before measuring so the warmup cannot seed expert or prefix caches.
         for steps, threshold in policies:
-            run(args, prompts, steps, threshold, reference, edit_checks, workspaces, prime=True)
+            run(args, prompts, steps, threshold, reference, edit_checks, workspaces, prime=True, chats=chats)
     for steps, threshold in policies:
-        ok &= run(args, prompts, steps, threshold, reference, edit_checks, workspaces)
+        ok &= run(args, prompts, steps, threshold, reference, edit_checks, workspaces, chats=chats)
     return 0 if ok else 1
 
 

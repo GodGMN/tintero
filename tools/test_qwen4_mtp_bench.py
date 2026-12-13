@@ -80,6 +80,58 @@ class DraftWarmup(unittest.TestCase):
         self.assertTrue(all(x["storage_read_bytes"] == 4096 for x in rows))
 
 
+class ChatDelivery(unittest.TestCase):
+    tokenizer = SimpleNamespace(encode=lambda text, parse_special: [10 if text == "</think>" else 20])
+
+    def test_code_suite_reports_delivery_only_for_chat(self):
+        import json
+
+        def process(*args, env, **kwargs):
+            proc = MagicMock(pid=123)
+            proc.__enter__.return_value = proc
+            proc.wait.return_value = 0
+            offered = int(env["TINTERO_QWEN4_SERIAL_VERIFY"] != "1")
+            reply = f"T 10\nT 5\nT 20\nDONE 3 1 4 5 stop 0 {offered} 0\n"
+            proc.stdout = io.StringIO("INFO mtp=1\nREADY\n" + reply * 2)
+            return proc
+
+        output = io.StringIO()
+        argv = ["bench", "engine", "model", "--steps", "5", "--code-suite", "--repeat", "1", "--serial-verify"]
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout", output), \
+             patch.object(bench.subprocess, "Popen", process), patch.object(bench, "storage_read_bytes", return_value=0), \
+             patch.object(bench, "code_prompts", return_value={"rust": [1], "go": [2]}), \
+             patch.object(bench, "bench_frontend", return_value=(self.tokenizer, None)):
+            self.assertEqual(bench.main(), 0)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            if row["prompt"] == "code-go":
+                self.assertTrue(row["answer_complete"])
+                self.assertEqual(row["answer_tokens"], 1)
+            else:
+                self.assertNotIn("answer_complete", row)
+
+    def test_reasoning_only_and_empty_answers(self):
+        for tokens in ([1, 2], [1, 10], [10, 20]):
+            r = bench.chat_delivery(self.tokenizer, tokens, [8, 10], "stop")
+            self.assertEqual(r["think_closed"], 10 in tokens)
+            self.assertFalse(r["answer_complete"])
+            self.assertEqual(r["answer_tokens"], 0)
+            self.assertIsNone(r["answer_first_ms"])
+            self.assertIsNone(r["answer_tok_s"])
+
+    def test_time_from_end_of_reasoning_excludes_stop_marker(self):
+        r = bench.chat_delivery(self.tokenizer, [1, 10, 2, 3, 20], [70, 90, 93, 100, 110], "stop")
+        self.assertEqual(r, dict(think_closed=True, answer_complete=True, answer_tokens=2,
+                                 answer_first_ms=93, answer_ms=10, answer_tok_s=200))
+
+    def test_partial_answer_and_same_time_arrivals(self):
+        r = bench.chat_delivery(self.tokenizer, [10, 5], [30, 30], "length")
+        self.assertEqual(r["answer_tokens"], 1)
+        self.assertFalse(r["answer_complete"])
+        self.assertIsNone(r["answer_tok_s"])
+
+
 class EditChecks(unittest.TestCase):
     revised = bench.EDIT_SOURCE.replace("threshold", "cutoff")
 

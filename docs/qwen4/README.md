@@ -326,6 +326,10 @@ On an L4 starting with 10,600 MiB free, fast MTP5 matched the serial verificatio
 
 Use `--code-suite` to run four source completions (Python, Rust, TypeScript and C++) followed by two chat requests (Go and Python). The chat prompts use the GGUF template with thinking enabled. The benchmark checks token agreement and reports timings. It does not execute generated code or score task completion.
 
+For built-in coding chats, agent edits and workspace requests, check `think_closed` and `answer_complete` before comparing answer speeds. A short run can spend its entire budget on reasoning. The benchmark counts `answer_tokens` after `</think>` and before `<|im_end|>`. It marks a nonempty answer complete only when the end marker appears and the engine reports a stop. A complete answer can still contain incorrect code.
+
+`answer_first_ms` measures time from sending the request to receiving the first answer token. `answer_ms` measures time from the end of reasoning to the last answer token. `answer_tok_s` uses that interval and is null when no answer arrived or the interval was zero. These timings use client arrival times, so several tokens from one verification round can arrive together. `tok_s` still covers the full decode.
+
 When comparing draft policies, add `--prime-drafts` to read the n-gram rows touched by rejected proposals before timing any draft policy. The serial reference runs first as usual. Each policy then processes all prompts once in a separate process with the same parity checks. Only the reference and the measured runs appear in JSONL. The warmup writes diagnostics to stderr. Each measured process starts with fresh in-memory expert and prefix caches. File pages can still be evicted between runs.
 
 The benchmark disables saved expert profiles by default. To measure a restart, pass `--expert-profile FILE` with a profile from the same model and configuration. The benchmark reads it once and gives every process a private copy, including the reference and warmup. `expert_profile_supplied` records this choice. Check the engine log for the number of rows seeded. Incompatible layer or expert counts can prevent loading.
