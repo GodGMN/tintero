@@ -1,0 +1,145 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace qwen4 {
+
+class SuffixDraft {
+    std::vector<int> tokens_;
+    std::vector<int> previous_;
+    std::unordered_map<uint64_t, int> head_;
+
+    static uint64_t key4(int a, int b, int c, int d) {
+        uint64_t h = 14695981039346656037ULL;
+        for (int id : {a, b, c, d}) h = (h ^ static_cast<uint32_t>(id)) * 1099511628211ULL;
+        return h;
+    }
+
+    int source_end_ = 0, replace_from_ = -1, replace_to_ = -1;
+    int removed_ = 0, added_ = 0;
+    int resume_ = -1, resume_at_ = -1;
+
+    // Learn replacements only from committed tokens, anchored by seven
+    // unchanged tokens on the left and three on the right.
+    void learn_edit(int i) {
+        for (int added = 1; added <= 4; ++added) {
+            const int change = i - 2 - added;
+            if (change < source_end_ || change < 7) break;
+            auto it = head_.find(key4(tokens_[change - 4], tokens_[change - 3], tokens_[change - 2], tokens_[change - 1]));
+            if (it == head_.end()) continue;
+            int probes = 0;
+            for (int j = it->second; j >= 6 && probes < 16; j = previous_[j], ++probes) {
+                if (j + 4 >= source_end_) continue;
+                if (!std::equal(tokens_.begin() + change - 7, tokens_.begin() + change, tokens_.begin() + j - 6)) continue;
+                if (tokens_[j + 1] == tokens_[change]) return;
+                for (int removed = 1; removed <= 4 && j + removed + 3 < source_end_; ++removed) {
+                    if (tokens_[j + removed] == tokens_[i - 3]) continue;
+                    if (!std::equal(tokens_.begin() + i - 2, tokens_.begin() + i + 1,
+                                    tokens_.begin() + j + removed + 1)) continue;
+                    replace_from_ = j + 1;
+                    replace_to_ = change;
+                    removed_ = removed;
+                    added_ = added;
+                    resume_ = j + removed + 4;
+                    resume_at_ = i + 1;
+                    return;
+                }
+            }
+        }
+    }
+
+    int copy_edit(int first, int* dest, int room) const {
+        int n = 0;
+        while (n < room && first < source_end_) {
+            if (removed_ && removed_ <= source_end_ - first &&
+                std::equal(tokens_.begin() + first, tokens_.begin() + first + removed_,
+                           tokens_.begin() + replace_from_)) {
+                const int count = std::min(room - n, added_);
+                std::copy_n(tokens_.begin() + replace_to_, count, dest + n);
+                n += count;
+                first += removed_;
+            } else {
+                dest[n++] = tokens_[first++];
+            }
+        }
+        return n;
+    }
+
+  public:
+    void enable_edit_tracking() { source_end_ = static_cast<int>(tokens_.size()); }
+
+    void reserve(size_t n) {
+        tokens_.reserve(n);
+        previous_.reserve(n);
+        head_.reserve(n);
+    }
+
+    void append(int token) {
+        const int i = static_cast<int>(tokens_.size());
+        tokens_.push_back(token);
+        previous_.push_back(-1);
+        if (i < 3) return;
+        if (source_end_) learn_edit(i);
+        auto [it, inserted] = head_.try_emplace(key4(tokens_[i - 3], tokens_[i - 2], tokens_[i - 1], token), i);
+        if (!inserted) {
+            previous_[i] = it->second;
+            it->second = i;
+        }
+    }
+
+    // Extend after [..., t_{n-1}, predicted] when matched with length >= min_match (including predicted).
+    int extend_confirmed(int predicted, int* dest, int room, int min_match) const {
+        const int n = static_cast<int>(tokens_.size());
+        if (n < 3 || room <= 0 || min_match < 4) return 0;
+        auto it = head_.find(key4(tokens_[n - 3], tokens_[n - 2], tokens_[n - 1], predicted));
+        if (it == head_.end()) return 0;
+        int best = 0, pos = -1, probes = 0;
+        for (int j = it->second; j >= 3 && probes < 64; j = previous_[j], ++probes) {
+            if (j + room >= n || tokens_[j] != predicted) continue;
+            int k = 1;
+            while (k < 24 && j >= k && n >= k && tokens_[j - k] == tokens_[n - k]) ++k;
+            if (k >= min_match && k > best) {
+                best = k;
+                pos = j;
+            }
+            if (best >= 24) break;
+        }
+        if (pos < 0) return 0;
+        std::copy_n(tokens_.begin() + pos + 1, room, dest);
+        return room;
+    }
+
+    // Direct match ending at current emitted token t_{n-1} with length >= min_match.
+    int propose_direct(int* dest, int room, int min_match) const {
+        const int n = static_cast<int>(tokens_.size());
+        if (n < 4 || room <= 0 || min_match < 4) return 0;
+        const int offset = n - resume_at_;
+        if (resume_ >= 0 && offset >= 0 && offset < min_match - 3 && resume_ + offset + room <= source_end_ &&
+            std::equal(tokens_.begin() + resume_at_, tokens_.end(), tokens_.begin() + resume_))
+            return copy_edit(resume_ + offset, dest, room);
+        auto it = head_.find(key4(tokens_[n - 4], tokens_[n - 3], tokens_[n - 2], tokens_[n - 1]));
+        if (it == head_.end()) return 0;
+        int best = 0, pos = -1, probes = 0;
+        for (int j = it->second; j >= 3 && probes < 64; j = previous_[j], ++probes) {
+            if (j >= n - 1 || j + room >= n) continue;
+            if (tokens_[j] != tokens_[n - 1]) continue;
+            int k = 1;
+            while (k < 24 && j >= k && (n - 1) >= k && tokens_[j - k] == tokens_[n - 1 - k]) ++k;
+            if (k >= min_match && k > best) {
+                best = k;
+                pos = j;
+            }
+            if (best >= 24) break;
+        }
+        if (pos < 0) return 0;
+        if (replace_from_ >= 0 && pos + room < source_end_) return copy_edit(pos + 1, dest, room);
+        std::copy_n(tokens_.begin() + pos + 1, room, dest);
+        return room;
+    }
+};
+
+} // namespace qwen4
