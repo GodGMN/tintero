@@ -1,13 +1,13 @@
 # Native Qwen4 on AMD (HIP)
 
-The native Qwen4 engine builds for RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. Support is experimental. An earlier build ran Qwen4 on a Windows RX 7900 XTX using fixed KV allocations. Use the test kit below to check your driver and build.
+The native Qwen4 engine builds for RDNA 2 (`gfx1030`–`gfx1036`), RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`), and RDNA 4 (`gfx1200`, `gfx1201`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. Support is experimental. An earlier build ran Qwen4 on a Windows RX 7900 XTX using fixed KV allocations. Use the test kit below to check your driver and build.
 
 ## What differs from CUDA
 
 | Piece | CUDA | HIP |
 |---|---|---|
-| Tensor-core products (`mma.sync` m16n8k16 FP16 and m16n8k32 INT8) in the MoE prompt tiles, the INT8 Q4_K experts, GatedDeltaNet chunks and prompt attention | PTX instructions | [`src/qwen4/mma_emulation.cuh`](../../src/qwen4/mma_emulation.cuh): each lane gathers its rows and columns with DPP and `ds_bpermute` and multiplies with `v_dot2_f32_f16` or `v_dot4_i32_iu8`. Same fragments and results, slower than a native WMMA kernel. |
-| `__dp4a` INT8 decode kernels | native | `v_dot4_i32_iu8` (existing shim) |
+| Tensor-core products (`mma.sync` m16n8k16 FP16 and m16n8k32 INT8) in the MoE prompt tiles, the INT8 Q4_K experts, GatedDeltaNet chunks and prompt attention | PTX instructions | [`src/qwen4/mma_emulation.cuh`](../../src/qwen4/mma_emulation.cuh): each lane gathers its rows and columns with DPP and `ds_bpermute` and multiplies with `v_dot2_f32_f16` or `v_dot4_i32_iu8` (`v_dot4_i32_i8` on RDNA 2). Same fragments and results, slower than a native WMMA kernel. |
+| `__dp4a` INT8 decode kernels | native | `v_dot4_i32_iu8` on RDNA 3/3.5/4, `v_dot4_i32_i8` on RDNA 2 (existing shim) |
 | bfloat16 conversions | `cuda_bf16.h` | `hip_bf16.h` |
 | Top-20 and head-proxy block sorts | CUB | hipCUB |
 | Elastic KV and expert pools | CUDA driver VMM (`cuMem*`) | `hipMem*` with the same calls |
@@ -29,7 +29,7 @@ cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20
   qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test
 ```
 
-`gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS.
+`gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS. For RDNA 2 (`gfx1030`–`gfx1036`), pass `-DCMAKE_HIP_ARCHITECTURES=gfx1030 -DGPU_TARGETS=gfx1030` (on `gfx1031`/`gfx1032`, set `HSA_OVERRIDE_GFX_VERSION=10.3.0` if `hipBLAS` does not ship prebuilt kernels for those sub-targets).
 
 Windows HIP uses fixed KV allocations by default. On an RX 7900 XTX with ROCm 7.2, growing a virtual mapping failed the data-preservation test and the synthetic parity fixture crashed. The real model ran with fixed allocations. Set `TINTERO_QWEN4_ELASTIC=1` to test virtual memory on another driver.
 

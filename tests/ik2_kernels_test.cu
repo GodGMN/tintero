@@ -2232,6 +2232,29 @@ void test_deep_attention(bool fused_prefill) {
                                zero, 16, 1, n, scratch, out, nullptr, nullptr, nullptr);
         expect(decode_names[format - 1], host(out, H * D),
                std::vector<double>(expected.begin() + H * D, expected.end()), 2e-3, 5e-5);
+#ifdef STRATA_USE_HIP
+        if (format == 1) {
+            // Force pointer-table lookup across 12 slabs, ending in a partial tile.
+            std::vector<uint8_t*> ks, vs;
+            for (int first = 0; first < n; first += k::kKvSlabTokens) {
+                ks.push_back(dk + size_t(first) * D);
+                vs.push_back(dv + size_t(first) * D);
+            }
+            auto** kt = dev(ks);
+            auto** vt = dev(vs);
+            const auto slabs = k::Fp8KvLayout::global_slabs(false, false, k::kKvSlabShift, kt, vt);
+            if (fused_prefill) {
+                k::attn_flash_fp8(dq, H * D, nullptr, nullptr, slabs, H, 1, D, T, n - T, 1.f, 1.f, zero, 1, n,
+                                  zero, out, H * D, scratch, scratch_n, 16, nullptr);
+                expect("393K FP8 slab prefill", host(out, query.size()), expected, 2e-3, 5e-5);
+            }
+            k::attn_decode_mma_fp8(dq + H * D, zero, zero, nullptr, nullptr, slabs, H, 1, pos, 0, splits,
+                                   1.f, 1.f, zero, 16, 1, n, scratch, out, nullptr, nullptr, nullptr);
+            expect("393K FP8 slab decode", host(out, H * D),
+                   std::vector<double>(expected.begin() + H * D, expected.end()), 2e-3, 5e-5);
+            release({kt, vt});
+        }
+#endif
         CU(cudaFree(dk)); CU(cudaFree(dv));
     }
     CU(cudaFree(dq)); CU(cudaFree(zero)); CU(cudaFree(pos)); CU(cudaFree(out)); CU(cudaFree(scratch));

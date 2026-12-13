@@ -1,12 +1,12 @@
 # Inkling 2 Mini on AMD HIP
 
-`tintero` runs Inkling-2-Mini on AMD RDNA 3 and RDNA 3.5 GPUs through HIP. RDNA 4 support is experimental. The 24 GiB profile keeps the quantized text weights and every routed expert resident, then scales the KV cache from FP8 down to FP4 to fit long conversations.
+`tintero` runs Inkling-2-Mini on AMD RDNA 3 and RDNA 3.5 GPUs through HIP. RDNA 2 (`gfx1030`–`gfx1036`) and RDNA 4 (`gfx1200`–`gfx1201`) support is experimental. The 24 GiB profile keeps the quantized text weights and every routed expert resident, then scales the KV cache from FP8 down to FP4 to fit long conversations.
 
 For benchmark results and the commands used to collect them, see the [measurement history](#measurement-history).
 
 ## Which GPUs and models can run it?
 
-The HIP executable is built for Wave32 AMD targets. CMake accepts `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1150`, `gfx1151`, `gfx1200` and `gfx1201`, and rejects other architectures. The 24 GiB full-context profile was measured on an RX 7900 XTX (`gfx1100`). The 20 GiB RX 7900 XT and 16 GiB RX 7900 GRE share that target but do not fit the measured 23.64 GiB image at 393,216 positions; a smaller context or cache profile needs its own fit and correctness checks. The RX 7800 XT is `gfx1101` and needs an explicit build for that target.
+The HIP executable is built for Wave32 AMD targets. CMake accepts `gfx1030`–`gfx1036` (RDNA 2), `gfx1100`–`gfx1103` (RDNA 3), `gfx1150`–`gfx1151` (RDNA 3.5) and `gfx1200`–`gfx1201` (RDNA 4), and rejects other architectures. On RDNA 2, `ik2::wmma_f16` is emulated with `ds_bpermute` and `v_dot2_f32_f16` because the hardware lacks WMMA; `gfx1031`/`gfx1032` cards may need a `gfx1030` build with `HSA_OVERRIDE_GFX_VERSION=10.3.0` when ROCm's `hipBLAS` does not ship prebuilt kernels for those sub-targets. The 24 GiB full-context profile was measured on an RX 7900 XTX (`gfx1100`). The 20 GiB RX 7900 XT and 16 GiB RX 7900 GRE share that target but do not fit the measured 23.64 GiB image at 393,216 positions; a smaller context or cache profile needs its own fit and correctness checks. The RX 7800 XT is `gfx1101` and needs an explicit build for that target.
 
 Both the HIP and CUDA builds read the same GGUF text weights. The FP8 profile stores attention keys and values from previously read tokens in E4M3. The FP4 profiles use block-scaled E2M1 for the global cache and E4M3 for sliding-window attention (or E2M1 for both with `IK2_KV=fp4` on HIP). On `gfx1100`, Tintero unpacks E4M3 in software for attention because the card has no native FP8 math. A separate image encoder (`tintero-vision`) reads `mmproj-F16.gguf` (ggml-org) or `mmproj-BF16.gguf` (Unsloth) with either backend. Changed KV precision can change numerical results even when the text weights are identical.
 
@@ -285,7 +285,7 @@ Download `mmproj-F16.gguf` from `ggml-org/Inkling-2-Mini-GGUF` (or `mmproj-BF16.
 
 | Area | Current HIP implementation vs CUDA |
 | --- | --- |
-| Wave size and targets | The lane index, reductions, and broadcasts assume 32 lanes. CMake accepts `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1150`, `gfx1151`, `gfx1200` and `gfx1201`. Strata's HIP compatibility header supplies CUDA-compatible byte selection and warp operations. HIP requires one GPU (`--gpus 1`). |
+| Wave size and targets | The lane index, reductions, and broadcasts assume 32 lanes. CMake accepts `gfx1030`–`gfx1036`, `gfx1100`–`gfx1103`, `gfx1150`–`gfx1151` and `gfx1200`–`gfx1201`. Strata's HIP compatibility header supplies CUDA-compatible byte selection and warp operations. HIP requires one GPU (`--gpus 1`). |
 | Decode attention and experts | `IK2_ATTN_MMA` defaults to `0` on HIP (vs `1` on CUDA) and accepts `0`, `1`, `2`, or `3` (`3` enables depth-bucketed Wave32 WMMA global decode and is set in the gfx1100 presets). `IK2_EXPERT_MMA` defaults to `0` on HIP (vs `1` on CUDA) because the scalar path is faster for single-token NVFP4 on RDNA 3. `IK2_Q8_TILE=1` works on both backends. |
 | Prefill | `IK2_FLASH` defaults to `0` on HIP (hipBLAS tiled attention) and `1` on CUDA; setting `IK2_FLASH=1` on HIP selects Wave32 WMMA flash prefill (enabled in the gfx1100 presets alongside `IK2_PREFILL_WMMA=1` and `IK2_DENSE_WMMA=1`). Hopper `IK2_WGMMA` and CUDA `IK2_GROUP_MMA` are CUDA-only and fail at startup on HIP. |
 | KV cache and paging | Both backends support `f16` (`fp16`), `fp8` (`e4m3`), `fp8-global` and `fp4-global`. HIP additionally supports `IK2_KV=fp4` (E2M1 for both global and sliding layers; rejected on CUDA), `IK2_PAGED_KV=1` (16-token global pages; rejected on CUDA) and on-demand 32,768-token global KV slabs (`IK2_KV_SLABS=1` by default on HIP). |
