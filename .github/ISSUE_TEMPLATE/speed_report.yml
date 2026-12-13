@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Follow the [benchmark guide](https://github.com/GodGMN/tintero/blob/main/docs/BENCHMARK.md) to generate a Markdown table.
+        Run [`tintero doctor`](https://github.com/GodGMN/tintero/blob/main/docs/DOCTOR.md) for a reproducible Qwen4 or Inkling diagnostic report (anonymized JSON + Markdown summary), or follow the [benchmark guide](https://github.com/GodGMN/tintero/blob/main/docs/BENCHMARK.md) for raw engine token sweeps.
   - type: textarea
     id: results
     attributes:

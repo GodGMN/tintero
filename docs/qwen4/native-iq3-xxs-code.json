@@ -1,0 +1,49 @@
+{
+  "backend": "cuda",
+  "exe": "build/tintero",
+  "args": [
+    "--model",
+    "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    "--max-context",
+    "131072"
+  ],
+  "tokenizer_from_model": true,
+  "model_name": "qwen4",
+  "reasoning_effort": "high",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "thinking_budget": 0,
+  "env": {
+    "TINTERO_QWEN4_KV_Q8": "1",
+    "TINTERO_QWEN4_PREFIX": "1",
+    "TINTERO_QWEN4_PREFIX_TRIM": "1",
+    "TINTERO_QWEN4_PREFILL_CHUNK": "1024",
+    "TINTERO_QWEN4_PREFILL_WINDOW": "8192",
+    "TINTERO_QWEN4_WIN_MOE_BM": "8192",
+    "TINTERO_QWEN4_WIN_MOE_SLICE": "256",
+    "TINTERO_QWEN4_LAZY_AFTER_PREFILL": "1",
+    "TINTERO_QWEN4_PLE_READ_AHEAD": "1",
+    "TINTERO_QWEN4_MTP_STEPS": "5",
+    "TINTERO_QWEN4_MTP_MIN_P": "0.75",
+    "TINTERO_QWEN4_SUFFIX_FIRST": "1",
+    "TINTERO_QWEN4_SUFFIX_STATE_ONLY": "1",
+    "TINTERO_QWEN4_SUFFIX_MAX_EXTRA": "6",
+    "TINTERO_QWEN4_SAMPLE_VICTIMS": "1",
+    "TINTERO_QWEN4_RECENT_VICTIMS": "1",
+    "TINTERO_QWEN4_COMPACT_MTP": "1",
+    "TINTERO_QWEN4_RETAIN_SHORT": "1",
+    "TINTERO_QWEN4_REQUEST_VICTIMS": "1",
+    "TINTERO_QWEN4_DRAFT_VOCAB_FILE": "data/qwen4-draft/qwen4-code-es-40960.u32",
+    "TINTERO_QWEN4_DRAFT_FIFO": "8192",
+    "TINTERO_QWEN4_SUFFIX_EDIT": "1",
+    "TINTERO_QWEN4_PREFIX_WINDOWS": "3",
+    "TINTERO_QWEN4_PREFIX_BRANCH": "1",
+    "TINTERO_QWEN4_PREFIX_SPREAD": "1"
+  }
+}

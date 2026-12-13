@@ -411,6 +411,7 @@ class _Nvml:
                 ("pcie_gen", lambda: self._uint("nvmlDeviceGetCurrPcieLinkGeneration")),        # drops at idle
                 ("pcie_gen_max", lambda: self._uint("nvmlDeviceGetMaxPcieLinkGeneration")),
                 ("pcie_width", lambda: self._uint("nvmlDeviceGetCurrPcieLinkWidth")),
+                ("pcie_width_max", lambda: self._uint("nvmlDeviceGetMaxPcieLinkWidth")),
                 ("pcie_rx_mb", lambda: self._scaled("nvmlDeviceGetPcieThroughput", 1024.0, ctypes.c_uint(1))),  # KB/s
                 ("pcie_tx_mb", lambda: self._scaled("nvmlDeviceGetPcieThroughput", 1024.0, ctypes.c_uint(0))))
 
@@ -431,6 +432,8 @@ class _Nvml:
 _U, _PU, _D = ctypes.c_uint, ctypes.POINTER(ctypes.c_uint), ctypes.c_void_p
 _SIGS = {
     "nvmlInit_v2": [], "nvmlInit": [],
+    "nvmlSystemGetDriverVersion": [ctypes.c_char_p, _U],
+    "nvmlSystemGetCudaDriverVersion_v2": [ctypes.POINTER(ctypes.c_int)],
     "nvmlDeviceGetCount_v2": [_PU], "nvmlDeviceGetCount": [_PU],
     "nvmlDeviceGetHandleByIndex_v2": [_U, ctypes.POINTER(_D)], "nvmlDeviceGetHandleByIndex": [_U, ctypes.POINTER(_D)],
     "nvmlDeviceGetUtilizationRates": [_D, ctypes.POINTER(_Nvml.Util)],
@@ -438,7 +441,8 @@ _SIGS = {
     "nvmlDeviceGetTemperature": [_D, _U, _PU],
     "nvmlDeviceGetPowerUsage": [_D, _PU], "nvmlDeviceGetEnforcedPowerLimit": [_D, _PU],
     "nvmlDeviceGetCurrPcieLinkGeneration": [_D, _PU], "nvmlDeviceGetMaxPcieLinkGeneration": [_D, _PU],
-    "nvmlDeviceGetCurrPcieLinkWidth": [_D, _PU], "nvmlDeviceGetPcieThroughput": [_D, _U, _PU],
+    "nvmlDeviceGetCurrPcieLinkWidth": [_D, _PU], "nvmlDeviceGetMaxPcieLinkWidth": [_D, _PU],
+    "nvmlDeviceGetPcieThroughput": [_D, _U, _PU],
     "nvmlDeviceGetComputeRunningProcesses_v3": [_D, _PU, _D],
     "nvmlDeviceGetComputeRunningProcesses_v2": [_D, _PU, _D],
     "nvmlDeviceGetComputeRunningProcesses": [_D, _PU, _D],
@@ -582,6 +586,26 @@ def _child_main(args, lib=None):
             pids |= p
         return sorted(pids)
 
+    def driver_version():
+        buf = ctypes.create_string_buffer(80)
+        try:
+            fn = getattr(nv, "nvmlSystemGetDriverVersion", None)
+            if fn is not None and fn(buf, ctypes.c_uint(80)) == 0:
+                return buf.value.decode(errors="replace").strip() or None
+        except (AttributeError, OSError):
+            pass
+        return None
+
+    def cuda_driver_version():
+        v = ctypes.c_int()
+        try:
+            fn = getattr(nv, "nvmlSystemGetCudaDriverVersion_v2", None)
+            if fn is not None and fn(ctypes.byref(v)) == 0 and v.value > 0:
+                return f"{v.value // 1000}.{(v.value % 1000) // 10}"
+        except (AttributeError, OSError):
+            pass
+        return None
+
     def probe():
         """--report: every GPU's readings, each one's value (None: not given) - the errors come with the answer."""
         return [dict(info(i), values=reading(i)) for i in range(count() or 0)]
@@ -596,7 +620,8 @@ def _child_main(args, lib=None):
         if op == "pids":
             return {"ok": True, "pids": all_pids()}
         if op == "probe":
-            return {"ok": True, "gpus": probe()}
+            return {"ok": True, "gpus": probe(), "driver_version": driver_version(),
+                    "cuda_driver_version": cuda_driver_version()}
         return {"ok": True}
 
     def per_gpu(i, how):

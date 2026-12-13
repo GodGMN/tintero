@@ -283,9 +283,34 @@ bool check(const char* name, Ref ref_row, std::mt19937& rng) {
     return ok;
 }
 
+// Every combination of four IQ4_NL indices, with unrelated data in the high nibbles.
+__global__ void check_iq4_pack_kernel(unsigned* errors) {
+    const unsigned indices = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t q = 0xa0f03080u, expected = 0;
+    for (int i = 0; i < 4; ++i) {
+        const unsigned idx = (indices >> (4 * i)) & 15u;
+        q |= idx << (8 * i);
+        expected |= uint32_t(uint8_t(kIQ4NLValues[idx])) << (8 * i);
+    }
+    if (uint32_t(pack_iq4nl_4(q)) != expected) atomicAdd(errors, 1u);
+}
+
+bool check_iq4_pack() {
+    unsigned* errors;
+    CHECK(cudaMalloc(&errors, sizeof(unsigned)));
+    CHECK(cudaMemset(errors, 0, sizeof(unsigned)));
+    check_iq4_pack_kernel<<<256, 256>>>(errors);
+    CHECK(cudaGetLastError());
+    unsigned bad;
+    CHECK(cudaMemcpy(&bad, errors, sizeof(bad), cudaMemcpyDeviceToHost));
+    CHECK(cudaFree(errors));
+    std::printf("[%s] IQ4_XS  65536 packed groups, %u differ from the IQ4_NL table\n", bad ? "FAIL" : "PASS", bad);
+    return bad == 0;
+}
+
 int main() {
     std::mt19937 rng(1234);
-    bool ok = true;
+    bool ok = check_iq4_pack();
     ok &= check<QUANT_IQ2_XXS>("IQ2_XXS", [](const uint8_t* b, float* y, int k) {
         ref::dequantize_row_iq2_xxs(reinterpret_cast<const ref::block_iq2_xxs*>(b), y, k);
     }, rng);

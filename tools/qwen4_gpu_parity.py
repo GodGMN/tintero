@@ -16,6 +16,7 @@ model and DFlash2 head, or GENI with fixture embeddings if --vision-model is set
 import argparse
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -312,13 +313,13 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 
 
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
-                     low_bit: bool = False):
+                     low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
+                     n_experts: int = 16):
     rng = np.random.default_rng(42)
 
     streams = 4
     ch = width * streams
     rank = 64
-    vocab = 128
     n_layers = 4
     ctx_len = 512
 
@@ -332,12 +333,10 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     ssm_taps = 4
 
     # Attention + QSA (layer 3) - head_dim=256 to exercise exact Qwen4 GQA register layout!
-    attn_heads = 4
     attn_kv_heads = 2
     attn_head_dim = 256
     rope_dim = 64
     pool_size = 4
-    idx_top_k = 16       # top_pools = 4 -> prompts > 16 tokens exercise sparse QSA top-k!
     idx_heads = 4
     idx_dim = 128
 
@@ -354,7 +353,6 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     ple_vocab_sizes = [ple_vocab_per_head] * ple_n_heads
 
     # MoE
-    n_experts = 16
     k_used = 4
     ff_dim = 256
     sh_ff_dim = 256
@@ -780,7 +778,8 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
                  "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4",
                  "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_HIT_OVERLAP", "TINTERO_QWEN4_MTP_STEPS",
                  "TINTERO_QWEN4_MTP_MIN_P", "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_SNAPS",
-                 "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_MIN_PROMPT", "TINTERO_QWEN4_HEAD_PROXY",
+                 "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_MIN_PROMPT", "TINTERO_QWEN4_SUFFIX_FIRST",
+                 "TINTERO_QWEN4_SUFFIX_STATE_ONLY", "TINTERO_QWEN4_HEAD_PROXY",
                  "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY",
                  "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER", "TINTERO_QWEN4_NO_BYPASS",
                  "TINTERO_QWEN4_DRAFT_N"):
@@ -809,6 +808,57 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
     ids = [int(x) for x in gen_line.split(":")[1].split()]
     logits = np.fromfile(dump_path, dtype=np.float32)
     return ids, logits, res.stdout, res.stderr
+
+
+def test_cpu_miss(engine: Path, tmp: Path):
+    # 128 experts allow both full and partial host pools above the 64-slot minimum.
+    model, _, draft = build_mini_qwen4(tmp, n_experts=32)
+    prompt = [1, 5, 17, 42, 99, 3]
+    settings = {
+        "TINTERO_QWEN4_EXPERT_CACHE_MIB": "6", "TINTERO_QWEN4_ELASTIC": "0",
+        "TINTERO_QWEN4_CPU_MISS_CHECK": "1", "TINTERO_QWEN4_CPU_MISS_THREADS": "4",
+        "TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_PROFILE": "1",
+        "TINTERO_QWEN4_MTP_MIN_P": "0", "TINTERO_QWEN4_EXPERT_PROFILE": "0",
+    }
+    reference = None
+    for name, enabled, preload, mib, head in (
+        ("off", 0, 1, 32, draft), ("cold", 1, 0, 32, draft),
+        ("full", 1, 1, 32, draft), ("partial", 1, 1, 10, draft),
+        ("single-token with promotion", 1, 1, 10, None),
+    ):
+        settings.update(TINTERO_QWEN4_CPU_MISS=str(enabled), TINTERO_QWEN4_HOST_PRELOAD=str(preload),
+                        TINTERO_QWEN4_HOST_CACHE_MIB=str(mib), TINTERO_QWEN4_CPU_MISS_PROMOTE="24" if head else "1")
+        ids, _, _, log = run_engine(engine, model, prompt, 16, "gpu", tmp / "logits.bin", settings, head)
+        if reference is None:
+            reference = ids
+        rows = re.search(r"host rows read back from the device: ([1-9]\d*) rows, .*max (\S+)", log)
+        pool = re.search(r"pinned host expert pool: (\d+) of (\d+) experts", log)
+        ok = ids == reference and len(ids) == 16 and bool(rows) == bool(enabled and preload)
+        ok &= pool is not None and (pool[1] == pool[2]) == (mib == 32)
+        if not head:
+            ok &= bool(re.search(r", [1-9]\d* uploaded instead", log))
+        ok &= f"qwen4 profile, prefill: {len(prompt)} tokens," in log and "qwen4 profile, decode:" in log
+        if rows:
+            ok &= float(rows[2]) == 0.0
+        print(f"[{'PASS' if ok else 'FAIL'}] CPU miss {name}, {len(ids)} tokens, {rows[1] if rows else 0} host rows")
+        if not ok:
+            print(log)
+            return False
+    return True
+
+
+def test_invalid_cache_limit(engine, model):
+    key = "TINTERO_QWEN4_EXPERT_CACHE_MIB"
+    env = dict(os.environ, TINTERO_QWEN4_CPU_REF="0")
+    for value in ("0", "-1", "nan", "4invalid", "1e99"):
+        env[key] = value
+        result = subprocess.run([str(engine), "--model", str(model), "--max-context", "320", "--serve"],
+                                input="", capture_output=True, text=True, env=env, timeout=30)
+        if result.returncode <= 0 or key not in result.stderr or "READY" in result.stdout:
+            print(f"[FAIL] invalid expert cache limit {value!r}", result.stderr)
+            return False
+    print("[PASS] invalid expert cache limits rejected before READY")
+    return True
 
 
 def test_serve_reset(engine: Path, model: Path, prompt1: list, prompt2: list, expected1: list, expected2: list):
@@ -988,7 +1038,277 @@ def test_prefix(engine, model, tmp, chunk, label, settings=None, draft=None):
                           cold, warm)
 
 
-def test_mtp_window(engine, model, tmp, chunk, draft):
+def test_prefix_fork(engine, model, tmp, draft):
+    """Repeatedly edit a suffix spanning multiple chunks, then resume appending."""
+    c = 40
+    original = [(7 * i + 3) % 120 for i in range(7 * c + 3)]
+
+    def edit(at, delta):
+        return original[:at] + [(x + delta) % 120 for x in original[at:]]
+
+    branch = edit(4 * c + 5, 2)
+    steps = [
+        ("cold", original, 0),
+        ("first edit at boundary", edit(4 * c, 1), 0),
+        ("second edit", branch, 4 * c),
+        ("repeat", branch, len(branch)),
+        ("edit inside chunk", original, 4 * c),
+        ("append", original + [3, 5], 4 * c),
+        ("append again", original + [3, 5, 7], 7 * c),
+        ("earlier edit", edit(2 * c + 1, 3), 0),
+        ("back to original", original, 2 * c),
+        ("truncate at checkpoint", original[:2 * c], 0),
+        ("extend aligned prompt", original, 2 * c),
+        ("change first token", edit(0, 4), 0),
+    ]
+    lines = [request_line(prompt) for _, prompt, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK=str(c), TINTERO_QWEN4_PREFILL_WINDOW=str(4 * c),
+               TINTERO_QWEN4_EXPERT_CACHE_MIB="4", TINTERO_QWEN4_MTP_STEPS="2",
+               TINTERO_QWEN4_PREFIX_FORK="1")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
+    return compare_prefix("repeated suffix edits", [(name, reuse, False) for name, _, reuse in steps],
+                          cold, warm)
+
+
+def test_prefix_branch(engine, model, tmp, draft):
+    """Retain an edit point without replacing the append checkpoint."""
+    c = 32
+    original = [(i * 7 + 3) % 120 for i in range(7 * c + 3)]
+    edited = original.copy()
+    edited[3 * c + 1] ^= 1
+    early = edited.copy()
+    early[2 * c] ^= 2
+    steps = [
+        ("cold", original, 0),
+        ("learn edit", edited, 0),
+        ("repeat", edited, len(edited)),
+        ("revert", original, 3 * c),
+        ("append", original + [7, 9], 7 * c),
+        ("edit after append", edited, 3 * c),
+        ("invalidate", early, 0),
+        ("revert earlier edit", edited, 2 * c),
+        ("truncate", edited[:2 * c], 0),
+        ("extend", original, 2 * c),
+    ]
+    lines = [request_line(prompt) for _, prompt, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK=str(c), TINTERO_QWEN4_PREFILL_WINDOW=str(8 * c),
+               TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_WINDOWS="3",
+               TINTERO_QWEN4_EXPERT_CACHE_MIB="4",
+               TINTERO_QWEN4_PREFIX_BRANCH="1", TINTERO_QWEN4_PREFIX_TRIM="1")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
+    return compare_prefix("edit and append", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
+
+
+def test_prefix_windows(engine, model, tmp, draft):
+    """Reuse the latest surviving whole window without replaying a stale edited suffix."""
+    c = 40
+    original = [(7 * i + 3) % 120 for i in range(7 * c + 3)]
+
+    def edit(prompt, at):
+        result = prompt.copy()
+        result[at] = (result[at] + 1) % 120
+        return result
+
+    first = edit(original, 5 * c + 1)
+    second = edit(first, 4 * c)
+    steps = [
+        ("cold", original, 0),
+        ("edit in window", first, 5 * c),
+        ("edit at boundary", second, 4 * c),
+        ("repeat", second, len(second)),
+        ("reuse rebuilt state", edit(second, 6 * c + 2), 6 * c),
+        ("revert middle edit", original, 4 * c),
+        ("older than retained windows", edit(original, 3 * c + 1), 0),
+        ("truncate at window", original[:5 * c], 0),
+        ("extend from prompt end", original, 5 * c),
+        ("truncate without logits at cut", original[:6 * c], 5 * c),
+        ("new prompt", edit(original, 0), 0),
+    ]
+    lines = [request_line(prompt) for _, prompt, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK=str(c), TINTERO_QWEN4_PREFILL_WINDOW="0",
+               TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_WINDOWS="4", TINTERO_QWEN4_PREFIX_SPREAD="0")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
+    return compare_prefix("host windows", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
+
+
+def test_spread_windows(engine, model, tmp, draft):
+    """Edit a prompt at multiple depths, including a change before all retained states."""
+    c = 32
+    prompt = [(7 * i + 3) % 120 for i in range(15 * c + 3)]
+    steps = [("cold", prompt.copy(), 0)]
+    for window, expected in [(15, 15), (14, 14), (7, 7), (12, 11), (5, 0), (14, 14)]:
+        prompt[window * c + 1] ^= 1
+        steps.append((f"change after window {window}", prompt.copy(), expected * c))
+    steps.append(("repeat", prompt.copy(), len(prompt)))
+    steps.append(("truncate at checkpoint", prompt[:14 * c], 11 * c))
+    steps.append(("extend", prompt, 14 * c))
+    steps.append(("shorten from window", prompt[:8 * c], 7 * c))
+    steps.append(("unrelated short", [1, 5, 17], 0))
+    steps.append(("repeat short", [1, 5, 17], 3))
+    steps.append(("regrow", prompt, 0))
+    lines = [request_line(ids) for _, ids, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK=str(c), TINTERO_QWEN4_PREFILL_WINDOW="0",
+               TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_WINDOWS="3",
+               TINTERO_QWEN4_PREFIX_SPREAD="1", TINTERO_QWEN4_ELASTIC="1",
+               TINTERO_QWEN4_PREFIX_TRIM="1")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
+    return compare_prefix("spread windows", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
+
+
+def test_trim_open_budget(engine, model, tmp, draft):
+    """The server leaves eight positions free when the caller omits max_tokens."""
+    long_prompt = [(7 * i + 3) % 120 for i in range(384)]
+    lines = [request_line(long_prompt)]
+    short = [(11 * i + 1) % 120 for i in range(61)]
+    ids = ",".join(map(str, short))
+    for seed in range(3):
+        lines.append(f"GEN {512 - 8 - len(short)} temperature=1 top_k=20 top_p=.95 seed={seed} {ids}")
+    lines.append(request_line(long_prompt))
+    env = dict(TINTERO_QWEN4_ELASTIC="1", TINTERO_QWEN4_PREFILL_CHUNK="32",
+               TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_CACHE_TRACE="1000000")
+    _, control = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0", TINTERO_QWEN4_PREFIX_TRIM="0"), draft)
+    _, trimmed = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX_TRIM="1"), draft)
+    log = (tmp / "serve.err").read_text()
+    if "elastic=vmm" in log and "qwen4 kv shrink: 384 -> 64 tokens" not in log:
+        print("[FAIL] KV stayed mapped after replacing a long prompt")
+        return False
+    if not any(len(short) + len(row["ids"]) - 1 > 64 for row in trimmed[1:-1]):
+        print("[FAIL] no completion grew past the initial KV capacity")
+        return False
+    steps = [(f"turn {i}", reuse, False) for i, reuse in enumerate([0, 0, len(short), len(short), 0])]
+    return compare_prefix("open completion budget", steps, control, trimmed)
+
+
+def test_verify_decode_math(engine, model, tmp, draft, label):
+    """Compare cached greedy verification directly with GPU single-token decoding."""
+    prompts = [[1, 5, 17, 42, 99, 3], [(i * 7 + 3) % 120 for i in range(40)]]
+    lines = ["GEN 32 temperature=0 " + ",".join(map(str, prompt)) for prompt in prompts]
+    env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_PREFIX": "0",
+           "TINTERO_QWEN4_SUFFIX_DRAFT": "0", "TINTERO_QWEN4_MTP": "0"}
+    _, reference = serve_requests(engine, model, lines, tmp, env)
+    env.update(TINTERO_QWEN4_MTP="1", TINTERO_QWEN4_VERIFY_DECODE_MATH="1",
+               TINTERO_QWEN4_MTP_STEPS="5", TINTERO_QWEN4_MTP_MIN_P="0")
+    _, verified = serve_requests(engine, model, lines, tmp, env, draft)
+    eos = 127
+    ok = len(reference) == len(verified) == len(lines) and all(
+        not a["error"] and not b["error"] and a["ids"] == b["ids"]
+        and (len(a["ids"]) == 32 or a["ids"][-1:] == [eos])
+        and not a["drafted"] and b["drafted"] > 0
+        for a, b in zip(reference, verified)
+    )
+    print(f"[{'PASS' if ok else 'FAIL'}] low-bit {label} with single-token arithmetic")
+    return ok
+
+
+def test_suffix_first(engine, tmp):
+    """Force an incorrect direct draft, then resume MTP with the verified prefix."""
+    def low_target(tensors):
+        for i, (name, shape, kind, data) in enumerate(tensors):
+            if name == "output.weight":
+                keep = len(data) * 32 // shape[1]
+                tensors[i] = (name, shape, kind, data[:keep] + bytes(len(data) - keep))
+        return tensors
+
+    model, _, draft = build_mini_qwen4(tmp, transform_tensors=low_target)
+    # Every possible first output completes a four-token match with a wrong continuation.
+    tail = [61, 62, 63, 64, 65, 66, 67]
+    prompt = [tok for i in range(32) for tok in [41, 42, 43, i, *tail]] + [41, 42, 43]
+    lengths = [2, 3, 4, 9, 32]
+    lines = [f"GEN {n} temperature=0 " + ",".join(map(str, prompt)) for n in lengths]
+    env = {"TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_PREFIX": "0",
+           "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}
+    _, reference = serve_requests(engine, model, lines, tmp, env)
+    env.update(TINTERO_QWEN4_MTP="1", TINTERO_QWEN4_VERIFY_DECODE_MATH="1",
+               TINTERO_QWEN4_MTP_STEPS="5", TINTERO_QWEN4_MTP_MIN_P="0",
+               TINTERO_QWEN4_DRAFT_TRACE="1", TINTERO_QWEN4_SUFFIX_DRAFT="1",
+               TINTERO_QWEN4_SUFFIX_FIRST="1", TINTERO_QWEN4_SUFFIX_MIN_DIRECT="4",
+               TINTERO_QWEN4_SUFFIX_MAX_EXTRA="6", TINTERO_QWEN4_SUFFIX_MIN_PROMPT="256")
+    _, verified = serve_requests(engine, model, lines, tmp, env, draft)
+    ok = len(reference) == len(verified) == len(lines)
+    for n, ref, got in zip(lengths, reference, verified):
+        ok &= not (ref["error"] or got["error"])
+        ok &= len(ref["ids"]) == n and ref["ids"] == got["ids"] and max(ref["ids"]) < 32
+        if n >= 4:
+            expected = ",".join(map(str, tail[:n - 2]))
+            ok &= bool(got["drafts"] and got["drafts"][0].endswith(f"proposed={expected} accepted=0"))
+    print(f"[{'PASS' if ok else 'FAIL'}] direct suffix rollback and generation limits")
+    return ok
+
+
+def test_draft_vocab(engine, tmp):
+    """Alternate full and limited draft graphs while keeping the same target decoder."""
+    # Keep target tokens below 512 so the prompt controls which draft graph is used.
+    # The independent draft head still has nonzero weights for the full vocabulary.
+    def low_target(tensors):
+        for i, (name, shape, kind, data) in enumerate(tensors):
+            if name == "output.weight":
+                keep = len(data) * 512 // shape[1]
+                tensors[i] = (name, shape, kind, data[:keep] + bytes(len(data) - keep))
+        return tensors
+
+    model, _, draft = build_mini_qwen4(tmp, vocab=4096, transform_tensors=low_target)
+    low = [3, 5, 7, 9] * 8
+    high = low[:-1] + [3000]
+    prompts = [low, high, low, high, [3000] + low, low]
+    lines = ["GEN 16 temperature=0 " + ",".join(map(str, prompt)) for prompt in prompts]
+    env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_PREFIX": "0",
+           "TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_SUFFIX_DRAFT": "0"}
+    _, reference = serve_requests(engine, model, lines, tmp, env)
+    env.update(TINTERO_QWEN4_MTP="1", TINTERO_QWEN4_VERIFY_DECODE_MATH="1",
+               TINTERO_QWEN4_DRAFT_TRACE="1", TINTERO_QWEN4_DRAFT_PROXY="1",
+               TINTERO_QWEN4_DRAFT_PROXY_K="128", TINTERO_QWEN4_MTP_MIN_P="0")
+    _, full = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_DRAFT_VOCAB="0"), draft)
+    _, limited = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_DRAFT_VOCAB="512"), draft)
+    ok = len(reference) == len(full) == len(limited) == len(lines)
+    changed = False
+    for prompt, ref, a, b in zip(prompts, reference, full, limited):
+        ok &= not (ref["error"] or a["error"] or b["error"])
+        ok &= ref["ids"] == a["ids"] == b["ids"] and len(ref["ids"]) == 16
+        ok &= all(token < 512 for token in ref["ids"])
+        ok &= bool(a["drafts"] and b["drafts"])
+        if prompt == high:
+            ok &= a["drafts"] == b["drafts"]
+        else:
+            changed |= a["drafts"] != b["drafts"]
+    ok &= changed
+    print(f"[{'PASS' if ok else 'FAIL'}] MTP draft vocabulary fallback and single-token parity")
+    return test_fast_verify_tail(engine, tmp, model, draft, env, [low, high, [3000] + low]) and ok
+
+
+def test_fast_verify_tail(engine, tmp, model, draft, env, prompts):
+    """Shortening a request must preserve the corresponding serial Q8 prefix."""
+    settings = dict(env, TINTERO_QWEN4_VERIFY_DECODE_MATH="0", TINTERO_QWEN4_MTP_STEPS="5",
+                    TINTERO_QWEN4_DRAFT_VOCAB="0", TINTERO_QWEN4_SERIAL_VERIFY="0")
+    cases = [(sample, ",".join(map(str, prompt)))
+             for sample in ("temperature=0", "temperature=1 top_k=20 top_p=0.95 seed=42")
+             for prompt in prompts]
+    lengths = (2, 3, 7, 16, 17)
+    lines = [f"GEN 17 {sample} {prompt}" for sample, prompt in cases]
+    _, refs = serve_requests(engine, model, lines, tmp, dict(settings, TINTERO_QWEN4_SERIAL_VERIFY="1"), draft)
+    requests = [f"GEN {n} {sample} {prompt}" for n in lengths for sample, prompt in cases]
+    ok = len(refs) == len(lines)
+    runs = []
+    for limit in ("0", "512"):
+        config = dict(settings, TINTERO_QWEN4_DRAFT_VOCAB=limit)
+        _, results = serve_requests(engine, model, requests, tmp, config, draft)
+        if len(results) != len(requests) or not ok:
+            return False
+        for i, row in enumerate(results):
+            batch, case = divmod(i, len(cases))
+            ref, n = refs[case], lengths[batch]
+            ok &= not (ref["error"] or row["error"])
+            ok &= len(ref["ids"]) == 17 and row["ids"] == ref["ids"][:n]
+        runs.append(results)
+    ok &= any(a["drafts"] != b["drafts"] for a, b in zip(*runs))
+    print(f"[{'PASS' if ok else 'FAIL'}] Q8 MTP output limits preserve serial prefixes")
+    return ok
+
+
+def test_mtp_window(engine, model, tmp, chunk, draft, settings=None, check_lazy=False):
     """With the experts in the cache, the prompt is read a layer at a time over a window of
     chunks and the MTP block reads the window last. Logits, tokens and every MTP proposal must
     match a prompt read chunk by chunk, cold and from both checkpoints."""
@@ -998,13 +1318,20 @@ def test_mtp_window(engine, model, tmp, chunk, draft):
     lines = [request_line(p) for p in prompts]
     env = {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "4", "TINTERO_QWEN4_PREFILL_CHUNK": str(c),
            "TINTERO_QWEN4_DRAFT_TRACE": "1", "TINTERO_QWEN4_MTP_STEPS": "2"}
+    env.update(settings or {})
+    cases = [(2 * c, "0", "0"), (8 * c, "0", "0")]
+    if check_lazy:
+        # Multiple MTP chunks share one pinned host buffer when embeddings are offloaded.
+        cases.extend([(8 * c, "1", "0"), (8 * c, "1", "1")])
     ok = True
     for prefix in ("0", "1"):
         _, chunked = serve_requests(engine, model, lines, tmp,
-                                    dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW="0"), draft)
-        for window in (2 * c, 8 * c):
+                                    dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW="0",
+                                         TINTERO_QWEN4_LAZY_AFTER_PREFILL="0"), draft)
+        for window, lazy, host_embd in cases:
             _, rows = serve_requests(engine, model, lines, tmp,
-                                     dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW=str(window)), draft)
+                                     dict(env, TINTERO_QWEN4_PREFIX=prefix, TINTERO_QWEN4_PREFILL_WINDOW=str(window),
+                                          TINTERO_QWEN4_LAZY_AFTER_PREFILL=lazy, TINTERO_QWEN4_HOST_EMBD=host_embd), draft)
             problems = []
             for i, (a, b) in enumerate(zip(chunked, rows)):
                 for key in ("ids", "logits", "reused", "error", "drafts"):
@@ -1014,7 +1341,7 @@ def test_mtp_window(engine, model, tmp, chunk, draft):
                     problems.append(f"request {i}: nothing to compare")
             good = not problems
             ok &= good
-            print(f"[{'PASS' if good else 'FAIL'}] MTP prefill window of {window}, chunks of {c}, "
+            print(f"[{'PASS' if good else 'FAIL'}] MTP prefill window of {window}, chunks of {c}, lazy={lazy}, host_embd={host_embd}, "
                   f"checkpoints {'on' if prefix == '1' else 'off'}" + "".join(f"\n  {p}" for p in problems))
     return ok
 
@@ -1266,6 +1593,29 @@ def test_ple_host(engine, model, tmp):
     return True
 
 
+def test_sparse_q8_tiles(engine: Path, tmp: Path):
+    # Eight queries per KV head. With 64 selected keys and three new tokens
+    # in the last pool, attention has two full tiles and a masked tail.
+    folder = tmp / "sparse_q8"
+    folder.mkdir()
+    model, _, _ = build_mini_qwen4(folder, attn_heads=16, idx_top_k=64)
+    prompt = [(i * 7 + 3) % 120 for i in range(131)]
+    cpu_ids, cpu_logits, _, _ = run_engine(engine, model, prompt, 1, "cpu", folder / "cpu.bin")
+    # Keep the chunk boundaries fixed and compare both Q8 attention paths.
+    # The unquantized CPU cache can change later near-ties.
+    env = {"TINTERO_QWEN4_KV_Q8": "1", "TINTERO_QWEN4_PREFILL_CHUNK": "160"}
+    ref_ids, _, _, _ = run_engine(engine, model, prompt, 16, "gpu", folder / "reference.bin",
+                                  dict(env, TINTERO_QWEN4_NO_FLASH_ATTN="1"))
+    ids, logits, _, _ = run_engine(engine, model, prompt, 16, "gpu", folder / "flash.bin",
+                                   dict(env, TINTERO_QWEN4_NO_FLASH_ATTN="0"))
+    denom = float(np.linalg.norm(cpu_logits) * np.linalg.norm(logits))
+    cos = float(np.dot(cpu_logits, logits) / denom) if denom > 0 else 0.0
+    ok = len(ids) == 16 and ids == ref_ids and ids[:1] == cpu_ids and cos > 0.999
+    print(f"[{'PASS' if ok else 'FAIL'}] sparse Q8 KV across tiles, cosine={cos:.6f}, "
+          f"{sum(a == b for a, b in zip(ids, ref_ids))}/16 tokens vs non-flash")
+    return ok
+
+
 def test_kv_q4(engine: Path, model: Path, tmp: Path, ref_map: dict):
     """Verify Q4_0 KV cache produces finite logits with high cosine similarity vs FP32 reference."""
     ok = True
@@ -1390,7 +1740,6 @@ def test_batch_spec(engine: Path, model: Path, draft: Path, tmp: Path, label: st
                     prompts: list[list[int]], gen: int = 20):
     """Concurrent batched speculative decoding (MTP or DFlash2) matches serial token-for-token."""
     from concurrent.futures import ThreadPoolExecutor
-    import re
     import threading
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from serve.server import StrataEngine
@@ -1469,15 +1818,27 @@ def main():
     parser.add_argument("engine", type=Path, help="path/to/tintero")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
+    parser.add_argument("--cpu-miss", action="store_true", help="check full, partial and cold CPU expert pools on x86-64 CUDA")
+    parser.add_argument("--draft-vocab", action="store_true", help="check the MTP draft vocabulary limit")
+    parser.add_argument("--window-residual", action="store_true",
+                        help="check 2048-wide elastic prefill windows against chunked prefill")
     parser.add_argument("--projection", action="store_true", help="check request projection with fixture directions")
     parser.add_argument("--ple-model", type=Path,
                         help="stock Qwen4 UD-Q4_K_XL GGUF for the host PLE mapping and fallback check")
     parser.add_argument("--expert-gate-model", type=Path,
                         help="stock Qwen4 UD-Q4_K_XL GGUF for the routed gate/up input-sharing check")
     args = parser.parse_args()
-    engine = args.engine
+    engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.cpu_miss:
+            sys.exit(0 if test_cpu_miss(engine, tmp) else 1)
+        if args.draft_vocab:
+            sys.exit(0 if test_draft_vocab(engine, tmp) else 1)
+        if args.window_residual:
+            model, _, draft = build_mini_qwen4(tmp, width=2048)
+            settings = {"TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "32"}
+            sys.exit(0 if test_mtp_window(engine, model, tmp, 40, draft, settings, check_lazy=True) else 1)
         if args.projection:
             sys.exit(0 if test_projection(engine, tmp, args.vision_model) else 1)
         if args.expert_gate_model:
@@ -1489,7 +1850,11 @@ def main():
         single, split1, draft = build_mini_qwen4(tmp)
         dflash = build_mini_dflash2(tmp)
         dflash16 = build_mini_dflash2(tmp, block_size=16, filename="mini_qwen4_dflash2_16.gguf")
-        all_ok = True
+        all_ok = test_invalid_cache_limit(engine, single)
+        with tempfile.TemporaryDirectory() as vd:
+            all_ok &= test_draft_vocab(engine, Path(vd))
+        with tempfile.TemporaryDirectory() as vd:
+            all_ok &= test_suffix_first(engine, Path(vd))
         expected = {}
         for name, split, prompt, gen in CASES:
             model = split1 if split else single
@@ -1511,6 +1876,8 @@ def main():
                         print("  stderr:", err.strip())
                         all_ok = False
 
+        if not test_sparse_q8_tiles(engine, tmp):
+            all_ok = False
         if not test_kv_q4(engine, single, tmp, expected):
             all_ok = False
 
@@ -1522,6 +1889,9 @@ def main():
         lowbit_dir = tmp / "lowbit_quants"
         lowbit_dir.mkdir()
         lowbit_model, _, lowbit_draft = build_mini_qwen4(lowbit_dir, low_bit=True)
+        for label, head in (("MTP", lowbit_draft), ("DFlash2", dflash)):
+            if not test_verify_decode_math(engine, lowbit_model, tmp, head, label):
+                all_ok = False
         extra_refs = {}
         for qname, qmodel, qprompt, qgen, qdraft in (
                 ("extra quants dense", extra_model, [1, 5, 17, 42, 99, 3], 12, None),
@@ -1572,6 +1942,21 @@ def main():
             [(i * 7 + 3) % 120 for i in range(40)],
             [(i * 11 + 5) % 120 for i in range(24)],
         ]
+        # Isolate graph arithmetic from batch scheduling on a sparse prompt.
+        # The first logits precede verification, so compare the entire continuation.
+        for label, drafter, settings in (
+                ("DFlash2", dflash, {}),
+                ("MTP expert cache", draft, {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"})):
+            ids, _, _, _ = run_engine(engine, single, batch_prompts[1], 20, "gpu",
+                                      tmp / "verify_graph.bin", settings, drafter)
+            eager, _, _, _ = run_engine(engine, single, batch_prompts[1], 20, "gpu_nograph",
+                                        tmp / "verify_eager.bin", settings, drafter)
+            ok = len(ids) == 20 and ids == eager
+            print(f"[{'PASS' if ok else 'FAIL'}] {label} sparse verification, graph vs eager")
+            if not ok:
+                print("  graph:", ids, "eager:", eager)
+                all_ok = False
+
         if not test_batch_spec(engine, single, draft, tmp, "MTP FP32",
                                {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"}, batch_prompts):
             all_ok = False
@@ -1620,6 +2005,54 @@ def main():
                     print("  gemv:", ref_ids, "mma:", res_ids, "cache:", cache_ids)
                     print("  stderr:", (res_err + cache_err).strip())
                     all_ok = False
+
+        # Exercise the routed gate/up and down projections with both 16- and 32-weight scales.
+        # The existing low-bit fixture only uses IQ3_S on down projections.
+        routed_dir = tmp / "routed_iq"
+        routed_dir.mkdir()
+
+        def routed_iq(tensors):
+            rng = np.random.default_rng(42)
+            formats = [(GGML_IQ3_S, GGML_IQ2_XS), (GGML_IQ3_XXS, GGML_IQ2_S),
+                       (GGML_IQ2_XXS, GGML_IQ4_XS)]
+            result = []
+            for name, shape, typ, data in tensors:
+                if name.endswith("_exps.weight"):
+                    gate, down = formats[int(name.split(".")[1]) % len(formats)]
+                    typ = down if "ffn_down_exps" in name else gate
+                    data = make_quant_bytes(rng, shape, typ, 0.04)
+                result.append((name, shape, typ, data))
+            return result
+
+        routed_model, _, _ = build_mini_qwen4(routed_dir, transform_tensors=routed_iq)
+
+        # Exercise multiple token tiles of the same expert and a non-windowed tail.
+        # The window changes scheduling only, so require exact logits as well as IDs.
+        for label, model in (("IQ3_XXS/IQ4_XS", extra_model), ("IQ2/3", lowbit_model),
+                             ("routed IQ", routed_model)):
+            prompt = [(i * 11 + 5) % 120 for i in range(301)]
+            env = {"TINTERO_QWEN4_PREFILL_CHUNK": "64", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3",
+                   "TINTERO_QWEN4_DENSE_Q8": "1"}
+            ref_ids, ref_logits, _, _ = run_engine(
+                engine, model, prompt, 8, "gpu", tmp / "chunked.bin",
+                dict(env, TINTERO_QWEN4_PREFILL_WINDOW="0"))
+            ids, logits, _, _ = run_engine(
+                engine, model, prompt, 8, "gpu", tmp / "window.bin",
+                dict(env, TINTERO_QWEN4_PREFILL_WINDOW="256"))
+            ok = ref_ids == ids and logits.size > 0 and np.array_equal(ref_logits, logits)
+            print(f"[{'PASS' if ok else 'FAIL'}] {label} window vs chunked prefill")
+            all_ok &= ok
+
+        if not test_trim_open_budget(engine, split1, tmp, draft):
+            all_ok = False
+        if not test_spread_windows(engine, split1, tmp, draft):
+            all_ok = False
+        if not test_prefix_windows(engine, split1, tmp, draft):
+            all_ok = False
+        if not test_prefix_branch(engine, split1, tmp, draft):
+            all_ok = False
+        if not test_prefix_fork(engine, split1, tmp, draft):
+            all_ok = False
 
         # Chunks of 10 and 130 end inside an index pool of four tokens. 130 tokens take the
         # tensor-core path of a real prompt chunk.

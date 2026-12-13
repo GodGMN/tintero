@@ -2,7 +2,7 @@
 
 `tintero` runs [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with every weight in the VRAM of one 24 GB card. This page is how to build and run it, what speed to expect, and how it works. The engine's design notes, with the model's exact arithmetic, are in [INKLING2.md](INKLING2.md) (section 8 is Mini). For a 12 GB card, use the [tiered preset](PRESETS.md#12-gb-cuda-cards) instead.
 
-The HIP build targets RX 7900 XTX (`gfx1100`) and Strix Halo (`gfx1151`). To build both code objects, configure with `-DTINTERO_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1151"`. Run with `IK2_KV=fp4` to pack both global and sliding-window KV into 4-bit E2M1. Use `IK2_KV=fp4-global` to keep sliding attention in FP8. Add `IK2_PAGED_KV=1` for 16-token pages. The Radeon preset enables resident WMMA expert prefill. See the [gfx1100 measurements and settings](HIP-PORT.md).
+For experimental RDNA 4 support see [Radeon AI PRO R9700](HIP-PORT.md#radeon-ai-pro-r9700). The default HIP build targets RX 7900 XTX (`gfx1100`) and Strix Halo (`gfx1151`). To build both code objects, configure with `-DTINTERO_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1151"`. Run with `IK2_KV=fp4` to pack both global and sliding-window KV into 4-bit E2M1. Use `IK2_KV=fp4-global` to keep sliding attention in FP8. Add `IK2_PAGED_KV=1` for 16-token pages. The Radeon preset enables resident WMMA expert prefill. See the [gfx1100 measurements and settings](HIP-PORT.md).
 
 ## Quick start
 

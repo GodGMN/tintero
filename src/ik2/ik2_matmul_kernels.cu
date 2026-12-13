@@ -1,11 +1,24 @@
 #include "ik2_kernel_common.cuh"
 #include "ik2_cuda_mma.cuh"
 #include "ik2_iq_tables.h"
+#include <type_traits>
 
 namespace ik2::k {
 namespace {
 
 #ifdef STRATA_USE_HIP
+// HIP runs one device per engine. Cache the device check outside the token loop.
+inline bool is_gfx1201() {
+    static const bool enabled = [] {
+        int device = 0;
+        hipDeviceProp_t props{};
+        return hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&props, device) == hipSuccess &&
+               std::strncmp(props.gcnArchName, "gfx1201", 7) == 0 &&
+               (props.gcnArchName[7] == '\0' || props.gcnArchName[7] == ':');
+    }();
+    return enabled;
+}
+
 // The high word sorts by FP32 score, the low bits break ties in ascending expert order.
 __device__ __forceinline__ uint64_t route_key(float score, int expert) {
     uint32_t bits = score == 0.f ? 0 : __float_as_uint(score);
@@ -32,6 +45,7 @@ struct RouteGather {
     const uint8_t** blob;
     int *tok, *inv;
     float *sg, *su, *wt;
+    unsigned long long* usage;
 };
 
 // Four waves select their best eight experts. A final wave finds the eighth of those 32.
@@ -71,6 +85,10 @@ __device__ __forceinline__ void rdna3_select_eight(float logit, const float* bia
     top[(size_t)token * K + pos] = e;
     weights[(size_t)token * K + pos] = weight;
     if constexpr (Gather) {
+#if defined(__gfx1201__)
+        // One selected lane per expert. Avoid a separate counting launch per visit.
+        if (tables.usage) atomicAdd(tables.usage + e, 1ULL);
+#endif
         tables.blob[pos] = tables.table[e];
         tables.tok[pos] = 0;
         tables.inv[pos] = pos;
@@ -1698,6 +1716,15 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
                 acc[t] += scale * (dot_u32_f4(lo, xl) + dot_u32_f4(hi, xh));
             }
         }
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        // Match row_dot_pair's cancellation guard for gate/up projections.
+        // Grouped inputs are contiguous, unlike the padded single-token tile.
+        if constexpr (std::is_same_v<X, float>) {
+            for (int t = 0; t < n; ++t)
+                out[t] = rdna3_iq4nl_gate_sum<false>(acc[t], w, xs[t], K);
+            return;
+        }
+#endif
     } else
     if (type == kNVFP4) {
         const int nsub = K / 16;
@@ -2344,7 +2371,13 @@ __device__ __forceinline__ void mv_q8p_row(const int8_t* __restrict__ q, const u
                                         : (unsigned) (row - a1.r0) < (unsigned) a1.n ? a1.x
                                                                                      : x);
     float acc = 0.0f;
+#if defined(__gfx1201__)
+    // Divide the 18 Wave32 loads evenly across three groups, without a tail.
+    constexpr int steps = StaticK == 2304 ? 6 : Unroll;
+#pragma unroll steps
+#else
 #pragma unroll Unroll
+#endif
     for (int it = 0, n_it = K >> 7; it < n_it; ++it) {
         const uint32_t w = __ldg(qr + it * 32 + lane);
         const float4 xv = __ldg(x4 + it * 32 + lane);
@@ -3819,10 +3852,11 @@ void route_token(const float* logits, const float* bias, int E, int K, float sca
                  void* packed, bool q8, uint16_t* x_limbs, unsigned long long* usage) {
 #ifdef STRATA_USE_HIP
     if (E == 128 && K == 8 && !packed && !x_limbs) {
-        const RouteGather gather{tab, sg_t, su_t, sd_t, blob, tok, inv, sg, su, wt};
+        const RouteGather gather{tab, sg_t, su_t, sd_t, blob, tok, inv, sg, su, wt,
+                                 usage && is_gfx1201() ? usage : nullptr};
         rdna3_route_eight<true><<<1, 128, 0, s>>>(logits, bias, scale, top, w, gather);
         check("rdna3_route_token");
-        if (usage) count_routes(top, K, usage, s);
+        if (usage && !gather.usage) count_routes(top, K, usage, s);
         return;
     }
 #endif

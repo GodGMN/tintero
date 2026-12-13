@@ -15,6 +15,30 @@
 
 namespace qwen4::iq_lowbit {
 
+static __device__ __constant__ int8_t kIQ4NLValues[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+__device__ __forceinline__ int32_t pack_iq4nl_4(uint32_t q) {
+#if defined(__CUDA_ARCH__)
+    // Pack the low nibbles as four byte selectors. Each permutation
+    // addresses half of kIQ4NLValues, with bit 3 selecting the half.
+    const uint32_t pairs = (q & 0x000f000fu) | ((q >> 4) & 0x00f000f0u);
+    const uint32_t idx = (pairs & 255u) | (pairs >> 8);
+    const uint32_t lo = __byte_perm(0xbfad9881u, 0xf6eaddcfu, idx);
+    const uint32_t hi = __byte_perm(0x26190d01u, 0x71594535u, idx);
+    const uint32_t mask = ((q >> 3) & 0x01010101u) * 255u;
+    return static_cast<int32_t>((lo & ~mask) | (hi & mask));
+#else
+    uint32_t r = static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[q & 15u]));
+    r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 8) & 15u])) << 8;
+    r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 16) & 15u])) << 16;
+    r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 24) & 15u])) << 24;
+    return static_cast<int32_t>(r);
+#endif
+}
+
 static __device__ const uint64_t d_iq2xxs_grid[256] = {Q4_IQ2XXS_GRID};
 static __device__ const uint64_t d_iq2xs_grid[512] = {Q4_IQ2XS_GRID};
 static __device__ const uint64_t d_iq2s_grid[1024] = {Q4_IQ2S_GRID};

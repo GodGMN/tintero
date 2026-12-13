@@ -128,6 +128,13 @@ __global__ void proxy_reset_aux_kernel(uint32_t* __restrict__ aux, uint32_t* __r
     for (int i = tid; i < kHistBins; i += blockDim.x) hist[i] = 0u;
 }
 
+// A compact draft screen stores original IDs followed by one live-row count.
+// Graph replay keeps the addresses and grid fixed. No unfilled or stale FIFO
+// row may contribute to the score range, histogram or exact candidate set.
+__device__ __forceinline__ int live_rows(const int* ids, int capacity) {
+    return ids ? ids[capacity] : capacity;
+}
+
 // 4 warps/block = 128 threads. Each warp scores one vocab row at a time.
 // For K <= 2048, builds a 4-element signed subset-sum LUT in shared memory
 // (group stride 129 floats -> coprime with 32 banks) so 1-bit is 8 LUT loads
@@ -136,6 +143,7 @@ __global__ void proxy_reset_aux_kernel(uint32_t* __restrict__ aux, uint32_t* __r
 template <int BITS>
 __global__ void proxy_gemv_smem_kernel(const void* __restrict__ codes_v,
                                        const __half* __restrict__ scales,
+                                       const int* __restrict__ ids,
                                        const float* __restrict__ x,
                                        float* __restrict__ scores,
                                        uint32_t* __restrict__ aux,
@@ -180,6 +188,7 @@ __global__ void proxy_gemv_smem_kernel(const void* __restrict__ codes_v,
     float local_min = INFINITY;
     int local_nf = 0;
 
+    vocab = live_rows(ids, vocab);
     const int row_step = gridDim.x * 4;
     for (int row = blockIdx.x * 4 + warp; row < vocab; row += row_step) {
         float acc = 0.0f;
@@ -290,6 +299,7 @@ __global__ void proxy_gemv_smem_kernel(const void* __restrict__ codes_v,
 template <int BITS>
 __global__ void proxy_gemv_dp4a_kernel(const void* __restrict__ codes_v,
                                        const __half* __restrict__ scales,
+                                       const int* __restrict__ ids,
                                        const float* __restrict__ x,
                                        float* __restrict__ scores,
                                        uint32_t* __restrict__ aux,
@@ -334,6 +344,7 @@ __global__ void proxy_gemv_dp4a_kernel(const void* __restrict__ codes_v,
     float local_min = INFINITY;
     int local_nf = 0;
 
+    vocab = live_rows(ids, vocab);
     const int row_step = gridDim.x * 8;
     for (int row = blockIdx.x * 8 + warp; row < vocab; row += row_step) {
         float acc = 0.0f;
@@ -423,7 +434,8 @@ inline bool proxy_carveout_enabled(int cc_major, int cc_minor) {
 __global__ void proxy_hist_kernel(const float* __restrict__ scores,
                                   const uint32_t* __restrict__ aux,
                                   uint32_t* __restrict__ hist,
-                                  int vocab) {
+                                  int vocab, const int* ids) {
+    vocab = live_rows(ids, vocab);
     __shared__ uint32_t sh[kHistBins];
     for (int i = threadIdx.x; i < kHistBins; i += blockDim.x) sh[i] = 0u;
     __syncthreads();
@@ -529,7 +541,8 @@ __global__ void proxy_find_cut_parallel_kernel(const uint32_t* __restrict__ hist
 __global__ void proxy_collect_kernel(const float* __restrict__ scores,
                                      uint32_t* __restrict__ aux,
                                      int* __restrict__ cand_ids,
-                                     int vocab, int k_cand) {
+                                     int vocab, int k_cand, const int* ids) {
+    vocab = live_rows(ids, vocab);
     const float hi = ord_to_f32(aux[kAuxMaxOrd]);
     const float raw_lo = ord_to_f32(aux[kAuxMinOrd]);
     const float lo = fmaxf(raw_lo, hi - 64.0f);
@@ -552,7 +565,7 @@ __global__ void proxy_collect_kernel(const float* __restrict__ scores,
         if (take) {
             const uint32_t pos = atomicAdd(&aux[kAuxOutCount], 1u);
             if (pos < static_cast<uint32_t>(k_cand)) {
-                cand_ids[pos] = row;
+                cand_ids[pos] = ids ? ids[row] : row;
             }
         }
     }
@@ -681,6 +694,7 @@ struct HeadProxy {
     float* d_proxy_scores = nullptr;
     uint32_t* d_aux = nullptr;
     uint32_t* d_hist = nullptr;
+    int* d_row_ids = nullptr;  // [vocab] original IDs + number of live rows, or null for identity
     int* d_cand_ids = nullptr;
     float* d_cand_scores = nullptr;
     size_t bytes = 0;
@@ -717,6 +731,7 @@ struct HeadProxy {
         fr(d_proxy_scores);
         fr(d_aux);
         fr(d_hist);
+        fr(d_row_ids);
         fr(d_cand_ids);
         fr(d_cand_scores);
         bits = width = vocab = k_cand = 0;
@@ -727,7 +742,8 @@ struct HeadProxy {
     // Build proxy in slices using caller-supplied dequant callback:
     //   dequant_slice(int row0, int rn, float* d_tmp_f32, cudaStream_t s)
     template <typename DequantFn>
-    void init(int bits_, int width_, int vocab_, int k_cand_, cudaStream_t stream, DequantFn&& dequant_slice) {
+    void init(int bits_, int width_, int vocab_, int k_cand_, cudaStream_t stream, DequantFn&& dequant_slice,
+              const int* ids = nullptr, int initial_rows = 0) {
         release();
         if ((bits_ != 1 && bits_ != 2) || width_ <= 0 || (width_ % 32) != 0 || width_ > 4096 || vocab_ <= 0) {
             return;
@@ -781,13 +797,23 @@ struct HeadProxy {
             alloc(&d_cand_scores, size_t(k_cand) * sizeof(float), "cand_scores");
             bytes = estimate_bytes(bits, width, vocab, k_cand);
 
+            const int rows = ids ? initial_rows : vocab;
+            if (ids) {
+                if (rows <= k_cand || rows > vocab) throw std::invalid_argument("invalid Qwen4 proxy row count");
+                const size_t map_bytes = size_t(vocab + 1) * sizeof(int);
+                alloc(&d_row_ids, map_bytes, "row IDs");
+                bytes += map_bytes;
+                if (cudaMemcpyAsync(d_row_ids, ids, size_t(rows) * sizeof(int), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                    cudaMemcpyAsync(d_row_ids + vocab, &rows, sizeof(int), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+                    throw std::runtime_error("cannot upload Qwen4 proxy row IDs");
+            }
             constexpr int kSlice = 4096;
-            const int slice_rows = std::min(kSlice, vocab);
+            const int slice_rows = std::min(kSlice, rows);
             float* d_tmp = nullptr;
             alloc(&d_tmp, size_t(slice_rows) * width * sizeof(float), "tmp");
             try {
-                for (int r0 = 0; r0 < vocab; r0 += slice_rows) {
-                    const int rn = std::min(slice_rows, vocab - r0);
+                for (int r0 = 0; r0 < rows; r0 += slice_rows) {
+                    const int rn = std::min(slice_rows, rows - r0);
                     dequant_slice(r0, rn, d_tmp, stream);
                     if (bits == 1) {
                         head_proxy_detail::build_proxy_kernel<1><<<dim3(static_cast<unsigned>(n_groups), rn), 32, 0, stream>>>(
@@ -811,45 +837,46 @@ struct HeadProxy {
     }
 
     // Populate d_cand_ids[0..n_cand) with the top k_cand candidate row indices.
-    void shortlist_candidates(const float* d_x, cudaStream_t stream) const {
-        if (vocab <= k_cand) {
-            head_proxy_detail::proxy_fill_all_kernel<<<(vocab + 255) / 256, 256, 0, stream>>>(
-                d_cand_ids, d_aux, vocab);
+    void shortlist_candidates(const float* d_x, cudaStream_t stream, int limit = 0) const {
+        const int rows = !d_row_ids && limit > k_cand && limit < vocab ? limit : vocab;
+        if (rows <= k_cand) {
+            head_proxy_detail::proxy_fill_all_kernel<<<(rows + 255) / 256, 256, 0, stream>>>(
+                d_cand_ids, d_aux, rows);
             return;
         }
         head_proxy_detail::proxy_reset_aux_kernel<<<1, 256, 0, stream>>>(d_aux, d_hist);
         const int n_groups = width >> 5;
         if (use_dp4a && head_proxy_detail::proxy_opt_enabled()) {
             const size_t smem_bytes = size_t(n_groups) * (8 * sizeof(int32_t) + sizeof(float) + sizeof(int32_t));
-            const int grid = std::min((vocab + 7) / 8, sm_count * 12);
+            const int grid = std::min((rows + 7) / 8, sm_count * 12);
             if (bits == 1) {
                 head_proxy_detail::proxy_gemv_dp4a_kernel<1><<<grid, 256, smem_bytes, stream>>>(
-                    d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+                    d_codes, d_scales, d_row_ids, d_x, d_proxy_scores, d_aux, width, rows);
             } else {
                 head_proxy_detail::proxy_gemv_dp4a_kernel<2><<<grid, 256, smem_bytes, stream>>>(
-                    d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+                    d_codes, d_scales, d_row_ids, d_x, d_proxy_scores, d_aux, width, rows);
             }
         } else {
             const size_t smem_bytes = (width <= 2048)
                 ? (size_t(n_groups) * 129 * sizeof(float))
                 : ((size_t(n_groups) * 33 + size_t(n_groups)) * sizeof(float));
-            const int grid = std::min((vocab + 3) / 4, sm_count * 12);
+            const int grid = std::min((rows + 3) / 4, sm_count * 12);
             if (bits == 1) {
                 head_proxy_detail::proxy_gemv_smem_kernel<1><<<grid, 128, smem_bytes, stream>>>(
-                    d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+                    d_codes, d_scales, d_row_ids, d_x, d_proxy_scores, d_aux, width, rows);
             } else {
                 head_proxy_detail::proxy_gemv_smem_kernel<2><<<grid, 128, smem_bytes, stream>>>(
-                    d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+                    d_codes, d_scales, d_row_ids, d_x, d_proxy_scores, d_aux, width, rows);
             }
         }
-        const int hgrid = std::min((vocab + 255) / 256, sm_count * 4);
-        head_proxy_detail::proxy_hist_kernel<<<hgrid, 256, 0, stream>>>(d_proxy_scores, d_aux, d_hist, vocab);
+        const int hgrid = std::min((rows + 255) / 256, sm_count * 4);
+        head_proxy_detail::proxy_hist_kernel<<<hgrid, 256, 0, stream>>>(d_proxy_scores, d_aux, d_hist, rows, d_row_ids);
         if (head_proxy_detail::proxy_opt_enabled()) {
             head_proxy_detail::proxy_find_cut_parallel_kernel<<<1, 256, 0, stream>>>(d_hist, d_aux, k_cand);
         } else {
             head_proxy_detail::proxy_find_cut_kernel<<<1, 1, 0, stream>>>(d_hist, d_aux, k_cand);
         }
-        head_proxy_detail::proxy_collect_kernel<<<hgrid, 256, 0, stream>>>(d_proxy_scores, d_aux, d_cand_ids, vocab, k_cand);
+        head_proxy_detail::proxy_collect_kernel<<<hgrid, 256, 0, stream>>>(d_proxy_scores, d_aux, d_cand_ids, rows, k_cand, d_row_ids);
     }
 
     void argmax_candidates(int* d_out_id, cudaStream_t stream, float* d_out_prob = nullptr) const {

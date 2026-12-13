@@ -1,4 +1,5 @@
 #include "ik2_kernels.cuh"
+#include "ik2_wmma.cuh"
 #include <hip/hip_fp16.h>
 #include <cstdio>
 #include <cstdlib>
@@ -111,8 +112,8 @@ template <int Type>
 __device__ __forceinline__ Float8 matrix_product(Half16 a, Half16 b, Float8 sum) {
     // Accumulate independently rounded 16-channel dots when NVFP4 sub-block scales span many exponents.
     if constexpr (Type == kNVFP4)
-        return sum + __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, Float8{});
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, sum);
+        return sum + ik2::wmma_f16<true>(a, b, Float8{});
+    return ik2::wmma_f16<true>(a, b, sum);
 }
 
 template <bool Gate> constexpr int nv_token_waves = Gate ? 16 : 4;
@@ -145,9 +146,9 @@ __global__ void nv_token_wmma(const uint8_t* const* experts, size_t offset, cons
         }
         Half16 a;
         __builtin_memcpy(&a, x + k, sizeof(a));
-        first = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, g, first);
+        first = ik2::wmma_f16(a, g, first);
         if constexpr (Gate)
-            second = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, u, second);
+            second = ik2::wmma_f16(a, u, second);
     }
     if constexpr (Gate) {
         const float g = first[0] + __shfl_xor(first[0], 16);
@@ -246,7 +247,7 @@ __global__ void expert_wmma_gemm(const uint8_t* const* experts, size_t offset, c
     for (int m = 0; m < Rows / 16; ++m) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int row = first + m * 16 + 2 * i + (lane >> 4);
+            const int row = first + m * 16 + ik2::wmma_gemm_row(lane, i);
             if (row < end) output[(size_t)row * N + col] = result[m][i];
         }
     }
@@ -348,7 +349,7 @@ __global__ void tiled_gemm(const uint16_t* dense, const uint8_t* const* experts,
     for (int m = 0; m < 2; ++m) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int row = row0 + m0 + m * 16 + 2 * i + (lane >> 4);
+            const int row = row0 + m0 + m * 16 + ik2::wmma_gemm_row(lane, i);
             if (row >= T) continue;
             if constexpr (Activate) {
                 const int col = col0 + (wave % 2) * 16 + l;
@@ -396,12 +397,12 @@ __global__ void dense_q8_wmma(const int8_t* weights, const uint16_t* scales, int
             if (col < N) {
                 b = planar_fragment(weights + (size_t)col * K + k + half * 16, scale);
             }
-            result = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, result);
+            result = ik2::wmma_f16<true>(a, b, result);
         }
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int row = base + 2 * i + (lane >> 4);
+        const int row = base + ik2::wmma_gemm_row(lane, i);
         if (row < T && col < N) output[(size_t)row * ld + col] = result[i];
     }
 }
@@ -530,20 +531,20 @@ __global__ void rdna3_q8_mv_rows_sep_fdot2(const int8_t* __restrict__ q, const u
     }
 }
 
-// Coalesced small-T planar Q8 matrix product: 1 wave per output row, 128-byte coalesced weight reads,
-// exact FP32 scale & FMA (matches single-token decode numerics) with low VGPR count (~28-38 VGPRs).
-template <int TFixed>
-__global__ void rdna3_q8_mv_rows(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales, int N, int K,
-                                 const uint16_t* __restrict__ input, float* __restrict__ output, int ld) {
-    constexpr int warps = 4;
-    const int row = blockIdx.x * warps + (threadIdx.x >> 5);
+// One wave per output row. Keep the FP32 FMA chain and wave reduction identical
+// for shared inputs and separate sliding Q/K/V inputs.
+template <int TFixed, int Unroll>
+__device__ __forceinline__ void q8_project_row(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales,
+                                               int row, int K, const uint16_t* __restrict__ input,
+                                               float* __restrict__ output, int ld) {
     const int lane = threadIdx.x & 31;
-    if (row >= N) return;
     const uint32_t* qr = (const uint32_t*)(q + (size_t)row * K);
     const uint16_t* dr = scales + (size_t)row * (K >> 5);
     float acc[TFixed] = {};
     const int n_it = K >> 7;
-#pragma unroll 1
+#if defined(__gfx1201__)
+#pragma unroll Unroll
+#endif
     for (int it = 0; it < n_it; ++it) {
         const int off32 = it * 32 + lane;
         const uint32_t w = qr[off32];
@@ -567,6 +568,29 @@ __global__ void rdna3_q8_mv_rows(const int8_t* __restrict__ q, const uint16_t* _
     }
 }
 
+template <int TFixed>
+__device__ __forceinline__ void q8_project(const int8_t* q, const uint16_t* scales, int row, int K,
+                                           const uint16_t* input, float* output, int ld) {
+#if defined(__gfx1201__)
+    // Inkling verification uses 18 or 24 iterations. Expose three independent
+    // weight and input loads at a time without a remainder loop.
+    if constexpr (TFixed > 1) {
+        if (K == 2304) return q8_project_row<TFixed, 3>(q, scales, row, 2304, input, output, ld);
+        if (K == 3072) return q8_project_row<TFixed, 3>(q, scales, row, 3072, input, output, ld);
+    }
+#endif
+    q8_project_row<TFixed, 1>(q, scales, row, K, input, output, ld);
+}
+
+template <int TFixed>
+__global__ void rdna3_q8_mv_rows(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales, int N, int K,
+                                 const uint16_t* __restrict__ input, float* __restrict__ output, int ld) {
+    constexpr int warps = 4;
+    const int row = blockIdx.x * warps + (threadIdx.x >> 5);
+    if (row >= N) return;
+    q8_project<TFixed>(q, scales, row, K, input, output, ld);
+}
+
 // Fused separate-input sliding QKV/R/G planar Q8 projection: replaces 4 small launches with 1 full-occupancy launch.
 template <int TFixed>
 __global__ void rdna3_q8_mv_rows_sep(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales, int N, int K,
@@ -574,35 +598,9 @@ __global__ void rdna3_q8_mv_rows_sep(const int8_t* __restrict__ q, const uint16_
                                      const uint16_t* __restrict__ xv, float* __restrict__ output, int ld) {
     constexpr int warps = 4;
     const int row = blockIdx.x * warps + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
     if (row >= N) return;
     const uint16_t* input = (row < HD || row >= HD + 2 * KD) ? xq : (row < HD + KD ? xk : xv);
-    const uint32_t* qr = (const uint32_t*)(q + (size_t)row * K);
-    const uint16_t* dr = scales + (size_t)row * (K >> 5);
-    float acc[TFixed] = {};
-    const int n_it = K >> 7;
-#pragma unroll 1
-    for (int it = 0; it < n_it; ++it) {
-        const int off32 = it * 32 + lane;
-        const uint32_t w = qr[off32];
-        const float dv = (float)__builtin_bit_cast(_Float16, dr[it * 4 + (lane >> 3)]);
-        const float w0 = dv * (float)(int8_t)(w & 0xFFu);
-        const float w1 = dv * (float)(int8_t)((w >> 8) & 0xFFu);
-        const float w2 = dv * (float)(int8_t)((w >> 16) & 0xFFu);
-        const float w3 = dv * (float)(int8_t)(w >> 24);
-        const size_t xoff = (size_t)off32 * 4;
-#pragma unroll
-        for (int t = 0; t < TFixed; ++t) {
-            const uint2 xh = *(const uint2*)(input + (size_t)t * K + xoff);
-            const float2 x01 = h2u_to_f2(xh.x), x23 = h2u_to_f2(xh.y);
-            acc[t] = fmaf(w0, x01.x, fmaf(w1, x01.y, fmaf(w2, x23.x, fmaf(w3, x23.y, acc[t]))));
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < TFixed; ++t) {
-        const float s = wsum32(acc[t]);
-        if (lane == 0) output[(size_t)t * ld + row] = s;
-    }
+    q8_project<TFixed>(q, scales, row, K, input, output, ld);
 }
 
 // Coalesced small-T BF16 matrix product: Y [T][N] (ld) = X [T][K] BF16 . W [N][K]^T BF16, F32 sums.
@@ -1073,17 +1071,16 @@ struct BlockDot8 {
 };
 
 // Grouped block-verify 32-weight block (Q8_0 / IQ4_NL) gate/up + SwiGLU.
-template <int Type, int MaxT>
-__global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
-                                         const int* __restrict__ tok, const int* __restrict__ row, size_t off_up,
-                                         int C, int F, const uint16_t* __restrict__ x16, const float* __restrict__ sg,
-                                         const float* __restrict__ su, float gcap, float ucap,
-                                         uint16_t* __restrict__ h) {
+template <int Type, int MaxT, int Unroll = 0>
+__device__ __forceinline__ void block_gu_32(const uint8_t* const* __restrict__ blob, int ng,
+                                            const int* __restrict__ tok, const int* __restrict__ row, size_t off_up,
+                                            int C, int F, const uint16_t* __restrict__ x16, const float* __restrict__ sg,
+                                            const float* __restrict__ su, float gcap, float ucap,
+                                            uint16_t* __restrict__ h) {
     static_assert(Type == kQ8_0 || Type == kIQ4_NL);
     constexpr int warps = 4;
     constexpr int kBlkBytes = Type == kIQ4_NL ? 18 : 34;
-    const int g = blockIdx.y, ng = n[g];
-    if (ng <= 0) return;
+    const int g = blockIdx.y;
     const int r = blockIdx.x * warps + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31, word = lane & 3;
     if (r >= F) return;
@@ -1100,6 +1097,9 @@ __global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob
     const uint8_t* wg = bl + (size_t)r * rb;
     const uint8_t* wu = wg + off_up;
     float ag[MaxT] = {}, au[MaxT] = {};
+#if defined(__gfx1201__)
+#pragma unroll Unroll
+#endif
     for (int b = lane >> 2; b < C / 32; b += 8) {
         const int koff = b * 32 + word * 4;
         {
@@ -1162,16 +1162,37 @@ __global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob
     }
 }
 
-// Grouped block-verify 32-weight block (Q8_0 / IQ4_NL) down projection.
 template <int Type, int MaxT>
-__global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
-                                           const int* __restrict__ row, size_t off_down, int C, int F,
-                                           const uint16_t* __restrict__ h, float* __restrict__ y) {
+__global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
+                                         const int* __restrict__ tok, const int* __restrict__ row, size_t off_up,
+                                         int C, int F, const uint16_t* __restrict__ x16, const float* __restrict__ sg,
+                                         const float* __restrict__ su, float gcap, float ucap,
+                                         uint16_t* __restrict__ h) {
+    const int ng = n[blockIdx.y];
+    if (ng <= 0) return;
+#if defined(__gfx1201__)
+    // Specialize on the actual pick count so small groups skip the per-token bounds checks.
+    if (C == 2304 && F == 1152) {
+        // Nine steps per wave. Full unrolling slowed wide IQ4_NL windows.
+        constexpr int steps = Type == kIQ4_NL ? 3 : 0;
+        if (ng == 1) block_gu_32<Type, 1, steps>(blob, 1, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
+        else if (ng == 2) block_gu_32<Type, 2, steps>(blob, 2, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
+        else block_gu_32<Type, MaxT, steps>(blob, ng, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
+        return;
+    }
+#endif
+    block_gu_32<Type, MaxT>(blob, ng, tok, row, off_up, C, F, x16, sg, su, gcap, ucap, h);
+}
+
+// Grouped block-verify 32-weight block (Q8_0 / IQ4_NL) down projection.
+template <int Type, int MaxT, int Unroll = 0>
+__device__ __forceinline__ void block_down_32(const uint8_t* const* __restrict__ blob, int ng,
+                                              const int* __restrict__ row, size_t off_down, int C, int F,
+                                              const uint16_t* __restrict__ h, float* __restrict__ y) {
     static_assert(Type == kQ8_0 || Type == kIQ4_NL);
     constexpr int warps = 4;
     constexpr int kBlkBytes = Type == kIQ4_NL ? 18 : 34;
-    const int g = blockIdx.y, ng = n[g];
-    if (ng <= 0) return;
+    const int g = blockIdx.y;
     const int r = blockIdx.x * warps + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31, word = lane & 3;
     if (r >= C) return;
@@ -1183,6 +1204,9 @@ __global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ bl
     const size_t rb = (size_t)(F / 32) * kBlkBytes;
     const uint8_t* wr = w + (size_t)r * rb;
     float acc[MaxT] = {};
+#if defined(__gfx1201__)
+#pragma unroll Unroll
+#endif
     for (int b = lane >> 2; b < F / 32; b += 8) {
         const uint8_t* blk = wr + (size_t)b * kBlkBytes;
         uint16_t d16; uint32_t wl, wh;
@@ -1212,6 +1236,24 @@ __global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ bl
         const float v = wsum32(acc[t]);
         if (lane == 0) y[(size_t)rg[t] * C + r] = v;
     }
+}
+
+template <int Type, int MaxT>
+__global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n,
+                                           const int* __restrict__ row, size_t off_down, int C, int F,
+                                           const uint16_t* __restrict__ h, float* __restrict__ y) {
+    const int ng = n[blockIdx.y];
+    if (ng <= 0) return;
+#if defined(__gfx1201__)
+    if (C == 2304 && F == 1152) {
+        // Each wave visits 36 blocks in five steps, the last one half full.
+        if (ng == 1) block_down_32<Type, 1, 5>(blob, 1, row, off_down, 2304, 1152, h, y);
+        else if (ng == 2) block_down_32<Type, 2, 5>(blob, 2, row, off_down, 2304, 1152, h, y);
+        else block_down_32<Type, MaxT, 5>(blob, ng, row, off_down, 2304, 1152, h, y);
+        return;
+    }
+#endif
+    block_down_32<Type, MaxT>(blob, ng, row, off_down, C, F, h, y);
 }
 
 }  // namespace

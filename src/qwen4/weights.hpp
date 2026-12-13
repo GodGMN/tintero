@@ -68,6 +68,7 @@ public:
     float number(const std::string& key) const;
     std::vector<int64_t> integers(const std::string& key) const;
 
+    void check_draft_tokenizer() const;
     bool has_dflash() const;
     bool draft_has(const std::string& key) const;
     int64_t draft_integer(const std::string& key) const;

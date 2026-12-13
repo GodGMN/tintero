@@ -1,0 +1,123 @@
+# Tintero Doctor
+
+`tintero doctor` generates a reproducible, anonymized performance report locally (`*.json` and `*.md`) so you can diagnose slow prefill, PCIe bottlenecks, VRAM/RAM pressure, expert-cache behavior, or speculative-decoding acceptance without granting access to your machine.
+
+It is packaged with the Windows CUDA ZIP, Linux CUDA/HIP tarballs and containers, and macOS Metal archives.
+
+## Quick start (Windows CUDA PowerShell)
+
+Run these commands from your extracted Tintero folder after creating `.venv` (see [Windows CUDA quick start](qwen4/README.md#run-a-cuda-release)).
+
+### 1. Test an already-running server
+
+If Tintero is already serving Qwen4 (for example on `http://127.0.0.1:19257` with `--max-context 262144`):
+
+```powershell
+.\START-TINTERO.bat doctor `
+  --url http://127.0.0.1:19257 `
+  --model "C:\Models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" `
+  --depths 1k,8k,32k,64k,128k,256k `
+  --gen 128 `
+  --out tintero-doctor-qwen4
+```
+
+This writes two local files in the current directory:
+
+- `tintero-doctor-qwen4.md` — Markdown summary ready to paste into a GitHub issue.
+- `tintero-doctor-qwen4.json` — full anonymized JSON report with per-phase telemetry.
+
+Passing `--model` is optional when attaching to `--url`, but recommended: it lets `doctor` inspect the GGUF header (quant mix, shards, trained context, MTP/PLE tensors) and size prompts with the exact embedded tokenizer instead of character calibration. If your server writes an engine log, you can also pass `--log path\to\engine.log` to parse aggregate expert-cache and host-store counters without exporting any raw log lines.
+
+For a faster first pass (up to 32K context):
+
+```powershell
+.\START-TINTERO.bat doctor --url http://127.0.0.1:19257 --quick --out tintero-doctor-quick
+```
+
+### 2. Launch a temporary local server from a preset
+
+If no server is running, pass `--config` (and optionally `--model` and `--max-context`). `tintero doctor` starts a temporary `127.0.0.1` server, runs the benchmark, shuts it down cleanly to collect the engine's expert-cache and speculative-decoding summary counters, and removes its temporary log:
+
+```powershell
+.\START-TINTERO.bat doctor `
+  --config docs\qwen4\native-iq3-xxs.json `
+  --model "C:\Models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" `
+  --max-context 262144 `
+  --depths 1k,8k,32k,64k,128k,256k `
+  --out tintero-doctor-qwen4
+```
+
+### 3. Hardware, driver, build and GGUF probe only (no inference)
+
+```powershell
+.\START-TINTERO.bat doctor --no-bench `
+  --config docs\qwen4\native-iq3-xxs.json `
+  --model "C:\Models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" `
+  --out tintero-doctor-env
+```
+
+## Linux and Docker
+
+From a repository checkout or extracted Linux tarball:
+
+```sh
+./tintero.sh doctor --url http://127.0.0.1:8085 --depths 1k,8k,32k,64k,128k --out tintero-doctor
+```
+
+From a release container or tarball entrypoint:
+
+```sh
+./entrypoint.sh doctor --url http://127.0.0.1:8085 --quick --out tintero-doctor
+```
+
+## What `tintero doctor` measures
+
+1. **Hardware, drivers, PCIe, RAM/VRAM**: OS, CPU cores/threads, RAM and swap/Windows pagefile commit, GPU name, NVIDIA driver and CUDA driver version (via crash-isolated NVML, with `nvidia-smi` fallback; amdgpu sysfs on Linux AMD; DXGI/PDH on Windows AMD), PCIe link generation and width (idle and under load), PCIe RX/TX throughput, temperature, power, and baseline/peak VRAM.
+2. **Build and GGUF**: Tintero `VERSION`, git commit (in source checkouts) or release-archive status, engine binary basename and SHA-256 prefix, bundled CUDA runtime DLL names, and GGUF header metadata (architecture, shard sizes, trained context, routed-expert quant mix, MTP/PLE presence, header SHA-256 prefix).
+3. **Effective engine configuration**: `max_context`, active/cache slots, KV format, elastic VMM status, prefix caching, reasoning default, speculation modes, and allowlisted performance environment variables.
+4. **Reproducible multi-depth benchmark (`tintero-doctor-synthetic-v1`)**:
+   - **Depth ladder**: `1K, 8K, 32K, 64K, 128K, 256K` (`--depths` accepts custom values like `1k,8k,32k`).
+   - **Real capacity and output reservation**: depths above the server's `max_context` are skipped with an explicit reason (`depth_exceeds_max_context`). Boundary depths (such as `256K` on a `262144`-token server) are clamped so both the cold request and the prefix-reuse follow-up reserve `--gen` output tokens plus safety margin inside `max_context`.
+   - **Separated phases**:
+     - `warmup` — excluded from measured depth medians (also calibrates characters-per-token when no local GGUF tokenizer is available).
+     - `prefill_cold` — fresh uncached prompt with a unique deterministic prefix tag, measuring cold prefill time, tok/s, TTFT, and decode tok/s.
+     - `prefix_reuse` — follow-up sharing the exact cold prompt prefix plus a short deterministic suffix, measuring reused tokens, reuse ratio, delta prefill latency, and warm decode tok/s.
+     - `decode` — summary table across depths separating cold and warm/reused decode, speculative draft acceptance, per-request expert-cache hit rate (when emitted), GPU utilization, PCIe RX/TX, and peak VRAM.
+
+## Interpreting `N/A` vs `0` and comparing runs
+
+- **`null` / `N/A` means unavailable, never zero.** A numeric `0` or `0.0` is an actual measured zero.
+- **Draft acceptance**: distinguishes `N/A` (engine did not report draft counters), `0 offered` (`drafts_offered == 0`, so acceptance rate is undefined), and `0.0% (0/N)` (drafts were offered and none were accepted).
+- **Expert cache**: when attaching to an already-running Qwen4 server over HTTP only, per-request `hit_rate` is `N/A` because Qwen4's `DONE` protocol line currently omits per-request `hits`/`lookups`. Aggregate expert-cache hits/misses, MiB/token uploaded, and host-store RAM/disk ratios are captured automatically in `--config` managed mode or when passing `--log`.
+- **PCIe throughput**: NVML reports instantaneous 20 ms sampling windows (`MB/s`), not cumulative transferred bytes, and some drivers or backends (such as Windows DXGI/PDH or AMD sysfs) do not expose PCIe transfer rates.
+- **Do not treat runs with different settings as equivalent.** Compare reports only when GPU/VRAM headroom, GGUF quant mix, `max_context`, KV mode, prefix reuse, reasoning effort (`--reasoning-effort`), temperature (`--temperature`), and cold vs. warm state match.
+
+## Privacy guarantees
+
+`tintero doctor` builds its output strictly from an explicit schema allowlist and writes files only to the local paths you choose:
+
+- No benchmark prompts or user prompts are written.
+- No model responses, reasoning text, or chat templates are written.
+- No API keys, Bearer tokens, or secret environment variables are written (only a boolean `api_key_configured`).
+- No personal directory paths, usernames, hostnames, LAN IPs, ports, or raw log dumps are written (only sanitized basenames like `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` and `native-iq3-xxs.json`).
+- No automatic network uploads or update checks occur.
+
+## Useful options
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--url URL` | none | Attach to a running Tintero server |
+| `--config PATH` | none | Inspect preset settings, or launch a temporary managed server when `--url` is omitted |
+| `--model PATH` | from config / `/props` | Local GGUF for metadata inspection and exact prompt sizing |
+| `--log PATH` | none | Parse allowlisted engine counters from an existing engine log |
+| `--depths LIST` | `1k,8k,32k,64k,128k,256k` | Select benchmark depths |
+| `--quick` | off | Shorthand for `--depths 1k,8k,32k` |
+| `--gen N` | `128` | Output tokens reserved and generated per measured request |
+| `--repeats N` | `1` | Measured repeats per depth |
+| `--warmup N` | `1` | Separate warmup requests before measured depths |
+| `--no-prefix-reuse` | off | Skip prefix-reuse follow-up requests |
+| `--no-bench` | off | Collect hardware, build, GGUF, and config without running inference |
+| `--reasoning-effort LEVEL` | `server-default` | Override reasoning effort (`off`/`none`, `low`, `medium`, `high`, `max`) |
+| `--temperature F` | `0.0` | Sampling temperature (`0.0` = greedy) |
+| `--max-context N` | from preset | Override `--max-context` in managed `--config` mode |
+| `--out PREFIX` | timestamped | Write `<PREFIX>.json` and `<PREFIX>.md` |

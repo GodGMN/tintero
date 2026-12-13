@@ -76,6 +76,7 @@ except OSError:
 MAC_FREE_SETTLE_BYTES = 1 << 30    # macOS: the old engine's memory is back once free memory rises by less than this ...
 MAC_FREE_POLL_S = 0.5              # ... between two reads this far apart
 DEFAULT_PORT = 8085
+from serve.doctor import SAFE_RUNTIME_ENV_KEYS, safe_runtime_env  # noqa: E402
 
 
 def mac_free_bytes() -> int | None:
@@ -678,6 +679,12 @@ LEGACY_SAMPLING_KEYS = {"cvec", "experimental_speed_projection", "strata_tune", 
 def is_ik2(engine) -> bool:
     info = getattr(engine, "info", None) or {}
     return info.get("engine_kind") == "ik2" or info.get("engine") in ("ik2", "ik2-metal")
+
+
+@dataclasses.dataclass(frozen=True)
+class Qwen4SystemPrefix:
+    tokens: int
+    template_id: str
 
 
 def has_request_ablation(engine) -> bool:
@@ -1383,6 +1390,9 @@ class StrataEngine:
         ablate = (sampling or {}).get("ablate")
         if isinstance(ablate, bool) and has_request_ablation(self):
             keys += f" ablate={int(ablate)}"
+        system = (sampling or {}).get("_qwen4_system")
+        if not embeddings and isinstance(system, Qwen4SystemPrefix) and self.info.get("system_prefix"):
+            keys += f" system_prefix={system.tokens}:{system.template_id}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
@@ -2500,6 +2510,7 @@ class Service:
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.config_path = None                          # the run config (a context change is saved into it)
+        self.runtime_config: dict | None = None          # allowlisted safe config summary for GET /metrics
         self._config_lock = threading.Lock()             # serialize context and thinking budget writes
         self.model_label = None                          # what runs, as users see it: "MiniMax M3.1 · Maya-XS"
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
@@ -2666,6 +2677,35 @@ class Service:
             return self.tok.encode(prompt + suffix, parse_special=True)
         prompt, plain = unmark_literals(prompt, self.literals)
         return self.tok.encode(prompt + suffix, parse_special=True, plain=plain)
+
+    def _qwen4_system_prefix(self, messages, tools, kwargs, ids):
+        """Prove the leading system turns can be rendered without any conversation data."""
+        chunk = (getattr(self.engine, "info", None) or {}).get("system_prefix")
+        if not isinstance(chunk, int) or chunk <= 0 or len(ids) <= chunk or not getattr(self.template, "qwen4", False):
+            return None
+        first = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))
+        if first == len(messages) or messages[first].get("role") != "user":
+            return None
+        # Some templates require a user message. Render with a placeholder
+        # and stop before its header. Literal role markers remain plain text.
+        probe = messages[:first] + [{"role": "user", "content": "."}]
+        marked, marked_tools, changed = mark_literals(probe, tools, self.literals)
+        try:
+            rendered = self.template.render(marked, tools=marked_tools, **kwargs)
+        except Exception:
+            return None  # This template needs more than the leading turns.
+        text, marker, _ = rendered.partition("<|im_start|>user\n")
+        if not marker or not text.startswith("<|im_start|>system\n") or not text.endswith("<|im_end|>\n"):
+            return None
+        if changed:
+            text, plain = unmark_literals(text, self.literals)
+            prefix = self.tok.encode(text, parse_special=True, plain=plain)
+        else:
+            prefix = self.tok.encode(text, parse_special=True)
+        if len(prefix) < chunk or prefix != ids[:len(prefix)]:
+            return None
+        tag = hashlib.sha256(self.template.source.encode("utf-8")).hexdigest()
+        return Qwen4SystemPrefix(len(prefix), tag)
 
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
@@ -3055,7 +3095,8 @@ class Service:
                 "requests": hist[::-1][:None if all_requests else 12],
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
                 "hardware_static":
-                tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": None, "savings": None}
+                tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": None, "savings": None,
+                **({"runtime_config": dict(self.runtime_config)} if self.runtime_config else {})}
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -3181,6 +3222,7 @@ class Service:
                     and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._collapse(messages) + noted[len(messages):]
+        kwargs.pop("_qwen4_system", None)
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
         if force is not None and tools:
@@ -3227,6 +3269,10 @@ class Service:
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        if not media:
+            hint = self._qwen4_system_prefix(messages, tools, kwargs, ids)
+            if hint is not None:
+                given["_qwen4_system"] = hint
         combined = None
         with contextlib.ExitStack() as preparation:
             if media:
@@ -4567,6 +4613,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                                              guard=svc._loop_guard_on(sampling), media_stream=media_stream)
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
+        sampling["_qwen4_system"] = kw.get("_qwen4_system")
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
 
 
@@ -5597,6 +5644,7 @@ def make_handler(svc: Service):
                     sampling["_prefill"] = kw["_prefill"]
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
+                sampling["_qwen4_system"] = kw.get("_qwen4_system")
                 effective = {**svc.sampling_defaults, **svc.shared, **sampling}
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
@@ -5683,7 +5731,8 @@ def make_handler(svc: Service):
                     return
                 if kw.get("_prefill"):
                     req = {**req, "_prefill": kw["_prefill"]}
-                req = {**req, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
+                req = {**req, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
+                       "_qwen4_system": kw.get("_qwen4_system")}
                 _debug_req(req["_api"], req, messages, tools, max_new, thinking, len(ids))
                 if anthropic:
                     items = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
@@ -6160,7 +6209,11 @@ def wrap_up(svc, engine):
 
 def main(argv=None) -> int:
     maya_names.alias_env(os.environ)
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Diagnostics: run `tintero.py doctor --help` to generate a reproducible anonymized performance report.",
+    )
     ap.add_argument("--engine", choices=["mock", "tintero", "maya", "strata"], default="mock")   # (maya, strata: older names, kept for older scripts)
     ap.add_argument("--config", help="engine config JSON (exe, args, cwd, tokenizer, model_name)")
     ap.add_argument("--model", help="override the GGUF in a preset with an embedded tokenizer")
@@ -6386,6 +6439,15 @@ def main(argv=None) -> int:
         telemetry.HIP_BIN_DIRS = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if a.config:
         svc.config_path = str(Path(a.config).resolve())
+    svc.runtime_config = {
+        "backend": cfg.get("backend") or ("mock" if a.engine == "mock" else None),
+        "preset_name": Path(a.config).name if a.config else None,
+        "reasoning_effort": svc.default_effort,
+        "thinking_budget": getattr(svc, "think_budget", 0),
+        "fit_max_tokens": bool(svc.fit_max_tokens),
+        "loop_guard": bool(svc.loop_guard),
+        "env": safe_runtime_env(env if a.engine == "tintero" else os.environ),
+    }
     args = cfg.get("args") or []
     if a.engine == "tintero" and "--model" in args[:-1]:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]

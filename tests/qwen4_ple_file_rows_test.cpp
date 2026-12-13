@@ -117,6 +117,21 @@ void test_ahead() {
     f.gather(tail);
     require(f.reads == before, "tail rows reread");
 
+    std::vector<std::pair<int, int>> ranges;
+    {
+        qwen4::PleReadAhead reader;
+        reader.end = 5;
+        reader.chunk = 3;
+        reader.following = 4;
+        reader.read = [&](int begin, int end) { ranges.emplace_back(begin, end); };
+        for (int i = 0; i < 4; ++i) {
+            reader.start_next();
+            reader.wait();
+        }
+    }
+    require(ranges == std::vector<std::pair<int, int>>{{0, 3}, {3, 5}, {5, 9}},
+            "expected one following window after the final short chunk");
+
     qwen4::PleReadAhead ahead;
     ahead.end = 2;
     ahead.chunk = 1;

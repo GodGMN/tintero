@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+if [ "${1:-}" = "doctor" ]; then
+    shift
+    exec python3 tintero.py doctor "$@"
+fi
+
 for arg in "$@"; do
     case "$arg" in
         -h|--help) exec python3 serve/server.py --help ;;

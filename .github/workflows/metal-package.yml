@@ -51,8 +51,8 @@ jobs:
           mkdir -p "$bundle/build-metal" "$bundle/licenses/llama.cpp"
           git archive HEAD VERSION 'LICENSE*' tintero.py tintero.sh maya.py maya.sh serve \
             ':!serve/test_*' ':!serve/fixtures' docker/requirements.txt \
-            tools/strata_tokenizer.py tools/gguf_reader.py tools/maya_names.py \
-            tools/ik2/chat_template.jinja docs/METAL.md \
+            tools/strata_tokenizer.py tools/gguf_reader.py tools/maya_names.py tools/spec_metrics.py \
+            tools/ik2/chat_template.jinja docs/METAL.md docs/DOCTOR.md \
             docs/inkling2-mini/metal-apple-silicon.json tests/ik2_metal_smoke.py | tar -x -C "$bundle"
           cp build-metal/tintero "$bundle/build-metal/"
           cp third_party/llama.cpp/LICENSE "$bundle/licenses/llama.cpp/"
@@ -93,3 +93,4 @@ jobs:
           for launcher in tintero.sh maya.sh; do
             "./$launcher" --help | grep '^usage: tintero.py'
           done
+          ./tintero.sh doctor --help | grep '^usage: tintero.py doctor'

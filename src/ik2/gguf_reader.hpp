@@ -328,6 +328,51 @@ public:
     const std::vector<TensorInfo>& tensors() const { return tensors_; }
     uint64_t data_start() const { return data_start_; }
     uint64_t file_size() const { return size_; }
+    uint64_t alignment() const { return align_; }
+
+    static size_t os_page_size() {
+#ifdef _WIN32
+        SYSTEM_INFO si{};
+        ::GetSystemInfo(&si);
+        return si.dwPageSize ? static_cast<size_t>(si.dwPageSize) : size_t(4096);
+#else
+        const long pg = ::sysconf(_SC_PAGESIZE);
+        return pg > 0 ? static_cast<size_t>(pg) : size_t(4096);
+#endif
+    }
+
+    // Release mapped file pages in [file_offset, file_offset + bytes) after uploading their
+    // contents to the GPU. Rounds inward to whole OS pages so adjacent tensors and the GGUF
+    // header on boundary pages stay untouched. Safe for read-only file mappings: future reads
+    // transparently fault pages back from disk if ever touched again.
+    size_t release_pages(uint64_t file_offset, size_t bytes) const {
+        if (!base_ || bytes == 0 || file_offset >= size_) return 0;
+        const uint64_t end = bytes > size_ - file_offset ? size_ : file_offset + bytes;
+        if (end <= file_offset) return 0;
+        const size_t pg = os_page_size();
+        const uint64_t pg_mask = static_cast<uint64_t>(pg) - 1;
+        const uint64_t aligned_begin = (file_offset + pg_mask) & ~pg_mask;
+        const uint64_t aligned_end = end & ~pg_mask;
+        if (aligned_end <= aligned_begin) return 0;
+        const size_t len = static_cast<size_t>(aligned_end - aligned_begin);
+        const uint8_t* ptr = base_ + aligned_begin;
+#ifdef _WIN32
+        // VirtualUnlock on an unlocked MEM_MAPPED view trims those pages from the process
+        // working set immediately (into the OS standby list) without stripping read access.
+        ::VirtualUnlock(const_cast<uint8_t*>(ptr), len);
+#else
+        // Order matters on Linux: madvise(MADV_DONTNEED) unmaps PTEs from this process first
+        // (dropping VmRSS and clearing page_mapped) so posix_fadvise(POSIX_FADV_DONTNEED)
+        // can evict the clean pages from the kernel page cache.
+        ::madvise(const_cast<uint8_t*>(ptr), len, MADV_DONTNEED);
+#ifdef POSIX_FADV_DONTNEED
+        if (fd_ >= 0) {
+            ::posix_fadvise(fd_, static_cast<off_t>(aligned_begin), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+        }
+#endif
+#endif
+        return len;
+    }
 
     const TensorInfo* find(const std::string& name) const {
         for (const auto& t : tensors_)
@@ -444,6 +489,7 @@ private:
         uint64_t align = 32;
         if (const MetaValue* a = get("general.alignment"))
             if (a->u) align = a->u;
+        align_ = align;
         const uint64_t remainder = c.pos() % align;
         const uint64_t padding = remainder ? align - remainder : 0;
         if (padding > UINT64_MAX - c.pos()) throw std::runtime_error("GGUF: data offset overflow");
@@ -456,7 +502,7 @@ private:
 
     std::string path_;
     const uint8_t* base_ = nullptr;
-    uint64_t size_ = 0, data_start_ = 0;
+    uint64_t size_ = 0, data_start_ = 0, align_ = 32;
 #ifdef _WIN32
     void* file_ = nullptr;
     void* map_ = nullptr;

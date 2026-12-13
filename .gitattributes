@@ -11,3 +11,6 @@ serve/fixtures/deepseek_v41/** -text
 serve/fixtures/minimax_m31/chat_template.jinja -text
 # Keep the recorded HTTP benchmark corpus byte for byte.
 data/glm-dsa/bench-corpus/** -text
+
+# Little-endian Qwen4 draft token IDs.
+data/qwen4-draft/*.u32 -text

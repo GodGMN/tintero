@@ -8,6 +8,9 @@
 
 namespace qwen4 {
 
+struct DraftVocab;
+class DraftFifo;
+
 using CandidateRows = std::vector<std::vector<std::pair<float, int>>>;
 
 struct DraftStep {
@@ -21,6 +24,21 @@ struct DraftStep {
 struct DraftBatch {
     std::vector<DraftStep> steps;
     bool probabilistic = false;
+
+    // Always verify the first proposal. Stop before a low-probability
+    // sampled token because later proposals depend on that token.
+    int verify_count(double min_p) const {
+        const int count = static_cast<int>(steps.size());
+        if (probabilistic && min_p > 0.0) {
+            for (int i = 1; i < count; ++i) {
+                const auto& step = steps[i];
+                for (int j = 0; j < step.n_candidates; ++j) {
+                    if (step.cand_ids[j] == step.token && step.cand_probs[j] < min_p) return i;
+                }
+            }
+        }
+        return count;
+    }
 };
 
 class GpuModel {
@@ -53,6 +71,7 @@ public:
     std::vector<uint8_t> park_prefix();
     void unpark_prefix(const std::vector<uint8_t>& data);
     void forget_prefix();
+    void replace_prefix(int prompt_tokens);
 
     void reset();
     bool supports_ablate() const;
@@ -63,12 +82,17 @@ public:
     enum class PrefixPoint { PromptEnd, ChunkBoundary };
     size_t save_prefix(PrefixPoint point);
     int restore_prefix(PrefixPoint point);
+    // Host checkpoints contain only the recurrent state. KV stays in the active sequence.
+    std::vector<uint8_t> save_window_state(int position);
+    std::vector<uint8_t> download_prompt_state(int position);
+    int restore_window_state(int position, const std::vector<uint8_t>& data);
     struct PrefixSnapshot {
         std::vector<uint8_t> data;
         int position = 0;
         int boundary = 0;
     };
     size_t snapshot_bytes(int boundary);
+    size_t checkpoint_bytes(int position);
     PrefixSnapshot snapshot_prefix(int boundary);
     void import_prefix(const PrefixSnapshot& snapshot);
     void load_lora(uint64_t generation, const std::string& spec);
@@ -77,7 +101,9 @@ public:
     bool supports_images() const;
     void set_image_prompt(VisionPrompt prompt);
     Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);
-    Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1, CandidateRows* top20 = nullptr);
+    // following counts additional contiguous prompt tokens available for advisory PLE reads.
+    Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1,
+                      CandidateRows* top20 = nullptr, int system_at = -1, int following = 0);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);
 
     // Drafting with the MTP head or DFlash2 drafter, when the weights include one.
@@ -87,8 +113,13 @@ public:
     bool has_dflash() const;
     int draft_max_tokens() const;
     int draft_steps() const;
+    int suffix_limit() const;
     int draft(int token);
-    std::vector<int> draft_multi(int token, int count);
+    const DraftVocab& draft_vocab() const;
+    int sync_draft_fifo(DraftFifo& fifo);
+    int draft_vocab_limit() const;
+    // state_only permits an empty result when the caller already has a direct suffix draft.
+    std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
     void keep(int kept);

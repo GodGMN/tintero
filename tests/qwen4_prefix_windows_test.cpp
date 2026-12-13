@@ -1,0 +1,57 @@
+#include "../src/qwen4/prefix_windows.hpp"
+
+#include <stdexcept>
+
+int main() {
+    using qwen4::prefix_window_plan;
+    using Rows = std::vector<size_t>;
+    using qwen4::prefix_edit_point;
+    if (prefix_edit_point({}, 3, 3999, 1024, 0, 7168) != 3072 ||
+        prefix_edit_point({8192, 16384}, 3, 11920, 1024, 8192, 22528) != 11264 ||
+        prefix_edit_point({8192, 16384}, 2, 11920, 1024, 8192, 22528) ||
+        prefix_edit_point({8192}, 3, 8193, 1024, 0, 15360) ||
+        prefix_edit_point({}, 3, 3999, 1024, 3072, 7168) ||
+        prefix_edit_point({}, 3, 7424, 1024, 0, 7168) ||
+        prefix_edit_point({}, 0, 3999, 1024, 0, 7168))
+        throw std::runtime_error("invalid edit checkpoint");
+    Rows rows;
+    for (size_t i = 1; i <= 15; ++i) rows.push_back(8192 * i);
+    if (prefix_window_plan(rows, 3, true) != Rows{57344, 114688, 122880} ||
+        prefix_window_plan(rows, 4, true) != Rows{57344, 90112, 114688, 122880} ||
+        prefix_window_plan({40, 120, 160, 280, 320}, 3, true) != Rows{160, 280, 320})
+        throw std::runtime_error("unexpected checkpoint positions");
+
+    if (prefix_window_plan({0}, 3, true) != Rows{0} ||
+        prefix_window_plan(rows, 3, true, rows.back()) != Rows{57344, 90112, 114688} ||
+        prefix_window_plan({32, 64}, 3, true, 64) != Rows{32} ||
+        prefix_window_plan(rows, 3, true, 114688) != prefix_window_plan(rows, 3, true))
+        throw std::runtime_error("device checkpoint overlap");
+
+    rows.clear();
+    for (size_t n = 0; n <= 80; ++n) {
+        for (size_t k = 0; k <= 16; ++k) {
+            const size_t count = std::min(n, k);
+            const auto tail = prefix_window_plan(rows, k, false);
+            const auto spread = prefix_window_plan(rows, k, true);
+            const size_t device = rows.empty() ? 0 : rows.back();
+            auto host = prefix_window_plan(rows, k, true, device);
+            if (host.size() > k || prefix_window_plan(rows, k, false, device) != tail)
+                throw std::runtime_error("host window budget");
+            if (k >= 3 && device) {
+                if (std::binary_search(host.begin(), host.end(), device))
+                    throw std::runtime_error("duplicate device checkpoint");
+                host.push_back(device);
+                if (host != prefix_window_plan(rows, k + 1, true) ||
+                    !std::includes(host.begin(), host.end(), spread.begin(), spread.end()))
+                    throw std::runtime_error("lost a checkpoint");
+            } else if (host != spread) {
+                throw std::runtime_error("short tail changed");
+            }
+            if (tail != Rows(rows.end() - count, rows.end()) || spread.size() != count ||
+                !std::includes(rows.begin(), rows.end(), spread.begin(), spread.end()) ||
+                !std::equal(tail.rbegin(), tail.rbegin() + std::min<size_t>(2, count), spread.rbegin()))
+                throw std::runtime_error("invalid prefix plan");
+        }
+        rows.push_back((n + 1) * (n + 1));
+    }
+}

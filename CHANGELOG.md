@@ -5,9 +5,16 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
-- Ship the native Qwen4 presets and launch instructions in the Linux and Windows CUDA packages. Models, draft weights and the optional vision projector are separate downloads. Vision also requires a separately built helper.
+- Experimental `TINTERO_QWEN4_CPU_MISS=1` for Qwen4 on CUDA cards that hold only part of the routed experts: decode and verify passes compute missed experts on the CPU from the pinned host pool instead of uploading them. Off by default. [Settings](docs/qwen4/README.md).
+- Fix the `TINTERO_QWEN4_PROFILE=1` decode table with MTP or DFlash2: verify passes were counted as prompt reading.
 
-- Faster 12 GB CUDA decoding and prompts (`IK2_GPU_SERVED`). The VRAM hot set follows recent use instead of lifetime counts. Missed experts copy while the experts already in VRAM compute. Prompts read hot experts in place and stage only missing ones, which frees the 1 GiB prompt cache. The 12 GB preset uses 2,048-token chunks. On an RTX 4070 with 8.9 GiB of VRAM free, decode went from 16–18 to 28–30 tok/s and 16K prompts from 311 to 874 tok/s, with identical output tokens.
+## v0.4.0 - 2026-12-13
+
+- Run [Qwen4-35B-A3B](docs/qwen4/README.md) natively on CUDA with the tokenizer and chat template from the GGUF. Linux and Windows CUDA packages include Q4_K_M presets for text, MTP, DFlash2 and vision. The Windows text launcher is experimental.
+- Use the IQ3_XXS coding preset for sampled generation and repeated edits with a 131,072-token context limit. It includes a compact MTP vocabulary and a per-request token cache.
+- Fix Qwen4 verification differences between cached and resident experts and between single and concurrent requests.
+- Download model weights separately. DFlash2 requires a separate draft model. Vision requires a projector and a separately built helper.
+- Faster Inkling-2-Mini decoding and prompts on 12 GB CUDA cards (`IK2_GPU_SERVED`). The VRAM hot set follows recent use instead of lifetime counts. Missed experts copy while the experts already in VRAM compute. Prompts read hot experts in place and stage only missing ones, which frees the 1 GiB prompt cache. The 12 GB preset uses 2,048-token chunks. On an RTX 4070 with 8.9 GiB of VRAM free, decode went from 16–18 to 28–30 tok/s and 16K prompts from 311 to 874 tok/s, with identical output tokens.
 - `--vram-gb` sizes its headroom from the simulated card.
 
 ## v0.3.0 - 2026-11-29

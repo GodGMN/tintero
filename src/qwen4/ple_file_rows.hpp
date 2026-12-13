@@ -160,13 +160,15 @@ struct PlePrefetchHash {
 struct PleReadAhead {
     using Work = std::function<void(int, int)>;
     Work read;
-    int next = 0, end = 0, chunk = 0;
+    int next = 0, end = 0, chunk = 0, following = 0;
     std::future<void> pending;
 
     void start_next() {
-        if (!read || next >= end) return;
+        if (!read || next > end || (next == end && !following)) return;
+        // After the last gather, the remaining layers can overlap one more window.
+        // Its task joins before this window releases the prompt or row cache.
         const int begin = next;
-        next += std::min(chunk, end - next);
+        next += next == end ? following : std::min(chunk, end - next);
         try {
             pending = std::async(std::launch::async, read, begin, next);
         } catch (const std::system_error&) {

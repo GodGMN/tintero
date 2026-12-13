@@ -18,6 +18,7 @@
 
 ## Tests and measurements
 
+- [Run `tintero doctor` for reproducible performance reports](DOCTOR.md)
 - [Run or schedule the local GPU smoke check](GPU-SMOKE.md)
 - [Run the kernel and host reference tests](HIP-PORT.md#verification)
 - [Compare decode logits with the CPU reference](HIP-PORT.md#forced-decode-comparison)

@@ -116,7 +116,7 @@ run_smoke() {
 
     local -a runtime=() devices=() cmake_args
     if [[ $backend == hip ]]; then
-        cmake_args=(-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
+        cmake_args=(-DSTRATA_ENABLE_HIP=ON "-DCMAKE_HIP_ARCHITECTURES=${TINTERO_HIP_ARCH:-gfx1100}" "-DGPU_TARGETS=${TINTERO_HIP_ARCH:-gfx1100}"
                     -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm)
         if [[ -n ${TINTERO_HIP_IMAGE:-} ]]; then
             runtime=(docker run --pull=never --rm --network none --user "$(id -u):$(id -g)"
@@ -138,7 +138,12 @@ run_smoke() {
         docker image inspect --format 'ROCm image: {{.Id}}' "$TINTERO_HIP_IMAGE"
     fi
     if [[ $backend == hip ]]; then
-        "${build_env[@]}" cat /opt/rocm/.info/version
+        "${build_env[@]}" sh -c 'if [ -r /opt/rocm/.info/version ]; then
+            cat /opt/rocm/.info/version
+        else
+            /opt/rocm/bin/hipconfig --version
+            echo
+        fi'
     fi
 
     set -x
@@ -168,8 +173,12 @@ run_smoke() {
 
     echo 'Prompt: The capital of France is'
     local output=$scratch/decode.txt expected=152717,13
+    local -a load_env=()
+    if [[ $backend == hip && ${TINTERO_HIP_ARCH:-} == gfx1201 ]]; then
+        load_env=(IK2_FAST_LOAD=1)
+    fi
     set -x
-    "${gpu_env[@]}" env XDG_CACHE_HOME="$build/cache" IK2_HOST=mmap IK2_KV=fp8 IK2_GATE_BF16=1 IK2_GATE_TILE=64 \
+    "${gpu_env[@]}" env "${load_env[@]}" XDG_CACHE_HOME="$build/cache" IK2_HOST=mmap IK2_KV=fp8 IK2_GATE_BF16=1 IK2_GATE_TILE=64 \
         IK2_Q8_UNROLL=1 IK2_BATCH_PREFILL=1 timeout --kill-after=10s 300s "$build/tintero" \
         --model "$model" --ctx 1024 --chunk 128 --tokens 371,151451,149879,151194,149884 --gen 2 |
         tee "$output"

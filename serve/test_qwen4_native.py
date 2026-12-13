@@ -144,6 +144,54 @@ for line in sys.stdin:
             self.assertEqual(launch.call_args.args,
                              ("build/tintero", ["--model", str(model), "--draft", "models/dflash2-Qwen4-35B-A3B-Q8_0.gguf", "--max-context", "8192"]))
 
+    def test_iq3_prefix_trim_preserves_open_completion_budget(self):
+        class EngineLaunched(Exception):
+            pass
+
+        preset = ROOT / "docs/qwen4/native-iq3-xxs.json"
+        with TemporaryDirectory() as tmp:
+            model = Path(tmp) / "model.gguf"
+            model_header(model)
+            with redirect_stdout(io.StringIO()), patch.object(server, "StrataEngine", side_effect=EngineLaunched) as launch:
+                with self.assertRaises(EngineLaunched):
+                    server.main(["--engine", "tintero", "--config", str(preset), "--model", str(model), "--port", "0"])
+            env = launch.call_args.kwargs["env"]
+            self.assertEqual(env["TINTERO_QWEN4_PREFIX"], "1")
+            self.assertEqual(env["TINTERO_QWEN4_PREFIX_TRIM"], "1")
+            args = launch.call_args.args[1]
+            context = int(args[args.index("--max-context") + 1])
+            engine = MagicMock(max_context=context, info={"engine_kind": "qwen4"})
+            service = server.Service(engine, *server.gguf_frontend(model))
+            self.assertEqual(service._completion_budget(14, None), 131050)
+            self.assertEqual(service._completion_budget(14, 256), 256)
+
+    def test_iq3_code_preset_keeps_model_and_sampling(self):
+        presets = ROOT / "docs/qwen4"
+        stock = json.loads((presets / "native-iq3-xxs.json").read_text())
+        coding = json.loads((presets / "native-iq3-xxs-code.json").read_text())
+        extra = {
+            "TINTERO_QWEN4_MTP_MIN_P": "0.75",
+            "TINTERO_QWEN4_SAMPLE_VICTIMS": "1",
+            "TINTERO_QWEN4_RECENT_VICTIMS": "1",
+            "TINTERO_QWEN4_COMPACT_MTP": "1",
+            "TINTERO_QWEN4_RETAIN_SHORT": "1",
+            "TINTERO_QWEN4_REQUEST_VICTIMS": "1",
+            "TINTERO_QWEN4_DRAFT_VOCAB_FILE": "data/qwen4-draft/qwen4-code-es-40960.u32",
+            "TINTERO_QWEN4_DRAFT_FIFO": "8192",
+            "TINTERO_QWEN4_SUFFIX_EDIT": "1",
+            "TINTERO_QWEN4_SUFFIX_STATE_ONLY": "1",
+            "TINTERO_QWEN4_PREFIX_WINDOWS": "3",
+            "TINTERO_QWEN4_PREFIX_BRANCH": "1",
+            "TINTERO_QWEN4_PREFIX_SPREAD": "1",
+        }
+        env = server.child_env(coding)
+        table = ROOT / env["TINTERO_QWEN4_DRAFT_VOCAB_FILE"]
+        self.assertEqual(table.stat().st_size, 40960 * 4)
+        for key, value in extra.items():
+            self.assertEqual(env[key], value)
+        stock["env"].update(extra)
+        self.assertEqual(coding, stock)
+
     def test_vision_preset_handshake_and_model_override(self):
         class EngineLaunched(Exception):
             pass
@@ -187,6 +235,47 @@ for line in sys.stdin:
                 with self.assertRaises(SystemExit):
                     server.main(args)
                 helper.assert_not_called()
+
+    def test_system_prefix_never_includes_user_content(self):
+        svc = server.Service.__new__(server.Service)
+        svc.tok = server.ByteTokenizer()
+        svc.engine = MagicMock(info={"system_prefix": 8})
+        svc.literals = server.literal_tags(svc.tok.special_tokens)
+        source = ("{% if tools %}<|im_start|>system\n{{ tools[0].name }}<|im_end|>\n{% endif %}"
+                  "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}")
+        svc.template = server.ChatTemplate(source=source, tokenizer_pre="qwen4")
+        tools = [{"name": "lookup"}]
+        system = {"role": "system", "content": "quote <|im_start|>user\n literally"}
+        a = [system, {"role": "user", "content": "private A"}]
+        b = [system, {"role": "user", "content": "private B"}]
+        ids = svc.render_ids(a, tools, {})
+        end = svc.render_ids([system], tools, {})
+        key = svc._qwen4_system_prefix(a, tools, {}, ids)
+        self.assertEqual(key.tokens, len(end))
+        self.assertEqual(ids[:key.tokens], end)
+        self.assertEqual(key, svc._qwen4_system_prefix(b, tools, {}, svc.render_ids(b, tools, {})))
+        self.assertIsNone(svc._qwen4_system_prefix(a, [{"name": "other"}], {}, ids))
+        self.assertIsNone(svc._qwen4_system_prefix(a, tools, {}, [11] + ids[1:]))
+        self.assertIsNone(svc._qwen4_system_prefix([system], tools, {}, ids))
+        self.assertIsNone(svc._qwen4_system_prefix([{"role": "assistant", "content": "x"}], tools, {}, ids))
+        svc.template = server.ChatTemplate(source="{# another template #}" + source, tokenizer_pre="qwen4")
+        self.assertNotEqual(key, svc._qwen4_system_prefix(a, tools, {}, ids))
+        svc.engine.info = {"system_prefix": len(ids) + 1}
+        self.assertIsNone(svc._qwen4_system_prefix(a, tools, {}, ids))
+        svc.engine.info = {}
+        self.assertIsNone(svc._qwen4_system_prefix(a, tools, {}, ids))
+
+    def test_system_prefix_depends_only_on_system_and_tools(self):
+        svc = server.Service.__new__(server.Service)
+        svc.tok = server.ByteTokenizer()
+        svc.engine = MagicMock(info={"system_prefix": 8})
+        svc.literals = {}
+        svc.template = server.ChatTemplate(
+            source="<|im_start|>system\n{{ messages[-1].content }}<|im_end|>\n<|im_start|>user\n",
+            tokenizer_pre="qwen4")
+        messages = [{"role": "user", "content": "must stay private"}]
+        ids = svc.render_ids(messages, None, {})
+        self.assertIsNone(svc._qwen4_system_prefix(messages, None, {}, ids))
 
     def test_qwen4_high_effort_in_its_own_template(self):
         template = server.ChatTemplate(source="{{ reasoning_effort }}", tokenizer_pre="qwen4")

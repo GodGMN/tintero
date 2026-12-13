@@ -193,10 +193,78 @@ static int test_find_cut_parallel_parity() {
     return 0;
 }
 
+// Replaying a captured screen must pick up both a replaced FIFO entry and a
+// shorter live length. A stale high-scoring tail would win the last query.
+static int test_mapped_screen(bool smem) {
+    constexpr int width = 256, fixed = 127, capacity = 130, full = 512, k = 64;
+    std::vector<int> ids(fixed);
+    std::iota(ids.begin(), ids.end(), 180);
+    std::reverse(ids.begin(), ids.end());
+    std::vector<float> weights(full * width, 0.125f);
+    const int best = ids[37];
+    std::fill_n(weights.data() + best * width, width, 2.0f);
+    std::fill_n(weights.data() + 499 * width, width, 4.0f);
+    std::fill_n(weights.data() + 17 * width, width, 8.0f);
+
+    cudaStream_t s = nullptr;
+    check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    float *d_full = nullptr, *d_row = nullptr;
+    int* d_best = nullptr;
+    check(cudaMalloc(&d_full, weights.size() * sizeof(float)));
+    check(cudaMalloc(&d_row, width * sizeof(float)));
+    check(cudaMalloc(&d_best, sizeof(int)));
+    check(cudaMemcpyAsync(d_full, weights.data(), weights.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    HeadProxy proxy;
+    proxy.init(1, width, capacity, k, s, [&](int first, int count, float* dst, cudaStream_t stream) {
+        for (int i = 0; i < count; ++i)
+            check(cudaMemcpyAsync(dst + i * width, d_full + ids[first+i] * width, width * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream));
+    }, ids.data(), fixed);
+    if (smem) proxy.use_dp4a = false;
+    const auto* x = d_full + best * width;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+    proxy.shortlist_candidates(x, s);
+    exact_f32_candidates_kernel<<<(k + 3) / 4, dim3(32, 4), 0, s>>>(
+        d_full, x, proxy.d_cand_ids, proxy.d_aux, k, width, proxy.d_cand_scores);
+    proxy.argmax_candidates(d_best, s);
+    check(cudaStreamEndCapture(s, &graph));
+    check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    check(cudaGraphDestroy(graph));
+    for (int tail : {-1, 499, 17, -1}) {
+        if (tail >= 0) {
+            check(cudaMemcpyAsync(proxy.d_row_ids + fixed, &tail, sizeof(int), cudaMemcpyHostToDevice, s));
+            check(cudaMemcpyAsync(d_row, d_full + tail * width, width * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            head_proxy_detail::build_proxy_kernel<1><<<dim3(width / 32, 1), 32, 0, s>>>(
+                d_row, proxy.d_codes, proxy.d_scales, width, fixed, 1);
+        }
+        const int rows = fixed + (tail >= 0);
+        check(cudaMemcpyAsync(proxy.d_row_ids + capacity, &rows, sizeof(int), cudaMemcpyHostToDevice, s));
+        check(cudaGraphLaunch(exec, s));
+        int got = -1;
+        check(cudaMemcpyAsync(&got, d_best, sizeof(int), cudaMemcpyDeviceToHost, s));
+        check(cudaStreamSynchronize(s));
+        if (got != (tail >= 0 ? tail : best)) {
+            std::fprintf(stderr, "mapped proxy mismatch: tail=%d, got=%d\n", tail, got);
+            return 60;
+        }
+    }
+    check(cudaGraphExecDestroy(exec));
+    cudaFree(d_full);
+    cudaFree(d_row);
+    cudaFree(d_best);
+    check(cudaStreamDestroy(s));
+    std::printf("mapped proxy (%s) graph replay and FIFO reset passed\n", proxy.use_dp4a ? "dp4a" : "smem");
+    return 0;
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     if (int rc = test_find_cut_parallel_parity()) return rc;
+    if (int rc = test_mapped_screen(false)) return rc;
+    if (int rc = test_mapped_screen(true)) return rc;
     if (int rc = test_proxy_case(1, 256, 256, 256, 4, 1.0)) return rc;
     if (int rc = test_proxy_case(1, 32768, 512, 2048, 8, 0.90)) return rc;
     if (int rc = test_proxy_case(1, 32768, 2048, 2048, 4, 0.90)) return rc;

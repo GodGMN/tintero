@@ -7,7 +7,7 @@ tools/gpu_smoke.sh hip /path/to/Inkling-2-Mini-IQ4_NL.gguf ~/.local/state/tinter
 tools/gpu_smoke.sh cuda /path/to/Inkling-2-Mini-IQ4_NL.gguf ~/.local/state/tintero-nightly
 ```
 
-The manual check uses the current committed revision. HIP builds for gfx1100 with ROCm in `/opt/rocm`. To use ROCm in Docker, set `TINTERO_HIP_IMAGE` to a locally installed image with ROCm, CMake, Make, a C++ compiler and `timeout`. The script runs as your UID, with read-only mounts for the source and model. CUDA uses the native toolkit and detects the device architecture by default. Set `TINTERO_CUDA_ARCH` for an explicit CMake architecture.
+The manual check uses the current committed revision. HIP defaults to `gfx1100` with ROCm in `/opt/rocm`. Set `TINTERO_HIP_ARCH=gfx1201` for the Radeon AI PRO R9700. To use ROCm in Docker, set `TINTERO_HIP_IMAGE` to a locally installed image with ROCm, CMake, Make, a C++ compiler and `timeout`. The script runs as your UID, with read-only mounts for the source and model. CUDA uses the native toolkit and detects the device architecture by default. Set `TINTERO_CUDA_ARCH` for an explicit CMake architecture.
 
 The command verifies the model SHA-256 and uses a temporary source and build directory. It records the revision, commands, GPU and results in `last-run.log` in the state directory. Exit code 75 means the lock, GPU or disk check deferred the run. Use `flock "$HOME/.tintero-gpu.lock" …` for other GPU jobs started by the same account so they share the reservation.
 

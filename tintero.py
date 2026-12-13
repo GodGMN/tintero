@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Start the native Tintero server with an existing JSON config."""
+"""Start the native Tintero server or run `tintero.py doctor` diagnostics."""
 
+from pathlib import Path
 import sys
 
-from serve.server import main
+
+def _main(argv=None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["doctor"]:
+        from serve.doctor import main as doctor_main
+        prog = f"{Path(sys.argv[0]).name} doctor"
+        return doctor_main(args[1:], prog=prog)
+    from serve.server import main as server_main
+    return server_main(["--engine", "tintero", *args])
 
 
 if __name__ == "__main__":
-    sys.exit(main(["--engine", "tintero", *sys.argv[1:]]))
+    sys.exit(_main())

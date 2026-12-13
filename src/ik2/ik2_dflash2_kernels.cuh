@@ -1,6 +1,7 @@
 // Inkling-2-Mini DFlash2. All GEMM outputs enter the next operator rounded to BF16.
 #pragma once
 #include "ik2_draft.hpp"
+#include "ik2_wmma.cuh"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -248,7 +249,7 @@ static __global__ void project_quant(const uint8_t* weights, const float* scales
                 b[i] = _Float16(u - (1<<(Bits-1)));
             }
         }
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+        acc = ik2::wmma_f16(a, b, acc);
     }
     for (int i = 0; i < 8; ++i) {
         int t = blockIdx.y*16 + 2*i + lane/16;
@@ -622,7 +623,7 @@ screen_head_q2(const uint4* __restrict__ q2, const uint16_t* __restrict__ s2,
                 if (l < rows)
                     __builtin_memcpy(&a, &lds.x[l][g * 64 + sub * 16], sizeof(a));
                 const Half16 b = unpack_q2_16(qw[sub]);
-                sub_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, sub_acc);
+                sub_acc = ik2::wmma_f16(a, b, sub_acc);
             }
             acc[0] = fmaf(sc, sub_acc[0], acc[0]);
             acc[1] = fmaf(sc, sub_acc[1], acc[1]);

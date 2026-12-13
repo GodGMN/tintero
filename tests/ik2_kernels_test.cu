@@ -2232,6 +2232,29 @@ void test_deep_attention(bool fused_prefill) {
                                zero, 16, 1, n, scratch, out, nullptr, nullptr, nullptr);
         expect(decode_names[format - 1], host(out, H * D),
                std::vector<double>(expected.begin() + H * D, expected.end()), 2e-3, 5e-5);
+#ifdef STRATA_USE_HIP
+        if (format == 1) {
+            // Force pointer-table lookup across 12 slabs, ending in a partial tile.
+            std::vector<uint8_t*> ks, vs;
+            for (int first = 0; first < n; first += k::kKvSlabTokens) {
+                ks.push_back(dk + size_t(first) * D);
+                vs.push_back(dv + size_t(first) * D);
+            }
+            auto** kt = dev(ks);
+            auto** vt = dev(vs);
+            const auto slabs = k::Fp8KvLayout::global_slabs(false, false, k::kKvSlabShift, kt, vt);
+            if (fused_prefill) {
+                k::attn_flash_fp8(dq, H * D, nullptr, nullptr, slabs, H, 1, D, T, n - T, 1.f, 1.f, zero, 1, n,
+                                  zero, out, H * D, scratch, scratch_n, 16, nullptr);
+                expect("393K FP8 slab prefill", host(out, query.size()), expected, 2e-3, 5e-5);
+            }
+            k::attn_decode_mma_fp8(dq + H * D, zero, zero, nullptr, nullptr, slabs, H, 1, pos, 0, splits,
+                                   1.f, 1.f, zero, 16, 1, n, scratch, out, nullptr, nullptr, nullptr);
+            expect("393K FP8 slab decode", host(out, H * D),
+                   std::vector<double>(expected.begin() + H * D, expected.end()), 2e-3, 5e-5);
+            release({kt, vt});
+        }
+#endif
         CU(cudaFree(dk)); CU(cudaFree(dv));
     }
     CU(cudaFree(dq)); CU(cudaFree(zero)); CU(cudaFree(pos)); CU(cudaFree(out)); CU(cudaFree(scratch));
@@ -3775,6 +3798,25 @@ void test_rdna3_small_dense() {
     release({dy, dw, dx});
 }
 
+// Exact integer products isolate row order, both K halves and accumulation across tiles.
+void test_hip_wmma_layout() {
+    constexpr int T = 16, N = 16, K = 64;
+    std::vector<uint16_t> x(T * K), w(N * K);
+    std::vector<float> expected(T * N);
+    for (int row = 0; row < T; ++row) {
+        for (int k = 0; k < K; ++k) x[row * K + k] = f2h_host(float(row * K + k));
+        for (int col = 0; col < N; ++col)
+            expected[row * N + col] = float(4 * (row * K + col) + 96);
+    }
+    for (int col = 0; col < N; ++col)
+        for (int k = col; k < K; k += 16) w[col * K + k] = f2h_host(1.f);
+    auto *dx = dev(x), *dw = dev(w);
+    auto* y = dev_n<float>(T * N);
+    k::rdna3_dense_gemm(dw, N, K, dx, T, y, N, 0);
+    expect_true("Wave32 WMMA fragment layout and accumulation", host(y, T * N) == expected);
+    release({y, dw, dx});
+}
+
 void test_rdna3_dense_gemm() {
     constexpr int K = 192, N = 141, T = 79, ld = N + 9;
     auto x = fvec(T * K), w = fvec(N * K);
@@ -4113,6 +4155,59 @@ void test_experts_mma(int C, int F, int S) {
     CU(cudaFree(sg)); CU(cudaFree(su)); CU(cudaFree(tokens)); CU(cudaFree(input));
     CU(cudaFree(blobs)); CU(cudaFree(device_pool));
 }
+
+#ifdef STRATA_USE_HIP
+// A single row of tokens takes the generic loop. Compare every verification
+// width against that loop with the same weights, separate inputs and padded ld.
+void test_q8_verify_widths() {
+    const char* mv = std::getenv("IK2_Q8_TILE_MV");
+    const char* fdot = std::getenv("IK2_Q8_FDOT2");
+    if (fdot && std::atoi(fdot)) return;
+    constexpr int N = 35, ld = 39, HD = 12, KD = 7;
+    constexpr int output_size = 9 * ld;  // Keep a guard row even at T=8.
+    constexpr int guard = 0xa5;
+    std::mt19937 gen(9451);
+    for (int K : {2304, 3072}) {
+        std::vector<int8_t> weights(N * K);
+        std::vector<uint16_t> scales(N * K / 32), inputs(3 * 8 * K);
+        for (auto& w : weights) w = (int8_t)gen();
+        for (auto& d : scales) d = f2h_host((1 + gen() % 256) * 0x1p-14f);
+        for (auto& v : inputs) v = f2h_host((int(gen() % 2048) - 1024) * 0x1p-10f);
+        auto* q = dev(weights);
+        auto* d = dev(scales);
+        auto* x = dev(inputs);
+        auto* y = dev_n<float>(output_size);
+        for (bool separate : {false, true}) {
+            if (!separate && mv && !std::atoi(mv)) continue;
+            auto project = [&](int start, int count) {
+                auto* in = x + start * K;
+                auto* out = y + start * ld;
+                if (separate)
+                    k::rdna3_q8_tile_qkv_sep(q, d, N, K, HD, KD, in, in + 8 * K, in + 16 * K, count, out, ld, 0);
+                else
+                    k::q8_tile(q, d, N, K, in, count, out, ld, 0);
+            };
+            CU(cudaMemset(y, 0, output_size * sizeof(float)));
+            for (int t = 0; t < 8; ++t) project(t, 1);
+            const auto reference = host(y, 8 * ld);
+            std::vector<float> expected(output_size);
+            for (int T = 2; T <= 8; ++T) {
+                // Only the N active values per token may overwrite the guard bytes.
+                std::memset(expected.data(), guard, output_size * sizeof(float));
+                for (int t = 0; t < T; ++t)
+                    std::copy_n(reference.data() + t * ld, N, expected.data() + t * ld);
+                CU(cudaMemset(y, guard, output_size * sizeof(float)));
+                project(0, T);
+                const auto actual = host(y, output_size);
+                char label[96];
+                std::snprintf(label, sizeof label, "Q8 verify vs single (K=%d T=%d separate=%d)", K, T, separate);
+                expect_true(label, !std::memcmp(actual.data(), expected.data(), output_size * sizeof(float)));
+            }
+        }
+        release({q, d, x, y});
+    }
+}
+#endif
 
 void test_q8_verify_tile() {
     constexpr int N = 35, K = 256, ld = 39;
@@ -4721,6 +4816,12 @@ void test_rdna3_batch_group_block(int T, int ty, int C = 256, int F = 128) {
     release({tok, row, sg, su, wt, inv, x, x16});
     release({h, y, out, href, yref, outref});
 }
+
+// Replay distinct and shared experts at the dimensions used by the gfx1201 verifier.
+void test_inkling_verify_groups() {
+    for (int ty : {k::kIQ4_NL, k::kQ8_0})
+        for (int T : {2, 3, 5, 8}) test_rdna3_batch_group_block(T, ty, 2304, 1152);
+}
 #endif
 
 #ifndef STRATA_USE_HIP
@@ -5035,6 +5136,8 @@ int main(int argc, char** argv) {
         set_test_env("IK2_Q8_MV", "1");
         for (int T : {4, 28})
             for (int type : {k::kIQ4_NL, k::kQ8_0}) test_indexed_verify(type, T);
+        // Eight picks exercise the gfx1201 single-token launch against the grouped path.
+        test_indexed_verify(k::kIQ4_NL, 1);
         return g_fail ? 1 : 0;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--batch-group")) {
@@ -5044,6 +5147,7 @@ int main(int argc, char** argv) {
                 test_rdna3_batch_group_block(T, ty);
             }
         test_rdna3_batch_group_block(16, k::kNVFP4, 320, 64);
+        test_inkling_verify_groups();
         return g_fail ? 1 : 0;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--fp4-batch")) {
@@ -5112,6 +5216,7 @@ int main(int argc, char** argv) {
     test_rdna3_equal_attention_scores();
     test_rdna3_dense_output_prefill();
     test_rdna3_small_dense();
+    test_hip_wmma_layout();
     test_rdna3_dense_gemm();
     test_rdna3_expert_groups();
     test_rdna3_expert_gemm(k::kIQ4_NL, 96, "RDNA3 WMMA IQ4_NL expert GEMM");
@@ -5149,6 +5254,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_USE_HIP
     test_experts_mma(2304, 1152, 1);
     test_rdna3_speculative_kernels();
+    test_q8_verify_widths();
 #endif
 #ifdef STRATA_USE_HIP
     test_sequence_attention(257, 8, false, false, true);
@@ -5170,6 +5276,7 @@ int main(int argc, char** argv) {
     for (int T : {4, 16, 32, 64})
         for (int ty : {k::kIQ4_NL, k::kQ8_0, k::kNVFP4}) test_rdna3_batch_group_block(T, ty);
     test_rdna3_batch_group_block(16, k::kNVFP4, 320, 64);
+    test_inkling_verify_groups();
 #endif
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;

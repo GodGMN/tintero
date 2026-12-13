@@ -38,7 +38,15 @@ __device__ __forceinline__ void rdna3_expert_picks(int slot, const uint8_t* cons
 #pragma unroll
     for (int j = 0; j < Members; ++j) input[j] = (size_t)(Gate ? tokens[slot + j] : slot + j) * K;
     float sums[Members][Rows][Gate ? 2 : 1] = {};
+#if defined(__gfx1201__)
+    // A wave covers eight blocks per step. Expose all nine gate/up steps
+    // and the shorter down projection, including its partial final step.
+    constexpr int unroll = Type == kIQ4_NL && Members == 1 && Waves == 2 &&
+                           Rows == (Gate ? 1 : 2) && FixedK == (Gate ? 2304 : 1152) ? 9 : 2;
+#pragma unroll unroll
+#else
 #pragma unroll 2
+#endif
     for (int b = lane / 4; b < K / 32; b += 8) {
         float4 lo[Members], hi[Members];
 #pragma unroll
@@ -166,6 +174,13 @@ void dispatch_rdna3_expert(const uint8_t* const* blobs, int slots, size_t offset
     constexpr int width = Gate ? 2304 : 1152;
     constexpr int rows = Type == kIQ4_NL ? (Gate ? 2 : 4) : (Gate ? 1 : 2);
     constexpr int waves = Type == kIQ4_NL ? 2 : 4;
+    if constexpr (Type == kIQ4_NL && !GuOnly) {
+        if (slots == 8 && K == width && N == (Gate ? 1152 : 2304) && is_gfx1201()) {
+            launch_rdna3_expert<Gate, Type, Gate ? 1 : 2, 2, width>(blobs, slots, offset, tokens, x, h, K, N, gates,
+                                                                    ups, gate_cap, up_cap, hidden, output, stream);
+            return;
+        }
+    }
     if (K == width && N % rows == 0)
         launch_rdna3_expert<Gate, Type, rows, waves, width, GuOnly>(blobs, slots, offset, tokens, x, h, K, N, gates, ups,
                                                                   gate_cap, up_cap, hidden, output, stream);

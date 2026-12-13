@@ -1,6 +1,10 @@
 #include "protocol.hpp"
+#include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
 #include "model.hpp"
+#include "suffix_draft.hpp"
+#include "system_prefix.hpp"
+#include "prefix_windows.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
 #include "../spec_metrics.hpp"
@@ -21,7 +25,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
-#include <unordered_map>
 
 namespace qwen4 {
 namespace {
@@ -48,81 +51,13 @@ int env_int(const char* name, int fallback) {
     return (end && *end == '\0') ? static_cast<int>(val) : fallback;
 }
 
-class SuffixDraft {
-    std::vector<int> tokens_;
-    std::vector<int> previous_;
-    std::unordered_map<uint64_t, int> head_;
-
-    static uint64_t key4(int a, int b, int c, int d) {
-        uint64_t h = 14695981039346656037ULL;
-        for (int id : {a, b, c, d}) h = (h ^ static_cast<uint32_t>(id)) * 1099511628211ULL;
-        return h;
-    }
-
-  public:
-    void reserve(size_t n) {
-        tokens_.reserve(n);
-        previous_.reserve(n);
-        head_.reserve(n);
-    }
-
-    void append(int token) {
-        const int i = static_cast<int>(tokens_.size());
-        tokens_.push_back(token);
-        previous_.push_back(-1);
-        if (i < 3) return;
-        auto [it, inserted] = head_.try_emplace(key4(tokens_[i - 3], tokens_[i - 2], tokens_[i - 1], token), i);
-        if (!inserted) {
-            previous_[i] = it->second;
-            it->second = i;
-        }
-    }
-
-    // Extend after [..., t_{n-1}, predicted] when matched with length >= min_match (including predicted).
-    int extend_confirmed(int predicted, int* dest, int room, int min_match) const {
-        const int n = static_cast<int>(tokens_.size());
-        if (n < 3 || room <= 0 || min_match < 4) return 0;
-        auto it = head_.find(key4(tokens_[n - 3], tokens_[n - 2], tokens_[n - 1], predicted));
-        if (it == head_.end()) return 0;
-        int best = 0, pos = -1, probes = 0;
-        for (int j = it->second; j >= 3 && probes < 64; j = previous_[j], ++probes) {
-            if (j + room >= n || tokens_[j] != predicted) continue;
-            int k = 1;
-            while (k < 24 && j >= k && n >= k && tokens_[j - k] == tokens_[n - k]) ++k;
-            if (k >= min_match && k > best) {
-                best = k;
-                pos = j;
-            }
-            if (best >= 24) break;
-        }
-        if (pos < 0) return 0;
-        std::copy_n(tokens_.begin() + pos + 1, room, dest);
-        return room;
-    }
-
-    // Direct match ending at current emitted token t_{n-1} with length >= min_match.
-    int propose_direct(int* dest, int room, int min_match) const {
-        const int n = static_cast<int>(tokens_.size());
-        if (n < 4 || room <= 0 || min_match < 4) return 0;
-        auto it = head_.find(key4(tokens_[n - 4], tokens_[n - 3], tokens_[n - 2], tokens_[n - 1]));
-        if (it == head_.end()) return 0;
-        int best = 0, pos = -1, probes = 0;
-        for (int j = it->second; j >= 3 && probes < 64; j = previous_[j], ++probes) {
-            if (j >= n - 1 || j + room >= n) continue;
-            if (tokens_[j] != tokens_[n - 1]) continue;
-            int k = 1;
-            while (k < 24 && j >= k && (n - 1) >= k && tokens_[j - k] == tokens_[n - 1 - k]) ++k;
-            if (k >= min_match && k > best) {
-                best = k;
-                pos = j;
-            }
-            if (best >= 24) break;
-        }
-        if (pos < 0) return 0;
-        std::copy_n(tokens_.begin() + pos + 1, room, dest);
-        return room;
-    }
-};
+double dflash_min_p() {
+    const char* value = std::getenv("TINTERO_QWEN4_DFLASH_MIN_P");
+    if (!value) return 0.0;
+    char* end = nullptr;
+    const double p = std::strtod(value, &end);
+    return end != value && *end == 0 && p > 0.0 && p <= 1.0 ? p : 0.0;
+}
 
 int parse_int(std::string_view text) {
     int value;
@@ -189,6 +124,7 @@ struct Request {
     bool ablate = false;
     uint64_t lora_generation = 0;
     std::string image_file;
+    std::string system_hint;
     int limit = 0;
     std::vector<int> prompt, stops;
     SampleCfg sampling;
@@ -198,7 +134,7 @@ struct Request {
 };
 
 constexpr int kMaxVerifyTokens = 16;
-constexpr int kMaxMtpDrafts = 7;
+constexpr int kMaxMtpDrafts = kMaxVerifyTokens - 1;
 
 struct BatchYield {
     enum class Kind { Prefill, Decode, Verify };
@@ -272,15 +208,18 @@ struct Session {
     std::mt19937_64 draft_rng{std::random_device{}()};
 
     // TINTERO_QWEN4_PREFIX=1: the tokens of the last text prompt read in full. The model keeps
-    // its state at the end of that prompt and at `prefix.boundary`, the last chunk boundary
-    // before the end (0 when the prompt is a single chunk). Empty when nothing can be restored.
+    // its state at the end of that prompt and at a complete chunk before the end.
+    // A zero boundary means only the end can be restored.
+    using PrefixWindows = std::map<size_t, std::vector<uint8_t>>;
     struct Prefix {
+        PrefixWindows windows;
         std::vector<int> tokens;
         size_t boundary = 0;
         Vec logits;
         std::vector<std::array<int, 3>> positions;
         std::vector<ImageKey> images;
         GpuModel::PrefixSnapshot snapshot;
+        SystemPrefixKey system_key;
 
         size_t bytes() const {
             return sizeof(Prefix) + tokens.capacity() * sizeof(int) + logits.capacity() * sizeof(float) +
@@ -289,6 +228,7 @@ struct Session {
         }
     };
     Prefix prefix;
+    SystemPrefixCache systems;
     bool live_lora = false;
     size_t lora_cache_budget = 0;
     struct Variant {
@@ -337,6 +277,8 @@ struct Session {
                     weights.unload_lora(generation);
                 }
                 if (resident_prefix && resident_prefix->generation == generation) resident_prefix.reset();
+                if (prefix_lora_generation == generation) prefix = {};
+                systems.unload(generation);
                 saved_prefixes.remove_if([&](const auto& entry) { return entry.first.generation == generation; });
             }
             std::printf("LORA_OK %zu\n", saved_prefix_bytes());
@@ -388,8 +330,10 @@ struct Session {
         const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
         const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
         const int has_ablate = gpu_model && gpu_model->supports_ablate();
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d ctx=%d\n",
-                    cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context);
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d ctx=%d system_prefix=%d suffix_limit=%d\n",
+                    cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
+                    systems.budget ? gpu_model->prefill_chunk_size() : 0,
+                    is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
         std::printf("READY %d stop", context);
         if (multi) std::printf(" multi=%d", active);
         std::putchar('\n');
@@ -456,11 +400,28 @@ struct Session {
         // A checkpoint can be used later with different penalties. Keep its full last row.
         auto* prompt_candidates = cache || (dump_path && *dump_path) ? nullptr : compact;
         using Point = GpuModel::PrefixPoint;
+        const size_t window_limit = cache && rid.empty() && !live_lora && images.empty() && !gpu_model->has_dflash()
+            ? env_int("TINTERO_QWEN4_PREFIX_WINDOWS", 0, 16) : 0;
+        PrefixWindows windows;
         size_t reused = 0;
         Vec logits;
-        const size_t shared = cache &&
+        const auto system_key = cache && systems.budget && rid.empty() && images.empty()
+            ? SystemPrefixKey::parse(req.system_hint, req.prompt, chunk_sz, req.lora_generation, req.ablate)
+            : SystemPrefixKey{};
+        size_t shared = cache &&
             (archive || (prefix_ablate == req.ablate && prefix_lora_generation == req.lora_generation))
             ? shared_prefix(plan, images, req.prompt) : 0;
+        // A live checkpoint must respect the same template and system key
+        // as a parked checkpoint, even when two templates emit identical IDs.
+        if (shared && (prefix.system_key.position || system_key.position) &&
+            (prefix.system_key != system_key || shared < system_key.tokens)) shared = 0;
+        const auto* system_hit = system_key.position ? systems.find(system_key, req.prompt) : nullptr;
+        std::optional<SystemPrefixCache::Entry> staged_system;
+        // For repeated edits, save the last complete chunk shared by both prompts.
+        // Choose before clearing the previous prompt. Extensions still advance the checkpoint.
+        const bool diverged = shared >= chunk_sz && shared < total && shared < prefix.tokens.size();
+        const bool fork = diverged && env_flag("TINTERO_QWEN4_PREFIX_FORK");
+        const size_t boundary = (fork ? shared : total - 1) / chunk_sz * chunk_sz;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
@@ -476,18 +437,41 @@ struct Session {
             // pools below either point are still those of the shared tokens.
             const bool from_end = shared && shared == prefix.tokens.size() && shared % chunk_sz == 0;
             const bool from_boundary = !from_end && prefix.boundary && shared >= prefix.boundary && total > prefix.boundary;
+            // A window needs the same live KV rows as the two device checkpoints.
+            // Keep earlier windows only while their entire prefix remains shared.
+            if (window_limit && prefix.images.empty()) {
+                windows = std::move(prefix.windows);
+                windows.erase(windows.upper_bound(std::min(shared, total - 1)), windows.end());
+            }
+            const bool from_window = !from_end && !windows.empty() &&
+                                     (!from_boundary || windows.rbegin()->first > prefix.boundary);
+            const size_t resident = from_window ? windows.rbegin()->first :
+                                    (from_end ? prefix.tokens.size() : (from_boundary ? prefix.boundary : 0));
+            const bool from_system = system_hit && system_key.position > resident;
             // Reading on overwrites KV rows and both saved states. Forget the old prompt first,
             // so a request that fails or is cancelled part-way leaves nothing to restore.
-            if (archive && (from_end || from_boundary) && resident_prefix != variant)
+            if (archive && !from_system && (from_end || from_boundary) && resident_prefix != variant)
                 gpu_model->import_prefix(prefix.snapshot);
             resident_prefix.reset();
             prefix = {};
-            if (from_end) reused = gpu_model->restore_prefix(Point::PromptEnd);
-            else if (from_boundary) reused = gpu_model->restore_prefix(Point::ChunkBoundary);
+            if (from_system) {
+                const auto t0 = Clock::now();
+                gpu_model->import_prefix(*system_hit);
+                reused = gpu_model->restore_prefix(Point::PromptEnd);
+                std::fprintf(stderr, "qwen4 system prefix: restored=%zu bytes=%zu load_ms=%.3f\n",
+                             reused, system_hit->data.size(),
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            } else if (from_end) reused = gpu_model->restore_prefix(Point::PromptEnd);
+            else if (from_window) {
+                const auto& [position, data] = *windows.rbegin();
+                reused = gpu_model->restore_window_state(static_cast<int>(position), data);
+            } else if (from_boundary) reused = gpu_model->restore_prefix(Point::ChunkBoundary);
             else {
                 if (!rid.empty()) gpu_model->forget_prefix();
                 reset_model();
             }
+            if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
+                gpu_model->replace_prefix(static_cast<int>(total));
         }
         const bool has_images = !images.empty();
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
@@ -498,20 +482,59 @@ struct Session {
         PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
         if (gpu_model) {
-            // The last chunk boundary before the end of the prompt.
-            const size_t boundary = (total - 1) / chunk_sz * chunk_sz;
             const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
+            const size_t system_bytes = !system_hit && system_key.position > reused
+                ? gpu_model->checkpoint_bytes(static_cast<int>(system_key.position)) : 0;
+            const size_t save_at = systems.fits(system_key, system_bytes) ? system_key.position : 0;
+            std::vector<size_t> keep;
+            if (window_limit && reused < total) {
+                std::vector<size_t> boundaries;
+                for (const auto& entry : windows) boundaries.push_back(entry.first);
+                for (size_t off = reused; off < total; off += step_w) {
+                    if (off && off % chunk_sz == 0 && !windows.count(off)) boundaries.push_back(off);
+                }
+                keep = prefix_window_plan(boundaries, window_limit,
+                                          env_flag("TINTERO_QWEN4_PREFIX_SPREAD"), boundary);
+                std::erase_if(windows, [&](const auto& entry) {
+                    return !std::binary_search(keep.begin(), keep.end(), entry.first);
+                });
+            }
+            // Save a repeated edit point in a spare host slot. Borrow PromptEnd
+            // during prefill, leaving the last complete chunk available for appends.
+            const size_t branch = diverged && !save_at && !fork && env_flag("TINTERO_QWEN4_PREFIX_BRANCH")
+                ? prefix_edit_point(keep, window_limit, shared, chunk_sz, reused, boundary) : 0;
+            const size_t point = branch ? branch : save_at;
             size_t read = reused;
             for (size_t off = reused; off < total && !stop; off += step_w) {
                 if (live_lora) select_lora(req.lora_generation);
+                if (!keep.empty() && std::binary_search(keep.begin(), keep.end(), off) && !windows.count(off)) {
+                    windows.emplace(off, gpu_model->save_window_state(static_cast<int>(off)));
+                }
                 if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
                 const size_t n = std::min(step_w, total - off);
                 const bool is_last = (off + n == total);
                 const int ckpt_at = (cache && boundary > off && boundary < off + n)
                     ? static_cast<int>(boundary - off) : -1;
+                const bool capture = save_at > off && save_at <= off + n;
+                const int system_at = point > off && point < off + n ? static_cast<int>(point - off) : -1;
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
-                                                  is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates);
+                                                  is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates, system_at,
+                                                  static_cast<int>(std::min(step_w, total - off - n)));
                 read = off + n;
+                if (branch && !stop && branch > off && branch <= read) {
+                    if (branch == read) windows.emplace(branch, gpu_model->save_window_state(static_cast<int>(branch)));
+                    else windows.emplace(branch, gpu_model->download_prompt_state(static_cast<int>(branch)));
+                }
+                if (capture && !stop) {
+                    const auto t0 = Clock::now();
+                    if (save_at == read) gpu_model->save_prefix(Point::PromptEnd);
+                    staged_system = systems.stage(system_key, req.prompt, system_bytes,
+                                                  [&] { return gpu_model->snapshot_prefix(0); });
+                    if (staged_system)
+                        std::fprintf(stderr, "qwen4 system prefix: staged=%zu bytes=%zu save_ms=%.3f\n",
+                                     save_at, system_bytes,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                }
                 if (stream) {
                     const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
                     write_line("PP", rid, "%zu %zu %.3f %.1f %zu", read, total, ms, 1000. * (read - reused) / ms, reused);
@@ -521,7 +544,9 @@ struct Session {
             if (stream && reused == total) write_line("PP", rid, "%zu %zu 0 0 %zu", total, total, reused);
             if (cache && reused < total && read == total && !stop) {
                 const size_t bytes = gpu_model->save_prefix(Point::PromptEnd);
+                prefix.windows = std::move(windows);
                 prefix.tokens = req.prompt;
+                prefix.system_key = system_key;
                 prefix_ablate = req.ablate;
                 prefix_lora_generation = req.lora_generation;
                 prefix.positions = std::move(positions);
@@ -569,20 +594,49 @@ struct Session {
         }
         std::vector<int> out;
         const char* reason = "length";
-        const bool drafting = gpu_model && gpu_model->has_draft() && !has_images;
         const bool dflash_drafting = gpu_model && gpu_model->has_dflash();
+        const bool drafting = gpu_model && gpu_model->has_draft() && (!has_images || !dflash_drafting);
+        const bool coupled = dflash_drafting && env_flag("TINTERO_QWEN4_DFLASH_COUPLED");
+        const double draft_cutoff = coupled ? dflash_min_p() : 0.0;
+        const bool serial_verify = env_flag("TINTERO_QWEN4_SERIAL_VERIFY");
+        const bool fast_verify = drafting && !env_flag("TINTERO_QWEN4_VERIFY_DECODE_MATH");
+        if (serial_verify && (!drafting || dflash_drafting || !rid.empty()))
+            throw std::invalid_argument("serial verification reference requires single-request text mode with MTP loaded");
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
+        std::optional<DraftFifo> fifo;
+        int fifo_updates = 0, fifo_rows = 0;
+        double fifo_setup_ms = 0, fifo_enqueue_ms = 0;
+        if (draft_steps && gpu_model->draft_vocab().fifo) {
+            const auto t0 = Clock::now();
+            fifo.emplace(gpu_model->draft_vocab());
+            for (int tok : req.prompt) fifo->push(tok);
+            fifo_setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        }
+        // Use the full draft vocabulary while any of the last 32 input or emitted IDs
+        // is outside the configured range. Target verification is unchanged.
+        const int draft_limit = draft_steps ? gpu_model->draft_vocab_limit() : 0;
+        constexpr size_t lookback = 32;
+        size_t full_vocab_until = 0;
+        if (draft_limit) {
+            const size_t start = req.prompt.size() - std::min(req.prompt.size(), lookback);
+            for (size_t i = start; i < req.prompt.size(); ++i) {
+                if (req.prompt[i] >= draft_limit) full_vocab_until = i + 1 + lookback;
+            }
+        }
         const int suffix_min_prompt = std::max(0, env_int("TINTERO_QWEN4_SUFFIX_MIN_PROMPT", 256));
         const bool use_suffix = drafting && !dflash_drafting && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT") &&
                                 static_cast<int>(req.prompt.size()) >= suffix_min_prompt;
         const int suffix_min_confirm = std::max(4, env_int("TINTERO_QWEN4_SUFFIX_MIN_CONFIRM", 6));
         const int suffix_min_direct = env_int("TINTERO_QWEN4_SUFFIX_MIN_DIRECT", 7);
-        const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, kMaxMtpDrafts - 1);
+        const int suffix_limit = use_suffix && fast_verify && rid.empty() ? gpu_model->suffix_limit() : 7;
+        const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, suffix_limit - 1);
+        const bool suffix_first = use_suffix && suffix_min_direct >= 4 && env_flag("TINTERO_QWEN4_SUFFIX_FIRST");
         SuffixDraft suffix;
         int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
         if (use_suffix) {
             suffix.reserve(req.prompt.size() + static_cast<size_t>(std::max(0, req.limit)));
             for (int tok : req.prompt) suffix.append(tok);
+            if (suffix_first && env_flag("TINTERO_QWEN4_SUFFIX_EDIT")) suffix.enable_edit_tracking();
         }
         int drafted = 0, accepted = 0;
         int spec_rounds = 0;
@@ -641,6 +695,8 @@ struct Session {
         // Returns false when the token ends the reply.
         auto emit = [&](int id) {
             out.push_back(id);
+            if (fifo) fifo->push(id);
+            if (draft_limit && id >= draft_limit) full_vocab_until = req.prompt.size() + out.size() + lookback;
             if (use_suffix) suffix.append(id);
             if (stream) {
                 write_line("T", rid, "%d", id);
@@ -665,6 +721,23 @@ struct Session {
         while (id >= 0 && !stop) {
             if (spec_metrics_on) pending_metrics.emit();
             if (!emit(id) || static_cast<int>(out.size()) >= limit) break;
+            if (serial_verify || (fast_verify && static_cast<int>(out.size()) + 1 == limit)) {
+                // A one-row tail would switch to single-token math. prepare() reserves
+                // room for the last output, so the discarded padding row always fits.
+                const int rows[2] = {id, 0};
+                const auto t_v0 = spec_metrics_on ? Clock::now() : Clock::time_point{};
+                if (rid.empty()) verify_rows = gpu_model->verify(rows, 2, compact);
+                else {
+                    co_yield BatchYield::verify(slot, req.lora_generation, rows, 2, &verify_rows, compact);
+                    if (stop) break;
+                }
+                if (spec_metrics_on && !serial_verify)
+                    record_window({0, 0, false, 0.0,
+                                   std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count()}, false);
+                gpu_model->keep(1);
+                id = pick_row(verify_rows, 0);
+                continue;
+            }
             if (!drafting) {
                 if (rid.empty()) logits = step_model(id, true, compact);
                 else co_yield BatchYield::decode(slot, req.lora_generation, id, &logits, compact);
@@ -701,13 +774,19 @@ struct Session {
                 double uniforms[kMaxDflashVerify] = {};
                 if (sample_draft) {
                     std::uniform_real_distribution<double> udist(0.0, 1.0);
-                    for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(draft_rng);
+                    if (coupled) {
+                        // Preview the target draws. Only verified tokens advance the request RNG.
+                        auto preview = rng;
+                        for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(preview);
+                    } else {
+                        for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(draft_rng);
+                    }
                 }
                 const auto t_d0 = Clock::now();
                 const DraftBatch batch = gpu_model->draft_block(
                     id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
                 const auto t_d1 = Clock::now();
-                const int got = static_cast<int>(batch.steps.size());
+                const int got = batch.verify_count(draft_cutoff);
                 int seq[kMaxDflashVerify + 1];
                 seq[0] = id;
                 for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
@@ -722,7 +801,7 @@ struct Session {
                 int next_id = -1;
                 bool finished = false;
                 int acc_this = 0;
-                if (req.sampling.temp <= 0.0) {
+                if (req.sampling.temp <= 0.0 || coupled) {
                     for (int j = 0; j < got; ++j) {
                         const int target_tok = pick_row(verify_rows, j);
                         ++drafted;
@@ -822,17 +901,31 @@ struct Session {
             const int want_total = std::min(max_ctx_drafts, max_lim_drafts);
             const int want_mtp = std::min(draft_steps, want_total);
             const auto t_d0 = Clock::now();
-            const std::vector<int> proposed = gpu_model->draft_multi(id, std::max(1, want_mtp));
-            const auto t_d1 = Clock::now();
+            if (fifo) {
+                const int uploaded = gpu_model->sync_draft_fifo(*fifo);
+                if (uploaded >= 0) {
+                    ++fifo_updates;
+                    fifo_rows += uploaded;
+                    fifo_enqueue_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
+                }
+            }
+            const bool limit_vocab = draft_limit && read + 1 >= full_vocab_until;
             int batch[kMaxVerifyTokens];
             batch[0] = id;
-            int usable_drafts = 0;
-            for (int j = 0; j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < kMaxMtpDrafts; ++j) {
+            // Keep the MTP backlog current even when the prompt supplies the entire draft.
+            const int direct = suffix_first && want_total > 1
+                ? suffix.propose_direct(batch + 1, want_total, suffix_min_direct) : 0;
+            const auto proposed = gpu_model->draft_multi(id, direct ? 1 : std::max(1, want_mtp),
+                                                         limit_vocab, direct && fast_verify && rid.empty());
+            const auto t_d1 = Clock::now();
+            int usable_drafts = direct;
+            if (direct) ++suffix_direct_wins;
+            for (int j = 0; !direct && j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < kMaxMtpDrafts; ++j) {
                 const int d = proposed[j];
                 if (d < 0 || d >= vocab) break;
                 batch[1 + usable_drafts++] = d;
             }
-            int suffix_extra = 0;
+            int suffix_extra = direct ? direct - 1 : 0;
             if (use_suffix && usable_drafts == 1 && want_total > 1) {
                 const int room = std::min(suffix_max_extra, want_total - 1);
                 int ext[kMaxMtpDrafts];
@@ -844,7 +937,7 @@ struct Session {
                         ++suffix_extra;
                     }
                     if (suffix_extra > 0) ++suffix_confirm_wins;
-                } else if (suffix_min_direct >= 4) {
+                } else if (!suffix_first && suffix_min_direct >= 4) {
                     const int droom = std::min(1 + suffix_max_extra, want_total);
                     const int dgot = suffix.propose_direct(ext, droom, suffix_min_direct);
                     if (dgot > 1) {
@@ -859,8 +952,8 @@ struct Session {
                         }
                     }
                 }
-                suffix_extra_proposed += suffix_extra;
             }
+            suffix_extra_proposed += suffix_extra;
             if (rid.empty()) verify_rows = gpu_model->verify(batch, 1 + usable_drafts, compact);
             else {
                 co_yield BatchYield::verify(slot, req.lora_generation, batch, 1 + usable_drafts, &verify_rows, compact);
@@ -890,7 +983,7 @@ struct Session {
             gpu_model->keep(1 + acc);
             const auto t_k1 = Clock::now();
             ++spec_rounds;
-            if (acc < 8) ++acc_hist[acc];
+            if (acc < kMaxVerifyTokens) ++acc_hist[acc];
             const double draft_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
             const double verify_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
             spec_draft_ms += draft_ms;
@@ -902,6 +995,10 @@ struct Session {
             id = next;
         }
         if (stop) reason = "cancel";
+        else if (staged_system) {
+            systems.publish(std::move(*staged_system));
+            std::fprintf(stderr, "qwen4 system prefix: %zu/%zu host bytes\n", systems.bytes(), systems.budget);
+        }
         if (use_suffix && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
             std::fprintf(stderr,
                          "qwen4 suffix: confirm_win=%d direct_win=%d extra_proposed=%d extra_accepted=%d\n",
@@ -909,7 +1006,11 @@ struct Session {
             std::fflush(stderr);
         }
         if (spec_rounds > 0 && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
-            const int hist_n = std::clamp(dflash_drafting ? (gpu_model->draft_max_tokens() + 1) : 8, 8, kMaxDflashVerify);
+            if (fifo) {
+                std::fprintf(stderr, "qwen4 draft fifo: updates=%d rows=%d setup_ms=%.3f enqueue_ms=%.3f\n",
+                             fifo_updates, fifo_rows, fifo_setup_ms, fifo_enqueue_ms);
+            }
+            const int hist_n = std::clamp(dflash_drafting ? (gpu_model->draft_max_tokens() + 1) : suffix_max_extra + 2, 8, kMaxDflashVerify);
             std::fprintf(stderr,
                          "qwen4 spec: mode=%s rounds=%d drafted=%d accepted=%d acc_per_step=%.3f "
                          "t_draft_ms=%.3f t_verify_ms=%.3f t_keep_ms=%.3f hist=",
@@ -972,6 +1073,7 @@ struct Session {
             const auto key = word.substr(0, eq), value = word.substr(eq + 1);
             if (key == "stop_token") req.stops.push_back(parse_int(value));
             else if (key == "seed") req.seed = std::stoll(value);
+            else if (key == "system_prefix") req.system_hint = value;
             else if (key == "lora_generation" && live_lora) req.lora_generation = parse_generation(value);
             else if (key == "ablate") {
                 if (value != "0" && value != "1")
@@ -1376,6 +1478,8 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos};
         session.live_lora = live_lora;
         session.lora_cache_budget = lora_cache_budget;
+        if (serve && !batch_enabled && gpu_model && !gpu_model->has_dflash() && env_flag("TINTERO_QWEN4_PREFIX"))
+            session.systems.budget = size_t(env_int("TINTERO_QWEN4_SYSTEM_PREFIX_MIB", 0, 16384)) << 20;
         std::fprintf(stderr, "tintero: native Qwen4 CUDA (%s), %lld transformer blocks, ctx=%d\n",
                      use_cpu_ref ? "cpu-ref" : "gpu-resident",
                      static_cast<long long>(weights.integer("qwen4exp.block_count")), context);

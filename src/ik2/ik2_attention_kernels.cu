@@ -1,4 +1,5 @@
 #include "ik2_kernel_common.cuh"
+#include "ik2_wmma.cuh"
 #include "ik2_cuda_mma.cuh"
 #include <stdexcept>
 
@@ -2834,7 +2835,7 @@ static void attn_block_impl(const uint16_t* q16, const float* r, int r_ld, const
     const int kv_cap = layout.ring_capacity;
 #ifdef STRATA_USE_HIP
     if (Hkv <= 0 || H % Hkv || T < 1 || T > 8 || n_split < 1 || (kv_cap && kv_cap < T)) {
-        std::fprintf(stderr, "RDNA3 block attention: incompatible heads, window or splits\n");
+        std::fprintf(stderr, "HIP block attention: incompatible heads, window or splits\n");
         std::abort();
     }
     const int columns = T * (H / Hkv);

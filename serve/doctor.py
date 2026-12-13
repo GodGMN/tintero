@@ -1,0 +1,3083 @@
+"""serve/doctor.py - reproducible, privacy-safe performance diagnostics for Tintero.
+
+Collects hardware, driver, PCIe, RAM/VRAM, build, GGUF, and effective engine settings,
+runs a deterministic multi-depth benchmark (1K..256K) separating warmup, cold prefill,
+prefix reuse, and decode, and writes an anonymized allowlisted JSON report plus a
+human-readable Markdown summary locally (never uploading anything).
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import json
+import math
+import os
+import platform
+import random
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+from serve import telemetry as T  # noqa: E402
+import maya_names  # noqa: E402
+
+DEFAULT_PORT = 8085
+try:
+    MAYA_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
+except OSError:
+    MAYA_VERSION = None
+
+SAFE_RUNTIME_ENV_KEYS = frozenset({
+    "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_ELASTIC_KV",
+    "TINTERO_QWEN4_PREFIX", "TINTERO_QWEN4_PREFIX_TRIM", "TINTERO_QWEN4_PREFIX_FORK",
+    "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
+    "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_PREFILL_WINDOW",
+    "TINTERO_QWEN4_WIN_MOE_BM", "TINTERO_QWEN4_WIN_MOE_SLICE",
+    "TINTERO_QWEN4_LAZY_AFTER_PREFILL", "TINTERO_QWEN4_PLE_READ_AHEAD", "TINTERO_QWEN4_PLE_NEXT_WINDOW",
+    "TINTERO_QWEN4_MTP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_MTP_MIN_P",
+    "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_FIRST", "TINTERO_QWEN4_SUFFIX_STATE_ONLY",
+    "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_EDIT",
+    "TINTERO_QWEN4_SAMPLE_VICTIMS", "TINTERO_QWEN4_RECENT_VICTIMS", "TINTERO_QWEN4_COMPACT_MTP",
+    "TINTERO_QWEN4_RETAIN_SHORT", "TINTERO_QWEN4_REQUEST_VICTIMS", "TINTERO_QWEN4_FAST_CACHE_DECAY",
+    "TINTERO_QWEN4_DRAFT_VOCAB", "TINTERO_QWEN4_DRAFT_FIFO", "TINTERO_QWEN4_DRAFT_N",
+    "TINTERO_QWEN4_DFLASH_COUPLED", "TINTERO_QWEN4_DFLASH_MIN_P", "TINTERO_QWEN4_DFLASH_PREFILL_WINDOW",
+    "TINTERO_QWEN4_BATCH", "TINTERO_QWEN4_CACHE_SLOTS", "TINTERO_QWEN4_SLOT_PARK_MIB",
+    "TINTERO_QWEN4_VERIFY_DECODE_MATH", "TINTERO_QWEN4_SERIAL_VERIFY", "TINTERO_QWEN4_EXPERT_PROFILE",
+    "TINTERO_QWEN4_CPU_REF", "TINTERO_QWEN4_LIVE_LORA", "TINTERO_QWEN4_LORA_CACHE_MIB",
+    "TINTERO_SPEC_METRICS",
+    "IK2_KV", "IK2_GPU_SERVED", "IK2_BATCH", "IK2_SPARSE_DECODE", "IK2_ABLATE_MODE",
+    "IK2_LIVE_LORA", "IK2_LORA_CACHE_MIB",
+})
+
+
+def safe_runtime_env(env: dict[str, Any] | None) -> dict[str, str]:
+    """Return only allowlisted scalar engine performance settings (never secrets or full paths)."""
+    out: dict[str, str] = {}
+    if not isinstance(env, dict):
+        return out
+    for k in sorted(SAFE_RUNTIME_ENV_KEYS):
+        v = env.get(k)
+        if v is not None and str(v) != "":
+            out[k] = str(v)
+    vocab_file = env.get("TINTERO_QWEN4_DRAFT_VOCAB_FILE")
+    if vocab_file:
+        out["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"] = Path(str(vocab_file).replace("\\", "/")).name
+    return out
+
+SCHEMA_VERSION = 1
+CORPUS_ID = "tintero-doctor-synthetic-v1"
+CORPUS_SEED = 20261213
+DEFAULT_DEPTHS = (1024, 8192, 32768, 65536, 131072, 262144)
+QUICK_DEPTHS = (1024, 8192, 32768)
+DEFAULT_GEN_TOKENS = 128
+DEFAULT_WARMUP_TOKENS = 512
+DEFAULT_WARMUP_GEN = 32
+DEFAULT_PREFIX_SUFFIX_TOKENS = 64
+MIN_PROMPT_TOKENS = 64
+
+# ------------------------------------------------------------------------------------------------ allowlist schema
+ALLOWED_TOP_LEVEL_KEYS = frozenset({
+    "schema_version",
+    "tool",
+    "generated_at_utc",
+    "mode",
+    "environment",
+    "hardware",
+    "build",
+    "gguf",
+    "engine_config",
+    "benchmark",
+    "engine_diagnostics",
+    "availability",
+    "comparability_notes",
+})
+
+ALLOWED_ENV_KEYS = frozenset({
+    "os_system", "os_release", "os_version", "architecture", "python_version",
+})
+
+ALLOWED_CPU_KEYS = frozenset({
+    "name", "physical_cores", "logical_threads",
+})
+
+ALLOWED_MEMORY_KEYS = frozenset({
+    "ram_total_gib", "ram_used_gib", "ram_available_gib",
+    "pagefile_or_swap_total_gib", "pagefile_or_swap_used_gib",
+    "psutil_available",
+})
+
+ALLOWED_DRIVER_KEYS = frozenset({
+    "nvidia_driver_version", "cuda_driver_version", "amdgpu_driver_version",
+    "probe_source", "nvml_skipped_calls",
+})
+
+ALLOWED_GPU_KEYS = frozenset({
+    "index", "name", "vendor",
+    "vram_total_mib", "vram_used_mib", "vram_free_mib",
+    "util_pct", "temp_c", "power_w", "power_limit_w",
+    "pcie_gen_current", "pcie_gen_max", "pcie_own_gen",
+    "pcie_width_current", "pcie_width_max", "pcie_path",
+    "pcie_rx_mb_s", "pcie_tx_mb_s",
+})
+
+ALLOWED_HARDWARE_KEYS = frozenset({
+    "cpu", "memory", "drivers", "gpus", "gpu_count", "pcie_warnings",
+})
+
+ALLOWED_BUILD_KEYS = frozenset({
+    "tintero_version", "package_type", "git_commit", "git_dirty",
+    "engine_binary_present", "engine_binary_name", "engine_binary_size_bytes",
+    "engine_binary_sha256_prefix", "build_json_version", "bundled_cuda_dlls",
+    "server_engine_version", "server_build_info",
+})
+
+ALLOWED_GGUF_KEYS = frozenset({
+    "available", "unavailable_reason", "file_name", "header_sha256_prefix",
+    "gguf_version", "architecture", "general_name", "file_type",
+    "quantization_version", "split_no", "split_count",
+    "file_size_gib", "shards_found", "total_shards_size_gib",
+    "block_count", "context_length", "embedding_length",
+    "expert_count", "expert_used_count", "vocab_size",
+    "tensor_count", "tensor_types", "routed_expert_tensor_types",
+    "has_mtp_tensors", "has_ple_tensors",
+})
+
+ALLOWED_ENGINE_CONFIG_KEYS = frozenset({
+    "server_target", "api_key_configured", "sources",
+    "backend", "engine", "engine_kind", "model_id", "model_label",
+    "preset_name", "max_context", "trained_context",
+    "active_slots", "cache_slots", "slot_park_mib",
+    "kv_cache_mode", "kv_elastic_vmm", "prefix_cache_enabled",
+    "reasoning_effort_default", "thinking_budget", "fit_max_tokens", "loop_guard",
+    "sampling_defaults", "speculation_modes", "mtp_enabled", "dflash_enabled",
+    "suffix_limit", "system_prefix_chunk", "images_enabled", "live_lora_enabled",
+    "memory_note", "prior_server_requests", "effective_env_knobs",
+})
+
+ALLOWED_TELEMETRY_WINDOW_KEYS = frozenset({
+    "sample_count", "gpu_util_pct_mean", "gpu_util_pct_max",
+    "vram_used_mib_max", "pcie_rx_mb_s_mean", "pcie_rx_mb_s_max",
+    "pcie_tx_mb_s_mean", "pcie_tx_mb_s_max",
+    "pcie_gen_max_observed", "pcie_width_max_observed",
+    "power_w_max", "temp_c_max", "ram_used_gib_max",
+})
+
+ALLOWED_REQUEST_RESULT_KEYS = frozenset({
+    "phase", "repeat", "status", "error_code",
+    "target_prompt_tokens", "prompt_tokens", "reused_tokens", "new_prompt_tokens", "reuse_ratio",
+    "output_tokens", "engine_generated", "finish_reason",
+    "prompt_ms", "decode_ms", "ttft_ms", "wall_s",
+    "prefill_tok_s", "effective_prompt_tok_s", "decode_tok_s",
+    "drafts_offered", "drafts_accepted", "draft_acceptance_rate", "draft_acceptance_status",
+    "expert_cache_hit_rate", "spec_off",
+    "telemetry_prefill", "telemetry_decode", "telemetry_overall",
+})
+
+ALLOWED_DEPTH_SUMMARY_KEYS = frozenset({
+    "nominal_depth", "status", "skip_reason",
+    "target_cold_prompt_tokens", "target_reuse_prompt_tokens",
+    "output_reserve_tokens", "clamped_for_output_reserve",
+    "cold_runs", "reuse_runs",
+    "summary",
+})
+
+ALLOWED_DEPTH_AGG_KEYS = frozenset({
+    "cold_prompt_tokens_median", "cold_reused_tokens_median",
+    "cold_prompt_ms_median", "cold_prefill_tok_s_median", "cold_prefill_spread_pct",
+    "cold_decode_tok_s_median", "cold_decode_spread_pct", "cold_ttft_ms_median",
+    "reuse_prompt_tokens_median", "reuse_reused_tokens_median", "reuse_ratio_median",
+    "reuse_prompt_ms_median", "reuse_effective_prompt_tok_s_median",
+    "reuse_decode_tok_s_median", "reuse_decode_spread_pct", "reuse_ttft_ms_median",
+    "drafts_offered_total", "drafts_accepted_total", "draft_acceptance_rate",
+    "expert_cache_hit_rate_median",
+    "prefill_gpu_util_pct_mean", "decode_gpu_util_pct_mean",
+    "prefill_pcie_rx_mb_s_mean", "decode_pcie_rx_mb_s_mean",
+    "prefill_pcie_tx_mb_s_mean", "decode_pcie_tx_mb_s_mean",
+    "peak_vram_used_mib", "peak_ram_used_gib",
+    "pcie_gen_under_load", "pcie_width_under_load",
+})
+
+ALLOWED_BENCHMARK_KEYS = frozenset({
+    "enabled", "skipped_reason", "simulated_engine",
+    "corpus_id", "corpus_seed", "sizing_method",
+    "calibrated_chars_per_token", "calibrated_template_overhead",
+    "requested_depths", "gen_tokens", "repeats", "warmup_runs_requested",
+    "prefix_reuse_enabled", "temperature", "reasoning_effort_sent",
+    "max_context", "warmup", "depths", "decode_summary",
+})
+
+ALLOWED_DIAGNOSTICS_KEYS = frozenset({
+    "source", "available", "unavailable_reason",
+    "gpu_weights_gib", "gpu_resident_moe_layers", "total_moe_layers",
+    "embd_device", "ple_device",
+    "kv_cache_mode", "kv_mapped_gib", "kv_mapped_ctx", "kv_max_ctx", "kv_elastic_mode",
+    "expert_cache_gpu_experts", "expert_cache_total_experts", "expert_cache_gib", "expert_cache_overlap",
+    "host_pool_experts", "host_pool_total_experts", "host_pool_gib", "host_pool_tier",
+    "mtp_draft_vocab_fixed", "mtp_draft_vocab_fifo", "mtp_draft_vocab_total",
+    "expert_cache_summary", "expert_traffic", "host_store_summary", "ple_stats",
+    "cache_trace_summary", "spec_metrics",
+})
+
+ALLOWED_AVAILABILITY_KEYS = frozenset({
+    "gpu_telemetry", "pcie_link", "pcie_transfers", "driver_info",
+    "gguf_metadata", "expert_cache_per_request", "expert_cache_aggregate",
+    "speculative_decoding", "prefix_reuse",
+})
+
+
+# ------------------------------------------------------------------------------------------------ sanitization helpers
+def safe_basename(value: str | Path | None) -> str | None:
+    """Return strictly the final filename component, stripping Unix and Windows directory paths."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    # Split on both / and \ so Windows paths on Linux and vice versa never leak directories.
+    parts = [p for p in re.split(r"[\\/]+", raw) if p]
+    if not parts:
+        return None
+    name = parts[-1]
+    # Strip any Windows drive prefix like "C:" if malformed.
+    if re.fullmatch(r"[A-Za-z]:", name):
+        return None
+    return name[:160]
+
+
+def clean_float(value: Any, digits: int = 3) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    if not math.isfinite(f):
+        return None
+    return round(f, digits)
+
+
+def clean_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
+
+
+_RE_WIN_PATH = re.compile(r"[A-Za-z]:\\[^\s\"'`]+")
+_RE_UNIX_HOME = re.compile(r"/(?:home|Users|root)/[^\s\"'`]+")
+_RE_SECRET_TOKEN = re.compile(r"(?:Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})", re.IGNORECASE)
+
+
+def sanitize_text(value: Any, max_len: int = 160) -> str | None:
+    """Scrub accidental filesystem paths or bearer/API tokens from metadata strings."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    text = _RE_SECRET_TOKEN.sub("<redacted>", text)
+    text = _RE_WIN_PATH.sub(lambda m: safe_basename(m.group(0)) or "<path>", text)
+    text = _RE_UNIX_HOME.sub(lambda m: safe_basename(m.group(0)) or "<path>", text)
+    return text[:max_len]
+
+
+def _allow_dict(src: dict[str, Any] | None, allowed: frozenset[str]) -> dict[str, Any]:
+    if not isinstance(src, dict):
+        return {}
+    return {k: src[k] for k in src if k in allowed}
+
+
+def classify_target_url(url: str | None) -> str | None:
+    """Classify URL without recording hostnames, LAN IPs, ports, credentials, or query strings."""
+    if not url:
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return "loopback_http" if parsed.scheme == "http" else f"loopback_{parsed.scheme or 'unknown'}"
+    return "remote_http" if parsed.scheme == "http" else f"remote_{parsed.scheme or 'unknown'}"
+
+
+def parse_depths(text: str | None) -> list[int]:
+    """Parse depth list such as '1k,8k,32k,64k,128k,256k' or '1024,8192' into positive ints."""
+    if text is None or not text.strip():
+        return list(DEFAULT_DEPTHS)
+    out: list[int] = []
+    for raw in text.split(","):
+        item = raw.strip().lower()
+        if not item:
+            continue
+        if item.endswith("k") and item[:-1].isdigit():
+            val = int(item[:-1]) * 1024
+        elif item.isdigit():
+            val = int(item)
+        else:
+            raise ValueError(f"invalid depth {raw!r}: use positive integers or values like 1k,8k,32k,64k,128k,256k")
+        if val < MIN_PROMPT_TOKENS:
+            raise ValueError(f"depth {raw!r} must be at least {MIN_PROMPT_TOKENS} tokens")
+        if val not in out:
+            out.append(val)
+    if not out:
+        raise ValueError("at least one depth is required")
+    return out
+
+
+def format_depth_label(depth: int) -> str:
+    if depth % 1024 == 0:
+        return f"{depth // 1024}K"
+    return str(depth)
+
+
+# ------------------------------------------------------------------------------------------------ deterministic prompts
+_SUBSYSTEMS = (
+    "scheduler", "allocator", "router", "dispatcher", "indexer", "prefetcher",
+    "serializer", "compactor", "validator", "balancer", "checkpoint", "collector",
+    "tokenizer", "quantizer", "aggregator", "controller", "pipeline", "transport",
+    "registry", "monitor", "journal", "planner", "verifier", "archive",
+)
+_METRICS = (
+    "latency_ms", "queue_depth", "hit_ratio", "batch_width", "slot_count",
+    "page_faults", "transfer_mib", "window_size", "stride_bytes", "active_lanes",
+    "cache_epochs", "flush_cycles", "retry_budget", "ring_offset", "block_index",
+    "shard_weight", "sync_barrier", "stream_index", "tile_height", "warp_groups",
+)
+_ACTIONS = (
+    "rebalances", "evicts", "pins", "prefetches", "verifies", "compacts",
+    "partitions", "streams", "commits", "restores", "schedules", "measures",
+    "aligns", "merges", "trims", "batches", "indexes", "stages",
+)
+_MODES = (
+    "elastic", "staged", "pinned", "chunked", "windowed", "compact",
+    "tiered", "sparse", "fused", "strict", "adaptive", "buffered",
+)
+_UNITS = ("KiB", "MiB", "GiB", "us", "ms", "slots", "pages", "tiles", "blocks", "lanes")
+
+
+class DoctorPromptGenerator:
+    """Deterministic, public-vocabulary technical prompt builder up to 256K+ tokens.
+
+    Each numbered block is generated from a fixed seed so consecutive segments stay
+    distinct (avoiding trivial single-token repetition that skews suffix drafters and
+    MoE routers) while remaining 100% reproducible without bundled multi-MB text files.
+    """
+
+    def __init__(self, seed: int = CORPUS_SEED, tokenizer: Any = None, template: Any = None):
+        self.seed = seed
+        self.tokenizer = tokenizer
+        self.template = template
+        self.chars_per_token = 3.8
+        self.template_overhead = 24
+        self._blocks: list[str] = []
+
+    def _block(self, idx: int) -> str:
+        while len(self._blocks) <= idx:
+            i = len(self._blocks)
+            rng = random.Random(self.seed ^ ((i + 1) * 0x9E3779B1))
+            sub_a = _SUBSYSTEMS[rng.randrange(len(_SUBSYSTEMS))]
+            sub_b = _SUBSYSTEMS[rng.randrange(len(_SUBSYSTEMS))]
+            act_a = _ACTIONS[rng.randrange(len(_ACTIONS))]
+            act_b = _ACTIONS[rng.randrange(len(_ACTIONS))]
+            mode = _MODES[rng.randrange(len(_MODES))]
+            m1 = _METRICS[rng.randrange(len(_METRICS))]
+            m2 = _METRICS[rng.randrange(len(_METRICS))]
+            u1 = _UNITS[rng.randrange(len(_UNITS))]
+            u2 = _UNITS[rng.randrange(len(_UNITS))]
+            v1 = rng.randint(12, 9980)
+            v2 = rng.randint(100, 65500)
+            v3 = rng.randint(1, 512)
+            code_id = f"sec_{i:05d}_{rng.randint(100, 999)}"
+            text = (
+                f"Section {i:05d} ({code_id}): The {mode} {sub_a} {act_a} entries from {sub_b} "
+                f"when {m1}={v1} {u1} and {m2}={v2} {u2} across {v3} active segments. "
+                f"During steady execution, worker {sub_b} {act_b} pending descriptors, updates "
+                f"checkpoint {i % 97:02d}, and records delta={rng.randint(10, 999)} before advancing.\n"
+            )
+            self._blocks.append(text)
+        return self._blocks[idx]
+
+    def _render_token_count(self, content: str, reasoning_effort: str | None = None) -> int | None:
+        if self.tokenizer is None:
+            return None
+        messages = [{"role": "user", "content": content}]
+        if self.template is not None:
+            kwargs: dict[str, Any] = {}
+            if reasoning_effort in ("none", "off"):
+                kwargs["enable_thinking"] = False
+            elif reasoning_effort and reasoning_effort != "server-default":
+                kwargs["reasoning_effort"] = reasoning_effort
+            rendered = self.template.render(messages, **kwargs)
+            return len(self.tokenizer.encode(rendered, parse_special=True))
+        return len(self.tokenizer.encode(content))
+
+    def _assemble(self, header: str, n_blocks: int, footer: str, block_offset: int = 0) -> str:
+        if n_blocks <= 0:
+            return header + footer
+        body = "".join(self._block(block_offset + i) for i in range(n_blocks))
+        return header + body + footer
+
+    def build_prompt(self, target_tokens: int, *, tag: str, block_offset: int = 0,
+                     reasoning_effort: str | None = None, max_tokens_cap: int | None = None) -> str:
+        header = (
+            f"[Tintero Doctor Benchmark | {CORPUS_ID} | tag={tag}]\n"
+            "Technical system trace follows.\n"
+        )
+        footer = (
+            "\nEnd of trace. Continue with a numbered technical checklist of 250 concise items "
+            "starting at Item 1, covering scheduling, memory pools, cache eviction, and verification.\n"
+        )
+        cap = max_tokens_cap if max_tokens_cap is not None else target_tokens
+
+        if self.tokenizer is not None:
+            base_tokens = self._render_token_count(header + footer, reasoning_effort) or 0
+            if base_tokens >= cap:
+                return header + footer
+            # Estimate block token size from block 0 and binary-search exact block count.
+            sample_tokens = (self._render_token_count(header + self._block(block_offset) + footer,
+                                                      reasoning_effort) or (base_tokens + 60)) - base_tokens
+            per_block = max(1, sample_tokens)
+            est = max(1, int((target_tokens - base_tokens) / per_block))
+            lo, hi = 0, max(2, int(est * 1.4) + 4)
+            # Ensure upper bound reaches at least target_tokens.
+            while (self._render_token_count(self._assemble(header, hi, footer, block_offset),
+                                            reasoning_effort) or 0) < target_tokens:
+                lo = hi
+                hi *= 2
+                if hi > 100000:
+                    break
+            best_n = lo
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                toks = self._render_token_count(self._assemble(header, mid, footer, block_offset),
+                                                reasoning_effort) or 0
+                if toks <= cap and toks <= target_tokens:
+                    best_n = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            base_body = "".join(self._block(block_offset + i) for i in range(best_n))
+            # Refine with a word-level prefix of the next block so small targets or byte tokenizers stay tight.
+            next_words = self._block(block_offset + best_n).split(" ")
+            w_lo, w_hi, best_w = 0, len(next_words) - 1, 0
+            while w_lo <= w_hi:
+                w_mid = (w_lo + w_hi) // 2
+                cand = header + base_body + (" ".join(next_words[:w_mid]) + "\n" if w_mid else "") + footer
+                toks = self._render_token_count(cand, reasoning_effort) or 0
+                if toks <= cap and toks <= target_tokens:
+                    best_w = w_mid
+                    w_lo = w_mid + 1
+                else:
+                    w_hi = w_mid - 1
+            tail = (" ".join(next_words[:best_w]) + "\n") if best_w else ""
+            return header + base_body + tail + footer
+
+        # Character-calibrated mode (no local tokenizer).
+        avail_tokens = max(16, target_tokens - self.template_overhead)
+        target_chars = int(avail_tokens * self.chars_per_token)
+        fixed_chars = len(header) + len(footer)
+        if target_chars <= fixed_chars:
+            return header + footer
+        body_chars_needed = target_chars - fixed_chars
+        chunks: list[str] = []
+        total = 0
+        idx = block_offset
+        while total < body_chars_needed:
+            blk = self._block(idx)
+            if total + len(blk) > body_chars_needed and chunks:
+                break
+            chunks.append(blk)
+            total += len(blk)
+            idx += 1
+        return header + "".join(chunks) + footer
+
+    def build_prefix_followup(self, cold_prompt: str, suffix_tokens: int = DEFAULT_PREFIX_SUFFIX_TOKENS,
+                              tag: str = "reuse") -> str:
+        """Append a deterministic short suffix to cold_prompt so the entire cold_prompt is a prefix."""
+        extra_lines = [
+            f"\n[Follow-up | {tag}] Now continue from the preceding trace without repeating it.",
+            "List 250 distinct numbered engineering checks starting at Check 1 covering PCIe bandwidth,",
+            "KV cache paging, expert tier residency, speculative acceptance, and warmup stability.",
+        ]
+        suffix = "\n".join(extra_lines) + "\n"
+        # Pad lightly if a larger suffix delta was requested.
+        want_chars = max(len(suffix), int(suffix_tokens * self.chars_per_token))
+        i = 0
+        while len(suffix) < want_chars:
+            suffix += f"Constraint {i + 1}: keep each line concise and deterministic (code C{i + 101}).\n"
+            i += 1
+        return cold_prompt + suffix
+
+    def update_calibration(self, prompt_text: str, actual_prompt_tokens: int) -> None:
+        """Calibrate chars_per_token from observed server prompt_tokens."""
+        if actual_prompt_tokens <= self.template_overhead + 16:
+            return
+        body_tokens = actual_prompt_tokens - self.template_overhead
+        ratio = len(prompt_text) / float(body_tokens)
+        if 1.0 <= ratio <= 12.0:
+            self.chars_per_token = round(ratio, 4)
+
+
+# ------------------------------------------------------------------------------------------------ context planning
+def plan_depths(requested_depths: list[int], max_context: int | None, gen_tokens: int,
+                *, run_prefix_reuse: bool = True, exact_tokenizer: bool = False,
+                prefix_suffix_tokens: int = DEFAULT_PREFIX_SUFFIX_TOKENS) -> list[dict[str, Any]]:
+    """Plan benchmark depths strictly respecting max_context and reserving room for output tokens."""
+    plans: list[dict[str, Any]] = []
+    for depth in requested_depths:
+        if max_context is None or max_context <= 0:
+            plans.append({
+                "nominal_depth": depth,
+                "status": "skipped",
+                "skip_reason": "unknown_max_context",
+                "target_cold_prompt_tokens": None,
+                "target_reuse_prompt_tokens": None,
+                "output_reserve_tokens": gen_tokens,
+                "clamped_for_output_reserve": False,
+            })
+            continue
+        if depth > max_context:
+            plans.append({
+                "nominal_depth": depth,
+                "status": "skipped",
+                "skip_reason": "depth_exceeds_max_context",
+                "target_cold_prompt_tokens": None,
+                "target_reuse_prompt_tokens": None,
+                "output_reserve_tokens": gen_tokens,
+                "clamped_for_output_reserve": False,
+            })
+            continue
+
+        margin = 32 if exact_tokenizer else min(2048, max(64, int(0.02 * depth)))
+        max_total_prompt = max_context - gen_tokens - margin
+        suffix_reserve = prefix_suffix_tokens if run_prefix_reuse else 0
+        max_cold_prompt = max_total_prompt - suffix_reserve
+
+        if max_cold_prompt < MIN_PROMPT_TOKENS:
+            plans.append({
+                "nominal_depth": depth,
+                "status": "skipped",
+                "skip_reason": "insufficient_context_for_output_reserve",
+                "target_cold_prompt_tokens": None,
+                "target_reuse_prompt_tokens": None,
+                "output_reserve_tokens": gen_tokens,
+                "clamped_for_output_reserve": False,
+            })
+            continue
+
+        cold_target = min(depth, max_cold_prompt)
+        clamped = cold_target < depth
+        reuse_target = min(cold_target + suffix_reserve, max_total_prompt) if run_prefix_reuse else None
+        plans.append({
+            "nominal_depth": depth,
+            "status": "planned",
+            "skip_reason": None,
+            "target_cold_prompt_tokens": cold_target,
+            "target_reuse_prompt_tokens": reuse_target,
+            "output_reserve_tokens": gen_tokens,
+            "clamped_for_output_reserve": clamped,
+        })
+    return plans
+
+
+# ------------------------------------------------------------------------------------------------ hardware & build probes
+def _windows_memory_fallback() -> tuple[float | None, float | None, float | None, float | None, float | None]:
+    """(ram_total, ram_used, ram_avail, commit_total, commit_used) in GiB via GlobalMemoryStatusEx."""
+    if os.name != "nt":
+        return None, None, None, None, None
+    import ctypes
+
+    class MS(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    m = MS()
+    m.dwLength = ctypes.sizeof(MS)
+    try:
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+            gib = float(1 << 30)
+            return (
+                round(m.ullTotalPhys / gib, 2),
+                round((m.ullTotalPhys - m.ullAvailPhys) / gib, 2),
+                round(m.ullAvailPhys / gib, 2),
+                round(m.ullTotalPageFile / gib, 2),
+                round((m.ullTotalPageFile - m.ullAvailPageFile) / gib, 2),
+            )
+    except (OSError, AttributeError):
+        pass
+    return None, None, None, None, None
+
+
+def probe_memory() -> dict[str, Any]:
+    gib = float(1 << 30)
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        try:
+            sm = psutil.swap_memory()
+            swap_total = round(sm.total / gib, 2)
+            swap_used = round(sm.used / gib, 2)
+        except (OSError, RuntimeError):
+            swap_total = swap_used = None
+        return _allow_dict({
+            "ram_total_gib": round(vm.total / gib, 2),
+            "ram_used_gib": round((vm.total - vm.available) / gib, 2),
+            "ram_available_gib": round(vm.available / gib, 2),
+            "pagefile_or_swap_total_gib": swap_total,
+            "pagefile_or_swap_used_gib": swap_used,
+            "psutil_available": True,
+        }, ALLOWED_MEMORY_KEYS)
+    except ImportError:
+        pass
+
+    if os.name == "nt":
+        rt, ru, ra, pt, pu = _windows_memory_fallback()
+        return _allow_dict({
+            "ram_total_gib": rt, "ram_used_gib": ru, "ram_available_gib": ra,
+            "pagefile_or_swap_total_gib": pt, "pagefile_or_swap_used_gib": pu,
+            "psutil_available": False,
+        }, ALLOWED_MEMORY_KEYS)
+
+    used, total = T._CpuRamFallback.ram()
+    swap_total = swap_used = None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            info = dict(line.split(":", 1) for line in fh if ":" in line)
+        if "SwapTotal" in info and "SwapFree" in info:
+            st = int(info["SwapTotal"].split()[0]) * 1024
+            sf = int(info["SwapFree"].split()[0]) * 1024
+            swap_total = round(st / gib, 2)
+            swap_used = round((st - sf) / gib, 2)
+    except (OSError, ValueError, KeyError):
+        pass
+    return _allow_dict({
+        "ram_total_gib": round(total / gib, 2) if total is not None else None,
+        "ram_used_gib": round(used / gib, 2) if used is not None else None,
+        "ram_available_gib": round((total - used) / gib, 2) if total is not None and used is not None else None,
+        "pagefile_or_swap_total_gib": swap_total,
+        "pagefile_or_swap_used_gib": swap_used,
+        "psutil_available": False,
+    }, ALLOWED_MEMORY_KEYS)
+
+
+def _nvidia_smi_probe() -> tuple[str | None, list[dict[str, Any]]]:
+    """Fallback GPU/driver probe via nvidia-smi when NVML is unavailable or omits driver version."""
+    fields = (
+        "index,name,driver_version,memory.total,memory.used,memory.free,"
+        "utilization.gpu,temperature.gpu,power.draw,power.limit,"
+        "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max"
+    )
+    try:
+        kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        res = subprocess.run(
+            ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=6, **kw,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, []
+    if res.returncode != 0 or not res.stdout.strip():
+        return None, []
+
+    def num(s: str) -> float | None:
+        s = s.strip()
+        if not s or s.lower() in ("n/a", "[n/a]", "[not supported]", "not supported"):
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    driver = None
+    gpus: list[dict[str, Any]] = []
+    for line in res.stdout.splitlines():
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) < 14:
+            continue
+        if driver is None and cols[2] and cols[2].lower() not in ("n/a", "[n/a]"):
+            driver = cols[2]
+        idx = clean_int(num(cols[0]))
+        gpus.append(_allow_dict({
+            "index": idx if idx is not None else len(gpus),
+            "name": cols[1] or None,
+            "vendor": "nvidia",
+            "vram_total_mib": clean_float(num(cols[3]), 1),
+            "vram_used_mib": clean_float(num(cols[4]), 1),
+            "vram_free_mib": clean_float(num(cols[5]), 1),
+            "util_pct": clean_float(num(cols[6]), 1),
+            "temp_c": clean_float(num(cols[7]), 1),
+            "power_w": clean_float(num(cols[8]), 1),
+            "power_limit_w": clean_float(num(cols[9]), 1),
+            "pcie_gen_current": clean_int(num(cols[10])),
+            "pcie_gen_max": clean_int(num(cols[11])),
+            "pcie_own_gen": None,
+            "pcie_width_current": clean_int(num(cols[12])),
+            "pcie_width_max": clean_int(num(cols[13])),
+            "pcie_path": None,
+            "pcie_rx_mb_s": None,
+            "pcie_tx_mb_s": None,
+        }, ALLOWED_GPU_KEYS))
+    return driver, gpus
+
+
+def _amdgpu_driver_version() -> str | None:
+    if sys.platform != "linux":
+        return None
+    for path in ("/sys/module/amdgpu/version", "/opt/rocm/.info/version"):
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return text.splitlines()[0][:64]
+        except OSError:
+            continue
+    return None
+
+
+def _pcie_warnings(gpus: list[dict[str, Any]]) -> list[str]:
+    notes: list[str] = []
+    for g in gpus:
+        idx = g.get("index", 0)
+        gmax = g.get("pcie_gen_max")
+        gcur = g.get("pcie_gen_current")
+        wmax = g.get("pcie_width_max")
+        wcur = g.get("pcie_width_current")
+        own = g.get("pcie_own_gen")
+        if wmax is not None and wcur is not None and wcur < wmax:
+            notes.append(f"GPU {idx}: PCIe link width is x{wcur} (card max x{wmax}).")
+        if own is not None and gmax is not None and gmax < own:
+            notes.append(f"GPU {idx}: upstream PCIe path caps link at Gen{gmax} (card hop Gen{own}).")
+        elif gmax is not None and gcur is not None and gcur < gmax:
+            notes.append(
+                f"GPU {idx}: idle PCIe link reported Gen{gcur} (max Gen{gmax}); verify under-load PCIe readings."
+            )
+    return notes
+
+
+def probe_hardware(nvml_reader: T._Reader | None = None,
+                   server_metrics: dict[str, Any] | None = None,
+                   allow_nvidia_smi: bool = True) -> dict[str, Any]:
+    """Probe CPU, RAM/swap, drivers, and GPUs safely via serve/telemetry.py."""
+    try:
+        import psutil
+        phys_cores = psutil.cpu_count(logical=False)
+    except ImportError:
+        phys_cores = None
+
+    cpu = _allow_dict({
+        "name": T._cpu_name(),
+        "physical_cores": phys_cores,
+        "logical_threads": os.cpu_count(),
+    }, ALLOWED_CPU_KEYS)
+    memory = probe_memory()
+
+    gpus: list[dict[str, Any]] = []
+    nvidia_driver = None
+    cuda_driver = None
+    amd_driver = None
+    probe_source = "none"
+    nvml_skipped: list[str] = []
+
+    own_reader = nvml_reader is None
+    reader = nvml_reader or T._Reader(quiet=True)
+    reader.quiet = True
+    try:
+        rep = reader.call({"op": "probe"})
+        nvml_skipped = sorted(reader.skip)
+    finally:
+        if own_reader:
+            reader._stop()
+
+    mib = float(1 << 20)
+    if rep and rep.get("ok") and rep.get("gpus"):
+        probe_source = "nvml"
+        nvidia_driver = rep.get("driver_version")
+        cuda_driver = rep.get("cuda_driver_version")
+        for g in rep.get("gpus") or []:
+            if not isinstance(g, dict) or not g.get("ok"):
+                continue
+            v = g.get("values") or {}
+            total_b = v.get("mem_total")
+            used_b = v.get("mem_used")
+            free_b = (total_b - used_b) if (total_b is not None and used_b is not None) else None
+            gpus.append(_allow_dict({
+                "index": clean_int(g.get("index")),
+                "name": g.get("name"),
+                "vendor": "nvidia",
+                "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
+                "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
+                "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
+                "util_pct": clean_float(v.get("util"), 1),
+                "temp_c": clean_float(v.get("temp"), 1),
+                "power_w": clean_float(v.get("power"), 1),
+                "power_limit_w": clean_float(v.get("power_limit"), 1),
+                "pcie_gen_current": clean_int(v.get("pcie_gen")),
+                "pcie_gen_max": clean_int(v.get("pcie_gen_max")),
+                "pcie_own_gen": None,
+                "pcie_width_current": clean_int(v.get("pcie_width")),
+                "pcie_width_max": clean_int(v.get("pcie_width_max")),
+                "pcie_path": None,
+                "pcie_rx_mb_s": clean_float(v.get("pcie_rx_mb"), 2),
+                "pcie_tx_mb_s": clean_float(v.get("pcie_tx_mb"), 2),
+            }, ALLOWED_GPU_KEYS))
+        if allow_nvidia_smi and nvidia_driver is None:
+            smi_drv, _ = _nvidia_smi_probe()
+            if smi_drv:
+                nvidia_driver = smi_drv
+    else:
+        smi_drv, smi_gpus = _nvidia_smi_probe() if allow_nvidia_smi else (None, [])
+        if smi_gpus:
+            probe_source = "nvidia_smi"
+            nvidia_driver = smi_drv
+            gpus = smi_gpus
+        else:
+            # Try AMD cards (Linux amdgpu sysfs or Windows DXGI + PDH)
+            for idx in range(8):
+                card = T.amd_card(idx)
+                if not card.ok():
+                    break
+                probe_source = "amd_sysfs" if sys.platform == "linux" else "windows_dxgi_pdh"
+                v = card.read() or {}
+                total_b = v.get("mem_total")
+                used_b = v.get("mem_used")
+                free_b = (total_b - used_b) if (total_b is not None and used_b is not None) else None
+                gpus.append(_allow_dict({
+                    "index": idx,
+                    "name": card.name(),
+                    "vendor": "amd",
+                    "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
+                    "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
+                    "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
+                    "util_pct": clean_float(v.get("util"), 1),
+                    "temp_c": clean_float(v.get("temp"), 1),
+                    "power_w": clean_float(v.get("power"), 1),
+                    "power_limit_w": clean_float(v.get("power_limit"), 1),
+                    "pcie_gen_current": clean_int(v.get("pcie_gen")),
+                    "pcie_gen_max": clean_int(v.get("pcie_gen_max")),
+                    "pcie_own_gen": clean_int(v.get("pcie_own_gen")),
+                    "pcie_width_current": clean_int(v.get("pcie_width")),
+                    "pcie_width_max": None,
+                    "pcie_path": v.get("pcie_path"),
+                    "pcie_rx_mb_s": None,
+                    "pcie_tx_mb_s": None,
+                }, ALLOWED_GPU_KEYS))
+            if gpus:
+                amd_driver = _amdgpu_driver_version()
+
+    # Fallback to server /metrics hardware snapshot if local GPU probe found none.
+    if not gpus and isinstance(server_metrics, dict):
+        hw = server_metrics.get("hardware") or {}
+        st = server_metrics.get("hardware_static") or {}
+        if st.get("gpu_name") or hw.get("gpu_mem_total") is not None:
+            probe_source = "server_metrics"
+            total_b = hw.get("gpu_mem_total")
+            used_b = hw.get("gpu_mem_used")
+            free_b = (total_b - used_b) if (total_b is not None and used_b is not None) else None
+            name = st.get("gpu_name")
+            vendor = "nvidia" if (name and "nvidia" in name.lower() or "rtx" in (name or "").lower()) else (
+                "amd" if (name and ("amd" in name.lower() or "radeon" in name.lower())) else "unknown"
+            )
+            gpus.append(_allow_dict({
+                "index": 0,
+                "name": name,
+                "vendor": vendor,
+                "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
+                "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
+                "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
+                "util_pct": clean_float(hw.get("gpu_util"), 1),
+                "temp_c": clean_float(hw.get("gpu_temp"), 1),
+                "power_w": clean_float(hw.get("gpu_power"), 1),
+                "power_limit_w": clean_float(hw.get("gpu_power_limit"), 1),
+                "pcie_gen_current": clean_int(hw.get("gpu_pcie_gen")),
+                "pcie_gen_max": clean_int(hw.get("gpu_pcie_gen_max")),
+                "pcie_own_gen": clean_int(hw.get("gpu_pcie_own_gen")),
+                "pcie_width_current": clean_int(hw.get("gpu_pcie_width")),
+                "pcie_width_max": clean_int(hw.get("gpu_pcie_width_max")),
+                "pcie_path": hw.get("gpu_pcie_path"),
+                "pcie_rx_mb_s": clean_float(hw.get("gpu_pcie_rx_mb"), 2),
+                "pcie_tx_mb_s": clean_float(hw.get("gpu_pcie_tx_mb"), 2),
+            }, ALLOWED_GPU_KEYS))
+
+    drivers = _allow_dict({
+        "nvidia_driver_version": nvidia_driver,
+        "cuda_driver_version": cuda_driver,
+        "amdgpu_driver_version": amd_driver,
+        "probe_source": probe_source,
+        "nvml_skipped_calls": nvml_skipped,
+    }, ALLOWED_DRIVER_KEYS)
+
+    return _allow_dict({
+        "cpu": cpu,
+        "memory": memory,
+        "drivers": drivers,
+        "gpus": gpus,
+        "gpu_count": len(gpus),
+        "pcie_warnings": _pcie_warnings(gpus),
+    }, ALLOWED_HARDWARE_KEYS)
+
+
+def _sha256_prefix(path: Path, max_bytes: int | None = None) -> str | None:
+    try:
+        h = hashlib.sha256()
+        remaining = max_bytes
+        with path.open("rb") as fh:
+            while True:
+                chunk_size = 1 << 20 if remaining is None else min(1 << 20, remaining)
+                if chunk_size <= 0:
+                    break
+                data = fh.read(chunk_size)
+                if not data:
+                    break
+                h.update(data)
+                if remaining is not None:
+                    remaining -= len(data)
+        return h.hexdigest()[:16]
+    except OSError:
+        return None
+
+
+def probe_build(root: Path = ROOT, config: dict[str, Any] | None = None,
+                server_metrics: dict[str, Any] | None = None,
+                server_health: dict[str, Any] | None = None,
+                server_props: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Identify Tintero version, git revision (if checkout), engine binary hash, and bundled CUDA DLLs."""
+    version = None
+    try:
+        version = (root / "VERSION").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        version = MAYA_VERSION
+    if not version and isinstance(server_health, dict):
+        version = server_health.get("version")
+    if not version and isinstance(server_metrics, dict):
+        version = (server_metrics.get("engine") or {}).get("maya_version")
+
+    git_commit = None
+    git_dirty = None
+    package_type = "release_archive"
+    if (root / ".git").exists():
+        package_type = "git_checkout"
+        try:
+            rev = subprocess.run(["git", "-C", str(root), "rev-parse", "--short=12", "HEAD"],
+                                 capture_output=True, text=True, timeout=3)
+            if rev.returncode == 0 and rev.stdout.strip():
+                git_commit = rev.stdout.strip()
+            st = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
+                                capture_output=True, text=True, timeout=3)
+            if st.returncode == 0:
+                git_dirty = bool(st.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    candidates: list[Path] = []
+    if isinstance(config, dict) and config.get("exe"):
+        base = Path(config.get("cwd") or root)
+        exe_p = base / str(config["exe"])
+        candidates.append(exe_p)
+        if not exe_p.suffix:
+            candidates.append(exe_p.with_suffix(".exe"))
+    candidates.extend([
+        root / "build" / "tintero.exe",
+        root / "build" / "tintero",
+        root / "build-ik2" / "tintero",
+        root / "build-metal" / "tintero",
+    ])
+    exe_path = next((p for p in candidates if p.is_file()), None)
+
+    build_json_version = None
+    cuda_dlls: list[str] = []
+    if exe_path is not None:
+        try:
+            bj = json.loads((exe_path.parent / "BUILD.json").read_text(encoding="utf-8"))
+            if isinstance(bj, dict) and bj.get("version"):
+                build_json_version = str(bj["version"])
+        except (OSError, ValueError):
+            pass
+        for pat in ("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll"):
+            for dll in sorted(exe_path.parent.glob(pat)):
+                cuda_dlls.append(dll.name)
+
+    eng = (server_metrics or {}).get("engine") or {}
+    return _allow_dict({
+        "tintero_version": str(version) if version else None,
+        "package_type": package_type,
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "engine_binary_present": exe_path is not None,
+        "engine_binary_name": safe_basename(exe_path) if exe_path is not None else None,
+        "engine_binary_size_bytes": exe_path.stat().st_size if exe_path is not None else None,
+        "engine_binary_sha256_prefix": _sha256_prefix(exe_path) if exe_path is not None else None,
+        "build_json_version": build_json_version,
+        "bundled_cuda_dlls": sorted(set(cuda_dlls)),
+        "server_engine_version": sanitize_text(eng.get("version"), 80),
+        "server_build_info": sanitize_text((server_props or {}).get("build_info"), 120),
+    }, ALLOWED_BUILD_KEYS)
+
+
+# ------------------------------------------------------------------------------------------------ GGUF probe
+def probe_gguf(model_path: str | Path | None) -> dict[str, Any]:
+    """Read GGUF header metadata via tools/gguf_reader.py and return allowlisted fields only."""
+    if not model_path:
+        return _allow_dict({
+            "available": False,
+            "unavailable_reason": "no_local_model_path_provided",
+        }, ALLOWED_GGUF_KEYS)
+    path = Path(model_path)
+    if not path.is_file():
+        return _allow_dict({
+            "available": False,
+            "unavailable_reason": "model_file_not_found_locally",
+            "file_name": safe_basename(path),
+        }, ALLOWED_GGUF_KEYS)
+    try:
+        from gguf_reader import GGUFFile
+        gf = GGUFFile(path)
+    except Exception:  # noqa: BLE001 - corrupt/unsupported GGUF must not abort doctor
+        return _allow_dict({
+            "available": False,
+            "unavailable_reason": "gguf_header_parse_error",
+            "file_name": safe_basename(path),
+        }, ALLOWED_GGUF_KEYS)
+
+    md = gf.metadata
+    arch = md.get("general.architecture")
+    arch_str = str(arch) if isinstance(arch, str) and arch else None
+    prefix = f"{arch_str}." if arch_str else ""
+
+    def first_int(*keys: str) -> int | None:
+        for k in keys:
+            v = md.get(k)
+            c = clean_int(v)
+            if c is not None:
+                return c
+        return None
+
+    vocab = md.get("tokenizer.ggml.tokens")
+    vocab_size = len(vocab) if isinstance(vocab, list) else first_int(f"{prefix}vocab_size")
+
+    routed_counts: dict[str, int] = {}
+    has_mtp = (first_int(f"{prefix}nextn_predict_layers") or 0) > 0
+    has_ple = False
+    for t in gf.tensors:
+        name = t.name
+        if name.endswith("_exps.weight") or name.endswith("_exps"):
+            routed_counts[t.type_name] = routed_counts.get(t.type_name, 0) + 1
+        if name.startswith("mtp.") or ".mtp." in name or "nextn" in name:
+            has_mtp = True
+        if "per_layer" in name or ".ple" in name or name.startswith("ple"):
+            has_ple = True
+    routed_sorted = dict(sorted(routed_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    gib = float(1 << 30)
+    file_size = path.stat().st_size
+    split_count = first_int("split.count")
+    split_no = first_int("split.no")
+    shards_found = 1
+    total_size = file_size
+    m = re.match(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", path.name, re.IGNORECASE)
+    if m:
+        stem, _, total_str = m.groups()
+        n_total = int(total_str)
+        if split_count is None:
+            split_count = n_total
+        found_sizes: list[int] = []
+        for idx in range(1, n_total + 1):
+            shard = path.with_name(f"{stem}-{idx:05d}-of-{n_total:05d}.gguf")
+            if shard.is_file():
+                found_sizes.append(shard.stat().st_size)
+        if found_sizes:
+            shards_found = len(found_sizes)
+            total_size = sum(found_sizes)
+
+    header_hash = _sha256_prefix(path, max_bytes=min(getattr(gf, "header_end", 1 << 20), 1 << 20))
+    return _allow_dict({
+        "available": True,
+        "unavailable_reason": None,
+        "file_name": safe_basename(path),
+        "header_sha256_prefix": header_hash,
+        "gguf_version": clean_int(gf.version),
+        "architecture": arch_str,
+        "general_name": sanitize_text(md.get("general.name"), 120) if isinstance(md.get("general.name"), str) else None,
+        "file_type": first_int("general.file_type"),
+        "quantization_version": first_int("general.quantization_version"),
+        "split_no": split_no,
+        "split_count": split_count,
+        "file_size_gib": round(file_size / gib, 3),
+        "shards_found": shards_found,
+        "total_shards_size_gib": round(total_size / gib, 3),
+        "block_count": first_int(f"{prefix}block_count"),
+        "context_length": first_int(f"{prefix}context_length"),
+        "embedding_length": first_int(f"{prefix}embedding_length"),
+        "expert_count": first_int(f"{prefix}expert_count"),
+        "expert_used_count": first_int(f"{prefix}expert_used_count"),
+        "vocab_size": vocab_size,
+        "tensor_count": len(gf.tensors),
+        "tensor_types": gf.by_type(),
+        "routed_expert_tensor_types": routed_sorted,
+        "has_mtp_tensors": has_mtp,
+        "has_ple_tensors": has_ple,
+    }, ALLOWED_GGUF_KEYS)
+
+
+# ------------------------------------------------------------------------------------------------ engine log parser
+_RE_WEIGHTS = re.compile(
+    r"tintero:\s+Qwen4 GPU weights loaded:\s+([0-9.]+)\s+GiB on GPU\s+\((\d+)/(\d+)\s+MoE expert layers GPU-resident,"
+    r"\s+embd on\s+([^,]+),\s+PLE on\s+([^),]+)"
+)
+_RE_KV = re.compile(
+    r"tintero:\s+Qwen4 KV cache:\s+([^\s(]+)\s+\(([0-9.]+)\s+GiB mapped for\s+(\d+)/(\d+)\s+ctx,\s+elastic=([^\s)]+)\)"
+)
+_RE_ECACHE = re.compile(
+    r"tintero:\s+Qwen4 expert cache:\s+(\d+)\s+of\s+(\d+)\s+experts,\s+([0-9.]+)\s+GiB\s+\([^)]*overlap=([^\s)]+)\)"
+)
+_RE_HOST_POOL = re.compile(
+    r"tintero:\s+Qwen4 pinned host expert pool:\s+(\d+)\s+of\s+(\d+)\s+experts,\s+([0-9.]+)\s+GiB\s+\([^)]*tier=([^\s)]+)\)"
+)
+_RE_MTP_VOCAB = re.compile(
+    r"tintero:\s+Qwen4 MTP draft vocabulary:\s+(\d+)\s+fixed,\s+(\d+)\s+FIFO,\s+(\d+)\s+total rows"
+)
+_RE_ECACHE_SUM = re.compile(
+    r"qwen4 expert cache:\s+(\d+)\s+hits,\s+(\d+)\s+misses\s+\(([0-9.]+)%\s+hit\),\s+"
+    r"(\d+)\s+decode hits,\s+(\d+)\s+decode misses\s+\(([0-9.]+)%\s+decode hit,\s+(\d+)\s+bypass\)"
+)
+_RE_TRAFFIC = re.compile(
+    r"qwen4 expert traffic,\s+([^:]+):\s+(\d+)\s+tokens,\s+([0-9.]+)\s+misses/token,\s+([0-9.]+)\s+MiB/token uploaded"
+)
+_RE_HOST_STORE = re.compile(
+    r"qwen4 host store:\s+(\d+)\s+ram hits,\s+(\d+)\s+disk reads\s+\(([0-9.]+)\s+GiB from disk,\s+([0-9.]+)%\s+ram hit,\s+(\d+)\s+demotes\)"
+)
+_RE_PLE = re.compile(
+    r"qwen4 PLE\s+([^:]+):\s+(\d+)\s+rows,\s+(\d+)\s+cache hits,\s+(\d+)\s+grouped file reads"
+)
+_RE_CACHE_TRACE = re.compile(
+    r"qwen4 cache trace:\s+tokens=(\d+)\s+misses=(\d+)\s+uploaded_mib=([0-9.]+)\s+disk_mib=([0-9.]+)\s+rows=(\d+)"
+)
+
+
+def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, Any]:
+    """Extract strictly allowlisted numeric/config counters from engine stderr lines (never raw dumps)."""
+    out: dict[str, Any] = {
+        "source": source,
+        "available": False,
+        "unavailable_reason": None,
+    }
+    traffic: list[dict[str, Any]] = []
+    ple_stats: dict[str, dict[str, int]] = {}
+    trace_uploaded: list[float] = []
+    trace_disk: list[float] = []
+    trace_rows: list[int] = []
+    spec_lines: list[str] = []
+
+    for line in lines:
+        if line.startswith("SPEC_METRICS "):
+            spec_lines.append(line)
+            continue
+        m = _RE_WEIGHTS.search(line)
+        if m:
+            out["gpu_weights_gib"] = clean_float(float(m.group(1)), 3)
+            out["gpu_resident_moe_layers"] = int(m.group(2))
+            out["total_moe_layers"] = int(m.group(3))
+            out["embd_device"] = m.group(4).strip()[:32]
+            out["ple_device"] = m.group(5).strip()[:32]
+            out["available"] = True
+            continue
+        m = _RE_KV.search(line)
+        if m:
+            out["kv_cache_mode"] = m.group(1).strip()[:32]
+            out["kv_mapped_gib"] = clean_float(float(m.group(2)), 3)
+            out["kv_mapped_ctx"] = int(m.group(3))
+            out["kv_max_ctx"] = int(m.group(4))
+            out["kv_elastic_mode"] = m.group(5).strip()[:32]
+            out["available"] = True
+            continue
+        m = _RE_ECACHE.search(line)
+        if m:
+            out["expert_cache_gpu_experts"] = int(m.group(1))
+            out["expert_cache_total_experts"] = int(m.group(2))
+            out["expert_cache_gib"] = clean_float(float(m.group(3)), 3)
+            out["expert_cache_overlap"] = m.group(4).strip()[:32]
+            out["available"] = True
+            continue
+        m = _RE_HOST_POOL.search(line)
+        if m:
+            out["host_pool_experts"] = int(m.group(1))
+            out["host_pool_total_experts"] = int(m.group(2))
+            out["host_pool_gib"] = clean_float(float(m.group(3)), 3)
+            out["host_pool_tier"] = m.group(4).strip()[:32]
+            out["available"] = True
+            continue
+        m = _RE_MTP_VOCAB.search(line)
+        if m:
+            out["mtp_draft_vocab_fixed"] = int(m.group(1))
+            out["mtp_draft_vocab_fifo"] = int(m.group(2))
+            out["mtp_draft_vocab_total"] = int(m.group(3))
+            out["available"] = True
+            continue
+        m = _RE_ECACHE_SUM.search(line)
+        if m:
+            hits, misses = int(m.group(1)), int(m.group(2))
+            dh, dm, bypass = int(m.group(4)), int(m.group(5)), int(m.group(7))
+            out["expert_cache_summary"] = {
+                "hits": hits,
+                "misses": misses,
+                "hit_rate": round(hits / (hits + misses), 4) if (hits + misses) > 0 else None,
+                "decode_hits": dh,
+                "decode_misses": dm,
+                "decode_hit_rate": round(dh / (dh + dm), 4) if (dh + dm) > 0 else None,
+                "decode_bypasses": bypass,
+            }
+            out["available"] = True
+            continue
+        m = _RE_TRAFFIC.search(line)
+        if m:
+            traffic.append({
+                "phase": m.group(1).strip()[:24],
+                "tokens": int(m.group(2)),
+                "misses_per_token": clean_float(float(m.group(3)), 3),
+                "uploaded_mib_per_token": clean_float(float(m.group(4)), 3),
+            })
+            out["available"] = True
+            continue
+        m = _RE_HOST_STORE.search(line)
+        if m:
+            rh, dr = int(m.group(1)), int(m.group(2))
+            out["host_store_summary"] = {
+                "ram_hits": rh,
+                "disk_reads": dr,
+                "disk_gib": clean_float(float(m.group(3)), 3),
+                "ram_hit_rate": round(rh / (rh + dr), 4) if (rh + dr) > 0 else None,
+                "demotes": int(m.group(5)),
+            }
+            out["available"] = True
+            continue
+        m = _RE_PLE.search(line)
+        if m:
+            phase = m.group(1).strip()[:24]
+            ple_stats[phase] = {
+                "rows": int(m.group(2)),
+                "cache_hits": int(m.group(3)),
+                "grouped_file_reads": int(m.group(4)),
+            }
+            out["available"] = True
+            continue
+        m = _RE_CACHE_TRACE.search(line)
+        if m:
+            trace_uploaded.append(float(m.group(3)))
+            trace_disk.append(float(m.group(4)))
+            trace_rows.append(int(m.group(5)))
+            out["available"] = True
+            continue
+
+    if traffic:
+        out["expert_traffic"] = traffic
+    if ple_stats:
+        out["ple_stats"] = ple_stats
+    if trace_uploaded:
+        out["cache_trace_summary"] = {
+            "samples": len(trace_uploaded),
+            "uploaded_mib_total": round(sum(trace_uploaded), 2),
+            "disk_mib_total": round(sum(trace_disk), 2),
+            "rows_min": min(trace_rows),
+            "rows_max": max(trace_rows),
+        }
+    if spec_lines:
+        try:
+            import spec_metrics as SM
+            out["spec_metrics"] = SM.summarize(spec_lines)
+            out["available"] = True
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not out["available"]:
+        out["unavailable_reason"] = "no_recognized_engine_diagnostic_lines"
+    return _allow_dict(out, ALLOWED_DIAGNOSTICS_KEYS)
+
+
+# ------------------------------------------------------------------------------------------------ HTTP client
+class DoctorHttpError(RuntimeError):
+    def __init__(self, status: int | None, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class TinteroClient:
+    """Minimal HTTP client for Tintero's REST & streaming endpoints."""
+
+    def __init__(self, base_url: str, api_key: str = "", timeout: float = 1800.0):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout
+
+    def _headers(self, json_body: bool = False) -> dict[str, str]:
+        h: dict[str, str] = {}
+        if json_body:
+            h["Content-Type"] = "application/json"
+        if self.api_key:
+            h["Authorization"] = "Bearer " + self.api_key
+        return h
+
+    def get_json(self, path: str, timeout: float = 15.0) -> dict[str, Any] | None:
+        req = urllib.request.Request(self.base_url + path, headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+                return data if isinstance(data, dict) else None
+        except (urllib.error.HTTPError, OSError, ValueError):
+            return None
+
+    def stream_chat(self, model: str, prompt: str, max_tokens: int, *,
+                    temperature: float = 0.0, reasoning_effort: str | None = None,
+                    seed: int = 42) -> dict[str, Any]:
+        """Run one streaming chat completion and discard all generated text after timing/counting."""
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "seed": seed,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if reasoning_effort in ("none", "off"):
+            body["reasoning_effort"] = "none"
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        elif reasoning_effort and reasoning_effort != "server-default":
+            body["reasoning_effort"] = reasoning_effort
+
+        req = urllib.request.Request(
+            self.base_url + "/v1/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers=self._headers(json_body=True),
+        )
+        t_start = time.perf_counter()
+        t_first: float | None = None
+        usage: dict[str, Any] | None = None
+        timings: dict[str, Any] | None = None
+        finish: str | None = None
+        stream_error = False
+        delta_chunks = 0
+
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                for raw_line in resp:
+                    if not raw_line.startswith(b"data:"):
+                        continue
+                    event = raw_line[5:].strip()
+                    if not event:
+                        continue
+                    if event == b"[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(event)
+                    except ValueError:
+                        continue
+                    if isinstance(chunk.get("error"), dict):
+                        stream_error = True
+                    if isinstance(chunk.get("usage"), dict):
+                        usage = chunk["usage"]
+                    if isinstance(chunk.get("timings"), dict):
+                        timings = chunk["timings"]
+                    for choice in chunk.get("choices") or ():
+                        if not isinstance(choice, dict):
+                            continue
+                        delta = choice.get("delta") or {}
+                        if isinstance(delta, dict) and (delta.get("content") or delta.get("reasoning_content")):
+                            delta_chunks += 1
+                            if t_first is None:
+                                t_first = time.perf_counter()
+                        if choice.get("finish_reason"):
+                            finish = str(choice["finish_reason"])
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read(512).decode("utf-8", "replace")
+            except OSError:
+                pass
+            raise DoctorHttpError(exc.code, err_body) from exc
+        except (OSError, ValueError) as exc:
+            raise DoctorHttpError(None, type(exc).__name__) from exc
+
+        t_end = time.perf_counter()
+        return {
+            "t_start": t_start,
+            "t_first": t_first,
+            "t_end": t_end,
+            "wall_s": t_end - t_start,
+            "ttft_ms": (t_first - t_start) * 1000.0 if t_first is not None else None,
+            "usage": usage or {},
+            "timings": timings or {},
+            "finish_reason": finish,
+            "stream_error": stream_error,
+            "delta_chunks": delta_chunks,
+        }
+
+
+# ------------------------------------------------------------------------------------------------ live phase telemetry
+class PhaseTelemetrySampler:
+    """Samples GPU/PCIe/VRAM/RAM during a single request and splits into prefill vs decode windows."""
+
+    def __init__(self, *, client: TinteroClient | None = None,
+                 nvml_reader: T._Reader | None = None, gpu_index: int = 0,
+                 interval_s: float = 0.5):
+        self.client = client
+        self.nvml_reader = nvml_reader
+        self.gpu_index = gpu_index
+        self.interval_s = interval_s
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.samples: list[dict[str, Any]] = []
+        self._amd = None
+        if self.nvml_reader is None:
+            card = T.amd_card(gpu_index)
+            if card.ok():
+                self._amd = card
+
+    def _read_once(self) -> dict[str, Any]:
+        sample: dict[str, Any] = {"t": time.perf_counter()}
+        mib = float(1 << 20)
+        gib = float(1 << 30)
+
+        got_gpu = False
+        if self.nvml_reader is not None and not self.nvml_reader.off:
+            rep = self.nvml_reader.call({"op": "read", "idx": [self.gpu_index]})
+            g = ((rep or {}).get("gpus") or [None])[0] if rep else None
+            if isinstance(g, dict):
+                got_gpu = True
+                sample["gpu_util"] = clean_float(g.get("util"), 1)
+                sample["vram_used_mib"] = clean_float(g["mem_used"] / mib, 1) if g.get("mem_used") is not None else None
+                sample["pcie_rx_mb_s"] = clean_float(g.get("pcie_rx_mb"), 2)
+                sample["pcie_tx_mb_s"] = clean_float(g.get("pcie_tx_mb"), 2)
+                sample["pcie_gen"] = clean_int(g.get("pcie_gen"))
+                sample["pcie_width"] = clean_int(g.get("pcie_width"))
+                sample["power_w"] = clean_float(g.get("power"), 1)
+                sample["temp_c"] = clean_float(g.get("temp"), 1)
+        elif self._amd is not None:
+            g = self._amd.read() or {}
+            if g:
+                got_gpu = True
+                sample["gpu_util"] = clean_float(g.get("util"), 1)
+                sample["vram_used_mib"] = clean_float(g["mem_used"] / mib, 1) if g.get("mem_used") is not None else None
+                sample["pcie_gen"] = clean_int(g.get("pcie_gen"))
+                sample["pcie_width"] = clean_int(g.get("pcie_width"))
+                sample["power_w"] = clean_float(g.get("power"), 1)
+                sample["temp_c"] = clean_float(g.get("temp"), 1)
+
+        if not got_gpu and self.client is not None:
+            m = self.client.get_json("/metrics", timeout=3.0)
+            hw = (m or {}).get("hardware") if isinstance(m, dict) else None
+            if isinstance(hw, dict):
+                sample["gpu_util"] = clean_float(hw.get("gpu_util"), 1)
+                sample["vram_used_mib"] = clean_float(hw["gpu_mem_used"] / mib, 1) if hw.get("gpu_mem_used") is not None else None
+                sample["pcie_rx_mb_s"] = clean_float(hw.get("gpu_pcie_rx_mb"), 2)
+                sample["pcie_tx_mb_s"] = clean_float(hw.get("gpu_pcie_tx_mb"), 2)
+                sample["pcie_gen"] = clean_int(hw.get("gpu_pcie_gen"))
+                sample["pcie_width"] = clean_int(hw.get("gpu_pcie_width"))
+                sample["power_w"] = clean_float(hw.get("gpu_power"), 1)
+                sample["temp_c"] = clean_float(hw.get("gpu_temp"), 1)
+                if hw.get("ram_used") is not None:
+                    sample["ram_used_gib"] = clean_float(hw["ram_used"] / gib, 2)
+
+        if "ram_used_gib" not in sample:
+            mem = probe_memory()
+            sample["ram_used_gib"] = mem.get("ram_used_gib")
+        return sample
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.samples.append(self._read_once())
+            except Exception:  # noqa: BLE001 - sampling must never fail a benchmark
+                pass
+            self._stop.wait(self.interval_s)
+
+    def start(self) -> None:
+        self._stop.clear()
+        self.samples = []
+        self._thread = threading.Thread(target=self._run, name="doctor-telemetry", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+        try:
+            self.samples.append(self._read_once())
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def summarize_window(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        def vals(key: str) -> list[float]:
+            return [float(r[key]) for r in rows if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
+
+        def ivals(key: str) -> list[int]:
+            return [int(r[key]) for r in rows if isinstance(r.get(key), int) and not isinstance(r.get(key), bool)]
+
+        u = vals("gpu_util")
+        vram = vals("vram_used_mib")
+        rx = vals("pcie_rx_mb_s")
+        tx = vals("pcie_tx_mb_s")
+        pg = ivals("pcie_gen")
+        pw = ivals("pcie_width")
+        pwr = vals("power_w")
+        tmp = vals("temp_c")
+        ram = vals("ram_used_gib")
+        return _allow_dict({
+            "sample_count": len(rows),
+            "gpu_util_pct_mean": round(sum(u) / len(u), 1) if u else None,
+            "gpu_util_pct_max": round(max(u), 1) if u else None,
+            "vram_used_mib_max": round(max(vram), 1) if vram else None,
+            "pcie_rx_mb_s_mean": round(sum(rx) / len(rx), 2) if rx else None,
+            "pcie_rx_mb_s_max": round(max(rx), 2) if rx else None,
+            "pcie_tx_mb_s_mean": round(sum(tx) / len(tx), 2) if tx else None,
+            "pcie_tx_mb_s_max": round(max(tx), 2) if tx else None,
+            "pcie_gen_max_observed": max(pg) if pg else None,
+            "pcie_width_max_observed": max(pw) if pw else None,
+            "power_w_max": round(max(pwr), 1) if pwr else None,
+            "temp_c_max": round(max(tmp), 1) if tmp else None,
+            "ram_used_gib_max": round(max(ram), 2) if ram else None,
+        }, ALLOWED_TELEMETRY_WINDOW_KEYS)
+
+    def split_summary(self, t_start: float, t_first: float | None, t_end: float) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        overall = [s for s in self.samples if t_start - 0.1 <= s["t"] <= t_end + 0.1]
+        if not overall and self.samples:
+            overall = list(self.samples)
+        if t_first is None:
+            return self.summarize_window(overall), self.summarize_window([]), self.summarize_window(overall)
+        prefill = [s for s in overall if s["t"] <= t_first]
+        decode = [s for s in overall if s["t"] > t_first]
+        return self.summarize_window(prefill), self.summarize_window(decode), self.summarize_window(overall)
+
+
+# ------------------------------------------------------------------------------------------------ config collector
+def _flag_bool(val: Any) -> bool | None:
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off", ""):
+        return False
+    return None
+
+
+def collect_engine_config(
+    *,
+    url: str | None,
+    api_key_configured: bool,
+    config_path: Path | None,
+    config_data: dict[str, Any] | None,
+    server_health: dict[str, Any] | None,
+    server_models: dict[str, Any] | None,
+    server_status: dict[str, Any] | None,
+    server_props: dict[str, Any] | None,
+    server_metrics: dict[str, Any] | None,
+    diagnostics: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Assemble effective engine configuration from allowlisted sources without leaking paths or secrets."""
+    sources: list[str] = []
+    if server_metrics:
+        sources.append("server_metrics")
+    if server_health:
+        sources.append("server_health")
+    if server_props:
+        sources.append("server_props")
+    if server_status:
+        sources.append("server_status")
+    if config_data:
+        sources.append("config_file")
+    if diagnostics and diagnostics.get("available"):
+        sources.append("engine_log")
+
+    eng = (server_metrics or {}).get("engine") or {}
+    srv_rc = (server_metrics or {}).get("runtime_config") or {}
+    health_defaults = (server_health or {}).get("defaults") or {}
+    props_gen = (server_props or {}).get("default_generation_settings") or {}
+    models_data = (server_models or {}).get("data") or []
+    first_model = models_data[0] if models_data and isinstance(models_data[0], dict) else {}
+
+    # Combine allowlisted env knobs (config file + server runtime_config).
+    env_knobs: dict[str, str] = {}
+    if isinstance(config_data, dict) and isinstance(config_data.get("env"), dict):
+        env_knobs.update(safe_runtime_env(config_data["env"]))
+    if isinstance(srv_rc, dict) and isinstance(srv_rc.get("env"), dict):
+        env_knobs.update(safe_runtime_env(srv_rc["env"]))
+        if srv_rc["env"].get("TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"):
+            env_knobs["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"] = safe_basename(
+                srv_rc["env"]["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"]
+            ) or ""
+
+    max_context = (
+        clean_int(eng.get("max_context"))
+        or clean_int((server_health or {}).get("max_context"))
+        or clean_int(first_model.get("context_length"))
+        or clean_int((first_model.get("meta") or {}).get("n_ctx"))
+        or clean_int(props_gen.get("n_ctx"))
+    )
+    if max_context is None and isinstance(config_data, dict):
+        args = config_data.get("args") or []
+        for flag in ("--max-context", "--ctx"):
+            if flag in args[:-1]:
+                try:
+                    max_context = int(args[args.index(flag) + 1])
+                    break
+                except (ValueError, IndexError):
+                    pass
+
+    kv_mode = (
+        (diagnostics or {}).get("kv_cache_mode")
+        or (str(eng["kv"]) if eng.get("kv") else None)
+        or ("q8_0" if _flag_bool(env_knobs.get("TINTERO_QWEN4_KV_Q8")) is True else None)
+        or (env_knobs.get("IK2_KV") if env_knobs.get("IK2_KV") else None)
+    )
+    kv_elastic: bool | None = None
+    if (diagnostics or {}).get("kv_elastic_mode") is not None:
+        kv_elastic = (diagnostics or {}).get("kv_elastic_mode") != "off"
+    elif "TINTERO_QWEN4_ELASTIC_KV" in env_knobs:
+        kv_elastic = _flag_bool(env_knobs.get("TINTERO_QWEN4_ELASTIC_KV"))
+
+    prefix_enabled: bool | None = None
+    if "TINTERO_QWEN4_PREFIX" in env_knobs:
+        prefix_enabled = _flag_bool(env_knobs.get("TINTERO_QWEN4_PREFIX"))
+
+    spec_modes = eng.get("speculation")
+    if not isinstance(spec_modes, list):
+        spec_modes = []
+    mtp_enabled = _flag_bool(eng.get("mtp"))
+    if mtp_enabled is None and "TINTERO_QWEN4_MTP" in env_knobs:
+        mtp_enabled = _flag_bool(env_knobs.get("TINTERO_QWEN4_MTP"))
+    dflash_enabled = _flag_bool(eng.get("dflash"))
+
+    sampling_defaults: dict[str, Any] = {}
+    for src in (
+        (config_data or {}).get("sampling") if isinstance(config_data, dict) else None,
+        props_gen.get("params") if isinstance(props_gen, dict) else None,
+        health_defaults if isinstance(health_defaults, dict) else None,
+    ):
+        if isinstance(src, dict):
+            for k in ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty"):
+                if k in src and src[k] is not None:
+                    sampling_defaults[k] = src[k]
+
+    reasoning_default = (
+        health_defaults.get("reasoning_effort")
+        or srv_rc.get("reasoning_effort")
+        or ((config_data or {}).get("reasoning_effort") if isinstance(config_data, dict) else None)
+    )
+    prior_requests = clean_int(((server_metrics or {}).get("totals") or {}).get("requests"))
+
+    return _allow_dict({
+        "server_target": classify_target_url(url),
+        "api_key_configured": bool(api_key_configured),
+        "sources": sources,
+        "backend": srv_rc.get("backend") or ((config_data or {}).get("backend") if isinstance(config_data, dict) else None),
+        "engine": str(eng["engine"]) if eng.get("engine") else None,
+        "engine_kind": str(eng["engine_kind"]) if eng.get("engine_kind") else None,
+        "model_id": (
+            str(eng["model"]) if eng.get("model")
+            else str((server_health or {}).get("model")) if (server_health or {}).get("model")
+            else str(first_model["id"]) if first_model.get("id")
+            else str((config_data or {}).get("model_name")) if isinstance(config_data, dict) and (config_data or {}).get("model_name")
+            else None
+        ),
+        "model_label": sanitize_text(eng.get("model_label") or (server_health or {}).get("model_label"), 120),
+        "preset_name": safe_basename(config_path) or safe_basename(srv_rc.get("preset_name")),
+        "max_context": max_context,
+        "trained_context": clean_int(eng.get("trained_context")),
+        "active_slots": clean_int(eng.get("active_slots")) or clean_int((server_health or {}).get("active_slots")) or clean_int((server_props or {}).get("total_slots")),
+        "cache_slots": clean_int(eng.get("cache_slots")) or clean_int((server_health or {}).get("cache_slots")),
+        "slot_park_mib": clean_int(eng.get("slot_park_mib")) if eng.get("slot_park_mib") is not None else clean_int((server_health or {}).get("slot_park_mib")),
+        "kv_cache_mode": kv_mode,
+        "kv_elastic_vmm": kv_elastic,
+        "prefix_cache_enabled": prefix_enabled,
+        "reasoning_effort_default": str(reasoning_default) if reasoning_default is not None else None,
+        "thinking_budget": clean_int(srv_rc.get("thinking_budget")) if srv_rc.get("thinking_budget") is not None else clean_int((config_data or {}).get("thinking_budget") if isinstance(config_data, dict) else None),
+        "fit_max_tokens": srv_rc.get("fit_max_tokens") if isinstance(srv_rc.get("fit_max_tokens"), bool) else (
+            (config_data or {}).get("fit_max_tokens") if isinstance(config_data, dict) and isinstance((config_data or {}).get("fit_max_tokens"), bool) else None
+        ),
+        "loop_guard": srv_rc.get("loop_guard") if isinstance(srv_rc.get("loop_guard"), bool) else None,
+        "sampling_defaults": sampling_defaults,
+        "speculation_modes": [str(x) for x in spec_modes],
+        "mtp_enabled": mtp_enabled,
+        "dflash_enabled": dflash_enabled,
+        "suffix_limit": clean_int(eng.get("suffix_limit")),
+        "system_prefix_chunk": clean_int(eng.get("system_prefix")),
+        "images_enabled": bool(eng["images"]) if isinstance(eng.get("images"), bool) else (
+            bool((server_health or {}).get("images")) if isinstance((server_health or {}).get("images"), bool) else None
+        ),
+        "live_lora_enabled": _flag_bool(eng.get("live_lora")),
+        "memory_note": sanitize_text((server_status or {}).get("memory_note"), 200),
+        "prior_server_requests": prior_requests,
+        "effective_env_knobs": env_knobs,
+    }, ALLOWED_ENGINE_CONFIG_KEYS)
+
+
+# ------------------------------------------------------------------------------------------------ benchmark runner
+def _extract_request_result(
+    phase: str,
+    repeat: int,
+    target_prompt_tokens: int,
+    stream_res: dict[str, Any],
+    metrics_row: dict[str, Any] | None,
+    tel_prefill: dict[str, Any],
+    tel_decode: dict[str, Any],
+    tel_overall: dict[str, Any],
+) -> dict[str, Any]:
+    usage = stream_res.get("usage") or {}
+    timings = stream_res.get("timings") or {}
+    mrow = metrics_row or {}
+
+    prompt_tokens = clean_int(mrow.get("prompt_tokens"))
+    if prompt_tokens is None:
+        prompt_tokens = clean_int(usage.get("prompt_tokens"))
+    if prompt_tokens is None and timings.get("prompt_n") is not None:
+        prompt_tokens = clean_int(timings.get("prompt_n")) + (clean_int(timings.get("cache_n")) or 0)
+
+    reused_tokens = clean_int(mrow.get("reused"))
+    if reused_tokens is None:
+        reused_tokens = clean_int(timings.get("cache_n"))
+    if reused_tokens is None:
+        ptd = usage.get("prompt_tokens_details") or {}
+        if isinstance(ptd, dict):
+            reused_tokens = clean_int(ptd.get("cached_tokens"))
+
+    new_prompt_tokens = (
+        max(0, prompt_tokens - reused_tokens)
+        if prompt_tokens is not None and reused_tokens is not None
+        else (prompt_tokens if prompt_tokens is not None and reused_tokens is None else None)
+    )
+    reuse_ratio = (
+        round(reused_tokens / float(prompt_tokens), 4)
+        if prompt_tokens and reused_tokens is not None
+        else None
+    )
+
+    output_tokens = clean_int(mrow.get("output_tokens"))
+    if output_tokens is None:
+        output_tokens = clean_int(usage.get("completion_tokens"))
+    if output_tokens is None:
+        output_tokens = clean_int(timings.get("predicted_n"))
+    engine_generated = clean_int(mrow.get("engine_generated"))
+
+    prompt_ms = clean_float(mrow.get("prompt_ms"), 2)
+    if prompt_ms is None:
+        prompt_ms = clean_float(timings.get("prompt_ms"), 2)
+
+    decode_ms = clean_float(mrow.get("decode_ms"), 2)
+    if decode_ms is None:
+        decode_ms = clean_float(timings.get("predicted_ms"), 2)
+
+    prefill_tok_s = clean_float(mrow.get("prefill_tok_s"), 2)
+    if prefill_tok_s is None:
+        prefill_tok_s = clean_float(timings.get("prompt_per_second"), 2)
+    if prefill_tok_s is None and new_prompt_tokens and prompt_ms and prompt_ms > 0:
+        prefill_tok_s = round(new_prompt_tokens / (prompt_ms / 1000.0), 2)
+
+    effective_prompt_tok_s = (
+        round(prompt_tokens / (prompt_ms / 1000.0), 2)
+        if prompt_tokens and prompt_ms and prompt_ms > 0
+        else None
+    )
+
+    decode_tok_s = clean_float(mrow.get("decode_tok_s"), 2)
+    if decode_tok_s is None:
+        decode_tok_s = clean_float(timings.get("predicted_per_second"), 2)
+    if decode_tok_s is None and output_tokens and decode_ms and decode_ms > 0:
+        decode_tok_s = round((engine_generated or output_tokens) / (decode_ms / 1000.0), 2)
+
+    drafts_offered = clean_int(mrow.get("drafts_offered"))
+    if drafts_offered is None:
+        drafts_offered = clean_int(timings.get("draft_n"))
+    drafts_accepted = clean_int(mrow.get("drafts_accepted"))
+    if drafts_accepted is None:
+        drafts_accepted = clean_int(timings.get("draft_n_accepted"))
+
+    if drafts_offered is None or drafts_accepted is None:
+        draft_rate = None
+        draft_status = "unavailable"
+    elif drafts_offered == 0:
+        draft_rate = None
+        draft_status = "zero_offered"
+    else:
+        draft_rate = round(drafts_accepted / float(drafts_offered), 4)
+        draft_status = "measured"
+
+    hit_rate = clean_float(mrow.get("hit_rate"), 4)
+    spec_off = mrow.get("spec_off") if isinstance(mrow.get("spec_off"), bool) else None
+    finish_reason = mrow.get("finish") or stream_res.get("finish_reason")
+    failed = bool(
+        stream_res.get("stream_error")
+        or finish_reason == "error"
+        or (output_tokens == 0 and prompt_ms is None and decode_ms is None)
+    )
+    status = "error" if failed else "ok"
+    error_code = "engine_error" if failed else None
+
+    return _allow_dict({
+        "phase": phase,
+        "repeat": repeat,
+        "status": status,
+        "error_code": error_code,
+        "target_prompt_tokens": target_prompt_tokens,
+        "prompt_tokens": prompt_tokens,
+        "reused_tokens": reused_tokens,
+        "new_prompt_tokens": new_prompt_tokens,
+        "reuse_ratio": reuse_ratio,
+        "output_tokens": output_tokens,
+        "engine_generated": engine_generated,
+        "finish_reason": finish_reason,
+        "prompt_ms": prompt_ms,
+        "decode_ms": decode_ms,
+        "ttft_ms": clean_float(stream_res.get("ttft_ms"), 2),
+        "wall_s": clean_float(stream_res.get("wall_s"), 3),
+        "prefill_tok_s": prefill_tok_s,
+        "effective_prompt_tok_s": effective_prompt_tok_s,
+        "decode_tok_s": decode_tok_s,
+        "drafts_offered": drafts_offered,
+        "drafts_accepted": drafts_accepted,
+        "draft_acceptance_rate": draft_rate,
+        "draft_acceptance_status": draft_status,
+        "expert_cache_hit_rate": hit_rate,
+        "spec_off": spec_off,
+        "telemetry_prefill": tel_prefill,
+        "telemetry_decode": tel_decode,
+        "telemetry_overall": tel_overall,
+    }, ALLOWED_REQUEST_RESULT_KEYS)
+
+
+def _error_request_result(phase: str, repeat: int, target_prompt_tokens: int, error_code: str) -> dict[str, Any]:
+    empty_tel = PhaseTelemetrySampler.summarize_window([])
+    return _allow_dict({
+        "phase": phase,
+        "repeat": repeat,
+        "status": "error",
+        "error_code": error_code,
+        "target_prompt_tokens": target_prompt_tokens,
+        "prompt_tokens": None,
+        "reused_tokens": None,
+        "new_prompt_tokens": None,
+        "reuse_ratio": None,
+        "output_tokens": None,
+        "engine_generated": None,
+        "finish_reason": None,
+        "prompt_ms": None,
+        "decode_ms": None,
+        "ttft_ms": None,
+        "wall_s": None,
+        "prefill_tok_s": None,
+        "effective_prompt_tok_s": None,
+        "decode_tok_s": None,
+        "drafts_offered": None,
+        "drafts_accepted": None,
+        "draft_acceptance_rate": None,
+        "draft_acceptance_status": "unavailable",
+        "expert_cache_hit_rate": None,
+        "spec_off": None,
+        "telemetry_prefill": empty_tel,
+        "telemetry_decode": empty_tel,
+        "telemetry_overall": empty_tel,
+    }, ALLOWED_REQUEST_RESULT_KEYS)
+
+
+def _med(values: list[float]) -> float | None:
+    return round(statistics.median(values), 2) if values else None
+
+
+def _spread_pct(values: list[float]) -> float | None:
+    if len(values) < 2:
+        return None
+    med = statistics.median(values)
+    if not med:
+        return None
+    return round((max(values) - min(values)) / med * 100.0, 2)
+
+
+def _aggregate_depth(cold_runs: list[dict[str, Any]], reuse_runs: list[dict[str, Any]]) -> dict[str, Any]:
+    all_runs = cold_runs + reuse_runs
+    ok_cold = [r for r in cold_runs if r.get("status") == "ok"]
+    ok_reuse = [r for r in reuse_runs if r.get("status") == "ok"]
+    all_ok = ok_cold + ok_reuse
+
+    def nums(rows: list[dict[str, Any]], key: str) -> list[float]:
+        return [float(r[key]) for r in rows if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
+
+    def tel_nums(rows: list[dict[str, Any]], win: str, key: str) -> list[float]:
+        out: list[float] = []
+        for r in rows:
+            w = r.get(win)
+            if isinstance(w, dict) and isinstance(w.get(key), (int, float)) and not isinstance(w.get(key), bool):
+                out.append(float(w[key]))
+        return out
+
+    offered_vals = [r["drafts_offered"] for r in all_ok if isinstance(r.get("drafts_offered"), int)]
+    accepted_vals = [r["drafts_accepted"] for r in all_ok if isinstance(r.get("drafts_accepted"), int)]
+    drafts_off_total = sum(offered_vals) if offered_vals else None
+    drafts_acc_total = sum(accepted_vals) if accepted_vals else None
+    draft_rate = (
+        round(drafts_acc_total / float(drafts_off_total), 4)
+        if drafts_off_total is not None and drafts_acc_total is not None and drafts_off_total > 0
+        else None
+    )
+
+    cold_pp = nums(ok_cold, "prefill_tok_s")
+    cold_tg = nums(ok_cold, "decode_tok_s")
+    reuse_tg = nums(ok_reuse, "decode_tok_s")
+    pp_util = tel_nums(cold_runs, "telemetry_prefill", "gpu_util_pct_mean")
+    tg_util = tel_nums(all_runs, "telemetry_decode", "gpu_util_pct_mean")
+    pp_rx = tel_nums(cold_runs, "telemetry_prefill", "pcie_rx_mb_s_mean")
+    tg_rx = tel_nums(all_runs, "telemetry_decode", "pcie_rx_mb_s_mean")
+    pp_tx = tel_nums(cold_runs, "telemetry_prefill", "pcie_tx_mb_s_mean")
+    tg_tx = tel_nums(all_runs, "telemetry_decode", "pcie_tx_mb_s_mean")
+    vram_peaks = tel_nums(all_runs, "telemetry_overall", "vram_used_mib_max")
+    ram_peaks = tel_nums(all_runs, "telemetry_overall", "ram_used_gib_max")
+    pcie_gens = [int(v) for v in tel_nums(all_runs, "telemetry_overall", "pcie_gen_max_observed")]
+    pcie_widths = [int(v) for v in tel_nums(all_runs, "telemetry_overall", "pcie_width_max_observed")]
+
+    return _allow_dict({
+        "cold_prompt_tokens_median": _med(nums(cold_runs, "prompt_tokens")),
+        "cold_reused_tokens_median": _med(nums(ok_cold, "reused_tokens")),
+        "cold_prompt_ms_median": _med(nums(ok_cold, "prompt_ms")),
+        "cold_prefill_tok_s_median": _med(cold_pp),
+        "cold_prefill_spread_pct": _spread_pct(cold_pp),
+        "cold_decode_tok_s_median": _med(cold_tg),
+        "cold_decode_spread_pct": _spread_pct(cold_tg),
+        "cold_ttft_ms_median": _med(nums(ok_cold, "ttft_ms")),
+        "reuse_prompt_tokens_median": _med(nums(ok_reuse, "prompt_tokens")),
+        "reuse_reused_tokens_median": _med(nums(ok_reuse, "reused_tokens")),
+        "reuse_ratio_median": round(statistics.median(nums(ok_reuse, "reuse_ratio")), 4) if nums(ok_reuse, "reuse_ratio") else None,
+        "reuse_prompt_ms_median": _med(nums(ok_reuse, "prompt_ms")),
+        "reuse_effective_prompt_tok_s_median": _med(nums(ok_reuse, "effective_prompt_tok_s")),
+        "reuse_decode_tok_s_median": _med(reuse_tg),
+        "reuse_decode_spread_pct": _spread_pct(reuse_tg),
+        "reuse_ttft_ms_median": _med(nums(ok_reuse, "ttft_ms")),
+        "drafts_offered_total": drafts_off_total,
+        "drafts_accepted_total": drafts_acc_total,
+        "draft_acceptance_rate": draft_rate,
+        "expert_cache_hit_rate_median": round(statistics.median(nums(all_ok, "expert_cache_hit_rate")), 4) if nums(all_ok, "expert_cache_hit_rate") else None,
+        "prefill_gpu_util_pct_mean": round(sum(pp_util) / len(pp_util), 1) if pp_util else None,
+        "decode_gpu_util_pct_mean": round(sum(tg_util) / len(tg_util), 1) if tg_util else None,
+        "prefill_pcie_rx_mb_s_mean": round(sum(pp_rx) / len(pp_rx), 2) if pp_rx else None,
+        "decode_pcie_rx_mb_s_mean": round(sum(tg_rx) / len(tg_rx), 2) if tg_rx else None,
+        "prefill_pcie_tx_mb_s_mean": round(sum(pp_tx) / len(pp_tx), 2) if pp_tx else None,
+        "decode_pcie_tx_mb_s_mean": round(sum(tg_tx) / len(tg_tx), 2) if tg_tx else None,
+        "peak_vram_used_mib": round(max(vram_peaks), 1) if vram_peaks else None,
+        "peak_ram_used_gib": round(max(ram_peaks), 2) if ram_peaks else None,
+        "pcie_gen_under_load": max(pcie_gens) if pcie_gens else None,
+        "pcie_width_under_load": max(pcie_widths) if pcie_widths else None,
+    }, ALLOWED_DEPTH_AGG_KEYS)
+
+
+_RE_OVERFLOW_PROMPT = re.compile(r"prompt\s*\((\d+)\s*tokens\)", re.IGNORECASE)
+
+
+def _execute_measured_request(
+    client: TinteroClient,
+    model_id: str,
+    prompt_text: str,
+    max_tokens: int,
+    *,
+    phase: str,
+    repeat: int,
+    target_prompt_tokens: int,
+    temperature: float,
+    reasoning_effort: str | None,
+    seed: int,
+    nvml_reader: T._Reader | None,
+    gpu_index: int,
+    sample_interval_s: float,
+) -> tuple[dict[str, Any], int | None]:
+    """Run one request with live telemetry and reconcile against GET /metrics?requests=all.
+
+    Returns (result_dict, overflow_reported_prompt_tokens_or_None).
+    """
+    before = client.get_json("/metrics?requests=all", timeout=10.0)
+    before_total = clean_int(((before or {}).get("totals") or {}).get("requests"))
+
+    sampler = PhaseTelemetrySampler(
+        client=client, nvml_reader=nvml_reader, gpu_index=gpu_index, interval_s=sample_interval_s
+    )
+    sampler.start()
+    try:
+        stream_res = client.stream_chat(
+            model_id, prompt_text, max_tokens,
+            temperature=temperature, reasoning_effort=reasoning_effort, seed=seed,
+        )
+    except DoctorHttpError as exc:
+        sampler.stop()
+        if exc.status == 400:
+            m = _RE_OVERFLOW_PROMPT.search(exc.message)
+            reported = int(m.group(1)) if m else None
+            return _error_request_result(phase, repeat, target_prompt_tokens, "http_400_context_or_request"), reported
+        code = f"http_{exc.status}" if exc.status is not None else "connection_error"
+        return _error_request_result(phase, repeat, target_prompt_tokens, code), None
+    finally:
+        sampler.stop()
+
+    after = client.get_json("/metrics?requests=all", timeout=10.0)
+    metrics_row = None
+    if isinstance(after, dict):
+        after_total = clean_int((after.get("totals") or {}).get("requests"))
+        reqs = after.get("requests") or []
+        if reqs and isinstance(reqs[0], dict):
+            if before_total is None or after_total is None or after_total > before_total:
+                metrics_row = reqs[0]
+
+    tel_pp, tel_tg, tel_all = sampler.split_summary(
+        stream_res["t_start"], stream_res["t_first"], stream_res["t_end"]
+    )
+    result = _extract_request_result(
+        phase, repeat, target_prompt_tokens, stream_res, metrics_row, tel_pp, tel_tg, tel_all
+    )
+    return result, None
+
+
+def run_benchmark(
+    client: TinteroClient,
+    model_id: str,
+    max_context: int | None,
+    *,
+    depths: list[int],
+    gen_tokens: int,
+    repeats: int,
+    warmup_runs: int,
+    run_prefix_reuse: bool,
+    temperature: float,
+    reasoning_effort: str | None,
+    prompt_gen: DoctorPromptGenerator,
+    nvml_reader: T._Reader | None,
+    gpu_index: int = 0,
+    sample_interval_s: float = 0.5,
+    simulated_engine: bool = False,
+    log=lambda s: None,
+) -> dict[str, Any]:
+    """Run warmup + multi-depth cold-prefill and prefix-reuse benchmarks."""
+    exact_tok = prompt_gen.tokenizer is not None
+    warmup_results: list[dict[str, Any]] = []
+
+    if max_context is None or max_context <= 0:
+        return _allow_dict({
+            "enabled": False,
+            "skipped_reason": "unknown_max_context",
+            "simulated_engine": simulated_engine,
+            "corpus_id": CORPUS_ID,
+            "corpus_seed": CORPUS_SEED,
+            "sizing_method": "exact_local_tokenizer" if exact_tok else "calibrated_chars",
+            "calibrated_chars_per_token": prompt_gen.chars_per_token if not exact_tok else None,
+            "calibrated_template_overhead": prompt_gen.template_overhead if not exact_tok else None,
+            "requested_depths": list(depths),
+            "gen_tokens": gen_tokens,
+            "repeats": repeats,
+            "warmup_runs_requested": warmup_runs,
+            "prefix_reuse_enabled": run_prefix_reuse,
+            "temperature": temperature,
+            "reasoning_effort_sent": reasoning_effort or "server-default",
+            "max_context": max_context,
+            "warmup": [],
+            "depths": plan_depths(depths, max_context, gen_tokens,
+                                  run_prefix_reuse=run_prefix_reuse, exact_tokenizer=exact_tok),
+            "decode_summary": [],
+        }, ALLOWED_BENCHMARK_KEYS)
+
+    # 1. Warmup (separate from measured runs; also calibrates chars_per_token if no local tokenizer).
+    warmup_gen = min(DEFAULT_WARMUP_GEN, max(1, max_context - MIN_PROMPT_TOKENS - 16))
+    warmup_target = min(DEFAULT_WARMUP_TOKENS, max(MIN_PROMPT_TOKENS, max_context - warmup_gen - 32))
+    if max_context > MIN_PROMPT_TOKENS + 16:
+        for w_idx in range(max(0, warmup_runs)):
+            log(f"[doctor] warmup {w_idx + 1}/{warmup_runs} (target ~{warmup_target} prompt tok, {warmup_gen} gen tok) ...")
+            w_prompt = prompt_gen.build_prompt(
+                warmup_target, tag=f"warmup-{w_idx + 1}", block_offset=w_idx * 17,
+                reasoning_effort=reasoning_effort, max_tokens_cap=max_context - warmup_gen - 16,
+            )
+            w_res, overflow_n = _execute_measured_request(
+                client, model_id, w_prompt, warmup_gen,
+                phase="warmup", repeat=w_idx + 1, target_prompt_tokens=warmup_target,
+                temperature=temperature, reasoning_effort=reasoning_effort, seed=100 + w_idx,
+                nvml_reader=nvml_reader, gpu_index=gpu_index, sample_interval_s=sample_interval_s,
+            )
+            if w_res["status"] == "ok" and not exact_tok and w_res.get("prompt_tokens"):
+                prompt_gen.update_calibration(w_prompt, w_res["prompt_tokens"])
+            elif overflow_n and not exact_tok:
+                prompt_gen.update_calibration(w_prompt, overflow_n)
+            warmup_results.append(w_res)
+
+    # 2. Plan depths respecting real max_context and reserving output room.
+    plans = plan_depths(
+        depths, max_context, gen_tokens,
+        run_prefix_reuse=run_prefix_reuse, exact_tokenizer=exact_tok,
+    )
+
+    depth_entries: list[dict[str, Any]] = []
+    decode_summary: list[dict[str, Any]] = []
+
+    for d_idx, plan in enumerate(plans):
+        nominal = plan["nominal_depth"]
+        if plan["status"] != "planned":
+            log(f"[doctor] depth {format_depth_label(nominal)}: skipped ({plan['skip_reason']})")
+            depth_entries.append(_allow_dict({
+                **plan,
+                "cold_runs": [],
+                "reuse_runs": [],
+                "summary": None,
+            }, ALLOWED_DEPTH_SUMMARY_KEYS))
+            continue
+
+        cold_target = plan["target_cold_prompt_tokens"]
+        reuse_target = plan["target_reuse_prompt_tokens"]
+        cold_runs: list[dict[str, Any]] = []
+        reuse_runs: list[dict[str, Any]] = []
+
+        for rep in range(1, repeats + 1):
+            offset = (d_idx + 1) * 1000 + rep * 137
+            tag_cold = f"cold-d{nominal}-r{rep}"
+            cold_prompt = prompt_gen.build_prompt(
+                cold_target, tag=tag_cold, block_offset=offset,
+                reasoning_effort=reasoning_effort, max_tokens_cap=cold_target,
+            )
+            log(
+                f"[doctor] depth {format_depth_label(nominal)} rep {rep}/{repeats}: "
+                f"cold prefill (target {cold_target} tok, gen {gen_tokens}) ..."
+            )
+            cold_res, overflow_n = _execute_measured_request(
+                client, model_id, cold_prompt, gen_tokens,
+                phase="prefill_cold", repeat=rep, target_prompt_tokens=cold_target,
+                temperature=temperature, reasoning_effort=reasoning_effort, seed=42 + rep,
+                nvml_reader=nvml_reader, gpu_index=gpu_index, sample_interval_s=sample_interval_s,
+            )
+            # If character-calibrated prompt slightly overshot max_context, recalibrate once and retry.
+            if cold_res["status"] == "error" and overflow_n and not exact_tok:
+                prompt_gen.update_calibration(cold_prompt, overflow_n)
+                safe_cap = max(MIN_PROMPT_TOKENS, max_context - gen_tokens - (DEFAULT_PREFIX_SUFFIX_TOKENS if run_prefix_reuse else 0) - 96)
+                retry_target = min(cold_target, safe_cap)
+                cold_prompt = prompt_gen.build_prompt(
+                    retry_target, tag=tag_cold + "-cal", block_offset=offset,
+                    reasoning_effort=reasoning_effort, max_tokens_cap=retry_target,
+                )
+                cold_res, _ = _execute_measured_request(
+                    client, model_id, cold_prompt, gen_tokens,
+                    phase="prefill_cold", repeat=rep, target_prompt_tokens=retry_target,
+                    temperature=temperature, reasoning_effort=reasoning_effort, seed=42 + rep,
+                    nvml_reader=nvml_reader, gpu_index=gpu_index, sample_interval_s=sample_interval_s,
+                )
+            elif cold_res["status"] == "ok" and not exact_tok and cold_res.get("prompt_tokens"):
+                prompt_gen.update_calibration(cold_prompt, cold_res["prompt_tokens"])
+
+            cold_runs.append(cold_res)
+
+            if run_prefix_reuse and cold_res["status"] == "ok":
+                actual_cold_toks = cold_res.get("prompt_tokens") or cold_target
+                remaining_for_suffix = max_context - gen_tokens - actual_cold_toks - 16
+                if remaining_for_suffix >= 16:
+                    suffix_budget = min(DEFAULT_PREFIX_SUFFIX_TOKENS, remaining_for_suffix)
+                    reuse_prompt = prompt_gen.build_prefix_followup(
+                        cold_prompt, suffix_tokens=suffix_budget, tag=f"reuse-d{nominal}-r{rep}"
+                    )
+                    log(
+                        f"[doctor] depth {format_depth_label(nominal)} rep {rep}/{repeats}: "
+                        f"prefix reuse (+~{suffix_budget} tok, gen {gen_tokens}) ..."
+                    )
+                    reuse_res, _ = _execute_measured_request(
+                        client, model_id, reuse_prompt, gen_tokens,
+                        phase="prefix_reuse", repeat=rep,
+                        target_prompt_tokens=reuse_target or (actual_cold_toks + suffix_budget),
+                        temperature=temperature, reasoning_effort=reasoning_effort, seed=142 + rep,
+                        nvml_reader=nvml_reader, gpu_index=gpu_index, sample_interval_s=sample_interval_s,
+                    )
+                    reuse_runs.append(reuse_res)
+
+        agg = _aggregate_depth(cold_runs, reuse_runs)
+        status = "ok" if any(r["status"] == "ok" for r in cold_runs) else "error"
+        depth_entries.append(_allow_dict({
+            **plan,
+            "status": status,
+            "cold_runs": cold_runs,
+            "reuse_runs": reuse_runs,
+            "summary": agg,
+        }, ALLOWED_DEPTH_SUMMARY_KEYS))
+
+        if status == "ok":
+            decode_summary.append({
+                "nominal_depth": nominal,
+                "actual_prompt_tokens_median": agg.get("cold_prompt_tokens_median"),
+                "cold_decode_tok_s": agg.get("cold_decode_tok_s_median"),
+                "reuse_decode_tok_s": agg.get("reuse_decode_tok_s_median"),
+                "draft_acceptance_rate": agg.get("draft_acceptance_rate"),
+                "expert_cache_hit_rate": agg.get("expert_cache_hit_rate_median"),
+                "decode_gpu_util_pct": agg.get("decode_gpu_util_pct_mean"),
+                "decode_pcie_rx_mb_s": agg.get("decode_pcie_rx_mb_s_mean"),
+            })
+
+    return _allow_dict({
+        "enabled": True,
+        "skipped_reason": None,
+        "simulated_engine": simulated_engine,
+        "corpus_id": CORPUS_ID,
+        "corpus_seed": CORPUS_SEED,
+        "sizing_method": "exact_local_tokenizer" if exact_tok else "calibrated_chars",
+        "calibrated_chars_per_token": prompt_gen.chars_per_token if not exact_tok else None,
+        "calibrated_template_overhead": prompt_gen.template_overhead if not exact_tok else None,
+        "requested_depths": list(depths),
+        "gen_tokens": gen_tokens,
+        "repeats": repeats,
+        "warmup_runs_requested": warmup_runs,
+        "prefix_reuse_enabled": run_prefix_reuse,
+        "temperature": temperature,
+        "reasoning_effort_sent": reasoning_effort or "server-default",
+        "max_context": max_context,
+        "warmup": warmup_results,
+        "depths": depth_entries,
+        "decode_summary": decode_summary,
+    }, ALLOWED_BENCHMARK_KEYS)
+
+
+# ------------------------------------------------------------------------------------------------ availability & notes
+def build_availability_and_notes(
+    hardware: dict[str, Any],
+    gguf: dict[str, Any],
+    engine_config: dict[str, Any],
+    benchmark: dict[str, Any],
+    diagnostics: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Explicitly separate unavailable metrics from real zeros and explain measurement limits."""
+    gpus = hardware.get("gpus") or []
+    drv = hardware.get("drivers") or {}
+    probe_src = drv.get("probe_source") or "none"
+
+    has_pcie_link = any(
+        g.get("pcie_gen_current") is not None or g.get("pcie_gen_max") is not None or g.get("pcie_width_current") is not None
+        for g in gpus
+    )
+    has_pcie_xfer = any(g.get("pcie_rx_mb_s") is not None or g.get("pcie_tx_mb_s") is not None for g in gpus)
+
+    all_runs: list[dict[str, Any]] = []
+    for d in benchmark.get("depths") or []:
+        all_runs.extend(d.get("cold_runs") or [])
+        all_runs.extend(d.get("reuse_runs") or [])
+    ok_runs = [r for r in all_runs if r.get("status") == "ok"]
+
+    has_per_req_hit = any(r.get("expert_cache_hit_rate") is not None for r in ok_runs)
+    has_agg_ecache = bool(
+        diagnostics.get("expert_cache_summary")
+        or diagnostics.get("expert_traffic")
+        or diagnostics.get("expert_cache_gpu_experts") is not None
+    )
+    has_draft_counters = any(r.get("drafts_offered") is not None for r in ok_runs)
+    any_drafts_offered = any((r.get("drafts_offered") or 0) > 0 for r in ok_runs)
+    reuse_runs = [r for d in (benchmark.get("depths") or []) for r in (d.get("reuse_runs") or []) if r.get("status") == "ok"]
+    has_reused_field = any(r.get("reused_tokens") is not None for r in reuse_runs)
+    any_prefix_reused = any((r.get("reused_tokens") or 0) > 0 for r in reuse_runs)
+
+    availability = _allow_dict({
+        "gpu_telemetry": {
+            "available": bool(gpus),
+            "source": probe_src,
+            "reason": None if gpus else "no_supported_gpu_telemetry_detected",
+        },
+        "pcie_link": {
+            "available": has_pcie_link,
+            "reason": None if has_pcie_link else (
+                "windows_dxgi_pdh_has_no_pcie_counters" if probe_src == "windows_dxgi_pdh"
+                else "pcie_link_counters_unavailable"
+            ),
+        },
+        "pcie_transfers": {
+            "available": has_pcie_xfer,
+            "reason": (
+                "nvml_20ms_sampled_throughput_not_total_bytes"
+                if has_pcie_xfer
+                else "pcie_throughput_not_supported_by_driver_or_backend"
+            ),
+        },
+        "driver_info": {
+            "available": bool(drv.get("nvidia_driver_version") or drv.get("amdgpu_driver_version")),
+            "reason": None if (drv.get("nvidia_driver_version") or drv.get("amdgpu_driver_version"))
+            else "driver_version_not_detected",
+        },
+        "gguf_metadata": {
+            "available": bool(gguf.get("available")),
+            "reason": gguf.get("unavailable_reason"),
+        },
+        "expert_cache_per_request": {
+            "available": has_per_req_hit,
+            "reason": None if has_per_req_hit else (
+                "engine_did_not_emit_per_request_hits_lookups_in_done_line"
+                if ok_runs else "benchmark_not_run"
+            ),
+        },
+        "expert_cache_aggregate": {
+            "available": has_agg_ecache,
+            "reason": None if has_agg_ecache else "requires_managed_config_mode_or_engine_log",
+        },
+        "speculative_decoding": {
+            "available": has_draft_counters,
+            "drafts_observed": any_drafts_offered,
+            "reason": (
+                None if (has_draft_counters and any_drafts_offered)
+                else "draft_counters_reported_zero_offered" if has_draft_counters
+                else "engine_did_not_report_draft_counters" if ok_runs
+                else "benchmark_not_run"
+            ),
+        },
+        "prefix_reuse": {
+            "available": has_reused_field,
+            "reuse_observed": any_prefix_reused,
+            "reason": (
+                None if (has_reused_field and any_prefix_reused)
+                else "prefix_reuse_reported_zero_reused_tokens" if has_reused_field
+                else "prefix_reuse_not_run_or_not_reported"
+            ),
+        },
+    }, ALLOWED_AVAILABILITY_KEYS)
+
+    notes: list[str] = [
+        "Null/N/A values indicate unavailable metrics and are never coerced to 0; numeric 0 is a measured zero.",
+        "Synthetic deterministic prompts isolate prefill, prefix reuse, and decode under fixed inputs; they do not match real chat workloads or different sampling/reasoning/context settings.",
+    ]
+    if benchmark.get("simulated_engine"):
+        notes.append("SIMULATED ENGINE: results were collected against Tintero's mock engine and do not reflect real GPU performance.")
+    if benchmark.get("sizing_method") == "calibrated_chars":
+        notes.append(
+            "Prompt lengths were character-calibrated against server-reported prompt_tokens (no local GGUF tokenizer loaded); compare actual_prompt_tokens rather than nominal depth labels."
+        )
+    if engine_config.get("reasoning_effort_default") and benchmark.get("reasoning_effort_sent") == "server-default":
+        notes.append(
+            f"Requests used the server's default reasoning effort ({engine_config['reasoning_effort_default']}); throughput differs between thinking-on and thinking-off runs."
+        )
+    if not has_agg_ecache:
+        notes.append(
+            "Aggregate expert-cache/host-store counters require either running `tintero doctor --config <preset>` (managed launch) or passing `--log <engine-log>`."
+        )
+    if drv.get("nvml_skipped_calls"):
+        notes.append(
+            "Some NVML calls were skipped for safety after crashing or timing out: " + ", ".join(drv["nvml_skipped_calls"])
+        )
+    notes.extend(hardware.get("pcie_warnings") or [])
+    return availability, notes
+
+
+# ------------------------------------------------------------------------------------------------ schema validation
+def validate_report_schema(report: dict[str, Any]) -> None:
+    """Verify the final JSON report strictly obeys the top-level and section allowlists."""
+    extra_top = set(report.keys()) - ALLOWED_TOP_LEVEL_KEYS
+    if extra_top:
+        raise ValueError(f"Disallowed top-level report keys: {sorted(extra_top)}")
+    checks = [
+        ("environment", ALLOWED_ENV_KEYS),
+        ("hardware", ALLOWED_HARDWARE_KEYS),
+        ("build", ALLOWED_BUILD_KEYS),
+        ("gguf", ALLOWED_GGUF_KEYS),
+        ("engine_config", ALLOWED_ENGINE_CONFIG_KEYS),
+        ("benchmark", ALLOWED_BENCHMARK_KEYS),
+        ("engine_diagnostics", ALLOWED_DIAGNOSTICS_KEYS),
+        ("availability", ALLOWED_AVAILABILITY_KEYS),
+    ]
+    for section, allowed in checks:
+        val = report.get(section)
+        if not isinstance(val, dict):
+            raise ValueError(f"Report section {section!r} must be a dict")
+        extra = set(val.keys()) - allowed
+        if extra:
+            raise ValueError(f"Disallowed keys in {section}: {sorted(extra)}")
+    for gpu in (report.get("hardware") or {}).get("gpus") or []:
+        extra = set(gpu.keys()) - ALLOWED_GPU_KEYS
+        if extra:
+            raise ValueError(f"Disallowed keys in hardware.gpus: {sorted(extra)}")
+    for depth in (report.get("benchmark") or {}).get("depths") or []:
+        extra = set(depth.keys()) - ALLOWED_DEPTH_SUMMARY_KEYS
+        if extra:
+            raise ValueError(f"Disallowed keys in benchmark.depths: {sorted(extra)}")
+        for run in (depth.get("cold_runs") or []) + (depth.get("reuse_runs") or []):
+            extra_r = set(run.keys()) - ALLOWED_REQUEST_RESULT_KEYS
+            if extra_r:
+                raise ValueError(f"Disallowed keys in request result: {sorted(extra_r)}")
+        if isinstance(depth.get("summary"), dict):
+            extra_s = set(depth["summary"].keys()) - ALLOWED_DEPTH_AGG_KEYS
+            if extra_s:
+                raise ValueError(f"Disallowed keys in depth summary: {sorted(extra_s)}")
+
+
+# ------------------------------------------------------------------------------------------------ markdown renderer
+def _fmt(val: Any, suffix: str = "", digits: int | None = None) -> str:
+    if val is None:
+        return "N/A"
+    if isinstance(val, bool):
+        return "yes" if val else "no"
+    if isinstance(val, float) and digits is not None:
+        return f"{val:.{digits}f}{suffix}"
+    return f"{val}{suffix}"
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    """Render a compact, readable Markdown report suitable for sharing in an issue."""
+    env = report["environment"]
+    hw = report["hardware"]
+    cpu = hw["cpu"]
+    mem = hw["memory"]
+    drv = hw["drivers"]
+    bld = report["build"]
+    gguf = report["gguf"]
+    cfg = report["engine_config"]
+    bench = report["benchmark"]
+    diag = report["engine_diagnostics"]
+    avail = report["availability"]
+
+    lines: list[str] = [
+        "# Tintero Doctor Report",
+        "",
+        f"- Generated (UTC): `{report['generated_at_utc']}` | Mode: `{report['mode']}` | Schema: `v{report['schema_version']}`",
+        f"- Tintero: `{_fmt(bld.get('tintero_version'))}` (`{bld.get('package_type')}`, commit `{_fmt(bld.get('git_commit'))}`, server `{_fmt(bld.get('server_engine_version'))}`)",
+        f"- Binary: `{_fmt(bld.get('engine_binary_name'))}` (sha256 `{_fmt(bld.get('engine_binary_sha256_prefix'))}`)"
+        + (f" | Bundled CUDA DLLs: `{', '.join(bld['bundled_cuda_dlls'])}`" if bld.get("bundled_cuda_dlls") else ""),
+        "",
+        "## Hardware, Drivers & Memory",
+        "",
+        f"- OS: `{env.get('os_system')} {env.get('os_release')}` (`{env.get('architecture')}`), Python `{env.get('python_version')}`",
+        f"- CPU: `{_fmt(cpu.get('name'))}` ({_fmt(cpu.get('physical_cores'))} cores / {_fmt(cpu.get('logical_threads'))} threads)",
+        f"- RAM: `{_fmt(mem.get('ram_used_gib'), ' GiB', 2)}` used / `{_fmt(mem.get('ram_total_gib'), ' GiB', 2)}` total (`{_fmt(mem.get('ram_available_gib'), ' GiB', 2)}` available) | Pagefile/Swap: `{_fmt(mem.get('pagefile_or_swap_used_gib'), ' GiB', 2)}` / `{_fmt(mem.get('pagefile_or_swap_total_gib'), ' GiB', 2)}`",
+        f"- Drivers: NVIDIA `{_fmt(drv.get('nvidia_driver_version'))}` | CUDA driver `{_fmt(drv.get('cuda_driver_version'))}` | AMDGPU `{_fmt(drv.get('amdgpu_driver_version'))}` (probe: `{drv.get('probe_source')}`)",
+    ]
+
+    if hw["gpus"]:
+        lines += [
+            "",
+            "| GPU | Vendor | VRAM used / total (MiB) | Util % | PCIe link (cur / max) | PCIe RX / TX (MB/s) | Temp / Power |",
+            "|---|---|---:|---:|---|---:|---|",
+        ]
+        for g in hw["gpus"]:
+            vram = f"{_fmt(g.get('vram_used_mib'), '', 0)} / {_fmt(g.get('vram_total_mib'), '', 0)}"
+            cur_l = f"Gen{_fmt(g.get('pcie_gen_current'))} x{_fmt(g.get('pcie_width_current'))}"
+            max_l = f"Gen{_fmt(g.get('pcie_gen_max'))} x{_fmt(g.get('pcie_width_max'))}"
+            xfer = f"{_fmt(g.get('pcie_rx_mb_s'), '', 1)} / {_fmt(g.get('pcie_tx_mb_s'), '', 1)}"
+            tp = f"{_fmt(g.get('temp_c'), ' C', 0)} / {_fmt(g.get('power_w'), ' W', 0)}"
+            lines.append(
+                f"| #{g.get('index')} {_fmt(g.get('name'))} | {_fmt(g.get('vendor'))} | {vram} | "
+                f"{_fmt(g.get('util_pct'), '%', 1)} | {cur_l} / {max_l} | {xfer} | {tp} |"
+            )
+    else:
+        lines.append("- GPUs: none detected (`N/A`)")
+
+    lines += ["", "## Model (GGUF) & Effective Engine Configuration", ""]
+    if gguf.get("available"):
+        routed = ", ".join(f"{k}:{v}" for k, v in (gguf.get("routed_expert_tensor_types") or {}).items()) or "N/A"
+        lines += [
+            f"- GGUF: `{_fmt(gguf.get('file_name'))}` (header sha256 `{_fmt(gguf.get('header_sha256_prefix'))}`, arch `{_fmt(gguf.get('architecture'))}`, name `{_fmt(gguf.get('general_name'))}`)",
+            f"- Geometry: blocks `{_fmt(gguf.get('block_count'))}`, trained ctx `{_fmt(gguf.get('context_length'))}`, experts `{_fmt(gguf.get('expert_used_count'))}/{_fmt(gguf.get('expert_count'))}`, vocab `{_fmt(gguf.get('vocab_size'))}`, shards `{_fmt(gguf.get('shards_found'))}/{_fmt(gguf.get('split_count'))}` (`{_fmt(gguf.get('total_shards_size_gib'), ' GiB', 2)}`)",
+            f"- Routed expert quant mix: `{routed}` | MTP tensors: `{_fmt(gguf.get('has_mtp_tensors'))}` | PLE tensors: `{_fmt(gguf.get('has_ple_tensors'))}`",
+        ]
+    else:
+        lines.append(f"- GGUF: `N/A` (reason: `{_fmt(gguf.get('unavailable_reason'))}`)")
+
+    lines += [
+        f"- Engine: `{_fmt(cfg.get('engine'))}` (`{_fmt(cfg.get('backend'))}`), model `{_fmt(cfg.get('model_id'))}`, preset `{_fmt(cfg.get('preset_name'))}`",
+        f"- Context & slots: `max_context={_fmt(cfg.get('max_context'))}` (trained `{_fmt(cfg.get('trained_context'))}`), active slots `{_fmt(cfg.get('active_slots'))}`, cache slots `{_fmt(cfg.get('cache_slots'))}`",
+        f"- Memory/caching: KV `{_fmt(cfg.get('kv_cache_mode'))}`, elastic VMM `{_fmt(cfg.get('kv_elastic_vmm'))}`, prefix cache `{_fmt(cfg.get('prefix_cache_enabled'))}`",
+        f"- Decoding: reasoning default `{_fmt(cfg.get('reasoning_effort_default'))}`, speculation `{', '.join(cfg.get('speculation_modes') or []) or 'off/unknown'}` (MTP=`{_fmt(cfg.get('mtp_enabled'))}`, DFlash2=`{_fmt(cfg.get('dflash_enabled'))}`, suffix_limit=`{_fmt(cfg.get('suffix_limit'))}`)",
+    ]
+    if cfg.get("effective_env_knobs"):
+        knobs = ", ".join(f"{k}={v}" for k, v in sorted(cfg["effective_env_knobs"].items()))
+        lines.append(f"- Allowlisted engine knobs: `{knobs}`")
+
+    if diag.get("available"):
+        lines += ["", "## Engine Diagnostics (Structured Log Counters)", ""]
+        if diag.get("expert_cache_gpu_experts") is not None:
+            lines.append(
+                f"- Startup residency: GPU weights `{_fmt(diag.get('gpu_weights_gib'), ' GiB', 2)}`, "
+                f"GPU expert cache `{diag['expert_cache_gpu_experts']}/{_fmt(diag.get('expert_cache_total_experts'))}` (`{_fmt(diag.get('expert_cache_gib'), ' GiB', 2)}`), "
+                f"pinned host pool `{_fmt(diag.get('host_pool_experts'))}/{_fmt(diag.get('host_pool_total_experts'))}` (`{_fmt(diag.get('host_pool_gib'), ' GiB', 2)}`, tier `{_fmt(diag.get('host_pool_tier'))}`)"
+            )
+        if diag.get("kv_cache_mode") is not None:
+            lines.append(
+                f"- KV cache: `{diag['kv_cache_mode']}`, mapped `{_fmt(diag.get('kv_mapped_gib'), ' GiB', 2)}` for `{_fmt(diag.get('kv_mapped_ctx'))}/{_fmt(diag.get('kv_max_ctx'))}` ctx, elastic=`{_fmt(diag.get('kv_elastic_mode'))}`"
+            )
+        ecs = diag.get("expert_cache_summary")
+        if isinstance(ecs, dict):
+            hr = f"{ecs['hit_rate'] * 100:.1f}%" if ecs.get("hit_rate") is not None else "N/A"
+            dhr = f"{ecs['decode_hit_rate'] * 100:.1f}%" if ecs.get("decode_hit_rate") is not None else "N/A"
+            lines.append(
+                f"- Expert cache summary: `{ecs['hits']}` hits / `{ecs['misses']}` misses ({hr}), "
+                f"decode `{ecs['decode_hits']}` hits / `{ecs['decode_misses']}` misses ({dhr}, bypass `{ecs['decode_bypasses']}`)"
+            )
+        for tr in diag.get("expert_traffic") or []:
+            lines.append(
+                f"- Expert traffic ({tr['phase']}): `{tr['tokens']}` tokens, `{tr['misses_per_token']}` misses/tok, `{tr['uploaded_mib_per_token']}` MiB/tok uploaded"
+            )
+        hs = diag.get("host_store_summary")
+        if isinstance(hs, dict):
+            rhr = f"{hs['ram_hit_rate'] * 100:.1f}%" if hs.get("ram_hit_rate") is not None else "N/A"
+            lines.append(
+                f"- Host store: `{hs['ram_hits']}` RAM hits, `{hs['disk_reads']}` disk reads (`{hs['disk_gib']}` GiB, {rhr} RAM hit, `{hs['demotes']}` demotes)"
+            )
+
+    lines += ["", "## Benchmark Results", ""]
+    if not bench.get("enabled"):
+        lines.append(f"Benchmark not executed (`{_fmt(bench.get('skipped_reason'))}`).")
+    else:
+        if bench.get("simulated_engine"):
+            lines.append("> **WARNING: SIMULATED / MOCK ENGINE** — numbers below are synthetic test data, not real GPU measurements.")
+            lines.append("")
+        lines.append(
+            f"- Corpus: `{bench['corpus_id']}` (seed `{bench['corpus_seed']}`, sizing `{bench['sizing_method']}`), "
+            f"`gen={bench['gen_tokens']}`, `repeats={bench['repeats']}`, `temperature={bench['temperature']}`, "
+            f"`reasoning_effort={bench['reasoning_effort_sent']}`, `max_context={bench['max_context']}`"
+        )
+        # Warmup section (explicitly separated)
+        lines += ["", "### Warmup (Excluded from Depth Medians)", ""]
+        if bench.get("warmup"):
+            lines += [
+                "| Run | Prompt tok | Reused | Output tok | Prompt (ms) | Prefill (tok/s) | Decode (tok/s) | TTFT (ms) | Status |",
+                "|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+            ]
+            for w in bench["warmup"]:
+                lines.append(
+                    f"| {w['repeat']} | {_fmt(w.get('prompt_tokens'))} | {_fmt(w.get('reused_tokens'))} | "
+                    f"{_fmt(w.get('output_tokens'))} | {_fmt(w.get('prompt_ms'), '', 1)} | "
+                    f"{_fmt(w.get('prefill_tok_s'), '', 1)} | {_fmt(w.get('decode_tok_s'), '', 1)} | "
+                    f"{_fmt(w.get('ttft_ms'), '', 1)} | {w['status']} |"
+                )
+        else:
+            lines.append("- No warmup runs executed.")
+
+        # Main depth matrix separating cold prefill, prefix reuse, and decode
+        lines += [
+            "",
+            "### Prefill (Cold), Prefix Reuse & Decode by Depth",
+            "",
+            "| Depth (actual tok) | Cold prefill (s / tok/s) | Cold decode (tok/s) | Prefix reuse (reused / prompt, s) | Warm decode (tok/s) | Draft acc | Expert hit | GPU util PP/TG | PCIe RX PP/TG (MB/s) | Peak VRAM (MiB) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        skipped_rows: list[str] = []
+        for d in bench.get("depths") or []:
+            lbl = format_depth_label(d["nominal_depth"])
+            if d["status"] == "skipped":
+                skipped_rows.append(f"- `{lbl}` (`{d['nominal_depth']}`): skipped (`{d['skip_reason']}`)")
+                continue
+            s = d.get("summary") or {}
+            clamp_mark = "*" if d.get("clamped_for_output_reserve") else ""
+            actual_str = _fmt(s.get("cold_prompt_tokens_median"), "", 0)
+            if d["status"] == "error":
+                err_codes = sorted({r.get("error_code") or "error" for r in (d.get("cold_runs") or []) if r.get("status") == "error"})
+                err_lbl = f"ERROR ({', '.join(err_codes) or 'error'})"
+                util_col = f"{_fmt(s.get('prefill_gpu_util_pct_mean'), '%', 0)} / {_fmt(s.get('decode_gpu_util_pct_mean'), '%', 0)}"
+                rx_col = f"{_fmt(s.get('prefill_pcie_rx_mb_s_mean'), '', 0)} / {_fmt(s.get('decode_pcie_rx_mb_s_mean'), '', 0)}"
+                vram_col = _fmt(s.get("peak_vram_used_mib"), "", 0)
+                lines.append(
+                    f"| {lbl}{clamp_mark} ({actual_str}) | {err_lbl} | N/A | skipped | N/A | N/A | N/A | {util_col} | {rx_col} | {vram_col} |"
+                )
+                continue
+            pp_s = _fmt(s["cold_prompt_ms_median"] / 1000.0, "s", 2) if s.get("cold_prompt_ms_median") is not None else "N/A"
+            pp_r = _fmt(s.get("cold_prefill_tok_s_median"), "", 1)
+            cold_tg = _fmt(s.get("cold_decode_tok_s_median"), "", 1)
+            if s.get("reuse_prompt_tokens_median") is not None:
+                r_s = _fmt(s["reuse_prompt_ms_median"] / 1000.0, "s", 2) if s.get("reuse_prompt_ms_median") is not None else "N/A"
+                reuse_col = f"{_fmt(s.get('reuse_reused_tokens_median'), '', 0)}/{_fmt(s.get('reuse_prompt_tokens_median'), '', 0)}, {r_s}"
+            else:
+                reuse_col = "N/A"
+            warm_tg = _fmt(s.get("reuse_decode_tok_s_median"), "", 1)
+            if s.get("draft_acceptance_rate") is not None:
+                draft_col = f"{s['draft_acceptance_rate'] * 100:.1f}% ({s['drafts_accepted_total']}/{s['drafts_offered_total']})"
+            elif s.get("drafts_offered_total") == 0:
+                draft_col = "0 offered"
+            else:
+                draft_col = "N/A"
+            ec_hit = f"{s['expert_cache_hit_rate_median'] * 100:.1f}%" if s.get("expert_cache_hit_rate_median") is not None else "N/A"
+            util_col = f"{_fmt(s.get('prefill_gpu_util_pct_mean'), '%', 0)} / {_fmt(s.get('decode_gpu_util_pct_mean'), '%', 0)}"
+            rx_col = f"{_fmt(s.get('prefill_pcie_rx_mb_s_mean'), '', 0)} / {_fmt(s.get('decode_pcie_rx_mb_s_mean'), '', 0)}"
+            vram_col = _fmt(s.get("peak_vram_used_mib"), "", 0)
+            lines.append(
+                f"| {lbl}{clamp_mark} ({actual_str}) | {pp_s} / {pp_r} | {cold_tg} | {reuse_col} | "
+                f"{warm_tg} | {draft_col} | {ec_hit} | {util_col} | {rx_col} | {vram_col} |"
+            )
+
+        if any(d.get("clamped_for_output_reserve") for d in bench.get("depths") or []):
+            lines.append("")
+            lines.append(f"`*` Target prompt length was clamped below nominal depth to reserve `{bench['gen_tokens']}` output tokens and safety margin inside `max_context={bench['max_context']}`.")
+        if skipped_rows:
+            lines += ["", "### Skipped Depths", ""] + skipped_rows
+
+    lines += ["", "## Metric Availability & Limits", ""]
+    for key, info in avail.items():
+        state = "available" if info.get("available") else "unavailable (N/A)"
+        reason = f" — {info['reason']}" if info.get("reason") else ""
+        lines.append(f"- `{key}`: **{state}**{reason}")
+
+    if report.get("comparability_notes"):
+        lines += ["", "## Comparability & Privacy Notes", ""]
+        for note in report["comparability_notes"]:
+            lines.append(f"- {note}")
+    lines.append(
+        "- Privacy: generated strictly locally from an explicit field allowlist. No prompts, replies, API keys, personal paths, raw logs, or automatic uploads are included."
+    )
+    return "\n".join(lines) + "\n"
+
+
+# ------------------------------------------------------------------------------------------------ managed server helper
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_server_ready(client: TinteroClient, proc: subprocess.Popen, timeout_s: float = 600.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"managed Tintero server exited early with code {proc.returncode}")
+        health = client.get_json("/health", timeout=2.0)
+        if isinstance(health, dict) and health.get("ready"):
+            return health
+        time.sleep(0.5)
+    raise RuntimeError(f"managed Tintero server did not become ready within {timeout_s:.0f}s")
+
+
+def _stop_managed_server(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            proc.kill()
+            proc.wait(timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+# ------------------------------------------------------------------------------------------------ orchestrator
+def run_doctor(
+    *,
+    url: str | None = None,
+    config_path: str | Path | None = None,
+    model_path: str | Path | None = None,
+    tokenizer_dir: str | Path | None = None,
+    log_path: str | Path | None = None,
+    api_key: str = "",
+    depths: list[int] | None = None,
+    gen_tokens: int = DEFAULT_GEN_TOKENS,
+    repeats: int = 1,
+    warmup_runs: int = 1,
+    run_prefix_reuse: bool = True,
+    no_bench: bool = False,
+    temperature: float = 0.0,
+    reasoning_effort: str = "server-default",
+    gpu_index: int = 0,
+    max_context_override: int | None = None,
+    request_timeout: float = 1800.0,
+    startup_timeout: float = 600.0,
+    sample_interval_s: float = 0.5,
+    root: Path = ROOT,
+    nvml_reader: T._Reader | None = None,
+    allow_nvidia_smi: bool = True,
+    log=lambda s: None,
+) -> dict[str, Any]:
+    """Run hardware/config/GGUF probes and (optionally) the reproducible benchmark."""
+    cfg_p = Path(config_path) if config_path else None
+    config_data: dict[str, Any] | None = None
+    if cfg_p is not None:
+        raw_cfg = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw_cfg, dict):
+            raise ValueError("config file must contain a JSON object")
+        config_data = maya_names.env_in(raw_cfg)
+
+    managed_proc: subprocess.Popen | None = None
+    temp_dir: tempfile.TemporaryDirectory | None = None
+    managed_log_path: Path | None = None
+    effective_url = url
+    mode = "probe_only" if no_bench and not url else ("attach" if url else "managed")
+
+    # Resolve model path from CLI arg or config.
+    resolved_model: Path | None = Path(model_path) if model_path else None
+    if resolved_model is None and isinstance(config_data, dict):
+        args_list = config_data.get("args") or []
+        if "--model" in args_list[:-1]:
+            m_arg = args_list[args_list.index("--model") + 1]
+            cand = Path(config_data.get("cwd") or root) / m_arg
+            resolved_model = cand
+
+    own_nvml = nvml_reader is None
+    reader = nvml_reader or T._Reader(quiet=True)
+    reader.quiet = True
+
+    try:
+        # Start managed server when --config is given without --url and benchmarking is enabled.
+        if effective_url is None and cfg_p is not None and not no_bench:
+            mode = "managed"
+            temp_dir = tempfile.TemporaryDirectory(prefix="tintero-doctor-")
+            managed_log_path = Path(temp_dir.name) / "engine.log"
+            managed_cfg_path = Path(temp_dir.name) / "doctor-config.json"
+            port = _free_loopback_port()
+            managed_cfg = dict(config_data or {})
+            managed_cfg["log"] = str(managed_log_path)
+            if not managed_cfg.get("cwd"):
+                managed_cfg["cwd"] = str(root)
+            if max_context_override is not None:
+                m_args = list(managed_cfg.get("args") or [])
+                if "--max-context" in m_args[:-1]:
+                    m_args[m_args.index("--max-context") + 1] = str(max_context_override)
+                elif "--ctx" in m_args[:-1]:
+                    m_args[m_args.index("--ctx") + 1] = str(max_context_override)
+                else:
+                    m_args.extend(["--max-context", str(max_context_override)])
+                managed_cfg["args"] = m_args
+            managed_env = dict(managed_cfg.get("env") or {})
+            managed_env.setdefault("TINTERO_SPEC_METRICS", "1")
+            managed_cfg["env"] = managed_env
+            managed_cfg_path.write_text(json.dumps(managed_cfg), encoding="utf-8")
+
+            cmd = [
+                sys.executable, str(root / "serve" / "server.py"),
+                "--engine", "tintero",
+                "--config", str(managed_cfg_path),
+                "--host", "127.0.0.1",
+                "--port", str(port),
+            ]
+            if model_path:
+                cmd.extend(["--model", str(model_path)])
+            if api_key:
+                cmd.extend(["--api-key", api_key])
+            env = {**os.environ, "MAYA_SERVER_LOG": "0"}
+            log(f"[doctor] starting temporary local Tintero server on 127.0.0.1:{port} ...")
+            managed_proc = subprocess.Popen(
+                cmd, cwd=str(root), env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            effective_url = f"http://127.0.0.1:{port}"
+            client = TinteroClient(effective_url, api_key=api_key, timeout=request_timeout)
+            _wait_server_ready(client, managed_proc, timeout_s=startup_timeout)
+            log("[doctor] managed server ready.")
+        elif effective_url is not None:
+            client = TinteroClient(effective_url, api_key=api_key, timeout=request_timeout)
+        else:
+            client = None
+
+        server_health = client.get_json("/health") if client else None
+        server_models = client.get_json("/v1/models") if client else None
+        server_status = client.get_json("/v1/status") if client else None
+        server_props = client.get_json("/props") if client else None
+        server_metrics = client.get_json("/metrics?requests=all") if client else None
+
+        if client is not None and server_health is None and server_metrics is None and server_models is None:
+            raise RuntimeError("could not reach Tintero server at the specified URL")
+
+        # Try reading local GGUF path from /props only if user didn't pass --model/--config model.
+        if resolved_model is None and isinstance(server_props, dict) and server_props.get("model_path"):
+            cand = Path(str(server_props["model_path"]))
+            if cand.is_file():
+                resolved_model = cand
+
+        hardware = probe_hardware(nvml_reader=reader, server_metrics=server_metrics,
+                                  allow_nvidia_smi=allow_nvidia_smi)
+        build = probe_build(
+            root=root, config=config_data, server_metrics=server_metrics,
+            server_health=server_health, server_props=server_props,
+        )
+        gguf = probe_gguf(resolved_model)
+
+        # Optional local tokenizer for exact prompt sizing.
+        tok = None
+        tmpl = None
+        if tokenizer_dir and (Path(tokenizer_dir) / "vocab.json").is_file():
+            try:
+                import strata_tokenizer as ST
+                tok = ST.Tokenizer.from_dir(Path(tokenizer_dir))
+            except Exception:  # noqa: BLE001
+                tok = None
+        elif resolved_model is not None and resolved_model.is_file() and gguf.get("available"):
+            try:
+                from serve.server import gguf_frontend
+                tok, tmpl = gguf_frontend(resolved_model)
+            except Exception:  # noqa: BLE001
+                tok = tmpl = None
+
+        # Pre-benchmark engine config & diagnostics (may be enriched after managed shutdown).
+        pre_diag = (
+            parse_engine_log(Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines(), source="user_log")
+            if log_path and Path(log_path).is_file()
+            else _allow_dict({"source": "none", "available": False, "unavailable_reason": "no_engine_log_provided"}, ALLOWED_DIAGNOSTICS_KEYS)
+        )
+        engine_config = collect_engine_config(
+            url=effective_url,
+            api_key_configured=bool(api_key),
+            config_path=cfg_p,
+            config_data=config_data,
+            server_health=server_health,
+            server_models=server_models,
+            server_status=server_status,
+            server_props=server_props,
+            server_metrics=server_metrics,
+            diagnostics=pre_diag,
+        )
+
+        # Detect whether target server is Tintero's mock engine.
+        simulated_engine = bool(
+            engine_config.get("backend") == "mock"
+            or (engine_config.get("model_id") == "mock" and engine_config.get("engine") is None)
+        )
+
+        depth_list = list(depths) if depths is not None else list(DEFAULT_DEPTHS)
+        if no_bench or client is None:
+            benchmark = _allow_dict({
+                "enabled": False,
+                "skipped_reason": "no_bench_flag" if no_bench else "no_server_configured",
+                "simulated_engine": simulated_engine,
+                "corpus_id": CORPUS_ID,
+                "corpus_seed": CORPUS_SEED,
+                "sizing_method": "exact_local_tokenizer" if tok is not None else "calibrated_chars",
+                "calibrated_chars_per_token": None,
+                "calibrated_template_overhead": None,
+                "requested_depths": depth_list,
+                "gen_tokens": gen_tokens,
+                "repeats": repeats,
+                "warmup_runs_requested": warmup_runs,
+                "prefix_reuse_enabled": run_prefix_reuse,
+                "temperature": temperature,
+                "reasoning_effort_sent": reasoning_effort,
+                "max_context": engine_config.get("max_context"),
+                "warmup": [],
+                "depths": plan_depths(depth_list, engine_config.get("max_context"), gen_tokens,
+                                      run_prefix_reuse=run_prefix_reuse, exact_tokenizer=tok is not None),
+                "decode_summary": [],
+            }, ALLOWED_BENCHMARK_KEYS)
+        else:
+            model_id = engine_config.get("model_id") or "qwen4"
+            prompt_gen = DoctorPromptGenerator(seed=CORPUS_SEED, tokenizer=tok, template=tmpl)
+            benchmark = run_benchmark(
+                client,
+                model_id,
+                engine_config.get("max_context"),
+                depths=depth_list,
+                gen_tokens=gen_tokens,
+                repeats=repeats,
+                warmup_runs=warmup_runs,
+                run_prefix_reuse=run_prefix_reuse,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                prompt_gen=prompt_gen,
+                nvml_reader=reader if hardware["drivers"].get("probe_source") == "nvml" else None,
+                gpu_index=gpu_index,
+                sample_interval_s=sample_interval_s,
+                simulated_engine=simulated_engine,
+                log=log,
+            )
+
+        # Shut down managed server cleanly so engine flushes its expert-cache shutdown summary.
+        if managed_proc is not None:
+            log("[doctor] stopping temporary local server to collect engine summary ...")
+            _stop_managed_server(managed_proc)
+            managed_proc = None
+
+        diagnostics = pre_diag
+        if managed_log_path is not None and managed_log_path.is_file():
+            diagnostics = parse_engine_log(
+                managed_log_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+                source="managed_engine_log",
+            )
+            # Re-collect engine config with parsed KV/elastic facts from managed log.
+            engine_config = collect_engine_config(
+                url=effective_url,
+                api_key_configured=bool(api_key),
+                config_path=cfg_p,
+                config_data=config_data,
+                server_health=server_health,
+                server_models=server_models,
+                server_status=server_status,
+                server_props=server_props,
+                server_metrics=server_metrics,
+                diagnostics=diagnostics,
+            )
+
+        availability, notes = build_availability_and_notes(
+            hardware, gguf, engine_config, benchmark, diagnostics
+        )
+
+        report = _allow_dict({
+            "schema_version": SCHEMA_VERSION,
+            "tool": "tintero-doctor",
+            "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "mode": mode,
+            "environment": _allow_dict({
+                "os_system": platform.system() or None,
+                "os_release": platform.release() or None,
+                "os_version": platform.version()[:120] if platform.version() else None,
+                "architecture": platform.machine() or None,
+                "python_version": platform.python_version(),
+            }, ALLOWED_ENV_KEYS),
+            "hardware": hardware,
+            "build": build,
+            "gguf": gguf,
+            "engine_config": engine_config,
+            "benchmark": benchmark,
+            "engine_diagnostics": diagnostics,
+            "availability": availability,
+            "comparability_notes": notes,
+        }, ALLOWED_TOP_LEVEL_KEYS)
+        validate_report_schema(report)
+        return report
+    finally:
+        if managed_proc is not None:
+            _stop_managed_server(managed_proc)
+        if temp_dir is not None:
+            temp_dir.cleanup()
+        if own_nvml:
+            reader._stop()
+
+
+# ------------------------------------------------------------------------------------------------ CLI
+def build_parser(prog: str = "tintero.py doctor") -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog=prog,
+        description=(
+            "Run hardware, driver, PCIe, GGUF, and reproducible multi-depth performance diagnostics "
+            "and write an anonymized JSON report plus Markdown summary locally."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  Attach to a running Tintero server:\n"
+            "    START-TINTERO.bat doctor --url http://127.0.0.1:19257 --depths 1k,8k,32k,64k,128k,256k\n"
+            "  Launch temporarily from a Qwen4 preset (captures engine cache diagnostics too):\n"
+            "    START-TINTERO.bat doctor --config docs\\qwen4\\native-iq3-xxs.json --model C:\\Models\\Qwen4.gguf --quick\n"
+            "  Probe hardware/build/GGUF without running inference:\n"
+            "    START-TINTERO.bat doctor --no-bench --config docs\\qwen4\\native-iq3-xxs.json\n"
+        ),
+    )
+    ap.add_argument("--url", help="base URL of an already-running Tintero server (e.g. http://127.0.0.1:19257)")
+    ap.add_argument("--config", help="preset/config JSON (used to inspect settings or launch a temporary local server)")
+    ap.add_argument("--model", help="local GGUF model path (for GGUF metadata inspection and exact tokenization)")
+    ap.add_argument("--tokenizer", help="optional exported tokenizer directory for exact prompt sizing")
+    ap.add_argument("--log", help="optional existing engine log file to parse allowlisted cache/KV counters from")
+    ap.add_argument("--api-key", default=os.environ.get("TINTERO_API_KEY") or os.environ.get("MAYA_API_KEY") or "",
+                    help="API key for protected server endpoints (never written to the report)")
+    ap.add_argument("--depths", default=None,
+                    help="comma-separated context depths (default: 1k,8k,32k,64k,128k,256k)")
+    ap.add_argument("--quick", action="store_true",
+                    help="shorthand for --depths 1k,8k,32k")
+    ap.add_argument("--gen", type=int, default=DEFAULT_GEN_TOKENS,
+                    help=f"output tokens reserved & generated per measured request (default: {DEFAULT_GEN_TOKENS})")
+    ap.add_argument("--repeats", type=int, default=1,
+                    help="measured repeats per depth (default: 1)")
+    ap.add_argument("--warmup", type=int, default=1,
+                    help="separate warmup requests before measured depths (default: 1)")
+    ap.add_argument("--no-prefix-reuse", action="store_true",
+                    help="skip the prefix-reuse follow-up phase")
+    ap.add_argument("--no-bench", action="store_true",
+                    help="collect hardware, driver, PCIe, build, GGUF, and config info without running inference")
+    ap.add_argument("--temperature", type=float, default=0.0,
+                    help="sampling temperature for benchmark requests (default: 0 for deterministic greedy decode)")
+    ap.add_argument("--reasoning-effort", default="server-default",
+                    help="reasoning effort sent in requests: server-default, off/none, low, medium, high, max")
+    ap.add_argument("--gpu", type=int, default=0,
+                    help="GPU index for local NVML/AMD telemetry polling (default: 0)")
+    ap.add_argument("--max-context", type=int, default=None,
+                    help="override --max-context when launching a temporary managed server with --config")
+    ap.add_argument("--timeout", type=float, default=1800.0,
+                    help="per-request HTTP timeout in seconds (default: 1800)")
+    ap.add_argument("--startup-timeout", type=float, default=600.0,
+                    help="managed server startup timeout in seconds (default: 600)")
+    ap.add_argument("--out", help="output path prefix without extension (writes <out>.json and <out>.md)")
+    ap.add_argument("--out-json", help="explicit output path for the anonymized JSON report")
+    ap.add_argument("--out-md", help="explicit output path for the human-readable Markdown summary")
+    ap.add_argument("--out-dir", default=".", help="directory for default timestamped report files (default: .)")
+    ap.add_argument("--stdout", action="store_true", help="also print the full Markdown summary to stdout")
+    ap.add_argument("--quiet", action="store_true", help="suppress progress messages on stderr")
+    return ap
+
+
+def main(argv: list[str] | None = None, *, prog: str = "tintero.py doctor") -> int:
+    ap = build_parser(prog=prog)
+    args = ap.parse_args(argv)
+
+    if args.gen < 1:
+        ap.error("--gen must be at least 1")
+    if args.repeats < 1:
+        ap.error("--repeats must be at least 1")
+    if args.warmup < 0:
+        ap.error("--warmup must be non-negative")
+    if args.max_context is not None and args.max_context < MIN_PROMPT_TOKENS:
+        ap.error(f"--max-context must be at least {MIN_PROMPT_TOKENS}")
+    if not (0.0 <= args.temperature < float("inf")):
+        ap.error("--temperature must be finite and non-negative")
+    if not args.no_bench and not args.url and not args.config:
+        ap.error("pass --url <server-url> to test a running server, --config <preset.json> to launch one locally, or --no-bench for a hardware/build probe")
+
+    try:
+        if args.depths is not None:
+            depth_list = parse_depths(args.depths)
+        elif args.quick:
+            depth_list = list(QUICK_DEPTHS)
+        else:
+            depth_list = list(DEFAULT_DEPTHS)
+    except ValueError as exc:
+        ap.error(str(exc))
+
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    if args.out:
+        base = Path(args.out)
+        json_path = Path(args.out_json) if args.out_json else base.with_suffix(".json")
+        md_path = Path(args.out_md) if args.out_md else base.with_suffix(".md")
+    else:
+        out_dir = Path(args.out_dir)
+        json_path = Path(args.out_json) if args.out_json else out_dir / f"tintero-doctor-{stamp}.json"
+        md_path = Path(args.out_md) if args.out_md else out_dir / f"tintero-doctor-{stamp}.md"
+
+    log = (lambda _s: None) if args.quiet else (lambda s: print(s, file=sys.stderr, flush=True))
+
+    try:
+        report = run_doctor(
+            url=args.url,
+            config_path=args.config,
+            model_path=args.model,
+            tokenizer_dir=args.tokenizer,
+            log_path=args.log,
+            api_key=args.api_key,
+            depths=depth_list,
+            gen_tokens=args.gen,
+            repeats=args.repeats,
+            warmup_runs=args.warmup,
+            run_prefix_reuse=not args.no_prefix_reuse,
+            no_bench=args.no_bench,
+            temperature=args.temperature,
+            reasoning_effort=args.reasoning_effort,
+            gpu_index=args.gpu,
+            max_context_override=args.max_context,
+            request_timeout=args.timeout,
+            startup_timeout=args.startup_timeout,
+            log=log,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"tintero doctor: {exc}", file=sys.stderr)
+        return 2
+
+    md_text = render_markdown(report)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    md_path.write_text(md_text, encoding="utf-8")
+
+    if args.stdout:
+        sys.stdout.write(md_text)
+    else:
+        print(f"Tintero Doctor report written locally:\n  JSON: {json_path}\n  Markdown: {md_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

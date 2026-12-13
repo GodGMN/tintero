@@ -7,6 +7,9 @@ Choose a JSON file from `docs/inkling2-mini/`. Each hardware preset uses Inkling
 | RX 7900 XTX (`gfx1100`) | Single conversation | `ik2-mini-gfx1100.json` | IQ4_NL | FP8 | 393,216 |
 | RX 7900 XTX (`gfx1100`) | Coding in one conversation, MTP drafter | `ik2-mini-gfx1100-mtp.json` | IQ4_NL | FP8 | 262,144 |
 | RX 7900 XTX (`gfx1100`) | Long coding conversation, MTP drafter | `ik2-mini-gfx1100-mtp-long.json` | IQ4_NL | FP4 global | 524,288 |
+| [Radeon AI PRO R9700](HIP-PORT.md#radeon-ai-pro-r9700) (`gfx1201`, experimental) | First hardware check | `ik2-mini-gfx1201.json` | IQ4_NL | FP8 | 32,768 |
+| [Radeon AI PRO R9700](RDNA4.md) (`gfx1201`, experimental) | Faster decode with baseline prefill | [`ik2-mini-gfx1201-decode.json`](inkling2-mini/ik2-mini-gfx1201-decode.json) | IQ4_NL | FP8 | 32,768 |
+| [Radeon AI PRO R9700](RDNA4.md) (`gfx1201`, experimental) | Fast single stream, WMMA | [`ik2-mini-gfx1201-fast.json`](inkling2-mini/ik2-mini-gfx1201-fast.json) | IQ4_NL | FP8 | 32,768 |
 | Strix Halo (`gfx1151`, experimental) | Long context on unified RAM | `strix-halo-gfx1151.json` | IQ4_NL | Paged FP4 | 524,288 |
 | RTX 4070 / 12 GB CUDA card, 32 GB system RAM | Single conversation (tiered VRAM / RAM / disk) | `cuda-12gb-tiered.json` | IQ4_NL | FP4 global | 32,768 |
 | RTX 3090, 4090 or 5090 with 24 GB+ | Long chat on one card | `cuda-24gb-fp4.json` | IQ4_NL | FP4 global | 262,144 |
@@ -141,10 +144,10 @@ For CUDA containers, mount both directories under `/opt/tintero`.
 docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" -v "$PWD/ik2:/opt/tintero/ik2:ro" \
   -e TINTERO_CONFIG=docs/inkling2-mini/dgx-spark-quality.json \
-  ghcr.io/godgmn/tintero:v0.3.0-cuda
+  ghcr.io/godgmn/tintero:v0.4.0-cuda
 ```
 
-The HIP image uses `v0.3.0-hip-gfx1100` and defaults to the RX 7900 XTX preset. Pass `--device=/dev/kfd --device=/dev/dri` for ROCm. Set `TINTERO_MODEL` to override the GGUF path inside the container. Explicit `IK2_*` environment settings override preset values. Inside the container, the server listens on `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`). The example publishes it on the host at `127.0.0.1:8085`.
+The HIP image uses `v0.4.0-hip-gfx1100` and defaults to the RX 7900 XTX preset. Pass `--device=/dev/kfd --device=/dev/dri` for ROCm. Set `TINTERO_MODEL` to override the GGUF path inside the container. Explicit `IK2_*` environment settings override preset values. Inside the container, the server listens on `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`). The example publishes it on the host at `127.0.0.1:8085`.
 
 For a release tarball, extract it into an empty directory on Ubuntu 24.04 with the matching CUDA 13.1 or ROCm 7.2 runtime libraries. From that directory, activate a Python virtual environment, run `pip install -r requirements.txt`, export the tokenizer, and start the server.
 

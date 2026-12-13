@@ -1,4 +1,5 @@
 """Run from an extracted CUDA package with its release dependencies installed."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -40,14 +41,20 @@ def run(command, expected, env):
 
 def main(platform):
     for name in (
+        "docs/qwen4/native-iq3-xxs.json", "docs/qwen4/native-iq3-xxs-code.json",
         PRESET, "docs/qwen4/native-q4-k-m-mtp.json", "docs/qwen4/native-q4-k-m-dflash2.json",
         "docs/qwen4/native-q4-k-m-vision.json", "docs/qwen4/README.md",
         "tools/vision/CMakeLists.txt", "tools/vision/strata_vision.cpp", "tools/vision/ggml_vision_precision.py",
         "tools/qwen4_native_check.py", "tests/qwen4_native_greedy.json",
+        "serve/doctor.py", "docs/DOCTOR.md", "tools/spec_metrics.py",
         "docs/inkling2-mini/cuda-24gb-fp4.json", "tools/ik2/chat_template.jinja",
     ):
         if not Path(name).is_file():
             raise AssertionError(f"Missing package file: {name}")
+    coding = json.loads(Path("docs/qwen4/native-iq3-xxs-code.json").read_text(encoding="utf-8"))
+    table = ROOT / coding["env"]["TINTERO_QWEN4_DRAFT_VOCAB_FILE"]
+    if table.stat().st_size != 40960 * 4:
+        raise AssertionError(f"Invalid IQ3_XXS draft vocabulary: {table}")
     for path in ROOT.rglob("*"):
         if not path.is_file() or ".venv" in path.relative_to(ROOT).parts:
             continue
@@ -68,8 +75,22 @@ def main(platform):
         if platform == "windows":
             run(["cmd", "/c", "START-TINTERO.bat", "--config", PRESET,
                  "--model", str(model), "--port", "0"], reached_engine, env)
+            doc = subprocess.run(
+                ["cmd", "/c", "START-TINTERO.bat", "doctor", "--no-bench", "--config", PRESET,
+                 "--model", str(model), "--out", str(Path(tmp) / "doctor-smoke"), "--quiet"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            if doc.returncode != 0 or not (Path(tmp) / "doctor-smoke.json").is_file():
+                raise AssertionError(f"doctor smoke failed ({doc.returncode}): {doc.stdout}\n{doc.stderr}")
         else:
             run(["./tintero.sh", "--config", PRESET, "--model", str(model), "--port", "0"], reached_engine, env)
+            doc = subprocess.run(
+                ["./tintero.sh", "doctor", "--no-bench", "--config", PRESET,
+                 "--model", str(model), "--out", str(Path(tmp) / "doctor-smoke"), "--quiet"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            if doc.returncode != 0 or not (Path(tmp) / "doctor-smoke.json").is_file():
+                raise AssertionError(f"doctor smoke failed ({doc.returncode}): {doc.stdout}\n{doc.stderr}")
             env.update(TINTERO_CONFIG=PRESET, TINTERO_HOST="127.0.0.1", TINTERO_PORT="0")
             run(["./entrypoint.sh", "--model", str(model)], reached_engine, env)
             env["TINTERO_MODEL"] = str(model)

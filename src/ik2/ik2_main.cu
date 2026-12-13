@@ -22,6 +22,8 @@
 // prompt position, F32 raw files ([T][C], [T][n_vocab]) - what tools/ik2_compare.py holds against ref/inkling2.py's
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_engine_internal.cuh"
+#include "ik2_draft_weights.hpp"
+#include "ik2_memory_plan.hpp"
 #include <cerrno>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
@@ -83,6 +85,41 @@ struct Shards {
     }
     int file_of(const std::string& n) const { return by_name.at(n).first; }
     const strata::MetaValue* get(const std::string& key) const { return files[0]->get(key); }
+
+    struct FileSpan {
+        int file_idx = -1;
+        uint64_t begin = 0;
+        uint64_t end = 0;
+    };
+
+    size_t release_spans(std::vector<FileSpan> spans) const {
+        if (spans.empty()) return 0;
+        std::sort(spans.begin(), spans.end(), [](const FileSpan& a, const FileSpan& b) {
+            if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
+            return a.begin < b.begin;
+        });
+        size_t released = 0;
+        size_t i = 0;
+        while (i < spans.size()) {
+            const int fi = spans[i].file_idx;
+            if (fi < 0 || static_cast<size_t>(fi) >= files.size() || !files[fi]) {
+                ++i;
+                continue;
+            }
+            const uint64_t gap_pad = files[fi]->alignment() > 0 ? (files[fi]->alignment() - 1) : 31;
+            uint64_t cur_begin = spans[i].begin;
+            uint64_t cur_end = spans[i].end;
+            ++i;
+            while (i < spans.size() && spans[i].file_idx == fi && spans[i].begin <= cur_end + gap_pad) {
+                cur_end = std::max(cur_end, spans[i].end);
+                ++i;
+            }
+            if (cur_end > cur_begin) {
+                released += files[fi]->release_pages(cur_begin, static_cast<size_t>(cur_end - cur_begin));
+            }
+        }
+        return released;
+    }
 };
 
 size_t tensor_bytes(const strata::TensorInfo& t) {
@@ -91,6 +128,36 @@ size_t tensor_bytes(const strata::TensorInfo& t) {
     int e = 0, b = 0;
     if (!strata::block_geometry(t.type, e, b)) die(std::string("type ") + t.type_name() + " of " + t.name);
     return (size_t) (t.elements() / e) * b;
+}
+
+static size_t release_gguf_tensors(const Shards& S, const std::vector<std::string>& names) {
+    std::vector<Shards::FileSpan> spans;
+    spans.reserve(names.size());
+    for (const auto& n : names) {
+        const auto* ti = S.info(n);
+        if (!ti) continue;
+        const int fi = S.file_of(n);
+        const uint64_t off = S.file_offset(n);
+        const size_t nb = tensor_bytes(*ti);
+        if (nb > 0) spans.push_back({fi, off, off + nb});
+    }
+    return S.release_spans(std::move(spans));
+}
+
+static size_t release_layer_dense_pages(const Shards& S, int layer) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".";
+    std::vector<Shards::FileSpan> spans;
+    for (const auto& kv : S.by_name) {
+        const std::string& name = kv.first;
+        if (name.compare(0, prefix.size(), prefix) != 0) continue;
+        if (name.find("_exps.weight") != std::string::npos) continue;
+        const int fi = kv.second.first;
+        const auto* ti = kv.second.second;
+        const uint64_t off = S.files[fi]->data_start() + ti->offset;
+        const size_t nb = tensor_bytes(*ti);
+        if (nb > 0) spans.push_back({fi, off, off + nb});
+    }
+    return S.release_spans(std::move(spans));
 }
 
 float bf16_to_f32(uint16_t b) {
@@ -839,6 +906,7 @@ void read_into_strided(const std::string& path, uint64_t off, int n_exp, size_t 
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) die("cannot open " + path);
     const size_t chunk = 64ull << 20;
+    uint64_t advised_off = off;
     for (int e = 0; e < n_exp; ++e) {
         size_t done = 0;
         uint8_t* ep = dst + (size_t) e * dst_stride;
@@ -848,8 +916,16 @@ void read_into_strided(const std::string& path, uint64_t off, int n_exp, size_t 
             if (r <= 0) die("read failed: " + path);
             done += (size_t) r;
         }
+        const uint64_t cur_end = eoff + exp_bytes;
+        if (cur_end - advised_off >= chunk) {
+            ::posix_fadvise(fd, (off_t) advised_off, (off_t) (cur_end - advised_off), POSIX_FADV_DONTNEED);
+            advised_off = cur_end;
+        }
     }
-    posix_fadvise(fd, (off_t) off, (off_t) ((uint64_t) n_exp * exp_bytes), POSIX_FADV_DONTNEED);
+    const uint64_t total_end = off + (uint64_t) n_exp * exp_bytes;
+    if (total_end > advised_off) {
+        ::posix_fadvise(fd, (off_t) advised_off, (off_t) (total_end - advised_off), POSIX_FADV_DONTNEED);
+    }
     ::close(fd);
 #endif
 }
@@ -1540,11 +1616,11 @@ int main(int argc, char** argv) {
     }
     if (serve && !draft_path.empty() && getenv("IK2_BLOCK") && !atoi(getenv("IK2_BLOCK")))
         die("--serve with --draft requires block verification");
-    if (n_gpu != 1) die("HIP supports one RDNA 3 or 3.5 device");
+    if (n_gpu != 1) die("HIP supports one Wave32 RDNA device");
     g_flash = getenv("IK2_FLASH") && std::atoi(getenv("IK2_FLASH"));
     cudaDeviceProp hip_props{};
     CU(cudaGetDeviceProperties(&hip_props, 0));
-    std::fprintf(stderr, "ik2 HIP %s: %s prefill attention\n", hip_props.gcnArchName, g_flash ? "RDNA3 WMMA" : "hipBLAS");
+    std::fprintf(stderr, "ik2 HIP %s: %s prefill attention\n", hip_props.gcnArchName, g_flash ? "Wave32 WMMA" : "hipBLAS");
 #else
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
 #endif
@@ -1618,6 +1694,7 @@ int main(int argc, char** argv) {
     if (slot_park_mib > 0 && batch_width > 1)
         std::fprintf(stderr, "conversation slots: IK2_SLOT_PARK_MIB is ignored when IK2_BATCH > 1\n");
     const bool slot_park_host = slot_park_mib > 0 && cache_slots > 1 && batch_width == 1;   // (the exchange path)
+    const int user_ctx = ctx;
     if (!slot_park_host) ctx /= cache_slots;
     std::vector<int> prompt;
     for (const char* p = toks.c_str(); *p;) {
@@ -1939,6 +2016,62 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    const auto query_device_vram = [&](int d, bool log_clamps) -> ik2::memplan::DeviceMemoryInfo {
+        use_dev(d);
+        size_t fr_q = 0, tot_q = 0;
+        CU(cudaMemGetInfo(&fr_q, &tot_q));
+        ik2::memplan::DeviceMemoryInfo info{};
+        info.free_bytes = fr_q;
+        info.total_bytes = tot_q;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        {
+            // On Windows WDDM, cudaMemGetInfo can omit VRAM held by other desktop processes or
+            // another running instance, which would spill into Shared GPU Memory. Clamp via NVML.
+            char pci_id[64] = {};
+            if (cudaDeviceGetPCIBusId(pci_id, sizeof(pci_id), d) != cudaSuccess) pci_id[0] = '\0';
+            const size_t nvml_free = ik2::tier::query_win32_nvml_free_vram(pci_id, (unsigned int)d);
+            if (nvml_free > 0 && nvml_free < info.free_bytes) {
+                if (log_clamps) {
+                    std::fprintf(stderr,
+                                 "tintero: [vram-guard] clamping CUDA free VRAM %.2f GiB -> NVML physical free %.2f GiB\n",
+                                 info.free_bytes / 1073741824.0, nvml_free / 1073741824.0);
+                }
+                info.free_bytes = nvml_free;
+                info.clamped_nvml = true;
+            }
+        }
+#elif defined(_WIN32) && defined(STRATA_USE_HIP)
+        {
+            const bool dxgi_clamp = !getenv("IK2_DXGI_CLAMP") || atoi(getenv("IK2_DXGI_CLAMP"));
+            const auto dxgi = ik2::tier::query_win32_dxgi_vram(0x1002u);
+            if (dxgi.budget > 0) {
+                if (log_clamps) {
+                    std::printf("DXGI VRAM: budget %.2f GiB, process %.2f GiB, %.2f GiB free (dedicated %.1f GiB)\n",
+                                dxgi.budget / 1073741824.0, dxgi.usage / 1073741824.0, dxgi.avail / 1073741824.0,
+                                dxgi.dedicated / 1073741824.0);
+                }
+                if (dxgi_clamp && dxgi.avail < info.free_bytes) {
+                    info.free_bytes = dxgi.avail;
+                    info.clamped_dxgi = true;
+                }
+            }
+        }
+#else
+        (void)log_clamps;
+#endif
+        if (vram_limit != SIZE_MAX) {
+            info.free_bytes = std::min(info.free_bytes, vram_limit);
+            info.total_bytes = std::min(info.total_bytes, vram_limit);
+        }
+        return info;
+    };
+    const auto host_ram_info = ik2::tier::query_host_ram();
+    const size_t host_ram_budget = ram_limit_set ? ram_limit : ik2::tier::default_host_ram_budget(host_ram_info);
+    const bool force_tier_store = getenv("IK2_TIER_STORE") && std::atoi(getenv("IK2_TIER_STORE"));
+    std::vector<ik2::memplan::DeviceMemoryInfo> initial_dev_mem(n_gpu);
+    for (int d = 0; d < n_gpu; ++d) initial_dev_mem[d] = query_device_vram(d, d == 0);
+    use_dev(0);
+
     bool fits = false;
     const bool dense_q8_requested = g_dense_q8;
     const auto configure_decode = [&] {
@@ -1970,31 +2103,13 @@ int main(int argc, char** argv) {
                 kv_b += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * kv_row_bytes(c.KV * c.D, c.sliding[l]) * 2;
         }
         kv_b *= (size_t) (slot_park_host ? 1 : cache_slots);   // parked slots keep their KV in host RAM
-        size_t fr0 = 0, tot0 = 0;
-        CU(cudaMemGetInfo(&fr0, &tot0));
-#if defined(_WIN32) && defined(STRATA_USE_HIP)
-        {
-            const bool dxgi_clamp = !getenv("IK2_DXGI_CLAMP") || atoi(getenv("IK2_DXGI_CLAMP"));
-            const auto dxgi = ik2::tier::query_win32_dxgi_vram(0x1002u);
-            if (dxgi.budget > 0) {
-                std::printf("DXGI VRAM: budget %.2f GiB, process %.2f GiB, %.2f GiB free (dedicated %.1f GiB)\n",
-                            dxgi.budget / 1073741824.0, dxgi.usage / 1073741824.0, dxgi.avail / 1073741824.0,
-                            dxgi.dedicated / 1073741824.0);
-                if (dxgi_clamp && dxgi.avail < fr0) fr0 = dxgi.avail;
-            }
-        }
-#endif
-        fr0 = std::min(fr0, vram_limit);
+        const size_t fr0 = initial_dev_mem[0].free_bytes;
         // With resident-only loading the actual post-workspace budget decides how many experts fit.
         const size_t reserve = resident_only ? size_t{256} << 20 : size_t{3} << 29;
         fits = exp_b + dense_b + kv_b + reserve <= fr0 && exp_b <= cache_limit;
-        const auto ram_info = ik2::tier::query_host_ram();
-        const size_t auto_ram_budget = ik2::tier::default_host_ram_budget(ram_info);
-        const size_t eff_ram_budget = ram_limit_set ? ram_limit : auto_ram_budget;
-        const bool force_tier_store = getenv("IK2_TIER_STORE") && std::atoi(getenv("IK2_TIER_STORE"));
-        if (gpu_served && !fits && (eff_ram_budget < exp_b || force_tier_store)) {
+        if (gpu_served && !fits && (host_ram_budget < exp_b || force_tier_store)) {
             std::printf("host RAM budget %.1f GiB < %.1f GiB experts: switching from GPU-served decode to 3-tier VRAM / RAM / disk cache\n",
-                        eff_ram_budget / 1073741824.0, exp_b / 1073741824.0);
+                        host_ram_budget / 1073741824.0, exp_b / 1073741824.0);
             gpu_served = false;
         }
         configure_decode();
@@ -2002,7 +2117,7 @@ int main(int argc, char** argv) {
         std::printf("experts %.1f GiB, dense weights %.1f GiB as blocks, K / V cache %.1f GiB, %.1f GiB free: %s\n",
                     exp_b / 1073741824.0, dense_b / 1073741824.0, kv_b / 1073741824.0, fr0 / 1073741824.0,
                     fits ? "every expert stays in VRAM"
-                         : (eff_ram_budget < exp_b || force_tier_store
+                         : (host_ram_budget < exp_b || force_tier_store
                                 ? "3-tier VRAM / RAM / disk expert cache"
                                 : "the experts in host memory, a cache of them in VRAM"));
     }
@@ -2110,6 +2225,276 @@ int main(int argc, char** argv) {
     Pinned pin;
     bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want && !gpu_served;
     if (gpu_served && host_mmap) die("IK2_GPU_SERVED requires IK2_HOST=pinned");
+
+    // Validate KV flags early so invalid combinations and memory shortfalls fail before any heavy allocation.
+    const bool paged_kv = getenv("IK2_PAGED_KV") && atoi(getenv("IK2_PAGED_KV"));
+#ifdef STRATA_USE_HIP
+    if (g_sparse_decode && (!byte_cache(false) || (paged_kv && !packed_cache(false)) || c.D != 128 || g_attn_mma != 3))
+        die("IK2_SPARSE_DECODE on HIP requires quantized global KV (fp8/fp4/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
+#else
+    if (g_sparse_decode && (paged_kv || !byte_cache(false) || c.D != 128 || g_attn_mma != 3))
+        die("IK2_SPARSE_DECODE requires token-major quantized global KV (fp8/fp8-global/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
+#endif
+    if (packed_cache(false) && c.D != 128)
+        die("FP4 KV requires 128-wide heads");
+#ifdef STRATA_USE_HIP
+    if (paged_kv && (!byte_cache(false) || c.D != 128)) die("IK2_PAGED_KV requires quantized global KV with 128-wide heads");
+#else
+    if (paged_kv) die("IK2_PAGED_KV requires the HIP backend");
+#endif
+    const auto* out_w_ti = S.info("output.weight");
+    if (!out_w_ti) die("no tensor output.weight");
+    c.n_rows = (int) (out_w_ti->elements() / C);
+
+    // Pre-load VRAM and host RAM feasibility check (runs before pinning experts or uploading weights).
+    {
+        const bool precheck_enabled = !(getenv("IK2_PRECHECK") && !std::atoi(getenv("IK2_PRECHECK")));
+        const bool plan_use_host_store = !host_mmap && !gpu_served && !g_pool && !dual() &&
+                                         (host_ram_budget < host_total || force_tier_store);
+        const bool compact_gates = g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
+        std::vector<size_t> dense_vram_gpu(n_gpu, 0);
+        std::vector<size_t> lora_vram_gpu(n_gpu, 0);
+        int plan_max_lora_rank = 0;
+
+        auto dense_mat_bytes = [&](const std::string& name) -> size_t {
+            const auto* ti = S.info(name);
+            if (!ti) return 0;
+            return g_dense_q8 ? tensor_bytes(*ti) : static_cast<size_t>(ti->elements()) * sizeof(uint16_t);
+        };
+        dense_vram_gpu[0] += C * sizeof(float);  // token_embd_norm.weight
+        for (int l = 0; l < c.n_layer; ++l) {
+            const int ld = dual() ? 0 : l * n_gpu / c.n_layer;
+            const std::string b = "blk." + std::to_string(l) + ".";
+            size_t lb = 0;
+            lb += dense_mat_bytes(b + "attn_q.weight");
+            lb += dense_mat_bytes(b + "attn_k.weight");
+            lb += dense_mat_bytes(b + "attn_v.weight");
+            lb += dense_mat_bytes(nm(b, "attn_r.weight"));
+            lb += dense_mat_bytes(b + "attn_gate.weight");
+            lb += dense_mat_bytes(b + "attn_output.weight");
+            lb += static_cast<size_t>(c.H) * C * sizeof(uint16_t);  // sink16 (or fused)
+            if (!c.sliding[l]) lb += 2 * static_cast<size_t>(c.KV) * 4 * C * sizeof(uint16_t);  // sc_k/v_dyn16
+            lb += static_cast<size_t>(c.E) * C * sizeof(uint16_t);  // router16
+            lb += static_cast<size_t>(c.E) * sizeof(float);         // probs_b
+            lb += (c.sliding[l] ? 2 : 4) * C * sizeof(float);       // ffn_norm + attn norms
+            lb += (HD + static_cast<size_t>(c.H) * c.d_rel) * sizeof(float);  // q_clip, r_clip
+            const int ext = c.sliding[l] ? c.extent_swa : c.extent;
+            lb += static_cast<size_t>(ext) * c.d_rel * sizeof(float);  // rel_proj
+            if (l > 0) {
+                if (const auto* rti = S.info(nm(b, "attn_res_score.weight")))
+                    lb += static_cast<size_t>(rti->elements()) * sizeof(float);
+            }
+            lb += C * sizeof(float);  // ffn_res_score
+            lb += (2 * KD + 2 * C) * 4 * sizeof(float);  // shortconvs
+            for (int r = 0; r < 3; ++r)
+                if (!M.L[l].scale[r].empty()) lb += M.L[l].scale[r].size() * sizeof(float);
+            if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {
+                const size_t gate_f32 = 4 * (static_cast<size_t>(c.rank) * 2 * C + 2 * C * static_cast<size_t>(c.rank)) * sizeof(float);
+                lb += gate_f32 + (compact_gates ? gate_f32 / 2 : 0) + 4 * C * sizeof(float);
+                if (l == c.core1 - 1) lb += static_cast<size_t>(n_core) * 4 * C * sizeof(float);  // lp_query_all
+            }
+            dense_vram_gpu[ld] += lb;
+
+            for (const ik2::ParsedLora& item : lora_stack) {
+                const ik2::LayerLora& L = item.layers[l];
+                const ik2::LoraPair* attn[5] = {&L.q, &L.k, &L.v, &L.o, &L.gate};
+                const ik2::ExpertPair* exps[2] = {&L.gate_up, &L.down};
+                for (int i = 0; i < 5; ++i) {
+                    if (!attn[i]->present() || attn[i]->scale == 0.0f) continue;
+                    if (!attn[i]->half && attn[i]->rank > 8) plan_max_lora_rank = std::max(plan_max_lora_rank, attn[i]->rank);
+                    lora_vram_gpu[ld] += (attn[i]->a->elements() + attn[i]->b->elements()) * (attn[i]->half ? 2 : 4);
+                }
+                for (int i = 0; i < 2; ++i) {
+                    if (!exps[i]->present() || exps[i]->scale == 0.0f) continue;
+                    lora_vram_gpu[ld] += (exps[i]->a->elements() + exps[i]->b->elements()) * (exps[i]->half ? 2 : 4);
+                }
+            }
+        }
+        const int out_dev = dual() ? 0 : (c.n_layer - 1) * n_gpu / c.n_layer;
+        dense_vram_gpu[out_dev] += dense_mat_bytes("output.weight");
+        if (g_dense_q8) dense_vram_gpu[out_dev] += (2 * HD + 2 * KD + static_cast<size_t>(c.H) * c.d_rel) * C * sizeof(uint16_t);
+        dense_vram_gpu[out_dev] += 2 * C * sizeof(float);  // output_norm, output_res_score
+
+        size_t drafter_vram_est = 0;
+        if (!draft_path.empty()) {
+            try {
+                const auto st = ik2::draft::st_open(draft_path);
+                bool is_df2 = false;
+                size_t raw_st_bytes = 0;
+                for (const auto& kv : st.t) {
+                    raw_st_bytes += static_cast<size_t>(kv.second.end - kv.second.begin);
+                    if (kv.first.find("dflash") != std::string::npos || kv.first.find("fc.weight") != std::string::npos)
+                        is_df2 = true;
+                }
+                if (is_df2) {
+                    const char* q = getenv("IK2_DFLASH2_QUANT");
+                    const std::string qmode = q ? q : "q8";
+                    if (qmode == "q4") drafter_vram_est = raw_st_bytes * 35 / 100;
+                    else if (qmode == "bf16") drafter_vram_est = raw_st_bytes;
+                    else drafter_vram_est = raw_st_bytes * 55 / 100;
+                } else {
+                    const int dctx = getenv("IK2_DRAFT_CTX") ? std::atoi(getenv("IK2_DRAFT_CTX")) : ctx;
+                    const size_t kv_pos = static_cast<size_t>(std::max(0, std::min(ctx, dctx)));
+                    const size_t kv_mult = (batch_width == 1 && cache_slots > 1 && !slot_park_host)
+                                               ? static_cast<size_t>(cache_slots)
+                                               : static_cast<size_t>(batch_width);
+                    drafter_vram_est = raw_st_bytes + kv_pos * 4096 * kv_mult;
+                }
+            } catch (...) {
+                drafter_vram_est = 0;
+            }
+        }
+
+        const bool flash_only = g_flash && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
+        const bool use_relb = !getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"));
+        const bool served_arena = !(getenv("IK2_SERVED_ARENA") && !std::atoi(getenv("IK2_SERVED_ARENA")));
+        const bool served_stage_plan = gpu_served && !(getenv("IK2_SERVED_STAGE") && !std::atoi(getenv("IK2_SERVED_STAGE")));
+        const bool served_overlap = !(getenv("IK2_SERVED_OVERLAP") && !std::atoi(getenv("IK2_SERVED_OVERLAP")));
+        const bool served_core_want = c.n_pass > 1 && getenv("IK2_SERVED_CORE") && std::atoi(getenv("IK2_SERVED_CORE"));
+        const char* fast_load_env = getenv("IK2_FAST_LOAD");
+#ifdef STRATA_USE_HIP
+        const bool plan_fast_load = fast_load_env && std::atoi(fast_load_env) != 0;
+        constexpr int kMaxSuffix = 512;
+#else
+        const bool plan_fast_load = !fast_load_env || std::atoi(fast_load_env) != 0;
+        constexpr int kMaxSuffix = 128;
+#endif
+        int plan_suffix = 0;
+        if (getenv("IK2_SUFFIX") && n_gpu == 1 && g_fast_want && draft_path.empty()) {
+            const int sw = std::min({std::max(0, atoi(getenv("IK2_SUFFIX"))), chunk, kMaxSuffix});
+            if (sw >= 8) plan_suffix = sw;
+        }
+        const char* group_moe_env = getenv("IK2_BATCH_GROUP_MOE");
+        const bool plan_batch_group = batch_draft || (batch_width > 1 && group_moe_env && std::atoi(group_moe_env));
+        const double ep_share = getenv("IK2_EP_SPLIT") ? std::atof(getenv("IK2_EP_SPLIT")) : 0.5;
+        const size_t embd_bytes = S.info("token_embd.weight") ? tensor_bytes(*S.info("token_embd.weight")) : 0;
+
+        std::vector<ik2::memplan::LayerMemorySpec> layer_specs(c.n_layer);
+        for (int l = 0; l < c.n_layer; ++l) {
+            auto& sp = layer_specs[l];
+            sp.dev = dual() ? 0 : l * n_gpu / c.n_layer;
+            sp.sliding = c.sliding[l];
+            sp.is_core = c.n_pass > 1 && l >= c.core0 && l < c.core1;
+            sp.visits = sp.is_core ? c.n_pass : 1;
+            sp.raw_slot_bytes = M.L[l].eb[0] + M.L[l].eb[1] + M.L[l].eb[2];
+        }
+
+        for (int d = 0; d < n_gpu; ++d) {
+            ik2::memplan::MemoryPlanInputs pin_in{};
+            pin_in.n_layer = c.n_layer;
+            pin_in.n_visit = c.n_visit;
+            pin_in.n_pass = c.n_pass;
+            pin_in.core0 = c.core0;
+            pin_in.core1 = c.core1;
+            pin_in.rank = c.rank;
+            pin_in.C = c.C;
+            pin_in.H = c.H;
+            pin_in.KV = c.KV;
+            pin_in.D = c.D;
+            pin_in.E = c.E;
+            pin_in.K = c.K;
+            pin_in.F = c.F;
+            pin_in.window = c.window;
+            pin_in.d_rel = c.d_rel;
+            pin_in.extent = c.extent;
+            pin_in.extent_swa = c.extent_swa;
+            pin_in.block = c.block;
+            pin_in.n_vocab = c.n_vocab;
+            pin_in.n_rows = c.n_rows;
+            pin_in.layers = layer_specs;
+            pin_in.n_gpu = n_gpu;
+            pin_in.gpu_index = d;
+            pin_in.dual_ep = g_ep;
+            pin_in.dual_tp = g_tp;
+            pin_in.ep_share = ep_share;
+            pin_in.dense_vram_bytes = dense_vram_gpu[d];
+            pin_in.lora_vram_bytes = lora_vram_gpu[d];
+            pin_in.drafter_vram_bytes = (d == 0) ? drafter_vram_est : 0;
+            pin_in.embd_bytes = embd_bytes;
+            pin_in.ctx = ctx;
+            pin_in.user_ctx = user_ctx;
+            pin_in.chunk = chunk;
+            pin_in.batch_width = batch_width;
+            pin_in.batch_rows = batch_rows;
+            pin_in.cache_slots = cache_slots;
+            pin_in.slot_park_host = slot_park_host;
+            pin_in.slot_park_mib = slot_park_mib;
+            pin_in.kv_format = kv_format_name();
+            pin_in.kv_row_bytes_sliding = kv_row_bytes(KD, true);
+            pin_in.kv_row_bytes_global = kv_row_bytes(KD, false);
+            pin_in.kv_managed = g_kv_managed;
+            pin_in.kv_paged = paged_kv;
+#ifndef STRATA_USE_HIP
+            pin_in.kv_vmm_enabled = g_kv_vmm_enabled;
+            pin_in.kv_vmm_floor = g_kv_vmm_floor;
+            pin_in.kv_vmm_granularity = g_kv_vmm_enabled ? qwen4::ElasticBuf::min_granularity(0) : (size_t(2) << 20);
+#endif
+            pin_in.kv_slabs_enabled = use_kv_slabs;
+            pin_in.kv_slab_tokens = k::kKvSlabTokens;
+            pin_in.dense_q8 = g_dense_q8;
+            pin_in.fast_want = g_fast_want;
+            pin_in.flash_only = flash_only;
+            pin_in.use_relb = use_relb;
+            pin_in.sparse_decode = g_sparse_decode;
+            pin_in.byte_cache_global = byte_cache(false);
+#ifdef STRATA_USE_HIP
+            pin_in.is_hip = true;
+#endif
+#ifdef _WIN32
+            pin_in.is_windows = true;
+#endif
+            pin_in.fits_all_experts = fits;
+            pin_in.resident_only = resident_only;
+            pin_in.gpu_served = gpu_served;
+            pin_in.served_arena = served_arena;
+            pin_in.served_stage = served_stage_plan;
+            pin_in.served_core_pinned = served_core_want;
+            pin_in.served_overlap = served_overlap;
+            pin_in.use_host_store = plan_use_host_store;
+            pin_in.host_mmap = host_mmap;
+            pin_in.has_cpu_pool = g_pool != nullptr;
+            pin_in.serve_mode = serve;
+            pin_in.has_drafter = !draft_path.empty();
+            pin_in.managed_experts = g_managed_experts;
+            pin_in.use_fast_load = plan_fast_load;
+            pin_in.suffix_window = plan_suffix;
+            pin_in.max_lora_rank = plan_max_lora_rank;
+            pin_in.lora_experts = startup_lora_experts || live_lora;
+            if (const char* v = getenv("IK2_RG_SLOTS")) pin_in.rg_slots_want = std::atoi(v);
+            const size_t fr_d = initial_dev_mem[d].free_bytes;
+            int t_sup_est = ((n_gpu == 1 || dual()) && draft_path.empty() && c.n_pass == 1 && !g_fast_want && fr_d >= (20ULL << 30))
+                                ? (fr_d >= (60ULL << 30) ? 16384 : 4096)
+                                : 0;
+            if (t_sup_est > 0 && getenv("IK2_SUP")) t_sup_est = std::max(std::max(batch_rows, chunk), std::atoi(getenv("IK2_SUP")));
+            pin_in.t_sup = t_sup_est;
+#ifdef STRATA_USE_HIP
+            pin_in.head_rows = (plan_suffix >= 32) ? std::min(64, plan_suffix / 16 * 16) : 1;
+#else
+            pin_in.head_rows = 1;
+#endif
+            pin_in.batch_group_moe = plan_batch_group;
+            pin_in.cand_scratch_ints = k::cand_scratch(c.n_vocab);
+            pin_in.vram_limit = vram_limit;
+            pin_in.cache_limit = cache_limit;
+            pin_in.ram_limit = ram_limit;
+            pin_in.ram_limit_set = ram_limit_set;
+            pin_in.host_ram_budget = host_ram_budget;
+            if (const char* v = getenv("IK2_VRAM_MARGIN_MIB"); v && *v) {
+                pin_in.has_vram_margin_override = true;
+                pin_in.vram_margin_override = static_cast<size_t>(std::max(0LL, std::atoll(v))) << 20;
+            }
+            if (const char* v = getenv("IK2_RAM_MARGIN_MIB"); v && *v) {
+                pin_in.has_ram_margin_override = true;
+                pin_in.ram_margin_override = static_cast<size_t>(std::max(0LL, std::atoll(v))) << 20;
+            }
+
+            const auto chk = ik2::memplan::check_memory_plan(pin_in, initial_dev_mem[d], host_ram_info, d == 0);
+            std::printf("%s\n", chk.summary.c_str());
+            std::fflush(stdout);
+            if (!chk.ok && precheck_enabled) die(chk.error);
+        }
+    }
+
     // Commit to the GPU-served dense layout and work buffers only after all expert mappings are usable.
     if (gpu_served) {
         const auto failure = load_pinned_experts(S, M, exp_jobs, host_total, threads, true, pin);
@@ -2287,23 +2672,10 @@ int main(int argc, char** argv) {
             lp_all.insert(lp_all.end(), q.begin(), q.end());
             if (l == c.core1 - 1) M.lp_query_all = dev_f32(lp_all);
         }
+        // Release this layer's dense GGUF pages from host RAM now that they live in VRAM.
+        release_layer_dense_pages(S, l);
     }
     // Each visit owns its KV. Sliding layers use ring buffers in both CLI and server mode.
-    const bool paged_kv = getenv("IK2_PAGED_KV") && atoi(getenv("IK2_PAGED_KV"));
-#ifdef STRATA_USE_HIP
-    if (g_sparse_decode && (!byte_cache(false) || (paged_kv && !packed_cache(false)) || c.D != 128 || g_attn_mma != 3))
-        die("IK2_SPARSE_DECODE on HIP requires quantized global KV (fp8/fp4/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
-#else
-    if (g_sparse_decode && (paged_kv || !byte_cache(false) || c.D != 128 || g_attn_mma != 3))
-        die("IK2_SPARSE_DECODE requires token-major quantized global KV (fp8/fp8-global/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
-#endif
-    if (packed_cache(false) && c.D != 128)
-        die("FP4 KV requires 128-wide heads");
-#ifdef STRATA_USE_HIP
-    if (paged_kv && (!byte_cache(false) || c.D != 128)) die("IK2_PAGED_KV requires quantized global KV with 128-wide heads");
-#else
-    if (paged_kv) die("IK2_PAGED_KV requires the HIP backend");
-#endif
     M.V.resize(c.n_visit);
 #ifndef STRATA_USE_HIP
     if (g_kv_vmm_enabled) {
@@ -2440,6 +2812,9 @@ int main(int argc, char** argv) {
     }
     M.out_norm = load_f32(S, "output_norm.weight", C);
     M.out_res_score = load_f32(S, rw ? "output_res_query.weight" : "output_res_score.weight", C);
+    release_gguf_tensors(S, {"token_embd_norm.weight", "output.weight", "output_norm.weight",
+                             "output_res_score.weight", "output_res_query.weight",
+                             "loop_res_query.weight", "loop_kv_res_query.weight"});
     M.embd = S.data("token_embd.weight");
     M.embd_type = (int) S.info("token_embd.weight")->type;
     if (!k::block_values(M.embd_type)) die("token_embd's type");
@@ -2485,9 +2860,6 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
-    const auto host_ram_info = ik2::tier::query_host_ram();
-    const size_t host_ram_budget = ram_limit_set ? ram_limit : ik2::tier::default_host_ram_budget(host_ram_info);
-    const bool force_tier_store = getenv("IK2_TIER_STORE") && std::atoi(getenv("IK2_TIER_STORE"));
     const bool use_host_store = !host_mmap && !gpu_served && !g_pool && !dual() &&
                                 (host_ram_budget < host_total || force_tier_store);
     if (use_host_store) {
@@ -2537,13 +2909,14 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     } else if (host_mmap) {
         if (g_pool) die("IK2_HOST=mmap with the CPU lane");
+        const bool readahead_all = !fits && host_total + (size_t(2) << 30) <= host_ram_info.avail;
         for (const auto& J : exp_jobs) {
             Layer& Ly = M.L[J.l];
             const uint8_t* p = S.data(J.name);
             for (size_t i = 0; i < J.roles.size(); ++i) Ly.host[J.roles[i]] = p + i * Ly.eb[J.roles[i]];
 #ifndef _WIN32
-            {   // (read ahead: a cold file otherwise comes in a page fault at a time)
-                const size_t pg = 4096, a0 = (size_t) p & ~(pg - 1);
+            if (readahead_all) {   // (only read ahead all layers when streaming from mmap and they fit in RAM)
+                const size_t pg = strata::GgufFile::os_page_size(), a0 = (size_t) p & ~(pg - 1);
                 ::madvise((void*) a0, (size_t) p - a0 + tensor_bytes(*S.info(J.name)), MADV_WILLNEED);
             }
 #endif
@@ -3023,7 +3396,6 @@ int main(int argc, char** argv) {
             const double tw = now();
             const uint64_t m0 = EC.misses, b0 = EC.bytes_up;
             int n = 0;
-#ifndef STRATA_USE_HIP
             bool use_fast_load = false;
             constexpr size_t kStageBytes = 64ULL << 20;
             uint8_t* stage[2] = {};
@@ -3032,7 +3404,15 @@ int main(int argc, char** argv) {
             int stage_idx = 0;
             const int pack_threads = std::max(1, std::min(threads > 0 ? threads : 8, 12));
             const char* fast_load = getenv("IK2_FAST_LOAD");
-            if (host_mmap && EC.tp < 0 && (!fast_load || atoi(fast_load) != 0)) {
+#ifdef STRATA_USE_HIP
+            // Opt in on low-RAM hosts to avoid DMA directly from file-backed pages.
+            const std::string arch(hip_props.gcnArchName);
+            const bool stage_mmap = fast_load && atoi(fast_load) != 0 &&
+                                    (arch.starts_with("gfx1200") || arch.starts_with("gfx1201"));
+#else
+            const bool stage_mmap = !fast_load || atoi(fast_load) != 0;
+#endif
+            if (host_mmap && EC.tp < 0 && stage_mmap) {
                 if (cudaHostAlloc(&stage[0], kStageBytes, cudaHostAllocDefault) == cudaSuccess &&
                     cudaHostAlloc(&stage[1], kStageBytes, cudaHostAllocDefault) == cudaSuccess) {
                     CU(cudaEventCreateWithFlags(&stage_done[0], cudaEventDisableTiming));
@@ -3040,11 +3420,38 @@ int main(int argc, char** argv) {
                     use_fast_load = true;
                 } else {
                     (void)cudaGetLastError();
-                    if (stage[0]) cudaFreeHost(stage[0]);
+                    if (stage[0]) (void)cudaFreeHost(stage[0]);
                     stage[0] = stage[1] = nullptr;
                 }
             }
+            std::vector<std::vector<Shards::FileSpan>> exp_spans(c.n_layer);
+            if (host_mmap) {
+                for (const auto& J : exp_jobs) {
+                    const auto* ti = S.info(J.name);
+                    if (!ti) continue;
+                    const int fi = S.file_of(J.name);
+                    const uint64_t off = S.file_offset(J.name);
+                    const size_t nb = tensor_bytes(*ti);
+                    if (nb > 0) exp_spans[J.l].push_back({fi, off, off + nb});
+                }
+            }
+            auto prefetch_layer_mmap = [&](int layer_idx) {
+#ifndef _WIN32
+                if (!host_mmap || layer_idx < 0 || layer_idx >= c.n_layer) return;
+                const size_t pg = strata::GgufFile::os_page_size();
+                for (const auto& J : exp_jobs) {
+                    if (J.l != layer_idx) continue;
+                    const uint8_t* p = S.data(J.name);
+                    const size_t a0 = (size_t) p & ~(pg - 1);
+                    ::madvise((void*) a0, (size_t) p - a0 + tensor_bytes(*S.info(J.name)), MADV_WILLNEED);
+                }
+#else
+                (void)layer_idx;
+#endif
+            };
+            prefetch_layer_mmap(0);
             for (int l = 0; l < c.n_layer; ++l) {
+                if (l + 1 < c.n_layer) prefetch_layer_mmap(l + 1);
                 const Layer& ly = M.L[l];
                 const size_t pitch = EC.pools[EC.layer_pool[l]].slot_bytes;
                 const bool bulk = use_fast_load && pitch <= kStageBytes;
@@ -3104,6 +3511,12 @@ int main(int argc, char** argv) {
                     ++count;
                 }
                 flush();
+                if (host_mmap && !exp_spans[l].empty()) {
+                    // Non-bulk copies read directly from the mmapped GGUF on g_cs; wait before
+                    // releasing this layer's mapped pages. Bulk copies already packed into stage[].
+                    if (!bulk) CU(cudaStreamSynchronize(g_cs));
+                    S.release_spans(exp_spans[l]);
+                }
             }
             CU(cudaStreamSynchronize(g_cs));
             if (use_fast_load) {
@@ -3112,12 +3525,6 @@ int main(int argc, char** argv) {
                 CU(cudaFreeHost(stage[0]));
                 CU(cudaFreeHost(stage[1]));
             }
-#else
-            for (int l = 0; l < c.n_layer; ++l)
-                for (int e = 0; e < c.E; ++e)
-                    if (!EC.has(l, e)) EC.get(M.L[l], l, e, EC.tick, g_cs, nullptr, true, true), ++n;
-            CU(cudaStreamSynchronize(g_cs));
-#endif
             ++EC.tick;
             for (int l = 0; l < c.n_layer; ++l) {
                 Layer& Ly = M.L[l];
