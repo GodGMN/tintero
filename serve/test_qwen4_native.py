@@ -170,6 +170,7 @@ for line in sys.stdin:
         stock = json.loads((presets / "native-iq3-xxs.json").read_text())
         coding = json.loads((presets / "native-iq3-xxs-code.json").read_text())
         extra = {
+            "TINTERO_QWEN4_MTP_MIN_P": "0.75",
             "TINTERO_QWEN4_SAMPLE_VICTIMS": "1",
             "TINTERO_QWEN4_RECENT_VICTIMS": "1",
             "TINTERO_QWEN4_COMPACT_MTP": "1",
