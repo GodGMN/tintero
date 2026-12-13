@@ -46,6 +46,12 @@ class InstallerTests(unittest.TestCase):
         disk = patch.object(planner.shutil, "disk_usage")
         disk.start().return_value.free = 100 * planner.GIB
         self.addCleanup(disk.stop)
+        verified = patch.object(artifacts, "VERIFIED", self.root / "verified.json")
+        verified.start()
+        self.addCleanup(verified.stop)
+        quiet = patch("sys.stdout", new_callable=io.StringIO)
+        quiet.start()
+        self.addCleanup(quiet.stop)
         for obj, attr, value in [(planner, "runtime_present", True), (planner, "build_errors", [])]:
             mock = patch.object(obj, attr, return_value=value)
             mock.start()
@@ -166,8 +172,14 @@ class InstallerTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=data) as get:
             artifacts.fetch(path, "https://example.org", 6, digest)
             self.assertEqual(get.call_args.args[0].get_header("Range"), "bytes=3-")
-            artifacts.fetch(path, "https://example.org", 6, digest)
+            with patch.object(artifacts, "sha256", side_effect=AssertionError("rehashed")):
+                artifacts.fetch(path, "https://example.org", 6, digest)
             self.assertEqual(get.call_count, 1)
+            path.write_bytes(b"abcxyz")
+            os.utime(path, ns=(1, 1))
+            with self.assertRaises(RuntimeError):
+                artifacts.fetch(path, "https://example.org", 6, digest)
+            path.write_bytes(b"abcdef")
             with self.assertRaises(RuntimeError):
                 artifacts.fetch(path, "https://example.org", 6, "bad")
             self.assertEqual(path.read_bytes(), b"abcdef")
@@ -223,8 +235,14 @@ class InstallerTests(unittest.TestCase):
         ):
             response = {"stream_error": False, "delta_chunks": 1}
             client.return_value.stream_chat.return_value = response
+            response["stream_error"] = True
+            with self.assertRaises(RuntimeError):
+                setup.install(plan, opts)
+            self.assertFalse(config.exists())
+            response["stream_error"] = False
             self.assertEqual(setup.install(plan, opts), 0)
-            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(server.call_args.args[0], config)
+            self.assertEqual(fetch.call_count, 6)
             saved = config.read_text()
             self.assertIn("00001-of-00003", saved)
             response["stream_error"] = True
@@ -232,4 +250,5 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 setup.install(plan, opts)
             self.assertEqual(config.read_text(), saved)
-            self.assertEqual(server.call_count, 2)
+            self.assertFalse(config.with_name("config.json.bak").exists())
+            self.assertEqual(server.call_count, 3)

@@ -1,6 +1,7 @@
 """Pinned release binaries and GGUF files. Download into private staging paths."""
 
 import hashlib
+import json
 import os
 import shutil
 import tarfile
@@ -10,6 +11,8 @@ import zipfile
 from pathlib import Path
 
 RELEASE = "0.4.0"
+# Size, mtime and digest of files already checked, so a re-run skips hashing tens of GB.
+VERIFIED = Path(__file__).resolve().parents[1] / ".tintero" / "verified.json"
 ENGINES = {
     "linux-aarch64-cuda.tar.gz": "2ae12e7988cb3bb6da014b5244b959324a5962a9fc81531d4c5baaaa1723c315",
     "linux-x86_64-cuda.tar.gz": "ad1127a255f7195f87e9c3d1aea41b9cb3cb1e4c5ee542cf6ef0f3acc86cb5f9",
@@ -95,17 +98,42 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def _stamp(path, digest):
+    stat = path.stat()
+    return str(path.resolve()), [digest, stat.st_size, stat.st_mtime_ns]
+
+
+def _verified():
+    try:
+        return json.loads(VERIFIED.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(path, digest):
+    cache = _verified()
+    key, stamp = _stamp(path, digest)
+    cache[key] = stamp
+    VERIFIED.parent.mkdir(parents=True, exist_ok=True)
+    VERIFIED.write_text(json.dumps(cache, indent=2) + "\n", encoding="utf-8")
+
+
 def fetch(path, url, size, digest):
     if path.exists():
+        key, stamp = _stamp(path, digest)
+        if _verified().get(key) == stamp:
+            return
         print(f"Verifying {path}", flush=True)
         if sha256(path) != digest:
             raise RuntimeError(f"Unexpected SHA-256 for {path}. Move it aside and retry.")
+        remember(path, digest)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_suffix(path.suffix + ".part")
     if size and part.exists() and part.stat().st_size >= size:
         if sha256(part) == digest:
             part.replace(path)
+            remember(path, digest)
             return
         part.unlink()
     offset = part.stat().st_size if size and part.exists() else 0
@@ -126,6 +154,7 @@ def fetch(path, url, size, digest):
         part.unlink()
         raise RuntimeError(f"SHA-256 mismatch for {path}")
     part.replace(path)
+    remember(path, digest)
 
 
 def unpack(archive, dest):
