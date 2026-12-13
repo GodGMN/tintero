@@ -58,9 +58,9 @@ def check_engine(exe):
         )
 
 
-def engine(plan):
+def engine(plan, report=None):
     if plan["asset"]:
-        exe = prebuilt(plan["asset"], HOME)
+        exe = prebuilt(plan["asset"], HOME, report)
         try:
             check_engine(exe)
             return exe
@@ -68,6 +68,8 @@ def engine(plan):
             if build_errors(plan["backend"]):
                 raise
             print(f"{error}\nFalling back to a source build.")
+    if report:
+        report("Building the engine from source")
     run(PYTHON, "-m", "pip", "install", "cmake>=3.24", "ninja")
     os.environ["PATH"] = str(PYTHON.parent) + os.pathsep + os.environ.get("PATH", "")
     for cmd in cmake_commands(plan):
@@ -123,20 +125,56 @@ def launch(config, port, keep_running):
         return proc.wait()
 
 
-def install(plan, opts):
-    if not opts.no_model:
-        check_port(opts.port)
+@contextmanager
+def installation_lock():
+    """Serialize writes to the shared environment, downloads and candidate profile."""
     HOME.mkdir(exist_ok=True)
+    with (HOME / "install.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("Cannot lock this checkout. Is another installation running?") from exc
+        yield
+
+
+def install(plan, opts):
+    prepare(plan, opts)
+    if not opts.no_model and not opts.no_start:
+        return launch(CONFIG, opts.port, True)
+    return 0
+
+
+def prepare(plan, opts, report=None):
+    """Install and validate without starting the long-running server."""
+    with installation_lock():
+        _prepare(plan, opts, report)
+
+
+def _prepare(plan, opts, report):
+    if not opts.no_model and not opts.no_start:
+        check_port(opts.port)
+    if report:
+        report("Installing Python dependencies")
     if not PYTHON.is_file():
         run(sys.executable, "-m", "venv", PYTHON.parent.parent)
     run(PYTHON, "-m", "pip", "install", "-r", "docker/requirements.txt")
-    exe = engine(plan)
+    if report:
+        report("Preparing the engine")
+    exe = engine(plan, report)
     if opts.no_model:
         print(f"Engine verified at {exe}. Run again without --no-model to configure inference.")
         return 0
     parts = list(files(plan["model"], plan["profile"], Path(plan["models_dir"])))
     for artifact in parts:
-        fetch(*artifact)
+        fetch(*artifact, report=report)
     model = parts[0][0]
     cfg = preset(plan["profile"])
     cfg.update(exe=str(exe.relative_to(ROOT)), gpu=plan["gpu"])
@@ -144,6 +182,8 @@ def install(plan, opts):
     if "--draft" in cfg["args"]:
         cfg["args"][cfg["args"].index("--draft") + 1] = str(parts[1][0])
     if not cfg.get("tokenizer_from_model"):
+        if report:
+            report("Exporting the tokenizer")
         run(
             PYTHON,
             "tools/strata_tokenizer.py",
@@ -157,4 +197,6 @@ def install(plan, opts):
         cfg["tokenizer"] = str((HOME / "tokenizer").relative_to(ROOT))
     candidate = HOME / "candidate.json"
     candidate.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    return launch(candidate, opts.port, not opts.no_start)
+    if report:
+        report("Testing inference")
+    launch(candidate, opts.port, False)

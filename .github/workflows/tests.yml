@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Offline installer tests
-        run: python -m unittest serve.test_installer
+        run: python -m unittest serve.test_installer serve.test_web_installer
       - name: Check Windows launcher without a GPU
         shell: pwsh
         run: |
