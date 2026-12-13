@@ -1,0 +1,35 @@
+"""Exercise the SYCL projection checker with small, generated GGUF v3 files."""
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def main():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "projection.gguf"
+
+        def run(width, rows, kind, payload, expected, success=False):
+            header = struct.pack("<4sIQQQ", b"GGUF", 3, 1, 0, 4)
+            header += struct.pack("<4sIQQIQ", b"proj", 2, width, rows, kind, 32)
+            path.write_bytes(header.ljust(128, b"\0") + payload)
+            result = subprocess.run(
+                [*sys.argv[1:], str(path), "proj"], capture_output=True, text=True, timeout=90
+            )
+            output = result.stdout + result.stderr
+            status = 0 if success else 1
+            if result.returncode != status or expected not in output or (success and "PASS" not in output):
+                raise AssertionError(f"Expected {expected!r}, got {result.returncode}: {output}")
+
+        q8 = struct.pack("<e", -0.003) + bytes(range(128, 160))
+        q4 = struct.pack("<ee", 0.001, 0.004) + bytes(range(140))
+        run(32, 65, 8, q8 * 65, "Q8_0 64x32", success=True)
+        run(256, 2, 12, q4 * 2, "Q4_K 2x256", success=True)
+        run(32, 65, 8, q8 * 64, "past end of GGUF")
+        run(33, 1, 8, q8, "width")
+        run(32, 1, 1, bytes(64), "Q8_0 or Q4_K")
+
+
+if __name__ == "__main__":
+    main()

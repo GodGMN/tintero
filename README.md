@@ -8,6 +8,8 @@ Tintero is a local inference server for **[Qwen4-35B-A3B](https://huggingface.co
 - **Qwen4-35B-A3B** (CUDA, experimental [HIP](docs/qwen4/HIP.md)): runs full-resident `Q4_K_M` on 24 GB+ GPUs or up to 131K context on 12 GB cards with `IQ3_XXS` and expert caching. Supports MTP and DFlash2 speculative decoding, multi-request batching, live LoRA hot-swapping, per-request runtime abliteration (`"ablate": true/false`) and still-image vision. [Qwen4 guide](docs/qwen4/README.md).
 - **Inkling-2-Mini** (CUDA, HIP, [Metal](docs/METAL.md)): runs full-resident on 24 GB+ GPUs with FP8/FP4 KV cache, or on 12 GB CUDA cards with tiered VRAM/RAM/disk expert caching. Supports continuous batching, MTP and DFlash2 drafting, live LoRA, vision and runtime abliteration (`IK2_ABLATE_MODE=on`).
 
+[Experimental Intel GPU development](docs/INTEL.md) covers SYCL projection tests only. Full model inference on Intel GPUs is still pending.
+
 ### Tested hardware
 
 #### Qwen4-35B-A3B (CUDA)
