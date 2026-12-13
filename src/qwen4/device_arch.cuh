@@ -23,3 +23,11 @@
 #else
 #define QWEN4_DEVICE_RDNA2_SDOT4 0
 #endif
+
+// Launch bounds that only RDNA 2 states. Without one the 1024-thread default caps a kernel at 128 VGPRs,
+// and the INT8/FP16 MoE tiles spill; other targets keep the register budget they had.
+#if QWEN4_DEVICE_RDNA2_SDOT4
+#define QWEN4_RDNA2_LAUNCH_BOUNDS(threads) __launch_bounds__(threads)
+#else
+#define QWEN4_RDNA2_LAUNCH_BOUNDS(threads)
+#endif

@@ -8151,7 +8151,7 @@ __device__ __forceinline__ void tile_fragment(const __half (*weights)[kTileStrid
 
 // mid[bucket][row] = silu(gate[row] . x) * (up[row] . x) for every token routed to the expert.
 template <Quant Q>
-__global__ void moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
+__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
                                         size_t row_bytes, size_t expert_bytes,
                                         const __half* __restrict__ hidden,
                                         const int* __restrict__ exp_offsets, const int* __restrict__ bucket_tok,
@@ -8222,7 +8222,7 @@ __global__ void moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, c
 
 // out[bucket][row] = down[row] . mid[bucket]. The caller sums the slots of each token.
 template <Quant Q>
-__global__ void moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
+__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_down_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
                                      const __half* __restrict__ mid, const int* __restrict__ exp_offsets,
                                      float* __restrict__ out, int ff_dim, int width,
                                      const int* __restrict__ slot_of, int exp_begin = 0, int slot_base = 0,
@@ -8374,7 +8374,7 @@ __device__ __forceinline__ uint32_t shared_u32_i8(const int8_t* p) {
 // 256-thread (2 row-warps x 4 token-warps) Q4_K x Q8_1 INT8 Tensor-Core MoE gate+up kernel.
 // Processes 32 rows x 128 tokens per pass (1 expert weight read for up to 128 tokens at chunk=2048!),
 // stages gate and up in parallel, and decodes Q4_K superblock headers once per 256 cols.
-__global__ void moe_tile_gate_up_q4k_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
+__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_q4k_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
                                                size_t row_bytes, size_t expert_bytes,
                                                const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
                                                const int* __restrict__ exp_offsets, const int* __restrict__ bucket_tok,
@@ -8534,7 +8534,7 @@ __global__ void moe_tile_gate_up_q4k_q8_kernel(const uint8_t* __restrict__ gate_
 
 // 256-thread (4 row-warps x 2 token-warps) Q4_K x Q8_1 INT8 Tensor-Core MoE down kernel:
 // 128 output rows x 64 tokens per block (all 256 threads load down weights; 2x fewer blocks & 2x less activation reload!).
-__global__ void moe_tile_down_q4k_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
+__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_q4k_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
                                             const int8_t* __restrict__ mid_q, const __half2* __restrict__ mid_ds,
                                             const int* __restrict__ exp_offsets, float* __restrict__ out,
                                             int ff_dim, int width, const int* __restrict__ slot_of,
@@ -8857,14 +8857,6 @@ __global__ void moe_tile_register_kernel(const uint8_t* __restrict__ weights, co
 #endif
 }
 
-// 256-thread tiles. Only RDNA 2 states it: without it the 1024-thread default caps the
-// v_dot4 tiles at 128 VGPRs, and the other targets keep the register budget they had.
-#if QWEN4_DEVICE_RDNA2_SDOT4
-#define QWEN4_RDNA2_TILE_BOUNDS __launch_bounds__(256)
-#else
-#define QWEN4_RDNA2_TILE_BOUNDS
-#endif
-
 #if QWEN4_DEVICE_RDNA2_SDOT4
 // One wave multiplies a 32-row x 32-token tile of a staged 64-column slice with v_dot4_i32_i8. Lane
 // (r, t) = (lane & 7, lane >> 3) owns rows r + 8i and tokens t + 4j: with the 80-byte LDS rows,
@@ -8939,7 +8931,7 @@ __device__ __forceinline__ void rdna2_sdot4_tile(const int8_t (*__restrict__ s_w
 
 // Gate and up may be stored in different IQ types (QG, QU); each half of the block stages its own.
 template <Quant QG, Quant QU = QG>
-__global__ void QWEN4_RDNA2_TILE_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
+__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
                                               size_t gate_row_bytes, size_t gate_expert_bytes,
                                               size_t up_row_bytes, size_t up_expert_bytes,
                                               const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
@@ -9160,7 +9152,7 @@ __global__ void QWEN4_RDNA2_TILE_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint
 }
 
 template <Quant Q>
-__global__ void QWEN4_RDNA2_TILE_BOUNDS moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
+__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
                                            const int8_t* __restrict__ mid_q, const __half2* __restrict__ mid_ds,
                                            const int* __restrict__ exp_offsets, float* __restrict__ out,
                                            int ff_dim, int width, const int* __restrict__ slot_of,
@@ -9353,7 +9345,7 @@ __device__ __forceinline__ void stage_q4k_qs64_i8_t8(const uint8_t* block, int s
 }
 
 // 256-thread (8 row-warps x 1 token-warp) Q4_K x Q8_1 small-M MoE down kernel: 128 rows x 32 tokens.
-__global__ void moe_tile_down_q4k_q8_small_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
+__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_q4k_q8_small_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
                                                   const int8_t* __restrict__ mid_q, const __half2* __restrict__ mid_ds,
                                                   const int* __restrict__ exp_offsets, float* __restrict__ out,
                                                   int ff_dim, int width, const int* __restrict__ slot_of,
