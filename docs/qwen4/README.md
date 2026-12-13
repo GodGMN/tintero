@@ -671,6 +671,10 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_ELASTIC` | Elastic CUDA VMM for KV caches and VRAM expert pools (auto on when VMM is supported and full KV exceeds 128 MiB; 0 disables, 1 forces on). |
 | `TINTERO_QWEN4_KV` | KV cache format: `f16` (default, lossless), `q8` (symmetric per-32 Q8_0), or `q4` (asymmetric per-32 Q4_0, 3.2x smaller than FP16 for 512K-1M context). `TINTERO_QWEN4_KV_Q8=1` and `TINTERO_QWEN4_KV_Q4=1` also work. |
 | `TINTERO_QWEN4_HIT_OVERLAP` | Overlap VRAM-resident decode expert compute with PCIe miss uploads (default 1; 0 disables). Bit-exact. |
+| `TINTERO_QWEN4_CPU_MISS` | Experimental, off by default. Set to 1 to run missed decode and verify experts on the CPU when their weights are already in pinned RAM. Disk misses still use the GPU upload path. Requires x86-64 CUDA with AVX2, FMA and F16C, host preload, hit overlap, separate gate and up tensors, and Q4_K, Q5_K, Q6_K or IQ4_XS blocks. Disables doorbell and cache graphs and zero-copy slabs. CPU computation uses FP32, so tokens can differ. The exit summary prints `qwen4 host experts` when the CPU handled any misses. |
+| `TINTERO_QWEN4_CPU_MISS_PROMOTE` | Upload a CPU-eligible expert into VRAM after this many recent sightings (default 24, 0 disables promotion). `TINTERO_QWEN4_CPU_MISS_PROMOTE_MAX` caps promotions per layer call (default 1). |
+| `TINTERO_QWEN4_CPU_MISS_THREADS` | Host threads for `TINTERO_QWEN4_CPU_MISS` (defaults to the hardware thread count, capped at 16). Workers spin for up to 2 ms after each call. |
+| `TINTERO_QWEN4_CPU_MISS_CHECK` | Set to 1 to recompute each routed slot on the CPU and report differences from the rows used by the GPU. This diagnostic can read missing weights from disk. Disable it for timing runs. |
 | `TINTERO_QWEN4_CACHE_GRAPH` | Run decode and MTP verify steps as CUDA graphs while the expert cache is in use (default 1; 0 disables). A graph step that routes to an expert outside VRAM is discarded and repeated on the normal path, so the tokens do not change. Graphs start after 16 steps in a row without a miss (`TINTERO_QWEN4_CACHE_GRAPH_AFTER`). |
 | `TINTERO_QWEN4_NO_GRAPH=1` | Never run decode as a CUDA graph. |
 | `TINTERO_QWEN4_DUAL_GATE` | Set to 1 to share FP32 activation loads between separate Q4_K or Q5_K routed gate and up projections in the expert-cache decode path. Default 0. |
@@ -811,6 +815,8 @@ python3 tools/qwen4_gpu_parity.py build/tintero
 ```
 
 It also loads random MTP and DFlash2 heads, whose drafts are nearly always rejected, to check that undoing a draft leaves the reply unchanged and that speculative rejection sampling matches the target distribution.
+
+On x86-64 CUDA with AVX2, FMA and F16C, run `python3 tools/qwen4_gpu_parity.py build/tintero --cpu-miss` to check short prompt profiling and expert routing with full, partial and unpopulated host pools.
 
 For independent performance comparisons, see the [llama.cpp coding benchmarks](CODING.md). The [Q4_K_M weights](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) are shared by both engines.
 

@@ -1,6 +1,7 @@
 #include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
 #include "block_projection.hpp"
+#include "cpu_experts.hpp"
 #include "dflash2.cuh"
 #include "doorbell.cuh"
 #include "elastic_vmm.hpp"
@@ -7623,6 +7624,15 @@ __global__ void moe_reduce_parts_kernel(const float* __restrict__ down_parts,
     out[size_t(m) * width + row] = fmaf(shexp_out[size_t(m) * width + row], sg, acc);
 }
 
+// Rows the host computed for missed experts (TINTERO_QWEN4_CPU_MISS): place each in its routed slot.
+__global__ void moe_scatter_cpu_parts_kernel(const float* __restrict__ src, const int* __restrict__ slots,
+                                             float* __restrict__ down_parts, int width, int n) {
+    const int r = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n || col >= width) return;
+    down_parts[size_t(slots[r]) * width + col] = src[size_t(r) * width + col];
+}
+
 // Compact Grouped MoE: reads each active expert's weight row ONCE per up to 4 tokens!
 template <Quant Q>
 __global__ void moe_grouped_fused_gate_up_kernel(const uint8_t* __restrict__ gate_up_exps,
@@ -11190,12 +11200,47 @@ struct GpuModel::Impl {
     bool can_use_slab_verify_graph = false;
     bool share_gate_up_input = env_flag("TINTERO_QWEN4_DUAL_GATE");
     bool grouped_moe = env_flag_default_on("TINTERO_QWEN4_GROUPED_MOE");
-    bool use_doorbell_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL");
+    // Experimental: compute missed experts on the host from the pinned pool instead of uploading them.
+    // The doorbell and cache graphs cannot stop for the host, so this mode keeps the host-driven path.
+    bool host_preload_opt = env_flag_default_on("TINTERO_QWEN4_HOST_PRELOAD");
+    bool cpu_miss_opt = env_flag("TINTERO_QWEN4_CPU_MISS") && host_preload_opt && qwen4::cpu::available();
+    // A missed expert seen this many times recently is uploaded and cached instead (0: never).
+    int cpu_miss_promote = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_CPU_MISS_PROMOTE");
+        return (v && *v) ? std::max(0, std::atoi(v)) : 24;
+    }();
+    // Uploads allowed per layer call while the host path is on.
+    int cpu_miss_promote_max = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_CPU_MISS_PROMOTE_MAX");
+        return (v && *v) ? std::max(0, std::atoi(v)) : 1;
+    }();
+    int cpu_miss_threads = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_CPU_MISS_THREADS");
+        return (v && *v) ? std::max(0, std::atoi(v)) : 0;
+    }();
+    // TINTERO_QWEN4_CPU_MISS_CHECK=1: recompute every routed expert on the host after each layer and
+    // compare with the rows the layer used (slow: one stream sync per layer).
+    bool cpu_miss_check = env_flag("TINTERO_QWEN4_CPU_MISS_CHECK");
+    std::vector<float> chk_gpu, chk_cpu;
+    struct CpuCheckStat { long n = 0; double sum = 0.0, max = 0.0; } cpu_check[3];   // GPU rows M==1, GPU rows M>=2, host rows
+    float* h_cpu_hidden = nullptr;   // pinned: MoE input rows of the current layer
+    float* h_cpu_parts = nullptr;    // pinned: one down_parts row per host-computed (expert, token)
+    int* h_cpu_slots = nullptr;      // pinned: routed slot of each row
+    GpuBuf d_cpu_parts;
+    GpuBuf d_cpu_slots;
+    bool cpu_layer_active = false;
+    int cpu_rows = 0;                // rows scheduled in the current cache call
+    int cpu_rows_pending = 0;        // rows uploaded and waiting for the scatter kernel
+    int cpu_promoted_call = 0;
+    std::vector<qwen4::cpu::ExpertJob> cpu_jobs;
+    std::vector<int> cpu_job_expert;
+    long cpu_stat_experts = 0, cpu_stat_rows = 0, cpu_stat_calls = 0, cpu_stat_promoted = 0;
+    double cpu_stat_ms = 0.0;
+    bool use_doorbell_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL") && !cpu_miss_opt;
     bool use_verify_graph_opt = env_flag_default_on("TINTERO_QWEN4_VERIFY_GRAPH");
     bool use_mtp_graph_opt = env_flag_default_on("TINTERO_QWEN4_MTP_GRAPH");
-    bool zero_copy_opt = env_flag("TINTERO_QWEN4_ZERO_COPY");
+    bool zero_copy_opt = env_flag("TINTERO_QWEN4_ZERO_COPY") && !cpu_miss_opt;
     bool down_q8_opt = env_flag("TINTERO_QWEN4_DOWN_Q8");
-    bool host_preload_opt = env_flag_default_on("TINTERO_QWEN4_HOST_PRELOAD");
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
     bool doorbell_spin_sync = env_flag("TINTERO_QWEN4_DOORBELL_SPIN");
     bool doorbell_down_q8_opt = env_flag("TINTERO_QWEN4_DOORBELL_DOWN_Q8");
@@ -11534,6 +11579,7 @@ struct GpuModel::Impl {
     // TINTERO_QWEN4_PROFILE=1 synchronizes after each stage and reports where the time goes.
     enum Stage { kPle, kMixer, kRecurrent, kAttention, kCombine, kMoe, kExpertUpload, kHead, kDraft, kStages };
     bool profile = env_flag("TINTERO_QWEN4_PROFILE");
+    bool reading_prompt = false;
     int prefill_chunk = kDefaultPrefillChunk;
     int prefill_window = kDefaultPrefillWindow;
     // Tensor cores serve a prefill chunk and the attention of a decode step, with activations
@@ -11577,11 +11623,11 @@ struct GpuModel::Impl {
         return 2 * kv_data_bytes_per_layer(ctx) + 2 * kv_scale_bytes_per_layer(ctx);
     }
 
-    void tick(Stage stage, int M) {
+    void tick(Stage stage) {
         if (!profile) return;
         check_cuda(cudaStreamSynchronize(stream), "profile sync");
         const auto now = std::chrono::steady_clock::now();
-        stage_ms[M > 1][stage] += std::chrono::duration<double, std::milli>(now - stage_start).count();
+        stage_ms[reading_prompt][stage] += std::chrono::duration<double, std::milli>(now - stage_start).count();
         stage_start = now;
     }
 
@@ -11602,6 +11648,21 @@ struct GpuModel::Impl {
                          (cache.decode_hits + cache.decode_misses) > 0
                              ? 100.0 * cache.decode_hits / double(cache.decode_hits + cache.decode_misses) : 0.0,
                          cache.decode_bypasses);
+        }
+        if (cpu_stat_calls) {
+            const double t = double(std::max<long>(1, cache.tokens[1]));
+            std::fprintf(stderr, "qwen4 host experts: %ld computed on the CPU (%.3f/token, %ld rows), %.1f ms in total "
+                                 "(%.1f us/expert, %.3f ms/token), %ld uploaded instead\n",
+                         cpu_stat_experts, cpu_stat_experts / t, cpu_stat_rows, cpu_stat_ms,
+                         1000.0 * cpu_stat_ms / double(std::max<long>(1, cpu_stat_experts)), cpu_stat_ms / t,
+                         cpu_stat_promoted);
+        }
+        static const char* check_names[3] = {"GPU rows, one token (FP32 inputs)", "GPU rows, verify pass (Q8_1 inputs)",
+                                             "host rows read back from the device"};
+        for (int i = 0; i < 3; ++i) {
+            if (!cpu_check[i].n) continue;
+            std::fprintf(stderr, "qwen4 host experts check, %s: %ld rows, relative difference mean %.2e, max %.2e\n",
+                         check_names[i], cpu_check[i].n, cpu_check[i].sum / double(cpu_check[i].n), cpu_check[i].max);
         }
         if (cache_graph && (graph_steps || graph_fallbacks)) {
             std::fprintf(stderr, "qwen4 cache graph: %ld graph steps, %ld repeated after a miss, %ld captures\n",
@@ -12239,7 +12300,7 @@ struct GpuModel::Impl {
             for (GpuLayer& L : layers) {
                 for (const TensorView* view : expert_tensors(L)) experts_gpu = experts_gpu && view->on_gpu;
             }
-            cache_graph = experts_gpu && k_used <= 32 && env_flag_default_on("TINTERO_QWEN4_CACHE_GRAPH");
+            cache_graph = experts_gpu && k_used <= 32 && env_flag_default_on("TINTERO_QWEN4_CACHE_GRAPH") && !cpu_miss_opt;
             experts_gpu = cache_graph;
         }
         if (has_any_ple) {
@@ -13089,6 +13150,9 @@ struct GpuModel::Impl {
         if (emb_stage_done) cudaEventDestroy(emb_stage_done);
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_route_ids) cudaFreeHost(h_route_ids);
+        if (h_cpu_hidden) cudaFreeHost(h_cpu_hidden);
+        if (h_cpu_parts) cudaFreeHost(h_cpu_parts);
+        if (h_cpu_slots) cudaFreeHost(h_cpu_slots);
         if (h_route_w) cudaFreeHost(h_route_w);
         if (h_row_updates) cudaFreeHost(h_row_updates);
         if (h_graph_status) cudaFreeHost(h_graph_status);
@@ -14940,6 +15004,7 @@ struct GpuModel::Impl {
                                              : (!graph_mode && (cold_prune || (split_hit_overlap && !batch_decode))));
         const bool use_grouped_overlap = grouped_moe && !batch_decode && !batch_verify && !graph_rows && !cold_prune && (M >= 2) && (M <= kMaxVerifyTokens) &&
                                          (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts);
+        const bool cpu_miss_layer = cpu_miss_opt && !reading_prompt && use_overlap && use_cache && !cold_prune && !graph_rows && cpu_miss_layer_ok(L);
         auto project = [&](const TensorView& tv, const float* x, float* y) {
             // Keep the serial projection arithmetic for routing and the shared expert.
             if (batch_decode && (!live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed)) {
@@ -15036,6 +15101,11 @@ struct GpuModel::Impl {
             check_cuda(cudaStreamWaitEvent(copy_stream, route_ready_ev, 0), "wait route_ready");
             check_cuda(cudaMemcpyAsync(h_route_ids, d_exp_ids.ptr, count * sizeof(int),
                                        cudaMemcpyDeviceToHost, copy_stream), "copy routed experts");
+            if (cpu_miss_layer) {
+                // The host needs the MoE input rows to evaluate the experts that are not in VRAM.
+                check_cuda(cudaMemcpyAsync(h_cpu_hidden, d_hidden.ptr, size_t(M) * width * sizeof(float),
+                                           cudaMemcpyDeviceToHost, copy_stream), "copy MoE input for host experts");
+            }
             if (cold_prune) {
                 check_cuda(cudaMemcpyAsync(h_route_w, d_exp_w.ptr, count * sizeof(float),
                                            cudaMemcpyDeviceToHost, copy_stream), "copy routed weights");
@@ -15479,10 +15549,12 @@ struct GpuModel::Impl {
             BypassClears bypass_clears;
             bool has_misses = false;
             if (use_cache) {
-                tick(kMoe, M);
+                tick(kMoe);
+                cpu_layer_active = cpu_miss_layer;
                 has_misses = cache_routed_experts(
                     L, M, cold_prune, (M == 1) ? &used_bypass_bank : nullptr, (M == 1) ? &bypass_clears : nullptr);
-                tick(kExpertUpload, M);
+                cpu_layer_active = false;
+                tick(kExpertUpload);
             }
 
             if (has_misses) {
@@ -15497,6 +15569,13 @@ struct GpuModel::Impl {
                     P.bypass_done_rec[used_bypass_bank] = true;
                 }
             }
+            if (cpu_rows_pending > 0) {
+                // After the miss pass: it writes zeros for a slot whose expert has no VRAM row.
+                moe_scatter_cpu_parts_kernel<<<dim3((width + 255) / 256, cpu_rows_pending), 256, 0, stream>>>(
+                    d_cpu_parts.as<float>(), d_cpu_slots.as<int>(), d_moe_down_parts.as<float>(), width, cpu_rows_pending);
+                cpu_rows_pending = 0;
+            }
+            if (cpu_miss_check && cpu_miss_layer) cpu_miss_check_layer(L, M);
             moe_reduce_parts_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
                 d_moe_down_parts.as<float>(), d_exp_w.as<float>(),
                 d_shexp_out.as<float>(), d_shexp_logit.as<float>(),
@@ -15511,10 +15590,10 @@ struct GpuModel::Impl {
         int used_bypass_bank = -1;
         BypassClears bypass_clears;
         if (use_cache) {
-            tick(kMoe, M);
+            tick(kMoe);
             cache_routed_experts(L, M, cold_prune, (M == 1 && !graph_mode) ? &used_bypass_bank : nullptr,
                                  (M == 1 && !graph_mode) ? &bypass_clears : nullptr);
-            tick(kExpertUpload, M);
+            tick(kExpertUpload);
         }
 
         if (expert_lora) {
@@ -17250,11 +17329,12 @@ struct GpuModel::Impl {
     // Open one cache call for a layer and stamp the routed experts that are already in VRAM.
     void stamp_routed_hits(GpuLayer& L, int M, const int* route_ids) {
         const size_t count = size_t(M) * k_used;
+        // Keep the existing size-based eviction policy independent of prompt/decode accounting.
         const bool is_decode = (M <= kMaxVerifyTokens);
         VramPool& P = cache.pools[cache.layer_pool[L.id]];
         if (L.id == cache.first_offloaded) {
-            cache.tokens[is_decode] += M;
-            if (is_decode && cache.trace_every > 0 && ((cache.decode_calls + 1) % cache.trace_every) == 0) {
+            cache.tokens[!reading_prompt] += M;
+            if (!reading_prompt && cache.trace_every > 0 && ((cache.decode_calls + 1) % cache.trace_every) == 0) {
                 std::fprintf(stderr, "qwen4 cache trace: tokens=%ld misses=%ld uploaded_mib=%.1f disk_mib=%.1f rows=%d\n",
                              cache.tokens[1], cache.decode_misses,
                              double(cache.upload_bytes[1]) / double(1 << 20),
@@ -17288,7 +17368,7 @@ struct GpuModel::Impl {
                 if (P.stamp[row] != cache.call) {
                     ++cache.hits;
                     if (is_decode) {
-                        ++cache.decode_hits;
+                        if (!reading_prompt) ++cache.decode_hits;
                         set_occupied_score(P, row, static_cast<uint16_t>(std::min<int>(512, int(P.score[row]) + 64)));
                         if (cache.seen_freq[key] < 255) ++cache.seen_freq[key];
                         if (cache.decode_total_freq[key] < 0x3FFFFFFFu) ++cache.decode_total_freq[key];
@@ -17297,6 +17377,131 @@ struct GpuModel::Impl {
                 }
             }
         }
+    }
+
+    static_assert(qwen4::cpu::kMaxTokens >= kMaxVerifyTokens, "host expert jobs hold one verify pass");
+
+    bool cpu_miss_layer_ok(GpuLayer& L) {
+        if (!host_store.active || L.moe_fused) return false;
+        // A full-size pool can still be loading in the background. Partial pools are
+        // managed synchronously and each miss checks its own slot before dispatch.
+        if (host_store.all_in_ram && !cache.all_in_memory) return false;
+        if (cache.offload_layer[L.id] < 0) return false;
+        if (!qwen4::cpu::supported(L.gate_exps.type) || !qwen4::cpu::supported(L.up_exps.type) ||
+            !qwen4::cpu::supported(L.down_exps.type)) return false;
+        if ((width % 256) != 0 || (ff_dim % 256) != 0) return false;
+        if (!h_cpu_hidden) {
+            const size_t rows = size_t(kMaxVerifyTokens) * k_used;
+            void* p = nullptr;
+            check_cuda(cudaMallocHost(&p, size_t(kMaxVerifyTokens) * width * sizeof(float)), "allocate host expert input");
+            h_cpu_hidden = static_cast<float*>(p);
+            check_cuda(cudaMallocHost(&p, rows * width * sizeof(float)), "allocate host expert output");
+            h_cpu_parts = static_cast<float*>(p);
+            check_cuda(cudaMallocHost(&p, rows * sizeof(int)), "allocate host expert slots");
+            h_cpu_slots = static_cast<int*>(p);
+            d_cpu_parts.alloc(rows * width * sizeof(float));
+            d_cpu_slots.alloc(rows * sizeof(int));
+        }
+        return true;
+    }
+
+    qwen4::cpu::LayerDesc cpu_layer_desc(const GpuLayer& L) const {
+        qwen4::cpu::LayerDesc d;
+        d.gate_type = L.gate_exps.type;
+        d.up_type = L.up_exps.type;
+        d.down_type = L.down_exps.type;
+        d.gate_rb = L.gate_exps.row_bytes;
+        d.up_rb = L.up_exps.row_bytes;
+        d.down_rb = L.down_exps.row_bytes;
+        d.width = width;
+        d.ff = ff_dim;
+        return d;
+    }
+
+    // Debug: every routed slot of this layer again on the host, against the rows the reduction will read.
+    // GPU rows differ by kernel arithmetic (FP32 inputs for one token, Q8_1 inputs for a verify pass);
+    // host rows must come back from the device unchanged.
+    void cpu_miss_check_layer(GpuLayer& L, int M) {
+        const size_t count = size_t(M) * k_used;
+        check_cuda(cudaStreamSynchronize(stream), "host expert check sync");
+        chk_gpu.resize(count * width);
+        chk_cpu.assign(count * width, 0.0f);
+        check_cuda(cudaMemcpy(chk_gpu.data(), d_moe_down_parts.ptr, count * width * sizeof(float),
+                              cudaMemcpyDeviceToHost), "host expert check copy");
+        std::vector<qwen4::cpu::ExpertJob> jobs;
+        std::vector<int> owner;
+        std::vector<std::vector<uint8_t>> disk_rows;
+        const int ol = cache.offload_layer[L.id];
+        const auto& HP = host_store.pools[host_store.layer_pool[ol]];
+        for (size_t i = 0; i < count; ++i) {
+            const int expert = h_route_ids[i];
+            size_t j = 0;
+            while (j < owner.size() && owner[j] != expert) ++j;
+            if (j == owner.size()) {
+                const int slot = host_store.loc[size_t(ol) * n_experts + expert];
+                const uint8_t* base;
+                if (slot >= 0) {
+                    base = HP.data + size_t(slot) * HP.slot_bytes;
+                } else {
+                    // A VRAM hit or a recently evicted host slot may have no RAM copy.
+                    auto& row = disk_rows.emplace_back(HP.slot_bytes);
+                    host_store.read_expert_from_disk(ol, expert, row.data());
+                    base = row.data();
+                }
+                qwen4::cpu::ExpertJob job;
+                job.gate = base;
+                job.up = base + L.slab_up_off;
+                job.down = base + L.slab_dn_off;
+                jobs.push_back(job);
+                owner.push_back(expert);
+            }
+            jobs[j].token[jobs[j].nt] = static_cast<int>(i / k_used);
+            jobs[j].slot[jobs[j].nt++] = static_cast<int>(i);
+        }
+        qwen4::cpu::run_layer(cpu_layer_desc(L), jobs.data(), static_cast<int>(jobs.size()), h_cpu_hidden, M,
+                              chk_cpu.data(), cpu_miss_threads);
+        for (size_t i = 0; i < count; ++i) {
+            bool host_row = false;
+            for (int r = 0; r < cpu_rows; ++r) host_row = host_row || h_cpu_slots[r] == static_cast<int>(i);
+            double num = 0.0, den = 0.0;
+            for (int c = 0; c < width; ++c) {
+                const double a = chk_gpu[i * width + c], b = chk_cpu[i * width + c];
+                num += (a - b) * (a - b);
+                den += b * b;
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-30));
+            CpuCheckStat& st = cpu_check[host_row ? 2 : (M == 1 ? 0 : 1)];
+            ++st.n;
+            st.sum += rel;
+            st.max = std::max(st.max, rel);
+        }
+    }
+
+    // Evaluate the experts scheduled for the host and queue their rows for the scatter kernel.
+    void run_cpu_misses(GpuLayer& L, int M) {
+        if (cpu_jobs.empty()) return;
+        if (cpu_stat_calls == 0) {
+            const auto& job = cpu_jobs.front();
+            std::fprintf(stderr, "tintero: Qwen4 host experts on (TINTERO_QWEN4_CPU_MISS): promote at %d sightings, "
+                                 "%d upload(s) per layer call, self-check %.1e / %.1e / %.1e\n",
+                         cpu_miss_promote, cpu_miss_promote_max,
+                         qwen4::cpu::self_check(L.gate_exps.type, job.gate, L.gate_exps.row_bytes, width, 16),
+                         qwen4::cpu::self_check(L.up_exps.type, job.up, L.up_exps.row_bytes, width, 16),
+                         qwen4::cpu::self_check(L.down_exps.type, job.down, L.down_exps.row_bytes, ff_dim, 16));
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const qwen4::cpu::LayerDesc d = cpu_layer_desc(L);
+        qwen4::cpu::run_layer(d, cpu_jobs.data(), static_cast<int>(cpu_jobs.size()), h_cpu_hidden, M, h_cpu_parts,
+                              cpu_miss_threads);
+        check_cuda(cudaMemcpyAsync(d_cpu_parts.ptr, h_cpu_parts, size_t(cpu_rows) * width * sizeof(float),
+                                   cudaMemcpyHostToDevice, copy_stream), "upload host expert rows");
+        check_cuda(cudaMemcpyAsync(d_cpu_slots.ptr, h_cpu_slots, size_t(cpu_rows) * sizeof(int),
+                                   cudaMemcpyHostToDevice, copy_stream), "upload host expert slots");
+        cpu_rows_pending = cpu_rows;
+        cpu_stat_experts += long(cpu_jobs.size());
+        cpu_stat_rows += cpu_rows;
+        ++cpu_stat_calls;
+        cpu_stat_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
     // Bring the experts the router picked for M tokens into the VRAM cache asynchronously on copy_stream.
@@ -17313,6 +17518,11 @@ struct GpuModel::Impl {
         check_cuda(cudaEventSynchronize(route_d2h_ev), "sync route_d2h");
 
         stamp_routed_hits(L, M, h_route_ids);
+        cpu_jobs.clear();
+        cpu_job_expert.clear();
+        cpu_rows = 0;
+        cpu_rows_pending = 0;
+        cpu_promoted_call = 0;
         cache.missed.clear();
         cache.demotes.clear();
         cache.reserved_demotes.clear();
@@ -17393,9 +17603,46 @@ struct GpuModel::Impl {
             const int expert = h_route_ids[i];
             const int key = L.id * n_experts + expert;
             if (cache.row_of[key] >= 0) continue;   // hit (Pass 1) or duplicate miss in this batch
+            if (cpu_layer_active) {
+                int job = -1;
+                for (size_t q = 0; q < cpu_job_expert.size(); ++q) {
+                    if (cpu_job_expert[q] == expert) { job = static_cast<int>(q); break; }
+                }
+                if (job < 0) {
+                    const int ol = cache.offload_layer[L.id];
+                    const int hslot = host_store.loc[size_t(ol) * n_experts + expert];
+                    const bool promote = cpu_miss_promote > 0 && cpu_promoted_call < cpu_miss_promote_max &&
+                                         int(cache.seen_freq[key]) + 1 >= cpu_miss_promote;
+                    if (hslot >= 0 && !promote) {
+                        if (cache.seen_freq[key] < 255) ++cache.seen_freq[key];
+                        ++cache.misses;
+                        ++cache.decode_misses;
+                        const auto& HP = host_store.pools[host_store.layer_pool[ol]];
+                        const uint8_t* base = HP.data + size_t(hslot) * HP.slot_bytes;
+                        qwen4::cpu::ExpertJob j;
+                        j.gate = base;
+                        j.up = base + L.slab_up_off;
+                        j.down = base + L.slab_dn_off;
+                        job = static_cast<int>(cpu_jobs.size());
+                        cpu_jobs.push_back(j);
+                        cpu_job_expert.push_back(expert);
+                    } else if (hslot >= 0 && promote) {
+                        ++cpu_promoted_call;
+                        ++cpu_stat_promoted;
+                    }
+                }
+                if (job >= 0) {
+                    qwen4::cpu::ExpertJob& j = cpu_jobs[job];
+                    j.token[j.nt] = static_cast<int>(i / k_used);
+                    j.slot[j.nt] = cpu_rows;
+                    ++j.nt;
+                    h_cpu_slots[cpu_rows++] = static_cast<int>(i);
+                    continue;
+                }
+            }
             if (is_decode && cache.seen_freq[key] < 255) ++cache.seen_freq[key];
             ++cache.misses;
-            if (is_decode) ++cache.decode_misses;
+            if (!reading_prompt) ++cache.decode_misses;
             const bool use_bypass = (M == 1) && (used_bypass_bank_out != nullptr) && (bypass_clears_out != nullptr) &&
                                     (P.bypass_per_bank > 0) && (P.free_rows == 0) &&
                                     (int(cache.seen_freq[key]) < cache.bypass_min_freq) &&
@@ -17404,7 +17651,7 @@ struct GpuModel::Impl {
             if (use_bypass) {
                 if (used_bypass_bank < 0) used_bypass_bank = P.bypass_bank;
                 row = used_bypass_bank * P.bypass_per_bank + bypass_used++;
-                ++cache.decode_bypasses;
+                if (!reading_prompt) ++cache.decode_bypasses;
                 bypass_clears_out->keys[bypass_clears_out->count++] = key;
             } else {
                 row = pick_vram_victim(P, !is_decode, L.id);
@@ -17442,6 +17689,11 @@ struct GpuModel::Impl {
         }
 
         if (cache.missed.empty() && !weights_modified) {
+            if (!cpu_jobs.empty()) {
+                run_cpu_misses(L, M);
+                check_cuda(cudaEventRecord(upload_done_ev, copy_stream), "record upload_done");
+                check_cuda(cudaStreamWaitEvent(stream, upload_done_ev, 0), "wait upload_done");
+            }
             return false;
         }
 
@@ -17449,6 +17701,9 @@ struct GpuModel::Impl {
         // or the reused bypass bank. If any host read or H2D copy fails, drain copy_stream and
         // invalidate every missed resident VRAM row so a subsequent request cannot hit stale weights.
         try {
+            // The route copy fence also covers earlier demotions. Finish reading a
+            // partial pool before reserve_demote or fetch_batch can reuse its slots.
+            if (!host_store.all_in_ram) run_cpu_misses(L, M);
             if (any_eviction && moe_done_recorded) {
                 check_cuda(cudaStreamWaitEvent(copy_stream, moe_done_ev, 0), "wait moe_done before upload");
             }
@@ -17518,14 +17773,14 @@ struct GpuModel::Impl {
                                 uint8_t* dst = P.pool.as<uint8_t>() + size_t(cache.missed[first + idx].row) * P.row_bytes;
                                 check_cuda(cudaMemcpyAsync(dst, host_ptr, nbytes, cudaMemcpyHostToDevice, copy_stream),
                                            "upload expert from host store");
-                                cache.upload_bytes[is_decode] += nbytes;
+                                cache.upload_bytes[!reading_prompt] += nbytes;
                             },
                             /*allow_evict=*/is_decode,
                             /*stage_offset=*/bank * static_cast<int>(kHostBank),
                             /*init_freq=*/is_decode ? uint8_t(4) : uint8_t(0),
                             vram_score_fn);
-                        cache.disk_bytes[is_decode] += host_store.disk_bytes - disk_b0;
-                        cache.disk_reads[is_decode] += long(host_store.disk_hits - disk_n0);
+                        cache.disk_bytes[!reading_prompt] += host_store.disk_bytes - disk_b0;
+                        cache.disk_reads[!reading_prompt] += long(host_store.disk_hits - disk_n0);
                         check_cuda(cudaEventRecord(dma_fences[seq % kFenceSlots], copy_stream), "record dma fence");
                         if (used_stage) {
                             check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record host stage bank");
@@ -17566,7 +17821,7 @@ struct GpuModel::Impl {
                                                        stage_base + i * P.row_bytes, exact_bytes,
                                                        cudaMemcpyHostToDevice, copy_stream), "upload expert");
                         }
-                        cache.upload_bytes[is_decode] += n * exact_bytes;
+                        cache.upload_bytes[!reading_prompt] += n * exact_bytes;
                         check_cuda(cudaEventRecord(cache.stage_ev[buf_id], copy_stream), "record stage_ev");
                     }
                 }
@@ -17597,6 +17852,8 @@ struct GpuModel::Impl {
                         d_row_of.as<int>(), d_row_updates.as<int2>(), static_cast<int>(nu));
                 }
             }
+            // Full pools have stable addresses, so host work can overlap uploads.
+            if (host_store.all_in_ram) run_cpu_misses(L, M);
             check_cuda(cudaEventRecord(upload_done_ev, copy_stream), "record upload_done");
             check_cuda(cudaStreamWaitEvent(stream, upload_done_ev, 0), "wait upload_done");
             return !cache.missed.empty();
@@ -18450,7 +18707,7 @@ struct GpuModel::Impl {
         }
         if (pf.any_uploaded) {
             check_cuda(cudaStreamWaitEvent(stream, upload_done_ev, 0), "wait window layer prefetch");
-            tick(kExpertUpload, W);
+            tick(kExpertUpload);
         }
         (void)L;
         return pf.all_resident;
@@ -18538,7 +18795,7 @@ struct GpuModel::Impl {
                 const int cnt = std::min(sub_chunk, BM - sub);
                 WindowSlice slice(*this, bm_off + sub, cnt, fused, true);
                 run_mixer_read(L.ffn_mixer, cnt);
-                tick(kMixer, BM);
+                tick(kMixer);
 
                 if (gate_i8) {
                     const int h_blks = cnt * (width >> 5);
@@ -18570,7 +18827,7 @@ struct GpuModel::Impl {
                 const int n_sh = cnt * sh_ff_dim;
                 swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
                 dense_linear(L.down_shexp, d_shexp_g.as<float>(), d_win_shexp_out.as<float>() + size_t(sub) * width, cnt);
-                tick(kMoe, BM);
+                tick(kMoe);
             }
         }
 
@@ -18735,7 +18992,7 @@ struct GpuModel::Impl {
                            "async copy win exp_offsets");
             }
         }
-        tick(kMoe, BM);
+        tick(kMoe);
 
         if (ablate && L.id >= ablate_begin && L.id < ablate_end) {
             const float* directions = d_ablate_directions.as<float>() +
@@ -18747,7 +19004,7 @@ struct GpuModel::Impl {
             hc_combine_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
                 d_win_res.as<float>() + size_t(bm_off) * ch, block_out, scatter, width, streams, BM);
         }
-        tick(kCombine, BM);
+        tick(kCombine);
         return true;
     }
     template <class Visit>
@@ -19669,7 +19926,7 @@ struct GpuModel::Impl {
         if (profile) {
             check_cuda(cudaStreamSynchronize(stream), "profile sync");
             stage_start = std::chrono::steady_clock::now();
-            profiled_tokens[M > 1] += M;
+            profiled_tokens[reading_prompt] += M;
         }
         const long misses_before = cache.misses;
         for (int i = 0; i < n_layers; ++i) {
@@ -19677,26 +19934,26 @@ struct GpuModel::Impl {
             if (L.has_ple) {
                 flush_combine(M);
                 run_ple(L, M, ahead);
-                tick(kPle, M);
+                tick(kPle);
             }
 
             run_mixer_read(L.attn_mixer, M);
-            tick(kMixer, M);
+            tick(kMixer);
             if (has_dflash && L.dflash_tap_idx >= 0) {
                 dflash2_k::capture_tap_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
                     d_hidden.as<float>(), d_df_taps.as<float>(), M, width, df_n_taps, L.dflash_tap_idx);
             }
-            if (L.is_recurrent) { run_recurrent(L, M, start_pos); tick(kRecurrent, M); }
-            else { run_attention(L, M, start_pos, false); tick(kAttention, M); }
+            if (L.is_recurrent) { run_recurrent(L, M, start_pos); tick(kRecurrent); }
+            else { run_attention(L, M, start_pos, false); tick(kAttention); }
             run_combine(L.id, M);
-            tick(kCombine, M);
+            tick(kCombine);
 
             run_mixer_read(L.ffn_mixer, M);
-            tick(kMixer, M);
+            tick(kMixer);
             run_moe(L, M);
-            tick(kMoe, M);
+            tick(kMoe);
             run_combine(L.id, M);
-            tick(kCombine, M);
+            tick(kCombine);
         }
 
         if (M <= kMaxVerifyTokens) cache_clean_steps = (cache.misses == misses_before) ? cache_clean_steps + 1 : 0;
@@ -19725,7 +19982,7 @@ struct GpuModel::Impl {
                 dense_linear(output_w, d_hidden.as<float>(), d_logits.as<float>(), rows);
                 out_logits = read_logits(rows, compact);
             }
-            tick(kHead, M);
+            tick(kHead);
         }
 
         if (M <= kMaxVerifyTokens && zero_copy_slabs_ready && h_round_all_experts &&
@@ -19747,10 +20004,10 @@ struct GpuModel::Impl {
             run_mtp_pick(tokens, M, start_pos, MtpPass::Prompt);
             check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_last_residual.as<float>() + size_t(M - 1) * ch,
                                        size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "keep last residual");
-            tick(kDraft, M);
+            tick(kDraft);
         } else if (has_dflash && !verifying && !skip_mtp && image_prompt.images.empty()) {
             dflash_inject(start_pos, M);
-            tick(kDraft, M);
+            tick(kDraft);
         }
         if (M <= kMaxVerifyTokens) host_step_generation[M] = GpuBuf::generation + 1;
         if (M > kMaxVerifyTokens && host_store.active) {
@@ -19919,7 +20176,7 @@ struct GpuModel::Impl {
         check_cuda(cudaMemcpyAsync(h_steps.data(), d_df_steps.ptr, size_t(n_draft) * sizeof(dflash2_k::SelectorStepOut),
                                    cudaMemcpyDeviceToHost, stream), "copy dflash steps");
         check_cuda(cudaStreamSynchronize(stream), "sync dflash steps");
-        tick(kDraft, 1);
+        tick(kDraft);
 
         out.probabilistic = sample;
         out.steps.resize(n_draft);
@@ -20129,7 +20386,7 @@ struct GpuModel::Impl {
             !active_lora_generation && sequences.size() <= 1 && expert_lora_rank == 0 &&
             layers[n_layers].slot_of() == nullptr) {
             run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::DirectSuffix);
-            tick(kDraft, 1);
+            tick(kDraft);
             return drafts;
         }
         const DraftPick first = run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::Draft, will_chain, limit);
@@ -20161,7 +20418,7 @@ struct GpuModel::Impl {
                            "restore MTP pool_sum after chain");
             }
         }
-        tick(kDraft, 1);
+        tick(kDraft);
         return drafts;
     }
 
@@ -20435,6 +20692,12 @@ struct GpuModel::Impl {
     // shapes identical to `run_chunk`. The MTP block reads the window last, in the same subchunks.
     Vec run_window(const int* tokens, int W, bool need_logits, int checkpoint_at = -1,
                    CandidateRows* compact = nullptr, int system_at = -1, int following = 0) {
+        // A short prompt tail and a speculative verification can have the same row count.
+        struct PromptScope {
+            bool& active;
+            explicit PromptScope(bool& flag) : active(flag) { active = true; }
+            ~PromptScope() { active = false; }
+        } prompt_scope(reading_prompt);
         PleReadAhead ahead;
         PleReadAhead* reader = nullptr;
         if (W > kMaxVerifyTokens && prefill_chunk > kMaxVerifyTokens && ple_read_ahead && ple_rows.enabled() && !verifying) {
@@ -20593,20 +20856,20 @@ struct GpuModel::Impl {
                         check_cuda(cudaMemcpyAsync(d_tokens.ptr, d_win_tokens.as<int>() + sub, size_t(cnt) * sizeof(int),
                                                    cudaMemcpyDeviceToDevice, stream), "load window ple tokens");
                         run_ple(L, cnt, reader);
-                        tick(kPle, W);
+                        tick(kPle);
                     }
                     run_mixer_read(L.attn_mixer, cnt);
-                    tick(kMixer, W);
+                    tick(kMixer);
                     if (sub >= draft_start && L.dflash_tap_idx >= 0) {
                         float* taps = d_win_df_taps.as<float>() + size_t(sub - draft_start) * tap_stride;
                         dflash2_k::capture_tap_kernel<<<dim3((width + 255) / 256, cnt), 256, 0, stream>>>(
                             d_hidden.as<float>(), taps, cnt, width, df_n_taps, L.dflash_tap_idx);
                     }
-                    if (L.is_recurrent) { run_recurrent(L, cnt, sub_pos); tick(kRecurrent, W); }
-                    else { run_attention(L, cnt, sub_pos, false); tick(kAttention, W); }
+                    if (L.is_recurrent) { run_recurrent(L, cnt, sub_pos); tick(kRecurrent); }
+                    else { run_attention(L, cnt, sub_pos, false); tick(kAttention); }
                     run_combine(L.id, cnt);
                     if (!fused) flush_combine(cnt);
-                    tick(kCombine, W);
+                    tick(kCombine);
                     capture(sub + cnt, [&](PrefixState* ckpt) {
                         if (L.has_ple && d_ple_prev.bytes) {
                             check_cuda(cudaMemcpyAsync(ckpt->data.as<uint8_t>(), d_ple_prev.ptr, d_ple_prev.bytes,
@@ -20651,12 +20914,12 @@ struct GpuModel::Impl {
                     const int cnt = std::min(M, W - sub);
                     WindowSlice slice(*this, sub, cnt, fused, true);
                     run_mixer_read(L.ffn_mixer, cnt);
-                    tick(kMixer, W);
+                    tick(kMixer);
                     run_moe(L, cnt);
-                    tick(kMoe, W);
+                    tick(kMoe);
                     run_combine(L.id, cnt);
                     if (!defer) flush_combine(cnt);
-                    tick(kCombine, W);
+                    tick(kCombine);
                 }
             }
             if (layer_prefetched) {
@@ -20678,13 +20941,13 @@ struct GpuModel::Impl {
                 launch_linear(cublas, output_w, d_hidden.as<float>(), d_logits.as<float>(), 1, d_dequant_ws, d_dense_stage, stream, tile_ws(1));
                 out_logits = read_logits(1, compact);
             }
-            tick(kHead, W);
+            tick(kHead);
         }
 
         for (int sub = draft_start; sub < W; sub += M) {
             const float* taps = d_win_df_taps.as<float>() + size_t(sub - draft_start) * tap_stride;
             dflash_inject(win_start + sub, std::min(M, W - sub), taps);
-            tick(kDraft, W);
+            tick(kDraft);
         }
         if (has_mtp) {
             // The MTP block reads each token with the last-layer residual of the token before it.
@@ -20711,7 +20974,7 @@ struct GpuModel::Impl {
                         off += buf->bytes;
                     }
                 });
-                tick(kDraft, W);
+                tick(kDraft);
             }
         }
         if (host_store.active) host_store.maybe_start_bg_warm();
