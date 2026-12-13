@@ -1,18 +1,13 @@
-"""serve/frontend.py - plan v0.3 P8: the request/response layer between API clients and the engine.
+"""serve/frontend.py - the request/response layer between API clients and the engine.
 
 Everything here is text: no model, no GPU. The engine consumes token ids and produces text deltas; this module
 
   * normalizes OpenAI Chat Completions and Anthropic Messages requests into the chat template's message form,
-  * renders the model's own Jinja chat template (pack `tokenizer/chat_template.jinja`) exactly as Hugging Face
-    does (checked against the pack's `chat_golden.json`, 10 cases incl. thinking and tools),
+  * renders the model's own Jinja chat template exactly as Hugging Face does,
   * parses the streamed output incrementally into reasoning (`<think>...</think>`), content and tool calls in
-    either template's XML form - GLM's (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>`)
-    or Qwen's (`<tool_call><function=NAME><parameter=P>VALUE</parameter>...</function></tool_call>`) - never
-    emitting a partial tag to the client.
-
-Design note: plan v0.3 describes a single C++ process. The frontend is Python first because the template is Jinja
-and the formats change often; the engine boundary is token ids in, text deltas out, which keeps a later C++ port
-(or a pybind wrapper) a local change.
+    either XML form - `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>` (what
+    InklingRewriter turns Inkling's calls into) or Qwen's (`<tool_call><function=NAME><parameter=P>VALUE</parameter>
+    ...</function></tool_call>`) - never emitting a partial tag to the client.
 """
 from __future__ import annotations
 
@@ -61,11 +56,7 @@ class ChatTemplate:
         self.qwen4 = tokenizer_pre == "qwen4"
         self.source = source if source is not None else Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
-        # CYBER-FROST-3.8-PS (a Qwen3.8 template that sets enable_thinking = true itself): it opens <think> whatever it
-        # is told.  Thinking off (a client's, or a forced tool call's) closes the block the way its Qwen base's template
-        # writes thinking off - <think>\n\n</think>\n\n - so the prompt and the server's parser agree
-        self.forced_thinking = bool(re.search(r"set\s+enable_thinking\s*=\s*true", self.source))
-        # A Qwen3.x template (Qwen3.8-Flash-Next's - unsloth's GGUF copy - and CYBER-FROST's): it writes each tool as
+        # A Qwen template (Qwen4's, and the Qwen3.x ones before it): it writes each tool as
         # `tool | tojson`, and Qwen's reference render (transformers' apply_chat_template, the pack's chat_golden.json)
         # gets the tools in OpenAI's form - {"type": "function", "function": {...}} - so that is how they go in.
         self.qwen = ("<|im_start|>" in self.source
@@ -114,12 +105,8 @@ class ChatTemplate:
             kwargs["enable_thinking"] = kwargs.get("enable_thinking") is not False
         if self.qwen and tools:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools]
-        out = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                   **kwargs)
-        if self.forced_thinking and add_generation_prompt and kwargs.get("enable_thinking") is False and \
-                out.endswith("<think>\n"):
-            out += "\n</think>\n\n"
-        return out
+        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                    **kwargs)
 
 # ------------------------------------------------------------------------------------------------ requests
 def _text_of(content) -> str:
@@ -751,8 +738,8 @@ INK_OTHER_TEXT = ("<|content_tool_error|>", "<|content_invoke_tool_text|>")
 
 
 class InklingRewriter:
-    """Inkling 2's output rewritten, as it streams, into what OutputParser reads (DeepSeek's and MiniMax's path: GLM's
-    tool-call form with JSON values).  The model writes typed segments: <|content_thinking|> opens reasoning
+    """Inkling 2's output rewritten, as it streams, into what OutputParser reads (the <arg_key> tool-call form with
+    JSON values).  The model writes typed segments: <|content_thinking|> opens reasoning
     (THINK_AGAIN), <|content_text|> (and the tool-error / text-invoke kinds) opens answer text (</think> while
     reasoning is open), and a tool call is <|message_model|>NAME<|content_invoke_tool_json|>{"name": .., "args": {..}}
     <|end_message|>, which goes out whole at its end as <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>..
@@ -1025,8 +1012,8 @@ class OutputParser:
                 self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
                 if self.sdeclared.get(pname) == "string":
                     args('"')
-                    self.ss, self.sval_started = "str", True     # GLM's values are written as they are
-                elif self.rewriter is not None:   # DeepSeek's: a string="true" value arrives JSON-quoted, piece by piece
+                    self.ss, self.sval_started = "str", True     # (the values are written as they are)
+                elif self.rewriter is not None:   # the rewriter's: a string value arrives JSON-quoted, piece by piece
                     self.ss, self.sval_started = "jstr", False
                 else:
                     self.ss = "raw"
@@ -1168,7 +1155,7 @@ class OutputParser:
                 self.state, self.lead = "content", True
                 self.fence, self.line, self.ticks = "", "", 0
             elif self.state == "content":
-                if self.lead and self.rewriter is None:              # legacy GLM/Qwen newline policy
+                if self.lead and self.rewriter is None:              # Qwen's newline policy
                     stripped = self.buf.lstrip("\n")
                     if not stripped:
                         self.buf = ""
@@ -1176,7 +1163,7 @@ class OutputParser:
                     self.buf, self.lead = stripped, False
                 m = self.buf.find(THINK_AGAIN)
                 if m >= 0 and CALL_START not in self.buf[:m]:
-                    # MiniMax thinks again after an answer part: what follows is reasoning until its next </think>
+                    # thinking again after an answer part (Inkling's, rewritten): reasoning until the next </think>
                     text = self.buf[:m].rstrip("\n")
                     if text:
                         out.append(Event("content", self._track(text)))

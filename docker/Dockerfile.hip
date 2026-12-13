@@ -5,8 +5,8 @@ COPY CMakeLists.txt ./
 COPY src/ src/
 COPY include/ include/
 COPY third_party/ third_party/
-RUN cmake -S . -B /build -G Ninja -DSTRATA_BUILD_TESTS=OFF \
-      -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1151;gfx1201" -DGPU_TARGETS="gfx1100;gfx1151;gfx1201" \
+RUN cmake -S . -B /build -G Ninja -DTINTERO_BUILD_TESTS=OFF \
+      -DTINTERO_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1151;gfx1201" -DGPU_TARGETS="gfx1100;gfx1151;gfx1201" \
       -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm && \
     cmake --build /build --target tintero --parallel 2
 

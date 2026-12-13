@@ -44,7 +44,7 @@ jobs:
       - name: The AMD build's CUDA names all mapped (include/strata/hip_compat)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
       - name: Configure without a GPU SDK
-        run: cmake -S . -B build-check -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF
+        run: cmake -S . -B build-check -DTINTERO_ENABLE_CUDA=OFF -DTINTERO_ENABLE_HIP=OFF
       - name: Speculative metrics record fixture
         run: |
           c++ -std=c++20 -Isrc tests/spec_metrics_test.cpp -o build-check/spec_metrics_test
@@ -100,7 +100,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ccache cmake g++ ninja-build python3-numpy
           cmake -S /src -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON \
+            -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON \
             -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;89-real" \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-cuda --parallel 2 --target \
@@ -129,7 +129,7 @@ jobs:
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
           call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cmake -S . -B build-check -G Ninja -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF || exit /b 1
+          cmake -S . -B build-check -G Ninja -DTINTERO_ENABLE_CUDA=OFF -DTINTERO_ENABLE_HIP=OFF || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_served_policy_test.cpp /Fe:ik2_served_policy_test.exe || exit /b 1
           ik2_served_policy_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_host_store_test.cpp /Fe:ik2_host_store_test.exe || exit /b 1

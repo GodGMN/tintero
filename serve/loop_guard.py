@@ -1,7 +1,7 @@
 """serve/loop_guard.py - the loop guard: an answer that has fallen into a loop - the same block of tokens again and
-again until the token cap (a greedy MiniMax-M3.1 Maya-XS answer wrote one number sequence for 12K tokens) - is seen
-as it starts and broken.  It works on the token ids the server reads from the engine, so every engine (GLM,
-DeepSeek, MiniMax) gets it alike, in the thinking and in the answer.
+again until the token cap (one greedy answer wrote a number sequence for 12K tokens) - is seen as it starts and
+broken.  It works on the token ids the server reads from the engine, so every engine gets it alike, in the thinking
+and in the answer.
 
     LoopDetector   the rolling check: is the tail of what was written exactly periodic - a block of P_MIN..P_MAX
                    tokens repeated back to back REPS_LONG times (REPS_SHORT for a block under SHORT_BELOW tokens),
@@ -234,14 +234,13 @@ class LoopGuard:
 
 
 # ------------------------------------------------------------------ never inside a tool call
-# A tool call is written as text between the family's markers - `<tool_call>` ... `</tool_call>` (GLM, and MiniMax with
-# its namespace in front), DeepSeek's `<｜DSML｜ calls>` ... `</｜DSML｜ calls>` - and calls that repeat (three alike in
-# one reply: three files read, three commands run) are legitimate: dropping "the repeats" would cut a call in half and
+# A tool call is written as text between `<tool_call>` ... `</tool_call>`, and calls that repeat (three alike in one
+# reply: three files read, three commands run) are legitimate: dropping "the repeats" would cut a call in half and
 # hand the client broken JSON.  So a loop whose repeated tokens touch a tool call is never cut and never closes the
 # thinking; a loop inside one call's own text (a line written again and again) only gets the short repetition
 # penalty, once a call.  Outside tool calls nothing changes.
-_TOOL_OPEN = re.compile(r"<tool_call>|<｜DSML｜\s*(?:tool_)?calls[^>]*>")
-_TOOL_CLOSE = re.compile(r"</tool_call>|</｜DSML｜\s*(?:tool_)?calls\s*>")
+_TOOL_OPEN = re.compile(r"<tool_call>")
+_TOOL_CLOSE = re.compile(r"</tool_call>")
 _TAIL = 48              # the text kept to find a marker split across tokens
 
 
@@ -710,8 +709,7 @@ def answers_user(messages: list[dict]) -> bool:
     acknowledgements with tools offered and none called, "Affirmative. Loud and clear." to "can you hear me" was
     kept going, and the model answered the server's note where the user had asked nothing.)  A turn since the last
     answer that carries a tool result is a tool result, with text beside it or not: an Anthropic client's user turn
-    of tool_result blocks and text arrives as tool messages then a user message (DeepSeek's: one user message whose
-    content_blocks hold the tool_result blocks)."""
+    of tool_result blocks and text arrives as tool messages then a user message."""
     if not messages or messages[-1].get("role") != "user":
         return False
     for m in reversed(messages):

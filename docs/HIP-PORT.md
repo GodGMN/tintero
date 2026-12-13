@@ -698,7 +698,7 @@ For two resident conversations at the original precision, leave `MAYA_IK2_PRESET
 python3 tests/ik2_slot_retrieval.py --url "$URL" --slots 2 --depth 195584 --screenshots --sampled-turn --cold
 ```
 
-The running dashboard's context setting is per conversation. Previously a request for 49,152 on two caches passed 49,152 total to the engine, leaving 24,576 per conversation. The reload now passes 98,304 total and saves that value to the config. Failure restores the prior per-slot capacity. The server also reads the training limit from the exact text GGUF passed with `--model`. The stock header reports 1,048,576. The tested GPU capacities are the ones in the table above.
+The web app's context setting is per conversation. Previously a request for 49,152 on two caches passed 49,152 total to the engine, leaving 24,576 per conversation. The reload now passes 98,304 total and saves that value to the config. Failure restores the prior per-slot capacity. The server also reads the training limit from the exact text GGUF passed with `--model`. The stock header reports 1,048,576. The tested GPU capacities are the ones in the table above.
 
 On the packaged two-slot server, posting 8,192 to `/api/context` saved 16,384 native positions and finished reloading in 66.3 seconds. A request for 8,200 output tokens returned HTTP 400 with `context_length_exceeded`. Both existing desks then reused their full 237- and 236-token histories and returned their own codes. Restoring 360,448 per conversation saved 720,896 native positions and took 70.0 seconds. The trained limit and model path came from the stock IQ4_NL file in both configurations. The HTTP reload check is archived as `fp4-overnight/results/check-resize.py`.
 

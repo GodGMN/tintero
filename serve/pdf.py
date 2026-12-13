@@ -123,7 +123,7 @@ def _extract_into(pdf: Path, data: bytes, *, want_images: bool, text_limit: int,
                   pdftoppm: str | None, text_only: str | None = None) -> dict:
     """The route out of the tempdir that holds the PDF: text, pages or the error that says why neither came out.
     poppler first when it is there; serve/pdf_text.py where it is not, or where it read nothing.  text_only: the
-    model's name when it has no vision tower at all (GLM-5.3) - the error then says so, not "images are off"."""
+    model's name when it has no vision tower at all - the error then says so, not "images are off"."""
     body, total, problem = (_text_of(pdftotext, pdf, text_limit) or "").strip() if pdftotext else "", None, None
     if len(body) < TEXT_FLOOR:
         try:
@@ -165,7 +165,7 @@ def _extract_into(pdf: Path, data: bytes, *, want_images: bool, text_limit: int,
 def extract(data: bytes, *, want_images: bool, text_limit: int, text_only: str | None = None) -> dict:
     """A PDF's bytes -> the chat page's attachment: text when it carries a text layer worth sending, the first
     pages as pictures when it is scanned and the model reads pictures (want_images), an error saying why when
-    neither applies (text_only: the name of a model with no vision tower, GLM-5.3, for its words).  Temporary files
+    neither applies (text_only: the name of a model with no vision tower, for its words).  Temporary files
     live in one tempdir, gone at the exit."""
     if not data.lstrip()[:5] == b"%PDF-":
         return {"error": {"message": "this is not a PDF"}}

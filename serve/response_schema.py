@@ -31,7 +31,7 @@ def json_instruction(schema=None):
 def with_system_note(messages, note):
     """The messages with `note` at the end of the leading system message, or as a new one when there is none. A
     system message put before it would not stay one: a template takes a system message only first, so a later one
-    becomes a user turn (frontend._late_system_to_user) or, with DeepSeek, a mid-conversation system turn."""
+    becomes a user turn (frontend._late_system_to_user)."""
     out = list(messages)
     if out and out[0].get("role") == "system":
         first = dict(out[0])

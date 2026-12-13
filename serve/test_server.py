@@ -352,11 +352,8 @@ class ThinkingLevels(unittest.TestCase):
 
 
 class SpelledStopMarker(unittest.TestCase):
-    """GLM-5.3 sometimes writes its turn's end, <|user|>, out of ordinary pieces: the answer must end there, and a
+    """A model that writes its turn's end, <|endoftext|>, out of ordinary pieces: the answer must end there, and a
     '<|' that is not a marker must still reach the client."""
-
-    class GlmTok(ByteTokenizer):
-        SPECIALS = ByteTokenizer.SPECIALS + ["<|user|>"]
 
     class Spelled(MockEngine):
         def __init__(self, tok, text):
@@ -364,7 +361,7 @@ class SpelledStopMarker(unittest.TestCase):
             self.script = list(text.encode("utf-8"))          # byte pieces only: no special id ever arrives
 
     def answer(self, text):
-        tok = self.GlmTok()
+        tok = ByteTokenizer()
         svc = Service(self.Spelled(tok, text), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         out, done = "", None
         for kind, v in svc.run(tok.encode("hi"), False, None, 200, {}, threading.Event()):
@@ -375,10 +372,10 @@ class SpelledStopMarker(unittest.TestCase):
         return out, done["finish"]
 
     def test_marker_ends_the_answer(self):
-        self.assertEqual(self.answer("71 is the largest.<|user|>The user asked"), ("71 is the largest.", "stop"))
+        self.assertEqual(self.answer("71 is the largest.<|endoftext|>The user asked"), ("71 is the largest.", "stop"))
 
     def test_lookalikes_pass(self):
-        self.assertEqual(self.answer("a <|b|> and x<|use"), ("a <|b|> and x<|use", "length"))
+        self.assertEqual(self.answer("a <|b|> and x<|endof"), ("a <|b|> and x<|endof", "length"))
 
 
 class LiteralSpecials(unittest.TestCase):
@@ -592,51 +589,6 @@ class SamplingKeys(unittest.TestCase):
         for bad in (-1, True, 2.5, "20"):
             self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)
 
-    def test_tune_keys(self):
-        k = self.keys(temperature=0, strata_tune={"pcie_frac": 0.2, "spec_min_p": 0.7})
-        self.assertIn("pcie_frac=0.2", k)
-        self.assertIn("spec_min_p=0.7", k)
-        bad = self.keys(strata_tune={"pcie_frac": 3, "spec_min_p": True, "pool_workers": 2})
-        self.assertFalse([x for x in bad if x.split("=")[0] in ("pcie_frac", "spec_min_p", "pool_workers")])
-        self.assertIn("spec=6", self.keys(temperature=0, strata_tune={"spec": 6}))
-        self.assertIn("spec=1", self.keys(temperature=0, strata_tune={"spec": 1}))
-        for bad in (0, 17, True, 4.0, "6"):
-            self.assertFalse([x for x in self.keys(strata_tune={"spec": bad}) if x.startswith("spec=")], bad)
-
-    def test_suffix_draft_tune_key(self):
-        # the DeepSeek engine's prompt lookup for one request (an A/B in one engine): 0 or 1, nothing else
-        self.assertIn("suffix_draft=0", self.keys(temperature=0, strata_tune={"suffix_draft": 0}))
-        self.assertIn("suffix_draft=1", self.keys(temperature=0.7, strata_tune={"suffix_draft": 1}))
-        for bad in (2, -1, True, 1.0, "1"):
-            self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"suffix_draft": bad})
-                              if k.startswith("suffix_draft=")], bad)
-        # ... and its trusted rounds (a lookup verified alone, no draft made): 0 or 1, nothing else
-        self.assertIn("lookup_trust=0", self.keys(temperature=0, strata_tune={"lookup_trust": 0}))
-        self.assertIn("lookup_trust=1", self.keys(temperature=0.7, strata_tune={"lookup_trust": 1}))
-        for bad in (2, -1, True, 1.0, "1"):
-            self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"lookup_trust": bad})
-                              if k.startswith("lookup_trust=")], bad)
-
-    def test_read_chunks_tune_key(self):
-        # setup's calibration of the disk reads' size: 1-16 pieces, nothing else
-        self.assertIn("read_chunks=4", self.keys(temperature=0, strata_tune={"read_chunks": 4}))
-        for bad in (0, 17, True, 2.5, "4"):
-            self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"read_chunks": bad})
-                              if k.startswith("read_chunks=")], bad)
-
-    def test_miss_skip_tune_keys(self):
-        # the GLM engine's light-miss bar and first layer for one request (MAYA_GLM_MISS_SKIP_W / _FROM)
-        k = self.keys(temperature=0, strata_tune={"miss_skip_w": 0.14, "miss_skip_from": 23})
-        self.assertIn("miss_skip_w=0.14", k)
-        self.assertIn("miss_skip_from=23", k)
-        self.assertIn("miss_skip_w=0.0", self.keys(temperature=0, strata_tune={"miss_skip_w": 0}))   # 0: off for it
-        for bad in (-0.1, 1.5, True, "0.1"):
-            self.assertFalse([x for x in self.keys(temperature=0, strata_tune={"miss_skip_w": bad})
-                              if x.startswith("miss_skip_w=")], bad)
-        for bad in (-1, 1001, True, 2.5, "23"):
-            self.assertFalse([x for x in self.keys(temperature=0, strata_tune={"miss_skip_from": bad})
-                              if x.startswith("miss_skip_from=")], bad)
-
     def test_penalty_window(self):
         self.assertIn("penalty_last_n=64", self.keys(presence_penalty=1.5))
         self.assertIn("penalty_last_n=4096", self.keys(repetition_penalty=1.1, penalty_last_n=4096))
@@ -727,9 +679,17 @@ for line in sys.stdin:
                     engine.proc.stdout.close()
 
     def test_legacy_keys_get_named_http_errors(self):
+        legacy = {"cvec": 1, "experimental_speed_projection": True, "strata_tune": {"spec": 1}, "pcie_frac": 0.5,
+                  "think_budget": 8, "think_stop": "32", "_think_soft": 16}
+        inkling_only = {"logit_bias": {"65": 1}, "logprobs": True, "ignore_eos": True}
+        for kind, refused in (("ik2", {**legacy, **inkling_only}), ("qwen4", legacy)):
+            with self.subTest(engine=kind):
+                self._legacy_keys_refused(kind, refused)
+
+    def _legacy_keys_refused(self, kind, refused):
         tok = ByteTokenizer()
         engine = MockEngine(tok, "answer", max_context=CTX)
-        engine.info = {"engine_kind": "ik2"}
+        engine.info = {"engine_kind": kind}
         svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         self.addCleanup(httpd.server_close)
@@ -742,9 +702,7 @@ for line in sys.stdin:
                                          headers={"Content-Type": "application/json"})
             return urllib.request.urlopen(req, timeout=5)
 
-        for key, value in {"cvec": 1, "experimental_speed_projection": True, "strata_tune": {"spec": 1},
-                           "think_budget": 8, "think_stop": "32", "_think_soft": 16,
-                           "logit_bias": {"65": 1}, "logprobs": True, "ignore_eos": True}.items():
+        for key, value in refused.items():
             with self.subTest(key=key):
                 with self.assertRaises(urllib.error.HTTPError) as error:
                     post(**{key: value})
@@ -780,17 +738,13 @@ class RequestChecks(unittest.TestCase):
             self.assertTrue(str(cm.exception).startswith(field + ":"), cm.exception)
 
     def test_top_k_range(self):
-        """top_k as tintero takes it: 0..TOP_K_MAX in the Chat's shared settings and the run config (a request's own
-        top_k is only type-checked: a wider one goes to the engine as TOP_K_MAX, SamplingKeys)."""
-        from serve.server import TOP_K_MAX, clean_shared_defaults, sampling_defaults_from_config
+        """top_k as tintero takes it: 0..TOP_K_MAX in the run config (a request's own top_k is only type-checked: a
+        wider one goes to the engine as TOP_K_MAX, SamplingKeys)."""
+        from serve.server import TOP_K_MAX, sampling_defaults_from_config
         self.assertEqual(TOP_K_MAX, 1000)
         for tk in (0, 64, 65, 1000):
-            self.assertEqual(clean_shared_defaults({"top_k": tk})["top_k"], tk)
             self.assertEqual(sampling_defaults_from_config({"sampling": {"top_k": tk}})["top_k"], tk)
         for tk in (1001, -1):
-            with self.assertRaises(ValueError) as cm:
-                clean_shared_defaults({"top_k": tk})
-            self.assertEqual(str(cm.exception), "top_k: an integer 0..1000")
             with self.assertRaises(SystemExit):
                 sampling_defaults_from_config({"sampling": {"top_k": tk}})
 
@@ -1618,8 +1572,8 @@ class LiveRate(unittest.TestCase):
             httpd.server_close()
 
 
-class SharedSettings(unittest.TestCase):
-    """Shared defaults read from older installs still apply to requests."""
+class RequestSettings(unittest.TestCase):
+    """The run config's sampling defaults and a request's own settings, as they reach the engine."""
 
     @classmethod
     def setUpClass(cls):
@@ -1651,9 +1605,6 @@ class SharedSettings(unittest.TestCase):
 
     def chat(self, **extra):
         return self.req("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}], **extra})
-
-    def tearDown(self):
-        self.svc.shared = {}
 
     def test_ablate_follows_engine_info(self):
         with unittest.mock.patch.dict(self.engine.info, {"ablate": 1}):
@@ -1710,24 +1661,6 @@ class SharedSettings(unittest.TestCase):
                     self.assertEqual(self.req(endpoint, {**body, "ablate": True})[0], 400)
                 self.assertFalse(self.svc.ablate_state()["default"])
 
-    def test_other_apps_get_the_chat_settings(self):
-        d = {"temperature": 0.3, "top_p": 0.9, "top_k": 10, "min_p": 0.05, "seed": 7, "max_tokens": 77,
-             "reasoning_effort": "low", "experimental_speed_projection": False}
-        self.svc.shared = d
-        code, _ = self.chat()                                        # a client that sets nothing
-        self.assertEqual(code, 200)
-        got = self.engine.last_sampling
-        for k in ("temperature", "top_p", "top_k", "min_p", "seed", "experimental_speed_projection"):
-            self.assertEqual(got[k], d[k], k)
-        self.assertEqual(self.engine.last_max_new, 77)
-        code, _ = self.chat(temperature=0.9, max_tokens=5)          # its own values win
-        self.assertEqual(self.engine.last_sampling["temperature"], 0.9)
-        self.assertEqual(self.engine.last_max_new, 5)
-        r = self.svc.with_shared({"messages": []}, "openai")
-        self.assertEqual(r["reasoning_effort"], "low")
-        self.assertEqual(self.svc.with_shared({"reasoning_effort": "high"}, "openai")["reasoning_effort"], "high")
-        self.assertEqual(self.svc.with_shared({}, "anthropic")["output_config"], {"effort": "low"})
-
     def test_published_presets_apply_model_defaults_and_allow_request_overrides(self):
         from serve.server import checked_config_effort, sampling_defaults_from_config
 
@@ -1755,8 +1688,7 @@ class SharedSettings(unittest.TestCase):
                         self.assertIn(low, self.engine.tok.decode(self.engine.last_prompt))
 
     def test_top_k_and_min_p_off_win_over_the_run_config(self):
-        """The page's Top-k / Min-p "off" (0, sent as such): the run config's or the shared ones applied while the page
-        said off; and /health shows the config's min-p, so the page's slider starts at the model's own."""
+        """The page's Top-k / Min-p "off" (0, sent as such): the run config's applied while the page said off; and /health shows the config's min-p, so the page's slider starts at the model's own."""
         self.svc.sampling_defaults = {"temperature": 1.0, "top_p": 0.95, "top_k": 40, "min_p": 0.02}
         try:
             code, _ = self.chat(temperature=1.0, top_p=0.95, top_k=0, min_p=0)
@@ -1773,7 +1705,7 @@ class SharedSettings(unittest.TestCase):
 
     def test_penalties_only_when_set(self):
         """The Chat's penalties (blank by default: none sent, no model has any as a standard): a request's reach the
-        engine's GEN line; the shared settings carry them when set and refuse a bad one."""
+        engine's GEN line; the run config's apply when the request sets none."""
         code, _ = self.chat(temperature=1.0)
         self.assertEqual(code, 200)
         self.assertEqual(StrataEngine.penalty_keys(self.engine.last_sampling), "")      # (none: none sent)
@@ -1781,9 +1713,12 @@ class SharedSettings(unittest.TestCase):
         keys = StrataEngine.sampling_keys(self.engine.last_sampling)
         for k in ("penalty_repeat=1.2", "penalty_freq=0.3", "penalty_present=0.4", "penalty_last_n=64"):
             self.assertIn(k, keys)
-        self.svc.shared = {"temperature": 1.0, "repetition_penalty": 1.1, "presence_penalty": 0.5}
-        self.chat()
-        self.assertIn("penalty_repeat=1.1", StrataEngine.sampling_keys(self.engine.last_sampling))
+        self.svc.sampling_defaults = {"temperature": 1.0, "repetition_penalty": 1.1, "presence_penalty": 0.5}
+        try:
+            self.chat()
+            self.assertIn("penalty_repeat=1.1", StrataEngine.sampling_keys(self.engine.last_sampling))
+        finally:
+            self.svc.sampling_defaults = {}
 
 class CorsOptIn(unittest.TestCase):
     """The config's cors_origins: a page on another origin (a local chat client) may call /v1/* from a browser - only the
@@ -1970,11 +1905,10 @@ class DiscoveryAndMetrics(unittest.TestCase):
 
     def test_model_discovery_and_props(self):
         svc = self.svc
-        previous = svc.engine.max_context, svc.vision, svc.sampling_defaults, svc.shared
+        previous = svc.engine.max_context, svc.vision, svc.sampling_defaults
         try:
             svc.engine.max_context = 262144
-            svc.sampling_defaults = {"temperature": 1.0, "repetition_penalty": 1.1}
-            svc.shared = {"temperature": 0.7, "max_tokens": 4096}
+            svc.sampling_defaults = {"temperature": 0.7, "repetition_penalty": 1.1}
             for vision in (None, object()):
                 svc.vision = vision
                 for path in ("/models", "/v1/models"):
@@ -1995,17 +1929,14 @@ class DiscoveryAndMetrics(unittest.TestCase):
                 props = json.loads(body)
                 self.assertEqual(props["default_generation_settings"]["n_ctx"], 262144)
                 self.assertEqual(props["default_generation_settings"]["params"],
-                                 {"temperature": 0.7, "repeat_penalty": 1.1, "n_predict": 4096})
+                                 {"temperature": 0.7, "repeat_penalty": 1.1, "n_predict": -1})
                 self.assertEqual(props["chat_template"], (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8"))
                 self.assertEqual(props["modalities"]["vision"], vision is not None)
                 self.assertEqual(props["total_slots"], 1)
                 self.assertFalse(props["models_autoload"])
-            svc.shared = {}
-            props = json.loads(self.get("/props")[2])
-            self.assertEqual(props["default_generation_settings"]["params"]["n_predict"], -1)
             self.assertEqual(self.get("/props?model=not-loaded&autoload=true")[0], 404)
         finally:
-            svc.engine.max_context, svc.vision, svc.sampling_defaults, svc.shared = previous
+            svc.engine.max_context, svc.vision, svc.sampling_defaults = previous
 
     def test_discovery_needs_the_api_key(self):
         self.svc.api_key = "secret"
@@ -2143,13 +2074,7 @@ class UsageAndStatus(unittest.TestCase):
         finally:
             self.engine.multi = 0
         self.assertFalse(s["vision"]["available"])
-        self.assertIsNone(s["memory_note"])
-        old_info = getattr(self.engine, "info", None)   # (a Windows APU: the page file kept experts off)
-        self.engine.info = {**(old_info or {}), "gpu_commit_capped_gb": 12, "pagefile_hint_gb": 190}
-        try:
-            self.assertIn("a page file of 190 GB", self.svc.v1_status()["memory_note"])
-        finally:
-            self.engine.info = old_info
+        self.assertNotIn("memory_note", s)
         self.assertEqual(s["activity"]["in_flight"], 0)
         self.assertGreaterEqual(s["activity"]["requests"], 1)
         self.assertEqual(s["last_timings"]["cache_n"], ClockedEngine.REUSED)

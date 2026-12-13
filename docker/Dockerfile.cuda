@@ -5,8 +5,8 @@ COPY CMakeLists.txt ./
 COPY src/ src/
 COPY include/ include/
 COPY third_party/ third_party/
-RUN cmake -S . -B /build -G Ninja -DSTRATA_BUILD_TESTS=OFF \
-      -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90a;120a;121a" && \
+RUN cmake -S . -B /build -G Ninja -DTINTERO_BUILD_TESTS=OFF \
+      -DTINTERO_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90a;120a;121a" && \
     cmake --build /build --target tintero --parallel 2
 
 FROM scratch AS bundle
