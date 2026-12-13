@@ -43,6 +43,7 @@ ROUTES = {
     "/api/thinking-budget": (True, "GET"), "/api/update": (True, "GET"),
     "/v1/responses/{id}": (True, "GET"), "/v1/responses/{id}/input_items": (True, "GET"),
     "/v1/responses/{id}/cancel": (True, "POST"),
+    "/": (False, "GET"), "/web/*": (False, "GET"),       # the web app's files (its API calls send the key)
 }
 
 
@@ -98,6 +99,7 @@ class Guide(unittest.TestCase):
         for path, (needs_key, method) in ROUTES.items():
             if "{" in path:
                 path = path.replace("{id}", "resp_unknown")
+            path = path.replace("*", "app.js")
             with self.subTest(path=path):
                 status, body, _ = self.call(method, path, body=b"{}" if method == "POST" else None,
                                             headers={"Content-Type": "application/json"} if method == "POST" else {})
