@@ -93,6 +93,20 @@ class EditChecks(unittest.TestCase):
         self.assertEqual(delivery["edit_file_ms"], 12)
         self.assertEqual(delivery["edit_tail_tokens"], 0)
 
+    def test_paired_rename_requires_both_edits(self):
+        tok = SimpleNamespace(encode=lambda text: list(text.encode()), decode=bytes.decode)
+        prefix = bench.EDIT_SOURCE.partition("def summarize")[0]
+        with patch.object(bench, "bench_frontend", return_value=(tok, None)):
+            ids = bench.edit_prompt(None, 8192, prefix=prefix, edits=bench.PAIRED_EDIT)
+        self.assertIn(b"rename threshold to max_batch_size and totals to counts_by_name", bytes(ids))
+        self.assertEqual(len(ids), 8192)
+        partial = bench.EDIT_SOURCE[len(prefix):].replace("threshold", "max_batch_size")
+        complete = partial.replace("totals", "counts_by_name")
+        for text, expected in [(partial, False), (complete, True)]:
+            tokens = text.encode()
+            result = bench.edit_delivery(tok, tokens, prefix, list(range(len(tokens))), bench.PAIRED_EDIT)
+            self.assertEqual(result["edit_file_present"], expected)
+
     def test_completion_and_prompt_length(self):
         class Tokenizer:
             def encode(self, text):

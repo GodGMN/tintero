@@ -115,8 +115,8 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                     mismatch = first_mismatch(reference.setdefault(name, result["tokens"]), result["tokens"])
                     ok &= mismatch is None
                     if arrivals is not None:
-                        tokenizer, prefix = edit_checks[name]
-                        result.update(edit_delivery(tokenizer, result["tokens"], prefix, arrivals))
+                        tokenizer, prefix, edits = edit_checks[name]
+                        result.update(edit_delivery(tokenizer, result["tokens"], prefix, arrivals, edits))
                     if workspaces and name in workspaces:
                         text = bench_frontend(args.model)[0].decode(result["tokens"])
                         result["workspace_correct"] = workspace_correct(text, workspaces[name])
@@ -187,7 +187,11 @@ def report(inputs, threshold, output):
 """
 
 
-def edit_file_end(text, prefix):
+SINGLE_EDIT = (("threshold", "cutoff"),)
+PAIRED_EDIT = (("threshold", "max_batch_size"), ("totals", "counts_by_name"))
+
+
+def edit_file_end(text, prefix, edits=SINGLE_EDIT):
     """Character offset just after the first complete, correct file in generated text."""
     if prefix is None:
         thinking, marker, answer = text.partition("</think>")
@@ -196,7 +200,10 @@ def edit_file_end(text, prefix):
         answer = prefix + text
         offset = -len(prefix)
     answer = answer.removesuffix("<|im_end|>")
-    target = EDIT_SOURCE.replace("threshold", "cutoff").splitlines()
+    revised = EDIT_SOURCE
+    for old, new in edits:
+        revised = revised.replace(old, new)
+    target = revised.splitlines()
     content = answer.splitlines()
     for i, line in enumerate(content):
         if line == target[0] and content[i:i + len(target)] == target:
@@ -209,10 +216,10 @@ def edit_metrics(text, prefix):
     return {"edit_file_present": edit_file_end(text, prefix) is not None}
 
 
-def edit_delivery(tokenizer, tokens, prefix, arrivals):
+def edit_delivery(tokenizer, tokens, prefix, arrivals, edits=SINGLE_EDIT):
     """Locate the file offline so checking the stream never stalls generation."""
     text = tokenizer.decode(tokens)
-    end = edit_file_end(text, prefix)
+    end = edit_file_end(text, prefix, edits)
     result = dict(edit_file_present=end is not None, edit_file_tokens=None,
                   edit_file_ms=None, edit_tail_tokens=None, edit_tail_ms=None)
     if end is None:
@@ -359,12 +366,13 @@ def workspace_correct(text, expected):
     return actual == expected and list(actual) == list(expected) and all(type(v) is int for v in actual.values())
 
 
-def edit_prompt(model, length, *, prefix=EDIT_SOURCE[:80]):
+def edit_prompt(model, length, *, prefix=EDIT_SOURCE[:80], edits=SINGLE_EDIT):
     """Build an exact-length source-editing prompt from the model's own tokenizer."""
     tokenizer, _ = bench_frontend(model)
+    instruction = " and ".join(f"{old} to {new}" for old, new in edits)
     edit = tokenizer.encode(
         "Original Python source:\n\n" + EDIT_SOURCE +
-        "\nRevised Python source (rename threshold to cutoff everywhere, preserving all other code):\n\n" +
+        f"\nRevised Python source (rename {instruction} everywhere, preserving all other code):\n\n" +
         prefix)
     if length < len(edit):
         raise ValueError(f"--edit-tokens must be at least {len(edit)} for this tokenizer")
@@ -404,6 +412,7 @@ def main():
     parser.add_argument("--workspace-tokens", type=int, help="check five successive Rust workspace revisions")
     parser.add_argument("--agent-tokens", type=int, help="include a coding chat with tool output and open thinking")
     parser.add_argument("--edit-tokens", type=int, help="include a synthetic Python edit with this many input tokens")
+    parser.add_argument("--edit-pair", action="store_true", help="rename two identifiers in the Python completion")
     parser.add_argument("--edit-line-prefix", action="store_true",
                         help="end the edit prompt before the first function instead of inside its name")
     parser.add_argument("--serial-verify", action="store_true",
@@ -413,6 +422,8 @@ def main():
         parser.error("stop token IDs must be nonnegative")
     if not args.prompts and not args.code_suite and args.edit_tokens is None and args.agent_tokens is None and args.workspace_tokens is None:
         parser.error("provide a prompt file, --code-suite, --edit-tokens, --agent-tokens or --workspace-tokens")
+    if args.edit_pair and args.edit_tokens is None:
+        parser.error("--edit-pair requires --edit-tokens")
     if args.edit_line_prefix and args.edit_tokens is None:
         parser.error("--edit-line-prefix requires --edit-tokens")
     if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:
@@ -437,12 +448,13 @@ def main():
     edit_checks = {}
     if args.edit_tokens is not None:
         prefix = EDIT_SOURCE.partition("def summarize")[0] if args.edit_line_prefix else EDIT_SOURCE[:80]
+        edits = PAIRED_EDIT if args.edit_pair else SINGLE_EDIT
         try:
-            ids = edit_prompt(args.model, args.edit_tokens, prefix=prefix)
+            ids = edit_prompt(args.model, args.edit_tokens, prefix=prefix, edits=edits)
         except ValueError as exc:
             parser.error(str(exc))
-        name = f"python-edit-{'line-' if args.edit_line_prefix else ''}{len(ids)}"
-        edit_checks[name] = (bench_frontend(args.model)[0], prefix)
+        name = f"python-edit-{'pair-' if args.edit_pair else ''}{'line-' if args.edit_line_prefix else ''}{len(ids)}"
+        edit_checks[name] = (bench_frontend(args.model)[0], prefix, edits)
         prompts[name] = ",".join(map(str, ids))
     if args.agent_tokens is not None:
         if not 0 < args.agent_tokens <= args.context - args.length:
@@ -451,7 +463,7 @@ def main():
             ids = agent_prompt(args.model, args.agent_tokens)
         except ValueError as exc:
             parser.error(str(exc))
-        edit_checks[f"agent-edit-{len(ids)}"] = (bench_frontend(args.model)[0], None)
+        edit_checks[f"agent-edit-{len(ids)}"] = (bench_frontend(args.model)[0], None, SINGLE_EDIT)
         prompts[f"agent-edit-{len(ids)}"] = ",".join(map(str, ids))
     workspaces = {}
     if args.workspace_tokens is not None:
