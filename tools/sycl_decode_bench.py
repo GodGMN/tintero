@@ -1,0 +1,52 @@
+"""Reproduce the resident SYCL decode benchmark from the repository root."""
+import argparse
+import json
+from pathlib import Path
+import statistics
+import threading
+
+from serve.frontend import effort_kwargs
+from serve.server import StrataEngine, engine_args, gguf_frontend
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("docs/qwen4/sycl-b50-resident.json"))
+    parser.add_argument("--exe", help="Override the executable from the preset")
+    parser.add_argument("--prompt", default="Explica en español cómo se forma un arcoíris en unas 60 palabras.")
+    parser.add_argument("--tokens", type=int, default=48)
+    parser.add_argument("--runs", type=int, default=3, help="Timed repetitions after one warm-up")
+    options = parser.parse_args()
+    if options.tokens < 2 or options.runs < 1:
+        parser.error("Choose at least two tokens and one timed repetition")
+    cfg = json.loads(options.config.read_text())
+    args = engine_args(cfg)
+    tokenizer, template = gguf_frontend(Path(args[args.index("--model") + 1]))
+    prompt = template.render([dict(role="user", content=options.prompt)], **effort_kwargs("none"))
+    ids = tokenizer.encode(prompt, parse_special=True)
+    engine = StrataEngine(options.exe or cfg["exe"], args)
+    speeds, prompts = [], []
+    try:
+        for i in range(options.runs + 1):
+            stream = engine.generate(ids, options.tokens, {"temperature": 0}, threading.Event())
+            output = [token for token in stream if token is not None]
+            timing = engine.last
+            if len(output) < 2 or timing["decode_ms"] <= 0 or timing.get("reused", 0):
+                raise RuntimeError(f"Unusable timing or reused prompt: {timing}")
+            speed = (len(output) - 1) * 1000 / timing["decode_ms"]
+            if i == 0:
+                reference = output
+                print("tokens", json.dumps(output), flush=True)
+            else:
+                if output != reference:
+                    raise RuntimeError(f"Greedy tokens differ from warm-up on run {i}: {output}")
+                speeds.append(speed)
+                prompts.append(timing["prompt_ms"])
+            print(i or "warmup", timing, f"{speed:.3f} tok/s", flush=True)
+    finally:
+        engine.close()
+    print(f"Median: {statistics.median(speeds):.3f} tok/s, prompt {statistics.median(prompts):.2f} ms")
+
+
+if __name__ == "__main__":
+    main()

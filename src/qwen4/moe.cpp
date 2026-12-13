@@ -70,13 +70,14 @@ Vec moe(Weights& weights, int layer, const Vec& hidden) {
     const bool fused = weights.has(fused_name);
 #ifdef TINTERO_SYCL
     std::vector<int> ids;
-    for (const auto& e : experts) ids.push_back(e.id);
-    Vec batch;
-    if (weights.routed_experts(prefix, hidden, ids, batch)) {
-        for (size_t i = 0; i < experts.size(); ++i)
-            for (size_t j = 0; j < output.size(); ++j)
-                output[j] += batch[i * output.size() + j] * experts[i].weight;
-    } else
+    Vec scales;
+    for (const auto& e : experts) {
+        ids.push_back(e.id);
+        scales.push_back(e.weight);
+    }
+    const auto batch = weights.expert_batch(prefix, hidden, ids, scales, output);
+    if (batch == Weights::ExpertBatch::complete) return output;
+    if (batch == Weights::ExpertBatch::none)
 #endif
     for (const Expert& e : experts) {
         Vec gate, up;

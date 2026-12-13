@@ -64,8 +64,11 @@ public:
     Weights(const std::string& path, SyclOptions options);
     bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
                     size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
-    bool routed_experts(const std::string& prefix, const Vec& x,
-                        const std::vector<int>& ids, Vec& outputs);
+    bool mix_streams(const std::string& down, const std::string& up,
+                     const Vec& x, size_t width, Vec& hidden, Vec& scatter);
+    enum class ExpertBatch { none, routed, complete };
+    ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
+                             const std::vector<int>& ids, const Vec& scales, Vec& output);
 #else
     // draft_path: the MTP head or DFlash2 drafter GGUF, or empty. An MTP head's block keeps its
     // name (blk.N after the main blocks) and its other tensors get the prefix "mtp.". A DFlash2

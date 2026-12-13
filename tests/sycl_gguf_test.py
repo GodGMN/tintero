@@ -40,6 +40,8 @@ def main():
         q8 = struct.pack("<e", -0.003) + bytes(range(128, 160))
         q4 = struct.pack("<ee", 0.001, 0.004) + bytes(range(140))
         run(32, 65, 8, q8 * 65, "Q8_0 64x32", success=True)
+        # Exercise the wide Q8 mixer with a final partial group of eight blocks.
+        run(8224, 17, 8, q8 * (257 * 17), "Q8_0 17x8224", success=True)
         run(256, 2, 12, q4 * 2, "Q4_K 2x256", success=True)
         run(32, 65, 8, q8 * 64, "past end of GGUF")
         run(33, 1, 8, q8, "width")

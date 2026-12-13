@@ -85,6 +85,11 @@ struct Mixer {
             }
         }
 
+#ifdef TINTERO_SYCL
+        Mix result;
+        if (merged && weights.mix_streams(down, up, normalized, width, result.hidden, result.inject))
+            return result;
+#endif
         const float mean = 1.0f / streams;
         Vec low = weights.mul(down, normalized);
         Vec scatter;

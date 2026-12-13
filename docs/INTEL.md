@@ -86,9 +86,17 @@ With up to eight active experts, the preloaded path passes the selected IDs
 as kernel arguments and processes all selected matrices in one launch per
 projection. The gate and up projections share one input upload. SwiGLU
 runs on the device, followed by a down projection per expert in the same
-batch. Only the down outputs return to the host, which accumulates them
-in router order. This works with separate or fused gate/up tensors.
+batch. The device accumulates the outputs in router order and sends back
+one vector. This works with separate or fused gate/up tensors. When all four
+shared-expert matrices are cached, that expert uses the same input upload
+and contributes to the same output vector.
 Larger selections and on-demand mode use the single-expert path.
+
+The merged stream mixer also keeps both projections and the gating step
+on the device when its two matrices are cached. It returns the mixed hidden
+vector and the residual weights together. A cold or partially evicted chain
+uses the ordinary per-projection path to populate the cache. Floating-point
+rounding can differ slightly between these paths.
 
 Preloading trades a longer startup for fewer random reads during decoding.
 The embedding tables still use host file mappings. The 21.76 GB n-gram shard
@@ -111,7 +119,9 @@ The general kernel shares the Qwen4 scalar decoders for F32, F16, BF16, Q5_0,
 Q2_K, Q3_K, Q5_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_NL.
 On GPUs advertising 32-wide subgroups, each row uses a single subgroup
 for reduction except Q8_0, which measured faster with the default work-group
-reduction. Devices without this capability use work-group reductions throughout.
+reduction. Wide single-matrix Q8_0 projections with at least 4,096 columns
+and at most 512 rows use 256 work-items per row on supported GPUs.
+Devices without 32-wide subgroups use work-group reductions throughout.
 
 ## Development without an Intel GPU
 
@@ -228,3 +238,38 @@ by 22% versus the control. Its three warm runs ranged from 8.988 to 9.002
 tok/s. The first request after loading took 22.87 s for the prompt and
 decoded at 7.74 tok/s. Greedy token agreement on this prompt does not
 guarantee bit-identical logits when parallel reductions change summation order.
+
+### Cached stream mixers and shared experts
+
+Run the benchmark from the repository root with the Python serving dependencies
+installed and the oneAPI environment active. Use `--exe` to compare a previous
+build with the same model and configuration.
+
+```sh
+ONEAPI_DEVICE_SELECTOR=level_zero:gpu OPENBLAS_NUM_THREADS=1 \
+    python3 -m tools.sycl_decode_bench
+```
+
+The benchmark prints the greedy token IDs, checks each repetition against the
+first request and rejects prefix reuse. The medians exclude model loading
+and the first request. For 48 output tokens, decode speed uses the 47 timed
+steps after the first token. The defaults use 41 input tokens with the
+resident preset and the tokenizer from the test checkpoint.
+
+The PRIME A320M-K ran BIOS 6265 with the integrated Vega as primary display
+and GitLab stopped. The B50 negotiated PCIe 3.0 ×1. The previous binary was
+retested on this configuration because the earlier 8.99 tok/s measurement
+predates the BIOS change.
+
+| Implementation | Median warm prompt | Median warm decode |
+| --- | ---: | ---: |
+| Previous binary (4cc1ed86) | 3.96 s | 8.99 tok/s |
+| Wide Q8_0, cached mixers and device expert accumulation | 3.42 s | 10.21 tok/s |
+| Also reuse the input for the cached shared expert | 3.27 s | 10.61 tok/s |
+
+The final build decoded at 10.636, 10.610 and 10.591 tok/s in the three
+warm runs. Its first request after loading took 20.26 s for the prompt
+and decoded at 8.37 tok/s. Results apply to this short prompt and context.
+All twelve requests across the three builds produced the same 48 tokens.
+The control ranged from 8.994 to 9.564 tok/s. The median throughput gain
+was 18% and median prompt time fell by 17%.

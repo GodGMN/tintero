@@ -151,6 +151,25 @@ struct Weights::Impl {
         return cache.front().buffer;
     }
 
+    void reserve(std::optional<DeviceBuffer<float>>& buffer, size_t count) {
+        if (!buffer || buffer->size() < count) buffer.emplace(*queue, count);
+    }
+
+    bool cached_matrix(const Tensor& t) const {
+        auto hit = index.find(t.data);
+        return hit != index.end() && hit->second->buffer.size() == t.total_bytes;
+    }
+
+    // Only use after checking every matrix in the chain. A miss could evict
+    // a buffer still referenced by an earlier asynchronous projection.
+    void project_cached(const Tensor& t, const DeviceBuffer<float>& src, DeviceBuffer<float>& dst) {
+        auto entry = index.at(t.data);
+        ++hits;
+        cache.splice(cache.begin(), cache, entry);
+        tintero::intel::project(*queue, t.info->type, t.width, {entry->buffer.data(), t.total_bytes},
+                                src, dst, t.rows, {.subgroup32 = subgroup32});
+    }
+
     ~Impl() {
         if (queue)
             std::cerr << "SYCL weights cache_hits=" << hits << " misses=" << misses
@@ -248,10 +267,66 @@ bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
     return true;
 }
 
-bool Weights::routed_experts(const std::string& prefix, const Vec& x,
-                             const std::vector<int>& ids, Vec& outputs) {
+// A cold or partially evicted mixer goes through mul(), which populates the
+// cache. Once both matrices are present the entire chain can run in order.
+bool Weights::mix_streams(const std::string& down, const std::string& up,
+                          const Vec& x, size_t width, Vec& hidden, Vec& scatter) {
+    if (!impl_->queue || !width || x.empty() || x.size() % width) return false;
+    const auto& a = impl_->get(down);
+    const auto& b = impl_->get(up);
+    const size_t streams = x.size() / width;
+    const size_t rank = b.width;
+    if (a.info->shape.size() != 2 || b.info->shape.size() != 2 ||
+        size_t(a.width) != x.size() || a.rows != rank + streams || b.rows != x.size() ||
+        !impl_->cached_matrix(a) || !impl_->cached_matrix(b)) return false;
+    auto& q = *impl_->queue;
+    auto& input = impl_->input;
+    auto& low = impl_->gate;
+    auto& gates = impl_->up;
+    auto& output = impl_->output;
+    impl_->reserve(input, x.size());
+    impl_->reserve(low, a.rows);
+    impl_->reserve(gates, x.size());
+    impl_->reserve(output, width + streams);
+    hidden.resize(width + streams);
+    const float mean = 1.0f / streams;
+    const auto* src = input->data();
+    auto* l = low->data();
+    const auto* g = gates->data();
+    auto* dst = output->data();
+    try {
+        q.memcpy(input->data(), x.data(), x.size() * sizeof(float));
+        impl_->project_cached(a, *input, *low);
+        q.parallel_for(sycl::range<1>(a.rows), [=](sycl::id<1> id) {
+            const size_t i = id[0];
+            const float v = l[i] * mean;
+            const float s = 1.0f / (1.0f + sycl::exp(-v));
+            if (i < rank) l[i] = v * s;
+            else dst[width + i - rank] = 2.0f * s;
+        });
+        impl_->project_cached(b, *low, *gates);
+        q.parallel_for(sycl::range<1>(width), [=](sycl::id<1> id) {
+            float sum = 0;
+            for (size_t s = 0; s < streams; ++s) {
+                const size_t i = s * width + id[0];
+                sum += src[i] * (1.0f / (1.0f + sycl::exp(-g[i])));
+            }
+            dst[id[0]] = sum * mean;
+        });
+        q.memcpy(hidden.data(), dst, hidden.size() * sizeof(float)).wait_and_throw();
+    } catch (...) {
+        q.wait();
+        throw;
+    }
+    scatter.assign(hidden.begin() + width, hidden.end());
+    hidden.resize(width);
+    return true;
+}
+
+Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec& x,
+                                           const std::vector<int>& ids, const Vec& scales, Vec& output) {
     tintero::intel::Routes routes;
-    if (impl_->resident.empty() || ids.size() > routes.ids.size()) return false;
+    if (impl_->resident.empty() || ids.size() > routes.ids.size()) return ExpertBatch::none;
     routes.subgroup32 = impl_->subgroup32;
     routes.count = ids.size();
     std::copy(ids.begin(), ids.end(), routes.ids.begin());
@@ -275,16 +350,35 @@ bool Weights::routed_experts(const std::string& prefix, const Vec& x,
     validate(down, hidden, x.size());
 
     auto& q = *impl_->queue;
-    auto reserve = [&](auto& buffer, size_t count) {
-        if (!buffer || buffer->size() < count) buffer.emplace(q, count);
-    };
+    if (scales.size() != ids.size()) throw std::runtime_error("Invalid routing scales");
+    std::array<float, 8> factors{};
+    std::copy(scales.begin(), scales.end(), factors.begin());
+    const size_t width = x.size();
     const size_t count = hidden * routes.count;
-    outputs.resize(x.size() * routes.count);
-    reserve(impl_->input, x.size());
-    reserve(impl_->output, outputs.size());
-    reserve(impl_->gate, gate_rows * routes.count);
-    if (!fused) reserve(impl_->up, count);
-    reserve(impl_->activated, count);
+    output.resize(width);
+    impl_->reserve(impl_->input, width);
+    impl_->reserve(impl_->output, width * routes.count);
+    impl_->reserve(impl_->gate, gate_rows * routes.count);
+    if (!fused) impl_->reserve(impl_->up, count);
+    impl_->reserve(impl_->activated, count);
+    // When all four shared-expert matrices are cached, reuse the routed
+    // input and scratch space before returning a single combined vector.
+    const auto& sg = impl_->get(prefix + "gate_shexp.weight");
+    const auto& su = impl_->get(prefix + "up_shexp.weight");
+    const auto& sd = impl_->get(prefix + "down_shexp.weight");
+    const auto& ss = impl_->get(prefix + "gate_inp_shexp.weight");
+    auto ready = [&](const Tensor& t, size_t columns, size_t rows) {
+        return t.info->shape.size() <= 2 && size_t(t.width) == columns &&
+               t.rows == rows && impl_->cached_matrix(t);
+    };
+    const size_t shared_width = sd.width;
+    const bool shared = ready(sg, width, shared_width) && ready(su, width, shared_width) &&
+                        ready(sd, shared_width, width) && ready(ss, width, 1);
+    if (shared) {
+        impl_->reserve(impl_->gate, std::max(width, shared_width));
+        impl_->reserve(impl_->up, shared_width);
+        impl_->reserve(impl_->activated, shared_width);
+    }
     auto project = [&](const Tensor& t, const auto& input, auto& output) {
         const auto& w = impl_->resident.at(t.data);
         tintero::intel::project(q, t.info->type, t.width, {w.data(), w.size()},
@@ -296,22 +390,45 @@ bool Weights::routed_experts(const std::string& prefix, const Vec& x,
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
         project(gate, impl_->input, impl_->gate);
         if (!fused) project(up, impl_->input, impl_->up);
-        const auto* g = impl_->gate->data();
-        const auto* u = fused ? g + hidden : impl_->up->data();
+        auto* g = impl_->gate->data();
         auto* a = impl_->activated->data();
-        q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> idx) {
-            const size_t i = idx[0];
-            const size_t j = fused ? i + (i / hidden) * hidden : i;
-            a[i] = (g[j] / (1.0f + sycl::exp(-g[j]))) * u[j];
-        });
+        auto activate = [&](size_t n, size_t stride, bool packed) {
+            const auto* u = packed ? g + stride : impl_->up->data();
+            q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
+                const size_t i = idx[0];
+                const size_t j = packed ? i + (i / stride) * stride : i;
+                a[i] = (g[j] / (1.0f + sycl::exp(-g[j]))) * u[j];
+            });
+        };
+        activate(count, hidden, fused);
         routes.separate_inputs = true;
         project(down, impl_->activated, impl_->output);
-        q.memcpy(outputs.data(), impl_->output->data(), outputs.size() * sizeof(float)).wait_and_throw();
+        const float* logit = nullptr;
+        if (shared) {
+            impl_->project_cached(sg, *impl_->input, *impl_->gate);
+            impl_->project_cached(su, *impl_->input, *impl_->up);
+            activate(shared_width, shared_width, false);
+            impl_->project_cached(sd, *impl_->activated, *impl_->gate);
+            impl_->project_cached(ss, *impl_->input, *impl_->up);
+            logit = impl_->up->data();
+        }
+        // Reuse the now-dead input for the sum in router order.
+        const auto* batch = impl_->output->data();
+        auto* sum = impl_->input->data();
+        const size_t active = routes.count;
+        q.parallel_for(sycl::range<1>(width), [=](sycl::id<1> id) {
+            float value = 0;
+            for (size_t i = 0; i < active; ++i)
+                value += batch[i * width + id[0]] * factors[i];
+            if (logit) value += g[id[0]] * (1.0f / (1.0f + sycl::exp(-logit[0])));
+            sum[id[0]] = value;
+        });
+        q.memcpy(output.data(), sum, width * sizeof(float)).wait_and_throw();
     } catch (...) {
         q.wait();
         throw;
     }
-    return true;
+    return shared ? ExpertBatch::complete : ExpertBatch::routed;
 }
 
 Vec Weights::mul(const std::string& name, const Vec& x, int expert) {

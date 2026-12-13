@@ -65,16 +65,16 @@ float iq4_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
     return sum;
 }
 
-template<bool q4>
+template<bool q4, size_t lanes = 32>
 float block_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
     constexpr size_t block = q4 ? 256 : 32;
     constexpr size_t bytes = q4 ? 144 : 34;
     float sum = 0;
-    for (size_t b = 0; b < width / block; ++b) {
+    for (size_t b = lane / 32; b < width / block; b += lanes / 32) {
         const auto* p = data + b * bytes;
         const float d = scale(p);
         if constexpr (!q4) {
-            sum += d * static_cast<int8_t>(p[2 + lane]) * x[b * block + lane];
+            sum += d * static_cast<int8_t>(p[2 + lane % 32]) * x[b * block + lane % 32];
         } else {
             const float m = scale(p + 2);
             const auto* s = p + 4;
@@ -115,6 +115,22 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
     sycl::event done;
     qwen4::dispatch(type, [&](auto format) {
         constexpr auto quant = decltype(format)::value;
+        // Short, wide Q8 mixers expose too few rows for a single subgroup
+        // per row. Split their 32-column blocks across eight subgroups.
+        if constexpr (quant == qwen4::QUANT_Q8_0) {
+            if (routes.subgroup32 && width >= 4096 && rows <= 512 && routes.count == 1 &&
+                queue.get_device().get_info<sycl::info::device::max_work_group_size>() >= 256) {
+                const auto* first = data + size_t(routes.ids[0]) * rows * stride;
+                done = queue.parallel_for(sycl::nd_range<1>(rows * 256, 256), [=](sycl::nd_item<1> item) {
+                    const size_t row = item.get_group(0);
+                    const size_t lane = item.get_local_id(0);
+                    const float sum = block_dot<false, 256>(first + row * stride, inputs, width, lane);
+                    const float dot = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>());
+                    if (lane == 0) y[row] = dot;
+                });
+                return;
+            }
+        }
         constexpr size_t lanes = 32;
         const sycl::nd_range<2> range({rows * lanes, routes.count}, {lanes, 1});
         auto project_row = [=](sycl::nd_item<2> item, auto group) {
