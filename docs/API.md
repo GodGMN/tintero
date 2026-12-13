@@ -133,9 +133,9 @@ curl -fsS "$BASE/health"
 ```
 
 ```json
-{"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.3.0",
+{"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.4.1",
  "api_key": true, "images": false, "videos": false, "unloaded": false, "mcp_tools": false,
- "defaults": {}, "history_thinking": true, "ablate": {"available": false, "default": false}}
+ "defaults": {}, "history_thinking": true, "ablate": {"available": true, "default": false, "why": ""}}
 ```
 
 (`max_context` is the preset's context, set by `--max-context` in its `args`. Fields vary a
@@ -194,10 +194,12 @@ Settings worth knowing (the model-specific ones are in [SETTINGS.md](SETTINGS.md
   400 that lists the accepted ones. Without the field the preset's default applies.
 - `thinking_budget`: a per-request cap on thinking tokens (0 removes the cap).
 - `loop_guard`: boolean override for the repetition guard on this request.
-- `ablate`: per-request boolean toggle when the engine loaded a refusal direction (`IK2_ABLATE*`
-  or `QWEN4_ABLATE_VEC`). When omitted or `null`, the preset's `sampling.ablate` or
-  `ablate.default` value applies (off by default). Passing `true` without a loaded direction
-  returns HTTP 400.
+- `ablate`: per-request boolean toggle when the engine loaded a refusal direction. Native and Docker
+  launches automatically load the bundled direction for Qwen4-35B-A3B and single-GPU Inkling-2-Mini
+  while keeping ablation **off by default** (`ablate.available: true, ablate.default: false`). When
+  omitted or `null`, the preset's `sampling.ablate` / `ablate.default` (or `IK2_ABLATE_MODE=on` on
+  Inkling) applies. If direction loading was disabled (`QWEN4_ABLATE_VEC=` or `IK2_ABLATE_MODE=off`)
+  or is unsupported on the backend, passing `true` returns HTTP 400.
 - `max_tokens` / `max_completion_tokens`: unset, 0 or -1 means "whatever the context has left".
 - `tools` and `tool_choice`, and image parts when the preset has vision (`"images": true` in
   `/health`).

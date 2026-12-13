@@ -6,7 +6,7 @@
 Tintero is a local inference server for **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** and **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** with OpenAI, Responses and Anthropic-compatible APIs. It runs on **NVIDIA (CUDA)** and **AMD (HIP)** GPUs on Linux and native Windows, and on [**Apple Silicon (Metal)**](docs/METAL.md) on macOS.
 
 - **Qwen4-35B-A3B** (CUDA, experimental [HIP](docs/qwen4/HIP.md)): runs full-resident `Q4_K_M` on 24 GB+ GPUs or up to 131K context on 12 GB cards with `IQ3_XXS` and expert caching. Supports MTP and DFlash2 speculative decoding, multi-request batching, live LoRA hot-swapping, per-request runtime abliteration (`"ablate": true/false`) and still-image vision. [Qwen4 guide](docs/qwen4/README.md).
-- **Inkling-2-Mini** (CUDA, HIP, [Metal](docs/METAL.md)): runs full-resident on 24 GB+ GPUs with FP8/FP4 KV cache, or on 12 GB CUDA cards with tiered VRAM/RAM/disk expert caching. Supports continuous batching, MTP and DFlash2 drafting, live LoRA, vision and runtime abliteration (`IK2_ABLATE_MODE=on`).
+- **Inkling-2-Mini** (CUDA, HIP, [Metal](docs/METAL.md)): runs full-resident on 24 GB+ GPUs with FP8/FP4 KV cache, or on 12 GB CUDA cards with tiered VRAM/RAM/disk expert caching. Supports continuous batching, MTP and DFlash2 drafting, live LoRA, vision and per-request runtime abliteration (`"ablate": true/false`, or `IK2_ABLATE_MODE=on` to enable by default).
 
 ### Tested hardware
 
@@ -63,14 +63,14 @@ Clone this repository and run `./install.sh` on Linux or double-click `INSTALL-T
 
 ### Qwen4-35B-A3B (CUDA)
 
-Put a Qwen4 GGUF (from [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) or [Qwen4-35B-A3B-Cyber-GGUF](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF)) in `models/` and start the `v0.4.0` CUDA image (tokenizer and chat template are loaded from the GGUF):
+Put a Qwen4 GGUF (from [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) or [Qwen4-35B-A3B-Cyber-GGUF](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF)) in `models/` and start the `v0.4.1` CUDA image (tokenizer and chat template are loaded from the GGUF):
 
 ```sh
 docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" \
   -e TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json \
   -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M.gguf \
-  ghcr.io/godgmn/tintero:v0.4.0-cuda
+  ghcr.io/godgmn/tintero:v0.4.1-cuda
 ```
 
 Once ready, send a request:
@@ -112,14 +112,14 @@ docker compose --profile cuda up --build --wait
 docker compose --profile hip up --build --wait
 ```
 
-Compose builds from this checkout. To run the prebuilt `v0.4.0` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
+Compose builds from this checkout. To run the prebuilt `v0.4.1` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
 
 On first start, Tintero exports the tokenizer from the GGUF into a Docker volume and reuses it on restart. An existing complete export in `ik2/tokenizer` takes precedence. Both the model and the existing tokenizer are mounted read-only. Compose waits for the engine to load the model before reporting the container healthy. Send the API request in step 3 when the command returns. If startup fails, use `docker compose logs cuda` or `docker compose logs hip`.
 
 Compose publishes the API at `127.0.0.1:8085` by default. Set `TINTERO_HTTP_PORT` to change the host port.
 Set `TINTERO_CONFIG=docs/inkling2-mini/<preset>.json` to use another [hardware preset](docs/PRESETS.md) or `TINTERO_MODEL=models/<file>.gguf` to select a different model file. Set `TINTERO_API_KEY` to require authentication. Use `TINTERO_MODELS_DIR` to mount another model directory or `TINTERO_TOKENIZER_DIR` for another directory containing `tokenizer/`.
 
-Set `IK2_ABLATE_MODE=on` to enable runtime abliteration.
+Runtime abliteration directions are bundled and loaded automatically for both Qwen4-35B-A3B and single-GPU Inkling-2-Mini, staying **off by default** (stock output unless requested). Pass `"ablate": true` on any request, set `IK2_ABLATE_MODE=on` to default Inkling requests to abliterated (or `"sampling": {"ablate": true}` in a preset for either model), or disable direction loading completely with `IK2_ABLATE_MODE=off` / `QWEN4_ABLATE_VEC=`.
 
 For direct `docker run` launches, use `-p 127.0.0.1:8085:8080`. Inside the container, the server and health check use `TINTERO_HOST` and `TINTERO_PORT`, which default to `0.0.0.0` and `8080`.
 

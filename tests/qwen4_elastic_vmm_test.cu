@@ -1,3 +1,5 @@
+#include "../src/qwen4/allocation_retry.hpp"
+#include <cstdlib>
 #include "../src/qwen4/elastic_vmm.hpp"
 
 #include <cstdio>
@@ -14,6 +16,57 @@ static void check(cudaError_t err) {
 __global__ void fill_pattern_kernel(uint32_t* dst, size_t count, uint32_t seed) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < count) dst[i] = seed ^ static_cast<uint32_t>(i * 2654435761u);
+}
+
+static void test_reclaim(size_t chunk) {
+    int attempts = 0;
+    size_t spare = chunk;
+    auto fail = [&] {
+        ++attempts;
+        throw GpuAllocationFailure(2 * chunk);
+    };
+    auto shrink = [&](size_t bytes) {
+        if (bytes > spare) throw std::logic_error("crossed pool floor");
+        spare -= bytes;
+    };
+    for (int expected : {2, 1}) {
+        attempts = 0;
+        try {
+            allocate_with_reclaim(fail, [&] { return spare; }, shrink, chunk);
+            throw std::logic_error("lost allocation failure");
+        } catch (const GpuAllocationFailure&) {
+            if (attempts != expected || spare) throw std::logic_error("incorrect retry count");
+        }
+    }
+
+    // Only saturate a dedicated test GPU.
+    if (!std::getenv("TINTERO_TEST_VRAM_PRESSURE")) return;
+    const size_t request = std::max(chunk, size_t(256) << 20);
+    ElasticBuf pool;
+    pool.reserve_vmm(3 * request, chunk);
+    if (!pool.ensure_mapped(3 * request)) throw std::runtime_error("cannot seed pool");
+    check(cudaMemset(pool.ptr, 42, 1));
+    size_t free_b, total;
+    check(cudaMemGetInfo(&free_b, &total));
+    if (free_b < request) throw std::runtime_error("insufficient test VRAM");
+    void* ballast = nullptr;
+    check(cudaMalloc(&ballast, free_b - request / 2));
+    void* scratch = nullptr;
+    attempts = 0;
+    allocate_with_reclaim([&] {
+        ++attempts;
+        auto err = cudaMalloc(&scratch, request);
+        if (err == cudaErrorMemoryAllocation) throw GpuAllocationFailure(request);
+        check(err);
+    }, [&] { return pool.mapped - request; },
+       [&](size_t bytes) { pool.resize(pool.mapped - bytes); }, request);
+    unsigned char first = 0;
+    check(cudaMemcpy(&first, pool.ptr, 1, cudaMemcpyDeviceToHost));
+    check(cudaFree(scratch));
+    check(cudaFree(ballast));
+    if (attempts != 2 || pool.mapped != request || first != 42)
+        throw std::logic_error("expected one retry and preserved floor");
+    std::puts("cudaMalloc OOM recovered after VMM reclaim, floor preserved");
 }
 
 int main() {
@@ -77,6 +130,7 @@ int main() {
         if (!sbuf.ensure_mapped(4096) || sbuf.ensure_mapped(8192)) return 10;
     }
 
+    test_reclaim(chunk);
     size_t free_after = 0;
     check(cudaMemGetInfo(&free_after, &total_b));
     std::printf("elastic_vmm: gran=%zu MiB, grow/shrink/preserve/release passed (free delta=%+lld MiB)\n",

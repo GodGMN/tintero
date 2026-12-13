@@ -85,6 +85,77 @@ class ManifestTests(unittest.TestCase):
         self.assertIn('"$root/tools/ik2_ablate/directions/."', package)
         self.assertIn('"$context/ablate/"', package)
 
+    def test_qwen4_direction_and_release_workflows(self):
+        import hashlib
+
+        qdir = ROOT / "tools" / "qwen4_ablate" / "directions"
+        vec = qdir / "r2_perlayer_mean2k_pc3.f32"
+        meta = json.loads((qdir / "r2_perlayer_mean2k_pc3.json").read_text())
+        self.assertTrue(vec.is_file())
+        self.assertEqual(vec.stat().st_size, 40 * 2 * 2048 * 4)
+        self.assertEqual(hashlib.sha256(vec.read_bytes()).hexdigest(), meta["sha256"])
+        self.assertEqual(meta["file"], vec.name)
+        self.assertEqual(meta["shape"], [40, 2, 2048])
+
+        patterns = dockerignore_patterns()
+        self.assertFalse(docker_ignored("tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.f32", patterns))
+        self.assertFalse(docker_ignored("tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.json", patterns))
+
+        for wf in ("windows-package.yml", "metal-package.yml"):
+            text = (ROOT / ".github" / "workflows" / wf).read_text()
+            self.assertIn("tools/ik2_ablate/directions", text, wf)
+            self.assertIn("tools/qwen4_ablate/directions", text, wf)
+
+    def test_start_ik2_gfx1100_ablate_mode_parity(self):
+        import os
+
+        start = ROOT / "docker" / "start-ik2-gfx1100.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            stub = tmp_path / "python3"
+            stub.write_text(
+                "#!/bin/sh\n"
+                "printf 'IK2_ABLATE=%s\\nIK2_ABLATE_SCALE=%s\\nIK2_ABLATE_VISITS=%s\\n"
+                "IK2_ABLATE_KEEP_NORM=%s\\nIK2_ABLATE_MODE=%s\\n' "
+                "\"${IK2_ABLATE-UNSET}\" \"${IK2_ABLATE_SCALE-UNSET}\" \"${IK2_ABLATE_VISITS-UNSET}\" "
+                "\"${IK2_ABLATE_KEEP_NORM-UNSET}\" \"${IK2_ABLATE_MODE-UNSET}\"\n"
+            )
+            stub.chmod(0o755)
+            base_env = {k: v for k, v in os.environ.items() if not k.startswith("IK2_ABLATE")}
+            base_env["PATH"] = f"{tmp_path}:{base_env.get('PATH', '')}"
+
+            def run_start(extra_env):
+                return subprocess.run(
+                    ["sh", str(start)], cwd=tmp_path, env={**base_env, **extra_env},
+                    capture_output=True, text=True,
+                )
+
+            def parse(res):
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return dict(line.split("=", 1) for line in res.stdout.strip().splitlines())
+
+            # off clears IK2_ABLATE and exports IK2_ABLATE_MODE=off.
+            off = parse(run_start({"IK2_ABLATE_MODE": "off", "IK2_ABLATE": "/tmp/custom.f32"}))
+            self.assertEqual(off["IK2_ABLATE"], "UNSET")
+            self.assertEqual(off["IK2_ABLATE_MODE"], "off")
+
+            # on exports default direction and parameters and keeps IK2_ABLATE_MODE.
+            on = parse(run_start({"IK2_ABLATE_MODE": "cyber"}))
+            self.assertEqual(on["IK2_ABLATE"], "/opt/tintero/ablate/v21-pc4.f32")
+            self.assertEqual(on["IK2_ABLATE_SCALE"], "1.6")
+            self.assertEqual(on["IK2_ABLATE_VISITS"], "22:48")
+            self.assertEqual(on["IK2_ABLATE_KEEP_NORM"], "1")
+            self.assertEqual(on["IK2_ABLATE_MODE"], "cyber")
+
+            # explicit empty IK2_ABLATE under default/auto keeps it empty.
+            empty = parse(run_start({"IK2_ABLATE": ""}))
+            self.assertEqual(empty["IK2_ABLATE"], "")
+
+            # invalid mode exits non-zero.
+            bad = run_start({"IK2_ABLATE_MODE": "bogus"})
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("Unknown IK2_ABLATE_MODE", bad.stderr)
+
 
 class StageTests(unittest.TestCase):
     def test_fixture_tree_leaves_the_lab_out(self):
