@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from ik2_spec_sweep import measure, references, wave
+from ik2_spec_sweep import main, measure, references, wave
 
 
 def server(reply):
@@ -16,7 +16,8 @@ class SweepTests(unittest.TestCase):
     def test_interleaved(self):
         p = server("PP 1 1 1\nT 2 7\nT 1 3\nT 2 8\nDONE 2 2 1 0 0 length\n"
                    "T 1 4\nDONE 1 2 1 0 0 length\n")
-        args = SimpleNamespace(tokens=2, width=8, count=2, draft="mtp", draft_width=5)
+        args = SimpleNamespace(prompt_offset=0, draft_probe=None, tokens=2, width=8, count=2,
+                               draft="mtp", draft_width=5)
         with patch("ik2_spec_sweep.perf_counter", side_effect=range(8)), patch("sys.stdout", new=io.StringIO()) as out:
             measure(p, args, [[12], [13]], 2, [[3, 4], [7, 9]])
         row = json.loads(out.getvalue())
@@ -30,7 +31,7 @@ class SweepTests(unittest.TestCase):
         self.assertIn("rid=2 13", p.stdin.getvalue())
 
     def test_references(self):
-        args = SimpleNamespace(tokens=2, width=2, count=2, repeat=1)
+        args = SimpleNamespace(prompt_offset=0, draft_probe=None, tokens=2, width=2, count=2, repeat=1)
         row = dict(width=2, concurrency=1, ids=[[3, 4], [7, 8]], draft=None, tokens=2)
         other = dict(row, concurrency=2, ids=[[3, 5], [7, 9]])
         self.assertEqual(references([row, other], args)[2, 1], other["ids"])
@@ -39,7 +40,7 @@ class SweepTests(unittest.TestCase):
             references([row], args)
 
     def test_repeated_references(self):
-        args = SimpleNamespace(tokens=2, width=2, count=2, repeat=2)
+        args = SimpleNamespace(prompt_offset=0, draft_probe=None, tokens=2, width=2, count=2, repeat=2)
         first = dict(width=1, concurrency=1, ids=[[3, 4], [7, 8]], draft=None, tokens=2)
         second = dict(first, ids=[[3, 5], [7, 8]])
         refs = references([first, second], args)
@@ -56,7 +57,8 @@ class SweepTests(unittest.TestCase):
                 references(invalid, args)
 
     def test_second_pass_mismatch(self):
-        args = SimpleNamespace(tokens=2, width=1, count=1, repeat=2, draft="mtp", draft_width=5)
+        args = SimpleNamespace(prompt_offset=0, draft_probe=None, tokens=2, width=1, count=1, repeat=2,
+                               draft="mtp", draft_width=5)
         first = dict(width=1, concurrency=1, ids=[[3, 4]], draft=None, tokens=2)
         refs = references([first, dict(first, ids=[[3, 5]])], args)
         with patch("sys.stdout", new=io.StringIO()) as out:
@@ -65,6 +67,35 @@ class SweepTests(unittest.TestCase):
                 measure(p, args, [[12]], 1, refs[1, i], i)
         rows = list(map(json.loads, out.getvalue().splitlines()))
         self.assertEqual([(r["pass_number"], r["mismatches"]) for r in rows], [(1, []), (2, [0])])
+
+    def test_probe_and_offset(self):
+        argv = ["sweep", "--engine", "test", "--preset", "fake", "--draft", "df2",
+                "--draft-probe", "0", "--prompt-offset", "1", "--count", "1", "--tokens", "2"]
+        cfg = json.dumps(dict(env={}, args=[], tokenizer="unused"))
+        reply = "READY ok\n" + "T 1\n" * 32 + "DONE 32 1 0 0 length\nT 3\nT 4\nDONE 2 1 0 0 length\n"
+        with patch("sys.argv", argv), patch("pathlib.Path.read_text", return_value=cfg), \
+                patch("ik2_spec_sweep.prompts", return_value=[[11], [12], [13]]), \
+                patch("subprocess.Popen") as popen, patch("sys.stdout", new=io.StringIO()) as out:
+            p = popen.return_value.__enter__.return_value
+            p.stdout, p.stdin = io.StringIO(reply), io.StringIO()
+            p.wait.return_value = 0
+            main()
+        self.assertEqual(popen.call_args.kwargs["env"]["IK2_DRAFT_PROBE"], "0")
+        self.assertIn("temperature=0 12\n", p.stdin.getvalue())
+        row = json.loads(out.getvalue())
+        self.assertEqual((row["draft_probe"], row["prompt_offset"]), (0, 1))
+        row["draft"] = None
+        with self.assertRaises(ValueError):
+            references([row], SimpleNamespace(prompt_offset=0, width=1, count=1, tokens=2, repeat=1))
+
+    def test_invalid_probe(self):
+        for opts in ([], ["--draft", "df2", "--width", "2"], ["--draft", "df2", "--draft-width", "5"],
+                     ["--draft", "df2", "--draft-probe", "-1"]):
+            argv = ["sweep", "--engine", "test", "--preset", "fake", "--draft-probe", "2", *opts]
+            with self.subTest(opts=opts), patch("sys.argv", argv), patch("sys.stderr", new=io.StringIO()):
+                with self.assertRaises(SystemExit) as exc:
+                    main()
+                self.assertEqual(exc.exception.code, 2)
 
     def test_single(self):
         p = server("T 3\nT 4\nDONE 2 1 0 0 length\n")

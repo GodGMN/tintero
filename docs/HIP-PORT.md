@@ -54,6 +54,14 @@ For faster generation with the original prefill settings, use [the decode preset
 
 For longer prompts on the 32 GiB R9700, [the prefill preset](inkling2-mini/ik2-mini-gfx1201-prefill.json) increases Fast's chunk size to 4,096. At 4,096 input tokens it reached 3,141 tokens/s with 1,710 MiB more VRAM in use before graph capture. Greedy continuations differed from Fast on longer prompts. See the [chunk comparison](RDNA4.md#r9700-prefill-chunk-size) for timings and output agreement.
 
+For single-request greedy decoding, the optional [DFlash2 preset](inkling2-mini/ik2-mini-gfx1201-dflash2.json) adds the draft model to Prefill and retries speculation after two plain tokens. It preserves the usual sampling defaults. Set `temperature` to `0` in the request to match the benchmark. Adaptive timing can change the greedy continuation. See the [R9700 retry measurements](RDNA4.md#r9700-grouped-projection-loops-and-dflash2-retries) for the workloads tested.
+
+```sh
+hf download incoai/Inkling-2-Mini-DFlash2 model.safetensors --local-dir models/dflash2
+python3 serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini-gfx1201-dflash2.json \
+  --host 127.0.0.1 --port 18085
+```
+
 The [RDNA 4 WMMA layout](https://gpuopen.com/learn/using_matrix_core_amd_rdna4/) uses eight consecutive elements per lane. Dense and expert matrix products store the native contiguous rows directly. Attention and single-token kernels permute input rows to preserve their even/odd accumulator order.
 
 ## Build the HIP engine
