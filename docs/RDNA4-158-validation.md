@@ -358,3 +358,141 @@ these two runs. Keep mode 2 opt-in for investigating proposal parity.
 It is not a guarantee of deterministic final responses. A broader test
 would repeat both sweeps across multiple fresh processes with pinned BLAS,
 vary the prompt set and record the first differing target logits.
+
+## Repeating the same workload in fresh server processes
+
+Use the HIP executable from the grouped projection comparison throughout
+(SHA-256 `c9ed6cbe80e6cf61a805bc027ab2443d2db8c0198a5d242ae0ee37dbaa86a5c8`).
+Use fresh output paths. Each process loads the same target and draft, uses
+the same eight-slot setup, and measures two passes at each active count.
+All prompts are greedy and the limit is 128 generated tokens. Slots share
+a verification width of seven while more than one request is active.
+In the adaptive configuration, the remaining request can switch to a
+different width or serial decoding. The fixed control uses width seven
+throughout, subject to the remaining budget.
+
+Record the last prefill token after attention and after each layer visit.
+These diagnostic copies synchronize the GPU. Do not compare their timing
+with the throughput runs. The first run initially had a host memory cap
+during model loading, removed before the first prompt. Background load was reduced
+for all measured requests.
+
+```bash
+run_capture() {
+    local tag=$1 profile=$2
+    shift 2
+    jq --arg tag "$tag" '.env += {
+        IK2_CAPTURE_ATTN_RESIDUALS: ($tag + ".attn"),
+        IK2_CAPTURE_PREFILL_RESIDUALS: ($tag + ".layer")
+    }' "$profile" >"$tag.json"
+    python tests/ik2_spec_sweep.py --engine "$INVESTIGATION" --preset "$tag.json" \
+        --width 8 --repeat 2 --draft "$DRAFT" "$@" >"$tag.jsonl" 2>"$tag.log"
+}
+
+export ROCBLAS_USE_HIPBLASLT=0
+run_capture pin1 probe2.json
+run_capture pin2 probe2.json
+run_capture fixed1 probe2.json --draft-width 7
+run_capture fixed2 probe2.json --draft-width 7
+run_capture fixedgroup group.json --draft-width 7
+unset ROCBLAS_USE_HIPBLASLT
+run_capture default1 probe2.json
+run_capture default2 probe2.json
+ROCBLAS_USE_HIPBLASLT=0 run_capture pingroup group.json
+run_capture defaultfixed1 probe2.json --draft-width 7
+run_capture defaultfixed2 probe2.json --draft-width 7
+
+python tests/ik2_repeat_compare.py pin1.jsonl pin2.jsonl --captures
+```
+
+The comparator reports one-based first differing output tokens by pass
+and zero-based lesson index. It checks both capture streams against the
+expected 94 prompts (64 measured and 30 warmup) × 48 visits × 2,304 FP32
+coordinates. A matching capture means identical recorded last-token
+vectors. It does not cover every earlier token or the entire KV cache.
+Use the same tokenizer and prompt corpus on both sides.
+
+### Isolating adaptation
+
+With hipBLASLt disabled, pin1 and pin2 agreed on all 94 attention and
+post-layer captures. The 16 single-active requests had different proposal
+count histograms across runs (the `proposed` arrays in the solo metrics).
+Three first differences appeared at generated tokens 127, 96 and 122.
+The remaining 48 concurrent sequences matched. Even within pin1, the
+two solo passes agreed on only five out of eight lessons. Repeated prefills
+of each lesson were byte-identical across both passes and all loads.
+
+In the batch scheduler, a single ready request uses `SpecCtl::choose`.
+It compares the estimated cost per emitted token using observed wall times,
+including prior steps. With multiple ready requests the scheduler instead
+uses a shared width. Active counts may change during a wave. Fixed width
+removes the timing-dependent choice, including when a wave drains to one
+request. The verification kernels then see more consistent row counts.
+
+With width 7 and hipBLASLt disabled, all 64 sequences matched across the
+two default-MV8 processes. Changing only to grouped MV8 also preserved
+all 64. Across these three processes, **all 192 measured continuations
+matched the corresponding lesson in the first solo pass**. There were
+eight distinct token sequences for eight distinct lessons. This supports
+fixed width as a diagnostic control. It does not imply equivalence with
+adaptive output. Comparing pin1 to fixed1, only 2/16 single-active and
+8/16 two-active sequences matched, alongside 16/16 at both higher loads.
+
+### Backend setting versus process variation
+
+Switching from pin1 to default1 changed the recorded state at visit 0
+for every prompt. For the first warmup, the maximum absolute difference
+was 0.00001228 after attention and 0.00034714 after the complete first
+layer. Only 3/64 output sequences matched. This comparison changes the
+backend setting. It does not show that the backend changes on every
+restart.
+
+By contrast, default1 and default2 had byte-identical prefill captures.
+Four single-active continuations changed at tokens 81, 101, 97 and 57.
+One eight-active continuation changed at token 104. A wave starting
+with eight requests can have solo steps near its end. The aggregate
+metrics do not associate every step with a specific output token, so
+they cannot establish why that individual token changed.
+
+Under adaptive verification with hipBLASLt disabled, pin1 versus pingroup
+matched 5/16, 16/16, 12/16 and 14/16 at 1, 2, 4 and 8 active requests.
+All 94 prefill captures agreed. The grouped process repeated only one
+of eight single-active continuations between passes, even though no
+grouped projection is used at that load. This is one process per mode
+in that comparison. It is insufficient to attribute variation to MV8.
+Keep the grouped mode experimental.
+
+### Matched-process results and practical use
+
+Each row compares two fresh processes with identical settings and the
+default MV8 dispatch. Counts require all 128 generated token IDs to match.
+All four pairs matched every prefill capture at both stages.
+
+| BLAS setting | Verification | 1 active | 2 active | 4 active | 8 active | Total |
+|---|---|---:|---:|---:|---:|---:|
+| Default | Adaptive | 12/16 | 16/16 | 16/16 | 15/16 | 59/64 |
+| Default | Fixed 7 | 16/16 | 16/16 | 16/16 | 16/16 | 64/64 |
+| hipBLASLt disabled | Adaptive | 13/16 | 16/16 | 16/16 | 16/16 | 61/64 |
+| hipBLASLt disabled | Fixed 7 | 16/16 | 16/16 | 16/16 | 16/16 | 64/64 |
+
+With fixed verification, each lesson also repeated across all loads
+within both default-backend processes. Changing the BLAS setting between
+fixed1 and defaultfixed1 gave **0/64 exact matches**. Each lesson first
+changed at the same token across every pass and load (81, 71, 15, 47,
+49, 50, 64 and 72 in lesson order). The two backends produced distinct
+but individually repeatable references.
+
+For a greedy regression check on this eight-slot server, keep the same
+backend, executable, preset and prompts. Set `IK2_DRAFT_ADAPT=0` and
+`IK2_DRAFT_WIDTH=7` on both sides, or use `--draft-width 7` in the
+sweep. Establish a fresh reference if changing BLAS settings. Disabling
+hipBLASLt was unnecessary for repeatability in the fixed-width pair.
+Use separate adaptive runs for production performance and answer quality.
+
+These 640 measured requests across ten processes reuse eight lessons.
+Exact agreement measures reproducibility, not correctness. This test
+does not establish a general determinism guarantee for other prompts,
+GPUs, stochastic sampling, HTTP scheduling or the dedicated single-slot
+server. The timing-dependent policy is a plausible explanation for the
+remaining adaptive variation. Proving which decision first changes a
+specific output would require per-step width and target-logit traces.
