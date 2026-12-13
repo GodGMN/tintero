@@ -49,6 +49,11 @@ from typing import Iterator, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+WEB_DIR = ROOT / "serve" / "web"
+WEB_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+             ".js": "text/javascript; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml"}
+WEB_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
+           "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import attach, loop_guard  # noqa: E402
@@ -5222,6 +5227,26 @@ def make_handler(svc: Service):
             elif self._authorized():
                 self._json(404, {"error": {"message": "not found"}})
 
+        def _web_file(self, name):
+            """The web app (serve/web): public like /health, since every call it makes sends the key itself."""
+            f = WEB_DIR / name
+            kind = WEB_TYPES.get(os.path.splitext(name)[1])
+            if "/" in name or "\\" in name or name.startswith(".") or kind is None or not f.is_file():
+                self._json(404, {"error": {"message": "not found"}})
+                return
+            body = f.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if name == "index.html":
+                self.send_header("Content-Security-Policy", WEB_CSP)
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path == "/models/sse":
@@ -5229,6 +5254,9 @@ def make_handler(svc: Service):
                 return
             if path.startswith("/v1/responses/"):
                 self._response_resource()
+                return
+            if path == "" or path.startswith("/web/"):
+                self._web_file("index.html" if path == "" else path[len("/web/"):])
                 return
             if path == "/metrics":
                 if self._authorized():

@@ -1,0 +1,385 @@
+// Chat: conversations kept in this browser, answers streamed from /v1/chat/completions with their thinking and speed.
+import {S, copy, h, headers, int, n1, prefs, secs, setText} from "./lib.js";
+import {render} from "./md.js";
+
+const STORE = "tintero.chats";
+const EFFORTS = ["auto", "none", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_LABEL = {auto: "Thinking: default", none: "Thinking: off", low: "Thinking: low", medium: "Thinking: medium",
+  high: "Thinking: high", xhigh: "Thinking: extra high", max: "Thinking: max"};
+
+let chats = load();
+let cur = null;            // the conversation on screen
+let pending = [];          // files attached to the next message
+let running = null;        // {ctrl, msg} while an answer streams
+const el = {};
+
+function load() {
+  try { return JSON.parse(localStorage.getItem(STORE)) || []; } catch { return []; }
+}
+function save() {
+  // pictures stay in memory only: a few of them would fill the browser's storage
+  const slim = chats.filter((c) => c.messages.length).map((c) => ({...c, messages: c.messages.map(({node, thinkOpen, thinkSpan, ...m}) => ({
+    ...m, files: (m.files || []).map((f) => (f.kind === "image" ? {name: f.name, kind: "image"} : f)),
+  }))}));
+  try { localStorage.setItem(STORE, JSON.stringify(slim)); } catch { /* full: this session keeps them */ }
+}
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+// ---------------------------------------------------------------- layout
+export function mount(root) {
+  el.list = h("ul");
+  el.inner = h("div", {class: "messages-inner"});
+  el.messages = h("div", {class: "messages"}, el.inner);
+  el.input = h("textarea", {rows: 1, placeholder: "Write a message", "aria-label": "Message"});
+  el.input.addEventListener("input", grow);
+  el.input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+  });
+  el.input.addEventListener("paste", (e) => {
+    const files = [...(e.clipboardData?.files || [])];
+    if (files.length) { e.preventDefault(); attach(files); }
+  });
+  el.file = h("input", {type: "file", multiple: true, hidden: true, onchange: () => { attach([...el.file.files]); el.file.value = ""; }});
+  el.attached = h("div", {class: "attached"});
+  el.effort = h("select", {"aria-label": "Thinking", onchange: () => prefs.set({thinking: el.effort.value})},
+    EFFORTS.map((e) => h("option", {value: e}, EFFORT_LABEL[e])));
+  el.ablate = h("input", {type: "checkbox", onchange: () => prefs.set({ablate: el.ablate.checked})});
+  el.ablateWrap = h("label", {class: "toggle", hidden: true, title: "Apply the refusal direction to this request"},
+    el.ablate, "Ablate");
+  el.mcp = h("input", {type: "checkbox", onchange: () => prefs.set({mcp: el.mcp.checked})});
+  el.mcpWrap = h("label", {class: "toggle", hidden: true, title: "Let the model call the server's MCP tools"}, el.mcp, "Tools");
+  el.send = h("button", {class: "btn primary", type: "button", onclick: () => (running ? stop() : send())}, "Send");
+  el.hintLeft = h("span");
+  el.hintRight = h("span");
+
+  root.append(
+    h("aside", {class: "chat-list"},
+      h("button", {class: "btn", type: "button", onclick: () => open(null)}, "New chat"), el.list),
+    h("div", {class: "chat-main"},
+      el.messages,
+      h("div", {class: "composer"},
+        h("div", {class: "composer-box"}, el.attached, el.input,
+          h("div", {class: "row"},
+            h("button", {class: "btn small quiet", type: "button", title: "Attach text files or pictures",
+              onclick: () => el.file.click()}, "Attach"),
+            el.file, el.effort, el.ablateWrap, el.mcpWrap, h("span", {class: "grow"}), el.send)),
+        h("div", {class: "hint"}, el.hintLeft, el.hintRight))));
+  el.messages.addEventListener("dragover", (e) => e.preventDefault());
+  el.messages.addEventListener("drop", (e) => { e.preventDefault(); attach([...(e.dataTransfer?.files || [])]); });
+  const want = localStorage.getItem("tintero.chat.current");
+  open(chats.find((c) => c.id === want) || null);
+}
+
+export function show() {
+  update();
+  setTimeout(() => el.input.focus(), 0);
+}
+
+export function update() {
+  const hl = S.health || {};
+  const p = prefs.get();
+  el.effort.value = p.thinking || hl.defaults?.reasoning_effort || "auto";
+  if (!EFFORTS.includes(el.effort.value)) el.effort.value = "auto";
+  el.ablateWrap.hidden = !hl.ablate?.available;
+  el.ablate.checked = p.ablate ?? !!hl.ablate?.default;
+  el.mcpWrap.hidden = !hl.mcp_tools;
+  el.mcp.checked = !!p.mcp;
+  const ready = hl.ready && S.conn === "ok";
+  setText(el.hintLeft, ready ? `${hl.model_label || hl.model} · ${int(hl.max_context)} tokens of context`
+    : hl.unloaded ? "The model is unloaded: the next message loads it" : "The model is not ready yet");
+  setText(el.hintRight, "Enter sends · Shift+Enter new line");
+}
+
+function grow() {
+  el.input.style.height = "auto";
+  el.input.style.height = `${Math.min(260, el.input.scrollHeight)}px`;
+}
+
+// ---------------------------------------------------------------- conversations
+function open(chat) {
+  if (running) stop();
+  cur = chat || {id: uid(), title: "", created: Date.now(), messages: []};
+  localStorage.setItem("tintero.chat.current", chat ? chat.id : "");
+  drawList();
+  drawMessages();
+  el.input.focus();
+}
+
+function remove(chat) {
+  if (!confirm(`Delete "${chat.title || "this chat"}"?`)) return;
+  chats = chats.filter((c) => c !== chat);
+  save();
+  if (cur === chat) open(null); else drawList();
+}
+
+function drawList() {
+  el.list.replaceChildren(...chats.map((c) => h("li", {class: c === cur ? "on" : ""},
+    h("a", {href: "#chat", title: c.title, onclick: (e) => { e.preventDefault(); open(c); }}, c.title || "Untitled"),
+    h("button", {type: "button", title: "Delete", "aria-label": `Delete ${c.title}`, onclick: () => remove(c)}, "×"))));
+}
+
+function drawMessages() {
+  el.inner.replaceChildren();
+  if (!cur.messages.length) {
+    const hl = S.health || {};
+    el.inner.append(h("div", {class: "chat-empty"},
+      h("h1", null, "Ask ", h("em", null, hl.model_label || hl.model || "the model"), "."),
+      h("p", null, "Runs on this machine. Chats stay in this browser.")));
+    return;
+  }
+  cur.messages.forEach((m, i) => el.inner.append(messageView(m, i)));
+  scroll(true);
+}
+
+function messageView(m, i) {
+  const node = h("div", {class: `msg ${m.role}`});
+  m.node = node;
+  paint(m, i);
+  return node;
+}
+
+// one message's contents; also called on every streamed piece of an answer
+function paint(m, i = cur.messages.indexOf(m)) {
+  const node = m.node;
+  if (!node) return;
+  const last = i === cur.messages.length - 1;
+  const tools = h("span", {class: "tools"});
+  if (m.content) {
+    const b = h("button", {type: "button", onclick: () => copy(m.content, b)}, "Copy");
+    tools.append(b);
+  }
+  if (m.role === "assistant" && last && !running) tools.append(h("button", {type: "button", onclick: retry}, "Retry"));
+  const who = h("div", {class: "who"}, m.role === "user" ? "You" : (S.health?.model_label || S.health?.model || "Model"), tools);
+  const parts = [who];
+  if (m.role === "user") {
+    parts.push(h("div", {class: "body"}, m.content));
+    if (m.files?.length) parts.push(h("div", {class: "files"}, m.files.map(fileChip)));
+  } else {
+    if (m.reasoning) {
+      const thinkingNow = m === running?.msg && !m.content;
+      const took = m.stats?.think_s ?? (m.thinkSpan ? (m.thinkSpan[1] - m.thinkSpan[0]) / 1000 : null);
+      const label = thinkingNow ? "Thinking…" : took != null ? `Thought for ${secs(took)}` : "Thinking";
+      const want = m.thinkOpen ?? thinkingNow;
+      const d = h("details", {class: "thinking"}, h("summary", null, label), h("div", {class: "think-body"}, m.reasoning));
+      d.open = want;
+      d.addEventListener("toggle", () => { if (d.open !== want) m.thinkOpen = d.open; });
+      parts.push(d);
+    }
+    const body = h("div", {class: "md"});
+    body.append(render(m.content));
+    if (m === running?.msg) body.classList.add("cursor");
+    parts.push(body);
+    if (m.error) parts.push(h("div", {class: "error"}, m.error));
+    if (m.stats && m !== running?.msg) parts.push(statsView(m.stats));
+  }
+  node.replaceChildren(...parts);
+}
+
+function statsView(s) {
+  const bits = [];
+  const add = (label, v) => v && bits.push(h("span", null, h("b", null, v), ` ${label}`));
+  add("tok/s", s.tok_s ? n1(s.tok_s) : null);
+  add("tokens", s.out ? int(s.out) : null);
+  add("to first token", s.ttft != null ? secs(s.ttft) : null);
+  add("prompt tokens", s.prompt ? int(s.prompt) : null);
+  add("reused", s.cached ? int(s.cached) : null);
+  if (s.finish === "length") bits.push(h("span", null, "cut at the token limit"));
+  return h("div", {class: "stats"}, bits);
+}
+
+function fileChip(f, k, list) {
+  const chip = h("span", {class: "chip"});
+  if (f.kind === "image" && f.url) chip.append(h("img", {src: f.url, alt: ""}));
+  chip.append(f.name);
+  if (list === pending) {
+    chip.append(h("button", {type: "button", "aria-label": `Remove ${f.name}`, onclick: () => {
+      pending.splice(k, 1); drawPending();
+    }}, "×"));
+  }
+  return chip;
+}
+
+function scroll(force) {
+  const box = el.messages;
+  const near = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+  if (force || near) box.scrollTop = box.scrollHeight;
+}
+
+// ---------------------------------------------------------------- attachments
+async function attach(files) {
+  const hl = S.health || {};
+  const limit = hl.max_text_file || 512 * 1024;
+  for (const f of files) {
+    if (f.type.startsWith("image/")) {
+      if (!hl.images) { alert(`${f.name}: this model does not read pictures.`); continue; }
+      pending.push({name: f.name, kind: "image", url: await readAs(f, "url")});
+      continue;
+    }
+    const text = await readAs(f, "text");
+    if (text.includes("\u0000")) { alert(`${f.name}: only text files and pictures can be attached.`); continue; }
+    const cut = text.length > limit;
+    pending.push({name: f.name + (cut ? " (cut)" : ""), kind: "text", text: cut ? text.slice(0, limit) : text});
+  }
+  drawPending();
+}
+function readAs(file, how) {
+  return new Promise((ok, fail) => {
+    const r = new FileReader();
+    r.onload = () => ok(r.result);
+    r.onerror = () => fail(r.error);
+    if (how === "url") r.readAsDataURL(file); else r.readAsText(file);
+  });
+}
+function drawPending() { el.attached.replaceChildren(...pending.map(fileChip)); }
+
+// ---------------------------------------------------------------- sending
+function wire(m) {
+  if (m.role === "assistant") {
+    const out = {role: "assistant", content: m.content || ""};
+    if (S.health?.history_thinking && m.reasoning) out.reasoning_content = m.reasoning;
+    return out;
+  }
+  const files = m.files || [];
+  const texts = files.filter((f) => f.kind === "text").map((f) => `File: ${f.name}\n\`\`\`\n${f.text}\n\`\`\``);
+  const text = [m.content, ...texts].filter(Boolean).join("\n\n");
+  const images = files.filter((f) => f.kind === "image");
+  if (!images.length) return {role: "user", content: text};
+  return {role: "user", content: [{type: "text", text: text || " "},
+    ...images.map((f) => (f.url ? {type: "image_url", image_url: {url: f.url}}
+      : {type: "text", text: `[picture ${f.name}: not kept after reloading the page]`}))]};
+}
+
+function body() {
+  const p = prefs.get();
+  const hl = S.health || {};
+  const msgs = [];
+  if (p.system?.trim()) msgs.push({role: "system", content: p.system.trim()});
+  for (const m of cur.messages) if (m !== running?.msg) msgs.push(wire(m));
+  const req = {model: hl.model, messages: msgs, stream: true, stream_options: {include_usage: true}};
+  const effort = el.effort.value;
+  if (effort && effort !== "auto") req.reasoning_effort = effort;
+  for (const k of ["temperature", "top_p", "top_k", "min_p", "max_tokens"]) {
+    if (p[k] !== undefined && p[k] !== null && p[k] !== "") req[k] = Number(p[k]);
+  }
+  if (hl.ablate?.available) req.ablate = el.ablate.checked;
+  if (hl.mcp_tools && el.mcp.checked) req.strata_mcp = true;
+  return req;
+}
+
+function send() {
+  const text = el.input.value.trim();
+  if (running || (!text && !pending.length)) return;
+  if (!cur.messages.length) {
+    cur.title = (text || pending[0]?.name || "Untitled").replace(/\s+/g, " ").slice(0, 60);
+    chats.unshift(cur);
+    localStorage.setItem("tintero.chat.current", cur.id);
+  }
+  const m = {role: "user", content: text, files: pending};
+  pending = [];
+  drawPending();
+  el.input.value = "";
+  grow();
+  if (cur.messages.length === 0) el.inner.replaceChildren();
+  cur.messages.push(m);
+  el.inner.append(messageView(m));
+  drawList();
+  answer();
+}
+
+function retry() {
+  if (running) return;
+  const last = cur.messages[cur.messages.length - 1];
+  if (last?.role !== "assistant") return;
+  cur.messages.pop();
+  last.node?.remove();
+  answer();
+}
+
+function stop() {
+  running?.ctrl.abort();
+}
+
+async function answer() {
+  const msg = {role: "assistant", content: "", reasoning: "", stats: null};
+  const ctrl = new AbortController();
+  running = {ctrl, msg};
+  cur.messages.push(msg);
+  el.inner.append(messageView(msg));
+  scroll(true);
+  setText(el.send, "Stop");
+  el.send.classList.remove("primary");
+
+  const t0 = performance.now();
+  let first = null, thinkEnd = null, usage = null, finish = null, timings = null;
+  let frame = 0;
+  const repaint = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => { frame = 0; paint(msg); scroll(); });
+  };
+  try {
+    const r = await fetch("v1/chat/completions", {method: "POST", signal: ctrl.signal,
+      headers: headers({"Content-Type": "application/json"}), body: JSON.stringify(body())});
+    if (!r.ok) {
+      let detail = `HTTP ${r.status}`;
+      try { const j = await r.json(); detail = j.error?.message || detail; } catch { /* not JSON */ }
+      throw new Error(r.status === 401 ? "The server needs an API key: add it in Settings." : detail);
+    }
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let cut;
+      while ((cut = buf.indexOf("\n\n")) >= 0) {
+        const event = buf.slice(0, cut);
+        buf = buf.slice(cut + 2);
+        for (const line of event.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === "[DONE]") continue;
+          let j;
+          try { j = JSON.parse(data); } catch { continue; }
+          if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
+          if (j.usage) usage = j.usage;
+          if (j.timings) timings = j.timings;
+          const c = j.choices?.[0];
+          if (!c) continue;
+          if (c.finish_reason) finish = c.finish_reason;
+          const d = c.delta || {};
+          const think = d.reasoning_content || d.reasoning;
+          if (think) { first ??= performance.now(); msg.reasoning += think; }
+          if (d.content) {
+            first ??= performance.now();
+            if (msg.reasoning && thinkEnd === null) { thinkEnd = performance.now(); msg.thinkSpan = [first, thinkEnd]; }
+            msg.content += d.content;
+          }
+          if (think || d.content) repaint();
+        }
+      }
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") msg.error = String(e.message || e);
+    else finish = "stopped";
+  }
+  const end = performance.now();
+  if (frame) cancelAnimationFrame(frame);
+  const out = usage?.completion_tokens;
+  msg.stats = {
+    ttft: first ? (first - t0) / 1000 : null,
+    think_s: msg.reasoning ? ((thinkEnd ?? end) - (first ?? t0)) / 1000 : null,
+    out, prompt: usage?.prompt_tokens, cached: usage?.prompt_tokens_details?.cached_tokens,
+    tok_s: timings?.predicted_per_second || (out && first && end > first ? out / ((end - first) / 1000) : null),
+    finish,
+  };
+  if (finish === "stopped" && !msg.error) msg.error = "Stopped.";
+  running = null;
+  setText(el.send, "Send");
+  el.send.classList.add("primary");
+  paint(msg);
+  const prev = cur.messages[cur.messages.length - 2];
+  if (prev) paint(prev);
+  scroll();
+  save();
+}

@@ -20,6 +20,7 @@ To exercise the API with canned responses, run
 
 | Method | Path | Key needed | Needs the GPU | Purpose |
 |---|---|---|---|---|
+| GET | `/`, `/web/*` | no | no | The web app: chat, monitor and settings. Its API calls send the key |
 | GET | `/health` | no | no | [Readiness](#readiness) and basic facts |
 | GET | `/v1/models`, `/models` | yes | no | The loaded model and its context size |
 | POST | `/v1/chat/completions` | yes | yes | [Chat Completions](#chat-completions), streamed or not |
