@@ -281,3 +281,80 @@ for mode in 1 2 0; do
     IK2_DF2_MV8=$mode ik2_dflash2_test --checkpoint "$DRAFT"
 done
 ```
+
+With the same HIP executable and real DFlash2 checkpoint, mode 1
+reproduced the step 3 mismatch (42236 vs 105890). Modes 2 and 0 passed
+both the independent-slot comparison across wrap and reuse and the
+4,096-token prefill comparison. The grouped projection change addresses
+the fixture while retaining the single-slot kernel. Other sources of
+numerical variation remain possible.
+
+The 32K and 128K diagnostic sessions produced identical token IDs across
+all 641 requests, including warmup. These are short prompts with different
+capacity limits. The 128 serial draws with draft weights loaded and
+speculation disabled also matched the separate serial run without draft
+weights. In this build, switching the target from serial to block evaluation
+changed the conditional probabilities. Changing capacity or loading the
+drafter alone did not reproduce that change.
+
+### Controlling the BLAS backend
+
+Use the original #158 executable to exclude changes from recompilation,
+as in [the link order investigation](RDNA4.md#investigating-link-order).
+Repeat the extra draws with the same seeds and the same BLAS setting in
+both processes.
+
+```bash
+ROCBLAS_USE_HIPBLASLT=0 python tests/ik2_adaptive_validation.py --extra-draws --preset "$preset" --engine "$PR" --draft "$DRAFT" --probe 2 pinned-pr
+ROCBLAS_USE_HIPBLASLT=0 python tests/ik2_adaptive_validation.py --extra-draws --preset "$preset" --engine "$PR" --probe 2 pinned-plain
+python tests/ik2_draw_compare.py pinned-pr pinned-plain
+```
+
+| Backend setting | Adaptive exact | Plain exact | Paired gap in percentage points (approximate 95% interval) |
+|---|---:|---:|---:|
+| Original environment | 411/1536 | 519/1536 | −7.03 [−10.20, −3.86] |
+| ROCBLAS_USE_HIPBLASLT=0 | 504/1536 | 519/1536 | −0.98 [−4.18, +2.22] |
+
+With hipBLASLt disabled, 307 seeds passed only in adaptive mode and
+322 only in plain mode. After “Pick red”, end-message occurred in
+360/1156 adaptive and 383/1173 plain continuations. Despite identical
+plain aggregate scores between backend settings, only 1360/1536 plain
+sequences matched across settings. For adaptive the count was 881/1536.
+The paired gap moved by +6.05 percentage points (approximate interval
++2.95 to +9.16, using one difference of paired differences per seed).
+
+This is evidence of sensitivity to the BLAS backend on this prompt.
+It does not prove a specific kernel is responsible or establish equivalent
+sampling. Use the same backend in both processes for controlled comparisons.
+Keep backend selection out of the shipped profile until tested across
+more prompts and workloads. There is no change to the rejection sampler.
+
+### Concurrent production comparison
+
+For both runs build the same executable from #166 with the standard
+archive order, without the temporary sampler instrumentation. Use the
+original BLAS environment and the same two-pass sweep as above.
+
+```bash
+jq '.env.IK2_DF2_MV8 = "2"' probe2.json >group.json
+python tests/ik2_spec_sweep.py --width 8 --repeat 2 --preset group.json --engine "$INVESTIGATION" --draft "$DRAFT" >group.multi
+python tests/ik2_spec_sweep.py --width 8 --repeat 2 --preset probe2.json --engine "$INVESTIGATION" --draft "$DRAFT" >control.multi
+```
+
+| Active | Default tok/s | Grouped tok/s | Default repeats | Grouped repeats | Exact across modes |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 92.12 | 93.16 | 5/8 | 5/8 | 4/16 |
+| 2 | 86.99 | 84.61 | 8/8 | 8/8 | 6/16 |
+| 4 | 97.38 | 95.92 | 8/8 | 8/8 | 6/16 |
+| 8 | 104.71 | 103.72 | 7/8 | 8/8 | 5/16 |
+
+All 128 requests completed. At eight active requests, grouping cost
+about 0.95% in aggregate throughput and repeated all eight continuations
+in this pair of passes. There is no consistent speedup. At one active
+request **both modes use the same projection path**, yet only 4/16
+continuations matched across processes. Thus the cross-mode differences
+cannot be attributed solely to grouping. The backend was not pinned in
+these two runs. Keep mode 2 opt-in for investigating proposal parity.
+It is not a guarantee of deterministic final responses. A broader test
+would repeat both sweeps across multiple fresh processes with pinned BLAS,
+vary the prompt set and record the first differing target logits.
