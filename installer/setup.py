@@ -5,6 +5,7 @@ import os
 import socket
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from serve import doctor
@@ -78,6 +79,10 @@ def engine(plan):
 
 def check_port(port):
     with socket.socket() as sock:
+        # Match the HTTP server so a recent TCP connection in TIME_WAIT
+        # does not block an immediate restart on the same port.
+        if os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", port))
 
 
@@ -86,29 +91,36 @@ def server(config, port):
     return subprocess.Popen([PYTHON, "tintero.py", "--config", config, "--host", "127.0.0.1", "--port", str(port)])
 
 
-def launch(config, port, keep_running):
-    candidate = config != CONFIG
-    cfg = json.loads(config.read_text(encoding="utf-8"))
+@contextmanager
+def ready_server(config, port):
     url = f"http://127.0.0.1:{port}"
     key = os.getenv("TINTERO_API_KEY") or os.getenv("MAYA_API_KEY", "")
     client = doctor.TinteroClient(url, api_key=key.split(",")[0].strip(), timeout=180)
     proc = server(config, port)
     try:
         doctor._wait_server_ready(client, proc)
-        if candidate:
+        yield proc, client
+    finally:
+        doctor._stop_managed_server(proc)
+
+
+def launch(config, port, keep_running):
+    if config != CONFIG:
+        cfg = json.loads(config.read_text(encoding="utf-8"))
+        # Keep the requested port for the live server. Validation must finish
+        # and release the GPU before the saved profile is loaded.
+        with ready_server(config, doctor._free_loopback_port()) as (_, client):
             reply = client.stream_chat(cfg["model_name"], "Say hello", 16)
             if reply["stream_error"] or not reply["delta_chunks"]:
                 raise RuntimeError("The engine did not generate any text.")
-            config.replace(CONFIG)
-            print(
-                "Inference passed. Profile saved. Restart with ./install.sh --start or INSTALL-TINTERO.bat --start."
-            )
-        if keep_running:
-            print(f"Tintero ready at {url}. Press Ctrl+C to stop.", flush=True)
-            return proc.wait()
+        config.replace(CONFIG)
+        print("Inference passed. Profile saved. Restart with ./install.sh --start or INSTALL-TINTERO.bat --start.")
+    if not keep_running:
         return 0
-    finally:
-        doctor._stop_managed_server(proc)
+    # The server retains its startup path for live settings and context writes.
+    with ready_server(CONFIG, port) as (proc, client):
+        print(f"Tintero ready at {client.base_url}. Press Ctrl+C to stop.", flush=True)
+        return proc.wait()
 
 
 def install(plan, opts):

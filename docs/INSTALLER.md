@@ -26,7 +26,7 @@ Inkling is the default. The [Inkling presets](PRESETS.md) cover CUDA 12 GB with 
 
 The installer verifies SHA-256 against [pinned releases and Hugging Face revisions](../installer/artifacts.py). It reuses matching files in `models/`, resumes partial model downloads when the server supports ranges, and stops on a conflicting file. Re-run the same command after an interruption. If an existing model has a different hash, move it aside before retrying.
 
-After a health check and a short generation, the installer saves `.tintero/config.json`. Failed validation leaves the previous configuration file in place. The engine, tokenizer, environment and cached archive are shared between runs. Keep the checkout when using `--start`.
+The installer validates the model on a temporary loopback port. After a health check and a short generation, it stops that server and saves `.tintero/config.json`. By default it then loads the model a second time on the requested port using the saved profile, so changes to the thinking budget and context size persist across restarts. Use `--no-start` to skip this second load. Failed validation leaves the previous configuration file in place. The engine, tokenizer, environment and cached archive are shared between runs. Keep the checkout when using `--start`.
 
 ## Automation
 

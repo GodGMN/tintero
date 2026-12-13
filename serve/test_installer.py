@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import socket
 import tempfile
 import unittest
 import zipfile
@@ -190,6 +191,21 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(exe.read_bytes(), b"exe")
         self.assertTrue(exe.with_name("cudart.dll").is_file())
         self.assertFalse((self.root / "outside").exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows does not use SO_REUSEADDR for the server")
+    def test_restart_port_after_server_closes_connection(self):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            addr = listener.getsockname()
+            with self.assertRaises(OSError):
+                setup.check_port(addr[1])
+            with socket.create_connection(addr, timeout=3) as client:
+                connection, _ = listener.accept()
+                connection.close()
+                self.assertEqual(client.recv(1), b"")
+        setup.check_port(addr[1])
 
     def test_install_validate_and_preserve_profile_on_failure(self):
         opts = arguments(["--no-start", "--model", "qwen4"])
