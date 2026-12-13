@@ -26,6 +26,22 @@ function meter(key, label) {
     h("div", {class: "top"}, h("span", null, label, " ", detail), val), b, line);
 }
 
+// where the engine put the routed experts (VRAM, pinned RAM, the model file) and how often decode found them in VRAM
+function expertsBlock() {
+  const seg = (cls) => h("i", {class: cls});
+  el.experts = {
+    total: h("span"), hit: h("b", null, "–"),
+    vram: seg("vram"), ram: seg("ram"), disk: seg("disk"),
+    split: h("div", {class: "split"}), facts: h("div", {class: "split muted"}),
+  };
+  const x = el.experts;
+  x.root = h("div", {class: "meter experts", hidden: true},
+    h("div", {class: "top"}, h("span", null, "Experts ", x.total), x.hit),
+    h("div", {class: "stack", role: "img", "aria-label": "Experts in VRAM, RAM and on disk"}, x.vram, x.ram, x.disk),
+    x.split, x.facts);
+  return x.root;
+}
+
 export function mount(root) {
   el.memnote = h("div", {class: "memnote", hidden: true});
   el.nowTitle = h("h3", null, "–");
@@ -50,7 +66,7 @@ export function mount(root) {
       h("section", null, h("h2", {class: "section"}, "Hardware", h("span", {class: "aside"}, "last minute")),
         h("div", {class: "hw"}, el.hwName, meter("vram", "VRAM"), meter("gpu", "GPU"), meter("ram", "RAM"),
           meter("cpu", "CPU"), meter("temp", "Temperature"), meter("power", "Power"),
-          meter("pcie", "PCIe in"), meter("disk", "Disk read"))),
+          meter("pcie", "PCIe in"), meter("disk", "Disk read"), expertsBlock())),
       h("section", null, h("h2", {class: "section"}, "Since start", el.sinceAside = h("span", {class: "aside"})),
         el.totals, el.guard)),
     h("section", null,
@@ -59,7 +75,9 @@ export function mount(root) {
         h("thead", null, h("tr", null,
           h("th", null, "Time"), h("th", null, "API"), h("th", null, "Prompt"), h("th", {class: "opt"}, "Reused"),
           h("th", null, "Output"), h("th", null, "Prefill t/s"), h("th", null, "Decode t/s"),
-          h("th", {class: "opt"}, "Drafts kept"), h("th", null, "Time taken"), h("th", null, "End"))),
+          h("th", {class: "opt"}, "Drafts kept"),
+          el.hitHead = h("th", {class: "opt", hidden: true}, "Hit rate"),
+          h("th", null, "Time taken"), h("th", null, "End"))),
         el.tbody),
       el.empty));
 }
@@ -178,6 +196,7 @@ export function update() {
   // experts that do not fit in VRAM come over PCIe (NVIDIA reports it) or from the disk
   traffic(el.pcie, hw.gpu_pcie_rx_mb, hist.gpu_pcie_rx_mb);
   traffic(el.disk, hw.disk_read_mb, hist.disk_read_mb);
+  experts(m.experts, lastRow(m, "hit_rate"));
 
   // --- totals
   setText(el.sinceAside, tot.since ? `${since(tot.since)}` : "");
@@ -196,6 +215,8 @@ export function update() {
 
   // --- requests
   const rows = m.requests || [];
+  const hits = rows.some((r) => typeof r.hit_rate === "number");
+  el.hitHead.hidden = !hits;
   clear(el.tbody);
   for (const r of rows) {
     const drafts = r.drafts_offered ? `${Math.round((100 * (r.drafts_accepted || 0)) / r.drafts_offered)}%` : "–";
@@ -204,6 +225,7 @@ export function update() {
       h("td", null, tokens(r.prompt_tokens)), h("td", {class: "opt"}, r.reused ? tokens(r.reused) : "–"),
       h("td", null, tokens(r.output_tokens)), h("td", null, n1(r.prefill_tok_s)),
       h("td", {class: "hi"}, n1(r.decode_tok_s)), h("td", {class: "opt"}, drafts),
+      hits && h("td", {class: "opt"}, pct(r.hit_rate)),
       h("td", null, secs(r.duration_s)), h("td", null, FINISH[r.finish] || r.finish || "–")));
   }
   el.empty.hidden = rows.length > 0;
@@ -233,4 +255,28 @@ function traffic(meter, now, series) {
   const top = Math.max(1, ...(series || []).map((x) => x || 0));
   meter.bar.set((now || 0) / top);
   meter.line.draw(series);
+}
+
+const pct = (x) => (typeof x === "number" ? `${(100 * x).toFixed(x >= 0.995 || x === 0 ? 0 : 1)}%` : "–");
+const mib = (x) => (x >= 1024 ? `${(x / 1024).toFixed(1)} GB` : `${Math.round(x)} MB`);
+
+// the startup split as one stacked bar, and the decode hit rate: the last request that reported one, and the session's
+function experts(e, last) {
+  const x = el.experts;
+  x.root.hidden = !e || !e.total;
+  if (x.root.hidden) return;
+  const parts = [["vram", "VRAM", e.vram], ["ram", "RAM", e.ram], ["disk", "Disk", e.disk]];
+  for (const [key, , n] of parts) x[key].style.width = `${(100 * (n || 0)) / e.total}%`;
+  setText(x.total, `${int(e.total)}${e.cache_mib ? ` · ${mib(e.cache_mib)} cache` : ""}` +
+    `${e.host_pool_mib ? ` · ${mib(e.host_pool_mib)} pinned` : ""}`);
+  x.split.replaceChildren(...parts.filter(([, , n]) => n).map(([key, label, n]) =>
+    h("span", {class: key}, `${label} ${int(n)}`)));
+  const session = e.hit_rate_session;
+  setText(x.hit, typeof session === "number" ? `${pct(session)} hit` : e.vram === e.total ? "all in VRAM" : "–");
+  const facts = [];
+  if (last) facts.push(`last request ${pct(last.hit_rate)}`);
+  if (e.lookups_session) facts.push(`${tokens(e.lookups_session)} lookups`);
+  if (e.upload_mib_session) facts.push(`${mib(e.upload_mib_session)} to VRAM`);
+  if (e.disk_mib_session) facts.push(`${mib(e.disk_mib_session)} from disk`);
+  x.facts.replaceChildren(...facts.map((f) => h("span", null, f)));
 }

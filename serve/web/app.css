@@ -174,6 +174,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--cobalt); outline
 .hw .meter .top span { color: var(--ink-soft); }
 .hw .meter .spark { height: 30px; margin-top: 6px; }
 .hw-name { grid-column: 1 / -1; font: 700 19px/1.2 var(--serif); }
+.hw .experts { grid-column: 1 / -1; }
+.experts .stack { display: flex; height: 8px; background: var(--track); overflow: hidden; }
+.experts .stack i { display: block; height: 100%; }
+.experts .stack .vram { background: var(--cobalt); }
+.experts .stack .ram { background: var(--cobalt-soft); }
+.experts .stack .disk { background: var(--ink-muted); }
+.experts .split { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 6px; font: 12.5px var(--mono); }
+.experts .split .vram { color: var(--cobalt); }
+.experts .split .ram { color: var(--ink-soft); }
+.experts .split .disk { color: var(--ink-muted); }
+.experts .split.muted { margin-top: 2px; font-family: var(--sans); }
 .hw-name .muted { font: 13px var(--sans); margin-left: 8px; }
 
 .totals { display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px; }

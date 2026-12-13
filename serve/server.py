@@ -1201,8 +1201,10 @@ class StrataEngine:
                      "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate fields
+        if len(f) >= 11:                                  # the expert cache's decode hits and lookups
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
+        if len(f) >= 13:                                  # the experts' MiB uploaded to VRAM and read from disk
+            self.last.update(upload_mib=float(f[11]), disk_mib=float(f[12]))
 
     def _asked_end(self) -> int:
         """How many times the server told the engine to cut whatever runs (STOP for all, QUIT, WRAP): a request
@@ -2390,8 +2392,9 @@ class Detokenizer:
 
 def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
     """The drafters an engine runs with, for the Monitor's Speculation: DSpark (DeepSeek's server says, MiniMax's engine
-    itself), DFlash2 or MTP (GLM's INFO dflash= / mtp=: its DFlash decode takes the request first, else MTP; CYBER-FROST's
-    mtp=) and the prompt lookup (CYBER-FROST's INFO lookup=, DeepSeek's --suffix-draft).  Empty: drafting is off."""
+    itself), DFlash2 or MTP (the Qwen4 and Inkling engines' INFO dflash= / mtp=, GLM's: its DFlash decode takes the
+    request first, else MTP; CYBER-FROST's mtp=) and the prompt lookup (Inkling's and CYBER-FROST's INFO lookup=,
+    DeepSeek's --suffix-draft).  Empty: drafting is off."""
     def on(v):
         try:
             return float(v) > 0
@@ -2409,6 +2412,24 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
     if on(lk):
         modes.append("Lookup")
     return modes
+
+
+EXPERT_KEYS = (("total", "experts_total"), ("vram", "experts_vram"), ("ram", "experts_ram"),
+               ("disk", "experts_disk"), ("cache_mib", "expert_cache_mib"), ("host_pool_mib", "host_pool_mib"))
+
+
+def expert_residency(info: dict, totals: dict) -> dict | None:
+    """/metrics' `experts`: where the engine put the routed experts at startup (its INFO experts_* keys: each
+    (layer, expert) counted once, at the fastest place that holds it), the expert cache's VRAM sizes, and the
+    session's decode hit rate over the requests that reported one.  None: the engine says nothing about experts."""
+    if not isinstance(info.get("experts_total"), int):
+        return None
+    out = {key: info.get(name) if isinstance(info.get(name), int) else None for key, name in EXPERT_KEYS}
+    out["hit_rate_session"] = totals.get("expert_hit_rate")
+    out["lookups_session"] = totals.get("expert_lookups") or 0
+    out["upload_mib_session"] = round(totals.get("expert_upload_mib") or 0.0, 1)
+    out["disk_mib_session"] = round(totals.get("expert_disk_mib") or 0.0, 1)
+    return out
 
 
 def request_spec_off(sampling) -> bool:
@@ -2504,6 +2525,8 @@ class Service:
         # since the server started (the Monitor's totals)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
+                       # the expert cache over the requests whose engine reported it (DONE fields 9-12)
+                       "expert_hits": 0, "expert_lookups": 0, "expert_upload_mib": 0.0, "expert_disk_mib": 0.0,
                        "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
@@ -3092,16 +3115,17 @@ class Service:
                   "trained_context": self.trained_context}
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine)
+        totals["expert_hit_rate"] = round(totals["expert_hits"] / totals["expert_lookups"], 4) \
+            if totals.get("expert_lookups") else None
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         hw = dict(tel["now"])
         hw.pop("vram", None)
-        return {"engine": engine, "live": live, "tiers": None, "gpu_map": None,
+        return {"engine": engine, "live": live, "experts": expert_residency(engine, totals),
                 "requests": hist[::-1][:None if all_requests else 12],
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
-                "hardware_static":
-                tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": None, "savings": None,
+                "hardware_static": tel["static"], "history": tel["history"], "time": now, "reload": reload,
                 **({"runtime_config": dict(self.runtime_config)} if self.runtime_config else {})}
 
     def prometheus(self) -> str:
@@ -3127,6 +3151,12 @@ class Service:
             ("llamacpp:requests_processing", "gauge", "Requests running", max(active, int(bool(s.get("busy"))))),
             ("llamacpp:requests_deferred", "gauge", "Requests waiting their turn", s.get("queued") or 0),
             ("maya:requests_total", "counter", "Requests finished", t["requests"]),
+            ("maya:expert_cache_decode_hits_total", "counter", "Decode expert lookups the VRAM cache held",
+             t["expert_hits"]),
+            ("maya:expert_cache_decode_lookups_total", "counter", "Decode expert lookups through the VRAM cache",
+             t["expert_lookups"]),
+            ("maya:expert_upload_mib_total", "counter", "Expert MiB uploaded to VRAM", t["expert_upload_mib"]),
+            ("maya:expert_disk_read_mib_total", "counter", "Expert MiB read from disk", t["expert_disk_mib"]),
             ("maya:decode_peak_tokens_seconds", "gauge",
              f"The fastest answer's generation throughput in tokens/s ({PEAK_MIN_TOKENS} tokens or more)",
              (t.get("peak_decode") or {}).get("tok_s") or 0),
@@ -4399,6 +4429,7 @@ class Service:
                     started = my_started
                     loaded = str((getattr(self.engine, "info", {}) or {}).get("cvec", 0)) not in ("0", "", "None")
                     hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
+                    upload_mib, disk_mib = last.get("upload_mib"), last.get("disk_mib")
                     row = {
                         "projection": (sampling or {}).get("experimental_speed_projection") is not False
                         if loaded else None,
@@ -4412,6 +4443,9 @@ class Service:
                         "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                         if n and last.get("generated") and last.get("decode_ms") else None,
                         "hit_rate": hit_rate,
+                        # the experts' MiB this request moved into VRAM and read from disk (None: not reported)
+                        "expert_upload_mib": round(upload_mib, 1) if upload_mib is not None else None,
+                        "expert_disk_mib": round(disk_mib, 1) if disk_mib is not None else None,
                         # the drafts offered and kept (the engine's DONE line; None: it reported none)
                         "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
                         "spec_off": stat.spec_off,
@@ -4425,6 +4459,11 @@ class Service:
                     t["output_tokens"] += n
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
+                    if last.get("lookups") is not None:
+                        t["expert_hits"] += last.get("hits") or 0
+                        t["expert_lookups"] += last["lookups"]
+                    t["expert_upload_mib"] += upload_mib or 0.0
+                    t["expert_disk_mib"] += disk_mib or 0.0
                     if calls:
                         timings = request_timings(len(ids), n, last)
                         self.last_timings = dict(timings, at=int(time.time())) if timings else None
@@ -4456,7 +4495,7 @@ class Service:
                        "timings": timings, "stop_sequence": matched if finish == "stop" else None}
 
 
-CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups")
+CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib")
 
 
 def merge_calls(calls: list[dict]) -> dict:
