@@ -1942,7 +1942,7 @@ class DiscoveryAndMetrics(unittest.TestCase):
         self.assertEqual(health["max_text_file"], text_file_limit(health["max_context"]))
 
     def test_legacy_dashboard_routes_are_gone(self):
-        for path in ("/", "/web/app.js", "/api/catalog", "/api/models", "/api/savings", "/api/turbo",
+        for path in ("/api/catalog", "/api/models", "/api/savings", "/api/turbo",
                      "/api/report", "/api/port", "/settings", "/v1/strata/stream"):
             with self.subTest(method="GET", path=path):
                 self.assertEqual(self.get(path)[0], 404)

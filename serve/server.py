@@ -49,6 +49,12 @@ from typing import Iterator, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+WEB_DIR = ROOT / "serve" / "web"
+WEB_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+             ".js": "text/javascript; charset=utf-8", ".png": "image/png"}
+WEB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")   # a file of serve/web: no folders, drives (C:x) or dotfiles
+WEB_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
+           "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import attach, loop_guard  # noqa: E402
@@ -5222,6 +5228,34 @@ def make_handler(svc: Service):
             elif self._authorized():
                 self._json(404, {"error": {"message": "not found"}})
 
+        def _web_file(self, name, index=False):
+            """The web app (serve/web): public like /health, since every call it makes sends the key itself.  The page
+            only at / (relative paths resolve from there); under /web/ the page's own files, by plain name, never a
+            link or anything outside serve/web."""
+            ext = os.path.splitext(name)[1].lower()
+            kind = WEB_TYPES.get(ext)
+            ok = index or (WEB_NAME.fullmatch(name) is not None and ext != ".html")
+            try:
+                f = WEB_DIR / name
+                ok = ok and kind is not None and f.is_file() and not f.is_symlink() \
+                    and f.resolve().parent == WEB_DIR.resolve()
+                body = f.read_bytes() if ok else b""
+            except (OSError, ValueError):
+                ok = False
+            if not ok:
+                self._json(404, {"error": {"message": "not found"}})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", WEB_CSP)
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path == "/models/sse":
@@ -5229,6 +5263,13 @@ def make_handler(svc: Service):
                 return
             if path.startswith("/v1/responses/"):
                 self._response_resource()
+                return
+            raw = self.path.split("?")[0]
+            if raw == "/":
+                self._web_file("index.html", index=True)
+                return
+            if raw.startswith("/web/"):
+                self._web_file(raw[len("/web/"):])
                 return
             if path == "/metrics":
                 if self._authorized():

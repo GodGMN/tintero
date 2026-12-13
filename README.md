@@ -81,6 +81,8 @@ curl -fsS http://127.0.0.1:8085/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 17 + 25? Answer with the number only."}],"max_tokens":512}'
 ```
 
+Or open http://127.0.0.1:8085 in a browser to chat and watch speed, VRAM and requests live.
+
 See [docs/qwen4/README.md](docs/qwen4/README.md) for 12 GB `IQ3_XXS` presets, MTP/DFlash2, Linux/Windows releases, source builds and vision.
 
 ### Inkling-2-Mini
@@ -197,6 +199,8 @@ curl -fsS http://127.0.0.1:8085/v1/chat/completions \
 ```
 
 The answer is in `choices[0].message.content`. To connect a client, set its base URL to `http://127.0.0.1:8085/v1` and its model to `inkling-2-mini`.
+
+The web app at http://127.0.0.1:8085 has a chat, a live monitor (decode and prefill speed, VRAM, the last requests) and the server's settings.
 
 If you set an API key, add it as a Bearer token. See [authentication](docs/API.md#authentication) for both accepted headers.
 

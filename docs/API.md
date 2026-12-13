@@ -20,6 +20,7 @@ To exercise the API with canned responses, run
 
 | Method | Path | Key needed | Needs the GPU | Purpose |
 |---|---|---|---|---|
+| GET | `/`, `/web/*` | no | no | The web app: chat, monitor and settings. Its API calls send the key |
 | GET | `/health` | no | no | [Readiness](#readiness) and basic facts |
 | GET | `/v1/models`, `/models` | yes | no | The loaded model and its context size |
 | POST | `/v1/chat/completions` | yes | yes | [Chat Completions](#chat-completions), streamed or not |
@@ -80,7 +81,8 @@ curl -s -w ' %{http_code}\n' "$BASE/v1/models"
 # {"error": {"type": "authentication_error", "message": "missing or wrong API key"}} 401
 ```
 
-`/health` is the only public API route. It reports `"api_key": true` when a key is set.
+`/health` is the only public API route. It reports `"api_key": true` when a key is set. The web app's
+files (`/` and `/web/*`) load without a key too; the page then sends the key with every API call.
 
 Stored Responses are isolated by key: a response saved with one key returns 404 for another.
 `Authorization: Bearer` and `x-api-key` with the same key share their responses. Without a key,
