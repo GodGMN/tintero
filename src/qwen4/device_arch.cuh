@@ -31,3 +31,11 @@
 #else
 #define QWEN4_RDNA2_LAUNCH_BOUNDS(threads)
 #endif
+
+// Full-unroll hint that only RDNA 2 states, for loops whose runtime bound would otherwise put an indexed
+// accumulator array in private memory.
+#if QWEN4_DEVICE_RDNA2_SDOT4
+#define QWEN4_RDNA2_UNROLL _Pragma("unroll")
+#else
+#define QWEN4_RDNA2_UNROLL
+#endif

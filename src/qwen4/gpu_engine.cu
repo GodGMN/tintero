@@ -10516,7 +10516,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
 // Dense-causal FlashAttention-2 Tensor-Core kernel (BQ=4 queries sharing BK=32 K/V tiles -> 4x less K/V traffic!).
 // Used when every query in the chunk attends densely (pools <= top_pools).
 template <KvMode KV>
-__global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
+__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
                                             const void* __restrict__ k_cache_v, const void* __restrict__ v_cache_v,
                                             const void* __restrict__ k_scales_v, const void* __restrict__ v_scales_v,
                                             const int* __restrict__ visible, float* __restrict__ out,
@@ -10568,6 +10568,13 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
 
     const int n_dtiles = head_dim >> 4;
     float o_acc[16][4] = {};
+    // head_dim <= 256 (the s_q rows), so n_dtiles <= 16. RDNA 2 walks the fixed 16 tiles fully unrolled so
+    // o_acc stays in VGPRs instead of private memory; other targets keep the runtime loop.
+#if QWEN4_DEVICE_RDNA2_SDOT4
+    constexpr int dt_end = 16;
+#else
+    const int dt_end = n_dtiles;
+#endif
     const void* k_base = (KV == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const int8_t*>(k_cache_v) + size_t(kv_head) * head_dim)
         : (KV == KvMode::Q4)
@@ -10652,7 +10659,9 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
             __syncwarp();
             const float a0 = s_alpha[warp][2 * tig];
             const float a1 = s_alpha[warp][2 * tig + 1];
-            for (int dt = 0; dt < n_dtiles; ++dt) {
+            QWEN4_RDNA2_UNROLL
+            for (int dt = 0; dt < dt_end; ++dt) {
+                if (dt >= n_dtiles) continue;
                 o_acc[dt][0] *= a0; o_acc[dt][1] *= a1;
                 o_acc[dt][2] *= a0; o_acc[dt][3] *= a1;
             }
@@ -10674,7 +10683,9 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
 
         // 4. Each warp independently accumulates O += V^T @ P[warp]^T.
         if (j0 < my_count) {
-            for (int dt = 0; dt < n_dtiles; ++dt) {
+            QWEN4_RDNA2_UNROLL
+            for (int dt = 0; dt < dt_end; ++dt) {
+                if (dt >= n_dtiles) continue;
                 const int d0 = dt * 16 + group;
                 #pragma unroll
                 for (int k_sub = 0; k_sub < 32; k_sub += 16) {
@@ -10698,7 +10709,9 @@ __global__ void attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, 
     if (my_m >= M) return;
     const float inv_l0 = (2 * tig < per_kv) ? (1.0f / s_l[warp][2 * tig]) : 0.0f;
     const float inv_l1 = (2 * tig + 1 < per_kv) ? (1.0f / s_l[warp][2 * tig + 1]) : 0.0f;
-    for (int dt = 0; dt < n_dtiles; ++dt) {
+    QWEN4_RDNA2_UNROLL
+    for (int dt = 0; dt < dt_end; ++dt) {
+        if (dt >= n_dtiles) continue;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int h_loc = 2 * tig + (i & 1);
