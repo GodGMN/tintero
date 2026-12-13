@@ -139,10 +139,9 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     auto finish = [&](int s, const char* reason) {
         // Keep this slot's measured kernel times. Acceptance and probe history belong to the request.
         auto& ctl = solo_ctl[s];
-        ctl.S = ctl.F = 1;
-        ctl.plain_run = 0;
-        ctl.steps = ctl.plain = ctl.drafted = ctl.accepted = 0;
-        std::fill_n(ctl.hist, kBlockMax, 0);
+        ctl.reset_request();
+        // Preserve the legacy reuse prior only for the time-calibrated policy.
+        if (!ctl.deterministic) ctl.S = 1;
         done(*slots[s], reason);
         slots[s].reset();
     };
