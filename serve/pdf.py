@@ -170,7 +170,7 @@ def extract(data: bytes, *, want_images: bool, text_limit: int, text_only: str |
     if not data.lstrip()[:5] == b"%PDF-":
         return {"error": {"message": "this is not a PDF"}}
     pdftotext, pdftoppm = shutil.which("pdftotext"), shutil.which("pdftoppm")
-    with tempfile.TemporaryDirectory(prefix="maya-pdf-") as d:
+    with tempfile.TemporaryDirectory(prefix="tintero-pdf-") as d:
         pdf = Path(d) / "in.pdf"
         try:
             pdf.write_bytes(data)

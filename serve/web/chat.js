@@ -316,7 +316,7 @@ function body() {
     if (p[k] !== undefined && p[k] !== null && p[k] !== "") req[k] = Number(p[k]);
   }
   if (perRequestAblation()) req.ablate = el.ablate.checked;
-  if (hl.mcp_tools && el.mcp.checked) req.strata_mcp = true;
+  if (hl.mcp_tools && el.mcp.checked) req.tintero_mcp = true;
   return req;
 }
 
@@ -384,7 +384,7 @@ async function answer(asked) {
       if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
       if (j.usage) usage = j.usage;
       if (j.timings) timings = j.timings;
-      if (j.strata_mcp) { (msg.tools ||= []).push(j.strata_mcp); repaint(); }
+      if (j.tintero_mcp) { (msg.tools ||= []).push(j.tintero_mcp); repaint(); }
       const c = j.choices?.[0];
       if (!c) continue;
       if (c.finish_reason) finish = c.finish_reason;

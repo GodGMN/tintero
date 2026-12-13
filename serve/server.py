@@ -74,7 +74,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import Updater  # noqa: E402
 from serve.vision_cache import ProjectionCache, file_stamp, image_key, projection_identity  # noqa: E402
-import maya_names  # noqa: E402  (tools/) the settings' names users see (MAYA_*) and the older ones the code reads
+import maya_names  # noqa: E402  (tools/) the settings' names users see (TINTERO_*) and the ones the code reads
 
 try:                        # Tintero's release (the web app's About; the engine's INFO carries none)
     MAYA_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
@@ -682,6 +682,12 @@ IK2_SAMPLING_KEYS = {"temperature", "top_p", "top_k", "min_p", "seed", "repetiti
 LEGACY_SAMPLING_KEYS = {"cvec", "experimental_speed_projection", "strata_tune", "_restore",
                         "pcie_frac", "spec_min_p", "spec_cum", "suffix_draft", "lookup_trust", "cpu_threads",
                         "read_chunks", "miss_skip_w", "miss_skip_from", "spec", "spec_n_min"}
+
+
+def mcp_requested(req: dict) -> bool:
+    """A Chat Completions request that opts in to the configured MCP tools: `tintero_mcp`, or its older name
+    `strata_mcp`."""
+    return req.get("tintero_mcp") is True or req.get("strata_mcp") is True
 
 
 def is_ik2(engine) -> bool:
@@ -1969,7 +1975,7 @@ class Vision:
                 if seconds is not None and seconds * self.VIDEO_FPS > limit:
                     raise ValueError(f"the video is {seconds:.0f} s long: {seconds * self.VIDEO_FPS:.0f} frames at "
                                      f"{self.VIDEO_FPS:g} a second, more than the {limit} Tintero reads "
-                                     "(MAYA_VIDEO_MAX_FRAMES sets it; every frame takes an image's share of the context)")
+                                     "(TINTERO_VIDEO_MAX_FRAMES sets it; every frame takes an image's share of the context)")
                 self._encode("VID", vid, out, "video", cancel)
                 # Each frame has its own SVE1 record.
                 counts = []
@@ -2977,7 +2983,7 @@ class Service:
                       f"TINTERO_DRAIN_S bound those waits, so this line is what a wedged FIFO would look like. "
                       f"Queue state: GET /status, /metrics (queued, active).", flush=True)
 
-        self._queue_watch = threading.Thread(target=loop, daemon=True, name="strata-queue-watch")
+        self._queue_watch = threading.Thread(target=loop, daemon=True, name="tintero-queue-watch")
         self._queue_watch.start()
 
     def _gpu_busy(self) -> bool:
@@ -3062,7 +3068,8 @@ class Service:
         live["prompt_reused"] = progress[2] if s.get("busy") and progress and len(progress) > 2 else None
         engine = {"model": self.model, "max_context": self.engine.max_context,
                   "images": self.vision is not None,
-                  **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
+                  **dict(getattr(self.engine, "info", {}) or {}),
+                  "tintero_version": MAYA_VERSION, "maya_version": MAYA_VERSION,   # (maya_version: the older name)
                   "trained_context": self.trained_context}
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine)
@@ -3081,8 +3088,8 @@ class Service:
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
-        metric names (llamacpp:*) so its dashboards work unchanged; the requests and the engine's expert tiers as
-        maya:*."""
+        metric names (llamacpp:*) so its dashboards work unchanged; the server's own as tintero:*, each also under
+        its older maya:* name for one release."""
         with self.status_lock:
             s, t, active = dict(self.status), dict(self.totals), self.active
             guard = dict(self.loop_guard_counts)
@@ -3101,41 +3108,43 @@ class Service:
              t["output_tokens"] / decode_s if decode_s else 0),
             ("llamacpp:requests_processing", "gauge", "Requests running", max(active, int(bool(s.get("busy"))))),
             ("llamacpp:requests_deferred", "gauge", "Requests waiting their turn", s.get("queued") or 0),
-            ("maya:requests_total", "counter", "Requests finished", t["requests"]),
-            ("maya:expert_cache_decode_hits_total", "counter", "Decode expert lookups the VRAM cache held",
+            ("tintero:requests_total", "counter", "Requests finished", t["requests"]),
+            ("tintero:expert_cache_decode_hits_total", "counter", "Decode expert lookups the VRAM cache held",
              t["expert_hits"]),
-            ("maya:expert_cache_decode_lookups_total", "counter", "Decode expert lookups through the VRAM cache",
+            ("tintero:expert_cache_decode_lookups_total", "counter", "Decode expert lookups through the VRAM cache",
              t["expert_lookups"]),
-            ("maya:expert_upload_mib_total", "counter", "Expert MiB uploaded to VRAM", t["expert_upload_mib"]),
-            ("maya:expert_disk_read_mib_total", "counter", "Expert MiB read from disk", t["expert_disk_mib"]),
-            ("maya:decode_peak_tokens_seconds", "gauge",
+            ("tintero:expert_upload_mib_total", "counter", "Expert MiB uploaded to VRAM", t["expert_upload_mib"]),
+            ("tintero:expert_disk_read_mib_total", "counter", "Expert MiB read from disk", t["expert_disk_mib"]),
+            ("tintero:decode_peak_tokens_seconds", "gauge",
              f"The fastest answer's generation throughput in tokens/s ({PEAK_MIN_TOKENS} tokens or more)",
              (t.get("peak_decode") or {}).get("tok_s") or 0),
-            ("maya:engine_alive", "gauge", "1 while the engine process runs",
+            ("tintero:engine_alive", "gauge", "1 while the engine process runs",
              int(self.engine.alive()) if hasattr(self.engine, "alive") else 1),
-            ("maya:loop_guard_detected_total", "counter", "Loops the loop guard saw in answers", guard["detected"]),
-            ("maya:loop_guard_penalised_total", "counter",
+            ("tintero:loop_guard_detected_total", "counter", "Loops the loop guard saw in answers", guard["detected"]),
+            ("tintero:loop_guard_penalised_total", "counter",
              "Loops broken by dropping the repeats and a short repetition penalty", guard["penalised"]),
-            ("maya:loop_guard_thinking_closed_total", "counter", "Loops in the thinking that closed it",
+            ("tintero:loop_guard_thinking_closed_total", "counter", "Loops in the thinking that closed it",
              guard["thinking_closed"]),
-            ("maya:loop_guard_stopped_total", "counter", "Answers the loop guard ended (a loop that came back)",
+            ("tintero:loop_guard_stopped_total", "counter", "Answers the loop guard ended (a loop that came back)",
              guard["stopped"]),
-            ("maya:loop_guard_tool_repeats_total", "counter",
+            ("tintero:loop_guard_tool_repeats_total", "counter",
              "Tool calls made again and again with the same result that got a note after them", guard["tool_repeats"]),
-            ("maya:loop_guard_tool_blocked_total", "counter",
+            ("tintero:loop_guard_tool_blocked_total", "counter",
              "Tool calls the loop guard did not let out (made again after its notes)", guard["tool_blocked"]),
-            ("maya:loop_guard_kept_going_total", "counter",
+            ("tintero:loop_guard_kept_going_total", "counter",
              "Answers that would have ended the turn with nothing in a conversation that repeats itself, kept going",
              guard["kept_going"]),
-            ("maya:loop_guard_collapsed_total", "counter",
+            ("tintero:loop_guard_collapsed_total", "counter",
              "Prompts the loop guard left the model's repeats out of (a conversation that repeats itself)",
              guard["collapsed"]),
         ]
         for category, values in (("cache", self.responses.stats()), ("jobs", self.response_jobs.stats())):
             gauges = {"entries", "blocks", "bytes", "inflight_bytes", "peak_inflight_bytes", "max_entries",
                       "max_bytes", "ttl_s", "records", "running", "queued", "event_bytes", "readers"}
-            rows += [(f"maya:responses_{category}_{key}", "gauge" if key in gauges else "counter",
+            rows += [(f"tintero:responses_{category}_{key}", "gauge" if key in gauges else "counter",
                       f"Responses {category} {key}", value) for key, value in values.items()]
+        rows += [("maya:" + name[len("tintero:"):], kind, help_ + " (older name of " + name + ")", value)
+                 for name, kind, help_, value in rows if name.startswith("tintero:")]
         return "".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n"
                        for name, kind, help_, value in rows)
 
@@ -3444,7 +3453,7 @@ class Service:
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req)
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
-        if req.get("strata_mcp") is True and self.mcp is not None:
+        if mcp_requested(req) and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
             tools = (tools or []) + self.mcp.template_tools(exclude=own) or None
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
@@ -4112,7 +4121,7 @@ class Service:
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
                 # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
-                # with a preferred floor of MAYA_GLM_THINK_RESERVE, 1024, capped at half the limit). A larger
+                # with a preferred floor of TINTERO_THINK_RESERVE, 1024, capped at half the limit). A larger
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
@@ -4645,7 +4654,7 @@ def json_from_text(text: str) -> str:
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
-    an empty delta and a `strata_mcp` field, which only the web app reads."""
+    an empty delta and a `tintero_mcp` field (and `strata_mcp`, its older name), which only the web app reads."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
 
     def chunk(delta, finish=None):
@@ -4683,7 +4692,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield None
         elif kind == "mcp":
             c = chunk({})
-            c["strata_mcp"] = x
+            c["tintero_mcp"] = c["strata_mcp"] = x
             yield c
         elif kind == "event":
             ev: Event = x
@@ -4757,8 +4766,8 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
     for c in chunks:
         if c is None or c.get("prompt_progress"):  # a heartbeat, a prompt-progress chunk: not answer content
             continue
-        if c.get("strata_mcp"):
-            mcp.append(c["strata_mcp"])
+        if c.get("tintero_mcp") or c.get("strata_mcp"):
+            mcp.append(c.get("tintero_mcp") or c["strata_mcp"])
         lp = c["choices"][0].get("logprobs") or {}
         lp_content += lp.get("content") or []
         lp_reasoning += lp.get("reasoning_content") or []
@@ -4782,7 +4791,7 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
     if calls:
         msg["tool_calls"] = calls
     if mcp:
-        msg["strata_mcp"] = mcp
+        msg["tintero_mcp"] = msg["strata_mcp"] = mcp
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
            "usage": last["usage"]}
@@ -5550,7 +5559,7 @@ def make_handler(svc: Service):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
-                props["build_info"] = "Strata " + str(version)
+                props["build_info"] = "Tintero " + str(version)
             # the refusal ablation: whether the engine has a direction loaded (the Chat's switch shows only then),
             # and the default for requests that leave `ablate` out
             props["ablate"] = svc.ablate_state()
@@ -5693,7 +5702,7 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req)
             max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            use_mcp = mcp_requested(req) and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
@@ -6195,7 +6204,7 @@ def main(argv=None) -> int:
                     help="require API keys for generation and protected routes. Send Authorization: Bearer KEY "
                          "or x-api-key. Separate keys with commas. Also TINTERO_API_KEY.")
     ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
-                                         "{...}}); clients can opt in with strata_mcp (also \"mcp_servers\" in "
+                                         "{...}}); clients can opt in with tintero_mcp (also \"mcp_servers\" in "
                                          "the config)")
     ap.add_argument("--parent-pipe", action="store_true",
                     help="stdin is a pipe from the program that started this server (tintero.py), open while it runs: "

@@ -230,7 +230,7 @@ class Config(unittest.TestCase):
 
 # ------------------------------------------------------------------------------------------------ the tool loop
 class ToolLoop(unittest.TestCase):
-    """The web app's chat (`"strata_mcp": true`): the model calls an MCP tool, the server runs it and the model
+    """The web app's chat (`"tintero_mcp": true`, or the older `"strata_mcp": true`): the model calls an MCP tool, the server runs it and the model
     answers with its result; plain API requests never see the MCP tools."""
 
     def setUp(self):
@@ -275,11 +275,20 @@ class ToolLoop(unittest.TestCase):
         return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
 
     def test_tool_call_then_answer(self):
+        for name in ("tintero_mcp", "strata_mcp"):
+            with self.subTest(field=name):
+                self.tool_call_then_answer(name)
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+
+    def tool_call_then_answer(self, name):
         self.start(call_script("fake__echo", text="hello from the tool"), "</think>\n\nThe tool said hello.")
-        code, text = self.post({"strata_mcp": True})
+        code, text = self.post({name: True})
         self.assertEqual(code, 200, text)
         cs = self.chunks(text)
-        mcp = [c["strata_mcp"] for c in cs if "strata_mcp" in c]
+        mcp = [c["tintero_mcp"] for c in cs if "tintero_mcp" in c]
+        self.assertEqual(mcp, [c["strata_mcp"] for c in cs if "strata_mcp" in c])   # (both names, one release)
         self.assertEqual([m["event"] for m in mcp], ["start", "call", "result"])
         self.assertEqual(mcp[1]["arguments"], {"text": "hello from the tool"})
         self.assertEqual((mcp[1]["server"], mcp[1]["tool"]), ("fake", "echo"))
@@ -299,11 +308,12 @@ class ToolLoop(unittest.TestCase):
 
     def test_non_stream(self):
         self.start(call_script("fake__add", a=2, b=3), "</think>\n\n5.")
-        code, text = self.post({"strata_mcp": True}, stream=False)
+        code, text = self.post({"tintero_mcp": True}, stream=False)
         self.assertEqual(code, 200, text)
         msg = json.loads(text)["choices"][0]["message"]
         self.assertEqual(msg["content"], "Let me check.5.")
-        self.assertEqual(msg["strata_mcp"][-1]["text"], "5")
+        self.assertEqual(msg["tintero_mcp"][-1]["text"], "5")
+        self.assertEqual(msg["strata_mcp"], msg["tintero_mcp"])
 
     def test_plain_requests_get_no_mcp_tools(self):
         self.start(call_script("fake__echo", text="x"), "</think>\n\nnever")
@@ -311,11 +321,11 @@ class ToolLoop(unittest.TestCase):
         self.assertEqual(code, 200, text)
         self.assertNotIn("fake__echo", self.engine.prompt_text(0))
         cs = self.chunks(text)
-        self.assertFalse([c for c in cs if "strata_mcp" in c])
+        self.assertFalse([c for c in cs if "strata_mcp" in c or "tintero_mcp" in c])
         self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "tool_calls")   # returned to the client as always
         self.assertEqual(len(self.engine.prompts), 1)
         self.assertNotIn('"call"', Path(self.log.name).read_text())    # nothing ran
-        for req in ({"strata_mcp": "yes"}, {"strata_mcp": 1}):         # only a real true opts in
+        for req in ({"strata_mcp": "yes"}, {"strata_mcp": 1}, {"tintero_mcp": 1}):   # only a real true opts in
             self.post(req)
             self.assertNotIn("fake__echo", self.engine.prompt_text(-1))
 

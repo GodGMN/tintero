@@ -225,7 +225,7 @@ def start_fake_server(state: _FakeTinteroState):
                     "total_slots": 1,
                     "model_alias": state.model,
                     "chat_template": state.secret_template,
-                    "build_info": "Strata qwen4-native",
+                    "build_info": "Tintero qwen4-native",
                 }
                 if state.model_path_prop:
                     props["model_path"] = state.model_path_prop
@@ -488,6 +488,16 @@ class DoctorContextAndPromptTests(unittest.TestCase):
             actual = len(tok.encode(tmpl.render([{"role": "user", "content": p_exact}]), parse_special=True))
             self.assertLessEqual(actual, 512)
             self.assertGreater(actual, 300)
+
+
+class DoctorBuildVersionTests(unittest.TestCase):
+    def test_version_from_metrics_prefers_the_new_key_and_reads_the_old(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(D, "MAYA_VERSION", None):
+            root = Path(tmp)                              # (no VERSION file: the server's /metrics says)
+            for engine, want in (({"tintero_version": "0.5.0", "maya_version": "0.4.0"}, "0.5.0"),
+                                 ({"maya_version": "0.4.0"}, "0.4.0")):
+                with self.subTest(engine=engine):
+                    self.assertEqual(D.probe_build(root, server_metrics={"engine": engine})["tintero_version"], want)
 
 
 class DoctorGgufAndLogTests(unittest.TestCase):

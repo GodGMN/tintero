@@ -200,7 +200,8 @@ class Guide(unittest.TestCase):
         self.assertEqual(self.call("POST", "/v1/messages", {}, body)[0], 401)
 
     def test_background_without_store_and_unsupported_parameters(self):
-        for extra in ({"background": True}, {"conversation": "x"}, {"strata_mcp": True}):
+        for extra in ({"background": True}, {"conversation": "x"}, {"strata_mcp": True},
+                      {"tintero_mcp": True}):
             status, raw, _ = self.call("POST", "/v1/responses", self.bearer(), json.dumps({"input": "hi", **extra}).encode())
             self.assertEqual(status, 400, raw)
 
@@ -219,9 +220,15 @@ class Guide(unittest.TestCase):
         text = raw.decode()
         self.assertEqual((status, res.getheader("Content-Type")), (200, "text/plain; version=0.0.4; charset=utf-8"))
         for name in ("llamacpp:prompt_tokens_total", "llamacpp:tokens_predicted_total", "llamacpp:predicted_tokens_seconds",
-                     "llamacpp:requests_processing", "maya:requests_total", "maya:engine_alive",
-                     "maya:loop_guard_detected_total", "maya:responses_cache_hits", "maya:responses_jobs_running"):
+                     "llamacpp:requests_processing", "tintero:requests_total", "tintero:engine_alive",
+                     "tintero:loop_guard_detected_total", "tintero:responses_cache_hits",
+                     "tintero:responses_jobs_running"):
             self.assertIn(f"# TYPE {name} ", text)
+            if name.startswith("tintero:"):               # the older names, for one release
+                old = "maya:" + name[len("tintero:"):]
+                self.assertIn(f"# TYPE {old} ", text)
+                value = lambda n: next(l for l in text.splitlines() if l.startswith(n + " ")).split(" ", 1)[1]
+                self.assertEqual(value(old), value(name))
 
     def test_status_dialects(self):
         _, raw, _ = self.call("GET", "/v1/status", self.bearer())
