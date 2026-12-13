@@ -107,6 +107,13 @@ Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentSta
     }
     const size_t channels = 2 * key_width + value_width;
     const float eps = weights.number("qwen4exp.attention.layer_norm_rms_epsilon");
+#ifdef TINTERO_SYCL
+    Vec projected;
+    if (dim == 128 && ssm_size(weights, "conv_kernel") == 4 &&
+        weights.recurrent_block(prefix, mixed_hidden, key_heads, value_heads, eps,
+                                state.device_memory, projected))
+        return projected;
+#endif
     auto [qkv, z] = project_pair(weights, mixed_hidden, prefix, "attn_qkv_gate", "attn_qkv",
                                  "attn_gate", channels, value_width);
     auto [beta, alpha] = project_pair(weights, mixed_hidden, prefix, "ssm_beta_alpha", "ssm_beta",

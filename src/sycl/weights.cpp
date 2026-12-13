@@ -1,5 +1,6 @@
 #include "intel_device.hpp"
 #include "projection.hpp"
+#include "recurrent.hpp"
 #include "qwen4/weight_file.hpp"
 
 #include <cmath>
@@ -195,19 +196,82 @@ Weights::~Weights() = default;
 
 #include "qwen4/weight_accessors.inc"
 
-// Allocate per sequence so Model::reset also discards the device state.
-struct SyclDeltaState {
-    DeviceBuffer<float> memory;
-    SyclDeltaState(sycl::queue& queue, size_t count) : memory(queue, count) {
-        queue.fill(memory.data(), 0.0f, count).wait_and_throw();
+bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
+                              size_t key_heads, size_t heads, float eps,
+                              std::shared_ptr<SyclDeltaState>& state, Vec& output) {
+    constexpr size_t dim = SyclDeltaState::dim;
+    if (!impl_->queue || !has(prefix + "attn_qkv_gate.weight") ||
+        !has(prefix + "ssm_beta_alpha.weight")) return false;
+    const auto& qkv = impl_->get(prefix + "attn_qkv_gate.weight");
+    const auto& ba = impl_->get(prefix + "ssm_beta_alpha.weight");
+    const auto& out = impl_->get(prefix + "ssm_out.weight");
+    // Select a stable path for the whole sequence. Each step brings all
+    // three complete matrices to the front of the LRU before submitting work.
+    size_t available = impl_->budget;
+    for (auto* t : {&qkv, &ba, &out}) {
+        if (t->total_bytes > std::min(available, impl_->chunk)) return false;
+        available -= t->total_bytes;
     }
-};
+    const size_t width = product(heads, dim, prefix);
+    if (!key_heads || heads % key_heads || width > INT32_MAX) return false;
+    const size_t channels = 2 * key_heads * dim + width;
+    auto check = [](const Tensor& t, size_t columns, size_t rows) {
+        if (t.info->shape.size() != 2 || size_t(t.width) != columns || t.rows != rows)
+            throw std::runtime_error("Invalid recurrent projection: " + t.info->name);
+    };
+    check(qkv, x.size(), channels + width);
+    check(ba, x.size(), 2 * heads);
+    check(out, width, x.size());
+    auto& q = *impl_->queue;
+    if (!state) {
+        Vec params;
+        auto append = [&](const char* suffix, size_t n) {
+            Vec v = tensor(prefix + suffix);
+            if (v.size() != n) throw std::runtime_error("Invalid recurrent parameter: " + prefix + suffix);
+            params.insert(params.end(), v.begin(), v.end());
+        };
+        append("ssm_conv1d.weight", 4 * channels);
+        append("ssm_dt.bias", heads);
+        append("ssm_a", heads);
+        append("ssm_norm.weight", dim);
+        state = std::make_shared<SyclDeltaState>(q, width * dim, channels, params);
+    }
+    if (state->memory.size() != width * dim || state->channels != channels)
+        throw std::runtime_error("Inconsistent SYCL recurrent state");
+
+    const auto& wq = impl_->matrix(qkv.data, qkv.total_bytes);
+    const auto& wb = impl_->matrix(ba.data, ba.total_bytes);
+    const auto& wo = impl_->matrix(out.data, out.total_bytes);
+    impl_->reserve(impl_->input, x.size());
+    impl_->reserve(impl_->gate, qkv.rows);
+    impl_->reserve(impl_->up, ba.rows);
+    impl_->reserve(impl_->activated, width);
+    impl_->reserve(impl_->output, x.size());
+    output.resize(x.size());
+    auto project = [&](const Tensor& t, const auto& w, const auto& src, auto& dst) {
+        tintero::intel::project(q, t.info->type, t.width, {w.data(), w.size()}, *src, *dst,
+                                t.rows, {.subgroup32 = impl_->subgroup32});
+    };
+    try {
+        q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        project(qkv, wq, impl_->input, impl_->gate);
+        project(ba, wb, impl_->input, impl_->up);
+        state->step(q, key_heads, heads, eps, impl_->gate->data(), impl_->up->data(),
+                    impl_->activated->data());
+        project(out, wo, impl_->activated, impl_->output);
+        q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
+    } catch (...) {
+        q.wait();
+        throw;
+    }
+    return true;
+}
 
 bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
                          size_t key_heads, const Vec& decay, const Vec& update,
                          Vec& output) {
     if (!impl_->queue) return false;
-    constexpr size_t dim = 128, lanes = 32;
+    constexpr size_t dim = SyclDeltaState::dim;
     const size_t heads = decay.size();
     if (!heads || !key_heads || update.size() != heads || heads % key_heads ||
         output.size() != product(heads, dim, "delta output") ||
@@ -222,7 +286,6 @@ bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
     const size_t n = qkv.size() + 2 * heads;
     if (!input || input->size() < n) input.emplace(q, n);
     if (!result || result->size() < output.size()) result.emplace(q, output.size());
-    auto* memory = state->memory.data();
     auto* x = input->data();
     auto* y = result->data();
     auto* d = x + qkv.size();
@@ -231,34 +294,7 @@ bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
         q.memcpy(x, qkv.data(), qkv.size() * sizeof(float));
         q.memcpy(d, decay.data(), heads * sizeof(float));
         q.memcpy(u, update.data(), heads * sizeof(float));
-        // A group owns a full state row and retains the decayed values across
-        // both reductions. Each lane loads four entries and writes them once.
-        q.parallel_for(sycl::nd_range<1>(output.size() * lanes, lanes), [=](sycl::nd_item<1> item) {
-            const size_t row = item.get_group(0);
-            const size_t lane = item.get_local_id(0);
-            const size_t h = row / dim;
-            const auto* query = x + (h % key_heads) * dim;
-            const auto* key = query + key_heads * dim;
-            auto* values = memory + row * dim;
-            float local[dim / lanes];
-            float prediction = 0;
-            for (size_t j = 0; j < dim / lanes; ++j) {
-                const size_t i = lane + j * lanes;
-                local[j] = values[i] * d[h];
-                prediction += local[j] * key[i];
-            }
-            prediction = sycl::reduce_over_group(item.get_group(), prediction, sycl::plus<float>());
-            const float delta = (x[2 * key_heads * dim + row] - prediction) * u[h];
-            float sum = 0;
-            for (size_t j = 0; j < dim / lanes; ++j) {
-                const size_t i = lane + j * lanes;
-                const float value = local[j] + delta * key[i];
-                values[i] = value;
-                sum += value * query[i];
-            }
-            sum = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>());
-            if (lane == 0) y[row] = sum;
-        });
+        state->update(q, key_heads, output.size(), x, d, u, y);
         q.memcpy(output.data(), y, output.size() * sizeof(float)).wait_and_throw();
     } catch (...) {
         q.wait();

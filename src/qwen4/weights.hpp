@@ -62,6 +62,9 @@ public:
         size_t cache_mib = 512;
     };
     Weights(const std::string& path, SyclOptions options);
+    bool recurrent_block(const std::string& prefix, const Vec& x,
+                         size_t key_heads, size_t heads, float eps,
+                         std::shared_ptr<SyclDeltaState>& state, Vec& output);
     bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
                     size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
     bool mix_streams(const std::string& down, const std::string& up,

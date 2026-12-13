@@ -2,16 +2,21 @@
 
 The initial target is the Intel Arc Pro B50. The hybrid Qwen4 engine uses SYCL
 for dense, shared-expert and routed-expert matrix-vector products. The existing
-Qwen4 reference model runs the remaining work on the host, including attention,
-KV state, routing, normalization and sampling. Dense projections synchronize
-with the host after copying back each output chunk.
+Qwen4 reference model handles attention, KV state, routing and sampling on
+the host. Standalone dense projections synchronize with the host after
+copying back each output chunk.
 
 For recurrent layers with 128 channels per head, the SYCL engine keeps the
-delta state on the device. Each group updates one row and computes its
-query dot product before returning the result to the host. Convolution,
-normalization and decay computation stay on the host. The state belongs
-to the sequence and is released on reset. It needs an additional 60 MiB
-outside the weight cache for the 30 recurrent layers of the 35B test model.
+delta state on the device. Layers with merged QKV/gate and beta/alpha
+projections and a four-tap convolution can run the entire recurrent block
+on the GPU. Only the input and final projection cross PCIe. This requires
+the three matrices to fit together in the weight cache and each to fit in
+one transfer chunk. Otherwise the host handles the convolution, decay,
+normalization and gating around the device delta update.
+
+The sequence owns the state and releases it on reset. The 30 recurrent
+layers of the 35B test model use 60 MiB for delta matrices and about
+7.5 MiB for convolution histories and parameters outside the weight cache.
 Other head sizes and scalar reference mode use the host recurrence.
 
 The engine supports serial text generation. Image inputs, LoRA, speculative
@@ -273,3 +278,12 @@ and decoded at 8.37 tok/s. Results apply to this short prompt and context.
 All twelve requests across the three builds produced the same 48 tokens.
 The control ranged from 8.994 to 9.564 tok/s. The median throughput gain
 was 18% and median prompt time fell by 17%.
+
+### Device recurrent blocks
+
+Using the same BIOS, resident preset and 41-input/48-output benchmark,
+keeping all 30 recurrent blocks on the GPU raised median warm decode
+from 10.61 tok/s (76c5a8f7) to 11.39 tok/s. The three warm runs measured
+11.130, 11.387 and 11.386 tok/s with median prompt time 3.09 s.
+The first request took 19.98 s for the prompt and decoded at 8.88 tok/s.
+All four requests reproduced the previous build's 48 greedy token IDs.

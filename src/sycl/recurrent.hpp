@@ -1,0 +1,109 @@
+#pragma once
+
+#include "projection.hpp"
+#include "qwen4/weights.hpp"
+#include <optional>
+
+namespace qwen4 {
+
+// One layer of one sequence. Split projections use only the delta matrix.
+// Merged projections also keep their four-tap convolution and parameters here.
+struct SyclDeltaState {
+    using Buffer = tintero::intel::DeviceBuffer<float>;
+    static constexpr size_t dim = 128;
+    Buffer memory;
+    std::optional<Buffer> history, parameters;
+    size_t channels = 0, slot = 0;
+
+    SyclDeltaState(sycl::queue& q, size_t cells) : memory(q, cells) {
+        q.fill(memory.data(), 0.0f, cells).wait_and_throw();
+    }
+
+    SyclDeltaState(sycl::queue& q, size_t cells, size_t n, const Vec& params)
+        : SyclDeltaState(q, cells) {
+        channels = n;
+        history.emplace(q, 4 * n);
+        parameters.emplace(q, params.size());
+        q.fill(history->data(), 0.0f, 4 * n).wait_and_throw();
+        q.memcpy(parameters->data(), params.data(), params.size() * sizeof(float)).wait_and_throw();
+    }
+
+    void step(sycl::queue& q, size_t key_heads, size_t heads, float eps,
+              float* qkv, float* beta, float* output) {
+        const size_t n = channels;
+        const size_t current = slot;
+        slot = (slot + 1) % 4;
+        auto* past = history->data();
+        const auto* kernel = parameters->data();
+        const auto* dt = kernel + 4 * n;
+        const auto* a = dt + heads;
+        const auto* norm = a + heads;
+        auto* alpha = beta + heads;
+        const auto* z = qkv + n;
+
+        // Each channel owns its ring slots. The final tap reads the current
+        // raw projection, while Q and K are normalized after the convolution.
+        q.parallel_for(sycl::nd_range<1>(n, dim), [=](sycl::nd_item<1> item) {
+            const size_t i = item.get_global_id(0);
+            past[current * n + i] = qkv[i];
+            float v = 0;
+            for (size_t t = 0; t < 4; ++t)
+                v += past[((current + t + 1) % 4) * n + i] * kernel[i * 4 + t];
+            v *= 1.0f / (1.0f + sycl::exp(-v));
+            if (item.get_group(0) < 2 * key_heads) {
+                const float energy = sycl::reduce_over_group(item.get_group(), v * v, sycl::plus<float>());
+                v *= 1.0f / sycl::sqrt(energy + eps);
+            }
+            qkv[i] = v;
+            if (i < heads) {
+                const float u = alpha[i] + dt[i];
+                alpha[i] = sycl::exp(a[i] * (sycl::fmax(u, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(u)))));
+                beta[i] = 1.0f / (1.0f + sycl::exp(-beta[i]));
+            }
+        });
+        update(q, key_heads, heads * dim, qkv, alpha, beta, output);
+        q.parallel_for(sycl::nd_range<1>(heads * dim, dim), [=](sycl::nd_item<1> item) {
+            const size_t i = item.get_global_id(0);
+            const float v = output[i] * (1.0f / sycl::sqrt(float(dim)));
+            const float energy = sycl::reduce_over_group(item.get_group(), v * v, sycl::plus<float>());
+            const float inv = 1.0f / sycl::sqrt(energy / dim + eps);
+            output[i] = v * (inv * norm[item.get_local_id(0)] * (1.0f / (1.0f + sycl::exp(-z[i]))));
+        });
+    }
+
+    void update(sycl::queue& q, size_t key_heads, size_t width, const float* x,
+                const float* d, const float* u, float* y) {
+        constexpr size_t lanes = 32;
+        auto* matrix = memory.data();
+        // A group owns a full state row and retains the decayed values across
+        // both reductions. Each lane loads four entries and writes them once.
+        q.parallel_for(sycl::nd_range<1>(width * lanes, lanes), [=](sycl::nd_item<1> item) {
+            const size_t row = item.get_group(0);
+            const size_t lane = item.get_local_id(0);
+            const size_t h = row / dim;
+            const auto* query = x + (h % key_heads) * dim;
+            const auto* key = query + key_heads * dim;
+            auto* values = matrix + row * dim;
+            float local[dim / lanes];
+            float prediction = 0;
+            for (size_t j = 0; j < dim / lanes; ++j) {
+                const size_t i = lane + j * lanes;
+                local[j] = values[i] * d[h];
+                prediction += local[j] * key[i];
+            }
+            prediction = sycl::reduce_over_group(item.get_group(), prediction, sycl::plus<float>());
+            const float delta = (x[2 * key_heads * dim + row] - prediction) * u[h];
+            float sum = 0;
+            for (size_t j = 0; j < dim / lanes; ++j) {
+                const size_t i = lane + j * lanes;
+                const float value = local[j] + delta * key[i];
+                values[i] = value;
+                sum += value * query[i];
+            }
+            sum = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>());
+            if (lane == 0) y[row] = sum;
+        });
+    }
+};
+
+} // namespace qwen4
