@@ -45,25 +45,35 @@ float block_dot(const uint8_t* data, const float* x, size_t width, size_t lane) 
 
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
-                    DeviceBuffer<float>& output, size_t rows) {
+                    DeviceBuffer<float>& output, size_t rows, Routes routes) {
     int block, bytes;
     if (!strata::block_geometry(type, block, bytes) || !rows || rows > INT32_MAX ||
-        !width || width > INT32_MAX || width % block || input.size() < width ||
-        output.size() < rows || weights.size() % rows ||
-        weights.size() / rows != width / block * bytes || input.data() == output.data())
+        !width || width > INT32_MAX || width % block ||
+        !routes.count || routes.count > routes.ids.size() ||
+        input.size() < width * (routes.separate_inputs ? routes.count : 1) ||
+        output.size() < rows * routes.count || input.data() == output.data())
         throw std::invalid_argument("Invalid SYCL matrix format or dimensions");
-    const size_t stride = weights.size() / rows;
+    const size_t stride = width / block * bytes;
+    if (weights.size() % stride || (weights.size() / stride) % rows)
+        throw std::invalid_argument("Invalid SYCL matrix length");
+    const size_t matrices = weights.size() / stride / rows;
+    for (size_t i = 0; i < routes.count; ++i)
+        if (routes.ids[i] < 0 || size_t(routes.ids[i]) >= matrices)
+            throw std::invalid_argument("Invalid SYCL expert index");
     const auto* data = weights.data();
-    const float* x = input.data();
+    const float* inputs = input.data();
     float* y = output.data();
     sycl::event done;
     qwen4::dispatch(type, [&](auto format) {
         constexpr auto quant = decltype(format)::value;
         constexpr size_t lanes = 32;
-        done = queue.parallel_for(sycl::nd_range<1>(rows * lanes, lanes), [=](sycl::nd_item<1> item) {
+        done = queue.parallel_for(sycl::nd_range<2>({rows * lanes, routes.count}, {lanes, 1}),
+                                  [=](sycl::nd_item<2> item) {
             const size_t row = item.get_group(0);
             const size_t lane = item.get_local_id(0);
-            const auto* p = data + row * stride;
+            const size_t slot = item.get_group(1);
+            const auto* p = data + (size_t(routes.ids[slot]) * rows + row) * stride;
+            const auto* x = inputs + (routes.separate_inputs ? slot * width : 0);
             float sum = 0;
             if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q8_0) {
                 sum = block_dot<quant == qwen4::QUANT_Q4_K>(p, x, width, lane);
@@ -72,7 +82,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     sum += qwen4::unpack<quant>(p, int(i)) * x[i];
             }
             const float dot = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>());
-            if (lane == 0) y[row] = dot;
+            if (lane == 0) y[slot * rows + row] = dot;
         });
     });
     return done;

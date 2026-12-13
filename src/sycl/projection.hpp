@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <span>
@@ -28,9 +29,16 @@ public:
     size_t size() const { return size_; }
 };
 
-// One dense GGUF matrix, row-major. Use the same queue for copies and projection.
+// Pass the routing decision as kernel arguments, avoiding another PCIe transfer.
+struct Routes {
+    std::array<int, 8> ids{};
+    size_t count = 1;
+    bool separate_inputs = false;
+};
+
+// One row-major matrix per expert. The default selects a single dense matrix.
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
-                    DeviceBuffer<float>& output, size_t rows);
+                    DeviceBuffer<float>& output, size_t rows, Routes routes = {});
 
 } // namespace tintero::intel

@@ -68,6 +68,16 @@ Vec moe(Weights& weights, int layer, const Vec& hidden) {
     Vec output(hidden.size(), 0.0f);
     const std::string fused_name = prefix + "gate_up_exps.weight";
     const bool fused = weights.has(fused_name);
+#ifdef TINTERO_SYCL
+    std::vector<int> ids;
+    for (const auto& e : experts) ids.push_back(e.id);
+    Vec batch;
+    if (weights.routed_experts(prefix, hidden, ids, batch)) {
+        for (size_t i = 0; i < experts.size(); ++i)
+            for (size_t j = 0; j < output.size(); ++j)
+                output[j] += batch[i * output.size() + j] * experts[i].weight;
+    } else
+#endif
     for (const Expert& e : experts) {
         Vec gate, up;
         if (fused) {

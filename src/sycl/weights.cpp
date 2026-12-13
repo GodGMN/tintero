@@ -23,7 +23,7 @@ struct Weights::Impl {
         const uint8_t* key;
         DeviceBuffer<uint8_t> buffer;
     };
-    std::optional<DeviceBuffer<float>> input, output;
+    std::optional<DeviceBuffer<float>> input, output, gate, up, activated;
     std::optional<DeviceBuffer<uint8_t>> transient;
     std::unordered_map<const uint8_t*, DeviceBuffer<uint8_t>> resident;
     std::list<Entry> cache;
@@ -174,6 +174,71 @@ Weights::~Weights() = default;
 
 #include "qwen4/weight_accessors.inc"
 
+bool Weights::routed_experts(const std::string& prefix, const Vec& x,
+                             const std::vector<int>& ids, Vec& outputs) {
+    tintero::intel::Routes routes;
+    if (impl_->resident.empty() || ids.size() > routes.ids.size()) return false;
+    routes.count = ids.size();
+    std::copy(ids.begin(), ids.end(), routes.ids.begin());
+    const bool fused = has(prefix + "gate_up_exps.weight");
+    const auto& gate = impl_->get(prefix + (fused ? "gate_up_exps.weight" : "gate_exps.weight"));
+    const auto& up = fused ? gate : impl_->get(prefix + "up_exps.weight");
+    const auto& down = impl_->get(prefix + "down_exps.weight");
+    const size_t hidden = down.width;
+    const size_t gate_rows = hidden * (fused ? 2 : 1);
+    auto validate = [&](const Tensor& t, size_t width, size_t rows) {
+        const auto& shape = t.info->shape;
+        if (shape.size() != 3 || shape[0] != width || shape[1] != rows ||
+            !routes.count || rows > INT32_MAX)
+            throw std::runtime_error("Invalid routed expert dimensions: " + t.info->name);
+        for (int id : ids)
+            if (id < 0 || size_t(id) >= shape[2])
+                throw std::runtime_error("Invalid routed expert index: " + t.info->name);
+    };
+    validate(gate, x.size(), gate_rows);
+    validate(up, x.size(), gate_rows);
+    validate(down, hidden, x.size());
+
+    auto& q = *impl_->queue;
+    auto reserve = [&](auto& buffer, size_t count) {
+        if (!buffer || buffer->size() < count) buffer.emplace(q, count);
+    };
+    const size_t count = hidden * routes.count;
+    outputs.resize(x.size() * routes.count);
+    reserve(impl_->input, x.size());
+    reserve(impl_->output, outputs.size());
+    reserve(impl_->gate, gate_rows * routes.count);
+    if (!fused) reserve(impl_->up, count);
+    reserve(impl_->activated, count);
+    auto project = [&](const Tensor& t, const auto& input, auto& output) {
+        const auto& w = impl_->resident.at(t.data);
+        tintero::intel::project(q, t.info->type, t.width, {w.data(), w.size()},
+                                *input, *output, t.info->shape[1], routes);
+    };
+
+    // The in-order queue keeps intermediate activations on device until down is done.
+    try {
+        q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        project(gate, impl_->input, impl_->gate);
+        if (!fused) project(up, impl_->input, impl_->up);
+        const auto* g = impl_->gate->data();
+        const auto* u = fused ? g + hidden : impl_->up->data();
+        auto* a = impl_->activated->data();
+        q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> idx) {
+            const size_t i = idx[0];
+            const size_t j = fused ? i + (i / hidden) * hidden : i;
+            a[i] = (g[j] / (1.0f + sycl::exp(-g[j]))) * u[j];
+        });
+        routes.separate_inputs = true;
+        project(down, impl_->activated, impl_->output);
+        q.memcpy(outputs.data(), impl_->output->data(), outputs.size() * sizeof(float)).wait_and_throw();
+    } catch (...) {
+        q.wait();
+        throw;
+    }
+    return true;
+}
+
 Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     const auto& t = impl_->get(name);
     const auto& dims = t.info->shape;
@@ -203,17 +268,23 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     auto& output = impl_->output;
     if (!input || input->size() < x.size()) input.emplace(queue, x.size());
     if (!output || output->size() < std::min(batch, rows)) output.emplace(queue, std::min(batch, rows));
-    queue.memcpy(input->data(), x.data(), x.size() * sizeof(float)).wait_and_throw();
-    const auto fixed = impl_->resident.find(t.data);
-    for (size_t start = 0; start < rows; start += batch) {
-        const auto n = std::min(batch, rows - start);
-        const auto bytes = n * t.row_bytes;
-        const auto* src = data + start * t.row_bytes;
-        const auto* device = fixed == impl_->resident.end()
-            ? impl_->matrix(src, bytes).data()
-            : fixed->second.data() + (src - t.data);
-        tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input, *output, n).wait_and_throw();
-        queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
+    try {
+        queue.memcpy(input->data(), x.data(), x.size() * sizeof(float));
+        const auto fixed = impl_->resident.find(t.data);
+        for (size_t start = 0; start < rows; start += batch) {
+            const auto n = std::min(batch, rows - start);
+            const auto bytes = n * t.row_bytes;
+            const auto* src = data + start * t.row_bytes;
+            const auto* device = fixed == impl_->resident.end()
+                ? impl_->matrix(src, bytes).data()
+                : fixed->second.data() + (src - t.data);
+            tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input, *output, n);
+            queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
+        }
+    } catch (...) {
+        // Drain pending copies before the caller can release x or result.
+        queue.wait();
+        throw;
     }
     return result;
 }

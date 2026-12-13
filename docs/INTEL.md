@@ -3,8 +3,8 @@
 The initial target is the Intel Arc Pro B50. The hybrid Qwen4 engine uses SYCL
 for dense, shared-expert and routed-expert matrix-vector products. The existing
 Qwen4 reference model runs the remaining work on the host, including attention,
-KV state, recurrence, routing, normalization and sampling. Each projection
-synchronizes with the host. This implementation prioritizes numerical verification.
+KV state, recurrence, routing, normalization and sampling. Dense projections
+synchronize with the host after copying back each output chunk.
 
 The engine supports serial text generation. Image inputs, LoRA, speculative
 decoding, concurrent slots, Intel GPU telemetry and Inkling inference are outside
@@ -74,6 +74,14 @@ dense projections. The command checks the budget and maximum allocation size
 before copying tensors in file order. If allocation fails, omit
 `--preload-experts` to return to on-demand loading.
 
+With up to eight active experts, the preloaded path passes the selected IDs
+as kernel arguments and processes all selected matrices in one launch per
+projection. The gate and up projections share one input upload. SwiGLU
+runs on the device, followed by a down projection per expert in the same
+batch. Only the down outputs return to the host, which accumulates them
+in router order. This works with separate or fused gate/up tensors.
+Larger selections and on-demand mode use the single-expert path.
+
 Preloading trades a longer startup for fewer random reads during decoding.
 The embedding tables still use host file mappings. The 21.76 GB n-gram shard
 supplies only selected rows per token, so page cache misses on that file can
@@ -129,6 +137,19 @@ using 16 synchronous 64 MiB copies per direction from pinned host memory.
 Check the upstream bridge under load before comparing results on another system.
 A separate device allocation test wrote and verified a 12 GiB pattern.
 
+To check the negotiated width, locate the CPU root port and the GPU's upstream
+bridge with `lspci -t`. On this machine the two ends of the physical link are
+`0000:00:01.1` and `0000:01:00.0`. The internal GPU endpoint reports a
+different link. Check both ends while transferring data and compare with
+the kernel's boot log.
+
+```sh
+for dev in 0000:00:01.1 0000:01:00.0; do
+    grep . /sys/bus/pci/devices/"$dev"/{current,max}_link_{width,speed}
+done
+journalctl -k -b -g '01:00.0:.*available PCIe bandwidth'
+```
+
 
 ### Qwen4-35B-A3B IQ3_XXS, 2,048-token context
 
@@ -159,3 +180,22 @@ After a 73 s server startup, the first answer was “Madrid” (22.5 s to first
 content, including the initial dense weight uploads). The second prompt used
 41 input tokens and generated 69 tokens in Spanish at a server-reported
 4.4 tok/s. First content arrived after 8.7 s and the request took 24.4 s total.
+
+### Resident expert batching on the B50
+
+The same PCIe 3.0 ×1 system ran the resident preset with a 41-token chat
+prompt (“Explica en español cómo se forma un arcoíris en unas 60 palabras.”),
+thinking off and temperature zero. Each process generated 48 tokens four
+times without prefix reuse. The table shows medians of the last three runs,
+excluding startup and the first request. Decode counts 47 steps after the
+first token. All twelve runs emitted the same token IDs.
+
+| Implementation | Prompt time | Decode |
+| --- | ---: | ---: |
+| Single expert per projection (8605a804) | 7.59 s | 4.85 tok/s |
+| Batched experts and device SwiGLU | 5.45 s | 6.47 tok/s |
+| Also defer dense projection waits until readback | 5.05 s | 6.88 tok/s |
+
+The final version improved median decode throughput by 42% on this prompt.
+These measurements include CPU work and transfers. They do not predict
+performance at other PCIe link widths or with a different CPU.

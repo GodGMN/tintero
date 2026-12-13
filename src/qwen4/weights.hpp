@@ -61,6 +61,8 @@ public:
         size_t cache_mib = 512;
     };
     Weights(const std::string& path, SyclOptions options);
+    bool routed_experts(const std::string& prefix, const Vec& x,
+                        const std::vector<int>& ids, Vec& outputs);
 #else
     // draft_path: the MTP head or DFlash2 drafter GGUF, or empty. An MTP head's block keeps its
     // name (blk.N after the main blocks) and its other tensors get the prefix "mtp.". A DFlash2

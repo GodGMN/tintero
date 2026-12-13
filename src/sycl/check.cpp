@@ -90,6 +90,37 @@ void fixture(sycl::queue& queue, uint32_t type) {
     check(queue, type, blocks * elems, rows, data.data(), blocks * bytes);
 }
 
+void check_routes(sycl::queue& queue) {
+    using namespace tintero::intel;
+    // Two rows per matrix, one column. Route in a different order than storage.
+    const float matrices[] = {1, 2, 3, 4, 5, 6};
+    const float x[] = {2, 3};
+    DeviceBuffer<uint8_t> weights(queue, sizeof(matrices));
+    DeviceBuffer<float> input(queue, 2), output(queue, 4);
+    queue.memcpy(weights.data(), matrices, sizeof(matrices)).wait_and_throw();
+    queue.memcpy(input.data(), x, sizeof(x)).wait_and_throw();
+    Routes routes{{2, 0}, 2};
+    auto run = [&] {
+        project(queue, qwen4::QUANT_F32, 1, {weights.data(), weights.size()},
+                input, output, 2, routes).wait_and_throw();
+        std::array<float, 4> result;
+        queue.memcpy(result.data(), output.data(), sizeof(result)).wait_and_throw();
+        return result;
+    };
+    if (run() != std::array<float, 4>{10, 12, 2, 4})
+        throw std::runtime_error("Incorrect broadcast expert input");
+    routes.separate_inputs = true;
+    if (run() != std::array<float, 4>{10, 12, 3, 6})
+        throw std::runtime_error("Incorrect per-expert input");
+    routes.ids[1] = 3;
+    try {
+        run();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error("Out-of-range expert accepted");
+}
+
 void check_file(sycl::queue& queue, const char* path, const char* name) {
     strata::GgufFile file(path);
     const auto* t = file.find(name);
@@ -118,6 +149,7 @@ int main(int argc, char** argv) try {
     std::cout << (cpu ? "CPU " : "Intel GPU ") << device.get_info<sycl::info::device::name>()
               << " memory_bytes=" << device.get_info<sycl::info::device::global_mem_size>() << '\n';
     if (argc == first) {
+        check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);
         fixture(queue, qwen4::QUANT_Q4_K);
     } else {

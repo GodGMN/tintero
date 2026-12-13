@@ -18,7 +18,7 @@ inline sycl::queue make_queue(bool cpu) {
         throw std::runtime_error("SYCL device lacks device USM allocations");
     return sycl::queue(device, [](sycl::exception_list errors) {
         for (auto e : errors) std::rethrow_exception(e);
-    });
+    }, sycl::property::queue::in_order{});
 }
 
 } // namespace tintero::intel
