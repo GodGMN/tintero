@@ -505,3 +505,19 @@ paired passes 13, 10 and 10 of 24 continuations matched exactly. Even
 within the baseline only 14 and 16 of 24 matched the first pass. Fixed-width
 parity does not establish adaptive answer quality. Sampling, multi-slot
 throughput and long-context behavior need separate measurements.
+
+### Repeatable adaptive DFlash2 checks on the R9700
+
+Use the optional [greedy single-slot preset](inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json)
+to compare runs of the same executable with the same prompts. It sets
+`IK2_DRAFT_DETERMINISTIC=1` to keep width selection independent of
+measured GPU times, `ROCBLAS_USE_HIPBLASLT=0` to control the BLAS
+backend and temperature zero for greedy requests. Rebuild the engine
+before using it. Existing profiles keep their timing-based controller.
+If a client overrides temperature, request zero explicitly for this check.
+
+Keep the same concurrency and request order. The shared batch path and
+the single-request path can produce different continuations. For an
+independent check across loads, use fixed width seven instead. See the
+[controller tests and measurements](RDNA4-158-validation.md#deterministic-adaptive-controller)
+for limits and performance.

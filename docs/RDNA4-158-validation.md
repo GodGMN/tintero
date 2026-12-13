@@ -496,3 +496,192 @@ GPUs, stochastic sampling, HTTP scheduling or the dedicated single-slot
 server. The timing-dependent policy is a plausible explanation for the
 remaining adaptive variation. Proving which decision first changes a
 specific output would require per-step width and target-logit traces.
+
+## Deterministic adaptive controller
+
+The optional setting `IK2_DRAFT_DETERMINISTIC=1` makes the adaptive
+controller use the backend's existing cost estimates throughout a request.
+It is off by default. Keep `IK2_DRAFT_ADAPT=1` for adaptation.
+`IK2_DRAFT_ADAPT=0` still selects fixed width. The flag is implemented
+in the shared Inkling host policy. Hardware validation here covers HIP
+on gfx1201 only.
+
+The policy keeps the acceptance and rejection history, retry counter,
+confidence bins and suffix match feedback. It ignores timing updates for
+ordinary tokens, draft generation and verification windows. It also
+skips exploration of unmeasured widths because no timings will be learned.
+On HIP, the initial cost scale is 8.8 ms and the relative costs for
+widths 1 through 8 are 1, 1.84, 2.10, 2.39, 2.78, 2.92, 3.05 and 3.17.
+These are the existing engine priors. They were not fitted to this test.
+
+Each new request starts with the same acceptance prior, including when
+a batch slot is reused. Confidence and suffix success estimates are reset
+even when the preceding request used the same sampling mode. The suffix
+index still checks the actual token prefix. The policy does not alter
+the random sampler, GPU kernels or the shared verification width while
+multiple requests are ready.
+
+### Reproduction
+
+To enable the option in a copy of the dedicated R9700 DFlash2 preset,
+run the following from the repository root.
+
+```bash
+jq '.env.IK2_DRAFT_DETERMINISTIC = "1"' \
+    docs/inkling2-mini/ik2-mini-gfx1201-dflash2.json >deterministic.json
+```
+
+For the native sweep use the target-only preset with probe 2 prepared
+above. Keep the same binary and BLAS settings for every run. Do not
+enable residual capture for the timing comparison.
+
+```bash
+unset ROCBLAS_USE_HIPBLASLT
+jq '.env.IK2_DRAFT_DETERMINISTIC = "1"' probe2.json >policy.json
+sweep_policy() {
+    local tag=$1 profile=$2 width=$3
+    shift 3
+    python tests/ik2_spec_sweep.py --engine "$INVESTIGATION" --draft "$DRAFT" \
+        --preset "$profile" --width "$width" --repeat 2 "$@" >"$tag.jsonl" 2>"$tag.log"
+}
+sweep_policy det1 policy.json 8
+sweep_policy det2 policy.json 8
+sweep_policy legacy probe2.json 8
+sweep_policy fixed probe2.json 8 --draft-width 7
+sweep_policy solo1 policy.json 1
+sweep_policy solo2 policy.json 1
+sweep_policy sololegacy probe2.json 1
+python tests/ik2_repeat_compare.py det1.jsonl det2.jsonl
+python tests/ik2_repeat_compare.py solo1.jsonl solo2.jsonl
+python tests/ik2_adaptive_validation.py --engine "$INVESTIGATION" --draft "$DRAFT" \
+    --preset policy.json --probe 2 quality
+```
+
+For the second comparison, rerun with hipBLASLt disabled **in every
+process**. The two sets of trials used the same executable (SHA-256
+`7e2f33d8b5fcff04939d43ba28f2e69770ae59ddfaf472169da4024ef90375bb`).
+These were separate process launches with the same model, prompts,
+temperature zero, two passes, 128 generated tokens and no residual capture.
+
+```bash
+export ROCBLAS_USE_HIPBLASLT=0
+sweep_policy pin1 policy.json 8
+sweep_policy pin2 policy.json 8
+sweep_policy pinlegacy probe2.json 8
+sweep_policy pinfixed probe2.json 8 --draft-width 7
+sweep_policy solopin1 policy.json 1
+sweep_policy solopin2 policy.json 1
+python tests/ik2_repeat_compare.py pin1.jsonl pin2.jsonl
+python tests/ik2_repeat_compare.py solopin1.jsonl solopin2.jsonl
+```
+
+### Scope of determinism
+
+For identical observation histories, varying the timing of ordinary
+tokens, draft generation, verification and graph capture leaves policy
+decisions unchanged. The CPU policy test also forces consecutive
+rejections followed by successful proposals to check that the policy
+still adapts. Run it with both cost tables without a GPU SDK.
+
+```bash
+c++ -std=c++20 -Isrc/ik2 tests/ik2_spec_policy_test.cpp -o /tmp/policy-cpu
+/tmp/policy-cpu
+c++ -std=c++20 -DSTRATA_USE_HIP=1 -Isrc/ik2 tests/ik2_spec_policy_test.cpp -o /tmp/policy-hip
+/tmp/policy-hip
+```
+
+This does not make arbitrary model evaluations deterministic. The
+controller observes target acceptance and, on the dedicated single-slot
+path, draft confidence. Different numerical results can change those
+inputs. The controller also cannot force identical active batches when
+the arrival order of requests changes.
+
+With default BLAS, each new-policy process repeated every sequence
+across two passes at each matched load. Comparing **fresh processes**
+gave only 10/64 exact matches on the eight-slot server (4, 2, 2 and 2
+out of 16 at the four loads) and 6/16 on the dedicated one-slot server.
+Only 4/16 solo proposal and acceptance histograms matched across the
+eight-slot runs. These are counts by draft position, not a full trace
+of the decision sequence. A sample first request used both four- and
+eight-token windows. No end-to-end determinism guarantee follows from
+the controller flag alone.
+
+### Default BLAS results
+
+Rates include prefill. Each new-policy rate averages two processes
+with two passes per load. The other modes use one process with two
+passes. The same executable runs every mode. No new-policy run changed
+the shared width while multiple requests were active.
+
+| Server / active | Time-calibrated tok/s | New policy tok/s | Fixed 7 tok/s |
+|---|---:|---:|---:|
+| Eight slots / 1 | 93.41 | 89.31 | 75.95 |
+| Eight slots / 2 | 84.74 | 84.09 | 82.72 |
+| Eight slots / 4 | 95.16 | 94.10 | 92.42 |
+| Eight slots / 8 | 102.39 | 101.89 | 100.21 |
+| Dedicated / 1 | 108.61 | 109.25 | — |
+
+The default-backend quality run completed 439 requests. Greedy numeric
+answers scored 12/12 and sampled numeric answers scored 35/36. The marble
+question hit the 512-token limit at seed 79. All 16 open prompts reached
+the final channel, with 15 normal stops. The train response at seed 79
+included the correct 50 km/h before hitting the cap. One explanation
+of seasons at seed 43 used misleading wording about reversal of the
+Earth's tilt. The multiple-choice scores were 15/24 greedy and 45/72
+sampled. All 16 repeated short draws matched. All three phrases at
+32K, 64K and 128K were recovered. This is a small functional check and
+does not establish unchanged quality.
+
+### Controlled BLAS results
+
+With `ROCBLAS_USE_HIPBLASLT=0`, the two eight-slot processes running
+the new controller agreed on **64/64** greedy continuations at matched
+loads, including all 16 single-active proposal and acceptance histograms.
+Each process also repeated 32/32 continuations between passes. In the
+time-calibrated control, 2/8 single-active requests repeated and the three
+higher loads repeated 8/8 each. The fixed control repeated all 32.
+
+| Active in eight-slot server | Time-calibrated tok/s | New policy tok/s | Fixed 7 tok/s |
+|---:|---:|---:|---:|
+| 1 | 88.46 | 86.72 | 74.00 |
+| 2 | 82.55 | 84.04 | 83.33 |
+| 4 | 89.88 | 90.33 | 89.73 |
+| 8 | 97.50 | 97.52 | 96.46 |
+
+At one active request the new policy was about 17% faster than fixed 7
+and 2% slower than the time-calibrated control under the same backend.
+The measured rates above are descriptive. Two passes are insufficient
+to identify small speedups. Keep the concurrency level fixed when testing
+reproducibility. At each higher load only 4/16 sequences matched their
+single-active reference. The fixed-width control matched across loads.
+
+The [optional R9700 preset](inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json)
+combines the controller and BLAS settings with temperature zero. It targets
+repeatability for regression checks. Existing DFlash2 presets retain their
+original backend and sampling settings.
+
+On the dedicated one-slot path, both fresh processes with the controlled
+backend agreed on all 16 continuations and their proposal and acceptance
+histograms. The mean of the four per-pass median decode rates was 122.84
+tok/s, with 103.44 aggregate tok/s including prefill. The same policy
+with default BLAS achieved 127.28 and 109.25 respectively. This is a
+repeatability trade-off. The default BLAS runs did not reproduce across
+processes. Test inputs, not model quality, determine whether exact matches
+are useful.
+
+Repeat the quality check with the same backend setting. The fixture
+explicitly uses both greedy and sampled requests and overrides the context
+limit to 131,072. The single-slot serving preset keeps a 32,768 limit.
+
+```bash
+ROCBLAS_USE_HIPBLASLT=0 python tests/ik2_adaptive_validation.py \
+    --engine "$INVESTIGATION" --draft "$DRAFT" --preset policy.json --probe 2 pinquality
+```
+
+This second 439-request run scored 16/24 greedy and 48/72 sampled
+multiple choice. Numeric scores were 11/12 greedy and 36/36 sampled.
+The greedy marble response reached the token limit before finishing
+its multiplication. All 16 open responses stopped normally, 16/16
+short seeded repeats matched, and 3/3 long-context phrases matched.
+These tests do not compare full stochastic distributions. A seeded
+repeat within one process does not test independent server scheduling.
