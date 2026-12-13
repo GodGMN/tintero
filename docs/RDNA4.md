@@ -406,3 +406,102 @@ checks passed in both the 946-check default and 948-check Prefill runs. A
 separate synthetic comparison with the parent binary also matched byte for byte
 in both run orders. HIP syntax checks passed for gfx1100, gfx1151 and gfx1200.
 Hardware measurements cover gfx1201 only.
+
+### R9700 grouped projection loops and DFlash2 retries
+
+Starting at `1afd2c23`, the gfx1201 verifier already specialized groups with
+one or two picks. Processing larger groups in pairs reread the same weights
+and did not help. Instead, expose three of the nine gate/up iterations at
+a time for IQ4_NL. Unrolling all nine slowed down wide windows. For down,
+unroll all five iterations for IQ4_NL and Q8_0. The final iteration only has
+four blocks, so keep the lane bounds check. The weight layout, dot products,
+accumulator order and reduction are unchanged. Only the gfx1201 dispatch
+for 2,304 input channels and 1,152 intermediate channels selects these factors.
+
+Isolated HIP event timings in microseconds on the R9700, median of six runs
+per binary, alternating candidate, baseline, baseline, candidate three times.
+Each interval covers 120 launches after ten warmups. For a window of T tokens,
+use 8T picks. The first expert receives T picks, every fifth group starting
+at group 1 receives up to two, and the rest receive one. Use distinct device
+storage for each expert. The FP16 hidden rows and FP32 output rows matched
+byte for byte at widths 1 through 8 for both formats.
+
+| Format | Width | Gate/up before | Gate/up after | Down before | Down after |
+|---|---:|---:|---:|---:|---:|
+| IQ4_NL | 3 | 70.89 | 64.80 | 54.53 | 41.33 |
+| IQ4_NL | 5 | 163.15 | 155.78 | 88.96 | 68.26 |
+| IQ4_NL | 8 | 250.87 | 240.91 | 157.19 | 117.55 |
+| Q8_0 | 5 | 268.18 | 268.22 | 150.89 | 140.94 |
+
+To check adaptive retries, use the same DFlash2 setup as above. With
+`--draft-probe 0` the controller retries immediately when its acceptance
+estimate favors plain decoding. It still chooses the verification width
+from draft confidence. With 2 or 8 it may emit that many plain tokens before
+retrying. Use `--draft-width 5` separately to check token parity.
+
+```bash
+for probe in 8 2 0; do
+  python3 tests/ik2_spec_sweep.py --engine "$engine" \
+    --preset docs/inkling2-mini/ik2-mini-gfx1201-prefill.json \
+    --draft "$draft" --draft-probe "$probe" --repeat 3 > "probe-$probe.jsonl"
+  python3 tests/ik2_spec_sweep.py --engine "$engine" \
+    --preset docs/inkling2-mini/ik2-mini-gfx1201-prefill.json \
+    --draft "$draft" --draft-probe "$probe" --repeat 2 \
+    --prompt-offset 8 --count 16 > "holdout-$probe.jsonl"
+done
+```
+
+The exploratory sweep used one model load per binary. A temporary benchmark
+driver selected the mode before request reset and reinitialized SpecCtl when
+the mode changed. It kept the trained cost estimates when moving from the
+first eight lessons to the next sixteen in the same mode. The driver is
+excluded from the production build. We used the first eight lessons for
+tuning and lessons 9–24 as a separate check, with 128 greedy tokens per
+request. Results are medians of three and two passes respectively.
+
+| Build | Retry after plain tokens | First 8 decode tok/s | First 8 aggregate tok/s | Next 16 decode tok/s | Next 16 aggregate tok/s |
+|---|---:|---:|---:|---:|---:|
+| Baseline | 8 | 120.80 | 105.76 | 127.70 | 110.29 |
+| New MoE | 8 | 122.25 | 105.66 | 127.29 | 111.34 |
+| New MoE | 2 | 124.32 | 108.30 | 133.28 | 113.63 |
+| New MoE | 0 | 123.18 | 108.29 | 132.17 | 112.45 |
+
+At fixed width five, both builds ran 388 windows per pass. The median of
+the summed verification times fell from 8,135 to 7,799 ms. Decode improved
+from 109.08 to 113.10 tok/s and aggregate throughput from 97.14 to 100.21
+tok/s. TTFT moved from 165.29 to 165.81 ms. All 3,072 output IDs matched.
+The default and Prefill HIP runs passed 970 and 972 checks, including new
+widths 5 and 8 at the model dimensions. All 244 grouped checks passed.
+HIP syntax checks also passed on gfx1100, gfx1151 and gfx1200.
+
+With adaptive widths, changing the kernels alone gave mixed results.
+Retrying after two plain tokens gave the best median rates on both sets.
+Immediate retries increased verification work. On the first eight lessons
+the median window counts for the new kernels were 278, 325 and 375 with
+waits of 8, 2 and 0. Keep the two-token wait in a separate
+[DFlash2 preset](inkling2-mini/ik2-mini-gfx1201-dflash2.json) for greedy
+single-slot use. Existing profiles and the engine default remain unchanged.
+
+For confirmation we used the production executables without the mode-switching
+driver, in reverse order (candidate first). Run the first command in the loop
+above with `--count 24` and `--draft-probe 2` for the candidate. Use the same
+command without `--draft-probe` on the baseline, using the updated sweep
+script for both builds. Each process loaded the model once and ran three
+passes with a 32-token warmup before each. Both used the Prefill configuration
+and the same explicit draft path. The optional profile supplies these arguments
+and environment settings for serving. Set request temperature to zero to
+reproduce the greedy workload.
+
+| Build | Decode tok/s by pass | Median decode tok/s | Aggregate tok/s | TTFT ms |
+|---|---|---:|---:|---:|
+| Baseline, retry 8 | 122.14, 123.59, 123.55 | 123.55 | 108.64 | 165.66 |
+| New MoE, retry 2 | 124.98, 127.86, 129.54 | 127.86 | 111.57 | 166.13 |
+
+The median decode rate rose 3.48% and the median aggregate rate rose 2.69%.
+Time to first token rose 0.47 ms. These are short, single-slot, greedy
+measurements on one card. The 133.28 tok/s result above covers only the
+second subset. Adaptive timing changes the verification widths. Across the
+paired passes 13, 10 and 10 of 24 continuations matched exactly. Even
+within the baseline only 14 and 16 of 24 matched the first pass. Fixed-width
+parity does not establish adaptive answer quality. Sampling, multi-slot
+throughput and long-context behavior need separate measurements.

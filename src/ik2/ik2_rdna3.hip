@@ -542,7 +542,9 @@ __device__ __forceinline__ void q8_project_row(const int8_t* __restrict__ q, con
     const uint16_t* dr = scales + (size_t)row * (K >> 5);
     float acc[TFixed] = {};
     const int n_it = K >> 7;
+#if defined(__gfx1201__)
 #pragma unroll Unroll
+#endif
     for (int it = 0; it < n_it; ++it) {
         const int off32 = it * 32 + lane;
         const uint32_t w = qr[off32];
@@ -1069,7 +1071,7 @@ struct BlockDot8 {
 };
 
 // Grouped block-verify 32-weight block (Q8_0 / IQ4_NL) gate/up + SwiGLU.
-template <int Type, int MaxT>
+template <int Type, int MaxT, int Unroll = 0>
 __device__ __forceinline__ void block_gu_32(const uint8_t* const* __restrict__ blob, int ng,
                                             const int* __restrict__ tok, const int* __restrict__ row, size_t off_up,
                                             int C, int F, const uint16_t* __restrict__ x16, const float* __restrict__ sg,
@@ -1095,6 +1097,9 @@ __device__ __forceinline__ void block_gu_32(const uint8_t* const* __restrict__ b
     const uint8_t* wg = bl + (size_t)r * rb;
     const uint8_t* wu = wg + off_up;
     float ag[MaxT] = {}, au[MaxT] = {};
+#if defined(__gfx1201__)
+#pragma unroll Unroll
+#endif
     for (int b = lane >> 2; b < C / 32; b += 8) {
         const int koff = b * 32 + word * 4;
         {
@@ -1168,9 +1173,11 @@ __global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob
 #if defined(__gfx1201__)
     // Specialize on the actual pick count so small groups skip the per-token bounds checks.
     if (C == 2304 && F == 1152) {
-        if (ng == 1) block_gu_32<Type, 1>(blob, 1, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
-        else if (ng == 2) block_gu_32<Type, 2>(blob, 2, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
-        else block_gu_32<Type, MaxT>(blob, ng, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
+        // Nine steps per wave. Full unrolling slowed wide IQ4_NL windows.
+        constexpr int steps = Type == kIQ4_NL ? 3 : 0;
+        if (ng == 1) block_gu_32<Type, 1, steps>(blob, 1, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
+        else if (ng == 2) block_gu_32<Type, 2, steps>(blob, 2, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
+        else block_gu_32<Type, MaxT, steps>(blob, ng, tok, row, off_up, 2304, 1152, x16, sg, su, gcap, ucap, h);
         return;
     }
 #endif
@@ -1178,7 +1185,7 @@ __global__ void rdna3_block_gu_32_kernel(const uint8_t* const* __restrict__ blob
 }
 
 // Grouped block-verify 32-weight block (Q8_0 / IQ4_NL) down projection.
-template <int Type, int MaxT>
+template <int Type, int MaxT, int Unroll = 0>
 __device__ __forceinline__ void block_down_32(const uint8_t* const* __restrict__ blob, int ng,
                                               const int* __restrict__ row, size_t off_down, int C, int F,
                                               const uint16_t* __restrict__ h, float* __restrict__ y) {
@@ -1197,6 +1204,9 @@ __device__ __forceinline__ void block_down_32(const uint8_t* const* __restrict__
     const size_t rb = (size_t)(F / 32) * kBlkBytes;
     const uint8_t* wr = w + (size_t)r * rb;
     float acc[MaxT] = {};
+#if defined(__gfx1201__)
+#pragma unroll Unroll
+#endif
     for (int b = lane >> 2; b < F / 32; b += 8) {
         const uint8_t* blk = wr + (size_t)b * kBlkBytes;
         uint16_t d16; uint32_t wl, wh;
@@ -1236,9 +1246,10 @@ __global__ void rdna3_block_down_32_kernel(const uint8_t* const* __restrict__ bl
     if (ng <= 0) return;
 #if defined(__gfx1201__)
     if (C == 2304 && F == 1152) {
-        if (ng == 1) block_down_32<Type, 1>(blob, 1, row, off_down, 2304, 1152, h, y);
-        else if (ng == 2) block_down_32<Type, 2>(blob, 2, row, off_down, 2304, 1152, h, y);
-        else block_down_32<Type, MaxT>(blob, ng, row, off_down, 2304, 1152, h, y);
+        // Each wave visits 36 blocks in five steps, the last one half full.
+        if (ng == 1) block_down_32<Type, 1, 5>(blob, 1, row, off_down, 2304, 1152, h, y);
+        else if (ng == 2) block_down_32<Type, 2, 5>(blob, 2, row, off_down, 2304, 1152, h, y);
+        else block_down_32<Type, MaxT, 5>(blob, ng, row, off_down, 2304, 1152, h, y);
         return;
     }
 #endif

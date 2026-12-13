@@ -57,6 +57,7 @@ def measure(p, args, ids, n, reference, pass_number=1):
     print(json.dumps(dict(width=args.width, draft=args.draft, concurrency=n, pass_number=pass_number,
                           requests=len(results),
                           tokens=args.tokens, draft_width=args.draft_width,
+                          draft_probe=args.draft_probe, prompt_offset=args.prompt_offset,
                           aggregate_tok_s=args.tokens * len(results) / elapsed,
                           median_decode_tok_s=median(r["decode_tok_s"] for r in results),
                           median_ttft_ms=median(r["ttft_ms"] for r in results),
@@ -77,6 +78,7 @@ def references(rows, args):
             width = ref["width"]
         n = ref["concurrency"]
         if (ref["draft"] or ref["width"] != width or width not in (1, args.width)
+                or ref.get("prompt_offset", 0) != args.prompt_offset
                 or n not in levels(width) or len(ref["ids"]) != args.count or ref["tokens"] != args.tokens
                 or any(len(seq) != args.tokens for seq in ref["ids"])):
             raise ValueError("incompatible reference run")
@@ -103,6 +105,9 @@ def main():
     parser.add_argument("--repeat", type=int, default=1, help="timed passes per load, each with a fresh warmup")
     parser.add_argument("--draft-width", type=int, choices=range(2, 9),
                         help="fix the verification window and disable adaptation")
+    parser.add_argument("--draft-probe", type=int,
+                        help="plain tokens before retrying adaptive speculation (single slot, 0 always probes)")
+    parser.add_argument("--prompt-offset", type=int, default=0, help="first lesson index in the prompt corpus")
     parser.add_argument("--width", type=int, default=1)
     parser.add_argument("--count", type=int, default=8)
     parser.add_argument("--tokens", type=int, default=128)
@@ -112,11 +117,17 @@ def main():
         parser.error("--repeat must be positive")
     if args.draft_width and not args.draft:
         parser.error("--draft-width requires --draft")
+    if args.draft_probe is not None and (not args.draft or args.draft_width or args.width != 1
+                                         or not 0 <= args.draft_probe <= 2**31 - 1):
+        parser.error("--draft-probe requires a nonnegative int, --draft, one slot and adaptive width")
     cfg = json.loads(args.preset.read_text())
     ids = prompts(cfg["tokenizer"])
     if (args.width not in (1, 2, 4, 8) or not args.width <= args.count <= len(ids)
+            or not 0 <= args.prompt_offset <= len(ids) - args.count
             or args.count % args.width or args.tokens < 2):
-        parser.error("use 1/2/4/8 slots, a positive multiple of slots up to 32 prompts and >=2 tokens")
+        parser.error("use 1/2/4/8 slots, a slot multiple fitting the 32 prompts from the offset and >=2 tokens")
+    warmup = ids[-args.width:]
+    ids = ids[args.prompt_offset:args.prompt_offset + args.count]
     refs = {}
     if args.reference:
         with args.reference.open() as f:
@@ -125,6 +136,8 @@ def main():
     env.update(cfg["env"], IK2_BATCH=str(args.width), TINTERO_SPEC_METRICS="1")
     if args.draft_width:
         env.update(IK2_DRAFT_ADAPT="0", IK2_DRAFT_WIDTH=str(args.draft_width))
+    if args.draft_probe is not None:
+        env.update(IK2_DRAFT_ADAPT="1", IK2_DRAFT_PROBE=str(args.draft_probe))
     cmd = [args.engine, "--serve", *cfg["args"]]
     if "--draft" in cmd:
         parser.error("use a target-only preset and supply --draft separately")
@@ -142,7 +155,7 @@ def main():
             baseline = None
             for n in levels(args.width):
                 for i in range(1, args.repeat + 1):
-                    list(wave(p, args.width > 1, ids[-n:], 32))
+                    list(wave(p, args.width > 1, warmup[-n:], 32))
                     reference = refs[n, i] if refs else baseline
                     actual = measure(p, args, ids, n, reference, i)
                     if not refs and baseline is None:

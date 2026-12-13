@@ -4797,7 +4797,7 @@ void test_rdna3_batch_group_block(int T, int ty, int C = 256, int F = 128) {
 // Replay distinct and shared experts at the dimensions used by the gfx1201 verifier.
 void test_inkling_verify_groups() {
     for (int ty : {k::kIQ4_NL, k::kQ8_0})
-        for (int T : {2, 3}) test_rdna3_batch_group_block(T, ty, 2304, 1152);
+        for (int T : {2, 3, 5, 8}) test_rdna3_batch_group_block(T, ty, 2304, 1152);
 }
 #endif
 
