@@ -2635,6 +2635,59 @@ static inline void launch_float_to_bf16(const float* src, __nv_bfloat16* dst, si
     }
 }
 
+// RDNA 2 (gfx103x): rocBLAS ships tuned Tensile kernels for FP16 x FP16 -> FP16 with FP32 accumulation (HH_HPA),
+// but for FP16 x FP16 -> FP32 (HS_HPA) only the generic wave64 fallback, several times slower on a prompt chunk.
+// There the FP16 products of dense_base_linear for a chunk are written as FP16, scaled down by kHalfGemmScale
+// (alpha is applied in FP32 before the narrowing store) so they cannot overflow, and widened back to FP32.
+// The other FP16 products (hc_down, QSA pool scores, direct launch_linear calls) cost little there and keep
+// the FP32 output.
+// TINTERO_QWEN4_RDNA2_HHS=0 keeps the FP32 output everywhere; =1 forces the FP16 output on any GPU.
+constexpr float kHalfGemmScale = 16.0f;
+
+__global__ void half_to_float_scaled_kernel(const __half* __restrict__ src, float* __restrict__ dst, size_t n,
+                                            float scale) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(src[i]) * scale;
+}
+
+__global__ void half_to_float_scaled_vec4_kernel(const __half* __restrict__ src, float* __restrict__ dst, size_t n4,
+                                                 float scale) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n4) return;
+    const uint2 in = reinterpret_cast<const uint2*>(src)[idx];
+    __half2 h0, h1;
+    memcpy(&h0, &in.x, 4);
+    memcpy(&h1, &in.y, 4);
+    const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+    reinterpret_cast<float4*>(dst)[idx] = make_float4(f0.x * scale, f0.y * scale, f1.x * scale, f1.y * scale);
+}
+
+// C (m x n, FP32, ldc = m) = op(A) * B for the FP16 operands of the cuBLAS products below, with FP32 accumulation.
+// half_out (m * n FP16, not aliasing A or B) selects the FP16-output route; nullptr keeps the FP32 output.
+static void gemm_f16_f32(cublasHandle_t cublas, int m, int n, int k, const void* A, int lda, const void* B, int ldb,
+                         float* C, __half* half_out, cudaStream_t s, const char* what) {
+    const float beta = 0.0f;
+    if (half_out) {
+        const float alpha = 1.0f / kHalfGemmScale;
+        check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, A, CUDA_R_16F, lda,
+                                  B, CUDA_R_16F, ldb, &beta, half_out, CUDA_R_16F, m, CUBLAS_COMPUTE_32F,
+                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP), what);
+        const size_t count = size_t(m) * n;
+        if ((count & 3) == 0 && (reinterpret_cast<uintptr_t>(C) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(half_out) & 7) == 0) {
+            const size_t n4 = count >> 2;
+            half_to_float_scaled_vec4_kernel<<<(n4 + 255) / 256, 256, 0, s>>>(half_out, C, n4, kHalfGemmScale);
+        } else {
+            half_to_float_scaled_kernel<<<(count + 255) / 256, 256, 0, s>>>(half_out, C, count, kHalfGemmScale);
+        }
+        return;
+    }
+    const float alpha = 1.0f;
+    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, A, CUDA_R_16F, lda,
+                              B, CUDA_R_16F, ldb, &beta, C, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
+                              CUBLAS_GEMM_DEFAULT_TENSOR_OP), what);
+}
+
 template <Quant Q>
 __global__ void dequant_to_f16_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                       __half* __restrict__ out, int K, int N) {
@@ -10913,7 +10966,8 @@ static inline bool dense_k_q8_enabled(int K) {
 
 void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x, float* d_y,
                    int M, GpuBuf& dequant_ws, GpuBuf& stage_ws, cudaStream_t s, GpuBuf* half_ws = nullptr,
-                   int cc_major = 0, GpuBuf* small_q8 = nullptr, GpuBuf* small_ds = nullptr, bool sm89 = false) {
+                   int cc_major = 0, GpuBuf* small_q8 = nullptr, GpuBuf* small_ds = nullptr, bool sm89 = false,
+                   bool half_out = false) {
     const uint8_t* w_ptr = tv.data;
     if (!tv.on_gpu) {
         stage_ws.alloc(tv.total_bytes);
@@ -11039,11 +11093,13 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
             });
             d_wh = dequant_ws.ptr;
         }
-        half_ws->alloc(x_count * sizeof(__half));
+        // half_out: the FP16 product goes after the FP16 input in the same scratch (see gemm_f16_f32).
+        half_out = half_out && M > 2 * kTileTokens;
+        const size_t x_bytes = (x_count * sizeof(__half) + 255) & ~size_t(255);
+        half_ws->alloc(x_bytes + (half_out ? size_t(M) * N * sizeof(__half) : 0));
         launch_float_to_half(d_x, half_ws->as<__half>(), x_count, s);
-        check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                                  d_wh, CUDA_R_16F, K, half_ws->ptr, CUDA_R_16F, K,
-                                  &beta, d_y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+        gemm_f16_f32(cublas, N, M, K, d_wh, K, half_ws->ptr, K, d_y,
+                     half_out ? reinterpret_cast<__half*>(half_ws->as<uint8_t>() + x_bytes) : nullptr, s,
                      "cublasGemmEx fp16 linear");
         return;
     }
@@ -11548,6 +11604,9 @@ struct GpuModel::Impl {
     GpuBuf d_qsa_raw_dots;
     int cc_major = 0;
     int cc_minor = 0;
+    bool rdna2 = false;
+    // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
+    bool is_rdna2() const { return rdna2; }
     int qsa_gt_stride = 1;
     int qsa_eq_stride = 1;
     bool is_sm89() const { return cc_major == 8 && cc_minor == 9; }
@@ -11768,6 +11827,19 @@ struct GpuModel::Impl {
         check_cuda(cudaGetDevice(&device_id), "get device");
         check_cuda(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device_id), "get cc major");
         check_cuda(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device_id), "get cc minor");
+#ifdef STRATA_USE_HIP
+        {
+            cudaDeviceProp prop{};
+            check_cuda(cudaGetDeviceProperties(&prop, device_id), "get device properties");
+            // gcnArchName carries feature suffixes ("gfx1030:sramecc-:xnack-"); RDNA 2 is gfx1030..gfx1036.
+            rdna2 = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
+        }
+#endif
+        {
+            const int hhs = env_tristate("TINTERO_QWEN4_RDNA2_HHS");
+            half_gemm_out = tensor_cores && (hhs >= 0 ? hhs != 0 : is_rdna2());
+            if (half_gemm_out) std::fprintf(stderr, "tintero: Qwen4 prompt FP16 products with FP16 output (rocBLAS HH_HPA)\n");
+        }
         check_cublas(cublasCreate(&cublas), "create cublas");
         check_cublas(cublasSetStream(cublas, stream), "set cublas stream");
         // The dense products of a prompt chunk go through cuBLAS. TF32 rounds their inputs to
@@ -13690,6 +13762,14 @@ struct GpuModel::Impl {
     GpuBuf d_hidden_f16, d_hidden_bf16;
     int hidden_f16_rows = 0, hidden_bf16_rows = 0, hidden_q8_rows = 0;
     GpuBuf* tile_ws(int M) { return tensor_cores ? &d_linear_half : nullptr; }
+    // FP16 output of the cached prompt-chunk cuBLAS products on RDNA 2 (gemm_f16_f32), or nullptr for FP32 output.
+    bool half_gemm_out = false;
+    GpuBuf d_gemm_half_out;
+    __half* gemm_half_out(size_t count) {
+        if (!half_gemm_out) return nullptr;
+        d_gemm_half_out.alloc(count * sizeof(__half));
+        return d_gemm_half_out.as<__half>();
+    }
 
     void invalidate_hidden_cache() {
         hidden_f16_rows = 0;
@@ -13834,13 +13914,14 @@ struct GpuModel::Impl {
                 launch_float_to_half(d_x, d_linear_half.as<__half>(), x_count, stream);
                 d_xh = d_linear_half.ptr;
             }
-            check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                                      d_wh, CUDA_R_16F, K, d_xh, CUDA_R_16F, K,
-                                      &beta, d_y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            gemm_f16_f32(cublas, N, M, K, d_wh, K, d_xh, K, d_y, gemm_half_out(size_t(M) * N), stream,
                          "cublasGemmEx cached fp16 linear");
             return;
         }
-        launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds, is_sm89());
+        // The same products as the cached path above (which a prefill window takes for more inputs), so the
+        // same FP16 output keeps windowed and chunked prompts bit-identical.
+        launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds, is_sm89(),
+                      half_gemm_out);
     }
 
     // run_combine leaves the residual update to the next mixer, which reads the residual anyway.
@@ -14552,7 +14633,7 @@ struct GpuModel::Impl {
     int update_prefill_pools(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
         const int pools = (start_pos_host + M) / L.pool_size;
         const int completed = pools - start_pos_host / L.pool_size;
-        if (is_sm89() && !graph_mode && !snap_verifying(M) && L.index_dim == 128 && completed > 1) {
+        if ((is_sm89() || is_rdna2()) && !graph_mode && !snap_verifying(M) && L.index_dim == 128 && completed > 1) {
             qsa_pool_prefill_kernel<<<completed, 32, 0, stream>>>(
                 d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
                 L.d_pooled_keys.as<__half>(), rope_pairs, L.pool_size, image_positions(), start_pos_host, M, eps);

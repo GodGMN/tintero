@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
@@ -302,7 +303,7 @@ __global__ void proxy_gemv_dp4a_kernel(const void* __restrict__ codes_v,
                                        float* __restrict__ scores,
                                        uint32_t* __restrict__ aux,
                                        int K, int vocab) {
-#if !defined(STRATA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
+#if defined(STRATA_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     extern __shared__ uint32_t smem_u32[];
     const int n_groups = K >> 5;
     const int tid = threadIdx.x;
@@ -750,7 +751,17 @@ struct HeadProxy {
         vocab = vocab_;
         k_cand = std::clamp(k_cand_, 64, vocab_);
 
-#ifndef STRATA_USE_HIP
+#ifdef STRATA_USE_HIP
+        {
+            // __dp4a is one v_dot4_i32_i8 (RDNA 2) or v_dot4_i32_iu8 (RDNA 3/4) instruction on these archs.
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                const char* arch = prop.gcnArchName;
+                use_dp4a = (std::strncmp(arch, "gfx103", 6) == 0 || std::strncmp(arch, "gfx11", 5) == 0 ||
+                            std::strncmp(arch, "gfx12", 5) == 0) && (width % 32 == 0) && (width <= 4096);
+            }
+        }
+#else
         int cc_maj = 0, cc_min = 0;
         cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
