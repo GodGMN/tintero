@@ -1461,10 +1461,13 @@ std::string g_expert_info;
 // The expert-cache counters a request's DONE reports as differences: VRAM hits and lookups in decode,
 // and the expert bytes uploaded to VRAM and read from disk. GPU-served decode counts its hot-slot hits;
 // otherwise the VRAM cache's hits, summed over the GPUs. All host-side counters, read without a sync.
+// GPU-served verify windows (fast_block) read their missing experts in place and count no hits: a decode
+// that ran one reports its hit rate as unknown (lookups 0), not one taken from its few single-token steps.
 struct ExpertTraffic {
-    uint64_t hits = 0, lookups = 0, upload_bytes = 0, disk_bytes = 0;
+    uint64_t hits = 0, lookups = 0, upload_bytes = 0, disk_bytes = 0, blind = 0;
     static ExpertTraffic now() {
         ExpertTraffic t;
+        t.blind = gpu_served ? g_block_windows : 0;
         if (gpu_served) {
             t.hits = served.hits;
             t.lookups = served.hits + served.misses;
@@ -4417,14 +4420,15 @@ int main(int argc, char** argv) {
             // Fields 9-12: the request's expert-cache decode hits and lookups, then the MiB of experts it
             // uploaded to VRAM and read from disk (prompt and decode).
             const ExpertTraffic traffic1 = ExpertTraffic::now();
+            const bool hits_known = traffic1.blind == decode0.blind;
             if (serve_maya)
                 std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %d %llu %llu %.1f %.1f\n", n_out, ids.size(),
                             (t1 - t0) * 1e3, (decode_end - t1) * 1e3,
                             std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
                             (unsigned long long) (sctl.accepted + suffix_stats.accepted),
                             (unsigned long long) (sctl.drafted + suffix_stats.offered), cached,
-                            (unsigned long long) (traffic1.hits - decode0.hits),
-                            (unsigned long long) (traffic1.lookups - decode0.lookups),
+                            (unsigned long long) (hits_known ? traffic1.hits - decode0.hits : 0),
+                            (unsigned long long) (hits_known ? traffic1.lookups - decode0.lookups : 0),
                             (traffic1.upload_bytes - traffic0.upload_bytes) / 1048576.0,
                             (traffic1.disk_bytes - traffic0.disk_bytes) / 1048576.0);
             else

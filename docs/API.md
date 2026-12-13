@@ -289,7 +289,8 @@ give `"experts": null`.
 | `upload_mib_session`, `disk_mib_session` | Expert MiB copied to VRAM, and read from disk, by the requests (prompt and decode) |
 
 The cache counts only the layers it serves, so a fully resident model has no lookups and a
-`null` hit rate. Each row in `requests` has `hit_rate`, `expert_upload_mib` and
+`null` hit rate. So does an Inkling request on the GPU-served path that drafted: its verify windows
+read missing experts in place and count no lookups. Each row in `requests` has `hit_rate`, `expert_upload_mib` and
 `expert_disk_mib` for that request. When several requests run at once on Qwen4
 (`--parallel`), each request's figures cover every step taken while it ran. `totals` sums
 `expert_hits`, `expert_lookups`, `expert_upload_mib` and `expert_disk_mib`, and gives
