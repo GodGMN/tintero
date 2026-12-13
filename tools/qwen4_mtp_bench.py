@@ -4,12 +4,15 @@ Pass one comma-separated token ID file per prompt. Each configuration uses a
 fresh native process. The first run of each prompt is included in the output.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -64,7 +67,51 @@ def storage_read_bytes(pid):
     return None
 
 
-def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces=None, *, prime=False):
+def read_expert_profile(path):
+    try:
+        data = Path(path).read_bytes()
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    header = struct.Struct("=4I")
+    if len(data) >= header.size:
+        magic, version, layers, experts = header.unpack_from(data)
+        if (magic, version) == (0x54494550, 1) and layers and experts and len(data) == header.size + 4 * layers * experts:
+            return data
+    raise argparse.ArgumentTypeError(f"invalid Qwen4 expert profile: {path}")
+
+
+@contextmanager
+def benchmark_process(cmd, env, profile):
+    # The engine writes the updated profile at shutdown. Each policy must
+    # start with the same snapshot, including after a draft warmup.
+    workspace = tempfile.TemporaryDirectory() if profile is not None else nullcontext()
+    with workspace as directory:
+        if profile is not None:
+            path = Path(directory) / "experts.bin"
+            path.write_bytes(profile)
+            env["TINTERO_QWEN4_EXPERT_PROFILE"] = str(path)
+        start = time.perf_counter_ns()
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
+            yield proc, start
+
+
+def chat_delivery(tokenizer, tokens, arrivals, finish):
+    """Measure delivery after the thinking boundary using client arrival times."""
+    close, = tokenizer.encode("</think>", parse_special=True)
+    end, = tokenizer.encode("<|im_end|>", parse_special=True)
+    boundary = tokens.index(close) if close in tokens else None
+    start = boundary + 1 if boundary is not None else len(tokens)
+    stop = tokens.index(end, start) if end in tokens[start:] else len(tokens)
+    count = stop - start
+    elapsed = arrivals[stop - 1] - arrivals[boundary] if count else None
+    return dict(think_closed=boundary is not None, answer_tokens=count,
+                answer_first_ms=arrivals[start] if count else None,
+                answer_ms=elapsed,
+                answer_tok_s=count * 1000 / elapsed if elapsed and elapsed > 0 else None,
+                answer_complete=bool(count and stop < len(tokens) and finish == "stop"))
+
+
+def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces=None, *, prime=False, chats=()):
     env = dict(os.environ, TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
                TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
                TINTERO_QWEN4_MTP_STEPS=str(max(1, steps)), TINTERO_QWEN4_MTP_MIN_P=str(threshold),
@@ -85,7 +132,7 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
         env["TINTERO_QWEN4_DRAFT_N"] = str(steps)
         cmd.extend(["--draft", str(args.dflash)])
     ok = True
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
+    with benchmark_process(cmd, env, args.expert_profile) as (proc, start):
         try:
             info = {}
             for line in proc.stdout:
@@ -95,6 +142,7 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                     break
             else:
                 raise RuntimeError("engine exited before READY")
+            startup_ms = (time.perf_counter_ns() - start) / 1e6
             if steps and info.get(mode) != "1":
                 raise RuntimeError(f"requested {mode} head is inactive")
             limit = int(info.get("suffix_limit", 7))
@@ -102,10 +150,12 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                 raise RuntimeError(f"requested {suffix_cap} suffix proposals, engine supports {limit}")
             for rep in range(1 if prime else args.repeat):
                 for name, prompt in prompts.items():
-                    arrivals = [] if edit_checks and name in edit_checks else None
+                    check_edit = edit_checks and name in edit_checks
+                    arrivals = [] if check_edit or name in chats else None
                     before = storage_read_bytes(proc.pid)
                     result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix,
                                       args.stop_token, arrivals=arrivals)
+                    process_elapsed_ms = (time.perf_counter_ns() - start) / 1e6
                     after = storage_read_bytes(proc.pid)
                     reads = after - before if before is not None and after is not None and after >= before else None
                     if not result["tokens"] or (not steps and result["offered"]):
@@ -114,9 +164,12 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                         raise RuntimeError("no drafts offered")
                     mismatch = first_mismatch(reference.setdefault(name, result["tokens"]), result["tokens"])
                     ok &= mismatch is None
-                    if arrivals is not None:
-                        tokenizer, prefix = edit_checks[name]
-                        result.update(edit_delivery(tokenizer, result["tokens"], prefix, arrivals))
+                    if name in chats:
+                        result.update(chat_delivery(bench_frontend(args.model)[0], result["tokens"],
+                                                    arrivals, result["finish"]))
+                    if check_edit:
+                        tokenizer, prefix, edits = edit_checks[name]
+                        result.update(edit_delivery(tokenizer, result["tokens"], prefix, arrivals, edits))
                     if workspaces and name in workspaces:
                         text = bench_frontend(args.model)[0].decode(result["tokens"])
                         result["workspace_correct"] = workspace_correct(text, workspaces[name])
@@ -130,6 +183,8 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                               f"storage_read_bytes={reads}", file=sys.stderr, flush=True)
                         continue
                     print(json.dumps(dict(prompt=name, repeat=rep, mode=mode, steps=steps,
+                                          startup_ms=startup_ms, process_elapsed_ms=process_elapsed_ms,
+                                          expert_profile_supplied=args.expert_profile is not None,
                                           storage_read_bytes=reads,
                                           stop_tokens=args.stop_token, serial_verify=args.serial_verify,
                                           sampled=args.sampled, seed=args.seed,
@@ -187,7 +242,11 @@ def report(inputs, threshold, output):
 """
 
 
-def edit_file_end(text, prefix):
+SINGLE_EDIT = (("threshold", "cutoff"),)
+PAIRED_EDIT = (("threshold", "max_batch_size"), ("totals", "counts_by_name"))
+
+
+def edit_file_end(text, prefix, edits=SINGLE_EDIT):
     """Character offset just after the first complete, correct file in generated text."""
     if prefix is None:
         thinking, marker, answer = text.partition("</think>")
@@ -196,7 +255,10 @@ def edit_file_end(text, prefix):
         answer = prefix + text
         offset = -len(prefix)
     answer = answer.removesuffix("<|im_end|>")
-    target = EDIT_SOURCE.replace("threshold", "cutoff").splitlines()
+    revised = EDIT_SOURCE
+    for old, new in edits:
+        revised = revised.replace(old, new)
+    target = revised.splitlines()
     content = answer.splitlines()
     for i, line in enumerate(content):
         if line == target[0] and content[i:i + len(target)] == target:
@@ -209,10 +271,10 @@ def edit_metrics(text, prefix):
     return {"edit_file_present": edit_file_end(text, prefix) is not None}
 
 
-def edit_delivery(tokenizer, tokens, prefix, arrivals):
+def edit_delivery(tokenizer, tokens, prefix, arrivals, edits=SINGLE_EDIT):
     """Locate the file offline so checking the stream never stalls generation."""
     text = tokenizer.decode(tokens)
-    end = edit_file_end(text, prefix)
+    end = edit_file_end(text, prefix, edits)
     result = dict(edit_file_present=end is not None, edit_file_tokens=None,
                   edit_file_ms=None, edit_tail_tokens=None, edit_tail_ms=None)
     if end is None:
@@ -306,7 +368,7 @@ def agent_prompt(model, length):
     return head + logs[:room] + tail
 
 
-def rust_workspace(model, length):
+def rust_workspace(model, length, *, revisit=False):
     """Change one constant per request in a workspace with files at 10%, 50% and 90%."""
     tokenizer, template = bench_frontend(model)
     command = {"name": "read_workspace", "arguments": {}}
@@ -334,6 +396,10 @@ def rust_workspace(model, length):
     names = ("MAX_RETRIES", "PAGE_LIMIT", "FLUSH_MS")
     files = ("network", "storage", "telemetry")
     versions = [(731, 482, 963), (731, 482, 147), (731, 258, 147), (395, 258, 147), (395, 258, 963)]
+    if revisit:
+        # Alternate the middle file, then change only the tail, to measure
+        # whether learning the edit point costs us the recent checkpoint.
+        versions[3:3] = [versions[1], versions[2], versions[1], versions[2], (731, 258, 963), versions[2]]
     for values in versions:
         ids = head.copy()
         offset = 0
@@ -359,12 +425,13 @@ def workspace_correct(text, expected):
     return actual == expected and list(actual) == list(expected) and all(type(v) is int for v in actual.values())
 
 
-def edit_prompt(model, length, *, prefix=EDIT_SOURCE[:80]):
+def edit_prompt(model, length, *, prefix=EDIT_SOURCE[:80], edits=SINGLE_EDIT):
     """Build an exact-length source-editing prompt from the model's own tokenizer."""
     tokenizer, _ = bench_frontend(model)
+    instruction = " and ".join(f"{old} to {new}" for old, new in edits)
     edit = tokenizer.encode(
         "Original Python source:\n\n" + EDIT_SOURCE +
-        "\nRevised Python source (rename threshold to cutoff everywhere, preserving all other code):\n\n" +
+        f"\nRevised Python source (rename {instruction} everywhere, preserving all other code):\n\n" +
         prefix)
     if length < len(edit):
         raise ValueError(f"--edit-tokens must be at least {len(edit)} for this tokenizer")
@@ -387,6 +454,8 @@ def main():
     policy.add_argument("--dflash", type=Path, help="DFlash2 GGUF to sweep instead of embedded MTP")
     parser.add_argument("--length", type=int, default=256)
     parser.add_argument("--repeat", type=int, default=2)
+    parser.add_argument("--expert-profile", type=read_expert_profile, metavar="FILE",
+                        help="start each process with a private copy of a saved Qwen4 expert profile")
     parser.add_argument("--prime-drafts", action="store_true",
                         help="run each draft policy once in a separate process before timing the sweep")
     parser.add_argument("--context", type=int, default=131072)
@@ -401,9 +470,12 @@ def main():
                         help="maximum suffix proposals with --suffix-first (default 7)")
     parser.add_argument("--prefix", action="store_true", help="enable prompt caching and report reused tokens")
     parser.add_argument("--code-suite", action="store_true", help="include four code completions and two coding chats")
+    parser.add_argument("--workspace-revisit", action="store_true",
+                        help="include repeated middle edits followed by tail changes in --workspace-tokens")
     parser.add_argument("--workspace-tokens", type=int, help="check five successive Rust workspace revisions")
     parser.add_argument("--agent-tokens", type=int, help="include a coding chat with tool output and open thinking")
     parser.add_argument("--edit-tokens", type=int, help="include a synthetic Python edit with this many input tokens")
+    parser.add_argument("--edit-pair", action="store_true", help="rename two identifiers in the Python completion")
     parser.add_argument("--edit-line-prefix", action="store_true",
                         help="end the edit prompt before the first function instead of inside its name")
     parser.add_argument("--serial-verify", action="store_true",
@@ -411,8 +483,12 @@ def main():
     args = parser.parse_args()
     if any(token < 0 for token in args.stop_token):
         parser.error("stop token IDs must be nonnegative")
+    if args.workspace_revisit and args.workspace_tokens is None:
+        parser.error("--workspace-revisit needs --workspace-tokens")
     if not args.prompts and not args.code_suite and args.edit_tokens is None and args.agent_tokens is None and args.workspace_tokens is None:
         parser.error("provide a prompt file, --code-suite, --edit-tokens, --agent-tokens or --workspace-tokens")
+    if args.edit_pair and args.edit_tokens is None:
+        parser.error("--edit-pair requires --edit-tokens")
     if args.edit_line_prefix and args.edit_tokens is None:
         parser.error("--edit-line-prefix requires --edit-tokens")
     if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:
@@ -429,7 +505,9 @@ def main():
         if len(ids) + args.length > args.context or min(ids) < 0:
             parser.error(f"invalid token or context exceeded in {path}")
         prompts[str(path)] = ",".join(map(str, ids))
+    chats = set()
     if args.code_suite:
+        chats.update(("code-go", "code-pychat"))
         for name, ids in code_prompts(args.model).items():
             if len(ids) + args.length > args.context:
                 parser.error(f"code prompt {name} and output must fit the context")
@@ -437,12 +515,13 @@ def main():
     edit_checks = {}
     if args.edit_tokens is not None:
         prefix = EDIT_SOURCE.partition("def summarize")[0] if args.edit_line_prefix else EDIT_SOURCE[:80]
+        edits = PAIRED_EDIT if args.edit_pair else SINGLE_EDIT
         try:
-            ids = edit_prompt(args.model, args.edit_tokens, prefix=prefix)
+            ids = edit_prompt(args.model, args.edit_tokens, prefix=prefix, edits=edits)
         except ValueError as exc:
             parser.error(str(exc))
-        name = f"python-edit-{'line-' if args.edit_line_prefix else ''}{len(ids)}"
-        edit_checks[name] = (bench_frontend(args.model)[0], prefix)
+        name = f"python-edit-{'pair-' if args.edit_pair else ''}{'line-' if args.edit_line_prefix else ''}{len(ids)}"
+        edit_checks[name] = (bench_frontend(args.model)[0], prefix, edits)
         prompts[name] = ",".join(map(str, ids))
     if args.agent_tokens is not None:
         if not 0 < args.agent_tokens <= args.context - args.length:
@@ -451,29 +530,32 @@ def main():
             ids = agent_prompt(args.model, args.agent_tokens)
         except ValueError as exc:
             parser.error(str(exc))
-        edit_checks[f"agent-edit-{len(ids)}"] = (bench_frontend(args.model)[0], None)
+        chats.add(f"agent-edit-{len(ids)}")
+        edit_checks[f"agent-edit-{len(ids)}"] = (bench_frontend(args.model)[0], None, SINGLE_EDIT)
         prompts[f"agent-edit-{len(ids)}"] = ",".join(map(str, ids))
     workspaces = {}
     if args.workspace_tokens is not None:
         if not 0 < args.workspace_tokens <= args.context - args.length:
             parser.error("workspace and output must fit the context")
         try:
-            for i, (ids, expected) in enumerate(rust_workspace(args.model, args.workspace_tokens)):
+            revisions = rust_workspace(args.model, args.workspace_tokens, revisit=args.workspace_revisit)
+            for i, (ids, expected) in enumerate(revisions):
                 name = f"rust-workspace-{len(ids)}-{i}"
                 prompts[name] = ",".join(map(str, ids))
+                chats.add(name)
                 workspaces[name] = expected
         except ValueError as exc:
             parser.error(str(exc))
     reference = {}
-    ok = run(args, prompts, 0, 0, reference, edit_checks, workspaces)
+    ok = run(args, prompts, 0, 0, reference, edit_checks, workspaces, chats=chats)
     policies = [(steps, threshold) for steps in args.steps for threshold in args.min_p]
     if args.prime_drafts:
         # Rejected drafts can touch PLE rows the serial reference never reads.
         # Restart before measuring so the warmup cannot seed expert or prefix caches.
         for steps, threshold in policies:
-            run(args, prompts, steps, threshold, reference, edit_checks, workspaces, prime=True)
+            run(args, prompts, steps, threshold, reference, edit_checks, workspaces, prime=True, chats=chats)
     for steps, threshold in policies:
-        ok &= run(args, prompts, steps, threshold, reference, edit_checks, workspaces)
+        ok &= run(args, prompts, steps, threshold, reference, edit_checks, workspaces, chats=chats)
     return 0 if ok else 1
 
 

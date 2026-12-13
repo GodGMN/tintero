@@ -170,6 +170,7 @@ for line in sys.stdin:
         stock = json.loads((presets / "native-iq3-xxs.json").read_text())
         coding = json.loads((presets / "native-iq3-xxs-code.json").read_text())
         extra = {
+            "TINTERO_QWEN4_MTP_MIN_P": "0.75",
             "TINTERO_QWEN4_SAMPLE_VICTIMS": "1",
             "TINTERO_QWEN4_RECENT_VICTIMS": "1",
             "TINTERO_QWEN4_COMPACT_MTP": "1",
@@ -180,6 +181,7 @@ for line in sys.stdin:
             "TINTERO_QWEN4_SUFFIX_EDIT": "1",
             "TINTERO_QWEN4_SUFFIX_STATE_ONLY": "1",
             "TINTERO_QWEN4_PREFIX_WINDOWS": "3",
+            "TINTERO_QWEN4_PREFIX_BRANCH": "1",
             "TINTERO_QWEN4_PREFIX_SPREAD": "1",
         }
         env = server.child_env(coding)

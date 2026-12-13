@@ -13445,6 +13445,17 @@ struct GpuModel::Impl {
         return data;
     }
 
+    std::vector<uint8_t> download_prompt_state(int position) {
+        const auto& state = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)];
+        if (position <= 0 || state.position != position || state.data.bytes != prefix_state_bytes())
+            throw std::logic_error("Qwen4 GPU: invalid saved prompt position");
+        std::vector<uint8_t> data(state.data.bytes);
+        check_cuda(cudaMemcpyAsync(data.data(), state.data.ptr, data.size(), cudaMemcpyDeviceToHost, stream),
+                   "download prompt state");
+        check_cuda(cudaStreamSynchronize(stream), "finish downloading prompt state");
+        return data;
+    }
+
     int restore_window_state(int position, const std::vector<uint8_t>& data) {
         if (position <= 0 || position > pos || data.size() != prefix_state_bytes())
             throw std::logic_error("Qwen4 GPU: invalid prefix window state");
@@ -20742,6 +20753,7 @@ void GpuModel::set_ablate(bool enabled) { impl_->set_ablate(enabled); }
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
 std::vector<uint8_t> GpuModel::save_window_state(int position) { return impl_->save_window_state(position); }
+std::vector<uint8_t> GpuModel::download_prompt_state(int position) { return impl_->download_prompt_state(position); }
 int GpuModel::restore_window_state(int position, const std::vector<uint8_t>& data) {
     return impl_->restore_window_state(position, data);
 }

@@ -84,6 +84,7 @@ public:
     int restore_prefix(PrefixPoint point);
     // Host checkpoints contain only the recurrent state. KV stays in the active sequence.
     std::vector<uint8_t> save_window_state(int position);
+    std::vector<uint8_t> download_prompt_state(int position);
     int restore_window_state(int position, const std::vector<uint8_t>& data);
     struct PrefixSnapshot {
         std::vector<uint8_t> data;

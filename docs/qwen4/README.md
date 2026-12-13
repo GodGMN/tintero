@@ -89,9 +89,13 @@ For code completions and repeated edits on a memory-constrained GPU, try the [IQ
 
 It keeps the 131,072-token context, sampling settings and full target vocabulary. MTP searches a [40,960-token table](../../data/qwen4-draft/README.md) plus up to 8,192 distinct out-of-table IDs from the current prompt and generated text. Start the engine in the extracted package or repository root so it can resolve the table path. To restore the previous draft search, remove `TINTERO_QWEN4_DRAFT_VOCAB_FILE` and `TINTERO_QWEN4_DRAFT_FIFO` from the coding preset and set `TINTERO_QWEN4_DRAFT_VOCAB=98304`.
 
+The coding preset uses five MTP steps and stops extending a draft when confidence falls below 0.75. The target sampler still uses temperature 1, top-p 0.95 and top-k 20. To restore the previous draft cutoff, set `TINTERO_QWEN4_MTP_MIN_P` to `"0.55"` in the preset.
+
+On an RTX 4070 with 12 GB and automatic expert cache sizing, raising the cutoff from 0.55 to 0.75 increased pooled decode from 181.93 to 190.55 tokens/s. The test ran four source completions and two coding chats with seeds 307, 1723 and 8191, up to 256 tokens each. The two policies ran in ABBA order. Consecutive seeds reused the same prompt. Across all 72 speculative requests, the 17,244 output tokens, finish reasons and initial logit hashes matched serial Q8 verification. Short chats can end during reasoning, so these rates include reasoning tokens.
+
 On an L4 with 8,848 MiB free, the compact proxy used 18.4 MiB, down from 91.9 MiB. The engine started with 4,309 expert slots, up from 4,239. Across two runs per policy in reverse order, sampled Python and Rust rose from 119.58 to 122.45 decode tokens/s including the first and repeated requests. The six other coding cases rose from 108.23 to 109.51 tokens/s. The benchmark used MTP5, temperature 1, top-p 0.95 and top-k 20. Both policies matched the serial Q8 reference.
 
-The expert cache chooses victims by age and frequency when all offloaded experts fit in host RAM. The suffix drafter tracks single-token renames, and three checkpoints spread across a long prompt take about 192 MiB of extra host RAM. To switch back, restart with `native-iq3-xxs.json`.
+The expert cache chooses victims by age and frequency when all offloaded experts fit in host RAM. The suffix drafter tracks renames of up to four tokens, and three checkpoints spread across a long prompt take about 192 MiB of extra host RAM. To switch back, restart with `native-iq3-xxs.json`.
 
 The IQ3_XXS filename describes a mixed quantization. In the first shard, 66 of the 123 routed expert tensors use IQ3_S (7.09 GiB), 10 use IQ3_XXS (0.96 GiB) and the remaining 47 use IQ1_M, IQ2 variants or Q4_K. A GPU profile can therefore show more time in IQ3_S kernels while running this preset. To check a local shard, run this from the repository root.
 
@@ -172,6 +176,22 @@ On an L4 with 10,600 MiB free, four synthetic 32,768-token prompts used 8,192-to
 For multiple questions or edits that change a long suffix, start the IQ3_XXS preset with
 `TINTERO_QWEN4_PREFIX_FORK=1 ./tintero.sh --config docs/qwen4/native-iq3-xxs.json`.
 When two prompts diverge, the engine moves the chunk checkpoint to the last complete chunk they share. A third request can reuse that checkpoint if it shares those tokens. The prompt-end checkpoint still handles exact repeats and extensions from an aligned end. Leave this option off for mostly append-only traffic, since the first extension after a fork can replay a longer partial conversation.
+
+The IQ3_XXS coding preset enables `TINTERO_QWEN4_PREFIX_BRANCH=1` with
+`TINTERO_QWEN4_PREFIX_WINDOWS=3`. When a file changes, the engine can keep the last complete chunk before the
+change in an unused host slot. A subsequent change at the same spot can resume there. The final chunk checkpoint
+stays available for a later append. The extra checkpoint uses the same RAM budget as regular windows and never
+evicts a planned window on capture. A full window budget, a pending system snapshot or the explicit fork policy
+takes precedence. Set `TINTERO_QWEN4_PREFIX_BRANCH=0` to disable this behavior.
+
+On an RTX 4070, a pair of eleven-request Rust workspace sequences took 61.87 seconds with the coding
+preset and the edit checkpoint disabled, and 54.20 seconds with it enabled (12.4% less time).
+The totals combine prompt and decode times, averaged over two runs per setting in ABBA order.
+The 7,910-token sequence fell from 23.85 to 19.76 seconds and the 23,840-token sequence from 38.01 to
+34.44 seconds. All 88 JSON responses were correct and matched the token IDs of serial Q8 verification.
+These workloads alternate middle edits and tail changes. Use `--workspace-revisit` alongside
+`--workspace-tokens 7910 --prefix --serial-verify` in `tools/qwen4_mtp_bench.py` to exercise this pattern.
+An unrelated prompt cannot reuse the edit point.
 
 On an L4 with 10,600 MiB free, the default checkpoint for an 8,192-token prompt was at 7,168. Editing token 6,145 forced a full read with either setting. On the next three edits, the new policy reused 6,144 tokens per request. Median prompt time fell from 3.055 s to 1.086 s across six such requests per policy in A–B–B–A order. Including 32 generated tokens per request, their combined time fell from 21.51 s to 9.46 s. Both policies used 134,425,632 device bytes for checkpoints. All 32 requests in the comparison matched the initial logits and generated IDs of a separate run without prefix caching. This measures reuse with a warm file cache, 1,024-token chunks, Q8 KV and strict MTP verification.
 
@@ -328,7 +348,17 @@ On an L4 starting with 10,600 MiB free, fast MTP5 matched the serial verificatio
 
 Use `--code-suite` to run four source completions (Python, Rust, TypeScript and C++) followed by two chat requests (Go and Python). The chat prompts use the GGUF template with thinking enabled. The benchmark checks token agreement and reports timings. It does not execute generated code or score task completion.
 
+For built-in coding chats, agent edits and workspace requests, check `think_closed` and `answer_complete` before comparing answer speeds. A short run can spend its entire budget on reasoning. The benchmark counts `answer_tokens` after `</think>` and before `<|im_end|>`. It marks a nonempty answer complete only when the end marker appears and the engine reports a stop. A complete answer can still contain incorrect code.
+
+`answer_first_ms` measures time from sending the request to receiving the first answer token. `answer_ms` measures time from the end of reasoning to the last answer token. `answer_tok_s` uses that interval and is null when no answer arrived or the interval was zero. These timings use client arrival times, so several tokens from one verification round can arrive together. `tok_s` still covers the full decode.
+
 When comparing draft policies, add `--prime-drafts` to read the n-gram rows touched by rejected proposals before timing any draft policy. The serial reference runs first as usual. Each policy then processes all prompts once in a separate process with the same parity checks. Only the reference and the measured runs appear in JSONL. The warmup writes diagnostics to stderr. Each measured process starts with fresh in-memory expert and prefix caches. File pages can still be evicted between runs.
+
+The benchmark disables saved expert profiles by default. To measure a restart, pass `--expert-profile FILE` with a profile from the same model and configuration. The benchmark reads it once and gives every process a private copy, including the reference and warmup. `expert_profile_supplied` records this choice. Check the engine log for the number of rows seeded. Incompatible layer or expert counts can prevent loading.
+
+With the full expert store in RAM and zero-copy slabs disabled, repeat the same benchmark with `TINTERO_QWEN4_HOT_SEED=0` to skip proactive GPU cache fills. This also disables warming after prefill. Keep the profile file and request order fixed. Unset the variable to restore the default.
+
+`startup_ms` measures time from launching the process to `READY`. It repeats on each row for that process. `process_elapsed_ms` runs from the same start through the current response, including earlier requests and benchmark work between requests. Compare the last row of matching sequences to include startup costs. `total_ms` still covers only prompt processing and decode for one request.
 
 On Linux, `storage_read_bytes` reports the change in the engine's `/proc/<pid>/io` read_bytes counter from immediately before each request through DONE. It covers the whole request and all engine threads, including reads unrelated to n-grams. A value of zero can include reads served from the OS cache. The field is null when the counter is unavailable.
 
@@ -407,7 +437,7 @@ The IQ3_XXS preset enables `TINTERO_QWEN4_SUFFIX_FIRST=1` and `TINTERO_QWEN4_SUF
 
 In an ABBA comparison on an L4 with 10,600 MiB free, the sampled 8K Python edit rose from 152 to 179 decode tokens/s on a repeated prompt. After changing one token in the last block, the engine reused 7,168 tokens and decode rose from 141 to 173 tokens/s. Total latency for that request fell from 1.75 to 1.59 seconds. Short Python and Rust completions changed by less than 1%. The comparison used 128 output tokens, seed 42, Q8 verification and the previous suffix policy as the control.
 
-Check `edit_file_present` alongside speed for synthetic edits. It reports whether the complete renamed file appears with the expected lines, after thinking for chats. A length cutoff can leave the file incomplete even when all tokens match the reference. The original 8K completion uses an 80-character prefix ending in `def su`. Use `--edit-line-prefix` to end before the first function instead. Keep the two workloads separate when comparing timings.
+Check `edit_file_present` alongside speed for synthetic edits. It reports whether the complete renamed file appears with the expected lines, after thinking for chats. A length cutoff can leave the file incomplete even when all tokens match the reference. The original 8K completion uses an 80-character prefix ending in `def su`. Use `--edit-line-prefix` to end before the first function instead. Add `--edit-pair` to rename both `threshold` to `max_batch_size` and `totals` to `counts_by_name` in the Python completion. The file check requires both edits. Compare timings only for matching prompts.
 
 For a complete edit, `edit_file_tokens` counts generated tokens through the last character of the first correct file. It includes thinking and any introductory text. `edit_file_ms` measures wall time from sending the request until the benchmark receives that token, including prefill. `edit_tail_tokens` and `edit_tail_ms` cover the remaining output through the last token. These four fields are null if the requested file is missing or incomplete. The benchmark locates the file after generation so a later token that changes its final line cannot produce a false success. Full-response throughput and token comparisons still use every output token.
 
@@ -415,9 +445,15 @@ For a complete edit, `edit_file_tokens` counts generated tokens through the last
 python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 8192 --edit-line-prefix --length 512 --suffix-first
 ```
 
-With suffix-first enabled, `TINTERO_QWEN4_SUFFIX_EDIT=1` lets the drafter learn the most recent single-token substitution during a request. It looks for seven matching tokens before the edit and three after it in the prompt. Subsequent copies can propose the replacement. The target model still verifies each proposal. Unset the variable or set it to `0` to restore ordinary suffix matching.
+With suffix-first enabled, `TINTERO_QWEN4_SUFFIX_EDIT=1` lets the drafter remember up to four distinct substitutions during a request. Learning a new replacement for the same source tokens updates the existing entry and moves it to the front. When the list fills up, the next distinct substitution displaces the oldest one. The original and replacement may each span one to four tokens and can differ in length. It looks for seven matching tokens before the edit and three after it in the prompt. Subsequent copies can propose the replacement. If verification ends midway through a replacement, the drafter resumes at the next token. It abandons that position as soon as a committed token differs. The target model still verifies each proposal. Unset the variable or set it to `0` to restore ordinary suffix matching.
 
-On an L4 starting with 8,848 MiB free, the sampled 32K tool chat with cached prefix rose from 94.67 to 99.42 decode tokens/s at the default cap of seven. The first request rose from 85.03 to 85.91. The 8K line-aligned completion with cached prefix rose from 88.71 to 97.28. These runs used seeds 42 and 73, a 512-token limit, and `--stop-token 248044`. The chat ended after 366 or 466 tokens. Both completions reached the limit. The chat test reversed process order on a second pass, while the completion test ran once per setting. All 36 speculative outputs across caps 7 and 15 matched serial Q8 verification and contained the complete revised file.
+On an L4 starting with 8,848 MiB free, the original single-token rule improved the sampled 32K tool chat with cached prefix from 94.67 to 99.42 decode tokens/s at the default cap of seven. The first request rose from 85.03 to 85.91. The 8K line-aligned completion with cached prefix rose from 88.71 to 97.28. These runs used seeds 42 and 73, a 512-token limit, and `--stop-token 248044`. The chat ended after 366 or 466 tokens. Both completions reached the limit. The chat test reversed process order on a second pass, while the completion test ran once per setting. All 36 speculative outputs across caps 7 and 15 matched serial Q8 verification and contained the complete revised file.
+
+In a separate L4 test, four multi-token renames averaged 111.28 decode tokens/s with the new rule and 107.13 with the single-token rule in v0.4.0. Time to receive the complete file fell by 2.53%. Each process handled three 8K source edits, a 32K tool chat and a single-token control, repeating each request once. The second pair of processes ran in reverse order. All 40 responses matched the serial Q8 token IDs. These timings cover repeated substitutions in Python files.
+
+Keeping four substitutions instead of one increased pooled decode speed from 114.92 to 120.08 tokens/s on three completed double renames. The time to receive the edited file fell by 2.47%. These were two 8K Python completions and one 32K tool chat on an L4 with 8,848 MiB free, with two requests per case in each of four processes in ABBA order. A fourth double rename was incomplete even in serial mode and is excluded from these rates. The single-rename control changed by less than 0.1% in decode speed. All 40 speculative responses matched serial Q8 verification.
+
+Tracking the source position across verification rounds reduced the number of rounds from 1,108 to 1,068 on six exact file edits. Pooled decode rose from 126.51 to 129.89 tokens/s and time to receive the edited file fell by 2.26%. A Python queue rename accounted for 28 of the 40 saved rounds. The two newly added tasks with exact files gained 0.30% together. The L4 test used the same memory budget and ABBA order, seven 8K tasks and one 32K tool chat. Two Python edits failed the file check even in serial mode. Across all eight tasks, all 64 speculative outputs matched serial Q8 verification and pooled decode rose from 126.55 to 129.15 tokens/s.
 
 For edits that copy most of the input, try `TINTERO_QWEN4_SUFFIX_MAX_EXTRA=14` to allow up to 15 proposals. Restore `6` for the IQ3_XXS preset. This option requires a single text request on SM 8.9 with fast MTP verification and suffix snapshots enabled. MTP still chains at most seven steps. Wider verification uses two groups of at most eight rows for dense projections. Each group has at least two rows so it uses multi-row arithmetic. The engine reserves more rollback storage at startup, which can reduce expert cache capacity even when no suffix matches.
 
@@ -655,6 +691,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_PREFIX_TRIM=1` | When replacing a cached prompt, reclaim unused elastic KV pages for experts. Single request only, without live LoRA. Enabled by the IQ3_XXS preset, otherwise off. |
 | `TINTERO_QWEN4_PREFIX_SPREAD=1` | With at least three host windows, cover the last two boundaries and spread the rest. Count the latest boundary only once if the GPU already holds it. Default off. |
 | `TINTERO_QWEN4_PREFIX_WINDOWS=N` | Keep the latest N prefill window states in RAM for edits to a cached text prompt. Single request only, without live LoRA or DFlash2. Range 0–16, default 0. |
+| `TINTERO_QWEN4_PREFIX_BRANCH=1` | Use a spare prefix window for the shared chunk before an edit. Requires host windows. Default off. |
 | `TINTERO_QWEN4_PREFIX_FORK=1` | With prefix caching enabled, save the last complete chunk shared by two prompts when their endings differ. Use this for repeated edits or questions about the same document. The first edit may still require a full read. Appending to an edited prompt can replay more of the tail. Default off. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |
