@@ -215,3 +215,69 @@ retrieval and final-answer checks support that use within the tested scope.
 Keep plain decoding available for strict short formats and prefer plain
 batching for throughput. Track the sampling difference and the proposal
 parity failure separately. No production defaults were changed here.
+
+## Follow-up investigation in #166
+
+### Where the short answer changes
+
+Run `python tests/ik2_draw_compare.py extra-pr extra-plain` to pair
+the draws by seed and count the token immediately following each complete
+two-token prefix. The script checks draft activity and uses the Inkling
+token IDs from this fixture. The prefix counts differ slightly from the
+second-token counts above because the first token must also match.
+
+| Prefix | Mode | Prefix count | End message | Newline |
+|---|---|---:|---:|---:|
+| Pick red | Adaptive | 1,207 | 291 | 886 |
+| Pick red | Plain | 1,230 | 409 | 787 |
+| Pick blue | Adaptive | 223 | 119 | 102 |
+| Pick blue | Plain | 193 | 109 | 83 |
+
+The main difference is the third token after “Pick red”. The end-message
+marker (200010) is distinct from the final sampling stop (200006). A
+five-token budget allows some extra output after the marker. The strict
+score requires a normal stop as well.
+
+For a separate diagnostic, log the normalized target probability of
+200010 **before** drawing or rejection sampling. In the serial loop use
+`sample_dist` on a copy of the candidates before `pick_weighted`. In
+`spec_step` inspect `dist` before `verify_draft` can mutate it. Restrict
+the latter to the row at absolute position 37 whose input is 150682
+after 33836. The draft distribution is available only on proposal rows.
+The final row samples directly from the target.
+
+A temporary instrumented build ran seeds 3000–3127 on the same prompt
+at a 32K limit. With the drafter loaded, switch between serial steps,
+adaptive verification and fixed widths 2, 3 and 4, resetting the controller
+between groups. At each fixed width the target assigned 0.251799 to
+end-message after “Pick red”, the same as the adaptive block. At width
+2 it was a bonus token. At widths 3 and 4 the draft gave it just 0.00068
+probability. The serial target assigned 0.260389. The block/serial
+difference is already visible before the acceptance draw. A separate
+serial run without draft weights at 128K also gave 0.260389.
+
+These traces isolate the computation within the diagnostic build. Its
+serial output differed from the original executable for 14 of the first
+128 draws, excluding warmup. Do not extrapolate its probabilities to
+the original 1,536-seed sweep. The temporary instrumentation and runtime
+mode switch are excluded from the engine changes.
+
+### Grouped draft projections on HIP
+
+Set `IK2_DF2_MV8=2` to use one eight-row projection per active
+DFlash2 proposal slot in a single launch. A second grid dimension indexes
+the slot while the weights and scales are shared. This keeps the per-slot
+reduction order of the single-request path. It applies to eligible Q4
+and Q8 proposal projections. Context writes retain their previous
+dispatch. The default (1) keeps MV8 for eight rows and WMMA for wider
+projections. Mode 0 disables MV8. CUDA projection selection is unchanged.
+
+The HIP unit test compares two, five and eight grouped slots against
+independent launches for both bit widths, including a padded output
+stride. For checkpoint validation run the same binary three times.
+
+```bash
+for mode in 1 2 0; do
+    IK2_DF2_MV8=$mode ik2_dflash2_test --checkpoint "$DRAFT"
+done
+```

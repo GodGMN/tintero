@@ -165,13 +165,15 @@ static __global__ void quantize_rows(const uint16_t* input, int k, uint8_t* pack
 }
 
 #ifdef STRATA_USE_HIP
-// Fast 8-weight/lane coalesced backbone GEMM for rows == 8 (standard DFlash2 block):
+// Fast 8-weight/lane coalesced backbone GEMM for one DFlash2 block per grid.y slice:
 // 1 wave/row (4 waves/block -> 256..3456 blocks saturating all 96 CUs), 64-bit/32-bit coalesced weight loads,
 // 128-bit x loads, v_perm_b32 bias-subtract unpack, and hardware v_dot2_f32_f16 (0 LDS, 0 barriers).
 template<int Bits>
 static __global__ void project_quant_mv8(const uint8_t* __restrict__ weights, const float* __restrict__ scales,
                                          const uint16_t* __restrict__ x, int n, int k, float* __restrict__ y, int ld) {
     using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+    x += size_t(blockIdx.y) * 8 * k;
+    y += size_t(blockIdx.y) * 8 * ld;
     constexpr int warps = 4;
     const int row = blockIdx.x * warps + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;

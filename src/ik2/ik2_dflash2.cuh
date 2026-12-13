@@ -60,24 +60,24 @@ void block(Drafter* d, int proposals, int active = 1, const int* slots = nullptr
         else
             norm<<<T, 256, 0, d->s>>>(d->x, d->res, l.in_norm, width, d->h);
         conv_input(d, l.attention_conv, T);
-        project_backbone(d, l.wq, qdim, width, d->hb, T, d->q, qdim);
-        project_backbone(d, l.wk, kdim, width, d->hb, T, d->kk, kdim);
-        project_backbone(d, l.wv, kdim, width, d->hb, T, d->vv, kdim);
+        project_backbone(d, l.wq, qdim, width, d->hb, T, d->q, qdim, active);
+        project_backbone(d, l.wk, kdim, width, d->hb, T, d->kk, kdim, active);
+        project_backbone(d, l.wv, kdim, width, d->hb, T, d->vv, kdim, active);
         prepare_keys(d, d->q, l.q_norm, T, heads, d->pos);
         prepare_keys(d, d->kk, l.k_norm, T, kv_heads, d->pos);
         round_values(d, d->vv, T * kdim);
         k::dflash2_attn(d->q, l.kc, l.vc, d->pos, window - 1, d->kk, d->vv, kBlock, heads, kv_heads,
                         1.f / std::sqrt(float(head_dim)), 8, d->scratch, d->o, d->s, l.cap, active, slots);
         backbone_input(d, d->o, T * qdim, d->hb);
-        project_backbone(d, l.wo, width, qdim, d->hb, T, d->h, width);
+        project_backbone(d, l.wo, width, qdim, d->hb, T, d->h, width, active);
         conv_output(d, l.attention_conv, T);
         norm<<<T, 256, 0, d->s>>>(d->x, d->res, l.post_norm, width, d->h);
         conv_input(d, l.mlp_conv, T);
-        project_backbone(d, l.wgu, 2 * ff, width, d->hb, T, d->gu, 2 * ff);
+        project_backbone(d, l.wgu, 2 * ff, width, d->hb, T, d->gu, 2 * ff, active);
         round_values(d, d->gu, T * 2 * ff);
         k::silu_mul_bf16(d->gu, T, ff, d->hb2, d->s);
         if (d->bits != 16) bf16_to_half<<<(T*ff+255)/256, 256, 0, d->s>>>(d->hb2, T*ff);
-        project_backbone(d, l.wd, width, ff, d->hb2, T, d->h, width);
+        project_backbone(d, l.wd, width, ff, d->hb2, T, d->h, width, active);
         conv_output(d, l.mlp_conv, T);
     }
     norm<<<T, 256, 0, d->s>>>(d->x, d->res, d->norm, width, d->h);

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from ik2_adaptive_validation import FINAL, score
 from ik2_adaptive_slots import main as slots
+from ik2_draw_compare import compare
 
 
 class ValidationTests(unittest.TestCase):
@@ -29,6 +30,19 @@ class ValidationTests(unittest.TestCase):
         self.assertTrue(score("draw", None, "Pick blue<|end_message|>", "stop")[1])
         self.assertFalse(score("draw", None, "Pick blue", "length")[1])
         self.assertFalse(score("draw", None, "Pick red\nPick blue", "stop")[1])
+
+    def test_paired_draws(self):
+        stop = dict(answer="Pick red", finish="stop", ids=[33836, 150682, 200010], rounds=1)
+        more = dict(answer="Pick red\nPick blue", finish="length", ids=[33836, 150682, 198], rounds=1)
+        adaptive = {7: stop, 9: more}
+        plain = {9: dict(stop, rounds=0), 7: dict(more, rounds=0)}
+        result = compare(adaptive, plain)
+        self.assertEqual((result["adaptive_only"], result["plain_only"]), (1, 1))
+        self.assertEqual(result["adaptive"]["red"], dict(count=2, end_message=1, newline=1))
+        with self.assertRaises(ValueError):
+            compare(adaptive, {8: plain[7], 9: plain[9]})
+        with self.assertRaises(ValueError):
+            compare(adaptive, adaptive)
 
     def test_concurrent(self):
         argv = ["test", "--engine", "fake", "--draft", "df", "--preset", "fake"]
