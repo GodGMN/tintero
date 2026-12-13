@@ -89,7 +89,14 @@ cudaError_t cudaMalloc(void** ptr, size_t bytes) {
 cudaError_t cudaMallocHost(void** ptr, size_t bytes) { return cudaHostAlloc(ptr, bytes, 0); }
 cudaError_t cudaFree(void* ptr) { std::free(ptr); return cudaSuccess; }
 cudaError_t cudaMemGetInfo(size_t* free, size_t* total) {
-    *free = *total = size_t{16} << 30;
+    size_t tot_bytes = size_t{16} << 30;
+    if (const char* v = std::getenv("IK2_TEST_VRAM_TOTAL_MIB"); v && *v)
+        tot_bytes = static_cast<size_t>(std::strtoull(v, nullptr, 10)) << 20;
+    size_t free_bytes = tot_bytes;
+    if (const char* v = std::getenv("IK2_TEST_VRAM_FREE_MIB"); v && *v)
+        free_bytes = static_cast<size_t>(std::strtoull(v, nullptr, 10)) << 20;
+    *free = free_bytes;
+    *total = tot_bytes;
     return cudaSuccess;
 }
 cudaError_t cudaGetDeviceCount(int* count) { *count = 1; return cudaSuccess; }
