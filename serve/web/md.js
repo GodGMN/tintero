@@ -25,7 +25,9 @@ function blocks(lines, out) {
     if ((m = line.match(FENCE))) {
       const fence = m[1], lang = m[2], body = [];
       i++;
-      while (i < lines.length && !lines[i].trim().startsWith(fence)) body.push(lines[i++]);
+      // closed only by a line of the same fence character, at least as long, and nothing else
+      const close = new RegExp(`^\\s*${fence[0] === "`" ? "`" : "~"}{${fence.length},}\\s*$`);
+      while (i < lines.length && !close.test(lines[i])) body.push(lines[i++]);
       i++;                                            // the closing fence (or the end of a streaming answer)
       out.append(codeBlock(body.join("\n"), lang));
       continue;
@@ -57,7 +59,8 @@ function blocks(lines, out) {
     if (ITEM.test(line)) { i = list(lines, i, out); continue; }
     const para = [];
     while (i < lines.length && lines[i].trim() && !FENCE.test(lines[i]) && !HEAD.test(lines[i]) &&
-           !QUOTE.test(lines[i]) && !(para.length && ITEM.test(lines[i])) && !RULE.test(lines[i])) {
+           !QUOTE.test(lines[i]) && !(para.length && ITEM.test(lines[i])) && !RULE.test(lines[i]) &&
+           !(para.length && TROW.test(lines[i]) && i + 1 < lines.length && TSEP.test(lines[i + 1]))) {
       para.push(lines[i++]);
     }
     if (!para.length) para.push(lines[i++]);
@@ -94,6 +97,7 @@ function list(lines, i, out) {
       continue;
     }
     if (m && m[1].length < indent) break;
+    if (m && m[1].length === indent) break;            // the other kind of list at this level: a list of its own
     if (!line.trim()) {
       const next = lines[i + 1];
       if (next === undefined || !(next.match(ITEM) || /^\s{2,}\S/.test(next))) break;
@@ -129,19 +133,21 @@ function codeBlock(text, lang) {
 // ---------------------------------------------------------------- inline
 const TOKENS = [
   ["code", /`([^`\n]+)`/],
-  ["link", /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/],
-  ["url", /\bhttps?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/],
+  ["link", /\[([^\]\n]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/],
+  ["url", /\bhttps?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))*(?:[^\s<>().,;:!?'"]|\([^\s<>()]*\))/],
   ["strong", /\*\*(?=\S)([^\n]*?\S)\*\*|__(?=\S)([^\n]*?\S)__/],
   ["del", /~~(?=\S)([^\n]*?\S)~~/],
   ["em", /\*(?=[^\s*])([^*\n]*?[^\s*])\*|(?<![\w])_(?=\S)([^_\n]*?\S)_(?![\w])/],
 ];
 
-export function inline(text) {
+// inLink: inside a link's text, where another link would nest one <a> in another
+export function inline(text, inLink = false) {
   const frag = document.createDocumentFragment();
   let rest = text;
   while (rest) {
     let best = null;
     for (const [kind, re] of TOKENS) {
+      if (inLink && (kind === "link" || kind === "url")) continue;
       const m = rest.match(re);
       if (m && (best === null || m.index < best.m.index)) best = {kind, m};
     }
@@ -150,9 +156,9 @@ export function inline(text) {
     if (m.index) frag.append(rest.slice(0, m.index));
     const inner = m[1] !== undefined ? m[1] : m[2];
     if (kind === "code") frag.append(h("code", null, inner));
-    else if (kind === "link") frag.append(h("a", {href: m[2], target: "_blank", rel: "noopener noreferrer"}, inline(m[1])));
+    else if (kind === "link") frag.append(h("a", {href: m[2], target: "_blank", rel: "noopener noreferrer"}, inline(m[1], true)));
     else if (kind === "url") frag.append(h("a", {href: m[0], target: "_blank", rel: "noopener noreferrer"}, m[0]));
-    else frag.append(h(kind, null, inline(inner)));
+    else frag.append(h(kind, null, inline(inner, inLink)));
     rest = rest.slice(m.index + m[0].length);
   }
   return frag;

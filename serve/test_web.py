@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import sys
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
@@ -67,9 +68,38 @@ class WebApp(unittest.TestCase):
 
     def test_nothing_else(self):
         for path in ("/web/../server.py", "/web/%2e%2e/server.py", "/web/..%2fserver.py", "/web/missing.js",
-                     "/web/.hidden.js", "/web/fonts/x.css", "/web/test_web.py", "/web"):
+                     "/web/.hidden.js", "/web/fonts/x.css", "/web/test_web.py", "/web", "/web/",
+                     "/web/index.html", "/web/Index.html", "/web/INDEX.HTML", "/web/C:app.js", "/web/x:app.js",
+                     "/web/..%5capp.js", "/web/a%5capp.js"):   # (// and /// are /: http.server folds them)
             with self.subTest(path=path):
                 self.assertEqual(self.get(path)[0], 404)
+
+    def test_security_headers_on_every_file(self):
+        for path in ("/", "/web/app.js", "/web/app.css", "/web/icon-32.png"):
+            with self.subTest(path=path):
+                _, headers, _ = self.get(path)
+                self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+                self.assertEqual(headers["X-Frame-Options"], "DENY")
+                self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+                self.assertEqual(headers["Cache-Control"], "no-cache")
+
+    def test_no_links_out_of_the_folder(self):
+        """A link inside serve/web to a file elsewhere is not served, whatever its name."""
+        outside = Path(tempfile.mkdtemp()) / "secret.js"
+        outside.write_text("secret")
+        link = WEB_DIR / "zz-link-test.js"
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("no symlinks here")
+        try:
+            status, _, body = self.get("/web/zz-link-test.js")
+            self.assertEqual(status, 404)
+            self.assertNotIn(b"secret", body)
+        finally:
+            link.unlink()
+            outside.unlink()
+            outside.parent.rmdir()
 
     def test_every_reference_resolves(self):
         """Each file index.html links and each module imports is there, so a rename cannot leave a blank page."""

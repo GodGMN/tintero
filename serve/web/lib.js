@@ -98,8 +98,8 @@ export function gib(bytes, digits = 1) { return isNum(bytes) ? (bytes / 2 ** 30)
 export function secs(s) {
   if (!isNum(s)) return "–";
   if (s < 1) return `${Math.round(s * 1000)} ms`;
-  if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)} s`;
-  const m = Math.floor(s / 60), r = Math.round(s % 60);
+  if (s < 59.5) return `${s.toFixed(s < 9.95 ? 1 : 0)} s`;
+  const t = Math.round(s), m = Math.floor(t / 60), r = t % 60;   // (119.7 s: 2 min 0 s, not 1 min 60 s)
   if (m < 60) return `${m} min ${r} s`;
   return `${Math.floor(m / 60)} h ${m % 60} min`;
 }
