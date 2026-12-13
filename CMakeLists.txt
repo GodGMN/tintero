@@ -175,6 +175,13 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILE
     target_compile_definitions(tintero PRIVATE IK2_HOST_AVX2=1)
     target_link_libraries(tintero PRIVATE OpenMP::OpenMP_CXX)
   endif()
+  # Experimental: host evaluation of missed Qwen4 experts (TINTERO_QWEN4_CPU_MISS=1). Only measured with
+  # CUDA on Linux so far; every other build compiles the stubs in cpu_experts.hpp.
+  if(TINTERO_ENABLE_CUDA AND NOT TINTERO_ENABLE_HIP AND NOT MSVC)
+    target_sources(tintero PRIVATE src/qwen4/cpu_experts.cpp)
+    set_source_files_properties(src/qwen4/cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CPU_EXPERTS=1)
+  endif()
 endif()
 
 if(STRATA_BUILD_TESTS)

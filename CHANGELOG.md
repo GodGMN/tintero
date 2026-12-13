@@ -5,6 +5,7 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- Experimental `TINTERO_QWEN4_CPU_MISS=1` for Qwen4 on CUDA cards that hold only part of the routed experts: decode and verify passes compute missed experts on the CPU from the pinned host pool instead of uploading them. Off by default. [Settings](docs/qwen4/README.md).
 - Fix the `TINTERO_QWEN4_PROFILE=1` decode table with MTP or DFlash2: verify passes were counted as prompt reading.
 
 ## v0.4.0 - 2026-12-13
