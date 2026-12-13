@@ -326,6 +326,8 @@ When comparing draft policies, add `--prime-drafts` to read the n-gram rows touc
 
 The benchmark disables saved expert profiles by default. To measure a restart, pass `--expert-profile FILE` with a profile from the same model and configuration. The benchmark reads it once and gives every process a private copy, including the reference and warmup. `expert_profile_supplied` records this choice. Check the engine log for the number of rows seeded. Incompatible layer or expert counts can prevent loading.
 
+With the full expert store in RAM and zero-copy slabs disabled, repeat the same benchmark with `TINTERO_QWEN4_HOT_SEED=0` to skip proactive GPU cache fills. This also disables warming after prefill. Keep the profile file and request order fixed. Unset the variable to restore the default.
+
 `startup_ms` measures time from launching the process to `READY`. It repeats on each row for that process. `process_elapsed_ms` runs from the same start through the current response, including earlier requests and benchmark work between requests. Compare the last row of matching sequences to include startup costs. `total_ms` still covers only prompt processing and decode for one request.
 
 On Linux, `storage_read_bytes` reports the change in the engine's `/proc/<pid>/io` read_bytes counter from immediately before each request through DONE. It covers the whole request and all engine threads, including reads unrelated to n-grams. A value of zero can include reads served from the OS cache. The field is null when the counter is unavailable.
