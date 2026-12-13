@@ -6,6 +6,20 @@ import tempfile
 from pathlib import Path
 
 
+def check_formats(run):
+    import numpy as np
+    from gguf import GGMLQuantizationType
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.qwen4_gpu_parity import make_quant_bytes
+
+    rng = np.random.default_rng(42)
+    for kind in (0, 1, 6, 8, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 29, 30):
+        name = GGMLQuantizationType(kind).name
+        payload = make_quant_bytes(rng, (2048, 64), kind)
+        run(2048, 64, kind, payload, f"{name} 64x2048", success=True)
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "projection.gguf"
@@ -22,6 +36,7 @@ def main():
             if result.returncode != status or expected not in output or (success and "PASS" not in output):
                 raise AssertionError(f"Expected {expected!r}, got {result.returncode}: {output}")
 
+        check_formats(run)
         q8 = struct.pack("<e", -0.003) + bytes(range(128, 160))
         q4 = struct.pack("<ee", 0.001, 0.004) + bytes(range(140))
         run(32, 65, 8, q8 * 65, "Q8_0 64x32", success=True)

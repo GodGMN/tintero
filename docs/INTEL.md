@@ -8,7 +8,7 @@ synchronizes with the host. This implementation prioritizes numerical verificati
 
 The engine supports serial text generation. Image inputs, LoRA, speculative
 decoding, concurrent slots, Intel GPU telemetry and Inkling inference are outside
-this first implementation. No B50 throughput or memory measurements are available.
+this first implementation.
 
 ## Linux build
 
@@ -90,4 +90,18 @@ If `ocloc` is available during CPU test configuration, CTest also invokes
 the Intel offline compiler for PCI ID `0xe212`. For versioned executables,
 set `-DTINTERO_OCLOC=/absolute/path/to/ocloc`. This check requires the OpenCL
 CPU runtime and SYCL image dumping. It validates compilation for Battlemage G21.
-Physical GPU execution and a full-size Qwen4 checkpoint still need validation.
+
+## Arc Pro B50 validation
+
+Tested on an Intel Arc Pro B50 (8086:e212) with the Linux xe driver, oneAPI
+2026.1.1 and the Level Zero runtime on a Ryzen 3 2200G. The GPU exposed a
+16 GiB BAR. Both miniature models matched the scalar reference token IDs with
+512 MiB, 1 MiB and zero cache. The largest absolute logit difference was
+0.003841. The 18 projection formats also passed individually with 64 rows
+and 2,048 columns. The CPU and GPU executions use separate build settings.
+
+The platform negotiated PCIe 3.0 ×1 on the upstream bridge (01:00.0 on this
+system). During transfers it sustained 0.83 GB/s to the GPU and 0.91 GB/s back
+using 16 synchronous 64 MiB copies per direction from pinned host memory.
+Check the upstream bridge under load before comparing results on another system.
+A separate device allocation test wrote and verified a 12 GiB pattern.
