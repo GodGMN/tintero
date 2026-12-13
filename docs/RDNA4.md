@@ -406,3 +406,97 @@ checks passed in both the 946-check default and 948-check Prefill runs. A
 separate synthetic comparison with the parent binary also matched byte for byte
 in both run orders. HIP syntax checks passed for gfx1100, gfx1151 and gfx1200.
 Hardware measurements cover gfx1201 only.
+
+### R9700 FP8 attention at long context
+
+The baseline is `1afd2c23`. The gfx1201 attention kernel reads a 16-byte
+E4M3 fragment as four words and converts both byte pairs of each word using
+`v_cvt_pk_f32_fp8`. All finite E4M3 values fit exactly in FP16. In an
+exhaustive device check of 65,536 pairs, the only bit differences from the
+software expansion occurred in the 1,020 pairs containing NaN. Hardware
+canonicalizes NaNs. Keep this conversion inside the attention product.
+The cache writer, stored bytes and public unpack operation are unchanged.
+
+For staged token-major FP8, keep query fragments in registers across the
+key loop even with a single wave. Swap the two eight-token halves of V in
+shared memory for fragments 4 through 7 to spread transposed stores across
+banks. Undo the swap before the matrix product. The reduction order, masks,
+relative bias, splits and KV capacity are unchanged. The register and V
+layout changes exclude paged caches. FP4 and FP16 retain their existing paths.
+
+Isolated attention times in microseconds on the R9700, with 24 query heads,
+eight KV heads and 128 features per head. The decode call uses 128 splits.
+Prefill uses 512 queries, eight splits and four waves. Each run takes the
+median of nine HIP event intervals of 32 decode or two prefill calls after
+one interval of warmup. The table reports the median of three runs per
+build in candidate, baseline, baseline, candidate, candidate, baseline order.
+Output checksums matched in all cases. These calls use linear storage.
+
+| Keys | Decode before | Decode after | Prefill before | Prefill after |
+|---:|---:|---:|---:|---:|
+| 1,024 | 56.70 | 51.81 | 292.60 | 299.50 |
+| 8,192 | 117.53 | 85.94 | 2,014.58 | 1,911.88 |
+| 32,768 | 319.69 | 202.61 | 7,529.63 | 7,242.31 |
+| 65,536 | 635.30 | 387.87 | 14,722.37 | 13,965.05 |
+
+At 65,536 keys, keeping Q in registers alone took 442 µs for decode in an
+exploratory run. Exchanging pairs of V rows between lanes before writing to
+shared memory took 700 µs with native conversion and the original query
+layout. We discarded that variant. The 1,024-key prefill result above was
+2.4% slower. No preset or threshold was changed.
+
+To repeat the full-model comparison, select the R9700 and run from the
+repository root with the exported tokenizer and IQ4_NL GGUF installed.
+Use separate executables for the two builds.
+
+```bash
+preset=docs/inkling2-mini/ik2-mini-gfx1201-prefill.json
+python3 tests/ik2_r9700.py "$preset" /tmp/fp8-base --extended --engine "$base"
+python3 tests/ik2_r9700.py "$preset" /tmp/fp8-new --extended --engine "$candidate"
+python3 tests/ik2_r9700.py "$preset" /tmp/fp8-check --extended \
+  --score /tmp/fp8-new/engine.log --compare /tmp/fp8-base/engine.log
+```
+
+The HIP suite now also checks 392,957 keys across twelve 32K FP8 slabs
+against the existing analytic reference. Null linear cache pointers force
+table lookup. Both the 948-check default and 950-check Prefill runs passed.
+A separate device comparison used signed finite FP8 inputs in four slabs
+and 1 or 67 queries at lengths 32,767–32,769, 65,535–65,537, 131,008 and
+131,071. All 1,671,168 output floats were finite and matched byte for byte.
+Syntax checks passed for gfx1100, gfx1151 and gfx1200. Only gfx1201 ran on
+hardware.
+
+With default BLAS selection, the baseline ran first and the candidate second.
+The model is Inkling-2-Mini IQ4_NL with FP8 KV, 4,096-token chunks, one slot
+and no draft model. Each long input has one uncached prefill and one cached
+32-step greedy decode per build. Rates use the decode duration only.
+
+| Input | Prefill before (s) | Prefill after (s) | Decode before (tok/s) | Decode after (tok/s) |
+|---:|---:|---:|---:|---:|
+| 32,704 | 10.639 | 10.375 | 79.60 | 84.88 |
+| 65,472 | 25.246 | 24.292 | 66.39 | 77.29 |
+| 131,008 | 66.095 | 63.152 | 50.71 | 63.49 |
+
+Both runs retrieved all three phrases exactly and scored 15/24 with and
+without a shared prefix. Prompt lengths, prefix reuse and finish reasons
+matched throughout. The strict comparison above failed on request 1.
+55/65 continuations matched exactly. Eight differences were in the warmup
+and short speed tests, two in cached replays at 32K and 128K.
+
+For a second comparison, export `ROCBLAS_USE_HIPBLASLT=0` for both
+executables, use new output directories and reverse the run order.
+The strict comparison then passed all 65 requests, including all generated
+token IDs. Both builds scored 16/24 without the prefix and 15/24 with it.
+Both recovered the three phrases exactly. The change in the baseline's
+score is another reason to keep the BLAS override out of presets.
+
+| Input | Prefill before (s) | Prefill after (s) | Decode before (tok/s) | Decode after (tok/s) |
+|---:|---:|---:|---:|---:|
+| 32,704 | 11.020 | 10.762 | 79.60 | 84.88 |
+| 65,472 | 26.019 | 25.091 | 66.39 | 77.29 |
+| 131,008 | 67.669 | 64.750 | 50.71 | 63.37 |
+
+At 131,008 input tokens, decode improved by 25.2% with default BLAS
+selection and 25.0% with the override. Prefill time fell by 4.5% and
+4.3% respectively. These runs cover one R9700 with one retrieval
+prompt per depth. They do not measure speculative or concurrent serving.
