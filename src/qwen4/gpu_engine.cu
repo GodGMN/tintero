@@ -4686,13 +4686,181 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     }
 }
 
+#if QWEN4_DEVICE_RDNA2_SDOT4
+// RDNA 2 body of recurrent_wy_scan_kernel. Without matrix cores the emulated mma16816 fragments spilled
+// ~1.7 KB per lane here, so the three products read their operands straight from LDS into v_dot2_f32_f16:
+//   products with S  (V_new and O): thread (jp, tq) = (tid >> 3, tid & 7) owns rows jp + 16a, tokens tq + 8b;
+//   state update      (S += V_new @ Ks): thread (jb, kb) = (tid >> 4, tid & 15) owns rows jb + 8i, columns kb + 16r.
+// Ks is staged transposed so every operand is a contiguous run of half pairs; the row strides keep the 8 or 16
+// rows a wave reads at once on distinct LDS banks.
+__device__ __forceinline__ void rdna2_dot8(float& acc, const uint4& a, const uint4& b) {
+    acc = mma_emu::dot2_f16(a.x, b.x, acc);
+    acc = mma_emu::dot2_f16(a.y, b.y, acc);
+    acc = mma_emu::dot2_f16(a.z, b.z, acc);
+    acc = mma_emu::dot2_f16(a.w, b.w, acc);
+}
+
+__device__ __forceinline__ void recurrent_wy_scan_rdna2(const __half* __restrict__ wy_W, const __half* __restrict__ wy_U,
+                                                        const __half* __restrict__ wy_Qs, const __half* __restrict__ wy_Ks,
+                                                        const __half* __restrict__ wy_M, const float* __restrict__ wy_g_end,
+                                                        float* __restrict__ state_mem, float* __restrict__ raw_out,
+                                                        int value_heads, int M, int n_chunks) {
+    constexpr int BT = 32;
+    constexpr int D = 128;
+    const int head = blockIdx.x;
+    const int j0 = blockIdx.y * 32;
+    const int tid = threadIdx.x;
+    const int jp = tid >> 3, tq = tid & 7;
+    const int jb = tid >> 4, kb = tid & 15;
+    const int val_width = value_heads * D;
+    const float q_scale = rsqrtf(float(D));
+
+    __shared__ __align__(16) __half s_Sh[32][136];
+    __shared__ __align__(16) __half s_W[BT][136];
+    __shared__ __align__(16) __half s_Q[BT][136];
+    __shared__ __align__(16) __half s_KT[D][40];
+    __shared__ __align__(16) __half s_Vnew[32][40];
+    __shared__ __align__(16) __half s_M[BT][40];
+    __shared__ __align__(16) __half s_U[BT][40];
+
+    float* S_head = state_mem + size_t(head) * D * D;
+    float s_reg[4][8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) s_reg[i][r] = S_head[size_t(j0 + jb + 8 * i) * D + kb + 16 * r];
+    }
+
+    for (int c = 0; c < n_chunks; ++c) {
+        const size_t hc_off = (size_t(head) * n_chunks + c) * BT * D;
+        const size_t hm_off = (size_t(head) * n_chunks + c) * BT * BT;
+        const int m0 = c * BT;
+
+        // 1. Stage half(S), W, Qs, U[:, j0..j0+31], M and Ks^T.
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) s_Sh[jb + 8 * i][kb + 16 * r] = __float2half_rn(s_reg[i][r]);
+        }
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int idx = tid + 128 * n;
+            const int r = idx >> 4, v = idx & 15;
+            *reinterpret_cast<uint4*>(&s_W[r][v * 8]) = reinterpret_cast<const uint4*>(wy_W + hc_off + r * D)[v];
+            *reinterpret_cast<uint4*>(&s_Q[r][v * 8]) = reinterpret_cast<const uint4*>(wy_Qs + hc_off + r * D)[v];
+        }
+        {
+            const int r = tid >> 2, v = tid & 3;
+            *reinterpret_cast<uint4*>(&s_U[r][v * 8]) = reinterpret_cast<const uint4*>(wy_U + hc_off + r * D + j0)[v];
+            *reinterpret_cast<uint4*>(&s_M[r][v * 8]) = reinterpret_cast<const uint4*>(wy_M + hm_off + r * BT)[v];
+        }
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int idx = tid + 128 * n;
+            const int t = idx & 31, v = idx >> 5;
+            const uint4 kv = reinterpret_cast<const uint4*>(wy_Ks + hc_off + t * D)[v];
+            const __half* kh = reinterpret_cast<const __half*>(&kv);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) s_KT[v * 8 + e][t] = kh[e];
+        }
+        __syncthreads();
+
+        // 2. V_new = U^T - S_old @ W^T and the first half of O, S_old @ Qs^T, in one pass over S.
+        float acc_v[2][4] = {}, acc_o[2][4] = {};
+        #pragma unroll 4
+        for (int o = 0; o < D / 8; ++o) {
+            uint4 sa[2], w[4], q[4];
+            #pragma unroll
+            for (int a = 0; a < 2; ++a) sa[a] = *reinterpret_cast<const uint4*>(&s_Sh[jp + 16 * a][8 * o]);
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                w[b] = *reinterpret_cast<const uint4*>(&s_W[tq + 8 * b][8 * o]);
+                q[b] = *reinterpret_cast<const uint4*>(&s_Q[tq + 8 * b][8 * o]);
+            }
+            #pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    rdna2_dot8(acc_v[a][b], sa[a], w[b]);
+                    rdna2_dot8(acc_o[a][b], sa[a], q[b]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int a = 0; a < 2; ++a) {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int j = jp + 16 * a, t = tq + 8 * b;
+                s_Vnew[j][t] = __float2half_rn(__half2float(s_U[t][j]) - acc_v[a][b]);
+            }
+        }
+        __syncthreads();
+
+        // 3. O += V_new @ M_causal^T, written out scaled.
+        #pragma unroll
+        for (int o = 0; o < BT / 8; ++o) {
+            uint4 va[2], mb[4];
+            #pragma unroll
+            for (int a = 0; a < 2; ++a) va[a] = *reinterpret_cast<const uint4*>(&s_Vnew[jp + 16 * a][8 * o]);
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) mb[b] = *reinterpret_cast<const uint4*>(&s_M[tq + 8 * b][8 * o]);
+            #pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) rdna2_dot8(acc_o[a][b], va[a], mb[b]);
+            }
+        }
+        #pragma unroll
+        for (int a = 0; a < 2; ++a) {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int m = m0 + tq + 8 * b;
+                if (m < M) raw_out[size_t(m) * val_width + head * D + j0 + jp + 16 * a] = acc_o[a][b] * q_scale;
+            }
+        }
+
+        // 4. S = g_end * S + V_new @ Ks, the 32-token product summed apart before it meets the state.
+        float upd[4][8] = {};
+        #pragma unroll
+        for (int o = 0; o < BT / 8; ++o) {
+            uint4 vv[4], kk[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) vv[i] = *reinterpret_cast<const uint4*>(&s_Vnew[jb + 8 * i][8 * o]);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) kk[r] = *reinterpret_cast<const uint4*>(&s_KT[kb + 16 * r][8 * o]);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) rdna2_dot8(upd[i][r], vv[i], kk[r]);
+            }
+        }
+        const float g_end = wy_g_end[size_t(head) * n_chunks + c];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) s_reg[i][r] = s_reg[i][r] * g_end + upd[i][r];
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) S_head[size_t(j0 + jb + 8 * i) * D + kb + 16 * r] = s_reg[i][r];
+    }
+}
+#endif
+
 // Pass 2 (register-resident FP32 state S tile, 32 value rows per block = 4 blocks/head):
 // Walks sub-chunks c = 0..n_chunks-1 with Tensor Cores (mma16816), updating S once every 32 tokens.
-__global__ void recurrent_wy_scan_kernel(const __half* __restrict__ wy_W, const __half* __restrict__ wy_U,
+__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __half* __restrict__ wy_W, const __half* __restrict__ wy_U,
                                          const __half* __restrict__ wy_Qs, const __half* __restrict__ wy_Ks,
                                          const __half* __restrict__ wy_M, const float* __restrict__ wy_g_end,
                                          float* __restrict__ state_mem, float* __restrict__ raw_out,
                                          int value_heads, int M, int n_chunks) {
+#if QWEN4_DEVICE_RDNA2_SDOT4
+    recurrent_wy_scan_rdna2(wy_W, wy_U, wy_Qs, wy_Ks, wy_M, wy_g_end, state_mem, raw_out, value_heads, M, n_chunks);
+#else
     constexpr int BT = 32;
     constexpr int D = 128;
     const int head = blockIdx.x;
@@ -4889,6 +5057,7 @@ __global__ void recurrent_wy_scan_kernel(const __half* __restrict__ wy_W, const 
             S_head[size_t(j0 + r_loc) * D + col] = s_reg[g][i];
         }
     }
+#endif
 }
 
 __global__ void recurrent_rmsnorm_gate_chunk_kernel(float* __restrict__ out,
