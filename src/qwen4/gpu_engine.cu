@@ -11541,6 +11541,8 @@ struct GpuModel::Impl {
     GpuBuf d_router_logits, d_exp_ids, d_exp_w, d_moe_mid;
     GpuBuf d_lora_low, d_lora_moe;
     int dense_lora_rank = 0, expert_lora_rank = 0;
+    // Some layer stores ffn_gate_exps and ffn_up_exps in different quant types; see run_moe.
+    bool mixed_gate_up_layers = false;
     GpuBuf d_exp_offsets, d_bucket_tok, d_bucket_w, d_bucket_pos;
     GpuBuf d_active_experts, d_n_active;
     GpuBuf d_hidden_half, d_moe_mid_half, d_moe_slot_out;
@@ -11944,6 +11946,13 @@ struct GpuModel::Impl {
         const size_t prefix_bytes = env_flag("TINTERO_QWEN4_PREFIX") ? 2 * rec_bytes + (size_t(32) << 20) : 0;
         dense_lora_rank = w.dense_lora_rank();
         expert_lora_rank = w.expert_lora_rank();
+        for (int i = 0; i <= n_layers && !mixed_gate_up_layers; ++i) {
+            const std::string p = "blk." + std::to_string(i) + ".";
+            if (!w.has(p + "ffn_gate_exps.weight") || !w.has(p + "ffn_up_exps.weight")) continue;
+            const TensorView g = w.view(p + "ffn_gate_exps.weight");
+            const TensorView u = w.view(p + "ffn_up_exps.weight");
+            mixed_gate_up_layers = g.type != u.type || g.row_bytes != u.row_bytes || g.expert_bytes != u.expert_bytes;
+        }
         const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes +
                                lora_scratch_bytes(std::max(prefill_chunk, kMaxVerifyTokens));
 
@@ -12607,7 +12616,7 @@ struct GpuModel::Impl {
         if (!binding || M <= binding->scratch_rows) return;
         const size_t rows = static_cast<size_t>(M);
         binding->scratch.low.alloc(rows * std::max(size_t(binding->dense_rank), size_t(binding->expert_rank) * k_used) * sizeof(float));
-        if (binding->expert_rank) {
+        if (binding->expert_rank || mixed_gate_up_layers) {
             binding->scratch.moe.alloc(rows * k_used * std::max(2 * ff_dim, width) * sizeof(float));
         }
         binding->scratch_rows = M;
@@ -12752,8 +12761,12 @@ struct GpuModel::Impl {
         return std::max(size_t(dense_lora_rank), size_t(expert_lora_rank) * k_used);
     }
 
+    // Expert LoRA or mixed gate/up types: the MoE runs per tensor and needs the host between layers,
+    // so the slab, doorbell and captured verify/MTP graphs stay off.
+    bool per_tensor_moe() const { return expert_lora_rank != 0 || mixed_gate_up_layers; }
+
     size_t lora_moe_cols() const {
-        return expert_lora_rank ? size_t(k_used) * std::max(2 * ff_dim, width) : 0;
+        return per_tensor_moe() ? size_t(k_used) * std::max(2 * ff_dim, width) : 0;
     }
 
     size_t lora_scratch_bytes(int M) const {
@@ -14985,13 +14998,20 @@ struct GpuModel::Impl {
         const bool graph_rows = cached && capturing_cache_graph;
         const bool use_cache = cached && !graph_rows && !window_layer_prefetched;
         const int* slots_of = graph_rows ? d_graph_rows.as<int>() : L.slot_of();
-        const bool expert_lora = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora;
+        // The grouped, overlap, doorbell and single-row kernels instantiate one quant type for both gate and up.
+        // A GGUF can store them in different types (e.g. Q4_K gate with Q6_K up), so such layers take the
+        // per-tensor projections of the adapter path, which dispatch each tensor on its own type.
+        const bool mixed_gate_up = !L.moe_fused && (L.gate_exps.type != L.up_exps.type ||
+                                                    L.gate_exps.row_bytes != L.up_exps.row_bytes ||
+                                                    L.gate_exps.expert_bytes != L.up_exps.expert_bytes);
+        const bool per_tensor_experts = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora ||
+                                        mixed_gate_up;
         const bool cold_prune = use_cache && !graph_mode && cold_prune_for_layer(L.id, M);
-        const bool use_slab = zero_copy_slabs_ready && use_cache && !expert_lora && !cold_prune && !batch_decode && !batch_verify &&
+        const bool use_slab = zero_copy_slabs_ready && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
                               (M <= kMaxVerifyTokens) && (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts) &&
                               (L.id < kMaxDoorbellLayers) &&
                               (L.moe_fused || L.gate_exps.type == L.up_exps.type);
-        const bool use_doorbell = !use_slab && doorbell_active_pass && use_cache && !expert_lora && !cold_prune && !batch_verify &&
+        const bool use_doorbell = !use_slab && doorbell_active_pass && use_cache && !per_tensor_experts && !cold_prune && !batch_verify &&
                                   (M <= kMaxVerifyTokens) && (h_doorbell != nullptr) && (L.id < kMaxDoorbellLayers);
         // A cache-mode graph runs the hit pass alone, so its arithmetic is that of a step
         // without misses on the host-driven path.
@@ -14999,7 +15019,7 @@ struct GpuModel::Impl {
         // when a short chunk is already large enough for tensor cores.
         const bool prefill_mma = !verifying && !batch_decode && !batch_verify && !cold_prune &&
                                  tensor_cores && M >= moe_mma_min_m(L.down_exps.type);
-        const bool use_overlap = !prefill_mma && !use_slab && !use_doorbell && cached && !expert_lora && !batch_verify && (M <= kMaxVerifyTokens) &&
+        const bool use_overlap = !prefill_mma && !use_slab && !use_doorbell && cached && !per_tensor_experts && !batch_verify && (M <= kMaxVerifyTokens) &&
                                  (graph_rows ? split_hit_overlap
                                              : (!graph_mode && (cold_prune || (split_hit_overlap && !batch_decode))));
         const bool use_grouped_overlap = grouped_moe && !batch_decode && !batch_verify && !graph_rows && !cold_prune && (M >= 2) && (M <= kMaxVerifyTokens) &&
@@ -15596,7 +15616,7 @@ struct GpuModel::Impl {
             tick(kExpertUpload);
         }
 
-        if (expert_lora) {
+        if (per_tensor_experts) {
             run_adapted_experts(L, M, slots_of);
         } else if (M == 1) {
             if (L.moe_fused) {
@@ -19808,7 +19828,7 @@ struct GpuModel::Impl {
         ensure_kv_capacity(pos + 1);
 
         const bool can_slab_decode = can_use_slab_verify_graph && image_prompt.images.empty() && !ablate &&
-                                     !active_lora_generation && sequences.size() <= 1 && (expert_lora_rank == 0) &&
+                                     !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
                                      (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) &&
                                      !(compact && decode_proxy.ready() && output_w.on_gpu);
         if (can_slab_decode) {
@@ -19986,7 +20006,7 @@ struct GpuModel::Impl {
         }
 
         if (M <= kMaxVerifyTokens && zero_copy_slabs_ready && h_round_all_experts &&
-            (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) && expert_lora_rank == 0) {
+            (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) && !per_tensor_moe()) {
             const size_t round_exp_bytes = size_t(n_layers) * kMaxMoePlanSlots * sizeof(int);
             check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
                                        cudaMemcpyDeviceToHost, stream), "copy eager slab routed experts");
@@ -20210,7 +20230,7 @@ struct GpuModel::Impl {
                                    active_draft_proxy && active_draft_proxy->ready() && mtp_output.on_gpu &&
                                    (layers[n_layers].id < kMaxDoorbellLayers) &&
                                    !range_has_images(start_pos, M) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
-                                   (expert_lora_rank == 0) &&
+                                   !per_tensor_moe() &&
                                    (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         if (can_mtp_graph) {
             ++doorbell_seq;
@@ -20383,7 +20403,7 @@ struct GpuModel::Impl {
         drafts.reserve(count);
         if (state_only && suffix_state_only && count == 1 && !verify_decode_math && !exact_rows &&
             is_sm89() && width == 2048 && image_prompt.images.empty() && !ablate &&
-            !active_lora_generation && sequences.size() <= 1 && expert_lora_rank == 0 &&
+            !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
             layers[n_layers].slot_of() == nullptr) {
             run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::DirectSuffix);
             tick(kDraft);
@@ -20453,11 +20473,11 @@ struct GpuModel::Impl {
         const bool has_snaps = (count - 1 <= verify_snap_slots);
         const bool can_slab_verify = (count >= 2) && can_use_slab_verify_graph && has_snaps &&
                                      !range_has_images(pos, count) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
-                                     (expert_lora_rank == 0) &&
+                                     !per_tensor_moe() &&
                                      (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         const bool can_doorbell_verify = !can_slab_verify && (count >= 2) && can_use_cached_verify_graph && has_snaps &&
                                          !range_has_images(pos, count) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
-                                         (expert_lora_rank == 0) &&
+                                         !per_tensor_moe() &&
                                          (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         if (can_slab_verify) {
             const bool inline_top20 = (compact != nullptr) && (h_ranked_pinned != nullptr);
