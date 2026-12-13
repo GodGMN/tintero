@@ -63,14 +63,14 @@ Clone this repository and run `./install.sh` on Linux or double-click `INSTALL-T
 
 ### Qwen4-35B-A3B (CUDA)
 
-Put a Qwen4 GGUF (from [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) or [Qwen4-35B-A3B-Cyber-GGUF](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF)) in `models/` and start the `v0.4.0` CUDA image (tokenizer and chat template are loaded from the GGUF):
+Put a Qwen4 GGUF (from [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) or [Qwen4-35B-A3B-Cyber-GGUF](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF)) in `models/` and start the `v0.4.1` CUDA image (tokenizer and chat template are loaded from the GGUF):
 
 ```sh
 docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" \
   -e TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json \
   -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M.gguf \
-  ghcr.io/godgmn/tintero:v0.4.0-cuda
+  ghcr.io/godgmn/tintero:v0.4.1-cuda
 ```
 
 Once ready, send a request:
@@ -112,7 +112,7 @@ docker compose --profile cuda up --build --wait
 docker compose --profile hip up --build --wait
 ```
 
-Compose builds from this checkout. To run the prebuilt `v0.4.0` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
+Compose builds from this checkout. To run the prebuilt `v0.4.1` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
 
 On first start, Tintero exports the tokenizer from the GGUF into a Docker volume and reuses it on restart. An existing complete export in `ik2/tokenizer` takes precedence. Both the model and the existing tokenizer are mounted read-only. Compose waits for the engine to load the model before reporting the container healthy. Send the API request in step 3 when the command returns. If startup fails, use `docker compose logs cuda` or `docker compose logs hip`.
 

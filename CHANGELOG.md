@@ -3,8 +3,13 @@
 Tintero releases are published on GitHub (Releases). Changes that are merged but not yet in a release are listed under
 Unreleased. `VERSION` holds the number of the latest release.
 
-## Unreleased
+## v0.4.1 - 2026-12-13
 
+- **Bundled runtime abliteration for Qwen4-35B-A3B and Inkling-2-Mini:** ship the Qwen4-35B-A3B rank-2 block projection direction (`tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.f32`) alongside Inkling's `v21-pc4.f32` across Linux, Windows and Metal release archives and Docker images. `serve/server.py` loads both automatically while keeping ablation **off by default** (stock output unless a request sends `"ablate": true` or a preset enables it), and unifies `IK2_ABLATE_MODE` (`auto` / `on` / `off`) between native launches and Docker. Disable direction loading completely with `IK2_ABLATE_MODE=off`, `IK2_ABLATE=`, or `QWEN4_ABLATE_VEC=`.
+- **Built-in web app and live engine metrics:** chat, live speed/VRAM/expert-residency monitor and settings UI at `http://127.0.0.1:8085`.
+- **Guided native installer and `tintero doctor`:** `./install.sh` / `INSTALL-TINTERO.bat` for Linux and Windows, and `tintero.py doctor` for reproducible anonymized hardware and speed reports.
+- **VRAM/RAM pre-check and Qwen4 low-VRAM resilience:** pre-load VRAM/RAM feasibility check (`IK2_PRECHECK`) with per-layer GGUF page release, plus elastic Qwen4 expert memory reclamation and prefill buffer clamping under tight VRAM.
+- **AMD HIP updates:** experimental RDNA 2 (`gfx1030`–`gfx1036`) HIP support, and Radeon AI PRO R9700 (`gfx1201`) FP8 KV and adaptive MoE presets.
 - Experimental `TINTERO_QWEN4_CPU_MISS=1` for Qwen4 on CUDA cards that hold only part of the routed experts: decode and verify passes compute missed experts on the CPU from the pinned host pool instead of uploading them. Off by default. [Settings](docs/qwen4/README.md).
 - Fix the `TINTERO_QWEN4_PROFILE=1` decode table with MTP or DFlash2: verify passes were counted as prompt reading.
 
