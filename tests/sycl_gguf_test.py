@@ -28,7 +28,8 @@ def main():
         run(256, 2, 12, q4 * 2, "Q4_K 2x256", success=True)
         run(32, 65, 8, q8 * 64, "past end of GGUF")
         run(33, 1, 8, q8, "width")
-        run(32, 1, 1, bytes(64), "Q8_0 or Q4_K")
+        run(32, 1, 1, bytes(64), "F16 1x32", success=True)
+        run(32, 1, 2, bytes(18), "unsupported GGUF weight type")
 
 
 if __name__ == "__main__":

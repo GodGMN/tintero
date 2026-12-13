@@ -11,10 +11,17 @@ endif()
 
 add_library(tintero_sycl STATIC src/sycl/projection.cpp)
 target_include_directories(tintero_sycl PUBLIC src)
+target_compile_definitions(tintero_sycl PUBLIC TINTERO_SYCL=1)
 target_compile_options(tintero_sycl PUBLIC -fsycl)
 target_link_options(tintero_sycl PUBLIC -fsycl)
 add_executable(tintero-sycl-check src/sycl/check.cpp)
 target_link_libraries(tintero-sycl-check PRIVATE tintero_sycl)
+
+add_executable(tintero-qwen4-sycl
+  src/sycl/main.cpp src/sycl/weights.cpp
+  src/qwen4/attention.cpp src/qwen4/recurrent.cpp src/qwen4/moe.cpp
+  src/qwen4/ple.cpp src/qwen4/model.cpp)
+target_link_libraries(tintero-qwen4-sycl PRIVATE tintero_sycl Threads::Threads)
 
 if(TINTERO_BUILD_TESTS)
   enable_testing()
@@ -26,4 +33,14 @@ if(TINTERO_BUILD_TESTS)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(NAME sycl_gguf COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_gguf_test.py
            $<TARGET_FILE:tintero-sycl-check> ${sycl_test_args})
+  add_test(NAME sycl_qwen4 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_qwen4_smoke.py
+           $<TARGET_FILE:tintero-qwen4-sycl> ${sycl_test_args})
+  set_tests_properties(sycl_qwen4 PROPERTIES TIMEOUT 300)
+  if(TINTERO_SYCL_TEST_CPU)
+    find_program(TINTERO_OCLOC ocloc)
+    if(TINTERO_OCLOC)
+      add_test(NAME sycl_b50_offline COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_b50_offline.py
+               $<TARGET_FILE:tintero-sycl-check> ${TINTERO_OCLOC})
+    endif()
+  endif()
 endif()

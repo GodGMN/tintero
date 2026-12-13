@@ -12,7 +12,7 @@ namespace qwen4 {
 using Vec = std::vector<float>;
 struct LoraPair;
 
-// GGUF quant type IDs supported by native Qwen4 CUDA kernels.
+// GGUF quant type IDs used by the Qwen4 weight decoders.
 enum Quant : uint32_t {
     QUANT_F32     = 0,
     QUANT_F16     = 1,
@@ -53,11 +53,20 @@ struct TensorView {
 // GGUF dimensions are returned in file order. Dimension zero varies fastest.
 class Weights {
 public:
+#ifdef TINTERO_SYCL
+    struct SyclOptions {
+        bool cpu = false;
+        bool scalar_reference = false;
+        size_t cache_mib = 512;
+    };
+    Weights(const std::string& path, SyclOptions options);
+#else
     // draft_path: the MTP head or DFlash2 drafter GGUF, or empty. An MTP head's block keeps its
     // name (blk.N after the main blocks) and its other tensors get the prefix "mtp.". A DFlash2
     // drafter's tensors all get the prefix "dflash.".
     explicit Weights(const std::string& path, const std::string& draft_path = "",
                      const std::vector<std::string>& lora_args = {});
+#endif
     ~Weights();
     Weights(const Weights&) = delete;
     Weights& operator=(const Weights&) = delete;

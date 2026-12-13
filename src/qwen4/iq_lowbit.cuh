@@ -7,7 +7,14 @@
 #include <cstdint>
 #include <cstring>
 
+#ifdef TINTERO_SYCL
+#define Q4_INLINE inline
+#define Q4_HD
+#else
 #include <cuda_fp16.h>
+#define Q4_INLINE __host__ __device__ __forceinline__
+#define Q4_HD __host__ __device__
+#endif
 
 #include "device_arch.cuh"
 #include "iq_lowbit_tables.h"
@@ -15,6 +22,7 @@
 
 namespace qwen4::iq_lowbit {
 
+#ifndef TINTERO_SYCL
 static __device__ __constant__ int8_t kIQ4NLValues[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
        1,   13,  25,  38,  53,  69,  89, 113
@@ -44,11 +52,12 @@ static __device__ const uint64_t d_iq2xs_grid[512] = {Q4_IQ2XS_GRID};
 static __device__ const uint64_t d_iq2s_grid[1024] = {Q4_IQ2S_GRID};
 static __device__ const uint32_t d_iq3s_grid[512] = {Q4_IQ3S_GRID};
 static __device__ const uint64_t d_iq1s_grid[2048] = {Q4_IQ1S_GRID};
-[[maybe_unused]] static const uint64_t h_iq2xxs_grid[256] = {Q4_IQ2XXS_GRID};
-[[maybe_unused]] static const uint64_t h_iq2xs_grid[512] = {Q4_IQ2XS_GRID};
-[[maybe_unused]] static const uint64_t h_iq2s_grid[1024] = {Q4_IQ2S_GRID};
-[[maybe_unused]] static const uint32_t h_iq3s_grid[512] = {Q4_IQ3S_GRID};
-[[maybe_unused]] static const uint64_t h_iq1s_grid[2048] = {Q4_IQ1S_GRID};
+#endif
+[[maybe_unused]] static constexpr uint64_t h_iq2xxs_grid[256] = {Q4_IQ2XXS_GRID};
+[[maybe_unused]] static constexpr uint64_t h_iq2xs_grid[512] = {Q4_IQ2XS_GRID};
+[[maybe_unused]] static constexpr uint64_t h_iq2s_grid[1024] = {Q4_IQ2S_GRID};
+[[maybe_unused]] static constexpr uint32_t h_iq3s_grid[512] = {Q4_IQ3S_GRID};
+[[maybe_unused]] static constexpr uint64_t h_iq1s_grid[2048] = {Q4_IQ1S_GRID};
 
 #if QWEN4_DEVICE_PASS
 #define Q4_IQ_GRID(name, i) __ldg(d_##name + (i))
@@ -56,16 +65,16 @@ static __device__ const uint64_t d_iq1s_grid[2048] = {Q4_IQ1S_GRID};
 #define Q4_IQ_GRID(name, i) h_##name[i]
 #endif
 
-__host__ __device__ constexpr bool is_type(uint32_t q) {
+Q4_HD constexpr bool is_type(uint32_t q) {
     return q == QUANT_IQ2_XXS || q == QUANT_IQ2_XS || q == QUANT_IQ2_S || q == QUANT_IQ3_S || q == QUANT_IQ1_M;
 }
 
-__host__ __device__ constexpr int block_bytes(uint32_t q) {
+Q4_HD constexpr int block_bytes(uint32_t q) {
     return q == QUANT_IQ2_XXS ? 66 : q == QUANT_IQ2_XS ? 74 : q == QUANT_IQ2_S ? 82 : q == QUANT_IQ3_S ? 110
          : q == QUANT_IQ1_M ? 56 : 0;
 }
 
-__host__ __device__ __forceinline__ float half_bits_to_float(uint16_t bits) {
+Q4_INLINE float half_bits_to_float(uint16_t bits) {
 #if QWEN4_DEVICE_PASS
     return __half2float(__ushort_as_half(bits));
 #else
@@ -90,12 +99,12 @@ __host__ __device__ __forceinline__ float half_bits_to_float(uint16_t bits) {
 #endif
 }
 
-__host__ __device__ __forceinline__ uint32_t u16_at(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8); }
+Q4_INLINE uint32_t u16_at(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8); }
 
-__host__ __device__ __forceinline__ uint32_t u32_at(const uint8_t* p) { return u16_at(p) | (u16_at(p + 2) << 16); }
+Q4_INLINE uint32_t u32_at(const uint8_t* p) { return u16_at(p) | (u16_at(p + 2) << 16); }
 
 // ggml's ksigns_iq2xs: seven sign bits and an eighth that makes the count even.
-__host__ __device__ __forceinline__ uint32_t signs8(uint32_t s7) {
+Q4_INLINE uint32_t signs8(uint32_t s7) {
 #if QWEN4_DEVICE_PASS
     return s7 | (static_cast<uint32_t>(__popc(s7) & 1) << 7);
 #else
@@ -106,7 +115,7 @@ __host__ __device__ __forceinline__ uint32_t signs8(uint32_t s7) {
 #endif
 }
 
-__host__ __device__ __forceinline__ uint32_t grid_byte(uint64_t g, int j) { return uint32_t(g >> (8 * j)) & 0xFFu; }
+Q4_INLINE uint32_t grid_byte(uint64_t g, int j) { return uint32_t(g >> (8 * j)) & 0xFFu; }
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 
@@ -350,7 +359,7 @@ __device__ __forceinline__ void unpack16(const uint8_t* __restrict__ row, int k,
 
 // Weight `loc` (0..255) of the block at `blk`.
 template <uint32_t Q>
-__host__ __device__ __forceinline__ float value(const uint8_t* blk, int loc) {
+Q4_INLINE float value(const uint8_t* blk, int loc) {
     const int ib32 = loc >> 5, l = (loc >> 3) & 3, j = loc & 7;
     if constexpr (Q == QUANT_IQ2_XXS) {
         // d, then per 32: 4 grid bytes and a u32 of 4 x 7 sign bits and a 4-bit scale
@@ -404,3 +413,6 @@ __host__ __device__ __forceinline__ float value(const uint8_t* blk, int loc) {
 }
 
 }  // namespace qwen4::iq_lowbit
+
+#undef Q4_INLINE
+#undef Q4_HD

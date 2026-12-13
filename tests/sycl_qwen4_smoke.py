@@ -1,0 +1,116 @@
+"""Compare complete SYCL and scalar token loops using Tintero's miniature Qwen4."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+
+import numpy as np
+from gguf import GGMLQuantizationType, dequantize
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from serve.server import StrataEngine, engine_args
+from tools.qwen4_gpu_parity import build_mini_qwen4
+
+ENGINE, *DEVICE = sys.argv[1:]
+PROMPT = [1, 7, 3]
+
+
+def run(model, *flags, prompt=PROMPT, count=4):
+    dump = model.parent / "logits.bin"
+    dump.unlink(missing_ok=True)
+    args = [ENGINE, "--model", str(model), "--tokens", ",".join(map(str, prompt)),
+            "--gen", str(count), *flags]
+    result = subprocess.run(args, text=True, capture_output=True, timeout=120,
+                            env=dict(os.environ, TINTERO_QWEN4_DUMP_LOGITS=str(dump)))
+    if result.returncode:
+        raise RuntimeError(result.stderr)
+    ids = list(map(int, result.stdout.split("generated:")[1].split()))
+    logits = np.fromfile(dump, dtype=np.float32).reshape(count, 128)
+    if not np.isfinite(logits).all() or ids != logits.argmax(axis=1).tolist():
+        raise AssertionError(f"Bad logits or greedy tokens: {ids}")
+    return ids, logits
+
+
+def unpack_tensors(tensors):
+    # Independent decoder from gguf-py. Preserve GGUF dimension order and metadata.
+    result = []
+    for name, shape, kind, data in tensors:
+        if kind == 0:
+            result.append((name, shape, kind, data))
+            continue
+        raw = np.frombuffer(data, dtype=np.uint8).reshape(int(np.prod(shape[1:])), -1)
+        values = dequantize(raw, GGMLQuantizationType(kind))
+        result.append((name, shape, 0, values.astype("<f4").tobytes()))
+    return result
+
+
+def compare(model, split, oracle):
+    expected, ref = run(oracle, "--scalar-reference")
+    for path, budget in [(model, "512"), (split, "1"), (model, "0")]:
+        ids, logits = run(path, *DEVICE, "--cache-mib", budget)
+        error = np.max(np.abs(logits - ref))
+        print(path.name, budget, ids, "max_abs_error", error, flush=True)
+        if ids != expected or error > 0.01:
+            raise AssertionError(f"Expected {expected}, got {ids}, logit error {error}")
+    return expected
+
+
+def check_server(model, expected):
+    config = json.loads((ROOT / "docs/qwen4/sycl-b50.json").read_text())
+    args = engine_args(config)
+    args[args.index("--model") + 1] = str(model)
+    args[args.index("--max-context") + 1] = "320"
+    engine = StrataEngine(ENGINE, [*args, *DEVICE])
+    try:
+        if not engine.can_stop or engine.max_context != 320 or engine.info["engine"] != "qwen4-sycl":
+            raise AssertionError(engine.info)
+
+        def generate(sampling):
+            return [t for t in engine.generate(PROMPT, 4, sampling, threading.Event()) if t is not None]
+
+        if generate({"temperature": 0}) != expected:
+            raise AssertionError("Server and CLI tokens differ")
+        sampling = {"temperature": 0.8, "top_k": 8, "seed": 123}
+        if generate(sampling) != generate(sampling):
+            raise AssertionError("Seeded sampling did not repeat")
+        stream = engine.generate(PROMPT, 90, {"temperature": 0}, threading.Event())
+        next(t for t in stream if t is not None)
+        stream.close()
+        if generate({"temperature": 0}) != expected:
+            raise AssertionError("Session did not reset after STOP")
+    finally:
+        engine.close()
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        for low in (False, True):
+            model, split, _ = build_mini_qwen4(directory, extra_quants=not low, low_bit=low)
+            oracle_dir = directory / "fp32"
+            oracle_dir.mkdir(exist_ok=True)
+            oracle, _, _ = build_mini_qwen4(oracle_dir, extra_quants=not low, low_bit=low,
+                                            transform_tensors=unpack_tensors)
+            expected = compare(model, split, oracle)
+            if not low:
+                check_server(split, expected)
+                # Cross the 16-token sparse attention budget and compare the next five steps.
+                prompt = list(range(1, 25))
+                ids, actual = run(split, *DEVICE, prompt=prompt, count=5)
+                reference, logits = run(oracle, "--scalar-reference", prompt=prompt, count=5)
+                if ids != reference or np.max(np.abs(actual - logits)) > 0.01:
+                    raise AssertionError("Sparse attention mismatch")
+            with model.open("r+b") as f:
+                f.truncate(model.stat().st_size // 2)
+            result = subprocess.run([ENGINE, "--model", str(model), "--tokens", "1", *DEVICE],
+                                    capture_output=True, text=True, timeout=30)
+            if result.returncode != 1 or "past end of GGUF" not in result.stderr:
+                raise AssertionError(f"Truncated model: {result.stderr}")
+
+
+if __name__ == "__main__":
+    main()

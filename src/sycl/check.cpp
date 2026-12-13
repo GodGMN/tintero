@@ -1,20 +1,13 @@
+#include "intel_device.hpp"
 #include "projection.hpp"
 #include "ik2/gguf_reader.hpp"
-#include "qwen4/weights.hpp"
+#include "qwen4/weight_codec.hpp"
 #include <bit>
 #include <cmath>
 #include <iostream>
 #include <string_view>
 
 namespace {
-
-sycl::device select_device(bool cpu) {
-    if (cpu) return sycl::device(sycl::cpu_selector_v);
-    for (const auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
-        if (d.get_info<sycl::info::device::vendor_id>() == 0x8086) return d;
-    }
-    throw std::runtime_error("No Intel GPU visible to SYCL. Check sycl-ls or use --cpu for validation.");
-}
 
 float half_value(const uint8_t* p) {
     return static_cast<float>(std::bit_cast<sycl::half>(uint16_t(p[0] | p[1] << 8)));
@@ -27,6 +20,13 @@ double reference(uint32_t type, const uint8_t* p, const std::vector<float>& x) {
         for (size_t i = 0; i < x.size(); i += 32, p += 34)
             for (int j = 0; j < 32; ++j)
                 sum += double(half_value(p)) * int8_t(p[2+j]) * x[i+j];
+        return sum;
+    }
+    if (type != qwen4::QUANT_Q4_K) {
+        qwen4::dispatch(type, [&](auto format) {
+            for (size_t i = 0; i < x.size(); ++i)
+                sum += double(qwen4::unpack<decltype(format)::value>(p, int(i))) * x[i];
+        });
         return sum;
     }
     for (size_t i = 0; i < x.size(); i += 256, p += 144) {
@@ -51,11 +51,14 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
            const uint8_t* data, size_t stride) {
     std::vector<float> x(width);
     for (size_t i = 0; i < width; ++i) x[i] = std::sin(float(i+1) * 0.37f);
-    sycl::buffer<uint8_t> weights(data, sycl::range<1>(rows * stride));
-    sycl::buffer<float> input(static_cast<const float*>(x.data()), sycl::range<1>(width));
-    sycl::buffer<float> result{sycl::range<1>(rows)};
-    tintero::intel::project(queue, type, width, weights, input, result).wait_and_throw();
-    sycl::host_accessor actual(result, sycl::read_only);
+    using tintero::intel::DeviceBuffer;
+    DeviceBuffer<uint8_t> weights(queue, rows * stride);
+    DeviceBuffer<float> input(queue, width), result(queue, rows);
+    queue.memcpy(weights.data(), data, rows * stride).wait_and_throw();
+    queue.memcpy(input.data(), x.data(), width * sizeof(float)).wait_and_throw();
+    tintero::intel::project(queue, type, width, weights, input, result, rows).wait_and_throw();
+    std::vector<float> actual(rows);
+    queue.memcpy(actual.data(), result.data(), rows * sizeof(float)).wait_and_throw();
     double max_error = 0;
     for (size_t r = 0; r < rows; ++r) {
         const double expected = reference(type, data + r * stride, x);
@@ -90,9 +93,8 @@ void fixture(sycl::queue& queue, uint32_t type) {
 void check_file(sycl::queue& queue, const char* path, const char* name) {
     strata::GgufFile file(path);
     const auto* t = file.find(name);
-    if (!t || t->shape.size() != 2 || !t->shape[0] || !t->shape[1] ||
-        (t->type != qwen4::QUANT_Q8_0 && t->type != qwen4::QUANT_Q4_K))
-        throw std::invalid_argument("Expected a named 2D Q8_0 or Q4_K tensor");
+    if (!t || t->shape.size() != 2 || !t->shape[0] || !t->shape[1])
+        throw std::invalid_argument("Expected a named 2D tensor");
     int elems, bytes;
     if (!strata::block_geometry(t->type, elems, bytes) || t->shape[0] % elems ||
         t->shape[0] > (1u << 20))
@@ -111,12 +113,10 @@ int main(int argc, char** argv) try {
     const int first = cpu ? 2 : 1;
     if (argc != first && argc != first + 2)
         throw std::invalid_argument("Usage: tintero-sycl-check [--cpu] [model.gguf tensor_name]");
-    const auto device = select_device(cpu);
+    auto queue = tintero::intel::make_queue(cpu);
+    const auto device = queue.get_device();
     std::cout << (cpu ? "CPU " : "Intel GPU ") << device.get_info<sycl::info::device::name>()
               << " memory_bytes=" << device.get_info<sycl::info::device::global_mem_size>() << '\n';
-    sycl::queue queue(device, [](sycl::exception_list errors) {
-        for (auto e : errors) std::rethrow_exception(e);
-    });
     if (argc == first) {
         fixture(queue, qwen4::QUANT_Q8_0);
         fixture(queue, qwen4::QUANT_Q4_K);

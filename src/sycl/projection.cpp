@@ -1,5 +1,6 @@
 #include "projection.hpp"
-#include "qwen4/weights.hpp"
+#include "qwen4/weight_codec.hpp"
+#include "ik2/gguf_reader.hpp"
 #include <stdexcept>
 
 namespace tintero::intel {
@@ -16,59 +17,65 @@ float scale(const uint8_t* p) {
 }
 
 template<bool q4>
-sycl::event launch(sycl::queue& queue, size_t width, sycl::buffer<uint8_t>& weights,
-                   sycl::buffer<float>& input, sycl::buffer<float>& output) {
+float block_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
     constexpr size_t block = q4 ? 256 : 32;
     constexpr size_t bytes = q4 ? 144 : 34;
-    constexpr size_t lanes = 32;
-    const size_t rows = output.size();
-    if (!rows || !width || width % block || input.size() != width ||
-        weights.size() % rows || weights.size() / rows % bytes ||
-        weights.size() / rows / bytes != width / block || input == output)
-        throw std::invalid_argument("Invalid SYCL projection dimensions or aliased buffers");
-
-    return queue.submit([&](sycl::handler& h) {
-        sycl::accessor w(weights, h, sycl::read_only);
-        sycl::accessor x(input, h, sycl::read_only);
-        sycl::accessor y(output, h, sycl::write_only, sycl::no_init);
-        h.parallel_for(sycl::nd_range<1>(rows * lanes, lanes), [=](sycl::nd_item<1> item) {
-            const size_t row = item.get_group(0);
-            const size_t lane = item.get_local_id(0);
-            const auto* data = w.get_multi_ptr<sycl::access::decorated::no>().get();
-            float sum = 0;
-            for (size_t b = 0; b < width / block; ++b) {
-                const auto* p = data + (row * (width / block) + b) * bytes;
-                const float d = scale(p);
-                if constexpr (!q4) {
-                    sum += d * static_cast<int8_t>(p[2 + lane]) * x[b * block + lane];
-                } else {
-                    const float m = scale(p + 2);
-                    const auto* s = p + 4;
-                    for (int g = 0; g < 8; ++g) {
-                        // Q4_K stores the high two bits of groups 4..7 in groups 0..3.
-                        const int a = g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
-                        const int z = g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
-                        const int q = (p[16 + (g / 2) * 32 + lane] >> (4 * (g % 2))) & 15;
-                        sum += (d * a * q - m * z) * x[b * block + g * 32 + lane];
-                    }
-                }
+    float sum = 0;
+    for (size_t b = 0; b < width / block; ++b) {
+        const auto* p = data + b * bytes;
+        const float d = scale(p);
+        if constexpr (!q4) {
+            sum += d * static_cast<int8_t>(p[2 + lane]) * x[b * block + lane];
+        } else {
+            const float m = scale(p + 2);
+            const auto* s = p + 4;
+            for (int g = 0; g < 8; ++g) {
+                // Q4_K stores the high two bits of groups 4..7 in groups 0..3.
+                const int a = g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
+                const int z = g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
+                const int q = (p[16 + (g / 2) * 32 + lane] >> (4 * (g % 2))) & 15;
+                sum += (d * a * q - m * z) * x[b * block + g * 32 + lane];
             }
-            const float dot = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>());
-            if (lane == 0) y[row] = dot;
-        });
-    });
+        }
+    }
+    return sum;
 }
 
 } // namespace
 
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
-                    sycl::buffer<uint8_t>& weights, sycl::buffer<float>& input,
-                    sycl::buffer<float>& output) {
-    switch (type) {
-    case qwen4::QUANT_Q8_0: return launch<false>(queue, width, weights, input, output);
-    case qwen4::QUANT_Q4_K: return launch<true>(queue, width, weights, input, output);
-    default: throw std::invalid_argument("Expected Q8_0 or Q4_K weights");
-    }
+                    const DeviceBuffer<uint8_t>& weights, const DeviceBuffer<float>& input,
+                    DeviceBuffer<float>& output, size_t rows) {
+    int block, bytes;
+    if (!strata::block_geometry(type, block, bytes) || !rows || rows > INT32_MAX ||
+        !width || width > INT32_MAX || width % block || input.size() < width ||
+        output.size() < rows || weights.size() % rows ||
+        weights.size() / rows != width / block * bytes || input.data() == output.data())
+        throw std::invalid_argument("Invalid SYCL matrix format or dimensions");
+    const size_t stride = weights.size() / rows;
+    const auto* data = weights.data();
+    const float* x = input.data();
+    float* y = output.data();
+    sycl::event done;
+    qwen4::dispatch(type, [&](auto format) {
+        constexpr auto quant = decltype(format)::value;
+        constexpr size_t lanes = 32;
+        done = queue.parallel_for(sycl::nd_range<1>(rows * lanes, lanes), [=](sycl::nd_item<1> item) {
+            const size_t row = item.get_group(0);
+            const size_t lane = item.get_local_id(0);
+            const auto* p = data + row * stride;
+            float sum = 0;
+            if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q8_0) {
+                sum = block_dot<quant == qwen4::QUANT_Q4_K>(p, x, width, lane);
+            } else {
+                for (size_t i = lane; i < width; i += lanes)
+                    sum += qwen4::unpack<quant>(p, int(i)) * x[i];
+            }
+            const float dot = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>());
+            if (lane == 0) y[row] = dot;
+        });
+    });
+    return done;
 }
 
 } // namespace tintero::intel

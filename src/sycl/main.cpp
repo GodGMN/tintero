@@ -1,0 +1,179 @@
+#include "qwen4/model.hpp"
+#include "ik2/ik2_metal_dispatch.h"
+#include "ik2/ik2_sampler.hpp"
+
+#include <charconv>
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+
+int integer(std::string_view text) {
+    int value;
+    auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size())
+        throw std::invalid_argument("Invalid integer: " + std::string(text));
+    return value;
+}
+
+std::vector<int> tokens(std::string_view csv) {
+    std::vector<int> ids;
+    for (;;) {
+        const auto comma = csv.find(',');
+        ids.push_back(integer(csv.substr(0, comma)));
+        if (comma == csv.npos) return ids;
+        csv.remove_prefix(comma + 1);
+    }
+}
+
+struct Request {
+    int limit = 1;
+    std::vector<int> prompt, stops;
+    ik2::engine::SampleCfg sampling;
+    std::mt19937_64 rng{std::random_device{}()};
+};
+
+struct Session {
+    qwen4::Model model;
+    int context, eos;
+    bool gpu;
+
+    void ready() const {
+        std::cout << "INFO engine=qwen4-sycl engine_kind=qwen4 model=Qwen4 gpus=" << int(gpu)
+                  << " cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=0 ablate=0 live_lora=0 ctx="
+                  << context << "\nREADY " << context << " stop" << std::endl;
+    }
+
+    void generate(Request& req, const std::atomic_bool& stop, bool stream) {
+        if (req.limit < 1 || req.prompt.empty() || req.prompt.size() > size_t(context) ||
+            req.limit > context - int(req.prompt.size()) + 1)
+            throw std::invalid_argument("Invalid prompt or generation length for context");
+        std::ofstream dump;
+        if (!stream) {
+            if (const char* path = std::getenv("TINTERO_QWEN4_DUMP_LOGITS"); path && *path) {
+                dump.exceptions(std::ios::badbit | std::ios::failbit);
+                dump.open(path, std::ios::binary);
+            }
+        }
+        model.reset();
+        ik2::engine::PenaltyHistory history;
+        history.reset(req.sampling, req.prompt);
+        auto start = Clock::now();
+        qwen4::Vec logits;
+        auto progress = start;
+        for (size_t i = 0; i < req.prompt.size() && !stop; ++i) {
+            logits = model.step(req.prompt[i], i + 1 == req.prompt.size());
+            if (stream && Clock::now() - progress >= std::chrono::seconds(2)) {
+                progress = Clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(progress - start).count();
+                std::cout << "PP " << i + 1 << ' ' << req.prompt.size() << ' ' << ms << ' '
+                          << (i + 1) * 1000 / ms << " 0" << std::endl;
+            }
+        }
+        auto prefilled = Clock::now();
+        std::vector<int> out;
+        const char* reason = "length";
+        for (int i = 0; i < req.limit && !stop; ++i) {
+            if (i) logits = model.step(out.back());
+            if (stop) break;
+            if (logits.empty() || !std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }))
+                throw std::runtime_error("Invalid Qwen4 logits");
+            if (dump.is_open()) dump.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+            auto candidates = ik2::engine::logit_candidates(logits.data(), int(logits.size()), req.sampling, history);
+            const auto id = ik2::engine::pick_weighted(candidates, req.sampling, req.rng);
+            out.push_back(id);
+            if (stream) std::cout << "T " << id << std::endl;
+            if (std::find(req.stops.begin(), req.stops.end(), id) != req.stops.end()) {
+                reason = "stop";
+                break;
+            }
+            history.push(id);
+        }
+        using Ms = std::chrono::duration<double, std::milli>;
+        const double prompt_ms = Ms(prefilled - start).count();
+        const double decode_ms = Ms(Clock::now() - prefilled).count();
+        if (stream) {
+            std::cout << "DONE " << out.size() << ' ' << req.prompt.size() << ' ' << prompt_ms << ' '
+                      << decode_ms << ' ' << (stop ? "cancel" : reason) << " 0 0 0" << std::endl;
+        } else {
+            std::cout << "prompt_ms=" << prompt_ms << " decode_ms=" << decode_ms << "\ngenerated:";
+            for (int id : out) std::cout << ' ' << id;
+            std::cout << std::endl;
+        }
+    }
+
+    void respond(const std::string& line, const std::atomic_bool& stop) try {
+        Request req;
+        req.stops.push_back(eos);
+        std::istringstream input(line);
+        std::string command, word;
+        if (!(input >> command >> req.limit) || command != "GEN")
+            throw std::invalid_argument("Expected GEN with a generation limit");
+        while (input >> word) {
+            const auto eq = word.find('=');
+            if (eq == word.npos) {
+                req.prompt = tokens(word);
+                if (input >> word) throw std::invalid_argument("Unexpected arguments after prompt");
+                break;
+            }
+            auto key = word.substr(0, eq), value = word.substr(eq + 1);
+            if (key == "stop_token") req.stops.push_back(integer(value));
+            else if (key == "seed") req.rng.seed(std::stoull(value));
+            else if (key == "ablate" && value != "0") throw std::invalid_argument("Ablation unavailable");
+            else req.sampling.read_key(key == "temp" ? "temperature" : key, value.c_str());
+        }
+        generate(req, stop, true);
+    } catch (const std::exception& e) {
+        std::cout << "ERR " << e.what() << "\nDONE 0 0 0 0 cancel 0 0 0" << std::endl;
+    }
+};
+} // namespace
+
+int main(int argc, char** argv) try {
+    std::string path;
+    Request req;
+    qwen4::Weights::SyclOptions options;
+    bool serve = false;
+    int context = 0;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        auto next = [&]() {
+            if (++i >= argc) throw std::invalid_argument("Missing value for " + std::string(arg));
+            return argv[i];
+        };
+        if (arg == "--model") path = next();
+        else if (arg == "--tokens") req.prompt = tokens(next());
+        else if (arg == "--gen") req.limit = integer(next());
+        else if (arg == "--max-context") {
+            context = integer(next());
+            if (context < 1) throw std::invalid_argument("Invalid context");
+        } else if (arg == "--cache-mib") {
+            const int size = integer(next());
+            if (size < 0) throw std::invalid_argument("Invalid cache size");
+            options.cache_mib = size;
+        } else if (arg == "--cpu") options.cpu = true;
+        else if (arg == "--scalar-reference") options.scalar_reference = true;
+        else if (arg == "--serve") serve = true;
+        else throw std::invalid_argument("Unknown argument: " + std::string(arg));
+    }
+    if (path.empty() || (serve && !req.prompt.empty()) || (!serve && req.prompt.empty()) || (options.cpu && options.scalar_reference))
+        throw std::invalid_argument("Usage: tintero-qwen4-sycl --model FILE (--tokens IDS [--gen N] | --serve) "
+                                    "[--cpu | --scalar-reference] [--max-context N] [--cache-mib N]");
+    qwen4::Weights weights(path, options);
+    const auto maximum = weights.integer("qwen4exp.context_length");
+    if (maximum < 1 || maximum > INT32_MAX || context > maximum)
+        throw std::invalid_argument("Invalid Qwen4 context limit");
+    Session session{qwen4::Model(weights), context ? context : int(maximum),
+                    serve ? int(weights.integer("tokenizer.ggml.eos_token_id")) : -1,
+                    !options.cpu && !options.scalar_reference};
+    if (serve) ik2_metal::serve(session, std::cin);
+    else session.generate(req, std::atomic_bool{false}, false);
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << "Qwen4 SYCL: " << e.what() << '\n';
+    return 1;
+}

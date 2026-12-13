@@ -1,6 +1,11 @@
 #include "attention.hpp"
 
+#ifdef TINTERO_SYCL
+#include <bit>
+#include <sycl/sycl.hpp>
+#else
 #include <cuda_fp16.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -13,11 +18,19 @@ namespace qwen4 {
 namespace {
 
 uint16_t pack_half(float value) {
+#ifdef TINTERO_SYCL
+    return std::bit_cast<uint16_t>(sycl::half(value));
+#else
     return static_cast<__half_raw>(__float2half_rn(value)).x;
+#endif
 }
 
 float unpack_half(uint16_t bits) {
+#ifdef TINTERO_SYCL
+    return static_cast<float>(std::bit_cast<sycl::half>(bits));
+#else
     return __half2float(__half(__half_raw{bits}));
+#endif
 }
 
 void append_half(std::vector<uint16_t>& dest, const Vec& src) {
