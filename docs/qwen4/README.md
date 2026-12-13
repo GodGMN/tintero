@@ -171,6 +171,22 @@ For multiple questions or edits that change a long suffix, start the IQ3_XXS pre
 `TINTERO_QWEN4_PREFIX_FORK=1 ./tintero.sh --config docs/qwen4/native-iq3-xxs.json`.
 When two prompts diverge, the engine moves the chunk checkpoint to the last complete chunk they share. A third request can reuse that checkpoint if it shares those tokens. The prompt-end checkpoint still handles exact repeats and extensions from an aligned end. Leave this option off for mostly append-only traffic, since the first extension after a fork can replay a longer partial conversation.
 
+The IQ3_XXS coding preset enables `TINTERO_QWEN4_PREFIX_BRANCH=1` with
+`TINTERO_QWEN4_PREFIX_WINDOWS=3`. When a file changes, the engine can keep the last complete chunk before the
+change in an unused host slot. A subsequent change at the same spot can resume there. The final chunk checkpoint
+stays available for a later append. The extra checkpoint uses the same RAM budget as regular windows and never
+evicts a planned window on capture. A full window budget, a pending system snapshot or the explicit fork policy
+takes precedence. Set `TINTERO_QWEN4_PREFIX_BRANCH=0` to disable this behavior.
+
+On an RTX 4070, a pair of eleven-request Rust workspace sequences took 61.87 seconds with the coding
+preset and the edit checkpoint disabled, and 54.20 seconds with it enabled (12.4% less time).
+The totals combine prompt and decode times, averaged over two runs per setting in ABBA order.
+The 7,910-token sequence fell from 23.85 to 19.76 seconds and the 23,840-token sequence from 38.01 to
+34.44 seconds. All 88 JSON responses were correct and matched the token IDs of serial Q8 verification.
+These workloads alternate middle edits and tail changes. Use `--workspace-revisit` alongside
+`--workspace-tokens 7910 --prefix --serial-verify` in `tools/qwen4_mtp_bench.py` to exercise this pattern.
+An unrelated prompt cannot reuse the edit point.
+
 On an L4 with 10,600 MiB free, the default checkpoint for an 8,192-token prompt was at 7,168. Editing token 6,145 forced a full read with either setting. On the next three edits, the new policy reused 6,144 tokens per request. Median prompt time fell from 3.055 s to 1.086 s across six such requests per policy in A–B–B–A order. Including 32 generated tokens per request, their combined time fell from 21.51 s to 9.46 s. Both policies used 134,425,632 device bytes for checkpoints. All 32 requests in the comparison matched the initial logits and generated IDs of a separate run without prefix caching. This measures reuse with a warm file cache, 1,024-token chunks, Q8 KV and strict MTP verification.
 
 In a separate 131,040-token retrieval check, editing token 128,001 took 52.47 s of prefill. Returning to the original document reused 128,000 tokens and took 1.71 s. The model recovered all three phrases at 10%, 50% and 90% depth. The restored request matched all 248,320 initial logits byte for byte and all 21 generated IDs of the original request.
@@ -669,6 +685,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_PREFIX_TRIM=1` | When replacing a cached prompt, reclaim unused elastic KV pages for experts. Single request only, without live LoRA. Enabled by the IQ3_XXS preset, otherwise off. |
 | `TINTERO_QWEN4_PREFIX_SPREAD=1` | With at least three host windows, cover the last two boundaries and spread the rest. Count the latest boundary only once if the GPU already holds it. Default off. |
 | `TINTERO_QWEN4_PREFIX_WINDOWS=N` | Keep the latest N prefill window states in RAM for edits to a cached text prompt. Single request only, without live LoRA or DFlash2. Range 0–16, default 0. |
+| `TINTERO_QWEN4_PREFIX_BRANCH=1` | Use a spare prefix window for the shared chunk before an edit. Requires host windows. Default off. |
 | `TINTERO_QWEN4_PREFIX_FORK=1` | With prefix caching enabled, save the last complete chunk shared by two prompts when their endings differ. Use this for repeated edits or questions about the same document. The first edit may still require a full read. Appending to an edited prompt can replay more of the tail. Default off. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |
 | `TINTERO_QWEN4_DRAFT_N` | Maximum draft tokens per DFlash2 round, from 1 to 7 (defaults to 5 when `temperature > 0` and 7 for greedy). |

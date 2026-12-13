@@ -368,7 +368,7 @@ def agent_prompt(model, length):
     return head + logs[:room] + tail
 
 
-def rust_workspace(model, length):
+def rust_workspace(model, length, *, revisit=False):
     """Change one constant per request in a workspace with files at 10%, 50% and 90%."""
     tokenizer, template = bench_frontend(model)
     command = {"name": "read_workspace", "arguments": {}}
@@ -396,6 +396,10 @@ def rust_workspace(model, length):
     names = ("MAX_RETRIES", "PAGE_LIMIT", "FLUSH_MS")
     files = ("network", "storage", "telemetry")
     versions = [(731, 482, 963), (731, 482, 147), (731, 258, 147), (395, 258, 147), (395, 258, 963)]
+    if revisit:
+        # Alternate the middle file, then change only the tail, to measure
+        # whether learning the edit point costs us the recent checkpoint.
+        versions[3:3] = [versions[1], versions[2], versions[1], versions[2], (731, 258, 963), versions[2]]
     for values in versions:
         ids = head.copy()
         offset = 0
@@ -466,6 +470,8 @@ def main():
                         help="maximum suffix proposals with --suffix-first (default 7)")
     parser.add_argument("--prefix", action="store_true", help="enable prompt caching and report reused tokens")
     parser.add_argument("--code-suite", action="store_true", help="include four code completions and two coding chats")
+    parser.add_argument("--workspace-revisit", action="store_true",
+                        help="include repeated middle edits followed by tail changes in --workspace-tokens")
     parser.add_argument("--workspace-tokens", type=int, help="check five successive Rust workspace revisions")
     parser.add_argument("--agent-tokens", type=int, help="include a coding chat with tool output and open thinking")
     parser.add_argument("--edit-tokens", type=int, help="include a synthetic Python edit with this many input tokens")
@@ -477,6 +483,8 @@ def main():
     args = parser.parse_args()
     if any(token < 0 for token in args.stop_token):
         parser.error("stop token IDs must be nonnegative")
+    if args.workspace_revisit and args.workspace_tokens is None:
+        parser.error("--workspace-revisit needs --workspace-tokens")
     if not args.prompts and not args.code_suite and args.edit_tokens is None and args.agent_tokens is None and args.workspace_tokens is None:
         parser.error("provide a prompt file, --code-suite, --edit-tokens, --agent-tokens or --workspace-tokens")
     if args.edit_pair and args.edit_tokens is None:
@@ -530,7 +538,8 @@ def main():
         if not 0 < args.workspace_tokens <= args.context - args.length:
             parser.error("workspace and output must fit the context")
         try:
-            for i, (ids, expected) in enumerate(rust_workspace(args.model, args.workspace_tokens)):
+            revisions = rust_workspace(args.model, args.workspace_tokens, revisit=args.workspace_revisit)
+            for i, (ids, expected) in enumerate(revisions):
                 name = f"rust-workspace-{len(ids)}-{i}"
                 prompts[name] = ",".join(map(str, ids))
                 chats.add(name)

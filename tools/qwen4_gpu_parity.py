@@ -1033,6 +1033,36 @@ def test_prefix_fork(engine, model, tmp, draft):
                           cold, warm)
 
 
+def test_prefix_branch(engine, model, tmp, draft):
+    """Retain an edit point without replacing the append checkpoint."""
+    c = 32
+    original = [(i * 7 + 3) % 120 for i in range(7 * c + 3)]
+    edited = original.copy()
+    edited[3 * c + 1] ^= 1
+    early = edited.copy()
+    early[2 * c] ^= 2
+    steps = [
+        ("cold", original, 0),
+        ("learn edit", edited, 0),
+        ("repeat", edited, len(edited)),
+        ("revert", original, 3 * c),
+        ("append", original + [7, 9], 7 * c),
+        ("edit after append", edited, 3 * c),
+        ("invalidate", early, 0),
+        ("revert earlier edit", edited, 2 * c),
+        ("truncate", edited[:2 * c], 0),
+        ("extend", original, 2 * c),
+    ]
+    lines = [request_line(prompt) for _, prompt, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK=str(c), TINTERO_QWEN4_PREFILL_WINDOW=str(8 * c),
+               TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_WINDOWS="3",
+               TINTERO_QWEN4_EXPERT_CACHE_MIB="4",
+               TINTERO_QWEN4_PREFIX_BRANCH="1", TINTERO_QWEN4_PREFIX_TRIM="1")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
+    return compare_prefix("edit and append", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
+
+
 def test_prefix_windows(engine, model, tmp, draft):
     """Reuse the latest surviving whole window without replaying a stale edited suffix."""
     c = 40
@@ -1978,6 +2008,8 @@ def main():
         if not test_spread_windows(engine, split1, tmp, draft):
             all_ok = False
         if not test_prefix_windows(engine, split1, tmp, draft):
+            all_ok = False
+        if not test_prefix_branch(engine, split1, tmp, draft):
             all_ok = False
         if not test_prefix_fork(engine, split1, tmp, draft):
             all_ok = False

@@ -38,4 +38,14 @@ inline std::vector<size_t> prefix_window_plan(const std::vector<size_t>& positio
     return keep;
 }
 
+// An extra checkpoint may use a spare host slot, but never displace a planned
+// window or duplicate the current restore point or the device checkpoint.
+inline size_t prefix_edit_point(const std::vector<size_t>& keep, size_t limit, size_t shared,
+                                size_t chunk, size_t reused, size_t boundary) {
+    if (keep.size() >= limit || !chunk) return 0;
+    const size_t edit = shared / chunk * chunk;
+    if (edit <= reused || edit >= boundary || std::binary_search(keep.begin(), keep.end(), edit)) return 0;
+    return edit;
+}
+
 } // namespace qwen4

@@ -419,8 +419,8 @@ struct Session {
         std::optional<SystemPrefixCache::Entry> staged_system;
         // For repeated edits, save the last complete chunk shared by both prompts.
         // Choose before clearing the previous prompt. Extensions still advance the checkpoint.
-        const bool fork = shared >= chunk_sz && shared < total && shared < prefix.tokens.size() &&
-                          env_flag("TINTERO_QWEN4_PREFIX_FORK");
+        const bool diverged = shared >= chunk_sz && shared < total && shared < prefix.tokens.size();
+        const bool fork = diverged && env_flag("TINTERO_QWEN4_PREFIX_FORK");
         const size_t boundary = (fork ? shared : total - 1) / chunk_sz * chunk_sz;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
@@ -499,6 +499,11 @@ struct Session {
                     return !std::binary_search(keep.begin(), keep.end(), entry.first);
                 });
             }
+            // Save a repeated edit point in a spare host slot. Borrow PromptEnd
+            // during prefill, leaving the last complete chunk available for appends.
+            const size_t branch = diverged && !save_at && !fork && env_flag("TINTERO_QWEN4_PREFIX_BRANCH")
+                ? prefix_edit_point(keep, window_limit, shared, chunk_sz, reused, boundary) : 0;
+            const size_t point = branch ? branch : save_at;
             size_t read = reused;
             for (size_t off = reused; off < total && !stop; off += step_w) {
                 if (live_lora) select_lora(req.lora_generation);
@@ -511,11 +516,15 @@ struct Session {
                 const int ckpt_at = (cache && boundary > off && boundary < off + n)
                     ? static_cast<int>(boundary - off) : -1;
                 const bool capture = save_at > off && save_at <= off + n;
-                const int system_at = capture && save_at < off + n ? static_cast<int>(save_at - off) : -1;
+                const int system_at = point > off && point < off + n ? static_cast<int>(point - off) : -1;
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
                                                   is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates, system_at,
                                                   static_cast<int>(std::min(step_w, total - off - n)));
                 read = off + n;
+                if (branch && !stop && branch > off && branch <= read) {
+                    if (branch == read) windows.emplace(branch, gpu_model->save_window_state(static_cast<int>(branch)));
+                    else windows.emplace(branch, gpu_model->download_prompt_state(static_cast<int>(branch)));
+                }
                 if (capture && !stop) {
                     const auto t0 = Clock::now();
                     if (save_at == read) gpu_model->save_prefix(Point::PromptEnd);

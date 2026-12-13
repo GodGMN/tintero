@@ -222,6 +222,13 @@ class WorkspaceChecks(unittest.TestCase):
 
         with patch.object(bench, "bench_frontend", return_value=(Tokenizer(), Template())):
             revisions = list(bench.rust_workspace(None, 32768))
+            revisits = list(bench.rust_workspace(None, 32768, revisit=True))
+        self.assertEqual(len(revisits), 11)
+        self.assertEqual(revisits[:3] + revisits[-2:], revisions)
+        self.assertEqual(revisits[3:7], revisions[1:3] * 2)
+        self.assertEqual(revisits[8], revisions[2])
+        self.assertGreater(bench.first_mismatch(revisits[6][0], revisits[7][0]), 32768 * 9 // 10)
+        self.assertEqual(revisits[7][1], dict(revisions[2][1], FLUSH_MS=963))
         self.assertEqual(len(revisions), 5)
         for ids, expected in revisions:
             self.assertEqual(len(ids), 32768)

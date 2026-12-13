@@ -5,6 +5,15 @@
 int main() {
     using qwen4::prefix_window_plan;
     using Rows = std::vector<size_t>;
+    using qwen4::prefix_edit_point;
+    if (prefix_edit_point({}, 3, 3999, 1024, 0, 7168) != 3072 ||
+        prefix_edit_point({8192, 16384}, 3, 11920, 1024, 8192, 22528) != 11264 ||
+        prefix_edit_point({8192, 16384}, 2, 11920, 1024, 8192, 22528) ||
+        prefix_edit_point({8192}, 3, 8193, 1024, 0, 15360) ||
+        prefix_edit_point({}, 3, 3999, 1024, 3072, 7168) ||
+        prefix_edit_point({}, 3, 7424, 1024, 0, 7168) ||
+        prefix_edit_point({}, 0, 3999, 1024, 0, 7168))
+        throw std::runtime_error("invalid edit checkpoint");
     Rows rows;
     for (size_t i = 1; i <= 15; ++i) rows.push_back(8192 * i);
     if (prefix_window_plan(rows, 3, true) != Rows{57344, 114688, 122880} ||
