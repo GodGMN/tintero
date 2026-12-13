@@ -217,7 +217,7 @@ On both prompts, visits 0 through 17 agreed bit for bit at both capture points. 
 
 Repeating both runs with `ROCBLAS_USE_HIPBLASLT=0` in the engine environment removed the discrepancy. All 103,371 dispatches matched by name and geometry. Both pairs of capture files matched byte for byte (96 attention and 96 post-layer records), as did both 65-token continuations. The first continuation differed from the original default-backend run. Changing the backend can itself change rounding and greedy output.
 
-This isolates BLAS algorithm selection as a source of divergence. It does not show that link order alone determines the selection. For reproducibility checks on this host, set the variable on **both** processes, use the normal CMake link and take a new reference. Keep the variable out of the shipped presets pending broader performance and quality measurements. All end-to-end attention results above used the default BLAS backend.
+This isolates BLAS algorithm selection as a source of divergence. It does not show that link order alone determines the selection. For reproducibility checks on this host, set the variable on **both** processes, use the normal CMake link and take a new reference. Only the dedicated reproducibility preset sets this variable. Keep it out of the performance presets pending broader measurements. All end-to-end attention results above used the default BLAS backend.
 
 ## Speculative decoding and concurrent requests
 
@@ -260,6 +260,22 @@ Prompts are short. These numbers exclude model load, HTTP, tokenization and netw
   differing from the reference. A null mismatch field means there was no comparison.
 * Stderr includes `SPEC_METRICS` records. Exclude warmups before summarizing, for example
   `grep '^SPEC_METRICS ' df1.log | tail -n 8 | python3 tools/spec_metrics.py /dev/stdin`.
+
+### Repeatable adaptive DFlash2 checks on the R9700
+
+Use the optional [greedy single-slot preset](inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json)
+to compare runs of the same executable with the same prompts. It sets
+`IK2_DRAFT_DETERMINISTIC=1` to keep width selection independent of
+measured GPU times, `ROCBLAS_USE_HIPBLASLT=0` to control the BLAS
+backend and temperature zero for greedy requests. Rebuild the engine
+before using it. Existing profiles keep their timing-based controller.
+If a client overrides temperature, request zero explicitly for this check.
+
+Keep the same concurrency and request order. The shared batch path and
+the single-request path can produce different continuations. For an
+independent check across loads, use fixed width seven instead. See the
+[controller tests and measurements](RDNA4-158-validation.md#deterministic-adaptive-controller)
+for limits and performance.
 
 ### R9700 results on 00ccbb12
 
@@ -505,19 +521,3 @@ paired passes 13, 10 and 10 of 24 continuations matched exactly. Even
 within the baseline only 14 and 16 of 24 matched the first pass. Fixed-width
 parity does not establish adaptive answer quality. Sampling, multi-slot
 throughput and long-context behavior need separate measurements.
-
-### Repeatable adaptive DFlash2 checks on the R9700
-
-Use the optional [greedy single-slot preset](inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json)
-to compare runs of the same executable with the same prompts. It sets
-`IK2_DRAFT_DETERMINISTIC=1` to keep width selection independent of
-measured GPU times, `ROCBLAS_USE_HIPBLASLT=0` to control the BLAS
-backend and temperature zero for greedy requests. Rebuild the engine
-before using it. Existing profiles keep their timing-based controller.
-If a client overrides temperature, request zero explicitly for this check.
-
-Keep the same concurrency and request order. The shared batch path and
-the single-request path can produce different continuations. For an
-independent check across loads, use fixed width seven instead. See the
-[controller tests and measurements](RDNA4-158-validation.md#deterministic-adaptive-controller)
-for limits and performance.
