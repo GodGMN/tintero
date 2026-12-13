@@ -895,6 +895,165 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(plain.get("CUDA_VISIBLE_DEVICES"), os.environ.get("CUDA_VISIBLE_DEVICES"))
         self.assertEqual(plain.get("CUDA_DEVICE_ORDER"), os.environ.get("CUDA_DEVICE_ORDER"))
 
+    def test_bundled_ablation_autoload_qwen4(self):
+        import tempfile
+        from gguf import GGUFWriter
+        from serve.server import (
+            QWEN4_BUNDLED_ABLATE_REL,
+            ROOT,
+            child_env,
+            sampling_defaults_from_config,
+        )
+
+        bundled = (ROOT / QWEN4_BUNDLED_ABLATE_REL).resolve()
+        self.assertTrue(bundled.is_file())
+        preset = json.loads((ROOT / "docs/qwen4/native-q4-k-m.json").read_text(encoding="utf-8"))
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("QWEN4_ABLATE", "IK2_ABLATE"))}
+
+        with unittest.mock.patch.dict(os.environ, clean_env, clear=True):
+            env = child_env(preset)
+            self.assertEqual(Path(env["QWEN4_ABLATE_VEC"]).resolve(), bundled)
+            self.assertNotIn("ablate", sampling_defaults_from_config(preset, env))
+
+            # Explicit empty QWEN4_ABLATE_VEC disables loading completely.
+            with unittest.mock.patch.dict(os.environ, {"QWEN4_ABLATE_VEC": ""}):
+                disabled = child_env(preset)
+                self.assertEqual(disabled["QWEN4_ABLATE_VEC"], "")
+            cfg_disabled = {**preset, "env": {"QWEN4_ABLATE_VEC": ""}}
+            self.assertEqual(child_env(cfg_disabled)["QWEN4_ABLATE_VEC"], "")
+
+            # Explicit relative path resolves against installation root when missing from cwd.
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_rel = {**preset, "cwd": tmp, "env": {"QWEN4_ABLATE_VEC": str(QWEN4_BUNDLED_ABLATE_REL)}}
+                self.assertEqual(Path(child_env(cfg_rel)["QWEN4_ABLATE_VEC"]).resolve(), bundled)
+
+                # GGUF shape check: compatible 40-layer 2048-wide Qwen4 (with or without MTP) auto-loads;
+                # incompatible synthetic Qwen4 skips auto-load.
+                for name, width, blocks, nextn, expected in (
+                    ("qwen4-40.gguf", 2048, 40, 0, True),
+                    ("qwen4-mtp.gguf", 2048, 41, 1, True),
+                    ("qwen4-tiny.gguf", 2048, 4, 0, False),
+                    ("qwen4-narrow.gguf", 1024, 40, 0, False),
+                ):
+                    model = Path(tmp) / name
+                    w = GGUFWriter(model, "qwen4exp")
+                    w.add_uint32("qwen4exp.embedding_length", width)
+                    w.add_uint32("qwen4exp.block_count", blocks)
+                    if nextn:
+                        w.add_uint32("qwen4exp.nextn_predict_layers", nextn)
+                    w.write_header_to_file()
+                    w.write_kv_data_to_file()
+                    w.close()
+                    cfg_model = {"args": ["--model", str(model)], "model_name": "custom-name"}
+                    got = child_env(cfg_model)
+                    if expected:
+                        self.assertEqual(Path(got["QWEN4_ABLATE_VEC"]).resolve(), bundled, name)
+                    else:
+                        self.assertNotIn("QWEN4_ABLATE_VEC", got, name)
+
+    def test_bundled_ablation_autoload_inkling_and_mode(self):
+        import tempfile
+        from gguf import GGUFWriter
+        from serve.server import ROOT, child_env, sampling_defaults_from_config
+
+        bundled = (ROOT / "tools/ik2_ablate/directions/v21-pc4.f32").resolve()
+        self.assertTrue(bundled.is_file())
+        preset = json.loads((ROOT / "docs/inkling2-mini/cuda-24gb-fp4.json").read_text(encoding="utf-8"))
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("QWEN4_ABLATE", "IK2_ABLATE"))}
+
+        with unittest.mock.patch.dict(os.environ, clean_env, clear=True):
+            # Default (unset) and explicit auto: direction loaded, ablation off by default.
+            for mode_env in ({}, {"IK2_ABLATE_MODE": ""}, {"IK2_ABLATE_MODE": "auto"}):
+                with unittest.mock.patch.dict(os.environ, mode_env):
+                    env = child_env(preset)
+                    self.assertEqual(Path(env["IK2_ABLATE"]).resolve(), bundled)
+                    self.assertEqual(env["IK2_ABLATE_SCALE"], "1.6")
+                    self.assertEqual(env["IK2_ABLATE_VISITS"], "22:48")
+                    self.assertEqual(env["IK2_ABLATE_KEEP_NORM"], "1")
+                    self.assertNotIn("ablate", sampling_defaults_from_config(preset, env))
+
+            # Mode on aliases: direction loaded AND default ablation enabled unless preset opts out.
+            for alias in ("on", "1", "true", "cyber", "v21-pc4-kn", "ON"):
+                with unittest.mock.patch.dict(os.environ, {"IK2_ABLATE_MODE": alias}):
+                    env = child_env(preset)
+                    self.assertEqual(Path(env["IK2_ABLATE"]).resolve(), bundled)
+                    self.assertEqual(env["IK2_ABLATE_SCALE"], "1.6")
+                    self.assertTrue(sampling_defaults_from_config(preset, env)["ablate"])
+                    explicit_off = {**preset, "sampling": {**preset["sampling"], "ablate": False}}
+                    self.assertFalse(sampling_defaults_from_config(explicit_off, env)["ablate"])
+
+            # Mode on respects user overrides for scale/visits/keep_norm.
+            with unittest.mock.patch.dict(os.environ, {
+                "IK2_ABLATE_MODE": "on", "IK2_ABLATE_SCALE": "1.2", "IK2_ABLATE_VISITS": "10:40",
+                "IK2_ABLATE_KEEP_NORM": "0",
+            }):
+                env = child_env(preset)
+                self.assertEqual(env["IK2_ABLATE_SCALE"], "1.2")
+                self.assertEqual(env["IK2_ABLATE_VISITS"], "10:40")
+                self.assertEqual(env["IK2_ABLATE_KEEP_NORM"], "0")
+
+            # Mode off aliases disable direction loading completely.
+            for alias in ("off", "0", "false", "none", "OFF"):
+                with unittest.mock.patch.dict(os.environ, {"IK2_ABLATE_MODE": alias}):
+                    env = child_env(preset)
+                    self.assertNotIn("IK2_ABLATE", env)
+                    self.assertNotIn("ablate", sampling_defaults_from_config(preset, env))
+
+            # Explicit empty IK2_ABLATE disables auto-loading.
+            with unittest.mock.patch.dict(os.environ, {"IK2_ABLATE": ""}):
+                env = child_env(preset)
+                self.assertEqual(env["IK2_ABLATE"], "")
+                self.assertNotIn("IK2_ABLATE_SCALE", env)
+
+            # Custom IK2_ABLATE path keeps engine defaults instead of injecting v21-pc4 overrides.
+            with unittest.mock.patch.dict(os.environ, {"IK2_ABLATE": "/custom/dir.f32"}):
+                env = child_env(preset)
+                self.assertEqual(env["IK2_ABLATE"], "/custom/dir.f32")
+                self.assertNotIn("IK2_ABLATE_SCALE", env)
+                self.assertNotIn("IK2_ABLATE_VISITS", env)
+                self.assertNotIn("IK2_ABLATE_KEEP_NORM", env)
+
+            # Unknown IK2_ABLATE_MODE raises ValueError.
+            with unittest.mock.patch.dict(os.environ, {"IK2_ABLATE_MODE": "bogus"}):
+                with self.assertRaises(ValueError):
+                    child_env(preset)
+
+            # Multi-GPU Inkling skips auto-loading under auto mode (IK2_ABLATE is single-GPU only).
+            multi_gpu = {**preset, "gpu": [0, 1]}
+            self.assertNotIn("IK2_ABLATE", child_env(multi_gpu))
+            multi_flag = {**preset, "args": [*preset["args"], "--gpus", "2"]}
+            self.assertNotIn("IK2_ABLATE", child_env(multi_flag))
+
+            # Metal preset skips auto-loading.
+            metal = json.loads((ROOT / "docs/inkling2-mini/metal-apple-silicon.json").read_text(encoding="utf-8"))
+            self.assertNotIn("IK2_ABLATE", child_env(metal))
+
+            # Packaged gfx1100 layout (ablate/v21-pc4.f32) and GGUF dimension checks.
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_root = Path(tmp) / "pkg"
+                (fake_root / "ablate").mkdir(parents=True)
+                pkg_vec = fake_root / "ablate/v21-pc4.f32"
+                pkg_vec.write_bytes(b"\x00" * (2304 * 4))
+                self.assertEqual(Path(child_env(preset, root=fake_root)["IK2_ABLATE"]).resolve(), pkg_vec.resolve())
+
+                for name, arch, width, expected in (
+                    ("mini-loop.gguf", "inkling2_loop", 2304, True),
+                    ("mini-flat.gguf", "inkling2", 2304, True),
+                    ("small.gguf", "inkling2", 4096, False),
+                ):
+                    model = Path(tmp) / name
+                    w = GGUFWriter(model, arch)
+                    w.add_uint32(f"{arch}.embedding_length", width)
+                    w.write_header_to_file()
+                    w.write_kv_data_to_file()
+                    w.close()
+                    cfg_model = {"args": ["--model", str(model)], "model_name": "custom-inkling"}
+                    got = child_env(cfg_model)
+                    if expected:
+                        self.assertEqual(Path(got["IK2_ABLATE"]).resolve(), bundled, name)
+                    else:
+                        self.assertNotIn("IK2_ABLATE", got, name)
+
 
 class RecordingPrompt(MockEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):

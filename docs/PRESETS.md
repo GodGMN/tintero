@@ -132,7 +132,7 @@ Measured on a Linux host with an RTX 3090 24 GB FE (`sm_86`, driver 595.99.02, 2
 | 131,072 | 1,317.07 | 66.08 |
 | 254,000 | 1,046.30 | 49.69 |
 
-The same card with the `cuda-24gb-fp4.json` settings plus DFlash2 (`--draft` on `incoai/Inkling-2-Mini-DFlash2`, `IK2_DFLASH2_QUANT=q8`, `IK2_DFLASH2_SAMPLE=prob`) and `UD-Q4_K_XL` weights:
+The same card with the `cuda-24gb-fp4.json` settings plus DFlash2 (`--draft` on `incoai/Inkling-2-Mini-DFlash2`, `IK2_DFLASH2_QUANT=q8`, `IK2_DFLASH2_SAMPLE=prob`, `IK2_BATCH=1`) and `UD-Q4_K_XL` weights:
 
 | Input tokens | Prefill (tok/s) | Decode (tok/s) |
 | ---: | ---: | ---: |
@@ -143,7 +143,7 @@ The same card with the `cuda-24gb-fp4.json` settings plus DFlash2 (`--draft` on 
 
 The drafter gain is smaller on real text than in this table, because the benchmark cycles eight token IDs and the draft is almost always right. A 254,103-token chat prompt on the same card measured 966 tok/s prefill and 90.4–95.6 tok/s decode with DFlash2, and 810 tok/s prefill with 51.2 tok/s decode without it.
 
-Peak VRAM was 20,950 MiB, sampled at 1 Hz. The 240 W limit held (237.7 W mean), the core stayed at or below 73 C and the fan at or below 56 %. The `--chunk 128` of the [speed benchmark](BENCHMARK.md) example cuts prefill by 2.4–3.7x on this card, worst at 4,096 tokens, and leaves decode unchanged. The [speed report](https://github.com/GodGMN/tintero/issues/147) has the per-repeat tables and the two commands.
+Peak VRAM was 20,950 MiB, sampled at 1 Hz. The 240 W limit held (237.7 W mean), the core stayed at or below 73 C and the fan at or below 56 %. The `--chunk 128` of the [speed benchmark](BENCHMARK.md) example cuts prefill by 2.0–3.7x on this card (2.4–3.7x with IQ4_NL, 2.0–3.0x with DFlash2), worst at 4,096 tokens, and leaves decode unchanged. The [speed report](https://github.com/GodGMN/tintero/issues/147) has the per-repeat tables and the two commands.
 
 ## Run a preset
 
@@ -168,10 +168,10 @@ For CUDA containers, mount both directories under `/opt/tintero`.
 docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" -v "$PWD/ik2:/opt/tintero/ik2:ro" \
   -e TINTERO_CONFIG=docs/inkling2-mini/dgx-spark-quality.json \
-  ghcr.io/godgmn/tintero:v0.4.0-cuda
+  ghcr.io/godgmn/tintero:v0.4.1-cuda
 ```
 
-The HIP image uses `v0.4.0-hip-gfx1100` and defaults to the RX 7900 XTX preset. Pass `--device=/dev/kfd --device=/dev/dri` for ROCm. Set `TINTERO_MODEL` to override the GGUF path inside the container. Explicit `IK2_*` environment settings override preset values. Inside the container, the server listens on `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`). The example publishes it on the host at `127.0.0.1:8085`.
+The HIP image uses `v0.4.1-hip-gfx1100` and defaults to the RX 7900 XTX preset. Pass `--device=/dev/kfd --device=/dev/dri` for ROCm. Set `TINTERO_MODEL` to override the GGUF path inside the container. Explicit `IK2_*` environment settings override preset values. Inside the container, the server listens on `TINTERO_HOST` (default `0.0.0.0`) and `TINTERO_PORT` (default `8080`). The example publishes it on the host at `127.0.0.1:8085`.
 
 For a release tarball, extract it into an empty directory on Ubuntu 24.04 with the matching CUDA 13.1 or ROCm 7.2 runtime libraries. From that directory, activate a Python virtual environment, run `pip install -r requirements.txt`, export the tokenizer, and start the server.
 
