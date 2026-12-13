@@ -81,7 +81,8 @@ curl -s -w ' %{http_code}\n' "$BASE/v1/models"
 # {"error": {"type": "authentication_error", "message": "missing or wrong API key"}} 401
 ```
 
-`/health` is the only public API route. It reports `"api_key": true` when a key is set.
+`/health` is the only public API route. It reports `"api_key": true` when a key is set. The web app's
+files (`/` and `/web/*`) load without a key too; the page then sends the key with every API call.
 
 Stored Responses are isolated by key: a response saved with one key returns 404 for another.
 `Authorization: Bearer` and `x-api-key` with the same key share their responses. Without a key,

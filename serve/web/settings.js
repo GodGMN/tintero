@@ -147,26 +147,34 @@ export function update() {
 
   const base = new URL(".", location.href).href.replace(/\/$/, "");
   const model = hl.model || "model";
-  const key = hl.api_key ? (getKey() || "YOUR_KEY") : "none";
+  // the key itself never goes on screen: the snippets name it, and a placeholder stands in for it
+  const key = hl.api_key ? "YOUR_KEY" : "none";
   el.urls.replaceChildren(
     ...fact("OpenAI base URL", `${base}/v1`),
     ...fact("Anthropic base URL", base),
     ...fact("Model", model));
-  el.snipOpenAI.set(`from openai import OpenAI\n\nclient = OpenAI(base_url="${base}/v1", api_key="${key}")\n` +
-    `r = client.chat.completions.create(model="${model}", messages=[{"role": "user", "content": "Hello"}])\n` +
+  const py = JSON.stringify;          // a JSON string is a Python string literal
+  el.snipOpenAI.set(`from openai import OpenAI\n\nclient = OpenAI(base_url=${py(`${base}/v1`)}, api_key=${py(key)})\n` +
+    `r = client.chat.completions.create(model=${py(model)}, messages=[{"role": "user", "content": "Hello"}])\n` +
     `print(r.choices[0].message.content)`);
-  el.snipClaude.set(`ANTHROPIC_BASE_URL=${base} ANTHROPIC_AUTH_TOKEN=${key} ANTHROPIC_MODEL=${model} claude`);
-  el.snipCurl.set(`curl ${base}/v1/chat/completions \\\n  -H 'Content-Type: application/json'` +
-    (hl.api_key ? ` \\\n  -H 'Authorization: Bearer ${key}'` : "") +
-    ` \\\n  -d '{"model": "${model}", "messages": [{"role": "user", "content": "Hello"}]}'`);
+  el.snipClaude.set(`ANTHROPIC_BASE_URL=${sh(base)} ANTHROPIC_AUTH_TOKEN=${sh(key)} ANTHROPIC_MODEL=${sh(model)} claude`);
+  const req = JSON.stringify({model, messages: [{role: "user", content: "Hello"}]});
+  el.snipCurl.set(`curl ${sh(`${base}/v1/chat/completions`)} \\\n  -H 'Content-Type: application/json'` +
+    (hl.api_key ? ` \\\n  -H ${sh(`Authorization: Bearer ${key}`)}` : "") + ` \\\n  -d ${sh(req)}`);
+}
+
+// a POSIX shell word: as it is when plain, else in single quotes
+function sh(text) {
+  return /^[\w@%+=:,./-]+$/.test(text) ? text : `'${text.replace(/'/g, "'\\''")}'`;
 }
 
 // ---------------------------------------------------------------- actions
 async function applyContext() {
   const n = parseInt(el.ctxIn.value, 10);
   const c = S.context;
-  if (!n || (c && (n < c.min || n > c.max))) { el.ctxStatus.say(`Pick a size from ${c.min} to ${c.max}.`, "bad"); return; }
-  if (c && n === c.context) { el.ctxStatus.say("That is the current size."); return; }
+  if (!c) { el.ctxStatus.say("The server's context range is not known yet: add the API key below if it needs one.", "bad"); return; }
+  if (!n || n < c.min || n > c.max) { el.ctxStatus.say(`Pick a size from ${c.min} to ${c.max}.`, "bad"); return; }
+  if (n === c.context) { el.ctxStatus.say("That is the current size."); return; }
   if (!confirm(`Reload the model with a ${int(n)}-token context? Requests wait until it is back.`)) return;
   el.ctxBtn.disabled = true;
   try {
@@ -255,7 +263,9 @@ async function loadUpdate(force) {
       rows.push(h("p", {class: "status-line bad"}, `Could not check: ${u.error}`));
     } else if (u.latest) {
       rows.push(setting("Latest", u.latest.summary,
-        h("a", {href: u.latest.url, target: "_blank", rel: "noopener noreferrer", class: "num"}, u.latest.tag)));
+        /^https?:\/\//i.test(u.latest.url || "")
+          ? h("a", {href: u.latest.url, target: "_blank", rel: "noopener noreferrer", class: "num"}, u.latest.tag)
+          : h("span", {class: "num"}, u.latest.tag)));
       if (u.newer && u.by_hand) rows.push(h("p", {class: "status-line"}, `To update: ${u.by_hand}`));
       if (!u.newer) rows.push(h("p", {class: "status-line good"}, "Up to date."));
     }
