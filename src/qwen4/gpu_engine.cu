@@ -13487,7 +13487,9 @@ struct GpuModel::Impl {
         }
         grow_vram_pools();
         if (zero_copy_slabs_ready) {
-            fill_free_vram_rows_from_host();
+            // With lazy loading, zero-copy decode reads missed experts from host RAM and
+            // adapt_vram_cache_after_round fills the free rows with the experts it misses.
+            if (!env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) fill_free_vram_rows_from_host();
             sync_d_row_of_full();
         } else if (!host_store.all_in_ram || !env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) {
             warm_vram_cache_for_decode(/*allow_replace_cold=*/true);
@@ -16750,14 +16752,19 @@ struct GpuModel::Impl {
                 ++cache.decode_misses;
                 ++cache.decode_bypasses;
                 if (cache.seen_freq[key] < 255) ++cache.seen_freq[key];
-                if (cache.seen_freq[key] >= adapt_min_freq) {
+                const int cpi = cache.layer_pool[l];
+                const bool has_free = cpi >= 0 && cache.pools[cpi].free_rows > 0;
+                // A free row costs no eviction, so it takes an expert on its first miss.
+                if (cache.seen_freq[key] >= adapt_min_freq || has_free) {
                     cands.push_back({key, cache.seen_freq[key]});
                 }
             }
         }
 
         ++adapt_round;
-        if (adapt_max_swaps <= 0 || (adapt_round % adapt_every) != 0 || cands.empty() || !h_slab_updates) return;
+        bool any_free = false;
+        for (const auto& P : cache.pools) any_free |= P.free_rows > 0;
+        if (adapt_max_swaps <= 0 || (!any_free && (adapt_round % adapt_every) != 0) || cands.empty() || !h_slab_updates) return;
 
         std::sort(cands.begin(), cands.end(), [](const AdaptCand& a, const AdaptCand& b) {
             return a.freq > b.freq;
@@ -16766,7 +16773,7 @@ struct GpuModel::Impl {
         int n_upd = 0;
         int swaps = 0;
         for (const auto& c : cands) {
-            if (swaps >= adapt_max_swaps || n_upd + 2 > kMaxSlabUpdates) break;
+            if (n_upd + 2 > kMaxSlabUpdates) break;
             const int key = c.key;
             if (cache.row_of[key] >= 0) continue;
             const int lid = key / n_experts;
@@ -16780,6 +16787,10 @@ struct GpuModel::Impl {
 
             const uint16_t cand_score = static_cast<uint16_t>(std::min<int>(512, int(c.freq) * 64));
             int best_r = -1;
+            // Filling free rows runs every round; evictions keep the swap cap, the frequency
+            // threshold and the TINTERO_QWEN4_ADAPT_EVERY cadence.
+            if (P.free_rows <= 0 && (swaps >= adapt_max_swaps || c.freq < adapt_min_freq ||
+                                     (adapt_round % adapt_every) != 0)) continue;
             if (P.free_rows > 0) {
                 for (int r = P.bypass_rows; r < P.rows; ++r) {
                     if (P.owner[r] < 0) { best_r = r; break; }
@@ -16825,7 +16836,7 @@ struct GpuModel::Impl {
             P.stamp[best_r] = cache.call;
             cache.row_of[key] = best_r;
             h_slab_updates[n_upd++] = {key, best_r, dst};
-            ++swaps;
+            if (old_owner >= 0) ++swaps;
             ++adapt_swaps_total;
         }
         if (n_upd > 0) {
@@ -19025,7 +19036,7 @@ struct GpuModel::Impl {
     WindowLayerPrefetch begin_prefetch_layer_experts_for_window(GpuLayer& L, int W) {
         WindowLayerPrefetch pf;
         if (cache.total_rows == 0 || !L.slot_of() || !host_store.active ||
-            zero_copy_slabs_ready || env_flag("TINTERO_QWEN4_NO_PREFILL_PREFETCH")) {
+            env_flag("TINTERO_QWEN4_NO_PREFILL_PREFETCH")) {
             return pf;
         }
         const int pi = cache.layer_pool[L.id];
