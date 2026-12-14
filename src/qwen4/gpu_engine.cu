@@ -13538,10 +13538,11 @@ struct GpuModel::Impl {
         kv_mapped_ctx = target_ctx;
     }
 
-    void replace_prefix(int prompt_tokens) {
+    void replace_prefix(int prompt_tokens, bool extension) {
         // The protocol has restored the shared rows and discarded the old prompt.
         // Reuse checkpoint allocations, but stop pinning KV for obsolete positions.
-        for (auto& state : prefix_states) state.position = -1;
+        // A strict extension still shares the aligned checkpoint and all its KV rows.
+        if (!extension) for (auto& state : prefix_states) state.position = -1;
         // Without max_tokens the server permits the entire remaining context.
         // Leave one KV growth unit beyond the prompt at most. Decode maps more on demand.
         if (!elastic_enabled) return;
@@ -13974,8 +13975,8 @@ struct GpuModel::Impl {
         return data;
     }
 
-    std::vector<uint8_t> download_prompt_state(int position) {
-        const auto& state = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)];
+    std::vector<uint8_t> download_prompt_state(int position, PrefixPoint point) {
+        const auto& state = prefix_states[static_cast<int>(point)];
         if (position <= 0 || state.position != position || state.data.bytes != prefix_state_bytes())
             throw std::logic_error("Qwen4 GPU: invalid saved prompt position");
         std::vector<uint8_t> data(state.data.bytes);
@@ -21554,7 +21555,7 @@ void GpuModel::verify_batch(const std::vector<VerifyRow>& rows) { impl_->verify_
 size_t GpuModel::parked_prefix_bytes() const { return impl_->parked_prefix_bytes(); }
 std::vector<uint8_t> GpuModel::park_prefix() { return impl_->park_prefix(); }
 void GpuModel::unpark_prefix(const std::vector<uint8_t>& data) { impl_->unpark_prefix(data); }
-void GpuModel::replace_prefix(int prompt_tokens) { impl_->replace_prefix(prompt_tokens); }
+void GpuModel::replace_prefix(int prompt_tokens, bool extension) { impl_->replace_prefix(prompt_tokens, extension); }
 void GpuModel::forget_prefix() { impl_->forget_prefix(); }
 GpuModel::~GpuModel() = default;
 void GpuModel::reset() { impl_->reset(); }
@@ -21563,7 +21564,7 @@ void GpuModel::set_ablate(bool enabled) { impl_->set_ablate(enabled); }
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
 std::vector<uint8_t> GpuModel::save_window_state(int position) { return impl_->save_window_state(position); }
-std::vector<uint8_t> GpuModel::download_prompt_state(int position) { return impl_->download_prompt_state(position); }
+std::vector<uint8_t> GpuModel::download_prompt_state(int position, PrefixPoint point) { return impl_->download_prompt_state(position, point); }
 int GpuModel::restore_window_state(int position, const std::vector<uint8_t>& data) {
     return impl_->restore_window_state(position, data);
 }

@@ -1134,6 +1134,76 @@ def test_prefix_windows(engine, model, tmp, draft):
     return compare_prefix("host windows", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
 
 
+def test_append_end(engine, model, tmp, max_kl=None):
+    """Check strict extensions, aligned edits and drift from cold prefill."""
+    prompt = [(7 * i + 3) % 120 for i in range(405)]
+    steps = []
+    previous = 0
+    # Exercise kernel transitions inside a 64-token chunk, then land exactly
+    # on a boundary and cross it. Spread keeps 128 only on the device.
+    for length in (65, 66, 74, 90, 121, 128, 129, 161):
+        steps.append((f"M={length - previous}", prompt[:length], previous))
+        previous = length
+    prompt[144] ^= 1
+    steps.append(("edit within chunk", prompt[:161], 128))
+    steps.append(("short after edit", prompt[:162], 161))
+    steps.append(("long append", prompt.copy(), 162))
+    steps.append(("repeat", prompt.copy(), 405))
+    prompt[135] ^= 1
+    steps.append(("edit at promoted window", prompt, 128))
+    # Grow across successive windows without a long append, then edit behind the GPU point.
+    other = [t ^ 1 for t in prompt]
+    previous = 0
+    for length in (49, 103, 155, 210, 267, 324, 385):
+        steps.append((f"grow to {length}", other[:length], previous))
+        previous = length
+    other[260] ^= 1
+    steps.append(("edit after short turns", other, 256))
+    lines = [request_line(ids) for _, ids, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK="64", TINTERO_QWEN4_PREFILL_WINDOW="128",
+               TINTERO_QWEN4_PREFIX_FORK="0",
+               TINTERO_QWEN4_PREFIX_SPREAD="1", TINTERO_QWEN4_PREFIX_TRIM="1",
+               TINTERO_QWEN4_ELASTIC="1", TINTERO_QWEN4_APPEND_END="1",
+               TINTERO_QWEN4_SYSTEM_PREFIX_MIB="0")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"))
+    ok = True
+    reference = {}
+    for slots in (0, 4):
+        settings = dict(env, TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_PREFIX_WINDOWS=str(slots),
+                        TINTERO_QWEN4_PREFIX_BRANCH="1" if slots else "0")
+        _, warm = serve_requests(engine, model, lines, tmp, settings)
+        for i, (name, _, expected) in enumerate(steps):
+            if not slots and name in ("edit at promoted window", "edit after short turns"):
+                expected = 0
+            a, b = cold[i], warm[i]
+            if (a["error"] or b["error"] or not a["logits"] or not b["logits"] or
+                    a["reused"] or b["reused"] != expected or not a["ids"] or not b["ids"]):
+                print(f"[FAIL] {name} windows={slots} reused={b['reused']} expected={expected} "
+                      f"errors={a['error']},{b['error']}")
+                ok = False
+                continue
+            x, y = (np.frombuffer(row["logits"], dtype=np.float32).astype(np.float64) for row in (a, b))
+            log_p, log_q = (v - np.logaddexp.reduce(v) for v in (x, y))
+            kl = np.exp(log_p) @ (log_p - log_q)
+            print(f"append windows={slots} {name} reused={expected} KL(cold||warm)={kl:.6g} "
+                  f"max_abs={np.max(np.abs(x - y)):.6g} same_top1={x.argmax() == y.argmax()}")
+            # Compare identical execution paths exactly. Partial chunks can select
+            # different kernels from cold prefill, so report that drift separately.
+            if not np.isfinite(kl) or (max_kl is not None and kl > max_kl):
+                print(f"[FAIL] {name} KL={kl} limit={max_kl}")
+                ok = False
+            if (not expected and a["logits"] != b["logits"]) or (
+                    name == "repeat" and b["logits"] != warm[i - 1]["logits"]):
+                print(f"[FAIL] {name} cold reset or repeated prompt changed logits")
+                ok = False
+            key = (i, expected)
+            if reference.setdefault(key, b["logits"]) != b["logits"]:
+                print(f"[FAIL] {name} host windows changed logits for identical reuse")
+                ok = False
+    print(f"[{'PASS' if ok else 'FAIL'}] append from prompt end")
+    return ok
+
+
 def test_spread_windows(engine, model, tmp, draft):
     """Edit a prompt at multiple depths, including a change before all retained states."""
     c = 32
@@ -1816,6 +1886,10 @@ CASES = [
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("engine", type=Path, help="path/to/tintero")
+    parser.add_argument("--append-model", type=Path, help="run prompt-end checks with this Qwen4 GGUF")
+    parser.add_argument("--append-max-kl", type=float, help="optional cold KL limit for --append-end")
+    parser.add_argument("--append-end", action="store_true",
+                        help="run only prompt-end reuse and cold prefill KL checks on the miniature model")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
     parser.add_argument("--cpu-miss", action="store_true", help="check full, partial and cold CPU expert pools on x86-64 CUDA")
@@ -1831,6 +1905,8 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.append_model:
+            sys.exit(0 if test_append_end(engine, args.append_model, tmp, args.append_max_kl) else 1)
         if args.cpu_miss:
             sys.exit(0 if test_cpu_miss(engine, tmp) else 1)
         if args.draft_vocab:
@@ -1848,6 +1924,8 @@ def main():
         if args.vision_model:
             sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
         single, split1, draft = build_mini_qwen4(tmp)
+        if args.append_end:
+            sys.exit(0 if test_append_end(engine, split1, tmp, args.append_max_kl) else 1)
         dflash = build_mini_dflash2(tmp)
         dflash16 = build_mini_dflash2(tmp, block_size=16, filename="mini_qwen4_dflash2_16.gguf")
         all_ok = test_invalid_cache_limit(engine, single)
@@ -2046,6 +2124,8 @@ def main():
         if not test_trim_open_budget(engine, split1, tmp, draft):
             all_ok = False
         if not test_spread_windows(engine, split1, tmp, draft):
+            all_ok = False
+        if not test_append_end(engine, split1, tmp):
             all_ok = False
         if not test_prefix_windows(engine, split1, tmp, draft):
             all_ok = False

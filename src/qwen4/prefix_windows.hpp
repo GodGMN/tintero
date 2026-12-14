@@ -10,8 +10,8 @@ namespace qwen4 {
 // prefill at the previous prompt end.
 constexpr bool can_resume_prompt_end(size_t shared, size_t previous, size_t total,
                                      size_t chunk, bool allow_partial) {
-    return shared && shared == previous && total > shared &&
-           (shared % chunk == 0 || (allow_partial && total - shared <= chunk));
+    return chunk && shared && shared == previous && total > shared &&
+           (shared % chunk == 0 || allow_partial);
 }
 
 // Input positions are strictly increasing. They include surviving checkpoints

@@ -415,6 +415,7 @@ struct Session {
             ? env_int("TINTERO_QWEN4_PREFIX_WINDOWS", 0, 16) : 0;
         PrefixWindows windows;
         size_t reused = 0;
+        size_t prior_boundary = 0;
         Vec logits;
         const auto system_key = cache && systems.budget && rid.empty() && images.empty()
             ? SystemPrefixKey::parse(req.system_hint, req.prompt, chunk_sz, req.lora_generation, req.ablate)
@@ -432,7 +433,7 @@ struct Session {
         // Choose before clearing the previous prompt. Extensions still advance the checkpoint.
         const bool diverged = shared >= chunk_sz && shared < total && shared < prefix.tokens.size();
         const bool fork = diverged && env_flag("TINTERO_QWEN4_PREFIX_FORK");
-        size_t boundary = (fork ? shared : total - 1) / chunk_sz * chunk_sz;
+        const size_t boundary = (fork ? shared : total - 1) / chunk_sz * chunk_sz;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
@@ -445,12 +446,11 @@ struct Session {
             // cold-prefill chunk boundaries unless the caller accepts this trade-off.
             const bool allow_partial = cache && rid.empty() && !live_lora && images.empty() &&
                 prefix.images.empty() && !systems.budget && !gpu_model->has_dflash() &&
-                env_flag("TINTERO_QWEN4_APPEND_END") && !env_flag("TINTERO_QWEN4_PREFIX_FORK") &&
-                !env_flag("TINTERO_QWEN4_PREFIX_BRANCH");
+                env_flag("TINTERO_QWEN4_APPEND_END") && !env_flag("TINTERO_QWEN4_PREFIX_FORK");
             const bool from_end = can_resume_prompt_end(shared, prefix.tokens.size(), total, chunk_sz, allow_partial);
             const bool from_boundary = !from_end && prefix.boundary && shared >= prefix.boundary &&
-                total > prefix.boundary && (prefix.boundary % chunk_sz == 0 ||
-                                           (allow_partial && total - prefix.boundary <= chunk_sz));
+                total > prefix.boundary;
+            if (from_end && allow_partial) prior_boundary = prefix.boundary;
             // A window needs the same live KV rows as the two device checkpoints.
             // Keep earlier windows only while their entire prefix remains shared.
             if (window_limit && prefix.images.empty()) {
@@ -485,10 +485,7 @@ struct Session {
                 reset_model();
             }
             if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
-                gpu_model->replace_prefix(static_cast<int>(total));
-            // A partial resume may skip the aligned point or cross it inside a
-            // chunk. Re-save the real starting state at off == reused instead.
-            if (allow_partial && reused % chunk_sz != 0) boundary = reused;
+                gpu_model->replace_prefix(static_cast<int>(total), from_end && allow_partial);
         }
         const bool has_images = !images.empty();
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
@@ -500,6 +497,11 @@ struct Session {
         history.reset(req.sampling, req.prompt);
         if (gpu_model) {
             const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
+            // Bridge a partial chunk first. Plan and execute exactly the same windows.
+            const auto span = [&](size_t off) {
+                const size_t tail = off % chunk_sz;
+                return std::min(total - off, tail ? chunk_sz - tail : step_w);
+            };
             const size_t system_bytes = !system_hit && system_key.position > reused
                 ? gpu_model->checkpoint_bytes(static_cast<int>(system_key.position)) : 0;
             const size_t save_at = systems.fits(system_key, system_bytes) ? system_key.position : 0;
@@ -507,14 +509,22 @@ struct Session {
             if (window_limit && reused < total) {
                 std::vector<size_t> boundaries;
                 for (const auto& entry : windows) boundaries.push_back(entry.first);
-                for (size_t off = reused; off < total; off += step_w) {
+                for (size_t off = reused; off < total; off += span(off)) {
                     if (off && off % chunk_sz == 0 && !windows.count(off)) boundaries.push_back(off);
                 }
-                keep = prefix_window_plan(boundaries, window_limit,
-                                          env_flag("TINTERO_QWEN4_PREFIX_SPREAD"), boundary);
+                // Spread may have left the last full window only on the device.
+                const bool spread = env_flag("TINTERO_QWEN4_PREFIX_SPREAD");
+                const bool promote = spread && prior_boundary && prior_boundary < boundary &&
+                                     !windows.count(prior_boundary);
+                if (promote) boundaries.insert(std::lower_bound(boundaries.begin(), boundaries.end(),
+                                                               prior_boundary), prior_boundary);
+                keep = prefix_window_plan(boundaries, window_limit, spread, boundary);
                 std::erase_if(windows, [&](const auto& entry) {
                     return !std::binary_search(keep.begin(), keep.end(), entry.first);
                 });
+                if (promote && std::binary_search(keep.begin(), keep.end(), prior_boundary))
+                    windows.emplace(prior_boundary, gpu_model->download_prompt_state(
+                        static_cast<int>(prior_boundary), Point::ChunkBoundary));
             }
             // Save a repeated edit point in a spare host slot. Borrow PromptEnd
             // during prefill, leaving the last complete chunk available for appends.
@@ -522,13 +532,13 @@ struct Session {
                 ? prefix_edit_point(keep, window_limit, shared, chunk_sz, reused, boundary) : 0;
             const size_t point = branch ? branch : save_at;
             size_t read = reused;
-            for (size_t off = reused; off < total && !stop; off += step_w) {
+            for (size_t off = reused; off < total && !stop; off += span(off)) {
                 if (live_lora) select_lora(req.lora_generation);
                 if (!keep.empty() && std::binary_search(keep.begin(), keep.end(), off) && !windows.count(off)) {
                     windows.emplace(off, gpu_model->save_window_state(static_cast<int>(off)));
                 }
                 if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
-                const size_t n = std::min(step_w, total - off);
+                const size_t n = span(off);
                 const bool is_last = (off + n == total);
                 const int ckpt_at = (cache && boundary > off && boundary < off + n)
                     ? static_cast<int>(boundary - off) : -1;
@@ -536,7 +546,7 @@ struct Session {
                 const int system_at = point > off && point < off + n ? static_cast<int>(point - off) : -1;
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
                                                   is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates, system_at,
-                                                  static_cast<int>(std::min(step_w, total - off - n)));
+                                                  static_cast<int>(span(off + n)));
                 read = off + n;
                 if (branch && !stop && branch > off && branch <= read) {
                     if (branch == read) windows.emplace(branch, gpu_model->save_window_state(static_cast<int>(branch)));
