@@ -5,14 +5,27 @@
 #if QWEN4_DEVICE_RDNA4_WMMA
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
-#include <type_traits>
 
 namespace qwen4 {
 
-// Gate/up stages 64 K bytes per row. Pad by one 8-byte WMMA operand
+// Stage 64 INT8 values per row. Pad by one 8-byte WMMA operand
 // so adjacent rows start on different LDS banks across the half-wave.
-constexpr int kIqGateStride = 72;
-constexpr int kIqGateTokens = 64;
+constexpr int kIqWmmaStride = 72;
+constexpr int kIqWmmaTokens = 64;
+
+// Four threads stage one token. IQ products use only the Q8_1 scale,
+// so keep one contiguous row of FP16 scales per K32 group in LDS.
+__device__ __forceinline__ void stage_iq_wmma_activation(
+    int8_t (*x)[kIqWmmaStride], __half* scales, const int8_t* q, const __half2* ds, int k) {
+    const int token = threadIdx.x >> 2;
+    const int part = threadIdx.x & 3;
+    // Odd rows are only 8-byte aligned. Avoid a uint4 alignment assumption.
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (q) __builtin_memcpy(&v, q + k + part * 16, sizeof(v));
+    __builtin_memcpy(&x[token][part * 16], &v, sizeof(v));
+    if (part < 2)
+        scales[part * kIqWmmaTokens + token] = ds ? __low2half(ds[(k >> 5) + part]) : __float2half(0.0f);
+}
 
 // A wave covers 32 output rows and 16 or 32 tokens. Put activations on the left so
 // the 16 lanes of a half-wave write consecutive output rows for each token.
@@ -20,9 +33,6 @@ constexpr int kIqGateTokens = 64;
 template <int TokenTiles>
 struct IqWmmaTile {
     static_assert(TokenTiles == 1 || TokenTiles == 2);
-    // Gate/up keeps only the Q8_1 scale, contiguous across tokens per K32.
-    // Down retains the original pair of (scale, sum) records per token.
-    using ScaleRow = std::conditional_t<TokenTiles == 1, __half, __half2[2]>;
     float acc[2][TokenTiles][8];
 
     __device__ static int row(int r) { return r * 16 + (threadIdx.x & 15); }
@@ -30,7 +40,7 @@ struct IqWmmaTile {
 
     template <bool Split, int Stride>
     __device__ __forceinline__ void add(const int8_t (*weights)[Stride], const float (*scales)[4],
-                                        const int8_t (*x)[Stride], const ScaleRow* ds) {
+                                        const int8_t (*x)[Stride], const __half* ds) {
         using Bytes = int __attribute__((ext_vector_type(2)));
         using Sums = int __attribute__((ext_vector_type(8)));
         const int lane = threadIdx.x & 15;
@@ -46,8 +56,7 @@ struct IqWmmaTile {
                 __builtin_memcpy(&a0, &x[16 * t + lane][k], sizeof(a0));
                 __builtin_memcpy(&a1, &x[16 * t + lane][k + 16], sizeof(a1));
                 __half scale[8];
-                if constexpr (TokenTiles == 1)
-                    __builtin_memcpy(scale, ds + sub * kIqGateTokens + token(t, 0), sizeof(scale));
+                __builtin_memcpy(scale, ds + sub * kIqWmmaTokens + token(t, 0), sizeof(scale));
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     Bytes b0, b1;
@@ -62,9 +71,7 @@ struct IqWmmaTile {
                     const float d = scales[row(r)][2 * sub];
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        float dx;
-                        if constexpr (TokenTiles == 1) dx = __half2float(scale[i]);
-                        else dx = __low2float(ds[token(t, i)][sub]);
+                        const float dx = __half2float(scale[i]);
                         float& v = acc[r][t][i];
                         if constexpr (Split) {
                             const float d_hi = scales[row(r)][2 * sub + 1];

@@ -827,10 +827,11 @@ scales in LDS, so a half-wave can load its eight scales together.
 Weights and activations use 72 bytes per row instead of 80, including
 eight bytes of padding for the WMMA operand reads. Odd rows have
 eight-byte alignment. The 16-byte activation copies use `memcpy` to
-respect that alignment. The down projection keeps its original layout.
+respect that alignment. At this stage the down projection still used
+its original layout.
 
-The MMA test now checks 6,144 scalar products across both scale
-layouts, all four 16-token gate/up offsets and the 32-token down
+This version of the MMA test checked 6,144 scalar products across both
+scale layouts, all four 16-token gate/up offsets and the 32-token down
 tile. In an isolated comparison with `7356956b`, the FP16 outputs
 matched bit for bit in 54 cases across six IQ types and 12 mixed
 gate/up pairs. Cases included empty experts, partial rows, remapped
@@ -875,6 +876,71 @@ The two 4,096-token profiler captures with MTP off generated token
 IQ3_S used 112 VGPRs per lane instead of 120, and IQ2_S used 120
 instead of 128. These single captures are separate from the resident
 medians above.
+
+### Shared IQ activation layout for down and gate/up on gfx1201
+
+The native INT8 WMMA down kernel now uses the same 72-byte rows and
+two contiguous groups of 64 FP16 activation scales as gate/up. Both
+kernels call the same loader. Each set of four threads copies one
+64-byte row and zeroes it for an inactive token. Down still processes
+32 tokens per wave. The stripe sizes, expert reduction and FP32 FMA
+order are unchanged.
+
+The MMA test uses the production loader with 64 and 37 live tokens.
+It checks 16,384 outputs including padding, both wave shapes and both
+weight scale layouts. In a separate comparison against `da921109`, all
+54 isolated down cases matched bit for bit across six IQ types, with
+partial rows, empty experts, active lists and remapped slots.
+
+In a replay with random operands, each layer used its recorded expert
+counts and down weight format. Each timing includes the projection
+and eight-expert reduction. The sum of 17-run medians for the 160
+layer calls in four 1,024-token chunks fell from 66.80 to 64.18 ms
+(3.9%). For one 512-token chunk it fell from 12.01 to 11.31 ms (5.8%).
+All 200 outputs matched bit for bit. A separate sweep with scaled
+layer 16 counts from 128 to 2,048 tokens improved 37 of 42 cases.
+The largest slowdown was 1.1% for IQ2_S at 1,792 tokens.
+
+All 18 Qwen4 CTest targets passed on the R9700. The engine and MMA
+test passed HIP syntax checks for gfx1030, gfx1100, gfx1151, gfx1200
+and gfx1201, including gfx1201 with native WMMA disabled. The six
+down and 18 gate/up specializations in the gfx1201 binary use native
+INT8 WMMA with no scratch loads or stores. All 54 `--iq-reference`
+comparisons against `da921109` passed with bitwise matching logits
+and identical greedy IDs.
+
+A 2,048-wide synthetic model with eight routes matched `da921109` on
+eight greedy IDs and all 128 FP32 logits in 11 cases. These covered
+both sides of the 704 and 1,792-token stripe thresholds, multiple
+chunks and a 40 MiB expert cache. Four additional cases matched with
+`TINTERO_QWEN4_RDNA4_MOE_DOWN=0` for the full-width projection.
+
+On the resident IQ3_XXS model, all 48 greedy IDs matched `da921109`
+at each length with and without MTP. The table shows median tokens
+per second over three warm requests without prefix reuse.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 500.71 | 504.65 | 63.35 | 101.08 |
+| 512 | 5,086.99 | 5,088.15 | 63.14 | 92.45 |
+| 4,096 | 5,410.52 | 5,375.67 | 60.93 | 88.25 |
+
+At 4,096 tokens, median prefill time fell from 759.31 to 757.04 ms
+without MTP and from 764.61 to 761.95 ms with MTP. At 512 tokens it
+fell by 0.28 and 0.82 ms respectively. Decode throughput varied by
+less than 0.2%. Differences below 1% in three runs are small enough
+that run-to-run variation may affect the comparison.
+
+Both 4,096-token profiler captures with MTP off generated token 6374
+and matched on all 248,320 FP32 logits byte for byte. Across 320 IQ
+down launches, summed GPU time fell from 60.39 to 58.52 ms (3.1%).
+LDS per block fell from 17,920 to 16,128 bytes. These are single
+captures. Gate/up rose from 104.15 to 105.80 ms and the sum across
+all kernels rose from 711.36 to 717.19 ms. In a separate gate/up
+replay with the same recorded counts and alternating launch order,
+all 195 cases matched bit for bit. The sum of medians fell by 0.6%
+at 1,024 tokens and 0.8% at 512. The resident medians above exclude
+profiling and model loading.
 
 ## Test kit
 
