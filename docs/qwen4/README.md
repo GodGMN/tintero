@@ -24,7 +24,7 @@ docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   "ghcr.io/godgmn/tintero:${TAG}-cuda"
 ```
 
-**Windows ZIP.** The x86-64 archive bundles the CUDA 12.8 runtime DLLs for RTX 30/40/50. Use an NVIDIA driver compatible with CUDA 12.8. The Qwen4 text launcher is experimental on Windows. The GPU measurements in this guide are from Linux.
+**Windows ZIP.** The x86-64 archive bundles the CUDA 12.8 runtime DLLs for RTX 30/40/50. Use an NVIDIA driver compatible with CUDA 12.8. The Qwen4 text launcher is experimental on Windows. The GPU measurements in this guide are from Linux. Under the default WDDM driver, the engine turns off the doorbell verify path (`TINTERO_QWEN4_DOORBELL`), because a copy queued behind its spinning kernel can wait forever and hang MTP or DFlash2 decoding. Set `TINTERO_QWEN4_DOORBELL=1` to force it on.
 
 ```powershell
 py -3 -m venv .venv

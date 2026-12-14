@@ -12827,6 +12827,20 @@ struct GpuModel::Impl {
                 cudaGetLastError();
             }
         }
+#ifdef _WIN32
+        // Under WDDM, work queued behind a spinning kernel can hold back copies on other
+        // streams, so the host's miss upload never completes while the doorbell kernel
+        // waits for it. Use the host-driven verify path unless the doorbell is forced on.
+        if (use_doorbell_opt) {
+            int tcc = 0;
+            const char* forced = std::getenv("TINTERO_QWEN4_DOORBELL");
+            if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_id) == cudaSuccess && !tcc &&
+                !(forced && std::string_view(forced) == "1")) {
+                use_doorbell_opt = false;
+                std::fprintf(stderr, "tintero: Qwen4 doorbell verify off under WDDM (set TINTERO_QWEN4_DOORBELL=1 to force)\n");
+            }
+        }
+#endif
         // Doorbell verify supports both full-RAM and cooperative partial-RAM tiers with D2H demotes and DMA fences.
         can_use_cached_verify_graph = all_gpu && split_hit_overlap &&
                                       (cache.total_rows > 0) && use_doorbell_opt && use_verify_graph_opt &&
