@@ -1828,6 +1828,11 @@ def iq_tile_models(tmp: Path):
 
         model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed)
         yield f"iq-{offset}", model, split, (13, 31, 32, 63, 129, 160, 301), 3
+        if offset == 0:
+            # Top-4 routing with four experts makes each count equal to the
+            # prompt length. Cover exact and partial 64-token IQ tiles.
+            model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed, n_experts=4)
+            yield "iq-all", model, split, (64, 65, 127, 128, 129, 257), 1
 
     # Top-4 routing with four experts sends every token to the IQ1_M gate/up
     # tiles. Cross both the 16-token fast path and the 64-token tile boundary.

@@ -8,11 +8,13 @@
 
 namespace qwen4 {
 
-// A wave covers 32 output rows and 32 tokens. Put activations on the left so
+// A wave covers 32 output rows and 16 or 32 tokens. Put activations on the left so
 // the 16 lanes of a half-wave write consecutive output rows for each token.
 // Both halves read the same 16 input rows, each taking eight of the 16 K bytes.
+template <int TokenTiles>
 struct IqWmmaTile {
-    float acc[2][2][8];
+    static_assert(TokenTiles == 1 || TokenTiles == 2);
+    float acc[2][TokenTiles][8];
 
     __device__ static int row(int r) { return r * 16 + (threadIdx.x & 15); }
     __device__ static int token(int t, int i) { return t * 16 + (threadIdx.x & 16) / 2 + i; }
@@ -30,7 +32,7 @@ struct IqWmmaTile {
         for (int sub = 0; sub < 2; ++sub) {
             const int k = sub * 32 + half_k;
             #pragma unroll
-            for (int t = 0; t < 2; ++t) {
+            for (int t = 0; t < TokenTiles; ++t) {
                 Bytes a0, a1;
                 __builtin_memcpy(&a0, &x[16 * t + lane][k], sizeof(a0));
                 __builtin_memcpy(&a1, &x[16 * t + lane][k + 16], sizeof(a1));

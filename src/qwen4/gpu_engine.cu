@@ -8910,31 +8910,31 @@ void dispatch_iq_mixed_tile(uint32_t type, F&& f) {
     }
 }
 
-template <Quant Q>
-__device__ __forceinline__ void stage_iq_qs64_i8(const uint8_t* __restrict__ blk, int s64, bool live, int half_id,
-                                                 int8_t* __restrict__ dst_w, float* __restrict__ dst_d) {
-    int32_t* w32 = reinterpret_cast<int32_t*>(dst_w + half_id * 32);
-    if (!live) {
+// Two lanes decode a 64-column slice. Each owns one group of 32 weights.
+struct IqWeightGroup {
+    int32_t w[8];
+    float d[2];
+
+    __device__ __forceinline__ void store(int8_t* dst_w, float* dst_d, int half_id) const {
+        int32_t* w32 = reinterpret_cast<int32_t*>(dst_w + half_id * 32);
         #pragma unroll
-        for (int i = 0; i < 8; ++i) w32[i] = 0;
-        dst_d[2 * half_id + 0] = 0.0f;
-        dst_d[2 * half_id + 1] = 0.0f;
-        return;
+        for (int i = 0; i < 8; ++i) w32[i] = w[i];
+        dst_d[2 * half_id] = d[0];
+        dst_d[2 * half_id + 1] = d[1];
     }
-    const int ib32 = s64 * 2 + half_id;
-    float db0 = 0.0f, db1 = 0.0f, delta = 0.0f;
+};
+
+template <Quant Q>
+__device__ __forceinline__ IqWeightGroup decode_iq_group(const uint8_t* blk, int ib32, bool live) {
+    IqWeightGroup g{};
+    if (!live) return g;
     #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        int32_t w0, w1;
-        float db = 0.0f;
-        decode8_iq_i8<Q>(blk, ib32 * 4 + l, db, w0, w1, delta);
-        w32[2 * l + 0] = w0;
-        w32[2 * l + 1] = w1;
-        if (l == 0) db0 = db;
-        if (l == 2) db1 = db;
+        float db, delta;
+        decode8_iq_i8<Q>(blk, ib32 * 4 + l, db, g.w[2 * l], g.w[2 * l + 1], delta);
+        if (l == 0 || l == 2) g.d[l >> 1] = db;
     }
-    dst_d[2 * half_id + 0] = db0;
-    dst_d[2 * half_id + 1] = db1;
+    return g;
 }
 
 constexpr int kRegisterRows = 128, kRegisterTokens = 64;
@@ -9144,6 +9144,22 @@ __device__ __forceinline__ void rdna2_sdot4_tile(const int8_t (*__restrict__ s_w
 }
 #endif
 
+// A busy expert can span many token tiles. Give expert e the interval
+// starting at e + floor(offset[e] / 64). The extra slot per expert covers
+// a partial tile even when its first token is not aligned. At most one
+// tile per expert is empty, and no extra prefix scan is needed.
+constexpr int kIqTokens = kQ8DownTokens;
+__device__ __forceinline__ int iq_tile_expert(const int* offsets, int experts, int& tile) {
+    int lo = 0, hi = experts;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) / 2;
+        if (mid + offsets[mid] / kIqTokens <= tile) lo = mid;
+        else hi = mid;
+    }
+    tile -= lo + offsets[lo] / kIqTokens;
+    return lo;
+}
+
 #if QWEN4_DEVICE_RDNA4_WMMA
 #define QWEN4_IQ_LAUNCH_BOUNDS __launch_bounds__(256)
 #else
@@ -9160,9 +9176,13 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                                               __half* __restrict__ mid, int K, int ff_dim,
                                               const int* __restrict__ slot_of, int exp_begin = 0, int slot_base = 0,
                                               const int* __restrict__ active_experts = nullptr,
-                                              const int* __restrict__ n_active = nullptr) {
+                                              const int* __restrict__ n_active = nullptr, int tiled_experts = 0) {
 #if QWEN4_DEVICE_SM80
+    int tile = blockIdx.y;
     int expert = exp_begin + blockIdx.z;
+#if QWEN4_DEVICE_RDNA4_WMMA
+    if (tiled_experts) expert = iq_tile_expert(exp_offsets, tiled_experts, tile);
+#endif
     if (active_experts) {
         if (blockIdx.z >= *n_active) return;
         expert = active_experts[blockIdx.z];
@@ -9170,7 +9190,8 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
     const int count = exp_offsets[expert + 1] - start;
-    if (count <= 0) return;
+    constexpr int tile_tokens = QWEN4_DEVICE_RDNA4_WMMA ? kIqTokens : kQ8TileTokens;
+    if (tile * tile_tokens >= count) return;
     const int row0 = blockIdx.x * kQ8IqGateRows;
     const size_t slot = size_t(slot_of ? slot_of[expert] : expert);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
@@ -9179,7 +9200,11 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
     const bool is_up = (tid >= 128);
     const int ltid = tid & 127;
     const int stage_row = ltid >> 1, half_id = ltid & 1;
-    const int tok_row0 = tid >> 2, tok_row1 = 64 + (tid >> 2), tok_seg = (tid & 3) * 16;
+    // With both projections live, a single 16-token WMMA tile per wave
+    // leaves room for two decoded weight groups without spilling.
+    constexpr int wave_tokens = tile_tokens / 4;
+    constexpr int slices = QWEN4_DEVICE_RDNA4_WMMA ? 2 : 4;
+    const int tok_row0 = tid >> 2, tok_seg = (tid & 3) * 16;
     const int K_blks = K >> 5;
     constexpr int bb_g = iq_dp4a_block_bytes(QG), bb_u = iq_dp4a_block_bytes(QU);
     constexpr bool kTwoHalfG = is_iq_mma_two_half_scales(QG), kTwoHalfU = is_iq_mma_two_half_scales(QU);
@@ -9192,10 +9217,10 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
 
     __shared__ __align__(16) int8_t s_wg[kQ8IqGateRows][kQ8TileStride];
     __shared__ __align__(16) int8_t s_wu[kQ8IqGateRows][kQ8TileStride];
-    __shared__ __align__(16) int8_t s_x[kQ8TileTokens][kQ8TileStride];
+    __shared__ __align__(16) int8_t s_x[tile_tokens][kQ8TileStride];
     __shared__ __align__(16) float s_dg[kQ8IqGateRows][4];
     __shared__ __align__(16) float s_du[kQ8IqGateRows][4];
-    __shared__ __half2 s_dsx[kQ8TileTokens][2];
+    __shared__ __half2 s_dsx[tile_tokens][2];
 
     const bool live_row = (row0 + stage_row < ff_dim);
     const uint8_t* w_row = is_up ? up_exps + slot * up_expert_bytes + size_t(row0 + stage_row) * up_row_bytes
@@ -9203,10 +9228,10 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
     int8_t* dst_w_row = is_up ? s_wu[stage_row] : s_wg[stage_row];
     float* dst_d_row = is_up ? s_du[stage_row] : s_dg[stage_row];
 
-    for (int t0 = blockIdx.y * kQ8TileTokens; t0 < count; t0 += gridDim.y * kQ8TileTokens) {
-        const int tokens = min(kQ8TileTokens, count - t0);
-        const int tok_base = warp_n * 32;
-        const int warp_tokens = max(0, min(32, tokens - tok_base));
+    for (int t0 = tile * tile_tokens; t0 < count; t0 += gridDim.y * tile_tokens) {
+        const int tokens = min(tile_tokens, count - t0);
+        const int tok_base = warp_n * wave_tokens;
+        const int warp_tokens = max(0, min(wave_tokens, tokens - tok_base));
         const int warp_groups = (warp_tokens + 7) >> 3;
 
         const bool live_tok0 = tok_row0 < tokens;
@@ -9214,36 +9239,47 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
         const int8_t* xq0 = live_tok0 ? hidden_q + size_t(tok_id0) * K : nullptr;
         const __half2* xds0 = live_tok0 ? hidden_ds + size_t(tok_id0) * K_blks : nullptr;
 
+#if !QWEN4_DEVICE_RDNA4_WMMA
+        const int tok_row1 = 64 + tok_row0;
         const bool live_tok1 = tok_row1 < tokens;
         const int tok_id1 = live_tok1 ? bucket_tok[start + t0 + tok_row1] : 0;
         const int8_t* xq1 = live_tok1 ? hidden_q + size_t(tok_id1) * K : nullptr;
         const __half2* xds1 = live_tok1 ? hidden_ds + size_t(tok_id1) * K_blks : nullptr;
+#endif
 
 #if QWEN4_DEVICE_RDNA2_SDOT4
         const int tok_steps = (warp_tokens + 3) >> 2;
         float cg[4][8] = {}, cu[4][8] = {};
 #elif QWEN4_DEVICE_RDNA4_WMMA
-        IqWmmaTile cg{}, cu{};
+        IqWmmaTile<1> cg{}, cu{};
 #else
         float cg[2][4][4] = {}, cu[2][4][4] = {};
 #endif
-        for (int k0 = 0; k0 < K; k0 += 256) {
+        for (int k0 = 0; k0 < K; k0 += slices * 64) {
             const uint8_t* blk = w_row + size_t(k0 >> 8) * (is_up ? bb_u : bb_g);
-#if QWEN4_DEVICE_RDNA2_SDOT4 || QWEN4_DEVICE_RDNA4_WMMA
-            // Keep a single copy of the wave tile and its LDS reads.
+            auto decode = [&](int slice) {
+                const int ib32 = ((k0 & 255) >> 5) + 2 * slice + half_id;
+                if constexpr (QG != QU) {
+                    if (is_up) return decode_iq_group<QU>(blk, ib32, live_row);
+                }
+                return decode_iq_group<QG>(blk, ib32, live_row);
+            };
+#if QWEN4_DEVICE_RDNA4_WMMA
+            // Issue both sets of grid lookups before the first LDS barrier.
+            const IqWeightGroup groups[2] = {decode(0), decode(1)};
+#endif
+#if QWEN4_DEVICE_RDNA2_SDOT4
             #pragma unroll 1
 #else
             #pragma unroll
 #endif
-            for (int s64 = 0; s64 < 4; ++s64) {
+            for (int s64 = 0; s64 < slices; ++s64) {
                 const int k = k0 + s64 * 64;
-                if constexpr (QG == QU) {
-                    stage_iq_qs64_i8<QG>(blk, s64, live_row, half_id, dst_w_row, dst_d_row);
-                } else if (is_up) {
-                    stage_iq_qs64_i8<QU>(blk, s64, live_row, half_id, dst_w_row, dst_d_row);
-                } else {
-                    stage_iq_qs64_i8<QG>(blk, s64, live_row, half_id, dst_w_row, dst_d_row);
-                }
+#if QWEN4_DEVICE_RDNA4_WMMA
+                groups[s64].store(dst_w_row, dst_d_row, half_id);
+#else
+                decode(s64).store(dst_w_row, dst_d_row, half_id);
+#endif
                 if (xq0) {
                     uint4 xv;
                     memcpy(&xv, xq0 + k + tok_seg, sizeof(xv));
@@ -9253,6 +9289,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                     *reinterpret_cast<uint4*>(&s_x[tok_row0][tok_seg]) = make_uint4(0, 0, 0, 0);
                     if ((tid & 3) < 2) s_dsx[tok_row0][tid & 1] = __floats2half2_rn(0.0f, 0.0f);
                 }
+#if !QWEN4_DEVICE_RDNA4_WMMA
                 if (xq1) {
                     uint4 xv;
                     memcpy(&xv, xq1 + k + tok_seg, sizeof(xv));
@@ -9262,6 +9299,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                     *reinterpret_cast<uint4*>(&s_x[tok_row1][tok_seg]) = make_uint4(0, 0, 0, 0);
                     if ((tid & 3) < 2) s_dsx[tok_row1][tid & 1] = __floats2half2_rn(0.0f, 0.0f);
                 }
+#endif
                 __syncthreads();
 
 #if QWEN4_DEVICE_RDNA2_SDOT4
@@ -9362,16 +9400,13 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
 #elif QWEN4_DEVICE_RDNA4_WMMA
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const int row = row0 + warp_m * 32 + IqWmmaTile::row(r);
+            const int row = row0 + warp_m * 32 + cg.row(r);
             #pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int idx = t0 + tok_base + IqWmmaTile::token(t, i);
-                    if (idx >= count || row >= ff_dim) continue;
-                    const float v = cg.acc[r][t][i];
-                    mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu.acc[r][t][i]);
-                }
+            for (int i = 0; i < 8; ++i) {
+                const int idx = t0 + tok_base + cg.token(0, i);
+                if (idx >= count || row >= ff_dim) continue;
+                const float v = cg.acc[r][0][i];
+                mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu.acc[r][0][i]);
             }
         }
 #else
@@ -9402,9 +9437,13 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_down_iq_q8_kernel(const uint8_t*
                                            int ff_dim, int width, const int* __restrict__ slot_of,
                                            int exp_begin = 0, int slot_base = 0,
                                            const int* __restrict__ active_experts = nullptr,
-                                           const int* __restrict__ n_active = nullptr) {
+                                           const int* __restrict__ n_active = nullptr, int tiled_experts = 0) {
 #if QWEN4_DEVICE_SM80
+    int tile = blockIdx.y;
     int expert = exp_begin + blockIdx.z;
+#if QWEN4_DEVICE_RDNA4_WMMA
+    if (tiled_experts) expert = iq_tile_expert(exp_offsets, tiled_experts, tile);
+#endif
     if (active_experts) {
         if (blockIdx.z >= *n_active) return;
         expert = active_experts[blockIdx.z];
@@ -9412,7 +9451,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_down_iq_q8_kernel(const uint8_t*
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
     const int count = exp_offsets[expert + 1] - start;
-    if (count <= 0) return;
+    if (tile * kQ8DownTokens >= count) return;
     const int row0 = blockIdx.x * kQ8DownRows;
     const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
@@ -9435,7 +9474,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_down_iq_q8_kernel(const uint8_t*
     const bool live_row = row0 + stage_row < width;
     const uint8_t* down_row = down_exps + base + size_t(row0 + stage_row) * row_bytes;
 
-    for (int t0 = blockIdx.y * kQ8DownTokens; t0 < count; t0 += gridDim.y * kQ8DownTokens) {
+    for (int t0 = tile * kQ8DownTokens; t0 < count; t0 += gridDim.y * kQ8DownTokens) {
         const int tokens = min(kQ8DownTokens, count - t0);
         const int tok_base = warp_n * 32;
         const int warp_tokens = max(0, min(32, tokens - tok_base));
@@ -9448,7 +9487,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_down_iq_q8_kernel(const uint8_t*
         const int tok_steps = (warp_tokens + 3) >> 2;
         float c[4][8] = {};
 #elif QWEN4_DEVICE_RDNA4_WMMA
-        IqWmmaTile c{};
+        IqWmmaTile<2> c{};
 #else
         float c[2][4][4] = {};
 #endif
@@ -9462,7 +9501,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_down_iq_q8_kernel(const uint8_t*
 #endif
             for (int s64 = 0; s64 < 4; ++s64) {
                 const int k = k0 + s64 * 64;
-                stage_iq_qs64_i8<Q>(blk, s64, live_row, half_id, s_wd[stage_row], s_dd[stage_row]);
+                decode_iq_group<Q>(blk, 2 * s64 + half_id, live_row).store(s_wd[stage_row], s_dd[stage_row], half_id);
                 if (xq) {
                     uint4 xv;
                     memcpy(&xv, xq + k + tok_seg, sizeof(xv));
@@ -9563,12 +9602,12 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_down_iq_q8_kernel(const uint8_t*
 #elif QWEN4_DEVICE_RDNA4_WMMA
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const int row = row0 + warp_m * 32 + IqWmmaTile::row(r);
+            const int row = row0 + warp_m * 32 + c.row(r);
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int idx = t0 + tok_base + IqWmmaTile::token(t, i);
+                    const int idx = t0 + tok_base + c.token(t, i);
                     if (idx < count && row < width) out[size_t(out_start + idx) * width + row] = c.acc[r][t][i];
                 }
             }
@@ -19019,6 +19058,16 @@ struct GpuModel::Impl {
         const int* act_ptr = compact_active ? d_active_experts.as<int>() : nullptr;
         const int* n_act_ptr = compact_active ? d_n_active.as<int>() : nullptr;
 
+        // A single Y grid covers all routed pairs. Short chunks already
+        // fit in one tile per expert and retain the compact active list.
+        int tiled_experts = 0;
+#if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+        if (gfx1201 && !compact_active && M > kIqTokens) tiled_experts = n_experts;
+#endif
+        const auto iq_grid = [&](int rows) {
+            return tiled_experts ? dim3(rows, tiled_experts + pairs / kIqTokens, 1) : dim3(rows, 1, grid_y);
+        };
+
         if (grouped_gate_i8) {
             ensure_hidden_q8(M);
             if (gate.type == QUANT_Q4_K) {
@@ -19057,11 +19106,11 @@ struct GpuModel::Impl {
                 dispatch_quant(gate.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, 1, grid_y), q8_block, 0, stream>>>(
+                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<iq_grid((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows), q8_block, 0, stream>>>(
                             gate.data, up_data, gate.row_bytes, gate.expert_bytes, up.row_bytes, up.expert_bytes,
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
-                            width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr);
+                            width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts);
                     }
                 });
             }
@@ -19109,11 +19158,11 @@ struct GpuModel::Impl {
                 dispatch_quant(down.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, 1, grid_y), q8_block, 0, stream>>>(
+                        moe_tile_down_iq_q8_kernel<Q::value><<<iq_grid((width + kQ8DownRows - 1) / kQ8DownRows), q8_block, 0, stream>>>(
                             down.data, down.row_bytes, down.expert_bytes,
                             d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(),
-                            ff_dim, width, slots_of, 0, 0, act_ptr, n_act_ptr);
+                            ff_dim, width, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts);
                     }
                 });
             }

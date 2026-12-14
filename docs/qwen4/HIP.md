@@ -110,24 +110,26 @@ though zero of 12 token IDs matched. Keep FP16 KV for this baseline.
 ### Native INT8 WMMA for IQ experts on gfx1201
 
 The gate/up and down kernels stage IQ weights and Q8 activations in LDS.
-Each wave multiplies 32 tokens by 32 output rows using four 16 × 16
-tiles. With activations on the left, each half-wave writes consecutive
-output rows. IQ2_XS and IQ2_S apply separate scales to the two 16-byte
+The first native implementation multiplied 32 tokens by 32 output rows
+per wave using four 16 × 16 tiles. Only down retains this shape after
+the [gate/up update](#smaller-iq-gateup-tiles-on-gfx1201). With
+activations on the left, each half-wave writes consecutive output rows.
+IQ2_XS and IQ2_S apply separate scales to the two 16-byte
 products. Other supported IQ formats accumulate both products in INT32
 before applying one scale. Both cases keep the original FP32 FMA order.
 The single-token kernels, Q4_K tiles and other targets keep their existing
 paths. To build the previous implementation in a separate build directory,
 add `-DCMAKE_HIP_FLAGS=-DQWEN4_NO_RDNA4_WMMA` to the configure command.
 
-The MMA test compares 2,048 outputs against scalar products with both
-scale layouts. To compare the full GPU engines, run the following with
-the emulation build in `build-emu` and the native build in `build-hip`.
+The original MMA test compared 2,048 outputs against scalar products
+with both scale layouts. To compare both GPU engines, run the following
+with the emulation build in `build-emu` and the native build in `build-hip`.
 
 ```sh
 python3 tools/qwen4_gpu_parity.py build-hip/tintero --iq-reference build-emu/tintero
 ```
 
-The first 28 checks use two synthetic GGUFs covering six IQ types and
+The original 28 checks use two synthetic GGUFs covering six IQ types and
 lengths 13, 31, 32, 63, 129, 160 and 301. Another 14 cover the FP16
 IQ1_M projection [below](#iq1_m-gateup-on-gfx1201). The script forces
 tiled gate/up below the usual threshold, tests both resident and cached
@@ -376,6 +378,75 @@ With the default BLAS backend, the same 40 updates fell from 54.58
 to 0.26 ms. Summed GPU time across all 8,560 dispatches fell from
 871.1 to 818.9 ms. Both builds generated token 6374 with the default
 backend and 1743 with the override.
+
+### Smaller IQ gate/up tiles on gfx1201
+
+The INT8 WMMA gate/up kernel now processes 64 routed tokens per block.
+Each wave accumulates 32 rows by 16 tokens for both projections. This
+halves the number of FP32 accumulators per lane and leaves room to
+decode two 64-column slices before the first LDS barrier. The slices
+still pass through LDS one at a time and use the original scale and
+FMA order. The down projection keeps its 32-row by 32-token wave tile.
+
+For resident prefill chunks longer than 64 tokens with a full expert
+grid, both kernels distribute the work of busy experts across blocks.
+Expert `e` starts at tile `e + floor(offset[e] / 64)`. Each block finds
+its expert by binary search over the existing token offsets. The extra
+slot per expert covers partial tiles without another prefix scan.
+In a diagnostic run on the 4,096-token input, the busiest expert in
+each layer received a median of 782.5 out of 1,024 tokens across 160
+layer/chunk pairs. Smaller tiles alone increased prefill time with MTP
+from 879 to 888 ms because each block still processed all its expert's
+tiles in sequence.
+
+The MMA test checks both wave shapes and both scale layouts against
+3,072 scalar products. To compare the GPU engines, run the
+`--iq-reference` command above with a binary from `b2dc0581`.
+Twelve new checks route every token to four experts at lengths 64, 65,
+127, 128, 129 and 257, both resident and with a 1 MiB expert cache.
+In an isolated HIP test, all 144 comparisons with the original kernels
+matched bit for bit. These covered six IQ formats, mixed gate/up pairs,
+partial rows, empty experts, remapped slots and up to 257 tokens per
+expert.
+
+With 256 experts, input width 2,048 and 512 output rows, the median
+of nine isolated gate/up launches at 32 tokens per expert fell from
+0.98 to 0.78 ms for IQ3_S and from 1.17 to 0.78 ms for IQ2_S. The
+smaller tile can repeat weight decoding for busy experts. With exactly
+96 tokens per expert, IQ3_S took 1.76 ms versus 1.59 ms before.
+
+On the R9700 the resident IQ3_XXS benchmark gave these medians in
+tokens per second. All six runs matched the 48 greedy IDs from
+`b2dc0581`. Median decode rates varied by less than 0.7%.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 497.13 | 497.09 | 63.16 | 100.56 |
+| 512 | 4,357.15 | 4,355.19 | 63.11 | 92.01 |
+| 4,096 | 4,872.82 | 4,839.64 | 60.79 | 88.16 |
+
+With MTP, median prefill time fell from 879 to 846 ms at 4,096 tokens
+and from 124 to 118 ms at 512 tokens. At 41 tokens the median rose by
+1.07 ms with MTP and 0.88 ms without it. These short prompts do not use
+the new work distribution.
+
+All 13 CTest targets and all 54 IQ comparisons passed on the R9700.
+HIP syntax checks passed for gfx1030, gfx1100, gfx1151, gfx1200 and
+gfx1201, including gfx1201 with native WMMA disabled.
+
+With `ROCBLAS_USE_HIPBLASLT=0`, both builds produced identical bytes
+for all 248,320 FP32 logits at 4,096 tokens. Only the 316 IQ dispatches
+changed kernel or launch geometry, with summed time falling from
+222.1 to 176.8 ms. Both builds generated token 1743.
+
+With the default BLAS backend, gate/up fell from 148.4 to 117.1 ms
+and down from 65.2 to 60.6 ms. IQ3_S gate/up used 120 VGPRs per lane
+and 17,920 bytes of LDS per block, down from 184 and 23,552. All 24
+compiled IQ variants used native INT8 WMMA with no scratch loads or
+stores. The two traces also selected different kernels for 320 FP32
+BLAS products and generated different first tokens (6374 and 1743).
+Summed time across all 8,560 GPU dispatches rose from 818.9 to 821.9 ms
+in these single captures. The resident medians above exclude profiling.
 
 ## Test kit
 
