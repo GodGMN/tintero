@@ -14,6 +14,7 @@ __device__ __forceinline__ int router_k_start(int token) {
 
 // One wave computes 32 tokens x 32 experts. Transpose 16 columns of both
 // operands in padded LDS so each lane can reuse 8 inputs and 4 weights.
+template<bool Prefetch>
 static __global__ void __launch_bounds__(32) router_fp32_kernel(
         const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int count) {
     __shared__ float sw[16][36], sx[16][36];
@@ -22,16 +23,23 @@ static __global__ void __launch_bounds__(32) router_fp32_kernel(
     const int r0 = (lane % 8) * 4, t0 = (lane / 8) * 8;
     const int col = (lane % 4) * 4;
     float acc[8][4] = {};
-    #pragma unroll 1
-    for (int k = 0; k < 2048; k += 16) {
+    float4 aw[4], ax[4];
+    auto load = [&](int k) {
         const int offset = (router_k_start(token) + k) % 2048 + col;
-        float4 aw[4], ax[4];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int r = lane / 4 + 8 * i;
             aw[i] = *reinterpret_cast<const float4*>(w + (row + r) * 2048 + offset);
             ax[i] = *reinterpret_cast<const float4*>(x + min(token + r, count - 1) * 2048 + offset);
         }
+    };
+
+    // Stage one tile in LDS and issue the next loads before the FMAs.
+    // Keep the 16-column accumulation order while limiting live operands.
+    if constexpr (Prefetch) load(0);
+    #pragma unroll 1
+    for (int k = 0; k < 2048; k += 16) {
+        if constexpr (!Prefetch) load(k);
         __syncthreads();
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -45,8 +53,12 @@ static __global__ void __launch_bounds__(32) router_fp32_kernel(
             sx[col + 2][r] = ax[i].z;
             sx[col + 3][r] = ax[i].w;
         }
+        if constexpr (Prefetch) {
+            if (k + 16 < 2048) load(k + 16);
+        }
         __syncthreads();
-        #pragma unroll
+        constexpr int Unroll = Prefetch ? 8 : 16;
+        #pragma unroll Unroll
         for (int j = 0; j < 16; ++j) {
             #pragma unroll
             for (int t = 0; t < 8; ++t) {
@@ -95,8 +107,13 @@ static __global__ void shared_gate_fp32_kernel(
 inline void launch_router_fp32(const float* w, const float* x, float* out, int rows, int count, hipStream_t stream) {
     if (rows == 1)
         shared_gate_fp32_kernel<<<(count + 63) / 64, 64, 0, stream>>>(w, x, out, count);
-    else
-        router_fp32_kernel<<<dim3(8, (count + 31) / 32), 32, 0, stream>>>(w, x, out, count);
+    else {
+        // 512 tokens fill 128 Wave32 blocks. On the R9700 a short
+        // trailing group after a full one can lose the prefetch gain.
+        const bool prefetch = count <= 512 || count % 512 == 0;
+        const auto kernel = prefetch ? router_fp32_kernel<true> : router_fp32_kernel<false>;
+        kernel<<<dim3(8, (count + 31) / 32), 32, 0, stream>>>(w, x, out, count);
+    }
 }
 
 } // namespace qwen4

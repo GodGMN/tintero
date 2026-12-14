@@ -474,8 +474,8 @@ zero, the 4,096-token test restored all 320 SGEMMs and reproduced the
 old override's logits byte for byte, including the greedy ID 1743.
 The new path leaves backend selection for other BLAS products untouched.
 
-The HIP test `qwen4_router_fp32_test` compares all outputs with scalar
-host FMA and checks for writes past partial tiles at ten lengths from
+The original HIP test `qwen4_router_fp32_test` compared all outputs with scalar
+host FMA and checked for writes past partial tiles at ten lengths from
 129 to 2,048 tokens. In a separate microbenchmark on the R9700 both
 kernels matched the default hipBLAS results byte for byte at ten input
 lengths. At 1,024 tokens the two launches together took 146 µs versus
@@ -1159,6 +1159,87 @@ kernel used 88 VGPRs per lane and 128 bytes of LDS per block, up
 from 24 and 32 respectively. In these single captures, summed GPU
 time over 8,116 launches rose from 667.23 to 674.22 ms. The IQ gate/up
 and Flash Attention kernels each took about 2 ms longer. The resident
+medians above exclude profiling and model loading.
+
+### Prefetching the FP32 router on gfx1201
+
+The 256-expert router stages a 16-column tile in LDS and issues the
+loads for the next tile before computing the current one. The final
+iteration skips the lookahead. Unrolling eight columns at a time
+keeps the original order of all 2,048 FP32 FMAs, including the
+starting column that rotates every 64 tokens.
+
+The prefetch schedule runs on chunks of 129 through 512 tokens and
+larger multiples of 512. Each 512 tokens launch 128 Wave32 blocks.
+The earlier schedule performed better at several lengths with a
+partial group after the first 128 blocks, including 513 and 1,025,
+so those chunks keep it. The shared gate, short prompts, decode,
+other GPU targets and `TINTERO_QWEN4_RDNA4_ROUTER=0` are unchanged.
+
+The expanded `qwen4_router_fp32_test` checks both products against
+scalar host FMA at 14 lengths through 2,049 tokens. It checks all
+scores bit for bit and guards the output past each partial tile.
+An additional cancellation case makes expert 1 win for tokens
+0–63, expert 0 for 64–127 and expert 1 again at 128. A change to
+the accumulation order can flip the winner on identical input rows.
+
+The isolated comparison against `0d4060ea` used identical random
+operands and checked all router scores byte for byte. Before each
+timed launch, a 64 MiB copy displaced cached data and another copy
+refreshed the hidden state. Times are median µs per launch over 21
+batches of 12 calls after warm-up, alternating the order. The table
+includes lengths on both sides of the dispatch boundaries.
+
+| Tokens | Previous | New | Prefetch |
+| ---: | ---: | ---: | :--- |
+| 129 | 58.42 | 47.73 | Yes |
+| 256 | 59.14 | 50.05 | Yes |
+| 511 | 67.06 | 56.16 | Yes |
+| 512 | 66.57 | 55.62 | Yes |
+| 513 | 80.48 | 82.82 | No |
+| 768 | 83.97 | 83.59 | No |
+| 1,024 | 111.29 | 102.88 | Yes |
+| 1,025 | 138.80 | 142.24 | No |
+| 1,536 | 152.96 | 144.18 | Yes |
+| 2,048 | 199.82 | 191.27 | Yes |
+| 2,049 | 212.40 | 210.50 | No |
+
+All 18 Qwen4 CTest targets passed on the R9700. The engine and router
+test passed HIP syntax checks for gfx1030, gfx1100, gfx1151, gfx1200
+and gfx1201. The engine also passed with native WMMA disabled on
+gfx1201. The R9700 disassembly shows the next eight 128-bit loads
+before the current tile's FP32 FMAs. Neither schedule spills to scratch.
+
+On a synthetic single-layer model with width 2,048 and 256 experts,
+the two engines matched all 128 FP32 prompt logits byte for byte
+and all eight greedy IDs at 128, 129, 191, 257, 512, 1,024, 1,025
+and 1,091 tokens. The last case used 576-token chunks and a
+1,152-token window.
+
+On the resident IQ3_XXS model with FP16 KV, all 48 greedy IDs matched
+`0d4060ea` at each length with and without MTP. The table shows median
+tokens per second over three warm requests without prefix reuse.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 503.22 | 504.62 | 62.96 | 101.29 |
+| 512 | 5,318.93 | 5,329.00 | 63.05 | 92.47 |
+| 4,096 | 5,710.38 | 5,674.36 | 60.85 | 88.22 |
+
+At 4,096 tokens, median prefill time fell from 717.35 to 717.29 ms
+without MTP and from 722.81 to 721.84 ms with MTP. The new times
+ranged from 715.11 to 719.20 ms without MTP and from 721.30 to
+722.85 ms with MTP. The changes are small relative to run-to-run
+variation. At 512 tokens, throughput fell 0.24% without MTP and rose
+0.58% with MTP. The 41-token prompt bypasses the router specialization.
+Decode rates varied by less than 0.8%.
+
+Separate 4,096-token profiles with MTP off generated token 6374 and
+matched all 248,320 FP32 logits byte for byte. Across 160 calls the
+router fell from 19.35 to 17.74 ms (8.3%). Register use fell from
+216 to 200 VGPRs per lane. LDS stayed at 4,608 bytes per block.
+Summed GPU time across 8,116 launches fell from 674.22 to 664.24 ms.
+Other kernels also ran faster in these single captures. The resident
 medians above exclude profiling and model loading.
 
 ## Test kit

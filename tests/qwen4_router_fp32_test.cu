@@ -1,5 +1,6 @@
 #include "../src/qwen4/router_fp32.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,7 +22,7 @@ int main() {
     check(hipGetDeviceProperties(&prop, 0));
     if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
 
-    constexpr int width = 2048, max_tokens = 2048, guard = 64;
+    constexpr int width = 2048, max_tokens = 2049, guard = 64;
     std::mt19937 rng(57);
     std::uniform_real_distribution<float> sample(-1, 1);
     std::vector<float> x(max_tokens * width), w(256 * width);
@@ -48,7 +49,7 @@ int main() {
                 expected[t * rows + r] = sum;
             }
         }
-        for (int count : {129, 159, 160, 191, 192, 193, 511, 512, 1024, max_tokens}) {
+        for (int count : {129, 159, 160, 191, 192, 193, 511, 512, 513, 1024, 1025, 2047, 2048, max_tokens}) {
             // A whole extra block of NaNs catches writes past the last token.
             std::vector<float> got((count + guard) * rows);
             check(hipMemset(dy, 0xff, got.size() * sizeof(float)));
@@ -68,6 +69,29 @@ int main() {
                     return 1;
                 }
             }
+        }
+    }
+    // At K=0, adding 1 to 2^24 rounds back to 2^24 before cancellation.
+    // Starting at K=64 cancels the large terms first, changing the winner.
+    constexpr int tokens = 129;
+    std::fill(w.begin(), w.end(), 0.0f);
+    w[0] = 0x1p24f;
+    w[1] = 1.0f;
+    w[64] = -0x1p24f;
+    w[width] = 0.5f;
+    std::fill_n(x.begin(), tokens * width, 1.0f);
+    check(hipMemcpy(dw, w.data(), w.size() * sizeof(float), hipMemcpyHostToDevice));
+    check(hipMemcpy(dx, x.data(), tokens * width * sizeof(float), hipMemcpyHostToDevice));
+    qwen4::launch_router_fp32(dw, dx, dy, 256, tokens, nullptr);
+    check(hipGetLastError());
+    std::vector<float> scores(tokens * 256);
+    check(hipMemcpy(scores.data(), dy, scores.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int t = 0; t < tokens; ++t) {
+        const auto first = scores.begin() + t * 256;
+        const int winner = std::max_element(first, first + 256) - first;
+        if (winner != (t >= 64 && t < 128 ? 0 : 1)) {
+            std::fprintf(stderr, "token %d selected expert %d after K rotation\n", t, winner);
+            return 1;
         }
     }
     check(hipFree(dy));
