@@ -1011,6 +1011,78 @@ use 6,752 bytes of LDS per block, down from 40,832 for dense and up
 from 2,784 for selected. These are single profiler captures. The
 resident medians above exclude profiling and model loading.
 
+### Direct FP16 dot products in the gfx1201 WY scan
+
+The second WY pass still assigns each 128-thread block 32 value rows
+of a 128-wide FP32 state. On gfx1201 each lane reads 16 consecutive
+half values from LDS and reuses the same state fragment for both
+`S @ W^T` and `S @ Qs^T`. It computes four adjacent value rows for
+two tokens. Once all lanes have finished those products, the block
+reuses the W and Q storage for transposed keys. The state update
+uses four rows and eight columns per lane.
+
+To match the previous `mma16816` emulation, each 16-element dot
+product starts at zero and consumes pairs in order 0, 4, 1, 5, 2, 6,
+3, 7. Only the first 16-token contribution is fused with state decay.
+Rounding the decay separately changed the final state in isolated
+tests. The preparation pass, other GPU targets and decode are unchanged.
+
+Against `588edf11`, the isolated scan matched every output and final
+state bit at 24 lengths from 32 to 4,096 tokens, starting with nonzero
+FP32 states. The new `qwen4_recurrent_test` case uses a scalar GPU
+reference for two heads and 65 tokens. It also checks the untouched
+output rows past the last token.
+
+In a separate timing sweep, the new scan was faster in all 25 cases
+with 4, 16, 32, 48 or 64 value heads and 32, 41, 128, 512 or 1,024
+tokens. The table shows median microseconds per launch at 32 heads.
+Each version ran 12 batches of 21 launches, alternating the order.
+The inputs were synthetic.
+
+| Tokens | Previous scan (µs) | Direct scan (µs) |
+| ---: | ---: | ---: |
+| 32 | 17.20 | 11.76 |
+| 41 | 28.41 | 18.15 |
+| 128 | 51.26 | 31.37 |
+| 512 | 187.15 | 110.40 |
+| 1,024 | 357.00 | 197.07 |
+
+All 18 Qwen4 CTest targets passed on the R9700. The engine passed HIP
+syntax checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201,
+including gfx1201 with `QWEN4_NO_RDNA4_WMMA`. The gfx1201 scan has
+four workgroup barriers, no cross-lane `ds_bpermute` instructions
+and no scratch loads or stores.
+
+The two engines matched all 128 FP32 prompt logits byte for byte
+and all 16 greedy IDs in 14 synthetic model comparisons. These
+covered lengths one below, at and one above 32, 64, 128 and 256
+tokens, plus 301 tokens split into 64- or 128-token prefill chunks.
+
+On the resident IQ3_XXS model with FP16 KV, all 48 greedy IDs matched
+`588edf11` at each length with and without MTP. The table shows median
+tokens per second over three warm requests without prefix reuse.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 506.71 | 507.16 | 62.89 | 101.27 |
+| 512 | 5,302.51 | 5,289.20 | 62.98 | 92.35 |
+| 4,096 | 5,700.13 | 5,658.10 | 60.91 | 88.08 |
+
+At 4,096 tokens, median prefill time fell from 740.26 to 718.58 ms
+without MTP and from 747.41 to 723.92 ms with MTP. The three new
+times ranged from 717.06 to 745.47 ms without MTP and from 723.58
+to 724.38 ms with MTP. At 512 tokens, throughput rose by 2.21% and
+2.50% respectively. At 41 tokens with MTP, prefill took 0.055 ms
+longer. Decode throughput varied by less than 0.7% across all cases.
+
+Separate 4,096-token profiles with MTP off generated token 6374 and
+matched all 248,320 FP32 logits byte for byte. Across 120 calls, the
+scan fell from 51.04 to 26.81 ms (47.5%). Both versions used 184
+VGPRs per lane and zero scratch. LDS per block rose from 25,088 to
+31,232 bytes. Summed GPU time across all 8,116 launches fell from
+694.60 to 667.23 ms. These are single profiler captures. The resident
+medians above exclude profiling and model loading.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

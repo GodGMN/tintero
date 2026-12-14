@@ -125,6 +125,78 @@ static void test_solve(std::mt19937& rng) {
     check(hipFree(result));
 }
 
+// Scalar reference for one value row. Reproduce the K16 pair order
+// of mma16816 without sharing the scan's tiles or thread mapping.
+static __device__ float dot16(const __half* a, const __half* b, int stride = 1) {
+    float sum = 0.0f;
+    for (int p = 0; p < 8; ++p) {
+        const int k = (p % 2) * 8 + (p / 2) * 2;
+        const __half2 x = __halves2half2(a[k], a[k + 1]);
+        const __half2 y = __halves2half2(b[k * stride], b[(k + 1) * stride]);
+        sum = qwen4::mma_emu::dot2_f16(__builtin_bit_cast(uint32_t, x), __builtin_bit_cast(uint32_t, y), sum);
+    }
+    return sum;
+}
+
+template<bool Reference>
+static __global__ void scan(const __half* w, const __half* u, const __half* q, const __half* k,
+                            const __half* mat, const float* decay, float* state, float* out,
+                            int heads, int tokens, int chunks) {
+    if constexpr (!Reference) {
+        qwen4::recurrent_wy_scan_rdna4(w, u, q, k, mat, decay, state, out, heads, tokens, chunks);
+        return;
+    }
+    const int h = blockIdx.x, row = threadIdx.x;
+    float* s = state + (h * 128 + row) * 128;
+    for (int c = 0; c < chunks; ++c) {
+        const int chunk = h * chunks + c, off = chunk * 32 * 128;
+        __half old[128], v[32];
+        for (int d = 0; d < 128; ++d) old[d] = __float2half_rn(s[d]);
+        for (int t = 0; t < 32; ++t) {
+            float pred = 0.0f;
+            for (int d = 0; d < 128; d += 16) pred += dot16(old + d, w + off + t * 128 + d);
+            v[t] = __float2half_rn(__half2float(u[off + t * 128 + row]) - pred);
+        }
+        for (int t = 0; t < 32 && c * 32 + t < tokens; ++t) {
+            float y = 0.0f;
+            for (int d = 0; d < 128; d += 16) y += dot16(old + d, q + off + t * 128 + d);
+            for (int d = 0; d < 32; d += 16) y += dot16(v + d, mat + chunk * 1024 + t * 32 + d);
+            out[((c * 32 + t) * heads + h) * 128 + row] = y * rsqrtf(128.0f);
+        }
+        for (int d = 0; d < 128; ++d) {
+            const __half* col = k + off + d;
+            s[d] = fmaf(s[d], decay[chunk], dot16(v, col, 128)) + dot16(v + 16, col + 16 * 128, 128);
+        }
+    }
+}
+
+static void test_scan(std::mt19937& rng) {
+    constexpr int heads = 2, tokens = 65, chunks = 3;
+    std::uniform_real_distribution<float> sample(-0.15f, 0.15f);
+    auto matrix = [&](int width) {
+        std::vector<__half> data(heads * chunks * 32 * width);
+        for (auto& x : data) x = __float2half_rn(sample(rng));
+        return upload(data);
+    };
+    auto w = matrix(128), u = matrix(128), q = matrix(128), k = matrix(128), mat = matrix(32);
+    std::vector<float> state(heads * 128 * 128), decay(heads * chunks);
+    // Include sentinel rows after the final token to catch tail writes.
+    std::vector<float> out(chunks * 32 * heads * 128, -123.0f);
+    for (auto& x : state) x = sample(rng);
+    for (auto& x : decay) x = 0.75f + sample(rng);
+    auto g = upload(decay), ref_s = upload(state), ref_y = upload(out), s = upload(state), y = upload(out);
+    scan<true><<<heads, 128>>>(w, u, q, k, mat, g, ref_s, ref_y, heads, tokens, chunks);
+    check(hipGetLastError());
+    scan<false><<<dim3(heads, 4), 128>>>(w, u, q, k, mat, g, s, y, heads, tokens, chunks);
+    check(hipGetLastError());
+    check(hipMemcpy(state.data(), ref_s, state.size() * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(out.data(), ref_y, out.size() * sizeof(float), hipMemcpyDeviceToHost));
+    compare("WY output", y, out);
+    compare("WY state", s, state);
+    for (auto p : {w, u, q, k, mat}) check(hipFree(p));
+    for (auto p : {g, ref_s, ref_y, s, y}) check(hipFree(p));
+}
+
 int main() {
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
@@ -135,6 +207,7 @@ int main() {
     std::mt19937 rng(349);
     test_conv(rng);
     test_solve(rng);
-    std::puts("gfx1201 recurrent convolution and WY solve match the references");
+    test_scan(rng);
+    std::puts("gfx1201 recurrent convolution, WY solve and scan match the references");
     return 0;
 }

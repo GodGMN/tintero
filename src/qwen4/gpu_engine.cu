@@ -4893,6 +4893,8 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __
                                          int value_heads, int M, int n_chunks) {
 #if QWEN4_DEVICE_RDNA2_SDOT4
     recurrent_wy_scan_rdna2(wy_W, wy_U, wy_Qs, wy_Ks, wy_M, wy_g_end, state_mem, raw_out, value_heads, M, n_chunks);
+#elif defined(STRATA_USE_HIP) && defined(__gfx1201__)
+    recurrent_wy_scan_rdna4(wy_W, wy_U, wy_Qs, wy_Ks, wy_M, wy_g_end, state_mem, raw_out, value_heads, M, n_chunks);
 #else
     constexpr int BT = 32;
     constexpr int D = 128;
@@ -4962,12 +4964,6 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __
         {
             const int t_base = warp_c * 16;
             float c_sw[2][4] = {};
-            // On gfx1201, unrolling the eight K tiles here and in S @ Qs
-            // spills the live state. Keep the final state update unrolled
-            // so the decay and first addition still contract to an FMA.
-#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
-            #pragma unroll 1
-#endif
             for (int k = 0; k < D; k += 16) {
                 const uint32_t a[4] = {
                     wy_pair(&s_Sh[r0][k + 2 * tig]),
@@ -5008,9 +5004,6 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __
         {
             const int t_base = warp_c * 16;
             float c_o[2][4] = {};
-#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
-            #pragma unroll 1
-#endif
             for (int k = 0; k < D; k += 16) {
                 const uint32_t a[4] = {
                     wy_pair(&s_Sh[r0][k + 2 * tig]),
