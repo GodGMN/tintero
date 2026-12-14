@@ -1813,9 +1813,51 @@ CASES = [
 ]
 
 
+def test_iq_tiles(engine: Path, reference: Path, tmp: Path):
+    """Compare IQ expert tiles against an earlier GPU build with identical quantization."""
+    if engine.samefile(reference):
+        raise ValueError("the IQ reference must be a separate executable")
+    formats = (GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ4_XS)
+    passed = True
+    for offset in (0, 3):
+        def routed(tensors, shift=offset):
+            rng = np.random.default_rng(763)
+            result = []
+            for name, shape, typ, data in tensors:
+                if name.endswith("_exps.weight"):
+                    layer = int(name.split(".")[1])
+                    typ = formats[(layer + shift + (2 if "down_exps" in name else 0)) % len(formats)]
+                    data = make_quant_bytes(rng, shape, typ, 0.04)
+                result.append((name, shape, typ, data))
+            return result
+
+        model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed)
+        for n in (13, 31, 32, 63, 129, 160, 301):
+            prompt = [(i * 11 + 5) % 120 for i in range(n)]
+            for cached in (False, True):
+                # Force tiled gate/up below the usual 160-token threshold.
+                settings = {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_MOE_MMA_GATE_MIN_M": "2",
+                            "TINTERO_QWEN4_MOE_MMA_MIN_M": "12", "TINTERO_QWEN4_MOE_FP16": "0",
+                            "TINTERO_QWEN4_PREFILL_WINDOW": "256" if n == 301 else "0",
+                            "TINTERO_QWEN4_PREFILL_CHUNK": "64" if n == 301 else "320"}
+                if cached:
+                    settings["TINTERO_QWEN4_EXPERT_CACHE_MIB"] = "3"
+                case = f"iq-{offset}-{n}-{int(cached)}"
+                gguf = split if cached else model
+                ref, expected, _, _ = run_engine(reference, gguf, prompt, 8, "gpu", tmp / f"{case}-ref.bin", settings)
+                ids, logits, _, _ = run_engine(engine, gguf, prompt, 8, "gpu", tmp / f"{case}.bin", settings)
+                ok = (len(ids) == 8 and ids == ref and logits.size == 128 and np.isfinite(logits).all()
+                      and logits.tobytes() == expected.tobytes())
+                print(f"[{'PASS' if ok else 'FAIL'}] {case} greedy IDs and bitwise prompt logits", flush=True)
+                passed &= ok
+    return passed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("engine", type=Path, help="path/to/tintero")
+    parser.add_argument("--iq-reference", type=Path,
+                        help="run only the IQ tile comparisons against this reference GPU executable")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
     parser.add_argument("--cpu-miss", action="store_true", help="check full, partial and cold CPU expert pools on x86-64 CUDA")
@@ -1831,6 +1873,8 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.iq_reference:
+            sys.exit(0 if test_iq_tiles(engine, args.iq_reference.resolve(), tmp) else 1)
         if args.cpu_miss:
             sys.exit(0 if test_cpu_miss(engine, tmp) else 1)
         if args.draft_vocab:

@@ -21,6 +21,7 @@
 
 #include "../ik2/ik2_cuda_mma.cuh"
 #include "device_arch.cuh"
+#include "iq_wmma.cuh"
 #if defined(STRATA_USE_HIP) || defined(QWEN4_EMULATE_MMA)
 #include "mma_emulation.cuh"
 #endif
@@ -9098,9 +9099,15 @@ __device__ __forceinline__ void rdna2_sdot4_tile(const int8_t (*__restrict__ s_w
 }
 #endif
 
+#if QWEN4_DEVICE_RDNA4_WMMA
+#define QWEN4_IQ_LAUNCH_BOUNDS __launch_bounds__(256)
+#else
+#define QWEN4_IQ_LAUNCH_BOUNDS QWEN4_RDNA2_LAUNCH_BOUNDS(256)
+#endif
+
 // Gate and up may be stored in different IQ types (QG, QU); each half of the block stages its own.
 template <Quant QG, Quant QU = QG>
-__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
+__global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
                                               size_t gate_row_bytes, size_t gate_expert_bytes,
                                               size_t up_row_bytes, size_t up_expert_bytes,
                                               const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
@@ -9134,7 +9141,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
     // A single-scale type stages the same scale for both 16-column halves, so the
     // two-half arithmetic also serves a pair where only one projection splits.
     constexpr bool kTwoHalf = kTwoHalfG || kTwoHalfU;
-#if QWEN4_DEVICE_RDNA2_SDOT4
+#if QWEN4_DEVICE_RDNA2_SDOT4 || QWEN4_DEVICE_RDNA4_WMMA
     (void)group; (void)tig; (void)kTwoHalf;
 #endif
 
@@ -9170,13 +9177,15 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
 #if QWEN4_DEVICE_RDNA2_SDOT4
         const int tok_steps = (warp_tokens + 3) >> 2;
         float cg[4][8] = {}, cu[4][8] = {};
+#elif QWEN4_DEVICE_RDNA4_WMMA
+        IqWmmaTile cg{}, cu{};
 #else
         float cg[2][4][4] = {}, cu[2][4][4] = {};
 #endif
         for (int k0 = 0; k0 < K; k0 += 256) {
             const uint8_t* blk = w_row + size_t(k0 >> 8) * (is_up ? bb_u : bb_g);
-#if QWEN4_DEVICE_RDNA2_SDOT4
-            // Unrolling the four stages would quadruple the v_dot4 tile code to save a few VGPRs.
+#if QWEN4_DEVICE_RDNA2_SDOT4 || QWEN4_DEVICE_RDNA4_WMMA
+            // Keep a single copy of the wave tile and its LDS reads.
             #pragma unroll 1
 #else
             #pragma unroll
@@ -9214,6 +9223,12 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
                 if (warp_groups > 0) {
                     rdna2_sdot4_tile<kTwoHalfG>(s_wg, s_dg, s_x, s_dsx, warp_m * 32, tok_base, cg);
                     rdna2_sdot4_tile<kTwoHalfU>(s_wu, s_du, s_x, s_dsx, warp_m * 32, tok_base, cu);
+                }
+#elif QWEN4_DEVICE_RDNA4_WMMA
+                if (warp_groups > 0) {
+                    const int r = warp_m * 32;
+                    cg.add<kTwoHalf>(s_wg + r, s_dg + r, s_x + tok_base, s_dsx + tok_base);
+                    cu.add<kTwoHalf>(s_wu + r, s_du + r, s_x + tok_base, s_dsx + tok_base);
                 }
 #else
                 if (warp_groups > 0) {
@@ -9299,6 +9314,21 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
                 mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu[i][j]);
             }
         }
+#elif QWEN4_DEVICE_RDNA4_WMMA
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = row0 + warp_m * 32 + IqWmmaTile::row(r);
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int idx = t0 + tok_base + IqWmmaTile::token(t, i);
+                    if (idx >= count || row >= ff_dim) continue;
+                    const float v = cg.acc[r][t][i];
+                    mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu.acc[r][t][i]);
+                }
+            }
+        }
 #else
         #pragma unroll
         for (int rt = 0; rt < 2; ++rt) {
@@ -9321,7 +9351,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
 }
 
 template <Quant Q>
-__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
+__global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
                                            const int8_t* __restrict__ mid_q, const __half2* __restrict__ mid_ds,
                                            const int* __restrict__ exp_offsets, float* __restrict__ out,
                                            int ff_dim, int width, const int* __restrict__ slot_of,
@@ -9349,7 +9379,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
     constexpr int bb = iq_dp4a_block_bytes(Q);
     constexpr bool kTwoHalf = is_iq_mma_two_half_scales(Q);
 
-#if QWEN4_DEVICE_RDNA2_SDOT4
+#if QWEN4_DEVICE_RDNA2_SDOT4 || QWEN4_DEVICE_RDNA4_WMMA
     (void)group; (void)tig; (void)kTwoHalf;
 #endif
     __shared__ __align__(16) int8_t s_wd[kQ8DownRows][kQ8TileStride];
@@ -9372,13 +9402,15 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
 #if QWEN4_DEVICE_RDNA2_SDOT4
         const int tok_steps = (warp_tokens + 3) >> 2;
         float c[4][8] = {};
+#elif QWEN4_DEVICE_RDNA4_WMMA
+        IqWmmaTile c{};
 #else
         float c[2][4][4] = {};
 #endif
         for (int k0 = 0; k0 < ff_dim; k0 += 256) {
             const uint8_t* blk = down_row + size_t(k0 >> 8) * bb;
-#if QWEN4_DEVICE_RDNA2_SDOT4
-            // Unrolling the four stages would quadruple the v_dot4 tile code to save a few VGPRs.
+#if QWEN4_DEVICE_RDNA2_SDOT4 || QWEN4_DEVICE_RDNA4_WMMA
+            // Keep a single copy of the wave tile and its LDS reads.
             #pragma unroll 1
 #else
             #pragma unroll
@@ -9399,6 +9431,11 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
 
 #if QWEN4_DEVICE_RDNA2_SDOT4
                 if (warp_groups > 0) rdna2_sdot4_tile<kTwoHalf>(s_wd, s_dd, s_x, s_dsx, warp_m * 32, tok_base, c);
+#elif QWEN4_DEVICE_RDNA4_WMMA
+                if (warp_groups > 0) {
+                    const int r = warp_m * 32;
+                    c.add<kTwoHalf>(s_wd + r, s_dd + r, s_x + tok_base, s_dsx + tok_base);
+                }
 #else
                 if (warp_groups > 0) {
                     #pragma unroll
@@ -9478,6 +9515,19 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
                 if (idx < count && row < width) out[size_t(out_start + idx) * width + row] = c[i][j];
             }
         }
+#elif QWEN4_DEVICE_RDNA4_WMMA
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = row0 + warp_m * 32 + IqWmmaTile::row(r);
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int idx = t0 + tok_base + IqWmmaTile::token(t, i);
+                    if (idx < count && row < width) out[size_t(out_start + idx) * width + row] = c.acc[r][t][i];
+                }
+            }
+        }
 #else
         #pragma unroll
         for (int rt = 0; rt < 2; ++rt) {
@@ -9496,6 +9546,8 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
     }
 #endif
 }
+
+#undef QWEN4_IQ_LAUNCH_BOUNDS
 
 // ---- Small-M INT8 Tensor-Core MoE down kernel (M <= 32, 8 row-warps x 1 token-warp, 8-thread/row coalesced loads) ----
 constexpr int kQ8SmallTokens = 32;

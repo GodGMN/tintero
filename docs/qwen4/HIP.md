@@ -6,7 +6,7 @@ The native Qwen4 engine builds for RDNA 2 (`gfx1030`–`gfx1036`), RDNA 3 and 3.
 
 | Piece | CUDA | HIP |
 |---|---|---|
-| Tensor-core products (`mma.sync` m16n8k16 FP16 and m16n8k32 INT8) in the MoE prompt tiles, the INT8 Q4_K experts, GatedDeltaNet chunks and prompt attention | PTX instructions | [`src/qwen4/mma_emulation.cuh`](../../src/qwen4/mma_emulation.cuh): each lane gathers its rows and columns with DPP and `ds_bpermute` and multiplies with `v_dot2_f32_f16` or `v_dot4_i32_iu8` (`v_dot4_i32_i8` on RDNA 2). Same fragments and results, slower than a native WMMA kernel. |
+| Tensor-core products in MoE prompt tiles, GatedDeltaNet chunks and prompt attention | PTX instructions | [Native INT8 WMMA](../../src/qwen4/iq_wmma.cuh) for IQ expert tiles on gfx1201. The [general emulation](../../src/qwen4/mma_emulation.cuh) uses DPP and `ds_bpermute` with `v_dot2_f32_f16` or `v_dot4_i32_iu8` (`v_dot4_i32_i8` on RDNA 2). |
 | `__dp4a` INT8 decode kernels | native | `v_dot4_i32_iu8` on RDNA 3/3.5/4, `v_dot4_i32_i8` on RDNA 2 (existing shim) |
 | bfloat16 conversions | `cuda_bf16.h` | `hip_bf16.h` |
 | Top-20 and head-proxy block sorts | CUB | hipCUB |
@@ -106,6 +106,87 @@ matrix matched all greedy IDs, with some differences in logits. A separate
 Q4_0 KV test accepts finite logits with cosine similarity above 0.99 and
 the expected output length. Its short dense case passed at 0.99951 even
 though zero of 12 token IDs matched. Keep FP16 KV for this baseline.
+
+### Native INT8 WMMA for IQ experts on gfx1201
+
+The gate/up and down kernels stage IQ weights and Q8 activations in LDS.
+Each wave multiplies 32 tokens by 32 output rows using four 16 × 16
+tiles. With activations on the left, each half-wave writes consecutive
+output rows. IQ2_XS and IQ2_S apply separate scales to the two 16-byte
+products. Other supported IQ formats accumulate both products in INT32
+before applying one scale. Both cases keep the original FP32 FMA order.
+The single-token kernels, Q4_K tiles and other targets keep their existing
+paths. To build the previous implementation in a separate build directory,
+add `-DCMAKE_HIP_FLAGS=-DQWEN4_NO_RDNA4_WMMA` to the configure command.
+
+The MMA test compares 2,048 outputs against scalar products with both
+scale layouts. To compare the full GPU engines, run the following with
+the emulation build in `build-emu` and the native build in `build-hip`.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --iq-reference build-emu/tintero
+```
+
+This check uses two synthetic GGUFs covering six IQ types and lengths
+13, 31, 32, 63, 129, 160 and 301. It forces tiled gate/up below the usual
+threshold, tests both resident and cached experts, and compares eight
+greedy tokens and the 128 FP32 prompt logits bit for bit in each case.
+
+On the same R9700, all 13 CTest targets and all 28 IQ comparisons passed.
+In the resident benchmark the real model reproduced the baseline's 48
+greedy IDs at all three input lengths with and without MTP. Median
+throughput in tokens per second with native WMMA follows.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 467.92 | 470.81 | 63.32 | 101.19 |
+| 512 | 2,851.38 | 2,834.40 | 63.03 | 92.59 |
+| 4,096 | 2,904.31 | 2,896.26 | 60.97 | 87.46 |
+
+With MTP enabled, median prefill time fell from 457 to 181 ms for 512
+tokens and from 3,243 to 1,414 ms for 4,096 tokens. All six median decode
+rates were within 1% of the baseline. Only gfx1201 ran on hardware. HIP
+syntax checks also passed on gfx1030, gfx1100, gfx1151, gfx1200 and on
+gfx1201 with the fallback enabled.
+
+The first native build unrolled both 32-byte groups, using 436 bytes
+of scratch per thread for IQ2_XS and IQ2_S gate/up. Keeping one group
+live at a time brought the 4,096-token prefill from 1,597 to 1,414 ms
+with MTP. Disassembly of all 24 compiled IQ gate/up and down variants
+showed `v_wmma_i32_16x16x16_iu8` and no scratch loads or stores.
+
+For a separate kernel breakdown, we captured one run per binary with
+`rocprofv3 --kernel-trace --stats` and `TINTERO_QWEN4_PROFILE=1`. Each
+run used the same 4,096-token input, FP16 KV, an 8,192-token context,
+one output token, no prefix reuse and MTP off. The following times sum
+GPU dispatch durations. The resident medians above exclude profiling.
+
+| Kernel | Emulation (ms) | Native WMMA (ms) |
+| --- | ---: | ---: |
+| `moe_tile_gate_up_iq_q8_kernel` | 1,724.6 | 143.5 |
+| `moe_tile_down_iq_q8_kernel` | 377.6 | 64.3 |
+| `recurrent_wy_scan_kernel` | 344.3 | 344.6 |
+| All kernels | 3,264.0 | 1,465.5 |
+
+The two IQ kernels went from 64.4% to 14.2% of summed GPU time.
+The recurrent WY scan now accounts for the largest share at 23.5%.
+
+The two profiler captures produced different first tokens (6374 and
+1743). Of 8,560 dispatches in each trace, 320 differed by kernel name
+or launch geometry. All 320 were FP32 BLAS products (64 × 64 × 16
+versus 16 × 8 × 64 tiles). A separate resident check without `rocprofv3`
+used `TINTERO_QWEN4_DUMP_LOGITS` on the same input with MTP off.
+All 248,320 FP32 logits matched byte for byte across three requests
+per binary and the eight generated IDs agreed each time.
+
+For a controlled comparison we repeated the profiler captures with
+`ROCBLAS_USE_HIPBLASLT=0` and a separate `TINTERO_QWEN4_DUMP_LOGITS`
+file for each binary. Both traces had the same counts for every kernel
+name and launch geometry (8,674 dispatches). The logits matched byte
+for byte and both runs generated 1743. As in the
+[Inkling investigation](../RDNA4.md#investigating-link-order), changing
+the BLAS backend can change greedy output. Use the override on both
+sides for diagnostics and keep the default backend for benchmarks.
 
 ## Test kit
 
