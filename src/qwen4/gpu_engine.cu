@@ -573,6 +573,11 @@ struct GpuBuf {
 
     void free() {
         if (ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+            // hipFree is documented to synchronize the device, but kernels still in flight on a
+            // non-blocking stream have faulted on freed scratch with ROCm 10.2; wait explicitly.
+            cudaDeviceSynchronize();
+#endif
             cudaFree(ptr);
             ptr = nullptr;
             bytes = 0;
