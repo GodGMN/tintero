@@ -665,6 +665,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_REQUEST_VICTIMS` | In sampled eviction, reduce the eviction score of experts used since reset by 8,192 layer visits. Default 0, enabled in the coding preset. |
 | `TINTERO_QWEN4_FAST_CACHE_DECAY` | Set to 1 to halve expert cache scores and admission frequencies every 8 decode calls instead of 64. Try this when requests frequently switch topics. Repeated prompts can slow down. Default 0. |
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
+| `TINTERO_QWEN4_BUFFERED_EXPERTS` | Windows only. Set to 1 to let Windows cache expert file reads. The pinned pool stays enabled. This can speed up repeated reads when experts spill to disk and RAM is available. Compare cold and warm runs separately. The host pool log shows `direct=off`. Default 0 prefers unbuffered reads. |
 | `TINTERO_QWEN4_PLE_HOST_MIB` | Host RAM available to pin the offloaded per-layer embedding table (MiB, default 0). CUDA can then gather its rows directly during prefill and decode. The complete table must fit within this ceiling and the remaining system and cgroup memory budgets. |
 | `TINTERO_QWEN4_PLE_DIRECT` | Set to `1` to request direct reads of the mapped GGUF shard (default `0`). The startup log reports the selected reader. |
 | `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 640 MiB). |
