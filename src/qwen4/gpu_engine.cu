@@ -7,6 +7,7 @@
 #include "elastic_vmm.hpp"
 #include "allocation_retry.hpp"
 #include "prefill_defaults.hpp"
+#include "prefill_fp16.cuh"
 #include "head_proxy.cuh"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
@@ -3239,7 +3240,8 @@ __global__ void hc_rmsnorm_kernel(float* __restrict__ residual, const float* __r
     }
 }
 
-__global__ void hc_low_act_kernel(float* __restrict__ down_out, float* __restrict__ low_out,
+template<typename Low>
+__global__ void hc_low_act_kernel(float* __restrict__ down_out, Low* __restrict__ low_out,
                                   float* __restrict__ scatter_out, int rank, int streams,
                                   int down_stride, bool has_scatter_in_down, int M) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3252,6 +3254,12 @@ __global__ void hc_low_act_kernel(float* __restrict__ down_out, float* __restric
     if (c < rank) {
         v *= mean;
         v *= d_sigmoid(v);
+#ifdef STRATA_USE_HIP
+        if constexpr (std::is_same_v<Low, __half>) {
+            low_out[m * rank + c] = activation_to_fp16(v);
+            return;
+        }
+#endif
         low_out[m * rank + c] = v;
     } else if (has_scatter_in_down && c < rank + streams) {
         scatter_out[m * streams + (c - rank)] = 2.0f * d_sigmoid(v * mean);
@@ -12198,6 +12206,7 @@ struct GpuModel::Impl {
     int cc_minor = 0;
     bool rdna2 = false;
     bool gfx1201 = false;
+    bool rdna4_fp16 = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
     bool is_rdna2() const { return rdna2; }
     int qsa_gt_stride = 1;
@@ -12433,6 +12442,7 @@ struct GpuModel::Impl {
             // gcnArchName carries feature suffixes ("gfx1030:sramecc-:xnack-"); RDNA 2 is gfx1030..gfx1036.
             rdna2 = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
+            rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
         }
 #endif
         {
@@ -14429,6 +14439,15 @@ struct GpuModel::Impl {
             }
         }
         d_dequant_ws.alloc(bytes);
+#ifdef STRATA_USE_HIP
+        if (rdna4_fp16 && reading_prompt && tv.type == QUANT_Q8_0 && tv.width % 32 == 0 &&
+            tv.row_bytes == size_t(tv.width / 32) * 34 && bytes / sizeof(__half) <= std::numeric_limits<int>::max()) {
+            const int count = int(bytes / sizeof(__half));
+            q8_to_fp16_kernel<false><<<(count - 1) / 1024 + 1, 128, 0, stream>>>(
+                tv.data, d_dequant_ws.as<__half>(), count);
+            return d_dequant_ws.ptr;
+        }
+#endif
         dispatch_quant(tv.type, [&](auto tag) {
             dequant_to_f16_kernel<decltype(tag)::value><<<(tv.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
                 tv.data, tv.row_bytes, d_dequant_ws.as<__half>(), tv.width, tv.rows);
@@ -14455,6 +14474,16 @@ struct GpuModel::Impl {
         }
 #ifdef STRATA_USE_HIP
         // Short prompt tiles use the existing half-precision MMA path.
+#ifndef QWEN4_NO_RDNA4_WMMA
+        if (rdna4_fp16 && reading_prompt && tensor_cores && !half_gemm_out && !use_win_f16_cache &&
+            M > 2 * kTileTokens && M % 16 == 0 && d_x == d_shexp_g.as<float>() && tv.on_gpu &&
+            tv.type == QUANT_Q8_0 && tv.width == 512 && tv.rows == 2048 && tv.row_bytes == 16 * 34) {
+            d_dequant_ws.alloc(2048 * 512 * sizeof(__half));
+            d_linear_half.alloc(size_t(M) * 512 * sizeof(__half));
+            launch_shared_down_fp16(tv.data, d_x, d_y, M, d_dequant_ws.as<__half>(), d_linear_half.as<__half>(), stream);
+            return;
+        }
+#endif
         if (gfx1201 && reading_prompt && M > 2 * kTileTokens && tv.on_gpu && tv.type == QUANT_F32 &&
             tv.width == 2048 && (tv.rows == 256 || tv.rows == 1) && d_x == d_hidden.as<float>() &&
             (reinterpret_cast<uintptr_t>(tv.data) & 15) == 0) {
@@ -14577,13 +14606,20 @@ struct GpuModel::Impl {
             }
 
             const int n_tot = M * down_rows;
-            hc_low_act_kernel<<<(n_tot + 255) / 256, 256, 0, stream>>>(
-                d_down_out.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
-                rank, streams, down_rows, mx.merged, M);
-
             const size_t low_count = size_t(M) * rank;
+            d_linear_half.alloc(low_count * sizeof(__half));
+            // Write the activated rank directly into the FP16 input of hc_up.
+            const bool direct_half = rdna4_fp16 && reading_prompt && gate_16_mode == 1;
+            if (direct_half) {
+                hc_low_act_kernel<<<(n_tot + 255) / 256, 256, 0, stream>>>(
+                    d_down_out.as<float>(), d_linear_half.as<__half>(), d_scatter.as<float>(),
+                    rank, streams, down_rows, mx.merged, M);
+            } else {
+                hc_low_act_kernel<<<(n_tot + 255) / 256, 256, 0, stream>>>(
+                    d_down_out.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
+                    rank, streams, down_rows, mx.merged, M);
+            }
             if (gate_16_mode == 2) {
-                d_linear_half.alloc(low_count * sizeof(__nv_bfloat16));
                 launch_float_to_bf16(d_low.as<float>(), d_linear_half.as<__nv_bfloat16>(), low_count, stream);
                 check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, ch, M, rank, &alpha,
                                           mx.up.data, CUDA_R_16BF, rank, d_linear_half.ptr, CUDA_R_16BF, rank,
@@ -14592,8 +14628,8 @@ struct GpuModel::Impl {
                              "cublasGemmEx bf16 hc_up");
             } else {
                 const void* d_wh = get_f16_weight(mx.up);
-                d_linear_half.alloc(low_count * sizeof(__half));
-                launch_float_to_half(d_low.as<float>(), d_linear_half.as<__half>(), low_count, stream);
+                if (!direct_half)
+                    launch_float_to_half(d_low.as<float>(), d_linear_half.as<__half>(), low_count, stream);
                 check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, ch, M, rank, &alpha,
                                           d_wh, CUDA_R_16F, rank, d_linear_half.ptr, CUDA_R_16F, rank,
                                           &beta, d_gate.ptr, CUDA_R_16F, ch, CUBLAS_COMPUTE_32F,
