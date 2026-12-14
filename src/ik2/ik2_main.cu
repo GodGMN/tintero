@@ -2921,7 +2921,10 @@ int main(int argc, char** argv) {
         const int io_threads = std::max(1, std::min(threads, 8));
         auto alloc_pinned = [](size_t bytes) -> uint8_t* {
             void* p = nullptr;
-            CU(cudaHostAlloc(&p, bytes, cudaHostAllocPortable));
+            if (cudaHostAlloc(&p, bytes, cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                return nullptr;
+            }
             return static_cast<uint8_t*>(p);
         };
         auto free_pinned = [](uint8_t* p) {

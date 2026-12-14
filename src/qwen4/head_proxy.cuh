@@ -427,7 +427,11 @@ inline bool proxy_opt_enabled() {
 inline bool proxy_carveout_enabled(int cc_major, int cc_minor) {
     const int tri = proxy_opt_tristate();
     if (tri >= 0) return tri != 0;
-    return cc_major == 8 && cc_minor == 9;
+#ifdef STRATA_USE_HIP
+    return false;
+#else
+    return (cc_major == 8 && cc_minor == 9) || cc_major >= 9;
+#endif
 }
 
 __global__ void proxy_hist_kernel(const float* __restrict__ scores,
