@@ -35,6 +35,78 @@ Windows HIP uses fixed KV allocations by default. On an RX 7900 XTX with ROCm 7.
 
 To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and set `"backend": "hip"` and `"exe": "build-hip/tintero"`, so the server reads the AMD card's memory from sysfs instead of NVML.
 
+## Radeon AI PRO R9700
+
+On a Linux host with integrated graphics, export
+`ROCR_VISIBLE_DEVICES` with the R9700 UUID from `rocminfo`. The following commands
+build the engine and all Qwen4 tests with two parallel jobs for a low-RAM host.
+
+```sh
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=ON \
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DGPU_TARGETS=gfx1201
+cmake --build build-hip -j2 --target tintero \
+  $(ninja -C build-hip -t targets all | sed -n 's/^\(qwen4_.*_test\): .*/\1/p')
+/opt/rocm/llvm/bin/llvm-objdump --offloading build-hip/tintero | grep gfx1201
+ctest --test-dir build-hip -R '^qwen4_' --output-on-failure
+```
+
+For the real-model check, put the GSQ-RCO IQ3_XXS first shard and its Q8_0
+n-gram companion in the same directory. The companion must be accessible as
+`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf`. A symlink works.
+Run from the repository root with NumPy, regex and Jinja2 installed.
+
+```sh
+model=models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+python3 tools/qwen4_r9700.py --model "$model"
+TINTERO_QWEN4_MTP=0 python3 tools/qwen4_r9700.py --model "$model" --log engine-no-mtp.log
+python3 tools/qwen4_gpu_parity.py build-hip/tintero
+```
+
+The [resident benchmark](../../tools/qwen4_r9700.py) asks two short questions
+in Spanish, then measures greedy chat with thinking disabled, FP16 KV, an
+8,192-token context and no prefix reuse. It prepends repeated text to the
+short chat for the 512- and 4,096-token inputs. Each length gets one warm-up
+and three timed requests in the same process. All 48 output IDs must match
+the warm-up at that length. Decode throughput counts the 47 steps after the
+first token. The first run uses the GGUF's built-in MTP head with the
+default three draft steps. The second disables it to measure the target
+model alone. Clear other `TINTERO_QWEN4_*` overrides before running.
+
+The separate synthetic parity script checks against a CPU reference. The
+Q4_K_M greedy fixture uses different weights.
+
+### Qwen4-35B-A3B GSQ-RCO IQ3_XXS baseline
+
+Measured at `b84673e2` on one 32 GiB R9700 with Ubuntu 24.04, ROCm Core
+10.0.0, HIP 7.15 and a Ryzen 3 2200G with 7.2 GiB usable RAM. The first
+shard was on a SATA HDD and the n-gram shard on a SATA SSD. The engine
+read PLE rows from the SSD through buffered host reads. All routed experts
+fit on the GPU. The reported weight sizes were 14.46 GiB with MTP and
+14.01 GiB without it. Startup took 98.3 s and 92.0 s respectively in
+these two runs. File cache state was uncontrolled.
+
+Median throughput in tokens per second, excluding startup and warm-up.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 412.82 | 419.94 | 63.24 | 101.07 |
+| 512 | 1,115.43 | 1,120.18 | 63.00 | 92.39 |
+| 4,096 | 1,261.24 | 1,263.07 | 60.89 | 88.18 |
+
+Both runs answered Madrid and 42. For each input length, the 48 generated
+IDs agreed across repetitions and across the two modes. Speculative speed
+depends on the prompt and the accepted drafts. These measurements cover a
+single stream with repetitive padding and short outputs.
+
+All 13 Qwen4 CTest targets passed. The synthetic parity script reported
+474 passes and zero failures. The 348 comparisons in its main CPU/GPU
+matrix matched all greedy IDs, with some differences in logits. A separate
+Q4_0 KV test accepts finite logits with cosine similarity above 0.99 and
+the expected output length. Its short dense case passed at 0.99951 even
+though zero of 12 token IDs matched. Keep FP16 KV for this baseline.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
