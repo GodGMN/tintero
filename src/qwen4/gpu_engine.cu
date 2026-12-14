@@ -4930,6 +4930,12 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __
         {
             const int t_base = warp_c * 16;
             float c_sw[2][4] = {};
+            // On gfx1201, unrolling the eight K tiles here and in S @ Qs
+            // spills the live state. Keep the final state update unrolled
+            // so the decay and first addition still contract to an FMA.
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+            #pragma unroll 1
+#endif
             for (int k = 0; k < D; k += 16) {
                 const uint32_t a[4] = {
                     wy_pair(&s_Sh[r0][k + 2 * tig]),
@@ -4970,6 +4976,9 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __
         {
             const int t_base = warp_c * 16;
             float c_o[2][4] = {};
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+            #pragma unroll 1
+#endif
             for (int k = 0; k < D; k += 16) {
                 const uint32_t a[4] = {
                     wy_pair(&s_Sh[r0][k + 2 * tig]),

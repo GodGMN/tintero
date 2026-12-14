@@ -188,6 +188,51 @@ for byte and both runs generated 1743. As in the
 the BLAS backend can change greedy output. Use the override on both
 sides for diagnostics and keep the default backend for benchmarks.
 
+### Recurrent WY scan on gfx1201
+
+The scan keeps a 32 × 128 slice of the recurrent state in FP32 across
+32-token chunks. On gfx1201 the compiler unrolled both 128-wide products
+with the old state and spilled registers to scratch. Disabling unrolling
+for those two K loops lets the scan reuse registers across eight 16-wide
+tiles. The final state update stays unrolled to preserve the fused
+multiply-add for the decay and first addition.
+
+An isolated A/B test compiled the scan from `3c3800b1` and the new scan
+in one HIP translation unit at `-O3`. Both kernels received identical
+random FP16 operands and nonzero FP32 initial states. The output and
+final state matched bit for bit at 20 lengths from 32 to 2,048 tokens,
+including partial chunks. In the engine's disassembly, static scratch
+loads/stores fell from 851/345 to 0/0. The change only applies to gfx1201.
+
+Repeating the resident IQ3_XXS benchmark above on the same R9700 gave
+the following medians in tokens per second.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 491.91 | 494.35 | 63.15 | 101.33 |
+| 512 | 3,558.57 | 3,551.39 | 62.74 | 92.45 |
+| 4,096 | 3,643.66 | 3,620.44 | 60.88 | 88.28 |
+
+With MTP enabled, median prefill time fell from 181 to 144 ms at 512
+tokens and from 1,414 to 1,131 ms at 4,096 tokens. All six runs matched
+the 48 greedy IDs from `3c3800b1`. Median decode rates stayed within 1%.
+
+All 13 CTest targets passed. In 14 additional synthetic comparisons
+against `3c3800b1`, all 128 FP32 prompt logits and 16 greedy IDs matched
+exactly. These covered lengths one below, at and one above 32, 64, 128
+and 256 tokens, plus 301 tokens in 64- and 128-token prefill chunks.
+With `ROCBLAS_USE_HIPBLASLT=0` on both sides, the 4,096-token real-model
+check also matched all 248,320 FP32 logits byte for byte.
+
+In the default-backend profile above, the 120 scan dispatches fell from
+344.6 to 46.6 ms (23.5% to 4.3% of summed GPU time). Scratch per thread
+fell from 1,468 bytes to zero. The two default traces again selected
+different FP32 BLAS kernels and generated different first tokens (1743
+and 6374). With the BLAS override, both traces generated 1743 and the
+scan fell from 356.9 to 49.3 ms. In the new default trace, four IQ1_M
+`moe_tile_gate_up_kernel` calls still took 123.7 ms with 1,084 bytes of
+scratch per thread.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
