@@ -1813,12 +1813,8 @@ CASES = [
 ]
 
 
-def test_iq_tiles(engine: Path, reference: Path, tmp: Path):
-    """Compare IQ expert tiles against an earlier GPU build with identical quantization."""
-    if engine.samefile(reference):
-        raise ValueError("the IQ reference must be a separate executable")
+def iq_tile_models(tmp: Path):
     formats = (GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ4_XS)
-    passed = True
     for offset in (0, 3):
         def routed(tensors, shift=offset):
             rng = np.random.default_rng(763)
@@ -1832,7 +1828,22 @@ def test_iq_tiles(engine: Path, reference: Path, tmp: Path):
             return result
 
         model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed)
-        for n in (13, 31, 32, 63, 129, 160, 301):
+        yield f"iq-{offset}", model, split, (13, 31, 32, 63, 129, 160, 301), 3
+
+    # Top-4 routing with four experts sends every token to the IQ1_M gate/up
+    # tiles. Cross both the 16-token fast path and the 64-token tile boundary.
+    # A 1 MiB cache holds only 12 of the 16 experts in this smaller fixture.
+    model, split, _ = build_mini_qwen4(tmp, low_bit=True, n_experts=4)
+    yield "iq1_m", model, split, (15, 16, 17, 63, 64, 65, 81), 1
+
+
+def test_iq_tiles(engine: Path, reference: Path, tmp: Path):
+    """Compare IQ expert tiles against an earlier GPU build with identical quantization."""
+    if engine.samefile(reference):
+        raise ValueError("the IQ reference must be a separate executable")
+    passed = True
+    for label, model, split, lengths, cache_mib in iq_tile_models(tmp):
+        for n in lengths:
             prompt = [(i * 11 + 5) % 120 for i in range(n)]
             for cached in (False, True):
                 # Force tiled gate/up below the usual 160-token threshold.
@@ -1841,8 +1852,8 @@ def test_iq_tiles(engine: Path, reference: Path, tmp: Path):
                             "TINTERO_QWEN4_PREFILL_WINDOW": "256" if n == 301 else "0",
                             "TINTERO_QWEN4_PREFILL_CHUNK": "64" if n == 301 else "320"}
                 if cached:
-                    settings["TINTERO_QWEN4_EXPERT_CACHE_MIB"] = "3"
-                case = f"iq-{offset}-{n}-{int(cached)}"
+                    settings["TINTERO_QWEN4_EXPERT_CACHE_MIB"] = str(cache_mib)
+                case = f"{label}-{n}-{int(cached)}"
                 gguf = split if cached else model
                 ref, expected, _, _ = run_engine(reference, gguf, prompt, 8, "gpu", tmp / f"{case}-ref.bin", settings)
                 ids, logits, _, _ = run_engine(engine, gguf, prompt, 8, "gpu", tmp / f"{case}.bin", settings)

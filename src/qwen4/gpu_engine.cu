@@ -8319,6 +8319,20 @@ __device__ __forceinline__ uint32_t shared_pair(const __half* p) {
     return *reinterpret_cast<const uint32_t*>(p);
 }
 
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+// Read the two rows directly from LDS. Match mma_emu::mma16816's FP32
+// reduction order (half pairs 0,4,1,5,2,6,3,7), then add the K16 sum.
+__device__ __forceinline__ float iq1_m_dot16(const __half* w, const __half* x) {
+    float sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = (j & 1) * 8 + (j >> 1) * 2;
+        sum = mma_emu::dot2_f16(shared_pair(w + i), shared_pair(x + i), sum);
+    }
+    return sum;
+}
+#endif
+
 // One m16n8k16 step of a warp: its 16 rows of `weights` times eight tokens of `tokens`.
 __device__ __forceinline__ void tile_fragment(const __half (*weights)[kTileStride], int row, int column, int tig,
                                               uint32_t a[4]) {
@@ -8369,6 +8383,28 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_gate_up_kernel
             stage_weights<Q>(up, k + stage_half, live_row, &s_up[stage_row][stage_half]);
             stage_activations(x ? x + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
             __syncthreads();
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+            if constexpr (Q == QUANT_IQ1_M) {
+                // Two fixed group counts keep both sets of accumulators in
+                // registers. Staging zero-fills unused tokens and stores mask them.
+                #pragma unroll 1
+                for (int column = 0; column < kTileColumns; column += 16) {
+                    #pragma unroll
+                    for (int g = 0; g < 8; ++g) {
+                        if (g >= 2 && tokens <= 16) break;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int r = warp * 16 + group + (i >> 1) * 8;
+                            const int t = g * 8 + 2 * tig + (i & 1);
+                            cg[g][i] += iq1_m_dot16(s_gate[r] + column, s_x[t] + column);
+                            cu[g][i] += iq1_m_dot16(s_up[r] + column, s_x[t] + column);
+                        }
+                    }
+                }
+                __syncthreads();
+                continue;
+            }
+#endif
             #pragma unroll
             for (int column = 0; column < kTileColumns; column += 16) {
                 uint32_t ag[4], au[4];

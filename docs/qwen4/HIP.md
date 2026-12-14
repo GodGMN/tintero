@@ -127,10 +127,12 @@ the emulation build in `build-emu` and the native build in `build-hip`.
 python3 tools/qwen4_gpu_parity.py build-hip/tintero --iq-reference build-emu/tintero
 ```
 
-This check uses two synthetic GGUFs covering six IQ types and lengths
-13, 31, 32, 63, 129, 160 and 301. It forces tiled gate/up below the usual
-threshold, tests both resident and cached experts, and compares eight
-greedy tokens and the 128 FP32 prompt logits bit for bit in each case.
+The first 28 checks use two synthetic GGUFs covering six IQ types and
+lengths 13, 31, 32, 63, 129, 160 and 301. Another 14 cover the FP16
+IQ1_M projection [below](#iq1_m-gateup-on-gfx1201). The script forces
+tiled gate/up below the usual threshold, tests both resident and cached
+experts, and compares eight greedy tokens and the 128 FP32 prompt logits
+bit for bit in each case.
 
 On the same R9700, all 13 CTest targets and all 28 IQ comparisons passed.
 In the resident benchmark the real model reproduced the baseline's 48
@@ -232,6 +234,49 @@ and 6374). With the BLAS override, both traces generated 1743 and the
 scan fell from 356.9 to 49.3 ms. In the new default trace, four IQ1_M
 `moe_tile_gate_up_kernel` calls still took 123.7 ms with 1,084 bytes of
 scratch per thread.
+
+### IQ1_M gate/up on gfx1201
+
+The IQ1_M gate and up projections read FP16 rows directly from LDS with
+`v_dot2_f32_f16`. Each lane accumulates eight half pairs in the same order
+as the emulated MMA, then adds the result to the FP32 accumulator. The
+kernel processes 16 or 64 tokens per tile. Staging zero-fills the tail
+and the original store bounds exclude padded tokens.
+
+To check the change, pass a binary from `e07b146f` as `--iq-reference`.
+The IQ1_M fixture routes every token to all four experts so the input
+length controls each expert's token count. Cases cover 15, 16, 17, 63,
+64, 65 and 81 tokens, both resident and with a 1 MiB expert cache.
+
+In an isolated HIP test, the FP16 output matched `e07b146f` bit for bit
+in 32 configurations, including empty experts, partial rows and remapped
+slots. With 256 experts, input width 2,048 and 512 output rows, the median
+of seven launches fell from 33.03 to 3.28 ms for uneven loads of 0–129
+tokens per expert. With exactly 24 tokens on every expert the new kernel
+calculated a full 64-token tile and took 3.09 ms versus 2.94 ms before.
+
+On the R9700 the resident IQ3_XXS benchmark gave these medians in
+tokens per second. All six runs reproduced the 48 greedy IDs from
+`e07b146f` and median decode rates varied by less than 0.6%.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 495.99 | 498.52 | 63.13 | 101.20 |
+| 512 | 3,882.76 | 3,878.79 | 62.95 | 92.23 |
+| 4,096 | 4,045.64 | 4,016.55 | 60.78 | 87.79 |
+
+All 13 CTest targets and all 42 IQ comparisons passed on the R9700.
+HIP syntax checks also passed for gfx1030, gfx1100, gfx1151 and gfx1200.
+With `ROCBLAS_USE_HIPBLASLT=0`, the 4,096-token profile matched all
+248,320 FP32 logits from `e07b146f` byte for byte. The four IQ1_M
+gate/up dispatches fell from 123.8 to 11.9 ms in that comparison.
+
+With the default BLAS backend, the same four dispatches fell from
+123.7 to 10.8 ms and scratch usage fell from 1,084 bytes per thread to
+zero. The two profiler runs again selected different FP32 BLAS kernels
+and generated different first tokens (6374 and 1743). The two flash
+attention kernels together accounted for 199.6 ms of the new trace's
+976.1 ms of summed GPU time.
 
 ## Test kit
 
