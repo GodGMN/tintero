@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
@@ -304,7 +305,7 @@ __global__ void proxy_gemv_dp4a_kernel(const void* __restrict__ codes_v,
                                        float* __restrict__ scores,
                                        uint32_t* __restrict__ aux,
                                        int K, int vocab) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+#if defined(STRATA_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     extern __shared__ uint32_t smem_u32[];
     const int n_groups = K >> 5;
     const int tid = threadIdx.x;
@@ -758,14 +759,21 @@ struct HeadProxy {
         vocab = vocab_;
         k_cand = std::clamp(k_cand_, 64, vocab_);
 
+#ifdef STRATA_USE_HIP
+        {
+            // __dp4a is one v_dot4_i32_i8 (RDNA 2) or v_dot4_i32_iu8 (RDNA 3/4) instruction on these archs.
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                const char* arch = prop.gcnArchName;
+                use_dp4a = (std::strncmp(arch, "gfx103", 6) == 0 || std::strncmp(arch, "gfx11", 5) == 0 ||
+                            std::strncmp(arch, "gfx12", 5) == 0) && (width % 32 == 0) && (width <= 4096);
+            }
+        }
+#else
         int cc_maj = 0, cc_min = 0;
         cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
-        // The packed signed dot product is native on RDNA 3 and reported as gfx1100 = 11.0 by hipcc, so the
-        // same sm_75-and-later gate selects the dp4a screen on the HIP build instead of leaving every draft
-        // and decode shortlist on proxy_gemv_smem_kernel.
         use_dp4a = (cc_maj > 7 || (cc_maj == 7 && cc_min >= 5)) && (width % 32 == 0) && (width <= 4096);
-#ifndef STRATA_USE_HIP
         if (head_proxy_detail::proxy_carveout_enabled(cc_maj, cc_min)) {
             // 33 KB SMEM/CTA fits 3 CTAs/SM on SM89 with 100 KB carveout vs 1 CTA/SM at default 64 KB (bit-exact).
             if (bits == 1) {
@@ -779,7 +787,7 @@ struct HeadProxy {
             }
             (void)cudaGetLastError();
         }
-#endif  // !STRATA_USE_HIP
+#endif
         const size_t n_groups = static_cast<size_t>(width >> 5);
         const size_t code_bytes = size_t(vocab) * n_groups * (bits == 1 ? sizeof(uint32_t) : sizeof(uint2));
         const size_t scale_bytes = size_t(vocab) * n_groups * sizeof(__half);

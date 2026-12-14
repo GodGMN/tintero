@@ -14,14 +14,28 @@
 #define QWEN4_DEVICE_SM80 0
 #endif
 
-// Host-side predicate for the IQ INT8 expert tiles (IQ2_XXS/XS/S, IQ3_S/XXS, IQ4_XS). They quantize the chunk's
-// activations to INT8 and multiply through mma16832_s8; on HIP that product is emulated with v_dot4_i32_iu8,
-// which measured 2.1x slower than the FP16 tile kernels it replaces on gfx1100 -- 2,651 -> 1,245 tok/s for an
-// 8,192-token prompt and 2,595 -> 1,228 at 32,672, identical greedy IDs, interleaved A/B in one window. The HIP
-// backend therefore keeps the FP16 tiles for those formats, which decode the same blocks through iq_lowbit.cuh
-// and the native wave32 WMMA FP16 product. TINTERO_QWEN4_IQ_I8=1 selects the INT8 tiles for an A/B.
-#if defined(STRATA_USE_HIP)
-#define QWEN4_IQ_I8_TILES_PORTED 0
+// RDNA 2 (gfx1030..gfx1036) device pass: no matrix cores, so the INT8 MoE tiles use v_dot4_i32_i8 from LDS
+// instead of the emulated mma.sync. Define QWEN4_NO_RDNA2_SDOT4 to build the emulated path for comparison.
+#if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA2_SDOT4) &&                                          \
+    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) ||      \
+     defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
+#define QWEN4_DEVICE_RDNA2_SDOT4 1
 #else
-#define QWEN4_IQ_I8_TILES_PORTED 1
+#define QWEN4_DEVICE_RDNA2_SDOT4 0
+#endif
+
+// Launch bounds that only RDNA 2 states. Without one the 1024-thread default caps a kernel at 128 VGPRs,
+// and the INT8/FP16 MoE tiles spill; other targets keep the register budget they had.
+#if QWEN4_DEVICE_RDNA2_SDOT4
+#define QWEN4_RDNA2_LAUNCH_BOUNDS(threads) __launch_bounds__(threads)
+#else
+#define QWEN4_RDNA2_LAUNCH_BOUNDS(threads)
+#endif
+
+// Full-unroll hint that only RDNA 2 states, for loops whose runtime bound would otherwise put an indexed
+// accumulator array in private memory.
+#if QWEN4_DEVICE_RDNA2_SDOT4
+#define QWEN4_RDNA2_UNROLL _Pragma("unroll")
+#else
+#define QWEN4_RDNA2_UNROLL
 #endif
