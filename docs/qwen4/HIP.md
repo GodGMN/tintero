@@ -27,7 +27,7 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
 cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20_test \
   qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test qwen4_router_fp32_test \
-  qwen4_prefill_fp16_test qwen4_mixer_test qwen4_recurrent_test
+  qwen4_prefill_fp16_test qwen4_mixer_test qwen4_recurrent_test qwen4_moe_down_test
 ```
 
 `gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS. For RDNA 2 (`gfx1030`–`gfx1036`), pass `-DCMAKE_HIP_ARCHITECTURES=gfx1030 -DGPU_TARGETS=gfx1030` (on `gfx1031`/`gfx1032`, set `HSA_OVERRIDE_GFX_VERSION=10.3.0` if `hipBLAS` does not ship prebuilt kernels for those sub-targets).
@@ -739,6 +739,85 @@ kernel took 13.96 ms, eliminating 120 launches. Together these steps
 fell from 63.02 to 38.68 ms (38.6%). These are summed GPU times from
 single captures. The resident medians above exclude profiling.
 
+### IQ expert down projection and reduction on gfx1201
+
+With eight routed experts, a 1,024-token chunk produces 64 MiB of
+FP32 expert outputs before the weighted sum. The R9700 now projects
+1,024 columns at a time and reduces them immediately, reusing 32 MiB
+of slot storage. Only the slot matrix is packed. The weights retain
+their full stride between experts, including cached experts with
+remapped slots. The shared expert and final output retain their
+2,048-column stride.
+
+The specialized reduction handles two columns per lane. It accumulates
+the eight routed products in routing order and adds the gated shared
+expert last, all with FP32 FMA. It applies to IQ × Q8 prompt projections
+from 512 to 2,048 features with eight routes. The following sizes
+balance the smaller working set against the extra kernel launches.
+
+| Tokens in chunk | Columns per projection | Passes |
+| ---: | ---: | ---: |
+| 128–703 | 2,048 | 1 |
+| 704–1,791 | 1,024 | 2 |
+| 1,792 and above | 512 | 4 |
+
+Shorter chunks, decode, verification and the windowed MoE path keep
+the general reduction. Set `TINTERO_QWEN4_RDNA4_MOE_DOWN=0` to restore
+the full-width projection and general reduction. The gfx1201 INT8 WMMA
+down kernel also uses a compile-time launch bound of `(256, 12)` in
+both modes. Gate/up retains its previous launch bound.
+
+In isolated tests with recorded expert counts and random operands,
+the output matched `0255a0d3` bit for bit for all six IQ formats at
+512 and 1,024 tokens. A second test remapped expert slots and scaled
+the counts from layer 16 to 13 lengths from 128 to 2,048 tokens.
+With IQ3_S weights, median projection plus reduction time over 17
+launch sequences fell from 321 to 286 µs at 512 tokens, from 514 to
+442 µs at 1,024 tokens and from 911 to 750 µs at 2,048 tokens.
+
+All 18 Qwen4 CTest targets passed on the R9700. The new
+`qwen4_moe_down_test` compares all three stripe widths with a scalar
+FP32 reference using shuffled bucket positions. The engine and test
+passed HIP syntax checks for gfx1030, gfx1100, gfx1151, gfx1200 and
+gfx1201, including gfx1201 with native WMMA disabled. The R9700 binary
+uses native INT8 WMMA in all six IQ down kernels and no scratch loads
+or stores in these kernels or the three reductions.
+
+On a four-layer synthetic model with 12 experts and eight routes,
+all 128 FP32 logits and eight greedy IDs matched `0255a0d3` in 11
+comparisons. These included 127/128, 703/704 and 1,791/1,792 tokens,
+1,825 tokens in two chunks and a split GGUF with a 40 MiB expert cache.
+The opt-out also matched at 128, 704 and 1,792 tokens and in the
+cached case.
+
+With the resident IQ3_XXS model, all 48 greedy IDs matched
+`0255a0d3` at each length with and without MTP. The table shows
+median tokens per second over three warm requests without prefix reuse.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 498.43 | 501.76 | 63.24 | 101.30 |
+| 512 | 5,000.34 | 4,972.71 | 63.06 | 92.52 |
+| 4,096 | 5,306.57 | 5,282.92 | 60.65 | 88.10 |
+
+At 4,096 tokens, median prefill time fell from 776.5 to 771.9 ms
+without MTP and from 782.5 to 775.3 ms with MTP. At 512 tokens it
+fell by 1.26 and 0.36 ms respectively. The 41-token prompt uses the
+general reduction. Its median rose by 1.02 ms without MTP and 0.24 ms
+with MTP. Decode throughput varied by less than 0.3%.
+
+With MTP off, both 4,096-token profiles generated token 6374 and all
+248,320 FP32 logits matched byte for byte. The two stripes doubled
+both launch counts from 160 to 320. Summed projection time rose from
+60.04 to 60.59 ms, while the reduction fell from 19.26 to 9.14 ms.
+Together they fell from 79.30 to 69.73 ms (12.1%). IQ3_S down used
+96 VGPRs per lane, down from 144. These are single profiler captures.
+The resident medians above exclude profiling and model loading.
+
+In further 1,024-token replays, precomputing the expert for each
+tile, decoding two weight slices together and loading both activation
+scales at once all failed to improve combined time consistently.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
@@ -749,7 +828,7 @@ PYTHON=.venv/bin/python tools/qwen4_hip_testkit.sh --build \
   --model /nvme/Qwen4-35B-A3B-Q4_K_M.gguf --mtp /nvme/mtp-Qwen4-35B-A3B-Q8_0.gguf
 ```
 
-1. Unit tests cover MMA emulation, top-20, head proxy, IQ decoding, elastic VMM, the gfx1201 FP32 and FP16 projections, the four-stream mixer and the recurrent kernels.
+1. Unit tests cover MMA emulation, top-20, head proxy, IQ decoding, elastic VMM, the gfx1201 FP32 and FP16 projections, the four-stream mixer, the recurrent kernels and the eight-expert reduction.
 2. `tools/qwen4_gpu_parity.py` on a synthetic model of a few megabytes, no download: every weight format, FP32 and tensor-core kernels, expert cache, elastic VMM, decode graph, MTP and DFlash2 heads. This is the quickest full signal.
 3. With `--model`: `tools/qwen4_native_check.py`, greedy tokens against the reference. The reference belongs to [ggml-org's single-file Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (36,007,915,136 bytes); with any other GGUF the kit only generates 64 tokens with the tensor-core and FP32 kernels so they can be compared by eye. A failed check repeats on the code prompt with each fallback below, so the logs show which piece breaks.
 4. Prompt reading at 4,096 and 16,384 tokens and 256 decoded tokens, KV `f16` and `q8`, with and without the MTP head; one profiled run and one without the decode graph. The prompts are fixed pseudo-random token IDs, so speeds compare across machines but not with the README tables, which read source code.

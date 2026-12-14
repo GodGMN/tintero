@@ -12,6 +12,7 @@
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
 #include "mixer.cuh"
+#include "moe_down.cuh"
 #include "ple_file_rows.hpp"
 #include "qsa_topk.cuh"
 #include "recurrent.cuh"
@@ -9462,7 +9463,13 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
 }
 
 template <Quant Q>
-__global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
+#if QWEN4_DEVICE_RDNA4_WMMA
+// Limit live registers for down without constraining the two gate/up accumulators.
+__global__ void __launch_bounds__(256, 12)
+#else
+__global__ void QWEN4_IQ_LAUNCH_BOUNDS
+#endif
+moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
                                            const int8_t* __restrict__ mid_q, const __half2* __restrict__ mid_ds,
                                            const int* __restrict__ exp_offsets, float* __restrict__ out,
                                            int ff_dim, int width, const int* __restrict__ slot_of,
@@ -12231,6 +12238,7 @@ struct GpuModel::Impl {
     bool rdna4_fp16 = false;
     bool rdna4_mixer = false;
     bool rdna4_recurrent = false;
+    bool rdna4_moe_down = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
     bool is_rdna2() const { return rdna2; }
     int qsa_gt_stride = 1;
@@ -12469,6 +12477,9 @@ struct GpuModel::Impl {
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
             rdna4_recurrent = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
             rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
+#ifndef QWEN4_NO_RDNA4_WMMA
+            rdna4_moe_down = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_DOWN");
+#endif
         }
 #endif
         {
@@ -19146,7 +19157,6 @@ struct GpuModel::Impl {
         if (!supported) return false;
 
         const size_t pairs = size_t(M) * k_used;
-        d_moe_slot_out.alloc(pairs * width * sizeof(float));
 
         const uint8_t* up_data = L.moe_fused ? up.data + size_t(ff_dim) * up.row_bytes : up.data;
         const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
@@ -19158,6 +19168,13 @@ struct GpuModel::Impl {
         const bool down_i8 = allow_i8 && !short_iq3 &&
                              (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) &&
                                               (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
+        int down_cols = width;
+#ifdef STRATA_USE_HIP
+        const bool sum8 = rdna4_moe_down && reading_prompt && !verifying && M >= 128 && width == 2048 &&
+                          ff_dim == 512 && k_used == 8 && down_i8 && is_iq_mma_i8_type(down.type);
+        if (sum8) down_cols = moe_down_columns(M);
+#endif
+        d_moe_slot_out.alloc(pairs * down_cols * sizeof(float));
         // The grouped __dp4a gate+up kernel reads both projections in one type.
         const bool grouped_gate_i8 = gate_i8 && !mixed && (M < moe_mma_gate_min_m(gate.type));
         if (!grouped_gate_i8 || !down_i8) {
@@ -19271,11 +19288,24 @@ struct GpuModel::Impl {
                 dispatch_quant(down.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_down_iq_q8_kernel<Q::value><<<iq_grid((width + kQ8DownRows - 1) / kQ8DownRows), q8_block, 0, stream>>>(
-                            down.data, down.row_bytes, down.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(),
-                            ff_dim, width, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts);
+                        const dim3 grid = iq_grid((down_cols + kQ8DownRows - 1) / kQ8DownRows);
+                        for (int col = 0; col < width; col += down_cols) {
+                            // Only the slot buffer is compact. Keep the full stride between experts.
+                            moe_tile_down_iq_q8_kernel<Q::value><<<grid, q8_block, 0, stream>>>(
+                                down.data + size_t(col) * down.row_bytes, down.row_bytes, down.expert_bytes,
+                                d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(),
+                                ff_dim, down_cols, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts);
+#ifdef STRATA_USE_HIP
+                            if (sum8) {
+                                const auto sum = down_cols == 512 ? moe_sum8_kernel<512> :
+                                                 down_cols == 1024 ? moe_sum8_kernel<1024> : moe_sum8_kernel<2048>;
+                                sum<<<M * (down_cols / 256), 128, 0, stream>>>(
+                                    d_moe_slot_out.as<float>(), d_bucket_pos.as<int>(), d_exp_w.as<float>(),
+                                    d_shexp_out.as<float>() + col, d_shexp_logit.as<float>(), d_block_out.as<float>() + col);
+                            }
+#endif
+                        }
                     }
                 });
             }
@@ -19293,6 +19323,9 @@ struct GpuModel::Impl {
                 }
             });
         }
+#ifdef STRATA_USE_HIP
+        if (sum8) return true;
+#endif
         const int total = ((width & 3) == 0) ? (M * (width >> 2)) : (M * width);
         moe_sum_slots_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
             d_moe_slot_out.as<float>(), d_bucket_pos.as<int>(), d_exp_w.as<float>(), d_shexp_out.as<float>(),
