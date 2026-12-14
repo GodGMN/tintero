@@ -27,7 +27,7 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
 cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20_test \
   qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test qwen4_router_fp32_test \
-  qwen4_prefill_fp16_test
+  qwen4_prefill_fp16_test qwen4_mixer_test
 ```
 
 `gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS. For RDNA 2 (`gfx1030`–`gfx1036`), pass `-DCMAKE_HIP_ARCHITECTURES=gfx1030 -DGPU_TARGETS=gfx1030` (on `gfx1031`/`gfx1032`, set `HSA_OVERRIDE_GFX_VERSION=10.3.0` if `hipBLAS` does not ship prebuilt kernels for those sub-targets).
@@ -605,6 +605,70 @@ from 0.63 to 4.31 ms. The mixer eliminated 320 FP16 casts that took
 These are single profiler captures. The resident medians exclude
 profiling and model loading.
 
+### Four-stream mixer on gfx1201
+
+The compact FP16 mixer uses two specialized kernels for prompt chunks
+above 128 tokens with four streams of width 2,048. Set
+`TINTERO_QWEN4_RDNA4_MIXER=0` to restore the previous mixer independently
+of the FP16 projection switch. Decode and BF16 mixers keep their old paths.
+
+When a residual update is pending, one block normalizes each stream.
+It reads the old residual with non-temporal vector loads and writes the
+updated value in place. Each wave finishes the eight partial sums in
+the same order, so the block needs only one barrier. The last multiply
+rounds to FP32 before the FP16 cast, as in the mixer activation.
+
+The reduction computes two columns per lane and writes both the FP32
+hidden state and the FP16 input of the next projection. It only does
+this when the existing FP16 cache can hold the entire chunk. On first
+use or after a chunk size increase, the regular projection can still
+allocate the cache on demand. The mixer allocates no extra VRAM.
+
+In an isolated test including both hipBLAS products and the following
+FP16 conversion, the median for 1,024 tokens fell from 340 to 317 µs.
+Changing only RMSNorm took 328 µs and changing only the reduction took
+325 µs. A repeat of the original path took 337 µs. The R9700 binary
+uses one workgroup barrier in RMSNorm and no scratch loads or stores
+in either kernel.
+
+All 16 Qwen4 CTest targets passed on the R9700. The new
+`qwen4_mixer_test` compares the residual, normalized streams, hidden
+state and FP16 cache bit for bit with scalar references at 257 tokens,
+including an all-zero stream. The engine and test passed HIP syntax
+checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201, including
+gfx1201 with native WMMA disabled.
+
+On a four-layer synthetic model of width 2,048, all 128 logits and
+eight greedy IDs matched both `20085571` and the opt-out at 128, 129,
+257 and 301 tokens. The last case used a split GGUF, 160-token chunks,
+a 320-token window and an 8 MiB expert cache.
+
+On the resident IQ3_XXS model, all 48 greedy IDs matched `20085571`
+at each length with and without MTP. The table shows median tokens
+per second from three warm requests with prefix reuse disabled.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 496.73 | 496.75 | 63.26 | 101.27 |
+| 512 | 4,833.61 | 4,829.55 | 63.04 | 92.49 |
+| 4,096 | 5,122.47 | 5,091.86 | 60.70 | 88.05 |
+
+At 4,096 tokens, median prefill time fell from 805.4 to 799.6 ms
+without MTP and from 810.9 to 804.4 ms with MTP. At 512 tokens both
+modes saved 1.1 ms. The 41-token prompt bypasses the new kernels.
+Its median rose 0.17 ms without MTP and 0.62 ms with MTP. Decode
+throughput varied by less than 0.4%.
+
+With MTP off, both 4,096-token profiles produced token 6374 and all
+248,320 FP32 logits matched byte for byte. Of 320 mixer calls, 312
+used the new RMSNorm and 319 wrote the FP16 cache directly. Summed
+RMSNorm time fell from 37.06 to 36.89 ms. Reduction rose from 12.10
+to 12.58 ms, but the separate hidden-state conversions fell from
+6.76 to 0.10 ms. Together these steps fell from 55.92 to 49.57 ms.
+Across the entire model, summed kernel time rose from 746 to 762 ms
+in these single captures as other kernels ran slower. The end-to-end
+prefill medians above were measured without the profiler.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
@@ -615,7 +679,7 @@ PYTHON=.venv/bin/python tools/qwen4_hip_testkit.sh --build \
   --model /nvme/Qwen4-35B-A3B-Q4_K_M.gguf --mtp /nvme/mtp-Qwen4-35B-A3B-Q8_0.gguf
 ```
 
-1. Unit tests cover MMA emulation, top-20, head proxy, IQ decoding, elastic VMM and the gfx1201 FP32 and FP16 projections.
+1. Unit tests cover MMA emulation, top-20, head proxy, IQ decoding, elastic VMM, the gfx1201 FP32 and FP16 projections and the four-stream mixer.
 2. `tools/qwen4_gpu_parity.py` on a synthetic model of a few megabytes, no download: every weight format, FP32 and tensor-core kernels, expert cache, elastic VMM, decode graph, MTP and DFlash2 heads. This is the quickest full signal.
 3. With `--model`: `tools/qwen4_native_check.py`, greedy tokens against the reference. The reference belongs to [ggml-org's single-file Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (36,007,915,136 bytes); with any other GGUF the kit only generates 64 tokens with the tensor-core and FP32 kernels so they can be compared by eye. A failed check repeats on the code prompt with each fallback below, so the logs show which piece breaks.
 4. Prompt reading at 4,096 and 16,384 tokens and 256 decoded tokens, KV `f16` and `q8`, with and without the MTP head; one profiled run and one without the decode graph. The prompts are fixed pseudo-random token IDs, so speeds compare across machines but not with the README tables, which read source code.

@@ -11,6 +11,7 @@
 #include "head_proxy.cuh"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
+#include "mixer.cuh"
 #include "ple_file_rows.hpp"
 #include "qsa_topk.cuh"
 #include "router_fp32.cuh"
@@ -12207,6 +12208,7 @@ struct GpuModel::Impl {
     bool rdna2 = false;
     bool gfx1201 = false;
     bool rdna4_fp16 = false;
+    bool rdna4_mixer = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
     bool is_rdna2() const { return rdna2; }
     int qsa_gt_stride = 1;
@@ -12443,6 +12445,7 @@ struct GpuModel::Impl {
             rdna2 = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
+            rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
         }
 #endif
         {
@@ -14583,9 +14586,20 @@ struct GpuModel::Impl {
         if (can_compact_chunk) {
             const int norm_16_mode = (mx.down.type == QUANT_BF16 && cc_major >= 8) ? 2 : 1;
             const int gate_16_mode = (mx.up.type == QUANT_BF16 && cc_major >= 8) ? 2 : 1;
-            hc_rmsnorm_kernel<<<dim3(streams, M), 256, 0, stream>>>(
-                d_residual.as<float>(), mx.d_gamma, d_norm.as<float>(), width, streams, eps,
-                combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(), norm_16_mode);
+#ifdef STRATA_USE_HIP
+            const bool mixer_fp16 = rdna4_mixer && reading_prompt && width == 2048 && streams == 4 &&
+                                    norm_16_mode == 1 && gate_16_mode == 1;
+            if (mixer_fp16 && combine_pending) {
+                mixer_rmsnorm_fp16_kernel<<<4 * M, 256, 0, stream>>>(
+                    d_residual.as<float4>(), reinterpret_cast<const float4*>(mx.d_gamma), d_norm.as<__half>(),
+                    eps, d_block_out.as<float4>(), d_scatter.as<float>());
+            } else
+#endif
+            {
+                hc_rmsnorm_kernel<<<dim3(streams, M), 256, 0, stream>>>(
+                    d_residual.as<float>(), mx.d_gamma, d_norm.as<float>(), width, streams, eps,
+                    combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(), norm_16_mode);
+            }
             combine_pending = false;
 
             const int ch = streams * width;
@@ -14637,6 +14651,16 @@ struct GpuModel::Impl {
                              "cublasGemmEx fp16 hc_up");
             }
 
+#ifdef STRATA_USE_HIP
+            // Let the first FP16 consumer allocate its usual cache. A larger
+            // chunk or a model without such a consumer needs no extra buffer.
+            if (mixer_fp16 && d_hidden_f16.bytes >= size_t(M) * width * sizeof(__half)) {
+                mixer_reduce_fp16_kernel<<<M * 16, 64, 0, stream>>>(
+                    d_norm.as<__half>(), d_gate.as<__half>(), d_hidden.as<float>(), d_hidden_f16.as<__half>());
+                hidden_f16_rows = M;
+                return;
+            }
+#endif
             const int hw = M * (width >> 2);
             const int blocks = (hw + 255) / 256;
             if (norm_16_mode == 2 && gate_16_mode == 2) {
