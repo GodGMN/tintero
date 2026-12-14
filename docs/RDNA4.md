@@ -278,11 +278,18 @@ For cross-load checks, keep the same eight-slot server and compare
 waves of 1, 2, 4 and 8 requests. Use temperature zero explicitly
 if the client overrides it. See the [projection measurements](RDNA4-158-validation.md#matching-single-row-projections-on-gfx1201).
 
-Changing the server's slot count can also change the verifier. On the
-32 short greedy prompts, reserving two slots reproduced the eight-slot
-result with one active request. The faster dedicated server matched
-only four. See [the server comparison](RDNA4-158-validation.md#dedicated-and-multi-slot-dflash2-verification-on-gfx1201)
-for the protocol, context limits and performance trade-off.
+To compare a dedicated server with a multi-slot server, add
+`"IK2_DRAFT_SEQUENCE_VERIFY": "1"` to the reproducibility preset's
+`env` and restart. This keeps the full single-slot context and uses
+the multi-slot verifier for DFlash2 windows. The switch is off by
+default because it changes some dedicated greedy continuations.
+Multi-slot servers use the optimized FP32-input Q8 projections
+automatically on gfx1201.
+
+On the R9700 the dedicated sequence verifier matched all 32 short
+greedy continuations across the four loads of an eight-slot server.
+The [FP32 Q8 measurements](RDNA4-158-validation.md#fp32-input-q8-sequence-verification-on-gfx1201)
+include the dedicated control, timing protocol and limitations.
 
 ### R9700 results on 00ccbb12
 

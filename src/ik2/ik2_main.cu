@@ -3169,6 +3169,16 @@ int main(int argc, char** argv) {
     }
     if (serve && drafter && !(g_fast && g_block))
         die("HIP drafter serving requires all experts resident and planar Q8 projections and head");
+    // A multi-slot server already verifies sequence rows. A dedicated server
+    // can use the same path with all positions mapped to its single KV slot.
+    if (batch_width == 1 && getenv("IK2_DRAFT_SEQUENCE_VERIFY") && atoi(getenv("IK2_DRAFT_SEQUENCE_VERIFY"))) {
+        const std::string arch(hip_props.gcnArchName);
+        if (arch.substr(0, arch.find(':')) != "gfx1201" || !draft_mask || !g_fast || !g_block || g_sparse_decode)
+            die("IK2_DRAFT_SEQUENCE_VERIFY requires resident DFlash2 block verification on gfx1201 without sparse decode");
+        g_blk.zero_slots = dalloc<int>(kBlockMax);
+        CU(cudaMemset(g_blk.zero_slots, 0, kBlockMax * sizeof(int)));
+        std::fprintf(stderr, "DFlash2 using sequence verification on one slot\n");
+    }
 #endif
     // Keep space for allocations made on demand, including the image encoder.
     const size_t reserve =

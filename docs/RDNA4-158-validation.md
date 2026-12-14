@@ -1133,3 +1133,162 @@ python tests/ik2_repeat_compare.py "$dir/slots2.jsonl" "$dir/slots8.jsonl" --com
 These comparisons cover short greedy prefixes. They do not establish
 parity for longer contexts, other checkpoints, stochastic sampling,
 or two and eight requests running simultaneously.
+
+## FP32 input Q8 sequence verification on gfx1201
+
+The R9700 now shares each planar Q8 load across a complete group of
+FP32 inputs. For K = 2,304 or 3,072 the kernel unrolls three of the
+18 or 24 Wave32 steps at a time. Each lane still computes four products,
+applies the scale to their sum and accumulates in the original order.
+The wave reduction is unchanged. No input is rounded to FP16.
+
+The HIP dispatcher picks the largest exact divisor from eight down
+to three, and a two-row tile for two inputs. A batch of 28 uses four
+groups of seven. A single row, unmatched batches such as 11 or 22,
+other K values and other devices retain the four-row bounds-checked
+kernel. Every path uses one launch, including projections into a
+slice of a padded output. This change targets sequence verification.
+It leaves prefill and the dedicated FP16 verifier alone.
+
+### Selecting the verifier
+
+A server with multiple slots already uses the sequence path. To use
+it with a single slot, add `IK2_DRAFT_SEQUENCE_VERIFY=1` to the
+environment of the [greedy reproducibility preset](inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json)
+and restart. The switch is off by default. It requires resident DFlash2,
+planar Q8 projections and head, block verification, gfx1201 and dense
+decode. A dedicated server retains its full context budget and protocol.
+It maps every position of the window to KV slot zero.
+
+The graph cache uses the sequence attention depth bucket when every
+position in the window has the same bucket. A window that crosses a
+boundary runs eagerly. The verifier is fixed at startup so the same
+graph entry cannot alternate between the two implementations.
+
+### Reproducing the R9700 comparison
+
+Use the same model, drafter and slot budget as in the previous section.
+Set `DRAFT` to the DFlash2 weights. The sweep reads its environment
+from the preset and supplies `--draft` separately. The focused HIP test
+compares 18 batch sizes at each K against generic single rows, including
+a one-float output offset, padding and a guard row.
+
+```bash
+cmake --build build-ik2 --target tintero ik2_kernels_test
+ctest --test-dir build-ik2 -R '^ik2_projection_parity$' --output-on-failure
+dir=$(mktemp -d)
+jq '.args |= (index("--draft") as $i | del(.[$i], .[$i+1]))' \
+    docs/inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json >"$dir/base.json"
+jq '.env.IK2_DRAFT_SEQUENCE_VERIFY = "1"' "$dir/base.json" >"$dir/sequence.json"
+for profile in base sequence; do
+    python tests/ik2_spec_sweep.py --engine build-ik2/tintero --draft "$DRAFT" \
+        --preset "$dir/$profile.json" --width 1 --single-active --count 32 --repeat 2 \
+        >"$dir/$profile.jsonl" 2>"$dir/$profile.log"
+done
+python tests/ik2_spec_sweep.py --engine build-ik2/tintero --draft "$DRAFT" \
+    --preset "$dir/base.json" --width 8 --count 32 >"$dir/multi.jsonl" 2>"$dir/multi.log"
+python tests/ik2_repeat_compare.py "$dir/multi.jsonl" "$dir/multi.jsonl" --reference-load 1
+jq -c 'select(.concurrency == 1)' "$dir/multi.jsonl" >"$dir/solo.jsonl"
+for profile in base sequence; do
+    head -n 1 "$dir/$profile.jsonl" >"$dir/first.jsonl"
+    python tests/ik2_repeat_compare.py "$dir/first.jsonl" "$dir/solo.jsonl" --compare-slots
+done
+```
+
+### Kernel measurements
+
+HIP event medians in microseconds on the Radeon AI PRO R9700. The
+same harness linked against the previous and optimized kernel archives,
+in that order. Each shape used fixed synthetic weights and inputs,
+five warmup launches and five timed intervals. At T = 4 and 8 each
+interval contained 80 launches for attention and four for the output
+head. Repeated launches can reuse cached weights. Output checksums
+matched for all five shapes at T = 2 through 8, 14, 28 and 56.
+
+| Projection (N × K) | T = 4 previous | T = 4 optimized | T = 8 previous | T = 8 optimized |
+|---|---:|---:|---:|---:|
+| Sliding (8,576 × 2,304) | 55.62 | 27.42 | 101.25 | 55.10 |
+| Full (6,528 × 2,304) | 46.24 | 19.79 | 82.10 | 43.65 |
+| K or V (1,024 × 2,304) | 16.14 | 7.39 | 28.39 | 9.53 |
+| Attention output (2,304 × 3,072) | 35.03 | 12.13 | 54.63 | 21.28 |
+| Vocabulary (201,024 × 2,304) | 1,241.30 | 812.52 | 2,371.19 | 1,343.68 |
+
+### Isolating the kernel change
+
+First repeat the graph-enabled diagnostic above, linking the same decoder
+object with the old kernel archive and then with the archive from
+`3fb29a83`. Preserve the archive member order. Use two passes of
+32 prompts per executable, 128 generated tokens each, 32 warmup tokens
+before each pass and one active request. Rates and first-token latency
+below are medians of the two pass summaries. Verification time is total
+DFlash2 `verify_ms` divided by its round count, excluding warmup and
+adaptive suffix rounds.
+
+| Sequence verifier | Aggregate tok/s | Median decode tok/s | Median first token (ms) | Verification ms/round |
+|---|---:|---:|---:|---:|
+| Previous | 95.52 | 110.91 | 196.02 | 23.18 |
+| Fixed Q8 tiles | 106.31 | 125.61 | 195.68 | 19.51 |
+
+All 64 paired continuations matched token for token (8,192 generated
+IDs). The per-request proposal, acceptance and rejection counts also
+matched. Both versions ran 1,164 DFlash2 rounds per pass. The measured
+gain was 11.3% aggregate and 13.3% in median decode, with 15.8% less
+time per verification round. This comparison keeps the verifier fixed.
+Switching between the dedicated FP16 and sequence verifiers can still
+change the continuation.
+
+### Production server results
+
+The final executable ran with the sequence option enabled, then eight
+reserved slots and then the dedicated control. All used projection mode
+2, adaptive DFlash2 with probe 2, the deterministic controller, FP8 KV,
+greedy sampling and hipBLASLt off. Each dedicated run used two passes
+of the same 32 prompts. Rates include prefill in the aggregate column.
+The last column counts 128-token continuations matching the eight-slot
+server with one active request.
+
+| Dedicated verifier | Aggregate tok/s | Median decode tok/s | Median first token (ms) | Exact per pass |
+|---|---:|---:|---:|---:|
+| Ordinary, switch off | 106.42 | 127.64 | 195.44 | 4/32 |
+| Sequence, switch on | 106.16 | 125.40 | 195.79 | 32/32 |
+
+The measured gap is 0.24% aggregate and 1.76% in median decode.
+Two passes do not resolve a difference this small reliably. Both
+dedicated modes repeated all 32 of their own results. The sequence
+option also reproduced all 64 continuations from the previous diagnostic.
+
+On the eight-slot server, compare one timed pass per load with the
+saved mode 2 sweep from `7ec8dfbf` on this card, using the same inputs
+and generation limit. These runs took place in different sessions.
+Decode is per request. Aggregate throughput counts all requests.
+
+| Active | Previous aggregate | New aggregate | Change | Previous decode | New decode | Exact vs previous |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 88.51 | 99.87 | +12.84% | 102.33 | 117.92 | 32/32 |
+| 2 | 85.14 | 98.71 | +15.95% | 50.98 | 61.02 | 32/32 |
+| 4 | 91.46 | 105.70 | +15.57% | 28.03 | 32.82 | 32/32 |
+| 8 | 99.23 | 114.13 | +15.02% | 15.54 | 18.24 | 32/32 |
+
+All four loads also produced the same 32 continuations as the dedicated
+sequence verifier. These comparisons cover the greedy reproducibility
+settings above. They do not measure output quality, equivalence under
+stochastic sampling or a prefill speedup.
+
+### Attention bucket checks
+
+As a separate check, generate 64 greedy tokens from contiguous slices
+of `data/bench-corpus/prompt_8k.txt`, encoded with special-token parsing
+off. Compare the dedicated sequence verifier with target graphs enabled
+and disabled (`IK2_GRAPH=0`). The six (offset, length) pairs in tokens
+were (0, 1023), (173, 1024), (346, 8191), (519, 8192), (692, 1021) and
+(865, 8189). All six continuations matched. The eight-slot server
+also matched the dedicated eager verifier at (0, 1023), (173, 1024)
+and (346, 1021). At this context budget the eight-slot server cannot
+exercise the 8,192 boundary. These are spot checks around two changes
+in attention depth, with one active request.
+
+The focused HIP projection test passed 56 checks, including 36 new
+bitwise comparisons. The full HIP suite passed 1,006 checks with default
+settings, 1,008 with the control preset and 1,011 with projection mode 2.
+All four changed HIP translation units passed syntax checks for gfx1100,
+gfx1151, gfx1200 and gfx1201. Only gfx1201 was exercised on hardware.
