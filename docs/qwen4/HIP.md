@@ -335,6 +335,48 @@ different FP32 BLAS kernels for 320 dispatches and generated different
 first tokens (1743 and 6374). With the BLAS override, the combined
 attention time fell from 214.2 to 109.6 ms.
 
+### Parallel QSA pool updates on gfx1201
+
+For 128-wide index keys, the R9700 now runs one wave per completed
+pool when a prefill chunk completes at least two pools. Each wave adds
+the keys in token order. Only the first wave reads the previous partial
+sum and saves any trailing keys for the next chunk. Graph execution and
+verification that needs intermediate sums keep the serial update.
+
+To compare against `8c396e2d`, use the `--flash-reference` command above
+with that binary in `build-before`. Six additional cases use three or
+four chunks of 33, 34 or 35 tokens. Each splits a four-token pool across
+chunks, then starts decode with a partial or empty pool.
+
+In an isolated HIP test on the R9700, both kernels produced bitwise
+identical FP16 pooled keys and FP32 carry sums in 284 comparisons.
+The tests used pool sizes 2, 3, 4, 8, 16 and 32, chunks up to 2,048
+tokens, nonzero starting positions and both text and image coordinates.
+
+On the same R9700, the resident IQ3_XXS benchmark gave these medians
+in tokens per second. All six runs matched the 48 greedy IDs from
+`8c396e2d`. Median decode rates varied by less than 0.3%.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 502.46 | 503.61 | 63.18 | 101.10 |
+| 512 | 4,173.12 | 4,140.59 | 63.05 | 92.56 |
+| 4,096 | 4,695.26 | 4,659.67 | 60.83 | 88.14 |
+
+At 4,096 tokens, median prefill time fell from 925 to 879 ms with
+MTP and from 917 to 872 ms without it.
+
+All 13 CTest targets and all 36 attention comparisons passed on the
+R9700. With `ROCBLAS_USE_HIPBLASLT=0`, both builds produced identical
+bytes for all 248,320 FP32 logits from the 4,096-token prompt. Of 8,674
+dispatches, only the 40 QSA pool updates changed kernel or launch
+geometry. Their summed GPU time fell from 57.48 to 0.27 ms.
+
+With the default BLAS backend, the same 40 updates fell from 54.58
+to 0.26 ms. Summed GPU time across all 8,560 dispatches fell from
+871.1 to 818.9 ms. Both builds generated token 6374 with the default
+backend and 1743 with the override.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

@@ -1856,11 +1856,16 @@ def test_flash_attention(engine: Path, reference: Path, tmp: Path):
         # the selected path handles both contiguous and indexed rows.
         lengths = (17, 31, 32, 33, 63, 64, 67, 68, 129, 130, 131, 257) if dim == 256 else (33, 131)
         for kv in (("f16", "q8", "q4") if heads == 16 else ("f16",)):
-            for n in (lengths if kv == "f16" else (33, 131)):
+            cases = [(n, 64 if n == 257 else 320) for n in (lengths if kv == "f16" else (33, 131))]
+            if heads == 16 and kv == "f16":
+                # Split four-token QSA pools after one, two or three keys.
+                # Three chunks leave a carry for decode, four clear it.
+                cases.extend((chunks * size, size) for size in (33, 34, 35) for chunks in (3, 4))
+            for n, chunk in cases:
                 prompt = [(i * 7 + 3) % 120 for i in range(n)]
                 settings = {"TINTERO_QWEN4_KV": kv, "TINTERO_QWEN4_NO_FLASH_ATTN": "0",
                             "TINTERO_QWEN4_PREFILL_WINDOW": "0",
-                            "TINTERO_QWEN4_PREFILL_CHUNK": "64" if n == 257 else "320"}
+                            "TINTERO_QWEN4_PREFILL_CHUNK": str(chunk)}
                 case = f"flash-{heads}-{dim}-{kv}-{n}"
                 passed &= compare_gpu_prompt(engine, reference, tmp, model, prompt, settings, case)
     return passed

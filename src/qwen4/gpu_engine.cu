@@ -15193,7 +15193,8 @@ struct GpuModel::Impl {
     int update_prefill_pools(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
         const int pools = (start_pos_host + M) / L.pool_size;
         const int completed = pools - start_pos_host / L.pool_size;
-        if ((is_sm89_plus() || is_rdna2()) && !graph_mode && !snap_verifying(M) && L.index_dim == 128 && completed > 1) {
+        if ((is_sm89_plus() || is_rdna2() || gfx1201) && !graph_mode && !snap_verifying(M) &&
+            L.index_dim == 128 && completed > 1) {
             qsa_pool_prefill_kernel<<<completed, 32, 0, stream>>>(
                 d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
                 L.d_pooled_keys.as<__half>(), rope_pairs, L.pool_size, image_positions(), start_pos_host, M, eps);
