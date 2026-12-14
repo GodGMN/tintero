@@ -1134,7 +1134,7 @@ def test_prefix_windows(engine, model, tmp, draft):
     return compare_prefix("host windows", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
 
 
-def test_append_end(engine, model, tmp, max_kl=None):
+def test_append_end(engine, model, tmp, max_kl=None, *, miniature=True):
     """Check strict extensions, aligned edits and drift from cold prefill."""
     prompt = [(7 * i + 3) % 120 for i in range(405)]
     steps = []
@@ -1165,6 +1165,9 @@ def test_append_end(engine, model, tmp, max_kl=None):
                TINTERO_QWEN4_PREFIX_SPREAD="1", TINTERO_QWEN4_PREFIX_TRIM="1",
                TINTERO_QWEN4_ELASTIC="1", TINTERO_QWEN4_APPEND_END="1",
                TINTERO_QWEN4_SYSTEM_PREFIX_MIB="0")
+    if miniature:
+        # Force layer-major windows even when all fixture experts would fit on the GPU.
+        env["TINTERO_QWEN4_EXPERT_CACHE_MIB"] = "3"
     _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"))
     ok = True
     reference = {}
@@ -1906,7 +1909,7 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         if args.append_model:
-            sys.exit(0 if test_append_end(engine, args.append_model, tmp, args.append_max_kl) else 1)
+            sys.exit(0 if test_append_end(engine, args.append_model, tmp, args.append_max_kl, miniature=False) else 1)
         if args.cpu_miss:
             sys.exit(0 if test_cpu_miss(engine, tmp) else 1)
         if args.draft_vocab:
