@@ -4163,6 +4163,42 @@ void test_experts_mma(int C, int F, int S) {
 }
 
 #ifdef STRATA_USE_HIP
+// One row always uses the generic FP32 path. Check full windows, repeated
+// tiles and partial tiles with an offset like the split sliding projections.
+void test_q8_sequence_widths() {
+    constexpr int N = 35, ld = 39, max_rows = 64, guard = 0xa5;
+    constexpr int size = (max_rows + 1) * ld;
+    std::mt19937 gen(9517);
+    for (int K : {2304, 3072}) {
+        std::vector<int8_t> weights(N * K);
+        std::vector<uint16_t> scales(N * K / 32);
+        std::vector<float> inputs(max_rows * K);
+        for (auto& w : weights) w = (int8_t)gen();
+        for (auto& d : scales) d = f2h_host((1 + gen() % 256) * 0x1p-14f);
+        for (auto& v : inputs) v = (int(gen() % 2097152) - 1048576) * 0x1p-20f;
+        auto* q = dev(weights);
+        auto* d = dev(scales);
+        auto* x = dev(inputs);
+        auto* y = dev_n<float>(size);
+        for (int t = 0; t < max_rows; ++t)
+            k::mv_q8p_sequences(q, d, N, K, x + t * K, 1, y + t * N, N, 0);
+        const auto reference = host(y, max_rows * N);
+        std::vector<float> expected(size);
+        for (int T : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 22, 28, 32, 56, 64}) {
+            std::memset(expected.data(), guard, size * sizeof(float));
+            for (int t = 0; t < T; ++t)
+                std::copy_n(reference.data() + t * N, N, expected.data() + t * ld + 1);
+            CU(cudaMemset(y, guard, size * sizeof(float)));
+            k::mv_q8p_sequences(q, d, N, K, x, T, y + 1, ld, 0);
+            const auto actual = host(y, size);
+            char label[96];
+            std::snprintf(label, sizeof label, "FP32 Q8 sequences vs single (K=%d T=%d)", K, T);
+            expect_true(label, !std::memcmp(actual.data(), expected.data(), size * sizeof(float)));
+        }
+        release({q, d, x, y});
+    }
+}
+
 // A single row of tokens takes the generic loop. Compare every verification
 // width against that loop with the same weights, separate inputs and padded ld.
 void test_q8_verify_widths() {
@@ -5142,6 +5178,7 @@ int main(int argc, char** argv) {
         set_test_env("IK2_DECODE_PROJ", "2");
         test_token_path();
         test_rdna3_small_dense();
+        test_q8_sequence_widths();
         return g_fail ? 1 : 0;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--indexed-verify")) {
@@ -5267,6 +5304,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_USE_HIP
     test_experts_mma(2304, 1152, 1);
     test_rdna3_speculative_kernels();
+    test_q8_sequence_widths();
     test_q8_verify_widths();
 #endif
 #ifdef STRATA_USE_HIP

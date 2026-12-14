@@ -2416,31 +2416,34 @@ __device__ __forceinline__ void mv_q8p_row(const int8_t* __restrict__ q, const u
     acc = wsum(acc);
     if (lane == 0 && !mv_conv_row(c0, row, acc) && !mv_conv_row(c1, row, acc)) y[row] = acc;
 }
-// Four sequences share each planar weight load. Each wave reduces one output channel
-// in the same lane and iteration order as mv_q8p_row.
-template <int Rows>
-__global__ void mv_q8p_sequences_kernel(const int8_t* q, const uint16_t* d, int N, int K,
+// Share each planar weight load across Rows FP32 inputs. Keep the lane and
+// iteration order of mv_q8p_row, including the scale after the four products.
+template <int Rows, int StaticK = 0>
+__global__ void mv_q8p_sequences_kernel(const int8_t* q, const uint16_t* d, int N, int runtime_k,
                                         const float* x, int T, float* y, int ldy) {
+    const int K = StaticK ? StaticK : runtime_k;
     const int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (r >= N) return;
     const int first = blockIdx.y * Rows;
     const uint32_t* qr = (const uint32_t*)(q + (size_t)r * K);
     const uint16_t* dr = d + (size_t)r * (K >> 5);
     float acc[Rows] = {};
-#pragma unroll 4
+    // Fixed shapes have complete tiles and 18 or 24 iterations.
+    constexpr int steps = StaticK ? 3 : 4;
+#pragma unroll steps
     for (int i = 0; i < K / 128; ++i) {
         const uint32_t w = qr[i * 32 + lane];
         const float scale = h2f(dr[i * 4 + (lane >> 3)]);
 #pragma unroll
         for (int t = 0; t < Rows; ++t) {
-            if (first + t >= T) break;
+            if (!StaticK && first + t >= T) break;
             const float4 v = ((const float4*)(x + (size_t)(first + t) * K))[i * 32 + lane];
             acc[t] += scale * ((int8_t)w * v.x + (int8_t)(w >> 8) * v.y +
                                (int8_t)(w >> 16) * v.z + (int8_t)(w >> 24) * v.w);
         }
     }
 #pragma unroll
-    for (int t = 0; t < Rows && first + t < T; ++t) {
+    for (int t = 0; t < Rows && (StaticK || first + t < T); ++t) {
         const float sum = wsum(acc[t]);
         if (!lane) y[(size_t)(first + t) * ldy + r] = sum;
     }
@@ -3713,6 +3716,27 @@ void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x
 #endif
 void mv_q8p_sequences(const int8_t* q, const uint16_t* d, int N, int K, const float* x, int rows,
                       float* y, int ldy, cudaStream_t s) {
+#ifdef STRATA_USE_HIP
+    if (rows >= 2 && (K == 2304 || K == 3072) && is_gfx1201()) {
+        // The verifier can batch several windows. Only drop bounds checks
+        // when every tile is full, without adding a separate tail launch.
+        auto project = [&]<int Rows>() {
+            const dim3 grid((N + 3) / 4, rows / Rows);
+            if (K == 2304)
+                mv_q8p_sequences_kernel<Rows, 2304><<<grid, 128, 0, s>>>(q, d, N, K, x, rows, y, ldy);
+            else
+                mv_q8p_sequences_kernel<Rows, 3072><<<grid, 128, 0, s>>>(q, d, N, K, x, rows, y, ldy);
+            check("mv_q8p_sequences");
+        };
+        if (rows % 8 == 0) return project.template operator()<8>();
+        if (rows % 7 == 0) return project.template operator()<7>();
+        if (rows % 6 == 0) return project.template operator()<6>();
+        if (rows % 5 == 0) return project.template operator()<5>();
+        if (rows % 4 == 0) return project.template operator()<4>();
+        if (rows % 3 == 0) return project.template operator()<3>();
+        if (rows == 2) return project.template operator()<2>();
+    }
+#endif
     mv_q8p_sequences_kernel<4><<<dim3((N + 3) / 4, (rows + 3) / 4), 128, 0, s>>>(q, d, N, K, x, rows, y, ldy);
     check("mv_q8p_sequences");
 }
