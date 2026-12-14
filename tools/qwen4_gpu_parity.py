@@ -314,7 +314,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
-                     n_experts: int = 16):
+                     n_experts: int = 16, attn_head_dim: int = 256):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -332,9 +332,8 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     ssm_ch = 2 * ssm_kw + ssm_vw       # 1024
     ssm_taps = 4
 
-    # Attention + QSA (layer 3) - head_dim=256 to exercise exact Qwen4 GQA register layout!
+    # Attention + QSA (layer 3). The default 256 matches the Qwen4 GQA layout.
     attn_kv_heads = 2
-    attn_head_dim = 256
     rope_dim = 64
     pool_size = 4
     idx_heads = 4
@@ -1837,6 +1836,36 @@ def iq_tile_models(tmp: Path):
     yield "iq1_m", model, split, (15, 16, 17, 63, 64, 65, 81), 1
 
 
+def compare_gpu_prompt(engine, reference, tmp, model, prompt, settings, case):
+    ref, expected, _, _ = run_engine(reference, model, prompt, 8, "gpu", tmp / f"{case}-ref.bin", settings)
+    ids, logits, _, _ = run_engine(engine, model, prompt, 8, "gpu", tmp / f"{case}.bin", settings)
+    ok = (len(ids) == 8 and ids == ref and logits.size == 128 and np.isfinite(logits).all()
+          and logits.tobytes() == expected.tobytes())
+    print(f"[{'PASS' if ok else 'FAIL'}] {case} greedy IDs and bitwise prompt logits", flush=True)
+    return ok
+
+
+def test_flash_attention(engine: Path, reference: Path, tmp: Path):
+    """Compare dense and selected attention across two builds with identical weights."""
+    if engine.samefile(reference):
+        raise ValueError("the flash reference must be a separate executable")
+    passed = True
+    for heads, dim in ((4, 256), (16, 256), (4, 128)):
+        model, _, _ = build_mini_qwen4(tmp, attn_heads=heads, attn_head_dim=dim, idx_top_k=64)
+        # With four tokens per pool, 67 is the last dense length. At 68
+        # the selected path handles both contiguous and indexed rows.
+        lengths = (17, 31, 32, 33, 63, 64, 67, 68, 129, 130, 131, 257) if dim == 256 else (33, 131)
+        for kv in (("f16", "q8", "q4") if heads == 16 else ("f16",)):
+            for n in (lengths if kv == "f16" else (33, 131)):
+                prompt = [(i * 7 + 3) % 120 for i in range(n)]
+                settings = {"TINTERO_QWEN4_KV": kv, "TINTERO_QWEN4_NO_FLASH_ATTN": "0",
+                            "TINTERO_QWEN4_PREFILL_WINDOW": "0",
+                            "TINTERO_QWEN4_PREFILL_CHUNK": "64" if n == 257 else "320"}
+                case = f"flash-{heads}-{dim}-{kv}-{n}"
+                passed &= compare_gpu_prompt(engine, reference, tmp, model, prompt, settings, case)
+    return passed
+
+
 def test_iq_tiles(engine: Path, reference: Path, tmp: Path):
     """Compare IQ expert tiles against an earlier GPU build with identical quantization."""
     if engine.samefile(reference):
@@ -1855,20 +1884,18 @@ def test_iq_tiles(engine: Path, reference: Path, tmp: Path):
                     settings["TINTERO_QWEN4_EXPERT_CACHE_MIB"] = str(cache_mib)
                 case = f"{label}-{n}-{int(cached)}"
                 gguf = split if cached else model
-                ref, expected, _, _ = run_engine(reference, gguf, prompt, 8, "gpu", tmp / f"{case}-ref.bin", settings)
-                ids, logits, _, _ = run_engine(engine, gguf, prompt, 8, "gpu", tmp / f"{case}.bin", settings)
-                ok = (len(ids) == 8 and ids == ref and logits.size == 128 and np.isfinite(logits).all()
-                      and logits.tobytes() == expected.tobytes())
-                print(f"[{'PASS' if ok else 'FAIL'}] {case} greedy IDs and bitwise prompt logits", flush=True)
-                passed &= ok
+                passed &= compare_gpu_prompt(engine, reference, tmp, gguf, prompt, settings, case)
     return passed
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("engine", type=Path, help="path/to/tintero")
-    parser.add_argument("--iq-reference", type=Path,
-                        help="run only the IQ tile comparisons against this reference GPU executable")
+    references = parser.add_mutually_exclusive_group()
+    references.add_argument("--iq-reference", type=Path,
+                            help="run only the IQ tile comparisons against this reference GPU executable")
+    references.add_argument("--flash-reference", type=Path,
+                            help="run only the FlashAttention comparisons against this reference GPU executable")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
     parser.add_argument("--cpu-miss", action="store_true", help="check full, partial and cold CPU expert pools on x86-64 CUDA")
@@ -1884,6 +1911,8 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.flash_reference:
+            sys.exit(0 if test_flash_attention(engine, args.flash_reference.resolve(), tmp) else 1)
         if args.iq_reference:
             sys.exit(0 if test_iq_tiles(engine, args.iq_reference.resolve(), tmp) else 1)
         if args.cpu_miss:

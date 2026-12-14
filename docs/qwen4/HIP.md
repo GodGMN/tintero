@@ -278,6 +278,63 @@ and generated different first tokens (6374 and 1743). The two flash
 attention kernels together accounted for 199.6 ms of the new trace's
 976.1 ms of summed GPU time.
 
+### FP16 Flash Attention on gfx1201
+
+The R9700 uses specialized prefill kernels for 256-wide heads with FP16
+KV. Dense attention still shares 32 keys and values across four queries.
+It reads the query and key rows directly from LDS for each 16-element
+dot product and unrolls the 16 output tiles to keep them in registers.
+For selected attention, each wave keeps its query fragment in registers
+and reads keys directly from the cache. Each thread reads two adjacent
+value columns and reuses them across the query heads. Both kernels keep
+the previous FP32 reduction order and online softmax.
+
+To compare against a binary from `a8c523c4`, run the following from the
+repository root. The BLAS override is only for the parity check.
+
+```sh
+ROCBLAS_USE_HIPBLASLT=0 python3 tools/qwen4_gpu_parity.py build-hip/tintero \
+  --flash-reference build-before/tintero
+```
+
+The fixtures use two KV heads and a budget of 64 selected keys. With
+four tokens per pool, a 67-token prompt uses dense attention and a
+68-token prompt takes the selected path. The cases also cover partial
+tiles, multiple prefill chunks, 128-wide heads and Q8 and Q4 KV.
+
+On the same R9700 the resident IQ3_XXS benchmark gave these medians in
+tokens per second. The 48 greedy IDs matched `a8c523c4` in all six runs.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 498.89 | 497.81 | 63.23 | 101.23 |
+| 512 | 3,972.50 | 3,976.67 | 63.06 | 92.33 |
+| 4,096 | 4,466.68 | 4,429.76 | 60.85 | 88.21 |
+
+With MTP, median prefill time fell from 1,020 to 925 ms at 4,096 tokens
+and from 132 to 129 ms at 512 tokens. At 41 tokens the median rose by
+0.12 ms. All six median decode rates stayed within 0.5%.
+
+All 13 CTest targets, 30 Flash Attention comparisons and 42 IQ
+comparisons passed on gfx1201. In isolated HIP tests, all 41 dense
+and 81 selected cases matched bit for bit with 1, 2, 4, 7 or 8 query
+heads per KV head. HIP syntax checks passed for gfx1030, gfx1100,
+gfx1151, gfx1200 and gfx1201.
+
+With `ROCBLAS_USE_HIPBLASLT=0`, the 4,096-token real-model check
+matched all 248,320 FP32 prompt logits from `a8c523c4` byte for byte.
+Both builds generated token 1743. The dense kernel's scratch usage fell
+from 272 bytes per thread to zero. The selected kernel's LDS usage fell
+from 24,032 to 2,784 bytes per block.
+
+In the default BLAS profile with 4,096 tokens and MTP off, 20 dense
+dispatches fell from 74.0 to 42.8 ms and 20 selected dispatches fell
+from 125.6 to 62.5 ms. Together they took 105.3 ms of 871.1 ms of
+summed GPU time, down from 199.6 ms of 976.1 ms. The two traces used
+different FP32 BLAS kernels for 320 dispatches and generated different
+first tokens (1743 and 6374). With the BLAS override, the combined
+attention time fell from 214.2 to 109.6 ms.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
