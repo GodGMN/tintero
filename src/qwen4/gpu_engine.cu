@@ -15682,12 +15682,11 @@ struct GpuModel::Impl {
         auto launch_grouped_hit = [&](int slots) {
             if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
             auto run_for = [&](auto max_nt_tag) {
-                constexpr int MAX_NT = decltype(max_nt_tag)::value;
                 if (iq_dp4a_gate_up) {
                     dispatch_quant(gate_tv.type, [&](auto tag) {
                         using Q = decltype(tag);
                         if constexpr (is_iq_dp4a_type(Q::value)) {
-                            moe_gate_up_grouped_hit_iq_q8_kernel<Q::value, MAX_NT>
+                            moe_gate_up_grouped_hit_iq_q8_kernel<Q::value, decltype(max_nt_tag)::value>
                                 <<<dim3((ff_dim + 7) / 8, slots), dim3(32, 8), 0, stream>>>(
                                     gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
                                     up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
@@ -15696,7 +15695,7 @@ struct GpuModel::Impl {
                         }
                     });
                 } else if (q4k_dp4a_gate_up) {
-                    moe_gate_up_grouped_hit_q4k_q8_kernel<MAX_NT>
+                    moe_gate_up_grouped_hit_q4k_q8_kernel<decltype(max_nt_tag)::value>
                         <<<dim3((ff_dim + 7) / 8, slots), dim3(32, 8), 0, stream>>>(
                             gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
                             up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
@@ -15704,7 +15703,7 @@ struct GpuModel::Impl {
                             d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(), width, ff_dim, k_used);
                 } else if (L.moe_fused) {
                     dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
-                        moe_fused_gate_up_grouped_hit_kernel<decltype(tag)::value, MAX_NT>
+                        moe_fused_gate_up_grouped_hit_kernel<decltype(tag)::value, decltype(max_nt_tag)::value>
                             <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                                 L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
                                 d_hidden.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(),
@@ -15712,7 +15711,7 @@ struct GpuModel::Impl {
                     });
                 } else {
                     dispatch_quant(L.gate_exps.type, [&](auto tag) {
-                        moe_sep_gate_up_grouped_hit_kernel<decltype(tag)::value, MAX_NT>
+                        moe_sep_gate_up_grouped_hit_kernel<decltype(tag)::value, decltype(max_nt_tag)::value>
                             <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                                 L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
                                 L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
@@ -15738,7 +15737,7 @@ struct GpuModel::Impl {
                         dispatch_quant(L.down_exps.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_dp4a_type(Q::value)) {
-                                moe_down_parts_grouped_hit_iq_q8_kernel<Q::value, MAX_NT>
+                                moe_down_parts_grouped_hit_iq_q8_kernel<Q::value, decltype(max_nt_tag)::value>
                                     <<<dim3((width + 7) / 8, slots), dim3(32, 8), 0, stream>>>(
                                         L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
                                         d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
@@ -15746,7 +15745,7 @@ struct GpuModel::Impl {
                             }
                         });
                     } else {
-                        moe_down_parts_grouped_hit_q4k_q8_kernel<MAX_NT>
+                        moe_down_parts_grouped_hit_q4k_q8_kernel<decltype(max_nt_tag)::value>
                             <<<dim3((width + 7) / 8, slots), dim3(32, 8), 0, stream>>>(
                                 L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
                                 d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
@@ -15754,7 +15753,7 @@ struct GpuModel::Impl {
                     }
                 } else {
                     dispatch_quant(L.down_exps.type, [&](auto tag) {
-                        moe_down_parts_grouped_hit_kernel<decltype(tag)::value, MAX_NT>
+                        moe_down_parts_grouped_hit_kernel<decltype(tag)::value, decltype(max_nt_tag)::value>
                             <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                                 L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
                                 d_moe_mid.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_down_parts.as<float>(),
@@ -15769,12 +15768,11 @@ struct GpuModel::Impl {
         auto launch_grouped_miss = [&]() {
             if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
             auto run_for = [&](auto max_nt_tag) {
-                constexpr int MAX_NT = decltype(max_nt_tag)::value;
                 if (iq_dp4a_gate_up) {
                     dispatch_quant(gate_tv.type, [&](auto tag) {
                         using Q = decltype(tag);
                         if constexpr (is_iq_dp4a_type(Q::value)) {
-                            moe_gate_up_grouped_miss_iq_q8_kernel<Q::value, MAX_NT>
+                            moe_gate_up_grouped_miss_iq_q8_kernel<Q::value, decltype(max_nt_tag)::value>
                                 <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
                                     gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
                                     up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
@@ -15783,7 +15781,7 @@ struct GpuModel::Impl {
                         }
                     });
                 } else if (q4k_dp4a_gate_up) {
-                    moe_gate_up_grouped_miss_q4k_q8_kernel<MAX_NT>
+                    moe_gate_up_grouped_miss_q4k_q8_kernel<decltype(max_nt_tag)::value>
                         <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
                             gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
                             up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
@@ -15791,7 +15789,7 @@ struct GpuModel::Impl {
                             d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(), width, ff_dim, k_used);
                 } else if (L.moe_fused) {
                     dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
-                        moe_fused_gate_up_grouped_miss_kernel<decltype(tag)::value, MAX_NT>
+                        moe_fused_gate_up_grouped_miss_kernel<decltype(tag)::value, decltype(max_nt_tag)::value>
                             <<<kMissGridBlocks, dim3(32, 4), 0, stream>>>(
                                 L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
                                 d_hidden.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(),
@@ -15799,7 +15797,7 @@ struct GpuModel::Impl {
                     });
                 } else {
                     dispatch_quant(L.gate_exps.type, [&](auto tag) {
-                        moe_sep_gate_up_grouped_miss_kernel<decltype(tag)::value, MAX_NT>
+                        moe_sep_gate_up_grouped_miss_kernel<decltype(tag)::value, decltype(max_nt_tag)::value>
                             <<<kMissGridBlocks, dim3(32, 4), 0, stream>>>(
                                 L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
                                 L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
@@ -15825,7 +15823,7 @@ struct GpuModel::Impl {
                         dispatch_quant(L.down_exps.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_dp4a_type(Q::value)) {
-                                moe_down_parts_grouped_miss_iq_q8_kernel<Q::value, MAX_NT>
+                                moe_down_parts_grouped_miss_iq_q8_kernel<Q::value, decltype(max_nt_tag)::value>
                                     <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
                                         L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
                                         d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
@@ -15833,7 +15831,7 @@ struct GpuModel::Impl {
                             }
                         });
                     } else {
-                        moe_down_parts_grouped_miss_q4k_q8_kernel<MAX_NT>
+                        moe_down_parts_grouped_miss_q4k_q8_kernel<decltype(max_nt_tag)::value>
                             <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
                                 L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
                                 d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
@@ -15841,7 +15839,7 @@ struct GpuModel::Impl {
                     }
                 } else {
                     dispatch_quant(L.down_exps.type, [&](auto tag) {
-                        moe_down_parts_grouped_miss_kernel<decltype(tag)::value, MAX_NT>
+                        moe_down_parts_grouped_miss_kernel<decltype(tag)::value, decltype(max_nt_tag)::value>
                             <<<kMissGridBlocks, dim3(32, 4), 0, stream>>>(
                                 L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
                                 d_moe_mid.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_down_parts.as<float>(),
@@ -15854,13 +15852,12 @@ struct GpuModel::Impl {
         };
 
         auto launch_filtered_pass = [&](auto want_hit_tag, int slots, const float* w_filter) {
-            constexpr bool WANT_HIT = decltype(want_hit_tag)::value;
             if (iq_dp4a_gate_up) {
                 ensure_hidden_q8(M);
                 dispatch_quant(gate_tv.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_dp4a_type(Q::value)) {
-                        moe_gate_up_filtered_iq_q8_kernel<Q::value, WANT_HIT>
+                        moe_gate_up_filtered_iq_q8_kernel<Q::value, decltype(want_hit_tag)::value>
                             <<<dim3((ff_dim + 7) / 8, slots), dim3(32, 8), 0, stream>>>(
                                 gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
                                 up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
@@ -15871,7 +15868,7 @@ struct GpuModel::Impl {
                 });
             } else if (q4k_dp4a_gate_up) {
                 ensure_hidden_q8(M);
-                moe_gate_up_filtered_q4k_q8_kernel<WANT_HIT>
+                moe_gate_up_filtered_q4k_q8_kernel<decltype(want_hit_tag)::value>
                     <<<dim3((ff_dim + 7) / 8, slots), dim3(32, 8), 0, stream>>>(
                         gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
                         up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
@@ -15880,7 +15877,7 @@ struct GpuModel::Impl {
                         d_moe_mid.as<float>(), width, ff_dim, k_used);
             } else if (L.moe_fused) {
                 dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
-                    moe_fused_gate_up_swiglu_filtered_kernel<decltype(tag)::value, WANT_HIT>
+                    moe_fused_gate_up_swiglu_filtered_kernel<decltype(tag)::value, decltype(want_hit_tag)::value>
                         <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                             L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
                             d_hidden.as<float>(), d_exp_ids.as<int>(), w_filter,
@@ -15888,7 +15885,7 @@ struct GpuModel::Impl {
                 });
             } else {
                 dispatch_quant(L.gate_exps.type, [&](auto tag) {
-                    moe_sep_gate_up_swiglu_filtered_kernel<decltype(tag)::value, WANT_HIT>
+                    moe_sep_gate_up_swiglu_filtered_kernel<decltype(tag)::value, decltype(want_hit_tag)::value>
                         <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                             L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
                             L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
@@ -15897,7 +15894,7 @@ struct GpuModel::Impl {
                 });
             }
             dispatch_quant(L.down_exps.type, [&](auto tag) {
-                moe_down_parts_filtered_kernel<decltype(tag)::value, WANT_HIT>
+                moe_down_parts_filtered_kernel<decltype(tag)::value, decltype(want_hit_tag)::value>
                     <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                         L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
                         d_moe_mid.as<float>(), d_exp_ids.as<int>(), w_filter,
@@ -15918,12 +15915,11 @@ struct GpuModel::Impl {
             if (iq_dp4a_gate_up || q4k_dp4a_gu) ensure_hidden_q8(M);
 
             auto run_slab = [&](auto max_nt_tag) {
-                constexpr int MAX_NT = decltype(max_nt_tag)::value;
                 if (iq_dp4a_gate_up) {
                     dispatch_quant(gate_tv.type, [&](auto tag) {
                         using Q = decltype(tag);
                         if constexpr (is_iq_dp4a_type(Q::value)) {
-                            moe_gate_up_slab_iq_q8_kernel<Q::value, MAX_NT>
+                            moe_gate_up_slab_iq_q8_kernel<Q::value, decltype(max_nt_tag)::value>
                                 <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                                     L.slab_up_off, gate_tv.row_bytes, up_tv.row_bytes,
                                     d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
@@ -15931,14 +15927,14 @@ struct GpuModel::Impl {
                         }
                     });
                 } else if (q4k_dp4a_gu) {
-                    moe_gate_up_slab_q4k_q8_kernel<MAX_NT>
+                    moe_gate_up_slab_q4k_q8_kernel<decltype(max_nt_tag)::value>
                         <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                             L.slab_up_off, gate_tv.row_bytes, up_tv.row_bytes,
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                             d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(), width, ff_dim, k_used);
                 } else {
                     dispatch_quant(gate_tv.type, [&](auto tag) {
-                        moe_gate_up_slab_f32_kernel<decltype(tag)::value, MAX_NT>
+                        moe_gate_up_slab_f32_kernel<decltype(tag)::value, decltype(max_nt_tag)::value>
                             <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                                 L.slab_up_off, gate_tv.row_bytes, up_tv.row_bytes,
                                 d_hidden.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(),
@@ -15958,7 +15954,7 @@ struct GpuModel::Impl {
                         dispatch_quant(L.down_exps.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_dp4a_type(Q::value)) {
-                                moe_down_slab_iq_q8_kernel<Q::value, MAX_NT>
+                                moe_down_slab_iq_q8_kernel<Q::value, decltype(max_nt_tag)::value>
                                     <<<dim3((width + 7) / 8, slots), dim3(32, 8), 0, stream>>>(
                                         L.slab_dn_off, L.down_exps.row_bytes,
                                         d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
@@ -15966,7 +15962,7 @@ struct GpuModel::Impl {
                             }
                         });
                     } else {
-                        moe_down_slab_q4k_q8_kernel<MAX_NT>
+                        moe_down_slab_q4k_q8_kernel<decltype(max_nt_tag)::value>
                             <<<dim3((width + 7) / 8, slots), dim3(32, 8), 0, stream>>>(
                                 L.slab_dn_off, L.down_exps.row_bytes,
                                 d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
@@ -15974,7 +15970,7 @@ struct GpuModel::Impl {
                     }
                 } else {
                     dispatch_quant(L.down_exps.type, [&](auto tag) {
-                        moe_down_slab_f32_kernel<decltype(tag)::value, MAX_NT>
+                        moe_down_slab_f32_kernel<decltype(tag)::value, decltype(max_nt_tag)::value>
                             <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                                 L.slab_dn_off, L.down_exps.row_bytes,
                                 d_moe_mid.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_down_parts.as<float>(),
