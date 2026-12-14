@@ -276,9 +276,13 @@ The standard performance profiles still use mode 1.
 
 For cross-load checks, keep the same eight-slot server and compare
 waves of 1, 2, 4 and 8 requests. Use temperature zero explicitly
-if the client overrides it. The dedicated one-slot loop, stochastic
-sampling and other context lengths can give different results. See
-[projection measurements and reproduction](RDNA4-158-validation.md#matching-single-row-projections-on-gfx1201).
+if the client overrides it. See the [projection measurements](RDNA4-158-validation.md#matching-single-row-projections-on-gfx1201).
+
+Changing the server's slot count can also change the verifier. On the
+32 short greedy prompts, reserving two slots reproduced the eight-slot
+result with one active request. The faster dedicated server matched
+only four. See [the server comparison](RDNA4-158-validation.md#dedicated-and-multi-slot-dflash2-verification-on-gfx1201)
+for the protocol, context limits and performance trade-off.
 
 ### R9700 results on 00ccbb12
 

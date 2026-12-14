@@ -1,11 +1,13 @@
 """CPU checks for matched-process generation and prefill comparisons."""
+from io import StringIO
 import json
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from ik2_repeat_compare import compare, compare_capture, load
+from ik2_repeat_compare import compare, compare_capture, load, main
 
 
 class RepeatTests(unittest.TestCase):
@@ -38,6 +40,40 @@ class RepeatTests(unittest.TestCase):
         self.assertEqual(result[2]["differences"], [dict(pass_number=1, prompt=5, token=2, left=5, right=6)])
         with self.assertRaises(ValueError):
             compare(runs, runs, reference_load=8)
+
+    def test_comparing_server_slots_is_explicit_and_load_matched(self):
+        row = dict(width=1, requests=1, tokens=2, prompt_offset=0, ids=[[3, 4]])
+        multi = dict(row, width=8, ids=[[3, 5]])
+        left, right = {(1, 1): row}, {(1, 1): multi}
+        with self.assertRaises(ValueError):
+            compare(left, right)
+        diff = compare(left, right, compare_slots=True)[1]["differences"]
+        self.assertEqual(diff, [dict(pass_number=1, prompt=0, token=2, left=4, right=5)])
+        for bad in (dict(multi, width=0), dict(multi, prompt_offset=1), dict(multi, tokens=3)):
+            with self.assertRaises(ValueError):
+                compare(left, {(1, 1): bad}, compare_slots=True)
+        with self.assertRaises(ValueError):
+            compare({(2, 1): row}, {(2, 1): multi}, compare_slots=True)
+        with self.assertRaises(ValueError):
+            compare(left, right, reference_load=1, compare_slots=True)
+        with self.assertRaises(ValueError):
+            compare({**left, (1, 2): row}, {**right, (1, 2): row}, compare_slots=True)
+
+    def test_slot_comparison_includes_only_one_warmup_per_pass(self):
+        row = dict(requests=1, tokens=2, prompt_offset=0, concurrency=1, ids=[[3, 4]])
+        capture = b"".join(struct.pack("=iii", v, 9, 2304) + bytes(2304 * 4) for v in range(48))
+        for path, width in ((self.a, 1), (self.b, 8)):
+            path.write_text("\n".join(json.dumps(dict(row, width=width, pass_number=i)) for i in (1, 2)))
+            for stage in (".attn", ".layer"):
+                path.with_suffix(stage).write_bytes(capture * 4)
+        argv = ["compare", str(self.a), str(self.b), "--compare-slots", "--captures"]
+        with patch("sys.argv", argv), patch("sys.stdout", new=StringIO()) as out:
+            main()
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["server_widths"], [1, 8])
+        self.assertEqual(report["decode"]["1"]["exact"], 2)
+        for stage in ("attn", "layer"):
+            self.assertEqual(report[stage]["exact"], 4)
 
     def test_captures(self):
         def row(visit, x, pos=7):

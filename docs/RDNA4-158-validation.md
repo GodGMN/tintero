@@ -981,3 +981,155 @@ with the default environment, 972 under the control and 975 with the
 row-ordered projections. Both modified HIP translation units passed
 syntax checks for gfx1100, gfx1151, gfx1200 and gfx1201. Only gfx1201
 was tested on hardware.
+
+## Dedicated and multi-slot DFlash2 verification on gfx1201
+
+The number of **reserved slots** selects a different implementation.
+To isolate it from concurrency, submit exactly one request at a time
+to fresh servers. The comparison used revision `7ec8dfbf` on the R9700,
+the same Inkling-2-Mini IQ4_NL model, FP8 KV, DFlash2, projection mode 2,
+deterministic controller, hipBLASLt off and greedy sampling. Keep the
+total context budget at 32,768 and use only short prompts that fit every
+slot. These runs used the frozen 32 lesson prompts in the same order,
+a 32-token warmup on the last lesson and 128 generated tokens per prompt.
+
+### Reproduction
+
+`--single-active` keeps the requested server width, including its native
+request-ID protocol, while submitting waves of one. `--compare-slots`
+permits differing server widths only when every pass has one active
+request. The ordinary comparator still rejects different widths.
+Use a fresh directory for captures because the engine appends records.
+
+```bash
+export ROCBLAS_USE_HIPBLASLT=0
+dir=$(mktemp -d)
+jq '.args |= (index("--draft") as $i | del(.[$i], .[$i+1]))' \
+    docs/inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json >"$dir/base.json"
+for slots in 1 8; do
+    tag="$dir/slots$slots"
+    jq --arg tag "$tag" '.env += {
+        IK2_CAPTURE_ATTN_RESIDUALS: ($tag + ".attn"),
+        IK2_CAPTURE_PREFILL_RESIDUALS: ($tag + ".layer")
+    }' "$dir/base.json" >"$tag.json"
+    python tests/ik2_spec_sweep.py --engine build-ik2/tintero --draft "$DRAFT" \
+        --preset "$tag.json" --width "$slots" --single-active --count 32 \
+        >"$tag.jsonl" 2>"$tag.log"
+done
+python tests/ik2_repeat_compare.py "$dir/slots1.jsonl" "$dir/slots8.jsonl" \
+    --compare-slots --captures
+```
+
+With graphs enabled, both prefill captures matched bit for bit at all
+48 visits for all 33 requests including warmup. These are the last prompt
+token's attention and post-layer states. They do not cover the entire
+KV cache. The first generated token always matched. Only **4/32**
+continuations matched for all 128 tokens. Among the 28 disagreements
+the first difference was at generated tokens 5–122, median 67.5
+(one-based). The earlier eight-prompt dedicated run matched this one
+on all eight prompts and the earlier eight-slot run matched all 32.
+
+### Where verification diverges
+
+In `ik2_decode.cu`, dedicated `spec_step` calls `fast_block` with the
+window selected using draft confidence and suffix feedback. The ordinary
+HIP block path calls `fast_block_launches` without `SequenceRows`. Its
+planar Q8 products use `tile_rows` with FP16 inputs. Attention uses
+the block kernels and the experts use grouped block products.
+`ik2_batch_serve.cuh` instead passes sequence rows for multi-token
+windows, even with one active slot. This path uses FP32 inputs to
+`mv_q8p_sequences`, sequence attention and indexed expert products on
+this profile. Projection mode 2 aligns the small FP16 products at
+width one. It leaves these multi-token differences in place.
+
+A temporary graph-disabled build kept the dedicated server, controller,
+drafter, prompt order and rollback in place. For the alternative target
+path, supply a sequence window of T consecutive positions, all in slot
+zero. The ordinary dedicated control matched 32/32 dedicated production
+outputs. Changing only target verification to the sequence path matched
+**32/32** eight-slot outputs. The two servers can choose different
+windows. Matching the target arithmetic was sufficient on these prompts.
+
+For the first eight lessons, record row zero of the first verification
+window before any rejected rows are rolled back. Both dedicated variants
+used width eight, the same prompt position and anchor token 200001.
+The normalized FP32 inputs matched at visit 0. The first captured
+difference was the projected query before clipping (maximum absolute
+difference 0.0008284). At the final head the maximum absolute difference
+in raw logits ranged from 0.0329 to 0.2820 across the eight prompts.
+These measure disagreement between implementations, not accuracy.
+
+Starting from the sequence verifier, restore one dedicated operation
+at a time on the same eight prompts. Each control ran in the same
+diagnostic process with graphs disabled.
+
+| Dedicated operation restored | First observed change at the first step | Exact 128-token outputs vs sequence |
+|---|---|---:|
+| Q8 input projections in attention | Projected query, visit 0 | 0/8 |
+| Q8 attention output projection | Output projection, visit 0 | 0/8 |
+| Grouped block experts | Combined expert output, visit 0 | 0/8 |
+| Tiled vocabulary head | Logits only | 8/8 |
+
+The tiled head changed logits on all eight first steps even though it
+preserved the continuations. Aligning the query alone would leave other
+independent sources of rounding differences. The measurements do not
+establish a quality ranking or a sampling-distribution guarantee.
+
+### Graph-enabled control
+
+A separate HIP diagnostic binary tested the same two target paths
+with graphs on and all tensor captures off. To reproduce it in a
+test build of `ik2_decode.cu`:
+
+1. In `block_init`, allocate and clear `g_blk.zero_slots` with
+   `kBlockMax` integers when `g_taps && !g_sparse_decode` and the
+   diagnostic switch is enabled. The ordinary HIP build leaves it null.
+2. Keep the existing construction of `SequenceRows` in `fast_block`.
+   Give each position its own `decode_bucket`. Bypass graph replay if
+   the first and last row buckets differ. In the uniform case index
+   `g_bgraph` by `rows.buckets.front()` for this path. Retain the
+   original `attn_bkt` key for ordinary verification. Keep the switch
+   fixed for a process so the two paths cannot share a captured graph.
+3. Run the same executable twice with `--width 1 --single-active --count 32`.
+   Start with the sequence path and then run the ordinary control. Use
+   the base preset without capture paths. Set the test switch in the
+   preset because the sweep removes inherited `IK2_*` variables.
+
+Only short, uniform-bucket windows were exercised. This was an
+experiment on the R9700 with a single active request and no sparse
+attention or adapters. The test switch is absent from the shipped
+engine.
+
+| Dedicated server, one active | Exact vs eight slots | Aggregate tok/s | Median decode tok/s | Median first token (ms) |
+|---|---:|---:|---:|---:|
+| Ordinary verifier | 4/32 | 106.41 | 127.37 | 195.78 |
+| Sequence verifier | 32/32 | 95.46 | 110.87 | 196.33 |
+
+The ordinary verifier matched all 32 dedicated production continuations.
+Switching to sequence verification cost 10.3% in aggregate throughput
+including prefill and 13.0% in median decode throughput. These are
+one-pass, end-to-end results including changes to draft acceptance.
+They do not isolate kernel latency. Keep the dedicated fast path and
+the existing performance presets unchanged.
+
+### Repeating the eight-slot result without a test build
+
+With the original `7ec8dfbf` production binary and projection mode 2,
+reserving two slots also matched **32/32** eight-slot continuations
+with one active request. This uncaptured run measured 88.61 aggregate
+tok/s and 102.47 median decode tok/s. It still uses the multi-slot
+request-ID protocol. With a total context budget of 32,768, two slots
+allow 16,384 positions per slot and eight allow 4,096. A dedicated
+server keeps all 32,768 positions. Choose the same server configuration
+for regression checks wherever possible.
+
+```bash
+python tests/ik2_spec_sweep.py --engine build-ik2/tintero --draft "$DRAFT" \
+    --preset "$dir/base.json" --width 2 --single-active --count 32 \
+    >"$dir/slots2.jsonl" 2>"$dir/slots2.log"
+python tests/ik2_repeat_compare.py "$dir/slots2.jsonl" "$dir/slots8.jsonl" --compare-slots
+```
+
+These comparisons cover short greedy prefixes. They do not establish
+parity for longer contexts, other checkpoints, stochastic sampling,
+or two and eight requests running simultaneously.
