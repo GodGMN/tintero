@@ -6,6 +6,8 @@
 #include "dflash2.cuh"
 #include "doorbell.cuh"
 #include "elastic_vmm.hpp"
+#include "allocation_retry.hpp"
+#include "prefill_defaults.hpp"
 #include "head_proxy.cuh"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
@@ -550,13 +552,6 @@ private:
     size_t count_ = 0, round_ = 0, busy_ = 0;
     std::atomic<size_t> next_{0};
     bool stop_ = false;
-};
-
-struct GpuAllocationFailure : std::runtime_error {
-    explicit GpuAllocationFailure(size_t n)
-        : std::runtime_error(std::string("Qwen4 GPU: cudaMalloc: ") + cudaGetErrorString(cudaErrorMemoryAllocation)),
-          requested(n) {}
-    size_t requested;
 };
 
 struct GpuBuf {
@@ -11691,6 +11686,8 @@ struct GpuModel::Impl {
     GpuBuf d_router_logits, d_exp_ids, d_exp_w, d_moe_mid;
     GpuBuf d_lora_low, d_lora_moe;
     int dense_lora_rank = 0, expert_lora_rank = 0;
+    // Some layer stores ffn_gate_exps and ffn_up_exps in different quant types; see run_moe.
+    bool mixed_gate_up_layers = false;
     GpuBuf d_exp_offsets, d_bucket_tok, d_bucket_w, d_bucket_pos;
     GpuBuf d_active_experts, d_n_active;
     GpuBuf d_hidden_half, d_moe_mid_half, d_moe_slot_out;
@@ -11781,6 +11778,33 @@ struct GpuModel::Impl {
         const auto now = std::chrono::steady_clock::now();
         stage_ms[reading_prompt][stage] += std::chrono::duration<double, std::milli>(now - stage_start).count();
         stage_start = now;
+    }
+
+    GpuModel::ExpertResidency expert_residency() const {
+        GpuModel::ExpertResidency r;
+        const bool cached = !cache.row_of.empty();
+        for (const GpuLayer& L : layers) {
+            if (L.down_exps.experts <= 1 || !L.down_exps.expert_bytes) continue;
+            r.total += n_experts;
+            if (L.down_exps.on_gpu) {
+                r.vram += n_experts;
+                continue;
+            }
+            const int ol = cached ? cache.offload_layer[L.id] : -1;
+            for (int e = 0; e < n_experts; ++e) {
+                if (cached && cache.row_of[size_t(L.id) * n_experts + e] >= 0) ++r.vram;
+                else if (ol >= 0 && host_store.has_in_ram(ol, e)) ++r.ram;
+                else ++r.disk;
+            }
+        }
+        for (const auto& P : cache.pools) r.cache_bytes += P.pool.mapped;
+        if (host_store.active) r.host_pool_bytes = host_store.total_ram_bytes();
+        return r;
+    }
+
+    GpuModel::ExpertCounters expert_counters() const {
+        return {cache.decode_hits, cache.decode_hits + cache.decode_misses,
+                cache.upload_bytes[0] + cache.upload_bytes[1], cache.disk_bytes[0] + cache.disk_bytes[1]};
     }
 
     void report_profile() const {
@@ -11978,19 +12002,21 @@ struct GpuModel::Impl {
             }
             mtp_snap_slots = std::clamp(std::max(mtp_steps, suffix_snaps), 1, kMaxVerifyTokens - 1);
         }
-        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK")) {
+        size_t initial_free = 0, initial_total = 0;
+        if (cudaMemGetInfo(&initial_free, &initial_total) != cudaSuccess)
+            initial_free = initial_total = 0;
+#ifdef STRATA_USE_HIP
+        const bool desktop_35b = false;
+#else
+        const bool desktop_35b = width == 2048 && n_layers == 40 && n_experts == 256;
+#endif
+        const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b);
+        prefill_chunk = defaults.chunk;
+        prefill_window = defaults.window;
+        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK"))
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
-        } else {
-            size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(60) << 30)) {
-                prefill_chunk = kMaxPrefillChunk;
-            }
-        }
-        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_WINDOW")) {
+        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_WINDOW"))
             prefill_window = std::clamp(std::atoi(v), 0, kMaxPrefillWindow);
-        } else {
-            prefill_window = kDefaultPrefillWindow;
-        }
         if (prefill_window > prefill_chunk) {
             prefill_window = (prefill_window / prefill_chunk) * prefill_chunk;
         }
@@ -12080,7 +12106,7 @@ struct GpuModel::Impl {
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
         const size_t win_res_bytes = (!has_dflash && prefill_window > prefill_chunk)
             ? size_t(prefill_window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
-        vram_headroom = size_t(640) << 20;
+        vram_headroom = size_t(defaults.reserve_mib) << 20;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_VRAM_RESERVE_MIB", parsed)) {
             vram_headroom = parsed;
         }
@@ -12105,6 +12131,13 @@ struct GpuModel::Impl {
         const size_t prefix_bytes = env_flag("TINTERO_QWEN4_PREFIX") ? 2 * rec_bytes + (size_t(32) << 20) : 0;
         dense_lora_rank = w.dense_lora_rank();
         expert_lora_rank = w.expert_lora_rank();
+        for (int i = 0; i <= n_layers && !mixed_gate_up_layers; ++i) {
+            const std::string p = "blk." + std::to_string(i) + ".";
+            if (!w.has(p + "ffn_gate_exps.weight") || !w.has(p + "ffn_up_exps.weight")) continue;
+            const TensorView g = w.view(p + "ffn_gate_exps.weight");
+            const TensorView u = w.view(p + "ffn_up_exps.weight");
+            mixed_gate_up_layers = g.type != u.type || g.row_bytes != u.row_bytes || g.expert_bytes != u.expert_bytes;
+        }
         const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes +
                                lora_scratch_bytes(std::max(prefill_chunk, kMaxVerifyTokens));
 
@@ -12557,20 +12590,7 @@ struct GpuModel::Impl {
         verify_snap_slots = has_dflash ? df_max_n : mtp_snap_slots;
         max_idx_k_cap = max_idx_k;
         max_idx_q_cap = max_idx_q;
-        try {
-            alloc_startup_scratch(min_pool_size, max_sel_pos);
-        } catch (const GpuAllocationFailure& failure) {
-            // The desktop can consume VRAM while experts are being staged on the host.
-            // Retry once, keeping the buffers that already fit and the per-pool floors.
-            const size_t available = shrinkable_pool_bytes();
-            if (!available) throw;
-            cudaGetLastError();
-            const size_t reclaim = std::min(available, failure.requested + vram_headroom);
-            shrink_vram_pools(reclaim);
-            std::fprintf(stderr, "qwen4: retrying startup scratch after reclaiming %.1f MiB from experts\n",
-                         double(available - shrinkable_pool_bytes()) / (1 << 20));
-            alloc_startup_scratch(min_pool_size, max_sel_pos);
-        }
+        with_expert_reclaim([&] { alloc_startup_scratch(min_pool_size, max_sel_pos); });
 
         if (elastic_enabled || kv_mode != KvMode::F16) {
             size_t kv_b = 0;
@@ -12769,7 +12789,7 @@ struct GpuModel::Impl {
         if (!binding || M <= binding->scratch_rows) return;
         const size_t rows = static_cast<size_t>(M);
         binding->scratch.low.alloc(rows * std::max(size_t(binding->dense_rank), size_t(binding->expert_rank) * k_used) * sizeof(float));
-        if (binding->expert_rank) {
+        if (binding->expert_rank || mixed_gate_up_layers) {
             binding->scratch.moe.alloc(rows * k_used * std::max(2 * ff_dim, width) * sizeof(float));
         }
         binding->scratch_rows = M;
@@ -12914,8 +12934,12 @@ struct GpuModel::Impl {
         return std::max(size_t(dense_lora_rank), size_t(expert_lora_rank) * k_used);
     }
 
+    // Expert LoRA or mixed gate/up types: the MoE runs per tensor and needs the host between layers,
+    // so the slab, doorbell and captured verify/MTP graphs stay off.
+    bool per_tensor_moe() const { return expert_lora_rank != 0 || mixed_gate_up_layers; }
+
     size_t lora_moe_cols() const {
-        return expert_lora_rank ? size_t(k_used) * std::max(2 * ff_dim, width) : 0;
+        return per_tensor_moe() ? size_t(k_used) * std::max(2 * ff_dim, width) : 0;
     }
 
     size_t lora_scratch_bytes(int M) const {
@@ -13113,6 +13137,20 @@ struct GpuModel::Impl {
                W > prefill_chunk && window_supported() && cache.total_rows > 0;
     }
 
+    template<class Allocate>
+    void with_expert_reclaim(Allocate allocate) {
+        allocate_with_reclaim(allocate, [&] { return shrinkable_pool_bytes(); }, [&](size_t bytes) {
+            const size_t before = shrinkable_pool_bytes();
+            shrink_vram_pools(bytes);
+            std::fprintf(stderr, "qwen4: reclaimed %.1f MiB from experts after GPU allocation failure\n",
+                         double(before - shrinkable_pool_bytes()) / (1 << 20));
+        }, vram_headroom);
+    }
+
+    void alloc_prompt(GpuBuf& buffer, size_t bytes) {
+        with_expert_reclaim([&] { buffer.alloc(bytes); });
+    }
+
     void enter_prefill_mode(int W, int M) {
         if (M <= kMaxVerifyTokens) return;
         const size_t need_win = (W > prefill_chunk && window_supported())
@@ -13135,7 +13173,7 @@ struct GpuModel::Impl {
         retain_short = retain_graphs && W == M && M <= 64 && pos == 0 &&
                        host_store.all_in_ram && elastic_enabled && cache.total_rows > 0 &&
                        sequences.size() <= 1 && has_mtp && !has_dflash && !zero_copy_slabs_ready;
-        alloc_activation_scratch(M);
+        with_expert_reclaim([&] { alloc_activation_scratch(M); });
         in_prefill_mode = true;
     }
 
@@ -13640,7 +13678,7 @@ struct GpuModel::Impl {
             throw std::logic_error("Qwen4 GPU: a prefix is saved between the chunks of a prompt");
         PrefixState& state = prefix_states[static_cast<int>(point)];
         state.position = -1;
-        state.data.alloc(prefix_state_bytes());
+        alloc_prompt(state.data, prefix_state_bytes());
         copy_prefix(state.data, true);
         check_cuda(cudaStreamSynchronize(stream), "save prefix");
         state.position = pos;
@@ -13767,8 +13805,8 @@ struct GpuModel::Impl {
         ensure_kv_capacity(snapshot.position);
         auto& end = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)];
         auto& boundary = prefix_states[static_cast<int>(PrefixPoint::ChunkBoundary)];
-        end.data.alloc(prefix_state_bytes());
-        if (snapshot.boundary) boundary.data.alloc(prefix_state_bytes());
+        alloc_prompt(end.data, prefix_state_bytes());
+        if (snapshot.boundary) alloc_prompt(boundary.data, prefix_state_bytes());
         const auto* data = snapshot.data.data();
         transfer_snapshot(snapshot, [&](void* device, size_t bytes) {
             if (!bytes) return;
@@ -15160,13 +15198,20 @@ struct GpuModel::Impl {
         const bool graph_rows = cached && capturing_cache_graph;
         const bool use_cache = cached && !graph_rows && !window_layer_prefetched;
         const int* slots_of = graph_rows ? d_graph_rows.as<int>() : L.slot_of();
-        const bool expert_lora = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora;
+        // The grouped, overlap, doorbell and single-row kernels instantiate one quant type for both gate and up.
+        // A GGUF can store them in different types (e.g. Q4_K gate with Q6_K up), so such layers take the
+        // per-tensor projections of the adapter path, which dispatch each tensor on its own type.
+        const bool mixed_gate_up = !L.moe_fused && (L.gate_exps.type != L.up_exps.type ||
+                                                    L.gate_exps.row_bytes != L.up_exps.row_bytes ||
+                                                    L.gate_exps.expert_bytes != L.up_exps.expert_bytes);
+        const bool per_tensor_experts = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora ||
+                                        mixed_gate_up;
         const bool cold_prune = use_cache && !graph_mode && cold_prune_for_layer(L.id, M);
-        const bool use_slab = zero_copy_slabs_ready && use_cache && !expert_lora && !cold_prune && !batch_decode && !batch_verify &&
+        const bool use_slab = zero_copy_slabs_ready && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
                               (M <= kMaxVerifyTokens) && (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts) &&
                               (L.id < kMaxDoorbellLayers) &&
                               (L.moe_fused || L.gate_exps.type == L.up_exps.type);
-        const bool use_doorbell = !use_slab && doorbell_active_pass && use_cache && !expert_lora && !cold_prune && !batch_verify &&
+        const bool use_doorbell = !use_slab && doorbell_active_pass && use_cache && !per_tensor_experts && !cold_prune && !batch_verify &&
                                   (M <= kMaxVerifyTokens) && (h_doorbell != nullptr) && (L.id < kMaxDoorbellLayers);
         // A cache-mode graph runs the hit pass alone, so its arithmetic is that of a step
         // without misses on the host-driven path.
@@ -15174,7 +15219,7 @@ struct GpuModel::Impl {
         // when a short chunk is already large enough for tensor cores.
         const bool prefill_mma = !verifying && !batch_decode && !batch_verify && !cold_prune &&
                                  tensor_cores && M >= moe_mma_min_m(L.down_exps.type);
-        const bool use_overlap = !prefill_mma && !use_slab && !use_doorbell && cached && !expert_lora && !batch_verify && (M <= kMaxVerifyTokens) &&
+        const bool use_overlap = !prefill_mma && !use_slab && !use_doorbell && cached && !per_tensor_experts && !batch_verify && (M <= kMaxVerifyTokens) &&
                                  (graph_rows ? split_hit_overlap
                                              : (!graph_mode && (cold_prune || (split_hit_overlap && !batch_decode))));
         const bool use_grouped_overlap = grouped_moe && !batch_decode && !batch_verify && !graph_rows && !cold_prune && (M >= 2) && (M <= kMaxVerifyTokens) &&
@@ -15771,7 +15816,7 @@ struct GpuModel::Impl {
             tick(kExpertUpload);
         }
 
-        if (expert_lora) {
+        if (per_tensor_experts) {
             run_adapted_experts(L, M, slots_of);
         } else if (M == 1) {
             if (L.moe_fused) {
@@ -19987,7 +20032,7 @@ struct GpuModel::Impl {
         ensure_kv_capacity(pos + 1);
 
         const bool can_slab_decode = can_use_slab_verify_graph && image_prompt.images.empty() && !ablate &&
-                                     !active_lora_generation && sequences.size() <= 1 && (expert_lora_rank == 0) &&
+                                     !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
                                      (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) &&
                                      !(compact && decode_proxy.ready() && output_w.on_gpu);
         if (can_slab_decode) {
@@ -20165,7 +20210,7 @@ struct GpuModel::Impl {
         }
 
         if (M <= kMaxVerifyTokens && zero_copy_slabs_ready && h_round_all_experts &&
-            (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) && expert_lora_rank == 0) {
+            (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) && !per_tensor_moe()) {
             const size_t round_exp_bytes = size_t(n_layers) * kMaxMoePlanSlots * sizeof(int);
             check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
                                        cudaMemcpyDeviceToHost, stream), "copy eager slab routed experts");
@@ -20389,7 +20434,7 @@ struct GpuModel::Impl {
                                    active_draft_proxy && active_draft_proxy->ready() && mtp_output.on_gpu &&
                                    (layers[n_layers].id < kMaxDoorbellLayers) &&
                                    !range_has_images(start_pos, M) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
-                                   (expert_lora_rank == 0) &&
+                                   !per_tensor_moe() &&
                                    (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         if (can_mtp_graph) {
             ++doorbell_seq;
@@ -20562,7 +20607,7 @@ struct GpuModel::Impl {
         drafts.reserve(count);
         if (state_only && suffix_state_only && count == 1 && !verify_decode_math && !exact_rows &&
             is_sm89() && width == 2048 && image_prompt.images.empty() && !ablate &&
-            !active_lora_generation && sequences.size() <= 1 && expert_lora_rank == 0 &&
+            !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
             layers[n_layers].slot_of() == nullptr) {
             run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::DirectSuffix);
             tick(kDraft);
@@ -20632,11 +20677,11 @@ struct GpuModel::Impl {
         const bool has_snaps = (count - 1 <= verify_snap_slots);
         const bool can_slab_verify = (count >= 2) && can_use_slab_verify_graph && has_snaps &&
                                      !range_has_images(pos, count) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
-                                     (expert_lora_rank == 0) &&
+                                     !per_tensor_moe() &&
                                      (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         const bool can_doorbell_verify = !can_slab_verify && (count >= 2) && can_use_cached_verify_graph && has_snaps &&
                                          !range_has_images(pos, count) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
-                                         (expert_lora_rank == 0) &&
+                                         !per_tensor_moe() &&
                                          (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         if (can_slab_verify) {
             const bool inline_top20 = (compact != nullptr) && (h_ranked_pinned != nullptr);
@@ -20919,8 +20964,8 @@ struct GpuModel::Impl {
         const int win_start = pos;
         const int ch = streams * width;
         const size_t row_bytes_f = size_t(ch) * sizeof(float);
-        d_win_tokens.alloc(size_t(W) * sizeof(int));
-        d_win_res.alloc(size_t(W) * row_bytes_f);
+        alloc_prompt(d_win_tokens, size_t(W) * sizeof(int));
+        alloc_prompt(d_win_res, size_t(W) * row_bytes_f);
         check_cuda(cudaMemcpyAsync(d_win_tokens.ptr, tokens, size_t(W) * sizeof(int),
                                    cudaMemcpyHostToDevice, stream), "upload window tokens");
 
@@ -20930,7 +20975,7 @@ struct GpuModel::Impl {
                     token_embd.data, token_embd.row_bytes, d_win_tokens.as<int>(), d_win_res.as<float>(), width, streams, W);
             });
         } else {
-            stage_token_embd(token_embd, tokens, W);
+            with_expert_reclaim([&] { stage_token_embd(token_embd, tokens, W); });
             launch_embed_broadcast(token_embd, d_win_tokens.as<int>(), d_win_res.as<float>(), W);
         }
 
@@ -20957,7 +21002,7 @@ struct GpuModel::Impl {
                 throw std::logic_error("Qwen4 GPU: in-window prefix checkpoint must align to prefill_chunk");
             auto& state = prefix_states[static_cast<int>(point)];
             state.position = -1;
-            state.data.alloc(prefix_state_bytes());
+            alloc_prompt(state.data, prefix_state_bytes());
             return &state;
         };
         auto* boundary = prepare_checkpoint(checkpoint_at, PrefixPoint::ChunkBoundary);
@@ -20988,11 +21033,11 @@ struct GpuModel::Impl {
 
         const int draft_start = first_draft_chunk(W);
         const size_t tap_stride = size_t(df_n_taps) * width;
-        if (has_dflash) d_win_df_taps.alloc(draft_window_bytes(W));
+        if (has_dflash) alloc_prompt(d_win_df_taps, draft_window_bytes(W));
         const bool fused = fuse_window_residual(W);
         if (fused) {
-            d_win_block_out.alloc(size_t(W) * width * sizeof(float));
-            d_win_scatter.alloc(size_t(W) * streams * sizeof(float));
+            alloc_prompt(d_win_block_out, size_t(W) * width * sizeof(float));
+            alloc_prompt(d_win_scatter, size_t(W) * streams * sizeof(float));
         }
         struct ScopedPrefetchFlag {
             bool& flag;
@@ -21233,7 +21278,7 @@ void GpuModel::set_image_prompt(VisionPrompt prompt) {
             positions.push_back({next_pos, next_pos, next_pos});
     }
     const size_t bytes = positions.size() * sizeof(positions.front());
-    m.d_image_positions.alloc(bytes);
+    m.alloc_prompt(m.d_image_positions, bytes);
     check_cuda(cudaMemcpyAsync(m.d_image_positions.ptr, positions.data(), bytes,
                                cudaMemcpyHostToDevice, m.stream), "upload rotary positions");
 }
@@ -21290,6 +21335,8 @@ DraftBatch GpuModel::draft_block(int token, int max_draft, double temperature, c
 }
 Vec GpuModel::verify(const int* tokens, int count, CandidateRows* compact) { return impl_->verify(tokens, count, compact); }
 void GpuModel::keep(int kept) { impl_->keep(kept); }
+GpuModel::ExpertResidency GpuModel::expert_residency() const { return impl_->expert_residency(); }
+GpuModel::ExpertCounters GpuModel::expert_counters() const { return impl_->expert_counters(); }
 int GpuModel::max_context() const { return impl_->max_ctx; }
 int GpuModel::position() const { return impl_->pos; }
 int GpuModel::prefill_chunk_size() const { return impl_->prefill_chunk; }

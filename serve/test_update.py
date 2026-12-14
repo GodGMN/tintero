@@ -1,6 +1,5 @@
-"""serve/test_update.py - About > Updates: the version compare, the release summary, which folders may update themselves,
-and the update itself (a fast-forward to the release's tag, then the server's exit for tintero.py) - against a throwaway
-git "origin" with two releases, nothing from the network.
+"""serve/test_update.py - About > Updates: the version compare, the release summary, the repository asked and the
+instructions by hand for each kind of install - nothing from the network.
 
     python -m unittest serve.test_update -v
 """
@@ -13,7 +12,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -128,14 +126,14 @@ class ReleaseIdentity(unittest.TestCase):
         self.assertFalse(info["newer"])
         self.assertEqual(info["current"], self.version())
 
-    def test_packaged_install_sees_a_newer_release_but_cannot_update_itself(self):
+    def test_packaged_install_sees_a_newer_release_and_says_how_to_get_it(self):
         major, minor, patch = U.vtuple(self.version())
-        with mock.patch.dict(os.environ, {U.SUPERVISED: "1"}):          # even when started by tintero.py
+        with mock.patch.object(U, "DOCKERENV", self.tmp / "no-dockerenv"):
             info, _ = self.check(f"v{major}.{minor}.{patch + 1}")
         self.assertTrue(info["newer"])
-        self.assertFalse(info["can_update"])
-        self.assertIn("not a git checkout", info["blocker"])
         self.assertIn("download", info["by_hand"])
+        for gone in ("can_update", "blocker", "state"):
+            self.assertNotIn(gone, info)
 
     def test_the_release_check_can_be_turned_off_under_either_name(self):
         for key in ("TINTERO_UPDATE_CHECK", "MAYA_UPDATE_CHECK"):
@@ -171,78 +169,45 @@ class ReleaseIdentity(unittest.TestCase):
         self.assertFalse(info["newer"])
 
 
-@unittest.skipUnless(HAVE_GIT, "git is not installed")
-class Updating(unittest.TestCase):
-    """An origin with v1.0.0 and v1.0.1, a clone at v1.0.0, and the server's side of the update."""
+class ByHand(unittest.TestCase):
+    """The steps by hand follow how this copy was installed."""
 
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        src = self.tmp / "src"
-        src.mkdir()
-        sh(src, "init")
-        (src / "VERSION").write_text("1.0.0\n")
-        sh(src, "add", "VERSION")
-        sh(src, "commit", "-m", "1.0.0")
-        sh(src, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
-        sh(self.tmp, "clone", "-q", str(src), "clone")
-        (src / "VERSION").write_text("1.0.1\n")
-        sh(src, "commit", "-am", "1.0.1")
-        sh(src, "tag", "-a", "v1.0.1", "-m", "v1.0.1")
-        self.clone = self.tmp / "clone"
-        self.u = U.Updater("1.0.0", root=self.clone)
-        self.u.latest = {"version": "1.0.1", "tag": "v1.0.1", "url": None, "summary": ""}
-        self.env = mock.patch.dict(os.environ, {U.SUPERVISED: "1"})
-        self.env.start()
+    def updater(self, git=False, docker=False):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        if git:
+            (root / ".git").mkdir()
+        u = U.Updater("1.0.0", root=root)
+        u.latest = {"version": "1.0.1", "tag": "v1.0.1"}
+        marker = root / "dockerenv"
+        if docker:
+            marker.touch()
+        patch = mock.patch.object(U, "DOCKERENV", marker)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return u
 
-    def tearDown(self):
-        self.env.stop()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+    def test_a_checkout_pulls_and_rebuilds(self):
+        u = self.updater(git=True, docker=True)          # (a checkout mounted into a container is still a checkout)
+        self.assertEqual(u.install_kind(), "git")
+        self.assertIn("git pull", u.info()["by_hand"])
+        self.assertIn("rebuild", u.info()["by_hand"])
 
-    def svc(self):
-        s = mock.Mock()
-        s.fifo = threading.Lock()
-        return s
+    def test_a_container_pulls_the_new_image(self):
+        u = self.updater(docker=True)
+        self.assertEqual(u.install_kind(), "docker")
+        self.assertIn("docker pull ghcr.io/godgmn/tintero:v1.0.1-cuda", u.info()["by_hand"])
+        u.latest = None
+        self.assertIn("docker pull the new release's image", u.info()["by_hand"])
 
-    def run_update(self):
-        svc = self.svc()
-        with mock.patch.object(U.os, "_exit") as ex:
-            self.u.start(svc)
-            self.u.thread.join(60)
-        return svc, ex
+    def test_an_archive_downloads_the_release(self):
+        u = self.updater()
+        self.assertEqual(u.install_kind(), "archive")
+        self.assertIn("download the new release", u.info()["by_hand"])
 
-    def test_update_moves_to_the_tag_and_ends_for_maya_py(self):
-        info = self.u.info()
-        self.assertTrue(info["can_update"], info["blocker"])
-        svc, ex = self.run_update()
-        self.assertEqual((self.clone / "VERSION").read_text().strip(), "1.0.1")
-        svc.close_for_restart.assert_called_once()
-        ex.assert_called_once_with(U.UPDATE_EXIT)
-
-    def test_local_changes_block_it(self):
-        (self.clone / "VERSION").write_text("mine\n")
-        info = self.u.info()
-        self.assertFalse(info["can_update"])
-        self.assertIn("changed by hand", info["blocker"])
-        with self.assertRaises(ValueError):
-            self.u.start(self.svc())
-
-    def test_not_started_by_tintero_sh(self):
-        del os.environ[U.SUPERVISED]
-        self.assertIn("tintero.sh", self.u.info()["blocker"])
-
-    def test_not_a_checkout(self):
-        shutil.rmtree(self.clone / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
-        self.assertIn("not a git checkout", self.u.info()["blocker"])
-        self.assertIn("download", self.u.info()["by_hand"])
-
-    def test_a_diverged_folder_fails_and_keeps_serving(self):
-        sh(self.clone, "commit", "--allow-empty", "-m", "a commit of my own")
-        svc, ex = self.run_update()
-        ex.assert_not_called()
-        svc.close_for_restart.assert_not_called()
-        self.assertEqual(self.u.state["state"], "failed")
-        self.assertIn("git pull", self.u.state["error"])
-        self.assertEqual((self.clone / "VERSION").read_text().strip(), "1.0.0")
+    def test_the_answer_keeps_the_fields_the_web_app_reads(self):
+        info = self.updater().info()
+        self.assertEqual(set(info), {"current", "enabled", "latest", "newer", "checked", "error", "by_hand"})
 
 
 if __name__ == "__main__":

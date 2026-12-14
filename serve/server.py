@@ -1,17 +1,17 @@
-"""serve/server.py - plan v0.3 P8: OpenAI and Anthropic endpoints over any engine that maps token ids to tokens.
+"""serve/server.py - Tintero's HTTP server: OpenAI and Anthropic APIs over a resident native engine.
 
-    python -m serve.server --engine mock                       (a scripted engine, for clients and tests)
-    python -m serve.server --engine tintero --config tintero.json   (the real engine, resident)
+    python -m serve.server --engine tintero --config tintero.json   (Inkling-2-Mini or Qwen4)
+    python -m serve.server --engine mock                            (a scripted engine, for clients and tests)
 
 OpenAI Chat Completions and Responses, Anthropic Messages, model discovery, tokenization,
 health and metrics. Optional MCP tools and an external vision encoder use the server config.
 
-Requests whose prompt plus max tokens exceed the engine's context are REJECTED with 400, never truncated.
+Requests whose prompt plus max tokens exceed the engine's context are rejected with 400, never truncated.
 An unset (or 0, or -1) max tokens means "unlimited": whatever the prompt leaves of the context.
 
 The engine boundary is `Engine.generate(prompt_ids, max_new, sampling, cancel) -> iterator of token ids`.
-`StrataEngine` keeps one `strata --serve` process resident (weights, expert arena and VRAM tier load once) and
-talks to it over stdin/stdout; `MockEngine` is a scripted stand-in that makes every API path testable without a GPU.
+`StrataEngine` keeps one `tintero --serve` process resident (the weights load once) and talks to it over
+stdin/stdout; `MockEngine` is a scripted stand-in that makes every API path testable without a GPU.
 """
 from __future__ import annotations
 
@@ -49,11 +49,17 @@ from typing import Iterator, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+WEB_DIR = ROOT / "serve" / "web"
+WEB_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+             ".js": "text/javascript; charset=utf-8", ".png": "image/png"}
+WEB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")   # a file of serve/web: no folders, drives (C:x) or dotfiles
+WEB_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
+           "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import attach, loop_guard  # noqa: E402
 from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputParser,  # noqa: E402
-                            EFFORT_WORDS, QWEN_EFFORT, INK_CALL, INK_END, INK_MODEL, INK_TEXT, INK_THINK,
+                            INK_CALL, INK_END, INK_MODEL, INK_TEXT, INK_THINK,
                             InklingRewriter, anthropic_to_messages, config_effort,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
@@ -62,14 +68,15 @@ from serve.live_lora import Adapter, LiveLora  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
+from serve.response_schema import with_system_note  # noqa: E402
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import Updater  # noqa: E402
 from serve.vision_cache import ProjectionCache, file_stamp, image_key, projection_identity  # noqa: E402
-import maya_names  # noqa: E402  (tools/) the settings' names users see (MAYA_*) and the older ones the code reads
+import maya_names  # noqa: E402  (tools/) the settings' names users see (TINTERO_*) and the ones the code reads
 
-try:                        # Project Maya's release (the dashboard's About; the engine's INFO carries none)
+try:                        # Tintero's release (the web app's About; the engine's INFO carries none)
     MAYA_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
 except OSError:
     MAYA_VERSION = None
@@ -409,7 +416,7 @@ class EngineFault(EngineDied):
 # again by themselves (the same long request, minutes of decode, for an error the client should see)
 ENGINE_ERROR_STATUS = 422
 
-# maya-ds4's END line (ahead of the request's DONE) carries the decode's own reason - the failed call, the
+# An engine's END line (ahead of the request's DONE) carries the decode's own reason - the failed call, the
 # position: "END a GPU's state is unknown after this request (<reason>) - the engine ends (exit 3); ..."
 END_REASON = re.compile(r"after this request \((.*)\) - the engine ends")
 
@@ -538,7 +545,7 @@ def think_boundary(text: str) -> bool:
     after it."""
     return bool(_THINK_BOUNDARY.search(text))
 
-# ---- log-probabilities (OpenAI's `logprobs` / `top_logprobs`; the DeepSeek engine's GEN logprobs=<n> and LP lines).
+# ---- log-probabilities (OpenAI's `logprobs` / `top_logprobs`; an engine's GEN logprobs=<n> and LP lines).
 # The engine reports, for each token it writes, the token's logprob and its row's n most likely, from the model's
 # softmax after the request's penalties, at temperature 1 and before top_k / top_p / min_p (OpenAI's convention: the
 # same numbers whatever the request's temperature).  Only a request that asks gets them; an engine that does not say
@@ -581,7 +588,7 @@ class LpToken(int):
 
 
 def engine_token(field: str) -> int:
-    """A T line's id.  Below 0 it is no token: an engine whose sample failed (maya-ds4 before #619, or one an
+    """A T line's id.  Below 0 it is no token: an engine whose sample failed (an older one, or one an
     update could not rebuild) wrote -1 as one - an error for the request, never an id for the tokenizer and the
     loop guard (#805: an IndexError there ended a 351K-token prompt's request with a traceback)."""
     t = int(field)
@@ -655,7 +662,7 @@ def client_stop_strings(req: dict | None) -> list[str]:
     return [x for x in s if isinstance(x, str) and x][:16] if isinstance(s, list) else []
 
 
-# the penalties' window at most: what the engines count (GLM's and DeepSeek's samplers keep the last 4096 tokens) -
+# the penalties' window at most: what the engines count (their samplers keep the last 4096 tokens) -
 # a request's penalty_last_n / repeat_last_n of -1 (llama.cpp's "the whole context") asks for this
 PENALTY_WINDOW_MAX = 4096
 
@@ -671,9 +678,16 @@ SAMPLING_TYPES = (("temperature", False), ("top_p", False), ("min_p", False), ("
 
 IK2_SAMPLING_KEYS = {"temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                      "frequency_penalty", "presence_penalty", "penalty_last_n", "_inkling_end"}
-LEGACY_SAMPLING_KEYS = {"cvec", "experimental_speed_projection", "strata_tune", "logit_bias", "_restore",
+# tuning fields of engines Tintero no longer has: a 400 on every engine instead of being silently ignored
+LEGACY_SAMPLING_KEYS = {"cvec", "experimental_speed_projection", "strata_tune", "_restore",
                         "pcie_frac", "spec_min_p", "spec_cum", "suffix_draft", "lookup_trust", "cpu_threads",
                         "read_chunks", "miss_skip_w", "miss_skip_from", "spec", "spec_n_min"}
+
+
+def mcp_requested(req: dict) -> bool:
+    """A Chat Completions request that opts in to the configured MCP tools: `tintero_mcp`, or its older name
+    `strata_mcp`."""
+    return req.get("tintero_mcp") is True or req.get("strata_mcp") is True
 
 
 def is_ik2(engine) -> bool:
@@ -822,7 +836,7 @@ def _drain_seconds() -> float:
 DRAIN_S = _drain_seconds()
 CANCEL_POLL_S = 0.2         # --parallel: how often a request waiting for its engine's next line looks at its cancel
 STALL_CPU_SHARE = 0.02      # the engine may use 2% of one core over the window and still count as stuck: its idle
-                            # threads' polls (the GLM service threads sleep 2 ms at a time when quiet); work is cores
+                            # threads' polls; work is cores
 STALL_IO_EPS_B = 1 << 20    # bytes it may read or write in that window
 STALL_GPU_BUSY = 5.0        # a GPU busier than this (%, NVML) is work
 
@@ -832,61 +846,17 @@ def engine_frozen(base: tuple[float, int], now: tuple[float, int], window_s: flo
     return (now[0] - base[0]) <= max(0.5, STALL_CPU_SHARE * window_s) and (now[1] - base[1]) <= STALL_IO_EPS_B
 
 
-def narrate_start(log_path: str, offset: int, args: list, done: threading.Event, heartbeat=20.0) -> None:
-    """While the engine starts, say in the server window what it is doing, from its log: the start reads tens of GB
-    into RAM and locks part of it for the GPU, and on many PCs everything is slow or frozen for a minute or more -
-    people closed the window thinking it had hung.  The warning comes at that step, not after it."""
-    gb = 0.0
-    if "--native" in args:                              # about the size of the experts it will read
-        try:
-            gb = os.path.getsize(args[args.index("--native") + 1]) / 1e9
-        except (OSError, IndexError):
-            pass
-    size = f"about {gb:.0f} GB" if gb >= 1 else "tens of GB"
-    t0 = last = time.time()
-    said = set()
-
-    def say(key, text):
-        nonlocal last
-        if key not in said:
-            said.add(key)
-            last = time.time()
-            print(text, flush=True)
-
-    say("weights", "[tintero] starting the engine: reading the model's weights ...")
-    pos = offset
-    while not done.wait(0.5):
-        try:
-            with open(log_path, "rb") as f:
-                f.seek(pos)
-                chunk = f.read()
-        except OSError:
-            chunk = b""
-        if chunk.count(b"\n"):
-            cut = chunk.rfind(b"\n") + 1
-            pos += cut
-            for line in chunk[:cut].decode("utf-8", "replace").splitlines():
-                if "PLE on" in line or "expert arena:" in line:
-                    say("arena", f"[tintero] loading the experts into RAM ({size}) and locking part of them for the GPU.\n"
-                                 "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
-                                 "         Please wait and don't close this window; the browser opens when it is ready.")
-                elif " loaded " in line and "GiB at" in line:
-                    say("loaded", "[tintero] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
-                        f" ({time.time() - t0:.0f} s so far)")
-                elif "expert cache " in line and " slots, " in line and "auto" not in line:
-                    n = line.split("expert cache ", 1)[1].split(";")[0].replace(" slots,", " experts,").strip()
-                    say("cache", f"[tintero] filling the GPU's expert cache ({n}) ...")
-                elif "session is up" in line:
-                    say("up", "[tintero] almost ready ...")
-                elif "WARNING - " in line:   # the engine's own (e.g. Windows' commit limit capping the RAM tier)
-                    print("[tintero] WARNING: " + line.split("WARNING - ", 1)[1].strip(), flush=True)
-        if time.time() - last > heartbeat:
-            last = time.time()
-            print(f"[tintero] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
+def narrate_start(done: threading.Event, heartbeat=20.0) -> None:
+    """While the engine starts, say so in the server window now and then: loading the weights takes a while, and people
+    closed the window thinking it had hung."""
+    t0 = time.time()
+    print("[tintero] starting the engine: reading the model's weights ...", flush=True)
+    while not done.wait(heartbeat):
+        print(f"[tintero] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
 class StrataEngine:
-    """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
+    """The resident engine: `tintero --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
 
     Per-request sampling rides the same line as engine-side keys between max_new and the ids
@@ -911,10 +881,8 @@ class StrataEngine:
         self.log_path = log
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
-        log_start = os.path.getsize(log) if log else 0
         if log:
-            threading.Thread(target=narrate_start, args=(log, log_start, args, loading),
-                             daemon=True).start()
+            threading.Thread(target=narrate_start, args=(loading,), daemon=True).start()
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
         self.max_context = 0
@@ -991,15 +959,15 @@ class StrataEngine:
 
     def _pump(self, proc=None, lines=None):
         # This start's process and line queue: a later start (restart) has its own.  An engine's output can close
-        # well after a new one started - GLM's link mode: the AMD GPU's helper program shares the lead's output and
-        # ends a little after it - and that late end must not mark the NEW engine ended (every request then started
+        # well after a new one started (a helper process that shares its output and ends a little after it) - and
+        # that late end must not mark the NEW engine ended (every request then started
         # the engine again, about a minute each)
         proc = proc if proc is not None else self.proc
         lines = lines if lines is not None else self.lines
         for line in proc.stdout:
             if proc is not self.proc:                   # replaced: what is left of its output is nobody's
                 continue
-            # END (maya-ds4, ahead of a request's DONE): a GPU's state is unknown and the engine ends once that DONE
+            # END (ahead of a request's DONE): a GPU's state is unknown and the engine ends once that DONE
             # is out - taken as ended now, so the next request, even one already waiting, starts a fresh engine
             # instead of writing to this one while it exits
             if line.startswith("END "):
@@ -1115,7 +1083,7 @@ class StrataEngine:
             gpu = False
         if now is not None and not gpu and engine_frozen(state["base"], now, t - state["t"]):
             return (f"the engine said nothing for {age:.0f} s and used no CPU, disk or GPU in that time, so it was stuck "
-                    "and has been ended (MAYA_ENGINE_STALL_S sets this, 0 = off)")
+                    "and has been ended (TINTERO_ENGINE_STALL_S sets this, 0 = off)")
         state["base"], state["t"], state["next"] = now, t, age + ENGINE_STALL_S   # working: look again a window later
         return None
 
@@ -1195,8 +1163,10 @@ class StrataEngine:
                      "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate fields
+        if len(f) >= 11:                                  # the expert cache's decode hits and lookups
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
+        if len(f) >= 13:                                  # the experts' MiB uploaded to VRAM and read from disk
+            self.last.update(upload_mib=float(f[11]), disk_mib=float(f[12]))
 
     def _asked_end(self) -> int:
         """How many times the server told the engine to cut whatever runs (STOP for all, QUIT, WRAP): a request
@@ -1208,7 +1178,7 @@ class StrataEngine:
 
     def _ended_itself(self, cancel, ends0: int) -> None:
         """A DONE read as the request's own end that says "cancel" while nothing asked for it - no STOP or PAUSE
-        for this request, no cut for all, no cancel - is the engine's own stop on an error (maya-ds4: a decode step
+        for this request, no cut for all, no cancel - is the engine's own stop on an error (a decode step
         or a sample that failed, a GPU's fault; the reason goes to the engine's log).  It used to be reported as
         "length" (#827); it raises EngineFault, which every API reports as its error - with the END line's reason
         (the failed call, the position) when the engine gave one."""
@@ -1236,49 +1206,17 @@ class StrataEngine:
         soft, stops = sampling.get("_think_soft"), sampling.get("_think_stops")
         if think and isinstance(soft, int) and soft > 0 and isinstance(stops, str) and stops:
             think += f" think_soft={soft}{stops}"   # (the engine closes at the sentence's end, a prefix of the state)
-        # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
-        tune, tune_keys = sampling.get("strata_tune"), ""
-        if isinstance(tune, dict):
-            for k in ("pcie_frac", "spec_min_p", "spec_cum"):
-                v = tune.get(k)
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
-                    tune_keys += f" {k}={float(v)!r}"
-            sd = tune.get("suffix_draft")   # the DeepSeek engine's prompt lookup beside DSpark: off (0) / on (1)
-            if isinstance(sd, int) and not isinstance(sd, bool) and sd in (0, 1):
-                tune_keys += f" suffix_draft={sd}"
-            lt = tune.get("lookup_trust")   # ... (DeepSeek, MiniMax) its trusted rounds without a draft: off / on
-            if isinstance(lt, int) and not isinstance(lt, bool) and lt in (0, 1):
-                tune_keys += f" lookup_trust={lt}"
-            ct = tune.get("cpu_threads")   # the GLM engine's CPU lane threads (more: MAYA_GLM_CPU_LANE_MAX)
-            if isinstance(ct, int) and not isinstance(ct, bool) and ct > 0:
-                tune_keys += f" cpu_threads={ct}"
-            rc = tune.get("read_chunks")   # ... and the pieces it reads an expert from the SSD in (x3)
-            if isinstance(rc, int) and not isinstance(rc, bool) and 1 <= rc <= 16:
-                tune_keys += f" read_chunks={rc}"
-            mw = tune.get("miss_skip_w")   # the GLM engine's light-miss bar (MAYA_GLM_MISS_SKIP_W) for this request
-            if isinstance(mw, (int, float)) and not isinstance(mw, bool) and 0.0 <= float(mw) <= 1.0:
-                tune_keys += f" miss_skip_w={float(mw)!r}"
-            mf = tune.get("miss_skip_from")   # ... and its first layer (MAYA_GLM_MISS_SKIP_FROM)
-            if isinstance(mf, int) and not isinstance(mf, bool) and 0 <= mf <= 1000:
-                tune_keys += f" miss_skip_from={mf}"
-            sw = tune.get("spec")   # the GLM engine's DFlash decode: its verify window (the anchor and drafts), 2..16;
-            if isinstance(sw, int) and not isinstance(sw, bool) and 1 <= sw <= 16:   # 1: no drafting (the token loop)
-                tune_keys += f" spec={sw}"
-            sn = tune.get("spec_n_min")   # ... drafts it keeps whatever their confidence
-            if isinstance(sn, int) and not isinstance(sn, bool) and 0 <= sn <= 15:
-                tune_keys += f" spec_n_min={sn}"
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))
                     if isinstance(bias, dict) and bias else "")
-        if isinstance(sampling.get("_inkling_end"), int):
-            tune_keys += f' stop_token={sampling["_inkling_end"]}'
+        end = sampling.get("_inkling_end")
+        stop_key = f" stop_token={end}" if isinstance(end, int) else ""
         penalty_keys = StrataEngine.penalty_keys(sampling)
         if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0:
             # temperature 0 is greedy: the engine reads temperature=0 as that whatever else the line says, and no other
             # sampler key goes (with only a config's top_p the engine took its sampled path: not deterministic) - but
             # the penalties do: they change the logits greedy picks from (#273: a greedy answer's loops)
-            return (" temperature=0" + penalty_keys + think + tune_keys + StrataEngine.projection_key(sampling) +
-                    bias_key)
+            return " temperature=0" + penalty_keys + think + stop_key + bias_key
         if isinstance(t, (int, float)) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
         tp = sampling.get("top_p")
@@ -1294,8 +1232,8 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
-        keys += think + tune_keys
-        return keys + StrataEngine.projection_key(sampling) + bias_key
+        keys += think + stop_key
+        return keys + bias_key
 
 
     @staticmethod
@@ -1329,13 +1267,6 @@ class StrataEngine:
             else:
                 keys += " penalty_last_n=64"
         return keys
-
-    @staticmethod
-    def projection_key(sampling: dict) -> str:
-        """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
-        started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
-        on = sampling.get("experimental_speed_projection")
-        return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def _lora_command(self, command):
         if self.info.get("live_lora") != 1:
@@ -1457,7 +1388,7 @@ class StrataEngine:
                     return
                 elif line.startswith("ERR"):
                     done = True
-                    self._done_after_err()        # (maya-ds4 / maya-mm3 end the request with a DONE after it)
+                    self._done_after_err()        # (an engine may end the request with a DONE after it)
                     raise ValueError(line[4:].strip())
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
@@ -1484,7 +1415,7 @@ class StrataEngine:
                     if not said and time.monotonic() - t0 >= DRAIN_S:
                         said = True
                         print(f"[tintero] stopped, and the engine has not said the request ended after {DRAIN_S:.0f} s "
-                              "(MAYA_DRAIN_S) - it is still working on it (a long prompt is stopped between its "
+                              "(TINTERO_DRAIN_S) - it is still working on it (a long prompt is stopped between its "
                               "chunks); waiting for it", flush=True)
                     if quiet:
                         why = self._stall_check(heard, stall) if ENGINE_STALL_S > 0 else None
@@ -1506,8 +1437,8 @@ class StrataEngine:
                             print(f"[tintero] the stopped request ended after {heard - t0:.0f} s", flush=True)
                         break
 
-    # How long, after an ERR, the reader waits for the DONE that may follow it: maya-ds4 and maya-mm3 print one right
-    # after (in the same flush), the GLM engine none for most errors - so a short wait, not DRAIN_S.
+    # How long, after an ERR, the reader waits for the DONE that may follow it: an engine that prints one does so right
+    # after (in the same flush), and some errors have none - so a short wait, not DRAIN_S.
     ERR_DONE_S = 0.5
 
     def _done_after_err(self):
@@ -1529,27 +1460,6 @@ class StrataEngine:
                 print("[tintero] " + line[5:].strip(), flush=True)
             else:
                 return                                  # (not this request's end: dropped, as before)
-
-    def command(self, line: str, expect: str, timeout: float = 60.0) -> str:
-        """One control line between requests (the GLM engine's VLEND / VRECLAIM) -> its answer line; ValueError on
-        the engine's ERR or no answer.  The caller holds the service's FIFO, so no request is reading the lines."""
-        try:
-            self.proc.stdin.write(line + "\n")
-            self.proc.stdin.flush()
-        except OSError:
-            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
-        end = time.time() + timeout
-        while True:
-            try:
-                got = self.lines.get(timeout=max(0.1, end - time.time()))
-            except queue.Empty:
-                raise ValueError(f"the engine did not answer {line.split()[0]}") from None
-            if got is None:
-                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
-            if got.startswith(expect):
-                return got.strip()
-            if got.startswith("ERR"):
-                raise ValueError(got[4:].strip())
 
     def wrap(self):
         """The server is stopping: a request still thinking closes its reasoning at the next token and answers."""
@@ -1622,7 +1532,7 @@ class StrataEngine:
                         # The engine is alive (the other requests' lines reach them), so silence for this rid is this
                         # request's loss: end it here rather than hold the FIFO place for a line that is not coming.
                         print(f"[tintero] request {rid}: the engine has said nothing of it for {quiet:.0f} s - stopping it "
-                              f"and giving its place in the queue back (MAYA_REQUEST_QUIET_S={REQUEST_QUIET_S:.0f})",
+                              f"and giving its place in the queue back (TINTERO_REQUEST_QUIET_S={REQUEST_QUIET_S:.0f})",
                               flush=True)
                         try:
                             self._multi_command(f"STOP {rid}")
@@ -1675,7 +1585,7 @@ class StrataEngine:
                         line = q.get(timeout=max(0.05, end - time.monotonic()))
                     except queue.Empty:
                         print(f"[tintero] request {rid}: stopped, and the engine did not say it had ended within "
-                              f"{DRAIN_S:.0f} s (MAYA_DRAIN_S) - going on; the engine may still be writing it",
+                              f"{DRAIN_S:.0f} s (TINTERO_DRAIN_S) - going on; the engine may still be writing it",
                               flush=True)
                         break
                     if line is None or line.startswith("ERR "):
@@ -1701,8 +1611,8 @@ class StrataEngine:
                 pass
 
     def close(self):
-        """QUIT, then wait for the engine to end: with kept conversations (MAYA_GLM_SLOT_KEEP) it first writes the
-        one it holds, so it gets MAYA_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout should exceed it)."""
+        """QUIT, then wait for the engine to end: it gets TINTERO_ENGINE_QUIT_S seconds (50; llama-swap's
+        unloadTimeout should exceed it)."""
         wait = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
         if self.proc.poll() is not None:
@@ -1761,7 +1671,7 @@ class Vision:
             args += ["--threads", str(cfg["threads"])]
         if cfg.get("max_tokens"):
             args += ["--max-tokens", str(cfg["max_tokens"])]
-        if cfg.get("no_flash_attn"):   # GLM-5.3's encoder on a GPU: full-precision attention (cosine 0.9997 vs 0.999)
+        if cfg.get("no_flash_attn"):   # the encoder on a GPU: full-precision attention
             args.append("--no-flash-attn")
         self.args, self.log, self.env = args, log, env
         self.engine_model = engine_model
@@ -2065,7 +1975,7 @@ class Vision:
                 if seconds is not None and seconds * self.VIDEO_FPS > limit:
                     raise ValueError(f"the video is {seconds:.0f} s long: {seconds * self.VIDEO_FPS:.0f} frames at "
                                      f"{self.VIDEO_FPS:g} a second, more than the {limit} Tintero reads "
-                                     "(MAYA_VIDEO_MAX_FRAMES sets it; every frame takes an image's share of the context)")
+                                     "(TINTERO_VIDEO_MAX_FRAMES sets it; every frame takes an image's share of the context)")
                 self._encode("VID", vid, out, "video", cancel)
                 # Each frame has its own SVE1 record.
                 counts = []
@@ -2117,27 +2027,144 @@ def engine_args(cfg: dict) -> list[str]:
     gpu_count = len(gpu_list(cfg))
     if gpu_count > 1 and "--gpus" not in args:
         args += ["--gpus", str(gpu_count)]
-    # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
-    # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third
-    # conversation leaves nothing and the first prompt fails with "the prompt path's room ... out of memory"
-    # (measured on a 20 GB RTX 4000 Ada: 2 conversations 24.5 tok/s aggregate, 3 unusable).
-    # MAYA_PAR_MAX caps the conversations asked of the engine before it starts; the requests beyond it wait in
-    # this server's own queue instead of starving the others.  MAYA_PAR_MAX=2 on that card, for example.
-    # (the config's own env keys are renamed to their older STRATA_ names by env_in on load: both are read)
-    _env = cfg.get("env") or {}
-    cap = _env.get("MAYA_PAR_MAX") or os.environ.get("MAYA_PAR_MAX")
-
-    if cap and str(cap).strip().isdigit() and int(str(cap).strip()) >= 1:   # (0: no cap, never --parallel 0)
-        cap = int(str(cap).strip())
-        for i, a in enumerate(args):
-            if a == "--parallel" and i + 1 < len(args) and args[i + 1].isdigit() and int(args[i + 1]) > cap:
-                print("[tintero] --parallel %s capped to %d (MAYA_PAR_MAX): the requests beyond it wait in the "
-                      "queue instead of starving the others" % (args[i + 1], cap), flush=True)
-                args[i + 1] = str(cap)
     return args
 
 
-def child_env(cfg: dict) -> dict:
+QWEN4_BUNDLED_ABLATE_REL = Path("tools") / "qwen4_ablate" / "directions" / "r2_perlayer_mean2k_pc3.f32"
+IK2_BUNDLED_ABLATE_RELS = (
+    Path("tools") / "ik2_ablate" / "directions" / "v21-pc4.f32",
+    Path("ablate") / "v21-pc4.f32",
+)
+IK2_BUNDLED_ABLATE_DEFAULTS = {
+    "IK2_ABLATE_SCALE": "1.6",
+    "IK2_ABLATE_VISITS": "22:48",
+    "IK2_ABLATE_KEEP_NORM": "1",
+}
+IK2_ABLATE_OFF_VALUES = frozenset({"0", "off", "false", "none"})
+IK2_ABLATE_ON_VALUES = frozenset({"1", "on", "true", "cyber", "v21-pc4-kn"})
+
+
+def parse_ik2_ablate_mode(value: str | None) -> str:
+    """Normalize IK2_ABLATE_MODE to 'auto', 'off', or 'on'."""
+    if value is None:
+        return "auto"
+    raw = str(value).strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in IK2_ABLATE_OFF_VALUES:
+        return "off"
+    if raw in IK2_ABLATE_ON_VALUES:
+        return "on"
+    raise ValueError(f"Unknown IK2_ABLATE_MODE={value!r} (expected auto|off|on|cyber|v21-pc4-kn)")
+
+
+def bundled_qwen4_direction(root: Path = ROOT) -> Path | None:
+    path = root / QWEN4_BUNDLED_ABLATE_REL
+    return path if path.is_file() else None
+
+
+def bundled_ik2_direction(root: Path = ROOT) -> Path | None:
+    for rel in IK2_BUNDLED_ABLATE_RELS:
+        path = root / rel
+        if path.is_file():
+            return path
+    return None
+
+
+def _resolve_ablate_path(value: str, cwd: str | None, root: Path = ROOT) -> str:
+    path = Path(value)
+    if path.is_absolute():
+        return value
+    base = Path(cwd) if cwd else Path(".")
+    if (base / path).is_file():
+        return value
+    candidate = root / path
+    return str(candidate) if candidate.is_file() else value
+
+
+def _engine_gpu_count(cfg: dict) -> int:
+    args = engine_args(cfg) if cfg.get("args") is not None else []
+    for i, arg in enumerate(args[:-1]):
+        if arg == "--gpus" and str(args[i + 1]).isdigit():
+            return int(args[i + 1])
+    return max(1, len(gpu_list(cfg)))
+
+
+def detect_ablation_target(cfg: dict) -> str | None:
+    """Return 'qwen4' or 'ik2' when cfg targets a model matching a bundled refusal direction."""
+    if not isinstance(cfg, dict) or cfg.get("backend") == "metal":
+        return None
+    args = cfg.get("args") or []
+    if "--model" in args[:-1]:
+        model_path = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
+        if model_path.is_file():
+            try:
+                from gguf_reader import GGUFFile
+                md = GGUFFile(model_path).metadata
+            except (OSError, ValueError, KeyError, struct.error):
+                return None
+            arch = md.get("general.architecture")
+            if arch == "qwen4exp":
+                width = md.get("qwen4exp.embedding_length")
+                blocks = md.get("qwen4exp.block_count")
+                nextn = md.get("qwen4exp.nextn_predict_layers", 0)
+                if isinstance(blocks, int) and isinstance(nextn, int) and width == 2048 and blocks - nextn == 40:
+                    return "qwen4"
+                return None
+            if arch in ("inkling2_loop", "inkling2"):
+                return "ik2" if md.get(f"{arch}.embedding_length") == 2304 else None
+            return None
+    name = str(cfg.get("model_name") or "").lower()
+    if cfg.get("tokenizer_from_model") is True or name.startswith("qwen4"):
+        return "qwen4"
+    tok = str(cfg.get("tokenizer") or "").replace("\\", "/")
+    env_keys = cfg.get("env") or {}
+    if "inkling-2-mini" in name or tok.endswith("ik2/tokenizer") or any(str(k).startswith("IK2_") for k in env_keys):
+        return "ik2"
+    return None
+
+
+def apply_ablation_env(cfg: dict, env: dict, root: Path = ROOT) -> dict:
+    """Apply bundled refusal-direction defaults and unified IK2_ABLATE_MODE semantics."""
+    cwd = cfg.get("cwd") if isinstance(cfg, dict) else None
+    target = detect_ablation_target(cfg)
+    if target == "qwen4":
+        if "QWEN4_ABLATE_VEC" not in env:
+            bundled = bundled_qwen4_direction(root)
+            if bundled is not None:
+                env["QWEN4_ABLATE_VEC"] = str(bundled)
+        elif env["QWEN4_ABLATE_VEC"]:
+            env["QWEN4_ABLATE_VEC"] = _resolve_ablate_path(env["QWEN4_ABLATE_VEC"], cwd, root)
+    elif target == "ik2":
+        mode = parse_ik2_ablate_mode(env.get("IK2_ABLATE_MODE"))
+        if mode == "off":
+            env.pop("IK2_ABLATE", None)
+        elif mode == "on":
+            if not env.get("IK2_ABLATE"):
+                bundled = bundled_ik2_direction(root)
+                if bundled is not None:
+                    env["IK2_ABLATE"] = str(bundled)
+            else:
+                env["IK2_ABLATE"] = _resolve_ablate_path(env["IK2_ABLATE"], cwd, root)
+            if env.get("IK2_ABLATE"):
+                for key, default in IK2_BUNDLED_ABLATE_DEFAULTS.items():
+                    if not env.get(key):
+                        env[key] = default
+        else:
+            if "IK2_ABLATE" not in env:
+                if _engine_gpu_count(cfg) == 1:
+                    bundled = bundled_ik2_direction(root)
+                    if bundled is not None:
+                        env["IK2_ABLATE"] = str(bundled)
+                        for key, default in IK2_BUNDLED_ABLATE_DEFAULTS.items():
+                            if not env.get(key):
+                                env[key] = default
+            elif env["IK2_ABLATE"]:
+                env["IK2_ABLATE"] = _resolve_ablate_path(env["IK2_ABLATE"], cwd, root)
+    return env
+
+
+def child_env(cfg: dict, *, root: Path = ROOT) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
     env = dict(os.environ)
@@ -2149,6 +2176,7 @@ def child_env(cfg: dict) -> dict:
     # engine settings the config carries (AMD: the GEMM tuning table), under BOTH names: env_in left the config with the
     # older STRATA_ one, and some of the engines' settings are read by their MAYA_ name alone
     maya_names.export_env(env, cfg.get("env"))
+    apply_ablation_env(cfg, env, root=root)
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -2384,8 +2412,9 @@ class Detokenizer:
 
 def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
     """The drafters an engine runs with, for the Monitor's Speculation: DSpark (DeepSeek's server says, MiniMax's engine
-    itself), DFlash2 or MTP (GLM's INFO dflash= / mtp=: its DFlash decode takes the request first, else MTP; CYBER-FROST's
-    mtp=) and the prompt lookup (CYBER-FROST's INFO lookup=, DeepSeek's --suffix-draft).  Empty: drafting is off."""
+    itself), DFlash2 or MTP (the Qwen4 and Inkling engines' INFO dflash= / mtp=, GLM's: its DFlash decode takes the
+    request first, else MTP; CYBER-FROST's mtp=) and the prompt lookup (Inkling's and CYBER-FROST's INFO lookup=,
+    DeepSeek's --suffix-draft).  Empty: drafting is off."""
     def on(v):
         try:
             return float(v) > 0
@@ -2405,10 +2434,22 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
     return modes
 
 
-def request_spec_off(sampling) -> bool:
-    """A request that switches drafting off for itself (the GLM engine's spec=1: the plain token loop)."""
-    tune = (sampling or {}).get("strata_tune")
-    return isinstance(tune, dict) and tune.get("spec") == 1 and not isinstance(tune.get("spec"), bool)
+EXPERT_KEYS = (("total", "experts_total"), ("vram", "experts_vram"), ("ram", "experts_ram"),
+               ("disk", "experts_disk"), ("cache_mib", "expert_cache_mib"), ("host_pool_mib", "host_pool_mib"))
+
+
+def expert_residency(info: dict, totals: dict) -> dict | None:
+    """/metrics' `experts`: where the engine put the routed experts at startup (its INFO experts_* keys: each
+    (layer, expert) counted once, at the fastest place that holds it), the expert cache's VRAM sizes, and the
+    session's decode hit rate over the requests that reported one.  None: the engine says nothing about experts."""
+    if not isinstance(info.get("experts_total"), int):
+        return None
+    out = {key: info.get(name) if isinstance(info.get(name), int) else None for key, name in EXPERT_KEYS}
+    out["hit_rate_session"] = totals.get("expert_hit_rate")
+    out["lookups_session"] = totals.get("expert_lookups") or 0
+    out["upload_mib_session"] = round(totals.get("expert_upload_mib") or 0.0, 1)
+    out["disk_mib_session"] = round(totals.get("expert_disk_mib") or 0.0, 1)
+    return out
 
 
 class RequestStat:
@@ -2417,7 +2458,6 @@ class RequestStat:
 
     def __init__(self):
         self.first_token = None
-        self.spec_off = False                           # it asked for no drafting (spec=1)
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
 
@@ -2478,7 +2518,6 @@ class Service:
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
-        self.shared = {}                              # defaults from older installs, if present
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -2498,6 +2537,8 @@ class Service:
         # since the server started (the Monitor's totals)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
+                       # the expert cache over the requests whose engine reported it (DONE fields 9-12)
+                       "expert_hits": 0, "expert_lookups": 0, "expert_upload_mib": 0.0, "expert_disk_mib": 0.0,
                        "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
@@ -2512,39 +2553,28 @@ class Service:
         self.config_path = None                          # the run config (a context change is saved into it)
         self.runtime_config: dict | None = None          # allowlisted safe config summary for GET /metrics
         self._config_lock = threading.Lock()             # serialize context and thinking budget writes
-        self.model_label = None                          # what runs, as users see it: "MiniMax M3.1 · Maya-XS"
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.reload = None                               # a context change: {state, from, to, started, error}
-        # "idle_unload_s" / --idle-unload (as Strata's): after this long without a request the engine ends, giving back
-        # its GPU memory and its pinned RAM tier, and the next request starts it again (0: never).  With
-        # MAYA_GLM_SLOT_KEEP=1 the conversation in the model is kept on disk across it.
+        # "idle_unload_s" / --idle-unload: after this long without a request the engine ends, giving back its GPU
+        # memory and its pinned RAM, and the next request starts it again (0: never).
         self.idle_unload_s = 0.0
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
-        self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
+        self.updater = Updater(MAYA_VERSION)             # About > Updates: is a newer release out
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
-        # (GLM-5.3 has no <|im_end|>) encodes to its TEXT pieces, whose ids occur inside ordinary answers -
+        # encodes to its TEXT pieces, whose ids occur inside ordinary answers -
         # stopping on them would cut generation at any '<'.  Only single-token (real special) encodings count.
         def _special_ids(s: str) -> list[int]:
             ids = tokenizer.encode(s, parse_special=True)
             return ids if len(ids) == 1 else []
-        # GLM ends an assistant turn with the next role's token (<|user|> / <|observation|>): the engine stops on it,
-        # and it must not reach the answer's text either
-        self.stop_ids = set(_special_ids(IM_END) + _special_ids("<|endoftext|>") + _special_ids("<|user|>") +
-                            _special_ids("<|observation|>") +
-                            # DeepSeek-V4.1 ends a turn with its EOS (and would start the next with <｜User｜>)
-                            _special_ids("<｜end▁of▁sentence｜>") + _special_ids("<｜User｜>") +
-                            # MiniMax-M3.1 with [e~[ (and would start the next turn with ]~b])
-                            _special_ids("[e~[") + _special_ids("]~b]") +
+        self.stop_ids = set(_special_ids(IM_END) + _special_ids("<|endoftext|>") +
                             # Inkling 2 with <|content_model_end_sampling|>
                             _special_ids("<|content_model_end_sampling|>"))
-        # ... and a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just
-        # the same: the text stops there.  Only markers that are special tokens in this vocabulary count.
-        self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>", "<｜end▁of▁sentence｜>", "<｜User｜>",
-                                       "[e~[", "]~b]")
-                           if _special_ids(s)]
+        # ... and a model that spells a turn end out of ordinary pieces ('<|', 'endoftext', '|>') has ended its turn
+        # just the same: the text stops there.  Only markers that are special tokens in this vocabulary count.
+        self.stop_texts = [s for s in ("<|endoftext|>",) if _special_ids(s)]
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
-        # closed with the template's </think> and the answer follows - GLM at High can plan for 14k+ tokens
+        # closed with the template's </think> and the answer follows
         self.think_budget = 0
         end = _special_ids("</think>")
         self.think_end_id = end[0] if end and not getattr(template, "inkling", False) else None
@@ -2557,10 +2587,8 @@ class Service:
             if missing:
                 print("[tintero] using the generic loop guard because this tokenizer splits " + ", ".join(sorted(missing)),
                       flush=True)
-        # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a pack
-        # tokenizer that names its "eos" (DeepSeek's, MiniMax's: their engines' --eos default) ends there only; the
-        # GLM/Qwen engine ends at every turn-end token of its vocabulary (GLM: <|endoftext|>, <|user|>,
-        # <|observation|>), and its tokenizer names them by their GGUF keys - all of stop_ids then
+        # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a tokenizer
+        # that names its "eos" ends there only; one that names its ids by their GGUF keys ends at all of stop_ids
         sid = getattr(tokenizer, "special_ids", None) or {}
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
@@ -2574,7 +2602,7 @@ class Service:
         loaded = (getattr(self.engine, "info", None) or {}).get("ablate") == 1
         default = loaded
         if has_request_ablation(self.engine):
-            default = self.shared.get("ablate", self.sampling_defaults.get("ablate")) is True
+            default = self.sampling_defaults.get("ablate") is True
         return {"available": loaded, "default": default,
                 "why": "" if loaded else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
@@ -2585,11 +2613,10 @@ class Service:
         older one would answer as if it had none."""
         check_request_sampling(req)
         ik2 = is_ik2(self.engine)
-        if ik2:
-            for key, value in req.items():
-                if key in LEGACY_SAMPLING_KEYS or key.startswith(("think_", "_think_")):
-                    if value not in (None, False, "", {}, []):
-                        raise ValueError(f"{key}: this parameter is not supported by Tintero")
+        for key, value in req.items():
+            if key in LEGACY_SAMPLING_KEYS or key.startswith(("think_", "_think_")) or (ik2 and key == "logit_bias"):
+                if value not in (None, False, "", {}, []):
+                    raise ValueError(f"{key}: this parameter is not supported by Tintero")
         budget = req.get("thinking_budget")
         if budget is not None and (type(budget) is not int or budget < 0):
             raise ValueError("thinking_budget must be a non-negative integer")
@@ -2603,8 +2630,7 @@ class Service:
         if ablate is False and ablate_available and not has_request_ablation(self.engine):
             raise ValueError("ablate: ablation is set at engine start. Restart with IK2_ABLATE_MODE=off to disable it.")
         if ablate is True and not ablate_available:
-            raise ValueError("ablate: this model has no refusal direction loaded (the Models page: a direction file "
-                             "for it, and the switch on)")
+            raise ValueError("ablate: no refusal direction loaded for this model")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
         ignore = req.get("ignore_eos")
@@ -2624,7 +2650,7 @@ class Service:
             bias = {**bias, **{t: -100.0 for t in sorted(self.stop_ids | self.eos_ids)}}
         if "logit_bias" in req or ignore:
             req["logit_bias"] = bias
-        # logprobs need an engine that writes them (INFO logprobs=<n>: the DeepSeek engine); another would answer
+        # logprobs need an engine that writes them (INFO logprobs=<n>); another would answer
         # without them, which a client that asked could not tell from a bug
         n = logprobs_of(req)
         if isinstance(req.get("top_logprobs"), str):
@@ -2633,8 +2659,7 @@ class Service:
         if n is not None and ik2:
             raise ValueError("logprobs: this parameter is not supported by Tintero")
         if n is not None and not (isinstance(top, int) and top >= n):
-            raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
-                             "engine does - update Tintero (git pull, then rebuild the engine) if it is that one)")
+            raise ValueError("logprobs: this model's engine does not report token log-probabilities")
 
     def supports_video(self):
         return isinstance(self.vision, Vision) and not getattr(self.template, "qwen4", False)
@@ -2656,9 +2681,8 @@ class Service:
         prompt = self.template.render(marked, tools=marked_tools, **kwargs)
         turn_mark("rendered")
         if kwargs.get("enable_thinking") is False and prompt.endswith("<think>"):
-            # GLM-5.3's template opens the thinking block whatever it is told (no enable_thinking, and an effort it
-            # does not know means 'max'): with thinking off the answer was written inside an open <think>.  Close
-            # it empty, the form the same template writes for a past turn that did not think.
+            # a template that opens the thinking block whatever it is told: with thinking off the answer would be
+            # written inside an open <think>.  Close it empty, the form a past turn that did not think takes.
             prompt += "</think>"
         if memo and not suffix and self._prompt_memo.usable():
             ids = self._prompt_memo.encode(prompt, changed)
@@ -2707,37 +2731,6 @@ class Service:
         tag = hashlib.sha256(self.template.source.encode("utf-8")).hexdigest()
         return Qwen4SystemPrefix(len(prefix), tag)
 
-    def with_shared(self, req: dict, api: str) -> dict:
-        """The request with the shared thinking level and max tokens filled in where it has none of its own."""
-        s = self.shared
-        if not s:
-            return req
-        req = dict(req)
-        if "max_tokens" in s and not req.get("max_tokens") and not req.get("max_completion_tokens"):
-            req["max_tokens"] = s["max_tokens"]
-        effort = s.get("reasoning_effort")
-        if effort:
-            if api == "openai":
-                ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
-                if req.get("reasoning_effort") is None and not req.get("reasoning") and \
-                        "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
-                    req["reasoning_effort"] = effort
-            elif not req.get("thinking") and not req.get("output_config"):
-                if effort == "none":
-                    req["thinking"] = {"type": "disabled"}
-                else:
-                    req["output_config"] = {"effort": effort}
-        return req
-
-    def close_for_restart(self):
-        """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
-        for part in (self.response_jobs, self.engine, self.live_lora, self.vision, self.mcp):
-            try:
-                if part is not None and hasattr(part, "close"):
-                    part.close()
-            except Exception as e:  # noqa: BLE001 - ending anyway
-                print(f"[tintero] stopping {type(part).__name__}: {e}", flush=True)
-
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
         earlier request (issue #27) instead of failing every request.  With --parallel several requests hold a place
@@ -2779,8 +2772,7 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
-            # QUIT (close: with MAYA_GLM_SLOT_KEEP the engine first writes the conversation it holds), then the GPU has
-            # its memory back.  (StrataEngine.stop is the request's STOP, not the engine's end.)
+            # QUIT (close), then the GPU has its memory back.  (StrataEngine.stop is the request's STOP, not the engine's end.)
             self.engine.close()
             self.engine.ended = True
             pid = getattr(getattr(self.engine, "proc", None), "pid", None)
@@ -2827,18 +2819,13 @@ class Service:
         return self.engine.max_context - slack - prompt_tokens
 
     def context_limits(self) -> dict:
-        """The dashboard's Context size: the range it offers and the engine's measured cost of the current one."""
-        info = dict(getattr(self.engine, "info", {}) or {})
+        """The web app's Context size: the range it offers, a reload's state and how long the last load took."""
         rng = {"min": CONTEXT_MIN,
                "max": max(self.trained_context or CONTEXT_FALLBACK_MAX, self.engine.max_context),
                "trained": self.trained_context, "tested": CONTEXT_FALLBACK_MAX}
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
-        return {"context": self.engine.max_context, **rng,
-                "kv_gb": info.get("kv_gb"), "kv_ctx": info.get("kv_ctx"),
-                "kv_resident": info.get("kv_resident") or 0,
-                "kv_ram_gb": None,
-                "vram_gb": info.get("vram_gb"), "vram_slots": info.get("vram_slots"), "reload": reload,
+        return {"context": self.engine.max_context, **rng, "reload": reload,
                 "load_s": getattr(self.engine, "load_s", None)}   # (the engine's last load: what a reload takes here)
 
     def set_context(self, n: int) -> dict:
@@ -2992,11 +2979,11 @@ class Service:
                          if s.get("busy") else "nothing is running")
                 print(f"[tintero] WARNING: {waiting} request(s) have waited for the engine for up to {oldest:.0f} s and "
                       f"{doing}; {self.fifo.held_by()}, {active} request(s) counted active. A request that holds the "
-                      f"engine and waits on it for ever stops every request behind it - MAYA_REQUEST_QUIET_S / "
-                      f"MAYA_DRAIN_S bound those waits, so this line is what a wedged FIFO would look like. "
+                      f"engine and waits on it for ever stops every request behind it - TINTERO_REQUEST_QUIET_S / "
+                      f"TINTERO_DRAIN_S bound those waits, so this line is what a wedged FIFO would look like. "
                       f"Queue state: GET /status, /metrics (queued, active).", flush=True)
 
-        self._queue_watch = threading.Thread(target=loop, daemon=True, name="strata-queue-watch")
+        self._queue_watch = threading.Thread(target=loop, daemon=True, name="tintero-queue-watch")
         self._queue_watch.start()
 
     def _gpu_busy(self) -> bool:
@@ -3053,7 +3040,6 @@ class Service:
             active = self.active
             media = [dict(row) for row in self.media_preparations.values()]
             writing = len(self.current_requests)        # (of the active ones, those past their prompt)
-            spec_off = bool(self.current_requests) and all(r.spec_off for r in self.current_requests)
         now = time.time()
         for row in media:
             row["elapsed_s"] = round(now - row.pop("started"), 1)
@@ -3066,7 +3052,7 @@ class Service:
             state = "unloaded" if self.unloaded else "idle"
         live = {"state": state, "queued": s.get("queued", 0), "active": active,  # (answering at once: --parallel)
                 "media_preparation": media,
-                "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
+                "writing": writing,
                 "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
                 "prompt_read": None, "prompt_total": None, "generated": s.get("generated") if s.get("busy") else None,
@@ -3080,28 +3066,30 @@ class Service:
             live["prompt_read"], live["prompt_total"] = progress[0], progress[1]
         # the prompt the conversation cache already held (the Monitor's Context bar), from the engine's PP lines
         live["prompt_reused"] = progress[2] if s.get("busy") and progress and len(progress) > 2 else None
-        engine = {"model": self.model, "model_label": self.model_label, "max_context": self.engine.max_context,
+        engine = {"model": self.model, "max_context": self.engine.max_context,
                   "images": self.vision is not None,
-                  **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
+                  **dict(getattr(self.engine, "info", {}) or {}),
+                  "tintero_version": MAYA_VERSION, "maya_version": MAYA_VERSION,   # (maya_version: the older name)
                   "trained_context": self.trained_context}
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine)
+        totals["expert_hit_rate"] = round(totals["expert_hits"] / totals["expert_lookups"], 4) \
+            if totals.get("expert_lookups") else None
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         hw = dict(tel["now"])
         hw.pop("vram", None)
-        return {"engine": engine, "live": live, "tiers": None, "gpu_map": None,
+        return {"engine": engine, "live": live, "experts": expert_residency(engine, totals),
                 "requests": hist[::-1][:None if all_requests else 12],
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
-                "hardware_static":
-                tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": None, "savings": None,
+                "hardware_static": tel["static"], "history": tel["history"], "time": now, "reload": reload,
                 **({"runtime_config": dict(self.runtime_config)} if self.runtime_config else {})}
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
-        metric names (llamacpp:*) so its dashboards work unchanged; the requests and the engine's expert tiers as
-        maya:*."""
+        metric names (llamacpp:*) so its dashboards work unchanged; the server's own as tintero:*, each also under
+        its older maya:* name for one release."""
         with self.status_lock:
             s, t, active = dict(self.status), dict(self.totals), self.active
             guard = dict(self.loop_guard_counts)
@@ -3120,35 +3108,43 @@ class Service:
              t["output_tokens"] / decode_s if decode_s else 0),
             ("llamacpp:requests_processing", "gauge", "Requests running", max(active, int(bool(s.get("busy"))))),
             ("llamacpp:requests_deferred", "gauge", "Requests waiting their turn", s.get("queued") or 0),
-            ("maya:requests_total", "counter", "Requests finished", t["requests"]),
-            ("maya:decode_peak_tokens_seconds", "gauge",
+            ("tintero:requests_total", "counter", "Requests finished", t["requests"]),
+            ("tintero:expert_cache_decode_hits_total", "counter", "Decode expert lookups the VRAM cache held",
+             t["expert_hits"]),
+            ("tintero:expert_cache_decode_lookups_total", "counter", "Decode expert lookups through the VRAM cache",
+             t["expert_lookups"]),
+            ("tintero:expert_upload_mib_total", "counter", "Expert MiB uploaded to VRAM", t["expert_upload_mib"]),
+            ("tintero:expert_disk_read_mib_total", "counter", "Expert MiB read from disk", t["expert_disk_mib"]),
+            ("tintero:decode_peak_tokens_seconds", "gauge",
              f"The fastest answer's generation throughput in tokens/s ({PEAK_MIN_TOKENS} tokens or more)",
              (t.get("peak_decode") or {}).get("tok_s") or 0),
-            ("maya:engine_alive", "gauge", "1 while the engine process runs",
+            ("tintero:engine_alive", "gauge", "1 while the engine process runs",
              int(self.engine.alive()) if hasattr(self.engine, "alive") else 1),
-            ("maya:loop_guard_detected_total", "counter", "Loops the loop guard saw in answers", guard["detected"]),
-            ("maya:loop_guard_penalised_total", "counter",
+            ("tintero:loop_guard_detected_total", "counter", "Loops the loop guard saw in answers", guard["detected"]),
+            ("tintero:loop_guard_penalised_total", "counter",
              "Loops broken by dropping the repeats and a short repetition penalty", guard["penalised"]),
-            ("maya:loop_guard_thinking_closed_total", "counter", "Loops in the thinking that closed it",
+            ("tintero:loop_guard_thinking_closed_total", "counter", "Loops in the thinking that closed it",
              guard["thinking_closed"]),
-            ("maya:loop_guard_stopped_total", "counter", "Answers the loop guard ended (a loop that came back)",
+            ("tintero:loop_guard_stopped_total", "counter", "Answers the loop guard ended (a loop that came back)",
              guard["stopped"]),
-            ("maya:loop_guard_tool_repeats_total", "counter",
+            ("tintero:loop_guard_tool_repeats_total", "counter",
              "Tool calls made again and again with the same result that got a note after them", guard["tool_repeats"]),
-            ("maya:loop_guard_tool_blocked_total", "counter",
+            ("tintero:loop_guard_tool_blocked_total", "counter",
              "Tool calls the loop guard did not let out (made again after its notes)", guard["tool_blocked"]),
-            ("maya:loop_guard_kept_going_total", "counter",
+            ("tintero:loop_guard_kept_going_total", "counter",
              "Answers that would have ended the turn with nothing in a conversation that repeats itself, kept going",
              guard["kept_going"]),
-            ("maya:loop_guard_collapsed_total", "counter",
+            ("tintero:loop_guard_collapsed_total", "counter",
              "Prompts the loop guard left the model's repeats out of (a conversation that repeats itself)",
              guard["collapsed"]),
         ]
         for category, values in (("cache", self.responses.stats()), ("jobs", self.response_jobs.stats())):
             gauges = {"entries", "blocks", "bytes", "inflight_bytes", "peak_inflight_bytes", "max_entries",
                       "max_bytes", "ttl_s", "records", "running", "queued", "event_bytes", "readers"}
-            rows += [(f"maya:responses_{category}_{key}", "gauge" if key in gauges else "counter",
+            rows += [(f"tintero:responses_{category}_{key}", "gauge" if key in gauges else "counter",
                       f"Responses {category} {key}", value) for key, value in values.items()]
+        rows += [("maya:" + name[len("tintero:"):], kind, help_ + " (older name of " + name + ")", value)
+                 for name, kind, help_, value in rows if name.startswith("tintero:")]
         return "".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n"
                        for name, kind, help_, value in rows)
 
@@ -3180,14 +3176,7 @@ class Service:
             "responses": {"cache": self.responses.stats(), "jobs": self.response_jobs.stats(),
                           "structured_outputs": {"mode": "validate-before-publish", "schema_draft": "2020-12",
                                                  "constrained_decoding": False}},
-            "vision": {"enabled": images, "available": images,
-                       "error": None if images or (getattr(self.engine, "info", {}) or {}).get("vision") != "off"
-                       else "the model's vision tower did not load (the server's log says why)"},
-            # (a Windows APU: Windows' commit - the page file - kept experts off the GPU; either engine's NOTE says so)
-            "memory_note": (lambda i: None if not i.get("gpu_commit_capped_gb") else
-                            f"{i['gpu_commit_capped_gb']} GB of experts stay off the GPU: Windows' page file is too small; "
-                            f"a page file of {i.get('pagefile_hint_gb')} GB keeps them on the GPU")(
-                                getattr(self.engine, "info", {}) or {}),
+            "vision": {"enabled": images, "available": images},
             "activity": {"requests": totals["requests"] + max(int(busy), active),
                          "in_flight": max(int(busy), active) + int(s.get("queued") or 0),
                          # the FIFO's state: a queue whose first waiter is old while nothing runs is stuck, not busy
@@ -3225,22 +3214,40 @@ class Service:
         kwargs.pop("_qwen4_system", None)
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
+        inkling = getattr(self.template, "inkling", False)
+        required_any = False
         if force is not None and tools:
-            kwargs["enable_thinking"] = False
+            if inkling and not force:
+                only = ((tools[0].get("function") if isinstance(tools[0].get("function"), dict) else tools[0]).get("name")
+                        if len(tools) == 1 and isinstance(tools[0], dict) else "")
+                if isinstance(only, str) and only:
+                    force = only
+                else:
+                    # Inkling puts the tool name before <|content_invoke_tool_json|>, so a bare <|message_model|>
+                    # cannot force a call when several tools are offered (it leaves <|content_thinking|> open and
+                    # traps thinking_off in empty-thinking loops). Keep thinking intact and instruct a tool call.
+                    required_any = True
+            if not required_any:
+                kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **effort_kwargs(self.default_effort)}
+        if required_any:
+            messages = with_system_note(
+                messages,
+                "You must call one of the available tools to answer this request. Do not respond with plain text alone.",
+            )
         prefill = ""
-        if force is not None and tools:
-            if getattr(self.template, "inkling", False):
+        if force is not None and tools and not required_any:
+            if inkling:
                 # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
                 # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
-                prefill = "<|message_model|>" + (force + "<|content_invoke_tool_json|>" if force else "")
+                prefill = "<|message_model|>" + force + "<|content_invoke_tool_json|>"
             else:
                 if "<arg_key>" in self.template.source:
                     prefill = CALL_START + (force or "")
                 else:
                     prefill = CALL_START + "\n" + (f"<function={force}>\n" if force else "")
-        if getattr(self.template, "inkling", False) and (
+        if inkling and (
                 kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") in ("none", 0)):
             if not self.native_inkling_guard:
                 raise ValueError("disabling Inkling thinking requires single-token segment markers")
@@ -3255,7 +3262,6 @@ class Service:
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         self.embeddings.path = None
         media = media_of(messages)
-        inkling = getattr(self.template, "inkling", False)
         if media:
             if self.vision is None and inkling:
                 # Inkling 2: tintero has no vision tower of its own (the GGUF leaves it out); with a "vision" entry in
@@ -3423,7 +3429,7 @@ class Service:
             raise ValueError("the prompt and its images do not match")
         ids = out
         # each <|video|> marker -> its frames, every frame an independent image wrapped in the image's own
-        # markers (GLM-5.3 reads a video as a row of pictures; no timestamp text between the frames)
+        # markers (a video is read as a row of pictures; no timestamp text between the frames)
         videos = [e for kind, e in enc if kind == "video"]
         if videos:
             vliteral = self.tok.encode(video_pad, parse_special=False)
@@ -3447,7 +3453,7 @@ class Service:
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req)
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
-        if req.get("strata_mcp") is True and self.mcp is not None:
+        if mcp_requested(req) and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
             tools = (tools or []) + self.mcp.template_tools(exclude=own) or None
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
@@ -3751,8 +3757,8 @@ class Service:
             return None
         # what follows the model's own last words: the template's turn end, the note, the next assistant opening.
         # (Not "p's tail plus f past p": a template may render the assistant turn it ends differently from the one
-        # before a user message - DeepSeek with no tools opens the current thinking with <think> and the earlier one
-        # without, so p is not a prefix of f there; f's own copy of the words is the same position in both.)
+        # before a user message - one that opens the current thinking with <think> and the earlier one without makes
+        # p not a prefix of f there; f's own copy of the words is the same position in both.)
         tail = f[f.rindex(mark) + len(mark):]
         if not tail:
             return None
@@ -3997,7 +4003,7 @@ class Service:
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
-        defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
+        defaults = self.sampling_defaults                     # the run config's
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
@@ -4070,7 +4076,6 @@ class Service:
         calls: list[dict] = []
         counted, my_started, my_first, queued = False, time.time(), None, False
         stat = RequestStat()                            # this request's live figures
-        stat.spec_off = request_spec_off(sampling)
         with self.status_lock:
             self.status["queued"] += 1
             queued = True                               # counted as waiting until its turn comes (below, or in finally)
@@ -4111,12 +4116,12 @@ class Service:
                 if self.native_inkling_guard and (not thinking or think_budget > 0):
                     # Disabling reasoning takes precedence over any token allowance.
                     ink_budget = InklingThinkingBudget(self.inkling_marks, think_budget if thinking else 0,
-                                                       max_new, allow_tools=bool(tools) and not thinking)
+                                                       max_new, allow_tools=bool(tools))
                 budgeted = in_think and think_budget > 0   # (0 = no budget: the end token is still tracked)
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
                 # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
-                # with a preferred floor of MAYA_GLM_THINK_RESERVE, 1024, capped at half the limit). A larger
+                # with a preferred floor of TINTERO_THINK_RESERVE, 1024, capped at half the limit). A larger
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
@@ -4391,11 +4396,9 @@ class Service:
                     if (last.get("prompt_tokens") or 0) > len(ids):
                         last = own_prompt_figures(last, len(ids))
                     started = my_started
-                    loaded = str((getattr(self.engine, "info", {}) or {}).get("cvec", 0)) not in ("0", "", "None")
                     hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
+                    upload_mib, disk_mib = last.get("upload_mib"), last.get("disk_mib")
                     row = {
-                        "projection": (sampling or {}).get("experimental_speed_projection") is not False
-                        if loaded else None,
                         "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                         "api": (sampling or {}).get("_api"),
                         "prefill_tok_s": round((len(ids) - (last.get("reused") or 0)) / (last["prompt_ms"] / 1000), 1)
@@ -4406,9 +4409,11 @@ class Service:
                         "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                         if n and last.get("generated") and last.get("decode_ms") else None,
                         "hit_rate": hit_rate,
+                        # the experts' MiB this request moved into VRAM and read from disk (None: not reported)
+                        "expert_upload_mib": round(upload_mib, 1) if upload_mib is not None else None,
+                        "expert_disk_mib": round(disk_mib, 1) if disk_mib is not None else None,
                         # the drafts offered and kept (the engine's DONE line; None: it reported none)
                         "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
-                        "spec_off": stat.spec_off,
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
                     t = self.totals
@@ -4419,6 +4424,11 @@ class Service:
                     t["output_tokens"] += n
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
+                    if last.get("lookups") is not None:
+                        t["expert_hits"] += last.get("hits") or 0
+                        t["expert_lookups"] += last["lookups"]
+                    t["expert_upload_mib"] += upload_mib or 0.0
+                    t["expert_disk_mib"] += disk_mib or 0.0
                     if calls:
                         timings = request_timings(len(ids), n, last)
                         self.last_timings = dict(timings, at=int(time.time())) if timings else None
@@ -4450,7 +4460,7 @@ class Service:
                        "timings": timings, "stop_sequence": matched if finish == "stop" else None}
 
 
-CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups")
+CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib")
 
 
 def merge_calls(calls: list[dict]) -> dict:
@@ -4644,7 +4654,7 @@ def json_from_text(text: str) -> str:
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
-    an empty delta and a `strata_mcp` field, which only the web app reads."""
+    an empty delta and a `tintero_mcp` field (and `strata_mcp`, its older name), which only the web app reads."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
 
     def chunk(delta, finish=None):
@@ -4682,7 +4692,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield None
         elif kind == "mcp":
             c = chunk({})
-            c["strata_mcp"] = x
+            c["tintero_mcp"] = c["strata_mcp"] = x
             yield c
         elif kind == "event":
             ev: Event = x
@@ -4756,8 +4766,8 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
     for c in chunks:
         if c is None or c.get("prompt_progress"):  # a heartbeat, a prompt-progress chunk: not answer content
             continue
-        if c.get("strata_mcp"):
-            mcp.append(c["strata_mcp"])
+        if c.get("tintero_mcp") or c.get("strata_mcp"):
+            mcp.append(c.get("tintero_mcp") or c["strata_mcp"])
         lp = c["choices"][0].get("logprobs") or {}
         lp_content += lp.get("content") or []
         lp_reasoning += lp.get("reasoning_content") or []
@@ -4781,7 +4791,7 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
     if calls:
         msg["tool_calls"] = calls
     if mcp:
-        msg["strata_mcp"] = mcp
+        msg["tintero_mcp"] = msg["strata_mcp"] = mcp
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
            "usage": last["usage"]}
@@ -5222,6 +5232,34 @@ def make_handler(svc: Service):
             elif self._authorized():
                 self._json(404, {"error": {"message": "not found"}})
 
+        def _web_file(self, name, index=False):
+            """The web app (serve/web): public like /health, since every call it makes sends the key itself.  The page
+            only at / (relative paths resolve from there); under /web/ the page's own files, by plain name, never a
+            link or anything outside serve/web."""
+            ext = os.path.splitext(name)[1].lower()
+            kind = WEB_TYPES.get(ext)
+            ok = index or (WEB_NAME.fullmatch(name) is not None and ext != ".html")
+            try:
+                f = WEB_DIR / name
+                ok = ok and kind is not None and f.is_file() and not f.is_symlink() \
+                    and f.resolve().parent == WEB_DIR.resolve()
+                body = f.read_bytes() if ok else b""
+            except (OSError, ValueError):
+                ok = False
+            if not ok:
+                self._json(404, {"error": {"message": "not found"}})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", WEB_CSP)
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path == "/models/sse":
@@ -5229,6 +5267,13 @@ def make_handler(svc: Service):
                 return
             if path.startswith("/v1/responses/"):
                 self._response_resource()
+                return
+            raw = self.path.split("?")[0]
+            if raw == "/":
+                self._web_file("index.html", index=True)
+                return
+            if raw.startswith("/web/"):
+                self._web_file(raw[len("/web/"):])
                 return
             if path == "/metrics":
                 if self._authorized():
@@ -5252,16 +5297,14 @@ def make_handler(svc: Service):
             if path == "/health":
                 # the run config's recommended settings: the web app's Chat defaults until its user picks their own
                 rec = {k: v for k, v in svc.sampling_defaults.items() if k in ("temperature", "top_p", "top_k", "min_p")}
-                if svc.default_effort:   # (MiniMax's and Inkling's by their own names, CYBER-FROST's by Qwen's three)
+                if svc.default_effort:   # (Inkling's by its own names)
                     named = getattr(svc.template, "inkling", False)
                     rec["reasoning_effort"] = (effort_name if named else effort_level)(
                         svc.default_effort) or svc.default_effort
-                    if getattr(svc.template, "forced_thinking", False):
-                        rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                 engine_info = getattr(svc.engine, "info", {})
                 slot_info = {key: engine_info[key] for key in ("cache_slots", "active_slots", "slot_park_mib")
                              if key in engine_info}
-                status = "updating" if svc.updater.busy() else "reloading" if svc.reloading() else "ok"
+                status = "reloading" if svc.reloading() else "ok"
                 engine_ready = getattr(svc.engine, "ready", getattr(svc.engine, "alive", None))
                 ready = (status == "ok" and not svc.unloaded and svc.engine.max_context > 0
                          and (engine_ready is None or engine_ready()))
@@ -5269,10 +5312,8 @@ def make_handler(svc: Service):
                                  "max_context": svc.engine.max_context, "model": svc.model,
                                  **slot_info,
                                  "max_text_file": text_file_limit(svc.engine.max_context),
-                                 "model_label": svc.model_label,   # (the model first: "GLM-5.3-Flash · Maya-S24")
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
-                                 # videos: the llama.cpp encoder's (as /v1/models' input_modalities); DeepSeek's and
-                                 # MiniMax's engine-run towers read pictures only
+                                 # videos: as /v1/models' input_modalities
                                  "videos": svc.supports_video(),
                                  "version": MAYA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
@@ -5287,8 +5328,8 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, svc.think_budget_info())
             elif path == "/api/update":
-                # About > Updates: the latest release (GitHub, cached six hours; ?force=1 asks now) and whether this
-                # folder can update itself
+                # About > Updates: the latest release (GitHub, cached six hours; ?force=1 asks now) and how to
+                # install it
                 if self._authorized():
                     self._json(200, svc.updater.check(force="force=1" in self.path))
             elif path == "/status":
@@ -5312,11 +5353,10 @@ def make_handler(svc: Service):
                              "status": {"value": "loaded" if loaded else "unloaded"},
                              "meta": {"n_ctx": svc.engine.max_context},
                              # (the same capacity under the name generic OpenAI-compatible
-                             # clients read on a model listing: DeepSeek Harness's pi-ai discovery,
-                             # open-webui, llama.cpp's server clients, ... - n_ctx stays above;
+                             # clients read on a model listing: pi-ai discovery, open-webui, llama.cpp's server clients, ... - n_ctx stays above;
                              # no max_output_tokens: a client asking for the whole context as output gets a 400)
                              "context_length": svc.engine.max_context,
-                             # (videos: the llama.cpp encoder's - GLM's; DeepSeek's encoder reads pictures only)
+                             # (videos: Service.supports_video)
                              "architecture": {"input_modalities": ["text"] if svc.vision is None else
                                               ["text", "image", "video"] if svc.supports_video() else
                                               ["text", "image"],
@@ -5451,10 +5491,9 @@ def make_handler(svc: Service):
                 if path == "/detokenize":
                     self._json(200, svc.detokenize(req))
                     return
-                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and (svc.reloading() or svc.updater.busy()):
-                    # a context change is reloading the model, or Maya is updating: say so, and when to try again
-                    why = ("Tintero is updating and starts again in a few minutes" if svc.updater.busy() else
-                           "the model is reloading with a new context size; try again in a minute")
+                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and svc.reloading():
+                    # a context change is reloading the model: say so, and when to try again
+                    why = "the model is reloading with a new context size; try again in a minute"
                     body = json.dumps({"error": {"type": "overloaded_error", "message": why}}).encode()
                     self.send_response(503)
                     self.send_header("Content-Type", "application/json")
@@ -5506,12 +5545,12 @@ def make_handler(svc: Service):
             if hasattr(svc.engine, "alive") and not svc.engine.alive() and not svc.unloaded:
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
-            defaults = {**svc.sampling_defaults, **svc.shared}
+            defaults = svc.sampling_defaults
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
             params = {names.get(k, k): v for k, v in defaults.items()
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
-            params["n_predict"] = svc.shared.get("max_tokens", -1)
+            params["n_predict"] = -1
             props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
                      "total_slots": max(1, int(getattr(svc.engine, "multi", 0) or 0)), "model_alias": svc.model, "chat_template": svc.template.source,
                      "modalities": {"vision": svc.vision is not None}, "models_autoload": False,
@@ -5520,9 +5559,9 @@ def make_handler(svc: Service):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
-                props["build_info"] = "Strata " + str(version)
-            # Maya's refusal ablation: whether the engine has a direction loaded (the Chat's switch shows only then),
-            # and the model's default for requests that leave `ablate` out (the Models page's)
+                props["build_info"] = "Tintero " + str(version)
+            # the refusal ablation: whether the engine has a direction loaded (the Chat's switch shows only then),
+            # and the default for requests that leave `ablate` out
             props["ablate"] = svc.ablate_state()
             self._json(200, props)
 
@@ -5590,7 +5629,6 @@ def make_handler(svc: Service):
                 sampling["_live_lora"] = self._resolve_lora(req)
             validation = sampling.pop("_response_validation")
             history = input_items(req["input"]) if req.get("store") else None
-            sampling = svc.with_shared(sampling, "openai")
             sampling["_api"] = "openai"
             sampling["_responses"] = True
             svc.check_request(sampling)
@@ -5645,7 +5683,7 @@ def make_handler(svc: Service):
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
                 sampling["_qwen4_system"] = kw.get("_qwen4_system")
-                effective = {**svc.sampling_defaults, **svc.shared, **sampling}
+                effective = {**svc.sampling_defaults, **sampling}
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
                 save = (lambda out: svc.responses.put(owner, out, history)) if req.get("store") and persist else None
@@ -5660,12 +5698,11 @@ def make_handler(svc: Service):
         def _openai(self, req):
             if svc.live_lora is not None:
                 req["_live_lora"] = self._resolve_lora(req)
-            req = svc.with_shared(req, "openai")
             req["_api"] = "openai"
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req)
             max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            use_mcp = mcp_requested(req) and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
@@ -5679,7 +5716,6 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             if svc.live_lora is not None:
                 req["_live_lora"] = self._resolve_lora(req)
-            req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
             svc.check_request(req)
             messages, tools, kw = anthropic_to_messages(req)
@@ -5838,26 +5874,6 @@ def apply_server_env(cfg: dict) -> None:
     Server.request_queue_size = _backlog()
 
 
-def warn_tight_ram(arena_mib) -> None:
-    """The model's experts live in RAM (INFO arena_mib, engine 0.1.10+).  With less than ~6 GB left beside them for the
-    system, the engine and this server, Linux ends the engine mid-answer when memory runs out (issue #27) and Windows
-    pages to disk; say so at start instead of after a lost answer."""
-    if not isinstance(arena_mib, int) or arena_mib <= 0:
-        return
-    try:
-        import psutil
-        total = psutil.virtual_memory().total
-    except Exception:  # noqa: BLE001 - psutil is optional here
-        return
-    left = total / 2**30 - arena_mib / 1024
-    if left < 6:
-        print(f"[tintero] WARNING: RAM is tight - the model's experts take {arena_mib / 1024:.1f} GB of this PC's "
-              f"{total / 2**30:.0f} GB, leaving {left:.1f} GB for everything else. "
-              + ("Linux may stop the engine in the middle of an answer. " if os.name != "nt" else
-                 "Windows will slow down (paging to disk). ")
-              + "Close other programs, or run START-HERE --setup and pick a smaller size (Q2_0 / IQ2_XS).", flush=True)
-
-
 def lan_addresses() -> list[str]:
     """This PC's IPv4 addresses on its networks (what another device types in), without loopback/link-local."""
     import socket
@@ -5885,53 +5901,6 @@ def serve(svc: Service, host="127.0.0.1", port=DEFAULT_PORT) -> ThreadingHTTPSer
     return httpd
 
 
-def clean_shared_defaults(d) -> dict:
-    """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
-    if d is None:
-        return {}
-    if not isinstance(d, dict):
-        raise ValueError("defaults must be an object")
-    out = {}
-    for key, value in d.items():
-        if value is None or value == "":
-            continue
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "reasoning_effort":   # (kept by its own name: medium / xhigh are MiniMax's, GLM's High / Max else)
-            if effort_level(value) is None:
-                raise ValueError(f"reasoning_effort: {EFFORT_WORDS}")
-            value = effort_name(value)
-        elif key == "temperature":
-            if not number or not 0 <= value <= 2:
-                raise ValueError("temperature: 0..2")
-        elif key == "top_p":
-            if not number or not 0 < value <= 1:
-                raise ValueError("top_p: 0 < top_p <= 1")
-        elif key == "min_p":                            # the Chat's Min-p (the Creative preset's 0.05)
-            if not number or not 0 <= value < 1:
-                raise ValueError("min_p: 0 <= min_p < 1")
-        elif key == "top_k":
-            if not number or value != int(value) or not 0 <= value <= TOP_K_MAX:   # (0: no top-k cut - the page's "off")
-                raise ValueError(f"top_k: an integer 0..{TOP_K_MAX}")
-            value = int(value)
-        elif key in ("seed", "max_tokens"):
-            if not number or value != int(value) or value <= 0:
-                raise ValueError(f"{key}: a positive integer")
-            value = int(value)
-        elif key == "repetition_penalty":               # (the Chat's penalties: only those its user set)
-            if not number or not 0 < value <= 10:
-                raise ValueError("repetition_penalty: above 0, at most 10 (1 = off)")
-        elif key in ("frequency_penalty", "presence_penalty"):
-            if not number or not -2 <= value <= 2:
-                raise ValueError(f"{key}: -2..2 (0 = off)")
-        elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise ValueError("experimental_speed_projection: true or false")
-        else:
-            raise ValueError(f"unknown setting {key!r}")
-        out[key] = float(value) if key in ("temperature", "top_p", "min_p") or key.endswith("_penalty") else value
-    return out
-
-
 def chat_template_path(tpath: Path) -> Path:
     template = tpath / "chat_template.jinja"
     return template if template.is_file() else ROOT / "serve/chat_template.jinja"
@@ -5952,8 +5921,8 @@ def gguf_frontend(path: Path):
 
 def checked_config_effort(cfg: dict, template, maya: bool) -> dict:
     """The run config with its reasoning_effort checked by the model's family (its chat template), before the model
-    loads (#807): a config without one gets the model's own level (the real engine); DeepSeek's "42" becomes its level
-    42 of 100 (#768).  A bad value stops the start at once (SystemExit), a number meant as tokens pointed to
+    loads (#807): a config without one gets the model's own level (the real engine); a number from 1 to 100 is a level
+    of its own (#768).  A bad value stops the start at once (SystemExit), a number meant as tokens pointed to
     thinking_budget."""
     if "reasoning_effort" not in cfg and maya:          # (a config without one: the model's own level)
         cfg = dict(cfg, reasoning_effort="auto")
@@ -5965,7 +5934,7 @@ def checked_config_effort(cfg: dict, template, maya: bool) -> dict:
     return cfg
 
 
-def sampling_defaults_from_config(cfg: dict) -> dict:
+def sampling_defaults_from_config(cfg: dict, env: dict | None = None) -> dict:
     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
     a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
     presence_penalty, repetition_penalty, frequency_penalty, penalty_last_n, seed.  The request's own fields
@@ -6014,11 +5983,6 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not number or value != int(value) or value <= 0:
                 raise SystemExit(f"[tintero] config sampling.seed={value!r}: expected a positive integer")
             out[key] = int(value)
-        elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise SystemExit(f"[tintero] config sampling.experimental_speed_projection={value!r}: expected true or "
-                                 "false (the default for requests that leave it out, when the engine has the vector)")
-            out[key] = value
         elif key == "ablate":
             if not isinstance(value, bool):
                 raise SystemExit(f"[tintero] config sampling.ablate={value!r}: expected true or false (the refusal "
@@ -6029,6 +5993,8 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     ablate = cfg.get("ablate")
     if isinstance(ablate, dict) and isinstance(ablate.get("default"), bool):
         out.setdefault("ablate", ablate["default"])
+    if env is not None and detect_ablation_target(cfg) == "ik2" and parse_ik2_ablate_mode(env.get("IK2_ABLATE_MODE")) == "on":
+        out.setdefault("ablate", True)
     return out
 
 
@@ -6238,7 +6204,7 @@ def main(argv=None) -> int:
                     help="require API keys for generation and protected routes. Send Authorization: Bearer KEY "
                          "or x-api-key. Separate keys with commas. Also TINTERO_API_KEY.")
     ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
-                                         "{...}}); clients can opt in with strata_mcp (also \"mcp_servers\" in "
+                                         "{...}}); clients can opt in with tintero_mcp (also \"mcp_servers\" in "
                                          "the config)")
     ap.add_argument("--parent-pipe", action="store_true",
                     help="stdin is a pipe from the program that started this server (tintero.py), open while it runs: "
@@ -6321,13 +6287,16 @@ def main(argv=None) -> int:
     hub = hub_from_config(cfg, a.mcp_config)
     if a.engine == "tintero":
         vision = None
-        env = child_env(cfg)
+        try:
+            env = child_env(cfg)
+        except ValueError as exc:
+            ap.error(str(exc))
         if lora_directory:
             env["TINTERO_QWEN4_LIVE_LORA"] = "1"
             env["TINTERO_QWEN4_LORA_CACHE_MIB"] = str(cache_mib)
             env["IK2_LIVE_LORA"] = "1"
             env["IK2_LORA_CACHE_MIB"] = str(cache_mib)
-        sampling_defaults = sampling_defaults_from_config(cfg)
+        sampling_defaults = sampling_defaults_from_config(cfg, env)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
             sampling_defaults = {"temperature": 1.0, "top_p": 1.0, **sampling_defaults}
         if sampling_defaults:
@@ -6385,7 +6354,6 @@ def main(argv=None) -> int:
                 vision.close()
             ap.error("lora_directory requires a native engine with live LoRA support")
         engine.load_s = round(time.time() - t0, 1)
-        warn_tight_ram(engine.info.get("arena_mib"))
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],
@@ -6399,13 +6367,11 @@ def main(argv=None) -> int:
         print(f"[tintero] {engine.multi} conversations at once (--parallel)", flush=True)
     if cfg.get("reasoning_effort"):
         svc.default_effort = cfg["reasoning_effort"]    # (checked before the load: checked_config_effort)
-        # (#363: DeepSeek's 1..100 budget is a level of its own - it was shown as "none")
+        # (#363: a 1..100 budget is a level of its own - it was shown as "none")
         level = (effort_name if getattr(svc.template, "inkling", False) else effort_level)(
             svc.default_effort) or \
             (f"{svc.default_effort} of 100" if type(svc.default_effort) is int
                                                      else "none")
-        if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
-            level = QWEN_EFFORT.get(level, level)
         print(f"[tintero] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",
               flush=True)
@@ -6452,15 +6418,6 @@ def main(argv=None) -> int:
     if a.engine == "tintero" and "--model" in args[:-1]:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(gguf)), daemon=True).start()
-    if a.config:                                        # the Chat settings shared with other apps, from last time
-        shared_path = Path(a.config).with_suffix(".shared-settings.json")
-        try:
-            svc.shared = clean_shared_defaults(json.loads(shared_path.read_text(encoding="utf-8")))
-            if svc.shared:
-                print("[tintero] other apps use the Chat settings: " +
-                      ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
-        except (OSError, ValueError):
-            svc.shared = {}
     if hub is not None:
         import atexit
         svc.mcp = hub

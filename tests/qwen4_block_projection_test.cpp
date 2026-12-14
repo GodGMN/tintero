@@ -67,5 +67,20 @@ int main(int argc, char** argv) {
     reject(width, "1:3", "1.55");
     std::remove(path);
     reject(width, "1:3", "1.55");
+    if (std::ifstream bundled("tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.f32", std::ios::binary); bundled) {
+        bundled.close();
+        const auto ship = BlockProjection::load(
+            "tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.f32", width, 40, "8:36", "1.55");
+        if (ship.first_layer != 8 || ship.end_layer != 36 || std::abs(ship.scale - 1.55f) > 1e-6f)
+            throw std::runtime_error("bundled Qwen4 direction metadata mismatch");
+        for (int layer = 0; layer < 40; ++layer) {
+            const float* u0 = ship.directions.data() + size_t(layer) * BlockProjection::rank * width;
+            const float* u1 = u0 + width;
+            if (std::abs(std::inner_product(u0, u0 + width, u0, 0.0) - 1) > 1e-5 ||
+                std::abs(std::inner_product(u1, u1 + width, u1, 0.0) - 1) > 1e-5 ||
+                std::abs(std::inner_product(u0, u0 + width, u1, 0.0)) > 1e-5)
+                throw std::runtime_error("bundled Qwen4 direction layer is not orthonormal");
+        }
+    }
     std::puts("layer directions, Gram-Schmidt and invalid fixtures passed");
 }

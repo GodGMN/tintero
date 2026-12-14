@@ -259,8 +259,8 @@ error rather than claiming successful cancellation.
 
 All values are integer server settings, read at Service creation. Put them in the
 config's `env` block, or export them before starting Tintero. Names below have the
-prefix **`TINTERO_GLM_RESPONSES_`**. Existing `MAYA_GLM_RESPONSES_` names still
-work. Owner cache quotas default to 0 (disabled); all
+prefix **`TINTERO_RESPONSES_`**. The older `TINTERO_GLM_RESPONSES_` and
+`MAYA_GLM_RESPONSES_` names still work. Owner cache quotas default to 0 (disabled); all
 other values must be positive. Byte values count serialized data, not process RSS.
 
 | Suffix | Default | Meaning |
@@ -285,7 +285,8 @@ other values must be positive. Byte values count serialized data, not process RS
 | STREAM_TIMEOUT_S | 5 | Background socket write timeout |
 
 `/v1/status` exposes aggregate cache/job statistics. `/metrics/prometheus` exports
-`maya:responses_cache_*` and `maya:responses_jobs_*`, including occupancy, hits,
+`tintero:responses_cache_*` and `tintero:responses_jobs_*` (and, for one release, the same
+series under the older `maya:` prefix), including occupancy, hits,
 misses, writes, rejection/eviction/expiry counts, timings, in-flight assembly,
 queue/running jobs, event bytes and readers. No credential identifiers or prompt
 contents appear in metrics. Request-owned decoded histories are released by their
@@ -305,4 +306,4 @@ Unsupported parameters and item types return HTTP 400 before generation. In part
   input truncation, and non-default service tiers.
 
 Use `/v1/chat/completions` for Tintero-specific extensions such as `return_progress`
-and `strata_mcp`. The `/v1/status` dialect list advertises the Responses endpoint.
+and `tintero_mcp` (or its older name `strata_mcp`). The `/v1/status` dialect list advertises the Responses endpoint.

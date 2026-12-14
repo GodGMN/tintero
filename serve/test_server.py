@@ -352,11 +352,8 @@ class ThinkingLevels(unittest.TestCase):
 
 
 class SpelledStopMarker(unittest.TestCase):
-    """GLM-5.3 sometimes writes its turn's end, <|user|>, out of ordinary pieces: the answer must end there, and a
+    """A model that writes its turn's end, <|endoftext|>, out of ordinary pieces: the answer must end there, and a
     '<|' that is not a marker must still reach the client."""
-
-    class GlmTok(ByteTokenizer):
-        SPECIALS = ByteTokenizer.SPECIALS + ["<|user|>"]
 
     class Spelled(MockEngine):
         def __init__(self, tok, text):
@@ -364,7 +361,7 @@ class SpelledStopMarker(unittest.TestCase):
             self.script = list(text.encode("utf-8"))          # byte pieces only: no special id ever arrives
 
     def answer(self, text):
-        tok = self.GlmTok()
+        tok = ByteTokenizer()
         svc = Service(self.Spelled(tok, text), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         out, done = "", None
         for kind, v in svc.run(tok.encode("hi"), False, None, 200, {}, threading.Event()):
@@ -375,10 +372,10 @@ class SpelledStopMarker(unittest.TestCase):
         return out, done["finish"]
 
     def test_marker_ends_the_answer(self):
-        self.assertEqual(self.answer("71 is the largest.<|user|>The user asked"), ("71 is the largest.", "stop"))
+        self.assertEqual(self.answer("71 is the largest.<|endoftext|>The user asked"), ("71 is the largest.", "stop"))
 
     def test_lookalikes_pass(self):
-        self.assertEqual(self.answer("a <|b|> and x<|use"), ("a <|b|> and x<|use", "length"))
+        self.assertEqual(self.answer("a <|b|> and x<|endof"), ("a <|b|> and x<|endof", "length"))
 
 
 class LiteralSpecials(unittest.TestCase):
@@ -592,51 +589,6 @@ class SamplingKeys(unittest.TestCase):
         for bad in (-1, True, 2.5, "20"):
             self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)
 
-    def test_tune_keys(self):
-        k = self.keys(temperature=0, strata_tune={"pcie_frac": 0.2, "spec_min_p": 0.7})
-        self.assertIn("pcie_frac=0.2", k)
-        self.assertIn("spec_min_p=0.7", k)
-        bad = self.keys(strata_tune={"pcie_frac": 3, "spec_min_p": True, "pool_workers": 2})
-        self.assertFalse([x for x in bad if x.split("=")[0] in ("pcie_frac", "spec_min_p", "pool_workers")])
-        self.assertIn("spec=6", self.keys(temperature=0, strata_tune={"spec": 6}))
-        self.assertIn("spec=1", self.keys(temperature=0, strata_tune={"spec": 1}))
-        for bad in (0, 17, True, 4.0, "6"):
-            self.assertFalse([x for x in self.keys(strata_tune={"spec": bad}) if x.startswith("spec=")], bad)
-
-    def test_suffix_draft_tune_key(self):
-        # the DeepSeek engine's prompt lookup for one request (an A/B in one engine): 0 or 1, nothing else
-        self.assertIn("suffix_draft=0", self.keys(temperature=0, strata_tune={"suffix_draft": 0}))
-        self.assertIn("suffix_draft=1", self.keys(temperature=0.7, strata_tune={"suffix_draft": 1}))
-        for bad in (2, -1, True, 1.0, "1"):
-            self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"suffix_draft": bad})
-                              if k.startswith("suffix_draft=")], bad)
-        # ... and its trusted rounds (a lookup verified alone, no draft made): 0 or 1, nothing else
-        self.assertIn("lookup_trust=0", self.keys(temperature=0, strata_tune={"lookup_trust": 0}))
-        self.assertIn("lookup_trust=1", self.keys(temperature=0.7, strata_tune={"lookup_trust": 1}))
-        for bad in (2, -1, True, 1.0, "1"):
-            self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"lookup_trust": bad})
-                              if k.startswith("lookup_trust=")], bad)
-
-    def test_read_chunks_tune_key(self):
-        # setup's calibration of the disk reads' size: 1-16 pieces, nothing else
-        self.assertIn("read_chunks=4", self.keys(temperature=0, strata_tune={"read_chunks": 4}))
-        for bad in (0, 17, True, 2.5, "4"):
-            self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"read_chunks": bad})
-                              if k.startswith("read_chunks=")], bad)
-
-    def test_miss_skip_tune_keys(self):
-        # the GLM engine's light-miss bar and first layer for one request (MAYA_GLM_MISS_SKIP_W / _FROM)
-        k = self.keys(temperature=0, strata_tune={"miss_skip_w": 0.14, "miss_skip_from": 23})
-        self.assertIn("miss_skip_w=0.14", k)
-        self.assertIn("miss_skip_from=23", k)
-        self.assertIn("miss_skip_w=0.0", self.keys(temperature=0, strata_tune={"miss_skip_w": 0}))   # 0: off for it
-        for bad in (-0.1, 1.5, True, "0.1"):
-            self.assertFalse([x for x in self.keys(temperature=0, strata_tune={"miss_skip_w": bad})
-                              if x.startswith("miss_skip_w=")], bad)
-        for bad in (-1, 1001, True, 2.5, "23"):
-            self.assertFalse([x for x in self.keys(temperature=0, strata_tune={"miss_skip_from": bad})
-                              if x.startswith("miss_skip_from=")], bad)
-
     def test_penalty_window(self):
         self.assertIn("penalty_last_n=64", self.keys(presence_penalty=1.5))
         self.assertIn("penalty_last_n=4096", self.keys(repetition_penalty=1.1, penalty_last_n=4096))
@@ -727,9 +679,17 @@ for line in sys.stdin:
                     engine.proc.stdout.close()
 
     def test_legacy_keys_get_named_http_errors(self):
+        legacy = {"cvec": 1, "experimental_speed_projection": True, "strata_tune": {"spec": 1}, "pcie_frac": 0.5,
+                  "think_budget": 8, "think_stop": "32", "_think_soft": 16}
+        inkling_only = {"logit_bias": {"65": 1}, "logprobs": True, "ignore_eos": True}
+        for kind, refused in (("ik2", {**legacy, **inkling_only}), ("qwen4", legacy)):
+            with self.subTest(engine=kind):
+                self._legacy_keys_refused(kind, refused)
+
+    def _legacy_keys_refused(self, kind, refused):
         tok = ByteTokenizer()
         engine = MockEngine(tok, "answer", max_context=CTX)
-        engine.info = {"engine_kind": "ik2"}
+        engine.info = {"engine_kind": kind}
         svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         self.addCleanup(httpd.server_close)
@@ -742,9 +702,7 @@ for line in sys.stdin:
                                          headers={"Content-Type": "application/json"})
             return urllib.request.urlopen(req, timeout=5)
 
-        for key, value in {"cvec": 1, "experimental_speed_projection": True, "strata_tune": {"spec": 1},
-                           "think_budget": 8, "think_stop": "32", "_think_soft": 16,
-                           "logit_bias": {"65": 1}, "logprobs": True, "ignore_eos": True}.items():
+        for key, value in refused.items():
             with self.subTest(key=key):
                 with self.assertRaises(urllib.error.HTTPError) as error:
                     post(**{key: value})
@@ -780,17 +738,13 @@ class RequestChecks(unittest.TestCase):
             self.assertTrue(str(cm.exception).startswith(field + ":"), cm.exception)
 
     def test_top_k_range(self):
-        """top_k as tintero takes it: 0..TOP_K_MAX in the Chat's shared settings and the run config (a request's own
-        top_k is only type-checked: a wider one goes to the engine as TOP_K_MAX, SamplingKeys)."""
-        from serve.server import TOP_K_MAX, clean_shared_defaults, sampling_defaults_from_config
+        """top_k as tintero takes it: 0..TOP_K_MAX in the run config (a request's own top_k is only type-checked: a
+        wider one goes to the engine as TOP_K_MAX, SamplingKeys)."""
+        from serve.server import TOP_K_MAX, sampling_defaults_from_config
         self.assertEqual(TOP_K_MAX, 1000)
         for tk in (0, 64, 65, 1000):
-            self.assertEqual(clean_shared_defaults({"top_k": tk})["top_k"], tk)
             self.assertEqual(sampling_defaults_from_config({"sampling": {"top_k": tk}})["top_k"], tk)
         for tk in (1001, -1):
-            with self.assertRaises(ValueError) as cm:
-                clean_shared_defaults({"top_k": tk})
-            self.assertEqual(str(cm.exception), "top_k: an integer 0..1000")
             with self.assertRaises(SystemExit):
                 sampling_defaults_from_config({"sampling": {"top_k": tk}})
 
@@ -898,7 +852,8 @@ class PrometheusMetrics(unittest.TestCase):
                 self.assertTrue(r.headers["Content-Type"].startswith("text/plain; version=0.0.4"))
                 text = r.read().decode()
             lines = dict(l.split(" ", 1) for l in text.splitlines() if not l.startswith("#"))
-            self.assertEqual(lines["maya:requests_total"], "1")
+            self.assertEqual(lines["tintero:requests_total"], "1")
+            self.assertEqual(lines["maya:requests_total"], "1")                 # (the older name, one release)
             self.assertGreater(int(lines["llamacpp:tokens_predicted_total"]), 0)
             self.assertEqual(lines["llamacpp:requests_deferred"], "0")
             self.assertIn("# TYPE llamacpp:prompt_tokens_total counter", text)
@@ -939,6 +894,165 @@ class GpuChoice(unittest.TestCase):
         plain = child_env({})                     # no choice: the environment as it was (existing installs)
         self.assertEqual(plain.get("CUDA_VISIBLE_DEVICES"), os.environ.get("CUDA_VISIBLE_DEVICES"))
         self.assertEqual(plain.get("CUDA_DEVICE_ORDER"), os.environ.get("CUDA_DEVICE_ORDER"))
+
+    def test_bundled_ablation_autoload_qwen4(self):
+        import tempfile
+        from gguf import GGUFWriter
+        from serve.server import (
+            QWEN4_BUNDLED_ABLATE_REL,
+            ROOT,
+            child_env,
+            sampling_defaults_from_config,
+        )
+
+        bundled = (ROOT / QWEN4_BUNDLED_ABLATE_REL).resolve()
+        self.assertTrue(bundled.is_file())
+        preset = json.loads((ROOT / "docs/qwen4/native-q4-k-m.json").read_text(encoding="utf-8"))
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("QWEN4_ABLATE", "IK2_ABLATE"))}
+
+        with unittest.mock.patch.dict(os.environ, clean_env, clear=True):
+            env = child_env(preset)
+            self.assertEqual(Path(env["QWEN4_ABLATE_VEC"]).resolve(), bundled)
+            self.assertNotIn("ablate", sampling_defaults_from_config(preset, env))
+
+            # Explicit empty QWEN4_ABLATE_VEC disables loading completely.
+            with unittest.mock.patch.dict(os.environ, {"QWEN4_ABLATE_VEC": ""}):
+                disabled = child_env(preset)
+                self.assertEqual(disabled["QWEN4_ABLATE_VEC"], "")
+            cfg_disabled = {**preset, "env": {"QWEN4_ABLATE_VEC": ""}}
+            self.assertEqual(child_env(cfg_disabled)["QWEN4_ABLATE_VEC"], "")
+
+            # Explicit relative path resolves against installation root when missing from cwd.
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_rel = {**preset, "cwd": tmp, "env": {"QWEN4_ABLATE_VEC": str(QWEN4_BUNDLED_ABLATE_REL)}}
+                self.assertEqual(Path(child_env(cfg_rel)["QWEN4_ABLATE_VEC"]).resolve(), bundled)
+
+                # GGUF shape check: compatible 40-layer 2048-wide Qwen4 (with or without MTP) auto-loads;
+                # incompatible synthetic Qwen4 skips auto-load.
+                for name, width, blocks, nextn, expected in (
+                    ("qwen4-40.gguf", 2048, 40, 0, True),
+                    ("qwen4-mtp.gguf", 2048, 41, 1, True),
+                    ("qwen4-tiny.gguf", 2048, 4, 0, False),
+                    ("qwen4-narrow.gguf", 1024, 40, 0, False),
+                ):
+                    model = Path(tmp) / name
+                    w = GGUFWriter(model, "qwen4exp")
+                    w.add_uint32("qwen4exp.embedding_length", width)
+                    w.add_uint32("qwen4exp.block_count", blocks)
+                    if nextn:
+                        w.add_uint32("qwen4exp.nextn_predict_layers", nextn)
+                    w.write_header_to_file()
+                    w.write_kv_data_to_file()
+                    w.close()
+                    cfg_model = {"args": ["--model", str(model)], "model_name": "custom-name"}
+                    got = child_env(cfg_model)
+                    if expected:
+                        self.assertEqual(Path(got["QWEN4_ABLATE_VEC"]).resolve(), bundled, name)
+                    else:
+                        self.assertNotIn("QWEN4_ABLATE_VEC", got, name)
+
+    def test_bundled_ablation_autoload_inkling_and_mode(self):
+        import tempfile
+        from gguf import GGUFWriter
+        from serve.server import ROOT, child_env, sampling_defaults_from_config
+
+        bundled = (ROOT / "tools/ik2_ablate/directions/v21-pc4.f32").resolve()
+        self.assertTrue(bundled.is_file())
+        preset = json.loads((ROOT / "docs/inkling2-mini/cuda-24gb-fp4.json").read_text(encoding="utf-8"))
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("QWEN4_ABLATE", "IK2_ABLATE"))}
+
+        with unittest.mock.patch.dict(os.environ, clean_env, clear=True):
+            # Default (unset) and explicit auto: direction loaded, ablation off by default.
+            for mode_env in ({}, {"IK2_ABLATE_MODE": ""}, {"IK2_ABLATE_MODE": "auto"}):
+                with unittest.mock.patch.dict(os.environ, mode_env):
+                    env = child_env(preset)
+                    self.assertEqual(Path(env["IK2_ABLATE"]).resolve(), bundled)
+                    self.assertEqual(env["IK2_ABLATE_SCALE"], "1.6")
+                    self.assertEqual(env["IK2_ABLATE_VISITS"], "22:48")
+                    self.assertEqual(env["IK2_ABLATE_KEEP_NORM"], "1")
+                    self.assertNotIn("ablate", sampling_defaults_from_config(preset, env))
+
+            # Mode on aliases: direction loaded AND default ablation enabled unless preset opts out.
+            for alias in ("on", "1", "true", "cyber", "v21-pc4-kn", "ON"):
+                with unittest.mock.patch.dict(os.environ, {"IK2_ABLATE_MODE": alias}):
+                    env = child_env(preset)
+                    self.assertEqual(Path(env["IK2_ABLATE"]).resolve(), bundled)
+                    self.assertEqual(env["IK2_ABLATE_SCALE"], "1.6")
+                    self.assertTrue(sampling_defaults_from_config(preset, env)["ablate"])
+                    explicit_off = {**preset, "sampling": {**preset["sampling"], "ablate": False}}
+                    self.assertFalse(sampling_defaults_from_config(explicit_off, env)["ablate"])
+
+            # Mode on respects user overrides for scale/visits/keep_norm.
+            with unittest.mock.patch.dict(os.environ, {
+                "IK2_ABLATE_MODE": "on", "IK2_ABLATE_SCALE": "1.2", "IK2_ABLATE_VISITS": "10:40",
+                "IK2_ABLATE_KEEP_NORM": "0",
+            }):
+                env = child_env(preset)
+                self.assertEqual(env["IK2_ABLATE_SCALE"], "1.2")
+                self.assertEqual(env["IK2_ABLATE_VISITS"], "10:40")
+                self.assertEqual(env["IK2_ABLATE_KEEP_NORM"], "0")
+
+            # Mode off aliases disable direction loading completely.
+            for alias in ("off", "0", "false", "none", "OFF"):
+                with unittest.mock.patch.dict(os.environ, {"IK2_ABLATE_MODE": alias}):
+                    env = child_env(preset)
+                    self.assertNotIn("IK2_ABLATE", env)
+                    self.assertNotIn("ablate", sampling_defaults_from_config(preset, env))
+
+            # Explicit empty IK2_ABLATE disables auto-loading.
+            with unittest.mock.patch.dict(os.environ, {"IK2_ABLATE": ""}):
+                env = child_env(preset)
+                self.assertEqual(env["IK2_ABLATE"], "")
+                self.assertNotIn("IK2_ABLATE_SCALE", env)
+
+            # Custom IK2_ABLATE path keeps engine defaults instead of injecting v21-pc4 overrides.
+            with unittest.mock.patch.dict(os.environ, {"IK2_ABLATE": "/custom/dir.f32"}):
+                env = child_env(preset)
+                self.assertEqual(env["IK2_ABLATE"], "/custom/dir.f32")
+                self.assertNotIn("IK2_ABLATE_SCALE", env)
+                self.assertNotIn("IK2_ABLATE_VISITS", env)
+                self.assertNotIn("IK2_ABLATE_KEEP_NORM", env)
+
+            # Unknown IK2_ABLATE_MODE raises ValueError.
+            with unittest.mock.patch.dict(os.environ, {"IK2_ABLATE_MODE": "bogus"}):
+                with self.assertRaises(ValueError):
+                    child_env(preset)
+
+            # Multi-GPU Inkling skips auto-loading under auto mode (IK2_ABLATE is single-GPU only).
+            multi_gpu = {**preset, "gpu": [0, 1]}
+            self.assertNotIn("IK2_ABLATE", child_env(multi_gpu))
+            multi_flag = {**preset, "args": [*preset["args"], "--gpus", "2"]}
+            self.assertNotIn("IK2_ABLATE", child_env(multi_flag))
+
+            # Metal preset skips auto-loading.
+            metal = json.loads((ROOT / "docs/inkling2-mini/metal-apple-silicon.json").read_text(encoding="utf-8"))
+            self.assertNotIn("IK2_ABLATE", child_env(metal))
+
+            # Packaged gfx1100 layout (ablate/v21-pc4.f32) and GGUF dimension checks.
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_root = Path(tmp) / "pkg"
+                (fake_root / "ablate").mkdir(parents=True)
+                pkg_vec = fake_root / "ablate/v21-pc4.f32"
+                pkg_vec.write_bytes(b"\x00" * (2304 * 4))
+                self.assertEqual(Path(child_env(preset, root=fake_root)["IK2_ABLATE"]).resolve(), pkg_vec.resolve())
+
+                for name, arch, width, expected in (
+                    ("mini-loop.gguf", "inkling2_loop", 2304, True),
+                    ("mini-flat.gguf", "inkling2", 2304, True),
+                    ("small.gguf", "inkling2", 4096, False),
+                ):
+                    model = Path(tmp) / name
+                    w = GGUFWriter(model, arch)
+                    w.add_uint32(f"{arch}.embedding_length", width)
+                    w.write_header_to_file()
+                    w.write_kv_data_to_file()
+                    w.close()
+                    cfg_model = {"args": ["--model", str(model)], "model_name": "custom-inkling"}
+                    got = child_env(cfg_model)
+                    if expected:
+                        self.assertEqual(Path(got["IK2_ABLATE"]).resolve(), bundled, name)
+                    else:
+                        self.assertNotIn("IK2_ABLATE", got, name)
 
 
 class RecordingPrompt(MockEngine):
@@ -1618,8 +1732,8 @@ class LiveRate(unittest.TestCase):
             httpd.server_close()
 
 
-class SharedSettings(unittest.TestCase):
-    """Shared defaults read from older installs still apply to requests."""
+class RequestSettings(unittest.TestCase):
+    """The run config's sampling defaults and a request's own settings, as they reach the engine."""
 
     @classmethod
     def setUpClass(cls):
@@ -1651,9 +1765,6 @@ class SharedSettings(unittest.TestCase):
 
     def chat(self, **extra):
         return self.req("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}], **extra})
-
-    def tearDown(self):
-        self.svc.shared = {}
 
     def test_ablate_follows_engine_info(self):
         with unittest.mock.patch.dict(self.engine.info, {"ablate": 1}):
@@ -1710,24 +1821,6 @@ class SharedSettings(unittest.TestCase):
                     self.assertEqual(self.req(endpoint, {**body, "ablate": True})[0], 400)
                 self.assertFalse(self.svc.ablate_state()["default"])
 
-    def test_other_apps_get_the_chat_settings(self):
-        d = {"temperature": 0.3, "top_p": 0.9, "top_k": 10, "min_p": 0.05, "seed": 7, "max_tokens": 77,
-             "reasoning_effort": "low", "experimental_speed_projection": False}
-        self.svc.shared = d
-        code, _ = self.chat()                                        # a client that sets nothing
-        self.assertEqual(code, 200)
-        got = self.engine.last_sampling
-        for k in ("temperature", "top_p", "top_k", "min_p", "seed", "experimental_speed_projection"):
-            self.assertEqual(got[k], d[k], k)
-        self.assertEqual(self.engine.last_max_new, 77)
-        code, _ = self.chat(temperature=0.9, max_tokens=5)          # its own values win
-        self.assertEqual(self.engine.last_sampling["temperature"], 0.9)
-        self.assertEqual(self.engine.last_max_new, 5)
-        r = self.svc.with_shared({"messages": []}, "openai")
-        self.assertEqual(r["reasoning_effort"], "low")
-        self.assertEqual(self.svc.with_shared({"reasoning_effort": "high"}, "openai")["reasoning_effort"], "high")
-        self.assertEqual(self.svc.with_shared({}, "anthropic")["output_config"], {"effort": "low"})
-
     def test_published_presets_apply_model_defaults_and_allow_request_overrides(self):
         from serve.server import checked_config_effort, sampling_defaults_from_config
 
@@ -1755,8 +1848,7 @@ class SharedSettings(unittest.TestCase):
                         self.assertIn(low, self.engine.tok.decode(self.engine.last_prompt))
 
     def test_top_k_and_min_p_off_win_over_the_run_config(self):
-        """The page's Top-k / Min-p "off" (0, sent as such): the run config's or the shared ones applied while the page
-        said off; and /health shows the config's min-p, so the page's slider starts at the model's own."""
+        """The page's Top-k / Min-p "off" (0, sent as such): the run config's applied while the page said off; and /health shows the config's min-p, so the page's slider starts at the model's own."""
         self.svc.sampling_defaults = {"temperature": 1.0, "top_p": 0.95, "top_k": 40, "min_p": 0.02}
         try:
             code, _ = self.chat(temperature=1.0, top_p=0.95, top_k=0, min_p=0)
@@ -1773,7 +1865,7 @@ class SharedSettings(unittest.TestCase):
 
     def test_penalties_only_when_set(self):
         """The Chat's penalties (blank by default: none sent, no model has any as a standard): a request's reach the
-        engine's GEN line; the shared settings carry them when set and refuse a bad one."""
+        engine's GEN line; the run config's apply when the request sets none."""
         code, _ = self.chat(temperature=1.0)
         self.assertEqual(code, 200)
         self.assertEqual(StrataEngine.penalty_keys(self.engine.last_sampling), "")      # (none: none sent)
@@ -1781,9 +1873,12 @@ class SharedSettings(unittest.TestCase):
         keys = StrataEngine.sampling_keys(self.engine.last_sampling)
         for k in ("penalty_repeat=1.2", "penalty_freq=0.3", "penalty_present=0.4", "penalty_last_n=64"):
             self.assertIn(k, keys)
-        self.svc.shared = {"temperature": 1.0, "repetition_penalty": 1.1, "presence_penalty": 0.5}
-        self.chat()
-        self.assertIn("penalty_repeat=1.1", StrataEngine.sampling_keys(self.engine.last_sampling))
+        self.svc.sampling_defaults = {"temperature": 1.0, "repetition_penalty": 1.1, "presence_penalty": 0.5}
+        try:
+            self.chat()
+            self.assertIn("penalty_repeat=1.1", StrataEngine.sampling_keys(self.engine.last_sampling))
+        finally:
+            self.svc.sampling_defaults = {}
 
 class CorsOptIn(unittest.TestCase):
     """The config's cors_origins: a page on another origin (a local chat client) may call /v1/* from a browser - only the
@@ -1942,7 +2037,7 @@ class DiscoveryAndMetrics(unittest.TestCase):
         self.assertEqual(health["max_text_file"], text_file_limit(health["max_context"]))
 
     def test_legacy_dashboard_routes_are_gone(self):
-        for path in ("/", "/web/app.js", "/api/catalog", "/api/models", "/api/savings", "/api/turbo",
+        for path in ("/api/catalog", "/api/models", "/api/savings", "/api/turbo",
                      "/api/report", "/api/port", "/settings", "/v1/strata/stream"):
             with self.subTest(method="GET", path=path):
                 self.assertEqual(self.get(path)[0], 404)
@@ -1970,11 +2065,10 @@ class DiscoveryAndMetrics(unittest.TestCase):
 
     def test_model_discovery_and_props(self):
         svc = self.svc
-        previous = svc.engine.max_context, svc.vision, svc.sampling_defaults, svc.shared
+        previous = svc.engine.max_context, svc.vision, svc.sampling_defaults
         try:
             svc.engine.max_context = 262144
-            svc.sampling_defaults = {"temperature": 1.0, "repetition_penalty": 1.1}
-            svc.shared = {"temperature": 0.7, "max_tokens": 4096}
+            svc.sampling_defaults = {"temperature": 0.7, "repetition_penalty": 1.1}
             for vision in (None, object()):
                 svc.vision = vision
                 for path in ("/models", "/v1/models"):
@@ -1995,17 +2089,14 @@ class DiscoveryAndMetrics(unittest.TestCase):
                 props = json.loads(body)
                 self.assertEqual(props["default_generation_settings"]["n_ctx"], 262144)
                 self.assertEqual(props["default_generation_settings"]["params"],
-                                 {"temperature": 0.7, "repeat_penalty": 1.1, "n_predict": 4096})
+                                 {"temperature": 0.7, "repeat_penalty": 1.1, "n_predict": -1})
                 self.assertEqual(props["chat_template"], (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8"))
                 self.assertEqual(props["modalities"]["vision"], vision is not None)
                 self.assertEqual(props["total_slots"], 1)
                 self.assertFalse(props["models_autoload"])
-            svc.shared = {}
-            props = json.loads(self.get("/props")[2])
-            self.assertEqual(props["default_generation_settings"]["params"]["n_predict"], -1)
             self.assertEqual(self.get("/props?model=not-loaded&autoload=true")[0], 404)
         finally:
-            svc.engine.max_context, svc.vision, svc.sampling_defaults, svc.shared = previous
+            svc.engine.max_context, svc.vision, svc.sampling_defaults = previous
 
     def test_discovery_needs_the_api_key(self):
         self.svc.api_key = "secret"
@@ -2023,7 +2114,7 @@ class DiscoveryAndMetrics(unittest.TestCase):
         try:
             props = json.loads(self.get("/props")[2])
             self.assertEqual(props["model_path"], engine.model_path)
-            self.assertEqual(props["build_info"], "Strata 0.1.21")
+            self.assertEqual(props["build_info"], "Tintero 0.1.21")
             for busy in (True, False):
                 with self.svc.status_lock:
                     self.svc.status["busy"] = busy
@@ -2143,13 +2234,7 @@ class UsageAndStatus(unittest.TestCase):
         finally:
             self.engine.multi = 0
         self.assertFalse(s["vision"]["available"])
-        self.assertIsNone(s["memory_note"])
-        old_info = getattr(self.engine, "info", None)   # (a Windows APU: the page file kept experts off)
-        self.engine.info = {**(old_info or {}), "gpu_commit_capped_gb": 12, "pagefile_hint_gb": 190}
-        try:
-            self.assertIn("a page file of 190 GB", self.svc.v1_status()["memory_note"])
-        finally:
-            self.engine.info = old_info
+        self.assertNotIn("memory_note", s)
         self.assertEqual(s["activity"]["in_flight"], 0)
         self.assertGreaterEqual(s["activity"]["requests"], 1)
         self.assertEqual(s["last_timings"]["cache_n"], ClockedEngine.REUSED)
@@ -2636,6 +2721,84 @@ class FailedRestartKeepsContext(unittest.TestCase):
                 eng.restart()
             self.assertEqual(eng.max_context, 4096)
             self.assertFalse(eng.alive())               # (so the next request's ensure_engine tries again)
+
+
+@unittest.skipUnless(os.name == "posix", "the fake engine is a script with a #! line")
+class ExpertCacheMetrics(unittest.TestCase):
+    """The engines' INFO experts_* keys become /metrics' `experts`; DONE fields 9-12 (decode hits, lookups, MiB
+    uploaded, MiB read from disk) the requests' hit_rate and the session's.  An older engine's 8-field DONE still
+    reads, and counts in no hit rate."""
+
+    ENGINE = r'''
+import sys
+dones = ["DONE 2 10 1.0 2.0 stop 3 4 0 90 100 12.5 2.0",     # an engine with the expert traffic fields
+         "DONE 2 10 1.0 2.0 stop 0 0 0 45 50",               # hits and lookups only
+         "DONE 2 10 1.0 2.0 stop 0 0 0"]                     # an older engine
+print("INFO engine=ik2 engine_kind=ik2 kv=fp8 dflash=1 mtp=0 lookup=0 experts_total=2048 experts_vram=600 "
+      "experts_ram=1400 experts_disk=48 expert_cache_mib=5120 host_pool_mib=9000", flush=True)
+print("READY 4096 stop", flush=True)
+n = 0
+for line in sys.stdin:
+    if line.startswith("GEN"):
+        print("T 104", "T 105", dones[n % 3], sep="\n", flush=True)
+        n += 1
+'''
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        exe = Path(self.tmp.name) / "engine"
+        exe.write_text(f"#!{sys.executable}\n" + self.ENGINE)
+        exe.chmod(0o755)
+        self.eng = StrataEngine(str(exe), [])
+        self.svc = Service(self.eng, ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+    def tearDown(self):
+        self.eng.proc.kill()
+        self.eng.proc.wait()
+        self.tmp.cleanup()
+
+    def test_parse_done_lengths(self):
+        self.eng._parse_done("DONE 2 10 1.0 2.0 stop")
+        self.assertEqual(self.eng.last, {"generated": 2, "prompt_tokens": 10, "prompt_ms": 1.0, "decode_ms": 2.0,
+                                         "finish": "stop"})
+        self.eng._parse_done("DONE 2 10 1.0 2.0 stop 3 4 7 90 100 12.5 2.0")
+        self.assertEqual((self.eng.last["drafts_accepted"], self.eng.last["drafts_offered"], self.eng.last["reused"]),
+                         (3, 4, 7))
+        self.assertEqual((self.eng.last["hits"], self.eng.last["lookups"]), (90, 100))
+        self.assertEqual((self.eng.last["upload_mib"], self.eng.last["disk_mib"]), (12.5, 2.0))
+
+    def test_metrics(self):
+        httpd = serve(self.svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        for _ in range(3):
+            body = {"model": "x", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}
+            req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                self.assertEqual(r.status, 200)
+        with urllib.request.urlopen(base + "/metrics", timeout=30) as r:
+            m = json.loads(r.read())
+        self.assertEqual(m["engine"]["speculation"], ["DFlash2"])
+        self.assertEqual(m["experts"], {"total": 2048, "vram": 600, "ram": 1400, "disk": 48, "cache_mib": 5120,
+                                        "host_pool_mib": 9000, "hit_rate_session": 0.9, "lookups_session": 150,
+                                        "upload_mib_session": 12.5, "disk_mib_session": 2.0})
+        self.assertEqual(m["totals"]["expert_hit_rate"], 0.9)
+        rows = m["requests"]                       # (newest first)
+        self.assertEqual([r["hit_rate"] for r in rows], [None, 0.9, 0.9])
+        self.assertEqual([r["expert_upload_mib"] for r in rows], [None, None, 12.5])
+        self.assertEqual(rows[2]["drafts_accepted"], 3)
+        for gone in ("tiers", "gpu_map", "storage", "savings"):
+            self.assertNotIn(gone, m)
+        with urllib.request.urlopen(base + "/metrics/prometheus", timeout=30) as r:
+            text = r.read().decode()
+        self.assertIn("maya:expert_cache_decode_lookups_total 150", text)
+
+    def test_no_experts_from_an_engine_that_says_nothing(self):
+        from serve.server import expert_residency
+        self.assertIsNone(expert_residency({"engine": "glm"}, {}))
 
 
 @unittest.skipUnless(os.name == "posix", "the fake engine is a script with a #! line")

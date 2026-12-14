@@ -161,14 +161,14 @@ ALLOWED_GGUF_KEYS = frozenset({
 
 ALLOWED_ENGINE_CONFIG_KEYS = frozenset({
     "server_target", "api_key_configured", "sources",
-    "backend", "engine", "engine_kind", "model_id", "model_label",
+    "backend", "engine", "engine_kind", "model_id",
     "preset_name", "max_context", "trained_context",
     "active_slots", "cache_slots", "slot_park_mib",
     "kv_cache_mode", "kv_elastic_vmm", "prefix_cache_enabled",
     "reasoning_effort_default", "thinking_budget", "fit_max_tokens", "loop_guard",
     "sampling_defaults", "speculation_modes", "mtp_enabled", "dflash_enabled",
     "suffix_limit", "system_prefix_chunk", "images_enabled", "live_lora_enabled",
-    "memory_note", "prior_server_requests", "effective_env_knobs",
+    "prior_server_requests", "effective_env_knobs",
 })
 
 ALLOWED_TELEMETRY_WINDOW_KEYS = frozenset({
@@ -186,7 +186,7 @@ ALLOWED_REQUEST_RESULT_KEYS = frozenset({
     "prompt_ms", "decode_ms", "ttft_ms", "wall_s",
     "prefill_tok_s", "effective_prompt_tok_s", "decode_tok_s",
     "drafts_offered", "drafts_accepted", "draft_acceptance_rate", "draft_acceptance_status",
-    "expert_cache_hit_rate", "spec_off",
+    "expert_cache_hit_rate",
     "telemetry_prefill", "telemetry_decode", "telemetry_overall",
 })
 
@@ -967,7 +967,8 @@ def probe_build(root: Path = ROOT, config: dict[str, Any] | None = None,
     if not version and isinstance(server_health, dict):
         version = server_health.get("version")
     if not version and isinstance(server_metrics, dict):
-        version = (server_metrics.get("engine") or {}).get("maya_version")
+        engine = server_metrics.get("engine") or {}
+        version = engine.get("tintero_version") or engine.get("maya_version")   # (maya_version: older servers)
 
     git_commit = None
     git_dirty = None
@@ -1699,7 +1700,6 @@ def collect_engine_config(
             else str((config_data or {}).get("model_name")) if isinstance(config_data, dict) and (config_data or {}).get("model_name")
             else None
         ),
-        "model_label": sanitize_text(eng.get("model_label") or (server_health or {}).get("model_label"), 120),
         "preset_name": safe_basename(config_path) or safe_basename(srv_rc.get("preset_name")),
         "max_context": max_context,
         "trained_context": clean_int(eng.get("trained_context")),
@@ -1725,7 +1725,6 @@ def collect_engine_config(
             bool((server_health or {}).get("images")) if isinstance((server_health or {}).get("images"), bool) else None
         ),
         "live_lora_enabled": _flag_bool(eng.get("live_lora")),
-        "memory_note": sanitize_text((server_status or {}).get("memory_note"), 200),
         "prior_server_requests": prior_requests,
         "effective_env_knobs": env_knobs,
     }, ALLOWED_ENGINE_CONFIG_KEYS)
@@ -1822,7 +1821,6 @@ def _extract_request_result(
         draft_status = "measured"
 
     hit_rate = clean_float(mrow.get("hit_rate"), 4)
-    spec_off = mrow.get("spec_off") if isinstance(mrow.get("spec_off"), bool) else None
     finish_reason = mrow.get("finish") or stream_res.get("finish_reason")
     failed = bool(
         stream_res.get("stream_error")
@@ -1857,7 +1855,6 @@ def _extract_request_result(
         "draft_acceptance_rate": draft_rate,
         "draft_acceptance_status": draft_status,
         "expert_cache_hit_rate": hit_rate,
-        "spec_off": spec_off,
         "telemetry_prefill": tel_prefill,
         "telemetry_decode": tel_decode,
         "telemetry_overall": tel_overall,
@@ -1891,7 +1888,6 @@ def _error_request_result(phase: str, repeat: int, target_prompt_tokens: int, er
         "draft_acceptance_rate": None,
         "draft_acceptance_status": "unavailable",
         "expert_cache_hit_rate": None,
-        "spec_off": None,
         "telemetry_prefill": empty_tel,
         "telemetry_decode": empty_tel,
         "telemetry_overall": empty_tel,

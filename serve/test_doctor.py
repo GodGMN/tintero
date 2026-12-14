@@ -139,7 +139,6 @@ class _FakeTinteroState:
                 "hit_rate": 0.99,
                 "drafts_offered": 100,
                 "drafts_accepted": 99,
-                "spec_off": False,
                 "secret_note": "SECRET_PRIOR_SESSION_DATA",
             }
         ]
@@ -188,7 +187,6 @@ def start_fake_server(state: _FakeTinteroState):
                     "ready": True,
                     "max_context": state.max_context,
                     "model": state.model,
-                    "model_label": "Qwen4-35B-A3B",
                     "images": False,
                     "api_key": bool(state.api_key),
                     "defaults": {
@@ -216,7 +214,6 @@ def start_fake_server(state: _FakeTinteroState):
                     "model": state.model,
                     "engine": "qwen4-native",
                     "context": {"native": state.max_context, "max_positions": state.max_context},
-                    "memory_note": None,
                 })
                 return
             if path == "/props":
@@ -228,7 +225,7 @@ def start_fake_server(state: _FakeTinteroState):
                     "total_slots": 1,
                     "model_alias": state.model,
                     "chat_template": state.secret_template,
-                    "build_info": "Strata qwen4-native",
+                    "build_info": "Tintero qwen4-native",
                 }
                 if state.model_path_prop:
                     props["model_path"] = state.model_path_prop
@@ -238,8 +235,7 @@ def start_fake_server(state: _FakeTinteroState):
                 self._send_json(200, {
                     "engine": {
                         "model": state.model,
-                        "model_label": "Qwen4-35B-A3B",
-                        "max_context": state.max_context,
+                            "max_context": state.max_context,
                         "trained_context": 262144,
                         "maya_version": "0.4.0",
                         "version": "qwen4-native",
@@ -364,7 +360,6 @@ def start_fake_server(state: _FakeTinteroState):
                 "hit_rate": state.hit_rate,
                 "drafts_offered": d_off,
                 "drafts_accepted": d_acc,
-                "spec_off": False,
             }
             state.requests.append(row)
 
@@ -493,6 +488,16 @@ class DoctorContextAndPromptTests(unittest.TestCase):
             actual = len(tok.encode(tmpl.render([{"role": "user", "content": p_exact}]), parse_special=True))
             self.assertLessEqual(actual, 512)
             self.assertGreater(actual, 300)
+
+
+class DoctorBuildVersionTests(unittest.TestCase):
+    def test_version_from_metrics_prefers_the_new_key_and_reads_the_old(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(D, "MAYA_VERSION", None):
+            root = Path(tmp)                              # (no VERSION file: the server's /metrics says)
+            for engine, want in (({"tintero_version": "0.5.0", "maya_version": "0.4.0"}, "0.5.0"),
+                                 ({"maya_version": "0.4.0"}, "0.4.0")):
+                with self.subTest(engine=engine):
+                    self.assertEqual(D.probe_build(root, server_metrics={"engine": engine})["tintero_version"], want)
 
 
 class DoctorGgufAndLogTests(unittest.TestCase):

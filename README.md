@@ -6,7 +6,7 @@
 Tintero is a local inference server for **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** and **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** with OpenAI, Responses and Anthropic-compatible APIs. It runs on **NVIDIA (CUDA)** and **AMD (HIP)** GPUs on Linux and native Windows, and on [**Apple Silicon (Metal)**](docs/METAL.md) on macOS.
 
 - **Qwen4-35B-A3B** (CUDA, experimental [HIP](docs/qwen4/HIP.md)): runs full-resident `Q4_K_M` on 24 GB+ GPUs or up to 131K context on 12 GB cards with `IQ3_XXS` and expert caching. Supports MTP and DFlash2 speculative decoding, multi-request batching, live LoRA hot-swapping, per-request runtime abliteration (`"ablate": true/false`) and still-image vision. [Qwen4 guide](docs/qwen4/README.md).
-- **Inkling-2-Mini** (CUDA, HIP, [Metal](docs/METAL.md)): runs full-resident on 24 GB+ GPUs with FP8/FP4 KV cache, or on 12 GB CUDA cards with tiered VRAM/RAM/disk expert caching. Supports continuous batching, MTP and DFlash2 drafting, live LoRA, vision and runtime abliteration (`IK2_ABLATE_MODE=on`).
+- **Inkling-2-Mini** (CUDA, HIP, [Metal](docs/METAL.md)): runs full-resident on 24 GB+ GPUs with FP8/FP4 KV cache, or on 12 GB CUDA cards with tiered VRAM/RAM/disk expert caching. Supports continuous batching, MTP and DFlash2 drafting, live LoRA, vision and per-request runtime abliteration (`"ablate": true/false`, or `IK2_ABLATE_MODE=on` to enable by default).
 
 ### Tested hardware
 
@@ -28,6 +28,8 @@ Tintero is a local inference server for **[Qwen4-35B-A3B](https://huggingface.co
 | DGX Spark GB10 | IQ4_NL quality preset, one stream | 45.04 median decode |
 | DGX Spark GB10 | UD-Q4_K_XL + Q8 DFlash2, 8 active coding streams | 121.07–128.71 aggregate |
 | RTX 4070 12 GB (Windows 10) | IQ4_NL, FP4-global, `IK2_GPU_SERVED=1` (16 GiB RAM) | 874 prefill (16K) / 28.3–28.8 decode |
+| RTX 3090 24 GB (Linux) | IQ4_NL, FP4-global, `cuda-24gb-fp4`, one stream, 4K prompt | 1,608.80 prefill / 96.97 decode |
+| RTX 3090 24 GB (Linux) | UD-Q4_K_XL + Q8 DFlash2, FP4-global, one stream, 254K prompt (synthetic) | 1,151.11 prefill / 133.47 decode (90.4–95.6 chat) |
 | Tesla T4 15 GB (Linux) | IQ4_NL, FP4-global, `IK2_GPU_SERVED=1`, 4K prompt | 620.32 prefill / 29.73 decode |
 | A100-SXM4-80GB (historical) | IQ4_NL, FP8, one stream | 2,155–2,184 prefill / 98.8 decode |
 
@@ -61,14 +63,14 @@ Clone this repository and run `./install.sh` on Linux or double-click `INSTALL-T
 
 ### Qwen4-35B-A3B (CUDA)
 
-Put a Qwen4 GGUF (from [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) or [Qwen4-35B-A3B-Cyber-GGUF](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF)) in `models/` and start the `v0.4.0` CUDA image (tokenizer and chat template are loaded from the GGUF):
+Put a Qwen4 GGUF (from [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) or [Qwen4-35B-A3B-Cyber-GGUF](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF)) in `models/` and start the `v0.4.1` CUDA image (tokenizer and chat template are loaded from the GGUF):
 
 ```sh
 docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" \
   -e TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json \
   -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M.gguf \
-  ghcr.io/godgmn/tintero:v0.4.0-cuda
+  ghcr.io/godgmn/tintero:v0.4.1-cuda
 ```
 
 Once ready, send a request:
@@ -78,6 +80,8 @@ curl -fsS http://127.0.0.1:8085/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 17 + 25? Answer with the number only."}],"max_tokens":512}'
 ```
+
+Or open http://127.0.0.1:8085 in a browser to chat and watch speed, VRAM and requests live.
 
 See [docs/qwen4/README.md](docs/qwen4/README.md) for 12 GB `IQ3_XXS` presets, MTP/DFlash2, Linux/Windows releases, source builds and vision.
 
@@ -108,14 +112,14 @@ docker compose --profile cuda up --build --wait
 docker compose --profile hip up --build --wait
 ```
 
-Compose builds from this checkout. To run the prebuilt `v0.4.0` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
+Compose builds from this checkout. To run the prebuilt `v0.4.1` images or release tarballs instead, see [Run a preset](docs/PRESETS.md#run-a-preset).
 
 On first start, Tintero exports the tokenizer from the GGUF into a Docker volume and reuses it on restart. An existing complete export in `ik2/tokenizer` takes precedence. Both the model and the existing tokenizer are mounted read-only. Compose waits for the engine to load the model before reporting the container healthy. Send the API request in step 3 when the command returns. If startup fails, use `docker compose logs cuda` or `docker compose logs hip`.
 
 Compose publishes the API at `127.0.0.1:8085` by default. Set `TINTERO_HTTP_PORT` to change the host port.
 Set `TINTERO_CONFIG=docs/inkling2-mini/<preset>.json` to use another [hardware preset](docs/PRESETS.md) or `TINTERO_MODEL=models/<file>.gguf` to select a different model file. Set `TINTERO_API_KEY` to require authentication. Use `TINTERO_MODELS_DIR` to mount another model directory or `TINTERO_TOKENIZER_DIR` for another directory containing `tokenizer/`.
 
-Set `IK2_ABLATE_MODE=on` to enable runtime abliteration.
+Runtime abliteration directions are bundled and loaded automatically for both Qwen4-35B-A3B and single-GPU Inkling-2-Mini, staying **off by default** (stock output unless requested). Pass `"ablate": true` on any request, set `IK2_ABLATE_MODE=on` to default Inkling requests to abliterated (or `"sampling": {"ablate": true}` in a preset for either model), or disable direction loading completely with `IK2_ABLATE_MODE=off` / `QWEN4_ABLATE_VEC=`.
 
 For direct `docker run` launches, use `-p 127.0.0.1:8085:8080`. Inside the container, the server and health check use `TINTERO_HOST` and `TINTERO_PORT`, which default to `0.0.0.0` and `8080`.
 
@@ -195,6 +199,8 @@ curl -fsS http://127.0.0.1:8085/v1/chat/completions \
 ```
 
 The answer is in `choices[0].message.content`. To connect a client, set its base URL to `http://127.0.0.1:8085/v1` and its model to `inkling-2-mini`.
+
+The web app at http://127.0.0.1:8085 has a chat, a live monitor (decode and prefill speed, VRAM, the last requests) and the server's settings.
 
 If you set an API key, add it as a Bearer token. See [authentication](docs/API.md#authentication) for both accepted headers.
 

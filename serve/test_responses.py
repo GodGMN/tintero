@@ -195,18 +195,13 @@ class Responses(ResponseCase):
         self.assertIn("exceeds the context", out["error"]["message"])
         self.assertEqual(out["error"]["code"], "context_length_exceeded")
 
-    def test_named_tool_choice_and_shared_defaults(self):
+    def test_named_tool_choice(self):
         self.script('<parameter=key>alpha</parameter>\n</function>\n</tool_call>')
         status, out = self.post(tools=TOOLS, tool_choice={"type": "function", "name": "lookup"})
         # The forced opening is the existing template's <function=lookup>, not a new prompting path.
         self.assertEqual(status, 200)
         self.assertEqual(out["output"][0]["name"], "lookup")
         self.assertIn("<function=lookup>", self.tok.decode(self.engine.last_prompt))
-        self.script("Hello")
-        self.svc.shared = {"reasoning_effort": "none", "max_tokens": 3}
-        with self.request({"input": "hi"}) as response:
-            out = json.load(response)
-        self.assertEqual((out["status"], self.engine.max_new), ("incomplete", 3))
 
     def test_invalid_and_unsupported_requests_fail_before_generation(self):
         cases = [
@@ -261,15 +256,11 @@ class Responses(ResponseCase):
             self.assertEqual(response.status, 503)
             self.assertEqual(response.headers["Retry-After"], "30")
 
-    def test_responses_capabilities_keep_maya_ds4_diagnostics(self):
-        self.engine.info.update(vision="off", gpu_commit_capped_gb=12, pagefile_hint_gb=64)
+    def test_responses_capabilities(self):
         with self.request(path="/v1/status") as response:
             out = json.load(response)
         self.assertEqual(out["service"], "tintero")
         self.assertIn("/v1/responses", out["dialects"])
-        self.assertIn("vision tower did not load", out["vision"]["error"])
-        self.assertIn("12 GB", out["memory_note"])
-        self.assertIn("64 GB", out["memory_note"])
         self.assertIn("cache", out["responses"])
         self.assertIn("jobs", out["responses"])
 
@@ -542,9 +533,11 @@ class Responses(ResponseCase):
 
 class BackgroundDeadlineConfig(unittest.TestCase):
     def test_job_timeout_default_and_environment_overrides(self):
-        public = "TINTERO_GLM_RESPONSES_JOB_TIMEOUT_S"
+        public = "TINTERO_RESPONSES_JOB_TIMEOUT_S"
+        older = "TINTERO_GLM_RESPONSES_JOB_TIMEOUT_S"
         legacy = "MAYA_GLM_RESPONSES_JOB_TIMEOUT_S"
-        for env, expected in (({}, 1800), ({legacy: "600"}, 600), ({public: "1200", legacy: "600"}, 1200)):
+        for env, expected in (({}, 1800), ({legacy: "600"}, 600), ({public: "1200", legacy: "600"}, 1200),
+                              ({older: "900", legacy: "600"}, 900), ({public: "1200", older: "900"}, 1200)):
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
                 self.assertEqual(limits_from_env()["JOB_TIMEOUT_S"], expected)
 

@@ -37,7 +37,12 @@ that setting, including when the two sources use different spellings.
 | `TINTERO_PROMPT_MEMO` | Yes | On | Reuses tokenization work for repeated parts of prompts. Set to `0` to disable it. |
 | `TINTERO_SERVER_LOG` | Yes | The run config's `log` path, if present | Mirrors server output to this file. Empty or `0` keeps output on the terminal. |
 | `TINTERO_UPDATE_CHECK` | Yes | On | Set to `0` to disable release lookups from `GET /api/update`. |
-| `TINTERO_GLM_RESPONSES_*` | Yes | [Responses limits](RESPONSES.md#settings-and-metrics) | Sets storage, job and event retention limits for `/v1/responses`. The `GLM` part of the name is historical. |
+| `TINTERO_RESPONSES_*` | Yes | [Responses limits](RESPONSES.md#settings-and-metrics) | Sets storage, job and event retention limits for `/v1/responses`. The older `TINTERO_GLM_RESPONSES_*` and `MAYA_GLM_RESPONSES_*` names still work. |
+| `TINTERO_THINK_RESERVE` | Yes | 1024 | Answer room, in tokens, that a thinking budget keeps when `max_tokens` is 1,024 or less. Also `MAYA_GLM_THINK_RESERVE`. |
+| `TINTERO_VIDEO_MAX_FRAMES` | | 240 | Frame limit of a video on the external vision path. Also `MAYA_VIDEO_MAX_FRAMES`. |
+| `TINTERO_DEBUG` | | Off | Developer control: one compact log line per request, for diagnosing empty turns. Also `MAYA_DEBUG`. |
+| `TINTERO_TURN_TRACE` | Yes | Off | Developer control: timing marks for each turn's preparation. Also `MAYA_TURN_TRACE`. |
+| `TINTERO_MOCK_TOK_S` | | Unthrottled | Test control: tokens per second of `--engine mock`. Also `MAYA_MOCK_TOK_S`. |
 
 `TINTERO_CONFIG`, `TINTERO_MODEL`, `TINTERO_HOST` and `TINTERO_PORT` are
 [container settings](PRESETS.md#run-a-preset) already using the Tintero prefix.
@@ -52,14 +57,8 @@ GPU backend per build directory. The `MAYA_*` and `STRATA_*` equivalents still
 work. `IK2_*` names in the [Inkling engine settings](#inkling-2-small) keep
 their names.
 
-The `MAYA_MOCK_*`, `MAYA_TEST_*`, `MAYA_DEBUG` and `MAYA_TURN_TRACE` variables
-are test or developer controls. `MAYA_RESTART_ON_UPDATE` is the installer's
-supervision signal. Legacy server variables that `serve/` still reads keep their
-existing spellings: `MAYA_DS4_KEEP_THINKING`, `MAYA_DS4_RESTORE_POINTS`,
-`MAYA_DS4_RESTORE_TAIL`, `MAYA_GLM_THINK_RESERVE`, `MAYA_PAR_MAX` (caps the
-legacy `--parallel` flag; Inkling uses `--cache-slots`), and
-`MAYA_VIDEO_MAX_FRAMES` (legacy external vision path). Removed native engine
-settings in the changelog have no Tintero alias. `MAYA_VERSION` is read from the
+The other `MAYA_MOCK_*` and the `MAYA_TEST_*` variables are test controls.
+Removed native engine settings in the changelog have no Tintero alias. `MAYA_VERSION` is read from the
 `VERSION` file, and `MAYA_TOKENIZER` occurs only in tests.
 
 ## Persistent image projections
@@ -168,14 +167,14 @@ and again until `max_tokens`. The server watches every answer for one, in both t
   "continue" / "proceed" / "ok" does not start the count over, and the model is told at once which calls stay blocked.
   Within a row of the same call, a result that differs only in numbers or garbled bytes counts as the same (not for a
   wait with `sleep`). Blocks count in `/metrics`
-  `loop_guard.tool_blocked` and `maya:loop_guard_tool_blocked_total`.
+  `loop_guard.tool_blocked` and `tintero:loop_guard_tool_blocked_total`.
 - **A conversation that repeats itself:** once one piece of the model's own text turns up in 3 of its messages (or
   one call with the same result has run 3 times), the prompt leaves out what the model already wrote: a sentence of
   its reasoning or a paragraph of its answer text that it wrote before, and a tool round whose calls and results all
   repeat earlier ones with nothing new said. The model then reads what it found once, not dozens of copies of the
   same thoughts to go on from (GLM-5.3 had one sentence 543 times in an 88K prompt). Only the prompt changes, and each
   message depends only on the ones before it, so the next request's prompt starts the same and the cache holds.
-  Counted in `loop_guard.collapsed` and `maya:loop_guard_collapsed_total`.
+  Counted in `loop_guard.collapsed` and `tintero:loop_guard_collapsed_total`.
 - **An answer that ends the turn with nothing new:** in a conversation that repeats itself a model can end its turn
   with its own words about the loop ("OK - the loop guard is right. Break out: use what I have") or with what it
   already said - and the agent stops there while the work is not done. Such an answer goes on: a short user message,
@@ -186,7 +185,7 @@ and again until `max_tokens`. The server watches every answer for one, in both t
   answering the user, and a sentence said again across user turns is the user asking the same kind of thing again,
   not a loop (#921). The reasoning is not re-opened: it was closed before the answer went out, so the model goes on
   in the answer's own channel (a client sees the answer continue, not its thinking rewritten, with a paragraph break
-  before the continuation). Counted in `loop_guard.kept_going` and `maya:loop_guard_kept_going_total`.
+  before the continuation). Counted in `loop_guard.kept_going` and `tintero:loop_guard_kept_going_total`.
 - **A turn-end marker inside the thinking:** a model that quotes these markers, or writes about them, wrote them in its
   thinking - and there the server ended the turn (or the engine itself, at its EOS token): the thinking was cut off
   and the answer never came. Inside the thinking such a marker is the model's text, not the turn's end: the server
@@ -199,8 +198,8 @@ and again until `max_tokens`. The server watches every answer for one, in both t
 The server window gets a line for each loop broken (`[tintero] loop guard: a 19-token block 5 times in the answer at
 token 1,763: repeats dropped, a short repetition penalty`); `/metrics` marks that request (Loop guard,
 on hover what it did) and counts the loops since the start, as do `/metrics` (`loop_guard`) and
-`/metrics/prometheus` (`maya:loop_guard_*_total`; the notes across turns: `[tintero] loop guard: `bash` 3 times with the
-same arguments and result: a note after it`, `maya:loop_guard_tool_repeats_total`).
+`/metrics/prometheus` (`tintero:loop_guard_*_total`, also under the older `maya:` prefix for one release; the notes across turns: `[tintero] loop guard: `bash` 3 times with the
+same arguments and result: a note after it`, `tintero:loop_guard_tool_repeats_total`).
 
 Off for the server: `TINTERO_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
 with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completions, Anthropic Messages).
@@ -213,14 +212,15 @@ residual stream. The same setting applies while reading the prompt, decoding and
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `QWEN4_ABLATE_VEC` | unset | Path to raw little-endian float32 directions in model layer order. Each layer has two consecutive 2048-float rows, including layers outside the selected range. The loader orthonormalizes each pair with Gram–Schmidt. An unset or empty path keeps the stock model. |
+| `QWEN4_ABLATE_VEC` | bundled (`tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.f32`) via server; unset when calling `tintero` directly | Path to raw little-endian float32 directions in model layer order. Each layer has two consecutive 2048-float rows, including layers outside the selected range. The loader orthonormalizes each pair with Gram–Schmidt. When launched through `serve/server.py`, `tintero.py`, `START-TINTERO.bat` or Docker, Tintero automatically loads the bundled Qwen4-35B-A3B direction (`8:36`, scale `1.55`) while keeping ablation off by default per request. Set `QWEN4_ABLATE_VEC=` (empty) to skip loading any direction. |
 | `QWEN4_ABLATE_LAYERS` | `8:36` | Half-open range of zero-based target layers, specified as `LO:HI`. |
 | `QWEN4_ABLATE_SCALE` | `1.55` | Positive finite scale applied to both directions. |
 | `QWEN4_ABLATE_RANK`, `QWEN4_ABLATE_SITE` | `2`, `block` | These are the supported rank and projection site. |
 
-Set the environment when starting the engine, or add it to a copy of a native Qwen4 preset.
-The stock presets leave projection off. For example, the following config fragment opts in
-by default once the engine loads the file.
+The stock presets load the bundled direction automatically and keep ablation off by default,
+so requests get the stock model unless they pass `"ablate": true`. To enable ablation by default
+for all requests (still overridable per request with `"ablate": false`), set `"sampling": {"ablate": true}`
+in a preset, and optionally point `QWEN4_ABLATE_VEC` to a custom file:
 
 ```json
 {
@@ -228,6 +228,9 @@ by default once the engine loads the file.
   "sampling": {"ablate": true}
 }
 ```
+
+To prevent the server from loading any direction at startup (so `"ablate": true` returns HTTP 400),
+set `QWEN4_ABLATE_VEC=` (empty) in the environment or preset `env`.
 
 In Chat Completions, Responses and Anthropic Messages, an explicit `"ablate": true` or
 `"ablate": false` wins over `sampling.ablate` and the preset's `ablate.default` fallback.
@@ -373,8 +376,8 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_DF2_MV8`, `IK2_NVFP4_SUB`, `IK2_Q8_FDOT2` | `1`, `1`, `0` (HIP) | HIP RDNA3 A/B switches: `IK2_DF2_MV8` (`0` falls back) uses coalesced 8-weight/lane `v_dot2_f32_f16` for 8-row DFlash2 backbone GEMMs; `IK2_NVFP4_SUB` (`0` falls back) uses sub-wave NVFP4 block-verify experts (8 lanes/row down, 16 lanes/row fused-`x` gate/up); `IK2_Q8_FDOT2` (opt-in `1`, off by default to preserve FP32 accumulation precision) uses 8-weight/lane `v_dot2_f32_f16` for small-T planar Q8 projections. |
 | `IK2_KV_SLABS` | `1` (HIP) | HIP only. Allocates fixed 32,768-token global KV slabs lazily as context grows when running single-GPU, single-slot (`IK2_BATCH=1`), quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`), unmanaged KV and `--max-context > 32768`. Keeps device slab-table pointers stable for HIP graph replay, frees excess slabs on reset, and guards growth against Windows DXGI local VRAM availability (`IK2_DXGI_CLAMP`, default `1`). Provides the HIP counterpart to CUDA's `IK2_KV_VMM`. Set `IK2_KV_SLABS=0` to pre-allocate the full `--max-context` buffer upfront. |
 | `IK2_SPARSE_DECODE` | `0` | Opt-in (`0` or `1`) sparse global decode attention past 32,768 tokens (selects 224 pages of 64 tokens per global KV head; keeps dense prefill). Both CUDA and HIP run the same page-selection kernel (`select_sparse_pages`) and select identical pages. Requires resident decode (`g_fast`), `IK2_ATTN_MMA=3`, 128-wide heads, `IK2_BATCH=1`, no `IK2_SUFFIX`, and no tracing, profiling or dumps. Works with `--draft` (DFlash2 block verification) on both backends. On CUDA, requires token-major quantized global KV (`fp8`, `fp8-global` or `fp4-global`). On HIP, works with quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`; if `IK2_PAGED_KV=1` is also set, global KV must be `fp4` or `fp4-global`). Off by default because it can change logits. |
-| `IK2_ABLATE`, `IK2_ABLATE_SCALE`, `IK2_ABLATE_VISITS`, `IK2_ABLATE_VISIT_SCALES`, `IK2_ABLATE_KEEP_NORM`, `IK2_ABLATE_PREFILL_ONLY`, `IK2_ABLATE_DECODE_TOKENS`, `IK2_ABLATE_MEAN` | unset, `1.0`, all visits, unset, `0`, `0`, all tokens, unset | Runtime residual-stream abliteration (single GPU only, CUDA and HIP). `IK2_ABLATE` points to a raw little-endian float32 direction file (`C` floats, unit-normalized at load); each residual write projects out `s r (r . y)`. `IK2_ABLATE_SCALE` sets `s` (`>= 0`). `IK2_ABLATE_VISITS=LO:HI` limits projection to visits `LO..HI-1` (embedding included only when `LO=0`). `IK2_ABLATE_VISIT_SCALES=LO:HI:S[,...]` sets per-range scales. `IK2_ABLATE_KEEP_NORM=1` restores each state's L2 norm after projection. `IK2_ABLATE_PREFILL_ONLY=1` skips decode tokens. `IK2_ABLATE_DECODE_TOKENS=N` limits batched decode projection to the first `N` generated tokens. `IK2_ABLATE_MEAN` points to `1 + 2 * n_visit` float32 target means. |
-| `IK2_ABLATE_MODE` | `off` | Packaged gfx1100 launcher switch (`docker/start-ik2-gfx1100.sh`). `off` / `0` / `false` / `none` leaves abliteration off. `on` / `1` / `true` / `cyber` / `v21-pc4-kn` exports `IK2_ABLATE` (`/opt/tintero/models/v21-pc4.f32`, falling back to `/opt/tintero/ablate/v21-pc4.f32`), `IK2_ABLATE_SCALE=1.6`, `IK2_ABLATE_VISITS=22:48` and `IK2_ABLATE_KEEP_NORM=1` unless overridden. Direct launches (and `docker/entrypoint.sh`) read `IK2_ABLATE*` directly. |
+| `IK2_ABLATE`, `IK2_ABLATE_SCALE`, `IK2_ABLATE_VISITS`, `IK2_ABLATE_VISIT_SCALES`, `IK2_ABLATE_KEEP_NORM`, `IK2_ABLATE_PREFILL_ONLY`, `IK2_ABLATE_DECODE_TOKENS`, `IK2_ABLATE_MEAN` | bundled (`v21-pc4.f32`, `1.6`, `22:48`, `keep_norm=1`) via server on single-GPU Inkling-2-Mini; unset when calling `tintero` directly | Runtime residual-stream abliteration (single GPU only, CUDA and HIP). `IK2_ABLATE` points to a raw little-endian float32 direction file (`C` floats, unit-normalized at load); each residual write projects out `s r (r . y)`. `IK2_ABLATE_SCALE` sets `s` (`>= 0`). `IK2_ABLATE_VISITS=LO:HI` limits projection to visits `LO..HI-1` (embedding included only when `LO=0`). `IK2_ABLATE_VISIT_SCALES=LO:HI:S[,...]` sets per-range scales. `IK2_ABLATE_KEEP_NORM=1` restores each state's L2 norm after projection. `IK2_ABLATE_PREFILL_ONLY=1` skips decode tokens. `IK2_ABLATE_DECODE_TOKENS=N` limits batched decode projection to the first `N` generated tokens. `IK2_ABLATE_MEAN` points to `1 + 2 * n_visit` float32 target means. Set `IK2_ABLATE=` (empty) or `IK2_ABLATE_MODE=off` to skip loading any direction. |
+| `IK2_ABLATE_MODE` | `auto` | Unified native and Docker switch for Inkling-2-Mini runtime abliteration (`serve/server.py`, `tintero.py`, `START-TINTERO.bat`, `docker/entrypoint.sh`, `docker/start-ik2-gfx1100.sh`). Unset / empty / `auto` loads the bundled `v21-pc4.f32` (`IK2_ABLATE_SCALE=1.6`, `IK2_ABLATE_VISITS=22:48`, `IK2_ABLATE_KEEP_NORM=1`) on single-GPU launches while leaving ablation **off by default** (stock output unless a request or preset sets `ablate: true`). `on` / `1` / `true` / `cyber` / `v21-pc4-kn` loads the bundled direction with those defaults (unless overridden) and sets the server's request default to `ablate: true` (still overridable per request with `"ablate": false`). `off` / `0` / `false` / `none` disables direction loading completely. |
 | `IK2_DRAFT_CTX` | the context | the positions the drafter's layer without a window sees (the last ones; its cache FP16, 4 KB a position): `65536` keeps 262144 resident on a 24 GB card |
 | `IK2_BLOCK`, `IK2_BLOCK_CHECK` | `1`, `0` | `0`: a verify window through forward() instead of the block path (`--serve` with `--draft` on HIP requires `IK2_BLOCK=1`); `n`: the first n windows through both, their logits compared |
 | `IK2_RG_SLOTS` | 96 tokens' picks | with every expert in VRAM, a prompt of up to this many slots (tokens x picks) has its experts read by groups - an expert's blocks once for up to 8 of its tokens - instead of decoded to FP16 for a GEMM (a chat turn of 12 new tokens 118 -> 56 ms). `0`: never |
