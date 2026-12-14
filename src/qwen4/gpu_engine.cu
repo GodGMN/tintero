@@ -1,6 +1,7 @@
 #include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
 #include "block_projection.hpp"
+#include "cache_decay.hpp"
 #include "cpu_experts.hpp"
 #include "dflash2.cuh"
 #include "doorbell.cuh"
@@ -16296,7 +16297,8 @@ struct GpuModel::Impl {
         size_t max_row_bytes = 0;
         long hits = 0, misses = 0, decode_hits = 0, decode_misses = 0, decode_bypasses = 0;
         long decode_calls = 0;
-        int decay_interval = env_flag("TINTERO_QWEN4_FAST_CACHE_DECAY") ? 8 : 64;
+        int decay_interval = qwen4::cache_decay_interval(std::getenv("TINTERO_QWEN4_CACHE_DECAY_INTERVAL"),
+                                                        env_flag("TINTERO_QWEN4_FAST_CACHE_DECAY"));
         // Expert traffic per phase ([0] prefill, [1] decode): layer-0 tokens, bytes uploaded to VRAM,
         // and bytes and experts read from disk by the host store. Reported by TINTERO_QWEN4_PROFILE.
         long tokens[2] = {};
