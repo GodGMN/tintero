@@ -12833,15 +12833,20 @@ struct GpuModel::Impl {
                 cudaGetLastError();
             }
         }
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
         // Under WDDM, work queued behind a spinning kernel can hold back copies on other
         // streams, so the host's miss upload never completes while the doorbell kernel
-        // waits for it. Use the host-driven verify path unless the doorbell is forced on.
-        if (use_doorbell_opt) {
+        // waits for it. Automatic mode requires a confirmed TCC device.
+        const char* forced = std::getenv("TINTERO_QWEN4_DOORBELL");
+        if (use_doorbell_opt && !(forced && std::string_view(forced) == "1")) {
             int tcc = 0;
-            const char* forced = std::getenv("TINTERO_QWEN4_DOORBELL");
-            if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_id) == cudaSuccess && !tcc &&
-                !(forced && std::string_view(forced) == "1")) {
+            const auto status = cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_id);
+            if (status != cudaSuccess) {
+                std::fprintf(stderr, "tintero: Qwen4 doorbell verify off: TCC query failed (%s)\n",
+                             cudaGetErrorString(status));
+                cudaGetLastError();
+                use_doorbell_opt = false;
+            } else if (!tcc) {
                 use_doorbell_opt = false;
                 std::fprintf(stderr, "tintero: Qwen4 doorbell verify off under WDDM (set TINTERO_QWEN4_DOORBELL=1 to force)\n");
             }
@@ -17345,11 +17350,12 @@ struct GpuModel::Impl {
                     return static_cast<uint8_t*>(p);
                 }
                 if (want_map) cudaGetLastError();
-                if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) {
-                    cudaGetLastError();
-                    return nullptr;
-                }
-                return static_cast<uint8_t*>(p);
+                const auto status = cudaHostAlloc(&p, n, cudaHostAllocDefault);
+                if (status == cudaSuccess) return static_cast<uint8_t*>(p);
+                std::fprintf(stderr, "tintero: Qwen4 pinned expert allocation failed (%.2f MiB): %s\n",
+                             double(n) / double(size_t(1) << 20), cudaGetErrorString(status));
+                cudaGetLastError();
+                return nullptr;
             };
             auto free_pinned = [](uint8_t* p) {
                 if (p) cudaFreeHost(p);
@@ -17381,6 +17387,10 @@ struct GpuModel::Impl {
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "tintero: host pinned expert store unavailable (%s), falling back to mmap staging\n", e.what());
+                for (auto& ev : cache.stage_ev) {
+                    if (ev) cudaEventDestroy(ev);
+                    ev = nullptr;
+                }
                 host_store.release();
             }
         }
