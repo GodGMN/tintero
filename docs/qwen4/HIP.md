@@ -400,8 +400,8 @@ layer/chunk pairs. Smaller tiles alone increased prefill time with MTP
 from 879 to 888 ms because each block still processed all its expert's
 tiles in sequence.
 
-The MMA test checks both wave shapes and both scale layouts against
-3,072 scalar products. To compare the GPU engines, run the
+At this stage the MMA test checked both wave shapes and both scale
+layouts against 3,072 scalar products. To compare the GPU engines, run the
 `--iq-reference` command above with a binary from `b2dc0581`.
 Twelve new checks route every token to four experts at lengths 64, 65,
 127, 128, 129 and 257, both resident and with a 1 MiB expert cache.
@@ -817,6 +817,64 @@ The resident medians above exclude profiling and model loading.
 In further 1,024-token replays, precomputing the expert for each
 tile, decoding two weight slices together and loading both activation
 scales at once all failed to improve combined time consistently.
+
+### IQ gate/up activation scales and LDS layout on gfx1201
+
+The native INT8 WMMA gate/up kernel stages only the FP16 scale from
+each Q8_1 record. The IQ products never use the other half, which
+holds the scaled sum. Each of the two K32 groups has 64 consecutive
+scales in LDS, so a half-wave can load its eight scales together.
+Weights and activations use 72 bytes per row instead of 80, including
+eight bytes of padding for the WMMA operand reads. Odd rows have
+eight-byte alignment. The 16-byte activation copies use `memcpy` to
+respect that alignment. The down projection keeps its original layout.
+
+The MMA test now checks 6,144 scalar products across both scale
+layouts, all four 16-token gate/up offsets and the 32-token down
+tile. In an isolated comparison with `7356956b`, the FP16 outputs
+matched bit for bit in 54 cases across six IQ types and 12 mixed
+gate/up pairs. Cases included empty experts, partial rows, remapped
+slots, active lists and up to 257 tokens per expert. With these small
+matrices (64–131 output rows), median time over 31 launches fell
+in 42 cases, was unchanged in one and rose by at most 0.8 µs in 11.
+
+With random operands and the recorded layer 16 expert counts for
+1,024 tokens, median gate/up time over 17 launches fell by 9.8–13.7%
+across the six IQ types. IQ3_S went from 740 to 668 µs and IQ2_S
+from 804 to 713 µs. Both improved at all 15 lengths tested by scaling
+the counts from 128 to 2,048 tokens. These timings exclude routing
+and the down projection.
+
+All 18 Qwen4 CTest targets passed on the R9700. The engine and MMA
+test passed HIP syntax checks for gfx1030, gfx1100, gfx1151, gfx1200,
+gfx1201 and gfx1201 with `QWEN4_NO_RDNA4_WMMA`. All 18 gate/up
+specializations in the gfx1201 binary use native INT8 WMMA with
+no scratch loads or stores. All 54 `--iq-reference` comparisons
+against `7356956b` matched on eight greedy IDs and all 128 FP32
+logits per case, including resident and cached experts.
+
+On the resident IQ3_XXS model, all 48 greedy IDs matched `7356956b`
+at each length with and without MTP. The table shows median tokens
+per second over three warm requests without prefix reuse.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 500.34 | 502.60 | 63.32 | 101.22 |
+| 512 | 5,072.72 | 5,047.12 | 63.06 | 92.37 |
+| 4,096 | 5,394.34 | 5,356.97 | 60.88 | 88.20 |
+
+At 4,096 tokens, median prefill time fell from 771.9 to 759.3 ms
+without MTP and from 775.3 to 764.6 ms with MTP. At 512 tokens it
+fell by 1.46 and 1.52 ms respectively. The 41-token prompt bypasses
+the tiled gate/up path. Decode throughput varied by less than 0.4%.
+
+The two 4,096-token profiler captures with MTP off generated token
+6374 and matched byte for byte on all 248,320 FP32 logits. Across
+156 IQ gate/up launches, summed GPU time fell from 117.97 to
+104.15 ms (11.7%). LDS per block fell from 17,920 to 16,128 bytes.
+IQ3_S used 112 VGPRs per lane instead of 120, and IQ2_S used 120
+instead of 128. These single captures are separate from the resident
+medians above.
 
 ## Test kit
 

@@ -5,8 +5,14 @@
 #if QWEN4_DEVICE_RDNA4_WMMA
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <type_traits>
 
 namespace qwen4 {
+
+// Gate/up stages 64 K bytes per row. Pad by one 8-byte WMMA operand
+// so adjacent rows start on different LDS banks across the half-wave.
+constexpr int kIqGateStride = 72;
+constexpr int kIqGateTokens = 64;
 
 // A wave covers 32 output rows and 16 or 32 tokens. Put activations on the left so
 // the 16 lanes of a half-wave write consecutive output rows for each token.
@@ -14,6 +20,9 @@ namespace qwen4 {
 template <int TokenTiles>
 struct IqWmmaTile {
     static_assert(TokenTiles == 1 || TokenTiles == 2);
+    // Gate/up keeps only the Q8_1 scale, contiguous across tokens per K32.
+    // Down retains the original pair of (scale, sum) records per token.
+    using ScaleRow = std::conditional_t<TokenTiles == 1, __half, __half2[2]>;
     float acc[2][TokenTiles][8];
 
     __device__ static int row(int r) { return r * 16 + (threadIdx.x & 15); }
@@ -21,7 +30,7 @@ struct IqWmmaTile {
 
     template <bool Split, int Stride>
     __device__ __forceinline__ void add(const int8_t (*weights)[Stride], const float (*scales)[4],
-                                        const int8_t (*x)[Stride], const __half2 (*ds)[2]) {
+                                        const int8_t (*x)[Stride], const ScaleRow* ds) {
         using Bytes = int __attribute__((ext_vector_type(2)));
         using Sums = int __attribute__((ext_vector_type(8)));
         const int lane = threadIdx.x & 15;
@@ -36,6 +45,9 @@ struct IqWmmaTile {
                 Bytes a0, a1;
                 __builtin_memcpy(&a0, &x[16 * t + lane][k], sizeof(a0));
                 __builtin_memcpy(&a1, &x[16 * t + lane][k + 16], sizeof(a1));
+                __half scale[8];
+                if constexpr (TokenTiles == 1)
+                    __builtin_memcpy(scale, ds + sub * kIqGateTokens + token(t, 0), sizeof(scale));
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     Bytes b0, b1;
@@ -50,7 +62,9 @@ struct IqWmmaTile {
                     const float d = scales[row(r)][2 * sub];
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        const float dx = __low2float(ds[token(t, i)][sub]);
+                        float dx;
+                        if constexpr (TokenTiles == 1) dx = __half2float(scale[i]);
+                        else dx = __low2float(ds[token(t, i)][sub]);
                         float& v = acc[r][t][i];
                         if constexpr (Split) {
                             const float d_hi = scales[row(r)][2 * sub + 1];

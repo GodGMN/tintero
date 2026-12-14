@@ -9247,12 +9247,19 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
     (void)group; (void)tig; (void)kTwoHalf;
 #endif
 
-    __shared__ __align__(16) int8_t s_wg[kQ8IqGateRows][kQ8TileStride];
-    __shared__ __align__(16) int8_t s_wu[kQ8IqGateRows][kQ8TileStride];
-    __shared__ __align__(16) int8_t s_x[tile_tokens][kQ8TileStride];
+#if QWEN4_DEVICE_RDNA4_WMMA
+    static_assert(tile_tokens == kIqGateTokens);
+    constexpr int stride = kIqGateStride;
+    __shared__ __align__(16) __half s_dsx[2 * tile_tokens];
+#else
+    constexpr int stride = kQ8TileStride;
+    __shared__ __half2 s_dsx[tile_tokens][2];
+#endif
+    __shared__ __align__(16) int8_t s_wg[kQ8IqGateRows][stride];
+    __shared__ __align__(16) int8_t s_wu[kQ8IqGateRows][stride];
+    __shared__ __align__(16) int8_t s_x[tile_tokens][stride];
     __shared__ __align__(16) float s_dg[kQ8IqGateRows][4];
     __shared__ __align__(16) float s_du[kQ8IqGateRows][4];
-    __shared__ __half2 s_dsx[tile_tokens][2];
 
     const bool live_row = (row0 + stage_row < ff_dim);
     const uint8_t* w_row = is_up ? up_exps + slot * up_expert_bytes + size_t(row0 + stage_row) * up_row_bytes
@@ -9309,9 +9316,17 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                 const int k = k0 + s64 * 64;
 #if QWEN4_DEVICE_RDNA4_WMMA
                 groups[s64].store(dst_w_row, dst_d_row, half_id);
+                // Odd rows are only 8-byte aligned. Copy without a uint4 alignment assumption.
+                uint4 xv = make_uint4(0, 0, 0, 0);
+                if (xq0) memcpy(&xv, xq0 + k + tok_seg, sizeof(xv));
+                __builtin_memcpy(&s_x[tok_row0][tok_seg], &xv, sizeof(xv));
+                if ((tid & 3) < 2) {
+                    const int sub = tid & 1;
+                    s_dsx[sub * tile_tokens + tok_row0] =
+                        xds0 ? __low2half(xds0[(k >> 5) + sub]) : __float2half(0.0f);
+                }
 #else
                 decode(s64).store(dst_w_row, dst_d_row, half_id);
-#endif
                 if (xq0) {
                     uint4 xv;
                     memcpy(&xv, xq0 + k + tok_seg, sizeof(xv));
@@ -9321,7 +9336,6 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                     *reinterpret_cast<uint4*>(&s_x[tok_row0][tok_seg]) = make_uint4(0, 0, 0, 0);
                     if ((tid & 3) < 2) s_dsx[tok_row0][tid & 1] = __floats2half2_rn(0.0f, 0.0f);
                 }
-#if !QWEN4_DEVICE_RDNA4_WMMA
                 if (xq1) {
                     uint4 xv;
                     memcpy(&xv, xq1 + k + tok_seg, sizeof(xv));

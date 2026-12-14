@@ -225,25 +225,31 @@ void test_s8(std::mt19937& rng) {
 template <int TokenTiles>
 __global__ void iq_tile_kernel(const int8_t* w, const int8_t* x, const float* d, const __half2* dx, float* out) {
 #if QWEN4_DEVICE_RDNA4_WMMA
-    __shared__ int8_t sw[32][80], sx[32][80];
+    using Tile = qwen4::IqWmmaTile<TokenTiles>;
+    constexpr int tokens = TokenTiles == 1 ? qwen4::kIqGateTokens : 32;
+    constexpr int stride = TokenTiles == 1 ? qwen4::kIqGateStride : 80;
+    __shared__ int8_t sw[32][stride], sx[tokens][stride];
     __shared__ float sd[32][4];
-    __shared__ __half2 sdx[32][2];
+    __shared__ typename Tile::ScaleRow sdx[TokenTiles == 1 ? 2 * tokens : tokens];
     const int tid = threadIdx.x;
-    for (int i = tid; i < 32 * 64; i += 64) {
-        sw[i / 64][i % 64] = w[i];
-        sx[i / 64][i % 64] = x[i];
-    }
+    for (int i = tid; i < 32 * 64; i += 64) sw[i / 64][i % 64] = w[i];
+    for (int i = tid; i < tokens * 64; i += 64) sx[i / 64][i % 64] = x[i];
     sd[tid / 4][tid % 4] = d[tid];
     sd[16 + tid / 4][tid % 4] = d[64 + tid];
-    sdx[tid / 2][tid % 2] = dx[tid];
+    for (int i = tid; i < tokens * 2; i += 64) {
+        if constexpr (TokenTiles == 1) sdx[(i % 2) * tokens + i / 2] = __low2half(dx[i]);
+        else sdx[i / 2][i % 2] = dx[i];
+    }
     __syncthreads();
-    qwen4::IqWmmaTile<TokenTiles> tile{};
-    if (tid < 32) tile.template add<false>(sw, sd, sx, sdx);
-    else tile.template add<true>(sw, sd, sx, sdx);
-    for (int r = 0; r < 2; ++r)
-        for (int t = 0; t < TokenTiles; ++t)
-            for (int i = 0; i < 8; ++i)
-                out[(tid / 32 * 32 + tile.token(t, i)) * 32 + tile.row(r)] = tile.acc[r][t][i];
+    for (int first = 0; first < tokens; first += 16 * TokenTiles) {
+        Tile tile{};
+        if (tid < 32) tile.template add<false>(sw, sd, sx + first, sdx + first);
+        else tile.template add<true>(sw, sd, sx + first, sdx + first);
+        for (int r = 0; r < 2; ++r)
+            for (int t = 0; t < TokenTiles; ++t)
+                for (int i = 0; i < 8; ++i)
+                    out[(tid / 32 * tokens + first + tile.token(t, i)) * 32 + tile.row(r)] = tile.acc[r][t][i];
+    }
 #endif
 }
 
@@ -252,27 +258,27 @@ void test_iq_tile(std::mt19937& rng) {
     check(cudaGetDeviceProperties(&prop, 0), "get device properties");
     if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return;
     std::uniform_int_distribution<int> byte(-128, 127);
-    std::vector<int8_t> w(32 * 64), x(32 * 64);
+    std::vector<int8_t> w(32 * 64), x(64 * 64);
     std::vector<float> d(32 * 4);
-    std::vector<__half2> dx(32 * 2);
+    std::vector<__half2> dx(64 * 2);
     for (auto& v : w) v = int8_t(byte(rng));
     for (auto& v : x) v = int8_t(byte(rng));
     for (auto& v : d) v = byte(rng) / 137.0f;
-    for (auto& v : dx) v = __floats2half2_rn(byte(rng) / 131.0f, 0.0f);
+    for (auto& v : dx) v = __floats2half2_rn(byte(rng) / 131.0f, 2.0f);
     auto dw = upload(w), da = upload(x);
     auto dd = upload(d);
     auto ds = upload(dx);
-    auto dy = upload(std::vector<float>(2 * 32 * 32, 0.0f));
+    auto dy = upload(std::vector<float>(2 * 64 * 32, 0.0f));
     iq_tile_kernel<2><<<1, 64>>>(dw, da, dd, ds, dy);
     check(cudaGetLastError(), "IQ WMMA down launch");
     const auto y = download(dy, 2 * 32 * 32);
-    check(cudaMemset(dy, 0xff, 2 * 32 * 32 * sizeof(float)), "clear IQ WMMA output");
+    check(cudaMemset(dy, 0xff, 2 * 64 * 32 * sizeof(float)), "clear IQ WMMA output");
     iq_tile_kernel<1><<<1, 64>>>(dw, da, dd, ds, dy);
     check(cudaGetLastError(), "IQ WMMA gate/up launch");
-    const auto gate = download(dy, 2 * 32 * 32);
+    const auto gate = download(dy, 2 * 64 * 32);
     int mismatches = 0;
     for (int split = 0; split < 2; ++split)
-        for (int t = 0; t < 32; ++t)
+        for (int t = 0; t < 64; ++t)
             for (int r = 0; r < 32; ++r) {
                 float ref = 0;
                 for (int s = 0; s < 2; ++s) {
@@ -284,8 +290,8 @@ void test_iq_tile(std::mt19937& rng) {
                     ref = split ? std::fma(scale, std::fma(a, float(sum[0]), b * sum[1]), ref)
                                 : std::fma(a * scale, float(sum[0] + sum[1]), ref);
                 }
-                mismatches += ref != y[(split * 32 + t) * 32 + r];
-                if (t < 16) mismatches += ref != gate[(split * 32 + t) * 32 + r];
+                if (t < 32) mismatches += ref != y[(split * 32 + t) * 32 + r];
+                mismatches += ref != gate[(split * 64 + t) * 32 + r];
             }
     report("gfx1201 IQ WMMA mismatches", mismatches, 0);
     check(cudaFree(dw), "free weights");
