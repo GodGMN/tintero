@@ -89,9 +89,9 @@ int dense_opt_master_tristate() {
 }
 
 // Runtime controls for orthogonal bit-exact M=2..8 dense verify and QSA optimizations (100% CUDA Graph safe).
-// Hardware-tuned occupancy/staging defaults (u4 SMEM, Q6_K SMEM, Q8_1 fusions, QSA side stream) are scoped to
-// tested SM89 unless explicitly enabled via env; algorithmic fixes (Q5_K multi-token, QSA M>=2 hist top-k)
-// default ON on all CUDA GPUs. Set TINTERO_QWEN4_DENSE_OPT=0 to revert all to baseline.
+// Hardware-tuned occupancy/staging defaults (u4 SMEM, Q6_K SMEM, Q8_1 fusions, QSA side stream) default ON on
+// SM89+ CUDA GPUs (Ada, Hopper, Blackwell) unless overridden via env; algorithmic fixes (Q5_K multi-token,
+// QSA M>=2 hist top-k) default ON on all CUDA GPUs. Set TINTERO_QWEN4_DENSE_OPT=0 to revert all to baseline.
 bool dense_opt_q8_gemv(bool sm89) {
     static const int v = env_tristate("TINTERO_QWEN4_OPT_Q8_GEMV");
     if (v >= 0) return v != 0;
@@ -11709,7 +11709,7 @@ struct GpuModel::Impl {
     GpuBuf d_round_all_experts;
     GpuBuf d_slab_ptrs;
     GpuBuf d_slab_updates;
-    std::vector<const uint8_t*> host_pool_dev_ptrs;
+    std::vector<std::vector<const uint8_t*>> host_pool_chunk_dev_ptrs;
     std::vector<const uint8_t*> h_host_slab_dev;
     std::vector<const uint8_t*> h_slab_ptrs;
     SlabUpdate* h_slab_updates = nullptr;
@@ -11958,7 +11958,13 @@ struct GpuModel::Impl {
     bool is_rdna2() const { return rdna2; }
     int qsa_gt_stride = 1;
     int qsa_eq_stride = 1;
-    bool is_sm89() const { return cc_major == 8 && cc_minor == 9; }
+    bool is_sm89_plus() const {
+#ifdef STRATA_USE_HIP
+        return false;
+#else
+        return (cc_major == 8 && cc_minor == 9) || cc_major >= 9;
+#endif
+    }
     GpuBuf d_chunk_pool_scores, d_chunk_selected, d_chunk_visible, d_chunk_use_selected;
     GpuBuf d_attn_scores, d_attn_probs, d_qg_half;
     GpuBuf d_step_scores, d_step_probs, d_step_qg_half;
@@ -12255,7 +12261,7 @@ struct GpuModel::Impl {
             if (env_flag_default_on("TINTERO_QWEN4_SUFFIX_SNAPS") && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT")) {
                 int max_extra = 2;
                 if (const char* v = std::getenv("TINTERO_QWEN4_SUFFIX_MAX_EXTRA"); v && *v) {
-                    const int limit = is_sm89() && !verify_decode_math ? kMaxVerifyTokens - 1 : kMaxMtpSteps;
+                    const int limit = is_sm89_plus() && !verify_decode_math ? kMaxVerifyTokens - 1 : kMaxMtpSteps;
                     max_extra = std::clamp(std::atoi(v), 1, limit - 1);
                 }
                 suffix_snaps = 1 + max_extra;
@@ -13392,7 +13398,7 @@ struct GpuModel::Impl {
     }
 
     bool fuse_window_residual(int W) const {
-        return is_sm89() && elastic_enabled && width == 2048 && W <= kDefaultPrefillWindow &&
+        return is_sm89_plus() && elastic_enabled && width == 2048 && W <= kDefaultPrefillWindow &&
                W > prefill_chunk && window_supported() && cache.total_rows > 0;
     }
 
@@ -14198,14 +14204,14 @@ struct GpuModel::Impl {
                 const int rows = off ? M - first : first;
                 launch_linear(cublas, tv, d_x + off * tv.width, d_y + off * tv.rows, rows,
                               d_dequant_ws, d_dense_stage, stream, tile_ws(rows), cc_major,
-                              &d_small_q8, &d_small_ds, is_sm89());
+                              &d_small_q8, &d_small_ds, is_sm89_plus());
             }
             return;
         }
         const bool allow_k_q8 = dense_k_q8_enabled(tv.width);
         if (exact_rows && M >= 2 && M <= kGemvMaxTokens && tv.on_gpu) {
 #ifndef STRATA_USE_HIP
-            if (verifying && is_sm89() && launch_verify_k_rows(tv, d_x, d_y, M, stream)) return;
+            if (verifying && is_sm89_plus() && launch_verify_k_rows(tv, d_x, d_y, M, stream)) return;
 #endif
             launch_gemv_rows(tv, tv.data, d_x, d_y, M, stream);
             return;
@@ -14220,7 +14226,7 @@ struct GpuModel::Impl {
                (tv.type == QUANT_IQ4_XS && ((reinterpret_cast<uintptr_t>(tv.data) & 1) == 0)))))) {
             ensure_hidden_q8(M);
             if (tv.type == QUANT_Q8_0) {
-                launch_gemv_q8_0_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, is_sm89());
+                launch_gemv_q8_0_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, is_sm89_plus());
             } else if (tv.type == QUANT_Q4_K) {
                 launch_gemv_q4k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream);
             } else if (tv.type == QUANT_Q5_K) {
@@ -14269,7 +14275,7 @@ struct GpuModel::Impl {
         }
         // The same products as the cached path above (which a prefill window takes for more inputs), so the
         // same FP16 output keeps windowed and chunked prompts bit-identical.
-        launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds, is_sm89(),
+        launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds, is_sm89_plus(),
                       half_gemm_out);
     }
 
@@ -14355,7 +14361,7 @@ struct GpuModel::Impl {
         const bool fast_q8_small = !exact_rows && tensor_cores && cc_major >= 8 && M >= 2 && M <= kGemvMaxTokens &&
                                    mx.down.on_gpu && mx.up.on_gpu && (mx.merged || !mx.has_inject || down_rows == rank);
         const bool down_is_q8 = fast_q8_small && mx.down.type == QUANT_Q8_0 && (mx.down.width % 256 == 0);
-        const bool fuse_norm_q8 = dense_opt_qfuse(is_sm89()) && down_is_q8 && (width == 2048) && (mx.down.width == streams * width);
+        const bool fuse_norm_q8 = dense_opt_qfuse(is_sm89_plus()) && down_is_q8 && (width == 2048) && (mx.down.width == streams * width);
         if (fuse_norm_q8) {
             const int d_blks = M * (mx.down.width >> 5);
             d_small_q8.alloc(size_t(M) * mx.down.width * sizeof(int8_t));
@@ -14396,8 +14402,8 @@ struct GpuModel::Impl {
                 hc_scatter_act_kernel<<<(M * streams + 255) / 256, 256, 0, stream>>>(d_scatter.as<float>(), streams, M);
             }
             if (!exact_rows && tensor_cores && cc_major >= 8 && M >= 2 && mx.up.type == QUANT_Q8_0 && (mx.up.width % 256 == 0)) {
-                const bool can_smem_up = dense_opt_qfuse(is_sm89()) && mx.up.width == 256;
-                const bool fuse_hc_hidden = dense_opt_hc_fused_h(is_sm89());
+                const bool can_smem_up = dense_opt_qfuse(is_sm89_plus()) && mx.up.width == 256;
+                const bool fuse_hc_hidden = dense_opt_hc_fused_h(is_sm89_plus());
                 if (can_smem_up && fuse_hc_hidden && (width % 32 == 0)) {
                     const int h_blks = M * (width >> 5);
                     d_hidden_q8.alloc(size_t(M) * width * sizeof(int8_t));
@@ -14790,7 +14796,7 @@ struct GpuModel::Impl {
                                          (L.ssm_out.type == QUANT_Q5_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 3) == 0)) ||
                                          (L.ssm_out.type == QUANT_Q6_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)) ||
                                          (L.ssm_out.type == QUANT_IQ4_XS && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)))));
-            const bool fuse_ssm_out_q8 = !exact_rows && dense_opt_qfuse(is_sm89()) && tensor_cores && cc_major >= 8 &&
+            const bool fuse_ssm_out_q8 = !exact_rows && dense_opt_qfuse(is_sm89_plus()) && tensor_cores && cc_major >= 8 &&
                                          M >= 2 && M <= kGemvMaxTokens && ssm_dim == 128 && ssm_out_dp4a;
             if (fuse_ssm_out_q8) {
                 const int s_blks = M * (L.ssm_out.width >> 5);
@@ -14804,7 +14810,7 @@ struct GpuModel::Impl {
             if (fuse_ssm_out_q8) {
                 if (L.ssm_out.type == QUANT_Q8_0) {
                     launch_gemv_q8_0_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                                d_block_out.as<float>(), M, stream, is_sm89());
+                                                d_block_out.as<float>(), M, stream, is_sm89_plus());
                 } else if (L.ssm_out.type == QUANT_Q4_K) {
                     launch_gemv_q4k_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
                                                d_block_out.as<float>(), M, stream);
@@ -14845,10 +14851,10 @@ struct GpuModel::Impl {
         auto launch_hidden_proj_on_qs = [&](const TensorView& tv, float* d_y) {
             if (tensor_cores && cc_major >= 8 && tv.type == QUANT_Q8_0 && (tv.width % 256 == 0)) {
                 launch_gemv_q8_0_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                                            d_y, M, qs, is_sm89());
+                                            d_y, M, qs, is_sm89_plus());
             } else {
                 launch_linear(cublas, tv, d_hidden.as<float>(), d_y, M, d_dequant_ws, d_dense_stage,
-                              qs, nullptr, cc_major, nullptr, nullptr, is_sm89());
+                              qs, nullptr, cc_major, nullptr, nullptr, is_sm89_plus());
             }
         };
         if (run_idx_k) {
@@ -14982,7 +14988,7 @@ struct GpuModel::Impl {
     int update_prefill_pools(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
         const int pools = (start_pos_host + M) / L.pool_size;
         const int completed = pools - start_pos_host / L.pool_size;
-        if ((is_sm89() || is_rdna2()) && !graph_mode && !snap_verifying(M) && L.index_dim == 128 && completed > 1) {
+        if ((is_sm89_plus() || is_rdna2()) && !graph_mode && !snap_verifying(M) && L.index_dim == 128 && completed > 1) {
             qsa_pool_prefill_kernel<<<completed, 32, 0, stream>>>(
                 d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
                 L.d_pooled_keys.as<__half>(), rope_pairs, L.pool_size, image_positions(), start_pos_host, M, eps);
@@ -15098,7 +15104,7 @@ struct GpuModel::Impl {
                     sel_buf.as<int>(), vis_buf.as<int>(), usesel_buf.as<int>(),
                     partm_buf.as<float>(), partl_buf.as<float>(), parto_buf.as<float>(),
                     attn_heads, attn_kv_heads, selected_stride, n_splits);
-                const bool fuse_attn_o_q8 = !exact_rows && dense_opt_qfuse(is_sm89()) && attn_in_q8_out != nullptr &&
+                const bool fuse_attn_o_q8 = !exact_rows && dense_opt_qfuse(is_sm89_plus()) && attn_in_q8_out != nullptr &&
                                             tensor_cores && cc_major >= 8 && M >= 2 && M <= kGemvMaxTokens &&
                                             L.attn_o.on_gpu && L.attn_o.type == QUANT_Q8_0 &&
                                             (L.attn_o.width == attn_heads * 256) && (L.attn_o.width % 256 == 0);
@@ -15131,7 +15137,7 @@ struct GpuModel::Impl {
                         M, attn_heads, attn_kv_heads, attn_head_dim);
                 } else {
                     if constexpr (KV == KvMode::Q8) {
-                        if (is_sm89() && attn_head_dim == 256) {
+                        if (is_sm89_plus() && attn_head_dim == 256) {
                             attn_flash_mma_kernel<KV, true><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
                                 d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
                                 L.d_k_scales.ptr, L.d_v_scales.ptr,
@@ -15308,7 +15314,7 @@ struct GpuModel::Impl {
     }
 
     void run_attention(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
-        const bool use_qsa_stream = !exact_rows && dense_opt_qsa_stream(is_sm89()) && qsa_stream != nullptr &&
+        const bool use_qsa_stream = !exact_rows && dense_opt_qsa_stream(is_sm89_plus()) && qsa_stream != nullptr &&
                                     M >= 2 && M <= kGemvMaxTokens && L.pool_size > 0 &&
                                     attention_mma_fits(L) && attention_splitkv_fits() &&
                                     L.idx_k_proj.on_gpu && L.idx_q_proj.on_gpu &&
@@ -15407,7 +15413,7 @@ struct GpuModel::Impl {
         }
         if (attn_in_q8_ready) {
             launch_gemv_q8_0_q8_1_multi(L.attn_o, L.attn_o.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                        d_block_out.as<float>(), M, stream, is_sm89());
+                                        d_block_out.as<float>(), M, stream, is_sm89_plus());
             add_lora(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), L.attn_o.rows, M);
         } else {
             dense_linear(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), M);
@@ -15503,7 +15509,7 @@ struct GpuModel::Impl {
                 dense_linear(tv, x, y, M);
             }
         };
-        const bool fuse_router_shexp = !batch_decode && !batch_verify && !exact_rows && dense_opt_qfuse(is_sm89()) && M >= 2 && M <= kGemvMaxTokens &&
+        const bool fuse_router_shexp = !batch_decode && !batch_verify && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && M <= kGemvMaxTokens &&
                                        L.gate_inp.on_gpu && L.gate_inp_shexp.on_gpu &&
                                        L.gate_inp.type == L.gate_inp_shexp.type &&
                                        L.gate_inp.width == L.gate_inp_shexp.width &&
@@ -15609,7 +15615,7 @@ struct GpuModel::Impl {
                             d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim, M);
                 });
             });
-        } else if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
+        } else if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
                    !L.gate_shexp.lora && !L.up_shexp.lora &&
                    L.gate_shexp.on_gpu && L.up_shexp.on_gpu &&
                    L.gate_shexp.type == QUANT_Q8_0 && L.up_shexp.type == QUANT_Q8_0 &&
@@ -15642,7 +15648,7 @@ struct GpuModel::Impl {
             const int n_sh = M * sh_ff_dim;
             swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
         }
-        if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
+        if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
             !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
             L.down_shexp.width == 512) {
             const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
@@ -16451,7 +16457,7 @@ struct GpuModel::Impl {
                     if (r < 0) break;
                     const auto& HP = host_store.pools[host_store.layer_pool[ol]];
                     const size_t nbytes = host_store.disk[size_t(ol) * n_experts + e].slot_bytes();
-                    const uint8_t* src = HP.data + size_t(hslot) * HP.slot_bytes;
+                    const uint8_t* src = HP.slot_ptr(hslot);
                     uint8_t* dst = P.pool.as<uint8_t>() + size_t(r) * P.row_bytes;
                     check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, copy_stream),
                                "prefill vram pool row from host");
@@ -16619,7 +16625,7 @@ struct GpuModel::Impl {
                     const int hslot = host_store.loc[size_t(ol) * n_experts + e];
                     const auto& HP = host_store.pools[host_store.layer_pool[ol]];
                     const size_t nbytes = host_store.disk[size_t(ol) * n_experts + e].slot_bytes();
-                    const uint8_t* src = HP.data + size_t(hslot) * HP.slot_bytes;
+                    const uint8_t* src = HP.slot_ptr(hslot);
                     uint8_t* dst = P.pool.as<uint8_t>() + size_t(r) * P.row_bytes;
                     check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, copy_stream),
                                "seed free vram row");
@@ -16674,7 +16680,7 @@ struct GpuModel::Impl {
                     const int hslot = host_store.loc[size_t(ol) * n_experts + e];
                     const auto& HP = host_store.pools[host_store.layer_pool[ol]];
                     const size_t nbytes = host_store.disk[size_t(ol) * n_experts + e].slot_bytes();
-                    const uint8_t* src = HP.data + size_t(hslot) * HP.slot_bytes;
+                    const uint8_t* src = HP.slot_ptr(hslot);
                     uint8_t* dst = P.pool.as<uint8_t>() + size_t(cr.row) * P.row_bytes;
                     check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, copy_stream),
                                "seed replace cold prefill row");
@@ -16789,7 +16795,7 @@ struct GpuModel::Impl {
 
             const auto& HP = host_store.pools[host_store.layer_pool[ol]];
             const size_t nbytes = host_store.disk[size_t(ol) * n_experts + exp].slot_bytes();
-            const uint8_t* src = HP.data + size_t(hslot) * HP.slot_bytes;
+            const uint8_t* src = HP.slot_ptr(hslot);
             uint8_t* dst = P.pool.as<uint8_t>() + size_t(best_r) * P.row_bytes;
             check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, copy_stream),
                        "adapt promote hot expert");
@@ -17312,7 +17318,10 @@ struct GpuModel::Impl {
                     return static_cast<uint8_t*>(p);
                 }
                 if (want_map) cudaGetLastError();
-                if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) return nullptr;
+                if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) {
+                    cudaGetLastError();
+                    return nullptr;
+                }
                 return static_cast<uint8_t*>(p);
             };
             auto free_pinned = [](uint8_t* p) {
@@ -17330,6 +17339,11 @@ struct GpuModel::Impl {
                 host_store.init(weights.shard_paths(), n_offloaded, n_experts, std::move(disk_locs),
                                 host_budget, io_threads, true, alloc_pinned, free_pinned, wait_fence,
                                 kHostStageTotal, /*always_stage=*/true);
+                if (host_store.budget_backed_off) {
+                    std::fprintf(stderr, "tintero: Qwen4 pinned host store backed off from %.2f GiB to %.2f GiB after pinned allocation limit\n",
+                                 double(host_store.requested_ram_budget) / double(size_t(1) << 30),
+                                 double(host_store.total_ram_bytes()) / double(size_t(1) << 30));
+                }
                 for (int i = 0; i < 2; ++i) {
                     check_cuda(cudaEventCreateWithFlags(&cache.stage_ev[i], cudaEventDisableTiming), "create host stage_ev");
                 }
@@ -17368,17 +17382,22 @@ struct GpuModel::Impl {
                 cache.all_in_memory = (wr.loaded == n_offloaded * n_experts);
 
                 if (zero_copy_opt && wr.loaded == n_offloaded * n_experts) {
-                    host_pool_dev_ptrs.assign(host_store.pools.size(), nullptr);
+                    host_pool_chunk_dev_ptrs.assign(host_store.pools.size(), {});
                     bool all_mapped = !host_store.pools.empty();
-                    for (size_t p = 0; p < host_store.pools.size(); ++p) {
-                        if (!host_store.pools[p].data) { all_mapped = false; break; }
-                        void* dp = nullptr;
-                        if (cudaHostGetDevicePointer(&dp, host_store.pools[p].data, 0) != cudaSuccess || !dp) {
-                            cudaGetLastError();
-                            all_mapped = false;
-                            break;
+                    for (size_t p = 0; p < host_store.pools.size() && all_mapped; ++p) {
+                        const auto& HP = host_store.pools[p];
+                        if (HP.chunks.empty()) { all_mapped = false; break; }
+                        host_pool_chunk_dev_ptrs[p].resize(HP.chunks.size(), nullptr);
+                        for (size_t c = 0; c < HP.chunks.size(); ++c) {
+                            if (!HP.chunks[c]) { all_mapped = false; break; }
+                            void* dp = nullptr;
+                            if (cudaHostGetDevicePointer(&dp, HP.chunks[c], 0) != cudaSuccess || !dp) {
+                                cudaGetLastError();
+                                all_mapped = false;
+                                break;
+                            }
+                            host_pool_chunk_dev_ptrs[p][c] = static_cast<const uint8_t*>(dp);
                         }
-                        host_pool_dev_ptrs[p] = static_cast<const uint8_t*>(dp);
                     }
                     if (all_mapped) {
                         host_pools_mapped = true;
@@ -17391,8 +17410,9 @@ struct GpuModel::Impl {
                             for (int e = 0; e < n_experts; ++e) {
                                 const int hslot = host_store.loc[size_t(ol) * n_experts + e];
                                 if (hslot < 0) { all_valid = false; break; }
+                                const int ci = HP.slot_chunk(hslot);
                                 h_host_slab_dev[size_t(lid) * n_experts + e] =
-                                    host_pool_dev_ptrs[hp] + size_t(hslot) * HP.slot_bytes;
+                                    host_pool_chunk_dev_ptrs[hp][ci] + HP.slot_chunk_offset(hslot);
                             }
                             if (!all_valid) break;
                         }
@@ -17926,7 +17946,7 @@ struct GpuModel::Impl {
                 const int slot = host_store.loc[size_t(ol) * n_experts + expert];
                 const uint8_t* base;
                 if (slot >= 0) {
-                    base = HP.data + size_t(slot) * HP.slot_bytes;
+                    base = HP.slot_ptr(slot);
                 } else {
                     // A VRAM hit or a recently evicted host slot may have no RAM copy.
                     auto& row = disk_rows.emplace_back(HP.slot_bytes);
@@ -18103,7 +18123,7 @@ struct GpuModel::Impl {
                         ++cache.misses;
                         ++cache.decode_misses;
                         const auto& HP = host_store.pools[host_store.layer_pool[ol]];
-                        const uint8_t* base = HP.data + size_t(hslot) * HP.slot_bytes;
+                        const uint8_t* base = HP.slot_ptr(hslot);
                         qwen4::cpu::ExpertJob j;
                         j.gate = base;
                         j.up = base + L.slab_up_off;
@@ -18470,7 +18490,7 @@ struct GpuModel::Impl {
                         for (const auto& m : cache.missed) {
                             const size_t idx = size_t(ol) * n_experts + m.expert;
                             const int hslot = host_store.loc[idx];
-                            const uint8_t* host_ptr = HP.data + size_t(hslot) * HP.slot_bytes;
+                            const uint8_t* host_ptr = HP.slot_ptr(hslot);
                             const size_t nbytes = host_store.disk[idx].slot_bytes();
                             uint8_t* dst = P.pool.as<uint8_t>() + size_t(m.row) * P.row_bytes;
                             check_cuda(cudaMemcpyAsync(dst, host_ptr, nbytes, cudaMemcpyHostToDevice, copy_stream),
@@ -19137,7 +19157,7 @@ struct GpuModel::Impl {
                 for (const auto& m : pf.ram_missed) {
                     const size_t idx = size_t(ol) * n_experts + m.expert;
                     const int hslot = host_store.loc[idx];
-                    const uint8_t* host_ptr = HP.data + size_t(hslot) * HP.slot_bytes;
+                    const uint8_t* host_ptr = HP.slot_ptr(hslot);
                     const size_t nbytes = host_store.disk[idx].slot_bytes();
                     uint8_t* dst = P.pool.as<uint8_t>() + size_t(m.row) * P.row_bytes;
                     check_cuda(cudaMemcpyAsync(dst, host_ptr, nbytes, cudaMemcpyHostToDevice, copy_stream),
@@ -19420,7 +19440,7 @@ struct GpuModel::Impl {
                         dispatch_quant(gate.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_mma_i8_type(Q::value)) {
-                                if (is_sm89()) {
+                                if (is_sm89_plus()) {
                                     moe_tile_register_kernel<Q::value, true><<<dim3(ff_dim / kRegisterRows, tile_splits(kRegisterTokens), ne), q8_block, 0, stream>>>(
                                         gate.data, up_data, gate.row_bytes, gate.expert_bytes,
                                         d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
@@ -19463,7 +19483,7 @@ struct GpuModel::Impl {
                         dispatch_quant(down.type, [&](auto tag) {
                             using Q = decltype(tag);
                             if constexpr (is_iq_mma_i8_type(Q::value)) {
-                                if (is_sm89()) {
+                                if (is_sm89_plus()) {
                                     moe_tile_register_kernel<Q::value, false><<<dim3(width / kRegisterRows, tile_splits(kRegisterTokens), ne), q8_block, 0, stream>>>(
                                         down.data, nullptr, down.row_bytes, down.expert_bytes,
                                         d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
@@ -20913,7 +20933,7 @@ struct GpuModel::Impl {
         std::vector<int> drafts;
         drafts.reserve(count);
         if (state_only && suffix_state_only && count == 1 && !verify_decode_math && !exact_rows &&
-            is_sm89() && width == 2048 && image_prompt.images.empty() && !ablate &&
+            is_sm89_plus() && width == 2048 && image_prompt.images.empty() && !ablate &&
             !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
             layers[n_layers].slot_of() == nullptr) {
             run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::DirectSuffix);

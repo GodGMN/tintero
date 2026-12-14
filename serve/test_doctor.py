@@ -567,6 +567,55 @@ class DoctorGgufAndLogTests(unittest.TestCase):
         self.assertNotIn("Alice", raw)
         self.assertNotIn("sk-1234567890", raw)
 
+    def test_parse_engine_log_surfaces_pinned_host_store_fallback_and_backoff(self):
+        # 1. Windows WDDM bad allocation fallback to mmap staging
+        diag = D.parse_engine_log([
+            "tintero: Qwen4 GPU weights loaded: 2.24 GiB on GPU (1/41 MoE expert layers GPU-resident, embd on host, PLE on host-mmap)",
+            "tintero: Qwen4 expert cache: 9839 of 10240 experts, 11.02 GiB (4 size buckets, overlap=on)",
+            "tintero: host pinned expert store unavailable (bad allocation), falling back to mmap staging",
+        ])
+        self.assertTrue(diag["available"])
+        self.assertEqual(diag["host_pool_fallback_reason"], "bad_alloc")
+        self.assertEqual(diag["host_pool_tier"], "mmap-staging")
+        report = {
+            "schema_version": D.SCHEMA_VERSION,
+            "tool": {"name": "tintero doctor", "version": "0.4.1"},
+            "generated_at_utc": "2026-12-14T00:00:00Z",
+            "mode": "attach",
+            "environment": {},
+            "hardware": {"cpu": {}, "memory": {}, "drivers": {}, "gpus": []},
+            "build": {},
+            "gguf": {"available": False},
+            "engine_config": {},
+            "benchmark": {"enabled": False},
+            "engine_diagnostics": diag,
+            "availability": {},
+            "comparability_notes": [],
+        }
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("pinned host pool `unavailable` (reason `bad_alloc`, fallback `mmap-staging`)", md)
+
+        # 2. Privacy: DirectFile path in error message must never leak into diagnostics
+        diag_path = D.parse_engine_log([
+            r"tintero: host pinned expert store unavailable (DirectFile: cannot open C:\Users\SecretAlice\model.gguf), falling back to mmap staging",
+        ])
+        self.assertEqual(diag_path["host_pool_fallback_reason"], "direct_file_open_failed")
+        self.assertNotIn("SecretAlice", json.dumps(diag_path))
+        self.assertNotIn("C:\\Users", json.dumps(diag_path))
+
+        # 3. Graceful pinned budget backoff
+        diag_backoff = D.parse_engine_log([
+            "tintero: Qwen4 pinned host store backed off from 11.47 GiB to 7.20 GiB after pinned allocation limit",
+            "tintero: Qwen4 pinned host expert pool: 6400 of 10240 experts, 7.20 GiB (direct=on, threads=8, tier=cooperative)",
+        ])
+        self.assertEqual(diag_backoff["host_pool_requested_gib"], 11.47)
+        self.assertEqual(diag_backoff["host_pool_backed_off_gib"], 7.2)
+        report["engine_diagnostics"] = diag_backoff
+        D.validate_report_schema(report)
+        md_backoff = D.render_markdown(report)
+        self.assertIn("Pinned host pool backoff: requested `11.47 GiB` -> allocated `7.20 GiB`", md_backoff)
+
 
 class DoctorEndToEndAndPrivacyTests(unittest.TestCase):
     def test_attach_full_report_separates_phases_and_enforces_privacy(self):

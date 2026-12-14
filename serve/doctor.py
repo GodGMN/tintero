@@ -230,6 +230,7 @@ ALLOWED_DIAGNOSTICS_KEYS = frozenset({
     "kv_cache_mode", "kv_mapped_gib", "kv_mapped_ctx", "kv_max_ctx", "kv_elastic_mode",
     "expert_cache_gpu_experts", "expert_cache_total_experts", "expert_cache_gib", "expert_cache_overlap",
     "host_pool_experts", "host_pool_total_experts", "host_pool_gib", "host_pool_tier",
+    "host_pool_fallback_reason", "host_pool_requested_gib", "host_pool_backed_off_gib",
     "mtp_draft_vocab_fixed", "mtp_draft_vocab_fifo", "mtp_draft_vocab_total",
     "expert_cache_summary", "expert_traffic", "host_store_summary", "ple_stats",
     "cache_trace_summary", "spec_metrics",
@@ -1151,6 +1152,24 @@ _RE_ECACHE = re.compile(
 _RE_HOST_POOL = re.compile(
     r"tintero:\s+Qwen4 pinned host expert pool:\s+(\d+)\s+of\s+(\d+)\s+experts,\s+([0-9.]+)\s+GiB\s+\([^)]*tier=([^\s)]+)\)"
 )
+_RE_HOST_POOL_UNAVAIL = re.compile(
+    r"tintero:\s+host pinned expert store unavailable\s+\(([^)]+)\),\s+falling back to mmap staging"
+)
+_RE_HOST_POOL_BACKOFF = re.compile(
+    r"tintero:\s+Qwen4 pinned host store backed off from\s+([0-9.]+)\s+GiB to\s+([0-9.]+)\s+GiB"
+)
+
+
+def _classify_host_store_error(raw_reason: str) -> str:
+    """Map host pinned store exception text to a privacy-safe category (never echo paths)."""
+    low = raw_reason.strip().lower()
+    if "bad alloc" in low or "bad_alloc" in low or "out of memory" in low:
+        return "bad_alloc"
+    if "cannot open" in low or "directfile" in low:
+        return "direct_file_open_failed"
+    if "eof" in low or "read" in low:
+        return "direct_file_read_failed"
+    return "unavailable"
 _RE_MTP_VOCAB = re.compile(
     r"tintero:\s+Qwen4 MTP draft vocabulary:\s+(\d+)\s+fixed,\s+(\d+)\s+FIFO,\s+(\d+)\s+total rows"
 )
@@ -1222,6 +1241,19 @@ def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, 
             out["host_pool_total_experts"] = int(m.group(2))
             out["host_pool_gib"] = clean_float(float(m.group(3)), 3)
             out["host_pool_tier"] = m.group(4).strip()[:32]
+            out["available"] = True
+            continue
+        m = _RE_HOST_POOL_UNAVAIL.search(line)
+        if m:
+            out["host_pool_fallback_reason"] = _classify_host_store_error(m.group(1))
+            if out.get("host_pool_tier") is None:
+                out["host_pool_tier"] = "mmap-staging"
+            out["available"] = True
+            continue
+        m = _RE_HOST_POOL_BACKOFF.search(line)
+        if m:
+            out["host_pool_requested_gib"] = clean_float(float(m.group(1)), 3)
+            out["host_pool_backed_off_gib"] = clean_float(float(m.group(2)), 3)
             out["available"] = True
             continue
         m = _RE_MTP_VOCAB.search(line)
@@ -2494,10 +2526,29 @@ def render_markdown(report: dict[str, Any]) -> str:
     if diag.get("available"):
         lines += ["", "## Engine Diagnostics (Structured Log Counters)", ""]
         if diag.get("expert_cache_gpu_experts") is not None:
+            if diag.get("host_pool_fallback_reason") is not None and diag.get("host_pool_experts") is None:
+                host_pool_desc = (
+                    f"pinned host pool `unavailable` "
+                    f"(reason `{diag['host_pool_fallback_reason']}`, fallback `mmap-staging`)"
+                )
+            else:
+                host_pool_desc = (
+                    f"pinned host pool `{_fmt(diag.get('host_pool_experts'))}/{_fmt(diag.get('host_pool_total_experts'))}` "
+                    f"(`{_fmt(diag.get('host_pool_gib'), ' GiB', 2)}`, tier `{_fmt(diag.get('host_pool_tier'))}`)"
+                )
             lines.append(
                 f"- Startup residency: GPU weights `{_fmt(diag.get('gpu_weights_gib'), ' GiB', 2)}`, "
                 f"GPU expert cache `{diag['expert_cache_gpu_experts']}/{_fmt(diag.get('expert_cache_total_experts'))}` (`{_fmt(diag.get('expert_cache_gib'), ' GiB', 2)}`), "
-                f"pinned host pool `{_fmt(diag.get('host_pool_experts'))}/{_fmt(diag.get('host_pool_total_experts'))}` (`{_fmt(diag.get('host_pool_gib'), ' GiB', 2)}`, tier `{_fmt(diag.get('host_pool_tier'))}`)"
+                f"{host_pool_desc}"
+            )
+        elif diag.get("host_pool_fallback_reason") is not None:
+            lines.append(
+                f"- Pinned host pool: `unavailable` (reason `{diag['host_pool_fallback_reason']}`, fallback `mmap-staging`)"
+            )
+        if diag.get("host_pool_requested_gib") is not None and diag.get("host_pool_backed_off_gib") is not None:
+            lines.append(
+                f"- Pinned host pool backoff: requested `{_fmt(diag.get('host_pool_requested_gib'), ' GiB', 2)}` -> "
+                f"allocated `{_fmt(diag.get('host_pool_backed_off_gib'), ' GiB', 2)}` (pinned allocation limit)"
             )
         if diag.get("kv_cache_mode") is not None:
             lines.append(
