@@ -125,10 +125,30 @@ __device__ __forceinline__ void mma16832_s8(int32_t* d, const uint32_t* a, uint3
     d[3] = s[3];
 }
 
+template <int J>
+__device__ __forceinline__ void mma16816_s8_step(int32_t (&s)[4], uint32_t a0, uint32_t a1, uint32_t b0,
+                                                 int col0_lane) {
+    // A K16 fragment is the low half of K32, with the same lane and row mapping: quad lane J holds k = 4J..4J + 3.
+    const int r0 = static_cast<int>(quad_lane<J>(a0)), r1 = static_cast<int>(quad_lane<J>(a1));
+    const int c0 = static_cast<int>(read_lane(b0, col0_lane + J));
+    const int c1 = static_cast<int>(read_lane(b0, col0_lane + 4 + J));
+    s[0] = __dp4a(r0, c0, s[0]);
+    s[1] = __dp4a(r0, c1, s[1]);
+    s[2] = __dp4a(r1, c0, s[2]);
+    s[3] = __dp4a(r1, c1, s[3]);
+}
+
 __device__ __forceinline__ void mma16816_s8(int32_t* d, uint32_t a0, uint32_t a1, uint32_t b0) {
-    // A K16 fragment is the low half of K32, with the same lane and row mapping.
-    const uint32_t a[4] = {a0, a1, 0, 0};
-    mma16832_s8(d, a, b0, 0);
+    const int col0_lane = (lane_id() & 3) * 8;
+    int32_t s[4] = {d[0], d[1], d[2], d[3]};
+    mma16816_s8_step<0>(s, a0, a1, b0, col0_lane);
+    mma16816_s8_step<1>(s, a0, a1, b0, col0_lane);
+    mma16816_s8_step<2>(s, a0, a1, b0, col0_lane);
+    mma16816_s8_step<3>(s, a0, a1, b0, col0_lane);
+    d[0] = s[0];
+    d[1] = s[1];
+    d[2] = s[2];
+    d[3] = s[3];
 }
 
 }  // namespace qwen4::mma_emu
