@@ -6,12 +6,12 @@
 
 namespace qwen4 {
 
-// An exact repeat uses the saved logits. Only a strict extension can resume
-// prefill at the previous prompt end.
+// A partial tile cannot be extended without changing the math kernel.
+// Once the chunk fills, cold prefill uses the original full chunk again.
 constexpr bool can_resume_prompt_end(size_t shared, size_t previous, size_t total,
-                                     size_t chunk, bool allow_partial) {
-    return chunk && shared && shared == previous && total > shared &&
-           (shared % chunk == 0 || allow_partial);
+                                     size_t chunk, size_t tile) {
+    if (!chunk || !tile || !shared || shared != previous || total <= shared) return false;
+    return shared % chunk == 0 || (shared / chunk == total / chunk && shared % chunk % tile == 0);
 }
 
 // Input positions are strictly increasing. They include surviving checkpoints

@@ -1140,22 +1140,22 @@ def test_append_end(engine, model, tmp, max_kl=None, *, miniature=True):
     steps = []
     previous = 0
     # Exercise kernel transitions inside a 64-token chunk, then land exactly
-    # on a boundary and cross it. Spread keeps 128 only on the device.
-    for length in (65, 66, 74, 90, 121, 128, 129, 161):
-        steps.append((f"M={length - previous}", prompt[:length], previous))
+    # on a boundary and cross it. Only complete tiles survive a short append.
+    for length, reuse in ((65, 0), (66, 64), (74, 64), (90, 64), (121, 80), (128, 64), (129, 128), (161, 128)):
+        steps.append((f"M={length - previous}", prompt[:length], reuse))
         previous = length
     prompt[144] ^= 1
     steps.append(("edit within chunk", prompt[:161], 128))
-    steps.append(("short after edit", prompt[:162], 161))
-    steps.append(("long append", prompt.copy(), 162))
+    steps.append(("short after edit", prompt[:162], 160))
+    steps.append(("long append", prompt.copy(), 128))
     steps.append(("repeat", prompt.copy(), 405))
     prompt[135] ^= 1
-    steps.append(("edit at promoted window", prompt, 128))
+    steps.append(("edit at retained window", prompt, 128))
     # Grow across successive windows without a long append, then edit behind the GPU point.
     other = [t ^ 1 for t in prompt]
     previous = 0
     for length in (49, 103, 155, 210, 267, 324, 385):
-        steps.append((f"grow to {length}", other[:length], previous))
+        steps.append((f"grow to {length}", other[:length], previous // 64 * 64))
         previous = length
     other[260] ^= 1
     steps.append(("edit after short turns", other, 256))
@@ -1170,13 +1170,12 @@ def test_append_end(engine, model, tmp, max_kl=None, *, miniature=True):
         env["TINTERO_QWEN4_EXPERT_CACHE_MIB"] = "3"
     _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"))
     ok = True
-    reference = {}
     for slots in (0, 4):
         settings = dict(env, TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_PREFIX_WINDOWS=str(slots),
                         TINTERO_QWEN4_PREFIX_BRANCH="1" if slots else "0")
         _, warm = serve_requests(engine, model, lines, tmp, settings)
         for i, (name, _, expected) in enumerate(steps):
-            if not slots and name in ("edit at promoted window", "edit after short turns"):
+            if not slots and name in ("edit at retained window", "edit after short turns"):
                 expected = 0
             a, b = cold[i], warm[i]
             if (a["error"] or b["error"] or not a["logits"] or not b["logits"] or
@@ -1190,20 +1189,29 @@ def test_append_end(engine, model, tmp, max_kl=None, *, miniature=True):
             kl = np.exp(log_p) @ (log_p - log_q)
             print(f"append windows={slots} {name} reused={expected} KL(cold||warm)={kl:.6g} "
                   f"max_abs={np.max(np.abs(x - y)):.6g} same_top1={x.argmax() == y.argmax()}")
-            # Compare identical execution paths exactly. Partial chunks can select
-            # different kernels from cold prefill, so report that drift separately.
+            # Tiling is identical on cold and resumed requests. KL is diagnostic,
+            # byte equality and sampled token equality are mandatory.
             if not np.isfinite(kl) or (max_kl is not None and kl > max_kl):
                 print(f"[FAIL] {name} KL={kl} limit={max_kl}")
                 ok = False
-            if (not expected and a["logits"] != b["logits"]) or (
+            if a["logits"] != b["logits"] or a["ids"] != b["ids"] or (
                     name == "repeat" and b["logits"] != warm[i - 1]["logits"]):
-                print(f"[FAIL] {name} cold reset or repeated prompt changed logits")
-                ok = False
-            key = (i, expected)
-            if reference.setdefault(key, b["logits"]) != b["logits"]:
-                print(f"[FAIL] {name} host windows changed logits for identical reuse")
+                print(f"[FAIL] {name} cold and resumed logits or generated IDs differ")
                 ok = False
     print(f"[{'PASS' if ok else 'FAIL'}] append from prompt end")
+    if miniature:
+        # Exercise PromptEnd on a tile edge, restore the same host state twice,
+        # move it forward, then cross a full chunk and truncate the prompt.
+        cases = [(64, 0), (65, 64), (88, 64), (127, 64), (128, 64),
+                 (129, 128), (201, 128), (255, 192), (256, 0), (321, 256),
+                 (322, 320), (322, 322), (310, 256), (401, 256)]
+        lines = [request_line(prompt[:n]) for n, _ in cases]
+        env.update(TINTERO_QWEN4_PREFILL_CHUNK="256", TINTERO_QWEN4_PREFILL_WINDOW="512",
+                   TINTERO_QWEN4_PREFIX_WINDOWS="0", TINTERO_QWEN4_PREFIX_BRANCH="0")
+        _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"))
+        _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"))
+        steps = [(f"length {n}", reused, False) for n, reused in cases]
+        ok &= compare_prefix("partial tiles", steps, cold, warm)
     return ok
 
 

@@ -19313,6 +19313,11 @@ struct GpuModel::Impl {
         const bool gate_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || is_iq_mma_i8_type(gate.type))));
         const bool down_i8 = allow_i8 && (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
 
+        // Preserve the single-chunk grouped dp4a gate on resumed and cold
+        // prefill. Combining these rows would select MMA only on the cold path.
+        if (gate_i8 && !mixed && sub_chunk < moe_mma_gate_min_m(gate.type) &&
+            env_flag("TINTERO_QWEN4_APPEND_END")) return false;
+
         const int ch = streams * width;
         const size_t bm_pairs = size_t(BM) * k_used;
         if (gate_i8) {
