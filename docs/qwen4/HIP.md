@@ -26,7 +26,7 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
 cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20_test \
-  qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test
+  qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test qwen4_router_fp32_test
 ```
 
 `gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS. For RDNA 2 (`gfx1030`–`gfx1036`), pass `-DCMAKE_HIP_ARCHITECTURES=gfx1030 -DGPU_TARGETS=gfx1030` (on `gfx1031`/`gfx1032`, set `HSA_OVERRIDE_GFX_VERSION=10.3.0` if `hipBLAS` does not ship prebuilt kernels for those sub-targets).
@@ -448,6 +448,83 @@ BLAS products and generated different first tokens (6374 and 1743).
 Summed time across all 8,560 GPU dispatches rose from 818.9 to 821.9 ms
 in these single captures. The resident medians above exclude profiling.
 
+### Stable FP32 router products on gfx1201
+
+The 4,096-token IQ3_XXS prompt at `86776eff` issued 320 FP32 SGEMMs.
+Each of four 1,024-token chunks visits 40 MoE layers. Each layer
+projects the same 2,048-wide hidden state onto 256 router scores and
+one shared-expert gate. The BLAS tile choice affected both latency and
+rounding. The resulting scores can change which experts run.
+
+On gfx1201, prompt chunks longer than 128 tokens now use two fixed HIP
+kernels for those shapes with GPU-resident, 16-byte-aligned FP32 weights.
+One Wave32 block computes 32 tokens by 32 experts using 16 columns of
+each operand in padded LDS. The shared gate assigns one thread per token.
+Both accumulate in FP32, starting at column `64 * floor(token / 64)`
+modulo 2,048 and wrapping at the end of each row. The token index is
+local to the chunk. This matches the FMA order observed with the
+64 × 64 × 16 BLAS tile on this machine. Short chunks, decode, other
+shapes and other GPU targets retain their previous paths.
+
+Set `TINTERO_QWEN4_RDNA4_ROUTER=0` before starting the process to
+restore BLAS for both products. This also lets you reproduce the older
+`ROCBLAS_USE_HIPBLASLT=0` comparisons above. With both variables set to
+zero, the 4,096-token test restored all 320 SGEMMs and reproduced the
+old override's logits byte for byte, including the greedy ID 1743.
+The new path leaves backend selection for other BLAS products untouched.
+
+The HIP test `qwen4_router_fp32_test` compares all outputs with scalar
+host FMA and checks for writes past partial tiles at ten lengths from
+129 to 2,048 tokens. In a separate microbenchmark on the R9700 both
+kernels matched the default hipBLAS results byte for byte at ten input
+lengths. At 1,024 tokens the two launches together took 146 µs versus
+303 µs for BLAS. At 2,048 tokens the 256-output kernel alone took
+228 µs versus 208 µs, while the pair took 246 µs versus 353 µs.
+
+All 14 Qwen4 CTest targets passed on the R9700. The engine and the new
+test passed HIP syntax checks for gfx1030, gfx1100, gfx1151, gfx1200
+and gfx1201. In a separate synthetic test with width 2,048 and four
+experts, the shared gate matched the previous engine and the opt-out
+path at 128, 129, 191, 257 and 301 tokens. All 128 prompt logits and
+eight greedy IDs matched, including a cached, windowed run. The BLAS
+trace confirmed the switch between 128 and 129 tokens.
+
+The resident IQ3_XXS benchmark reproduced all 48 greedy IDs from
+`86776eff` at each length with and without MTP. Median throughput
+in tokens per second over three measured requests follows.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 498.95 | 497.31 | 63.26 | 101.13 |
+| 512 | 4,662.43 | 4,666.93 | 63.05 | 92.23 |
+| 4,096 | 5,012.51 | 4,976.70 | 60.90 | 88.05 |
+
+With MTP, median prefill time fell from 117.6 to 109.7 ms at 512 tokens
+and from 846.3 to 823.0 ms at 4,096 tokens. Without MTP it fell from
+117.5 to 109.8 ms and from 840.6 to 817.2 ms. Median decode rates
+changed by less than 0.6% in every case.
+
+In matched default-backend profiles without a logits dump, only the
+320 FP32 launches changed kernel name or geometry out of 8,560.
+Their summed time fell from 65.3 to 21.6 ms and total kernel time
+from 821.9 to 774.9 ms. These are single captures. The first token
+changed from 1743 to 6374, matching the unprofiled resident benchmark.
+
+With MTP off, the 4,096-token `rocprofv3` captures with a logits dump
+showed 160 router and 160 shared-gate launches with zero scratch.
+Together they took 22.0 ms with the default backend and 22.1 ms with
+`ROCBLAS_USE_HIPBLASLT=0`. The latter capture changed only those 320
+kernel names or launch shapes out of 8,674 dispatches compared with
+the same override at `86776eff`.
+
+The default capture matched all 248,320 FP32 logits from the original
+unprofiled engine. Both new captures generated token 6374. Switching
+the global BLAS backend still changed the final logits (mean absolute
+difference 0.432, 17 of 20 top IDs in common). Other FP16 and BF16
+projections still use different BLAS kernels under the override.
+When fed identical inputs in isolation, the two new kernels produced
+identical bytes across both settings for all 1,554,336 output values.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
@@ -458,7 +535,7 @@ PYTHON=.venv/bin/python tools/qwen4_hip_testkit.sh --build \
   --model /nvme/Qwen4-35B-A3B-Q4_K_M.gguf --mtp /nvme/mtp-Qwen4-35B-A3B-Q8_0.gguf
 ```
 
-1. Unit tests of the ported pieces (seconds): the mma emulation against a host reference, top-20, head proxy, elastic VMM.
+1. Unit tests cover MMA emulation, top-20, head proxy, IQ decoding, elastic VMM and the gfx1201 FP32 router.
 2. `tools/qwen4_gpu_parity.py` on a synthetic model of a few megabytes, no download: every weight format, FP32 and tensor-core kernels, expert cache, elastic VMM, decode graph, MTP and DFlash2 heads. This is the quickest full signal.
 3. With `--model`: `tools/qwen4_native_check.py`, greedy tokens against the reference. The reference belongs to [ggml-org's single-file Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (36,007,915,136 bytes); with any other GGUF the kit only generates 64 tokens with the tensor-core and FP32 kernels so they can be compared by eye. A failed check repeats on the code prompt with each fallback below, so the logs show which piece breaks.
 4. Prompt reading at 4,096 and 16,384 tokens and 256 decoded tokens, KV `f16` and `q8`, with and without the MTP head; one profiled run and one without the decode graph. The prompts are fixed pseudo-random token IDs, so speeds compare across machines but not with the README tables, which read source code.

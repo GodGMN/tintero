@@ -12,6 +12,7 @@
 #include "lora.hpp"
 #include "ple_file_rows.hpp"
 #include "qsa_topk.cuh"
+#include "router_fp32.cuh"
 #include "top20.cuh"
 
 #include <cublas_v2.h>
@@ -14452,6 +14453,18 @@ struct GpuModel::Impl {
             }
             return;
         }
+#ifdef STRATA_USE_HIP
+        // Short prompt tiles use the existing half-precision MMA path.
+        if (gfx1201 && reading_prompt && M > 2 * kTileTokens && tv.on_gpu && tv.type == QUANT_F32 &&
+            tv.width == 2048 && (tv.rows == 256 || tv.rows == 1) && d_x == d_hidden.as<float>() &&
+            (reinterpret_cast<uintptr_t>(tv.data) & 15) == 0) {
+            static const bool enabled = env_flag_default_on("TINTERO_QWEN4_RDNA4_ROUTER");
+            if (enabled) {
+                launch_router_fp32(reinterpret_cast<const float*>(tv.data), d_x, d_y, tv.rows, M, stream);
+                return;
+            }
+        }
+#endif
         const bool allow_k_q8 = dense_k_q8_enabled(tv.width);
         if (exact_rows && M >= 2 && M <= kGemvMaxTokens && tv.on_gpu) {
 #ifndef STRATA_USE_HIP
