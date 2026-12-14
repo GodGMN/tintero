@@ -34,6 +34,8 @@ cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20
 
 `TINTERO_QWEN4_RDNA3_WMMA` is on by default for HIP. The fast path is limited to `gfx1100`; other targets keep the portable paths. Configure with `-DTINTERO_QWEN4_RDNA3_WMMA=OFF` to turn off all native WMMA tiles, or set `TINTERO_QWEN4_DENSE_WMMA=0` to disable only the dense projection tiles at runtime.
 
+Every dense projection of a prefill chunk larger than 128 tokens now takes the same product whichever plan drives it: `dense_base_linear` hands the projections whose input is not the hidden state (`o_proj`, `ssm_out`, `down_shexp`) to the tile only when the windowed FP16 cache is on, so `launch_linear` takes the same decision for the rest instead of running hipBLAS. Without that, a cached-prefix prefill compared a windowed chunk against a single-chunk one and the prompt logits stopped being bit-identical to a cold prefill above 128 tokens per chunk, which is what `tools/qwen4_gpu_parity.py`'s `chunks of 130` cases check.
+
 On `gfx1100`, prefill chunks of 128 tokens or more default to the ordinary chunked recurrent scan: it was faster than the emulated WY path at 512, 8,192 and 16,384 prompt tokens. Set `TINTERO_QWEN4_NO_WY=0` to re-enable WY, or `=1` to disable it regardless of device and chunk size.
 
 `gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS. For RDNA 2 (`gfx1030`–`gfx1036`), pass `-DCMAKE_HIP_ARCHITECTURES=gfx1030 -DGPU_TARGETS=gfx1030` (on `gfx1031`/`gfx1032`, set `HSA_OVERRIDE_GFX_VERSION=10.3.0` if `hipBLAS` does not ship prebuilt kernels for those sub-targets).
