@@ -11058,7 +11058,8 @@ static inline bool dense_k_q8_enabled(int K) {
 
 void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x, float* d_y,
                    int M, GpuBuf& dequant_ws, GpuBuf& stage_ws, cudaStream_t s, GpuBuf* half_ws = nullptr,
-                   int cc_major = 0, GpuBuf* small_q8 = nullptr, GpuBuf* small_ds = nullptr, bool sm89 = false) {
+                   int cc_major = 0, GpuBuf* small_q8 = nullptr, GpuBuf* small_ds = nullptr, bool sm89 = false,
+                   bool wmma_prefill = false) {
     const uint8_t* w_ptr = tv.data;
     if (!tv.on_gpu) {
         stage_ws.alloc(tv.total_bytes);
@@ -11186,6 +11187,15 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
         }
         half_ws->alloc(x_count * sizeof(__half));
         launch_float_to_half(d_x, half_ws->as<__half>(), x_count, s);
+        // The same projection on the same rows reaches this function or the multi-chunk block of
+        // dense_base_linear depending on the prefill plan, so both must hand those rows to the same product:
+        // a cached prefill would otherwise compare a windowed chunk (tile) with a single-chunk one (hipBLAS)
+        // and lose the bit-exact prompt logits the prefix checkpoints and the MTP windows compare.
+        if (wmma_prefill && M > 2 * kTileTokens && tv.on_gpu && tv.type != QUANT_F32 &&
+            tv.type != QUANT_BF16 && tv.type != QUANT_F16 &&
+            qwen4::dense_wmma::launch_gemm(d_wh, half_ws->ptr, d_y, M, N, K, s)) {
+            return;
+        }
         check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                                   d_wh, CUDA_R_16F, K, half_ws->ptr, CUDA_R_16F, K,
                                   &beta, d_y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
@@ -13960,7 +13970,9 @@ struct GpuModel::Impl {
                          "cublasGemmEx cached fp16 linear");
             return;
         }
-        launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds, is_sm89());
+        launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major,
+                      &d_small_q8, &d_small_ds, is_sm89(),
+                      in_prefill_mode && !verifying && tensor_cores && dense_wmma_enabled());
     }
 
     // run_combine leaves the residual update to the next mixer, which reads the residual anyway.
