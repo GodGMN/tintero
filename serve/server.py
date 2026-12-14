@@ -3658,8 +3658,8 @@ class Service:
                 not hasattr(self.tok, "token_bytes"):
             return
         seq = list(ids) + list(produced)
-        kept = [w for w in (getattr(self, "_written", None) or []) if w[1] != seq]
-        self._written = [(len(ids), seq)] + kept[:3]
+        kept = [w for w in (getattr(self, "_written", None) or []) if w != seq]
+        self._written = [seq] + kept[:3]
 
     def _as_written(self, new: list[int]) -> list[int]:
         """THE HISTORY IN THE MODEL'S OWN TOKENS.  A model does not always write the ids its tokenizer would give its
@@ -3675,15 +3675,15 @@ class Service:
             return new
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
-        for plen, seq in getattr(self, "_written", None) or []:
+        for seq in getattr(self, "_written", None) or []:
             m = min(len(new), len(seq))
             k = 0
             while k < m and new[k] == seq[k]:
                 k += 1
             if k == len(seq):
                 return new                    # (it goes on from all of it already)
-            if k < plen:
-                continue                      # (it left that conversation before the answer: not this one)
+            # (k can be in an OLDER answer, one no longer kept on its own: seq still has the ids it was written in,
+            #  new has them tokenized again; so the text is compared from there, not only from the last answer on)
             tb = self.tok.token_bytes
             want = b"".join(tb(t) for t in seq[k:])
             got, j = 0, k
