@@ -17331,9 +17331,14 @@ struct GpuModel::Impl {
                     check_cuda(cudaStreamSynchronize(copy_stream), "wait host copy stream");
                 }
             };
+            bool prefer_direct = true;
+#ifdef _WIN32
+            // Let the Windows file cache serve repeated misses in a partial expert pool.
+            prefer_direct = !env_flag("TINTERO_QWEN4_BUFFERED_EXPERTS");
+#endif
             try {
                 host_store.init(weights.shard_paths(), n_offloaded, n_experts, std::move(disk_locs),
-                                host_budget, io_threads, true, alloc_pinned, free_pinned, wait_fence,
+                                host_budget, io_threads, prefer_direct, alloc_pinned, free_pinned, wait_fence,
                                 kHostStageTotal, /*always_stage=*/true);
                 if (host_store.budget_backed_off) {
                     std::fprintf(stderr, "tintero: Qwen4 pinned host store backed off from %.2f GiB to %.2f GiB after pinned allocation limit\n",
