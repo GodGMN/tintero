@@ -14,6 +14,7 @@
 #include "mixer.cuh"
 #include "ple_file_rows.hpp"
 #include "qsa_topk.cuh"
+#include "recurrent.cuh"
 #include "router_fp32.cuh"
 #include "top20.cuh"
 
@@ -4504,6 +4505,7 @@ __device__ __forceinline__ uint32_t wy_pack_h2(__half a, __half b) {
 // Chunkwise WY Tensor-Core GatedDeltaNet (BT=32, dim=128):
 // Pass 1 (100% parallel across all sub-chunks & heads): computes exact FP32 T = (I + L)^{-1},
 // WY factors W, U, causal intra-chunk matrix M_causal, and decay-scaled Qs, Ks.
+template<bool WavePrep>
 __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, size_t qkv_stride,
                                          const float* __restrict__ beta_base, size_t ba_stride,
                                          const float* __restrict__ alpha_base, size_t alpha_stride,
@@ -4529,7 +4531,6 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     __shared__ __half s_k[BT][136];
     __shared__ __half s_qv[BT][136];
     __shared__ float s_A[BT][33];
-    __shared__ float s_T[BT][33];
     __shared__ __half s_Th[BT][40];
     __shared__ float s_g[BT], s_G[BT], s_beta[BT];
 
@@ -4560,21 +4561,27 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     const size_t hc_off = (size_t(head) * n_chunks + c) * BT * D;
     __half* dst_Qs = wy_Qs + hc_off;
     __half* dst_Ks = wy_Ks + hc_off;
-    for (int t = 0; t < BT; ++t) {
-        if (t < len) {
-            const float* qkv_m = qkv_base + size_t(m0 + t) * qkv_stride;
-            const float qv = qkv_m[kh * D + tid];
-            const float kv = qkv_m[key_width + kh * D + tid];
-            s_qv[t][tid] = __float2half_rn(qv);
-            s_k[t][tid] = __float2half_rn(kv);
-            dst_Qs[t * D + tid] = __float2half_rn(expf(s_G[t]) * qv);
-            dst_Ks[t * D + tid] = __float2half_rn(expf(G_end - s_G[t]) * kv);
-        } else {
-            const __half z = __float2half_rn(0.0f);
-            s_qv[t][tid] = z;
-            s_k[t][tid] = z;
-            dst_Qs[t * D + tid] = z;
-            dst_Ks[t * D + tid] = z;
+    // On gfx1201 each wave stages one row at a time in groups of four values.
+    constexpr int vec = WavePrep ? 4 : 1;
+    for (int t = WavePrep ? warp : 0; t < BT; t += vec) {
+        #pragma unroll
+        for (int j = 0; j < vec; ++j) {
+            const int d = WavePrep ? lane * vec + j : tid;
+            if (t < len) {
+                const float* qkv_m = qkv_base + size_t(m0 + t) * qkv_stride;
+                const float qv = qkv_m[kh * D + d];
+                const float kv = qkv_m[key_width + kh * D + d];
+                s_qv[t][d] = __float2half_rn(qv);
+                s_k[t][d] = __float2half_rn(kv);
+                dst_Qs[t * D + d] = __float2half_rn(expf(s_G[t]) * qv);
+                dst_Ks[t * D + d] = __float2half_rn(expf(G_end - s_G[t]) * kv);
+            } else {
+                const __half z = __float2half_rn(0.0f);
+                s_qv[t][d] = z;
+                s_k[t][d] = z;
+                dst_Qs[t * D + d] = z;
+                dst_Ks[t * D + d] = z;
+            }
         }
     }
     __syncthreads();
@@ -4619,38 +4626,52 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     }
     __syncthreads();
 
-    // Warp 0 solves unit lower-triangular T = (I + s_A)^{-1} in FP32.
-    if (warp == 0) {
-        const int j = lane;
-        for (int i = 0; i < BT; ++i) s_T[i][j] = (i == j) ? 1.0f : 0.0f;
-        __syncwarp();
-        for (int i = 1; i < BT; ++i) {
-            if (j < i) {
-                float acc = 0.0f;
-                for (int k = j; k < i; ++k) acc = fmaf(-s_A[i][k], s_T[k][j], acc);
-                s_T[i][j] = acc;
-            }
+#ifdef STRATA_USE_HIP
+    if constexpr (WavePrep) {
+        // Other waves can stage the next operands while wave 0 solves T.
+        if (warp == 0) wy_solve_32(s_A, s_Th, lane);
+    } else
+#endif
+    {
+        __shared__ float s_T[BT][33];
+        // Warp 0 solves unit lower-triangular T = (I + s_A)^{-1} in FP32.
+        if (warp == 0) {
+            const int j = lane;
+            for (int i = 0; i < BT; ++i) s_T[i][j] = (i == j) ? 1.0f : 0.0f;
             __syncwarp();
+            for (int i = 1; i < BT; ++i) {
+                if (j < i) {
+                    float acc = 0.0f;
+                    for (int k = j; k < i; ++k) acc = fmaf(-s_A[i][k], s_T[k][j], acc);
+                    s_T[i][j] = acc;
+                }
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < BT * BT; idx += 128) {
+            const int r = idx >> 5, col = idx & 31;
+            s_Th[r][col] = __float2half_rn(s_T[r][col]);
         }
     }
-    __syncthreads();
 
-    // Stage T (half), B_k = beta * exp(G) * K into s_k, and B_v = beta * V into s_qv.
-    for (int idx = tid; idx < BT * BT; idx += 128) {
-        const int r = idx >> 5, col = idx & 31;
-        s_Th[r][col] = __float2half_rn(s_T[r][col]);
-    }
-    for (int t = 0; t < BT; ++t) {
-        if (t < len) {
-            const float bt = s_beta[t];
-            const float bk_s = bt * expf(s_G[t]);
-            const float* qkv_m = qkv_base + size_t(m0 + t) * qkv_stride;
-            s_k[t][tid] = __float2half_rn(__half2float(s_k[t][tid]) * bk_s);
-            s_qv[t][tid] = __float2half_rn(qkv_m[2 * key_width + head * D + tid] * bt);
-        } else {
-            const __half z = __float2half_rn(0.0f);
-            s_k[t][tid] = z;
-            s_qv[t][tid] = z;
+    // Stage B_k = beta * exp(G) * K and B_v = beta * V.
+    for (int t = WavePrep ? warp : 0; t < BT; t += vec) {
+        #pragma unroll
+        for (int j = 0; j < vec; ++j) {
+            const int d = WavePrep ? lane * vec + j : tid;
+            if (t < len) {
+                const float bt = s_beta[t];
+                const float bk_s = bt * expf(s_G[t]);
+                const float* qkv_m = qkv_base + size_t(m0 + t) * qkv_stride;
+                s_k[t][d] = __float2half_rn(__half2float(s_k[t][d]) * bk_s);
+                s_qv[t][d] = __float2half_rn(qkv_m[2 * key_width + head * D + d] * bt);
+            } else {
+                const __half z = __float2half_rn(0.0f);
+                s_k[t][d] = z;
+                s_qv[t][d] = z;
+            }
         }
     }
     __syncthreads();
@@ -12209,6 +12230,7 @@ struct GpuModel::Impl {
     bool gfx1201 = false;
     bool rdna4_fp16 = false;
     bool rdna4_mixer = false;
+    bool rdna4_recurrent = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
     bool is_rdna2() const { return rdna2; }
     int qsa_gt_stride = 1;
@@ -12445,6 +12467,7 @@ struct GpuModel::Impl {
             rdna2 = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
+            rdna4_recurrent = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
             rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
         }
 #endif
@@ -15054,11 +15077,21 @@ struct GpuModel::Impl {
             const float* a_base = L.ba_merged ? (d_ba.as<float>() + ssm_val_heads) : d_alpha.as<float>();
             const size_t a_stride = b_stride;
 
+            const bool wave_prep = rdna4_recurrent && reading_prompt && !verifying && ssm_dim == 128 && M >= 32;
+            const bool fused_norm = wave_prep && L.qkv_merged && M > kMaxVerifyTokens && ssm_taps == 4;
             if (L.qkv_merged && M > kMaxVerifyTokens) {
-                // Parallel out-of-place conv1d + SiLU into unused d_qkv buffer (saturates all SMs!).
-                recurrent_conv_silu_parallel_kernel<<<dim3((ssm_ch + 255) / 256, M), 256, 0, stream>>>(
-                    d_qkv_gate.as<float>(), qkv_stride, d_qkv.as<float>(), size_t(ssm_ch),
-                    L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, start_pos_host, M);
+#ifdef STRATA_USE_HIP
+                if (fused_norm) {
+                    conv4_norm_kernel<<<dim3((ssm_ch + 511) / 512, (M + 3) / 4), 128, 0, stream>>>(
+                        qkv_base, qkv_stride, d_qkv.as<float>(), L.d_conv_state.as<float>(), L.d_ssm_conv,
+                        ssm_ch, start_pos_host, M, 2 * ssm_key_heads * ssm_dim, eps);
+                } else
+#endif
+                {
+                    recurrent_conv_silu_parallel_kernel<<<dim3((ssm_ch + 255) / 256, M), 256, 0, stream>>>(
+                        qkv_base, qkv_stride, d_qkv.as<float>(), size_t(ssm_ch),
+                        L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, start_pos_host, M);
+                }
                 recurrent_conv_commit_state_kernel<<<(ssm_ch + 255) / 256, 256, 0, stream>>>(
                     d_qkv_gate.as<float>(), qkv_stride, L.d_conv_state.as<float>(), ssm_ch, ssm_taps, start_pos_host, M);
                 qkv_base = d_qkv.as<float>();
@@ -15068,8 +15101,10 @@ struct GpuModel::Impl {
                     qkv_base, qkv_stride, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, d_pos.as<int>(), M,
                     snap_verifying(M) ? L.d_conv_state_snaps.as<float>() : nullptr);
             }
-            recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, M), 32, 0, stream>>>(
-                qkv_base, qkv_stride, ssm_dim, ssm_key_heads, eps);
+            if (!fused_norm) {
+                recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, M), 32, 0, stream>>>(
+                    qkv_base, qkv_stride, ssm_dim, ssm_key_heads, eps);
+            }
             if (tensor_cores && ssm_dim == 128 && M >= 32 && !verifying && !env_flag("TINTERO_QWEN4_NO_WY")) {
                 const int n_chunks = (M + 31) / 32;
                 const size_t mat_elems = size_t(ssm_val_heads) * n_chunks * 32 * 128;
@@ -15080,7 +15115,12 @@ struct GpuModel::Impl {
                 d_wy_Ks.alloc(mat_elems * sizeof(__half));
                 d_wy_M.alloc(m_elems * sizeof(__half));
                 d_wy_g_end.alloc(size_t(ssm_val_heads) * n_chunks * sizeof(float));
-                recurrent_wy_prep_kernel<<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
+#ifdef STRATA_USE_HIP
+                const auto prep = wave_prep ? recurrent_wy_prep_kernel<true> : recurrent_wy_prep_kernel<false>;
+                prep<<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
+#else
+                recurrent_wy_prep_kernel<false><<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
+#endif
                     qkv_base, qkv_stride, b_base, b_stride, a_base, a_stride,
                     L.d_ssm_dt, L.d_ssm_a,
                     d_wy_W.as<__half>(), d_wy_U.as<__half>(), d_wy_Qs.as<__half>(), d_wy_Ks.as<__half>(),

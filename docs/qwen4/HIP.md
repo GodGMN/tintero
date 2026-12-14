@@ -27,7 +27,7 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
 cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20_test \
   qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test qwen4_router_fp32_test \
-  qwen4_prefill_fp16_test qwen4_mixer_test
+  qwen4_prefill_fp16_test qwen4_mixer_test qwen4_recurrent_test
 ```
 
 `gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS. For RDNA 2 (`gfx1030`–`gfx1036`), pass `-DCMAKE_HIP_ARCHITECTURES=gfx1030 -DGPU_TARGETS=gfx1030` (on `gfx1031`/`gfx1032`, set `HSA_OVERRIDE_GFX_VERSION=10.3.0` if `hipBLAS` does not ship prebuilt kernels for those sub-targets).
@@ -669,6 +669,76 @@ Across the entire model, summed kernel time rose from 746 to 762 ms
 in these single captures as other kernels ran slower. The end-to-end
 prefill medians above were measured without the profiler.
 
+### Recurrent convolution and WY preparation on gfx1201
+
+These optimizations apply to prompt chunks of at least 32 tokens
+with 128-wide recurrent heads. Decode and speculative verification
+keep their existing kernels. Set `TINTERO_QWEN4_RDNA4_RECURRENT=0`
+to restore both previous paths.
+
+For merged QKV and gate projections with four convolution taps, one
+wave processes four tokens of a single head. It reuses seven input
+rows and the same weights across all four outputs. Only the first
+tile reads the history ring. The separate state update still runs
+after all readers finish. The wave applies SiLU and normalizes Q and K
+in registers before writing the output. V keeps the SiLU result.
+This fusion also works with `TINTERO_QWEN4_NO_WY=1`.
+
+During WY preparation, each wave stages one row at a time, four
+adjacent values per lane. Wave zero solves the 32 × 32 unit triangular
+system with one column per lane. Keeping that column in registers
+lets the other waves start staging K and V immediately. Shared memory
+per workgroup falls from 28,800 to 24,576 bytes.
+
+The final FMA of each inverse entry must round to FP32 before the FP16
+cast. In a 1,024-token trial, omitting this rounding changed 277 entries
+of W and 101 of U. The HIP test `qwen4_recurrent_test` includes a case
+where direct rounding selects the next FP16 value above 0.125. It
+compares the full inverse with a CPU FP32 solve and checks all four
+ring positions, partial tiles and a zero head against separate GPU
+convolution and normalization kernels.
+
+In isolated comparisons with `5090f411`, the fused output and all six
+WY outputs matched bit for bit at 22 lengths from 32 to 2,048 tokens.
+At 1,024 tokens, median convolution plus normalization time fell from
+176 to 67 µs and WY preparation from 302 to 181 µs. At 512 tokens the
+same measurements fell from 84 to 29 µs and from 151 to 102 µs.
+
+All 17 Qwen4 CTest targets passed on the R9700. The engine and the
+new test passed HIP syntax checks for gfx1030, gfx1100, gfx1151,
+gfx1200 and gfx1201, including gfx1201 with native WMMA disabled.
+The R9700 binary uses five workgroup barriers in WY preparation,
+down from six, and no scratch loads or stores in either new kernel.
+
+On the four-layer synthetic model, all 128 FP32 logits and 16 greedy
+IDs matched both `5090f411` and the opt-out in 13 cases. These covered
+merged and separate projections, lengths around 32 and 64 tokens,
+301 tokens in multiple chunks, a split GGUF with an 8 MiB expert cache
+and a run with WY disabled.
+
+On the resident IQ3_XXS model, all 48 greedy IDs matched `5090f411`
+at each length with and without MTP. The table shows median tokens
+per second from three warm requests with prefix reuse disabled.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 504.68 | 503.23 | 63.22 | 101.37 |
+| 512 | 4,939.46 | 4,955.19 | 62.90 | 92.64 |
+| 4,096 | 5,274.85 | 5,234.57 | 60.81 | 88.15 |
+
+At 4,096 tokens, median prefill time fell from 799.6 to 776.5 ms
+without MTP and from 804.4 to 782.5 ms with MTP. At 512 tokens the
+savings were 2.3 and 2.7 ms respectively. Decode throughput varied
+by less than 0.3%.
+
+With MTP off, both 4,096-token profiles produced token 6374 and all
+248,320 FP32 logits matched byte for byte. Across 120 calls, WY
+preparation fell from 38.16 to 24.72 ms. The previous convolution
+and L2 normalization took 21.21 and 3.65 ms respectively. The fused
+kernel took 13.96 ms, eliminating 120 launches. Together these steps
+fell from 63.02 to 38.68 ms (38.6%). These are summed GPU times from
+single captures. The resident medians above exclude profiling.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
@@ -679,7 +749,7 @@ PYTHON=.venv/bin/python tools/qwen4_hip_testkit.sh --build \
   --model /nvme/Qwen4-35B-A3B-Q4_K_M.gguf --mtp /nvme/mtp-Qwen4-35B-A3B-Q8_0.gguf
 ```
 
-1. Unit tests cover MMA emulation, top-20, head proxy, IQ decoding, elastic VMM, the gfx1201 FP32 and FP16 projections and the four-stream mixer.
+1. Unit tests cover MMA emulation, top-20, head proxy, IQ decoding, elastic VMM, the gfx1201 FP32 and FP16 projections, the four-stream mixer and the recurrent kernels.
 2. `tools/qwen4_gpu_parity.py` on a synthetic model of a few megabytes, no download: every weight format, FP32 and tensor-core kernels, expert cache, elastic VMM, decode graph, MTP and DFlash2 heads. This is the quickest full signal.
 3. With `--model`: `tools/qwen4_native_check.py`, greedy tokens against the reference. The reference belongs to [ggml-org's single-file Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (36,007,915,136 bytes); with any other GGUF the kit only generates 64 tokens with the tensor-core and FP32 kernels so they can be compared by eye. A failed check repeats on the code prompt with each fallback below, so the logs show which piece breaks.
 4. Prompt reading at 4,096 and 16,384 tokens and 256 decoded tokens, KV `f16` and `q8`, with and without the MTP head; one profiled run and one without the decode graph. The prompts are fixed pseudo-random token IDs, so speeds compare across machines but not with the README tables, which read source code.
