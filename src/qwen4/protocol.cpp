@@ -432,7 +432,7 @@ struct Session {
         // Choose before clearing the previous prompt. Extensions still advance the checkpoint.
         const bool diverged = shared >= chunk_sz && shared < total && shared < prefix.tokens.size();
         const bool fork = diverged && env_flag("TINTERO_QWEN4_PREFIX_FORK");
-        const size_t boundary = (fork ? shared : total - 1) / chunk_sz * chunk_sz;
+        size_t boundary = (fork ? shared : total - 1) / chunk_sz * chunk_sz;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
@@ -441,13 +441,16 @@ struct Session {
             reused = gpu_model->restore_prefix(Point::PromptEnd);
             logits = prefix.logits;
         } else {
-            // A longer last chunk can select a different math kernel, so the model continues
-            // only from a chunk boundary, where the remaining chunks match a cold prefill: the
-            // end of the old prompt when it is one and the new prompt extends it, otherwise
-            // the saved boundary when the prompts agree up to it. KV rows and finished index
-            // pools below either point are still those of the shared tokens.
-            const bool from_end = shared && shared == prefix.tokens.size() && shared % chunk_sz == 0;
-            const bool from_boundary = !from_end && prefix.boundary && shared >= prefix.boundary && total > prefix.boundary;
+            // A different last chunk can select a different math kernel. Keep
+            // cold-prefill chunk boundaries unless the caller accepts this trade-off.
+            const bool allow_partial = cache && rid.empty() && !live_lora && images.empty() &&
+                prefix.images.empty() && !systems.budget && !gpu_model->has_dflash() &&
+                env_flag("TINTERO_QWEN4_APPEND_END") && !env_flag("TINTERO_QWEN4_PREFIX_FORK") &&
+                !env_flag("TINTERO_QWEN4_PREFIX_BRANCH");
+            const bool from_end = can_resume_prompt_end(shared, prefix.tokens.size(), total, chunk_sz, allow_partial);
+            const bool from_boundary = !from_end && prefix.boundary && shared >= prefix.boundary &&
+                total > prefix.boundary && (prefix.boundary % chunk_sz == 0 ||
+                                           (allow_partial && total - prefix.boundary <= chunk_sz));
             // A window needs the same live KV rows as the two device checkpoints.
             // Keep earlier windows only while their entire prefix remains shared.
             if (window_limit && prefix.images.empty()) {
@@ -483,6 +486,9 @@ struct Session {
             }
             if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
                 gpu_model->replace_prefix(static_cast<int>(total));
+            // A partial resume may skip the aligned point or cross it inside a
+            // chunk. Re-save the real starting state at off == reused instead.
+            if (allow_partial && reused % chunk_sz != 0) boundary = reused;
         }
         const bool has_images = !images.empty();
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));

@@ -6,6 +6,14 @@
 
 namespace qwen4 {
 
+// An exact repeat uses the saved logits. Only a strict extension can resume
+// prefill at the previous prompt end.
+constexpr bool can_resume_prompt_end(size_t shared, size_t previous, size_t total,
+                                     size_t chunk, bool allow_partial) {
+    return shared && shared == previous && total > shared &&
+           (shared % chunk == 0 || (allow_partial && total - shared <= chunk));
+}
+
 // Input positions are strictly increasing. They include surviving checkpoints
 // and the boundaries we will actually cross while reading the rest of the prompt.
 inline std::vector<size_t> prefix_window_plan(const std::vector<size_t>& positions, size_t limit, bool spread,

@@ -3,6 +3,15 @@
 #include <stdexcept>
 
 int main() {
+    using qwen4::can_resume_prompt_end;
+    static_assert(can_resume_prompt_end(1024, 1024, 4096, 1024, false));
+    static_assert(!can_resume_prompt_end(1023, 1023, 1025, 1024, false));
+    static_assert(can_resume_prompt_end(1023, 1023, 1025, 1024, true));
+    static_assert(can_resume_prompt_end(10, 10, 1034, 1024, true));
+    static_assert(!can_resume_prompt_end(10, 10, 1035, 1024, true));
+    static_assert(!can_resume_prompt_end(10, 11, 12, 1024, true));
+    static_assert(!can_resume_prompt_end(10, 10, 10, 1024, true));
+    static_assert(!can_resume_prompt_end(0, 0, 10, 1024, true));
     using qwen4::prefix_window_plan;
     using Rows = std::vector<size_t>;
     using qwen4::prefix_edit_point;
