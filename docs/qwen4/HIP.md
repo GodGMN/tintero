@@ -612,7 +612,8 @@ above 128 tokens with four streams of width 2,048. Set
 `TINTERO_QWEN4_RDNA4_MIXER=0` to restore the previous mixer independently
 of the FP16 projection switch. Decode and BF16 mixers keep their old paths.
 
-When a residual update is pending, one block normalizes each stream.
+The initial version used one block per stream for pending residual
+updates. The grouped version below also supports one block per token.
 It reads the old residual with non-temporal vector loads and writes the
 updated value in place. Each wave finishes the eight partial sums in
 the same order, so the block needs only one barrier. The last multiply
@@ -1081,6 +1082,83 @@ scan fell from 51.04 to 26.81 ms (47.5%). Both versions used 184
 VGPRs per lane and zero scratch. LDS per block rose from 25,088 to
 31,232 bytes. Summed GPU time across all 8,116 launches fell from
 694.60 to 667.23 ms. These are single profiler captures. The resident
+medians above exclude profiling and model loading.
+
+### Grouped mixer RMSNorm on gfx1201
+
+For FP16 prefill chunks of 512 through 1,024 tokens, one 256-thread
+block normalizes all four 2,048-wide streams of a token. Each lane
+reads eight values from the preceding block once and applies the four
+scatter weights. It loads gamma early and writes the updated FP32
+residual alongside the FP16 normalization. Each stream has its own
+eight partial sums in LDS. The four reductions keep the previous
+summation order and share a single workgroup barrier.
+
+The range applies to each prefill chunk, so a 4,096-token prompt
+split into four 1,024-token chunks uses the grouped path. The earlier
+one-stream schedule remains available outside this range. In two
+preliminary trials, grouping increased the full mixer median by
+2–4% at 256 tokens and 0.3–0.5% at 2,048. Decode, BF16 and the
+`TINTERO_QWEN4_RDNA4_MIXER=0` opt-out are unchanged.
+
+The following isolated measurements compare `dfbb1877` with the
+final dispatch on the R9700. The mixer includes both hipBLAS
+projections, Q8 weight conversion, activation and the final reduction.
+Each pair alternated launch order, with a 64 MiB copy followed by a
+write to the block output before timing. Times are medians in µs
+over 13 batches of 12 calls after warm-up.
+
+| Tokens | RMSNorm before | RMSNorm after | Mixer before | Mixer after |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 69.22 | 65.18 | 186.42 | 182.82 |
+| 513 | 69.02 | 65.39 | 188.38 | 184.47 |
+| 640 | 82.72 | 78.39 | 235.24 | 230.47 |
+| 768 | 98.05 | 94.54 | 258.87 | 256.63 |
+| 896 | 115.25 | 111.24 | 292.69 | 288.51 |
+| 1,024 | 130.60 | 126.57 | 320.61 | 315.46 |
+
+All 18 Qwen4 CTest targets passed on the R9700. The expanded
+`qwen4_mixer_test` checks the residual, normalized streams, hidden
+state and packed FP16 cache bit for bit at 257, 511, 512, 513,
+1,024 and 1,025 tokens, including one all-zero stream per case.
+The engine and test passed HIP syntax checks for gfx1030, gfx1100,
+gfx1151, gfx1200 and gfx1201. The engine also passed with native
+WMMA disabled on gfx1201. In the R9700 binary the grouped kernel
+uses 18 `global_load_b128` instructions per lane for four streams,
+down from six per lane in each of four blocks. Both variants have
+one barrier per block and no scratch loads or stores.
+
+On a four-layer synthetic model of width 2,048, all 128 FP32 prompt
+logits and eight greedy IDs matched both `dfbb1877` and the opt-out
+at 128, 129, 257, 511, 512, 513, 768, 1,024, 1,025 and 1,091 tokens.
+The last case used a split GGUF, 576-token chunks, a 1,152-token
+window and an 8 MiB expert cache.
+
+On the resident IQ3_XXS model with FP16 KV, all 48 greedy IDs matched
+`dfbb1877` at each length with and without MTP. These are medians in
+tokens per second over three warm requests without prefix reuse.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 506.65 | 507.60 | 63.25 | 101.31 |
+| 512 | 5,331.72 | 5,298.23 | 63.05 | 91.82 |
+| 4,096 | 5,709.93 | 5,666.76 | 60.84 | 88.13 |
+
+At 4,096 tokens, median prefill time fell from 718.58 to 717.35 ms
+without MTP and from 723.92 to 722.81 ms with MTP. The three new
+times ranged from 717.01 to 719.33 ms without MTP and from 722.15
+to 723.48 ms with MTP. The median gains are small relative to
+run-to-run variation. At 512 tokens, the medians fell by 0.53 and
+0.17 ms respectively. The 41-token prompt bypasses grouped RMSNorm.
+Decode throughput varied by less than 0.6%.
+
+Separate 4,096-token profiles with MTP off generated token 6374 and
+matched all 248,320 FP32 logits byte for byte. Across 312 affected
+calls, RMSNorm fell from 36.51 to 34.09 ms (6.6%). The grouped
+kernel used 88 VGPRs per lane and 128 bytes of LDS per block, up
+from 24 and 32 respectively. In these single captures, summed GPU
+time over 8,116 launches rose from 667.23 to 674.22 ms. The IQ gate/up
+and Flash Attention kernels each took about 2 ms longer. The resident
 medians above exclude profiling and model loading.
 
 ## Test kit

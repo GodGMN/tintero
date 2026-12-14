@@ -74,14 +74,8 @@ static void compare(const char* label, T* actual, const float* reference, int co
     }
 }
 
-int main() {
-    int devices = 0;
-    if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
-    hipDeviceProp_t prop{};
-    check(hipGetDeviceProperties(&prop, 0));
-    if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
-
-    constexpr int tokens = 257, rows = tokens * 4, count = rows * 2048;
+static void test_mixer(int tokens) {
+    const int rows = tokens * 4, count = rows * 2048;
     constexpr float eps = 1e-6f;
     std::mt19937 rng(349);
     std::uniform_real_distribution<float> sample(-1, 1);
@@ -104,8 +98,8 @@ int main() {
     check(hipMalloc(&cached, tokens * 2048 * sizeof(__half)));
 
     reference_norm<<<rows, 256>>>(ref, gamma, block, scatter, expected, eps);
-    qwen4::mixer_rmsnorm_fp16_kernel<<<rows, 256>>>(reinterpret_cast<float4*>(res), reinterpret_cast<float4*>(gamma),
-                                                   norm, eps, reinterpret_cast<float4*>(block), scatter);
+    qwen4::launch_mixer_rmsnorm_fp16(reinterpret_cast<float4*>(res), reinterpret_cast<float4*>(gamma),
+                                    norm, eps, reinterpret_cast<float4*>(block), scatter, tokens, nullptr);
     check(hipGetLastError());
     compare("residual", res, ref, count);
     compare("norm", norm, expected, count);
@@ -116,6 +110,17 @@ int main() {
     compare("cached", cached, expected, tokens * 2048);
     for (float* p : {res, ref, gamma, block, scatter, expected, hidden}) check(hipFree(p));
     for (__half* p : {gate, norm, cached}) check(hipFree(p));
+}
+
+int main() {
+    int devices = 0;
+    if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
+    hipDeviceProp_t prop{};
+    check(hipGetDeviceProperties(&prop, 0));
+    if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
+
+    // Cover both sides of each dispatch boundary and an odd grouped chunk.
+    for (int tokens : {257, 511, 512, 513, 1024, 1025}) test_mixer(tokens);
     std::puts("gfx1201 mixer matches the FP32 and FP16 references");
     return 0;
 }

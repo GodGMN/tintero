@@ -5,49 +5,76 @@
 
 namespace qwen4 {
 
-// One block per 2,048-wide stream. The next mixer overwrites the residual
-// after reading it, while the current one reuses the normalized rows twice.
+// Grouping all four streams lets each lane reuse the same eight
+// block outputs for four residual updates. Keep the one-stream
+// schedule for chunks where the extra live vectors cost more.
+template<int Streams>
 static __global__ void mixer_rmsnorm_fp16_kernel(
         float4* __restrict__ residual, const float4* __restrict__ gamma, __half* __restrict__ norm,
         float eps, const float4* __restrict__ block, const float* __restrict__ scatter) {
-    const int row = blockIdx.x;
+    static_assert(Streams == 1 || Streams == 4);
+    const int row = blockIdx.x * Streams;
+    const int token = row / 4;
     const int tid = threadIdx.x;
     const int base = row * 512;
-    const float weight = scatter[row];
-    float4 v[2];
+    float4 v[Streams][2], g[Streams][2];
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int col = tid + j * 256;
-        using Vec = float __attribute__((ext_vector_type(4)));
-        const Vec x = __builtin_nontemporal_load(reinterpret_cast<const Vec*>(residual + base + col));
-        const float4 o = block[(row / 4) * 512 + col];
-        v[j] = make_float4(fmaf(weight, o.x, x[0]), fmaf(weight, o.y, x[1]),
-                           fmaf(weight, o.z, x[2]), fmaf(weight, o.w, x[3]));
-        residual[base + col] = v[j];
+        const float4 o = block[token * 512 + col];
+        #pragma unroll
+        for (int st = 0; st < Streams; ++st) {
+            const int i = st * 512 + col;
+            const float weight = scatter[row + st];
+            if constexpr (Streams == 4) g[st][j] = gamma[i];
+            using Vec = float __attribute__((ext_vector_type(4)));
+            const Vec x = __builtin_nontemporal_load(reinterpret_cast<const Vec*>(residual + base + i));
+            v[st][j] = make_float4(fmaf(weight, o.x, x[0]), fmaf(weight, o.y, x[1]),
+                                   fmaf(weight, o.z, x[2]), fmaf(weight, o.w, x[3]));
+            if constexpr (Streams == 1) residual[base + i] = v[st][j];
+        }
     }
 
-    // Keep the original eight values per lane and the same reduction tree.
-    // Each wave finishes the eight partial sums, saving the second barrier.
-    const float4 a = v[0], b = v[1];
-    float sum = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w
-              + b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
+    // Preserve each stream's reduction tree and share one barrier.
+    __shared__ float partial[Streams][8];
     #pragma unroll
-    for (int d = 16; d; d >>= 1) sum += __shfl_xor(sum, d);
-    __shared__ float partial[8];
-    if (tid % 32 == 0) partial[tid / 32] = sum;
+    for (int st = 0; st < Streams; ++st) {
+        const float4 a = v[st][0], b = v[st][1];
+        float sum = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w
+                  + b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) sum += __shfl_xor(sum, d);
+        if (tid % 32 == 0) partial[st][tid / 32] = sum;
+    }
     __syncthreads();
-    sum = partial[tid % 8];
-    #pragma unroll
-    for (int d = 4; d; d >>= 1) sum += __shfl_xor(sum, d);
-    const float scale = rsqrtf(sum * (1.0f / 2048.0f) + eps);
 
     #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int col = tid + j * 256;
-        const float4 g = gamma[(row % 4) * 512 + col];
-        const __half h[4] = {activation_to_fp16(v[j].x * scale * g.x), activation_to_fp16(v[j].y * scale * g.y),
-                             activation_to_fp16(v[j].z * scale * g.z), activation_to_fp16(v[j].w * scale * g.w)};
-        __builtin_memcpy(norm + (base + col) * 4, h, sizeof(h));
+    for (int st = 0; st < Streams; ++st) {
+        float sum = partial[st][tid % 8];
+        #pragma unroll
+        for (int d = 4; d; d >>= 1) sum += __shfl_xor(sum, d);
+        const float scale = rsqrtf(sum * (1.0f / 2048.0f) + eps);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = base + st * 512 + tid + j * 256;
+            const float4 x = v[st][j];
+            if constexpr (Streams == 4) residual[i] = x;
+            else g[st][j] = gamma[(row % 4) * 512 + tid + j * 256];
+            const float4 w = g[st][j];
+            const __half h[4] = {activation_to_fp16(x.x * scale * w.x), activation_to_fp16(x.y * scale * w.y),
+                                 activation_to_fp16(x.z * scale * w.z), activation_to_fp16(x.w * scale * w.w)};
+            __builtin_memcpy(norm + i * 4, h, sizeof(h));
+        }
+    }
+}
+
+inline void launch_mixer_rmsnorm_fp16(float4* residual, const float4* gamma, __half* norm,
+                                       float eps, const float4* block, const float* scatter,
+                                       int tokens, hipStream_t stream) {
+    if (tokens >= 512 && tokens <= 1024) {
+        mixer_rmsnorm_fp16_kernel<4><<<tokens, 256, 0, stream>>>(residual, gamma, norm, eps, block, scatter);
+    } else {
+        mixer_rmsnorm_fp16_kernel<1><<<4 * tokens, 256, 0, stream>>>(residual, gamma, norm, eps, block, scatter);
     }
 }
 

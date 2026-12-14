@@ -14706,9 +14706,9 @@ struct GpuModel::Impl {
             const bool mixer_fp16 = rdna4_mixer && reading_prompt && width == 2048 && streams == 4 &&
                                     norm_16_mode == 1 && gate_16_mode == 1;
             if (mixer_fp16 && combine_pending) {
-                mixer_rmsnorm_fp16_kernel<<<4 * M, 256, 0, stream>>>(
+                launch_mixer_rmsnorm_fp16(
                     d_residual.as<float4>(), reinterpret_cast<const float4*>(mx.d_gamma), d_norm.as<__half>(),
-                    eps, d_block_out.as<float4>(), d_scatter.as<float>());
+                    eps, d_block_out.as<float4>(), d_scatter.as<float>(), M, stream);
             } else
 #endif
             {
