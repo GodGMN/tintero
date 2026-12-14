@@ -1,0 +1,22 @@
+{
+  "backend": "metal",
+  "exe": "build-metal/tintero",
+  "args": [
+    "--model",
+    "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    "--max-context",
+    "8192",
+    "--chunk",
+    "128",
+    "--cpu-moe"
+  ],
+  "log": "build-metal/tintero.log",
+  "tokenizer_from_model": true,
+  "model_name": "qwen4",
+  "reasoning_effort": "high",
+  "sampling": {
+    "temperature": 1,
+    "top_p": 0.95,
+    "top_k": 20
+  }
+}

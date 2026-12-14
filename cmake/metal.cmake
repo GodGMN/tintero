@@ -31,3 +31,7 @@ endif()
 
 add_executable(tintero src/ik2/ik2_metal.cpp)
 target_link_libraries(tintero PRIVATE llama Threads::Threads)
+
+add_executable(qwen4_cpu_smoke EXCLUDE_FROM_ALL src/ik2/ik2_metal.cpp)
+target_compile_definitions(qwen4_cpu_smoke PRIVATE TINTERO_TEST_LLAMA_CPU)
+target_link_libraries(qwen4_cpu_smoke PRIVATE llama Threads::Threads)

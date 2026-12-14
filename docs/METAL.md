@@ -1,10 +1,10 @@
-# Inkling-2-Mini on Apple Silicon
+# Inkling-2-Mini and Qwen4 on Apple Silicon
 
 Tintero's Metal engine uses llama.cpp for the model graph and GPU kernels. The
 regular Tintero server handles chat templates, streaming, and the OpenAI and
 Anthropic APIs.
 
-The preset uses an 8,192-token
+The Inkling preset uses an 8,192-token
 context and a 13.6 GB GGUF. It was tested on an Apple M5 with 24 GB of unified
 memory, with both streaming and non-streaming chat requests.
 
@@ -41,7 +41,42 @@ Use `-DLLAMA_DIR=/path/to/llama.cpp` to point to an existing `v1.1.0` checkout.
 This release includes the [Inkling loop fix](https://github.com/ggml-org/llama.cpp/pull/32704).
 The executable embeds the shader sources and compiles them through Metal at runtime.
 
-## Run the server
+## Experimental Qwen4 on a 16 GB Mac
+
+From the unpacked arm64 archive on macOS 15+, run these commands with native Python 3.9+
+and curl. Start with the first command. Quit memory-heavy apps before testing.
+
+```sh
+python3 tools/qwen4_metal_testkit.py iq2 --quick
+python3 tools/qwen4_metal_testkit.py iq2
+python3 tools/qwen4_metal_testkit.py iq3-mmap
+```
+
+IQ2 downloads 23.4 GB from Unsloth. IQ3 downloads another 37.3 GB from ISTA-DASLab,
+including the Q8_0 n-gram file saved under the second shard name. Allow at least 5 GiB
+of additional free space. The kit resumes downloads and verifies SHA-256. Keep the
+models directory when updating the package.
+
+IQ2 requests full layer offload. IQ3 uses `--cpu-moe` for mapped routed experts.
+Both rely on libllama's lazy access to large PLE tables. CPU and GPU share memory.
+Neither preset guarantees residency or a particular speed on an M1.
+
+The default run leaves system settings alone. On a 16 GB M1, optional `--wired-13`
+requests a 13312 MiB wired limit via sudo for the benchmark and restores the previous
+value on normal exit or a handled failure. This can cause severe memory pressure.
+If interrupted by a hard kill, restore the original value recorded in system.log or reboot.
+
+The quick run checks greedy generation and 512-token inputs. The full run uses repeated
+code and prose at 512, 2048 and 8192 tokens. The last size fills the context, so it
+only measures prefill. Decode rates exclude the first sampled token. Return the printed
+`metal-*.tar.gz` for diagnosis. It includes engine output, token IDs, timings, system
+details, memory and swap samples, and any error trace. Nothing is uploaded automatically.
+
+To serve after testing, install the Python dependencies as below and run
+`./tintero.sh --config docs/qwen4/metal-16gb-iq2.json` or use
+`docs/qwen4/metal-16gb-iq3-mmap.json`. Both read the tokenizer from the GGUF.
+
+## Run the Inkling server
 
 From the extracted directory or source checkout, use Python 3.10+:
 

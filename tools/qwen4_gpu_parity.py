@@ -385,6 +385,7 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
         ("qwen4exp.expert_used_count", GGUF_TYPE_UINT32, k_used),
         ("qwen4exp.expert_feed_forward_length", GGUF_TYPE_UINT32, ff_dim),
         ("qwen4exp.expert_shared_feed_forward_length", GGUF_TYPE_UINT32, sh_ff_dim),
+        ("qwen4exp.embedding_length_per_layer_input", GGUF_TYPE_UINT32, ple_head_dim),
         ("qwen4exp.ple.layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, [1])),
         ("qwen4exp.ple.conv_kernel", GGUF_TYPE_UINT32, ple_kernel),
         ("qwen4exp.ple.ngram_size", GGUF_TYPE_UINT32, ple_ngram),
@@ -392,7 +393,7 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
         ("qwen4exp.ple.layer_multipliers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT64, ple_multipliers)),
         ("qwen4exp.ple.head_offsets", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT64, ple_offsets)),
         ("qwen4exp.ple.head_vocab_sizes", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT64, ple_vocab_sizes)),
-        ("qwen4exp.ple.eos_token_id", GGUF_TYPE_INT64, 127),
+        ("qwen4exp.ple.eos_token_id", GGUF_TYPE_UINT32, 127),
         ("tokenizer.ggml.eos_token_id", GGUF_TYPE_UINT32, 127),
     ]
 
@@ -506,6 +507,8 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
         tensors = [entry for entry in tensors if not entry[0].startswith(("per_layer_token_embd.", "blk.1.ple_"))]
     if transform_tensors is not None:
         tensors = transform_tensors(tensors)
+    kvs.extend([("tokenizer.ggml.model", GGUF_TYPE_STRING, "no_vocab"),
+                ("qwen4exp.vocab_size", GGUF_TYPE_UINT32, vocab)])
     single_path = tmpdir / "mini-qwen4.gguf"
     # The single-file Q4_K_M records a boolean for each layer. Split weights can omit the array.
     flags = [(i + 1) % 4 != 0 for i in range(n_layers)]

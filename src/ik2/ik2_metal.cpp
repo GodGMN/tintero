@@ -1,8 +1,9 @@
-// Inkling-2-Mini on Apple Silicon, using libllama's graph and Metal kernels.
+// Inkling-2-Mini and Qwen4 on Apple Silicon, using libllama's graph and Metal kernels.
 // Keep the token protocol used by serve/server.py's StrataEngine.
 #include "ik2_metal_dispatch.h"
 
 #include <ggml-metal.h>
+#include <gguf.h>
 #include <llama-cpp.h>
 
 #include <algorithm>
@@ -25,7 +26,7 @@
 namespace {
 
 constexpr const char* usage =
-    "usage: tintero --serve --model FIRST.gguf [--max-context 8192] [--chunk 128] [--threads N]";
+    "usage: tintero --serve --model FIRST.gguf [--max-context 8192] [--chunk 128] [--threads N] [--cpu-moe]";
 
 std::atomic_bool backend_error{false};
 
@@ -34,6 +35,7 @@ struct Options {
     int context = 8192;
     int chunk = 128;
     int threads = 0;
+    bool cpu_moe = false;
 };
 
 template <typename Int = int>
@@ -59,6 +61,10 @@ Options parse_options(int argc, char** argv) {
     bool serve = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
+        if (flag == "--cpu-moe") {
+            options.cpu_moe = true;
+            continue;
+        }
         if (flag == "--serve") {
             serve = true;
             continue;
@@ -170,24 +176,58 @@ double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+bool needs_qwen4_pre_override(const std::string& path) {
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
+        gguf_init_from_file(path.c_str(), {true, nullptr}), gguf_free);
+    if (!header) throw std::runtime_error("could not read GGUF: " + path);
+    auto matches = [&](const char* key, std::string_view value) {
+        const auto id = gguf_find_key(header.get(), key);
+        return id >= 0 && gguf_get_kv_type(header.get(), id) == GGUF_TYPE_STRING &&
+               gguf_get_val_str(header.get(), id) == value;
+    };
+    return matches("general.architecture", "qwen4exp") && matches("tokenizer.ggml.pre", "qwen4");
+}
+
 class Engine {
 public:
     explicit Engine(const Options& options) {
+        auto model_params = llama_model_default_params();
+#ifdef TINTERO_TEST_LLAMA_CPU
+        model_params.n_gpu_layers = 0;
+#else
         const auto metal = ggml_backend_metal_reg();
         if (ggml_backend_reg_dev_count(metal) == 0)
             throw std::runtime_error("no Metal GPU available");
         ggml_backend_dev_t devices[] = {ggml_backend_reg_dev_get(metal, 0), nullptr};
-        auto model_params = llama_model_default_params();
         model_params.devices = devices;
         model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
         model_params.n_gpu_layers = -1;
+#endif
+        static const llama_model_tensor_buft_override experts[] = {
+            {R"(^blk\.[0-9]+\.ffn_(gate_up|gate|up|down)_exps\.weight$)", ggml_backend_cpu_buffer_type()},
+            {nullptr, nullptr},
+        };
+        if (options.cpu_moe) {
+            model_params.tensor_buft_overrides = experts;
+            model_params.use_extra_bufts = false;  // Keep experts mapped instead of repacking into RAM.
+        }
+        model_params.load_mode = LLAMA_LOAD_MODE_MMAP;
+        model_params.lazy_mode = LLAMA_LAZY_MODE_AUTO;
+        // libllama v1.1.0 rejects the qwen4 pre-tokenizer name. Only the server
+        // tokenizes text, using the original GGUF. The engine consumes IDs.
+        static const llama_model_kv_override pre[] = {
+            {LLAMA_KV_OVERRIDE_TYPE_STR, "tokenizer.ggml.pre", {.val_str = "qwen35"}}, {},
+        };
+        if (needs_qwen4_pre_override(options.model)) model_params.kv_overrides = pre;
         model_.reset(llama_model_load_from_file(options.model.c_str(), model_params));
         if (!model_) throw std::runtime_error("could not load GGUF: " + options.model);
 
         char arch[32]{};
         llama_model_meta_val_str(model_.get(), "general.architecture", arch, sizeof(arch));
-        if (std::string_view(arch) != "inkling2_loop" && std::string_view(arch) != "inkling2")
-            throw std::runtime_error("expected an Inkling-2 GGUF");
+        qwen4_ = std::string_view(arch) == "qwen4exp";
+        if (!qwen4_ && std::string_view(arch) != "inkling2_loop" && std::string_view(arch) != "inkling2")
+            throw std::runtime_error("expected an Inkling-2 or Qwen4 GGUF");
+        if (options.cpu_moe && !qwen4_) throw std::runtime_error("--cpu-moe requires Qwen4");
         vocab_ = llama_model_get_vocab(model_.get());
         vocab_size_ = llama_vocab_n_tokens(vocab_);
 
@@ -196,7 +236,7 @@ public:
         ctx_params.n_batch = ctx_params.n_ubatch = std::min(options.chunk, options.context);
         if (options.threads) ctx_params.n_threads = ctx_params.n_threads_batch = options.threads;
         // Inkling attention adds a learned relative-position bias to the scores.
-        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        ctx_params.flash_attn_type = qwen4_ ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
         ctx_.reset(llama_init_from_model(model_.get(), ctx_params));
         if (!ctx_) throw std::runtime_error("could not create a Metal inference context; try a smaller --max-context");
         memory_ = llama_get_memory(ctx_.get());
@@ -207,8 +247,17 @@ public:
     }
 
     void ready() const {
-        std::printf("INFO engine=ik2-metal engine_kind=ik2 model=Inkling-2 backend=metal kv=f16 ctx=%d gpus=1 cache_slots=1\n"
-                    "READY %d stop\n", context_, context_);
+        const char* identity = qwen4_ ? "engine=qwen4-metal engine_kind=qwen4 model=Qwen4"
+                                      : "engine=ik2-metal engine_kind=ik2 model=Inkling-2";
+#ifdef TINTERO_TEST_LLAMA_CPU
+        constexpr auto backend = "cpu";
+        constexpr int gpus = 0;
+#else
+        constexpr auto backend = "metal";
+        constexpr int gpus = 1;
+#endif
+        std::printf("INFO %s backend=%s kv=f16 ctx=%d gpus=%d cache_slots=1\n"
+                    "READY %d stop\n", identity, backend, context_, gpus, context_);
         std::fflush(stdout);
     }
 
@@ -293,6 +342,7 @@ private:
         if (!healthy) std::_Exit(3);  // the server starts a fresh GPU context on the next request
     }
 
+    bool qwen4_ = false;
     llama_model_ptr model_;
     llama_context_ptr ctx_;
     llama_batch_ext_ptr batch_;
