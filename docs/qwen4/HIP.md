@@ -283,14 +283,14 @@ attention kernels together accounted for 199.6 ms of the new trace's
 
 ### FP16 Flash Attention on gfx1201
 
-The R9700 uses specialized prefill kernels for 256-wide heads with FP16
-KV. Dense attention still shares 32 keys and values across four queries.
-It reads the query and key rows directly from LDS for each 16-element
-dot product and unrolls the 16 output tiles to keep them in registers.
-For selected attention, each wave keeps its query fragment in registers
-and reads keys directly from the cache. Each thread reads two adjacent
-value columns and reuses them across the query heads. Both kernels keep
-the previous FP32 reduction order and online softmax.
+The first R9700 specialization for 256-wide heads with FP16 KV shared
+32 keys and values across four queries in dense attention. It read query
+and key rows from LDS and unrolled the 16 output tiles to keep them in
+registers. For selected attention, each wave kept its query fragment in
+registers and read keys directly from the cache. Each thread read two
+adjacent value columns and reused them across the query heads. The
+[current kernel](#one-query-per-block-for-fp16-flash-attention-on-gfx1201)
+uses the same value layout for both scans.
 
 To compare against a binary from `a8c523c4`, run the following from the
 repository root. The BLAS override is only for the parity check.
@@ -941,6 +941,75 @@ replay with the same recorded counts and alternating launch order,
 all 195 cases matched bit for bit. The sum of medians fell by 0.6%
 at 1,024 tokens and 0.8% at 512. The resident medians above exclude
 profiling and model loading.
+
+### One query per block for FP16 Flash Attention on gfx1201
+
+For FP16 KV and 256-wide heads, each 128-thread block handles one
+query and one KV head. It keeps up to eight query heads in LDS. Four
+lanes read a contiguous 64-byte segment of a key and exchange pairs
+of FP16 elements within the quad. Each wave computes online softmax
+for two heads over 32 keys. All heads reuse the same value loads.
+
+The two scans preserve distinct FP32 summation orders. Dense attention
+adds sixteen K16 products in sequence. Selected attention sums the
+two 128-element halves independently before adding them. This choice
+applies to the entire chunk, including contiguous rows before the
+first indexed row. Other head sizes, Q8 and Q4 KV, decode and other
+GPU targets retain their previous paths.
+
+In isolated comparisons against `f218ba45`, all 114 dense and 226
+selected cases matched bit for bit with one to eight query heads per
+KV head. A further 31 tests used sorted pools of four tokens and
+partial tails. All outputs matched. With eight query heads per KV
+head, the median of 17 dense launches for 1,024 queries with 1,024
+prior tokens fell from 3.41 to 2.33 ms. The selected median with
+2,048 prior tokens fell from 3.64 to 3.31 ms.
+
+At longer contexts the result depends on the KV working set. In a
+separate test with 1,024 queries, eight query heads per KV head and
+up to 2,051 visible keys, the selected kernel took 3.61 vs 3.62 ms
+at 32,768 prior tokens and 4.87 vs 6.69 ms at 131,072. At 65,536,
+varying the head ratio from one to eight gave changes from 4.1%
+faster to 1.2% slower. These are medians of six batches of 21 launches
+per version, alternating the order. The inputs were synthetic.
+
+All 18 Qwen4 CTest targets passed on the R9700. The engine passed
+HIP syntax checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201,
+including gfx1201 with `QWEN4_NO_RDNA4_WMMA`. Both specializations
+use `v_dot2_f32_f16` and quad broadcasts, with no scratch loads or
+stores in the gfx1201 binary.
+
+All 44 `--flash-reference` comparisons against `f218ba45` matched on
+eight greedy IDs and all 128 FP32 prompt logits per case with the
+default BLAS settings. The eight new cases use one or seven query
+heads per KV head. Both leave one head pair partially occupied.
+Lengths 67 and 68 straddle the switch from dense to selected attention.
+
+On the resident IQ3_XXS model, all 48 greedy IDs matched `f218ba45`
+at each length with and without MTP. The table shows median tokens
+per second over three warm requests without prefix reuse.
+
+| Input tokens | Prefill, MTP off | Prefill, MTP on | Decode, MTP off | Decode, MTP on |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 501.16 | 507.50 | 63.06 | 101.25 |
+| 512 | 5,188.01 | 5,160.04 | 62.84 | 92.43 |
+| 4,096 | 5,533.19 | 5,480.30 | 60.49 | 87.96 |
+
+At 4,096 tokens, median prefill time fell from 757.04 to 740.26 ms
+without MTP and from 761.95 to 747.41 ms with MTP. The three new
+times ranged from 739.71 to 741.78 ms without MTP and from 745.68 to
+773.00 ms with MTP. At 512 tokens, the medians fell by 1.96 and
+1.40 ms respectively. Decode throughput varied by less than 0.8%.
+
+In separate 4,096-token profiles with MTP off, both binaries generated
+token 6374 and all 248,320 FP32 logits matched byte for byte. Across
+20 launches per scan, dense time fell from 47.30 to 29.88 ms (36.8%)
+and selected time from 67.62 to 63.14 ms (6.6%). Combined time fell
+from 114.92 to 93.02 ms (19.1%). The dense kernel went from 248 to
+96 VGPRs per lane and the selected kernel from 128 to 104. Both now
+use 6,752 bytes of LDS per block, down from 40,832 for dense and up
+from 2,784 for selected. These are single profiler captures. The
+resident medians above exclude profiling and model loading.
 
 ## Test kit
 

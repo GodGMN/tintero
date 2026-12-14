@@ -10573,6 +10573,7 @@ __device__ __forceinline__ void stage_q8_tile(__half* dst, const void* cache, co
 #endif
 
 #ifdef STRATA_USE_HIP
+#if defined(__gfx1201__)
 // The gfx1201 FP16 scan assigns two adjacent value columns to each of
 // 128 lanes. Read each pair once for all eight heads, without staging V.
 __device__ __forceinline__ void flash_value_pairs(const __half* values, size_t stride, const int* sel,
@@ -10612,10 +10613,133 @@ __device__ __forceinline__ void flash_value_pairs(const __half* values, size_t s
 }
 #endif
 
+// One 128-thread block per query and KV head. A quad scores one key
+// against eight query heads, then each wave normalizes two heads.
+template <bool Dense>
+__global__ void attn_flash_rdna4_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
+                                       const __half* __restrict__ keys, const __half* __restrict__ values,
+                                       const int* __restrict__ selected, const int* __restrict__ visible,
+                                       const int* __restrict__ use_selected, float* __restrict__ out,
+                                       int heads, int kv_heads, int selected_stride) {
+#if defined(__gfx1201__)
+    constexpr int dim = 256;
+    const int m = blockIdx.x, kv_head = blockIdx.y;
+    const int per_kv = heads / kv_heads;
+    const int count = visible[m];
+    const int* sel = !Dense && use_selected[m] ? selected + size_t(m) * selected_stride : nullptr;
+    const size_t stride = size_t(kv_heads) * dim;
+    const size_t first = size_t(m) * heads + kv_head * per_kv;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row = tid >> 2, part = tid & 3;
+
+    // Padding separates the LDS banks used by the four head pairs.
+    __shared__ __align__(16) __half s_q[8][296];
+    __shared__ float s_scores[8][40];
+    __shared__ __half s_probs[8][40];
+    __shared__ float s_m[8], s_l[8], s_alpha[8];
+
+    // Keep Q in LDS across all 32-key steps. Zero missing heads for GQA.
+    for (int h = warp; h < 8; h += 4) {
+        uint4 q = make_uint4(0, 0, 0, 0);
+        if (h < per_kv) memcpy(&q, qg_half + (first + h) * 2 * dim + lane * 8, sizeof(q));
+        memcpy(&s_q[h][lane * 8], &q, sizeof(q));
+    }
+    if (tid < 8) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    float acc[8][2] = {};
+    for (int j0 = 0; j0 < count; j0 += 32) {
+        const int j = j0 + row;
+        const int pos = j < count ? (sel ? sel[j] : j) : 0;
+        const __half* key = keys + size_t(pos) * stride + kv_head * dim;
+        // Match the two original FP32 orders. Dense sums all 16 K16
+        // products in sequence. Selected sums two halves independently,
+        // even on contiguous rows at the start of a selected chunk.
+        float score[2][2] = {};
+        #pragma unroll 1
+        for (int k = 0; k < dim; k += 32) {
+            // The four lanes fetch one contiguous 64-byte segment. Each
+            // lane pair supplies one K16 product in mma16816 pair order.
+            uint32_t pairs[4];
+            memcpy(pairs, key + k + 8 * part, sizeof(pairs));
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int col = k + 16 * p;
+                uint32_t v[8];
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    v[2 * t] = p ? mma_emu::quad_lane<2>(pairs[t]) : mma_emu::quad_lane<0>(pairs[t]);
+                    v[2 * t + 1] = p ? mma_emu::quad_lane<3>(pairs[t]) : mma_emu::quad_lane<1>(pairs[t]);
+                }
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const int d = (t & 1) * 8 + (t >> 1) * 2;
+                        sum = mma_emu::dot2_f16(v[t], shared_pair(&s_q[2 * part + i][col + d]), sum);
+                    }
+                    score[Dense ? 0 : k / 128][i] += sum;
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            s_scores[2 * part + i][row] = Dense ? score[0][i] : score[0][i] + score[1][i];
+        __syncthreads();
+
+        const bool valid = j0 + lane < count;
+        #pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int h = warp * 2 + hh;
+            if (h < per_kv) {
+                const float val = valid ? s_scores[h][lane] * rsqrtf(float(dim)) : -INFINITY;
+                float rmax = val;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffff, rmax, off));
+                const float m_old = s_m[h];
+                const float m_new = fmaxf(m_old, rmax);
+                const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+                const float prob = valid ? expf(val - m_new) : 0.0f;
+                const float sum = warp_reduce_sum(prob);
+                s_probs[h][lane] = __float2half_rn(prob);
+                if (lane == 0) {
+                    s_m[h] = m_new;
+                    s_l[h] = s_l[h] * alpha + sum;
+                    s_alpha[h] = alpha;
+                }
+            } else {
+                s_probs[h][lane] = __float2half_rn(0.0f);
+                if (lane == 0) s_alpha[h] = 1.0f;
+            }
+        }
+        __syncthreads();
+        flash_value_pairs(values + kv_head * dim, stride, sel, count, j0, s_probs, s_alpha, acc);
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        if (h >= per_kv) break;
+        const float inv = 1.0f / s_l[h];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int d = 2 * tid + i;
+            const float gate = qg_f32[(first + h) * 2 * dim + dim + d];
+            out[(first + h) * dim + d] = acc[h][i] * inv * d_sigmoid(gate);
+        }
+    }
+#endif
+}
+#endif
+
 // Fused online-softmax Flash-QSA Tensor-Core attention for prefill chunks (head_dim <= 256, per_kv <= 8).
 // Each step covers 32 keys. For Q8 on SM89 each warp owns its K and V tiles,
 // so only scores and softmax results need block-wide synchronization.
-template <KvMode KV, bool WarpTiles = false, bool Direct = false>
+template <KvMode KV, bool WarpTiles = false>
 __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
                                       const void* __restrict__ k_cache_v, const void* __restrict__ v_cache_v,
                                       const void* __restrict__ k_scales_v, const void* __restrict__ v_scales_v,
@@ -10623,13 +10747,12 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
                                       const int* __restrict__ use_selected, float* __restrict__ out,
                                       int heads, int kv_heads, int dim, int selected_stride) {
     static_assert(!WarpTiles || KV == KvMode::Q8);
-    static_assert(!Direct || KV == KvMode::F16);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool local = WarpTiles;
 #else
     constexpr bool local = false;
 #endif
-    const int head_dim = (local || Direct) ? 256 : dim;
+    const int head_dim = local ? 256 : dim;
     const int m = blockIdx.x;
     const int kv_head = blockIdx.y;
     const int count = visible[m];
@@ -10643,9 +10766,9 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
 
-    __shared__ __half s_q[local || Direct ? 1 : 8][local || Direct ? 1 : 264];
+    __shared__ __half s_q[local ? 1 : 8][local ? 1 : 264];
     constexpr int pitch = local ? 40 : 32;
-    __shared__ __align__(16) __half storage[Direct ? 1 : (local ? 4 * 16 * 72 : 32 * 264)];
+    __shared__ __align__(16) __half storage[local ? 4 * 16 * 72 : 32 * 264];
     auto s_kv = reinterpret_cast<__half (*)[264]>(storage);
     __half* tile = storage + (local ? warp * 16 * 72 : 0);
     __shared__ float s_scores[8][pitch];
@@ -10655,7 +10778,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
     __shared__ float s_m[8], s_l[8], s_alpha[8];
 
     const int vecs = head_dim >> 3;
-    if constexpr (!local && !Direct) {
+    if constexpr (!local) {
         for (int idx = tid; idx < 8 * vecs; idx += 128) {
             const int h = idx / vecs;
             const int v = idx - h * vecs;
@@ -10674,14 +10797,13 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         s_l[tid] = 0.0f;
         s_alpha[tid] = 1.0f;
     }
-    if (!local && !Direct && tid < 32) {
+    if (!local && tid < 32) {
         s_pos[tid] = (tid < count) ? (sel ? sel[tid] : tid) : -1;
     }
     __syncthreads();
 
     const int n_dtiles = head_dim >> 4;
     float o_acc[4][4] = {};
-    float pair_acc[8][2] = {};
     const int key_half = warp >> 1;
     const int d_half = warp & 1;
     const int half_d = (head_dim / 32) * 16;
@@ -10690,7 +10812,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
 
     // Reuse the query fragment across all groups of 32 keys.
     uint32_t query[16] = {};
-    if constexpr (local || Direct) {
+    if constexpr (local) {
         if (group < per_kv) {
             const __half* qp = qg_half + (size_t(m) * heads + kv_head * per_kv + group) * 2 * head_dim + d_begin + 2 * tig;
             #pragma unroll
@@ -10721,25 +10843,6 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
 
     for (int j0 = 0; j0 < count; j0 += 32) {
         float sc[4] = {};
-        if constexpr (Direct) {
-            // Each wave owns 16 keys and half the head dimension. Each
-            // quad reads two key rows directly in the emulated MMA layout.
-            const int j = j0 + key_half * 16 + group;
-            const int p0 = j < count ? (sel ? sel[j] : j) : -1;
-            const int p1 = j + 8 < count ? (sel ? sel[j + 8] : j + 8) : -1;
-            const __half* keys = static_cast<const __half*>(k_base) + d_begin + 2 * tig;
-            const __half* k0 = keys + size_t(max(p0, 0)) * kv_stride;
-            const __half* k1 = keys + size_t(max(p1, 0)) * kv_stride;
-            // Limit live key fragments on the last, partially masked tile.
-            #pragma unroll 2
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t a[4] = {
-                    p0 >= 0 ? shared_pair(k0 + 16 * i) : 0, p1 >= 0 ? shared_pair(k1 + 16 * i) : 0,
-                    p0 >= 0 ? shared_pair(k0 + 16 * i + 8) : 0, p1 >= 0 ? shared_pair(k1 + 16 * i + 8) : 0,
-                };
-                ik2::k::mma16816(sc, a, query[2 * i], query[2 * i + 1]);
-            }
-        } else
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (local) {
             // Keep just 16 x 64 halves per warp, with eight halves of padding per row.
@@ -10842,13 +10945,6 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         }
         __syncthreads();
 
-#ifdef STRATA_USE_HIP
-        if constexpr (Direct) {
-            flash_value_pairs(static_cast<const __half*>(v_base), kv_stride, sel, count, j0, s_probs, s_alpha, pair_acc);
-            __syncthreads();
-            continue;
-        }
-#endif
         // 4. Rescale running O accumulators + stage 32 values into s_kv using cached s_pos.
         const float a0 = s_alpha[2 * tig];
         const float a1 = s_alpha[2 * tig + 1];
@@ -10927,21 +11023,6 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         }
     }
 
-    if constexpr (Direct) {
-        #pragma unroll
-        for (int h = 0; h < 8; ++h) {
-            if (h >= per_kv) break;
-            const size_t row = size_t(m) * heads + kv_head * per_kv + h;
-            const float inv = 1.0f / s_l[h];
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const int d = 2 * tid + i;
-                const float gate = qg_f32[row * 2 * head_dim + head_dim + d];
-                out[row * head_dim + d] = pair_acc[h][i] * inv * d_sigmoid(gate);
-            }
-        }
-        return;
-    }
     const float inv_l0 = (2 * tig < per_kv) ? (1.0f / s_l[2 * tig]) : 0.0f;
     const float inv_l1 = (2 * tig + 1 < per_kv) ? (1.0f / s_l[2 * tig + 1]) : 0.0f;
     for (int t = 0, dt = warp; local ? t < 4 : dt < n_dtiles; ++t, dt += 4) {
@@ -10959,8 +11040,8 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
 }
 
 #if defined(STRATA_USE_HIP) && defined(__gfx1201__)
-#define QWEN4_FLASH_BOUNDS __launch_bounds__(Fixed256 ? 128 : 1024)
-#define QWEN4_FLASH_UNROLL _Pragma("unroll Fixed256 ? 16 : 1")
+#define QWEN4_FLASH_BOUNDS __launch_bounds__(1024)
+#define QWEN4_FLASH_UNROLL _Pragma("unroll 1")
 #else
 #define QWEN4_FLASH_BOUNDS QWEN4_RDNA2_LAUNCH_BOUNDS(128)
 #define QWEN4_FLASH_UNROLL QWEN4_RDNA2_UNROLL
@@ -10968,13 +11049,13 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
 
 // Dense-causal FlashAttention-2 Tensor-Core kernel (BQ=4 queries sharing BK=32 K/V tiles -> 4x less K/V traffic!).
 // Used when every query in the chunk attends densely (pools <= top_pools).
-template <KvMode KV, bool Fixed256 = false>
+template <KvMode KV>
 __global__ void QWEN4_FLASH_BOUNDS attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
                                             const void* __restrict__ k_cache_v, const void* __restrict__ v_cache_v,
                                             const void* __restrict__ k_scales_v, const void* __restrict__ v_scales_v,
                                             const int* __restrict__ visible, float* __restrict__ out,
                                             int M, int heads, int kv_heads, int dim) {
-    const int head_dim = Fixed256 ? 256 : dim;
+    const int head_dim = dim;
     const int m0 = blockIdx.x * 4;
     const int kv_head = blockIdx.y;
     const int per_kv = heads / kv_heads;
@@ -11022,7 +11103,7 @@ __global__ void QWEN4_FLASH_BOUNDS attn_flash_dense_mma_kernel(const __half* __r
 
     const int n_dtiles = head_dim >> 4;
     float o_acc[16][4] = {};
-    // RDNA 2 and the fixed-width gfx1201 path unroll all 16 output
+    // RDNA 2 unrolls all 16 output
     // tiles so o_acc stays in registers instead of private memory.
 #if QWEN4_DEVICE_RDNA2_SDOT4
     constexpr int dt_end = 16;
@@ -11070,17 +11151,6 @@ __global__ void QWEN4_FLASH_BOUNDS attn_flash_dense_mma_kernel(const __half* __r
             for (int kh = 0; kh < 2; ++kh) {
                 float sc[4] = {};
                 const int r0 = kh * 16 + group;
-#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
-                if constexpr (Fixed256) {
-                    #pragma unroll 2
-                    for (int k = 0; k < 256; k += 16) {
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            sc[i] += rdna4_dot16(&s_kv[r0 + (i >> 1) * 8][k], &s_q[warp][2 * tig + (i & 1)][k]);
-                        }
-                    }
-                } else
-#endif
                 for (int k = 0; k < head_dim; k += 16) {
                     const uint32_t a[4] = {
                         shared_pair(&s_kv[r0][k + 2 * tig]),
@@ -15517,32 +15587,39 @@ struct GpuModel::Impl {
         dispatch_kv([&](auto kv_tag) {
             constexpr KvMode KV = decltype(kv_tag)::value;
             if (use_flash) {
-                auto launch_flash = [&](auto fixed, auto warp_tiles) {
-                    constexpr bool fixed256 = decltype(fixed)::value;
-                    constexpr bool local = decltype(warp_tiles)::value;
-                    if (pools <= L.top_pools && M >= 8) {
-                        attn_flash_dense_mma_kernel<KV, fixed256><<<dim3((M + 3) / 4, attn_kv_heads), 128, 0, stream>>>(
-                            d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
-                            L.d_k_scales.ptr, L.d_v_scales.ptr,
-                            d_chunk_visible.as<int>(), d_attn_in.as<float>(),
-                            M, attn_heads, attn_kv_heads, attn_head_dim);
-                    } else {
-                        attn_flash_mma_kernel<KV, local, fixed256><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
-                            d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
-                            L.d_k_scales.ptr, L.d_v_scales.ptr,
-                            d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
-                            d_attn_in.as<float>(), attn_heads, attn_kv_heads, attn_head_dim, selected_stride);
-                    }
-                };
+                const bool dense = pools <= L.top_pools && M >= 8;
 #ifdef STRATA_USE_HIP
                 if constexpr (KV == KvMode::F16) {
-                    if (gfx1201 && attn_head_dim == 256) return launch_flash(std::true_type{}, std::false_type{});
+                    if (gfx1201 && attn_head_dim == 256) {
+                        auto launch = [&](auto mode) {
+                            attn_flash_rdna4_kernel<decltype(mode)::value><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
+                                d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.as<__half>(), L.d_v_cache.as<__half>(),
+                                d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
+                                d_attn_in.as<float>(), attn_heads, attn_kv_heads, selected_stride);
+                        };
+                        if (dense) return launch(std::true_type{});
+                        return launch(std::false_type{});
+                    }
                 }
 #endif
-                if constexpr (KV == KvMode::Q8) {
-                    if (is_sm89_plus() && attn_head_dim == 256) return launch_flash(std::false_type{}, std::true_type{});
+                if (dense) {
+                    attn_flash_dense_mma_kernel<KV><<<dim3((M + 3) / 4, attn_kv_heads), 128, 0, stream>>>(
+                        d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
+                        L.d_k_scales.ptr, L.d_v_scales.ptr, d_chunk_visible.as<int>(), d_attn_in.as<float>(),
+                        M, attn_heads, attn_kv_heads, attn_head_dim);
+                    return;
                 }
-                return launch_flash(std::false_type{}, std::false_type{});
+                auto launch_flash = [&](auto warp_tiles) {
+                    attn_flash_mma_kernel<KV, decltype(warp_tiles)::value><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
+                        d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
+                        L.d_k_scales.ptr, L.d_v_scales.ptr,
+                        d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
+                        d_attn_in.as<float>(), attn_heads, attn_kv_heads, attn_head_dim, selected_stride);
+                };
+                if constexpr (KV == KvMode::Q8) {
+                    if (is_sm89_plus() && attn_head_dim == 256) return launch_flash(std::true_type{});
+                }
+                return launch_flash(std::false_type{});
             }
             // A few queries, as when verifying a draft, spread over more blocks each.
             const bool few = M <= kMaxVerifyTokens;

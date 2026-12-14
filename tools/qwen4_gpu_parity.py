@@ -1855,11 +1855,18 @@ def test_flash_attention(engine: Path, reference: Path, tmp: Path):
     if engine.samefile(reference):
         raise ValueError("the flash reference must be a separate executable")
     passed = True
-    for heads, dim in ((4, 256), (16, 256), (4, 128)):
+    for heads, dim in ((4, 256), (16, 256), (4, 128), (2, 256), (14, 256)):
         model, _, _ = build_mini_qwen4(tmp, attn_heads=heads, attn_head_dim=dim, idx_top_k=64)
         # With four tokens per pool, 67 is the last dense length. At 68
         # the selected path handles both contiguous and indexed rows.
-        lengths = (17, 31, 32, 33, 63, 64, 67, 68, 129, 130, 131, 257) if dim == 256 else (33, 131)
+        if dim == 128:
+            lengths = (33, 131)
+        elif heads in (2, 14):
+            # One or seven query heads per KV head leaves a half-filled
+            # pair. Exercise both scans and a selected tile with a tail.
+            lengths = (33, 67, 68, 131)
+        else:
+            lengths = (17, 31, 32, 33, 63, 64, 67, 68, 129, 130, 131, 257)
         for kv in (("f16", "q8", "q4") if heads == 16 else ("f16",)):
             cases = [(n, 64 if n == 257 else 320) for n in (lengths if kv == "f16" else (33, 131))]
             if heads == 16 and kv == "f16":
