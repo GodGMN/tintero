@@ -1927,7 +1927,7 @@ __device__ __forceinline__ void dot_q4k_q8_1_rows(const uint8_t* __restrict__ ro
 }
 
 // Fast Q5_K x Q8_1 __dp4a multi-token dot product (K % 256 == 0, 4-byte aligned row).
-template <int NT>
+template <int NT, int Width>
 __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ row,
                                                   const int8_t* __restrict__ xq_base,
                                                   const __half2* __restrict__ xds_base,
@@ -1944,6 +1944,10 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
     const int bit_lo = 2 * pair;
     const int bit_hi = bit_lo + 1;
 
+#if defined(__gfx1201__)
+    // Overlap loads from two consecutive blocks without reordering the FMAs.
+    #pragma clang loop unroll_count(Width ? 2 : 1)
+#endif
     for (int b = 0; b < nb; ++b) {
         const uint8_t* blk = row + size_t(b) * 176;
         const uint32_t qh = *reinterpret_cast<const uint32_t*>(blk + 16 + at);
@@ -1992,7 +1996,7 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
 }
 
 // Fast Q6_K x Q8_1 __dp4a multi-token dot product (K % 256 == 0, 2-byte aligned row).
-template <int NT>
+template <int NT, int Width>
 __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ row,
                                                   const int8_t* __restrict__ xq_base,
                                                   const __half2* __restrict__ xds_base,
@@ -2009,6 +2013,10 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
     const int first = 4 * half + sub;
     const int second = first + 2;
 
+#if defined(__gfx1201__)
+    // Overlap loads from two consecutive blocks without reordering the FMAs.
+    #pragma clang loop unroll_count(Width ? 2 : 1)
+#endif
     for (int b = 0; b < nb; ++b) {
         const uint8_t* blk = row + size_t(b) * 210;
         const uint16_t* lo16 = reinterpret_cast<const uint16_t*>(blk + 64 * half + 32 * sub + at);
@@ -11334,6 +11342,7 @@ __global__ void add_sigmoid_scaled_kernel(float* __restrict__ acc, const float* 
 // kernels. Keep the split-K geometry and FP32 reduction order intact.
 struct DecodeGrid {
     bool pad = false;
+    bool fixed_k = false;
 
     constexpr int blocks(int count, int warps) const {
         return pad && count == 2048 / warps ? count + 4 : count;
@@ -11420,42 +11429,61 @@ void launch_gemv_iq4xs_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
     });
 }
 
-template <int NT>
+template <int NT, int Width>
 __global__ void gemv_q5k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
     float out[NT];
-    dot_q5k_q8_1_rows<NT>(w + size_t(row) * row_bytes, xq, xds, K, threadIdx.x, out);
+    dot_q5k_q8_1_rows<NT, Width>(w + size_t(row) * row_bytes, xq, xds, Width ? Width : K, threadIdx.x, out);
     if (threadIdx.x == 0) {
         #pragma unroll
         for (int t = 0; t < NT; ++t) y[size_t(t) * N + row] = out[t];
     }
 }
 
-template <int NT>
+template <int NT, int Width>
 __global__ void gemv_q6k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
     float out[NT];
-    dot_q6k_q8_1_rows<NT>(w + size_t(row) * row_bytes, xq, xds, K, threadIdx.x, out);
+    dot_q6k_q8_1_rows<NT, Width>(w + size_t(row) * row_bytes, xq, xds, Width ? Width : K, threadIdx.x, out);
     if (threadIdx.x == 0) {
         #pragma unroll
         for (int t = 0; t < NT; ++t) y[size_t(t) * N + row] = out[t];
     }
 }
 
+template <Quant Q, typename F>
+void with_k_gemv_shape(int M, int K, DecodeGrid grid, F launch) {
+    with_exact_token_count_2_8(M, [&](auto nt) {
+#ifdef STRATA_USE_HIP
+        constexpr int tokens = decltype(nt)::value;
+        if constexpr (tokens <= 4) {
+            if (grid.fixed_k) {
+                if (K == 4096) return launch(nt, std::integral_constant<int, 4096>{});
+                // Q5_K at K=2048 is faster with the generic loop for two tokens.
+                if constexpr (Q == QUANT_Q6_K || tokens > 2) {
+                    if (K == 2048) return launch(nt, std::integral_constant<int, 2048>{});
+                }
+            }
+        }
+#endif
+        launch(nt, std::integral_constant<int, 0>{});
+    });
+}
+
 void launch_gemv_q5k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 const int8_t* d_xq, const __half2* d_xds,
                                 float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int K = tv.width, N = tv.rows;
-    with_exact_token_count_2_8(M, [&](auto nt) {
+    with_k_gemv_shape<QUANT_Q5_K>(M, K, grid, [&](auto nt, auto width) {
         constexpr int rows = 4;
-        gemv_q5k_q8_1_multi_rows_kernel<decltype(nt)::value><<<grid.rows(N, rows), dim3(32, rows), 0, s>>>(
-            w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
+        gemv_q5k_q8_1_multi_rows_kernel<decltype(nt)::value, decltype(width)::value>
+            <<<grid.rows(N, rows), dim3(32, rows), 0, s>>>(w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
 
@@ -11463,10 +11491,10 @@ void launch_gemv_q6k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 const int8_t* d_xq, const __half2* d_xds,
                                 float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int K = tv.width, N = tv.rows;
-    with_exact_token_count_2_8(M, [&](auto nt) {
+    with_k_gemv_shape<QUANT_Q6_K>(M, K, grid, [&](auto nt, auto width) {
         constexpr int rows = 4;
-        gemv_q6k_q8_1_multi_rows_kernel<decltype(nt)::value><<<grid.rows(N, rows), dim3(32, rows), 0, s>>>(
-            w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
+        gemv_q6k_q8_1_multi_rows_kernel<decltype(nt)::value, decltype(width)::value>
+            <<<grid.rows(N, rows), dim3(32, rows), 0, s>>>(w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
 
@@ -12363,6 +12391,7 @@ struct GpuModel::Impl {
     bool rdna4_moe_down = false;
     bool rdna4_moe_route = false;
     bool rdna4_decode = false;
+    bool rdna4_k_gemv = false;
     bool rdna4_grouped_moe = false;
     bool rdna4_moe_gate_q8 = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
@@ -12403,7 +12432,9 @@ struct GpuModel::Impl {
     bool profile = env_flag("TINTERO_QWEN4_PROFILE");
     bool reading_prompt = false;
 
-    DecodeGrid decode_grid() const { return {rdna4_decode && (!reading_prompt || verifying)}; }
+    DecodeGrid decode_grid() const {
+        return {rdna4_decode && (!reading_prompt || verifying), rdna4_k_gemv && verifying};
+    }
 
     int prefill_chunk = kDefaultPrefillChunk;
     int prefill_window = kDefaultPrefillWindow;
@@ -12618,6 +12649,7 @@ struct GpuModel::Impl {
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
             rdna4_recurrent = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
             rdna4_decode = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE");
+            rdna4_k_gemv = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_K_GEMV");
             rdna4_grouped_moe = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_GROUPED_MOE");
             rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
             rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");

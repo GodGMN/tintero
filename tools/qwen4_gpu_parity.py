@@ -314,7 +314,8 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
-                     n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256, k_used: int = 4):
+                     n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256, k_used: int = 4,
+                     ssm_val_heads: int = 4):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -326,10 +327,9 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     # Recurrent (GatedDeltaNet) - dim=128 to exercise the float4 fast path!
     ssm_dim = 128
     ssm_key_heads = 2
-    ssm_val_heads = 4
     ssm_kw = ssm_key_heads * ssm_dim   # 256
-    ssm_vw = ssm_val_heads * ssm_dim   # 512
-    ssm_ch = 2 * ssm_kw + ssm_vw       # 1024
+    ssm_vw = ssm_val_heads * ssm_dim
+    ssm_ch = 2 * ssm_kw + ssm_vw
     ssm_taps = 4
 
     # Attention + QSA (layer 3). The default 256 matches the Qwen4 GQA layout.
@@ -1829,6 +1829,23 @@ def test_grouped_verify(engine: Path, tmp: Path):
     """Compare grouped IQ verification with and without the gfx1201 specialization."""
     model, _, draft = build_mini_qwen4(tmp, width=2048, ff_dim=512, n_experts=12, k_used=8,
                                        transform_tensors=iq_experts)
+    return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_GROUPED_MOE", "grouped IQ")
+
+
+def test_k_gemv_verify(engine: Path, tmp: Path):
+    """Cover both K widths in Q5_K attention and Q6_K output and recurrent projections."""
+    def q5_attention(tensors):
+        rng = np.random.default_rng(763)
+        return [(name, shape, GGML_Q5_K, make_quant_bytes(rng, shape, GGML_Q5_K, 0.04))
+                if name.endswith((".attn_q.weight", ".attn_output.weight")) else (name, shape, typ, data)
+                for name, shape, typ, data in tensors]
+
+    model, _, draft = build_mini_qwen4(tmp, width=2048, attn_heads=16, ssm_val_heads=32,
+                                      n_experts=8, transform_tensors=q5_attention)
+    return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_K_GEMV", "Q5_K/Q6_K")
+
+
+def compare_verify_projections(engine, tmp, model, draft, switch, label):
     # After sampling the first token, leave room for one, two or three
     # proposals and a bonus token. Also check repeated verification rounds.
     lengths = (3, 4, 5, 24)
@@ -1839,16 +1856,18 @@ def test_grouped_verify(engine: Path, tmp: Path):
     ok = True
     for exact in ("0", "1"):
         env["TINTERO_QWEN4_VERIFY_DECODE_MATH"] = exact
-        env["TINTERO_QWEN4_RDNA4_GROUPED_MOE"] = "0"
+        env[switch] = "0"
         _, ref = serve_requests(engine, model, lines, tmp, env, draft)
-        env["TINTERO_QWEN4_RDNA4_GROUPED_MOE"] = "1"
+        env[switch] = "1"
         _, got = serve_requests(engine, model, lines, tmp, env, draft)
+        if len(ref) != len(lengths) or len(got) != len(lengths):
+            return False
         for n, a, b in zip(lengths, ref, got):
             first = re.search(r"proposed=([0-9,]+)", b["drafts"][0]) if b["drafts"] else None
             complete = len(b["ids"]) == n or (len(b["ids"]) >= 5 and b["ids"][-1] == 127)
             passed = (a == b and not b["error"] and complete and len(b["logits"]) == 128 * 4
                       and first is not None and len(first.group(1).split(",")) == min(3, n - 2))
-            print(f"[{'PASS' if passed else 'FAIL'}] grouped IQ verification, decode math={exact}, length={n}")
+            print(f"[{'PASS' if passed else 'FAIL'}] {label} verification, decode math={exact}, length={n}")
             ok &= passed
     return ok
 
@@ -1963,6 +1982,8 @@ def main():
                             help="run only the IQ tile comparisons against this reference GPU executable")
     references.add_argument("--grouped-verify", action="store_true",
                             help="compare grouped IQ projections at two to four verification tokens on gfx1201")
+    references.add_argument("--k-gemv-verify", action="store_true",
+                            help="compare Q5_K and Q6_K projections at two to four verification tokens on gfx1201")
     references.add_argument("--flash-reference", type=Path,
                             help="run only the FlashAttention comparisons against this reference GPU executable")
     parser.add_argument("--vision-model", type=Path,
@@ -1982,6 +2003,8 @@ def main():
         tmp = Path(td)
         if args.grouped_verify:
             sys.exit(0 if test_grouped_verify(engine, tmp) else 1)
+        if args.k_gemv_verify:
+            sys.exit(0 if test_k_gemv_verify(engine, tmp) else 1)
         if args.flash_reference:
             sys.exit(0 if test_flash_attention(engine, args.flash_reference.resolve(), tmp) else 1)
         if args.iq_reference:

@@ -2589,6 +2589,76 @@ wall time for decode rose from 1.568 to 1.602 s despite lower kernel
 times. The traces include profiler overhead and gaps between launches.
 Use the separate unprofiled measurements above for throughput.
 
+### Q5_K and Q6_K projections during verification on gfx1201
+
+The [multi-token GEMV kernels](../../src/qwen4/gpu_engine.cu) use
+constant input strides for two to four verification tokens at widths
+2,048 and 4,096. Unrolling two consecutive 256-weight blocks lets the
+compiler overlap their loads. Each lane keeps one FP32 accumulator
+per token, with the original FMA sequence and wave reduction. At width
+2,048, Q5_K with two tokens retains the generic loop. In isolated
+measurements on the R9700, specializing that case cost about 3% on
+both the 8,192-row and 12,288-row projections.
+
+Set `TINTERO_QWEN4_RDNA4_K_GEMV=0` to disable just this specialization.
+It also respects `TINTERO_QWEN4_RDNA4_DECODE=0`. Prompt processing
+and ordinary single-token decoding use the previous dispatch.
+
+Run `python3 tools/qwen4_gpu_parity.py build-hip/tintero --k-gemv-verify`
+to compare the two paths with a four-layer GGUF. The Q5_K attention
+projections and Q6_K recurrent and vocabulary projections exercise
+both widths. The test compares prompt logits, greedy IDs and draft
+traces for one to three proposals and repeated verification rounds.
+All eight comparisons passed on the R9700.
+
+The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+uses the same three inputs, model and settings as the previous section.
+The baseline is `2063107a`. Values are medians of three unprofiled
+requests per case, each with 256 timed decode steps. The single-token
+arithmetic rows use `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`.
+
+| Verification | Input | Before (tok/s) | After (tok/s) | Change |
+| --- | --- | ---: | ---: | ---: |
+| Default MTP | Python, 57 | 213.83 | 215.76 | +0.90% |
+| Default MTP | Prose, 4K | 153.02 | 154.41 | +0.91% |
+| Default MTP | Code, 32K | 199.47 | 203.13 | +1.83% |
+| Single-token arithmetic | Python, 57 | 197.19 | 197.62 | +0.22% |
+| Single-token arithmetic | Prose, 4K | 149.82 | 148.37 | -0.97% |
+| Single-token arithmetic | Code, 32K | 197.33 | 197.10 | -0.12% |
+| MTP off | Python, 57 | 105.94 | 105.98 | +0.04% |
+| MTP off | Prose, 4K | 100.14 | 99.92 | -0.21% |
+| MTP off | Code, 32K | 98.77 | 98.74 | -0.04% |
+
+All 27 timed requests matched their references on all 257 output IDs
+and both draft counts. With single-token arithmetic all nine outputs
+also matched non-MTP decode. Only default MTP uses the optimized
+kernels in this benchmark. The other modes serve as controls.
+
+With default MTP, the first request for each input was about 10–13% slower
+than the mean of the two repeats in both builds. The medians therefore
+describe repeated requests better than the first use of a new input.
+Prefix reuse was disabled throughout.
+
+One baseline and two optimized `rocprofv3` runs with MTP on the 4K
+prose input matched on 129 output IDs and accepted 68 of 116 proposals.
+The table sums GPU kernel times across 128 timed steps in each run.
+It excludes gaps between launches and profiler overhead on the host.
+
+| Operation | Launches | Before (ms) | After 1 (ms) | After 2 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Q5_K | 2,220 | 53.90 | 53.24 | 53.23 |
+| Q6_K internal | 540 | 11.31 | 10.81 | 10.78 |
+| Q6_K vocabulary | 60 | 45.47 | 40.68 | 40.69 |
+| Combined | 2,820 | 110.69 | 104.73 | 104.70 |
+
+Q5_K and Q6_K together took 5.4% less GPU time in both traces.
+Total decode kernel time rose from 706.49 ms to 723.81 and 785.25 ms.
+Each optimized trace had one unusually long grouped IQ gate/up
+launch (16.96 and 84.12 ms at different steps, with medians near
+26 µs). The baseline maximum for that kernel was 45 µs. The cause
+is unresolved. These totals include the outliers. Use the unprofiled
+measurements above for throughput.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
