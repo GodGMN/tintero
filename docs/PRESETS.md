@@ -198,7 +198,7 @@ python3 serve/server.py --engine tintero --config docs/inkling2-mini/dgx-spark-d
 
 ### 12 GB CUDA cards
 
-`docs/inkling2-mini/cuda-12gb-tiered.json` enables `IK2_KV=fp4-global` and `IK2_GPU_SERVED=1` with a 32,768-token context. On hosts with enough free RAM for the 14.7 GiB expert footprint (e.g. 32 GB RAM), cold experts stay pinned in host memory and hot VRAM slots warm from the saved expert profile. On tighter-RAM hosts (or when `--ram-gb N` / `IK2_RAM_GB=N` is set), the engine automatically falls back to the 3-tier VRAM / pinned RAM / Direct-I/O disk store. `IK2_GPU_SERVED` requires CUDA, so this preset does not run on HIP.
+`docs/inkling2-mini/cuda-12gb-tiered.json` enables `IK2_KV=fp4-global` and `IK2_GPU_SERVED=1` with a 32,768-token context. On hosts with enough free RAM for the 14.7 GiB expert footprint (e.g. 32 GB RAM), cold experts stay pinned in host memory and hot VRAM slots warm from the saved expert profile. On tighter-RAM hosts (or when `--ram-gb N` / `IK2_RAM_GB=N` is set), the engine automatically falls back to the 3-tier VRAM / pinned RAM / Direct-I/O disk store. On AMD HIP (RDNA 3 / 3.5 / 4), `IK2_GPU_SERVED=1` and the 3-tier store are wired experimentally (with `IK2_SERVED_OVERLAP=0` by default for single-stream `hipGraph` capture), though 12–16 GB Radeon hardware has not been benchmarked yet; copy the preset with `"backend": "hip"` and your HIP binary path to test it.
 
 The preset was measured on [Windows 10 on an RTX 4070](#rtx-4070-12-gb-windows-10-cuda-131) and on [Linux on a Tesla T4 15 GB](#tesla-t4-15-gb-linux-cuda-130). It is also in the CUDA image and runs from a Linux source build (`TINTERO_CONFIG=docs/inkling2-mini/cuda-12gb-tiered.json`).
 

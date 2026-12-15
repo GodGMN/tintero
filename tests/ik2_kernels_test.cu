@@ -4185,6 +4185,106 @@ void test_experts_mma(int C, int F, int S) {
     CU(cudaFree(blobs)); CU(cudaFree(device_pool));
 }
 
+// Verify null blob entries (used by IK2_GPU_SERVED overlap split and cold-expert pruning)
+// are skipped cleanly without touching sentinel outputs or dereferencing nullptr.
+void test_served_null_blobs() {
+    constexpr int C = 128, F = 64, S = 4;
+    const auto x = fvec(C, 1.0f);
+    auto* input = dev(x);
+    auto* tokens = dev(std::vector<int>(S, 0));
+    auto sgv = fvec(S), suv = fvec(S);
+    auto *sg = dev(sgv), *su = dev(suv);
+    auto* limbs = dev_n<uint16_t>(2 * C);
+    k::to_f16_limbs(input, C, limbs, 0);
+
+    const uint16_t h_sentinel = 0x3C00u;  // 1.0 in FP16
+    const float f_sentinel = -123.5f;
+    const int types[] = {k::kIQ4_NL, k::kQ8_0, k::kNVFP4};
+    const char* tnames[] = {"IQ4_NL", "Q8_0", "NVFP4"};
+
+    for (int ti = 0; ti < 3; ++ti) {
+        const int ty = types[ti];
+        const size_t mb = (size_t)C * F / k::block_values(ty) * k::block_bytes(ty);
+        auto pool = rand_blocks(ty, (size_t)S * 3 * C * F);
+        auto* dpool = dev(pool);
+        std::vector<const uint8_t*> full_ptrs(S), masked_ptrs(S);
+        for (int s = 0; s < S; ++s) {
+            full_ptrs[s] = dpool + 3 * s * mb;
+            masked_ptrs[s] = (s & 1) ? nullptr : full_ptrs[s];
+        }
+        auto** d_full = dev(full_ptrs);
+        auto** d_mask = dev(masked_ptrs);
+
+        auto *h_ref = dev_n<uint16_t>(S * F), *h_got = dev_n<uint16_t>(S * F);
+        auto *gu_ref = dev_n<float>(S * 2 * F), *gu_got = dev_n<float>(S * 2 * F);
+        auto *y_ref = dev_n<float>(S * C), *y_got = dev_n<float>(S * C);
+        std::vector<uint16_t> h_init(S * F, h_sentinel);
+        std::vector<float> gu_init(S * 2 * F, f_sentinel), y_init(S * C, f_sentinel);
+
+        k::experts_gate_up_swiglu(d_full, tokens, S, ty, ty, mb, input, C, F, sg, su, 20.f, 20.f, h_ref, 0);
+        k::experts_down(d_full, S, ty, 2 * mb, h_ref, C, F, y_ref, 0);
+        k::experts_gate_up_raw(d_full, tokens, S, ty, ty, mb, input, C, F, gu_ref, 0);
+
+        CU(cudaMemcpy(h_got, h_init.data(), h_init.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(y_got, y_init.data(), y_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(gu_got, gu_init.data(), gu_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        k::experts_gate_up_swiglu(d_mask, tokens, S, ty, ty, mb, input, C, F, sg, su, 20.f, 20.f, h_got, 0);
+        k::experts_down(d_mask, S, ty, 2 * mb, h_ref, C, F, y_got, 0);
+        k::experts_gate_up_raw(d_mask, tokens, S, ty, ty, mb, input, C, F, gu_got, 0);
+
+        const auto hr = host(h_ref, S * F), hg = host(h_got, S * F);
+        const auto yr = host(y_ref, S * C), yg = host(y_got, S * C);
+        const auto gr = host(gu_ref, S * 2 * F), gg = host(gu_got, S * 2 * F);
+        bool h_ok = true, y_ok = true, gu_ok = true;
+        for (int s = 0; s < S; ++s) {
+            for (int r = 0; r < F; ++r) {
+                const uint16_t want = (s & 1) ? h_sentinel : hr[s * F + r];
+                if (hg[s * F + r] != want) h_ok = false;
+            }
+            for (int r = 0; r < 2 * F; ++r) {
+                const float want = (s & 1) ? f_sentinel : gr[s * 2 * F + r];
+                if (gg[s * 2 * F + r] != want) gu_ok = false;
+            }
+            for (int r = 0; r < C; ++r) {
+                const float want = (s & 1) ? f_sentinel : yr[s * C + r];
+                if (yg[s * C + r] != want) y_ok = false;
+            }
+        }
+        char label[96];
+        std::snprintf(label, sizeof label, "null blob skip gate_up_swiglu %s", tnames[ti]);
+        expect_true(label, h_ok);
+        std::snprintf(label, sizeof label, "null blob skip down %s", tnames[ti]);
+        expect_true(label, y_ok);
+        std::snprintf(label, sizeof label, "null blob skip gate_up_raw %s", tnames[ti]);
+        expect_true(label, gu_ok);
+
+        if (ty == k::kNVFP4) {
+            CU(cudaMemcpy(h_got, h_init.data(), h_init.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(y_got, y_init.data(), y_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+            k::experts_gate_up_swiglu_mma(d_full, S, mb, limbs, C, F, sg, su, 20.f, 20.f, h_ref, 0);
+            k::experts_down_mma(d_full, S, 2 * mb, h_ref, C, F, y_ref, 0);
+            k::experts_gate_up_swiglu_mma(d_mask, S, mb, limbs, C, F, sg, su, 20.f, 20.f, h_got, 0);
+            k::experts_down_mma(d_mask, S, 2 * mb, h_ref, C, F, y_got, 0);
+            const auto mhr = host(h_ref, S * F), mhg = host(h_got, S * F);
+            const auto myr = host(y_ref, S * C), myg = host(y_got, S * C);
+            bool mh_ok = true, my_ok = true;
+            for (int s = 0; s < S; ++s) {
+                for (int r = 0; r < F; ++r)
+                    if (mhg[s * F + r] != ((s & 1) ? h_sentinel : mhr[s * F + r])) mh_ok = false;
+                for (int r = 0; r < C; ++r)
+                    if (myg[s * C + r] != ((s & 1) ? f_sentinel : myr[s * C + r])) my_ok = false;
+            }
+            expect_true("null blob skip gate_up_swiglu_mma NVFP4", mh_ok);
+            expect_true("null blob skip down_mma NVFP4", my_ok);
+        }
+
+        CU(cudaFree(y_got)); CU(cudaFree(y_ref)); CU(cudaFree(gu_got)); CU(cudaFree(gu_ref));
+        CU(cudaFree(h_got)); CU(cudaFree(h_ref)); CU(cudaFree(d_mask)); CU(cudaFree(d_full)); CU(cudaFree(dpool));
+    }
+    CU(cudaFree(limbs)); CU(cudaFree(su)); CU(cudaFree(sg)); CU(cudaFree(tokens)); CU(cudaFree(input));
+}
+
 #ifdef STRATA_USE_HIP
 // One row always uses the generic FP32 path. Check full windows, repeated
 // tiles and partial tiles with an offset like the split sliding projections.
@@ -5318,6 +5418,7 @@ int main(int argc, char** argv) {
     test_token_path();
     test_expert_limbs();
     test_experts_mma(256, 128, 5);
+    test_served_null_blobs();
     test_q8_verify_tile();
     test_draft_attn_online();
 #ifndef STRATA_USE_HIP

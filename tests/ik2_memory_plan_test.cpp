@@ -385,6 +385,49 @@ int test_memory_plan_scenarios() {
         }
     }
 
+    // 2d. 12 GB HIP Linux card (e.g. RX 7700 XT) with IK2_GPU_SERVED=1, fixed 32K FP4-global KV, 32 GB RAM -> passes.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.is_hip = true;
+        in.is_windows = false;
+        in.kv_vmm_enabled = false;
+        in.served_overlap = false;  // HIP default: single-stream hipGraph capture
+        DeviceMemoryInfo dev{size_t(11500) << 20, size_t(12) << 30, false, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(20) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (!res.ok) {
+            std::fprintf(stderr, "2d expected 12 GB HIP Linux GPU-served plan to pass, got error:\n%s\n",
+                         res.error.c_str());
+            return 14;
+        }
+        if (res.estimate.vram_expert_cache_avail < (size_t(5) << 30)) {
+            std::fprintf(stderr, "2d expected >= 5 GiB hot expert VRAM budget on 12 GB HIP Linux, got %.2f GiB\n",
+                         res.estimate.vram_expert_cache_avail / 1073741824.0);
+            return 15;
+        }
+    }
+
+    // 2e. 12 GB HIP Windows card (DXGI-clamped) with 16 GB RAM -> falls back to 3-tier HostExpertStore and passes.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.is_hip = true;
+        in.is_windows = true;
+        in.kv_vmm_enabled = false;
+        in.gpu_served = false;
+        in.fast_want = false;
+        in.dense_q8 = false;
+        in.use_host_store = true;
+        in.host_ram_budget = size_t(6) << 30;
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, false, true};
+        ik2::tier::HostRamInfo ram{size_t(16) << 30, size_t(10) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (!res.ok || res.summary.find("(DXGI)") == std::string::npos) {
+            std::fprintf(stderr, "2e expected 12 GB HIP Windows 3-tier plan to pass with DXGI tag, got ok=%d summary=%s err=%s\n",
+                         (int)res.ok, res.summary.c_str(), res.error.c_str());
+            return 16;
+        }
+    }
+
     return 0;
 }
 

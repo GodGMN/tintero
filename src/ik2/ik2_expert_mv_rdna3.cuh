@@ -30,7 +30,7 @@ __device__ __forceinline__ void rdna3_expert_picks(int slot, const uint8_t* cons
     const int K = FixedK ? FixedK : runtime_k;
     const int lane = threadIdx.x & 31, word = lane & 3;
     const int first = (blockIdx.x * Waves + threadIdx.x / 32) * Rows;
-    if (first >= N) return;
+    if (first >= N || !blobs[slot]) return;
     constexpr int bytes = Type == kIQ4_NL ? 18 : 34;
     const size_t stride = (size_t)(K / 32) * bytes;
     const uint8_t* weights = blobs[slot] + (Gate ? 0 : offset) + first * stride;

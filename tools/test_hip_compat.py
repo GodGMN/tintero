@@ -50,6 +50,26 @@ class HipCompat(unittest.TestCase):
                      "CUBLAS_GEMM_DEFAULT_TENSOR_OP", "CUDA_R_16F", "CUDA_R_32F"):
             self.assertIn(name, have)
 
+    def test_gpu_served_and_host_store_names_are_mapped(self):
+        have = C.mapped_names(REPO / "include" / "strata" / "hip_compat")
+        for name in (
+            "cudaHostRegister",
+            "cudaHostRegisterMapped",
+            "cudaHostRegisterPortable",
+            "cudaHostUnregister",
+            "cudaHostAlloc",
+            "cudaHostAllocMapped",
+            "cudaHostAllocPortable",
+            "cudaHostGetDevicePointer",
+            "cudaErrorMemoryAllocation",
+            "cudaErrorNotSupported",
+            "cudaErrorOperatingSystem",
+            "cudaErrorInvalidValue",
+            "cudaDeviceGetStreamPriorityRange",
+            "cudaStreamCreateWithPriority",
+        ):
+            self.assertIn(name, have)
+
 
 if __name__ == "__main__":
     unittest.main()
