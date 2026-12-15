@@ -1881,6 +1881,43 @@ def test_resident_top20(engine: Path, tmp: Path):
     return ok
 
 
+def test_resident_graph_reuse(engine: Path, tmp: Path):
+    """Grow sparse attention scratch across requests without replacing verification graphs."""
+    model, _, draft = build_mini_qwen4(tmp)
+    # One full chunk already uses sparse attention. Cross two more chunk
+    # boundaries, exercise a partial tail and return to the original length.
+    lengths = (128, 256, 384, 451, 128)
+    lines = ["GEN 12 temperature=0 " + ",".join(str((i * 7 + 3) % 120) for i in range(n)) for n in lengths]
+    env = {"TINTERO_QWEN4_RDNA4_DECODE": "1", "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_PREFILL_CHUNK": "128",
+           "TINTERO_QWEN4_MTP": "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_MTP_MIN_P": "0",
+           "TINTERO_QWEN4_SUFFIX_DRAFT": "0", "TINTERO_QWEN4_DRAFT_TRACE": "1",
+           "TINTERO_QWEN4_VERIFY_LATENCY_MS": "0.001"}
+
+    def run(reuse):
+        env["TINTERO_QWEN4_RDNA4_REUSE_ATTN"] = reuse
+        _, rows = serve_requests(engine, model, lines, tmp, env, draft)
+        log = (tmp / "serve.err").read_text()
+        events = re.findall(r"Qwen4 verify pos=(\d+) rows=(\d+) compact=\d captures=(\d+)", log)
+        return rows, [(int(p), int(m), int(c)) for p, m, c in events]
+
+    ok = True
+    for exact in ("0", "1"):
+        env["TINTERO_QWEN4_VERIFY_DECODE_MATH"] = exact
+        ref, before = run("0")
+        got, after = run("1")
+        old = sum(c for p, _, c in before if p >= 256)
+        new = sum(c for p, _, c in after if p >= 256)
+        passed = ref == got and len(got) == len(lines) and all(
+            not r["error"] and len(r["logits"]) == 128 * 4 and len(r["ids"]) == 12 and not r["reused"]
+            for r in got)
+        passed &= [(p, m) for p, m, _ in before] == [(p, m) for p, m, _ in after]
+        passed &= {p for p, _, _ in after} >= set(lengths) and old > 0 and new == 0
+        print(f"[{'PASS' if passed else 'FAIL'}] resident attention, decode math={exact}, "
+              f"captures at longer prompts {old} -> {new}")
+        ok &= passed
+    return ok
+
+
 def compare_verify_projections(engine, tmp, model, draft, switch, label):
     # After sampling the first token, leave room for one, two or three
     # proposals and a bonus token. Also check repeated verification rounds.
@@ -2022,6 +2059,8 @@ def main():
                             help="compare Q5_K and Q6_K projections at two to four verification tokens on gfx1201")
     references.add_argument("--resident-top20", action="store_true",
                             help="compare pinned and pageable results and check verify timing on gfx1201")
+    references.add_argument("--resident-graph-reuse", action="store_true",
+                            help="check graph reuse across increasing QSA prompt lengths on gfx1201")
     references.add_argument("--flash-reference", type=Path,
                             help="run only the FlashAttention comparisons against this reference GPU executable")
     parser.add_argument("--vision-model", type=Path,
@@ -2045,6 +2084,8 @@ def main():
             sys.exit(0 if test_k_gemv_verify(engine, tmp) else 1)
         if args.resident_top20:
             sys.exit(0 if test_resident_top20(engine, tmp) else 1)
+        if args.resident_graph_reuse:
+            sys.exit(0 if test_resident_graph_reuse(engine, tmp) else 1)
         if args.flash_reference:
             sys.exit(0 if test_flash_attention(engine, args.flash_reference.resolve(), tmp) else 1)
         if args.iq_reference:

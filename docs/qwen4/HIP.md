@@ -2882,6 +2882,85 @@ Storage cache state and host load varied. The sub-percent throughput
 changes are small enough to include run-to-run noise, and the lower
 maxima do not establish that the rare stalls are gone.
 
+### Reusing attention graphs across prompt lengths on gfx1201
+
+The resident engine used to invalidate every graph whenever any GPU
+buffer grew and freed its old address. With `8eef68fc`, an external
+probe of HIP allocations, frees, launches and graph destruction
+identified two sources of unnecessary invalidation on the R9700.
+
+* During MTP warm-up, attention in the draft head grew three Split-KV
+  buffers. This discarded two verification graphs. Short eager passes
+  now use the existing verification workspace when available. They
+  execute serially on the same stream and fit its row and split limits.
+* At longer prompts, the QSA raw dot products and pool scores grew
+  with each chunk. Graphs of up to 16 rows skip the raw dot products
+  and use separate storage for scores. Growing these two eager buffers
+  no longer invalidates graphs. The first sparse chunk reserves space
+  for the remaining full chunks, subject to the 32 MiB raw-dot budget.
+  Selection and GEMM still use the actual pool count. The protocol
+  supplies the remaining prompt length and PLE still looks ahead at
+  most two windows.
+
+The change requires resident experts, enabled graphs and the gfx1201
+decode path. `TINTERO_QWEN4_RDNA4_REUSE_ATTN=0` restores the previous
+attention allocation behavior. Buffers that can be referenced by a
+graph still invalidate it when their addresses change.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --resident-graph-reuse
+```
+
+The synthetic check uses 128-token chunks and prompt lengths of 128,
+256, 384, 451 and 128. It compares tokens, prompt logits, proposals
+and verification positions and widths. The longer inputs went from
+six captures to zero with both default and single-token arithmetic.
+
+On the 35B IQ3_XXS model, each MTP process used FP16 KV, a 135,168-token
+context, a 512 MiB PLE device cache and no prefix reuse. After the 4K
+warm-up it ran the 57-token Python and 4K prose prompts, three 32K code
+requests and one 128K code request. Both code inputs used the same
+corpus prefix followed by the Python task. The engine timed graph
+verification with `TINTERO_QWEN4_VERIFY_LATENCY_MS=0.1` alongside the
+external HIP probe. No kernel tracing was enabled.
+
+| MTP request | Captures before / after | First token gap (ms) before / after | Decode (tok/s) before / after |
+| --- | ---: | ---: | ---: |
+| 4K warm-up | 5 / 3 | 27.96 / 27.98 | 149.93 / 158.01 |
+| First 32K | 3 / 0 | 32.10 / 19.77 | 191.98 / 194.50 |
+| Second 32K | 0 / 0 | 17.74 / 17.94 | 203.87 / 203.55 |
+| Third 32K | 0 / 0 | 17.82 / 17.76 | 203.05 / 203.28 |
+| 128K | 0 / 0 | 17.00 / 17.07 | 168.43 / 168.91 |
+
+The gap measures client time between the first and second output tokens.
+At 32K, QSA grew the two buffers 56 times in total before the change
+and twice afterwards. The first three verification calls at positions
+32,768, 32,770 and 32,772 took 68.41 ms combined before and 40.55 ms
+after. Their submission phases fell from 27.26 to 0.34 ms. GPU replay
+time was similar at 37.46 and 37.29 ms. At 128K the buffers were
+already at their 32 MiB and 8 MiB limits in both runs. All 1,607
+output IDs and both draft counts matched across the seven requests.
+
+These are individual measurements, sensitive to disk and host activity.
+The first 32K prefill took 11.35 s before and 12.07 s after. Time
+waiting for PLE read-ahead rose from 9.32 to 10.53 s in that request.
+Both repeats took about 6.1 s in each process. At 128K prefill took
+37.92 and 35.93 s. These results establish a reduction in graph
+captures but do not show a consistent prefill or steady decode speedup.
+
+Without MTP we repeated the sequence through 32K with a 65,536-token
+context. All 1,350 IDs matched across six requests. The first 32K
+request went from 56 QSA reallocations to two and from one decode
+graph replacement to zero. The first output gap fell from 28.27 to
+13.62 ms. During the Python request both runs still replaced the
+decode graph after a shared projection buffer grew.
+
+The initial 4K warm-up without MTP had a 20.45 ms first gap before
+and 109.06 ms after. In the latter, the probe recorded the first
+graph launch 9.03 ms into the gap, leaving 100.02 ms until the
+next client token. No buffer was freed in that interval. The probe
+cannot separate GPU execution from host or client delays here.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

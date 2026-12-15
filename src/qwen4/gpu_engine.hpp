@@ -101,7 +101,8 @@ public:
     bool supports_images() const;
     void set_image_prompt(VisionPrompt prompt);
     Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);
-    // following counts additional contiguous prompt tokens available for advisory PLE reads.
+    // following counts remaining contiguous prompt tokens for QSA scratch sizing
+    // and advisory PLE reads. PLE looks ahead by at most two windows.
     Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1,
                       CandidateRows* top20 = nullptr, int system_at = -1, int following = 0);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);

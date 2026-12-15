@@ -564,7 +564,9 @@ private:
 struct GpuBuf {
     void* ptr = nullptr;
     size_t bytes = 0;
-    // Counts freed buffers. A CUDA graph captured before a free may hold the freed address.
+    // A graph captured before a free may hold the freed address. Only scratch
+    // that is never referenced during capture may grow without invalidation.
+    enum class GraphUse { Possible, Never };
     static inline uint64_t generation = 0;
 
     GpuBuf() = default;
@@ -578,18 +580,18 @@ struct GpuBuf {
     }
     ~GpuBuf() { free(); }
 
-    void free() {
+    void free(GraphUse use = GraphUse::Possible) {
         if (ptr) {
             cudaFree(ptr);
             ptr = nullptr;
             bytes = 0;
-            ++generation;
+            if (use == GraphUse::Possible) ++generation;
         }
     }
-    void alloc(size_t n) {
+    void alloc(size_t n, GraphUse use = GraphUse::Possible) {
         if (n == 0) return;
         if (n <= bytes) return;
-        free();
+        free(use);
         const auto status = cudaMalloc(&ptr, n);
         if (status == cudaErrorMemoryAllocation) throw GpuAllocationFailure(n);
         check_cuda(status, "cudaMalloc");
@@ -12395,6 +12397,8 @@ struct GpuModel::Impl {
     bool rdna4_moe_down = false;
     bool rdna4_moe_route = false;
     bool rdna4_decode = false;
+    bool reuse_attention_scratch = false;
+    int qsa_prompt_end = 0;
     bool rdna4_k_gemv = false;
     bool rdna4_grouped_moe = false;
     bool rdna4_moe_gate_q8 = false;
@@ -13279,6 +13283,7 @@ struct GpuModel::Impl {
         const bool cached_plan = cache.total_rows > 0 && static_cast<int>(layers.size()) <= kMaxDoorbellLayers &&
                                  k_used <= kMaxTopExperts;
         const bool resident_graph = rdna4_decode && can_use_graph && !cache.total_rows;
+        reuse_attention_scratch = resident_graph && env_flag_default_on("TINTERO_QWEN4_RDNA4_REUSE_ATTN");
         if (resident_graph && can_use_verify_graph) {
             verify_latency_ms = parse_env_float("TINTERO_QWEN4_VERIFY_LATENCY_MS", 0);
             if (verify_latency_ms > 0) {
@@ -15671,9 +15676,6 @@ struct GpuModel::Impl {
         GpuBuf& vis_buf = graph_mode ? d_verify2_visible : d_chunk_visible;
         GpuBuf& usesel_buf = graph_mode ? d_verify2_use_selected : d_chunk_use_selected;
         GpuBuf& pscores_buf = graph_mode ? d_verify2_pool_scores : d_chunk_pool_scores;
-        GpuBuf& partm_buf = graph_mode ? d_verify2_part_m : d_chunk_part_m;
-        GpuBuf& partl_buf = graph_mode ? d_verify2_part_l : d_chunk_part_l;
-        GpuBuf& parto_buf = graph_mode ? d_verify2_part_o : d_chunk_part_o;
 
         if (!graph_mode) {
             sel_buf.alloc(size_t(M) * selected_stride * sizeof(int));
@@ -15709,10 +15711,24 @@ struct GpuModel::Impl {
                 launch_float_to_half(d_idx_q.as<float>(), d_linear_half.as<__half>(), iq_count, stream);
                 // Strip QSA pool dots + top-k selection together using exact stride=pools so
                 // 128K-1M ctx prefill never spikes VRAM (caps raw dots at ~32 MiB and scores at ~8 MiB).
+                constexpr size_t raw_budget = size_t(32) << 20;
                 const size_t per_query_raw = std::max<size_t>(1, size_t(L.index_heads) * pools * sizeof(float));
-                const int m_strip = std::clamp<int>(static_cast<int>((size_t(32) << 20) / per_query_raw), 16, std::min(M, 256));
-                d_qsa_raw_dots.alloc(size_t(m_strip) * L.index_heads * pools * sizeof(float));
-                pscores_buf.alloc(size_t(m_strip) * pools * sizeof(float));
+                const int m_strip = std::clamp<int>(static_cast<int>(raw_budget / per_query_raw), 16, std::min(M, 256));
+                // Graphs have at most kMaxVerifyTokens rows and use d_verify2_pool_scores.
+                // Neither the raw dots nor the eager scores can appear in them.
+                // Reserve for the remaining full chunks, keeping the actual GEMM stride.
+                size_t cells = size_t(m_strip) * pools;
+                auto use = GpuBuf::GraphUse::Possible;
+                if (reuse_attention_scratch && !graph_mode) {
+                    use = GpuBuf::GraphUse::Never;
+                    if (reading_prompt && M == prefill_chunk && L.index_heads > 0 && qsa_prompt_end > start_pos_host + M) {
+                        const int end = qsa_prompt_end - (qsa_prompt_end - start_pos_host) % M;
+                        const size_t limit = raw_budget / (L.index_heads * sizeof(float));
+                        cells = std::max(cells, std::min(limit, size_t(std::min(M, 256)) * (end / L.pool_size)));
+                    }
+                }
+                d_qsa_raw_dots.alloc(cells * L.index_heads * sizeof(float), use);
+                pscores_buf.alloc(cells * sizeof(float), use);
                 const float alpha = 1.0f, beta = 0.0f;
                 for (int m0 = 0; m0 < M; m0 += m_strip) {
                     const int mb = std::min(m_strip, M - m0);
@@ -15745,7 +15761,13 @@ struct GpuModel::Impl {
                 ? std::clamp(96 / (2 * attn_kv_heads), 1, kAttnSplitKVMax)
                 : std::clamp(96 / (M * attn_kv_heads), 1, kAttnSplitKVMax);
             const size_t slots = rows * size_t(n_splits);
-            if (!graph_mode) {
+            // Eager MTP and verification run serially on the same stream. The
+            // verification workspace already fits every split at these widths.
+            const bool fixed = graph_mode || (reuse_attention_scratch && can_use_verify_graph && M <= kMaxVerifyTokens);
+            GpuBuf& partm_buf = fixed ? d_verify2_part_m : d_chunk_part_m;
+            GpuBuf& partl_buf = fixed ? d_verify2_part_l : d_chunk_part_l;
+            GpuBuf& parto_buf = fixed ? d_verify2_part_o : d_chunk_part_o;
+            if (!fixed) {
                 partm_buf.alloc(slots * sizeof(float));
                 partl_buf.alloc(slots * sizeof(float));
                 parto_buf.alloc(slots * attn_head_dim * sizeof(float));
@@ -22055,6 +22077,7 @@ struct GpuModel::Impl {
             explicit PromptScope(bool& flag) : active(flag) { active = true; }
             ~PromptScope() { active = false; }
         } prompt_scope(reading_prompt);
+        qsa_prompt_end = static_cast<int>(std::min<int64_t>(max_ctx, int64_t(pos) + W + following));
         PleReadAhead ahead;
         PleReadAhead* reader = nullptr;
         if (W > kMaxVerifyTokens && prefill_chunk > kMaxVerifyTokens && ple_read_ahead && ple_rows.enabled() && !verifying) {
@@ -22372,8 +22395,7 @@ struct GpuModel::Impl {
         for (int off = 0; off < total; off += step_w) {
             const int w = std::min(step_w, total - off);
             const bool is_last = (off + w == total);
-            out = run_window(tokens.data() + off, w, need_logits && is_last, -1, nullptr, -1,
-                             std::min(2 * step_w, total - off - w));
+            out = run_window(tokens.data() + off, w, need_logits && is_last, -1, nullptr, -1, total - off - w);
         }
         return out;
     }
@@ -22467,7 +22489,7 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
         const int boundary = local_point(checkpoint_at, PrefixPoint::ChunkBoundary);
         const int system = local_point(system_at, PrefixPoint::PromptEnd);
         out = impl_->run_window(tokens + off, w, logits && is_last, boundary, is_last ? compact : nullptr, system,
-                                 is_last ? following : std::min(2 * step_w, count - off - w));
+                                 is_last ? following : count - off - w);
         off += w;
     }
     if (!following && impl_->ple_stats) impl_->report_ple_stats();
