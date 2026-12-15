@@ -170,7 +170,12 @@ class InstallerTests(unittest.TestCase):
         data.headers = {"Content-Range": "bytes 3-5/6"}
         digest = hashlib.sha256(b"abcdef").hexdigest()
         with patch("urllib.request.urlopen", return_value=data) as get:
-            artifacts.fetch(path, "https://example.org", 6, digest)
+            events = []
+            artifacts.fetch(path, "https://example.org", 6, digest, lambda *args: events.append(args))
+            progress = events[1][1]
+            self.assertEqual((progress["done"], progress["total"]), (6, 6))
+            self.assertGreater(progress["speed"], 0)
+            self.assertEqual(events[-1], ("Verifying example.gguf",))
             self.assertEqual(get.call_args.args[0].get_header("Range"), "bytes=3-")
             with patch.object(artifacts, "sha256", side_effect=AssertionError("rehashed")):
                 artifacts.fetch(path, "https://example.org", 6, digest)

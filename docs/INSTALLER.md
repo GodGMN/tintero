@@ -4,11 +4,28 @@ Run the installer from a checkout of Tintero. It uses Python 3.10+ with venv and
 
 | Task | Linux | Windows PowerShell |
 | --- | --- | --- |
+| Open the graphical installer | `./install-web.sh` | `.\INSTALL-TINTERO-WEB.bat` |
 | Inspect hardware | `./install.sh --check` | `.\INSTALL-TINTERO.bat --check` |
 | Review and install | `./install.sh` | `.\INSTALL-TINTERO.bat` |
 | Start the saved configuration | `./install.sh --start` | `.\INSTALL-TINTERO.bat --start` |
 
-On Windows you can also double-click the batch file. Choose **p** to select a profile, **b** to force compilation, **y** to accept the displayed plan or Enter to exit. The server listens on `127.0.0.1:8085` until Ctrl+C. Use `--port 8086` to change the port for that run.
+## Graphical installer
+
+The wizard uses the first Spanish or English entry in your browser’s language preferences, including regional variants. It defaults to English if neither language is listed. External tool errors and terminal output keep their original wording.
+
+[Preview the configuration screen in Spanish](assets/web-installer-es.png)
+
+Double-click `INSTALL-TINTERO-WEB.bat` on Windows. On Linux, open `INSTALL-TINTERO.desktop` from the checkout if your desktop supports local launchers. You may need to enable **Allow Launching** first. Keep the launcher in the checkout. Alternatively, run `./install-web.sh`. Both launchers use the same `--web` mode as `./install.sh --web` and `.\INSTALL-TINTERO.bat --web`. Options such as `--model qwen4`, `--models-dir` and `--no-start` prefill the form.
+
+Keep the terminal open. If the browser does not open, copy the private link printed in the terminal into a browser on the same machine. The wizard uses the Python standard library and local assets. It listens on a random port on `127.0.0.1` and requires the session token in that link. Review your hardware, model, disk space and download size before confirming. The wizard uses the same installation, checksum and inference checks as the terminal installer. Only one installation can write to a checkout at a time.
+
+The wizard closes its port when the browser acknowledges the result, or after one minute if the browser has gone away. The result remains visible until you leave or refresh the page. Before installation, the wizard expires after 15 minutes without a plan request. Closing the tab during installation does not interrupt the work. The original link reconnects while the wizard is running. Installation stages and errors are recorded in `.tintero/install.log`. Run the launcher again to retry.
+
+By default, **Open Tintero** takes you to the separate local server once it is ready. Keep its terminal open until you want to stop Tintero with Ctrl+C. To finish without a running server, select **Don't start Tintero afterwards**.
+
+## Terminal installer
+
+On Windows you can also double-click `INSTALL-TINTERO.bat`. Choose **p** to select a profile, **b** to force compilation, **y** to accept the displayed plan or Enter to exit. The server listens on `127.0.0.1:8085` until Ctrl+C. Use `--port 8086` to change the port for that run.
 
 ## Hardware and prerequisites
 

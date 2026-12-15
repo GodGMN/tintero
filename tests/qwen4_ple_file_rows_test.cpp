@@ -132,6 +132,24 @@ void test_ahead() {
     require(ranges == std::vector<std::pair<int, int>>{{0, 3}, {3, 5}, {5, 9}},
             "expected one following window after the final short chunk");
 
+    // A resident GPU consumes one chunk per window. Demand handles the
+    // current chunk and only the following (possibly short) tail is fetched.
+    f.cache.init(f.width);
+    {
+        qwen4::PleReadAhead reader;
+        reader.next = reader.end = reader.chunk = 3;
+        reader.following = 2;
+        reader.read = [&](int begin, int end) {
+            f.gather(hash.rows(tokens, begin, end));
+        };
+        reader.wait();
+        f.gather(first);
+        reader.start_next();
+    }
+    before = f.reads;
+    f.gather(tail);
+    require(f.reads == before, "next-window-only prefetch missed the short tail");
+
     qwen4::PleReadAhead ahead;
     ahead.end = 2;
     ahead.chunk = 1;

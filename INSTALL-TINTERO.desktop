@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Install Tintero
+Comment=Open the local Tintero setup wizard
+Exec=sh -c "exec sh \\"\\$(dirname \\"\\$1\\")/install-web.sh\\"" sh %k
+Icon=system-software-install
+Terminal=true
+Categories=Utility;

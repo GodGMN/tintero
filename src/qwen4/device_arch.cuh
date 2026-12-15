@@ -24,6 +24,14 @@
 #define QWEN4_DEVICE_RDNA2_SDOT4 0
 #endif
 
+// The R9700 IQ tiles consume the staged INT8 rows directly in the native Wave32 layout.
+// Define QWEN4_NO_RDNA4_WMMA to compare against the original emulation on the same GPU.
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__) && !defined(QWEN4_NO_RDNA4_WMMA)
+#define QWEN4_DEVICE_RDNA4_WMMA 1
+#else
+#define QWEN4_DEVICE_RDNA4_WMMA 0
+#endif
+
 // Launch bounds that only RDNA 2 states. Without one the 1024-thread default caps a kernel at 128 VGPRs,
 // and the INT8/FP16 MoE tiles spill; other targets keep the register budget they had.
 #if QWEN4_DEVICE_RDNA2_SDOT4

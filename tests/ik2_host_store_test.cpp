@@ -65,10 +65,14 @@ int main() {
         return true;
     };
 
-    // 3. Test DirectFile concurrent unaligned reads.
-    {
+    // 3. Exercise concurrent unaligned reads with both file opening policies.
+    for (bool prefer_direct : {true, false}) {
         ik2::tier::DirectFile df;
-        df.open(tmp.string(), true);
+        df.open(tmp.string(), prefer_direct);
+        if (!prefer_direct && df.is_direct()) {
+            std::fprintf(stderr, "DirectFile ignored the buffered read request\n");
+            return 3;
+        }
         ik2::tier::IoPool pool(4);
         std::atomic<int> bad{0};
         pool.parallel_for(n_layers * E, [&](int idx) {
@@ -477,6 +481,176 @@ int main() {
                 std::fprintf(stderr, "adaptive budget 8f failed: budget=%zu headroom=%zu\n", b.budget, ram.avail - b.budget);
                 fs::remove(tmp);
                 return 29;
+            }
+        }
+    }
+
+    // 9. Test chunked pinned pool allocations and Windows WDDM-style allocation limit backoff.
+    {
+        const size_t sb0 = (eb_small[0] + eb_small[1] + eb_small[2] + 255) / 256 * 256;
+        const size_t sb1 = (eb_large[0] + eb_large[1] + eb_large[2] + 255) / 256 * 256;
+        const size_t full_bytes = (size_t)E * (sb0 + sb1);
+
+        // 9a. Multi-chunk pool: force <= 2 slots per chunk, verify full warm_ram + fetch_batch across chunks.
+        {
+            std::map<uint8_t*, size_t> live;
+            size_t max_single_alloc = 0;
+            auto alloc_cb = [&](size_t n) -> uint8_t* {
+                max_single_alloc = std::max(max_single_alloc, n);
+                auto* p = static_cast<uint8_t*>(ik2::tier::aligned_alloc_bytes(64, n));
+                if (p) live[p] = n;
+                return p;
+            };
+            auto free_cb = [&](uint8_t* p) {
+                if (p) {
+                    live.erase(p);
+                    ik2::tier::aligned_free_bytes(p);
+                }
+            };
+            {
+                ik2::tier::HostExpertStore store;
+                store.init({tmp.string()}, n_layers, E, locs, full_bytes, 2, true,
+                           alloc_cb, free_cb, nullptr, 4, /*always_stage=*/true, /*max_chunk_bytes=*/2 * sb1);
+                if (!store.all_in_ram || store.budget_backed_off || store.pools[1].chunks.size() != 4 ||
+                    max_single_alloc > 2 * sb1) {
+                    std::fprintf(stderr, "chunked pool 9a failed: all=%d backed=%d chunks=%zu max_alloc=%zu\n",
+                                 (int)store.all_in_ram, (int)store.budget_backed_off,
+                                 store.pools[1].chunks.size(), max_single_alloc);
+                    fs::remove(tmp);
+                    return 30;
+                }
+                auto wr = store.warm_ram({});
+                if (wr.loaded != n_layers * E) {
+                    std::fprintf(stderr, "chunked pool 9a warm_ram loaded %d != %d\n", wr.loaded, n_layers * E);
+                    fs::remove(tmp);
+                    return 31;
+                }
+                std::vector<ik2::tier::HostExpertStore::BatchItem> all_items;
+                for (int l = 0; l < n_layers; ++l)
+                    for (int e = 0; e < E; ++e) all_items.push_back({l, e});
+                int ok = 0;
+                store.fetch_batch(all_items.data(), (int)all_items.size(), 1, [&](int i, const uint8_t* ptr, size_t b) {
+                    if (verify_expert(all_items[i].l, all_items[i].e, ptr, b)) ++ok;
+                });
+                if (ok != n_layers * E || store.disk_hits != 0) {
+                    std::fprintf(stderr, "chunked pool 9a fetch failed: ok=%d disk=%llu\n",
+                                 ok, (unsigned long long)store.disk_hits);
+                    fs::remove(tmp);
+                    return 32;
+                }
+            }
+            if (!live.empty()) {
+                std::fprintf(stderr, "chunked pool 9a leaked %zu allocations\n", live.size());
+                fs::remove(tmp);
+                return 33;
+            }
+        }
+
+        // 9b. Per-allocation size cap (simulates Windows WDDM rejecting a single large cudaHostAlloc):
+        //     pool 0 succeeds (8*sb0 <= single_cap), pool 1 fails (8*sb1 > single_cap) -> halves chunk size and keeps 100% all_in_ram.
+        {
+            std::map<uint8_t*, size_t> live;
+            const size_t single_cap = std::max((size_t)E * sb0, 2 * sb1);
+            auto alloc_cb = [&](size_t n) -> uint8_t* {
+                if (n > single_cap) return nullptr;
+                auto* p = static_cast<uint8_t*>(ik2::tier::aligned_alloc_bytes(64, n));
+                if (p) live[p] = n;
+                return p;
+            };
+            auto free_cb = [&](uint8_t* p) {
+                if (p) {
+                    live.erase(p);
+                    ik2::tier::aligned_free_bytes(p);
+                }
+            };
+            {
+                ik2::tier::HostExpertStore store;
+                store.init({tmp.string()}, n_layers, E, locs, full_bytes, 2, true,
+                           alloc_cb, free_cb, nullptr, 4, /*always_stage=*/true, /*max_chunk_bytes=*/8 * sb1);
+                if (!store.active || !store.all_in_ram || store.budget_backed_off) {
+                    std::fprintf(stderr, "single-cap chunk halving 9b failed: active=%d all=%d backed=%d\n",
+                                 (int)store.active, (int)store.all_in_ram, (int)store.budget_backed_off);
+                    fs::remove(tmp);
+                    return 34;
+                }
+            }
+            if (!live.empty()) {
+                std::fprintf(stderr, "single-cap 9b leaked %zu allocations\n", live.size());
+                fs::remove(tmp);
+                return 35;
+            }
+        }
+
+        // 9c. Total pinned memory cap (simulates Windows WDDM global pinned quota):
+        //     full budget exceeds quota -> frees partial attempt and backs off cleanly to a partial store.
+        {
+            std::map<uint8_t*, size_t> live;
+            size_t live_bytes = 0;
+            const size_t total_cap = (full_bytes * 85) / 100; // < full_bytes so all_in_ram fails, enough for partial + 4 stage bufs
+            auto alloc_cb = [&](size_t n) -> uint8_t* {
+                if (live_bytes + n > total_cap) return nullptr;
+                auto* p = static_cast<uint8_t*>(ik2::tier::aligned_alloc_bytes(64, n));
+                if (p) {
+                    live[p] = n;
+                    live_bytes += n;
+                }
+                return p;
+            };
+            auto free_cb = [&](uint8_t* p) {
+                if (p) {
+                    auto it = live.find(p);
+                    if (it != live.end()) {
+                        live_bytes -= it->second;
+                        live.erase(it);
+                    }
+                    ik2::tier::aligned_free_bytes(p);
+                }
+            };
+            {
+                ik2::tier::HostExpertStore store;
+                store.init({tmp.string()}, n_layers, E, locs, full_bytes, 2, true,
+                           alloc_cb, free_cb, nullptr, 4, /*always_stage=*/true, /*max_chunk_bytes=*/2 * sb1);
+                if (!store.active || store.all_in_ram || !store.budget_backed_off || store.total_ram_slots() <= 0 ||
+                    store.total_ram_bytes() >= full_bytes || store.stage_bufs.size() != 4) {
+                    std::fprintf(stderr, "total-cap backoff 9c failed: active=%d all=%d backed=%d slots=%d stage=%zu\n",
+                                 (int)store.active, (int)store.all_in_ram, (int)store.budget_backed_off,
+                                 store.total_ram_slots(), store.stage_bufs.size());
+                    fs::remove(tmp);
+                    return 36;
+                }
+                ik2::tier::HostExpertStore::BatchItem batch[] = {{0, 1}, {1, 2}, {1, 7}};
+                int ok = 0;
+                store.fetch_batch(batch, 3, 1, [&](int i, const uint8_t* ptr, size_t b) {
+                    if (verify_expert(batch[i].l, batch[i].e, ptr, b)) ++ok;
+                });
+                if (ok != 3) {
+                    std::fprintf(stderr, "total-cap backoff 9c fetch failed: ok=%d\n", ok);
+                    fs::remove(tmp);
+                    return 37;
+                }
+            }
+            if (!live.empty() || live_bytes != 0) {
+                std::fprintf(stderr, "total-cap backoff 9c leaked %zu allocations (%zu bytes)\n", live.size(), live_bytes);
+                fs::remove(tmp);
+                return 38;
+            }
+        }
+
+        // 9d. Total allocation failure still throws std::bad_alloc cleanly with zero leaks.
+        {
+            bool threw = false;
+            try {
+                ik2::tier::HostExpertStore store;
+                store.init({tmp.string()}, n_layers, E, locs, full_bytes, 2, true,
+                           [](size_t) -> uint8_t* { return nullptr; },
+                           [](uint8_t*) {}, nullptr, 4, /*always_stage=*/true, /*max_chunk_bytes=*/2 * sb1);
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            if (!threw) {
+                std::fprintf(stderr, "total allocation failure 9d did not throw std::bad_alloc\n");
+                fs::remove(tmp);
+                return 39;
             }
         }
     }

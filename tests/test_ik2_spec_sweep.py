@@ -88,6 +88,29 @@ class SweepTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             references([row], SimpleNamespace(prompt_offset=0, width=1, count=1, tokens=2, repeat=1))
 
+    def test_single_active_uses_multi_slot_protocol_and_one_warmup(self):
+        argv = ["sweep", "--engine", "test", "--preset", "fake", "--width", "8",
+                "--single-active", "--count", "1", "--tokens", "2"]
+        cfg = json.dumps(dict(env={}, args=[], tokenizer="unused"))
+        reply = "READY 32768 multi=8\n" + "T 1 1\n" * 32 + "DONE 1 32 1 0 0 length\n"
+        reply += "T 1 3\nT 1 4\nDONE 1 2 1 0 0 length\n"
+        with patch("sys.argv", argv), patch("pathlib.Path.read_text", return_value=cfg), \
+                patch("ik2_spec_sweep.prompts", return_value=[[11], [12], [13]]), \
+                patch("subprocess.Popen") as popen, patch("sys.stdout", new=io.StringIO()) as out:
+            p = popen.return_value.__enter__.return_value
+            p.stdout, p.stdin = io.StringIO(reply), io.StringIO()
+            p.poll.return_value = p.wait.return_value = 0
+            main()
+        self.assertEqual(popen.call_args.kwargs["env"]["IK2_BATCH"], "8")
+        self.assertEqual(p.stdin.getvalue().splitlines(), ["GEN 32 temperature=0 rid=1 13",
+                                                           "GEN 2 temperature=0 rid=1 11"])
+        row = json.loads(out.getvalue())
+        self.assertEqual((row["width"], row["concurrency"], row["ids"]), (8, 1, [[3, 4]]))
+        args = SimpleNamespace(width=8, tokens=2, count=1, repeat=1, prompt_offset=0, single_active=True)
+        self.assertEqual(references([row], args), {(1, 1): [[3, 4]]})
+        with self.assertRaises(ValueError):
+            references([row, dict(row, concurrency=2)], args)
+
     def test_invalid_probe(self):
         for opts in ([], ["--draft", "df2", "--width", "2"], ["--draft", "df2", "--draft-width", "5"],
                      ["--draft", "df2", "--draft-probe", "-1"]):
