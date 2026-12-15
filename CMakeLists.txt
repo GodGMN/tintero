@@ -96,7 +96,7 @@ if(TINTERO_ENABLE_HIP)
     tests/qwen4_mma_emulation_test.cu tests/qwen4_top20_test.cu tests/qwen4_head_proxy_test.cu
     tests/qwen4_elastic_vmm_test.cu tests/qwen4_iq_lowbit_test.cu tests/qwen4_router_fp32_test.cu
     tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu tests/qwen4_qsa_topk_test.cu
-    tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu PROPERTIES LANGUAGE HIP)
+    tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     if(DEFINED ENV{CUDAARCHS})
@@ -297,9 +297,10 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_mma_emulation_test COMMAND qwen4_mma_emulation_test)
   set_tests_properties(qwen4_mma_emulation_test PROPERTIES SKIP_RETURN_CODE 77)
   if(STRATA_ENABLE_HIP)
-    # Shared Qwen4 kernel tests through the HIP shim, plus the gfx1201 projections, mixer, recurrent and MoE kernels.
+    # Shared Qwen4 kernel tests through the HIP shim, plus the gfx1201 projections, mixer, PLE, recurrent and MoE kernels.
     foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test qwen4_qsa_topk_test
-                 qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_recurrent_test qwen4_moe_down_test)
+                 qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test
+                 qwen4_recurrent_test qwen4_moe_down_test)
       add_executable(${test} tests/${test}.cu)
       target_link_libraries(${test} PRIVATE ik2_kernels)
       add_test(NAME ${test} COMMAND ${test})

@@ -27,7 +27,7 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
 cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20_test \
   qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test qwen4_router_fp32_test \
-  qwen4_prefill_fp16_test qwen4_mixer_test qwen4_recurrent_test qwen4_moe_down_test
+  qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test qwen4_moe_down_test
 ```
 
 `gpu_engine.cu` compiles in about 75 seconds for one target. Without a local ROCm, the `rocm/dev-ubuntu-24.04:7.2-complete` image builds the same binary; the host then needs the ROCm 7.2 runtime and hipBLAS. For RDNA 2 (`gfx1030`–`gfx1036`), pass `-DCMAKE_HIP_ARCHITECTURES=gfx1030 -DGPU_TARGETS=gfx1030` (on `gfx1031`/`gfx1032`, set `HSA_OVERRIDE_GFX_VERSION=10.3.0` if `hipBLAS` does not ship prebuilt kernels for those sub-targets).
@@ -2113,6 +2113,88 @@ short-input comparisons matched on all 48 generated IDs and all
 248,320 FP32 prompt logits, byte for byte. A small GPU model also
 matched the baseline with Q8_0, Q5_0 and IQ4_NL, including MTP and
 a 32-slot cache.
+
+### PLE normalization and dilated convolution on gfx1201
+
+The 35B model has one PLE layer. Its four streams each have 2,048
+channels. The gate kernel now unrolls the eight columns per lane while
+keeping the same 256-thread reduction order. The convolution uses four
+taps spaced three tokens apart. Three groups of blocks start at offsets
+0, 1 and 2 within a 24-token tile. For one channel, each lane loads
+eleven normalized values and four weights to produce eight outputs.
+The original loop read four samples per output.
+
+Only the first tile reads the ten-slot history ring. It skips samples
+before the start of the sequence. A partial last tile loads only valid
+rows and writes only the outputs present. The separate history update
+still runs after the convolution. The specialization runs on gfx1201
+for this geometry and chunks of at least 17 tokens, independently of
+the PLE cache policy. Other shapes and GPUs use the generic kernels.
+Decode and speculative verification keep their existing per-token path.
+
+On the R9700, HIP events measured the two kernels together, excluding
+the projections, history update and file reads. The test alternated
+the order of the original kernels from `41cd271f`, the specialization
+and the generic path. Each cell is the median time per pair in µs over
+18 batches of 24 pairs after two warm-ups. All three paths produced
+identical FP32 gates, normalized values and residuals on the same
+random inputs before timing.
+
+| Tokens | Start position | Original (µs) | Specialized (µs) | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 33 | 17 | 23.03 | 13.75 | -40.3% |
+| 129 | 9 | 65.48 | 30.24 | -53.8% |
+| 256 | 257 | 122.76 | 69.94 | -43.0% |
+| 512 | 0 | 219.37 | 113.27 | -48.4% |
+| 1,024 | 0 | 464.32 | 325.34 | -29.9% |
+| 1,024 | 1,024 | 470.83 | 328.29 | -30.3% |
+| 2,048 | 2,048 | 947.04 | 727.01 | -23.2% |
+
+A separate `rocprofv3 --kernel-trace` run used the same 128K repeated
+text, 1,024-token chunks and buffered PLE reads without the VRAM cache
+as the earlier mixer profile at `35284c7a`. The PLE normalization and
+convolution kernels were unchanged between that build and `41cd271f`.
+Across 128 launches each, gate normalization fell from 27.704 to
+23.713 ms and convolution from 31.747 to 22.564 ms. Together they
+saved 13.174 ms (22.2%). The prompt logits matched byte for byte.
+These kernels accounted for only 0.20% of the earlier profiled prefill.
+The full traced run took 30.613 s versus 29.968 s previously. The
+instrumented runs use a synchronizing profiler and cannot establish
+a speedup for the whole model.
+
+For the full-model comparison, the R9700 ran the IQ3_XXS model with
+Q8_0 n-grams, FP16 KV, 512 MiB of PLE VRAM, default page read-ahead,
+no prefix reuse and MTP off. Both binaries processed the same
+[document excerpts](#hybrid-ple-cache-on-gfx1201) in order, in separate
+processes. Only repeats are shown here. Each cell uses the median of
+seven repeats at 4K, three at 32K and one at each longer length. Times
+measure prefill, decode rates are in tokens/s and process reads include
+decode. The 256K context includes 48 generated tokens.
+
+| Context | Old (s) | New (s) | Change | Old decode | New decode | Old reads (MiB) | New reads (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | 0.7266 | 0.7239 | -0.38% | 61.04 | 61.12 | 0.00 | 0.00 |
+| 32K | 6.1753 | 6.1660 | -0.15% | 60.65 | 60.69 | 0.02 | 0.02 |
+| 128K | 26.5043 | 26.4412 | -0.24% | 60.32 | 60.27 | 1.05 | 1.23 |
+| 256K | 58.4266 | 58.3405 | -0.15% | 59.46 | 59.56 | 22.39 | 23.41 |
+
+The differences in whole-document prefill are small relative to
+run-to-run variation. For example, the original 32K repeats spanned
+38 ms and the two medians differed by 9 ms. The two longer contexts
+have only one repeat each. First-pass prefill changed from 2.079 to
+2.018 s at 4K, 11.019 to 10.945 s at 32K, 28.034 to 28.176 s at 128K
+and 58.942 to 58.957 s at 256K. First-pass decode at 128K fell from
+60.00 to 56.11 tokens/s and recovered on the repeat. This experiment
+does not establish a consistent decode change.
+
+All 16 requests including first passes matched the original binary on
+all 248,320 FP32 prompt logits and 48 greedy IDs, byte for byte.
+`qwen4_ple_prefill_test` compares the generic and specialized GPU paths
+at 47 combinations of length and position, including all remainders
+modulo 24, partial history and zero inputs. All 20 Qwen4 CTest targets
+passed on the R9700. The engine and the new test passed HIP syntax
+checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201. The engine
+also passed with native WMMA disabled on gfx1201.
 
 ## Test kit
 
