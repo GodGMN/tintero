@@ -1423,11 +1423,15 @@ int g_kv_vmm_mapped = 0;
 int g_kv_vmm_max_ctx = 0;
 size_t g_kv_vmm_headroom = size_t(512) << 20;
 
+size_t kv_storage_rows(const Layer& layer, size_t tokens) {
+    return layer.paged_kv ? (tokens + 15) / 16 * 16 : tokens;
+}
+
 size_t kv_vmm_short_bytes(const Model& M, int target_ctx) {
     size_t need = 0;
     for (size_t v = 0; v < M.V.size(); ++v) {
         if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
-        const size_t want_b = size_t(target_ctx) * g_kv_vmm_row_bytes[v];
+        const size_t want_b = kv_storage_rows(M.L[M.V[v].l], target_ctx) * g_kv_vmm_row_bytes[v];
         need += g_kv_vmm_k[v].short_of(want_b) + g_kv_vmm_v[v].short_of(want_b);
     }
     return need;
@@ -1436,7 +1440,7 @@ size_t kv_vmm_short_bytes(const Model& M, int target_ctx) {
 bool kv_vmm_map_to(const Model& M, int target_ctx) {
     for (size_t v = 0; v < M.V.size(); ++v) {
         if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
-        const size_t want_b = size_t(target_ctx) * g_kv_vmm_row_bytes[v];
+        const size_t want_b = kv_storage_rows(M.L[M.V[v].l], target_ctx) * g_kv_vmm_row_bytes[v];
         if (!g_kv_vmm_k[v].ensure_mapped(want_b) || !g_kv_vmm_v[v].ensure_mapped(want_b)) return false;
     }
     return true;
@@ -1480,7 +1484,7 @@ void shrink_kv_vmm(Model& M, int keep_tokens) {
     for (size_t v = 0; v < M.V.size(); ++v) {
         if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
         const size_t prev = g_kv_vmm_k[v].mapped + g_kv_vmm_v[v].mapped;
-        const size_t want_b = size_t(target) * g_kv_vmm_row_bytes[v];
+        const size_t want_b = kv_storage_rows(M.L[M.V[v].l], target) * g_kv_vmm_row_bytes[v];
         g_kv_vmm_k[v].resize(want_b);
         g_kv_vmm_v[v].resize(want_b);
         const size_t cur = g_kv_vmm_k[v].mapped + g_kv_vmm_v[v].mapped;
@@ -2356,11 +2360,7 @@ int main(int argc, char** argv) {
 #endif
     if (packed_cache(false) && c.D != 128)
         die("FP4 KV requires 128-wide heads");
-#ifdef STRATA_USE_HIP
     if (paged_kv && (!byte_cache(false) || c.D != 128)) die("IK2_PAGED_KV requires quantized global KV with 128-wide heads");
-#else
-    if (paged_kv) die("IK2_PAGED_KV requires the HIP backend");
-#endif
     const auto* out_w_ti = S.info("output.weight");
     if (!out_w_ti) die("no tensor output.weight");
     c.n_rows = (int) (out_w_ti->elements() / C);
@@ -3027,7 +3027,7 @@ int main(int argc, char** argv) {
 #ifndef STRATA_USE_HIP
             } else if (g_kv_vmm_enabled && !Ly.sliding) {
                 const size_t rb = kv_row_bytes(KD, false);
-                const size_t full_b = (size_t)Vi.kv_cap * rb;
+                const size_t full_b = kv_storage_rows(Ly, Vi.kv_cap) * rb;
                 const size_t init_b = (size_t)g_kv_vmm_floor * rb;
                 g_kv_vmm_row_bytes[v] = rb;
                 g_kv_vmm_k[v].reserve_vmm(full_b, kv_vmm_gran, 0);

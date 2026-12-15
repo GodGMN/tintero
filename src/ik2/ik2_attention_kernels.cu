@@ -661,18 +661,32 @@ __device__ __forceinline__ void fa_load_tile(uint16_t* Ks, uint16_t* Vs, const u
 // and turned into FP16 in shared memory once they have arrived.  (Turning them as they were loaded had every load
 // wait for its bytes - a branch between it and the next - and the kernel ran at a sixth of the memory's speed.)
 constexpr int kFaRaw = 2 * kFaBN * kFaD;   // the bytes of a tile: K's [kFaBN][kFaD], then V's
+// FP8 value pages store the 16 tokens of a channel together. Gather one token's 16 channels.
+__device__ __forceinline__ uint4 load_value16(const uint8_t* v, size_t offset, bool paged) {
+    if (!paged) return __ldg(reinterpret_cast<const uint4*>(v + offset));
+    const size_t base = offset & ~size_t(2047);
+    const size_t first = base + (offset % 128) * 16 + (offset / 128) % 16;
+    uint4 result;
+    auto* bytes = reinterpret_cast<unsigned char*>(&result);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) bytes[i] = v[first + i * 16];
+    return result;
+}
+
 template <int NT>
 __device__ __forceinline__ void fa_load_tile_raw(uint8_t* Rs, const uint8_t* kc, const uint8_t* vc, int kv_cap, int KD,
-                                                 int g, int kt, int k_end, int tid) {
+                                                 int g, int kt, int k_end, int tid, bool paged) {
 #pragma unroll
     for (int it = 0; it < (kFaBN * kFaD / 16) / NT; ++it) {
         const int c = it * NT + tid, row = c >> 3, col = (c & 7) * 16;
         const int kp = kt + row;
         const bool ok = kp < k_end;
         const int pr = ok ? (kv_cap > 0 ? kp % kv_cap : kp) : 0;
-        const size_t off = (size_t) pr * KD + (size_t) g * kFaD + col;
+        const size_t off = (paged ? kv_page_head(pr, g, KD / kFaD) * kFaD : size_t(pr) * KD + g * kFaD) + col;
         cp_async16(Rs + row * kFaD + col, kc + off, ok);
-        cp_async16(Rs + kFaBN * kFaD + row * kFaD + col, vc + off, ok);
+        auto* dst = Rs + kFaBN * kFaD + row * kFaD + col;
+        if (paged) *reinterpret_cast<uint4*>(dst) = ok ? load_value16(vc, off, true) : make_uint4(0, 0, 0, 0);
+        else cp_async16(dst, vc + off, ok);
     }
 }
 // four E4M3 values as FP16: lo the first two (two halves a register), hi the other two.  A value is sign, 4 bits
@@ -852,14 +866,14 @@ constexpr int kFaFp4Raw = 2 * kFaFp4Words * sizeof(uint32_t);
 
 template<int NT>
 __device__ __forceinline__ void fa_load_fp4(uint8_t* raw, const Fp4KvBlock* kc, const Fp4KvBlock* vc,
-                                            int KV, int g, int kt, int end, int tid) {
+                                            int KV, int g, int kt, int end, int tid, bool paged) {
     auto* k = reinterpret_cast<uint32_t*>(raw);
     auto* v = k + kFaFp4Words;
 #pragma unroll
     for (int i = tid; i < 8 * kFaFp4Pairs; i += NT) {
         const int pair = i / 8, lane = i % 8, row = kt + pair / 2;
         const bool valid = row < end;
-        const size_t off = valid ? ((size_t(row) * KV + g) * 2 + pair % 2) * 9 : 0;
+        const size_t off = valid ? ((paged ? kv_page_head(row, g, KV) : size_t(row) * KV + g) * 2 + pair % 2) * 9 : 0;
         const auto* ks = reinterpret_cast<const uint32_t*>(kc) + off;
         const auto* vs = reinterpret_cast<const uint32_t*>(vc) + off;
         cp_async4(k + i, ks + 1 + lane, valid);
@@ -904,7 +918,7 @@ __global__ void __launch_bounds__(NW * 32, 2)        //  made FP16 in shared mem
 attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __restrict__ kc,
                       const KVT* __restrict__ vc, int kv_cap, int H, int KV, int Tq, int qpos0, float qk_scale,
                       const float* __restrict__ bias, int extent, int window, int n_split, float* __restrict__ o_part,
-                      float2* __restrict__ ml_part) {
+                      float2* __restrict__ ml_part, bool paged) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     // Turing uses the cuBLAS prefill path.
     __trap();
@@ -959,8 +973,8 @@ attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __r
 
     if (t0 < t1) {
         if constexpr (WG) fa_load_tile_wg<NW * 32>(Ks, Vs, kc, vc, kv_cap, KD, g, k_lo + t0 * kFaBN, k_hi, tid);
-        else if constexpr (F8) fa_load_tile_raw<NW * 32>(Rs, kc, vc, kv_cap, KD, g, k_lo + t0 * kFaBN, k_hi, tid);
-        else if constexpr (packed) fa_load_fp4<NW * 32>(Rs, kc, vc, KV, g, k_lo + t0 * kFaBN, k_hi, tid);
+        else if constexpr (F8) fa_load_tile_raw<NW * 32>(Rs, kc, vc, kv_cap, KD, g, k_lo + t0 * kFaBN, k_hi, tid, paged);
+        else if constexpr (packed) fa_load_fp4<NW * 32>(Rs, kc, vc, KV, g, k_lo + t0 * kFaBN, k_hi, tid, paged);
         else fa_load_tile<NW * 32>(Ks, Vs, kc, vc, kv_cap, KD, g, k_lo + t0 * kFaBN, k_hi, tid);
         cp_async_commit();
     }
@@ -991,9 +1005,9 @@ attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __r
                                          KD, g, k_lo + (t + 1) * kFaBN, k_hi, tid);
             else if constexpr (F8)
                 fa_load_tile_raw<NW * 32>(Rs + (buf ^ 1) * kFaRaw, kc, vc, kv_cap, KD, g, k_lo + (t + 1) * kFaBN, k_hi,
-                                          tid);
+                                          tid, paged);
             else if constexpr (packed)
-                fa_load_fp4<NW * 32>(Rs + (buf ^ 1) * kFaFp4Raw, kc, vc, KV, g, kt + kFaBN, k_hi, tid);
+                fa_load_fp4<NW * 32>(Rs + (buf ^ 1) * kFaFp4Raw, kc, vc, KV, g, kt + kFaBN, k_hi, tid, paged);
             else
                 fa_load_tile<NW * 32>(Ks + (buf ^ 1) * kFaBN * kFaLd, Vs + (buf ^ 1) * kFaBN * kFaLd, kc, vc, kv_cap,
                                       KD, g, k_lo + (t + 1) * kFaBN, k_hi, tid);
@@ -1210,7 +1224,7 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__
                        int kv_cap, int H, int Hkv, const int* pos_d, int qpos, float qk_scale,
                        const float* __restrict__ r, const float* __restrict__ proj, int d_rel, bool rel4, int extent,
                        int window, int n_split, float* __restrict__ o_part, float2* __restrict__ ml_part, const int* pages = nullptr,
-                       const int* slots = nullptr, size_t stride = 0, int ld = 0) {
+                       const int* slots = nullptr, size_t stride = 0, int ld = 0, bool paged = false) {
     if constexpr (Sequences) {
         const size_t t = blockIdx.z, partial = t * n_split * kWaNW * H;
         q16 += t * H * kFaD;
@@ -1249,8 +1263,8 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__
     for (int j = 0; j < kFaD / 16; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
     float ma = -INFINITY, mb = -INFINITY, la = 0.0f, lb = 0.0f;
     const float sc = qk_scale * kLog2e;
-    const size_t kg = (size_t) g * kFaD + tq * 4;    // the lane's values of a K row (+ 16 kk) ...
-    const size_t vg = (size_t) g * kFaD + gr * 16;   // ... and of a V row
+    const size_t kg = (paged ? 0 : size_t(g) * kFaD) + tq * 4;    // the lane's values of a K row (+ 16 kk) ...
+    const size_t vg = (paged ? 0 : size_t(g) * kFaD) + gr * 16;   // ... and of a V row
     const float* ra = r + (size_t) (g * R + (a_ok ? qa : 0)) * d_rel;   // (the bias: the heads' r)
     const float* rb = r + (size_t) (g * R + (b_ok ? qb : 0)) * d_rel;
     const int src = tq * 8 + (gr >> 1);   // the lane with head gr's logits of the key 2 tq (+ 4: of the key 2 tq + 1)
@@ -1266,7 +1280,7 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__
         auto row = [&](int key) {
             int rw = row0 + min(key, kmax);
             if (kv_cap > 0 && rw >= kv_cap) rw -= kv_cap;
-            return (size_t) rw * KD;
+            return paged ? kv_page_head(rw, g, Hkv) * kFaD : size_t(rw) * KD;
         };
         // Q K^T: the keys gr and gr + 8
         float sa[4] = {0.0f, 0.0f, 0.0f, 0.0f}, sb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1357,8 +1371,8 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__
             const size_t v8 = vg + row(2 * tq + 8);
             const size_t v9 = vg + row(2 * tq + 9);
             if constexpr (F8) {
-                const uint4 r0 = __ldg((const uint4*) (vc + v0)), r1 = __ldg((const uint4*) (vc + v1));
-                const uint4 r8 = __ldg((const uint4*) (vc + v8)), r9 = __ldg((const uint4*) (vc + v9));
+                const uint4 r0 = load_value16(vc, v0, paged), r1 = load_value16(vc, v1, paged);
+                const uint4 r8 = load_value16(vc, v8, paged), r9 = load_value16(vc, v9, paged);
                 const uint32_t x0[4] = {r0.x, r0.y, r0.z, r0.w}, x1[4] = {r1.x, r1.y, r1.z, r1.w};
                 const uint32_t x8[4] = {r8.x, r8.y, r8.z, r8.w}, x9[4] = {r9.x, r9.y, r9.z, r9.w};
 #pragma unroll
@@ -1561,18 +1575,15 @@ __device__ __forceinline__ void attn_flash_range(const float* qh, const float* r
         };
         const float4 k4 = load(kbase);
         float l;
-#ifdef STRATA_USE_HIP
         if constexpr (sizeof(KV) == 1) {
             // In the scalar E4M3 path, one ulp in two competing large scores can dominate a small difference of values.
             double a = (double)q4.x * k4.x + (double)q4.y * k4.y + (double)q4.z * k4.z + (double)q4.w * k4.w;
             a *= qk_scale;
             if (dist < extent && lane < d_rel) a += (double)r_lane * __ldg(proj + (size_t)dist * d_rel + lane);
 #pragma unroll
-            for (int delta = 16; delta; delta /= 2) a += __shfl_xor(a, delta, 32);
+            for (int delta = 16; delta; delta /= 2) a += __shfl_xor_sync(0xffffffffu, a, delta, 32);
             l = (float)a;
-        } else
-#endif
-        {
+        } else {
             const float a = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
             l = wsum(a) * qk_scale;
             if (dist < extent) {
@@ -1859,7 +1870,7 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
                       int kv_cap, int H, int Hkv, const int* __restrict__ pos_d, int T, float qk_scale,
                       const float* __restrict__ r, int r_ld, const float* __restrict__ proj, int d_rel, bool rel4,
                       int extent, int window, int n_split, float* __restrict__ o_part, float2* __restrict__ ml_part,
-                      const int* pages = nullptr) {
+                      const int* pages = nullptr, bool paged = false) {
     constexpr bool F8 = sizeof(KVT) == 1;
     const int pos0 = *pos_d;
     const int lane = threadIdx.x & 31, gr = lane >> 2, tq = lane & 3;
@@ -1904,8 +1915,8 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
         for (int jj = 0; jj < kFaD / 16; ++jj) o[j][jj][0] = o[j][jj][1] = o[j][jj][2] = o[j][jj][3] = 0.0f;
     }
     const float sc = qk_scale * kLog2e;
-    const size_t kg = (size_t) g * kFaD + tq * 4;
-    const size_t vg = (size_t) g * kFaD + gr * 16;
+    const size_t kg = (paged ? 0 : size_t(g) * kFaD) + tq * 4;
+    const size_t vg = (paged ? 0 : size_t(g) * kFaD) + gr * 16;
     const int src = tq * 8 + (gr >> 1);
     const uint32_t psel = (gr & 1) ? 0x7632u : 0x5410u;
     const bool windowed = window < (1 << 30);
@@ -1919,7 +1930,7 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
         auto row = [&](int key) {
             int rw = row0 + min(key, kmax);
             if (kv_cap > 0 && rw >= kv_cap) rw -= kv_cap;
-            return (size_t) rw * KD;
+            return paged ? kv_page_head(rw, g, Hkv) * kFaD : size_t(rw) * KD;
         };
         uint32_t ka[kFaD / 16][4];
         {
@@ -2021,8 +2032,8 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
             const size_t v8 = vg + row(2 * tq + 8);
             const size_t v9 = vg + row(2 * tq + 9);
             if constexpr (F8) {
-                const uint4 r0 = __ldg((const uint4*) (vc + v0)), r1 = __ldg((const uint4*) (vc + v1));
-                const uint4 r8 = __ldg((const uint4*) (vc + v8)), r9 = __ldg((const uint4*) (vc + v9));
+                const uint4 r0 = load_value16(vc, v0, paged), r1 = load_value16(vc, v1, paged);
+                const uint4 r8 = load_value16(vc, v8, paged), r9 = load_value16(vc, v9, paged);
                 const uint32_t x0[4] = {r0.x, r0.y, r0.z, r0.w}, x1[4] = {r1.x, r1.y, r1.z, r1.w};
                 const uint32_t x8[4] = {r8.x, r8.y, r8.z, r8.w}, x9[4] = {r9.x, r9.y, r9.z, r9.w};
 #pragma unroll
@@ -2306,7 +2317,7 @@ bool fa_wgmma() {
 template <int NW, bool WG, class KVT>
 void attn_flash_launch(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* vc, int kv_cap, int H, int KV,
                        int Tq, int qpos0, float qk_scale, const float* bias, int extent, int window, int n_split,
-                       float* o_part, float2* ml_part, cudaStream_t s) {
+                       float* o_part, float2* ml_part, cudaStream_t s, bool paged = false) {
     constexpr int smem = std::is_same_v<KVT, Fp4KvBlock>
         ? kFaFp4BiasOffset * sizeof(uint16_t) + NW * 16 * kFaBld * sizeof(float) : kFaSmem;
     static bool attr[16] = {};   // (per device: the attribute is a device's, and the layer split runs on several)
@@ -2320,7 +2331,7 @@ void attn_flash_launch(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* 
     const dim3 grid((unsigned) ((Tq + 16 * NW - 1) / (16 * NW)), (unsigned) H, (unsigned) n_split);
     attn_flash_f16_kernel<NW, WG, KVT><<<grid, NW * 32, smem, s>>>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0,
                                                                      qk_scale, bias, extent, window, n_split, o_part,
-                                                                     ml_part);
+                                                                     ml_part, paged);
     check("attn_flash");
 }
 #endif
@@ -2372,7 +2383,7 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
     float2* ml_part = (float2*) (scratch + (size_t) n_split * Tq * H * kFaD);
     auto launch = [&](auto keys, auto values) {
         attn_flash_launch<kFaNW, false>(q16, q_ld, keys, values, kv_cap, H, KV, Tq, qpos0, qk_scale, bias,
-                                       extent, window, n_split, o_part, ml_part, s);
+                                       extent, window, n_split, o_part, ml_part, s, layout.paged);
     };
     if (layout.fp4) launch(reinterpret_cast<const Fp4KvBlock*>(kc), reinterpret_cast<const Fp4KvBlock*>(vc));
     else launch(kc, vc);
@@ -2612,7 +2623,7 @@ void sequence_attention_quantized(float* q, float* r, float* gate, int ld, const
         using Element = typename std::remove_pointer<decltype(k)>::type;
         attn_decode_mma_kernel<Element, false, true><<<grid, kWaNW * 32, 0, stream>>>(
             q16, k, v, ring, H, KV, pos, 0, scale, r, rel, dr, rel4, extent, window, splits, scratch, ml,
-            nullptr, slots, stride / sizeof(Element), ld);
+            nullptr, slots, stride / sizeof(Element), ld, layout.paged);
     };
     if (layout.fp4) launch(reinterpret_cast<Fp4KvBlock*>(kc), reinterpret_cast<Fp4KvBlock*>(vc));
     else launch(kc, vc);
@@ -2758,7 +2769,7 @@ void attn_decode_mma_impl(const uint16_t* q16, const float* r, const float* sink
     auto launch = [&](auto keys, auto values) {
         attn_decode_mma_kernel<<<dim3(Hkv, n_split), kWaNW * 32, 0, s>>>(
             q16, keys, values, kv_cap, H, Hkv, pos, qpos, qk_scale, r, proj, d_rel, rel4, extent, window,
-            n_split, o_part, ml_part);
+            n_split, o_part, ml_part, nullptr, nullptr, 0, 0, layout.paged);
     };
     if (layout.fp4) launch(reinterpret_cast<const Fp4KvBlock*>(kc), reinterpret_cast<const Fp4KvBlock*>(vc));
     else launch(kc, vc);
@@ -2812,13 +2823,13 @@ static void attn_block_launch(const uint16_t* q16, const float* r, int r_ld, con
                               const KV* vc, int kv_cap, int H, int Hkv, const int* pos, int T, int n_split,
                               float qk_scale, float v_inv, const float* proj, int d_rel, int extent, int window,
                               float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
-                              cudaStream_t s, const int* sparse_pages = nullptr) {
+                              cudaStream_t s, const int* sparse_pages = nullptr, bool paged = false) {
     float* o_part = scratch;
     float2* ml_part = (float2*) (o_part + (size_t) n_split * kWaNW * T * H * kFaD);
     const bool rel4 = d_rel % 4 == 0 && r_ld % 4 == 0 && (((uintptr_t) r | (uintptr_t) proj) & 15) == 0;
     attn_block_mma_kernel<KV, NT, Sparse><<<dim3((unsigned) Hkv, (unsigned) n_split), kWaNW * 32, 0, s>>>(
         q16, kc, vc, kv_cap, H, Hkv, pos, T, qk_scale, r, r_ld, proj, d_rel, rel4, extent, window, n_split, o_part,
-        ml_part, sparse_pages);
+        ml_part, sparse_pages, paged);
     check(Sparse ? "attn_block_mma_sparse" : "attn_block_mma");
     attn_block_combine_kernel<<<dim3((unsigned) H, (unsigned) T), kFaD,
                                 (size_t) (kFaD + n_split * kWaNW) * sizeof(float), s>>>(
@@ -2955,13 +2966,13 @@ static void attn_block_impl(const uint16_t* q16, const float* r, int r_ld, const
     auto launch = [&](auto keys, auto values) {
         if (NC <= 8)
             attn_block_launch<1>(q16, r, r_ld, sink, keys, values, kv_cap, H, Hkv, pos, T, n_split, qk_scale, v_inv, proj,
-                                 d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
+                                 d_rel, extent, window, scratch, out, gate, gate_ld, out16, s, nullptr, layout.paged);
         else if (NC <= 16)
             attn_block_launch<2>(q16, r, r_ld, sink, keys, values, kv_cap, H, Hkv, pos, T, n_split, qk_scale, v_inv, proj,
-                                 d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
+                                 d_rel, extent, window, scratch, out, gate, gate_ld, out16, s, nullptr, layout.paged);
         else
             attn_block_launch<3>(q16, r, r_ld, sink, keys, values, kv_cap, H, Hkv, pos, T, n_split, qk_scale, v_inv, proj,
-                                 d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
+                                 d_rel, extent, window, scratch, out, gate, gate_ld, out16, s, nullptr, layout.paged);
     };
     if (layout.fp4) launch(reinterpret_cast<const Fp4KvBlock*>(kc), reinterpret_cast<const Fp4KvBlock*>(vc));
     else launch(kc, vc);
