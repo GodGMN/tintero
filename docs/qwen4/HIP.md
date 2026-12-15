@@ -2309,6 +2309,114 @@ It used 16, 17, 129, 1,024 and 2,048 tokens with resident experts.
 A split model with a 44 MiB expert cache (361 of 1,024 experts) also
 matched at 273 and 2,065 tokens with window sizes of 256 and 4,096.
 
+### Fused IQ gate/up and Q8 output on gfx1201
+
+The [IQ gate/up kernel](../../src/qwen4/gpu_engine.cu) can now write the
+quantized input of the IQ down projection directly. Each 16-lane group
+owns 32 rows for one routed token. Each lane rounds two SwiGLU results
+through FP16 before the [Q8 reduction](../../src/qwen4/iq_wmma.cuh).
+This preserves the rounding of the old intermediate buffer. The scale
+is stored in the low half of the usual pair. The high half is zero
+because the IQ tile only reads the scale. Q4_K down still uses the
+separate quantizer to compute the sum. The fused tile also fetches the
+four input scales for each 128-column step together.
+
+This applies to native gfx1201 WMMA during normal prompt processing,
+with at least 160 tokens, matching IQ gate/up types, tiled gate/up and
+INT8 IQ down. Grouped, mixed, layer-major window, verification and
+decode paths retain their existing stores. Set
+`TINTERO_QWEN4_RDNA4_MOE_GATE_Q8=0` to restore the separate pass.
+At 1,024 tokens, eight routes and 512 intermediate rows, the fused
+path avoids writing and reading an 8 MiB FP16 buffer per eligible
+layer. Other layers can still allocate that buffer.
+
+An isolated replay compared the fused kernel with `c8ae2869` gate/up
+followed by its FP16-to-Q8 kernel. It used the recorded expert counts
+from four 1,024-token chunks and one 512-token chunk, synthetic
+weights, input activations and bucket assignments, 2,048 input columns
+and 512 output rows. Each case used 17 timed launches per version,
+alternating order by layer. All 195 cases matched byte for byte on
+the INT8 outputs and FP16 scales. The fused path was faster in 188
+cases. Summed medians fell from 104.46 to 100.42 ms at 1,024 tokens
+and from 18.79 to 18.18 ms at 512 tokens.
+
+Two [128K traces](#qsa-profile-at-128k-on-gfx1201) compared the same
+131,072 tokens with FP16 KV, MTP off, 1,024-token chunks and buffered
+PLE reads without a PLE VRAM cache. Both generated token 6374 with
+byte-identical FP32 prompt logits. For each of the 39 eligible layers,
+the reference time adds the gate/up launch and the following FP16-to-Q8
+launch in dispatch order. The new time covers both operations in one
+launch. The other layer uses IQ1_M and kept its separate pass.
+
+| Format | Calls | Old (ms) | Fused (ms) | Old median (µs) | Fused median (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| IQ3_S | 2,304 | 1,643.43 | 1,575.20 | 709.58 | 681.38 |
+| IQ2_S | 1,152 | 854.42 | 838.57 | 743.66 | 728.08 |
+| IQ2_XS | 512 | 373.41 | 374.98 | 729.66 | 719.32 |
+| IQ2_XXS | 640 | 378.81 | 362.49 | 588.72 | 564.04 |
+| IQ3_XXS | 384 | 255.29 | 234.52 | 653.22 | 626.08 |
+| Total | 4,992 | 3,505.35 | 3,385.76 | | |
+
+Previously gate/up took 3,248.03 ms and quantizing its FP16 output
+took 257.32 ms. Fusion removed 4,992 launches and saved 119.60 ms
+(3.41%) across the two operations. All four 32K intervals were faster.
+Totals include outliers, including a 9.06 ms fused IQ2_XS launch.
+The median fell for each format. The fused kernels used 120–128 VGPRs
+per lane, 16 KiB LDS per block and zero scratch. Total profiled prefill
+fell from 29.895 to 29.594 s, which also includes profiler overhead
+and timing variation in other kernels.
+
+The [WMMA test](../../tests/qwen4_mma_emulation_test.cu) checks zero
+blocks, half-way ties after FP16 conversion, maxima in either half
+and a guarded tail with one active half-wave. All 20 Qwen4 CTest
+targets passed on the R9700. The engine and test passed HIP syntax checks for
+gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201, including gfx1201 with
+native WMMA disabled. Disassembly of all 24 gate/up specializations
+showed 32 static INT8 WMMA instructions per kernel and no scratch
+loads or stores.
+
+The unprofiled [document benchmark](#hybrid-ple-cache-on-gfx1201)
+compared the same IQ3_XXS GGUF, Q8_0 n-grams, FP16 KV, resident
+experts, 512 MiB PLE VRAM cache and prefix reuse disabled. The reference
+uses the previous routing benchmark's binary, timings and logits.
+Times below are medians after the first request at each length.
+The 256K context includes 48 output tokens.
+
+| Context | MTP | Repeats | Old prefill (s) | New prefill (s) | Change | Old decode (tok/s) | New decode (tok/s) |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | Off | 7 | 0.7159 | 0.7107 | -0.73% | 61.03 | 61.13 |
+| 32K | Off | 3 | 6.0851 | 6.0443 | -0.67% | 60.62 | 60.74 |
+| 128K | Off | 1 | 26.1350 | 25.9757 | -0.61% | 60.25 | 60.26 |
+| 256K | Off | 1 | 57.6896 | 57.3489 | -0.59% | 59.50 | 59.58 |
+| 4K | On | 3 | 0.7229 | 0.7179 | -0.69% | 89.16 | 89.75 |
+| 32K | On | 2 | 6.1362 | 6.0896 | -0.76% | 93.11 | 93.21 |
+
+The long contexts have only one repeat each. First passes include SSD
+reads and were mixed. Without MTP, 32K took 12.941 s versus 11.095 s
+before, while 128K fell from 27.907 to 27.647 s and 256K from 58.382
+to 57.969 s. These runs used a shared host with 7.2 GiB of RAM.
+
+All 23 document requests, including first passes, matched the reference
+within each MTP mode on all 248,320 FP32 prompt logits and 48 greedy
+IDs. All 76 unprofiled [IQ comparisons](../../tools/qwen4_gpu_parity.py)
+also matched the previous binary on all 128 FP32 logits and eight
+greedy IDs. These include resident and cached experts at 159, 160 and
+161 tokens, plus an IQ gate/up and Q4_K down fixture at 161 tokens.
+
+A separate `rocprofv3` check on the four-layer IQ fixture used 159,
+160 and 161 tokens. At each length the old binary and new binary with
+fusion off issued four separate FP16-to-Q8 launches. With fusion on
+the counts were four, zero and zero. Q4_K down retained all four at
+161 tokens. Across 18 serial IQ runs the eight greedy IDs matched
+at each length. With the default BLAS backend the profiled logits
+varied, even between repetitions of the old binary at 159 and 160.
+The traces show different FP32 BLAS tiles, including 128×64×8 and
+128×64×16. Runs at a given length with the same sequence of BLAS
+kernel names produced identical logits.
+With `ROCBLAS_USE_HIPBLASLT=0` for the diagnostic only, all 12
+profiled runs matched byte for byte within each prompt length.
+The engine's default BLAS configuration is unchanged.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

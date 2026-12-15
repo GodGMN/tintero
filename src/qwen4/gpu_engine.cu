@@ -9095,7 +9095,7 @@ __device__ __forceinline__ void iq_tile_barrier() {
 }
 
 // Gate and up may be stored in different IQ types (QG, QU); each half of the block stages its own.
-template <Quant QG, Quant QU = QG>
+template <Quant QG, Quant QU = QG, bool Quantize = false>
 __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
                                               size_t gate_row_bytes, size_t gate_expert_bytes,
                                               size_t up_row_bytes, size_t up_expert_bytes,
@@ -9104,7 +9104,8 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                                               __half* __restrict__ mid, int K, int ff_dim,
                                               const int* __restrict__ slot_of, int exp_begin = 0, int slot_base = 0,
                                               const int* __restrict__ active_experts = nullptr,
-                                              const int* __restrict__ n_active = nullptr, int tiled_experts = 0) {
+                                              const int* __restrict__ n_active = nullptr, int tiled_experts = 0,
+                                              int8_t* __restrict__ mid_q = nullptr, __half2* __restrict__ mid_ds = nullptr) {
 #if QWEN4_DEVICE_SM80
     int tile = blockIdx.y;
     int expert = exp_begin + blockIdx.z;
@@ -9200,6 +9201,9 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                 return decode_iq_group<QG>(blk, ib32, live_row);
             };
 #if QWEN4_DEVICE_RDNA4_WMMA
+            // Fetch four Q8 scales together, one per thread staging a token.
+            __half dx;
+            if constexpr (Quantize) dx = live_tok0 ? __low2half(xds0[(k0 >> 5) + tig]) : __float2half(0.0f);
             // Issue both sets of grid lookups before the first LDS barrier.
             const IqWeightGroup groups[2] = {decode(0), decode(1)};
 #endif
@@ -9212,7 +9216,13 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                 const int k = k0 + s64 * 64;
 #if QWEN4_DEVICE_RDNA4_WMMA
                 groups[s64].store(dst_w_row, dst_d_row, half_id);
-                stage_iq_wmma_activation(s_x, s_dsx, xq0, xds0, k);
+                if constexpr (Quantize) {
+                    const uint4 x = load_iq_wmma_values(xq0, k);
+                    __builtin_memcpy(&s_x[tok_row0][tig * 16], &x, sizeof(x));
+                    if ((tig >> 1) == s64) s_dsx[(tig & 1) * tile_tokens + tok_row0] = dx;
+                } else {
+                    stage_iq_wmma_activation(s_x, s_dsx, xq0, xds0, k);
+                }
 #else
                 const int tok_seg = (tid & 3) * 16;
                 decode(s64).store(dst_w_row, dst_d_row, half_id);
@@ -9333,6 +9343,21 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
             }
         }
 #elif QWEN4_DEVICE_RDNA4_WMMA
+        if constexpr (Quantize) {
+            // The IQ down path requires ff_dim divisible by 256, so every
+            // half-wave has 32 valid rows and takes the same token branch.
+            const int row = row0 + warp_m * 32;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = t0 + tok_base + cg.token(0, i);
+                if (idx >= count) break;
+                const float g0 = cg.acc[0][0][i], g1 = cg.acc[1][0][i];
+                const size_t dst = size_t(out_start + idx) * ff_dim + row;
+                store_iq_mid_q8(mid_q + dst, mid_ds + (dst >> 5),
+                                g0 * d_sigmoid(g0) * cu.acc[0][0][i], g1 * d_sigmoid(g1) * cu.acc[1][0][i]);
+            }
+            continue;
+        }
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const int row = row0 + warp_m * 32 + cg.row(r);
@@ -12283,6 +12308,7 @@ struct GpuModel::Impl {
     bool rdna4_recurrent = false;
     bool rdna4_moe_down = false;
     bool rdna4_moe_route = false;
+    bool rdna4_moe_gate_q8 = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
     bool is_rdna2() const { return rdna2; }
     int qsa_gt_stride = 1;
@@ -12536,6 +12562,7 @@ struct GpuModel::Impl {
             rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
 #ifndef QWEN4_NO_RDNA4_WMMA
             rdna4_moe_down = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_DOWN");
+            rdna4_moe_gate_q8 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_GATE_Q8");
 #endif
         }
 #endif
@@ -19356,7 +19383,14 @@ struct GpuModel::Impl {
         d_moe_slot_out.alloc(pairs * down_cols * sizeof(float));
         // The grouped __dp4a gate+up kernel reads both projections in one type.
         const bool grouped_gate_i8 = gate_i8 && !mixed && (M < moe_mma_gate_min_m(gate.type));
-        if (!grouped_gate_i8 || !down_i8) {
+        const bool fuse_mid_q8 = rdna4_moe_gate_q8 && reading_prompt && !verifying && M >= 160 &&
+                                 gate_i8 && !grouped_gate_i8 && !mixed && is_iq_mma_i8_type(gate.type) &&
+                                 down_i8 && is_iq_mma_i8_type(down.type);
+        if (down_i8) {
+            d_moe_mid_q8.alloc(pairs * ff_dim * sizeof(int8_t));
+            d_moe_mid_ds.alloc(pairs * (ff_dim >> 5) * sizeof(__half2));
+        }
+        if (!fuse_mid_q8 && (!grouped_gate_i8 || !down_i8)) {
             d_moe_mid_half.alloc(pairs * ff_dim * sizeof(__half));
         }
         const dim3 q8_block(256);
@@ -19415,7 +19449,19 @@ struct GpuModel::Impl {
                 dispatch_quant(gate.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<iq_grid((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows), q8_block, 0, stream>>>(
+                        const dim3 grid = iq_grid((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows);
+#if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+                        if (fuse_mid_q8) {
+                            moe_tile_gate_up_iq_q8_kernel<Q::value, Q::value, true><<<grid, q8_block, 0, stream>>>(
+                                gate.data, up_data, gate.row_bytes, gate.expert_bytes, up.row_bytes, up.expert_bytes,
+                                d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                                d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), nullptr,
+                                width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts,
+                                d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>());
+                            return;
+                        }
+#endif
+                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<grid, q8_block, 0, stream>>>(
                             gate.data, up_data, gate.row_bytes, gate.expert_bytes, up.row_bytes, up.expert_bytes,
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
@@ -19440,12 +19486,10 @@ struct GpuModel::Impl {
 
         if (down_i8) {
             const int m_blks = static_cast<int>(pairs) * (ff_dim >> 5);
-            d_moe_mid_q8.alloc(pairs * ff_dim * sizeof(int8_t));
-            d_moe_mid_ds.alloc(size_t(m_blks) * sizeof(__half2));
             if (grouped_gate_i8) {
                 quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
                     d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
-            } else {
+            } else if (!fuse_mid_q8) {
                 quantize_to_q8_1_kernel<__half><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
                     d_moe_mid_half.as<__half>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
             }

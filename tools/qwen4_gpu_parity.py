@@ -1814,19 +1814,22 @@ CASES = [
 def iq_tile_models(tmp: Path):
     formats = (GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ4_XS)
     for offset in (0, 3):
-        def routed(tensors, shift=offset):
+        def routed(tensors, shift=offset, q4_down=False):
             rng = np.random.default_rng(763)
             result = []
             for name, shape, typ, data in tensors:
                 if name.endswith("_exps.weight"):
                     layer = int(name.split(".")[1])
                     typ = formats[(layer + shift + (2 if "down_exps" in name else 0)) % len(formats)]
+                    if q4_down and "down_exps" in name:
+                        typ = GGML_Q4_K
                     data = make_quant_bytes(rng, shape, typ, 0.04)
                 result.append((name, shape, typ, data))
             return result
 
         model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed)
-        yield f"iq-{offset}", model, split, (13, 31, 32, 63, 129, 160, 301), 3
+        # Cross the gfx1201 fused SwiGLU/Q8 threshold in both directions.
+        yield f"iq-{offset}", model, split, (13, 31, 32, 63, 129, 159, 160, 161, 301), 3
         if offset == 0:
             # Top-4 routing with four experts makes each count equal to the
             # prompt length. Cover exact and partial 64-token IQ tiles.
@@ -1840,6 +1843,9 @@ def iq_tile_models(tmp: Path):
             # Cross the 32-token wave boundary in the second expert tile.
             model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed, n_experts=4, ff_dim=512)
             yield "iq-down", model, split, (95, 96, 97), 2
+            # Q4_K down requires the Q8 sum in addition to the scale.
+            model, split, _ = build_mini_qwen4(tmp, transform_tensors=lambda ts: routed(ts, q4_down=True))
+            yield "iq-q4-down", model, split, (161,), 3
 
     # Top-4 routing with four experts sends every token to the IQ1_M gate/up
     # tiles. Cross both the 16-token fast path and the 64-token tile boundary.
