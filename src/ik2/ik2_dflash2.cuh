@@ -39,51 +39,52 @@ void context(Drafter* d, const float* taps, int ld, int first, int rows, int pos
     }
 }
 
-void conv_input(Drafter* d, DLayer::Conv weights, int T) {
+void conv_input(Drafter* d, DLayer::Conv weights, int T, int block) {
     k::to_bf16(d->h, T * width, d->hb, d->s);
     gemm_bf(d, weights.projection, dyn_width, width, d->hb, T, d->flash->dynamic, dyn_width);
-    conv<<<dim3(width / 256, T), 256, 0, d->s>>>(d->h, d->flash->dynamic, weights.base, 0, d->x);
+    conv<<<dim3(width / 256, T), 256, 0, d->s>>>(d->h, d->flash->dynamic, weights.base, 0, block, d->x);
     backbone_input(d, d->x, T * width, d->hb);
 }
 
-void conv_output(Drafter* d, DLayer::Conv weights, int T) {
-    conv<<<dim3(width / 256, T), 256, 0, d->s>>>(d->h, d->flash->dynamic, weights.base, 1, d->x);
+void conv_output(Drafter* d, DLayer::Conv weights, int T, int block) {
+    conv<<<dim3(width / 256, T), 256, 0, d->s>>>(d->h, d->flash->dynamic, weights.base, 1, block, d->x);
 }
 
 void block(Drafter* d, int proposals, int active = 1, const int* slots = nullptr, bool sample = false) {
     auto& f = *d->flash;
-    const int T = active * kBlock;
+    const int blk = std::max(kDSparkBlock, proposals + 1);
+    const int T = active * blk;
     const int rows = active * proposals;
     for (auto& l : d->L) {
         if (&l == &d->L.front())
             norm<<<T, 256, 0, d->s>>>(d->res, nullptr, l.in_norm, width, d->h);
         else
             norm<<<T, 256, 0, d->s>>>(d->x, d->res, l.in_norm, width, d->h);
-        conv_input(d, l.attention_conv, T);
+        conv_input(d, l.attention_conv, T, blk);
         project_backbone(d, l.wq, qdim, width, d->hb, T, d->q, qdim, active);
         project_backbone(d, l.wk, kdim, width, d->hb, T, d->kk, kdim, active);
         project_backbone(d, l.wv, kdim, width, d->hb, T, d->vv, kdim, active);
         prepare_keys(d, d->q, l.q_norm, T, heads, d->pos);
         prepare_keys(d, d->kk, l.k_norm, T, kv_heads, d->pos);
         round_values(d, d->vv, T * kdim);
-        k::dflash2_attn(d->q, l.kc, l.vc, d->pos, window - 1, d->kk, d->vv, kBlock, heads, kv_heads,
+        k::dflash2_attn(d->q, l.kc, l.vc, d->pos, window - 1, d->kk, d->vv, blk, heads, kv_heads,
                         1.f / std::sqrt(float(head_dim)), 8, d->scratch, d->o, d->s, l.cap, active, slots);
         backbone_input(d, d->o, T * qdim, d->hb);
         project_backbone(d, l.wo, width, qdim, d->hb, T, d->h, width, active);
-        conv_output(d, l.attention_conv, T);
+        conv_output(d, l.attention_conv, T, blk);
         norm<<<T, 256, 0, d->s>>>(d->x, d->res, l.post_norm, width, d->h);
-        conv_input(d, l.mlp_conv, T);
+        conv_input(d, l.mlp_conv, T, blk);
         project_backbone(d, l.wgu, 2 * ff, width, d->hb, T, d->gu, 2 * ff, active);
         round_values(d, d->gu, T * 2 * ff);
         k::silu_mul_bf16(d->gu, T, ff, d->hb2, d->s);
         if (d->bits != 16) bf16_to_half<<<(T*ff+255)/256, 256, 0, d->s>>>(d->hb2, T*ff);
         project_backbone(d, l.wd, width, ff, d->hb2, T, d->h, width, active);
-        conv_output(d, l.mlp_conv, T);
+        conv_output(d, l.mlp_conv, T, blk);
     }
     norm<<<T, 256, 0, d->s>>>(d->x, d->res, d->norm, width, d->h);
     float* hidden = d->h + width;
     if (active > 1) {
-        cu(cudaMemcpy2DAsync(d->x, proposals * width * sizeof(float), hidden, kBlock * width * sizeof(float),
+        cu(cudaMemcpy2DAsync(d->x, proposals * width * sizeof(float), hidden, blk * width * sizeof(float),
                              proposals * width * sizeof(float), active, cudaMemcpyDeviceToDevice, d->s), "selector rows");
         hidden = d->x;
     }
@@ -91,7 +92,7 @@ void block(Drafter* d, int proposals, int active = 1, const int* slots = nullptr
     gemm_bf(d, f.selector, rank, width, d->hb, rows, d->proj, rank);
     k::to_f16(hidden, rows * width, (uint16_t*)d->x16, d->s);
 #ifdef STRATA_USE_HIP
-    if (d->head_q8 && f.scr_q2 && active == 1 && rows <= kBlock - 1) {
+    if (d->head_q8 && f.scr_q2 && active == 1 && rows <= kDSparkBlock - 1) {
         screen_head_q2<<<kScrBlocks, 256, 0, d->s>>>(f.scr_q2, f.scr_s2, (const uint16_t*) d->x16, rows, f.scr_cand);
         screen_top256<<<rows, 256, 0, d->s>>>(f.scr_cand, f.scr_ids);
         rescore_head_q8<<<dim3(kScrRescore / 4, rows), 128, 0, d->s>>>(d->head_q8, d->head_q8d, (const uint16_t*) d->x16,

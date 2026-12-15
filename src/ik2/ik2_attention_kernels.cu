@@ -1864,6 +1864,7 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
     const int pos0 = *pos_d;
     const int lane = threadIdx.x & 31, gr = lane >> 2, tq = lane & 3;
     const int g = blockIdx.x, R = H / Hkv, KD = Hkv * kFaD, NC = T * R;
+    const int c0 = blockIdx.z * (NT * 8);
     const int w = blockIdx.y * kWaNW + (threadIdx.x >> 5);
     const int qlast = pos0 + T - 1;
     int k_lo, n_steps;
@@ -1880,7 +1881,7 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
     bool q_ok[NT];
 #pragma unroll
     for (int j = 0; j < NT; ++j) {
-        const int cq = j * 8 + gr, ca = j * 8 + 2 * tq, cb = ca + 1;
+        const int cq = c0 + j * 8 + gr, ca = c0 + j * 8 + 2 * tq, cb = ca + 1;
         q_ok[j] = cq < NC;
         const int tqq = q_ok[j] ? cq / R : 0, hq = q_ok[j] ? cq % R : 0;
         const uint2* qr = (const uint2*) (q16 + ((size_t) tqq * H + g * R + hq) * kFaD);
@@ -2062,7 +2063,7 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
             la[j] += __shfl_xor_sync(0xffffffffu, la[j], sh);
             lb[j] += __shfl_xor_sync(0xffffffffu, lb[j], sh);
         }
-        const int ca = j * 8 + 2 * tq, cb = ca + 1;
+        const int ca = c0 + j * 8 + 2 * tq, cb = ca + 1;
         // the warp's partials: o_part [warp][T][H][D], ml_part [warp][T][H]
         if (ca < NC) {
             const size_t ix = (size_t) w * T * H + (size_t) (ca / R) * H + g * R + ca % R;
@@ -2816,7 +2817,8 @@ static void attn_block_launch(const uint16_t* q16, const float* r, int r_ld, con
     float* o_part = scratch;
     float2* ml_part = (float2*) (o_part + (size_t) n_split * kWaNW * T * H * kFaD);
     const bool rel4 = d_rel % 4 == 0 && r_ld % 4 == 0 && (((uintptr_t) r | (uintptr_t) proj) & 15) == 0;
-    attn_block_mma_kernel<KV, NT, Sparse><<<dim3((unsigned) Hkv, (unsigned) n_split), kWaNW * 32, 0, s>>>(
+    const int nz = (T * (H / Hkv) + NT * 8 - 1) / (NT * 8);
+    attn_block_mma_kernel<KV, NT, Sparse><<<dim3((unsigned) Hkv, (unsigned) n_split, (unsigned) nz), kWaNW * 32, 0, s>>>(
         q16, kc, vc, kv_cap, H, Hkv, pos, T, qk_scale, r, r_ld, proj, d_rel, rel4, extent, window, n_split, o_part,
         ml_part, sparse_pages);
     check(Sparse ? "attn_block_mma_sparse" : "attn_block_mma");
@@ -2834,7 +2836,7 @@ static void attn_block_impl(const uint16_t* q16, const float* r, int r_ld, const
                             cudaStream_t s, int* sparse_pages = nullptr) {
     const int kv_cap = layout.ring_capacity;
 #ifdef STRATA_USE_HIP
-    if (Hkv <= 0 || H % Hkv || T < 1 || T > 8 || n_split < 1 || (kv_cap && kv_cap < T)) {
+    if (Hkv <= 0 || H % Hkv || T < 1 || T > 16 || n_split < 1 || (kv_cap && kv_cap < T)) {
         std::fprintf(stderr, "HIP block attention: incompatible heads, window or splits\n");
         std::abort();
     }
@@ -2918,7 +2920,7 @@ static void attn_block_impl(const uint16_t* q16, const float* r, int r_ld, const
     check("rdna3 block attention combine");
 #else
     const int R = H / Hkv, NC = T * R;
-    if (H % Hkv || T < 1 || NC > 24 || n_split < 1 || (kv_cap > 0 && kv_cap < 16 + T)) {
+    if (Hkv <= 0 || H % Hkv || T < 1 || n_split < 1 || (kv_cap > 0 && kv_cap < 16 + T)) {
         std::fprintf(stderr, "ik2::k::attn_block: %d heads on %d, %d tokens, %d splits, a cache of %d\n", H, Hkv, T,
                      n_split, kv_cap);
         std::abort();

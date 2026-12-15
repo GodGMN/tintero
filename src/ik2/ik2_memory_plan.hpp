@@ -265,7 +265,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
 
     // 3. Work buffers on this GPU (mirrors ik2_main.cu Work allocations).
-    constexpr int kBlockMax = 8;
+    constexpr int kBlockMax = 16;
     constexpr int kRelbRows = 512;
     constexpr int kGroupMax = 8;
     constexpr int kGroupRouteSlots = 512;
@@ -287,8 +287,8 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     work_v += (Tm * static_cast<size_t>(in.H) * static_cast<size_t>(in.d_rel) + Tm * static_cast<size_t>(in.H) +
                2 * Tm * static_cast<size_t>(in.KV) * 4) * sizeof(float);        // rr, sink, dyn
 
-    size_t lg_cap = std::max(size_t(8) * static_cast<size_t>(in.H) * static_cast<size_t>(in.ctx) +
-                                 size_t(8) * static_cast<size_t>(in.H) * 128 * 130,
+    size_t lg_cap = std::max(size_t(kBlockMax) * static_cast<size_t>(in.H) * static_cast<size_t>(in.ctx) +
+                                 size_t(kBlockMax) * static_cast<size_t>(in.H) * 128 * 130,
                              size_t(64) << 20);
     if (in.flash_only && in.fast_want) {
         if (in.is_hip) {
@@ -298,7 +298,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
             const size_t exp_lg = (S8 * std::max(C, F) * sizeof(uint16_t) + sizeof(float) - 1) / sizeof(float);
             lg_cap = std::max({flash, short_attn, exp_lg});
         } else {
-            lg_cap = std::max(size_t(64) << 20, size_t(8) * static_cast<size_t>(in.H) * 128 * 130);
+            lg_cap = std::max(size_t(64) << 20, size_t(kBlockMax) * static_cast<size_t>(in.H) * 128 * 130);
         }
     }
     work_v += lg_cap * sizeof(float);                                           // lg
@@ -316,7 +316,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
     if (in.sparse_decode) work_v += static_cast<size_t>(in.KV) * kSparsePages * sizeof(int);
     work_v += T_buf * sizeof(int) + T_buf * E * sizeof(float) + S_buf * 2 * sizeof(int);  // pos, rlog, route_d
-    const size_t max_rows_h = std::max({size_t(64), T_buf, static_cast<size_t>(in.batch_rows) * K});
+    const size_t max_rows_h = std::max({size_t(kBlockMax) * K, size_t(64), T_buf, static_cast<size_t>(in.batch_rows) * K});
     work_v += (T_buf * C + 2 * F * C + max_rows_h * F) * sizeof(uint16_t);      // ex16, w16, h16
     const size_t gu32_bytes = 4 * std::max({
         Tm * C,
@@ -353,7 +353,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
     work_v += (2 + 2 * size_t(kCandCap)) * sizeof(int);                         // cand_d
     work_v += in.cand_scratch_ints * sizeof(int);                               // cand_part
-    const size_t eff_head_rows = static_cast<size_t>(std::max(in.head_rows, in.batch_rows));
+    const size_t eff_head_rows = static_cast<size_t>(std::max({in.head_rows, kBlockMax, in.batch_rows}));
     work_v += eff_head_rows * n_rows * sizeof(float);                           // logits
     if (in.n_pass > 1) {
         const size_t n_core = static_cast<size_t>(std::max(0, in.core1 - in.core0));

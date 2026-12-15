@@ -1693,7 +1693,9 @@ int main(int argc, char** argv) {
     if (batch_width < 1 || batch_width > 32) die("IK2_BATCH must be between 1 and 32");
     const bool batch_draft = batch_width > 1 && !draft_path.empty();
     if (batch_draft && batch_width > 8) die("batched --draft supports up to eight slots");
-    const int batch_rows = batch_width * (batch_draft ? kBlockMax : 1);
+    const int batch_draft_cap =
+        getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : ik2::draft::kDSparkBlock;
+    const int batch_rows = batch_width * (batch_draft ? batch_draft_cap : 1);
     if (batch_width > 1) {
         if (!serve || !serve_maya || (cache_slots != 1 && cache_slots != batch_width))
             die("IK2_BATCH requires --serve without a separate cache-slot count");
@@ -2120,7 +2122,7 @@ int main(int argc, char** argv) {
         }
         for (int l = 0; l < c.n_layer; ++l) {
             const size_t cap = c.sliding[l]
-                                   ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock))
+                                   ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlockMax))
                                    : (size_t) (use_kv_slabs ? k::kKvSlabTokens
 #ifndef STRATA_USE_HIP
                                                             : (g_kv_vmm_enabled ? g_kv_vmm_floor : ctx)
@@ -2723,7 +2725,7 @@ int main(int argc, char** argv) {
         Ly.fp4_kv = packed_cache(Ly.sliding);
         Ly.paged_kv = paged_kv && !Ly.sliding;
         use_dev(Ly.dev);
-        Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : ctx;
+        Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlockMax)) : ctx;
         if (byte_cache(Ly.sliding)) {
             if (use_kv_slabs && !Ly.sliding) {
                 Vi.kv_slab_shift = k::kKvSlabShift;
@@ -3001,13 +3003,13 @@ int main(int argc, char** argv) {
             }
             draft_head = nullptr;
         }
-        g_taps_ld = std::max({chunk, ik2::draft::kBlock, batch_rows});
+        g_taps_ld = std::max({chunk, ik2::draft::kBlockMax, batch_rows});
         g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * c.C);
         if (batch_width == 1) for (auto& Vi : M.V) {
             const size_t cc[4] = {KD, KD, C, C};
             for (int i = 0; i < 4; ++i) {
                 Vi.rec_old[i] = dalloc<float>(3 * cc[i]);
-                Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
+                Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlockMax * cc[i]);
             }
         }
         std::printf("drafter: %s, %.2f GiB of VRAM, %.1f s\n", draft_path.c_str(),
@@ -3083,9 +3085,9 @@ int main(int argc, char** argv) {
     W.rr = work_alloc<float>(Tm * c.H * c.d_rel), W.sink = work_alloc<float>(Tm * c.H);
     W.dyn =
         work_alloc<float>(2 * Tm * c.KV * 4); // (a full layer's dynamic taps: k's, and on the resident path v's beside)
-    W.lg_cap = std::max((size_t) 8 * c.H * (size_t) ctx + (size_t) 8 * c.H * 128 * 130, (size_t) 64 << 20);
+    W.lg_cap = std::max((size_t) kBlockMax * c.H * (size_t) ctx + (size_t) kBlockMax * c.H * 128 * 130, (size_t) 64 << 20);
     const bool flash_only = g_flash && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
-    if (flash_only && g_fast_want) W.lg_cap = std::max((size_t)64 << 20, (size_t)8 * c.H * 128 * 130);
+    if (flash_only && g_fast_want) W.lg_cap = std::max((size_t)64 << 20, (size_t)kBlockMax * c.H * 128 * 130);
 #ifdef STRATA_USE_HIP
     if (flash_only && g_fast_want) {
         const size_t flash = std::min<size_t>(Tm, Work::kRelbRows) * c.H * 130 * 16;
@@ -3114,7 +3116,7 @@ int main(int argc, char** argv) {
     W.rlog = work_alloc<float>(T_buf * c.E), W.route_d = work_alloc<int>(S_buf * 2);
     W.ex16 = work_alloc<uint16_t>(T_buf * C),
     W.w16 = work_alloc<uint16_t>((size_t)2 * c.F * C); // (one expert's tokens)
-    W.h16 = work_alloc<uint16_t>(std::max({size_t(64), T_buf, size_t(batch_rows * c.K)}) * c.F);
+    W.h16 = work_alloc<uint16_t>(std::max({(size_t) kBlockMax * c.K, size_t(64), T_buf, size_t(batch_rows * c.K)}) * c.F);
     W.gu32_bytes = 4 * std::max({Tm * C, // two FP16 limbs per input element
                   S8 * 2 * (size_t) c.F,
                   Tm * std::max<size_t>(2 * HD + 2 * KD + (size_t) c.H * c.d_rel + c.H,
@@ -3123,7 +3125,7 @@ int main(int argc, char** argv) {
     W.gu32 = work_alloc<float>(W.gu32_bytes / 4);
     W.qkv = W.gu32;
     W.lg16 = (uint16_t*) W.gu32;
-    W.y32 = work_alloc<float>(std::max({size_t(64), T_buf, size_t(batch_rows * c.K)}) * C);
+    W.y32 = work_alloc<float>(std::max({(size_t) kBlockMax * c.K, size_t(64), T_buf, size_t(batch_rows * c.K)}) * C);
     if (g_tp)
         W.tp_h = work_alloc<uint16_t>(std::max<size_t>(64, S_buf) *
                                       c.F); // (one expert's tokens; the token path's <= 64 rows)
@@ -3210,7 +3212,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_USE_HIP
     if (suffix_window >= 32) W.head_rows = std::min(64, suffix_window / 16 * 16);
 #endif
-    W.head_rows = std::max(W.head_rows, batch_rows);
+    W.head_rows = std::max({W.head_rows, kBlockMax, batch_rows});
     W.logits = dalloc<float>((size_t) W.head_rows * c.n_rows);
     if (c.n_pass > 1) {
         W.lp_pre = work_alloc<float>(Tm * C);
@@ -4296,12 +4298,13 @@ int main(int argc, char** argv) {
         // widest window, IK2_DRAFT_ADAPT=0 always that wide
         SpecCtl sctl;
         const bool spec_on = drafter && g_fast && g_block;
+        const int max_draft_width = drafter ? ik2::draft::max_block(drafter) : ik2::draft::kDSparkBlock;
 #ifdef STRATA_USE_HIP
-        const int def_wmax = kBlockMax;
+        const int def_wmax = std::min(ik2::draft::kDSparkBlock, max_draft_width);
 #else
-        const int def_wmax = 5;
+        const int def_wmax = std::min(5, max_draft_width);
 #endif
-        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
+        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, max_draft_width) : def_wmax;
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         while (next_line(line)) {
             std::istringstream in(line);
@@ -4817,18 +4820,19 @@ int main(int argc, char** argv) {
             if (suffix_stats.forwards)
                 std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals\n",
                              suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
-            if (spec_on && env_enabled("IK2_STATS"))
-                std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..8: %.1f %.1f %.1f %.1f %.1f %.1f %.1f), plain %.1f ms\n",
+            if (spec_on && env_enabled("IK2_STATS")) {
+                const int wtop = std::min(sctl.wmax, kBlockMax);
+                std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..%d:",
                              (unsigned long long) sctl.steps, (unsigned long long) sctl.accepted,
                              (unsigned long long) sctl.drafted,
                              sctl.steps ? 1.0 + (double) sctl.accepted / sctl.steps : 0.0,
                              (unsigned long long) sctl.plain,
                              (unsigned long long) sctl.suf_steps, (unsigned long long) sctl.suf_skip,
                              (unsigned long long) sctl.suf_accepted, (unsigned long long) sctl.suf_drafted,
-                             sctl.c[std::min(sctl.wmax, kBlockMax)] * 1e3,
-                             sctl.c[2] * 1e3, sctl.c[3] * 1e3, sctl.c[4] * 1e3, sctl.c[5] * 1e3,
-                             sctl.c[6] * 1e3, sctl.c[7] * 1e3, sctl.c[8] * 1e3,
-                             sctl.c_plain * 1e3);
+                             sctl.c[wtop] * 1e3, wtop);
+                for (int b = 2; b <= wtop; ++b) std::fprintf(stderr, " %.1f", sctl.c[b] * 1e3);
+                std::fprintf(stderr, "), plain %.1f ms\n", sctl.c_plain * 1e3);
+            }
             const double decode_end = now();
             if (spec_metrics_on)
                 tintero::write_spec_metrics(stderr, "ik2", "serve", n_out,
@@ -4956,7 +4960,8 @@ int main(int argc, char** argv) {
     const int verify_check = getenv("IK2_VERIFY_CHECK") ? std::atoi(getenv("IK2_VERIFY_CHECK")) : 0;
     const int block_check = getenv("IK2_BLOCK_CHECK") ? std::atoi(getenv("IK2_BLOCK_CHECK")) : 0;
     double t_draft = 0, t_verify = 0;
-    std::vector<int> acc_hist(ik2::draft::kBlock, 0);
+    const int max_draft_width = drafter ? ik2::draft::max_block(drafter) : ik2::draft::kDSparkBlock;
+    std::vector<int> acc_hist(max_draft_width, 0);
     // IK2_FORCE=FILE (comma-separated ids): the tokens fed are these instead of the model's own picks, and how often
     // its pick agrees with the next one is counted - two builds then run the same tokens (a fair speed comparison)
     // and the agreement measures their numerics on real text
@@ -5039,14 +5044,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals\n",
                      suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
     SpecCtl ctl;
-    if (drafter && g_fast && g_block) {
+    if (drafter && g_fast && g_block && !block_check && !verify_check && !env_enabled("IK2_MARGIN")) {
         // (the resident path: the controller picks plain tokens or a window; greedy, as the CLI's generation is)
 #ifdef STRATA_USE_HIP
-        const int def_wmax = kBlockMax;
+        const int def_wmax = std::min(ik2::draft::kDSparkBlock, max_draft_width);
 #else
-        const int def_wmax = 5;
+        const int def_wmax = std::min(5, max_draft_width);
 #endif
-        ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
+        ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, max_draft_width) : def_wmax;
         ctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         std::vector<int> spec_hist = prompt;
         if (ctl.suffix_on) ctl.suffix.sync(spec_hist.data(), spec_hist.size(), /*verify_prefix=*/true);
@@ -5088,38 +5093,39 @@ int main(int argc, char** argv) {
             P += (int) next.size();
             anchor = next.back();
         }
-        if (env_enabled("IK2_STATS"))
-            std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..8: %.1f %.1f %.1f %.1f %.1f %.1f %.1f), plain %.1f ms\n",
+        if (env_enabled("IK2_STATS")) {
+            const int wtop = std::min(ctl.wmax, kBlockMax);
+            std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..%d:",
                          (unsigned long long) ctl.steps, (unsigned long long) ctl.accepted,
                          (unsigned long long) ctl.drafted,
                          ctl.steps ? 1.0 + (double) ctl.accepted / ctl.steps : 0.0,
                          (unsigned long long) ctl.plain,
                          (unsigned long long) ctl.suf_steps, (unsigned long long) ctl.suf_skip,
                          (unsigned long long) ctl.suf_accepted, (unsigned long long) ctl.suf_drafted,
-                         ctl.c[std::min(ctl.wmax, kBlockMax)] * 1e3,
-                         ctl.c[2] * 1e3, ctl.c[3] * 1e3, ctl.c[4] * 1e3, ctl.c[5] * 1e3,
-                         ctl.c[6] * 1e3, ctl.c[7] * 1e3, ctl.c[8] * 1e3,
-                         ctl.c_plain * 1e3);
+                         ctl.c[wtop] * 1e3, wtop);
+            for (int b = 2; b <= wtop; ++b) std::fprintf(stderr, " %.1f", ctl.c[b] * 1e3);
+            std::fprintf(stderr, "), plain %.1f ms\n", ctl.c_plain * 1e3);
+        }
         for (size_t j = 0; j < out.size(); ++j) std::printf("%d%s", out[j], j + 1 < out.size() ? "," : "\n");
     } else if (drafter) {
-        // draft 7 after the anchor, verify the 8 in one call, keep the agreeing prefix and the target's next token
+        // draft up to width - 1 tokens after the anchor, verify the window in one call, keep the agreeing prefix and the target's next token
         float *raw = dalloc<float>(c.C), *anchor_h = dalloc<float>(c.C);
         auto argmax_row = [&](const float* r) { return (int) (std::max_element(r, r + c.n_vocab) - r); };
         int anchor = first_best, P = (int) prompt.size();
         out.push_back(anchor);
-        // IK2_DRAFT_WIDTH: the tokens a step verifies, the anchor and width - 1 drafts (2 .. 8)
-        const int width = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, ik2::draft::kBlock)
-                                                    : ik2::draft::kBlock;
+        // IK2_DRAFT_WIDTH: the tokens a step verifies, the anchor and width - 1 drafts (2 .. 16 DFlash2, 2 .. 8 DSpark)
+        const int width = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, max_draft_width)
+                                                    : std::min(ik2::draft::kDSparkBlock, max_draft_width);
         const bool margin_check = env_enabled("IK2_MARGIN");
         while ((int) out.size() < gen && P < ctx) {
             const int B = std::min(width, ctx - P);
             ensure_kv_slabs(M, P + B);
             const double t0 = now();
             embed_row(M, anchor, raw, anchor_h);
-            int dr[ik2::draft::kBlock - 1];
+            int dr[ik2::draft::kBlockMax - 1];
             if (B > 1) ik2::draft::propose(drafter, anchor, anchor_h, P, draft_head, c.n_rows, c.n_vocab, dr, B - 1);
             const double t1 = now();
-            int tk[ik2::draft::kBlock];
+            int tk[ik2::draft::kBlockMax];
             tk[0] = anchor;
             for (int j = 1; j < B; ++j) tk[j] = dr[j - 1];
             g_rec = true;
@@ -5187,7 +5193,7 @@ int main(int argc, char** argv) {
                 forward(M, tk, B, P, true, OutMode::kLogits, std::string(), logits, nullptr, t_exp);
             }
             g_rec = false;
-            int g[ik2::draft::kBlock];
+            int g[ik2::draft::kBlockMax];
             if (need_logits) {
                 for (int j = 0; j < B; ++j) g[j] = argmax_row(logits.data() + (size_t) j * c.n_vocab);
             } else {
@@ -5239,19 +5245,21 @@ int main(int argc, char** argv) {
                                     {"adaptive_suffix", &lookup_metrics}, {"suffix", &suffix_metrics}});
     }
     if (drafter && (ctl.steps || ctl.plain)) {
+        const int wtop = std::min(ctl.wmax, kBlockMax);
         std::printf("speculative: %llu windows (%llu drafts, %llu accepted: %.2f tokens a window; accepted drafts:",
                     (unsigned long long) ctl.steps, (unsigned long long) ctl.drafted, (unsigned long long) ctl.accepted,
                     ctl.steps ? 1.0 + (double) ctl.accepted / ctl.steps : 0.0);
-        for (int j = 0; j < kBlockMax; ++j) std::printf(" %llu", (unsigned long long) ctl.hist[j]);
-        std::printf("), %llu plain tokens; a window %.1f ms (widths 2 .. 6:", (unsigned long long) ctl.plain,
-                    ctl.c[std::min(ctl.wmax, kBlockMax)] * 1e3);
-        for (int b = 2; b <= 6; ++b) std::printf(" %.1f", ctl.c[b] * 1e3);
+        for (int j = 0; j < wtop; ++j) std::printf(" %llu", (unsigned long long) ctl.hist[j]);
+        std::printf("), %llu plain tokens; a window %.1f ms (widths 2 .. %d:", (unsigned long long) ctl.plain,
+                    ctl.c[wtop] * 1e3, wtop);
+        for (int b = 2; b <= wtop; ++b) std::printf(" %.1f", ctl.c[b] * 1e3);
         std::printf("), a plain token %.1f ms\n", ctl.c_plain * 1e3);
     }
     if (drafter && n_steps) {
         std::printf("speculative: %d steps, %.2f tokens a step (accepted drafts: ", n_steps,
                     (double) (out.size() - 1) / n_steps);
-        for (int j = 0; j < ik2::draft::kBlock; ++j) std::printf("%d%s", acc_hist[j], j + 1 < ik2::draft::kBlock ? " " : "");
+        for (int j = 0; j < max_draft_width; ++j)
+            std::printf("%d%s", acc_hist[j], j + 1 < max_draft_width ? " " : "");
         std::printf("); drafting %.1f ms a step, verifying %.1f ms\n", t_draft * 1e3 / n_steps, t_verify * 1e3 / n_steps);
     }
     if (g_pool)
