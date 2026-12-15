@@ -13,6 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import effort_kwargs
 from serve.server import StrataEngine, gguf_frontend
 
+OUTPUT_TOKENS = 48
+LONG_CONTEXT = 256 * 1024
+
 
 def generate(engine, ids, limit):
     stream = engine.generate(ids, limit, {"temperature": 0.0}, threading.Event())
@@ -25,13 +28,13 @@ def generate(engine, ids, limit):
 
 
 def measure(engine, tokenizer, ids):
-    reference, _ = generate(engine, ids, 48)
-    if len(reference) != 48:
-        raise RuntimeError(f"Expected 48 tokens, got {len(reference)}: {tokenizer.decode(reference)!r}")
+    reference, _ = generate(engine, ids, OUTPUT_TOKENS)
+    if len(reference) != OUTPUT_TOKENS:
+        raise RuntimeError(f"Expected {OUTPUT_TOKENS} tokens, got {len(reference)}: {tokenizer.decode(reference)!r}")
     print(f"Warm-up ({len(ids)} input tokens): {tokenizer.decode(reference)!r}", reference, flush=True)
     prompts, speeds = [], []
     for i in range(3):
-        tokens, timing = generate(engine, ids, 48)
+        tokens, timing = generate(engine, ids, OUTPUT_TOKENS)
         if tokens != reference:
             raise RuntimeError(f"Greedy output changed in repetition {i + 1}: {tokens}")
         if timing["prompt_ms"] <= 0 or timing["decode_ms"] <= 0:
@@ -50,6 +53,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="First shard of the IQ3_XXS GGUF")
     parser.add_argument("--engine", default="build-hip/tintero")
     parser.add_argument("--log", default="qwen4-r9700.log", help="Append engine diagnostics here")
+    parser.add_argument("--long", action="store_true", help="Also test 32K, 128K and a full 256K context including output")
     args = parser.parse_args()
     tokenizer, template = gguf_frontend(args.model)
 
@@ -59,7 +63,8 @@ def main():
 
     env = dict(os.environ, TINTERO_QWEN4_KV="f16", TINTERO_QWEN4_PREFIX="0")
     start = time.monotonic()
-    engine = StrataEngine(args.engine, ["--model", str(args.model), "--max-context", "8192"],
+    context = LONG_CONTEXT if args.long else 8192
+    engine = StrataEngine(args.engine, ["--model", str(args.model), "--max-context", str(context)],
                           log=args.log, env=env)
     try:
         print(f"Startup {time.monotonic() - start:.3f} s", engine.info, flush=True)
@@ -74,7 +79,10 @@ def main():
                 raise RuntimeError(f"Expected {answer!r}")
         chat = chat_ids("Explica en español cómo se forma un arcoíris en unas 60 palabras.")
         block = tokenizer.encode("La luz del sol se refleja en las gotas de lluvia. " * 32)
-        for length in (len(chat), 512, 4096):
+        lengths = [len(chat), 512, 4096]
+        if args.long:
+            lengths.extend([32 * 1024, 128 * 1024, LONG_CONTEXT - OUTPUT_TOKENS])
+        for length in lengths:
             extra = length - len(chat)
             ids = (block * (extra // len(block) + 1))[:extra] + chat
             measure(engine, tokenizer, ids)

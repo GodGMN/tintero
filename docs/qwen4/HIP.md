@@ -75,6 +75,12 @@ first token. The first run uses the GGUF's built-in MTP head with the
 default three draft steps. The second disables it to measure the target
 model alone. Clear other `TINTERO_QWEN4_*` overrides before running.
 
+Pass `--long` to `tools/qwen4_r9700.py` to add inputs of 32,768,
+131,072 and 262,096 tokens. The last request fills the 262,144-token
+context with its 48 generated tokens. This uses the same warm-up and
+three timed requests at every size and can take several minutes per
+mode. Set `TINTERO_QWEN4_MTP=0` for the separate target-only run.
+
 The separate synthetic parity script checks against a CPU reference. The
 Q4_K_M greedy fixture uses different weights.
 
@@ -1313,6 +1319,78 @@ bit, including zero signs. All 18 Qwen4 CTest targets passed. The engine
 passed HIP syntax checks for gfx1030, gfx1100, gfx1151, gfx1200, gfx1201
 and gfx1201 with native WMMA disabled. On IQ3_XXS with MTP off, the
 4,096-token prompt matched all 248,320 FP32 logits from `50c6a386`.
+
+### QSA profile at 128K on gfx1201
+
+One `rocprofv3 --kernel-trace -f csv` capture used `987d18fa`, the IQ3_XXS
+model, FP16 KV, a 262,144-token context and the repeated 131,072-token
+prompt with MTP and prefix reuse disabled. `TINTERO_QWEN4_PROFILE=1`
+synchronizes stages. The engine generated one token (6374). With
+`TINTERO_QWEN4_DUMP_LOGITS`, all 248,320 FP32 prompt logits matched
+the unprofiled run of this build byte for byte.
+
+The trace contains 273,212 dispatches in total. In dispatch ID order,
+each `embed_broadcast_kernel` starts a 1,024-token chunk. For each of
+11,400 reductions (`qsa_relu_sum_heads_kernel`), the preceding hipBLAS
+kernel scores pooled keys. For each of 1,260 `qsa_q_norm_rope_kernel`
+launches the preceding hipBLAS kernel projects index queries. Other
+QSA time below combines that projection, normalization with RoPE and
+pool updates. Flash Attention includes dense and selected launches.
+
+| Input range | Pool scores (ms) | Head reduction (ms) | Top-k (ms) | Other QSA (ms) | Flash Attention (ms) | All kernels in range (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0–32K | 36.99 | 34.06 | 94.40 | 20.25 | 1,071.91 | 5,682.78 |
+| 32–64K | 74.65 | 86.06 | 277.35 | 21.55 | 1,065.39 | 5,966.63 |
+| 64–96K | 194.89 | 124.97 | 574.39 | 21.55 | 1,066.15 | 6,417.74 |
+| 96–128K | 321.80 | 162.66 | 958.79 | 21.60 | 1,040.86 | 6,930.68 |
+
+These are summed GPU kernel durations. They exclude setup before the
+first chunk and differ from end-to-end timings. The QSA operations
+above took 3,025.98 ms, of which 1,904.93 ms (63%) went to
+[`qsa_topk_select_kernel`](../../src/qwen4/qsa_topk.cuh#L704).
+Flash Attention took another 4,244.31 ms. Their combined share of
+kernel time rose from 22.1% to 36.2% across the four ranges.
+Profile the four histogram passes and the final ordered scan separately
+when tuning top-k. Preserve ascending pool order and the tie break
+at the selection threshold.
+
+Across all chunks, IQ4_XS and Q4_K through Q6_K conversion to FP16
+took 474.30 ms. The first four chunks used 15.67 ms for these formats.
+The earlier 4,096-token trace used 17.02 ms on the same weights.
+The two captures differ in prompt length and context allocation.
+Q8_0 conversions are counted separately.
+
+### Resident FP16 KV at 256K on gfx1201
+
+The same build ran on the 32 GiB R9700 with a 262,144-token context,
+one request at a time, greedy generation and prefix reuse disabled.
+After one warm-up at 4,096 tokens, this sweep took three measurements
+at 4,096 and two each at 131,072 and 262,096. Inputs used the repeated
+text and Spanish question from `tools/qwen4_r9700.py`. The no-MTP
+process also ran the two code inputs before measuring repeated text
+and dumped the prompt logits. The MTP process used the default
+verification arithmetic. These runs excluded the profiler.
+
+Medians below exclude model loading. Decode counts 47 steps after the
+first token. VRAM is total card usage after the request, in GiB.
+The last prompt plus 48 generated tokens fills all 262,144 positions.
+
+| Input | MTP | Prefill (tokens/s) | Prefill (s) | Decode (tokens/s) | VRAM (GiB) |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 5,679.81 | 0.72 | 60.85 | 15.85 |
+| 4,096 | On | 5,697.63 | 0.72 | 88.49 | 16.61 |
+| 131,072 | Off | 4,870.40 | 26.91 | 59.94 | 18.31 |
+| 131,072 | On | 4,858.69 | 26.98 | 86.46 | 19.36 |
+| 262,096 | Off | 4,159.55 | 63.01 | 59.11 | 20.83 |
+| 262,096 | On | 4,134.60 | 63.39 | 90.56 | 22.13 |
+
+Within each mode, all repeated outputs matched. At 4,096 and 131,072
+they also matched the corresponding outputs of `50c6a386`. With
+131,072 input tokens the two modes first differed at generated token
+30, as in the older build. At 262,096 the modes first differed at token 40.
+All experts stayed on the GPU. These short responses measure decode
+after a long input. They do not measure retrieval accuracy or sustained
+generation over thousands of tokens.
 
 ## Test kit
 
