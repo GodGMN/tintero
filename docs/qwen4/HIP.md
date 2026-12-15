@@ -1281,6 +1281,39 @@ served from the OS cache. Physical reads on the first A request were
 so first-pass times cannot isolate the effect of prefetching.
 All three configurations produced the same 48 greedy IDs for each input.
 
+### FP16 weight conversion for long rows on gfx1201
+
+The IQ4_XS prefill kernel expands one 256-weight block per wave.
+Each group of four lanes shares one signed scale. Each lane unpacks
+eight consecutive values, applies the original IQ4_NL lookup and
+stores eight halves in row-major order. For Q4_K, Q5_K and Q6_K,
+the existing kernel processes compact rows wider than 1,024 and
+divisible by 1,024 as independent 1,024-weight segments. Each segment
+contains four complete quantization blocks. Padded rows keep the
+original stride. Set `TINTERO_QWEN4_RDNA4_FP16=0` to disable these
+changes along with the other gfx1201 FP16 specializations.
+
+In an isolated comparison with the previous GPU kernel, all FP16
+bits matched on random inputs for 12,288 × 2,048, 8,192 × 2,048 and
+2,048 × 4,096 matrices (rows × columns). The table shows microseconds
+per launch, using the median of 12 batches of 41 launches each,
+alternating the order across batches.
+
+| Format | 12,288 × 2,048 before | After | 2,048 × 4,096 before | After |
+| --- | ---: | ---: | ---: | ---: |
+| IQ4_XS | 81.36 | 39.11 | 37.10 | 15.13 |
+| Q4_K | 46.06 | 44.50 | 20.76 | 16.30 |
+| Q5_K | 50.78 | 49.77 | 22.33 | 18.00 |
+| Q6_K | 74.03 | 69.61 | 20.90 | 16.49 |
+
+The IQ4_XS unit test checks all 64 scales, signed block multipliers
+and a final partial workgroup against a CPU reference. A separate GPU
+comparison on those 65,792 weights also matched the old kernel bit for
+bit, including zero signs. All 18 Qwen4 CTest targets passed. The engine
+passed HIP syntax checks for gfx1030, gfx1100, gfx1151, gfx1200, gfx1201
+and gfx1201 with native WMMA disabled. On IQ3_XXS with MTP off, the
+4,096-token prompt matched all 248,320 FP32 logits from `50c6a386`.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

@@ -11675,10 +11675,38 @@ static inline bool dense_k_q8_enabled(int K) {
     return enabled && (K > 0) && ((K % 256) == 0);
 }
 
+void launch_dequant_f16(const TensorView& tv, const uint8_t* src, __half* dst, cudaStream_t stream,
+                        [[maybe_unused]] bool rdna4_prompt) {
+    int width = tv.width, rows = tv.rows;
+    size_t stride = tv.row_bytes;
+#ifdef STRATA_USE_HIP
+    const size_t count = size_t(width) * rows;
+    if (rdna4_prompt && count > 0 && count <= std::numeric_limits<int>::max() && width % 256 == 0) {
+        if (tv.type == QUANT_IQ4_XS && stride == size_t(width / 256) * 136) {
+            iq4_xs_to_fp16_kernel<<<(count + 1023) / 1024, 128, 0, stream>>>(src, dst, int(count));
+            return;
+        }
+        // Each K-quant block has its own scales. On compact rows let more
+        // waves work in parallel, keeping four 256-weight blocks per wave.
+        const int bytes = tv.type == QUANT_Q4_K ? 144 : tv.type == QUANT_Q5_K ? 176 :
+                          tv.type == QUANT_Q6_K ? 210 : 0;
+        if (bytes && width > 1024 && width % 1024 == 0 && stride == size_t(width / 256) * bytes) {
+            width = 1024;
+            rows = int(count / width);
+            stride = 4 * bytes;
+        }
+    }
+#endif
+    dispatch_quant(tv.type, [&](auto tag) {
+        dequant_to_f16_kernel<decltype(tag)::value><<<(rows + 3) / 4, dim3(32, 4), 0, stream>>>(
+            src, stride, dst, width, rows);
+    });
+}
+
 void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x, float* d_y,
                    int M, GpuBuf& dequant_ws, GpuBuf& stage_ws, cudaStream_t s, GpuBuf* half_ws = nullptr,
                    int cc_major = 0, GpuBuf* small_q8 = nullptr, GpuBuf* small_ds = nullptr, bool sm89 = false,
-                   bool half_out = false) {
+                   bool half_out = false, bool rdna4_prompt = false) {
     const uint8_t* w_ptr = tv.data;
     if (!tv.on_gpu) {
         stage_ws.alloc(tv.total_bytes);
@@ -11797,11 +11825,7 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
         const void* d_wh = w_ptr;
         if (tv.type != QUANT_F16) {
             dequant_ws.alloc(size_t(N) * K * sizeof(__half));
-            const int blocks = (N + 3) / 4;
-            dispatch_quant(tv.type, [&](auto tag) {
-                dequant_to_f16_kernel<decltype(tag)::value><<<blocks, dim3(32, 4), 0, s>>>(
-                    w_ptr, tv.row_bytes, dequant_ws.as<__half>(), K, N);
-            });
+            launch_dequant_f16(tv, w_ptr, dequant_ws.as<__half>(), s, rdna4_prompt);
             d_wh = dequant_ws.ptr;
         }
         // half_out: the FP16 product goes after the FP16 input in the same scratch (see gemm_f16_f32).
@@ -14561,10 +14585,7 @@ struct GpuModel::Impl {
         if (use_win_f16_cache) {
             if (const void* hit = win_f16_cache.find(tv.data)) return hit;
             if (void* slot = win_f16_cache.alloc_slot(tv.data, bytes)) {
-                dispatch_quant(tv.type, [&](auto tag) {
-                    dequant_to_f16_kernel<decltype(tag)::value><<<(tv.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
-                        tv.data, tv.row_bytes, static_cast<__half*>(slot), tv.width, tv.rows);
-                });
+                launch_dequant_f16(tv, tv.data, static_cast<__half*>(slot), stream, rdna4_fp16 && reading_prompt);
                 return slot;
             }
         }
@@ -14578,10 +14599,7 @@ struct GpuModel::Impl {
             return d_dequant_ws.ptr;
         }
 #endif
-        dispatch_quant(tv.type, [&](auto tag) {
-            dequant_to_f16_kernel<decltype(tag)::value><<<(tv.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
-                tv.data, tv.row_bytes, d_dequant_ws.as<__half>(), tv.width, tv.rows);
-        });
+        launch_dequant_f16(tv, tv.data, d_dequant_ws.as<__half>(), stream, rdna4_fp16 && reading_prompt);
         return d_dequant_ws.ptr;
     }
 
@@ -14692,7 +14710,7 @@ struct GpuModel::Impl {
         // The same products as the cached path above (which a prefill window takes for more inputs), so the
         // same FP16 output keeps windowed and chunked prompts bit-identical.
         launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds, is_sm89_plus(),
-                      half_gemm_out);
+                      half_gemm_out, rdna4_fp16 && reading_prompt);
     }
 
     // run_combine leaves the residual update to the next mixer, which reads the residual anyway.

@@ -17,6 +17,58 @@ static __global__ void activation_product(float a, float b, __half* out) {
     *out = qwen4::activation_to_fp16(a * b);
 }
 
+static void check_iq4_xs() {
+    // Include a partial workgroup. Exercise every signed scale and both
+    // nibbles of each byte independently of the GPU's packed loads.
+    constexpr int blocks = 257;
+    constexpr int count = blocks * 256;
+    constexpr int values[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    std::mt19937 rng(71);
+    std::vector<uint8_t> data(blocks * 136);
+    std::vector<__half> expected(count), actual(count + 1024);
+    for (int b = 0; b < blocks; ++b) {
+        uint8_t* block = data.data() + b * 136;
+        const __half d = __float2half((int(rng() % 8192) - 4096) / 65536.f);
+        std::memcpy(block, &d, sizeof(d));
+        for (int g = 0; g < 8; ++g) {
+            const int s = (b * 8 + g) % 64;
+            block[2 + g / 4] |= (s >> 4) << (2 * (g % 4));
+            block[4 + g / 2] |= (s & 15) << (4 * (g % 2));
+            for (int j = 0; j < 32; ++j) {
+                const int code = rng() % 16;
+                block[8 + 16 * g + j % 16] |= code << (4 * (j / 16));
+                expected[b * 256 + g * 32 + j] = __float2half(__half2float(d) * (s - 32) * values[code]);
+            }
+        }
+    }
+    uint8_t* src;
+    __half* dst;
+    check(hipMalloc(&src, data.size()));
+    check(hipMalloc(&dst, actual.size() * sizeof(__half)));
+    check(hipMemset(dst, 0xff, actual.size() * sizeof(__half)));
+    check(hipMemcpy(src, data.data(), data.size(), hipMemcpyHostToDevice));
+    qwen4::iq4_xs_to_fp16_kernel<<<(count + 1023) / 1024, 128>>>(src, dst, count);
+    check(hipGetLastError());
+    check(hipMemcpy(actual.data(), dst, actual.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    check(hipFree(dst));
+    check(hipFree(src));
+    // Both gfx1201 kernels produce +0 for a zero scale. The CPU product
+    // can produce -0. Compare exactly, allowing the two signs of zero.
+    for (int i = 0; i < count; ++i) {
+        if (__half2float(actual[i]) != __half2float(expected[i])) {
+            std::fprintf(stderr, "IQ4_XS to FP16 mismatch at %d\n", i);
+            std::exit(1);
+        }
+    }
+    const uint16_t sentinel = 0xffff;
+    for (size_t i = count; i < actual.size(); ++i) {
+        if (std::memcmp(&actual[i], &sentinel, sizeof(sentinel))) {
+            std::fputs("IQ4_XS conversion wrote past the last block\n", stderr);
+            std::exit(1);
+        }
+    }
+}
+
 // Read ordinary row-major operands and compute one tile at a time.
 // The host supplies independently dequantized weights and rounded inputs.
 static __global__ void reference(const __half* w, const __half* x, float* out) {
@@ -46,6 +98,7 @@ int main() {
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
     if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
+    check_iq4_xs();
 #ifdef QWEN4_NO_RDNA4_WMMA
     return 77;
 #endif

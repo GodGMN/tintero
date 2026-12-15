@@ -2,6 +2,7 @@
 
 #ifdef STRATA_USE_HIP
 #include "device_arch.cuh"
+#include "iq_lowbit.cuh"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -38,6 +39,29 @@ static __global__ void q8_to_fp16_kernel(const uint8_t* __restrict__ w, __half* 
     #pragma unroll
     for (int j = 0; j < 8; ++j) v[j] = __float2half_rn(__half2float(scale) * float(q[j]));
     __builtin_memcpy(out + (Packed ? packed_fp16_offset(i) : i), v, sizeof(v));
+}
+
+// A wave expands one 256-weight IQ4_XS block. Four lanes share a scale,
+// with the first two reading low nibbles and the last two high nibbles.
+static __global__ void iq4_xs_to_fp16_kernel(const uint8_t* __restrict__ w, __half* __restrict__ out, int count) {
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (i >= count) return;
+    const uint8_t* block = w + size_t(i / 256) * 136;
+    const int group = (i / 32) % 8;
+    const int high = block[2] | (int(block[3]) << 8);
+    const int low = (block[4 + group / 2] >> (4 * (group % 2))) & 15;
+    const int scale = (low | (((high >> (2 * group)) & 3) << 4)) - 32;
+    __half d;
+    uint8_t q[8];
+    __builtin_memcpy(&d, block, sizeof(d));
+    __builtin_memcpy(q, block + 8 + group * 16 + i % 16, sizeof(q));
+    const float factor = __half2float(d) * float(scale);
+    const int shift = 4 * ((i / 16) % 2);
+    __half v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        v[j] = __float2half_rn(factor * float(iq_lowbit::kIQ4NLValues[(q[j] >> shift) & 15]));
+    __builtin_memcpy(out + i, v, sizeof(v));
 }
 
 static __global__ void pack_fp16_kernel(const float* __restrict__ x, __half* __restrict__ out) {
