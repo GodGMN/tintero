@@ -1347,12 +1347,11 @@ pool updates. Flash Attention includes dense and selected launches.
 These are summed GPU kernel durations. They exclude setup before the
 first chunk and differ from end-to-end timings. The QSA operations
 above took 3,025.98 ms, of which 1,904.93 ms (63%) went to
-[`qsa_topk_select_kernel`](../../src/qwen4/qsa_topk.cuh#L704).
+[`qsa_topk_select_kernel`](../../src/qwen4/qsa_topk.cuh#L804).
 Flash Attention took another 4,244.31 ms. Their combined share of
 kernel time rose from 22.1% to 36.2% across the four ranges.
-Profile the four histogram passes and the final ordered scan separately
-when tuning top-k. Preserve ascending pool order and the tie break
-at the selection threshold.
+The [gfx1201 optimization](#parallel-qsa-pool-selection-on-gfx1201)
+below targets the histogram passes and the final ordered scan.
 
 Across all chunks, IQ4_XS and Q4_K through Q6_K conversion to FP16
 took 474.30 ms. The first four chunks used 15.67 ms for these formats.
@@ -1392,6 +1391,87 @@ All experts stayed on the GPU. These short responses measure decode
 after a long input. They do not measure retrieval accuracy or sustained
 generation over thousands of tokens.
 
+### Parallel QSA pool selection on gfx1201
+
+The [gfx1201 selector](../../src/qwen4/qsa_topk.cuh) keeps the 256-thread
+launch and the ordered FP32 keys. Each thread reads up to 16 adjacent
+scores at a time. Four counters share the updates for each histogram
+bin. A parallel reverse scan selects the next byte of the threshold.
+When a winning bin fits exactly, its lower bound and the remaining tie
+quota already select the entire bin, so the kernel skips the lower bytes.
+
+For the final pass each wave handles 256 consecutive pools. Two ballot
+masks per group of 32 preserve the ranks above and at the threshold.
+One block scan combines both counts per 2,048-pool tile. The count of
+preceding winners is the count above threshold plus the count of ties
+clamped to the remaining quota. This keeps the earliest tied indices
+and writes all winners in ascending pool order. The partial pool at
+the end still uses the shared tail code.
+
+The HIP build now includes `qwen4_qsa_topk_test`. The test compares
+against a CPU partial sort with nonzero offsets, odd strides, signed
+zeros, close scores, ties and partial tails. A separate comparison
+against the previous GPU kernel matched every index, visibility count
+and selection flag across 532 configurations (3,793 rows), including
+pool sizes 1, 3, 4 and 16 and up to 131,072 complete pools per first row.
+
+Isolated medians in microseconds on the R9700 used 12 alternating
+batches of 13 launches, 512 selected pools of four tokens and random
+scores. The query count follows the engine's score buffer limit.
+The last two columns use identical scores to stress ties.
+
+| Score stride | Queries | Random before | Random after | Tied before | Tied after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 256 | 68.22 | 28.80 | 79.84 | 28.88 |
+| 8,192 | 256 | 97.77 | 40.11 | 171.16 | 43.43 |
+| 16,384 | 128 | 136.31 | 40.80 | 215.29 | 70.95 |
+| 32,768 | 64 | 189.06 | 86.86 | 234.25 | 95.12 |
+| 65,536 | 32 | 366.07 | 175.10 | 378.74 | 177.02 |
+
+A second [128K trace](#qsa-profile-at-128k-on-gfx1201) used the same
+input, engine settings, profiler and chunk boundaries. Both traces
+contain 11,420 launches of `qsa_topk_select_kernel`. Reported VGPRs
+per lane rose from 24 to 48 and LDS per block from 1,536 to 5,632
+bytes. Scratch remained at zero.
+
+| Input range | Previous top-k (ms) | New top-k (ms) |
+| --- | ---: | ---: |
+| 0–32K | 94.40 | 36.88 |
+| 32–64K | 277.35 | 91.04 |
+| 64–96K | 574.39 | 184.10 |
+| 96–128K | 958.79 | 314.26 |
+| Total | 1,904.93 | 626.29 |
+
+Top-k duration fell 67.1%. The QSA operations in the earlier breakdown
+fell from 3,025.98 to 1,758.30 ms, excluding Flash Attention. Total
+kernel time across all 128 chunks fell from 25.00 to 23.78 seconds.
+The single profiled requests took 32.13 and 33.01 seconds respectively,
+including first-use costs and synchronization. Both produced token
+6374 and identical FP32 logits across all 248,320 entries.
+
+The unprofiled comparison uses the [resident benchmark inputs](#resident-fp16-kv-at-256k-on-gfx1201)
+before and after this change. The earlier engine was built from
+`987d18fa`, with the same engine sources as `5596a888`. Each mode
+started a fresh process with a 4,096-token warm-up. These medians
+use three requests at 4K and two each at 128K and 256K. The previous
+target-only process also read code before measuring repeated text.
+Small differences can reflect warm-up and clock variation.
+
+| Input | MTP | Prefill before (tok/s) | Prefill after (tok/s) | Decode before (tok/s) | Decode after (tok/s) |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 5,679.81 | 5,762.00 | 60.85 | 60.95 |
+| 4,096 | On | 5,697.63 | 5,702.20 | 88.49 | 88.48 |
+| 131,072 | Off | 4,870.40 | 5,087.25 | 59.94 | 59.70 |
+| 131,072 | On | 4,858.69 | 5,043.38 | 86.46 | 86.33 |
+| 262,096 | Off | 4,159.55 | 4,581.97 | 59.11 | 59.00 |
+| 262,096 | On | 4,134.60 | 4,542.30 | 90.56 | 90.92 |
+
+At each input length all 48 greedy IDs matched the previous engine
+within each mode. With MTP disabled, every FP32 prompt logit matched
+byte for byte at all three lengths. All 19 Qwen4 CTest targets passed
+on the R9700. The engine passed HIP syntax checks for gfx1030, gfx1100,
+gfx1151, gfx1200 and gfx1201, including gfx1201 without native WMMA.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
@@ -1402,7 +1482,7 @@ PYTHON=.venv/bin/python tools/qwen4_hip_testkit.sh --build \
   --model /nvme/Qwen4-35B-A3B-Q4_K_M.gguf --mtp /nvme/mtp-Qwen4-35B-A3B-Q8_0.gguf
 ```
 
-1. Unit tests cover MMA emulation, top-20, head proxy, IQ decoding, elastic VMM, the gfx1201 FP32 and FP16 projections, the four-stream mixer, the recurrent kernels and the eight-expert reduction.
+1. Unit tests cover MMA emulation, top-20, head proxy, IQ decoding, elastic VMM, QSA pool selection, the gfx1201 FP32 and FP16 projections, the four-stream mixer, the recurrent kernels and the eight-expert reduction.
 2. `tools/qwen4_gpu_parity.py` on a synthetic model of a few megabytes, no download: every weight format, FP32 and tensor-core kernels, expert cache, elastic VMM, decode graph, MTP and DFlash2 heads. This is the quickest full signal.
 3. With `--model`: `tools/qwen4_native_check.py`, greedy tokens against the reference. The reference belongs to [ggml-org's single-file Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (36,007,915,136 bytes); with any other GGUF the kit only generates 64 tokens with the tensor-core and FP32 kernels so they can be compared by eye. A failed check repeats on the code prompt with each fallback below, so the logs show which piece breaks.
 4. Prompt reading at 4,096 and 16,384 tokens and 256 decoded tokens, KV `f16` and `q8`, with and without the MTP head; one profiled run and one without the decode graph. The prompts are fixed pseudo-random token IDs, so speeds compare across machines but not with the README tables, which read source code.
