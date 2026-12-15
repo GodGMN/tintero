@@ -2,6 +2,7 @@
 """Check Qwen4 chat and measure repeatable greedy generation in one resident process."""
 
 import argparse
+import hashlib
 import os
 import statistics
 import sys
@@ -12,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import effort_kwargs
 from serve.server import StrataEngine, gguf_frontend
+from tools.qwen4_mtp_bench import storage_read_bytes
 
 OUTPUT_TOKENS = 48
 LONG_CONTEXT = 256 * 1024
@@ -48,12 +50,40 @@ def measure(engine, tokenizer, ids):
           f"({len(ids) * 1000 / ms:.2f} tok/s), decode {statistics.median(speeds):.3f} tok/s", flush=True)
 
 
+def measure_document(engine, source, lengths, block, chat):
+    """Keep the first pass, then repeat each disjoint excerpt without prefix reuse."""
+    warm = 4096 - len(chat)
+    generate(engine, (block * (warm // len(block) + 1))[:warm] + chat, OUTPUT_TOKENS)
+    offset = 0
+    for length in lengths:
+        ids = source[offset:offset + length - len(chat)] + chat
+        offset += length
+        reference = None
+        runs = 3 if length <= 32768 else 2
+        for run in range(1, runs + 1):
+            before = storage_read_bytes(engine.proc.pid)
+            tokens, timing = generate(engine, ids, OUTPUT_TOKENS)
+            after = storage_read_bytes(engine.proc.pid)
+            if reference is None:
+                reference = tokens
+            if tokens != reference or len(tokens) != OUTPUT_TOKENS:
+                raise RuntimeError(f"Unexpected greedy output at {length} tokens, run {run}: {tokens}")
+            if timing["prompt_ms"] <= 0 or timing["decode_ms"] <= 0:
+                raise RuntimeError(f"Invalid timing: {timing}")
+            reads = "n/a" if before is None or after is None else f"{(after - before) / 2**20:.2f} MiB"
+            digest = hashlib.sha256(str(tokens).encode("ascii")).hexdigest()[:16]
+            print(f"{length} tokens, run {run}, prefill {timing['prompt_ms']:.3f} ms, "
+                  f"decode {(len(tokens) - 1) * 1000 / timing['decode_ms']:.2f} tok/s, "
+                  f"process reads {reads}, output SHA256 {digest}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="First shard of the IQ3_XXS GGUF")
     parser.add_argument("--engine", default="build-hip/tintero")
     parser.add_argument("--log", default="qwen4-r9700.log", help="Append engine diagnostics here")
     parser.add_argument("--long", action="store_true", help="Also test 32K, 128K and a full 256K context including output")
+    parser.add_argument("--document", type=Path, help="Benchmark disjoint excerpts of this UTF-8 file and their repeats")
     args = parser.parse_args()
     tokenizer, template = gguf_frontend(args.model)
 
@@ -61,7 +91,19 @@ def main():
         prompt = template.render([{"role": "user", "content": text}], **effort_kwargs("none"))
         return tokenizer.encode(prompt, parse_special=True)
 
+    chat = chat_ids("Explica en español cómo se forma un arcoíris en unas 60 palabras.")
+    block = tokenizer.encode("La luz del sol se refleja en las gotas de lluvia. " * 32)
+    lengths = [4096]
+    if args.long:
+        lengths.extend([32 * 1024, 128 * 1024, LONG_CONTEXT - OUTPUT_TOKENS])
+    if args.document:
+        source = tokenizer.encode(args.document.read_text(encoding="utf-8"))
+        required = sum(lengths) - len(chat)
+        if len(source) < required:
+            parser.error(f"--document needs at least {required} tokens, got {len(source)}")
     env = dict(os.environ, TINTERO_QWEN4_KV="f16", TINTERO_QWEN4_PREFIX="0")
+    if args.document:
+        env["TINTERO_QWEN4_PLE_STATS"] = "1"
     start = time.monotonic()
     context = LONG_CONTEXT if args.long else 8192
     engine = StrataEngine(args.engine, ["--model", str(args.model), "--max-context", str(context)],
@@ -70,6 +112,9 @@ def main():
         print(f"Startup {time.monotonic() - start:.3f} s", engine.info, flush=True)
         if engine.info.get("engine") != "qwen4-native" or engine.info.get("gpus") != 1:
             raise RuntimeError("Expected the single-GPU native Qwen4 engine")
+        if args.document:
+            measure_document(engine, source, lengths, block, chat)
+            return
         for question, answer in (("Responde solo con el nombre de la capital de España.", "Madrid"),
                                  ("¿Cuánto es 17 + 25? Responde solo con el número.", "42")):
             tokens, _ = generate(engine, chat_ids(question), 16)
@@ -77,12 +122,7 @@ def main():
             print(question, repr(response), tokens, flush=True)
             if response.rstrip(".") != answer:
                 raise RuntimeError(f"Expected {answer!r}")
-        chat = chat_ids("Explica en español cómo se forma un arcoíris en unas 60 palabras.")
-        block = tokenizer.encode("La luz del sol se refleja en las gotas de lluvia. " * 32)
-        lengths = [len(chat), 512, 4096]
-        if args.long:
-            lengths.extend([32 * 1024, 128 * 1024, LONG_CONTEXT - OUTPUT_TOKENS])
-        for length in lengths:
+        for length in [len(chat), 512, *lengths]:
             extra = length - len(chat)
             ids = (block * (extra // len(block) + 1))[:extra] + chat
             measure(engine, tokenizer, ids)

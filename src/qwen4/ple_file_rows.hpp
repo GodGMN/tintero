@@ -55,6 +55,78 @@ struct PleReadStats {
     uint64_t rows = 0, hits = 0, reads = 0;
 };
 
+// Host directory for packed rows in VRAM. A gather reads the old slots and
+// a contiguous tail of uploaded misses. Only after that gather may a scatter
+// replace old slots, including ones referenced earlier in the same chunk.
+class PleDeviceRows {
+    static constexpr size_t ways = 4;
+    static constexpr int32_t empty = INT32_MAX;
+    struct Set {
+        int32_t keys[ways] = {empty, empty, empty, empty};
+        unsigned next = 0;
+    };
+    std::vector<Set> sets_;
+
+public:
+    static size_t capacity(size_t limit, size_t free_vram, size_t reserve, size_t available_ram,
+                           size_t row_bytes, size_t table_rows, size_t chunk_rows) {
+        if (!row_bytes || table_rows > INT32_MAX || free_vram <= reserve) return 0;
+        // Keep half the remaining GPU headroom for transient allocations.
+        // The upload tail must hold a completely cold chunk and its scatter map.
+        const size_t budget = std::min(limit, (free_vram - reserve) / 2);
+        if (budget < 3 || chunk_rows > (budget - 3) / (row_bytes + sizeof(int32_t))) return 0;
+        const size_t data = budget - 3 - chunk_rows * (row_bytes + sizeof(int32_t));
+        const size_t sets = std::min({table_rows / ways, data / row_bytes / ways,
+                                      available_ram / 16 / sizeof(Set)});
+        return sets * ways;
+    }
+
+    void init(size_t slots) { sets_.assign(slots / ways, Set{}); }
+    size_t size() const { return sets_.size() * ways; }
+    int32_t find(int64_t row) const {
+        if (sets_.empty()) return -1;
+        const size_t set = size_t(row) % sets_.size();
+        for (size_t i = 0; i < ways; ++i)
+            if (sets_[set].keys[i] == row) return int32_t(set * ways + i);
+        return -1;
+    }
+
+    // Rewrite the authoritative indices in place. The read-ahead worker
+    // only probes the directory and is joined before any replacement.
+    void lookup(int64_t* ids, size_t n, std::vector<int64_t>& misses) const {
+        misses.clear();
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t slot = find(ids[i]);
+            if (slot >= 0) ids[i] = slot;
+            else {
+                misses.push_back(ids[i]);
+                ids[i] = int64_t(size() + misses.size() - 1);
+            }
+        }
+    }
+
+    // Called after all required file reads succeed. Temporary negative keys
+    // prevent duplicate writes or two victims claiming the same slot. Extra
+    // collisions use the upload tail for this gather and bypass admission.
+    void admit(const std::vector<int64_t>& misses, int32_t* destinations) {
+        for (size_t i = 0; i < misses.size(); ++i) {
+            const int32_t row = int32_t(misses[i]);
+            const size_t set = size_t(row) % sets_.size();
+            Set& s = sets_[set];
+            destinations[i] = -1;
+            if (std::find(s.keys, s.keys + ways, ~row) != s.keys + ways || s.keys[s.next] < 0) continue;
+            destinations[i] = int32_t(set * ways + s.next);
+            s.keys[s.next] = ~row;
+            s.next = (s.next + 1) % ways;
+        }
+        for (size_t i = 0; i < misses.size(); ++i) {
+            if (destinations[i] < 0) continue;
+            const size_t slot = size_t(destinations[i]);
+            sets_[slot / ways].keys[slot % ways] = int32_t(misses[i]);
+        }
+    }
+};
+
 // Read each group of adjacent missing rows once. Each worker writes only its
 // assigned output slots. Cache entries become visible after all reads succeed.
 template<class ParallelFor, class Read, class Consume>

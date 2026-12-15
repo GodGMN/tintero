@@ -3818,6 +3818,15 @@ __global__ void ple_gather_kernel(const uint8_t* __restrict__ table, size_t row_
     }
 }
 
+// The preceding gather has finished using all old cache entries on this stream.
+__global__ void ple_store_rows_kernel(uint8_t* table, size_t row_bytes, size_t slots,
+                                      const int32_t* destinations) {
+    const int32_t dst = destinations[blockIdx.x];
+    if (dst < 0) return;
+    for (size_t j = threadIdx.x; j < row_bytes; j += blockDim.x)
+        table[size_t(dst) * row_bytes + j] = table[(slots + blockIdx.x) * row_bytes + j];
+}
+
 __global__ void ple_hash_chunk_parallel_kernel(const int* __restrict__ tokens, int M,
                                                const int64_t* __restrict__ ple_prev,
                                                const int64_t* __restrict__ mults,
@@ -12278,6 +12287,11 @@ struct GpuModel::Impl {
     ik2::tier::DirectFile ple_file;
     ik2::tier::IoPool ple_io;
     PleRowCache ple_rows;
+    PleDeviceRows ple_device;
+    GpuBuf d_ple_rows;
+    std::vector<int64_t> ple_misses;
+    bool ple_stats = env_flag("TINTERO_QWEN4_PLE_STATS");
+    uint64_t ple_device_hits = 0, ple_ahead_skipped = 0;
     PleReadStats demand_stats, ahead_stats;
     PlePrefetchHash ple_prefetch;
     bool ple_read_ahead = false;
@@ -12496,7 +12510,12 @@ struct GpuModel::Impl {
                 cache.upload_bytes[0] + cache.upload_bytes[1], cache.disk_bytes[0] + cache.disk_bytes[1]};
     }
 
-    void report_profile() const {
+    void report_ple_stats() const {
+        if (ple_device.size() && (ple_stats || profile)) {
+            std::fprintf(stderr, "qwen4 PLE VRAM: %llu demand hits, %llu read-ahead rows skipped\n",
+                         static_cast<unsigned long long>(ple_device_hits),
+                         static_cast<unsigned long long>(ple_ahead_skipped));
+        }
         if (demand_stats.rows || ahead_stats.rows) {
             for (const auto* stats : {&demand_stats, &ahead_stats}) {
                 std::fprintf(stderr, "qwen4 PLE %s: %llu rows, %llu cache hits, %llu grouped file reads\n",
@@ -12505,6 +12524,10 @@ struct GpuModel::Impl {
                              static_cast<unsigned long long>(stats->reads));
             }
         }
+    }
+
+    void report_profile() const {
+        report_ple_stats();
         if (cache.total_rows && cache.hits + cache.misses) {
             std::fprintf(stderr, "qwen4 expert cache: %ld hits, %ld misses (%.1f%% hit), %ld decode hits, %ld decode misses (%.1f%% decode hit, %ld bypass)\n",
                          cache.hits, cache.misses,
@@ -13321,6 +13344,8 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_iota.ptr, iota.data(), size_t(kMaxVerifyTokens) * sizeof(int), cudaMemcpyHostToDevice), "init d_iota");
             iota_cap = kMaxVerifyTokens;
         }
+        if (ple_auto_window && ple_rows.enabled() && req_batch == 1 && !live_lora_reserve)
+            init_ple_device_rows(elastic_kv_extra, prefix_bytes);
         layer_lora_gen.assign(layers.size(), 0);
         reset();
     }
@@ -15066,13 +15091,90 @@ struct GpuModel::Impl {
         return false;
     }
 
+    void init_ple_device_rows(size_t kv_growth, size_t prefix_bytes) {
+        size_t limit = 0;
+        if (!parse_env_mib("TINTERO_QWEN4_PLE_VRAM_CACHE_MIB", limit) || !limit) return;
+        // Only formats with a matching packed gather and host unpack path.
+        if (ple_table.type != QUANT_Q8_0 && ple_table.type != QUANT_IQ4_NL &&
+            ple_table.type != QUANT_Q5_0) return;
+        const size_t stride = ple_table.row_bytes;
+        if (ple_table.width != ple_head_dim || ple_head_dim < 32 || ple_head_dim % 32 ||
+            stride + 8 > size_t(ple_head_dim) * sizeof(float)) return;
+        size_t free = 0, total = 0;
+        check_cuda(cudaMemGetInfo(&free, &total), "query PLE cache headroom");
+        size_t available = 0;
+        query_cgroup_memory_limit(&available);
+        available = std::min(available, ik2::tier::query_host_ram().avail);
+        const size_t chunk = size_t(std::max(prefill_chunk, kMaxVerifyTokens)) * ple_n_heads;
+        const size_t keep = kv_growth + prefix_bytes + vram_headroom;
+        const size_t slots = PleDeviceRows::capacity(limit, free, keep, available, stride, ple_table.rows, chunk);
+        if (!slots) return;
+        try {
+            PleDeviceRows index;
+            index.init(slots);
+            ple_misses.reserve(chunk);
+            d_ple_rows.alloc(slots * stride + chunk * (stride + sizeof(int32_t)) + 3);
+            ple_device = std::move(index);
+        } catch (const GpuAllocationFailure&) {
+            (void)cudaGetLastError();
+        } catch (const std::bad_alloc&) {
+            // Optional host index. Keep the existing buffered reader.
+        }
+        std::fprintf(stderr, "tintero: Qwen4 PLE VRAM cache %.2f MiB, %zu packed slots\n",
+                     double(d_ple_rows.bytes) / (1 << 20), ple_device.size());
+    }
+
     template<class Consume>
     void read_ple_file(const int64_t* ids, size_t count, PleReadStats& stats, Consume consume) {
         read_ple_rows(ids, count, ple_table.row_bytes, ple_rows,
             [&](int n, auto&& fn) { ple_io.parallel_for(n, fn); },
             [&](int64_t row, size_t size, uint8_t* dst) {
                 ple_file.pread_exact(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size, dst);
-            }, consume, profile ? &stats : nullptr);
+            }, consume, (profile || ple_stats) ? &stats : nullptr);
+    }
+
+    void gather_ple_table(const uint8_t* table, int M) {
+        dispatch_quant(ple_table.type, [&](auto tag) {
+            ple_gather_kernel<decltype(tag)::value><<<dim3(ple_n_heads, M), 128, 0, stream>>>(
+                table, ple_table.row_bytes, d_ple_indices.as<int64_t>(),
+                d_ple_emb.as<float>(), ple_head_dim, ple_n_heads, width, ple_table_scale);
+        });
+    }
+
+    void gather_cached_ple(int M, size_t count) {
+        const size_t slots = ple_device.size(), stride = ple_table.row_bytes;
+        ple_device.lookup(h_ple_idx, count, ple_misses);
+        const size_t n = ple_misses.size();
+        ple_device_hits += count - n;
+        // Reuse the pinned FP32 output buffer. The preceding index download
+        // synchronized this stream, so both host buffers are free to reuse.
+        auto* packed = reinterpret_cast<uint8_t*>(h_ple_emb);
+        auto* table = d_ple_rows.as<uint8_t>();
+        auto* tail = table + slots * stride;
+        const size_t offset = (n * stride + 3) & ~size_t(3);
+        if (n) {
+            read_ple_file(ple_misses.data(), n, demand_stats, [&](size_t i, const uint8_t* src) {
+                std::memcpy(packed + i * stride, src, stride);
+            });
+        }
+        check_cuda(cudaMemcpyAsync(d_ple_indices.ptr, h_ple_idx, count * sizeof(int64_t),
+                                   cudaMemcpyHostToDevice, stream), "upload PLE slots");
+        try {
+            if (n) {
+                ple_device.admit(ple_misses, reinterpret_cast<int32_t*>(packed + offset));
+                check_cuda(cudaMemcpyAsync(tail, packed, offset + n * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, stream), "upload packed PLE misses");
+            }
+            gather_ple_table(table, M);
+            if (n) {
+                ple_store_rows_kernel<<<n, 128, 0, stream>>>(table, stride, slots,
+                    reinterpret_cast<const int32_t*>(tail + offset));
+                check_cuda(cudaGetLastError(), "cache packed PLE rows");
+            }
+        } catch (...) {
+            ple_device.init(0);
+            throw;
+        }
     }
 
     void run_ple(GpuLayer& L, int M, PleReadAhead* ahead = nullptr) {
@@ -15101,11 +15203,7 @@ struct GpuModel::Impl {
         }
 
         if (d_ple_table) {
-            dispatch_quant(ple_table.type, [&](auto tag) {
-                ple_gather_kernel<decltype(tag)::value><<<dim3(ple_n_heads, M), 128, 0, stream>>>(
-                    d_ple_table, ple_table.row_bytes, d_ple_indices.as<int64_t>(),
-                    d_ple_emb.as<float>(), ple_head_dim, ple_n_heads, width, ple_table_scale);
-            });
+            gather_ple_table(d_ple_table, M);
         } else {
             const size_t n_rows = size_t(M) * ple_n_heads;
             const size_t n_floats = size_t(M) * width;
@@ -15129,6 +15227,8 @@ struct GpuModel::Impl {
             };
             if (ple_file.is_open()) {
                 if (ahead) ahead->wait();
+                if (ple_device.size() && n_rows <= size_t(std::max(prefill_chunk, kMaxVerifyTokens)) * ple_n_heads)
+                    return gather_cached_ple(M, n_rows);
                 read_ple_file(h_ple_idx, n_rows, demand_stats, unpack);
             } else {
                 // Touch mmap-backed pages in file order as in the file path.
@@ -21811,7 +21911,13 @@ struct GpuModel::Impl {
             ahead.read = [this, tokens](int begin, int end) {
                 while (begin < end) {
                     const int next = begin + std::min(prefill_chunk, end - begin);
-                    const auto ids = ple_prefetch.rows(tokens, begin, next);
+                    auto ids = ple_prefetch.rows(tokens, begin, next);
+                    if (ple_device.size()) {
+                        const auto last = std::remove_if(ids.begin(), ids.end(),
+                            [&](int64_t row) { return ple_device.find(row) >= 0; });
+                        ple_ahead_skipped += ids.end() - last;
+                        ids.erase(last, ids.end());
+                    }
                     read_ple_file(ids.data(), ids.size(), ahead_stats, [](size_t, const uint8_t*) {});
                     begin = next;
                 }
@@ -22195,6 +22301,7 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
                                  is_last ? following : std::min(step_w, count - off - w));
         off += w;
     }
+    if (!following && impl_->ple_stats) impl_->report_ple_stats();
     return out;
 }
 Vec GpuModel::prefill(const std::vector<int>& tokens, bool logits) { return impl_->prefill(tokens, logits); }

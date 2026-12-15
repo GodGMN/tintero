@@ -1919,6 +1919,90 @@ The first-pass differences include both the host row cache and OS
 caching. These samples illustrate how much I/O depends on the input
 and prior requests. Both tests used the same SATA drives and DDR4 memory.
 
+### Hybrid PLE cache on gfx1201
+
+The optional VRAM cache stores packed rows of a single immutable PLE
+tensor. The host tracks four slots per set and replaces them in round-robin
+order. Next-window reads skip rows already on the card. Demand uses the
+GPU's indices, including the actual n-gram history at window boundaries.
+Only misses go through the RAM cache and file reader. The GPU gathers
+from the old slots and a contiguous upload of misses, then updates slots
+on the same stream. A collision cannot overwrite an input to that gather.
+The [memory limits](README.md#overlapping-ple-reads-across-prompt-windows)
+apply at startup. The feature is opt-in.
+
+To reproduce the inputs from the repository root, set `model` to the first
+IQ3_XXS shard and use a checkout containing the baseline commit.
+
+```sh
+export LC_ALL=C
+for file in docs/qwen4/README.md docs/qwen4/HIP.md src/qwen4/gpu_engine.cu src/ik2/*.cu
+do
+    git show "35284c7a:$file"
+done > ple-corpus.txt
+for budget in 0 2048 512
+do
+    TINTERO_QWEN4_MTP=0 TINTERO_QWEN4_PLE_VRAM_CACHE_MIB="$budget" \
+      python3 tools/qwen4_r9700.py --model "$model" --document ple-corpus.txt \
+        --long --log "ple-$budget.log"
+done
+```
+
+With `--document`, the resident benchmark warms up once on repeated
+text at 4K. It then uses disjoint excerpts at token offsets 0, 4,096,
+36,864 and 167,936 with the same Spanish chat suffix. It requires enough
+UTF-8 text to fill the excerpts. Omit `--long` to test only 4K. Each run
+prints the first 16 hex digits of a SHA-256 digest of the 48 output IDs.
+The engine log includes cumulative PLE counters without enabling the
+synchronizing GPU profiler.
+
+The R9700 ran the baseline at `35284c7a`, then the new engine with a
+2,048 MiB limit, then a 512 MiB limit. Each process used the IQ3_XXS
+model with Q8_0 n-grams, resident experts, FP16 KV, MTP off and no prefix
+reuse. The baseline and 2,048 MiB runs also dumped FP32 prompt logits.
+The startup and warm-up times are excluded. The first request at each
+length is a single sample. Repeat is the mean of two more requests at
+4K and 32K and a single additional request at 128K and 256K.
+
+| Input | Pass | Base (s) | 512 MiB (s) | 2 GiB (s) | Base reads (MiB) | 512 MiB reads (MiB) | 2 GiB reads (MiB) |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | First | 2.437 | 2.395 | 2.509 | 169.23 | 169.21 | 169.23 |
+| 4K | Repeat | 0.743 | 0.727 | 0.726 | 0.00 | 0.00 | 0.00 |
+| 32K | First | 14.666 | 12.800 | 14.213 | 1,024.16 | 951.34 | 959.25 |
+| 32K | Repeat | 12.478 | 6.171 | 6.158 | 858.14 | 0.01 | 0.00 |
+| 128K | First | 32.620 | 29.376 | 38.932 | 1,780.82 | 1,514.07 | 1,525.83 |
+| 128K | Repeat | 33.422 | 26.543 | 26.402 | 1,808.46 | 0.96 | 0.00 |
+| 256K | First | 70.758 | 60.022 | 60.210 | 4,018.52 | 2,663.80 | 2,653.53 |
+| 256K | Repeat | 70.818 | 58.498 | 58.365 | 4,014.03 | 20.25 | 0.13 |
+
+Times cover prefill only. Linux `read_bytes` covers the whole request
+including decode, other reads and the effects of the OS page cache.
+The page cache was left intact. The machine was shared and had only
+7.2 GiB of usable RAM. During the 2 GiB test swap usage grew from
+roughly 2.4 to 3.4 GiB. Its warm-up took 11.6 s of prefill versus 2.7 s
+for the baseline. Its first 32K decode ran at 21.23 tok/s versus 57.30,
+then recovered above 60 tok/s on both repeats. At 128K the first prefill
+took 19% longer despite fewer reads. These runs cannot isolate the cause
+of the outliers or predict first-pass gains on another host.
+
+The 2 GiB allocation held 15,773,452 packed slots plus upload scratch.
+Its directory used about 75 MiB of RAM. Total VRAM in use after the
+256K request rose from 20.83 to 22.83 GiB. On the second 256K input,
+the read-ahead worker skipped 4,177,088 resident rows. Process reads
+fell from 4,014.03 to 0.13 MiB. Prefill still took 58.365 s on the GPU
+and host together.
+
+All 48 generated IDs and all 248,320 FP32 prompt logits matched byte
+for byte between baseline and 2 GiB in each of the ten measured requests.
+The 512 MiB run checked the generated ID digests. A separate four-layer
+model matched the baseline with Q8_0, Q5_0 and IQ4_NL rows, including
+MTP, split weights and a 32-slot cache forced to evict rows.
+
+For this workload, start with 512 MiB. Its 3,930,712 slots used an
+index of about 19 MiB. Larger or more diverse working sets can change
+the trade-off. The experiment measures repeated input processing without
+prefix reuse. It does not establish a general decode speedup.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
