@@ -169,6 +169,10 @@ A separate run capped the expert cache at 3,250 MiB (2,870 rows) on the same GPU
 
 For long prompts on slow storage, try `TINTERO_QWEN4_PLE_READ_AHEAD=1` with `TINTERO_QWEN4_PLE_NEXT_WINDOW=1`. Once the current window has gathered its per-layer embeddings, a host worker reads the next window's rows into the existing cache while the GPU runs the remaining layers. The worker finishes before the engine advances to the next window. The GPU still computes the authoritative row indices.
 
+On gfx1201 the engine automatically caches packed PLE rows and reads one window ahead when it uses buffered file reads, the model layers and experts are resident on the GPU and the expert cache is inactive. A window then contains one chunk. The first gather reads on demand. Subsequent gathers use the rows requested by the preceding window, with a synchronous retry on a miss. The row data budget defaults to 32 MiB of host memory.
+
+Setting any of `TINTERO_QWEN4_PLE_READ_AHEAD`, `TINTERO_QWEN4_PLE_NEXT_WINDOW` or `TINTERO_QWEN4_PLE_ROW_CACHE` selects the manual settings. To restore synchronous reads without a row cache, set only `TINTERO_QWEN4_PLE_READ_AHEAD=0`. The [R9700 measurements](HIP.md#long-prompts-on-gfx1201) include repeated text and source code.
+
 On an L4 with 10,600 MiB free, four synthetic 32,768-token prompts used 8,192-token windows and 1,024-token chunks. Each prompt replaced 512 tokens in each of the last three windows with new random IDs, causing about 98 MiB of reads on first use. With two distinct prompts per setting in BAAB order, median prefill fell from 20.76 to 12.74 seconds. Repeating each prompt with the opposite setting took about 11.78 seconds in both modes. Prompt logits and 32 generated IDs matched within every pair. The gain depends on storage latency and prompt contents. There is no overlap across windows for a single 8,192-token window.
 
 ### Repeated edits to a shared document
@@ -650,10 +654,10 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | Environment variable | Effect |
 |---|---|
 | `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per causal subchunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). |
-| `TINTERO_QWEN4_PLE_ROW_CACHE` | Set to 1 to cache packed rows of file-backed per-layer embeddings in host RAM during prefill and decode. Default 0. |
+| `TINTERO_QWEN4_PLE_ROW_CACHE` | Set to 1 to cache packed rows of file-backed per-layer embeddings in host RAM during prefill and decode. Default 0 outside [automatic gfx1201 reads](#overlapping-ple-reads-across-prompt-windows). |
 | `TINTERO_QWEN4_PLE_ROW_CACHE_MIB` | Row data budget in MiB, default 32. The cache holds at most 131,072 rows and allocates its index separately. |
-| `TINTERO_QWEN4_PLE_READ_AHEAD` | Set to 1 to read rows for one upcoming prompt chunk while the GPU processes the prompt. Enables the row cache. Default 0. |
-| `TINTERO_QWEN4_PLE_NEXT_WINDOW` | With file-backed PLE and read-ahead enabled, set to 1 to fetch up to one more prompt window after the last PLE gather in the current window. Default 0. This can hide random reads on slow storage. It adds cache work and can delay cancellation until the read finishes. A prompt that fits in one window has no following window to fetch. |
+| `TINTERO_QWEN4_PLE_READ_AHEAD` | Set to 1 to read rows for one upcoming prompt chunk while the GPU processes the prompt. Enables the row cache. Default 0 outside [automatic gfx1201 reads](#overlapping-ple-reads-across-prompt-windows). |
+| `TINTERO_QWEN4_PLE_NEXT_WINDOW` | With file-backed PLE and read-ahead enabled, set to 1 to fetch up to one more prompt window after the last PLE gather in the current window. Default 0 outside [automatic gfx1201 reads](#overlapping-ple-reads-across-prompt-windows). This can hide random reads on slow storage. It adds cache work and can delay cancellation until the read finishes. A prompt that fits in one window has no following window to fetch. |
 | `TINTERO_QWEN4_DFLASH_PREFILL_WINDOW` | Enable layer-major prefill for text with a sliding-window DFlash2 drafter, elastic KV and offloaded experts. Defaults to 0. Uses the target prefill window below. |
 | `TINTERO_QWEN4_PREFILL_WINDOW` | Layer-major prefill window in tokens when experts are offloaded (default 8192; 0 disables windowing). Rounded down to a multiple of `TINTERO_QWEN4_PREFILL_CHUNK`. |
 | `TINTERO_QWEN4_PREFILL_FARTHEST` | While reading a prompt, evict the cold expert of the layer read most recently, which is needed last (default 1; 0 evicts in load order). |

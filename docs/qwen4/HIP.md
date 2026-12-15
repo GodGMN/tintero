@@ -1242,6 +1242,45 @@ Summed GPU time across 8,116 launches fell from 674.22 to 664.24 ms.
 Other kernels also ran faster in these single captures. The resident
 medians above exclude profiling and model loading.
 
+### Long prompts on gfx1201
+
+For buffered PLE reads on gfx1201 with resident layers and experts, the
+engine uses the host row cache and overlaps reads for the next window
+with GPU work for the current one. Each window holds one chunk in this
+configuration. The initial gather reads on demand. The worker starts
+after the gather and joins before the next window. This avoids launching
+another worker to hash and look up the same rows at the next window's
+start. The GPU still determines which rows to consume. A miss or a
+failed prefetch goes through the synchronous reader.
+
+The default packed row budget is 32 MiB plus the index. Setting only
+`TINTERO_QWEN4_PLE_READ_AHEAD=0` restores uncached synchronous reads.
+Explicit [PLE settings](README.md#overlapping-ple-reads-across-prompt-windows),
+direct I/O, mapped PLE tables and expert-cache runs keep their previous policies.
+
+On the R9700, two 32,768-token inputs replaced the repeated text in
+the resident benchmark with source code. The prefixes started at token
+offsets 0 and 35,000 in the first 250,000 characters of
+`src/qwen4/gpu_engine.cu` from `50c6a386`. Both ended with the same
+Spanish chat. Each process loaded IQ3_XXS with MTP off, FP16 KV, a
+262,144-token context and no prefix reuse, then warmed up at 4,096 tokens.
+The manual run used the original binary with both PLE read-ahead and
+next-window reads enabled. The last run includes the FP16 changes below.
+
+| 32K code, prefill seconds | First A | Repeat A¹ | First B | Repeat B | Read calls, repeat A¹ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `50c6a386` | 20.94 | 6.73 | 9.39 | 6.69 | 271,218 |
+| Manual prefetch | 9.79 | 6.59 | 6.70 | 6.61 | 50,323 |
+| Automatic prefetch | 12.72 | 6.56 | 6.91 | 6.59 | 48,622 |
+
+¹ Mean of two repeats. The other columns are single observations.
+Read calls are changes in the engine's Linux `/proc/PID/io` `syscr`
+counter over the full request, including decode. They include reads
+served from the OS cache. Physical reads on the first A request were
+474, 168 and 221 MiB respectively. The OS cache was uncontrolled,
+so first-pass times cannot isolate the effect of prefetching.
+All three configurations produced the same 48 greedy IDs for each input.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

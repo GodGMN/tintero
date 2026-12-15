@@ -12222,6 +12222,7 @@ struct GpuModel::Impl {
     PleReadStats demand_stats, ahead_stats;
     PlePrefetchHash ple_prefetch;
     bool ple_read_ahead = false;
+    bool ple_auto_window = false;
     int64_t* h_ple_idx = nullptr;
     size_t h_ple_idx_cap = 0;
     float* h_ple_emb = nullptr;
@@ -12828,9 +12829,8 @@ struct GpuModel::Impl {
             ple_dilation = static_cast<int>(mults.size());
             ple_hist_cap = (ple_kernel - 1) * ple_dilation + 1;
 
-            if (env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) {
+            if (gfx1201 || env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) {
                 ple_prefetch = {mults, offsets, vocabs, ple_heads_per_ngram, ple_eos};
-                ple_read_ahead = ple_prefetch.valid(ple_table.rows);
             }
             d_ple_mults.alloc(mults.size() * sizeof(int64_t));
             d_ple_offsets.alloc(offsets.size() * sizeof(int64_t));
@@ -13139,12 +13139,23 @@ struct GpuModel::Impl {
         }
         if (has_any_ple) {
             init_ple_gather();
+            // With resident experts each window is one chunk. Fetch the following
+            // chunk while the GPU runs this one. Respect explicit cache policies.
+            ple_auto_window = gfx1201 && !cache.total_rows && all_gpu && experts_gpu &&
+                              ple_file.is_open() && !ple_file.is_direct() &&
+                              env_tristate("TINTERO_QWEN4_PLE_READ_AHEAD") < 0 &&
+                              env_tristate("TINTERO_QWEN4_PLE_ROW_CACHE") < 0 &&
+                              env_tristate("TINTERO_QWEN4_PLE_NEXT_WINDOW") < 0;
+            ple_read_ahead = (ple_auto_window || env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) &&
+                             ple_prefetch.valid(ple_table.rows);
             if (ple_file.is_open() && (env_flag("TINTERO_QWEN4_PLE_ROW_CACHE") || ple_read_ahead)) {
                 size_t ple_mib = 32u << 20;
                 if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_PLE_ROW_CACHE_MIB", parsed) && parsed > 0) {
                     ple_mib = parsed;
                 }
                 ple_rows.init(ple_table.row_bytes, ple_mib);
+                if (ple_auto_window && ple_rows.enabled())
+                    std::fprintf(stderr, "tintero: Qwen4 PLE automatic next-window reads on gfx1201\n");
             }
             ple_on_host = !(ple_table.on_gpu && d_ple_table);
         }
@@ -21742,7 +21753,7 @@ struct GpuModel::Impl {
         if (W > kMaxVerifyTokens && prefill_chunk > kMaxVerifyTokens && ple_read_ahead && ple_rows.enabled() && !verifying) {
             ahead.end = W;
             ahead.chunk = prefill_chunk;
-            if (following > 0 && env_flag("TINTERO_QWEN4_PLE_NEXT_WINDOW"))
+            if (following > 0 && (ple_auto_window || env_flag("TINTERO_QWEN4_PLE_NEXT_WINDOW")))
                 ahead.following = std::min(W, following);
             ahead.read = [this, tokens](int begin, int end) {
                 while (begin < end) {
@@ -21752,7 +21763,10 @@ struct GpuModel::Impl {
                     begin = next;
                 }
             };
-            ahead.start_next();
+            // The previous window already requested this range. On the first
+            // window demand can read it directly without launching a worker.
+            if (ple_auto_window) ahead.next = W;
+            else ahead.start_next();
             reader = &ahead;
         }
         // An intermediate checkpoint also needs the draft KV ring at that boundary.
