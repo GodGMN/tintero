@@ -9193,7 +9193,7 @@ __device__ __forceinline__ int iq_tile_expert(const int* offsets, int experts, i
 
 // Only the LDS tile passes between waves. Global inputs are read-only
 // and each thread owns its output, so no global cache fence is needed.
-__device__ __forceinline__ void iq_gate_tile_barrier() {
+__device__ __forceinline__ void iq_tile_barrier() {
 #if QWEN4_DEVICE_RDNA4_WMMA && defined(__CLK_LOCAL_MEM_FENCE)
     __work_group_barrier(__CLK_LOCAL_MEM_FENCE);
 #else
@@ -9342,7 +9342,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                     if ((tid & 3) < 2) s_dsx[tok_row1][tid & 1] = __floats2half2_rn(0.0f, 0.0f);
                 }
 #endif
-                iq_gate_tile_barrier();
+                iq_tile_barrier();
 
 #if QWEN4_DEVICE_RDNA2_SDOT4
                 if (warp_groups > 0) {
@@ -9423,7 +9423,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                     }
                 }
 #endif
-                iq_gate_tile_barrier();
+                iq_tile_barrier();
             }
         }
 #if QWEN4_DEVICE_RDNA2_SDOT4
@@ -9516,6 +9516,9 @@ moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_byt
 #endif
 #if QWEN4_DEVICE_RDNA4_WMMA
     static_assert(kQ8DownTokens == kIqWmmaTokens);
+    // IQ4_XS needs fewer registers with immediate staging and one K32
+    // group at a time, especially on long expert batches.
+    constexpr bool kCompact = Q == QUANT_IQ4_XS;
     constexpr int stride = kIqWmmaStride;
     __shared__ __align__(16) __half s_dsx[2 * kQ8DownTokens];
 #else
@@ -9556,9 +9559,15 @@ moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_byt
 #endif
             for (int s64 = 0; s64 < 4; ++s64) {
                 const int k = k0 + s64 * 64;
+#if QWEN4_DEVICE_RDNA4_WMMA
+                // Start the Q8 loads before the independent IQ grid lookups.
+                IqWmmaActivation activation;
+                if constexpr (!kCompact) activation.load(xq, xds, k);
+#endif
                 decode_iq_group<Q>(blk, 2 * s64 + half_id, live_row).store(s_wd[stage_row], s_dd[stage_row], half_id);
 #if QWEN4_DEVICE_RDNA4_WMMA
-                stage_iq_wmma_activation(s_x, s_dsx, xq, xds, k);
+                if constexpr (kCompact) stage_iq_wmma_activation(s_x, s_dsx, xq, xds, k);
+                else activation.store(s_x, s_dsx);
 #else
                 const int tok_seg = (tid & 3) * 16;
                 if (xq) {
@@ -9571,14 +9580,14 @@ moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_byt
                     if ((tid & 3) < 2) s_dsx[tok_row][tid & 1] = __floats2half2_rn(0.0f, 0.0f);
                 }
 #endif
-                __syncthreads();
+                iq_tile_barrier();
 
 #if QWEN4_DEVICE_RDNA2_SDOT4
                 if (warp_groups > 0) rdna2_sdot4_tile<kTwoHalf>(s_wd, s_dd, s_x, s_dsx, warp_m * 32, tok_base, c);
 #elif QWEN4_DEVICE_RDNA4_WMMA
                 if (warp_groups > 0) {
                     const int r = warp_m * 32;
-                    c.add<kTwoHalf>(s_wd + r, s_dd + r, s_x + tok_base, s_dsx + tok_base);
+                    c.add<kTwoHalf, kCompact>(s_wd + r, s_dd + r, s_x + tok_base, s_dsx + tok_base);
                 }
 #else
                 if (warp_groups > 0) {
@@ -9645,7 +9654,7 @@ moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_byt
                     }
                 }
 #endif
-                __syncthreads();
+                iq_tile_barrier();
             }
         }
 #if QWEN4_DEVICE_RDNA2_SDOT4

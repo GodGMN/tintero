@@ -220,9 +220,9 @@ void test_s8(std::mt19937& rng) {
 }
 
 #if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
-// Use the production activation loader and a pair of waves per token
+// Use the production activation loaders and a pair of waves per token
 // range, one for each weight scale layout. Check padded tokens too.
-template <int TokenTiles>
+template <int TokenTiles, bool Compact = false>
 __global__ void iq_tile_kernel(const int8_t* w, const int8_t* x, const float* d, const __half2* dx,
                                float* out, int live) {
 #if QWEN4_DEVICE_RDNA4_WMMA
@@ -235,8 +235,15 @@ __global__ void iq_tile_kernel(const int8_t* w, const int8_t* x, const float* d,
     const int token = tid >> 2;
     for (int i = tid; i < 32 * 64; i += blockDim.x) sw[i / 64][i % 64] = w[i];
     if (tid < 32 * 4) sd[tid / 4][tid % 4] = d[tid];
-    qwen4::stage_iq_wmma_activation(sx, sdx, token < live ? x + token * 64 : nullptr,
-                                    token < live ? dx + token * 2 : nullptr, 0);
+    const auto* q = token < live ? x + token * 64 : nullptr;
+    const auto* ds = token < live ? dx + token * 2 : nullptr;
+    if constexpr (TokenTiles == 1 || Compact) {
+        qwen4::stage_iq_wmma_activation(sx, sdx, q, ds, 0);
+    } else {
+        qwen4::IqWmmaActivation activation;
+        activation.load(q, ds, 0);
+        activation.store(sx, sdx);
+    }
     __syncthreads();
 
     const int first = (tid / 64) * 16 * TokenTiles;
@@ -244,7 +251,7 @@ __global__ void iq_tile_kernel(const int8_t* w, const int8_t* x, const float* d,
     const int split = (tid / 32) & 1;
     qwen4::IqWmmaTile<TokenTiles> tile{};
     if (split) tile.template add<true>(sw, sd, sx + first, sdx + first);
-    else tile.template add<false>(sw, sd, sx + first, sdx + first);
+    else tile.template add<false, Compact>(sw, sd, sx + first, sdx + first);
     for (int r = 0; r < 2; ++r)
         for (int t = 0; t < TokenTiles; ++t)
             for (int i = 0; i < 8; ++i)
@@ -287,10 +294,12 @@ void test_iq_tile(std::mt19937& rng) {
             }
     int mismatches = 0;
     for (int live : {64, 37}) {
-        for (int tiles : {1, 2}) {
+        enum Schedule { GateUp, Down, DownIQ4XS };
+        for (auto schedule : {GateUp, Down, DownIQ4XS}) {
             check(cudaMemset(dy, 0xff, outputs * sizeof(float)), "clear IQ WMMA output");
-            if (tiles == 1) iq_tile_kernel<1><<<1, 256>>>(dw, da, dd, ds, dy, live);
-            else iq_tile_kernel<2><<<1, 256>>>(dw, da, dd, ds, dy, live);
+            if (schedule == GateUp) iq_tile_kernel<1><<<1, 256>>>(dw, da, dd, ds, dy, live);
+            else if (schedule == Down) iq_tile_kernel<2><<<1, 256>>>(dw, da, dd, ds, dy, live);
+            else iq_tile_kernel<2, true><<<1, 256>>>(dw, da, dd, ds, dy, live);
             check(cudaGetLastError(), "IQ WMMA launch");
             const auto y = download(dy, outputs);
             for (int i = 0; i < outputs; ++i)

@@ -314,7 +314,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
-                     n_experts: int = 16, attn_head_dim: int = 256):
+                     n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -353,7 +353,6 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
 
     # MoE
     k_used = 4
-    ff_dim = 256
     sh_ff_dim = 256
 
     kvs = [
@@ -1837,6 +1836,10 @@ def iq_tile_models(tmp: Path):
             # scale layouts. Exercise a partial, full and extra token tile.
             model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed, n_experts=4, width=512)
             yield "iq-wide", model, split, (191, 192, 193), 2
+            # Down reads two 256-column weight blocks on the 35B model.
+            # Cross the 32-token wave boundary in the second expert tile.
+            model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed, n_experts=4, ff_dim=512)
+            yield "iq-down", model, split, (95, 96, 97), 2
 
     # Top-4 routing with four experts sends every token to the IQ1_M gate/up
     # tiles. Cross both the 16-token fast path and the 64-token tile boundary.

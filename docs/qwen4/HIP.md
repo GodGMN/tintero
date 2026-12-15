@@ -1568,8 +1568,8 @@ The [native INT8 tile](../../src/qwen4/iq_wmma.cuh) now unrolls both
 32-column groups for gate/up. For IQ2_XS and IQ2_S each group requires
 two integer products with separate scales. A compiler scheduling
 barrier at each 16-row tile limits how many of those products stay
-live together. The FP32 accumulation order is unchanged. The down
-projection still processes one group at a time.
+live together. The FP32 accumulation order is unchanged. At this
+stage the down projection still processed one group at a time.
 
 The [gate/up kernel](../../src/qwen4/gpu_engine.cu) synchronizes the
 block before consuming and before overwriting each shared tile. On
@@ -1651,6 +1651,115 @@ Decode throughput varied by less than 1%. These differences are small
 relative to run-to-run variation, especially for 48-token responses.
 
 All 48 greedy IDs matched the previous engine at each input length
+within each mode. The first differences between modes remained at
+output token 30 for 128K and 40 for 256K. Without MTP, all 248,320
+FP32 prompt logits matched byte for byte at each length.
+
+### Scheduling IQ expert down projections on gfx1201
+
+The [down kernel](../../src/qwen4/gpu_engine.cu) now limits both
+workgroup fences per 64 columns to LDS, as in gate/up. Only the
+shared tile passes between waves. Other targets and builds without
+native WMMA retain the full fences.
+
+For IQ2 and IQ3 the kernel starts loading Q8_1 values and scales
+before decoding the weights. The [WMMA tile](../../src/qwen4/iq_wmma.cuh)
+unrolls both 32-column groups for IQ2_XXS, IQ3_XXS and IQ3_S.
+IQ2_XS and IQ2_S still process one group at a time because they need
+separate integer products for each 16-column half. A compiler
+scheduling barrier limits live products across row tiles. IQ4_XS
+keeps immediate staging and one group per iteration to limit register
+use. The FP32 accumulation order and the
+[output stripe widths](#iq-expert-down-projection-and-reduction-on-gfx1201)
+are unchanged.
+
+An isolated replay compared against `217e2218` using recorded expert
+counts and formats with synthetic operands. The table sums per-layer
+medians over 17 runs of the projection and eight-expert reduction.
+Launch order alternated by layer. All 200 cases matched bit for bit
+and 194 ran faster.
+
+| Tokens per chunk | Cases | Before (ms) | After (ms) | Reduction |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 160 | 65.59 | 62.10 | 5.3% |
+| 512 | 40 | 11.45 | 10.81 | 5.6% |
+
+Two sweeps scaled layer 16's counts from 128 to 2,048 tokens. Each
+case used six batches of 31 runs per version, alternating in ABBA
+order. In each sweep 40 of 42 cases improved. The largest slowdown
+was 0.45% for IQ4_XS at 2,048 tokens. Applying the IQ3 schedule to
+IQ4_XS had slowed that case by 2.7–3.0% in two earlier sweeps.
+
+Another 54 direct comparisons matched all FP32 projection outputs
+across six formats, including partial rows, empty experts, active
+lists and remapped slots. Gate/up retains its original load order.
+All 195 gate/up cases matched bit for bit and their summed medians
+increased by 0.12%.
+
+All 19 Qwen4 CTest targets passed on the R9700. The WMMA test now
+checks both down schedules and gate/up against a CPU reference with
+64 and 37 live tokens. The engine and the test passed HIP syntax
+checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201, including
+gfx1201 with `QWEN4_NO_RDNA4_WMMA`. All six gfx1201 down kernels
+retain two workgroup barriers in the inner loop with no global cache
+invalidations or scratch loads or stores.
+
+All 66 `--iq-reference` comparisons matched `217e2218` on eight
+greedy IDs and all 128 FP32 prompt logits. The six new cases use
+the 35B model's 512 intermediate columns, so down accumulates over
+two weight blocks. Each expert receives 95, 96 or 97 tokens to cross
+the 32-token wave boundary in the second tile, with and without the
+expert cache. A separate 2,048-wide model with eight routes matched
+in 11 cases using the default stripes and four more with
+`TINTERO_QWEN4_RDNA4_MOE_DOWN=0`.
+
+The [128K profile](#qsa-profile-at-128k-on-gfx1201) used the same
+IQ3_XXS model, tokens, 1,024-token chunks, FP16 KV and MTP off.
+Both builds produced token 6374 with byte-identical FP32 prompt
+logits. The table includes all down launches, including outliers.
+
+| Format | Calls | Total before (ms) | Total after (ms) | Median before (µs) | Median after (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| IQ3_S | 7,680 | 1,396.93 | 1,324.86 | 182.0 | 172.2 |
+| IQ2_S | 1,024 | 207.71 | 183.12 | 201.0 | 177.5 |
+| IQ3_XXS | 1,024 | 171.54 | 166.70 | 167.6 | 162.6 |
+| IQ2_XS | 256 | 45.40 | 40.62 | 177.0 | 158.8 |
+| IQ2_XXS | 256 | 35.66 | 34.07 | 139.4 | 132.7 |
+| Total | 10,240 | 1,857.24 | 1,749.37 | — | — |
+
+Down took 107.87 ms less GPU time (5.8%) and improved in every
+32K interval. IQ3_S accounted for 72.07 ms of the saving. Its VGPR
+allocation fell from 96 to 88 per lane. IQ3_XXS went from 96 to 112.
+All five formats still used 16,384 bytes of LDS per block and zero
+scratch. IQ4_XS did not occur in this model's down projections.
+
+Gate/up medians fell by less than 1% in each format, but its total
+rose from 3,278.50 to 3,306.70 ms. The two captures include a
+52.97 ms IQ2_XXS launch before and an 82.53 ms IQ2_S launch after.
+Summed GPU time across the 128 prefill chunks went from 23,398.75
+to 23,291.65 ms.
+
+The [resident benchmark](#resident-fp16-kv-at-256k-on-gfx1201) ran
+without profiling or prefix reuse, with FP16 KV and a repeated
+prompt. After a 4K warm-up, each mode ran three requests at 4K and
+two each at 128K and 256K. The table shows median throughput.
+
+| Input | MTP | Prefill before (tok/s) | Prefill after (tok/s) | Decode before (tok/s) | Decode after (tok/s) |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 5,847.73 | 5,875.16 | 60.82 | 60.92 |
+| 4,096 | On | 5,786.45 | 5,825.17 | 88.16 | 87.87 |
+| 131,072 | Off | 5,179.03 | 5,198.54 | 59.60 | 59.73 |
+| 131,072 | On | 5,139.95 | 5,165.13 | 86.47 | 86.37 |
+| 262,096 | Off | 4,654.10 | 4,671.78 | 58.89 | 59.00 |
+| 262,096 | On | 4,614.32 | 4,636.24 | 91.28 | 90.95 |
+
+Prefill throughput increased by 0.4–0.7% in these runs. At 256K
+the median prefill saved 0.21 seconds without MTP and 0.27 seconds
+with MTP. Decode throughput varied by less than 0.4%. With two long
+requests per mode and 48 output tokens, small differences can reflect
+run-to-run variation.
+
+All 48 generated IDs matched the previous engine at each length
 within each mode. The first differences between modes remained at
 output token 30 for 128K and 40 for 256K. Without MTP, all 248,320
 FP32 prompt logits matched byte for byte at each length.

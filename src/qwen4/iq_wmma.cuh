@@ -15,17 +15,42 @@ constexpr int kIqWmmaTokens = 64;
 
 // Four threads stage one token. IQ products use only the Q8_1 scale,
 // so keep one contiguous row of FP16 scales per K32 group in LDS.
+__device__ __forceinline__ uint4 load_iq_wmma_values(const int8_t* q, int k) {
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (q) __builtin_memcpy(&v, q + k + (threadIdx.x & 3) * 16, sizeof(v));
+    return v;
+}
+
+// Gate/up writes values immediately, before fetching the scales.
+// Odd rows are only 8-byte aligned, so use memcpy for the LDS stores.
 __device__ __forceinline__ void stage_iq_wmma_activation(
     int8_t (*x)[kIqWmmaStride], __half* scales, const int8_t* q, const __half2* ds, int k) {
     const int token = threadIdx.x >> 2;
     const int part = threadIdx.x & 3;
-    // Odd rows are only 8-byte aligned. Avoid a uint4 alignment assumption.
-    uint4 v = make_uint4(0, 0, 0, 0);
-    if (q) __builtin_memcpy(&v, q + k + part * 16, sizeof(v));
+    const uint4 v = load_iq_wmma_values(q, k);
     __builtin_memcpy(&x[token][part * 16], &v, sizeof(v));
     if (part < 2)
         scales[part * kIqWmmaTokens + token] = ds ? __low2half(ds[(k >> 5) + part]) : __float2half(0.0f);
 }
+
+// Down can overlap both global reads with the expert weight decode.
+struct IqWmmaActivation {
+    uint4 values;
+    __half scale;
+
+    __device__ __forceinline__ void load(const int8_t* q, const __half2* ds, int k) {
+        const int part = threadIdx.x & 3;
+        values = load_iq_wmma_values(q, k);
+        scale = __float2half(0.0f);
+        if (q && part < 2) scale = __low2half(ds[(k >> 5) + part]);
+    }
+
+    __device__ __forceinline__ void store(int8_t (*x)[kIqWmmaStride], __half* scales) const {
+        const int token = threadIdx.x >> 2, part = threadIdx.x & 3;
+        __builtin_memcpy(&x[token][part * 16], &values, sizeof(values));
+        if (part < 2) scales[part * kIqWmmaTokens + token] = scale;
+    }
+};
 
 // A wave covers 32 output rows and 16 or 32 tokens. Put activations on the left so
 // the 16 lanes of a half-wave write consecutive output rows for each token.
@@ -38,16 +63,16 @@ struct IqWmmaTile {
     __device__ static int row(int r) { return r * 16 + (threadIdx.x & 15); }
     __device__ static int token(int t, int i) { return t * 16 + (threadIdx.x & 16) / 2 + i; }
 
-    template <bool Split, int Stride>
+    template <bool Split, bool Compact = false, int Stride>
     __device__ __forceinline__ void add(const int8_t (*weights)[Stride], const float (*scales)[4],
                                         const int8_t (*x)[Stride], const __half* ds) {
         using Bytes = int __attribute__((ext_vector_type(2)));
         using Sums = int __attribute__((ext_vector_type(8)));
         const int lane = threadIdx.x & 15;
         const int half_k = (threadIdx.x & 16) / 2;
-        // Gate/up uses one token tile and can issue both K32 groups
-        // together. Down already keeps two token tiles live.
-        constexpr int groups_per_step = TokenTiles == 1 ? 2 : 1;
+        // Split-scale down already has two token tiles and two integer
+        // products live per row. Keep its K32 groups separate.
+        constexpr int groups_per_step = Compact || (TokenTiles == 2 && Split) ? 1 : 2;
         #pragma unroll groups_per_step
         for (int sub = 0; sub < 2; ++sub) {
             const int k = sub * 32 + half_k;
@@ -60,10 +85,9 @@ struct IqWmmaTile {
                 __builtin_memcpy(scale, ds + sub * kIqWmmaTokens + token(t, 0), sizeof(scale));
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-                    // Split scales need two independent WMMA results per
-                    // row tile. Keep the scheduler from hoisting the next
-                    // pair while the previous pair is still live.
-                    if constexpr (TokenTiles == 1 && Split) __builtin_amdgcn_sched_barrier(0);
+                    // Limit live WMMA results when processing two token
+                    // tiles or two independent scales per row.
+                    if constexpr (!Compact && (TokenTiles == 2 || Split)) __builtin_amdgcn_sched_barrier(0);
                     Bytes b0, b1;
                     __builtin_memcpy(&b0, &weights[row(r)][k], sizeof(b0));
                     __builtin_memcpy(&b1, &weights[row(r)][k + 16], sizeof(b1));
