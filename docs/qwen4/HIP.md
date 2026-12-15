@@ -1942,7 +1942,8 @@ do
 done > ple-corpus.txt
 for budget in 0 2048 512
 do
-    TINTERO_QWEN4_MTP=0 TINTERO_QWEN4_PLE_VRAM_CACHE_MIB="$budget" \
+    TINTERO_QWEN4_MTP=0 TINTERO_QWEN4_PLE_IO_DEPTH=0 \
+      TINTERO_QWEN4_PLE_VRAM_CACHE_MIB="$budget" \
       python3 tools/qwen4_r9700.py --model "$model" --document ple-corpus.txt \
         --long --log "ple-$budget.log"
 done
@@ -2002,6 +2003,116 @@ For this workload, start with 512 MiB. Its 3,930,712 slots used an
 index of about 19 MiB. Larger or more diverse working sets can change
 the trade-off. The experiment measures repeated input processing without
 prefix reuse. It does not establish a general decode speedup.
+
+### Linux page read-ahead for PLE on gfx1201
+
+The [hybrid cache](#hybrid-ple-cache-on-gfx1201) enables page-aware
+buffered reads on Linux. For each sorted batch the reader coalesces
+rows over at most 16 KiB, breaking at gaps of one or more unused pages.
+The calculation includes the file offset of the tensor and both pages
+of any row that crosses a boundary. Small batches read directly. With the
+default depth of 64, batches larger than 64 ranges start by requesting
+the first 64 via `POSIX_FADV_WILLNEED`. Each worker requests another
+range before reading its own. The OS may ignore these hints. After
+each read the engine leaves the pages available for reuse. Only
+successful exact reads populate the row cache. Setting the depth to
+zero restores the old grouping and page discard policy.
+
+When the worker finishes reading the next window early, it can request
+pages for one more window. It skips resident rows, stops issuing hints when the
+current window finishes and joins before the caller releases the prompt.
+The second window only warms the OS cache. This keeps the next window's
+packed rows in the host cache. The GPU still computes all demand indices.
+
+To compare both policies on the same binary, use the corpus above and
+run the following commands. The standard tool adds a second repeat
+at 4K and 32K.
+
+```sh
+for depth in 0 64
+do
+    TINTERO_QWEN4_MTP=0 TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 \
+      TINTERO_QWEN4_PLE_IO_DEPTH="$depth" python3 tools/qwen4_r9700.py \
+        --model "$model" --document ple-corpus.txt --long --log "io-$depth.log"
+done
+```
+
+On the R9700 with the SATA SSD, the baseline at `a440e961` and the
+updated engine used 512 MiB of PLE VRAM, FP16 KV, no prefix reuse and
+no MTP. Both ran the same warm-up and four disjoint excerpts, with one
+repeat per excerpt. Each row reports the first pass only. Seconds are
+prefill time. MiB are Linux process storage reads over the entire request,
+including decode. Hints count advisory ranges in the second upcoming
+window. Wait measures time the host spent joining the worker at window
+boundaries. It can overlap outstanding GPU execution.
+
+| Input | Base (s) | New (s) | Change | Base (MiB) | New (MiB) | Hints | Wait (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | 2.938 | 9.496 | +223.2% | 169.22 | 168.16 | 0 | 1.528 |
+| 32K | 13.312 | 23.557 | +77.0% | 963.71 | 942.27 | 1,234 | 18.083 |
+| 128K | 29.555 | 28.207 | -4.6% | 1,545.64 | 1,504.70 | 3,254 | 13.399 |
+| 256K | 60.150 | 58.855 | -2.2% | 2,720.44 | 2,652.91 | 3,469 | 22.711 |
+
+This first run had large outliers. The new process took 13.02 s for
+the warm-up including decode versus 3.61 s for the baseline. Its first
+4K and 32K inputs coincided with memory pressure on the shared machine.
+Linux reported a 10-second full memory stall average of 41.86% during
+the first 32K request. The page cache was left intact. These single
+observations cannot establish the cause of the slowdown. The four repeat
+prefills were within 0.4% of baseline. All 48 generated IDs and all
+248,320 FP32 prompt logits matched byte for byte on each of the eight
+requests.
+
+An isolated buffered reader test used eight workers, 12 batches of
+10,000 random 136-byte rows per policy and a fresh host row cache per
+batch. It rotated the order of the three policies. Median elapsed time
+was 511 ms with the previous reader, 518 ms with page grouping and
+retention alone and 438 ms with the 64-run look-ahead as well. This
+measures the reader without model execution or the second window.
+
+To check the short inputs, we ran the same binary at depth 64 and
+then depth 0. Each process alternated three disjoint 4K excerpts with
+three 32K excerpts. The page cache appears to have favored depth 0
+on the first pair. The first 32K request read 370 MiB at depth 0 and
+938 MiB at depth 64, making those times hard to compare.
+
+We repeated the six excerpts at depth 0 and then 64, starting a fresh
+process per setting. Before the warm-up and each request, outside the
+timed interval, we asked Linux to discard cached pages of the Q8_0
+n-gram file alone. The engine's RAM and VRAM caches stayed populated
+between requests. The following call is advisory and can affect other
+processes using the same file.
+
+```python
+import os
+
+with ngram_path.open("rb") as shard:
+    os.posix_fadvise(shard.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+```
+
+Offsets are in corpus tokens. Stall is the increase in the system-wide
+memory pressure counter (the `full` total in `/proc/pressure/memory`)
+during each entire request, converted to seconds.
+
+| Input | Offset | Depth 0 (s) | Depth 64 (s) | Change | Reads 0 (MiB) | Reads 64 (MiB) | Stall 0 (s) | Stall 64 (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | 0 | 2.373 | 2.091 | -11.9% | 169.27 | 167.95 | 0.000 | 0.000 |
+| 32K | 4,096 | 12.681 | 10.984 | -13.4% | 954.27 | 947.20 | 0.011 | 0.019 |
+| 4K | 36,864 | 1.472 | 1.234 | -16.2% | 92.60 | 92.20 | 0.000 | 0.000 |
+| 32K | 40,960 | 8.310 | 7.473 | -10.1% | 576.95 | 573.77 | 0.000 | 0.000 |
+| 4K | 73,728 | 1.294 | 1.153 | -10.9% | 84.89 | 84.47 | 0.000 | 0.000 |
+| 32K | 77,824 | 6.462 | 6.371 | -1.4% | 269.74 | 268.88 | 0.000 | 0.000 |
+
+Across the three excerpts per size, mean prefill fell from 1.713 to
+1.493 s at 4K (12.8%) and from 9.151 to 8.276 s at 32K (9.6%).
+The amount read differed by less than 1% in each pair. The two
+excluded warm-ups had different process reads (6.47 and 128.31 MiB).
+Benefits varied with the excerpt and the rows already in RAM or VRAM.
+There was no consistent decode gain. All 12 pairs from the two
+short-input comparisons matched on all 48 generated IDs and all
+248,320 FP32 prompt logits, byte for byte. A small GPU model also
+matched the baseline with Q8_0, Q5_0 and IQ4_NL, including MTP and
+a 32-slot cache.
 
 ## Test kit
 

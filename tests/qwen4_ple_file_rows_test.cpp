@@ -2,10 +2,13 @@
 #include "../src/ik2/ik2_host_store.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <random>
+#include <thread>
 
 namespace {
 void require(bool ok, const char* message) {
@@ -33,24 +36,83 @@ struct Fixture {
         std::filesystem::remove(path, ec);
     }
 
-    void gather(const std::vector<int64_t>& ids, int fail_row = -1) {
+    void gather(const std::vector<int64_t>& ids, int fail_row = -1,
+                const qwen4::PlePageHints* pages = nullptr) {
         std::vector<uint8_t> result(ids.size() * width);
         qwen4::read_ple_rows(ids.data(), ids.size(), width, cache,
             [&](int n, auto&& fn) { pool.parallel_for(n, fn); },
             [&](int64_t row, size_t size, uint8_t* dst) {
                 ++reads;
                 if (row == fail_row) throw std::runtime_error("injected read failure");
-                file.pread_exact(row * width, size, dst);
+                file.pread_exact(row * width, size, dst, !pages);
             },
             [&](size_t slot, const uint8_t* bytes) {
                 std::memcpy(result.data() + slot * width, bytes, width);
-            });
+            }, nullptr, pages);
         for (size_t i = 0; i < ids.size(); ++i) {
             require(!std::memcmp(result.data() + i * width, data.data() + ids[i] * width, width),
                     "wrong packed bytes or output slot");
         }
     }
 };
+
+void test_page_reads() {
+    Fixture f;
+    f.cache.init(f.width);
+    using Range = std::pair<int64_t, size_t>;
+    std::mutex mutex;
+    std::vector<Range> hints;
+    // At this tensor offset row 0 straddles pages 0 and 1, so it can share
+    // a read with row 58 on page 2. Page 3 has no useful bytes.
+    qwen4::PlePageHints pages{4096 - 36, 4096, 2, [&](int64_t row, size_t bytes) {
+        std::lock_guard<std::mutex> guard(mutex);
+        hints.emplace_back(row, bytes);
+    }};
+    const std::vector<int64_t> ids{500, 180, 0, 340, 58, 176, 58};
+    const std::vector<Range> expected{{0, 59 * f.width}, {176, 5 * f.width}, {340, f.width}, {500, f.width}};
+    f.gather(ids, -1, &pages);
+    std::sort(hints.begin(), hints.end());
+    require(hints == expected && f.reads == 4, "page gap, duplicate or sliding queue");
+    hints.clear();
+    f.gather(ids, -1, &pages);
+    f.gather({42}, -1, &pages);
+    require(hints.empty() && f.reads == 5, "hinted a cache hit or small demand");
+
+    f.cache.init(f.width);
+    bool failed = false;
+    try {
+        f.gather(ids, 340, &pages);
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    require(failed && !f.cache.find(0) && !f.cache.find(500), "hint suppressed an exact read error");
+    std::atomic<bool> stop{false};
+    auto extra = ids;
+    hints.clear();
+    require(pages.warm(extra, f.width, stop) == expected.size() && hints == expected, "extra window grouping");
+    hints.clear();
+    pages.hint = [&](int64_t row, size_t size) {
+        hints.emplace_back(row, size);
+        stop = true;
+    };
+    require(pages.warm(extra, f.width, stop) == 1 && hints.front() == expected.front(), "late hint after stop");
+    require(pages.warm(extra, f.width, stop) == 0, "expired extra window");
+
+    // The owner interrupts speculative work and joins even on early return.
+    std::atomic<bool> done{false};
+    {
+        qwen4::PleReadAhead ahead;
+        ahead.end = ahead.chunk = 1;
+        ahead.read = [&](int, int) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!ahead.stop_extra.load() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            done = ahead.stop_extra.load();
+        };
+        ahead.start_next();
+    }
+    require(done, "worker outlived prompt");
+}
 
 void test_file_cache() {
     Fixture f;
@@ -238,6 +300,7 @@ void test_ahead() {
 int main() {
     try {
         test_file_cache();
+        test_page_reads();
         test_device_rows();
         test_ahead();
     } catch (const std::exception& e) {

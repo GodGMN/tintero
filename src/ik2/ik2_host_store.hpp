@@ -430,8 +430,15 @@ public:
     uint64_t file_size() const { return size_; }
     const std::string& path() const { return path_; }
 
+#if defined(__linux__)
+    // Advisory only. A later pread still checks the exact bytes and reports errors.
+    void will_need(uint64_t offset, size_t bytes) const {
+        (void)::posix_fadvise(fd_, (off_t)offset, (off_t)bytes, POSIX_FADV_WILLNEED);
+    }
+#endif
+
     // Thread-safe exact read of `bytes` at 64-bit `offset` into `dst` (arbitrary alignment).
-    void pread_exact(uint64_t offset, size_t bytes, uint8_t* dst) const {
+    void pread_exact(uint64_t offset, size_t bytes, uint8_t* dst, bool discard = true) const {
         if (bytes == 0) return;
         if (offset + bytes > size_) throw std::runtime_error("DirectFile: read past EOF in " + path_);
 
@@ -446,7 +453,7 @@ public:
                 done += got;
             }
 #ifndef _WIN32
-            ::posix_fadvise(fd_, (off_t)offset, (off_t)bytes, POSIX_FADV_DONTNEED);
+            if (discard) ::posix_fadvise(fd_, (off_t)offset, (off_t)bytes, POSIX_FADV_DONTNEED);
 #endif
             return;
         }

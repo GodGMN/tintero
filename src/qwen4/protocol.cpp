@@ -530,7 +530,7 @@ struct Session {
                 const int system_at = point > off && point < off + n ? static_cast<int>(point - off) : -1;
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
                                                   is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates, system_at,
-                                                  static_cast<int>(std::min(step_w, total - off - n)));
+                                                  static_cast<int>(std::min(2 * step_w, total - off - n)));
                 read = off + n;
                 if (branch && !stop && branch > off && branch <= read) {
                     if (branch == read) windows.emplace(branch, gpu_model->save_window_state(static_cast<int>(branch)));

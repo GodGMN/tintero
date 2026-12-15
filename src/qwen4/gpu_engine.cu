@@ -12293,6 +12293,9 @@ struct GpuModel::Impl {
     bool ple_stats = env_flag("TINTERO_QWEN4_PLE_STATS");
     uint64_t ple_device_hits = 0, ple_ahead_skipped = 0;
     PleReadStats demand_stats, ahead_stats;
+    PlePageHints ple_pages;
+    uint64_t ple_extra_hints = 0;
+    double ple_wait_ms = 0;
     PlePrefetchHash ple_prefetch;
     bool ple_read_ahead = false;
     bool ple_auto_window = false;
@@ -12511,6 +12514,9 @@ struct GpuModel::Impl {
     }
 
     void report_ple_stats() const {
+        if (ple_stats && ple_pages.depth)
+            std::fprintf(stderr, "qwen4 PLE I/O: %llu second-window hints, %.2f ms waiting for read-ahead\n",
+                         static_cast<unsigned long long>(ple_extra_hints), ple_wait_ms);
         if (ple_device.size() && (ple_stats || profile)) {
             std::fprintf(stderr, "qwen4 PLE VRAM: %llu demand hits, %llu read-ahead rows skipped\n",
                          static_cast<unsigned long long>(ple_device_hits),
@@ -15122,6 +15128,16 @@ struct GpuModel::Impl {
         }
         std::fprintf(stderr, "tintero: Qwen4 PLE VRAM cache %.2f MiB, %zu packed slots\n",
                      double(d_ple_rows.bytes) / (1 << 20), ple_device.size());
+#if defined(__linux__)
+        const long page = ::sysconf(_SC_PAGESIZE);
+        const size_t depth = size_t(std::clamp(parse_env_float("TINTERO_QWEN4_PLE_IO_DEPTH", 64), 0.f, 256.f));
+        if (ple_device.size() && page > 0 && depth) {
+            ple_pages = {ple_table.file_offset, size_t(page), depth, [this](int64_t row, size_t size) {
+                ple_file.will_need(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size);
+            }};
+            std::fprintf(stderr, "tintero: Qwen4 PLE page read-ahead depth %zu\n", depth);
+        }
+#endif
     }
 
     template<class Consume>
@@ -15129,8 +15145,9 @@ struct GpuModel::Impl {
         read_ple_rows(ids, count, ple_table.row_bytes, ple_rows,
             [&](int n, auto&& fn) { ple_io.parallel_for(n, fn); },
             [&](int64_t row, size_t size, uint8_t* dst) {
-                ple_file.pread_exact(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size, dst);
-            }, consume, (profile || ple_stats) ? &stats : nullptr);
+                ple_file.pread_exact(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size, dst,
+                                     !ple_pages.depth);
+            }, consume, (profile || ple_stats) ? &stats : nullptr, ple_pages.depth ? &ple_pages : nullptr);
     }
 
     void gather_ple_table(const uint8_t* table, int M) {
@@ -21908,7 +21925,7 @@ struct GpuModel::Impl {
             ahead.chunk = prefill_chunk;
             if (following > 0 && (ple_auto_window || env_flag("TINTERO_QWEN4_PLE_NEXT_WINDOW")))
                 ahead.following = std::min(W, following);
-            ahead.read = [this, tokens](int begin, int end) {
+            ahead.read = [this, tokens, W, following, &ahead](int begin, int end) {
                 while (begin < end) {
                     const int next = begin + std::min(prefill_chunk, end - begin);
                     auto ids = ple_prefetch.rows(tokens, begin, next);
@@ -21920,6 +21937,16 @@ struct GpuModel::Impl {
                     }
                     read_ple_file(ids.data(), ids.size(), ahead_stats, [](size_t, const uint8_t*) {});
                     begin = next;
+                }
+                // Only the automatic single-chunk path can read two windows
+                // ahead. The prompt owner signals completion before joining.
+                if (ple_pages.depth && end == 2 * W && following > W &&
+                    !ahead.stop_extra.load(std::memory_order_relaxed)) {
+                    auto ids = ple_prefetch.rows(tokens, end, end + std::min(W, following - W));
+                    ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int64_t row) {
+                        return ple_device.find(row) >= 0 || ple_rows.find(row);
+                    }), ids.end());
+                    ple_extra_hints += ple_pages.warm(ids, ple_table.row_bytes, ahead.stop_extra);
                 }
             };
             // The previous window already requested this range. On the first
@@ -21938,6 +21965,11 @@ struct GpuModel::Impl {
                 const int chunk = std::min(prefill_chunk, W - off);
                 const bool is_last = (off + chunk == W);
                 out = run_chunk(tokens + off, chunk, need_logits && is_last, is_last ? compact : nullptr, false, reader);
+            }
+            if (ple_stats && ple_pages.depth && ahead.pending.valid()) {
+                const auto start = std::chrono::steady_clock::now();
+                ahead.wait();
+                ple_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             }
             return out;
         }
@@ -22204,7 +22236,7 @@ struct GpuModel::Impl {
             const int w = std::min(step_w, total - off);
             const bool is_last = (off + w == total);
             out = run_window(tokens.data() + off, w, need_logits && is_last, -1, nullptr, -1,
-                             std::min(step_w, total - off - w));
+                             std::min(2 * step_w, total - off - w));
         }
         return out;
     }
@@ -22298,7 +22330,7 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
         const int boundary = local_point(checkpoint_at, PrefixPoint::ChunkBoundary);
         const int system = local_point(system_at, PrefixPoint::PromptEnd);
         out = impl_->run_window(tokens + off, w, logits && is_last, boundary, is_last ? compact : nullptr, system,
-                                 is_last ? following : std::min(step_w, count - off - w));
+                                 is_last ? following : std::min(2 * step_w, count - off - w));
         off += w;
     }
     if (!following && impl_->ple_stats) impl_->report_ple_stats();

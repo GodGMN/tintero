@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -127,11 +128,41 @@ public:
     }
 };
 
+// File offsets matter for packed rows that straddle a page. Merge requests
+// only while every page in the resulting span contains a requested byte.
+struct PlePageHints {
+    uint64_t offset = 0;
+    size_t page = 0, depth = 0;
+    std::function<void(int64_t, size_t)> hint;
+
+    bool gap(int64_t prev, int64_t row, size_t width) const {
+        const uint64_t last = offset + (uint64_t(prev) + 1) * width - 1;
+        return (offset + uint64_t(row) * width) / page > last / page + 1;
+    }
+
+    // Spend remaining overlap on the window after the prefetched one.
+    // This warms only the OS cache, without evicting the next chunk's RAM rows.
+    size_t warm(std::vector<int64_t>& ids, size_t width, const std::atomic<bool>& stop) const {
+        std::sort(ids.begin(), ids.end());
+        const size_t rows_per_read = std::max<size_t>(1, 16384 / width);
+        size_t issued = 0;
+        for (size_t i = 0; i < ids.size() && !stop.load(std::memory_order_relaxed);) {
+            const int64_t first = ids[i++];
+            while (i < ids.size() && uint64_t(ids[i] - first) < rows_per_read &&
+                   !gap(ids[i - 1], ids[i], width)) ++i;
+            hint(first, size_t(ids[i - 1] - first + 1) * width);
+            ++issued;
+        }
+        return issued;
+    }
+};
+
 // Read each group of adjacent missing rows once. Each worker writes only its
 // assigned output slots. Cache entries become visible after all reads succeed.
 template<class ParallelFor, class Read, class Consume>
 void read_ple_rows(const int64_t* ids, size_t count, size_t width, PleRowCache& cache,
-                   ParallelFor parallel_for, Read read, Consume consume, PleReadStats* stats = nullptr) {
+                   ParallelFor parallel_for, Read read, Consume consume, PleReadStats* stats = nullptr,
+                   const PlePageHints* pages = nullptr) {
     struct Item { int64_t row; size_t slot; };
     std::vector<Item> misses;
     misses.reserve(count);
@@ -150,12 +181,23 @@ void read_ple_rows(const int64_t* ids, size_t count, size_t width, PleRowCache& 
     const size_t rows_per_read = std::max<size_t>(1, 16384 / width);
     std::vector<size_t> runs{0};
     for (size_t i = 1; i < misses.size(); ++i) {
-        if (uint64_t(misses[i].row - misses[runs.back()].row) >= rows_per_read) runs.push_back(i);
+        if (uint64_t(misses[i].row - misses[runs.back()].row) >= rows_per_read ||
+            (pages && pages->gap(misses[i - 1].row, misses[i].row, width))) runs.push_back(i);
     }
     runs.push_back(misses.size());
     if (stats) stats->reads += runs.size() - 1;
     std::vector<uint8_t> packed(cache.enabled() ? misses.size() * width : 0);
-    parallel_for(static_cast<int>(runs.size() - 1), [&](int r) {
+    // Prime the device queue once, then each worker advances it by one run.
+    // Small batches (including decode) just use the existing blocking reads.
+    const size_t nr = runs.size() - 1;
+    const size_t depth = pages && nr > pages->depth ? pages->depth : 0;
+    const auto hint = [&](size_t r) {
+        const int64_t row = misses[runs[r]].row;
+        pages->hint(row, size_t(misses[runs[r + 1] - 1].row - row + 1) * width);
+    };
+    for (size_t r = 0; r < depth; ++r) hint(r);
+    parallel_for(static_cast<int>(nr), [&](int r) {
+        if (depth && r + depth < nr) hint(r + depth);
         const size_t first = runs[r], end = runs[r + 1];
         const int64_t row = misses[first].row;
         const size_t size = size_t(misses[end - 1].row - row + 1) * width;
@@ -233,7 +275,13 @@ struct PleReadAhead {
     using Work = std::function<void(int, int)>;
     Work read;
     int next = 0, end = 0, chunk = 0, following = 0;
+    std::atomic<bool> stop_extra{false};
     std::future<void> pending;
+
+    ~PleReadAhead() {
+        stop_extra.store(true, std::memory_order_relaxed);
+        if (pending.valid()) pending.wait();
+    }
 
     void start_next() {
         if (!read || next > end || (next == end && !following)) return;
@@ -241,6 +289,7 @@ struct PleReadAhead {
         // Its task joins before this window releases the prompt or row cache.
         const int begin = next;
         next += next == end ? following : std::min(chunk, end - next);
+        stop_extra.store(false, std::memory_order_relaxed);
         try {
             pending = std::async(std::launch::async, read, begin, next);
         } catch (const std::system_error&) {
@@ -250,6 +299,7 @@ struct PleReadAhead {
 
     void wait() {
         if (!pending.valid()) return;
+        stop_extra.store(true, std::memory_order_relaxed);
         try {
             pending.get();
         } catch (const std::exception&) {
