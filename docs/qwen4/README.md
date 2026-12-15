@@ -14,13 +14,14 @@ TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json TINTERO_HOST=127.0.0.1 TINTERO_PORT
   ./entrypoint.sh --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
-**Linux container.** Put the model in `models/` and set `TAG` to the release tag for the CUDA image.
+**Linux container.** Put all three [Q4_K_M shards](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) in `models/` for a 24 GB GPU. The engine finds the other shards next to the first one. For a 12 GB card, use the [IQ3_XXS preset and its two model files](#ista-gsq-rco-iq3_xxs-on-cuda) instead.
 
 ```sh
+TAG=v0.4.1
 docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" \
   -e TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json \
-  -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M.gguf \
+  -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
   "ghcr.io/godgmn/tintero:${TAG}-cuda"
 ```
 

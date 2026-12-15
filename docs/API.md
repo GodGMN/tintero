@@ -11,8 +11,8 @@ BASE=http://127.0.0.1:8085
 KEY=your-key   # leave out the Authorization header when the server has no key
 ```
 
-Text generation requires a loaded model. The [quick start](../README.md#quick-start) covers
-24 GB+ GPUs and the 12 GB CUDA preset. The HTTP server can continue answering status requests after a model unload.
+Text generation requires a loaded model. Follow the [Qwen4 quick start](../README.md#quick-start)
+or [Inkling setup guide](INKLING-SETUP.md). The HTTP server can continue answering status requests after a model unload.
 To exercise the API with canned responses, run
 `python3 serve/server.py --engine mock`.
 
