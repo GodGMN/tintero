@@ -157,7 +157,12 @@ struct ServedExperts {
                         sb / 1073741824.0);
         }
 
+#ifdef STRATA_USE_HIP
+        // Single-stream HIP graph capture avoids multi-stream fork/join event capture unless opted in.
+        overlap = getenv("IK2_SERVED_OVERLAP") && std::atoi(getenv("IK2_SERVED_OVERLAP")) != 0;
+#else
         overlap = !(getenv("IK2_SERVED_OVERLAP") && !std::atoi(getenv("IK2_SERVED_OVERLAP")));
+#endif
         if (overlap) {
             int lo = 0, hi = 0;
             CU(cudaDeviceGetStreamPriorityRange(&lo, &hi));
