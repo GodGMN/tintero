@@ -3059,7 +3059,7 @@ class Service:
                 self.reload["state"] = "running"
             # Only VRAM-backed Inkling slots divide the requested context.
             info = getattr(self.engine, "info", {}) or {}
-            parked = any(int(info.get(key) or 0) > 0 for key in ("slot_park_mib", "slot_disk_mib"))
+            parked = any(int(info.get(key) or 0) > 0 for key in ("slot_park_mib", "slot_disk_mib")) and int(getattr(self.engine, "multi", 0) or 0) <= 1
             cache_slots = int(info.get("cache_slots", 1)) if info.get("engine_kind") == "ik2" and not parked else 1
             if self.unloaded and hasattr(self.engine, "alive") and not self.engine.alive():
                 # the model is not loaded: nothing to restart - the next load starts with the new size
