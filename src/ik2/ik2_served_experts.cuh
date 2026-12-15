@@ -33,6 +33,7 @@ struct ServedExperts {
     static constexpr int kStageBatch = 8, kStageRing = 3;
     uint8_t* stage = nullptr;
     size_t stage_slot = 0;
+    int stage_slots = 0;
     cudaEvent_t stage_copied[kStageRing] = {}, stage_done[kStageRing] = {};
     uint64_t stage_hits = 0, stage_misses = 0, stage_bytes = 0;
 
@@ -138,6 +139,7 @@ struct ServedExperts {
             if (staged_prompts) {
                 stage = arena_pool;
                 stage_slot = arena_slot_stride;
+                stage_slots = total_pool_slots;
                 for (int i = 0; i < kStageRing; ++i) {
                     CU(cudaEventCreateWithFlags(&stage_copied[i], cudaEventDisableTiming));
                     CU(cudaEventCreateWithFlags(&stage_done[i], cudaEventDisableTiming));
@@ -148,6 +150,7 @@ struct ServedExperts {
             if (budget < sb) die("--cache-gb cannot hold the prompt staging ring");
             stage = dalloc<uint8_t>(sb);
             stage_slot = sb / (kStageBatch * kStageRing);
+            stage_slots = kStageBatch * kStageRing;
             for (int i = 0; i < kStageRing; ++i) {
                 CU(cudaEventCreateWithFlags(&stage_copied[i], cudaEventDisableTiming));
                 CU(cudaEventCreateWithFlags(&stage_done[i], cudaEventDisableTiming));

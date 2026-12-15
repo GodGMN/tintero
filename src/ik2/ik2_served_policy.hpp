@@ -371,4 +371,133 @@ struct ServedHotPool {
         active = std::clamp(new_active, active, max_slots);
     }
 };
+
+// Execution strategy for short-prompt grouped MoE under GPU-served experts.
+enum class ServedShortMode {
+    Direct,      // Every active expert is already in VRAM: single grouped launch, zero DMA.
+    SingleWave,  // All cold misses fit in the VRAM staging buffer at once (overlapped with VRAM hits; supports LoRA).
+    MultiWave,   // Cold misses exceed staging buffer: ring-staged waves of `stage_slots / stage_ring` misses (!LoRA).
+    Fallback,    // Cannot stage in the grouped path (no staging buffer, or LoRA with misses > stage_slots).
+};
+
+struct ServedShortWave {
+    int miss_begin = 0;   // [miss_begin, miss_end) in ServedShortPlan::miss_experts / miss_dst_slots
+    int miss_end = 0;
+    int group_begin = 0;  // [group_begin, group_end) in gb / gn / gtok / grow
+    int group_end = 0;
+    int ring_slot = 0;    // [0, stage_ring) event / ring partition index
+};
+
+struct ServedShortPlan {
+    ServedShortMode mode = ServedShortMode::Direct;
+    int hit_experts = 0;
+    int miss_expert_count = 0;
+    int hit_groups = 0;
+    int total_groups = 0;
+    int wave_cap = 0;
+    std::vector<int> miss_experts;
+    std::vector<int> miss_dst_slots;
+    std::vector<ServedShortWave> waves;
+};
+
+// Plan grouped MoE dispatch for a short prompt (or off-graph single token) under GPU-served experts.
+// Populates `gb`, `gn`, `gtok`, `grow` so every group pointer refers strictly to VRAM (hot cache slots for
+// hits, `stage_base` slots for cold misses). Hit groups are placed contiguously in `[0, hit_groups)` and
+// miss groups follow per wave in `[hit_groups, total_groups)` so hit compute overlaps with cold-expert DMA.
+// When `mode == ServedShortMode::Fallback`, the output group tables are left untouched and the caller must
+// fall through to an ExpertCache or ring-staged `run_prefill_moe` path.
+inline ServedShortPlan plan_served_short_groups(
+    const int* top, int S, int K, int E, int group_max,
+    const uint8_t* const* tab, const uint8_t* cold_base, std::size_t slot_bytes,
+    uint8_t* stage_base, std::size_t stage_slot_stride, int stage_slots, int stage_ring,
+    bool has_lora,
+    const uint8_t** gb, int* gn, int* gtok, int* grow) {
+    ServedShortPlan plan;
+    if (S <= 0 || K <= 0 || E <= 0 || group_max <= 0) return plan;
+
+    auto is_cold = [&](const uint8_t* p) {
+        return cold_base != nullptr && slot_bytes > 0 && p >= cold_base &&
+               p < cold_base + std::size_t(E) * slot_bytes;
+    };
+
+    std::vector<int> cnt(E, 0);
+    std::vector<int> hit_exps;
+    hit_exps.reserve(std::size_t(std::min(S, E)));
+    plan.miss_experts.reserve(std::size_t(std::min(S, E)));
+    for (int i = 0; i < S; ++i) {
+        const int e = top[i];
+        if (cnt[e]++ == 0) {
+            if (is_cold(tab[e])) plan.miss_experts.push_back(e);
+            else hit_exps.push_back(e);
+        }
+    }
+    plan.hit_experts = int(hit_exps.size());
+    plan.miss_expert_count = int(plan.miss_experts.size());
+
+    const int n_miss = plan.miss_expert_count;
+    const bool have_stage = stage_base != nullptr && stage_slot_stride > 0 && stage_slots > 0;
+    if (n_miss == 0) {
+        plan.mode = ServedShortMode::Direct;
+    } else if (have_stage && n_miss <= stage_slots) {
+        plan.mode = ServedShortMode::SingleWave;
+        plan.wave_cap = n_miss;
+    } else if (have_stage && !has_lora && stage_ring > 0 && stage_slots >= stage_ring) {
+        plan.mode = ServedShortMode::MultiWave;
+        plan.wave_cap = stage_slots / stage_ring;
+    } else {
+        plan.mode = ServedShortMode::Fallback;
+        return plan;
+    }
+
+    std::vector<int> exp_cur(E, -1);
+    int G = 0;
+    for (int e : hit_exps) {
+        const int ng = (cnt[e] + group_max - 1) / group_max;
+        exp_cur[e] = G;
+        for (int j = 0; j < ng; ++j) {
+            gb[G + j] = tab[e];
+            gn[G + j] = 0;
+        }
+        G += ng;
+    }
+    plan.hit_groups = G;
+
+    if (n_miss > 0) {
+        plan.miss_dst_slots.resize(std::size_t(n_miss));
+        const int cap = plan.wave_cap;
+        const int n_waves = (n_miss + cap - 1) / cap;
+        plan.waves.reserve(std::size_t(n_waves));
+        for (int b = 0; b < n_waves; ++b) {
+            const int m0 = b * cap;
+            const int m1 = std::min(n_miss, m0 + cap);
+            const int r = (plan.mode == ServedShortMode::SingleWave) ? 0 : (b % stage_ring);
+            const int g_begin = G;
+            for (int m = m0; m < m1; ++m) {
+                const int e = plan.miss_experts[std::size_t(m)];
+                const int dst_slot = (plan.mode == ServedShortMode::SingleWave) ? m : (r * cap + (m - m0));
+                plan.miss_dst_slots[std::size_t(m)] = dst_slot;
+                const uint8_t* ptr = stage_base + std::size_t(dst_slot) * stage_slot_stride;
+                const int ng = (cnt[e] + group_max - 1) / group_max;
+                exp_cur[e] = G;
+                for (int j = 0; j < ng; ++j) {
+                    gb[G + j] = ptr;
+                    gn[G + j] = 0;
+                }
+                G += ng;
+            }
+            plan.waves.push_back({m0, m1, g_begin, G, r});
+        }
+    }
+    plan.total_groups = G;
+
+    for (int i = 0; i < S; ++i) {
+        const int e = top[i];
+        int g = exp_cur[e];
+        if (gn[g] == group_max) g = ++exp_cur[e];
+        gtok[std::size_t(g) * std::size_t(group_max) + std::size_t(gn[g])] = i / K;
+        grow[std::size_t(g) * std::size_t(group_max) + std::size_t(gn[g])] = i;
+        ++gn[g];
+    }
+    return plan;
+}
 }
