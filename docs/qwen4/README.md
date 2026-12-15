@@ -631,6 +631,12 @@ python3 tools/qwen4_system_prefix_check.py --engine build/tintero \
   --model /path/to/stock.gguf --logs /tmp/qwen4-system-check
 ```
 
+## Reusing repeated text without draft weights
+
+For a single text stream, set `TINTERO_QWEN4_MTP=0` and `TINTERO_QWEN4_SUFFIX_ONLY=1` and omit `--draft`. The engine looks for the last seven tokens in the prompt and previous output, proposes the continuation and verifies it with the target model. A miss uses ordinary decoding. This experiment is off by default. It can speed up repeated code and slow down unrelated text. Images and concurrent serving use ordinary decoding in this mode.
+
+Run `python3 tools/qwen4_suffix_check.py build/tintero /path/to/model.gguf` from the source tree to compare greedy tokens and speed with the option off and on. Each case warms up once before three measured runs.
+
 ## Drafting with the MTP head
 
 Download `mtp-Qwen4-35B-A3B-Q8_0.gguf` from the same repository and start the server with the MTP preset, or pass the file to the engine with `--draft`:
