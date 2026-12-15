@@ -306,10 +306,12 @@ ROCBLAS_USE_HIPBLASLT=0 python3 tools/qwen4_gpu_parity.py build-hip/tintero \
   --flash-reference build-before/tintero
 ```
 
-The fixtures use two KV heads and a budget of 64 selected keys. With
-four tokens per pool, a 67-token prompt uses dense attention and a
-68-token prompt takes the selected path. The cases also cover partial
-tiles, multiple prefill chunks, 128-wide heads and Q8 and Q4 KV.
+The fixtures use two KV heads and one to eight query heads per KV
+head. With a budget of 64 keys and four tokens per pool, a 67-token
+prompt uses dense attention and a 68-token prompt takes the selected
+path. The fixtures for three to six query heads per KV head use a
+256-key budget to exercise longer softmax scans. Other cases cover
+partial tiles, multiple prefill chunks, 128-wide heads and Q8 and Q4 KV.
 
 On the same R9700 the resident IQ3_XXS benchmark gave these medians in
 tokens per second. The 48 greedy IDs matched `a8c523c4` in all six runs.
@@ -1471,6 +1473,94 @@ within each mode. With MTP disabled, every FP32 prompt logit matched
 byte for byte at all three lengths. All 19 Qwen4 CTest targets passed
 on the R9700. The engine passed HIP syntax checks for gfx1030, gfx1100,
 gfx1151, gfx1200 and gfx1201, including gfx1201 without native WMMA.
+
+### Unrolled FP16 Flash Attention on gfx1201
+
+The [one-query scan](#one-query-per-block-for-fp16-flash-attention-on-gfx1201)
+now exposes the eight independent 64-byte key segments to the compiler
+in a single unrolled loop. A target of 16 waves per execution unit
+limits register use. Both the dense and selected paths retain their
+original FP32 dot product order.
+
+The softmax maximum and sum use wave32 XOR permutations with constant
+offsets of 16, 8, 4, 2 and 1. Every lane needs the maximum. Only lane
+zero writes the sum, and its addition order matches the earlier
+shuffle-down reduction. The changes apply only to gfx1201 prefill
+with FP16 KV and 256-wide heads.
+
+Isolated comparisons against `d419664e` matched every FP32 output bit
+in 128 dense and 136 selected cases covering one to eight query heads
+per KV head. For timing, each version ran ten batches of 17 launches,
+alternating order. These medians of batch medians use 1,024 queries,
+two KV heads and eight query heads per KV head. Selected rows use
+512 randomly chosen, sorted pools of four tokens plus the partial
+tail. The access pattern can differ from the repeated-text benchmark
+below.
+
+| Prior tokens | Scan | Before (ms) | After (ms) |
+| ---: | :--- | ---: | ---: |
+| 0 | Dense | 0.7629 | 0.7228 |
+| 1,024 | Dense | 2.1696 | 2.0814 |
+| 2,048 | Selected | 3.0633 | 2.9229 |
+| 32,768 | Selected | 3.5956 | 3.0851 |
+| 65,536 | Selected | 3.9048 | 3.1102 |
+| 131,072 | Selected | 4.8545 | 3.4223 |
+| 261,072 | Selected | 5.7176 | 4.8384 |
+
+All 19 Qwen4 CTest targets and all 52 `--flash-reference` comparisons
+passed on the R9700. The latter matched eight greedy IDs and all 128
+FP32 prompt logits per case against the earlier engine. The eight
+added cases use 255 and 291 tokens to check both scans with three,
+four, five and six query heads per KV head. HIP syntax checks passed
+for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201, including gfx1201
+with `QWEN4_NO_RDNA4_WMMA`.
+
+The [128K trace](#qsa-profile-at-128k-on-gfx1201) used the same
+repeated input and 1,024-token chunks as the top-k comparison.
+The profiler reported 80 VGPRs per lane for both paths, down from
+96 for dense and 104 for selected. LDS stayed at 7,168 bytes per
+block and scratch stayed at zero. The 20 dense launches took 28.15 ms,
+down from 29.67 ms. The median of the 1,260 selected launches fell
+from 3.323 to 3.044 ms.
+
+| Input range | Previous Flash Attention (ms) | New Flash Attention (ms) |
+| --- | ---: | ---: |
+| 0–32K | 998.95 | 916.96 |
+| 32–64K | 1,051.08 | 1,001.01 |
+| 64–96K | 1,063.97 | 998.08 |
+| 96–128K | 1,089.44 | 1,016.83 |
+| Total | 4,203.43 | 3,932.89 |
+
+Flash Attention took 6.4% less GPU time. Both profiled runs generated
+token 6374 and identical prompt logits across all 248,320 FP32 entries.
+The sum of all kernel durations fell from 23.78 to 23.66 seconds.
+These single captures include outliers. One IQ expert down projection
+took 143.28 ms in the new trace, while the median for that quantization
+was 0.167 ms in both traces.
+
+The [resident benchmark](#resident-fp16-kv-at-256k-on-gfx1201) ran
+without the profiler or prefix reuse. Each mode used a 4K warm-up,
+then three requests at 4K and two each at 128K and 256K. The table
+shows medians for repeated text and 48 tokens of greedy output.
+
+| Input | MTP | Prefill before (tok/s) | Prefill after (tok/s) | Decode before (tok/s) | Decode after (tok/s) |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 5,762.00 | 5,822.24 | 60.95 | 60.91 |
+| 4,096 | On | 5,702.20 | 5,747.11 | 88.48 | 88.34 |
+| 131,072 | Off | 5,087.25 | 5,158.24 | 59.70 | 59.69 |
+| 131,072 | On | 5,043.38 | 5,101.18 | 86.33 | 86.37 |
+| 262,096 | Off | 4,581.97 | 4,627.93 | 59.00 | 59.03 |
+| 262,096 | On | 4,542.30 | 4,589.40 | 90.92 | 90.45 |
+
+Prefill throughput increased by 0.8–1.4% in these runs. At 256K this
+saved 0.57 seconds with MTP off and 0.59 seconds with MTP on. Decode
+throughput changed by at most 0.6%. With just two long requests per
+mode, small timing changes can reflect run-to-run variation.
+
+All 48 IDs matched the previous engine at each length within each
+mode. The first differences between modes remained at output token 30
+at 128K and token 40 at 256K. With MTP disabled, all FP32 prompt
+logits matched byte for byte at each length.
 
 ## Test kit
 

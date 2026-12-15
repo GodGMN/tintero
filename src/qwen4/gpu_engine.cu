@@ -10567,6 +10567,19 @@ __device__ __forceinline__ void stage_q8_tile(__half* dst, const void* cache, co
 
 #ifdef STRATA_USE_HIP
 #if defined(__gfx1201__)
+// XOR the lane index with a single bit. Lane zero sees the same
+// 16, 8, 4, 2, 1 reduction tree as warp_reduce_sum.
+template <bool Max, int Offset = 16>
+__device__ __forceinline__ float flash_reduce(float value) {
+    // Keep all five lane bits, OR none, then XOR the requested offset.
+    constexpr int mask = 31 | (Offset << 10);
+    const int bits = __builtin_amdgcn_ds_swizzle(__float_as_int(value), mask);
+    const float other = __int_as_float(bits);
+    const float result = Max ? fmaxf(value, other) : value + other;
+    if constexpr (Offset > 1) return flash_reduce<Max, Offset / 2>(result);
+    return result;
+}
+
 // The gfx1201 FP16 scan assigns two adjacent value columns to each of
 // 128 lanes. Read each pair once for all eight heads, without staging V.
 __device__ __forceinline__ void flash_value_pairs(const __half* values, size_t stride, const int* sel,
@@ -10609,6 +10622,10 @@ __device__ __forceinline__ void flash_value_pairs(const __half* values, size_t s
 // One 128-thread block per query and KV head. A quad scores one key
 // against eight query heads, then each wave normalizes two heads.
 template <bool Dense>
+#if defined(__gfx1201__)
+// Limit register pressure from the unrolled key scan to avoid spills.
+__attribute__((amdgpu_waves_per_eu(16)))
+#endif
 __global__ void attn_flash_rdna4_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
                                        const __half* __restrict__ keys, const __half* __restrict__ values,
                                        const int* __restrict__ selected, const int* __restrict__ visible,
@@ -10652,7 +10669,8 @@ __global__ void attn_flash_rdna4_kernel(const __half* __restrict__ qg_half, cons
         // products in sequence. Selected sums two halves independently,
         // even on contiguous rows at the start of a selected chunk.
         float score[2][2] = {};
-        #pragma unroll 1
+        // Expose all eight independent K loads to the scheduler.
+        #pragma unroll 8
         for (int k = 0; k < dim; k += 32) {
             // The four lanes fetch one contiguous 64-byte segment. Each
             // lane pair supplies one K16 product in mma16816 pair order.
@@ -10690,14 +10708,12 @@ __global__ void attn_flash_rdna4_kernel(const __half* __restrict__ qg_half, cons
             const int h = warp * 2 + hh;
             if (h < per_kv) {
                 const float val = valid ? s_scores[h][lane] * rsqrtf(float(dim)) : -INFINITY;
-                float rmax = val;
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffff, rmax, off));
+                const float rmax = flash_reduce<true>(val);
                 const float m_old = s_m[h];
                 const float m_new = fmaxf(m_old, rmax);
                 const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
                 const float prob = valid ? expf(val - m_new) : 0.0f;
-                const float sum = warp_reduce_sum(prob);
+                const float sum = flash_reduce<false>(prob);
                 s_probs[h][lane] = __float2half_rn(prob);
                 if (lane == 0) {
                     s_m[h] = m_new;
