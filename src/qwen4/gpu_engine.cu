@@ -19,6 +19,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #include "../ik2/ik2_cuda_mma.cuh"
 #include "device_arch.cuh"
@@ -67,6 +70,18 @@ enum class KvMode : int {
     Q8 = 1,
     Q4 = 2,
 };
+
+static inline void cpu_spin_pause() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
 
 bool env_flag(const char* name) {
     const char* v = std::getenv(name);
@@ -11902,6 +11917,8 @@ struct GpuModel::Impl {
 
     // Elastic CUDA VMM state for on-demand KV growth + dynamic expert pool resize
     bool elastic_enabled = false;
+    bool windows_wddm = false;
+    bool explicit_vram_reserve = false;
     size_t vmm_gran = size_t(2) << 20;
     size_t vram_headroom = size_t(640) << 20;
     int kv_mapped_ctx = 0;
@@ -12282,7 +12299,12 @@ struct GpuModel::Impl {
 #else
         const bool desktop_35b = width == 2048 && n_layers == 40 && n_experts == 256;
 #endif
-        const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b);
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        int tcc_driver = 0;
+        cudaDeviceGetAttribute(&tcc_driver, cudaDevAttrTccDriver, device_id);
+        windows_wddm = (tcc_driver == 0);
+#endif
+        const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b, windows_wddm);
         prefill_chunk = defaults.chunk;
         prefill_window = defaults.window;
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK"))
@@ -12381,6 +12403,7 @@ struct GpuModel::Impl {
         vram_headroom = size_t(defaults.reserve_mib) << 20;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_VRAM_RESERVE_MIB", parsed)) {
             vram_headroom = parsed;
+            explicit_vram_reserve = true;
         }
         const size_t df_snap_extra = std::max(size_t(128) << 20, size_t(std::max(1, df_max_n)) * (size_t(12) << 20));
         const size_t spec_snap_bytes = has_dflash
@@ -13527,7 +13550,7 @@ struct GpuModel::Impl {
         if (need > 0 && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
+                const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                 if (free_b < need + min_free) {
                     shrink_vram_pools((need + min_free) - free_b);
                 }
@@ -16989,7 +17012,7 @@ struct GpuModel::Impl {
         if (!elastic_enabled || cache.pools.empty()) return;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
-        const size_t keep_free = std::min(vram_headroom, size_t(512) << 20);
+        const size_t keep_free = elastic_pool_keep_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
         if (free_b <= keep_free) return;
         size_t spare = free_b - keep_free;
         size_t pool_bytes = 0;
@@ -18629,11 +18652,7 @@ struct GpuModel::Impl {
                         const auto st = cudaEventQuery(upload_done_ev);
                         if (st == cudaSuccess) break;
                         if (st != cudaErrorNotReady) check_cuda(st, "spin doorbell upload_done");
-#if defined(__x86_64__) && !defined(_MSC_VER)
-                        asm volatile("pause" ::: "memory");
-#else
-                        std::this_thread::yield();
-#endif
+                        cpu_spin_pause();
                     }
                 } else {
                     check_cuda(cudaStreamSynchronize(copy_stream), "sync doorbell miss upload");
@@ -18669,6 +18688,12 @@ struct GpuModel::Impl {
     }
 
     void run_doorbell_loop_range(uint32_t round_seq, int count_slots, int start_layer, int end_layer) {
+        // Flush queued work before polling mapped host flags. On Windows WDDM,
+        // cudaGraphLaunch buffers in user space until a stream query/sync kicks the GPU.
+        {
+            const auto status = cudaStreamQuery(stream);
+            if (status != cudaErrorNotReady) check_cuda(status, "flush doorbell stream");
+        }
         bool serviced[kMaxDoorbellLayers] = {};
         unsigned polls = 0;
         int scan_from = start_layer;
@@ -18695,11 +18720,7 @@ struct GpuModel::Impl {
                 const auto status = cudaStreamQuery(stream);
                 if (status != cudaErrorNotReady) check_cuda(status, "wait for routed experts");
             }
-#if defined(__x86_64__) && !defined(_MSC_VER)
-            asm volatile("pause" ::: "memory");
-#else
-            std::this_thread::yield();
-#endif
+            cpu_spin_pause();
         }
         moe_done_recorded = false;
     }
@@ -21226,7 +21247,7 @@ struct GpuModel::Impl {
                 size_t free_b = 0, total_b = 0;
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                     const size_t row_bytes_f = size_t(streams) * size_t(width) * sizeof(float);
-                    const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
+                    const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                     const size_t need_act = (alloc_scratch_M < prefill_chunk)
                         ? size_t(prefill_chunk) * ((size_t(380) << 10) + (has_mtp && compact_mtp ? 3 * row_bytes_f : 0)) : 0;
                     const size_t need_other = need_act + size_t(prefill_chunk) * (size_t(520) << 10)
