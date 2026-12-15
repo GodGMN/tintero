@@ -11639,8 +11639,8 @@ struct GpuModel::Impl {
     bool use_doorbell_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL") && !cpu_miss_opt;
     bool use_verify_graph_opt = env_flag_default_on("TINTERO_QWEN4_VERIFY_GRAPH");
     bool use_mtp_graph_opt = env_flag_default_on("TINTERO_QWEN4_MTP_GRAPH");
-#ifdef _WIN32
-    // On Windows the doorbell verify path is off under WDDM, so reading missed experts
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    // On Windows CUDA the doorbell verify path is off under WDDM, so reading missed experts
     // straight from mapped host RAM is the faster default there.
     bool zero_copy_opt = env_flag_default_on("TINTERO_QWEN4_ZERO_COPY") && !cpu_miss_opt;
 #else
@@ -11722,6 +11722,7 @@ struct GpuModel::Impl {
     static constexpr int kMaxSlabUpdates = 256;
     cudaEvent_t adapt_done_ev = nullptr;
     bool adapt_copy_pending = false;
+    bool slab_ptrs_dirty = false;
     int adapt_round = 0;
     long adapt_swaps_total = 0;
     int adapt_every = []() {
@@ -13442,6 +13443,7 @@ struct GpuModel::Impl {
     }
 
     void enter_prefill_mode(int W, int M) {
+        wait_adapt_pending();
         if (M <= kMaxVerifyTokens) return;
         const size_t need_win = (W > prefill_chunk && window_supported())
             ? (size_t(W) * size_t(streams) * size_t(width) * sizeof(float) + draft_window_bytes(W) + (size_t(384) << 20)) : 0;
@@ -13476,7 +13478,10 @@ struct GpuModel::Impl {
     }
 
     void enter_decode_mode() {
-        if (!in_prefill_mode) return;
+        if (!in_prefill_mode) {
+            if (zero_copy_slabs_ready && slab_ptrs_dirty) sync_d_row_of_full();
+            return;
+        }
         in_prefill_mode = false;
         if (!elastic_enabled || cache.total_rows == 0) {
             if (!win_offs_records.empty()) {
@@ -15493,7 +15498,7 @@ struct GpuModel::Impl {
         const bool per_tensor_experts = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora ||
                                         mixed_types;
         const bool cold_prune = use_cache && !graph_mode && cold_prune_for_layer(L.id, M);
-        const bool use_slab = zero_copy_slabs_ready && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
+        const bool use_slab = zero_copy_slabs_ready && !slab_ptrs_dirty && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
                               (M <= kMaxVerifyTokens) && (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts) &&
                               (L.id < kMaxDoorbellLayers) &&
                               (L.moe_fused || L.gate_exps.type == L.up_exps.type);
@@ -15937,15 +15942,13 @@ struct GpuModel::Impl {
 
         if (use_slab) {
             const int slots = k_used * M;
-            const bool q4k_dp4a_gu = !batch_decode && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
-                                     (width % 256 == 0) && gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K;
             const bool down_iq_dp4a = down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
                                       allow_moe_q8 && (ff_dim % 256 == 0) &&
                                       is_iq_dp4a_type(L.down_exps.type);
             const bool down_q4k_dp4a = down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
                                        L.down_exps.type == QUANT_Q4_K;
-            if (iq_dp4a_gate_up || q4k_dp4a_gu) ensure_hidden_q8(M);
+            if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
 
             auto run_slab = [&](auto max_nt_tag) {
                 if (iq_dp4a_gate_up) {
@@ -15959,7 +15962,7 @@ struct GpuModel::Impl {
                                     d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(), width, ff_dim, k_used);
                         }
                     });
-                } else if (q4k_dp4a_gu) {
+                } else if (q4k_dp4a_gate_up) {
                     moe_gate_up_slab_q4k_q8_kernel<decltype(max_nt_tag)::value>
                         <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                             L.slab_up_off, gate_tv.row_bytes, up_tv.row_bytes,
@@ -16422,6 +16425,10 @@ struct GpuModel::Impl {
 
     void sync_d_row_of_full() {
         sync_adapt_host();
+        if (prefetch_upload_pending) {
+            check_cuda(cudaEventSynchronize(upload_done_ev), "sync prefetch upload_done before full d_row_of");
+            prefetch_upload_pending = false;
+        }
         if (!d_row_of.ptr || cache.row_of.empty()) return;
         check_cuda(cudaMemcpy(d_row_of.ptr, cache.row_of.data(),
                               cache.row_of.size() * sizeof(int), cudaMemcpyHostToDevice),
@@ -16446,6 +16453,7 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_slab_ptrs.ptr, h_slab_ptrs.data(),
                                   n * sizeof(const uint8_t*), cudaMemcpyHostToDevice),
                        "sync full d_slab_ptrs");
+            slab_ptrs_dirty = false;
         }
     }
 
@@ -18379,6 +18387,7 @@ struct GpuModel::Impl {
                                            cudaMemcpyHostToDevice, copy_stream), "upload pruned expert weights");
             }
             if (!cache.row_updates.empty()) {
+                if (zero_copy_slabs_ready) slab_ptrs_dirty = true;
                 const size_t nu = cache.row_updates.size();
                 if (cache.coop_tier && nu <= 16) {
                     InlineRowUpdates u;
@@ -18993,6 +19002,7 @@ struct GpuModel::Impl {
             prefetch_upload_pending = false;
         }
         if (!cache.row_updates.empty()) {
+            if (zero_copy_slabs_ready) slab_ptrs_dirty = true;
             const size_t nu = cache.row_updates.size();
             const size_t cap_need = std::max(nu, size_t(2) * size_t(n_experts));
             if (cap_need > row_updates_capacity) {
@@ -20578,7 +20588,7 @@ struct GpuModel::Impl {
             tick(kHead);
         }
 
-        if (M <= kMaxVerifyTokens && zero_copy_slabs_ready && h_round_all_experts &&
+        if (M <= kMaxVerifyTokens && zero_copy_slabs_ready && !slab_ptrs_dirty && h_round_all_experts &&
             (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) && !per_tensor_moe()) {
             const size_t round_exp_bytes = size_t(n_layers) * kMaxMoePlanSlots * sizeof(int);
             check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
