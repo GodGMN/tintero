@@ -86,9 +86,13 @@ static void test_mixer(int tokens) {
     for (auto& v : o) v = sample(rng);
     for (auto& v : w) v = sample(rng);
     for (auto& v : logits) v = __float2half(sample(rng) * 12);
-    // One zero stream exercises epsilon, with three nonzero peers.
-    std::fill_n(x.begin(), 2048, 0.0f);
-    w[0] = 0;
+    // Rotate the zero stream through a full four-token tile. Each
+    // stream uses epsilon once and has nonzero peers sharing gamma.
+    for (int t = 0; t < 4; ++t) {
+        const int row = t * 4 + t;
+        std::fill_n(x.begin() + row * 2048, 2048, 0.0f);
+        w[row] = 0;
+    }
     float *res = upload(x), *ref = upload(x), *gamma = upload(g), *block = upload(o), *scatter = upload(w);
     __half *gate = upload(logits), *norm, *cached;
     float *expected, *hidden;
@@ -119,8 +123,9 @@ int main() {
     check(hipGetDeviceProperties(&prop, 0));
     if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
 
-    // Cover both sides of each dispatch boundary and an odd grouped chunk.
-    for (int tokens : {257, 511, 512, 513, 1024, 1025}) test_mixer(tokens);
+    // Exercise all four remainders and both ends of the tiled range.
+    for (int tokens : {252, 255, 256, 257, 508, 511, 512, 513, 514, 515, 516, 1024, 1025, 1028})
+        test_mixer(tokens);
     std::puts("gfx1201 mixer matches the FP32 and FP16 references");
     return 0;
 }

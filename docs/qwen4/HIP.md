@@ -1764,6 +1764,161 @@ within each mode. The first differences between modes remained at
 output token 30 for 128K and 40 for 256K. Without MTP, all 248,320
 FP32 prompt logits matched byte for byte at each length.
 
+### Reusing mixer RMSNorm weights across tokens on gfx1201
+
+The [FP16 mixer](../../src/qwen4/mixer.cuh) now processes four tokens
+and two streams per workgroup for chunks of 256 to 508 tokens divisible
+by four. Two adjacent workgroups cover all four streams. Each lane
+reuses its gamma values across four tokens and each block output
+across two streams. Chunks of 512 through 1,024 retain one workgroup
+per token, with all four streams together. Other sizes keep one
+workgroup per stream.
+
+On gfx1201 the four-token wave sum uses fixed lane permutations for offsets
+16, 8 and 4 and DPP quad permutations for 2 and 1. This preserves the
+FP32 reduction order. Only the eight partial sums per row cross waves,
+so the barrier fences LDS. All three specializations have one barrier
+and no scratch loads or stores. Decode and BF16 use their existing paths.
+
+The [isolated mixer benchmark](#grouped-mixer-rmsnorm-on-gfx1201)
+compared against `4492e1fc`. Each entry is the mean of two medians in
+µs, with chunk sizes swept in opposite orders. Each median covers 13
+batches of 12 calls after warm-up, alternating the two versions.
+The full mixer includes both hipBLAS projections, weight conversion,
+activation and the final reduction.
+
+| Tokens | RMSNorm before | RMSNorm after | Mixer before | Mixer after |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 37.55 | 32.78 | 150.78 | 149.05 |
+| 320 | 44.94 | 38.86 | 145.21 | 142.84 |
+| 384 | 52.17 | 44.28 | 155.91 | 155.10 |
+| 448 | 60.66 | 53.16 | 171.81 | 167.26 |
+| 508 | 68.53 | 61.72 | 186.71 | 180.68 |
+| 512 | 65.34 | 65.39 | 182.68 | 182.14 |
+| 768 | 95.51 | 95.34 | 266.60 | 263.62 |
+| 1,024 | 126.67 | 126.40 | 318.35 | 317.25 |
+
+For the five sizes using the new tile, RMSNorm time fell by 9.9–15.1%
+and the full mixer by 0.5–3.2%. At 384 tokens the full mixer changed
+by +0.03% in one sweep and −1.06% in the other. The last three sizes
+use the previous layout and serve as controls.
+
+The four-token schedule was also tested at 1,024 tokens and rejected.
+In a 128K trace it reduced RMSNorm from 1,079.81 to 1,072.10 ms but
+the first GEMM took 35.67 ms longer. Summed time for all seven kernels
+in these mixer calls rose from 3,145.54 to 3,173.93 ms. The two
+isolated sweeps also showed slower complete mixers at 1,024.
+
+With the original workgroup layout and the new wave reduction,
+RMSNorm took 1,088.46 ms at 1,024 tokens per chunk. The final
+dispatch keeps the old reduction for these chunks.
+
+All 19 Qwen4 CTest targets passed on the R9700. The expanded mixer test
+rotates a zero stream through a full four-token tile, covers every
+remainder modulo four and compares FP32 residuals, FP16 normalized
+streams, hidden states and packed outputs bit for bit. Both engine
+and test passed HIP syntax checks for gfx1030, gfx1100, gfx1151,
+gfx1200 and gfx1201, including gfx1201 with native WMMA disabled.
+
+For four full tokens, the new tile executes 28 vector loads per lane
+in each of two workgroups, versus six loads in each of 16 one-stream
+workgroups. These are counts of `global_load_b128` instructions.
+Disassembly of the unchanged one-token schedules matched
+`4492e1fc` instruction for instruction (186 instructions for one
+stream and 450 for four).
+
+A four-layer model of width 2,048 matched both `4492e1fc` and the
+`TINTERO_QWEN4_RDNA4_MIXER=0` fallback at 13 prompt lengths from 128
+to 1,091. All eight generated IDs and all 128 FP32 prompt logits
+matched in each case, including a split model with an 8 MiB expert
+cache.
+
+The final [128K trace](#qsa-profile-at-128k-on-gfx1201) recorded 9,984
+RMSNorm launches on 1,024-token chunks using one workgroup per
+token. RMSNorm accounted for 1,081.37 ms versus
+1,079.81 ms before. The seven kernels together took 3,150.65 versus
+3,145.54 ms. Both changes were under 0.2%. Register allocation stayed
+at 88 VGPRs per lane. Both traces generated token 6374 with identical
+FP32 prompt logits.
+
+The resident IQ3_XXS model ran a 4K warm-up followed by five requests
+per short input length with MTP and prefix reuse off. These medians
+include the full prefill. The final two rows use the original schedule.
+
+| Input | Before (tok/s) | After (tok/s) | Change | Before (ms) | After (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 3,896.08 | 3,929.21 | +0.85% | 65.71 | 65.15 |
+| 320 | 4,431.34 | 4,420.19 | -0.25% | 72.21 | 72.39 |
+| 384 | 4,811.19 | 4,861.93 | +1.05% | 79.81 | 78.98 |
+| 448 | 5,092.47 | 5,097.80 | +0.10% | 87.97 | 87.88 |
+| 508 | 5,161.92 | 5,182.88 | +0.41% | 98.41 | 98.02 |
+| 512 | 5,335.45 | 5,326.90 | -0.16% | 95.96 | 96.12 |
+| 1,024 | 6,214.04 | 6,223.75 | +0.16% | 164.79 | 164.53 |
+
+The largest median saving was 0.83 ms at 384 tokens. At 320 the median
+increased by 0.18 ms. These small differences include run-to-run
+variation. All 48 generated IDs matched at each size.
+
+The [long-context benchmark](#resident-fp16-kv-at-256k-on-gfx1201)
+used repeated text, three requests at 4K and two each at 128K and
+256K. These are control measurements on the original 1,024-token
+schedule. The last 256K chunk has 976 tokens and also uses that
+schedule. Without MTP, the new engine ran the short sweep above
+between warm-up and the 4K measurement.
+
+| Input | MTP | Prefill before (tok/s) | Prefill after (tok/s) | Decode before (tok/s) | Decode after (tok/s) |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 5,875.16 | 5,807.98 | 60.92 | 60.89 |
+| 4,096 | On | 5,825.17 | 5,817.51 | 87.87 | 88.43 |
+| 131,072 | Off | 5,198.54 | 5,184.41 | 59.73 | 59.71 |
+| 131,072 | On | 5,165.13 | 5,158.77 | 86.37 | 86.49 |
+| 262,096 | Off | 4,671.78 | 4,667.90 | 59.00 | 58.99 |
+| 262,096 | On | 4,636.24 | 4,632.58 | 90.95 | 90.52 |
+
+Prefill throughput was 1.14% lower at 4K without MTP and within
+0.3% of the baseline in the other five cases. These controls show
+no long-context speedup. All 48 IDs matched the previous engine
+within each mode. The first differences between modes remained at
+output token 30 at 128K and 40 at 256K. Without MTP every FP32
+prompt logit matched byte for byte at all ten input lengths.
+
+### Host reads and prompt diversity on the R9700
+
+The first GGUF shard (14.47 GiB) is on a SATA hard drive. The second
+shard links to a 20.27 GiB n-gram file on a SATA SSD. On the Ryzen 3
+2200G with 7.2 GiB of usable RAM, one launch of `4492e1fc` with MTP
+off took 89.3 seconds and read 14,349 MiB before the engine was ready.
+All routed experts were in VRAM. PLE used buffered host reads and the
+[automatic next-window policy](#long-prompts-on-gfx1201).
+
+Both engines ran two source code prompts three times each without
+prefix reuse. The baseline ran them after a 4K warm-up. The updated
+engine also ran the short and long repeated-text tests first. A and B started
+at token offsets 0 and 35,000 in the first 250,000 characters of
+`src/qwen4/gpu_engine.cu` from `4492e1fc`. Each ended with the same
+Spanish chat. The first request for a given input is compared with
+the mean of the next two. The OS page cache was left intact.
+
+| Version | Prompt | Prefill first (s) | Repeat (s) | Read first (MiB) | Repeat (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline | 4K A | 1.820 | 0.749 | 125.35 | 0.01 |
+| Baseline | 4K B | 0.999 | 0.744 | 51.30 | 0.00 |
+| Updated | 4K A | 1.999 | 0.766 | 124.42 | 0.00 |
+| Updated | 4K B | 1.011 | 0.761 | 51.45 | 0.00 |
+| Updated | 32K | 6.987 | 6.583 | 305.22 | 67.07 |
+
+Read volumes are changes in the engine's Linux `/proc/PID/io`
+`read_bytes` over the entire request, including 48 output tokens.
+They include reads outside PLE. The 32K test extended the source
+from A, so some rows were already cached. Reads fell from 305.22 to
+117.91 to 16.23 MiB over those three requests. In contrast, the two
+updated 256K repeated-text requests without MTP read 0.82 and 0 MiB.
+All 48 IDs matched between repeats and across builds for A and B.
+
+The first-pass differences include both the host row cache and OS
+caching. These samples illustrate how much I/O depends on the input
+and prior requests. Both tests used the same SATA drives and DDR4 memory.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
