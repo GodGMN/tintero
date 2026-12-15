@@ -1845,6 +1845,36 @@ def test_k_gemv_verify(engine: Path, tmp: Path):
     return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_K_GEMV", "Q5_K/Q6_K")
 
 
+def test_recurrent_decode(engine: Path, tmp: Path):
+    """Compare single-token convolution and short DeltaNet verification and rollback on gfx1201."""
+    env = {"TINTERO_QWEN4_RDNA4_RECURRENT": "1", "TINTERO_QWEN4_RDNA4_DECODE": "1",
+           "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_MTP_MIN_P": "0", "TINTERO_QWEN4_MTP_STEPS": "7",
+           "TINTERO_QWEN4_SUFFIX_DRAFT": "0", "TINTERO_QWEN4_DRAFT_TRACE": "1"}
+    lines = ["GEN 12 temperature=0 16", "GEN 24 temperature=0 1,5,17,42,99,16"]
+    ok = True
+    for heads in (16, 32, 48):
+        model, _, draft = build_mini_qwen4(tmp, ssm_val_heads=heads)
+        for mtp, exact in (("0", "0"), ("1", "0"), ("1", "1")):
+            env.update(TINTERO_QWEN4_MTP=mtp, TINTERO_QWEN4_VERIFY_DECODE_MATH=exact)
+            head = draft if mtp == "1" else None
+            env["TINTERO_QWEN4_RDNA4_RECURRENT_DECODE"] = "0"
+            _, ref = serve_requests(engine, model, lines, tmp, env, head)
+            env["TINTERO_QWEN4_RDNA4_RECURRENT_DECODE"] = "1"
+            _, got = serve_requests(engine, model, lines, tmp, env, head)
+            passed = ref == got and len(got) == len(lines) and all(
+                not r["error"] and len(r["logits"]) == 128 * 4 and
+                (len(r["ids"]) == n or r["ids"][-1:] == [127])
+                for r, n in zip(got, (12, 24)))
+            passed &= any(len(r["ids"]) >= 4 for r in got)
+            if head:
+                # Require a rejection followed by another round that reads the restored state.
+                passed &= any(len(ids.split(",")) > int(accepted) for r in got for line in r["drafts"][:-1]
+                              for ids, accepted in re.findall(r"proposed=([0-9,]+) accepted=(\d+)", line))
+            print(f"[{'PASS' if passed else 'FAIL'}] recurrent decode, heads={heads}, MTP={mtp}, decode math={exact}")
+            ok &= passed
+    return ok
+
+
 def test_resident_top20(engine: Path, tmp: Path):
     """Alternate compact and full results on one resident gfx1201 engine per setting."""
     model, _, draft = build_mini_qwen4(tmp)
@@ -2059,6 +2089,8 @@ def main():
                             help="compare Q5_K and Q6_K projections at two to four verification tokens on gfx1201")
     references.add_argument("--resident-top20", action="store_true",
                             help="compare pinned and pageable results and check verify timing on gfx1201")
+    references.add_argument("--recurrent-decode", action="store_true",
+                            help="compare single-token and speculative recurrent decode on gfx1201")
     references.add_argument("--resident-graph-reuse", action="store_true",
                             help="check graph reuse across increasing QSA prompt lengths on gfx1201")
     references.add_argument("--flash-reference", type=Path,
@@ -2084,6 +2116,8 @@ def main():
             sys.exit(0 if test_k_gemv_verify(engine, tmp) else 1)
         if args.resident_top20:
             sys.exit(0 if test_resident_top20(engine, tmp) else 1)
+        if args.recurrent_decode:
+            sys.exit(0 if test_recurrent_decode(engine, tmp) else 1)
         if args.resident_graph_reuse:
             sys.exit(0 if test_resident_graph_reuse(engine, tmp) else 1)
         if args.flash_reference:

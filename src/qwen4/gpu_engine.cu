@@ -12394,6 +12394,7 @@ struct GpuModel::Impl {
     bool rdna4_fp16 = false;
     bool rdna4_mixer = false;
     bool rdna4_recurrent = false;
+    bool rdna4_recurrent_decode = false;
     bool rdna4_moe_down = false;
     bool rdna4_moe_route = false;
     bool rdna4_decode = false;
@@ -12659,6 +12660,8 @@ struct GpuModel::Impl {
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
             rdna4_recurrent = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
             rdna4_decode = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE");
+            rdna4_recurrent_decode = rdna4_decode && rdna4_recurrent &&
+                                     env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT_DECODE");
             rdna4_k_gemv = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_K_GEMV");
             rdna4_grouped_moe = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_GROUPED_MOE");
             rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
@@ -15327,6 +15330,15 @@ struct GpuModel::Impl {
         }
     }
 
+    // Both kernels stride by gridDim.y * 8 rows. Four blocks per head
+    // reuse the per-block decay and update factors across four rows per
+    // wave, without changing the order of the FP32 reductions or replay.
+    int deltanet_row_blocks(int tokens) const {
+        if (rdna4_recurrent_decode && ssm_dim == 128 && tokens <= kMaxVerifyTokens &&
+            (ssm_val_heads == 16 || ssm_val_heads == 32 || ssm_val_heads == 48)) return 4;
+        return (ssm_dim + 7) / 8;
+    }
+
     // One token's convolution, normalisation and DeltaNet update, for the selected sequence. Row `r` of the
     // projection buffers holds the token; its output goes to row `r` of d_ssm_in.
     void recurrent_decode_row(GpuLayer& L, int r) {
@@ -15339,10 +15351,18 @@ struct GpuModel::Impl {
                                      : d_beta.as<float>() + size_t(r) * ssm_val_heads;
         const float* a = L.ba_merged ? (b + ssm_val_heads) : d_alpha.as<float>() + size_t(r) * ssm_val_heads;
 
-        recurrent_conv_silu_decode_kernel<<<(ssm_ch + 255) / 256, 256, 0, stream>>>(
-            qkv, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, d_pos.as<int>());
-        recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, 1), 32, 0, stream>>>(
-            qkv, ssm_ch, ssm_dim, ssm_key_heads, eps);
+#ifdef STRATA_USE_HIP
+        if (rdna4_recurrent_decode && ssm_dim == 128 && ssm_taps == 4) {
+            recurrent_conv4_decode_kernel<<<ssm_ch / 128, 32, 0, stream>>>(
+                qkv, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, d_pos.as<int>(), 2 * ssm_key_heads * ssm_dim, eps);
+        } else
+#endif
+        {
+            recurrent_conv_silu_decode_kernel<<<(ssm_ch + 255) / 256, 256, 0, stream>>>(
+                qkv, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, d_pos.as<int>());
+            recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, 1), 32, 0, stream>>>(
+                qkv, ssm_ch, ssm_dim, ssm_key_heads, eps);
+        }
         recurrent_deltanet_decode_kernel<<<ssm_val_heads, 256, 0, stream>>>(
             qkv, z, b, a, L.d_ssm_dt, L.d_ssm_a, L.d_ssm_norm,
             L.d_ssm_state.as<float>(), d_ssm_in.as<float>() + size_t(r) * ssm_vw,
@@ -15440,7 +15460,7 @@ struct GpuModel::Impl {
                         L.d_ssm_verify_qkv.as<float>(), L.d_ssm_verify_ba.as<float>(),
                         ssm_ch, ssm_val_heads, M - 1);
                 }
-                recurrent_deltanet_chunk_kernel<<<dim3(ssm_val_heads, (ssm_dim + 7) / 8), 256, 0, stream>>>(
+                recurrent_deltanet_chunk_kernel<<<dim3(ssm_val_heads, deltanet_row_blocks(M)), 256, 0, stream>>>(
                     qkv_base, qkv_stride, b_base, b_stride, a_base, a_stride,
                     L.d_ssm_dt, L.d_ssm_a, L.d_ssm_state.as<float>(), d_ssm_in.as<float>(),
                     ssm_dim, ssm_key_heads, ssm_val_heads, M,
@@ -21973,7 +21993,7 @@ struct GpuModel::Impl {
                 const int ssm_ch_rb = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
                 for (GpuLayer& L : layers) {
                     if (L.is_recurrent) {
-                        recurrent_deltanet_rollback_kernel<<<dim3(ssm_val_heads, (ssm_dim + 7) / 8), 256, 0, stream>>>(
+                        recurrent_deltanet_rollback_kernel<<<dim3(ssm_val_heads, deltanet_row_blocks(kept)), 256, 0, stream>>>(
                             L.d_ssm_verify_qkv.as<float>(), ssm_ch_rb,
                             L.d_ssm_verify_ba.as<float>(),
                             L.d_ssm_dt, L.d_ssm_a,

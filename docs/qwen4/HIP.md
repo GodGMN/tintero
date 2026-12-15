@@ -2961,6 +2961,105 @@ graph launch 9.03 ms into the gap, leaving 100.02 ms until the
 next client token. No buffer was freed in that interval. The probe
 cannot separate GPU execution from host or client delays here.
 
+### Recurrent decode and speculative rollback on gfx1201
+
+On the R9700, the recurrent kernels in `50f1bb40` accounted for 14.0%
+of summed decode kernel time with MTP and 5.1% without it. With MTP,
+the largest recurrent costs were the DeltaNet update during verification
+and replaying the accepted prefix after a rejection. Without MTP, the
+single-token update took 10.04 µs per layer at the median. Convolution
+and Q/K normalization added two launches per recurrent layer.
+
+The [engine](../../src/qwen4/gpu_engine.cu) now assigns four 256-thread
+blocks per value head to short DeltaNet updates and rollback with
+128-channel heads, 16, 32 or 48 value heads and up to 16 tokens.
+Each wave processes four independent rows in sequence. The reduction
+order within a row stays the same, and the kernel still saves the
+original state before verification. A HIP event sweep with 30 rotating layer
+states found regressions for some rounds with four and 64 heads, so
+those shapes keep the original grid. Longer chunks are unchanged.
+
+For single-token decode, [one wave](../../src/qwen4/recurrent.cuh)
+now computes the four-tap convolution, SiLU and Q/K normalization
+for one 128-channel head. The device position selects the ring slot
+on each graph replay. The kernel saves the unfiltered input there
+and leaves the adjacent gate values untouched. Other tap counts and
+channel widths keep the separate kernels.
+
+Set `TINTERO_QWEN4_RDNA4_RECURRENT_DECODE=0` to disable these two
+changes. They also require both `TINTERO_QWEN4_RDNA4_DECODE` and
+`TINTERO_QWEN4_RDNA4_RECURRENT` to be enabled. The prefill WY path
+is independent of the new switch.
+
+```sh
+ctest --test-dir build-hip -R qwen4_recurrent_test --output-on-failure
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --recurrent-decode
+```
+
+The unit test compares the fused output, gate and ring bit for bit
+at all four starting slots. An additional isolated comparison covered
+180 cases across 16, 32 and 48 value heads, two and 16 key heads,
+merged and separate projections, and verification widths 2 through
+16. The raw output, final state, initial snapshot and rollback state
+all matched the original grid bit for bit.
+
+The synthetic parity test compares token IDs, logits and draft traces
+with the switch off and on for each of the three head counts. All
+nine cases passed, covering plain decode and MTP with both settings
+of `TINTERO_QWEN4_VERIFY_DECODE_MATH`. Each MTP case requires a
+rejection followed by another round to exercise the restored state.
+
+The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+used Qwen4-35B-A3B-GSQ-RCO IQ3_XXS, FP16 KV, a 512 MiB PLE cache
+in VRAM and a 65,536-token context without prefix reuse. After a
+65-token warm-up, each process ran three requests per input. The
+table reports median tokens/s for the 256 greedy steps after the
+first token. All 4,626 output IDs across the 18 paired requests
+matched within each mode, as did the counts of drafts offered and
+accepted.
+
+| Input | MTP | `50f1bb40` (tok/s) | Optimized (tok/s) | Change |
+| --- | :---: | ---: | ---: | ---: |
+| Python, 57 | Off | 105.58 | 107.05 | +1.39% |
+| Spanish prose, 4,096 | Off | 99.24 | 100.79 | +1.56% |
+| Repository, 32,768 | Off | 98.29 | 99.83 | +1.56% |
+| Python, 57 | On | 215.45 | 228.30 | +5.96% |
+| Spanish prose, 4,096 | On | 152.48 | 164.99 | +8.20% |
+| Repository, 32,768 | On | 200.62 | 213.68 | +6.51% |
+
+Physical reads varied on the first request for each input. Comparing
+only the means of the last two requests, when the engine recorded
+zero physical read bytes during decode, gave gains of 1.19–1.39%
+without MTP and 5.92–7.72% with MTP. These are small samples on
+one card. The throughput gains do not imply shorter worst-case gaps
+between tokens.
+
+For the kernel breakdown, each binary ran the 4,096-token prose
+prompt once per mode under `rocprofv3 --kernel-trace` with
+`--ctx 8192 --gen 129`. Times below sum the GPU dispatches for
+128 steps after the prefill top-20 result was copied back. They
+exclude the host and gaps between dispatches. The throughput table
+above uses separate runs without the profiler.
+
+| GPU work | MTP | `50f1bb40` (ms) | Optimized (ms) | Change |
+| --- | :---: | ---: | ---: | ---: |
+| Convolution, SiLU and Q/K normalization | Off | 15.769 | 7.290 | −53.8% |
+| All recurrent kernels | Off | 54.420 | 46.380 | −14.8% |
+| DeltaNet verification | On | 57.579 | 14.819 | −74.3% |
+| DeltaNet rollback | On | 24.449 | 8.198 | −66.5% |
+| All recurrent kernels | On | 97.237 | 38.006 | −60.9% |
+
+Without MTP, the fused kernel replaced 7,680 launches with 3,840.
+The single-token DeltaNet update was unchanged. Quantized GEMV
+remained the largest cost at 355.3 ms, including 94.1 ms for the
+128 Q6_K vocabulary projections over 248,320 rows.
+
+With MTP, both traces contained 1,800 DeltaNet verification launches
+and 900 rollback launches. Both runs accepted 68 of 116 drafts.
+Grouped IQ gate/up took 62.6 ms after the change, followed by Q5_K
+and Q6_K multi-row GEMV at 52.7 and 51.4 ms respectively. All 129
+output IDs matched the baseline in each mode.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
