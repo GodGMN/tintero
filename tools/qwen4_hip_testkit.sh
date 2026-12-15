@@ -8,7 +8,7 @@
 # logs into DIR.tar.gz. A step that fails on the real model is retried with the fallbacks of docs/qwen4/HIP.md
 # (no decode graph, no elastic VMM, FP16 MoE, FP32 kernels) to show which part breaks.
 #
-#   step 1  unit tests of the ported pieces (mma emulation, top-20, head proxy, elastic VMM)
+#   step 1  unit tests (MMA emulation, top-20, head proxy, IQ decoding, elastic VMM, gfx1201 projections, mixer, recurrent and MoE kernels)
 #   step 2  tools/qwen4_gpu_parity.py on a synthetic model (no download)
 #   step 3  tools/qwen4_native_check.py on the real Q4_K_M GGUF (with --model)
 #   step 4  prompt reading (4K and 16K tokens) and decode, KV f16 and q8, with and without the MTP head
@@ -97,13 +97,14 @@ note "results: $out"
 note "system: $(grep -m1 'Marketing Name' "$out/system.log" | sed 's/.*: *//') / $(awk '/^Mem:/{print $2" MiB RAM"}' "$out/system.log")"
 
 # ---------------------------------------------------------------- build
+unit_tests=(qwen4_mma_emulation_test qwen4_top20_test qwen4_head_proxy_test qwen4_iq_lowbit_test
+            qwen4_elastic_vmm_test qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_recurrent_test qwen4_moe_down_test)
 if [ $do_build -eq 1 ] || [ ! -x "$engine" ]; then
     rocm=${ROCM_PATH:-/opt/rocm}
     run build-configure 600 cmake -S "$root" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="$rocm" \
         -DCMAKE_HIP_COMPILER="$rocm/llvm/bin/clang++" -DCMAKE_HIP_ARCHITECTURES="$arch" -DGPU_TARGETS="$arch"
-    run build 5400 cmake --build "$build_dir" -j"$(nproc)" --target tintero qwen4_mma_emulation_test \
-        qwen4_top20_test qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test
+    run build 5400 cmake --build "$build_dir" -j"$(nproc)" --target tintero "${unit_tests[@]}"
 fi
 if [ ! -x "$engine" ]; then
     note "no engine at $engine; stopping"
@@ -112,7 +113,7 @@ if [ ! -x "$engine" ]; then
 fi
 
 # ---------------------------------------------------------------- step 1: unit tests
-for test in qwen4_mma_emulation_test qwen4_top20_test qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test; do
+for test in "${unit_tests[@]}"; do
     if [ -x "$build_dir/$test" ]; then
         run "1-$test" 300 "$build_dir/$test"
     else

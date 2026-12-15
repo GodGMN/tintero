@@ -8,11 +8,16 @@
 #include "elastic_vmm.hpp"
 #include "allocation_retry.hpp"
 #include "prefill_defaults.hpp"
+#include "prefill_fp16.cuh"
 #include "head_proxy.cuh"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
+#include "mixer.cuh"
+#include "moe_down.cuh"
 #include "ple_file_rows.hpp"
 #include "qsa_topk.cuh"
+#include "recurrent.cuh"
+#include "router_fp32.cuh"
 #include "top20.cuh"
 
 #include <cublas_v2.h>
@@ -22,6 +27,7 @@
 
 #include "../ik2/ik2_cuda_mma.cuh"
 #include "device_arch.cuh"
+#include "iq_wmma.cuh"
 #if defined(STRATA_USE_HIP) || defined(QWEN4_EMULATE_MMA)
 #include "mma_emulation.cuh"
 #endif
@@ -3243,7 +3249,8 @@ __global__ void hc_rmsnorm_kernel(float* __restrict__ residual, const float* __r
     }
 }
 
-__global__ void hc_low_act_kernel(float* __restrict__ down_out, float* __restrict__ low_out,
+template<typename Low>
+__global__ void hc_low_act_kernel(float* __restrict__ down_out, Low* __restrict__ low_out,
                                   float* __restrict__ scatter_out, int rank, int streams,
                                   int down_stride, bool has_scatter_in_down, int M) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3256,6 +3263,12 @@ __global__ void hc_low_act_kernel(float* __restrict__ down_out, float* __restric
     if (c < rank) {
         v *= mean;
         v *= d_sigmoid(v);
+#ifdef STRATA_USE_HIP
+        if constexpr (std::is_same_v<Low, __half>) {
+            low_out[m * rank + c] = activation_to_fp16(v);
+            return;
+        }
+#endif
         low_out[m * rank + c] = v;
     } else if (has_scatter_in_down && c < rank + streams) {
         scatter_out[m * streams + (c - rank)] = 2.0f * d_sigmoid(v * mean);
@@ -4499,6 +4512,7 @@ __device__ __forceinline__ uint32_t wy_pack_h2(__half a, __half b) {
 // Chunkwise WY Tensor-Core GatedDeltaNet (BT=32, dim=128):
 // Pass 1 (100% parallel across all sub-chunks & heads): computes exact FP32 T = (I + L)^{-1},
 // WY factors W, U, causal intra-chunk matrix M_causal, and decay-scaled Qs, Ks.
+template<bool WavePrep>
 __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, size_t qkv_stride,
                                          const float* __restrict__ beta_base, size_t ba_stride,
                                          const float* __restrict__ alpha_base, size_t alpha_stride,
@@ -4524,7 +4538,6 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     __shared__ __half s_k[BT][136];
     __shared__ __half s_qv[BT][136];
     __shared__ float s_A[BT][33];
-    __shared__ float s_T[BT][33];
     __shared__ __half s_Th[BT][40];
     __shared__ float s_g[BT], s_G[BT], s_beta[BT];
 
@@ -4555,21 +4568,27 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     const size_t hc_off = (size_t(head) * n_chunks + c) * BT * D;
     __half* dst_Qs = wy_Qs + hc_off;
     __half* dst_Ks = wy_Ks + hc_off;
-    for (int t = 0; t < BT; ++t) {
-        if (t < len) {
-            const float* qkv_m = qkv_base + size_t(m0 + t) * qkv_stride;
-            const float qv = qkv_m[kh * D + tid];
-            const float kv = qkv_m[key_width + kh * D + tid];
-            s_qv[t][tid] = __float2half_rn(qv);
-            s_k[t][tid] = __float2half_rn(kv);
-            dst_Qs[t * D + tid] = __float2half_rn(expf(s_G[t]) * qv);
-            dst_Ks[t * D + tid] = __float2half_rn(expf(G_end - s_G[t]) * kv);
-        } else {
-            const __half z = __float2half_rn(0.0f);
-            s_qv[t][tid] = z;
-            s_k[t][tid] = z;
-            dst_Qs[t * D + tid] = z;
-            dst_Ks[t * D + tid] = z;
+    // On gfx1201 each wave stages one row at a time in groups of four values.
+    constexpr int vec = WavePrep ? 4 : 1;
+    for (int t = WavePrep ? warp : 0; t < BT; t += vec) {
+        #pragma unroll
+        for (int j = 0; j < vec; ++j) {
+            const int d = WavePrep ? lane * vec + j : tid;
+            if (t < len) {
+                const float* qkv_m = qkv_base + size_t(m0 + t) * qkv_stride;
+                const float qv = qkv_m[kh * D + d];
+                const float kv = qkv_m[key_width + kh * D + d];
+                s_qv[t][d] = __float2half_rn(qv);
+                s_k[t][d] = __float2half_rn(kv);
+                dst_Qs[t * D + d] = __float2half_rn(expf(s_G[t]) * qv);
+                dst_Ks[t * D + d] = __float2half_rn(expf(G_end - s_G[t]) * kv);
+            } else {
+                const __half z = __float2half_rn(0.0f);
+                s_qv[t][d] = z;
+                s_k[t][d] = z;
+                dst_Qs[t * D + d] = z;
+                dst_Ks[t * D + d] = z;
+            }
         }
     }
     __syncthreads();
@@ -4614,38 +4633,52 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     }
     __syncthreads();
 
-    // Warp 0 solves unit lower-triangular T = (I + s_A)^{-1} in FP32.
-    if (warp == 0) {
-        const int j = lane;
-        for (int i = 0; i < BT; ++i) s_T[i][j] = (i == j) ? 1.0f : 0.0f;
-        __syncwarp();
-        for (int i = 1; i < BT; ++i) {
-            if (j < i) {
-                float acc = 0.0f;
-                for (int k = j; k < i; ++k) acc = fmaf(-s_A[i][k], s_T[k][j], acc);
-                s_T[i][j] = acc;
-            }
+#ifdef STRATA_USE_HIP
+    if constexpr (WavePrep) {
+        // Other waves can stage the next operands while wave 0 solves T.
+        if (warp == 0) wy_solve_32(s_A, s_Th, lane);
+    } else
+#endif
+    {
+        __shared__ float s_T[BT][33];
+        // Warp 0 solves unit lower-triangular T = (I + s_A)^{-1} in FP32.
+        if (warp == 0) {
+            const int j = lane;
+            for (int i = 0; i < BT; ++i) s_T[i][j] = (i == j) ? 1.0f : 0.0f;
             __syncwarp();
+            for (int i = 1; i < BT; ++i) {
+                if (j < i) {
+                    float acc = 0.0f;
+                    for (int k = j; k < i; ++k) acc = fmaf(-s_A[i][k], s_T[k][j], acc);
+                    s_T[i][j] = acc;
+                }
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < BT * BT; idx += 128) {
+            const int r = idx >> 5, col = idx & 31;
+            s_Th[r][col] = __float2half_rn(s_T[r][col]);
         }
     }
-    __syncthreads();
 
-    // Stage T (half), B_k = beta * exp(G) * K into s_k, and B_v = beta * V into s_qv.
-    for (int idx = tid; idx < BT * BT; idx += 128) {
-        const int r = idx >> 5, col = idx & 31;
-        s_Th[r][col] = __float2half_rn(s_T[r][col]);
-    }
-    for (int t = 0; t < BT; ++t) {
-        if (t < len) {
-            const float bt = s_beta[t];
-            const float bk_s = bt * expf(s_G[t]);
-            const float* qkv_m = qkv_base + size_t(m0 + t) * qkv_stride;
-            s_k[t][tid] = __float2half_rn(__half2float(s_k[t][tid]) * bk_s);
-            s_qv[t][tid] = __float2half_rn(qkv_m[2 * key_width + head * D + tid] * bt);
-        } else {
-            const __half z = __float2half_rn(0.0f);
-            s_k[t][tid] = z;
-            s_qv[t][tid] = z;
+    // Stage B_k = beta * exp(G) * K and B_v = beta * V.
+    for (int t = WavePrep ? warp : 0; t < BT; t += vec) {
+        #pragma unroll
+        for (int j = 0; j < vec; ++j) {
+            const int d = WavePrep ? lane * vec + j : tid;
+            if (t < len) {
+                const float bt = s_beta[t];
+                const float bk_s = bt * expf(s_G[t]);
+                const float* qkv_m = qkv_base + size_t(m0 + t) * qkv_stride;
+                s_k[t][d] = __float2half_rn(__half2float(s_k[t][d]) * bk_s);
+                s_qv[t][d] = __float2half_rn(qkv_m[2 * key_width + head * D + d] * bt);
+            } else {
+                const __half z = __float2half_rn(0.0f);
+                s_k[t][d] = z;
+                s_qv[t][d] = z;
+            }
         }
     }
     __syncthreads();
@@ -4866,6 +4899,8 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __
                                          int value_heads, int M, int n_chunks) {
 #if QWEN4_DEVICE_RDNA2_SDOT4
     recurrent_wy_scan_rdna2(wy_W, wy_U, wy_Qs, wy_Ks, wy_M, wy_g_end, state_mem, raw_out, value_heads, M, n_chunks);
+#elif defined(STRATA_USE_HIP) && defined(__gfx1201__)
+    recurrent_wy_scan_rdna4(wy_W, wy_U, wy_Qs, wy_Ks, wy_M, wy_g_end, state_mem, raw_out, value_heads, M, n_chunks);
 #else
     constexpr int BT = 32;
     constexpr int D = 128;
@@ -8315,6 +8350,20 @@ __device__ __forceinline__ uint32_t shared_pair(const __half* p) {
     return *reinterpret_cast<const uint32_t*>(p);
 }
 
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+// Read the two rows directly from LDS. Match mma_emu::mma16816's FP32
+// reduction order (half pairs 0,4,1,5,2,6,3,7), then add the K16 sum.
+__device__ __forceinline__ float rdna4_dot16(const __half* w, const __half* x) {
+    float sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = (j & 1) * 8 + (j >> 1) * 2;
+        sum = mma_emu::dot2_f16(shared_pair(w + i), shared_pair(x + i), sum);
+    }
+    return sum;
+}
+#endif
+
 // One m16n8k16 step of a warp: its 16 rows of `weights` times eight tokens of `tokens`.
 __device__ __forceinline__ void tile_fragment(const __half (*weights)[kTileStride], int row, int column, int tig,
                                               uint32_t a[4]) {
@@ -8365,6 +8414,28 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_gate_up_kernel
             stage_weights<Q>(up, k + stage_half, live_row, &s_up[stage_row][stage_half]);
             stage_activations(x ? x + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
             __syncthreads();
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+            if constexpr (Q == QUANT_IQ1_M) {
+                // Two fixed group counts keep both sets of accumulators in
+                // registers. Staging zero-fills unused tokens and stores mask them.
+                #pragma unroll 1
+                for (int column = 0; column < kTileColumns; column += 16) {
+                    #pragma unroll
+                    for (int g = 0; g < 8; ++g) {
+                        if (g >= 2 && tokens <= 16) break;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int r = warp * 16 + group + (i >> 1) * 8;
+                            const int t = g * 8 + 2 * tig + (i & 1);
+                            cg[g][i] += rdna4_dot16(s_gate[r] + column, s_x[t] + column);
+                            cu[g][i] += rdna4_dot16(s_up[r] + column, s_x[t] + column);
+                        }
+                    }
+                }
+                __syncthreads();
+                continue;
+            }
+#endif
             #pragma unroll
             for (int column = 0; column < kTileColumns; column += 16) {
                 uint32_t ag[4], au[4];
@@ -8870,31 +8941,31 @@ void dispatch_iq_mixed_tile(uint32_t type, F&& f) {
     }
 }
 
-template <Quant Q>
-__device__ __forceinline__ void stage_iq_qs64_i8(const uint8_t* __restrict__ blk, int s64, bool live, int half_id,
-                                                 int8_t* __restrict__ dst_w, float* __restrict__ dst_d) {
-    int32_t* w32 = reinterpret_cast<int32_t*>(dst_w + half_id * 32);
-    if (!live) {
+// Two lanes decode a 64-column slice. Each owns one group of 32 weights.
+struct IqWeightGroup {
+    int32_t w[8];
+    float d[2];
+
+    __device__ __forceinline__ void store(int8_t* dst_w, float* dst_d, int half_id) const {
+        int32_t* w32 = reinterpret_cast<int32_t*>(dst_w + half_id * 32);
         #pragma unroll
-        for (int i = 0; i < 8; ++i) w32[i] = 0;
-        dst_d[2 * half_id + 0] = 0.0f;
-        dst_d[2 * half_id + 1] = 0.0f;
-        return;
+        for (int i = 0; i < 8; ++i) w32[i] = w[i];
+        dst_d[2 * half_id] = d[0];
+        dst_d[2 * half_id + 1] = d[1];
     }
-    const int ib32 = s64 * 2 + half_id;
-    float db0 = 0.0f, db1 = 0.0f, delta = 0.0f;
+};
+
+template <Quant Q>
+__device__ __forceinline__ IqWeightGroup decode_iq_group(const uint8_t* blk, int ib32, bool live) {
+    IqWeightGroup g{};
+    if (!live) return g;
     #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        int32_t w0, w1;
-        float db = 0.0f;
-        decode8_iq_i8<Q>(blk, ib32 * 4 + l, db, w0, w1, delta);
-        w32[2 * l + 0] = w0;
-        w32[2 * l + 1] = w1;
-        if (l == 0) db0 = db;
-        if (l == 2) db1 = db;
+        float db, delta;
+        decode8_iq_i8<Q>(blk, ib32 * 4 + l, db, g.w[2 * l], g.w[2 * l + 1], delta);
+        if (l == 0 || l == 2) g.d[l >> 1] = db;
     }
-    dst_d[2 * half_id + 0] = db0;
-    dst_d[2 * half_id + 1] = db1;
+    return g;
 }
 
 constexpr int kRegisterRows = 128, kRegisterTokens = 64;
@@ -9104,9 +9175,41 @@ __device__ __forceinline__ void rdna2_sdot4_tile(const int8_t (*__restrict__ s_w
 }
 #endif
 
+// A busy expert can span many token tiles. Give expert e the interval
+// starting at e + floor(offset[e] / 64). The extra slot per expert covers
+// a partial tile even when its first token is not aligned. At most one
+// tile per expert is empty, and no extra prefix scan is needed.
+constexpr int kIqTokens = kQ8DownTokens;
+__device__ __forceinline__ int iq_tile_expert(const int* offsets, int experts, int& tile) {
+    int lo = 0, hi = experts;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) / 2;
+        if (mid + offsets[mid] / kIqTokens <= tile) lo = mid;
+        else hi = mid;
+    }
+    tile -= lo + offsets[lo] / kIqTokens;
+    return lo;
+}
+
+#if QWEN4_DEVICE_RDNA4_WMMA
+#define QWEN4_IQ_LAUNCH_BOUNDS __launch_bounds__(256)
+#else
+#define QWEN4_IQ_LAUNCH_BOUNDS QWEN4_RDNA2_LAUNCH_BOUNDS(256)
+#endif
+
+// Only the LDS tile passes between waves. Global inputs are read-only
+// and each thread owns its output, so no global cache fence is needed.
+__device__ __forceinline__ void iq_tile_barrier() {
+#if QWEN4_DEVICE_RDNA4_WMMA && defined(__CLK_LOCAL_MEM_FENCE)
+    __work_group_barrier(__CLK_LOCAL_MEM_FENCE);
+#else
+    __syncthreads();
+#endif
+}
+
 // Gate and up may be stored in different IQ types (QG, QU); each half of the block stages its own.
 template <Quant QG, Quant QU = QG>
-__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
+__global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
                                               size_t gate_row_bytes, size_t gate_expert_bytes,
                                               size_t up_row_bytes, size_t up_expert_bytes,
                                               const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
@@ -9114,9 +9217,13 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
                                               __half* __restrict__ mid, int K, int ff_dim,
                                               const int* __restrict__ slot_of, int exp_begin = 0, int slot_base = 0,
                                               const int* __restrict__ active_experts = nullptr,
-                                              const int* __restrict__ n_active = nullptr) {
+                                              const int* __restrict__ n_active = nullptr, int tiled_experts = 0) {
 #if QWEN4_DEVICE_SM80
+    int tile = blockIdx.y;
     int expert = exp_begin + blockIdx.z;
+#if QWEN4_DEVICE_RDNA4_WMMA
+    if (tiled_experts) expert = iq_tile_expert(exp_offsets, tiled_experts, tile);
+#endif
     if (active_experts) {
         if (blockIdx.z >= *n_active) return;
         expert = active_experts[blockIdx.z];
@@ -9124,7 +9231,8 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
     const int count = exp_offsets[expert + 1] - start;
-    if (count <= 0) return;
+    constexpr int tile_tokens = QWEN4_DEVICE_RDNA4_WMMA ? kIqTokens : kQ8TileTokens;
+    if (tile * tile_tokens >= count) return;
     const int row0 = blockIdx.x * kQ8IqGateRows;
     const size_t slot = size_t(slot_of ? slot_of[expert] : expert);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
@@ -9133,23 +9241,34 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
     const bool is_up = (tid >= 128);
     const int ltid = tid & 127;
     const int stage_row = ltid >> 1, half_id = ltid & 1;
-    const int tok_row0 = tid >> 2, tok_row1 = 64 + (tid >> 2), tok_seg = (tid & 3) * 16;
+    // With both projections live, a single 16-token WMMA tile per wave
+    // leaves room for two decoded weight groups without spilling.
+    constexpr int wave_tokens = tile_tokens / 4;
+    constexpr int slices = QWEN4_DEVICE_RDNA4_WMMA ? 2 : 4;
+    const int tok_row0 = tid >> 2;
     const int K_blks = K >> 5;
     constexpr int bb_g = iq_dp4a_block_bytes(QG), bb_u = iq_dp4a_block_bytes(QU);
     constexpr bool kTwoHalfG = is_iq_mma_two_half_scales(QG), kTwoHalfU = is_iq_mma_two_half_scales(QU);
     // A single-scale type stages the same scale for both 16-column halves, so the
     // two-half arithmetic also serves a pair where only one projection splits.
     constexpr bool kTwoHalf = kTwoHalfG || kTwoHalfU;
-#if QWEN4_DEVICE_RDNA2_SDOT4
+#if QWEN4_DEVICE_RDNA2_SDOT4 || QWEN4_DEVICE_RDNA4_WMMA
     (void)group; (void)tig; (void)kTwoHalf;
 #endif
 
-    __shared__ __align__(16) int8_t s_wg[kQ8IqGateRows][kQ8TileStride];
-    __shared__ __align__(16) int8_t s_wu[kQ8IqGateRows][kQ8TileStride];
-    __shared__ __align__(16) int8_t s_x[kQ8TileTokens][kQ8TileStride];
+#if QWEN4_DEVICE_RDNA4_WMMA
+    static_assert(tile_tokens == kIqWmmaTokens);
+    constexpr int stride = kIqWmmaStride;
+    __shared__ __align__(16) __half s_dsx[2 * tile_tokens];
+#else
+    constexpr int stride = kQ8TileStride;
+    __shared__ __half2 s_dsx[tile_tokens][2];
+#endif
+    __shared__ __align__(16) int8_t s_wg[kQ8IqGateRows][stride];
+    __shared__ __align__(16) int8_t s_wu[kQ8IqGateRows][stride];
+    __shared__ __align__(16) int8_t s_x[tile_tokens][stride];
     __shared__ __align__(16) float s_dg[kQ8IqGateRows][4];
     __shared__ __align__(16) float s_du[kQ8IqGateRows][4];
-    __shared__ __half2 s_dsx[kQ8TileTokens][2];
 
     const bool live_row = (row0 + stage_row < ff_dim);
     const uint8_t* w_row = is_up ? up_exps + slot * up_expert_bytes + size_t(row0 + stage_row) * up_row_bytes
@@ -9157,10 +9276,10 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
     int8_t* dst_w_row = is_up ? s_wu[stage_row] : s_wg[stage_row];
     float* dst_d_row = is_up ? s_du[stage_row] : s_dg[stage_row];
 
-    for (int t0 = blockIdx.y * kQ8TileTokens; t0 < count; t0 += gridDim.y * kQ8TileTokens) {
-        const int tokens = min(kQ8TileTokens, count - t0);
-        const int tok_base = warp_n * 32;
-        const int warp_tokens = max(0, min(32, tokens - tok_base));
+    for (int t0 = tile * tile_tokens; t0 < count; t0 += gridDim.y * tile_tokens) {
+        const int tokens = min(tile_tokens, count - t0);
+        const int tok_base = warp_n * wave_tokens;
+        const int warp_tokens = max(0, min(wave_tokens, tokens - tok_base));
         const int warp_groups = (warp_tokens + 7) >> 3;
 
         const bool live_tok0 = tok_row0 < tokens;
@@ -9168,34 +9287,48 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
         const int8_t* xq0 = live_tok0 ? hidden_q + size_t(tok_id0) * K : nullptr;
         const __half2* xds0 = live_tok0 ? hidden_ds + size_t(tok_id0) * K_blks : nullptr;
 
+#if !QWEN4_DEVICE_RDNA4_WMMA
+        const int tok_row1 = 64 + tok_row0;
         const bool live_tok1 = tok_row1 < tokens;
         const int tok_id1 = live_tok1 ? bucket_tok[start + t0 + tok_row1] : 0;
         const int8_t* xq1 = live_tok1 ? hidden_q + size_t(tok_id1) * K : nullptr;
         const __half2* xds1 = live_tok1 ? hidden_ds + size_t(tok_id1) * K_blks : nullptr;
+#endif
 
 #if QWEN4_DEVICE_RDNA2_SDOT4
         const int tok_steps = (warp_tokens + 3) >> 2;
         float cg[4][8] = {}, cu[4][8] = {};
+#elif QWEN4_DEVICE_RDNA4_WMMA
+        IqWmmaTile<1> cg{}, cu{};
 #else
         float cg[2][4][4] = {}, cu[2][4][4] = {};
 #endif
-        for (int k0 = 0; k0 < K; k0 += 256) {
+        for (int k0 = 0; k0 < K; k0 += slices * 64) {
             const uint8_t* blk = w_row + size_t(k0 >> 8) * (is_up ? bb_u : bb_g);
+            auto decode = [&](int slice) {
+                const int ib32 = ((k0 & 255) >> 5) + 2 * slice + half_id;
+                if constexpr (QG != QU) {
+                    if (is_up) return decode_iq_group<QU>(blk, ib32, live_row);
+                }
+                return decode_iq_group<QG>(blk, ib32, live_row);
+            };
+#if QWEN4_DEVICE_RDNA4_WMMA
+            // Issue both sets of grid lookups before the first LDS barrier.
+            const IqWeightGroup groups[2] = {decode(0), decode(1)};
+#endif
 #if QWEN4_DEVICE_RDNA2_SDOT4
-            // Unrolling the four stages would quadruple the v_dot4 tile code to save a few VGPRs.
             #pragma unroll 1
 #else
             #pragma unroll
 #endif
-            for (int s64 = 0; s64 < 4; ++s64) {
+            for (int s64 = 0; s64 < slices; ++s64) {
                 const int k = k0 + s64 * 64;
-                if constexpr (QG == QU) {
-                    stage_iq_qs64_i8<QG>(blk, s64, live_row, half_id, dst_w_row, dst_d_row);
-                } else if (is_up) {
-                    stage_iq_qs64_i8<QU>(blk, s64, live_row, half_id, dst_w_row, dst_d_row);
-                } else {
-                    stage_iq_qs64_i8<QG>(blk, s64, live_row, half_id, dst_w_row, dst_d_row);
-                }
+#if QWEN4_DEVICE_RDNA4_WMMA
+                groups[s64].store(dst_w_row, dst_d_row, half_id);
+                stage_iq_wmma_activation(s_x, s_dsx, xq0, xds0, k);
+#else
+                const int tok_seg = (tid & 3) * 16;
+                decode(s64).store(dst_w_row, dst_d_row, half_id);
                 if (xq0) {
                     uint4 xv;
                     memcpy(&xv, xq0 + k + tok_seg, sizeof(xv));
@@ -9214,12 +9347,19 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
                     *reinterpret_cast<uint4*>(&s_x[tok_row1][tok_seg]) = make_uint4(0, 0, 0, 0);
                     if ((tid & 3) < 2) s_dsx[tok_row1][tid & 1] = __floats2half2_rn(0.0f, 0.0f);
                 }
-                __syncthreads();
+#endif
+                iq_tile_barrier();
 
 #if QWEN4_DEVICE_RDNA2_SDOT4
                 if (warp_groups > 0) {
                     rdna2_sdot4_tile<kTwoHalfG>(s_wg, s_dg, s_x, s_dsx, warp_m * 32, tok_base, cg);
                     rdna2_sdot4_tile<kTwoHalfU>(s_wu, s_du, s_x, s_dsx, warp_m * 32, tok_base, cu);
+                }
+#elif QWEN4_DEVICE_RDNA4_WMMA
+                if (warp_groups > 0) {
+                    const int r = warp_m * 32;
+                    cg.add<kTwoHalf>(s_wg + r, s_dg + r, s_x + tok_base, s_dsx + tok_base);
+                    cu.add<kTwoHalf>(s_wu + r, s_du + r, s_x + tok_base, s_dsx + tok_base);
                 }
 #else
                 if (warp_groups > 0) {
@@ -9289,7 +9429,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
                     }
                 }
 #endif
-                __syncthreads();
+                iq_tile_barrier();
             }
         }
 #if QWEN4_DEVICE_RDNA2_SDOT4
@@ -9303,6 +9443,18 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
                 if (idx >= count || row >= ff_dim) continue;
                 const float v = cg[i][j];
                 mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu[i][j]);
+            }
+        }
+#elif QWEN4_DEVICE_RDNA4_WMMA
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = row0 + warp_m * 32 + cg.row(r);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = t0 + tok_base + cg.token(0, i);
+                if (idx >= count || row >= ff_dim) continue;
+                const float v = cg.acc[r][0][i];
+                mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu.acc[r][0][i]);
             }
         }
 #else
@@ -9327,15 +9479,25 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_gate_up_iq_q8_kernel(con
 }
 
 template <Quant Q>
-__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
+#if QWEN4_DEVICE_RDNA4_WMMA
+// Limit live registers for down without constraining the two gate/up accumulators.
+__global__ void __launch_bounds__(256, 12)
+#else
+__global__ void QWEN4_IQ_LAUNCH_BOUNDS
+#endif
+moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t expert_bytes,
                                            const int8_t* __restrict__ mid_q, const __half2* __restrict__ mid_ds,
                                            const int* __restrict__ exp_offsets, float* __restrict__ out,
                                            int ff_dim, int width, const int* __restrict__ slot_of,
                                            int exp_begin = 0, int slot_base = 0,
                                            const int* __restrict__ active_experts = nullptr,
-                                           const int* __restrict__ n_active = nullptr) {
+                                           const int* __restrict__ n_active = nullptr, int tiled_experts = 0) {
 #if QWEN4_DEVICE_SM80
+    int tile = blockIdx.y;
     int expert = exp_begin + blockIdx.z;
+#if QWEN4_DEVICE_RDNA4_WMMA
+    if (tiled_experts) expert = iq_tile_expert(exp_offsets, tiled_experts, tile);
+#endif
     if (active_experts) {
         if (blockIdx.z >= *n_active) return;
         expert = active_experts[blockIdx.z];
@@ -9343,30 +9505,40 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
     const int count = exp_offsets[expert + 1] - start;
-    if (count <= 0) return;
+    if (tile * kQ8DownTokens >= count) return;
     const int row0 = blockIdx.x * kQ8DownRows;
     const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
     const int warp_m = warp & 3;
     const int warp_n = warp >> 2;
     const int stage_row = tid >> 1, half_id = tid & 1;
-    const int tok_row = tid >> 2, tok_seg = (tid & 3) * 16;
+    const int tok_row = tid >> 2;
     const int K_blks = ff_dim >> 5;
     constexpr int bb = iq_dp4a_block_bytes(Q);
     constexpr bool kTwoHalf = is_iq_mma_two_half_scales(Q);
 
-#if QWEN4_DEVICE_RDNA2_SDOT4
+#if QWEN4_DEVICE_RDNA2_SDOT4 || QWEN4_DEVICE_RDNA4_WMMA
     (void)group; (void)tig; (void)kTwoHalf;
 #endif
-    __shared__ __align__(16) int8_t s_wd[kQ8DownRows][kQ8TileStride];
-    __shared__ __align__(16) int8_t s_x[kQ8DownTokens][kQ8TileStride];
-    __shared__ __align__(16) float s_dd[kQ8DownRows][4];
+#if QWEN4_DEVICE_RDNA4_WMMA
+    static_assert(kQ8DownTokens == kIqWmmaTokens);
+    // IQ4_XS needs fewer registers with immediate staging and one K32
+    // group at a time, especially on long expert batches.
+    constexpr bool kCompact = Q == QUANT_IQ4_XS;
+    constexpr int stride = kIqWmmaStride;
+    __shared__ __align__(16) __half s_dsx[2 * kQ8DownTokens];
+#else
+    constexpr int stride = kQ8TileStride;
     __shared__ __half2 s_dsx[kQ8DownTokens][2];
+#endif
+    __shared__ __align__(16) int8_t s_wd[kQ8DownRows][stride];
+    __shared__ __align__(16) int8_t s_x[kQ8DownTokens][stride];
+    __shared__ __align__(16) float s_dd[kQ8DownRows][4];
 
     const bool live_row = row0 + stage_row < width;
     const uint8_t* down_row = down_exps + base + size_t(row0 + stage_row) * row_bytes;
 
-    for (int t0 = blockIdx.y * kQ8DownTokens; t0 < count; t0 += gridDim.y * kQ8DownTokens) {
+    for (int t0 = tile * kQ8DownTokens; t0 < count; t0 += gridDim.y * kQ8DownTokens) {
         const int tokens = min(kQ8DownTokens, count - t0);
         const int tok_base = warp_n * 32;
         const int warp_tokens = max(0, min(32, tokens - tok_base));
@@ -9378,20 +9550,32 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
 #if QWEN4_DEVICE_RDNA2_SDOT4
         const int tok_steps = (warp_tokens + 3) >> 2;
         float c[4][8] = {};
+#elif QWEN4_DEVICE_RDNA4_WMMA
+        IqWmmaTile<2> c{};
 #else
         float c[2][4][4] = {};
 #endif
         for (int k0 = 0; k0 < ff_dim; k0 += 256) {
             const uint8_t* blk = down_row + size_t(k0 >> 8) * bb;
-#if QWEN4_DEVICE_RDNA2_SDOT4
-            // Unrolling the four stages would quadruple the v_dot4 tile code to save a few VGPRs.
+#if QWEN4_DEVICE_RDNA2_SDOT4 || QWEN4_DEVICE_RDNA4_WMMA
+            // Keep a single copy of the wave tile and its LDS reads.
             #pragma unroll 1
 #else
             #pragma unroll
 #endif
             for (int s64 = 0; s64 < 4; ++s64) {
                 const int k = k0 + s64 * 64;
-                stage_iq_qs64_i8<Q>(blk, s64, live_row, half_id, s_wd[stage_row], s_dd[stage_row]);
+#if QWEN4_DEVICE_RDNA4_WMMA
+                // Start the Q8 loads before the independent IQ grid lookups.
+                IqWmmaActivation activation;
+                if constexpr (!kCompact) activation.load(xq, xds, k);
+#endif
+                decode_iq_group<Q>(blk, 2 * s64 + half_id, live_row).store(s_wd[stage_row], s_dd[stage_row], half_id);
+#if QWEN4_DEVICE_RDNA4_WMMA
+                if constexpr (kCompact) stage_iq_wmma_activation(s_x, s_dsx, xq, xds, k);
+                else activation.store(s_x, s_dsx);
+#else
+                const int tok_seg = (tid & 3) * 16;
                 if (xq) {
                     uint4 xv;
                     memcpy(&xv, xq + k + tok_seg, sizeof(xv));
@@ -9401,10 +9585,16 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
                     *reinterpret_cast<uint4*>(&s_x[tok_row][tok_seg]) = make_uint4(0, 0, 0, 0);
                     if ((tid & 3) < 2) s_dsx[tok_row][tid & 1] = __floats2half2_rn(0.0f, 0.0f);
                 }
-                __syncthreads();
+#endif
+                iq_tile_barrier();
 
 #if QWEN4_DEVICE_RDNA2_SDOT4
                 if (warp_groups > 0) rdna2_sdot4_tile<kTwoHalf>(s_wd, s_dd, s_x, s_dsx, warp_m * 32, tok_base, c);
+#elif QWEN4_DEVICE_RDNA4_WMMA
+                if (warp_groups > 0) {
+                    const int r = warp_m * 32;
+                    c.add<kTwoHalf, kCompact>(s_wd + r, s_dd + r, s_x + tok_base, s_dsx + tok_base);
+                }
 #else
                 if (warp_groups > 0) {
                     #pragma unroll
@@ -9470,7 +9660,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
                     }
                 }
 #endif
-                __syncthreads();
+                iq_tile_barrier();
             }
         }
 #if QWEN4_DEVICE_RDNA2_SDOT4
@@ -9482,6 +9672,19 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
             for (int i = 0; i < 4; ++i) {
                 const int row = row0 + warp_m * 32 + (lane & 7) + 8 * i;
                 if (idx < count && row < width) out[size_t(out_start + idx) * width + row] = c[i][j];
+            }
+        }
+#elif QWEN4_DEVICE_RDNA4_WMMA
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = row0 + warp_m * 32 + c.row(r);
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int idx = t0 + tok_base + c.token(t, i);
+                    if (idx < count && row < width) out[size_t(out_start + idx) * width + row] = c.acc[r][t][i];
+                }
             }
         }
 #else
@@ -9502,6 +9705,8 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(256) moe_tile_down_iq_q8_kernel(const 
     }
 #endif
 }
+
+#undef QWEN4_IQ_LAUNCH_BOUNDS
 
 // ---- Small-M INT8 Tensor-Core MoE down kernel (M <= 32, 8 row-warps x 1 token-warp, 8-thread/row coalesced loads) ----
 constexpr int kQ8SmallTokens = 32;
@@ -10385,6 +10590,186 @@ __device__ __forceinline__ void stage_q8_tile(__half* dst, const void* cache, co
 }
 #endif
 
+#ifdef STRATA_USE_HIP
+#if defined(__gfx1201__)
+// XOR the lane index with a single bit. Lane zero sees the same
+// 16, 8, 4, 2, 1 reduction tree as warp_reduce_sum.
+template <bool Max, int Offset = 16>
+__device__ __forceinline__ float flash_reduce(float value) {
+    // Keep all five lane bits, OR none, then XOR the requested offset.
+    constexpr int mask = 31 | (Offset << 10);
+    const int bits = __builtin_amdgcn_ds_swizzle(__float_as_int(value), mask);
+    const float other = __int_as_float(bits);
+    const float result = Max ? fmaxf(value, other) : value + other;
+    if constexpr (Offset > 1) return flash_reduce<Max, Offset / 2>(result);
+    return result;
+}
+
+// The gfx1201 FP16 scan assigns two adjacent value columns to each of
+// 128 lanes. Read each pair once for all eight heads, without staging V.
+__device__ __forceinline__ void flash_value_pairs(const __half* values, size_t stride, const int* sel,
+                                                  int count, int j0, const __half probs[8][40],
+                                                  const float* alpha, float (&acc)[8][2]) {
+    #pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        acc[h][0] *= alpha[h];
+        acc[h][1] *= alpha[h];
+    }
+    // Keep the rescale separate from the first K16 addition, as in the
+    // generic scan. Unrolling both halves can contract them into an FMA.
+    #pragma unroll 1
+    for (int sub = 0; sub < 32; sub += 16) {
+        uint32_t v[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int j = j0 + sub + i;
+            const int pos = j < count ? (sel ? sel[j] : j) : -1;
+            v[i] = pos >= 0 ? shared_pair(values + size_t(pos) * stride + 2 * threadIdx.x) : 0;
+        }
+        #pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            float lo = 0.0f, hi = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int k = (j & 1) * 8 + (j >> 1) * 2;
+                const uint32_t p = shared_pair(&probs[h][sub + k]);
+                // Pair consecutive keys within each column in mma16816 order.
+                lo = mma_emu::dot2_f16((v[k] & 0xffffu) | (v[k + 1] << 16), p, lo);
+                hi = mma_emu::dot2_f16((v[k] >> 16) | (v[k + 1] & 0xffff0000u), p, hi);
+            }
+            acc[h][0] += lo;
+            acc[h][1] += hi;
+        }
+    }
+}
+#endif
+
+// One 128-thread block per query and KV head. A quad scores one key
+// against eight query heads, then each wave normalizes two heads.
+template <bool Dense>
+#if defined(__gfx1201__)
+// Limit register pressure from the unrolled key scan to avoid spills.
+__attribute__((amdgpu_waves_per_eu(16)))
+#endif
+__global__ void attn_flash_rdna4_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
+                                       const __half* __restrict__ keys, const __half* __restrict__ values,
+                                       const int* __restrict__ selected, const int* __restrict__ visible,
+                                       const int* __restrict__ use_selected, float* __restrict__ out,
+                                       int heads, int kv_heads, int selected_stride) {
+#if defined(__gfx1201__)
+    constexpr int dim = 256;
+    const int m = blockIdx.x, kv_head = blockIdx.y;
+    const int per_kv = heads / kv_heads;
+    const int count = visible[m];
+    const int* sel = !Dense && use_selected[m] ? selected + size_t(m) * selected_stride : nullptr;
+    const size_t stride = size_t(kv_heads) * dim;
+    const size_t first = size_t(m) * heads + kv_head * per_kv;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row = tid >> 2, part = tid & 3;
+
+    // Padding separates the LDS banks used by the four head pairs.
+    __shared__ __align__(16) __half s_q[8][296];
+    __shared__ float s_scores[8][40];
+    __shared__ __half s_probs[8][40];
+    __shared__ float s_m[8], s_l[8], s_alpha[8];
+
+    // Keep Q in LDS across all 32-key steps. Zero missing heads for GQA.
+    for (int h = warp; h < 8; h += 4) {
+        uint4 q = make_uint4(0, 0, 0, 0);
+        if (h < per_kv) memcpy(&q, qg_half + (first + h) * 2 * dim + lane * 8, sizeof(q));
+        memcpy(&s_q[h][lane * 8], &q, sizeof(q));
+    }
+    if (tid < 8) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    float acc[8][2] = {};
+    for (int j0 = 0; j0 < count; j0 += 32) {
+        const int j = j0 + row;
+        const int pos = j < count ? (sel ? sel[j] : j) : 0;
+        const __half* key = keys + size_t(pos) * stride + kv_head * dim;
+        // Match the two original FP32 orders. Dense sums all 16 K16
+        // products in sequence. Selected sums two halves independently,
+        // even on contiguous rows at the start of a selected chunk.
+        float score[2][2] = {};
+        // Expose all eight independent K loads to the scheduler.
+        #pragma unroll 8
+        for (int k = 0; k < dim; k += 32) {
+            // The four lanes fetch one contiguous 64-byte segment. Each
+            // lane pair supplies one K16 product in mma16816 pair order.
+            uint32_t pairs[4];
+            memcpy(pairs, key + k + 8 * part, sizeof(pairs));
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int col = k + 16 * p;
+                uint32_t v[8];
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    v[2 * t] = p ? mma_emu::quad_lane<2>(pairs[t]) : mma_emu::quad_lane<0>(pairs[t]);
+                    v[2 * t + 1] = p ? mma_emu::quad_lane<3>(pairs[t]) : mma_emu::quad_lane<1>(pairs[t]);
+                }
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const int d = (t & 1) * 8 + (t >> 1) * 2;
+                        sum = mma_emu::dot2_f16(v[t], shared_pair(&s_q[2 * part + i][col + d]), sum);
+                    }
+                    score[Dense ? 0 : k / 128][i] += sum;
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            s_scores[2 * part + i][row] = Dense ? score[0][i] : score[0][i] + score[1][i];
+        __syncthreads();
+
+        const bool valid = j0 + lane < count;
+        #pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int h = warp * 2 + hh;
+            if (h < per_kv) {
+                const float val = valid ? s_scores[h][lane] * rsqrtf(float(dim)) : -INFINITY;
+                const float rmax = flash_reduce<true>(val);
+                const float m_old = s_m[h];
+                const float m_new = fmaxf(m_old, rmax);
+                const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+                const float prob = valid ? expf(val - m_new) : 0.0f;
+                const float sum = flash_reduce<false>(prob);
+                s_probs[h][lane] = __float2half_rn(prob);
+                if (lane == 0) {
+                    s_m[h] = m_new;
+                    s_l[h] = s_l[h] * alpha + sum;
+                    s_alpha[h] = alpha;
+                }
+            } else {
+                s_probs[h][lane] = __float2half_rn(0.0f);
+                if (lane == 0) s_alpha[h] = 1.0f;
+            }
+        }
+        __syncthreads();
+        flash_value_pairs(values + kv_head * dim, stride, sel, count, j0, s_probs, s_alpha, acc);
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        if (h >= per_kv) break;
+        const float inv = 1.0f / s_l[h];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int d = 2 * tid + i;
+            const float gate = qg_f32[(first + h) * 2 * dim + dim + d];
+            out[(first + h) * dim + d] = acc[h][i] * inv * d_sigmoid(gate);
+        }
+    }
+#endif
+}
+#endif
+
 // Fused online-softmax Flash-QSA Tensor-Core attention for prefill chunks (head_dim <= 256, per_kv <= 8).
 // Each step covers 32 keys. For Q8 on SM89 each warp owns its K and V tiles,
 // so only scores and softmax results need block-wide synchronization.
@@ -10459,7 +10844,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
     const int d_begin = d_half ? half_d : 0;
     const int d_end = d_half ? head_dim : half_d;
 
-    // Each SM89 lane uses the same query fragment for every group of 32 keys.
+    // Reuse the query fragment across all groups of 32 keys.
     uint32_t query[16] = {};
     if constexpr (local) {
         if (group < per_kv) {
@@ -10688,14 +11073,23 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
     }
 }
 
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+#define QWEN4_FLASH_BOUNDS __launch_bounds__(1024)
+#define QWEN4_FLASH_UNROLL _Pragma("unroll 1")
+#else
+#define QWEN4_FLASH_BOUNDS QWEN4_RDNA2_LAUNCH_BOUNDS(128)
+#define QWEN4_FLASH_UNROLL QWEN4_RDNA2_UNROLL
+#endif
+
 // Dense-causal FlashAttention-2 Tensor-Core kernel (BQ=4 queries sharing BK=32 K/V tiles -> 4x less K/V traffic!).
 // Used when every query in the chunk attends densely (pools <= top_pools).
 template <KvMode KV>
-__global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
+__global__ void QWEN4_FLASH_BOUNDS attn_flash_dense_mma_kernel(const __half* __restrict__ qg_half, const float* __restrict__ qg_f32,
                                             const void* __restrict__ k_cache_v, const void* __restrict__ v_cache_v,
                                             const void* __restrict__ k_scales_v, const void* __restrict__ v_scales_v,
                                             const int* __restrict__ visible, float* __restrict__ out,
-                                            int M, int heads, int kv_heads, int head_dim) {
+                                            int M, int heads, int kv_heads, int dim) {
+    const int head_dim = dim;
     const int m0 = blockIdx.x * 4;
     const int kv_head = blockIdx.y;
     const int per_kv = heads / kv_heads;
@@ -10743,8 +11137,8 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) attn_flash_dense_mma_kernel(const
 
     const int n_dtiles = head_dim >> 4;
     float o_acc[16][4] = {};
-    // head_dim <= 256 (the s_q rows), so n_dtiles <= 16. RDNA 2 walks the fixed 16 tiles fully unrolled so
-    // o_acc stays in VGPRs instead of private memory; other targets keep the runtime loop.
+    // RDNA 2 unrolls all 16 output
+    // tiles so o_acc stays in registers instead of private memory.
 #if QWEN4_DEVICE_RDNA2_SDOT4
     constexpr int dt_end = 16;
 #else
@@ -10834,7 +11228,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) attn_flash_dense_mma_kernel(const
             __syncwarp();
             const float a0 = s_alpha[warp][2 * tig];
             const float a1 = s_alpha[warp][2 * tig + 1];
-            QWEN4_RDNA2_UNROLL
+            QWEN4_FLASH_UNROLL
             for (int dt = 0; dt < dt_end; ++dt) {
                 if (dt >= n_dtiles) continue;
                 o_acc[dt][0] *= a0; o_acc[dt][1] *= a1;
@@ -10858,7 +11252,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) attn_flash_dense_mma_kernel(const
 
         // 4. Each warp independently accumulates O += V^T @ P[warp]^T.
         if (j0 < my_count) {
-            QWEN4_RDNA2_UNROLL
+            QWEN4_FLASH_UNROLL
             for (int dt = 0; dt < dt_end; ++dt) {
                 if (dt >= n_dtiles) continue;
                 const int d0 = dt * 16 + group;
@@ -10884,7 +11278,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) attn_flash_dense_mma_kernel(const
     if (my_m >= M) return;
     const float inv_l0 = (2 * tig < per_kv) ? (1.0f / s_l[warp][2 * tig]) : 0.0f;
     const float inv_l1 = (2 * tig + 1 < per_kv) ? (1.0f / s_l[warp][2 * tig + 1]) : 0.0f;
-    QWEN4_RDNA2_UNROLL
+    QWEN4_FLASH_UNROLL
     for (int dt = 0; dt < dt_end; ++dt) {
         if (dt >= n_dtiles) continue;
         #pragma unroll
@@ -10899,6 +11293,9 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) attn_flash_dense_mma_kernel(const
         }
     }
 }
+
+#undef QWEN4_FLASH_BOUNDS
+#undef QWEN4_FLASH_UNROLL
 
 // ---- MTP draft head ----
 
@@ -11319,10 +11716,38 @@ static inline bool dense_k_q8_enabled(int K) {
     return enabled && (K > 0) && ((K % 256) == 0);
 }
 
+void launch_dequant_f16(const TensorView& tv, const uint8_t* src, __half* dst, cudaStream_t stream,
+                        [[maybe_unused]] bool rdna4_prompt) {
+    int width = tv.width, rows = tv.rows;
+    size_t stride = tv.row_bytes;
+#ifdef STRATA_USE_HIP
+    const size_t count = size_t(width) * rows;
+    if (rdna4_prompt && count > 0 && count <= std::numeric_limits<int>::max() && width % 256 == 0) {
+        if (tv.type == QUANT_IQ4_XS && stride == size_t(width / 256) * 136) {
+            iq4_xs_to_fp16_kernel<<<(count + 1023) / 1024, 128, 0, stream>>>(src, dst, int(count));
+            return;
+        }
+        // Each K-quant block has its own scales. On compact rows let more
+        // waves work in parallel, keeping four 256-weight blocks per wave.
+        const int bytes = tv.type == QUANT_Q4_K ? 144 : tv.type == QUANT_Q5_K ? 176 :
+                          tv.type == QUANT_Q6_K ? 210 : 0;
+        if (bytes && width > 1024 && width % 1024 == 0 && stride == size_t(width / 256) * bytes) {
+            width = 1024;
+            rows = int(count / width);
+            stride = 4 * bytes;
+        }
+    }
+#endif
+    dispatch_quant(tv.type, [&](auto tag) {
+        dequant_to_f16_kernel<decltype(tag)::value><<<(rows + 3) / 4, dim3(32, 4), 0, stream>>>(
+            src, stride, dst, width, rows);
+    });
+}
+
 void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x, float* d_y,
                    int M, GpuBuf& dequant_ws, GpuBuf& stage_ws, cudaStream_t s, GpuBuf* half_ws = nullptr,
                    int cc_major = 0, GpuBuf* small_q8 = nullptr, GpuBuf* small_ds = nullptr, bool sm89 = false,
-                   bool half_out = false) {
+                   bool half_out = false, bool rdna4_prompt = false) {
     const uint8_t* w_ptr = tv.data;
     if (!tv.on_gpu) {
         stage_ws.alloc(tv.total_bytes);
@@ -11441,11 +11866,7 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
         const void* d_wh = w_ptr;
         if (tv.type != QUANT_F16) {
             dequant_ws.alloc(size_t(N) * K * sizeof(__half));
-            const int blocks = (N + 3) / 4;
-            dispatch_quant(tv.type, [&](auto tag) {
-                dequant_to_f16_kernel<decltype(tag)::value><<<blocks, dim3(32, 4), 0, s>>>(
-                    w_ptr, tv.row_bytes, dequant_ws.as<__half>(), K, N);
-            });
+            launch_dequant_f16(tv, w_ptr, dequant_ws.as<__half>(), s, rdna4_prompt);
             d_wh = dequant_ws.ptr;
         }
         // half_out: the FP16 product goes after the FP16 input in the same scratch (see gemm_f16_f32).
@@ -11866,6 +12287,7 @@ struct GpuModel::Impl {
     PleReadStats demand_stats, ahead_stats;
     PlePrefetchHash ple_prefetch;
     bool ple_read_ahead = false;
+    bool ple_auto_window = false;
     int64_t* h_ple_idx = nullptr;
     size_t h_ple_idx_cap = 0;
     float* h_ple_emb = nullptr;
@@ -11960,6 +12382,11 @@ struct GpuModel::Impl {
     int cc_major = 0;
     int cc_minor = 0;
     bool rdna2 = false;
+    bool gfx1201 = false;
+    bool rdna4_fp16 = false;
+    bool rdna4_mixer = false;
+    bool rdna4_recurrent = false;
+    bool rdna4_moe_down = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
     bool is_rdna2() const { return rdna2; }
     int qsa_gt_stride = 1;
@@ -12194,6 +12621,13 @@ struct GpuModel::Impl {
             check_cuda(cudaGetDeviceProperties(&prop, device_id), "get device properties");
             // gcnArchName carries feature suffixes ("gfx1030:sramecc-:xnack-"); RDNA 2 is gfx1030..gfx1036.
             rdna2 = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
+            gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
+            rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
+            rdna4_recurrent = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
+            rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
+#ifndef QWEN4_NO_RDNA4_WMMA
+            rdna4_moe_down = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_DOWN");
+#endif
         }
 #endif
         {
@@ -12460,9 +12894,8 @@ struct GpuModel::Impl {
             ple_dilation = static_cast<int>(mults.size());
             ple_hist_cap = (ple_kernel - 1) * ple_dilation + 1;
 
-            if (env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) {
+            if (gfx1201 || env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) {
                 ple_prefetch = {mults, offsets, vocabs, ple_heads_per_ngram, ple_eos};
-                ple_read_ahead = ple_prefetch.valid(ple_table.rows);
             }
             d_ple_mults.alloc(mults.size() * sizeof(int64_t));
             d_ple_offsets.alloc(offsets.size() * sizeof(int64_t));
@@ -12771,12 +13204,23 @@ struct GpuModel::Impl {
         }
         if (has_any_ple) {
             init_ple_gather();
+            // With resident experts each window is one chunk. Fetch the following
+            // chunk while the GPU runs this one. Respect explicit cache policies.
+            ple_auto_window = gfx1201 && !cache.total_rows && all_gpu && experts_gpu &&
+                              ple_file.is_open() && !ple_file.is_direct() &&
+                              env_tristate("TINTERO_QWEN4_PLE_READ_AHEAD") < 0 &&
+                              env_tristate("TINTERO_QWEN4_PLE_ROW_CACHE") < 0 &&
+                              env_tristate("TINTERO_QWEN4_PLE_NEXT_WINDOW") < 0;
+            ple_read_ahead = (ple_auto_window || env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) &&
+                             ple_prefetch.valid(ple_table.rows);
             if (ple_file.is_open() && (env_flag("TINTERO_QWEN4_PLE_ROW_CACHE") || ple_read_ahead)) {
                 size_t ple_mib = 32u << 20;
                 if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_PLE_ROW_CACHE_MIB", parsed) && parsed > 0) {
                     ple_mib = parsed;
                 }
                 ple_rows.init(ple_table.row_bytes, ple_mib);
+                if (ple_auto_window && ple_rows.enabled())
+                    std::fprintf(stderr, "tintero: Qwen4 PLE automatic next-window reads on gfx1201\n");
             }
             ple_on_host = !(ple_table.on_gpu && d_ple_table);
         }
@@ -14183,18 +14627,21 @@ struct GpuModel::Impl {
         if (use_win_f16_cache) {
             if (const void* hit = win_f16_cache.find(tv.data)) return hit;
             if (void* slot = win_f16_cache.alloc_slot(tv.data, bytes)) {
-                dispatch_quant(tv.type, [&](auto tag) {
-                    dequant_to_f16_kernel<decltype(tag)::value><<<(tv.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
-                        tv.data, tv.row_bytes, static_cast<__half*>(slot), tv.width, tv.rows);
-                });
+                launch_dequant_f16(tv, tv.data, static_cast<__half*>(slot), stream, rdna4_fp16 && reading_prompt);
                 return slot;
             }
         }
         d_dequant_ws.alloc(bytes);
-        dispatch_quant(tv.type, [&](auto tag) {
-            dequant_to_f16_kernel<decltype(tag)::value><<<(tv.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
-                tv.data, tv.row_bytes, d_dequant_ws.as<__half>(), tv.width, tv.rows);
-        });
+#ifdef STRATA_USE_HIP
+        if (rdna4_fp16 && reading_prompt && tv.type == QUANT_Q8_0 && tv.width % 32 == 0 &&
+            tv.row_bytes == size_t(tv.width / 32) * 34 && bytes / sizeof(__half) <= std::numeric_limits<int>::max()) {
+            const int count = int(bytes / sizeof(__half));
+            q8_to_fp16_kernel<false><<<(count - 1) / 1024 + 1, 128, 0, stream>>>(
+                tv.data, d_dequant_ws.as<__half>(), count);
+            return d_dequant_ws.ptr;
+        }
+#endif
+        launch_dequant_f16(tv, tv.data, d_dequant_ws.as<__half>(), stream, rdna4_fp16 && reading_prompt);
         return d_dequant_ws.ptr;
     }
 
@@ -14215,6 +14662,28 @@ struct GpuModel::Impl {
             }
             return;
         }
+#ifdef STRATA_USE_HIP
+        // Short prompt tiles use the existing half-precision MMA path.
+#ifndef QWEN4_NO_RDNA4_WMMA
+        if (rdna4_fp16 && reading_prompt && tensor_cores && !half_gemm_out && !use_win_f16_cache &&
+            M > 2 * kTileTokens && M % 16 == 0 && d_x == d_shexp_g.as<float>() && tv.on_gpu &&
+            tv.type == QUANT_Q8_0 && tv.width == 512 && tv.rows == 2048 && tv.row_bytes == 16 * 34) {
+            d_dequant_ws.alloc(2048 * 512 * sizeof(__half));
+            d_linear_half.alloc(size_t(M) * 512 * sizeof(__half));
+            launch_shared_down_fp16(tv.data, d_x, d_y, M, d_dequant_ws.as<__half>(), d_linear_half.as<__half>(), stream);
+            return;
+        }
+#endif
+        if (gfx1201 && reading_prompt && M > 2 * kTileTokens && tv.on_gpu && tv.type == QUANT_F32 &&
+            tv.width == 2048 && (tv.rows == 256 || tv.rows == 1) && d_x == d_hidden.as<float>() &&
+            (reinterpret_cast<uintptr_t>(tv.data) & 15) == 0) {
+            static const bool enabled = env_flag_default_on("TINTERO_QWEN4_RDNA4_ROUTER");
+            if (enabled) {
+                launch_router_fp32(reinterpret_cast<const float*>(tv.data), d_x, d_y, tv.rows, M, stream);
+                return;
+            }
+        }
+#endif
         const bool allow_k_q8 = dense_k_q8_enabled(tv.width);
         if (exact_rows && M >= 2 && M <= kGemvMaxTokens && tv.on_gpu) {
 #ifndef STRATA_USE_HIP
@@ -14283,7 +14752,7 @@ struct GpuModel::Impl {
         // The same products as the cached path above (which a prefill window takes for more inputs), so the
         // same FP16 output keeps windowed and chunked prompts bit-identical.
         launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds, is_sm89_plus(),
-                      half_gemm_out);
+                      half_gemm_out, rdna4_fp16 && reading_prompt);
     }
 
     // run_combine leaves the residual update to the next mixer, which reads the residual anyway.
@@ -14304,9 +14773,20 @@ struct GpuModel::Impl {
         if (can_compact_chunk) {
             const int norm_16_mode = (mx.down.type == QUANT_BF16 && cc_major >= 8) ? 2 : 1;
             const int gate_16_mode = (mx.up.type == QUANT_BF16 && cc_major >= 8) ? 2 : 1;
-            hc_rmsnorm_kernel<<<dim3(streams, M), 256, 0, stream>>>(
-                d_residual.as<float>(), mx.d_gamma, d_norm.as<float>(), width, streams, eps,
-                combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(), norm_16_mode);
+#ifdef STRATA_USE_HIP
+            const bool mixer_fp16 = rdna4_mixer && reading_prompt && width == 2048 && streams == 4 &&
+                                    norm_16_mode == 1 && gate_16_mode == 1;
+            if (mixer_fp16 && combine_pending) {
+                launch_mixer_rmsnorm_fp16(
+                    d_residual.as<float4>(), reinterpret_cast<const float4*>(mx.d_gamma), d_norm.as<__half>(),
+                    eps, d_block_out.as<float4>(), d_scatter.as<float>(), M, stream);
+            } else
+#endif
+            {
+                hc_rmsnorm_kernel<<<dim3(streams, M), 256, 0, stream>>>(
+                    d_residual.as<float>(), mx.d_gamma, d_norm.as<float>(), width, streams, eps,
+                    combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(), norm_16_mode);
+            }
             combine_pending = false;
 
             const int ch = streams * width;
@@ -14327,13 +14807,20 @@ struct GpuModel::Impl {
             }
 
             const int n_tot = M * down_rows;
-            hc_low_act_kernel<<<(n_tot + 255) / 256, 256, 0, stream>>>(
-                d_down_out.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
-                rank, streams, down_rows, mx.merged, M);
-
             const size_t low_count = size_t(M) * rank;
+            d_linear_half.alloc(low_count * sizeof(__half));
+            // Write the activated rank directly into the FP16 input of hc_up.
+            const bool direct_half = rdna4_fp16 && reading_prompt && gate_16_mode == 1;
+            if (direct_half) {
+                hc_low_act_kernel<<<(n_tot + 255) / 256, 256, 0, stream>>>(
+                    d_down_out.as<float>(), d_linear_half.as<__half>(), d_scatter.as<float>(),
+                    rank, streams, down_rows, mx.merged, M);
+            } else {
+                hc_low_act_kernel<<<(n_tot + 255) / 256, 256, 0, stream>>>(
+                    d_down_out.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
+                    rank, streams, down_rows, mx.merged, M);
+            }
             if (gate_16_mode == 2) {
-                d_linear_half.alloc(low_count * sizeof(__nv_bfloat16));
                 launch_float_to_bf16(d_low.as<float>(), d_linear_half.as<__nv_bfloat16>(), low_count, stream);
                 check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, ch, M, rank, &alpha,
                                           mx.up.data, CUDA_R_16BF, rank, d_linear_half.ptr, CUDA_R_16BF, rank,
@@ -14342,8 +14829,8 @@ struct GpuModel::Impl {
                              "cublasGemmEx bf16 hc_up");
             } else {
                 const void* d_wh = get_f16_weight(mx.up);
-                d_linear_half.alloc(low_count * sizeof(__half));
-                launch_float_to_half(d_low.as<float>(), d_linear_half.as<__half>(), low_count, stream);
+                if (!direct_half)
+                    launch_float_to_half(d_low.as<float>(), d_linear_half.as<__half>(), low_count, stream);
                 check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, ch, M, rank, &alpha,
                                           d_wh, CUDA_R_16F, rank, d_linear_half.ptr, CUDA_R_16F, rank,
                                           &beta, d_gate.ptr, CUDA_R_16F, ch, CUBLAS_COMPUTE_32F,
@@ -14351,6 +14838,16 @@ struct GpuModel::Impl {
                              "cublasGemmEx fp16 hc_up");
             }
 
+#ifdef STRATA_USE_HIP
+            // Let the first FP16 consumer allocate its usual cache. A larger
+            // chunk or a model without such a consumer needs no extra buffer.
+            if (mixer_fp16 && d_hidden_f16.bytes >= size_t(M) * width * sizeof(__half)) {
+                mixer_reduce_fp16_kernel<<<M * 16, 64, 0, stream>>>(
+                    d_norm.as<__half>(), d_gate.as<__half>(), d_hidden.as<float>(), d_hidden_f16.as<__half>());
+                hidden_f16_rows = M;
+                return;
+            }
+#endif
             const int hw = M * (width >> 2);
             const int blocks = (hw + 255) / 256;
             if (norm_16_mode == 2 && gate_16_mode == 2) {
@@ -14744,11 +15241,21 @@ struct GpuModel::Impl {
             const float* a_base = L.ba_merged ? (d_ba.as<float>() + ssm_val_heads) : d_alpha.as<float>();
             const size_t a_stride = b_stride;
 
+            const bool wave_prep = rdna4_recurrent && reading_prompt && !verifying && ssm_dim == 128 && M >= 32;
+            const bool fused_norm = wave_prep && L.qkv_merged && M > kMaxVerifyTokens && ssm_taps == 4;
             if (L.qkv_merged && M > kMaxVerifyTokens) {
-                // Parallel out-of-place conv1d + SiLU into unused d_qkv buffer (saturates all SMs!).
-                recurrent_conv_silu_parallel_kernel<<<dim3((ssm_ch + 255) / 256, M), 256, 0, stream>>>(
-                    d_qkv_gate.as<float>(), qkv_stride, d_qkv.as<float>(), size_t(ssm_ch),
-                    L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, start_pos_host, M);
+#ifdef STRATA_USE_HIP
+                if (fused_norm) {
+                    conv4_norm_kernel<<<dim3((ssm_ch + 511) / 512, (M + 3) / 4), 128, 0, stream>>>(
+                        qkv_base, qkv_stride, d_qkv.as<float>(), L.d_conv_state.as<float>(), L.d_ssm_conv,
+                        ssm_ch, start_pos_host, M, 2 * ssm_key_heads * ssm_dim, eps);
+                } else
+#endif
+                {
+                    recurrent_conv_silu_parallel_kernel<<<dim3((ssm_ch + 255) / 256, M), 256, 0, stream>>>(
+                        qkv_base, qkv_stride, d_qkv.as<float>(), size_t(ssm_ch),
+                        L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, start_pos_host, M);
+                }
                 recurrent_conv_commit_state_kernel<<<(ssm_ch + 255) / 256, 256, 0, stream>>>(
                     d_qkv_gate.as<float>(), qkv_stride, L.d_conv_state.as<float>(), ssm_ch, ssm_taps, start_pos_host, M);
                 qkv_base = d_qkv.as<float>();
@@ -14758,8 +15265,10 @@ struct GpuModel::Impl {
                     qkv_base, qkv_stride, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, d_pos.as<int>(), M,
                     snap_verifying(M) ? L.d_conv_state_snaps.as<float>() : nullptr);
             }
-            recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, M), 32, 0, stream>>>(
-                qkv_base, qkv_stride, ssm_dim, ssm_key_heads, eps);
+            if (!fused_norm) {
+                recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, M), 32, 0, stream>>>(
+                    qkv_base, qkv_stride, ssm_dim, ssm_key_heads, eps);
+            }
             if (tensor_cores && ssm_dim == 128 && M >= 32 && !verifying && !env_flag("TINTERO_QWEN4_NO_WY")) {
                 const int n_chunks = (M + 31) / 32;
                 const size_t mat_elems = size_t(ssm_val_heads) * n_chunks * 32 * 128;
@@ -14770,7 +15279,12 @@ struct GpuModel::Impl {
                 d_wy_Ks.alloc(mat_elems * sizeof(__half));
                 d_wy_M.alloc(m_elems * sizeof(__half));
                 d_wy_g_end.alloc(size_t(ssm_val_heads) * n_chunks * sizeof(float));
-                recurrent_wy_prep_kernel<<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
+#ifdef STRATA_USE_HIP
+                const auto prep = wave_prep ? recurrent_wy_prep_kernel<true> : recurrent_wy_prep_kernel<false>;
+                prep<<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
+#else
+                recurrent_wy_prep_kernel<false><<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
+#endif
                     qkv_base, qkv_stride, b_base, b_stride, a_base, a_stride,
                     L.d_ssm_dt, L.d_ssm_a,
                     d_wy_W.as<__half>(), d_wy_U.as<__half>(), d_wy_Qs.as<__half>(), d_wy_Ks.as<__half>(),
@@ -14995,7 +15509,8 @@ struct GpuModel::Impl {
     int update_prefill_pools(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
         const int pools = (start_pos_host + M) / L.pool_size;
         const int completed = pools - start_pos_host / L.pool_size;
-        if ((is_sm89_plus() || is_rdna2()) && !graph_mode && !snap_verifying(M) && L.index_dim == 128 && completed > 1) {
+        if ((is_sm89_plus() || is_rdna2() || gfx1201) && !graph_mode && !snap_verifying(M) &&
+            L.index_dim == 128 && completed > 1) {
             qsa_pool_prefill_kernel<<<completed, 32, 0, stream>>>(
                 d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
                 L.d_pooled_keys.as<__half>(), rope_pairs, L.pool_size, image_positions(), start_pos_host, M, eps);
@@ -15136,30 +15651,39 @@ struct GpuModel::Impl {
         dispatch_kv([&](auto kv_tag) {
             constexpr KvMode KV = decltype(kv_tag)::value;
             if (use_flash) {
-                if (pools <= L.top_pools && M >= 8) {
+                const bool dense = pools <= L.top_pools && M >= 8;
+#ifdef STRATA_USE_HIP
+                if constexpr (KV == KvMode::F16) {
+                    if (gfx1201 && attn_head_dim == 256) {
+                        auto launch = [&](auto mode) {
+                            attn_flash_rdna4_kernel<decltype(mode)::value><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
+                                d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.as<__half>(), L.d_v_cache.as<__half>(),
+                                d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
+                                d_attn_in.as<float>(), attn_heads, attn_kv_heads, selected_stride);
+                        };
+                        if (dense) return launch(std::true_type{});
+                        return launch(std::false_type{});
+                    }
+                }
+#endif
+                if (dense) {
                     attn_flash_dense_mma_kernel<KV><<<dim3((M + 3) / 4, attn_kv_heads), 128, 0, stream>>>(
                         d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
-                        L.d_k_scales.ptr, L.d_v_scales.ptr,
-                        d_chunk_visible.as<int>(), d_attn_in.as<float>(),
+                        L.d_k_scales.ptr, L.d_v_scales.ptr, d_chunk_visible.as<int>(), d_attn_in.as<float>(),
                         M, attn_heads, attn_kv_heads, attn_head_dim);
-                } else {
-                    if constexpr (KV == KvMode::Q8) {
-                        if (is_sm89_plus() && attn_head_dim == 256) {
-                            attn_flash_mma_kernel<KV, true><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
-                                d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
-                                L.d_k_scales.ptr, L.d_v_scales.ptr,
-                                d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
-                                d_attn_in.as<float>(), attn_heads, attn_kv_heads, attn_head_dim, selected_stride);
-                            return;
-                        }
-                    }
-                    attn_flash_mma_kernel<KV><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
+                    return;
+                }
+                auto launch_flash = [&](auto warp_tiles) {
+                    attn_flash_mma_kernel<KV, decltype(warp_tiles)::value><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
                         d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
                         L.d_k_scales.ptr, L.d_v_scales.ptr,
                         d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
                         d_attn_in.as<float>(), attn_heads, attn_kv_heads, attn_head_dim, selected_stride);
+                };
+                if constexpr (KV == KvMode::Q8) {
+                    if (is_sm89_plus() && attn_head_dim == 256) return launch_flash(std::true_type{});
                 }
-                return;
+                return launch_flash(std::false_type{});
             }
             // A few queries, as when verifying a draft, spread over more blocks each.
             const bool few = M <= kMaxVerifyTokens;
@@ -18799,7 +19323,6 @@ struct GpuModel::Impl {
         if (!supported) return false;
 
         const size_t pairs = size_t(M) * k_used;
-        d_moe_slot_out.alloc(pairs * width * sizeof(float));
 
         const uint8_t* up_data = L.moe_fused ? up.data + size_t(ff_dim) * up.row_bytes : up.data;
         const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
@@ -18811,6 +19334,13 @@ struct GpuModel::Impl {
         const bool down_i8 = allow_i8 && !short_iq3 &&
                              (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) &&
                                               (down.type == QUANT_Q4_K || is_iq_mma_i8_type(down.type))));
+        int down_cols = width;
+#ifdef STRATA_USE_HIP
+        const bool sum8 = rdna4_moe_down && reading_prompt && !verifying && M >= 128 && width == 2048 &&
+                          ff_dim == 512 && k_used == 8 && down_i8 && is_iq_mma_i8_type(down.type);
+        if (sum8) down_cols = moe_down_columns(M);
+#endif
+        d_moe_slot_out.alloc(pairs * down_cols * sizeof(float));
         // The grouped __dp4a gate+up kernel reads both projections in one type.
         const bool grouped_gate_i8 = gate_i8 && !mixed && (M < moe_mma_gate_min_m(gate.type));
         if (!grouped_gate_i8 || !down_i8) {
@@ -18823,6 +19353,16 @@ struct GpuModel::Impl {
         const int grid_y = compact_active ? max_active : n_experts;
         const int* act_ptr = compact_active ? d_active_experts.as<int>() : nullptr;
         const int* n_act_ptr = compact_active ? d_n_active.as<int>() : nullptr;
+
+        // A single Y grid covers all routed pairs. Short chunks already
+        // fit in one tile per expert and retain the compact active list.
+        int tiled_experts = 0;
+#if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+        if (gfx1201 && !compact_active && M > kIqTokens) tiled_experts = n_experts;
+#endif
+        const auto iq_grid = [&](int rows) {
+            return tiled_experts ? dim3(rows, tiled_experts + pairs / kIqTokens, 1) : dim3(rows, 1, grid_y);
+        };
 
         if (grouped_gate_i8) {
             ensure_hidden_q8(M);
@@ -18862,11 +19402,11 @@ struct GpuModel::Impl {
                 dispatch_quant(gate.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, 1, grid_y), q8_block, 0, stream>>>(
+                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<iq_grid((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows), q8_block, 0, stream>>>(
                             gate.data, up_data, gate.row_bytes, gate.expert_bytes, up.row_bytes, up.expert_bytes,
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
-                            width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr);
+                            width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts);
                     }
                 });
             }
@@ -18914,11 +19454,24 @@ struct GpuModel::Impl {
                 dispatch_quant(down.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_down_iq_q8_kernel<Q::value><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, 1, grid_y), q8_block, 0, stream>>>(
-                            down.data, down.row_bytes, down.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(),
-                            ff_dim, width, slots_of, 0, 0, act_ptr, n_act_ptr);
+                        const dim3 grid = iq_grid((down_cols + kQ8DownRows - 1) / kQ8DownRows);
+                        for (int col = 0; col < width; col += down_cols) {
+                            // Only the slot buffer is compact. Keep the full stride between experts.
+                            moe_tile_down_iq_q8_kernel<Q::value><<<grid, q8_block, 0, stream>>>(
+                                down.data + size_t(col) * down.row_bytes, down.row_bytes, down.expert_bytes,
+                                d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(),
+                                ff_dim, down_cols, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts);
+#ifdef STRATA_USE_HIP
+                            if (sum8) {
+                                const auto sum = down_cols == 512 ? moe_sum8_kernel<512> :
+                                                 down_cols == 1024 ? moe_sum8_kernel<1024> : moe_sum8_kernel<2048>;
+                                sum<<<M * (down_cols / 256), 128, 0, stream>>>(
+                                    d_moe_slot_out.as<float>(), d_bucket_pos.as<int>(), d_exp_w.as<float>(),
+                                    d_shexp_out.as<float>() + col, d_shexp_logit.as<float>(), d_block_out.as<float>() + col);
+                            }
+#endif
+                        }
                     }
                 });
             }
@@ -18936,6 +19489,9 @@ struct GpuModel::Impl {
                 }
             });
         }
+#ifdef STRATA_USE_HIP
+        if (sum8) return true;
+#endif
         const int total = ((width & 3) == 0) ? (M * (width >> 2)) : (M * width);
         moe_sum_slots_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
             d_moe_slot_out.as<float>(), d_bucket_pos.as<int>(), d_exp_w.as<float>(), d_shexp_out.as<float>(),
@@ -21268,7 +21824,7 @@ struct GpuModel::Impl {
         if (W > kMaxVerifyTokens && prefill_chunk > kMaxVerifyTokens && ple_read_ahead && ple_rows.enabled() && !verifying) {
             ahead.end = W;
             ahead.chunk = prefill_chunk;
-            if (following > 0 && env_flag("TINTERO_QWEN4_PLE_NEXT_WINDOW"))
+            if (following > 0 && (ple_auto_window || env_flag("TINTERO_QWEN4_PLE_NEXT_WINDOW")))
                 ahead.following = std::min(W, following);
             ahead.read = [this, tokens](int begin, int end) {
                 while (begin < end) {
@@ -21278,7 +21834,10 @@ struct GpuModel::Impl {
                     begin = next;
                 }
             };
-            ahead.start_next();
+            // The previous window already requested this range. On the first
+            // window demand can read it directly without launching a worker.
+            if (ple_auto_window) ahead.next = W;
+            else ahead.start_next();
             reader = &ahead;
         }
         // An intermediate checkpoint also needs the draft KV ring at that boundary.

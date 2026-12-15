@@ -698,6 +698,106 @@ __global__ void qsa_topk_finalize_multi_kernel(const uint32_t* __restrict__ d_pi
     }
 }
 
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+namespace qsa_detail {
+
+// One block of eight Wave32s per query. Stripe each bin across four LDS
+// counters to reduce contention when many scores have the same exponent.
+__device__ __forceinline__ void select_pools_gfx1201(const float* scores, int pools, int pool_size,
+                                                    int top_pools, int* selected_pos) {
+    constexpr int batch = 16;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    __shared__ uint32_t hist[256][4], sums[256], totals[8], offsets[8];
+    __shared__ int bin, remaining;
+    uint32_t threshold = 0, mask = 0;
+    int rem_eq = top_pools;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) hist[tid][j] = 0;
+        __syncthreads();
+
+        for (int base = tid * batch; base < pools; base += 256 * batch) {
+            // The score stride need not be vector aligned. Never read a
+            // future pool, including at the end of the last query row.
+            float values[batch];
+            if (base + batch <= pools) {
+                __builtin_memcpy(values, scores + base, sizeof(values));
+            } else {
+                #pragma unroll
+                for (int j = 0; j < batch; ++j)
+                    values[j] = base + j < pools ? scores[base + j] : 0.0f;
+            }
+            #pragma unroll
+            for (int j = 0; j < batch; ++j) {
+                const uint32_t key = float_to_ordered_u32(values[j]);
+                if (base + j < pools && (key & mask) == threshold)
+                    atomicAdd(&hist[(key >> shift) & 255][tid & 3], 1u);
+            }
+        }
+        __syncthreads();
+        sums[tid] = hist[tid][0] + hist[tid][1] + hist[tid][2] + hist[tid][3];
+        __syncthreads();
+        block_rev_scan_256(sums, rem_eq, totals, offsets, bin, remaining);
+        threshold |= uint32_t(bin) << shift;
+        mask |= 255u << shift;
+        rem_eq = remaining;
+        // If the whole winning bin fits, its lower bound selects the same
+        // set. The equality quota covers every key at that lower bound.
+        if (uint32_t(rem_eq) == sums[bin]) break;
+    }
+
+    // Each wave owns a contiguous range in pool order. Pack counts above
+    // and equal to the threshold into the low and high 16 bits. A tile has
+    // at most 2,048 entries, so no carry can cross between counts.
+    constexpr int rounds = 8;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+    int gt_before = 0, eq_before = 0;
+    for (int base = 0; base < pools; base += 256 * rounds) {
+        const int first = base + wave * 32 * rounds + lane;
+        uint32_t gt[rounds], eq[rounds], count = 0;
+        #pragma unroll
+        for (int j = 0; j < rounds; ++j) {
+            const int p = first + 32 * j;
+            const uint32_t key = p < pools ? float_to_ordered_u32(scores[p]) : 0;
+            gt[j] = __ballot_sync(0xffffffffu, p < pools && key > threshold);
+            eq[j] = __ballot_sync(0xffffffffu, p < pools && key == threshold);
+            count += __popc(gt[j]) + (__popc(eq[j]) << 16);
+        }
+        if (lane == 0) totals[wave] = count;
+        __syncthreads();
+        uint32_t prefix = 0, total = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t v = totals[w];
+            total += v;
+            if (w < wave) prefix += v;
+        }
+        __syncthreads();
+
+        // Count only ties that fit in the quota. Both ranks come from the
+        // same prefix, keeping winners in ascending order across tiles.
+        #pragma unroll
+        for (int j = 0; j < rounds; ++j) {
+            const int eq_rank = eq_before + (prefix >> 16) + __popc(eq[j] & lane_mask);
+            const int gt_rank = gt_before + (prefix & 0xffffu) + __popc(gt[j] & lane_mask);
+            if (((gt[j] >> lane) & 1u) || (((eq[j] >> lane) & 1u) && eq_rank < rem_eq)) {
+                const int out_pool = gt_rank + min(eq_rank, rem_eq);
+                const int p = first + 32 * j;
+                for (int k = 0; k < pool_size; ++k)
+                    selected_pos[out_pool * pool_size + k] = p * pool_size + k;
+            }
+            prefix += __popc(gt[j]) + (__popc(eq[j]) << 16);
+        }
+        gt_before += total & 0xffffu;
+        eq_before += total >> 16;
+    }
+}
+
+} // namespace qsa_detail
+#endif
+
 // Exact GPU-side 4-pass 8-bit Radix Top-K pool selection with tie-breaking (smaller pool index wins)
 // and strictly ascending output order. ZERO host syncs, 100% CUDA Graph compatible!
 // Each block selects for one token of a prefill chunk. Decode launches one block.
@@ -709,15 +809,11 @@ __global__ void qsa_topk_select_kernel(const float* __restrict__ scores,
                                        int* __restrict__ d_use_selected,
                                        int score_stride = 0, int selected_stride = 0) {
     const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
     const int pos = *d_pos + pos_offset + blockIdx.x;
-    scores += size_t(blockIdx.x) * score_stride;
-    selected_pos += size_t(blockIdx.x) * selected_stride;
     d_visible += blockIdx.x;
     d_use_selected += blockIdx.x;
     const int length = pos + 1;
-    const int pools = length / pool_size;
+    const int pools = pool_size > 0 ? length / pool_size : 0;
 
     if (pool_size <= 0 || pools <= top_pools) {
         if (tid == 0) {
@@ -727,6 +823,13 @@ __global__ void qsa_topk_select_kernel(const float* __restrict__ scores,
         return;
     }
 
+    scores += size_t(blockIdx.x) * score_stride;
+    selected_pos += size_t(blockIdx.x) * selected_stride;
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+    if (top_pools > 0) qsa_detail::select_pools_gfx1201(scores, pools, pool_size, top_pools, selected_pos);
+#else
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     __shared__ uint32_t hist[256];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_mask;
@@ -838,6 +941,7 @@ __global__ void qsa_topk_select_kernel(const float* __restrict__ scores,
         out_seen += s_chunk_total;
         __syncthreads();
     }
+#endif
 
     const int tail_start = pools * pool_size;
     const int tail_len = length - tail_start;

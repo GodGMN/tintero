@@ -314,7 +314,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
-                     n_experts: int = 16):
+                     n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -332,9 +332,8 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     ssm_ch = 2 * ssm_kw + ssm_vw       # 1024
     ssm_taps = 4
 
-    # Attention + QSA (layer 3) - head_dim=256 to exercise exact Qwen4 GQA register layout!
+    # Attention + QSA (layer 3). The default 256 matches the Qwen4 GQA layout.
     attn_kv_heads = 2
-    attn_head_dim = 256
     rope_dim = 64
     pool_size = 4
     idx_heads = 4
@@ -354,7 +353,6 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
 
     # MoE
     k_used = 4
-    ff_dim = 256
     sh_ff_dim = 256
 
     kvs = [
@@ -1894,9 +1892,121 @@ CASES = [
 ]
 
 
+def iq_tile_models(tmp: Path):
+    formats = (GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ4_XS)
+    for offset in (0, 3):
+        def routed(tensors, shift=offset):
+            rng = np.random.default_rng(763)
+            result = []
+            for name, shape, typ, data in tensors:
+                if name.endswith("_exps.weight"):
+                    layer = int(name.split(".")[1])
+                    typ = formats[(layer + shift + (2 if "down_exps" in name else 0)) % len(formats)]
+                    data = make_quant_bytes(rng, shape, typ, 0.04)
+                result.append((name, shape, typ, data))
+            return result
+
+        model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed)
+        yield f"iq-{offset}", model, split, (13, 31, 32, 63, 129, 160, 301), 3
+        if offset == 0:
+            # Top-4 routing with four experts makes each count equal to the
+            # prompt length. Cover exact and partial 64-token IQ tiles.
+            model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed, n_experts=4)
+            yield "iq-all", model, split, (64, 65, 127, 128, 129, 257), 1
+            # Accumulate across two 256-column weight blocks with both
+            # scale layouts. Exercise a partial, full and extra token tile.
+            model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed, n_experts=4, width=512)
+            yield "iq-wide", model, split, (191, 192, 193), 2
+            # Down reads two 256-column weight blocks on the 35B model.
+            # Cross the 32-token wave boundary in the second expert tile.
+            model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed, n_experts=4, ff_dim=512)
+            yield "iq-down", model, split, (95, 96, 97), 2
+
+    # Top-4 routing with four experts sends every token to the IQ1_M gate/up
+    # tiles. Cross both the 16-token fast path and the 64-token tile boundary.
+    # A 1 MiB cache holds only 12 of the 16 experts in this smaller fixture.
+    model, split, _ = build_mini_qwen4(tmp, low_bit=True, n_experts=4)
+    yield "iq1_m", model, split, (15, 16, 17, 63, 64, 65, 81), 1
+
+
+def compare_gpu_prompt(engine, reference, tmp, model, prompt, settings, case):
+    ref, expected, _, _ = run_engine(reference, model, prompt, 8, "gpu", tmp / f"{case}-ref.bin", settings)
+    ids, logits, _, _ = run_engine(engine, model, prompt, 8, "gpu", tmp / f"{case}.bin", settings)
+    ok = (len(ids) == 8 and ids == ref and logits.size == 128 and np.isfinite(logits).all()
+          and logits.tobytes() == expected.tobytes())
+    print(f"[{'PASS' if ok else 'FAIL'}] {case} greedy IDs and bitwise prompt logits", flush=True)
+    return ok
+
+
+def test_flash_attention(engine: Path, reference: Path, tmp: Path):
+    """Compare dense and selected attention across two builds with identical weights."""
+    if engine.samefile(reference):
+        raise ValueError("the flash reference must be a separate executable")
+    passed = True
+    for heads, dim in ((4, 256), (16, 256), (4, 128), (2, 256), (14, 256),
+                       (6, 256), (8, 256), (10, 256), (12, 256)):
+        top_k = 256 if heads in (6, 8, 10, 12) else 64
+        model, _, _ = build_mini_qwen4(tmp, attn_heads=heads, attn_head_dim=dim, idx_top_k=top_k)
+        if top_k == 256:
+            # Cover three to six heads per KV head. The last selected row
+            # combines eight full softmax steps and a three-token tail.
+            lengths = (255, 291)
+        elif dim == 128:
+            lengths = (33, 131)
+        elif heads in (2, 14):
+            # One or seven query heads per KV head leaves a half-filled
+            # pair. Exercise both scans and a selected tile with a tail.
+            lengths = (33, 67, 68, 131)
+        else:
+            # With four tokens per pool, 67 is the last dense length.
+            # At 68 the selected path handles contiguous and indexed rows.
+            lengths = (17, 31, 32, 33, 63, 64, 67, 68, 129, 130, 131, 257)
+        for kv in (("f16", "q8", "q4") if heads == 16 else ("f16",)):
+            cases = [(n, 64 if n == 257 else 320) for n in (lengths if kv == "f16" else (33, 131))]
+            if heads == 16 and kv == "f16":
+                # Split four-token QSA pools after one, two or three keys.
+                # Three chunks leave a carry for decode, four clear it.
+                cases.extend((chunks * size, size) for size in (33, 34, 35) for chunks in (3, 4))
+            for n, chunk in cases:
+                prompt = [(i * 7 + 3) % 120 for i in range(n)]
+                settings = {"TINTERO_QWEN4_KV": kv, "TINTERO_QWEN4_NO_FLASH_ATTN": "0",
+                            "TINTERO_QWEN4_PREFILL_WINDOW": "0",
+                            "TINTERO_QWEN4_PREFILL_CHUNK": str(chunk)}
+                case = f"flash-{heads}-{dim}-{kv}-{n}"
+                passed &= compare_gpu_prompt(engine, reference, tmp, model, prompt, settings, case)
+    return passed
+
+
+def test_iq_tiles(engine: Path, reference: Path, tmp: Path):
+    """Compare IQ expert tiles against an earlier GPU build with identical quantization."""
+    if engine.samefile(reference):
+        raise ValueError("the IQ reference must be a separate executable")
+    passed = True
+    for label, model, split, lengths, cache_mib in iq_tile_models(tmp):
+        for n in lengths:
+            prompt = [(i * 11 + 5) % 120 for i in range(n)]
+            for cached in (False, True):
+                # Force tiled gate/up below the usual 160-token threshold.
+                settings = {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_MOE_MMA_GATE_MIN_M": "2",
+                            "TINTERO_QWEN4_MOE_MMA_MIN_M": "12", "TINTERO_QWEN4_MOE_FP16": "0",
+                            "TINTERO_QWEN4_PREFILL_WINDOW": "256" if n == 301 else "0",
+                            "TINTERO_QWEN4_PREFILL_CHUNK": "64" if n == 301 else "320"}
+                if cached:
+                    settings["TINTERO_QWEN4_EXPERT_CACHE_MIB"] = str(cache_mib)
+                case = f"{label}-{n}-{int(cached)}"
+                gguf = split if cached else model
+                passed &= compare_gpu_prompt(engine, reference, tmp, gguf, prompt, settings, case)
+    return passed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("engine", type=Path, help="path/to/tintero")
+    references = parser.add_mutually_exclusive_group()
+    references.add_argument("--iq-reference", type=Path,
+                            help="run only the IQ tile comparisons against this reference GPU executable")
+    references.add_argument("--flash-reference", type=Path,
+                            help="run only the FlashAttention comparisons against this reference GPU executable")
     parser.add_argument("--append-model", type=Path, help="run prompt-end checks with this Qwen4 GGUF")
     parser.add_argument("--append-max-kl", type=float, help="optional cold KL limit for --append-end")
     parser.add_argument("--append-end", action="store_true",
@@ -1916,6 +2026,10 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.flash_reference:
+            sys.exit(0 if test_flash_attention(engine, args.flash_reference.resolve(), tmp) else 1)
+        if args.iq_reference:
+            sys.exit(0 if test_iq_tiles(engine, args.iq_reference.resolve(), tmp) else 1)
         if args.append_model:
             sys.exit(0 if test_append_end(engine, args.append_model, tmp, args.append_max_kl, miniature=False) else 1)
         if args.cpu_miss:
