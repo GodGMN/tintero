@@ -181,6 +181,10 @@ struct ElasticBuf {
             handles.push_back(h);
             mapped += chunk;
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        // Unmapping under a kernel still in flight faults on HIP; wait for the device first.
+        if (mapped > want) cudaDeviceSynchronize();
+#endif
         while (mapped > want) {
             mapped -= chunk;
             const CUdeviceptr at = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(ptr)) + mapped;

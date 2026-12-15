@@ -6,6 +6,14 @@
 
 namespace qwen4 {
 
+// A partial tile cannot be extended without changing the math kernel.
+// Once the chunk fills, cold prefill uses the original full chunk again.
+constexpr bool can_resume_prompt_end(size_t shared, size_t previous, size_t total,
+                                     size_t chunk, size_t tile) {
+    if (!chunk || !tile || !shared || shared != previous || total <= shared) return false;
+    return shared % chunk == 0 || (shared / chunk == total / chunk && shared % chunk % tile == 0);
+}
+
 // Input positions are strictly increasing. They include surviving checkpoints
 // and the boundaries we will actually cross while reading the rest of the prompt.
 inline std::vector<size_t> prefix_window_plan(const std::vector<size_t>& positions, size_t limit, bool spread,

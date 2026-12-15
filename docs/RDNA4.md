@@ -217,7 +217,7 @@ On both prompts, visits 0 through 17 agreed bit for bit at both capture points. 
 
 Repeating both runs with `ROCBLAS_USE_HIPBLASLT=0` in the engine environment removed the discrepancy. All 103,371 dispatches matched by name and geometry. Both pairs of capture files matched byte for byte (96 attention and 96 post-layer records), as did both 65-token continuations. The first continuation differed from the original default-backend run. Changing the backend can itself change rounding and greedy output.
 
-This isolates BLAS algorithm selection as a source of divergence. It does not show that link order alone determines the selection. For reproducibility checks on this host, set the variable on **both** processes, use the normal CMake link and take a new reference. Keep the variable out of the shipped presets pending broader performance and quality measurements. All end-to-end attention results above used the default BLAS backend.
+This isolates BLAS algorithm selection as a source of divergence. It does not show that link order alone determines the selection. For reproducibility checks on this host, set the variable on **both** processes, use the normal CMake link and take a new reference. Only the dedicated reproducibility preset sets this variable. Keep it out of the performance presets pending broader measurements. All end-to-end attention results above used the default BLAS backend.
 
 ## Speculative decoding and concurrent requests
 
@@ -260,6 +260,36 @@ Prompts are short. These numbers exclude model load, HTTP, tokenization and netw
   differing from the reference. A null mismatch field means there was no comparison.
 * Stderr includes `SPEC_METRICS` records. Exclude warmups before summarizing, for example
   `grep '^SPEC_METRICS ' df1.log | tail -n 8 | python3 tools/spec_metrics.py /dev/stdin`.
+
+### Repeatable adaptive DFlash2 checks on the R9700
+
+The [greedy reproducibility preset](inkling2-mini/ik2-mini-gfx1201-dflash2-repro.json)
+sets `IK2_DRAFT_DETERMINISTIC=1`, `ROCBLAS_USE_HIPBLASLT=0` and
+temperature zero. It defaults to a dedicated single slot. Rebuild
+the engine and restart the process after changing presets.
+
+On gfx1201 this preset also selects `IK2_DECODE_PROJ=2`. When the
+adaptive verifier falls back to one row, the attention sink, dynamic
+K/V projections and router use the same FP32 summation order as in a
+block. This changes some greedy responses compared with mode 1.
+The standard performance profiles still use mode 1.
+
+For cross-load checks, keep the same eight-slot server and compare
+waves of 1, 2, 4 and 8 requests. Use temperature zero explicitly
+if the client overrides it. See the [projection measurements](RDNA4-158-validation.md#matching-single-row-projections-on-gfx1201).
+
+To compare a dedicated server with a multi-slot server, add
+`"IK2_DRAFT_SEQUENCE_VERIFY": "1"` to the reproducibility preset's
+`env` and restart. This keeps the full single-slot context and uses
+the multi-slot verifier for DFlash2 windows. The switch is off by
+default because it changes some dedicated greedy continuations.
+Multi-slot servers use the optimized FP32-input Q8 projections
+automatically on gfx1201.
+
+On the R9700 the dedicated sequence verifier matched all 32 short
+greedy continuations across the four loads of an eight-slot server.
+The [FP32 Q8 measurements](RDNA4-158-validation.md#fp32-input-q8-sequence-verification-on-gfx1201)
+include the dedicated control, timing protocol and limitations.
 
 ### R9700 results on 00ccbb12
 

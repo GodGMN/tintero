@@ -59,7 +59,9 @@ Cybersecurity fine-tunes ready for Tintero, llama.cpp, LM Studio or Ollama:
 
 ### Guided native installer for Linux and Windows
 
-Clone this repository and run `./install.sh` on Linux or double-click `INSTALL-TINTERO.bat` on Windows. You need Python 3.10+ with venv and a working GPU driver. Use `--check` for a read-only compatibility report. The [installer guide](docs/INSTALLER.md) covers runtime libraries, source builds, model sizes and unattended installation.
+Clone this repository and open `INSTALL-TINTERO-WEB.bat` on Windows or `INSTALL-TINTERO.desktop` on Linux for a local setup wizard in your browser. Linux users can also run `./install-web.sh`. The wizard checks compatibility and shows the download size before you approve installation.
+
+For the terminal installer, run `./install.sh` on Linux or `INSTALL-TINTERO.bat` on Windows. You need Python 3.10+ with venv and a working GPU driver. Use `--check` for a read-only compatibility report. The [installer guide](docs/INSTALLER.md) covers runtime libraries, source builds, model sizes and unattended installation.
 
 ### Qwen4-35B-A3B (CUDA)
 

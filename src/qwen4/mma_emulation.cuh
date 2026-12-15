@@ -17,6 +17,12 @@
 
 #include <cstdint>
 
+// The MoE expert tiles hand their staged rows straight to the RDNA 3 matrix core through this header; their
+// kernels keep the emulation below on every other target. HIP only: the CUDA build never includes it.
+#if defined(STRATA_USE_HIP)
+#include "mma_rdna3_wmma.cuh"
+#endif
+
 #if defined(STRATA_USE_HIP)
 #include <hip/hip_runtime.h>
 #else

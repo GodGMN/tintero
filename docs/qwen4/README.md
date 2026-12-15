@@ -675,7 +675,9 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_RETAIN_SHORT` | Allow single-sequence MTP to keep scratch buffers and CUDA graphs after initial chunks of up to 64 tokens with at least 448 MiB free. Requires an elastic expert cache backed by host RAM. Default 0, enabled in the coding preset. |
 | `TINTERO_QWEN4_REQUEST_VICTIMS` | In sampled eviction, reduce the eviction score of experts used since reset by 8,192 layer visits. Default 0, enabled in the coding preset. |
 | `TINTERO_QWEN4_FAST_CACHE_DECAY` | Set to 1 to halve expert cache scores and admission frequencies every 8 decode calls instead of 64. Try this when requests frequently switch topics. Repeated prompts can slow down. Default 0. |
+| `TINTERO_QWEN4_CACHE_DECAY_INTERVAL` | Override the interval in decode calls between halvings of expert cache scores and admission frequencies. Accepts decimal integers from 1 to 256. Missing or invalid values preserve the choice made by `TINTERO_QWEN4_FAST_CACHE_DECAY`. |
 | `TINTERO_QWEN4_HOST_CACHE_MIB` | Upper limit for the pinned host-RAM expert pool (auto-sized from available RAM and cgroup memory limit; 0 disables it). |
+| `TINTERO_QWEN4_BUFFERED_EXPERTS` | Windows only. Set to 1 to let Windows cache expert file reads. The pinned pool stays enabled. This can speed up repeated reads when experts spill to disk and RAM is available. Compare cold and warm runs separately. The host pool log shows `direct=off`. Default 0 prefers unbuffered reads. |
 | `TINTERO_QWEN4_PLE_HOST_MIB` | Host RAM available to pin the offloaded per-layer embedding table (MiB, default 0). CUDA can then gather its rows directly during prefill and decode. The complete table must fit within this ceiling and the remaining system and cgroup memory budgets. |
 | `TINTERO_QWEN4_PLE_DIRECT` | Set to `1` to request direct reads of the mapped GGUF shard (default `0`). The startup log reports the selected reader. |
 | `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 640 MiB). |
@@ -704,6 +706,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_COLD_MIN` | Opt-in cold-expert pruning during decode (default 0, off): keeps all VRAM hits and top cold misses up to at least `COLD_MIN` experts per token with L2-RMS weight renormalization. Optional bounds: `TINTERO_QWEN4_COLD_CAP`, `TINTERO_QWEN4_COLD_MASS`, `TINTERO_QWEN4_COLD_FIRST_LAYER` (default 2), `TINTERO_QWEN4_COLD_LAST_PAD` (default 2). |
 | `TINTERO_QWEN4_PREFIX=1` | Keep checkpoints of each cached slot’s last prompt (at prompt end and the last chunk boundary) to skip re-reading shared prefixes across turns. A prompt with pictures continues from a checkpoint while its token IDs, image rows and rotary coordinates match the saved prompt. |
 | `TINTERO_QWEN4_PREFIX_TRIM=1` | When replacing a cached prompt, reclaim unused elastic KV pages for experts. Single request only, without live LoRA. Enabled by the IQ3_XXS preset, otherwise off. |
+| `TINTERO_QWEN4_APPEND_END` | Experimental, default 0. In single-request text serving, use fixed tiles for the incomplete final chunk on both cold and cached requests. Requires a chunk of at least 64 divisible by four. Excludes live LoRA, DFlash, system prefix caching and prefix fork. See below. |
 | `TINTERO_QWEN4_PREFIX_SPREAD=1` | With at least three host windows, cover the last two boundaries and spread the rest. Count the latest boundary only once if the GPU already holds it. Default off. |
 | `TINTERO_QWEN4_PREFIX_WINDOWS=N` | Keep the latest N prefill window states in RAM for edits to a cached text prompt. Single request only, without live LoRA or DFlash2. Range 0–16, default 0. |
 | `TINTERO_QWEN4_PREFIX_BRANCH=1` | Use a spare prefix window for the shared chunk before an edit. Requires host windows. Default off. |
@@ -737,6 +740,23 @@ With the MTP head loaded, prompts read about 2% slower, because its block reads 
 | Decode | 24 tokens/s |
 
 The T4 rows predate the faster decode and prompt kernels and the MTP head, which have only been measured on the DGX Spark.
+
+### Deterministic tail checkpoints
+
+With `TINTERO_QWEN4_APPEND_END=1`, full chunks use the configured prefill
+window. An incomplete final chunk uses tiles of `min(128, chunk / 4)`
+tokens followed by the remaining rows. For example, with 1024-token chunks,
+extending 1600 tokens to 1601 restores 1536 and reads 65. At 2048 tokens
+the engine replays the last chunk from 1024 to match a full cold chunk.
+The tile checkpoint is separate from the aligned edit checkpoint and can
+use one additional recurrent state in host memory even with PREFIX_WINDOWS=0.
+
+This setting changes the prefill schedule even with prefix caching disabled.
+Compare cold and warm runs with the same setting. Switching the option on
+can change output relative to the stock schedule and can increase initial
+prefill time. Use `tools/qwen4_gpu_parity.py ENGINE --append-end` to check
+logits and generated IDs against cold prefill, or `--append-model MODEL`
+for a real GGUF.
 
 ### DGX Spark presets
 

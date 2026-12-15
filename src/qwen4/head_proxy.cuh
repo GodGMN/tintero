@@ -295,6 +295,8 @@ __global__ void proxy_gemv_smem_kernel(const void* __restrict__ codes_v,
 // 8 warps/block = 256 threads, ~2.5 KB SMEM (100% occupancy on SM89).
 // Quantizes x per 32-element group to int8 and stores transposed sx_q8[b * n_groups + g]
 // so consecutive lanes access consecutive SMEM banks with zero bank conflicts.
+// Portable to the HIP build: the shim maps __dp4a to AMD's packed signed dot product and every shuffle here
+// is a full-wave 0xffffffff mask, which is what require_full_wave_mask accepts on wave32 RDNA.
 template <int BITS>
 __global__ void proxy_gemv_dp4a_kernel(const void* __restrict__ codes_v,
                                        const __half* __restrict__ scales,
@@ -708,6 +710,12 @@ struct HeadProxy {
     ~HeadProxy() { release(); }
 
     bool ready() const { return d_codes != nullptr && bits > 0; }
+
+    // Which screen shortlist_candidates() launches: the packed dp4a GEMV or the portable shared-memory one.
+    // Printed with the proxy's startup line so a run records which kernel it measured.
+    const char* screen() const {
+        return (use_dp4a && head_proxy_detail::proxy_opt_enabled()) ? "dp4a" : "smem";
+    }
 
     static size_t estimate_bytes(int bits_, int width_, int vocab_, int k_cand_) {
         const size_t n_groups = static_cast<size_t>(width_ >> 5);

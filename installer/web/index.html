@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Install Tintero</title>
+<link rel="icon" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/installer.css">
+<script type="module" src="/installer.js"></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="masthead">
+  <span class="brand">
+    <img class="brand-mark" src="/icon-192.png" width="36" height="36" alt="">
+    <span class="brand-word">tintero</span>
+    <span class="stamp">Installer</span>
+  </span>
+  <div class="state" id="conn" role="status" data-s="connecting"><span class="state-dot"></span><span class="state-text" id="conn-text">Connecting</span></div>
+</header>
+
+<main id="content">
+  <div class="page wizard">
+    <nav aria-label="Installation steps">
+      <ol class="steps" id="steps">
+        <li data-step="welcome"><span class="step-num">1</span><span class="step-name">Welcome</span></li>
+        <li data-step="hardware"><span class="step-num">2</span><span class="step-name">Hardware</span></li>
+        <li data-step="config"><span class="step-num">3</span><span class="step-name">Configure</span></li>
+        <li data-step="install"><span class="step-num">4</span><span class="step-name">Install</span></li>
+        <li data-step="done"><span class="step-num">5</span><span class="step-name">Finish</span></li>
+      </ol>
+    </nav>
+
+    <div class="alert" id="alert" role="alert" hidden></div>
+
+    <!-- 1. Welcome -->
+    <section class="step" id="step-welcome" aria-labelledby="h-welcome" hidden>
+      <p class="kicker">Guided installation</p>
+      <h1 id="h-welcome" tabindex="-1">Install Tintero on this machine</h1>
+      <p class="lede">This assistant checks your hardware, recommends a model profile and installs everything Tintero needs to run locally.</p>
+      <ol class="plan-list">
+        <li><b>Check hardware.</b> GPU, drivers, memory and disk space are inspected without changing anything.</li>
+        <li><b>Choose a configuration.</b> The recommended profile is preselected. Advanced options are available if you need them.</li>
+        <li><b>Download and verify.</b> The engine and model files are checked against pinned SHA-256 hashes. Interrupted downloads resume.</li>
+        <li><b>Validate.</b> A short test generation confirms the model works before the configuration is saved.</li>
+      </ol>
+      <p class="muted small-print">Nothing is downloaded or installed until you confirm the plan.</p>
+      <div class="actions">
+        <button type="button" class="btn quiet" id="exit-welcome">Exit installer</button>
+        <button type="button" class="btn primary" id="start">Get started</button>
+      </div>
+    </section>
+
+    <!-- 2. Hardware -->
+    <section class="step" id="step-hardware" aria-labelledby="h-hardware" hidden>
+      <p class="kicker">Step 2 of 5</p>
+      <h1 id="h-hardware" tabindex="-1">Your hardware</h1>
+      <p class="lede">Tintero picks the GPU with the most free VRAM. Close other GPU applications before rescanning if memory looks low.</p>
+      <div class="loading" id="hw-loading" role="status" hidden><span class="spinner" aria-hidden="true"></span>Inspecting hardware…</div>
+      <div id="hw-body" hidden>
+        <dl class="facts-grid" id="hw-facts"></dl>
+        <h2 class="section">Graphics</h2>
+        <ul class="gpu-list" id="hw-gpus"></ul>
+        <h2 class="section">Compatibility</h2>
+        <ul class="checks" id="hw-checks"></ul>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn quiet" id="hw-back">Back</button>
+        <span class="grow"></span>
+        <button type="button" class="btn" id="hw-rescan">Rescan</button>
+        <button type="button" class="btn primary" id="hw-next">Continue</button>
+      </div>
+    </section>
+
+    <!-- 3. Configuration -->
+    <section class="step" id="step-config" aria-labelledby="h-config" hidden>
+      <p class="kicker">Step 3 of 5</p>
+      <h1 id="h-config" tabindex="-1">Configuration</h1>
+      <p class="lede">The recommended settings suit most machines. Review the plan below, then install.</p>
+      <form id="config-form" novalidate>
+        <fieldset class="choice-group">
+          <legend>Model</legend>
+          <label class="choice"><input type="radio" name="model" value=""><span><b>Automatic <span class="badge">Recommended</span></b><small>Inkling when a profile fits, otherwise Qwen4.</small></span></label>
+          <label class="choice"><input type="radio" name="model" value="inkling"><span><b>Inkling</b><small>Default model. IQ4_NL download of about 17.6 GB.</small></span></label>
+          <label class="choice"><input type="radio" name="model" value="qwen4"><span><b>Qwen4</b><small>CUDA only. 33 to 37 GB download depending on profile.</small></span></label>
+        </fieldset>
+
+        <details class="advanced" id="advanced">
+          <summary>Advanced options</summary>
+          <div class="adv-grid">
+            <label class="field"><span>GPU</span>
+              <select id="opt-gpu" name="gpu"><option value="">Automatic (most free VRAM)</option></select>
+            </label>
+            <label class="field"><span>Profile</span>
+              <select id="opt-profile" name="profile"><option value="auto">Automatic</option></select>
+            </label>
+            <label class="field wide"><span>Models directory</span>
+              <input type="text" id="opt-models-dir" name="models_dir" placeholder="models (inside the checkout)" autocomplete="off" spellcheck="false" aria-describedby="models-dir-help">
+              <small class="help" id="models-dir-help">Reuse existing downloads or store models on another disk. Leave empty for the default.</small>
+            </label>
+            <label class="field"><span>Server port</span>
+              <input type="number" id="opt-port" name="port" min="1" max="65535" step="1" inputmode="numeric" aria-describedby="port-help">
+              <small class="help" id="port-help">Tintero listens on 127.0.0.1 at this port.</small>
+            </label>
+            <div class="toggles wide">
+              <label class="toggle"><input type="checkbox" id="opt-build" name="build"><span><b>Build from source</b><small>Compile the engine even if a prebuilt binary fits. Needs a C++20 compiler and GPU SDK.</small></span></label>
+              <label class="toggle"><input type="checkbox" id="opt-no-model" name="no_model"><span><b>Skip model download</b><small>Only prepare dependencies and verify the engine.</small></span></label>
+              <label class="toggle"><input type="checkbox" id="opt-no-start" name="no_start"><span><b>Don't start Tintero afterwards</b><small>Stop after the validation test instead of loading the model again.</small></span></label>
+            </div>
+          </div>
+        </details>
+      </form>
+
+      <h2 class="section">Plan <span class="aside" id="plan-state" role="status"></span></h2>
+      <dl class="facts-grid" id="plan-facts"></dl>
+      <ul class="checks" id="plan-checks"></ul>
+      <details class="profiles" id="profiles-box">
+        <summary>All profiles on this machine</summary>
+        <ul class="profile-list" id="profile-list"></ul>
+      </details>
+
+      <div class="actions">
+        <button type="button" class="btn quiet" id="cfg-back">Back</button>
+        <span class="grow"></span>
+        <button type="button" class="btn quiet" id="exit-config">Exit installer</button>
+        <button type="button" class="btn primary" id="install" disabled>Install</button>
+      </div>
+    </section>
+
+    <!-- 4. Install -->
+    <section class="step" id="step-install" aria-labelledby="h-install" hidden>
+      <p class="kicker">Step 4 of 5</p>
+      <h1 id="h-install" tabindex="-1">Installing Tintero</h1>
+      <p class="lede">This can take a while for large model downloads. You can leave this tab open; the installer keeps running in its terminal.</p>
+      <div class="panel progress-panel">
+        <p class="stage" id="stage" aria-live="polite">Starting…</p>
+        <progress id="progress" max="1" aria-labelledby="stage"></progress>
+        <p class="progress-meta num" id="progress-meta"></p>
+      </div>
+      <h2 class="section">Log</h2>
+      <pre class="log" id="log" tabindex="0" aria-label="Installer log"></pre>
+    </section>
+
+    <!-- 5. Result -->
+    <section class="step" id="step-done" aria-labelledby="h-done" hidden>
+      <p class="kicker" id="done-kicker">Finished</p>
+      <h1 id="h-done" tabindex="-1">Tintero is ready</h1>
+      <div id="done-success" hidden>
+        <p class="lede" id="done-text">The model passed its test generation and the configuration was saved.</p>
+        <p class="open-row" id="done-open" hidden><a class="btn primary big" id="done-link" href="#" rel="noopener">Open Tintero</a><code id="done-url"></code></p>
+        <div class="panel next" id="done-next">
+          <p>Start Tintero again later with the saved configuration:</p>
+          <p><code>./install.sh --start</code> <span class="muted">on Linux</span><br><code>.\INSTALL-TINTERO.bat --start</code> <span class="muted">on Windows</span></p>
+        </div>
+      </div>
+      <div id="done-error" hidden>
+        <div class="alert inline" id="done-error-text"></div>
+        <p>Check the log below and fix the problem before retrying. Verified downloads are reused and partial downloads can resume.</p>
+      </div>
+      <details class="log-box" id="done-log-box">
+        <summary>Installer log</summary>
+        <pre class="log" id="done-log" tabindex="0" aria-label="Installer log"></pre>
+      </details>
+      <p class="muted small-print" id="done-closed">The installer has finished. You can close this tab.</p>
+    </section>
+
+    <!-- Closed or unavailable -->
+    <section class="step" id="step-closed" aria-labelledby="h-closed" hidden>
+      <p class="kicker">Installer</p>
+      <h1 id="h-closed" tabindex="-1">Installer closed</h1>
+      <p class="lede" id="closed-text">Nothing was installed. You can close this tab.</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

@@ -23,6 +23,10 @@ tintero_option(TINTERO_ENABLE_METAL "Build for Apple Silicon with Metal" OFF
   MAYA_ENABLE_METAL STRATA_ENABLE_METAL)
 tintero_option(TINTERO_BUILD_TESTS "Build numerical reference tests" ON
   MAYA_BUILD_TESTS STRATA_BUILD_TESTS BUILD_TESTING)
+# Use native wave32 WMMA for Qwen4 FP16 prompt tiles on gfx1100.
+# Other targets and -DTINTERO_QWEN4_RDNA3_WMMA=OFF keep the portable paths.
+tintero_option(TINTERO_QWEN4_RDNA3_WMMA "Qwen4 prompt tiles on the RDNA 3 matrix core" ON
+  QWEN4_MMA_RDNA3_WMMA)
 
 # The test block below still uses these names.
 set(STRATA_BUILD_TESTS "${TINTERO_BUILD_TESTS}")
@@ -94,9 +98,11 @@ if(TINTERO_ENABLE_HIP)
   set_source_files_properties(${ik2_kernel_sources} ${ik2_engine_sources}
     src/ik2/ik2_draft.cu tests/ik2_kernels_test.cu tests/ik2_dflash2_test.cu ${qwen4_gpu_sources}
     tests/qwen4_mma_emulation_test.cu tests/qwen4_top20_test.cu tests/qwen4_head_proxy_test.cu
-    tests/qwen4_elastic_vmm_test.cu tests/qwen4_iq_lowbit_test.cu tests/qwen4_router_fp32_test.cu
-    tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu tests/qwen4_qsa_topk_test.cu
-    tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu PROPERTIES LANGUAGE HIP)
+    tests/qwen4_elastic_vmm_test.cu tests/qwen4_iq_lowbit_test.cu tests/qwen4_qsa_topk_test.cu
+    tests/qwen4_mma_wmma_parity_test.cu tests/qwen4_dense_wmma_parity_test.cu
+    tests/qwen4_router_fp32_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
+    tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu
+    PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     if(DEFINED ENV{CUDAARCHS})
@@ -146,6 +152,9 @@ if(TINTERO_ENABLE_HIP)
   target_compile_options(ik2_kernels PUBLIC "SHELL:-include ${compat}/cuda_runtime.h")
   target_compile_options(ik2_kernels PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=on>")
   target_compile_definitions(ik2_kernels PUBLIC STRATA_USE_HIP=1)
+  if(TINTERO_QWEN4_RDNA3_WMMA)
+    target_compile_definitions(ik2_kernels PUBLIC QWEN4_MMA_RDNA3_WMMA=1)
+  endif()
   target_link_libraries(ik2_kernels PUBLIC hip::host)
   target_link_libraries(ik2_draft PUBLIC roc::hipblas)
   # The native Qwen4 engine compiles its CUDA sources through the same shim (TINTERO_QWEN4_CUDA names the
@@ -202,6 +211,8 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_prefill_defaults_test COMMAND qwen4_prefill_defaults_test)
   add_executable(qwen4_prefix_windows_test tests/qwen4_prefix_windows_test.cpp)
   add_test(NAME qwen4_prefix_windows_test COMMAND qwen4_prefix_windows_test)
+  add_executable(qwen4_cache_decay_test tests/qwen4_cache_decay_test.cpp)
+  add_test(NAME qwen4_cache_decay_test COMMAND qwen4_cache_decay_test)
   add_executable(qwen4_draft_test tests/qwen4_draft_test.cpp)
   add_test(NAME qwen4_draft_test COMMAND qwen4_draft_test)
   add_executable(qwen4_vision_test tests/qwen4_vision_test.cpp)
@@ -220,6 +231,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(ik2_lora_test tests/ik2_lora_test.cpp)
   target_include_directories(ik2_lora_test PRIVATE src/ik2)
   add_test(NAME ik2_lora_test COMMAND ik2_lora_test)
+  add_executable(ik2_spec_policy_test tests/ik2_spec_policy_test.cpp)
+  target_include_directories(ik2_spec_policy_test PRIVATE src/ik2)
+  if(TINTERO_ENABLE_HIP)
+    target_compile_definitions(ik2_spec_policy_test PRIVATE STRATA_USE_HIP=1)
+  endif()
+  add_test(NAME ik2_spec_policy_test COMMAND ik2_spec_policy_test)
   add_executable(ik2_sampler_test tests/ik2_sampler_test.cpp)
   target_include_directories(ik2_sampler_test PRIVATE src/ik2)
   add_test(NAME ik2_sampler_test COMMAND ik2_sampler_test)
@@ -249,6 +266,7 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME ik2_kernels_test COMMAND ik2_kernels_test)
   if(STRATA_ENABLE_HIP)
     add_test(NAME ik2_indexed_verify COMMAND ik2_kernels_test --indexed-verify)
+    add_test(NAME ik2_projection_parity COMMAND ik2_kernels_test --projection-parity)
     add_test(NAME ik2_batch_group_moe COMMAND ik2_kernels_test --batch-group)
   endif()
   if(STRATA_ENABLE_CUDA)
@@ -297,10 +315,12 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_mma_emulation_test COMMAND qwen4_mma_emulation_test)
   set_tests_properties(qwen4_mma_emulation_test PROPERTIES SKIP_RETURN_CODE 77)
   if(STRATA_ENABLE_HIP)
-    # Shared Qwen4 kernel tests through the HIP shim, plus the gfx1201 projections, mixer, PLE, recurrent and MoE kernels.
-    foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test qwen4_qsa_topk_test
-                 qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test
-                 qwen4_recurrent_test qwen4_moe_down_test)
+    # Shared Qwen4 kernel tests through the HIP shim, plus the RDNA 3 WMMA parity checks and the
+    # gfx1201 projections, mixer, PLE, recurrent and MoE kernels.
+    foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test
+                 qwen4_qsa_topk_test qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
+                 qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test
+                 qwen4_moe_down_test)
       add_executable(${test} tests/${test}.cu)
       target_link_libraries(${test} PRIVATE ik2_kernels)
       add_test(NAME ${test} COMMAND ${test})

@@ -1130,6 +1130,87 @@ def test_prefix_windows(engine, model, tmp, draft):
     return compare_prefix("host windows", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
 
 
+def test_append_end(engine, model, tmp, max_kl=None, *, miniature=True):
+    """Check strict extensions, aligned edits and drift from cold prefill."""
+    prompt = [(7 * i + 3) % 120 for i in range(405)]
+    steps = []
+    previous = 0
+    # Exercise kernel transitions inside a 64-token chunk, then land exactly
+    # on a boundary and cross it. Only complete tiles survive a short append.
+    for length, reuse in ((65, 0), (66, 64), (74, 64), (90, 64), (121, 80), (128, 64), (129, 128), (161, 128)):
+        steps.append((f"M={length - previous}", prompt[:length], reuse))
+        previous = length
+    prompt[144] ^= 1
+    steps.append(("edit within chunk", prompt[:161], 128))
+    steps.append(("short after edit", prompt[:162], 160))
+    steps.append(("long append", prompt.copy(), 128))
+    steps.append(("repeat", prompt.copy(), 405))
+    prompt[135] ^= 1
+    steps.append(("edit at retained window", prompt, 128))
+    # Grow across successive windows without a long append, then edit behind the GPU point.
+    other = [t ^ 1 for t in prompt]
+    previous = 0
+    for length in (49, 103, 155, 210, 267, 324, 385):
+        steps.append((f"grow to {length}", other[:length], previous // 64 * 64))
+        previous = length
+    other[260] ^= 1
+    steps.append(("edit after short turns", other, 256))
+    lines = [request_line(ids) for _, ids, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK="64", TINTERO_QWEN4_PREFILL_WINDOW="128",
+               TINTERO_QWEN4_PREFIX_FORK="0",
+               TINTERO_QWEN4_PREFIX_SPREAD="1", TINTERO_QWEN4_PREFIX_TRIM="1",
+               TINTERO_QWEN4_ELASTIC="1", TINTERO_QWEN4_APPEND_END="1",
+               TINTERO_QWEN4_SYSTEM_PREFIX_MIB="0")
+    if miniature:
+        # Force layer-major windows even when all fixture experts would fit on the GPU.
+        env["TINTERO_QWEN4_EXPERT_CACHE_MIB"] = "3"
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"))
+    ok = True
+    for slots in (0, 4):
+        settings = dict(env, TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_PREFIX_WINDOWS=str(slots),
+                        TINTERO_QWEN4_PREFIX_BRANCH="1" if slots else "0")
+        _, warm = serve_requests(engine, model, lines, tmp, settings)
+        for i, (name, _, expected) in enumerate(steps):
+            if not slots and name in ("edit at retained window", "edit after short turns"):
+                expected = 0
+            a, b = cold[i], warm[i]
+            if (a["error"] or b["error"] or not a["logits"] or not b["logits"] or
+                    a["reused"] or b["reused"] != expected or not a["ids"] or not b["ids"]):
+                print(f"[FAIL] {name} windows={slots} reused={b['reused']} expected={expected} "
+                      f"errors={a['error']},{b['error']}")
+                ok = False
+                continue
+            x, y = (np.frombuffer(row["logits"], dtype=np.float32).astype(np.float64) for row in (a, b))
+            log_p, log_q = (v - np.logaddexp.reduce(v) for v in (x, y))
+            kl = np.exp(log_p) @ (log_p - log_q)
+            print(f"append windows={slots} {name} reused={expected} KL(cold||warm)={kl:.6g} "
+                  f"max_abs={np.max(np.abs(x - y)):.6g} same_top1={x.argmax() == y.argmax()}")
+            # Tiling is identical on cold and resumed requests. KL is diagnostic,
+            # byte equality and sampled token equality are mandatory.
+            if not np.isfinite(kl) or (max_kl is not None and kl > max_kl):
+                print(f"[FAIL] {name} KL={kl} limit={max_kl}")
+                ok = False
+            if a["logits"] != b["logits"] or a["ids"] != b["ids"] or (
+                    name == "repeat" and b["logits"] != warm[i - 1]["logits"]):
+                print(f"[FAIL] {name} cold and resumed logits or generated IDs differ")
+                ok = False
+    print(f"[{'PASS' if ok else 'FAIL'}] append from prompt end")
+    if miniature:
+        # Exercise PromptEnd on a tile edge, restore the same host state twice,
+        # move it forward, then cross a full chunk and truncate the prompt.
+        cases = [(64, 0), (65, 64), (88, 64), (127, 64), (128, 64),
+                 (129, 128), (201, 128), (255, 192), (256, 0), (321, 256),
+                 (322, 320), (322, 322), (310, 256), (401, 256)]
+        lines = [request_line(prompt[:n]) for n, _ in cases]
+        env.update(TINTERO_QWEN4_PREFILL_CHUNK="256", TINTERO_QWEN4_PREFILL_WINDOW="512",
+                   TINTERO_QWEN4_PREFIX_WINDOWS="0", TINTERO_QWEN4_PREFIX_BRANCH="0")
+        _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"))
+        _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"))
+        steps = [(f"length {n}", reused, False) for n, reused in cases]
+        ok &= compare_prefix("partial tiles", steps, cold, warm)
+    return ok
+
+
 def test_spread_windows(engine, model, tmp, draft):
     """Edit a prompt at multiple depths, including a change before all retained states."""
     c = 32
@@ -2142,6 +2223,10 @@ def main():
                             help="check graph reuse across increasing QSA prompt lengths on gfx1201")
     references.add_argument("--flash-reference", type=Path,
                             help="run only the FlashAttention comparisons against this reference GPU executable")
+    parser.add_argument("--append-model", type=Path, help="run prompt-end checks with this Qwen4 GGUF")
+    parser.add_argument("--append-max-kl", type=float, help="optional cold KL limit for --append-end")
+    parser.add_argument("--append-end", action="store_true",
+                        help="run only prompt-end reuse and cold prefill KL checks on the miniature model")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
     parser.add_argument("--cpu-miss", action="store_true", help="check full, partial and cold CPU expert pools on x86-64 CUDA")
@@ -2175,6 +2260,8 @@ def main():
             sys.exit(0 if test_flash_attention(engine, args.flash_reference.resolve(), tmp) else 1)
         if args.iq_reference:
             sys.exit(0 if test_iq_tiles(engine, args.iq_reference.resolve(), tmp) else 1)
+        if args.append_model:
+            sys.exit(0 if test_append_end(engine, args.append_model, tmp, args.append_max_kl, miniature=False) else 1)
         if args.cpu_miss:
             sys.exit(0 if test_cpu_miss(engine, tmp) else 1)
         if args.draft_vocab:
@@ -2192,6 +2279,8 @@ def main():
         if args.vision_model:
             sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
         single, split1, draft = build_mini_qwen4(tmp)
+        if args.append_end:
+            sys.exit(0 if test_append_end(engine, split1, tmp, args.append_max_kl) else 1)
         dflash = build_mini_dflash2(tmp)
         dflash16 = build_mini_dflash2(tmp, block_size=16, filename="mini_qwen4_dflash2_16.gguf")
         all_ok = test_invalid_cache_limit(engine, single)
@@ -2390,6 +2479,8 @@ def main():
         if not test_trim_open_budget(engine, split1, tmp, draft):
             all_ok = False
         if not test_spread_windows(engine, split1, tmp, draft):
+            all_ok = False
+        if not test_append_end(engine, split1, tmp):
             all_ok = False
         if not test_prefix_windows(engine, split1, tmp, draft):
             all_ok = False

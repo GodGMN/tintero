@@ -1212,11 +1212,20 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         rows.device_slots = g_blk.zero_slots;
         for (int t = 0; t < T; ++t) rows.buckets.push_back(decode_bucket(pos0 + t));
     }
-    if (!g_graph || (g_blk.zero_slots && g_attn_mma == 3)) {
+#ifdef STRATA_USE_HIP
+    // Sequence attention selects splits by position. A window spanning a
+    // bucket boundary cannot reuse a graph captured for a uniform window.
+    const bool mixed = g_blk.zero_slots && rows.buckets.front() != rows.buckets.back();
+    const int graph_bucket = g_blk.zero_slots ? rows.buckets.front() : attn_bkt;
+#else
+    const bool mixed = g_blk.zero_slots && g_attn_mma == 3;
+    const int graph_bucket = attn_bkt;
+#endif
+    if (!g_graph || mixed) {
         fast_block_launches(M, W, T, out_mode, g_blk, g_blk.zero_slots ? &rows : nullptr, attn_bkt);
     } else {
         const int abl_idx = g_abl_active && !g_abl_r.empty() && g_abl_decode ? 1 : 0;
-        FastGraph& G = g_bgraph[abl_idx][T][(int) out_mode][attn_bkt];
+        FastGraph& G = g_bgraph[abl_idx][T][(int) out_mode][graph_bucket];
         if (!G.exec) {
             g_last_block_captured = true;
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeGlobal));
