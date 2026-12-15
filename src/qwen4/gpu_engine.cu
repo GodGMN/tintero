@@ -12017,6 +12017,8 @@ struct GpuModel::Impl {
     };
     bool can_use_graph = false;
     bool can_use_verify_graph = false;
+    float verify_latency_ms = 0;
+    cudaEvent_t verify_begin_ev = nullptr, verify_end_ev = nullptr;
     bool can_use_cached_verify_graph = false;
     bool can_use_slab_verify_graph = false;
     bool share_gate_up_input = env_flag("TINTERO_QWEN4_DUAL_GATE");
@@ -13274,17 +13276,29 @@ struct GpuModel::Impl {
                 }
             }
         }
-        if (cache.total_rows > 0 && static_cast<int>(layers.size()) <= kMaxDoorbellLayers && k_used <= kMaxTopExperts) {
+        const bool cached_plan = cache.total_rows > 0 && static_cast<int>(layers.size()) <= kMaxDoorbellLayers &&
+                                 k_used <= kMaxTopExperts;
+        const bool resident_graph = rdna4_decode && can_use_graph && !cache.total_rows;
+        if (resident_graph && can_use_verify_graph) {
+            verify_latency_ms = parse_env_float("TINTERO_QWEN4_VERIFY_LATENCY_MS", 0);
+            if (verify_latency_ms > 0) {
+                check_cuda(cudaEventCreate(&verify_begin_ev), "create verify begin event");
+                check_cuda(cudaEventCreate(&verify_end_ev), "create verify end event");
+            }
+        }
+        if (cached_plan || (resident_graph && env_flag_default_on("TINTERO_QWEN4_RDNA4_PINNED_TOP20"))) {
+            if (cudaMallocHost(&h_ranked_pinned, size_t(kMaxVerifyTokens) * shortlist * sizeof(RankedLogit)) != cudaSuccess) {
+                h_ranked_pinned = nullptr;
+                (void)cudaGetLastError();
+            }
+        }
+        if (cached_plan) {
             d_moe_plan.alloc(sizeof(MoeLayerPlan));
             d_round_seq.alloc(sizeof(uint32_t));
             const size_t round_exp_bytes = layers.size() * kMaxMoePlanSlots * sizeof(int);
             d_round_all_experts.alloc(round_exp_bytes);
             if (cudaMallocHost(&h_round_all_experts, round_exp_bytes) != cudaSuccess) {
                 h_round_all_experts = nullptr;
-                cudaGetLastError();
-            }
-            if (cudaMallocHost(&h_ranked_pinned, size_t(kMaxVerifyTokens) * shortlist * sizeof(RankedLogit)) != cudaSuccess) {
-                h_ranked_pinned = nullptr;
                 cudaGetLastError();
             }
             if (cudaMallocHost(&h_draft_id_pinned, sizeof(int)) != cudaSuccess) {
@@ -14098,6 +14112,8 @@ struct GpuModel::Impl {
         if (h_ple_idx) cudaFreeHost(h_ple_idx);
         if (h_ple_emb) cudaFreeHost(h_ple_emb);
         if (emb_stage_done) cudaEventDestroy(emb_stage_done);
+        if (verify_begin_ev) (void)cudaEventDestroy(verify_begin_ev);
+        if (verify_end_ev) (void)cudaEventDestroy(verify_end_ev);
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_route_ids) cudaFreeHost(h_route_ids);
         if (h_cpu_hidden) cudaFreeHost(h_cpu_hidden);
@@ -20496,7 +20512,7 @@ struct GpuModel::Impl {
 
     GpuBuf top_keys[2], ranked;
 
-    void unpack_ranked_top20(const std::vector<RankedLogit>& host, int rows, CandidateRows* compact) const {
+    void unpack_ranked_top20(const RankedLogit* host, int rows, CandidateRows* compact) const {
         compact->assign(rows, {});
         for (int row = 0; row < rows; ++row) {
             if (host[size_t(row) * shortlist].id < 0) continue;
@@ -20517,14 +20533,24 @@ struct GpuModel::Impl {
             check_cuda(cudaStreamSynchronize(stream), "sync logits");
             return full;
         }
-        const size_t scratch = top20_scratch_bytes(rows, vocab);
+        // Cached graphs own their pinned destination. Resident reads finish on
+        // this stream before returning, so the next round can reuse the buffer.
+        RankedLogit* host = !cache.total_rows && rows <= kMaxVerifyTokens ? h_ranked_pinned : nullptr;
+        // Growing a GpuBuf invalidates every captured graph. Reserve the
+        // verification width on the first compact read, including prefill.
+        const int capacity = host && can_use_verify_graph ? std::max(rows, verify_snap_slots + 1) : rows;
+        std::vector<RankedLogit> fallback;
+        if (!host) {
+            fallback.resize(size_t(rows) * shortlist);
+            host = fallback.data();
+        }
+        const size_t scratch = top20_scratch_bytes(capacity, vocab);
         top_keys[0].alloc(scratch);
         top_keys[1].alloc(scratch);
-        std::vector<RankedLogit> host(size_t(rows) * shortlist);
-        ranked.alloc(host.size() * sizeof(RankedLogit));
+        ranked.alloc(size_t(capacity) * shortlist * sizeof(RankedLogit));
         select_top20(logits, rows, vocab, top_keys[0].as<uint64_t>(),
                      top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
-        check_cuda(cudaMemcpyAsync(host.data(), ranked.ptr, host.size() * sizeof(RankedLogit),
+        check_cuda(cudaMemcpyAsync(host, ranked.ptr, size_t(rows) * shortlist * sizeof(RankedLogit),
                                    cudaMemcpyDeviceToHost, stream), "copy top20");
         check_cuda(cudaStreamSynchronize(stream), "sync top20");
         unpack_ranked_top20(host, rows, compact);
@@ -20585,7 +20611,7 @@ struct GpuModel::Impl {
         check_cuda(cudaMemcpyAsync(host.data(), ranked.ptr, host.size() * sizeof(RankedLogit),
                                    cudaMemcpyDeviceToHost, stream), "copy proxy top20");
         check_cuda(cudaStreamSynchronize(stream), "sync proxy top20");
-        unpack_ranked_top20(host, 1, compact);
+        unpack_ranked_top20(host.data(), 1, compact);
     }
 
     // 1-bit/2-bit shortlist + exact rescore argmax (and optional top-1 softmax prob) for MTP speculative draft head.
@@ -21064,7 +21090,7 @@ struct GpuModel::Impl {
     }
 
     template <class Body>
-    void launch_graph(cudaGraphExec_t& exec, Body body, bool doorbell = false) {
+    void launch_graph(cudaGraphExec_t& exec, Body body, bool doorbell = false, cudaEvent_t begin = nullptr) {
         const int* cur_img_pos = image_positions();
         if (graph_generation != GpuBuf::generation ||
             (doorbell && doorbell_generation != GpuBuf::generation) ||
@@ -21094,6 +21120,7 @@ struct GpuModel::Impl {
                 graph_image_positions_ptr = cur_img_pos;
             }
         }
+        if (begin) check_cuda(cudaEventRecord(begin, stream), "record verify begin");
         check_cuda(cudaGraphLaunch(exec, stream), "launch Qwen4 graph");
     }
 
@@ -21739,6 +21766,8 @@ struct GpuModel::Impl {
 
     // Read `count` tokens (1..kMaxVerifyTokens) and return the logits after each. keep() must follow.
     Vec verify(const int* tokens, int count, CandidateRows* compact = nullptr) {
+        using Clock = std::chrono::steady_clock;
+        const auto start = verify_begin_ev ? Clock::now() : Clock::time_point{};
         if (count < 1 || count > kMaxVerifyTokens) throw std::invalid_argument("Qwen4 GPU: invalid verified token count");
         if (pos + count > max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         for (int m = 0; m < count; ++m) {
@@ -21822,9 +21851,28 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(count) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify tokens");
             stage_token_embd(token_embd, tokens, count);
             prepare_graph_step(count);
-            launch_graph(verify_graph[ablate][count], [&] { launch_verify_body_gpu(count); });
+            const auto prepared = verify_begin_ev ? Clock::now() : Clock::time_point{};
+            const long captures = graph_captures;
+            launch_graph(verify_graph[ablate][count], [&] { launch_verify_body_gpu(count); }, false, verify_begin_ev);
+            if (verify_end_ev) check_cuda(cudaEventRecord(verify_end_ev, stream), "record verify end");
+            const auto submitted = verify_begin_ev ? Clock::now() : Clock::time_point{};
             fetch_graph_status();
             Vec logits = read_logits(count, compact);
+            if (verify_begin_ev) {
+                // read_logits already synchronized the stream. GPU replay overlaps
+                // the host's wait for the results and is not an extra wall phase.
+                const auto done = Clock::now();
+                auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+                if (ms(done - start) >= verify_latency_ms) {
+                    float gpu_ms = 0;
+                    check_cuda(cudaEventElapsedTime(&gpu_ms, verify_begin_ev, verify_end_ev), "time verify graph");
+                    std::fprintf(stderr, "tintero: Qwen4 verify pos=%d rows=%d compact=%d captures=%ld "
+                                 "total_ms=%.3f prepare_ms=%.3f submit_ms=%.3f result_ms=%.3f gpu_ms=%.3f\n",
+                                 pos, count, int(compact != nullptr), graph_captures - captures,
+                                 ms(done - start), ms(prepared - start), ms(submitted - prepared),
+                                 ms(done - submitted), gpu_ms);
+                }
+            }
             if (graph_step_kept(count)) {
                 pos += count;
                 d_pos_dirty = true;

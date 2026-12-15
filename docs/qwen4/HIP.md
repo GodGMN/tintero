@@ -2767,6 +2767,121 @@ Tracing may amplify the stalls. This comparison does not identify
 the underlying driver or profiler mechanism. The grouped IQ kernel
 is unchanged.
 
+### Timing resident verification and returning the top 20 on gfx1201
+
+Set `TINTERO_QWEN4_VERIFY_LATENCY_MS=20` to print resident verification
+graph calls taking at least 20 ms to stderr. This requires the gfx1201
+decode path. A zero or unset threshold disables the two timing events.
+The host intervals in each line are consecutive.
+
+* `prepare_ms` covers entry to verification through input staging and PLE.
+* `submit_ms` includes graph maintenance, capture, instantiation and submission.
+  `captures` counts new instantiations in this call.
+* `result_ms` covers waiting for the result, copying it and unpacking
+  candidates when `compact=1`.
+* `total_ms` spans those three intervals. Drafting, token sampling and
+  transport to the client are outside this timer.
+
+`gpu_ms` measures the interval on the stream around graph replay, after
+capture and before candidate selection. It overlaps the host intervals.
+The existing result synchronization completes both events. Timing adds
+event overhead even for calls below the threshold.
+
+On the R9700 we used an external HIP event probe without kernel tracing
+to alternate three result paths separately for each verification width.
+The same resident Qwen4 35B engine ran 2,619 verification graphs, including
+warm-up. The table gives medians. The last column subtracts the replay
+interval from the wall time from submission through synchronization
+for each call before taking the median.
+
+| Rows | Host memory and wait | Calls | Replay (ms) | Top 20 (µs) | Transfer interval (µs) | Wall minus replay (µs) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | Pageable | 269 | 10.97 | 87 | 46 | 177 |
+| 2 | Pinned | 270 | 10.96 | 87 | 11 | 143 |
+| 2 | Pinned with blocking event | 269 | 10.98 | 87 | 10 | 151 |
+| 3 | Pageable | 79 | 11.66 | 131 | 46 | 222 |
+| 3 | Pinned | 80 | 11.78 | 131 | 12 | 186 |
+| 3 | Pinned with blocking event | 79 | 11.85 | 130 | 10 | 192 |
+| 4 | Pageable | 524 | 12.41 | 150 | 47 | 241 |
+| 4 | Pinned | 525 | 12.39 | 150 | 12 | 206 |
+| 4 | Pinned with blocking event | 524 | 12.41 | 151 | 10 | 213 |
+
+With pageable memory the copy call itself waited for the graph. With
+pinned memory it returned in about 3 µs and the wait moved to stream
+synchronization. Both paths consumed close to one CPU core during
+replay, even when we added a blocking event before synchronization.
+The transfer interval includes event and submission overhead. The
+roughly 35 µs saving is a small fraction of a verification round.
+
+Resident gfx1201 graph engines now reuse a 2,560-byte pinned host
+buffer for compact results, with or without MTP. The first compact
+read reserves GPU scratch for the configured verification width.
+That avoids invalidating captured graphs when the shortlist grows
+from one row to several. Set `TINTERO_QWEN4_RDNA4_PINNED_TOP20=0`
+to restore the previous allocation and copy path. A failed host
+allocation falls back automatically. Full logits and expert-cache
+graphs retain their own result paths.
+
+The parity check below alternates greedy, penalized and seeded requests
+on a small model. It compares tokens, prompt logits and draft traces
+with the optimization disabled and enabled, first without MTP and then
+with MTP. It also checks the timer on compact and full results. On the
+R9700 both comparisons passed, including a separate run that forced
+the 2,560-byte host allocations to fail.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --resident-top20
+TINTERO_QWEN4_MTP=1 TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 \
+  TINTERO_QWEN4_VERIFY_LATENCY_MS=20 python3 tools/qwen4_r9700.py \
+    --model "$model" --decode-latency --document ple-corpus.txt --log verify.log
+```
+
+An earlier external probe around the original `a4c5d6d8` executable
+recorded 1,639 verification graphs. The longest replay was 13.50 ms.
+In a 41.27 ms gap during a repeated 4K request, 29.28 ms passed before
+submission. In the first 32K request, 32.43 ms of a 46.97 ms gap
+preceded submission. These differ from the earlier stalls observed
+after submission. Neither this run nor the alternating experiment
+reproduced a 48 ms replay.
+
+With the built-in timer set to 0.1 ms, the new engine logged 3,207
+verification calls over the warm-up, 15 Python and 15 prose requests
+and three 32K code requests. All eight calls above 20 ms instantiated
+graphs. Five occurred during warm-up. The other three occurred at
+positions 32,768, 32,770 and 32,772 on the first code request, for
+three, two and four rows respectively. Their submission phases took
+10.72, 8.06 and 7.51 ms. Neither 32K repeat needed a new capture.
+The longest GPU interval across all calls was 13.63 ms. The 3,199
+calls without capture had a median total of 12.44 ms, a p99 of
+13.70 ms and a maximum of 15.12 ms. These timings isolate the cost
+of recapture on this run. They leave the previous post-launch delays
+unexplained.
+
+We also compared `a4c5d6d8` with the new executable without HIP timing
+or kernel tracing. We used the [resident decode inputs](#decode-with-and-without-mtp-on-gfx1201)
+and the 512 MiB PLE device cache. Each process warmed up once. We ran
+seven requests per shorter input without MTP, ten with MTP and three
+32K requests per mode. Speeds are medians, including the first request.
+The gap columns show before / after in milliseconds across all client
+token intervals for that input and mode. The p99 uses the nearest rank.
+
+| Input | MTP | Before (tok/s) | After (tok/s) | Change | Gap p99 (ms) | Max gap (ms) |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| Python, 57 | Off | 105.04 | 105.58 | +0.51% | 12.34 / 11.67 | 20.65 / 17.32 |
+| Prose, 4K | Off | 99.09 | 99.38 | +0.29% | 12.64 / 12.57 | 66.06 / 23.93 |
+| Code, 32K | Off | 97.79 | 98.19 | +0.41% | 12.96 / 12.96 | 92.36 / 24.99 |
+| Python, 57 | On | 214.34 | 215.59 | +0.59% | 16.83 / 16.03 | 20.29 / 17.97 |
+| Prose, 4K | On | 152.78 | 153.54 | +0.50% | 17.18 / 16.84 | 316.94 / 17.92 |
+| Code, 32K | On | 201.61 | 202.87 | +0.63% | 19.40 / 17.76 | 43.38 / 32.46 |
+
+All 40 paired requests matched on all 257 IDs and both draft counts
+within each mode. The 66.06 ms and 316.94 ms gaps occurred during
+repeated 4K requests with zero and 16 KiB of process reads respectively.
+Host compilation overlapped some runs, including the 316.94 ms outlier.
+Storage cache state and host load varied. The sub-percent throughput
+changes are small enough to include run-to-run noise, and the lower
+maxima do not establish that the rare stalls are gone.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

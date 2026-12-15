@@ -1845,6 +1845,42 @@ def test_k_gemv_verify(engine: Path, tmp: Path):
     return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_K_GEMV", "Q5_K/Q6_K")
 
 
+def test_resident_top20(engine: Path, tmp: Path):
+    """Alternate compact and full results on one resident gfx1201 engine per setting."""
+    model, _, draft = build_mini_qwen4(tmp)
+    prompt = "1,5,17,42,99,3"
+    lines = [f"GEN {n} temperature=0 {prompt}" for n in (3, 4, 5)]
+    lines += [f"GEN 12 temperature=0 penalty_freq=.1 {prompt}",
+              f"GEN 12 temperature=.8 top_k=20 seed=42 {prompt}",
+              f"GEN 24 temperature=0 {prompt}"]
+    env = {"TINTERO_QWEN4_RDNA4_DECODE": "1", "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_TOP20": "1",
+           "TINTERO_QWEN4_MTP_MIN_P": "0", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_SUFFIX_DRAFT": "0",
+           "TINTERO_QWEN4_DRAFT_TRACE": "1"}
+    ok = True
+    for mtp in ("0", "1"):
+        env["TINTERO_QWEN4_MTP"] = mtp
+        head = draft if mtp == "1" else None
+        env.update(TINTERO_QWEN4_RDNA4_PINNED_TOP20="0", TINTERO_QWEN4_VERIFY_LATENCY_MS="0")
+        _, ref = serve_requests(engine, model, lines, tmp, env, head)
+        quiet = "Qwen4 verify pos=" not in (tmp / "serve.err").read_text()
+        env.update(TINTERO_QWEN4_RDNA4_PINNED_TOP20="1", TINTERO_QWEN4_VERIFY_LATENCY_MS="0.001")
+        _, got = serve_requests(engine, model, lines, tmp, env, head)
+        log = (tmp / "serve.err").read_text()
+        traces = re.findall(r"Qwen4 verify pos=\d+ rows=(\d+) compact=(\d) .*?gpu_ms=([\d.]+)", log)
+        passed = quiet and ref == got and len(got) == len(lines) and all(
+            not r["error"] and len(r["logits"]) == 128 * 4 and
+            (len(r["ids"]) == int(line.split()[1]) or r["ids"][-1:] == [127])
+            for line, r in zip(lines, got))
+        if head:
+            passed &= {int(n) for n, compact, ms in traces if compact == "1" and float(ms) > 0} >= {2, 3, 4}
+            passed &= any(compact == "0" for _, compact, _ in traces)
+        else:
+            passed &= not traces
+        print(f"[{'PASS' if passed else 'FAIL'}] resident top-20, MTP={mtp}, timed graphs={len(traces)}")
+        ok &= passed
+    return ok
+
+
 def compare_verify_projections(engine, tmp, model, draft, switch, label):
     # After sampling the first token, leave room for one, two or three
     # proposals and a bonus token. Also check repeated verification rounds.
@@ -1984,6 +2020,8 @@ def main():
                             help="compare grouped IQ projections at two to four verification tokens on gfx1201")
     references.add_argument("--k-gemv-verify", action="store_true",
                             help="compare Q5_K and Q6_K projections at two to four verification tokens on gfx1201")
+    references.add_argument("--resident-top20", action="store_true",
+                            help="compare pinned and pageable results and check verify timing on gfx1201")
     references.add_argument("--flash-reference", type=Path,
                             help="run only the FlashAttention comparisons against this reference GPU executable")
     parser.add_argument("--vision-model", type=Path,
@@ -2005,6 +2043,8 @@ def main():
             sys.exit(0 if test_grouped_verify(engine, tmp) else 1)
         if args.k_gemv_verify:
             sys.exit(0 if test_k_gemv_verify(engine, tmp) else 1)
+        if args.resident_top20:
+            sys.exit(0 if test_resident_top20(engine, tmp) else 1)
         if args.flash_reference:
             sys.exit(0 if test_flash_attention(engine, args.flash_reference.resolve(), tmp) else 1)
         if args.iq_reference:
