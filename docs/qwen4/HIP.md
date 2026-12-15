@@ -2196,6 +2196,119 @@ passed on the R9700. The engine and the new test passed HIP syntax
 checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201. The engine
 also passed with native WMMA disabled on gfx1201.
 
+### Selecting and grouping MoE experts on gfx1201
+
+The [routing kernels](../../src/qwen4/moe_route.cuh) run after the
+[FP32 router projection](#stable-fp32-router-products-on-gfx1201).
+They specialize prefill chunks longer than 16 tokens on gfx1201 for
+256 experts and eight routes. Set `TINTERO_QWEN4_RDNA4_MOE_ROUTE=0`
+before startup to restore generic selection and grouping without
+changing the projection. Decode and speculative verification retain
+their previous paths.
+
+One Wave32 selects the eight experts for one token. Each lane holds
+eight adjacent scores as ordered integer keys. The wave reduces the
+maximum eight times, retiring each winner. The first matching lane
+and its lowest matching ID resolve ties, including signed zeros.
+The softmax accumulates the eight exponentials in rank order, as in
+the original FP32 router.
+
+A single 1,024-thread block groups up to 16,384 assignments. The first
+atomic increment gives each assignment its slot within the expert.
+One wave computes the assignment offsets and the sorted list of active
+experts in the same prefix scan. The scatter reuses the saved slots.
+Order within a bucket can vary. The inverse map lets the final reduction
+visit the experts in the original routing order. Layer-major windows
+above 2,048 tokens keep the generic grouping kernel.
+
+On the R9700 a HIP event benchmark alternated the original pair from
+`a48650b4` and the new pair. Times below are medians per pair over
+18 batches of 32 launches of each pair, following two warm-up batches.
+The input logits were uniform random FP32 values in [-5, 5]. IDs,
+weights, offsets and active lists matched. The test also verified the
+inverse maps, including the case where every score was equal.
+
+| Tokens | Original (µs) | Wave32 and parallel grouping (µs) | Change |
+| ---: | ---: | ---: | ---: |
+| 17 | 21.82 | 10.54 | -51.7% |
+| 64 | 23.68 | 10.52 | -55.6% |
+| 128 | 25.70 | 10.62 | -58.7% |
+| 256 | 47.23 | 11.08 | -76.5% |
+| 512 | 45.34 | 12.66 | -72.1% |
+| 1,024 | 90.52 | 15.97 | -82.4% |
+| 2,048 | 139.69 | 44.76 | -68.0% |
+
+Two [128K traces](#qsa-profile-at-128k-on-gfx1201) used identical
+tokens, FP16 KV, 1,024-token chunks, buffered PLE reads without the
+VRAM cache and MTP off. Both generated token 6374 with byte-identical
+prompt logits. Totals include every launch, including outliers.
+
+| Stage | Calls | Old (ms) | New (ms) | Old median (µs) | New median (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Top eight | 5,120 | 299.51 | 38.93 | 63.68 | 7.56 |
+| Grouping | 5,120 | 155.65 | 43.33 | 30.48 | 8.44 |
+| IQ gate/up | 4,992 | 3,253.58 | 3,248.03 | 649.88 | 648.16 |
+| IQ down | 10,240 | 1,752.70 | 1,749.55 | 171.12 | 171.00 |
+| IQ1_M gate/up | 128 | 344.94 | 342.65 | 2685.72 | 2673.51 |
+| Eight-way sum | 10,240 | 316.52 | 292.15 | 28.12 | 28.04 |
+
+Selection and grouping fell from 455.15 to 82.26 ms in total (81.9%).
+The two stages together took 112.9–114.7 ms per 32K interval before
+and 20.4–20.7 ms after. Neither new kernel used scratch. Allocation
+rose from 24 to 40 VGPRs per lane for selection and from 16 to 56 for
+grouping. The two large IQ projection medians changed by less than
+0.3%. The old eight-way sum total includes an 18.99 ms outlier. The
+full traced prompt took 30.613 s before and 29.895 s after. Changes
+in other kernels and profiler overhead also affect that difference.
+
+The full-engine test used IQ3_XXS with Q8_0 n-grams, FP16 KV, resident
+experts, 512 MiB of PLE VRAM, prefix reuse off and no profiler. It
+compared `a48650b4` with the optimized engine on the same
+[disjoint excerpts](#hybrid-ple-cache-on-gfx1201). The reference without
+MTP reuses the previous PLE benchmark's binary, timings and logits.
+Times are median prefill seconds for repeats, excluding the first pass.
+With MTP off there were seven repeats at 4K, three at 32K and one each
+at 128K and 256K. With MTP on there were three at 4K and two at 32K.
+Decode rates are in tokens/s. The 256K context includes 48 output tokens.
+
+| Context | MTP | Old (s) | New (s) | Change | Old decode | New decode |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | Off | 0.7239 | 0.7159 | -1.10% | 61.12 | 61.03 |
+| 32K | Off | 6.1660 | 6.0851 | -1.31% | 60.69 | 60.62 |
+| 128K | Off | 26.4412 | 26.1350 | -1.16% | 60.27 | 60.25 |
+| 256K | Off | 58.3405 | 57.6896 | -1.12% | 59.56 | 59.50 |
+| 4K | On | 0.7294 | 0.7229 | -0.90% | 89.49 | 89.16 |
+| 32K | On | 6.1968 | 6.1362 | -0.98% | 92.40 | 93.11 |
+
+Without MTP, all 12 repeats took less prefill time than the matching
+reference. At 128K the difference was 306 ms and at 256K it was 651 ms.
+The two longer contexts have only one repeat each. First-pass timings
+were mixed. Without MTP they rose from 2.018 to 2.081 s at 4K and
+10.945 to 11.095 s at 32K, then fell from 28.176 to 27.907 s at 128K
+and 58.957 to 58.382 s at 256K. First passes include SSD reads and
+depend on the OS page cache. The MTP baseline overlapped a CPU build
+on a shared host with 7.2 GiB of RAM and memory pressure during model
+startup, so treat its timings as indicative.
+
+The expanded `qwen4_router_fp32_test` compares the winners with a
+stable CPU sort and the weights with a serial GPU softmax. It covers
+ties, signed zeros, adjacent FP32 scores, negative infinity, partial
+blocks and all tokens choosing the same eight experts. It checks every
+slot, weight and inverse mapping against the expected expert ranges.
+All 20 Qwen4 CTest targets passed on the R9700. The engine and test
+passed HIP syntax checks for gfx1030, gfx1100, gfx1151, gfx1200 and
+gfx1201, and the engine also passed on gfx1201 with WMMA disabled.
+
+Across the 16 requests without MTP and seven with MTP, including first
+passes, the original and new engines matched byte for byte on all
+248,320 FP32 prompt logits and all 48 generated IDs within each mode.
+A separate four-layer model with 256 experts per layer and eight
+routes matched on all 128 FP32 logits and eight greedy IDs between the
+old binary, the new binary and the new binary with the switch off.
+It used 16, 17, 129, 1,024 and 2,048 tokens with resident experts.
+A split model with a 44 MiB expert cache (361 of 1,024 experts) also
+matched at 273 and 2,065 tokens with window sizes of 256 and 4,096.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

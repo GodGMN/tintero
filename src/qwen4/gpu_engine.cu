@@ -13,6 +13,7 @@
 #include "lora.hpp"
 #include "mixer.cuh"
 #include "moe_down.cuh"
+#include "moe_route.cuh"
 #include "ple_file_rows.hpp"
 #include "ple_prefill.cuh"
 #include "qsa_topk.cuh"
@@ -12281,6 +12282,7 @@ struct GpuModel::Impl {
     bool rdna4_mixer = false;
     bool rdna4_recurrent = false;
     bool rdna4_moe_down = false;
+    bool rdna4_moe_route = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
     bool is_rdna2() const { return rdna2; }
     int qsa_gt_stride = 1;
@@ -12530,6 +12532,7 @@ struct GpuModel::Impl {
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
             rdna4_recurrent = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
+            rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
             rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
 #ifndef QWEN4_NO_RDNA4_WMMA
             rdna4_moe_down = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_DOWN");
@@ -15972,6 +15975,37 @@ struct GpuModel::Impl {
             d_block_out.as<float>(), width, k_used, M);
     }
 
+    bool use_wave_router(int M) const {
+        return rdna4_moe_route && reading_prompt && !verifying && M > kMaxVerifyTokens &&
+               n_experts == 256 && k_used == 8;
+    }
+
+    void route_experts(int M, int* ids, float* weights) {
+#ifdef STRATA_USE_HIP
+        if (use_wave_router(M)) {
+            moe_route8_kernel<<<(M + 3) / 4, 128, 0, stream>>>(d_router_logits.as<float>(), ids, weights, M);
+            return;
+        }
+#endif
+        moe_route_topk_batch_kernel<<<M, 256, 0, stream>>>(d_router_logits.as<float>(), n_experts, k_used, ids, weights);
+    }
+
+    void bucket_experts(int M, const int* ids, const float* weights, int* tokens, float* bucket_w, int* positions) {
+        int* offsets = d_exp_offsets.as<int>();
+        int* active = d_active_experts.as<int>();
+        int* n_active = d_n_active.as<int>();
+#ifdef STRATA_USE_HIP
+        // Layer-major windows can contain more assignments than one block can hold.
+        if (use_wave_router(M) && M <= 2048) {
+            moe_bucket8_kernel<<<1, 1024, 0, stream>>>(
+                ids, weights, M, offsets, tokens, bucket_w, positions, active, n_active);
+            return;
+        }
+#endif
+        moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
+            ids, weights, M, k_used, n_experts, offsets, tokens, bucket_w, positions, active, n_active);
+    }
+
     void run_moe(GpuLayer& L, int M, bool graph_mode = false, bool batch_decode = false, bool batch_verify = false) {
         const bool cached = (cache.total_rows > 0 && L.slot_of() != nullptr);
         // While a cache-mode graph is captured the host is out of the loop: see moe_graph_rows_kernel.
@@ -16050,8 +16084,7 @@ struct GpuModel::Impl {
         } else {
             project(L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>());
         }
-        moe_route_topk_batch_kernel<<<M, 256, 0, stream>>>(
-            d_router_logits.as<float>(), n_experts, k_used, d_exp_ids.as<int>(), d_exp_w.as<float>());
+        route_experts(M, d_exp_ids.as<int>(), d_exp_w.as<float>());
 
         const size_t count = size_t(M) * k_used;
         if (graph_rows) {
@@ -16620,10 +16653,8 @@ struct GpuModel::Impl {
         } else {
             // Compact Bucketed Grouped MoE: bucket tokens by expert on GPU, compact active experts,
             // and dispatch to Tensor-Core tiles once M reaches the measured crossover threshold.
-            moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
-                d_exp_ids.as<int>(), d_exp_w.as<float>(), M, k_used, n_experts,
-                d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_bucket_w.as<float>(), d_bucket_pos.as<int>(),
-                d_active_experts.as<int>(), d_n_active.as<int>());
+            bucket_experts(M, d_exp_ids.as<int>(), d_exp_w.as<float>(), d_bucket_tok.as<int>(),
+                           d_bucket_w.as<float>(), d_bucket_pos.as<int>());
             if (!batch_decode && !batch_verify && run_moe_mma(L, M, slots_of)) {
                 if (use_cache) {
                     check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
@@ -19910,10 +19941,8 @@ struct GpuModel::Impl {
                 }
 
                 dense_linear(L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>(), cnt);
-                moe_route_topk_batch_kernel<<<cnt, 256, 0, stream>>>(
-                    d_router_logits.as<float>(), n_experts, k_used,
-                    d_win_exp_ids.as<int>() + size_t(sub) * k_used,
-                    d_win_exp_w.as<float>() + size_t(sub) * k_used);
+                route_experts(cnt, d_win_exp_ids.as<int>() + size_t(sub) * k_used,
+                              d_win_exp_w.as<float>() + size_t(sub) * k_used);
 
                 dense_linear(L.gate_inp_shexp, d_hidden.as<float>(), d_win_shexp_logit.as<float>() + sub, cnt);
                 dense_linear(L.gate_shexp, d_hidden.as<float>(), d_shexp_g.as<float>(), cnt);
@@ -19925,10 +19954,8 @@ struct GpuModel::Impl {
             }
         }
 
-        moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
-            d_win_exp_ids.as<int>(), d_win_exp_w.as<float>(), BM, k_used, n_experts,
-            d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_win_bucket_w.as<float>(),
-            d_win_bucket_pos.as<int>(), d_active_experts.as<int>(), d_n_active.as<int>());
+        bucket_experts(BM, d_win_exp_ids.as<int>(), d_win_exp_w.as<float>(), d_win_bucket_tok.as<int>(),
+                       d_win_bucket_w.as<float>(), d_win_bucket_pos.as<int>());
 
         const int slice_step = [&]() {
             const char* v = std::getenv("TINTERO_QWEN4_WIN_MOE_SLICE");
