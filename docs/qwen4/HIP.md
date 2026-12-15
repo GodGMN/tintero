@@ -3060,6 +3060,97 @@ Grouped IQ gate/up took 62.6 ms after the change, followed by Q5_K
 and Q6_K multi-row GEMV at 52.7 and 51.4 ms respectively. All 129
 output IDs matched the baseline in each mode.
 
+### Single-token GEMV and IQ expert projections on gfx1201
+
+The [engine](../../src/qwen4/gpu_engine.cu) overlaps loads from
+consecutive 256-weight blocks in two decode paths on the R9700.
+Each lane keeps the original FP32 accumulation order, and the wave
+reduces the same partial sums.
+
+* Single-token Q5_K and Q6_K GEMV unrolls four blocks at input width
+  2,048 and two at width 4,096. Split-K and the multi-token Q8_1
+  verification kernels keep their existing dispatch.
+* For separate gate and up tensors, single-token decode unrolls all
+  eight blocks for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S. This
+  requires model width 2,048, expert width 512 and eight routes.
+  The expert cache still maps the selected IDs to physical rows.
+
+Set `TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS=0` to turn off both
+specializations. They also respect `TINTERO_QWEN4_RDNA4_DECODE=0`.
+The dense kernels additionally require `TINTERO_QWEN4_RDNA4_K_GEMV`.
+All three switches default to on for gfx1201.
+
+The engine retains grouped MTP verification. An experimental build
+that processed one IQ2_S or IQ3_S slot at a time lost about 3% on
+the three resident inputs. Restoring the previous gate/up kernel
+alone left the slowdown in place. The shared dot product also
+forced an unroll count of one on generic callers, including the
+two-block grouped down projection. Only the new specializations
+now set an explicit unroll count.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --decode-projections
+```
+
+The synthetic test toggles the new switch on a four-layer GGUF
+with Q5_K attention, Q6_K recurrent output and separate IQ3_S
+expert tensors. It checks prompt logits and greedy output IDs
+without MTP, then includes proposal traces in both verification
+modes. A separate direct kernel comparison matched FP32 outputs
+and guard regions bit for bit in 35 cases. The 25 dense cases
+included 2,047, 2,048 and 2,049 output rows. The ten MoE cases
+covered all five IQ formats with direct and remapped expert IDs.
+
+The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+compared the new build with `22905678` on Qwen4-35B-A3B-GSQ-RCO
+IQ3_XXS. It used FP16 KV, a 512 MiB PLE cache in VRAM, a 65,536-token
+context and no prefix reuse. Each process generated 65 warm-up tokens,
+then ran three requests per input. The table shows median tokens/s
+for 256 greedy steps after the first token.
+
+| Input | MTP | `22905678` (tok/s) | Optimized (tok/s) | Change |
+| --- | :---: | ---: | ---: | ---: |
+| Python, 57 | Off | 107.50 | 118.19 | +9.95% |
+| Spanish prose, 4,096 | Off | 101.24 | 110.91 | +9.56% |
+| Repository, 32,768 | Off | 100.22 | 109.21 | +8.97% |
+| Python, 57 | On | 226.80 | 228.65 | +0.81% |
+| Spanish prose, 4,096 | On | 164.19 | 165.21 | +0.62% |
+| Repository, 32,768 | On | 212.73 | 212.64 | −0.04% |
+
+All 4,626 IDs across the 18 paired requests matched within each
+mode, including the first token. Draft counts also matched. The
+differences with MTP were under 1% and are consistent with variation
+between runs. Comparing the means of just the last two requests per
+input, all with zero physical read bytes during decode, gave gains
+of 9.06–9.86% without MTP.
+
+First-request latency varied on this host. A preliminary non-MTP
+baseline run during compilation had a 7.93 s gap on the 32K input.
+The table uses a fresh baseline run without concurrent compilation.
+An intermediate build also had 48 gaps over 25 ms on its first 32K
+request without a concurrent build. The longest gap on that request
+in the final run was 12.4 ms. The cause of the earlier stalls is
+unresolved.
+
+Separate `rocprofv3 --kernel-trace` runs used the 4,096-token prose
+input, `--ctx 8192 --gen 129` and the same FP16 KV and PLE settings.
+The table sums GPU time over the 128 steps after prompt sampling
+without MTP. Gate/up includes the unchanged IQ1_M layer.
+
+| Projection | Launches | `22905678` (ms) | Optimized (ms) | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Q5_K | 4,736 | 115.370 | 108.839 | −5.66% |
+| Q6_K internal | 1,152 | 19.919 | 18.935 | −4.94% |
+| Q6_K vocabulary | 128 | 94.051 | 85.075 | −9.54% |
+| IQ gate/up | 5,120 | 191.919 | 98.175 | −48.85% |
+
+With MTP, the sum of grouped and separate MoE down kernel times
+was 45.145 ms on the baseline, 67.614 ms with forced single-block
+iteration and 45.037 ms in the final build. Each trace included
+2,500 down launches. All 129 output IDs matched the baseline in
+each mode. Both final and baseline MTP traces accepted 68 of 116
+proposals.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

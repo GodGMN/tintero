@@ -1832,17 +1832,39 @@ def test_grouped_verify(engine: Path, tmp: Path):
     return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_GROUPED_MOE", "grouped IQ")
 
 
+def q5_attention(tensors):
+    rng = np.random.default_rng(763)
+    return [(name, shape, GGML_Q5_K, make_quant_bytes(rng, shape, GGML_Q5_K, 0.04))
+            if name.endswith((".attn_q.weight", ".attn_output.weight")) else (name, shape, typ, data)
+            for name, shape, typ, data in tensors]
+
+
 def test_k_gemv_verify(engine: Path, tmp: Path):
     """Cover both K widths in Q5_K attention and Q6_K output and recurrent projections."""
-    def q5_attention(tensors):
-        rng = np.random.default_rng(763)
-        return [(name, shape, GGML_Q5_K, make_quant_bytes(rng, shape, GGML_Q5_K, 0.04))
-                if name.endswith((".attn_q.weight", ".attn_output.weight")) else (name, shape, typ, data)
-                for name, shape, typ, data in tensors]
-
     model, _, draft = build_mini_qwen4(tmp, width=2048, attn_heads=16, ssm_val_heads=32,
                                       n_experts=8, transform_tensors=q5_attention)
     return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_K_GEMV", "Q5_K/Q6_K")
+
+
+def test_decode_projections(engine: Path, tmp: Path):
+    """Exercise Q5_K/Q6_K and separate IQ3_S gate/up with and without MTP."""
+    def projections(tensors):
+        return iq_experts(q5_attention(tensors), shift=2)
+
+    model, _, draft = build_mini_qwen4(tmp, width=2048, attn_heads=16, ssm_val_heads=32,
+                                      ff_dim=512, n_experts=12, k_used=8, transform_tensors=projections)
+    switch = "TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS"
+    lines = ["GEN 12 temperature=0 16", "GEN 24 temperature=0 1,5,17,42,99,3"]
+    env = {"TINTERO_QWEN4_RDNA4_DECODE": "1", "TINTERO_QWEN4_RDNA4_K_GEMV": "1",
+           "TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_PREFIX": "0"}
+    _, ref = serve_requests(engine, model, lines, tmp, {**env, switch: "0"})
+    _, got = serve_requests(engine, model, lines, tmp, {**env, switch: "1"})
+    ok = ref == got and len(got) == len(lines) and all(
+        not r["error"] and len(r["logits"]) == 128 * 4 and
+        (len(r["ids"]) == n or (len(r["ids"]) >= 5 and r["ids"][-1] == 127))
+        for r, n in zip(got, (12, 24)))
+    print(f"[{'PASS' if ok else 'FAIL'}] decode projections without MTP")
+    return compare_verify_projections(engine, tmp, model, draft, switch, "decode projections") and ok
 
 
 def test_recurrent_decode(engine: Path, tmp: Path):
@@ -2091,6 +2113,8 @@ def main():
                             help="compare pinned and pageable results and check verify timing on gfx1201")
     references.add_argument("--recurrent-decode", action="store_true",
                             help="compare single-token and speculative recurrent decode on gfx1201")
+    references.add_argument("--decode-projections", action="store_true",
+                            help="compare Q5_K, Q6_K and IQ expert projections with and without MTP on gfx1201")
     references.add_argument("--resident-graph-reuse", action="store_true",
                             help="check graph reuse across increasing QSA prompt lengths on gfx1201")
     references.add_argument("--flash-reference", type=Path,
@@ -2118,6 +2142,8 @@ def main():
             sys.exit(0 if test_resident_top20(engine, tmp) else 1)
         if args.recurrent_decode:
             sys.exit(0 if test_recurrent_decode(engine, tmp) else 1)
+        if args.decode_projections:
+            sys.exit(0 if test_decode_projections(engine, tmp) else 1)
         if args.resident_graph_reuse:
             sys.exit(0 if test_resident_graph_reuse(engine, tmp) else 1)
         if args.flash_reference:

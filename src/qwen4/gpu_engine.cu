@@ -857,9 +857,22 @@ __device__ __forceinline__ float packed_dot4(uint32_t w, float4 x, float acc = 0
     return fmaf(float(int8_t(w >> 24)), x.w, acc);
 }
 
+// Keep the compiler's normal unrolling for other callers, in particular
+// the two-block IQ down projection. A forced unroll count of one slows
+// that path down during MTP verification.
+template <int BlocksPerStep, class F>
+__device__ __forceinline__ void for_quant_blocks(int start, int count, int stride, F visit) {
+    if constexpr (BlocksPerStep == 1) {
+        for (int b = start; b < count; b += stride) visit(b);
+    } else {
+        #pragma unroll BlocksPerStep
+        for (int b = start; b < count; b += stride) visit(b);
+    }
+}
+
 // The dot products of one weight row with NT activation vectors, reading the row once.
 // The lane-0 results are complete. Formats without a multi-vector loop read the row NT times.
-template <Quant Q, int NT>
+template <Quant Q, int NT, int BlocksPerStep = 1>
 __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, const float* const* __restrict__ xs,
                                                int K, int lane, int start_b, int stride_b, float out[NT]) {
     float sum[NT];
@@ -1014,7 +1027,7 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
         const int nb = K >> 8;
         const int half = lane >> 4, sub = (lane >> 3) & 1, at = (lane & 7) * 4;
         const int first = 4 * half + sub, second = first + 2;
-        for (int b = start_b; b < nb; b += stride_b) {
+        for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * 210;
             const uint16_t* lo = reinterpret_cast<const uint16_t*>(blk + 64 * half + 32 * sub + at);
             const uint16_t* hi = reinterpret_cast<const uint16_t*>(blk + 128 + 32 * half + at);
@@ -1041,10 +1054,10 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
             const float d = load_half_u8(blk + 208);
             #pragma unroll
             for (int t = 0; t < NT; ++t) sum[t] = fmaf(d, fmaf(s_first, acc_first[t], s_second * acc_second[t]), sum[t]);
-        }
+        });
     } else if constexpr (Q == QUANT_Q5_K) {
         const int nb = K >> 8;
-        for (int b = start_b; b < nb; b += stride_b) {
+        for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * 176;
             const float d = load_half_u8(blk);
             const float dmin = load_half_u8(blk + 2);
@@ -1088,13 +1101,13 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
                 sum[t] = fmaf(w6, xb[192], sum[t]);
                 sum[t] = fmaf(w7, xb[224], sum[t]);
             }
-        }
+        });
     } else if constexpr (iq_lowbit::is_type(Q)) {
         // Each lane decodes one 8-weight group per superblock (one grid lookup for IQ2_*/IQ1_M, two for IQ3_S)
         // and reuses the decoded weights across all NT activation vectors.
         const int nb = K >> 8;
         const int lane_off = lane << 3;
-        for (int b = start_b; b < nb; b += stride_b) {
+        for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * iq_lowbit::block_bytes(Q);
             float db, w[8];
             iq_lowbit::decode8<Q>(blk, lane, db, w);
@@ -1107,12 +1120,12 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
                 const float d1 = fmaf(w[7], x1.w, fmaf(w[6], x1.z, fmaf(w[5], x1.y, fmaf(w[4], x1.x, d0))));
                 sum[t] = fmaf(db, d1, sum[t]);
             }
-        }
+        });
     } else if constexpr (Q == QUANT_IQ3_XXS) {
         const int nb = K >> 8;
         const int ib32 = lane >> 2, l = lane & 3;
         const int lane_off = lane << 3;
-        for (int b = start_b; b < nb; b += stride_b) {
+        for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * 98;
             const float d = iq_lowbit::ld_half_aligned2(blk);
             const uint16_t* a16 = reinterpret_cast<const uint16_t*>(blk + 66 + 4 * ib32);
@@ -1134,7 +1147,7 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
                 const float d1 = fmaf(w[7], x1.w, fmaf(w[6], x1.z, fmaf(w[5], x1.y, fmaf(w[4], x1.x, d0))));
                 sum[t] = fmaf(db, d1, sum[t]);
             }
-        }
+        });
     } else if constexpr (Q == QUANT_IQ4_XS) {
         const int nb = K >> 8;
         const int ib = lane >> 2;
@@ -1171,19 +1184,19 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
 
 // One row with one vector. With start_b and stride_b, the warps of a block share the row:
 // warp w of n passes (w, n). The lane-0 result is complete.
-template <Quant Q>
+template <Quant Q, int BlocksPerStep = 1>
 __device__ __forceinline__ float dot_quant_row_strided(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                        int K, int lane, int start_b, int stride_b) {
     const float* xs[1] = {x};
     float out[1];
-    dot_quant_rows<Q, 1>(row, xs, K, lane, start_b, stride_b, out);
+    dot_quant_rows<Q, 1, BlocksPerStep>(row, xs, K, lane, start_b, stride_b, out);
     return out[0];
 }
 
-template <Quant Q>
+template <Quant Q, int BlocksPerStep = 1>
 __device__ __forceinline__ float dot_quant_row_warp(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                     int K, int lane) {
-    return dot_quant_row_strided<Q>(row, x, K, lane, 0, 1);
+    return dot_quant_row_strided<Q, BlocksPerStep>(row, x, K, lane, 0, 1);
 }
 
 // A routed row uses the original expert ID for LoRA and the cache row for a base tensor.
@@ -2057,13 +2070,14 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
     for (int t = 0; t < NT; ++t) out[t] = warp_reduce_sum(sum[t]);
 }
 
-template <Quant Q>
+template <Quant Q, int Width = 0>
 __global__ void gemv_quant_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                   const float* __restrict__ x, float* __restrict__ y,
                                   int K, int N) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
-    const float sum = dot_quant_row_warp<Q>(w + size_t(row) * row_bytes, x, K, threadIdx.x);
+    constexpr int step = Width == 4096 ? 2 : Width == 2048 ? 4 : 1;
+    const float sum = dot_quant_row_warp<Q, step>(w + size_t(row) * row_bytes, x, Width ? Width : K, threadIdx.x);
     if (threadIdx.x == 0) y[row] = sum;
 }
 
@@ -6113,21 +6127,28 @@ __global__ void moe_fused_gate_up_swiglu_kernel(const uint8_t* __restrict__ gate
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
-template <Quant Q>
+template <Quant Q, bool Decode2048 = false>
 __global__ void moe_sep_gate_up_swiglu_kernel(const uint8_t* __restrict__ gate_exps, size_t g_row_bytes, size_t g_exp_bytes,
                                               const uint8_t* __restrict__ up_exps, size_t u_row_bytes, size_t u_exp_bytes,
                                               const float* __restrict__ hidden,
                                               const int* __restrict__ exp_ids,
                                               float* __restrict__ moe_mid,
-                                              int K, int ff_dim, int k_used,
-        const int* __restrict__ slot_of) {
+                                              int width, int hidden_dim, int routes,
+                                              const int* __restrict__ slot_of) {
+    const int K = Decode2048 ? 2048 : width;
+    const int ff_dim = Decode2048 ? 512 : hidden_dim;
+    const int k_used = Decode2048 ? 8 : routes;
+    constexpr int step = Decode2048 ? 8 : 1;
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     const int slot = blockIdx.y;
     if (row >= ff_dim) return;
     const int exp = exp_ids[slot];
     hidden += size_t(slot / k_used) * K;
-    const float g = dot_quant_row_warp<Q>(gate_exps + size_t(slot_of ? slot_of[exp] : exp) * g_exp_bytes + size_t(row) * g_row_bytes, hidden, K, threadIdx.x);
-    const float u = dot_quant_row_warp<Q>(up_exps + size_t(slot_of ? slot_of[exp] : exp) * u_exp_bytes + size_t(row) * u_row_bytes, hidden, K, threadIdx.x);
+    const size_t expert = slot_of ? slot_of[exp] : exp;
+    const auto* gate = gate_exps + expert * g_exp_bytes + size_t(row) * g_row_bytes;
+    const auto* up = up_exps + expert * u_exp_bytes + size_t(row) * u_row_bytes;
+    const float g = dot_quant_row_warp<Q, step>(gate, hidden, K, threadIdx.x);
+    const float u = dot_quant_row_warp<Q, step>(up, hidden, K, threadIdx.x);
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
@@ -6823,9 +6844,9 @@ __host__ __device__ constexpr bool is_iq_dp4a_type(uint32_t q) {
     return iq_lowbit::is_type(q) || q == QUANT_IQ3_XXS || q == QUANT_IQ4_XS;
 }
 
-// The grouped verification kernels are tuned for the IQ2 and IQ3
-// projections in GSQ-RCO. IQ1_M and IQ4_XS keep the general path.
-constexpr bool grouped_verify_iq(Quant q) {
+// Single-token and grouped verification specializations share the IQ2
+// and IQ3 formats in GSQ-RCO. IQ1_M and IQ4_XS keep the general path.
+constexpr bool rdna4_moe_iq(Quant q) {
     return q == QUANT_IQ2_XXS || q == QUANT_IQ2_XS || q == QUANT_IQ2_S ||
            q == QUANT_IQ3_XXS || q == QUANT_IQ3_S;
 }
@@ -11345,6 +11366,7 @@ __global__ void add_sigmoid_scaled_kernel(float* __restrict__ acc, const float* 
 struct DecodeGrid {
     bool pad = false;
     bool fixed_k = false;
+    bool single_k = false;
 
     constexpr int blocks(int count, int warps) const {
         return pad && count == 2048 / warps ? count + 4 : count;
@@ -11375,7 +11397,16 @@ void launch_gemv(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, f
     const int warps = (N >= 16384) ? 8 : 4;
     const int blocks = grid.rows(N, warps);
     dispatch_quant(tv.type, [&](auto tag) {
-        gemv_quant_kernel<decltype(tag)::value><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
+        constexpr Quant q = decltype(tag)::value;
+#ifdef STRATA_USE_HIP
+        if constexpr (q == QUANT_Q5_K || q == QUANT_Q6_K) {
+            if (grid.single_k && K == 2048)
+                return gemv_quant_kernel<q, 2048><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
+            if (grid.single_k && K == 4096)
+                return gemv_quant_kernel<q, 4096><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
+        }
+#endif
+        gemv_quant_kernel<q><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
     });
 }
 
@@ -12401,6 +12432,7 @@ struct GpuModel::Impl {
     bool reuse_attention_scratch = false;
     int qsa_prompt_end = 0;
     bool rdna4_k_gemv = false;
+    bool rdna4_decode_projections = false;
     bool rdna4_grouped_moe = false;
     bool rdna4_moe_gate_q8 = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
@@ -12442,7 +12474,8 @@ struct GpuModel::Impl {
     bool reading_prompt = false;
 
     DecodeGrid decode_grid() const {
-        return {rdna4_decode && (!reading_prompt || verifying), rdna4_k_gemv && verifying};
+        return {rdna4_decode && (!reading_prompt || verifying), rdna4_k_gemv && verifying,
+                rdna4_decode_projections && rdna4_k_gemv && !reading_prompt};
     }
 
     int prefill_chunk = kDefaultPrefillChunk;
@@ -12662,6 +12695,7 @@ struct GpuModel::Impl {
             rdna4_decode = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE");
             rdna4_recurrent_decode = rdna4_decode && rdna4_recurrent &&
                                      env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT_DECODE");
+            rdna4_decode_projections = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS");
             rdna4_k_gemv = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_K_GEMV");
             rdna4_grouped_moe = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_GROUPED_MOE");
             rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
@@ -16821,10 +16855,21 @@ struct GpuModel::Impl {
                 });
             } else {
                 dispatch_quant(L.gate_exps.type, [&](auto tag) {
-                    moe_sep_gate_up_swiglu_kernel<decltype(tag)::value><<<dim3((ff_dim + 3) / 4, k_used), dim3(32, 4), 0, stream>>>(
-                        L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
-                        L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
-                        d_hidden.as<float>(), d_exp_ids.as<int>(), d_moe_mid.as<float>(), width, ff_dim, k_used, slots_of);
+                    constexpr Quant q = decltype(tag)::value;
+                    auto launch = [&](auto fixed) {
+                        moe_sep_gate_up_swiglu_kernel<q, decltype(fixed)::value>
+                            <<<dim3((ff_dim + 3) / 4, k_used), dim3(32, 4), 0, stream>>>(
+                                L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
+                                L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_exp_ids.as<int>(), d_moe_mid.as<float>(), width, ff_dim, k_used, slots_of);
+                    };
+#ifdef STRATA_USE_HIP
+                    if constexpr (rdna4_moe_iq(q)) {
+                        if (rdna4_decode_projections && !reading_prompt && width == 2048 && ff_dim == 512 && k_used == 8)
+                            return launch(std::true_type{});
+                    }
+#endif
+                    launch(std::false_type{});
                 });
             }
             dispatch_quant(L.down_exps.type, [&](auto tag) {
@@ -16923,7 +16968,7 @@ struct GpuModel::Impl {
                             };
                             auto select = [&](auto nt) {
 #ifdef STRATA_USE_HIP
-                                if constexpr (grouped_verify_iq(Q::value)) {
+                                if constexpr (rdna4_moe_iq(Q::value)) {
                                     if (verify2048) return launch(nt, std::true_type{});
                                 }
 #endif
@@ -16979,7 +17024,7 @@ struct GpuModel::Impl {
                             ff_dim, width, slots_of, d_active_experts.as<int>(), d_n_active.as<int>());
                     };
 #ifdef STRATA_USE_HIP
-                    if constexpr (grouped_verify_iq(Q::value)) {
+                    if constexpr (rdna4_moe_iq(Q::value)) {
                         if (verify2048) return launch(std::true_type{});
                     }
 #endif
