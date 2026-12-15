@@ -205,7 +205,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
     abl(W.h, 1, C, 0);
     CU(cudaMemcpyAsync(W.pos, W.pos_h, 4, cudaMemcpyHostToDevice, g_s));
     if (gpu_served && served.arena_mode) {
-        reset_served_arena<<<1, 1, 0, g_s>>>(served.arena_next);
+        reset_served_arena<<<1, 32, 0, g_s>>>(served.arena_next,
+                                              served.direct_fetch ? served.direct_used_d : nullptr,
+                                              served.direct_fetch ? c.n_layer : 0);
     }
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
     int nb = 0, nb_pre = 0, n_bank = 0;
@@ -421,7 +423,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
                 const int can_reuse = (layer.is_core && M.V[vis].pass + 1 < c.n_pass) ? 1 : 0;
                 const bool prune = served.cold_prune_for_layer(l, c.n_layer);
                 split_served_picks_arena<<<1, 1, 0, g_s>>>(
-                    c.K, rtop, Ly.tab_blob, layer.cold, layer.bytes,
+                    c.K, c.E, rtop, Ly.tab_blob, layer.cold, layer.cache, layer.bytes,
                     served.scratch_buf, served.arena_buf, served.arena_slot_stride,
                     served.arena_cap, can_reuse, served.arena_next,
                     records, aslots, served.dst_ptrs_d,
@@ -430,7 +432,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
                     W.blob, rw, W.wt,
                     prune ? served.cold_min : 0,
                     prune ? served.cold_cap : 0,
-                    prune ? served.cold_mass : 0.0f);
+                    prune ? served.cold_mass : 0.0f,
+                    served.direct_fetch ? (served.victims_d + l) : nullptr,
+                    served.direct_fetch ? (served.scores_d + size_t(l) * c.E) : nullptr,
+                    served.direct_fetch ? (served.direct_used_d + l) : nullptr,
+                    served.direct_score_decay(),
+                    served.direct_score_cap(),
+                    served.direct_margin);
                 if (served.overlap) {
                     CU(cudaEventRecord(served.fork, g_s));
                     CU(cudaStreamWaitEvent(served.side, served.fork, 0));
@@ -823,7 +831,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
     abl(W.h, T, C, 0);
     CU(cudaMemcpyAsync(W.pos, buf.pos_h, (size_t) T * 4, cudaMemcpyHostToDevice, g_s));
     if (gpu_served && served.arena_mode) {
-        reset_served_arena<<<1, 1, 0, g_s>>>(served.arena_next);
+        reset_served_arena<<<1, 1, 0, g_s>>>(served.arena_next, nullptr, 0);
     }
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
     int nb = 0, nb_pre = 0, n_bank = 0;

@@ -8,6 +8,14 @@
 #include <numeric>
 #include <vector>
 
+#ifndef IK2_HD
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define IK2_HD __host__ __device__
+#else
+#define IK2_HD
+#endif
+#endif
+
 namespace ik2 {
 
 // Sentinel in GPU-served pick records meaning a cold miss was skipped by opt-in cold-expert pruning.
@@ -77,6 +85,147 @@ inline ServedBlockPlan plan_served_block(int max_block_tokens, int batch_width, 
 inline bool served_allow_spec_at_pos(bool gpu_served, int pos, int spec_max_ctx) {
     if (!gpu_served || spec_max_ctx <= 0) return true;
     return pos < spec_max_ctx;
+}
+
+// Direct fetch-admission limits and slot encoding inside `arena_slots`.
+// `arena_slots[k] >= 0` denotes a shared miss-arena slot, `-1` denotes hit/pruned/scratch,
+// and `<= -2` encodes direct admission into hot VRAM slot `decode_served_direct_slot(v)`.
+inline constexpr int kServedMaxVictims = 32;
+inline constexpr int kServedMaxPicks = 32;
+
+IK2_HD inline constexpr int encode_served_direct_slot(int hot_slot) { return -2 - hot_slot; }
+IK2_HD inline constexpr bool is_served_direct_slot(int encoded) { return encoded <= -2; }
+IK2_HD inline constexpr int decode_served_direct_slot(int encoded) { return -2 - encoded; }
+
+// Pre-computed per-layer coldest active hot-slot candidates uploaded at the end of each token
+// for CUDA-graph-safe GPU direct fetch-admission.
+struct ServedLayerVictims {
+    int32_t active_slots = 0;               // VMM-safe active slot upper bound for this layer
+    int32_t count = 0;                      // number of valid candidates in [0, kServedMaxVictims]
+    int32_t slot[kServedMaxVictims] = {};   // hot slot index in [0, active_slots)
+    int32_t expert[kServedMaxVictims] = {}; // current resident expert id, or -1 if slot is empty
+    float score[kServedMaxVictims] = {};    // pre-token score of resident expert (-1e30f if empty)
+};
+
+// Decide which kept misses in the current layer visit can be written directly into an active hot
+// VRAM victim slot (skipping arena/scratch and avoiding post-token D2D/H2D promotion copies).
+// `direct_used_mask` tracks per-layer victim indices already claimed or protected by an earlier
+// pick or pass in the same token (reset to 0 at token start), guaranteeing:
+//   1. Zero collisions between the K picks of the same visit.
+//   2. Zero data races with `overlap = true` (`hit_blob` never aliases a chosen victim slot).
+//   3. Multi-pass core safety (a slot replaced or hit in Pass 0 cannot be evicted in Pass 1/2).
+//   4. VMM safety (every chosen slot satisfies `0 <= slot < victims->active_slots`).
+IK2_HD inline void plan_served_direct_admissions(
+    int n, int n_experts, const int* exp_id, const bool* is_miss, const bool* keep,
+    const ServedLayerVictims* victims, const float* layer_scores, uint32_t* direct_used_mask,
+    float score_decay, float score_cap, float direct_margin, int* out_direct_slot, int* out_evicted_expert) {
+    if (n > kServedMaxPicks) n = kServedMaxPicks;
+    for (int k = 0; k < n; ++k) {
+        out_direct_slot[k] = -1;
+        out_evicted_expert[k] = -1;
+    }
+    if (!victims || !layer_scores || !direct_used_mask || n <= 0 || n_experts <= 0) return;
+    const int active = victims->active_slots;
+    int nv = victims->count;
+    if (active <= 0 || nv <= 0) return;
+    if (nv > kServedMaxVictims) nv = kServedMaxVictims;
+
+    uint32_t used = *direct_used_mask;
+    // Protect any victim whose expert is routed in this visit: prevents overwriting a slot read
+    // concurrently by `hit_blob` under `overlap = true`, and keeps experts hit in earlier core
+    // passes from being evicted in later passes of the same token.
+    for (int idx = 0; idx < nv; ++idx) {
+        if ((used & (uint32_t(1) << idx)) != 0u) continue;
+        const int ve = victims->expert[idx];
+        if (ve < 0) continue;
+        for (int j = 0; j < n; ++j) {
+            if (exp_id[j] == ve) {
+                used |= (uint32_t(1) << idx);
+                break;
+            }
+        }
+    }
+
+    int miss_k[kServedMaxPicks];
+    float miss_score[kServedMaxPicks];
+    int nm = 0;
+    for (int k = 0; k < n; ++k) {
+        if (!keep[k] || !is_miss[k]) continue;
+        const int e = exp_id[k];
+        if (e < 0 || e >= n_experts) continue;
+        bool dup = false;
+        for (int j = 0; j < nm; ++j) {
+            if (exp_id[miss_k[j]] == e) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        float sc = score_decay * layer_scores[e] + 1.0f;
+        if (sc > score_cap) sc = score_cap;
+        miss_k[nm] = k;
+        miss_score[nm] = sc;
+        ++nm;
+    }
+    if (nm == 0) {
+        *direct_used_mask = used;
+        return;
+    }
+
+    // Insertion-sort kept misses descending by projected score (tie-break by smaller expert id).
+    for (int i = 1; i < nm; ++i) {
+        const int key_k = miss_k[i];
+        const float key_s = miss_score[i];
+        const int key_e = exp_id[key_k];
+        int j = i - 1;
+        while (j >= 0) {
+            const float prev_s = miss_score[j];
+            const int prev_e = exp_id[miss_k[j]];
+            if (prev_s > key_s || (prev_s == key_s && prev_e < key_e)) break;
+            miss_k[j + 1] = miss_k[j];
+            miss_score[j + 1] = prev_s;
+            --j;
+        }
+        miss_k[j + 1] = key_k;
+        miss_score[j + 1] = key_s;
+    }
+
+    int vi = 0;
+    for (int mi = 0; mi < nm; ++mi) {
+        const int k = miss_k[mi];
+        const int e = exp_id[k];
+        const float cand_sc = miss_score[mi];
+
+        int chosen = -1;
+        while (vi < nv) {
+            const int idx = vi++;
+            if ((used & (uint32_t(1) << idx)) != 0u) continue;
+            const int vslot = victims->slot[idx];
+            if (vslot < 0 || vslot >= active) continue;
+            chosen = idx;
+            break;
+        }
+        if (chosen < 0) break;
+
+        const int ve = victims->expert[chosen];
+        bool admit = false;
+        if (ve < 0) {
+            admit = true;
+        } else {
+            const float vic_sc = score_decay * victims->score[chosen];
+            if (direct_margin > 0.0f) {
+                admit = (cand_sc >= vic_sc + direct_margin);
+            } else {
+                admit = (cand_sc > vic_sc) || (cand_sc == vic_sc && e < ve);
+            }
+        }
+        if (!admit) break;
+
+        used |= (uint32_t(1) << chosen);
+        out_direct_slot[k] = victims->slot[chosen];
+        out_evicted_expert[k] = ve;
+    }
+    *direct_used_mask = used;
 }
 
 // Rank expert indices descending by saved profile count (tie-broken by expert index) and return the top `hot`.
@@ -392,10 +541,64 @@ struct ServedHotPool {
         }
     }
 
+    // Build the coldest up-to-`max_victims` candidate slots from `[0 .. active - 1]` for GPU direct
+    // fetch-admission. Empty active slots come first (`expert = -1`), followed by occupied slots
+    // sorted ascending by score (tie-broken by larger expert id, matching `plan_promotions`).
+    template <class Score>
+    ServedLayerVictims build_victims(const Score* scores, int max_victims = kServedMaxVictims) const {
+        ServedLayerVictims out{};
+        out.active_slots = active;
+        if (active <= 0 || max_victims <= 0) return out;
+        const int cap = std::min(std::min(max_victims, kServedMaxVictims), active);
+        std::vector<int> cand;
+        cand.reserve(active);
+        for (int s = 0; s < active; ++s) cand.push_back(s);
+        std::sort(cand.begin(), cand.end(), [&](int a, int b) {
+            const bool ea = owner[a] < 0;
+            const bool eb = owner[b] < 0;
+            if (ea != eb) return ea;
+            if (ea) return a < b;
+            const float sa = static_cast<float>(scores[owner[a]]);
+            const float sb = static_cast<float>(scores[owner[b]]);
+            if (sa != sb) return sa < sb;
+            return owner[a] > owner[b];
+        });
+        const int n = std::min(cap, int(cand.size()));
+        out.count = n;
+        for (int i = 0; i < n; ++i) {
+            const int s = cand[i];
+            out.slot[i] = s;
+            out.expert[i] = owner[s];
+            out.score[i] = (owner[s] >= 0) ? static_cast<float>(scores[owner[s]]) : -1e30f;
+        }
+        return out;
+    }
+
+    // Commit a GPU direct fetch-admission (expert `expert` written directly into hot slot `slot`)
+    // to host pool state, preserving the `owner[s] == e <=> slot_of[e] == s` bijection.
+    bool apply_direct_admission(int expert, int slot, int* evicted_out = nullptr) {
+        if (evicted_out) *evicted_out = -1;
+        if (slot < 0 || slot >= active || expert < 0 || expert >= int(slot_of.size())) return false;
+        const int prev_slot = slot_of[expert];
+        if (prev_slot == slot && owner[slot] == expert) return true;
+        if (prev_slot >= 0 && prev_slot < max_slots && owner[prev_slot] == expert) {
+            owner[prev_slot] = -1;
+        }
+        const int old_e = owner[slot];
+        if (old_e >= 0 && old_e < int(slot_of.size()) && slot_of[old_e] == slot) {
+            slot_of[old_e] = -1;
+        }
+        owner[slot] = expert;
+        slot_of[expert] = slot;
+        if (evicted_out) *evicted_out = old_e;
+        return true;
+    }
+
     // Given this token's (expert, arena_slot) misses for this layer, plan promotions into `0..active-1`.
     // Deduplicates repeated misses (preferring a valid arena_slot >= 0 for fast D2D promotion).
     template <class Score>
-    std::vector<Promotion> plan_promotions(const std::vector<std::pair<int, int>>& misses, const Score* scores) {
+    std::vector<Promotion> plan_promotions(const std::vector<std::pair<int, int>>& misses, const Score* scores,
+                                           float margin = 0.0f) {
         std::vector<Promotion> out;
         if (active <= 0 || misses.empty()) return out;
 
@@ -452,7 +655,9 @@ struct ServedHotPool {
             const int aslot = cand[ci].second;
             const int s = resident[ri];
             const int old_e = owner[s];
-            const bool better = (scores[e] > scores[old_e]) || (scores[e] == scores[old_e] && e < old_e);
+            const bool better = (margin > 0.0f)
+                ? (static_cast<float>(scores[e]) >= static_cast<float>(scores[old_e]) + margin)
+                : ((scores[e] > scores[old_e]) || (scores[e] == scores[old_e] && e < old_e));
             if (!better) break;
             slot_of[old_e] = -1;
             owner[s] = e;

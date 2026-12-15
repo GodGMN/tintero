@@ -5337,8 +5337,10 @@ int main(int argc, char** argv) {
                     served.miss_bytes / 1073741824.0,
                     (unsigned long long)served.refills, (unsigned long long)served.loop_reuses);
         if (served.arena_mode)
-            std::printf(" d2d_promos=%llu h2d_promos=%llu",
-                        (unsigned long long)served.d2d_promos, (unsigned long long)served.h2d_promos);
+            std::printf(" direct_promos=%llu d2d_promos=%llu h2d_promos=%llu",
+                        (unsigned long long)served.direct_promos,
+                        (unsigned long long)served.d2d_promos,
+                        (unsigned long long)served.h2d_promos);
         if (served.pruned > 0)
             std::printf(" pruned=%llu", (unsigned long long)served.pruned);
         std::printf("\n");

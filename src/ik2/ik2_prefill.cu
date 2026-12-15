@@ -1898,6 +1898,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         g_pf.lap(g_pf.rest);
         dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
     }
+    if (gpu_served && served.direct_fetch) {
+        served.refresh_direct_meta(c.n_layer, &W.use, g_s);
+    }
     if (capture) capture_visit(c.n_visit - 1);
     run_head(M, T, all_logits, out_mode, nb, W.h, W, logits_out, argmax_out);
     if (input_copy) CU(cudaEventSynchronize(input_copy));
@@ -2111,6 +2114,9 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         run_prefill_moe(M, Ly, l, T, W.xq16_sup, top_h, w_h, W.r, W.h, W, EC, t_exp, M.V[vis].pass);
         if (pf) prefetch(l + depth, depth);
         g_pf.lap(g_pf.rest);
+    }
+    if (gpu_served && served.direct_fetch) {
+        served.refresh_direct_meta(c.n_layer, &W.use, g_s);
     }
     EC.scan = false;
     if (dual()) dev_cache(1).scan = false;

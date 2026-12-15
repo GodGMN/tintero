@@ -2,6 +2,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <random>
+#include <set>
+#include <type_traits>
+
+static_assert(std::is_trivially_copyable_v<ik2::ServedLayerVictims>,
+              "ServedLayerVictims must be trivially copyable for cudaMemcpy");
 
 int main() {
     // Two hot slots and a spare pick on each of three visits.
@@ -606,6 +612,160 @@ int main() {
         }
     }
 
+    // Direct fetch-admission slot encoding round-trip and disjointness from arena/scratch values.
+    {
+        if (ik2::is_served_direct_slot(-1) || ik2::is_served_direct_slot(0) || ik2::is_served_direct_slot(47)) {
+            return 15;
+        }
+        for (int s = 0; s < 256; ++s) {
+            const int enc = ik2::encode_served_direct_slot(s);
+            if (!ik2::is_served_direct_slot(enc) || ik2::decode_served_direct_slot(enc) != s) return 16;
+        }
+    }
+
+    // Direct fetch-admission: no same-visit collisions, active-victim protection (overlap-safe),
+    // pruned-miss exclusion, and margin enforcement.
+    {
+        ik2::ServedHotPool pool;
+        pool.init(4, 4, 16, {0, 1, 2, 3});
+        // Resident scores: e0=0.2 (coldest), e1=0.5, e2=1.0, e3=3.5.
+        // Miss candidates: e10=2.5 (cand=3.4), e11=0.8 (cand=1.768), e12=0.0 (cand=1.0), e13=3.0 (pruned).
+        float sc[16]{};
+        sc[0] = 0.2f;
+        sc[1] = 0.5f;
+        sc[2] = 1.0f;
+        sc[3] = 3.5f;
+        sc[10] = 2.5f;
+        sc[11] = 0.8f;
+        sc[12] = 0.0f;
+        sc[13] = 3.0f;
+
+        const auto victims = pool.build_victims(sc, 8);
+        if (victims.active_slots != 4 || victims.count != 4) return 17;
+        // Order must be ascending by score: s0(e0), s1(e1), s2(e2), s3(e3).
+        if (victims.slot[0] != 0 || victims.expert[0] != 0 || victims.slot[1] != 1 || victims.expert[1] != 1 ||
+            victims.slot[2] != 2 || victims.expert[2] != 2 || victims.slot[3] != 3 || victims.expert[3] != 3) {
+            return 18;
+        }
+
+        // Visit picks: e0 (HIT — coldest resident, MUST be protected!), e12 (miss, low), e10 (miss, hot),
+        // e13 (miss, pruned -> keep=false), e11 (miss, medium).
+        const int exp_id[5] = {0, 12, 10, 13, 11};
+        const bool is_miss[5] = {false, true, true, true, true};
+        const bool keep[5] = {true, true, true, false, true};
+        uint32_t used_mask = 0u;
+        int dslot[5]{}, evict[5]{};
+        ik2::plan_served_direct_admissions(5, 16, exp_id, is_miss, keep, &victims, sc, &used_mask,
+                                           0.96f, 4.0f, 0.0f, dslot, evict);
+
+        // e0 is hit -> protected (cannot be evicted).
+        // Hottest kept miss e10 (cand=3.40) -> takes coldest unrouted victim s1(e1, vic=0.48).
+        // Next kept miss e11 (cand=1.768) -> takes next victim s2(e2, vic=0.96).
+        // Next kept miss e12 (cand=1.00) vs s3(e3, vic=3.36) -> rejected (dslot = -1).
+        // Pruned miss e13 -> rejected (dslot = -1).
+        if (dslot[0] != -1 || dslot[1] != -1 || dslot[2] != 1 || evict[2] != 1 ||
+            dslot[3] != -1 || dslot[4] != 2 || evict[4] != 2) {
+            std::fprintf(stderr, "direct admission mismatch: slots=[%d,%d,%d,%d,%d] evicts=[%d,%d,%d,%d,%d]\n",
+                         dslot[0], dslot[1], dslot[2], dslot[3], dslot[4],
+                         evict[0], evict[1], evict[2], evict[3], evict[4]);
+            return 19;
+        }
+        // Verify positive margin blocks e11 (1.768 < 0.96 + 1.0) while still admitting e10 (3.40 >= 0.48 + 1.0).
+        uint32_t used_margin = 0u;
+        ik2::plan_served_direct_admissions(5, 16, exp_id, is_miss, keep, &victims, sc, &used_margin,
+                                           0.96f, 4.0f, 1.0f, dslot, evict);
+        if (dslot[2] != 1 || dslot[4] != -1 || dslot[1] != -1) {
+            std::fprintf(stderr, "direct margin enforcement failed: [%d, %d, %d]\n", dslot[2], dslot[4], dslot[1]);
+            return 20;
+        }
+    }
+
+    // 3-pass looped core invariant: a slot claimed or hit in Pass 0 cannot be evicted in Pass 1/2,
+    // an admitted miss in Pass 0 becomes an immediate hit in Pass 1, and an evicted expert in Pass 0
+    // misses cleanly in Pass 1 with exact host-GPU parity after finish.
+    {
+        constexpr int E = 16;
+        ik2::ServedHotPool pool;
+        pool.init(4, 4, E, {0, 1, 2, 3});
+        float sc[E]{};
+        sc[0] = 0.1f;
+        sc[1] = 0.2f;
+        sc[2] = 0.3f;
+        sc[3] = 0.4f;
+        sc[8] = 2.0f;
+        sc[9] = 1.5f;
+        sc[10] = 1.2f;
+
+        uint8_t cold[E]{}, cache[4]{};
+        const uint8_t* tab[E]{};
+        pool.write_table(tab, E, cold, cache, 1);
+        const auto victims = pool.build_victims(sc, 16);
+        uint32_t used_mask = 0u;
+
+        // Pass 0: picks [0 (hit, coldest victim!), 8 (miss, hot)].
+        // e0 must be protected across ALL passes; e8 claims slot 1 (evicting e1).
+        {
+            const int picks[2] = {0, 8};
+            bool is_miss[2] = {tab[0] == cold + 0, tab[8] == cold + 8};
+            const bool keep[2] = {true, true};
+            int dslot[2]{}, evict[2]{};
+            ik2::plan_served_direct_admissions(2, E, picks, is_miss, keep, &victims, sc, &used_mask,
+                                               0.96f, 4.0f, 0.0f, dslot, evict);
+            if (dslot[0] != -1 || dslot[1] != 1 || evict[1] != 1) return 21;
+            tab[evict[1]] = cold + evict[1];
+            tab[8] = cache + dslot[1];
+            if (!pool.apply_direct_admission(8, dslot[1])) return 22;
+        }
+
+        // Pass 1: picks [8 (now HIT!), 1 (evicted in Pass 0 -> MISS!)].
+        // Pass 1 MUST NOT touch slot 0 (e0 was hit in Pass 0!) or slot 1 (claimed in Pass 0!).
+        // e1 (cand = 0.96*0.2 + 1.0 = 1.192) beats slot 2 (e2, vic = 0.288) -> takes slot 2!
+        {
+            const int picks[2] = {8, 1};
+            bool is_miss[2] = {tab[8] == cold + 8, tab[1] == cold + 1};
+            if (is_miss[0] || !is_miss[1]) return 23;
+            const bool keep[2] = {true, true};
+            int dslot[2]{}, evict[2]{};
+            ik2::plan_served_direct_admissions(2, E, picks, is_miss, keep, &victims, sc, &used_mask,
+                                               0.96f, 4.0f, 0.0f, dslot, evict);
+            if (dslot[0] != -1 || dslot[1] != 2 || evict[1] != 2) {
+                std::fprintf(stderr, "pass-1 core direct admission failed: slot=%d evict=%d\n", dslot[1], evict[1]);
+                return 24;
+            }
+            tab[evict[1]] = cold + evict[1];
+            tab[1] = cache + dslot[1];
+            if (!pool.apply_direct_admission(1, dslot[1])) return 25;
+        }
+
+        // Pass 2: picks [9 (miss, hot), 10 (miss, hot)].
+        // Only slot 3 (e3) remains unclaimed! So e9 gets slot 3 and e10 falls back to arena/scratch (-1).
+        {
+            const int picks[2] = {9, 10};
+            bool is_miss[2] = {tab[9] == cold + 9, tab[10] == cold + 10};
+            const bool keep[2] = {true, true};
+            int dslot[2]{}, evict[2]{};
+            ik2::plan_served_direct_admissions(2, E, picks, is_miss, keep, &victims, sc, &used_mask,
+                                               0.96f, 4.0f, 0.0f, dslot, evict);
+            if (dslot[0] != 3 || evict[0] != 3 || dslot[1] != -1) {
+                std::fprintf(stderr, "pass-2 core direct admission failed: [%d,%d]\n", dslot[0], dslot[1]);
+                return 26;
+            }
+            tab[evict[0]] = cold + evict[0];
+            tab[9] = cache + dslot[0];
+            if (!pool.apply_direct_admission(9, dslot[0])) return 27;
+        }
+
+        // Verify host table matches GPU table 100% (owner: s0=0, s1=8, s2=1, s3=9).
+        const uint8_t* host_tab[E]{};
+        pool.write_table(host_tab, E, cold, cache, 1);
+        for (int e = 0; e < E; ++e) {
+            if (host_tab[e] != tab[e]) {
+                std::fprintf(stderr, "host-GPU table mismatch at expert %d\n", e);
+                return 50;
+            }
+        }
+    }
+
     // Multi-token decay matches repeated single-token decay.
     {
         const uint64_t counts[]{100, 50, 25, 0};
@@ -692,5 +852,319 @@ int main() {
         if (!ik2::served_allow_spec_at_pos(true, 16384, 0)) return 48;
     }
 
-    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU, arena pool, elastic shrink, prefill hits-first batch, short-prompt and block staging passed");
+    // VMM shrink_hot_vram / grow_hot_vram compatibility: victims stay strictly in [0, active),
+    // out-of-range slots are rejected defensively, and grown empty slots are filled with 0 evictions.
+    {
+        constexpr int E = 12;
+        ik2::ServedHotPool pool;
+        pool.init(6, 6, E, {0, 1, 2, 3, 4, 5});
+        float sc[E]{};
+        for (int e = 0; e < 6; ++e) sc[e] = 0.5f * float(e + 1);
+        sc[8] = 3.5f;
+        sc[9] = 3.0f;
+
+        // Shrink active from 6 down to 3.
+        pool.shrink_to(3, sc);
+        auto victims = pool.build_victims(sc, 16);
+        if (victims.active_slots != 3 || victims.count != 3) return 29;
+        for (int i = 0; i < victims.count; ++i) {
+            if (victims.slot[i] < 0 || victims.slot[i] >= 3) return 30;
+        }
+
+        // Defensive check: inject an out-of-range slot >= active_slots; planner MUST ignore it.
+        ik2::ServedLayerVictims poisoned = victims;
+        poisoned.slot[0] = 5;   // unmapped VMM slot (>= active_slots=3)
+        const int picks[1] = {8};
+        const bool is_miss[1] = {true};
+        const bool keep[1] = {true};
+        uint32_t used_mask = 0u;
+        int dslot[1]{}, evict[1]{};
+        ik2::plan_served_direct_admissions(1, E, picks, is_miss, keep, &poisoned, sc, &used_mask,
+                                           0.96f, 4.0f, 0.0f, dslot, evict);
+        if (dslot[0] < 0 || dslot[0] >= 3) {
+            std::fprintf(stderr, "VMM active_slots guard failed: chose slot %d (active=3)\n", dslot[0]);
+            return 31;
+        }
+        if (pool.apply_direct_admission(8, 5)) return 32;   // out-of-active must be rejected
+
+        // Grow active from 3 up to 5 -> slots 3 and 4 are empty and must be listed first with expert == -1.
+        pool.grow_to(5);
+        victims = pool.build_victims(sc, 16);
+        if (victims.active_slots != 5 || victims.count != 5) return 33;
+        if (victims.expert[0] != -1 || victims.slot[0] != 3 || victims.expert[1] != -1 || victims.slot[1] != 4) {
+            return 34;
+        }
+        const int picks2[2] = {8, 9};
+        const bool is_miss2[2] = {true, true};
+        const bool keep2[2] = {true, true};
+        used_mask = 0u;
+        int dslot2[2]{}, evict2[2]{};
+        ik2::plan_served_direct_admissions(2, E, picks2, is_miss2, keep2, &victims, sc, &used_mask,
+                                           0.96f, 4.0f, 0.0f, dslot2, evict2);
+        if (dslot2[0] != 3 || evict2[0] != -1 || dslot2[1] != 4 || evict2[1] != -1) {
+            std::fprintf(stderr, "grown empty-slot direct admission failed: [%d/%d, %d/%d]\n",
+                         dslot2[0], evict2[0], dslot2[1], evict2[1]);
+            return 35;
+        }
+    }
+
+    // End-to-end Zipf + topic-shift simulation (1 looped 3-pass core layer + 1 outer layer, E=128, K=8):
+    // verifies zero overlap races, zero slot collisions, exact host-GPU parity, elimination of
+    // D2D/H2D promotion copies via direct_promos, and hit-rate behavior across a topic shift.
+    {
+        constexpr int E = 128;
+        constexpr int K = 8;
+        constexpr int n_layers = 2;   // l=0: 3-pass core; l=1: 1-pass outer
+        constexpr int n_tokens = 360;
+        const int visits_per_layer[n_layers] = {3, 1};
+        const int hot_cap[n_layers] = {28, 20};
+        constexpr int arena_cap = 8;   // tight shared arena to also stress overflow & cross-pass reuse
+
+        // Generate a deterministic Zipf trace with a sharp topic shift at token 180.
+        std::mt19937 rng(20261216u);
+        std::vector<double> w_a(E), w_b(E);
+        for (int r = 0; r < E; ++r) {
+            const double p = 1.0 / std::pow(double(r + 1), 1.15);
+            w_a[r] = p;
+            w_b[(r + 48) % E] = p;
+        }
+        std::discrete_distribution<int> dist_a(w_a.begin(), w_a.end());
+        std::discrete_distribution<int> dist_b(w_b.begin(), w_b.end());
+
+        struct VisitTrace {
+            int layer;
+            int pass;
+            int picks[K];
+        };
+        std::vector<std::vector<VisitTrace>> trace(n_tokens);
+        for (int t = 0; t < n_tokens; ++t) {
+            auto& dist = (t < n_tokens / 2) ? dist_a : dist_b;
+            // Core layer (3 passes with strong intra-token reuse across passes, as in looped Inkling).
+            int core_base[K];
+            for (int k = 0; k < K; ++k) {
+                int e = 0;
+                do {
+                    e = dist(rng);
+                } while (std::find(core_base, core_base + k, e) != core_base + k);
+                core_base[k] = e;
+            }
+            for (int p = 0; p < 3; ++p) {
+                VisitTrace vt{0, p, {}};
+                for (int k = 0; k < K; ++k) {
+                    int e = core_base[k];
+                    if (p > 0 && (rng() % 100) < 35) {
+                        do {
+                            e = dist(rng);
+                        } while (std::find(vt.picks, vt.picks + k, e) != vt.picks + k);
+                    } else if (std::find(vt.picks, vt.picks + k, e) != vt.picks + k) {
+                        do {
+                            e = dist(rng);
+                        } while (std::find(vt.picks, vt.picks + k, e) != vt.picks + k);
+                    }
+                    vt.picks[k] = e;
+                }
+                trace[t].push_back(vt);
+            }
+            // Outer layer (1 pass).
+            VisitTrace ovt{1, 0, {}};
+            for (int k = 0; k < K; ++k) {
+                int e = 0;
+                do {
+                    e = dist(rng);
+                } while (std::find(ovt.picks, ovt.picks + k, e) != ovt.picks + k);
+                ovt.picks[k] = e;
+            }
+            trace[t].push_back(ovt);
+        }
+
+        struct SimResult {
+            uint64_t hits = 0, misses = 0, direct_promos = 0, d2d_promos = 0, h2d_promos = 0, arena_used = 0;
+            uint64_t outer_h2d_promos = 0;
+        };
+
+        auto run_sim = [&](bool direct_fetch) -> SimResult {
+            SimResult res{};
+            ik2::ServedScores sc;
+            sc.init(n_layers, E, nullptr);
+            ik2::ServedHotPool pools[n_layers];
+            uint8_t cold[n_layers][E]{};
+            uint8_t cache[n_layers][64]{};
+            uint8_t arena[arena_cap]{};
+            uint8_t scratch[K]{};
+            const uint8_t* tab[n_layers][E]{};
+            ik2::ServedLayerVictims victims[n_layers]{};
+            float pre_scores[n_layers][E]{};
+
+            for (int l = 0; l < n_layers; ++l) {
+                for (int e = 0; e < E; ++e) cold[l][e] = uint8_t(e);
+                pools[l].init(hot_cap[l], hot_cap[l], E);
+                for (int s = 0; s < pools[l].active; ++s) {
+                    if (pools[l].owner[s] >= 0) cache[l][s] = cold[l][pools[l].owner[s]];
+                }
+                pools[l].write_table(tab[l], E, cold[l], cache[l], 1);
+                std::copy(sc.layer(l), sc.layer(l) + E, pre_scores[l]);
+                victims[l] = pools[l].build_victims(pre_scores[l], std::min(ik2::kServedMaxVictims,
+                                                                            std::max(2 * K, visits_per_layer[l] * K)));
+            }
+
+            for (int t = 0; t < n_tokens; ++t) {
+                int arena_next = 0;
+                uint32_t direct_used[n_layers] = {};
+                std::vector<std::pair<int, int>> miss_list[n_layers];
+                std::vector<std::pair<int, int>> direct_log[n_layers];
+                bool dirty[n_layers] = {};
+
+                for (const auto& vt : trace[t]) {
+                    const int l = vt.layer;
+                    const bool can_reuse = (l == 0 && vt.pass < 2);
+                    bool is_miss[K]{};
+                    bool keep[K]{};
+                    for (int k = 0; k < K; ++k) {
+                        is_miss[k] = (tab[l][vt.picks[k]] == cold[l] + vt.picks[k]);
+                        keep[k] = true;
+                    }
+                    int dslot[K]{}, evict[K]{};
+                    if (direct_fetch) {
+                        ik2::plan_served_direct_admissions(K, E, vt.picks, is_miss, keep, &victims[l],
+                                                           pre_scores[l], &direct_used[l],
+                                                           sc.decay, sc.cap, 0.0f, dslot, evict);
+                    } else {
+                        for (int k = 0; k < K; ++k) dslot[k] = evict[k] = -1;
+                    }
+
+                    const uint8_t* hit_blob[K]{};
+                    const uint8_t* all_blob[K]{};
+                    uint8_t* dst_ptrs[K]{};
+                    std::set<const uint8_t*> hit_ptrs;
+                    std::set<uint8_t*> write_ptrs;
+
+                    for (int k = 0; k < K; ++k) {
+                        const int e = vt.picks[k];
+                        if (!is_miss[k]) {
+                            ++res.hits;
+                            hit_blob[k] = tab[l][e];
+                            all_blob[k] = tab[l][e];
+                            hit_ptrs.insert(hit_blob[k]);
+                        } else {
+                            ++res.misses;
+                            dirty[l] = true;
+                            if (dslot[k] >= 0) {
+                                uint8_t* dst = cache[l] + dslot[k];
+                                if (evict[k] >= 0) tab[l][evict[k]] = cold[l] + evict[k];
+                                tab[l][e] = dst;
+                                dst_ptrs[k] = dst;
+                                all_blob[k] = dst;
+                                direct_log[l].push_back({e, dslot[k]});
+                                ++res.direct_promos;
+                            } else {
+                                int aslot = -1;
+                                uint8_t* dst = nullptr;
+                                if (can_reuse && arena_next < arena_cap) {
+                                    aslot = arena_next++;
+                                    dst = arena + aslot;
+                                    tab[l][e] = dst;
+                                    ++res.arena_used;
+                                } else {
+                                    dst = scratch + k;
+                                }
+                                dst_ptrs[k] = dst;
+                                all_blob[k] = dst;
+                                miss_list[l].push_back({e, aslot});
+                            }
+                            if (!write_ptrs.insert(dst_ptrs[k]).second) {
+                                std::fprintf(stderr, "sim destination collision at token %d layer %d\n", t, l);
+                                std::exit(37);
+                            }
+                        }
+                    }
+                    // Overlap race-freedom invariant: NO dst_ptr may overlap ANY hit_blob pointer!
+                    for (uint8_t* wp : write_ptrs) {
+                        if (hit_ptrs.count(wp)) {
+                            std::fprintf(stderr, "sim overlap data race at token %d layer %d\n", t, l);
+                            std::exit(38);
+                        }
+                    }
+                    // Simulate overlapped copy_served_records_arena on side stream, then verify
+                    // bit-exact expert payload for every pick (hits and misses alike).
+                    for (int k = 0; k < K; ++k) {
+                        if (dst_ptrs[k]) *dst_ptrs[k] = cold[l][vt.picks[k]];
+                    }
+                    for (int k = 0; k < K; ++k) {
+                        if (*all_blob[k] != uint8_t(vt.picks[k])) {
+                            std::fprintf(stderr, "sim payload mismatch at token %d layer %d pass %d k %d: got %u want %d\n",
+                                         t, l, vt.pass, k, unsigned(*all_blob[k]), vt.picks[k]);
+                            std::exit(42);
+                        }
+                    }
+                }
+
+                // End-of-token finish (matches served.finish() order).
+                sc.next_token();
+                for (const auto& vt : trace[t]) {
+                    for (int k = 0; k < K; ++k) sc.pick(vt.layer, vt.picks[k]);
+                }
+                for (int l = 0; l < n_layers; ++l) {
+                    for (const auto& [e, hslot] : direct_log[l]) {
+                        if (!pools[l].apply_direct_admission(e, hslot)) {
+                            std::fprintf(stderr, "sim apply_direct_admission failed\n");
+                            std::exit(36);
+                        }
+                    }
+                    if (dirty[l]) {
+                        const auto promos = pools[l].plan_promotions(miss_list[l], sc.layer(l));
+                        for (const auto& pr : promos) {
+                            if (pr.arena_slot >= 0) {
+                                cache[l][pr.slot] = arena[pr.arena_slot];
+                                ++res.d2d_promos;
+                            } else {
+                                cache[l][pr.slot] = cold[l][pr.expert];
+                                ++res.h2d_promos;
+                                if (l == 1) ++res.outer_h2d_promos;
+                            }
+                        }
+                        pools[l].write_table(tab[l], E, cold[l], cache[l], 1);
+                    }
+                    // Verify strict bijection and payload invariant on host pool + GPU cache.
+                    for (int s = 0; s < pools[l].active; ++s) {
+                        const int e = pools[l].owner[s];
+                        if (e >= 0 && (pools[l].slot_of[e] != s || cache[l][s] != uint8_t(e))) std::exit(39);
+                    }
+                    for (int e = 0; e < E; ++e) {
+                        const int s = pools[l].slot_of[e];
+                        if (s >= 0 && (s >= pools[l].active || pools[l].owner[s] != e)) std::exit(40);
+                    }
+                    if (direct_fetch) {
+                        std::copy(sc.layer(l), sc.layer(l) + E, pre_scores[l]);
+                        victims[l] = pools[l].build_victims(pre_scores[l],
+                                                            std::min(ik2::kServedMaxVictims,
+                                                                     std::max(2 * K, visits_per_layer[l] * K)));
+                    }
+                }
+            }
+            return res;
+        };
+
+        const auto base = run_sim(false);
+        const auto df = run_sim(true);
+        const double base_hr = 100.0 * double(base.hits) / double(base.hits + base.misses);
+        const double df_hr = 100.0 * double(df.hits) / double(df.hits + df.misses);
+        const uint64_t base_extra = base.d2d_promos + base.h2d_promos;
+        const uint64_t df_extra = df.d2d_promos + df.h2d_promos;
+        std::printf("direct-fetch Zipf+shift sim: baseline hit=%.1f%% (d2d=%llu h2d=%llu arena=%llu) -> "
+                    "direct hit=%.1f%% (direct=%llu d2d=%llu h2d=%llu outer_h2d=%llu arena=%llu)\n",
+                    base_hr, (unsigned long long)base.d2d_promos, (unsigned long long)base.h2d_promos,
+                    (unsigned long long)base.arena_used, df_hr, (unsigned long long)df.direct_promos,
+                    (unsigned long long)df.d2d_promos, (unsigned long long)df.h2d_promos,
+                    (unsigned long long)df.outer_h2d_promos, (unsigned long long)df.arena_used);
+
+        // Must perform substantial direct promotions, eliminate outer-layer double-H2D copies,
+        // slash post-token D2D/H2D promotions, reduce arena pressure, and match or improve hit rate.
+        if (df.direct_promos == 0 || df.outer_h2d_promos != 0 || df_extra >= base_extra / 2 ||
+            df.arena_used >= base.arena_used || df_hr + 0.5 < base_hr) {
+            std::fprintf(stderr, "direct-fetch simulation regression\n");
+            return 41;
+        }
+    }
+
+    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU, arena pool, elastic shrink, prefill hits-first batch, short-prompt, block staging and direct fetch-admission passed");
 }
