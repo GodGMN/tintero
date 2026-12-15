@@ -2101,10 +2101,46 @@ int main(int argc, char** argv) {
     for (int d = 0; d < n_gpu; ++d) initial_dev_mem[d] = query_device_vram(d, d == 0);
     use_dev(0);
 
+    // two layouts: llama.cpp PR #32187's (ref/inkling2.py's: the short convs folded, gate and up apart) and unsloth's
+    // "GGUF_shard_rewrite" one that llama.cpp's master reads (names of its own, the convs' residual and scale outside
+    // their weights, gate and up fused - gate's rows first - with one scale): the second's folded here as it loads
+    const bool rw = S.info("blk.0.ffn_gate_up_exps.weight") != nullptr;
+    auto nm = [&](const std::string& b, const char* old_name) -> std::string {
+        static const std::map<std::string, std::string> m = {
+            {"attn_r.weight", "attn_rel.weight"}, {"attn_r_clip.weight", "attn_rel_clip.weight"},
+            {"attn_rel_proj.weight", "attn_rel_bias.weight"}, {"attn_res_score.weight", "attn_res_query.weight"},
+            {"ffn_res_score.weight", "ffn_res_query.weight"}, {"output_res_score.weight", "output_res_query.weight"},
+            {"attn_q_in_norm.weight", "attn_q_inp_norm.weight"}, {"attn_k_in_norm.weight", "attn_k_inp_norm.weight"},
+            {"attn_v_in_norm.weight", "attn_v_inp_norm.weight"}, {"shortconv_k.weight", "attn_k_conv.weight"},
+            {"shortconv_v.weight", "attn_v_conv.weight"}, {"shortconv_attn.weight", "attn_post_conv.weight"},
+            {"shortconv_mlp.weight", "ffn_post_conv.weight"}, {"shortconv_k_dyn.weight", "attn_k_conv_proj.weight"},
+            {"shortconv_v_dyn.weight", "attn_v_conv_proj.weight"}};
+        auto it = m.find(old_name);
+        return b + (rw && it != m.end() ? it->second : std::string(old_name));
+    };
+    const bool dense_planar_q8 = [&] {
+        if ((c.C % 128) != 0 || ((c.H * c.D) % 128) != 0) return false;
+        auto is_q8 = [&](const std::string& name) {
+            const auto* ti = S.info(name);
+            return ti && static_cast<int>(ti->type) == k::kQ8_0;
+        };
+        if (!is_q8("output.weight")) return false;
+        for (int l = 0; l < c.n_layer; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            if (!is_q8(b + "attn_q.weight") || !is_q8(b + "attn_k.weight") || !is_q8(b + "attn_v.weight") ||
+                !is_q8(nm(b, "attn_r.weight")) || !is_q8(b + "attn_gate.weight") || !is_q8(b + "attn_output.weight"))
+                return false;
+        }
+        return true;
+    }();
+
     bool fits = false;
+    const char* dense_env = getenv("IK2_DENSE");
+    const bool dense_env_set = dense_env && *dense_env;
     const bool dense_q8_requested = g_dense_q8;
     const auto configure_decode = [&] {
-        g_dense_q8 = dense_q8_requested || ((fits || gpu_served) && !getenv("IK2_DENSE"));
+        g_dense_q8 =
+            ik2::memplan::should_use_dense_q8(dense_q8_requested, dense_env_set, fits, gpu_served, dense_planar_q8);
         g_fast_want = (fits || gpu_served) && g_dense_q8 && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")));
         if (gpu_served && !g_fast_want) die("IK2_GPU_SERVED requires planar dense weights and fast decode");
         if (resident_only && !g_fast_want) die("resident-only loading: the model, KV cache and requested expert budget must fit on the GPU with planar dense weights");
@@ -2149,28 +2185,13 @@ int main(int argc, char** argv) {
                          : (host_ram_budget < exp_b || force_tier_store
                                 ? "3-tier VRAM / RAM / disk expert cache"
                                 : "the experts in host memory, a cache of them in VRAM"));
+    } else if (n_gpu == 1) {
+        configure_decode();
     }
 
     // the dense weights
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
     M.L.resize(c.n_layer);
-    // two layouts: llama.cpp PR #32187's (ref/inkling2.py's: the short convs folded, gate and up apart) and unsloth's
-    // "GGUF_shard_rewrite" one that llama.cpp's master reads (names of its own, the convs' residual and scale outside
-    // their weights, gate and up fused - gate's rows first - with one scale): the second's folded here as it loads
-    const bool rw = S.info("blk.0.ffn_gate_up_exps.weight") != nullptr;
-    auto nm = [&](const std::string& b, const char* old_name) -> std::string {
-        static const std::map<std::string, std::string> m = {
-            {"attn_r.weight", "attn_rel.weight"}, {"attn_r_clip.weight", "attn_rel_clip.weight"},
-            {"attn_rel_proj.weight", "attn_rel_bias.weight"}, {"attn_res_score.weight", "attn_res_query.weight"},
-            {"ffn_res_score.weight", "ffn_res_query.weight"}, {"output_res_score.weight", "output_res_query.weight"},
-            {"attn_q_in_norm.weight", "attn_q_inp_norm.weight"}, {"attn_k_in_norm.weight", "attn_k_inp_norm.weight"},
-            {"attn_v_in_norm.weight", "attn_v_inp_norm.weight"}, {"shortconv_k.weight", "attn_k_conv.weight"},
-            {"shortconv_v.weight", "attn_v_conv.weight"}, {"shortconv_attn.weight", "attn_post_conv.weight"},
-            {"shortconv_mlp.weight", "ffn_post_conv.weight"}, {"shortconv_k_dyn.weight", "attn_k_conv_proj.weight"},
-            {"shortconv_v_dyn.weight", "attn_v_conv_proj.weight"}};
-        auto it = m.find(old_name);
-        return b + (rw && it != m.end() ? it->second : std::string(old_name));
-    };
     // a conv's weights [C'][4] with the residual (tap 3: the current token) and the output scale folded in
     auto conv_w = [&](const std::string& b, const char* n, size_t Cc, bool dynamic) -> float* {
         auto w = host_f32(S, nm(b, n), Cc * 4);
@@ -3104,7 +3125,7 @@ int main(int argc, char** argv) {
         const size_t rows = g_fast_want ? std::min<size_t>(Tm, Work::kRelbRows) : Work::kRelbRows;
         W.relb = work_alloc<float>(rows * c.H * W.relb_ext);
     }
-    if (byte_cache(false) && !(flash_only && g_fast_want)) {
+    if (ik2::memplan::needs_kv_f16_unpack_scratch(byte_cache(false), flash_only && W.relb != nullptr)) {
         W.kv_tmp_cap = std::min(ctx, 32768);
         W.kv_k16 = work_alloc<uint16_t>((size_t)W.kv_tmp_cap * KD);
         W.kv_v16 = work_alloc<uint16_t>((size_t)W.kv_tmp_cap * KD);
