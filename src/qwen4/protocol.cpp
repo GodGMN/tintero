@@ -213,6 +213,8 @@ struct Session {
     using PrefixWindows = std::map<size_t, std::vector<uint8_t>>;
     struct Prefix {
         PrefixWindows windows;
+        std::vector<uint8_t> tail;
+        size_t tail_at = 0;
         std::vector<int> tokens;
         size_t boundary = 0;
         Vec logits;
@@ -222,7 +224,7 @@ struct Session {
         SystemPrefixKey system_key;
 
         size_t bytes() const {
-            return sizeof(Prefix) + tokens.capacity() * sizeof(int) + logits.capacity() * sizeof(float) +
+            return sizeof(Prefix) + tail.capacity() + tokens.capacity() * sizeof(int) + logits.capacity() * sizeof(float) +
                    positions.capacity() * sizeof(positions[0]) + images.capacity() * sizeof(ImageKey) +
                    snapshot.data.capacity();
         }
@@ -415,6 +417,16 @@ struct Session {
             ? env_int("TINTERO_QWEN4_PREFIX_WINDOWS", 0, 16) : 0;
         PrefixWindows windows;
         size_t reused = 0;
+        size_t prior_boundary = 0;
+        // Cold and cached prefill must use identical row counts. Only subdivide
+        // the final incomplete chunk. Replay it in full once it becomes complete.
+        const bool tiled = gpu_model && stream && rid.empty() && !live_lora && images.empty() &&
+            !systems.budget && !gpu_model->has_dflash() && env_flag("TINTERO_QWEN4_APPEND_END") &&
+            !env_flag("TINTERO_QWEN4_PREFIX_FORK") && chunk_sz >= 64 && chunk_sz % 4 == 0;
+        const size_t tile = tiled ? std::min<size_t>(128, chunk_sz / 4) : chunk_sz;
+        const size_t tail_start = tiled ? total / chunk_sz * chunk_sz : total;
+        const size_t tail_at = tail_start + (total - tail_start) / tile * tile;
+        std::vector<uint8_t> tail;
         Vec logits;
         const auto system_key = cache && systems.budget && rid.empty() && images.empty()
             ? SystemPrefixKey::parse(req.system_hint, req.prompt, chunk_sz, req.lora_generation, req.ablate)
@@ -441,13 +453,15 @@ struct Session {
             reused = gpu_model->restore_prefix(Point::PromptEnd);
             logits = prefix.logits;
         } else {
-            // A longer last chunk can select a different math kernel, so the model continues
-            // only from a chunk boundary, where the remaining chunks match a cold prefill: the
-            // end of the old prompt when it is one and the new prompt extends it, otherwise
-            // the saved boundary when the prompts agree up to it. KV rows and finished index
-            // pools below either point are still those of the shared tokens.
-            const bool from_end = shared && shared == prefix.tokens.size() && shared % chunk_sz == 0;
-            const bool from_boundary = !from_end && prefix.boundary && shared >= prefix.boundary && total > prefix.boundary;
+            const bool extension = shared && shared == prefix.tokens.size() && total > shared;
+            const bool same_tail = tiled && extension && prefix.images.empty() && shared >= tail_start;
+            const bool from_end = can_resume_prompt_end(shared, prefix.tokens.size(), total, chunk_sz,
+                                                       same_tail ? tile : chunk_sz);
+            const bool from_tail = same_tail && !from_end && prefix.tail_at > tail_start &&
+                prefix.tail_at <= shared && !prefix.tail.empty();
+            const bool from_boundary = !from_end && prefix.boundary && shared >= prefix.boundary &&
+                total > prefix.boundary;
+            if (tiled && extension) prior_boundary = prefix.boundary;
             // A window needs the same live KV rows as the two device checkpoints.
             // Keep earlier windows only while their entire prefix remains shared.
             if (window_limit && prefix.images.empty()) {
@@ -463,6 +477,8 @@ struct Session {
             // so a request that fails or is cancelled part-way leaves nothing to restore.
             if (archive && !from_system && (from_end || from_boundary) && resident_prefix != variant)
                 gpu_model->import_prefix(prefix.snapshot);
+            const size_t saved_tail = prefix.tail_at;
+            if (from_tail) tail = std::move(prefix.tail);
             resident_prefix.reset();
             prefix = {};
             if (from_system) {
@@ -473,6 +489,7 @@ struct Session {
                              reused, system_hit->data.size(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
             } else if (from_end) reused = gpu_model->restore_prefix(Point::PromptEnd);
+            else if (from_tail) reused = gpu_model->restore_window_state(static_cast<int>(saved_tail), tail);
             else if (from_window) {
                 const auto& [position, data] = *windows.rbegin();
                 reused = gpu_model->restore_window_state(static_cast<int>(position), data);
@@ -482,7 +499,7 @@ struct Session {
                 reset_model();
             }
             if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
-                gpu_model->replace_prefix(static_cast<int>(total));
+                gpu_model->replace_prefix(static_cast<int>(total), same_tail);
         }
         const bool has_images = !images.empty();
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
@@ -494,6 +511,10 @@ struct Session {
         history.reset(req.sampling, req.prompt);
         if (gpu_model) {
             const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
+            const auto span = [&](size_t off) {
+                if (off < tail_start) return std::min(tail_start - off, step_w);
+                return std::min(total - off, tile);
+            };
             const size_t system_bytes = !system_hit && system_key.position > reused
                 ? gpu_model->checkpoint_bytes(static_cast<int>(system_key.position)) : 0;
             const size_t save_at = systems.fits(system_key, system_bytes) ? system_key.position : 0;
@@ -501,14 +522,22 @@ struct Session {
             if (window_limit && reused < total) {
                 std::vector<size_t> boundaries;
                 for (const auto& entry : windows) boundaries.push_back(entry.first);
-                for (size_t off = reused; off < total; off += step_w) {
+                for (size_t off = reused; off < total; off += span(off)) {
                     if (off && off % chunk_sz == 0 && !windows.count(off)) boundaries.push_back(off);
                 }
-                keep = prefix_window_plan(boundaries, window_limit,
-                                          env_flag("TINTERO_QWEN4_PREFIX_SPREAD"), boundary);
+                // Spread may have left the last full window only on the device.
+                const bool spread = env_flag("TINTERO_QWEN4_PREFIX_SPREAD");
+                const bool promote = spread && prior_boundary < reused && prior_boundary && prior_boundary < boundary &&
+                                     !windows.count(prior_boundary);
+                if (promote) boundaries.insert(std::lower_bound(boundaries.begin(), boundaries.end(),
+                                                               prior_boundary), prior_boundary);
+                keep = prefix_window_plan(boundaries, window_limit, spread, boundary);
                 std::erase_if(windows, [&](const auto& entry) {
                     return !std::binary_search(keep.begin(), keep.end(), entry.first);
                 });
+                if (promote && std::binary_search(keep.begin(), keep.end(), prior_boundary))
+                    windows.emplace(prior_boundary, gpu_model->download_prompt_state(
+                        static_cast<int>(prior_boundary), Point::ChunkBoundary));
             }
             // Save a repeated edit point in a spare host slot. Borrow PromptEnd
             // during prefill, leaving the last complete chunk available for appends.
@@ -516,13 +545,15 @@ struct Session {
                 ? prefix_edit_point(keep, window_limit, shared, chunk_sz, reused, boundary) : 0;
             const size_t point = branch ? branch : save_at;
             size_t read = reused;
-            for (size_t off = reused; off < total && !stop; off += step_w) {
+            for (size_t off = reused; off < total && !stop; off += span(off)) {
                 if (live_lora) select_lora(req.lora_generation);
                 if (!keep.empty() && std::binary_search(keep.begin(), keep.end(), off) && !windows.count(off)) {
                     windows.emplace(off, gpu_model->save_window_state(static_cast<int>(off)));
                 }
                 if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
-                const size_t n = std::min(step_w, total - off);
+                if (cache && off == tail_at && off > tail_start && (off != reused || tail.empty()))
+                    tail = gpu_model->save_window_state(static_cast<int>(off));
+                const size_t n = span(off);
                 const bool is_last = (off + n == total);
                 const int ckpt_at = (cache && boundary > off && boundary < off + n)
                     ? static_cast<int>(boundary - off) : -1;
@@ -530,7 +561,7 @@ struct Session {
                 const int system_at = point > off && point < off + n ? static_cast<int>(point - off) : -1;
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
                                                   is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates, system_at,
-                                                  static_cast<int>(std::min(step_w, total - off - n)));
+                                                  static_cast<int>(span(off + n)));
                 read = off + n;
                 if (branch && !stop && branch > off && branch <= read) {
                     if (branch == read) windows.emplace(branch, gpu_model->save_window_state(static_cast<int>(branch)));
@@ -556,6 +587,10 @@ struct Session {
             if (cache && reused < total && read == total && !stop) {
                 const size_t bytes = gpu_model->save_prefix(Point::PromptEnd);
                 prefix.windows = std::move(windows);
+                if (tail_at > tail_start && tail_at < total) {
+                    prefix.tail_at = tail_at;
+                    prefix.tail = std::move(tail);
+                }
                 prefix.tokens = req.prompt;
                 prefix.system_key = system_key;
                 prefix_ablate = req.ablate;
