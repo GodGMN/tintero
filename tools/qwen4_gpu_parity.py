@@ -315,12 +315,11 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
                      n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256, k_used: int = 4,
-                     ssm_val_heads: int = 4):
+                     ssm_val_heads: int = 4, rank: int = 64):
     rng = np.random.default_rng(42)
 
     streams = 4
     ch = width * streams
-    rank = 64
     n_layers = 4
     ctx_len = 512
 
@@ -1853,7 +1852,29 @@ def test_decode_projections(engine: Path, tmp: Path):
 
     model, _, draft = build_mini_qwen4(tmp, width=2048, attn_heads=16, ssm_val_heads=32,
                                       ff_dim=512, n_experts=12, k_used=8, transform_tensors=projections)
-    switch = "TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS"
+    return compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS",
+                                      "decode projections")
+
+
+def test_decode_reductions(engine: Path, tmp: Path):
+    """Include separate and merged HC injections, Q8_0 verification and low-bit down projections."""
+    def reductions(tensors):
+        rng = np.random.default_rng(625)
+        result = []
+        for name, shape, typ, data in iq_experts(tensors):
+            if ".hc_" in name and name.endswith(("_down.weight", "_down_inject.weight", "_up.weight")):
+                typ = GGML_Q8_0
+                data = make_quant_bytes(rng, shape, typ, 0.04)
+            result.append((name, shape, typ, data))
+        return result
+
+    model, _, draft = build_mini_qwen4(tmp, width=2048, rank=256, ff_dim=512, n_experts=12, k_used=8,
+                                      transform_tensors=reductions)
+    return compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS",
+                                      "decode reductions")
+
+
+def compare_decode_projections(engine, tmp, model, draft, switch, label):
     lines = ["GEN 12 temperature=0 16", "GEN 24 temperature=0 1,5,17,42,99,3"]
     env = {"TINTERO_QWEN4_RDNA4_DECODE": "1", "TINTERO_QWEN4_RDNA4_K_GEMV": "1",
            "TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_PREFIX": "0"}
@@ -1863,8 +1884,8 @@ def test_decode_projections(engine: Path, tmp: Path):
         not r["error"] and len(r["logits"]) == 128 * 4 and
         (len(r["ids"]) == n or (len(r["ids"]) >= 5 and r["ids"][-1] == 127))
         for r, n in zip(got, (12, 24)))
-    print(f"[{'PASS' if ok else 'FAIL'}] decode projections without MTP")
-    return compare_verify_projections(engine, tmp, model, draft, switch, "decode projections") and ok
+    print(f"[{'PASS' if ok else 'FAIL'}] {label} without MTP")
+    return compare_verify_projections(engine, tmp, model, draft, switch, label) and ok
 
 
 def test_recurrent_decode(engine: Path, tmp: Path):
@@ -2115,6 +2136,8 @@ def main():
                             help="compare single-token and speculative recurrent decode on gfx1201")
     references.add_argument("--decode-projections", action="store_true",
                             help="compare Q5_K, Q6_K and IQ expert projections with and without MTP on gfx1201")
+    references.add_argument("--decode-reductions", action="store_true",
+                            help="compare HC mixing and IQ expert reduction with and without MTP on gfx1201")
     references.add_argument("--resident-graph-reuse", action="store_true",
                             help="check graph reuse across increasing QSA prompt lengths on gfx1201")
     references.add_argument("--flash-reference", type=Path,
@@ -2144,6 +2167,8 @@ def main():
             sys.exit(0 if test_recurrent_decode(engine, tmp) else 1)
         if args.decode_projections:
             sys.exit(0 if test_decode_projections(engine, tmp) else 1)
+        if args.decode_reductions:
+            sys.exit(0 if test_decode_reductions(engine, tmp) else 1)
         if args.resident_graph_reuse:
             sys.exit(0 if test_resident_graph_reuse(engine, tmp) else 1)
         if args.flash_reference:

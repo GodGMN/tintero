@@ -3407,8 +3407,9 @@ __global__ void hc_combine_kernel(float* __restrict__ residual, const float* __r
 template <Quant Q, int NT>
 __global__ void hc_down_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const float* __restrict__ x,
                                float* __restrict__ low, float* __restrict__ scatter,
-                               int K, int M, int rank, int streams) {
+                               int K, int M, int rank, int streams, int rows) {
     const int row = blockIdx.x;
+    if (row >= rows) return;
     const float* xs[NT];
     #pragma unroll
     for (int t = 0; t < NT; ++t) xs[t] = x + size_t(min(t, M - 1)) * K;
@@ -6152,7 +6153,7 @@ __global__ void moe_sep_gate_up_swiglu_kernel(const uint8_t* __restrict__ gate_e
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
-template <Quant Q>
+template <Quant Q, bool Decode2048 = false>
 __global__ void moe_down_reduce_kernel(const uint8_t* __restrict__ down_exps,
                                        size_t row_bytes, size_t expert_bytes,
                                        const float* __restrict__ moe_mid,
@@ -6161,8 +6162,12 @@ __global__ void moe_down_reduce_kernel(const uint8_t* __restrict__ down_exps,
                                        const float* __restrict__ shexp_out,
                                        const float* __restrict__ shexp_logit,
                                        float* __restrict__ out,
-                                       int ff_dim, int width, int k_used,
-        const int* __restrict__ slot_of) {
+                                       int hidden_dim, int columns, int routes,
+                                       const int* __restrict__ slot_of) {
+    // Two 256-weight blocks per expert, accumulated in routing order.
+    const int ff_dim = Decode2048 ? 512 : hidden_dim;
+    const int width = Decode2048 ? 2048 : columns;
+    const int k_used = Decode2048 ? 8 : routes;
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= width) return;
     const int m = blockIdx.y;   // token within the step
@@ -12433,6 +12438,7 @@ struct GpuModel::Impl {
     int qsa_prompt_end = 0;
     bool rdna4_k_gemv = false;
     bool rdna4_decode_projections = false;
+    bool rdna4_decode_reductions = false;
     bool rdna4_grouped_moe = false;
     bool rdna4_moe_gate_q8 = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
@@ -12696,6 +12702,7 @@ struct GpuModel::Impl {
             rdna4_recurrent_decode = rdna4_decode && rdna4_recurrent &&
                                      env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT_DECODE");
             rdna4_decode_projections = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS");
+            rdna4_decode_reductions = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS");
             rdna4_k_gemv = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_K_GEMV");
             rdna4_grouped_moe = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_GROUPED_MOE");
             rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
@@ -14957,7 +14964,12 @@ struct GpuModel::Impl {
         const bool fast_q8_small = !exact_rows && tensor_cores && cc_major >= 8 && M >= 2 && M <= kGemvMaxTokens &&
                                    mx.down.on_gpu && mx.up.on_gpu && (mx.merged || !mx.has_inject || down_rows == rank);
         const bool down_is_q8 = fast_q8_small && mx.down.type == QUANT_Q8_0 && (mx.down.width % 256 == 0);
-        const bool fuse_norm_q8 = dense_opt_qfuse(is_sm89_plus()) && down_is_q8 && (width == 2048) && (mx.down.width == streams * width);
+        const bool decode_mixer = rdna4_decode_reductions && rdna4_mixer && (!reading_prompt || verifying) &&
+                                  width == 2048 && streams == 4 && rank == 256;
+        const bool verify_q8 = decode_mixer && verifying && !verify_from_batch && M >= 2 && M <= 4 &&
+                               down_is_q8 && mx.up.type == QUANT_Q8_0 && mx.up.width == 256;
+        const bool fuse_norm_q8 = dense_opt_qfuse(is_sm89_plus() || verify_q8) && down_is_q8 &&
+                                  width == 2048 && mx.down.width == streams * width;
         if (fuse_norm_q8) {
             const int d_blks = M * (mx.down.width >> 5);
             d_small_q8.alloc(size_t(M) * mx.down.width * sizeof(int8_t));
@@ -14970,6 +14982,17 @@ struct GpuModel::Impl {
             fuse_norm_q8 ? d_small_ds.as<__half2>() : nullptr);
         combine_pending = false;
         if (M <= kGemvMaxTokens && mx.down.on_gpu && mx.up.on_gpu && (mx.merged || !mx.has_inject || down_rows == rank)) {
+            // Pad the 256-row head projection to avoid the 2,048-wave grid on gfx1201.
+            const int down_blocks = decode_mixer ? decode_grid().blocks(down_rows, 8) : down_rows;
+#ifdef STRATA_USE_HIP
+            const bool single_q8 = decode_mixer && M == 1 && mx.down.type == QUANT_Q8_0 && mx.down.width == 8192 &&
+                                   mx.up.type == QUANT_Q8_0 && mx.up.width == 256 &&
+                                   (down_rows == rank || down_rows == rank + streams);
+            if (single_q8) {
+                mixer_down_q8_decode_kernel<<<down_blocks, dim3(32, 8), 0, stream>>>(
+                    mx.down.data, mx.down.row_bytes, d_norm.as<float>(), d_low.as<float>(), d_scatter.as<float>(), down_rows);
+            } else
+#endif
             if (down_is_q8) {
                 if (!fuse_norm_q8) {
                     const int d_blks = M * (mx.down.width >> 5);
@@ -14986,9 +15009,9 @@ struct GpuModel::Impl {
             } else {
                 dispatch_quant(mx.down.type, [&](auto tag) {
                     with_token_count(M, [&](auto nt) {
-                        hc_down_kernel<decltype(tag)::value, decltype(nt)::value><<<down_rows, dim3(32, 8), 0, stream>>>(
+                        hc_down_kernel<decltype(tag)::value, decltype(nt)::value><<<down_blocks, dim3(32, 8), 0, stream>>>(
                             mx.down.data, mx.down.row_bytes, d_norm.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
-                            mx.down.width, M, rank, streams);
+                            mx.down.width, M, rank, streams, down_rows);
                     });
                 });
             }
@@ -14997,9 +15020,16 @@ struct GpuModel::Impl {
                               d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds);
                 hc_scatter_act_kernel<<<(M * streams + 255) / 256, 256, 0, stream>>>(d_scatter.as<float>(), streams, M);
             }
+#ifdef STRATA_USE_HIP
+            if (single_q8) {
+                mixer_up_q8_decode_kernel<<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
+                    mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>());
+                return;
+            }
+#endif
             if (!exact_rows && tensor_cores && cc_major >= 8 && M >= 2 && mx.up.type == QUANT_Q8_0 && (mx.up.width % 256 == 0)) {
-                const bool can_smem_up = dense_opt_qfuse(is_sm89_plus()) && mx.up.width == 256;
-                const bool fuse_hc_hidden = dense_opt_hc_fused_h(is_sm89_plus());
+                const bool can_smem_up = dense_opt_qfuse(is_sm89_plus() || verify_q8) && mx.up.width == 256;
+                const bool fuse_hc_hidden = dense_opt_hc_fused_h(is_sm89_plus() || verify_q8);
                 if (can_smem_up && fuse_hc_hidden && (width % 32 == 0)) {
                     const int h_blks = M * (width >> 5);
                     d_hidden_q8.alloc(size_t(M) * width * sizeof(int8_t));
@@ -16873,11 +16903,22 @@ struct GpuModel::Impl {
                 });
             }
             dispatch_quant(L.down_exps.type, [&](auto tag) {
-                moe_down_reduce_kernel<decltype(tag)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
-                    L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                    d_moe_mid.as<float>(), d_exp_ids.as<int>(), d_exp_w.as<float>(),
-                    d_shexp_out.as<float>(), d_shexp_logit.as<float>(), d_block_out.as<float>(),
-                    ff_dim, width, k_used, slots_of);
+                constexpr Quant q = decltype(tag)::value;
+                auto launch = [&](auto fixed) {
+                    moe_down_reduce_kernel<q, decltype(fixed)::value>
+                        <<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
+                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                            d_moe_mid.as<float>(), d_exp_ids.as<int>(), d_exp_w.as<float>(), d_shexp_out.as<float>(),
+                            d_shexp_logit.as<float>(), d_block_out.as<float>(), ff_dim, width, k_used, slots_of);
+                };
+#ifdef STRATA_USE_HIP
+                if constexpr (rdna4_moe_iq(q)) {
+                    if (rdna4_decode_reductions && rdna4_moe_down && !reading_prompt &&
+                        width == 2048 && ff_dim == 512 && k_used == 8)
+                        return launch(std::true_type{});
+                }
+#endif
+                launch(std::false_type{});
             });
         } else {
             // Compact Bucketed Grouped MoE: bucket tokens by expert on GPU, compact active experts,

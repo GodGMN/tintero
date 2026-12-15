@@ -3151,6 +3151,109 @@ iteration and 45.037 ms in the final build. Each trace included
 each mode. Both final and baseline MTP traces accepted 68 of 116
 proposals.
 
+### HC mixing and IQ expert reduction during decode on gfx1201
+
+The [mixer](../../src/qwen4/mixer.cuh) specializes Q8_0 projections
+for four streams of width 2,048 and rank 256. For one token, a lane
+loads eight weights and two FP32 vectors per group. Eight waves
+split the down projection and add their partial sums in the original
+order. The up projection accumulates the four streams in order.
+A 256-row down projection launches four extra blocks that return
+before accessing memory. This avoids the slow 2,048-wave grid on
+the R9700. The guard also covers the BF16 and Q4_K heads.
+
+For two to four verification tokens, the engine can quantize the
+normalized input during RMSNorm and quantize both the low-rank and
+hidden activations inside the up projection. The next projection can
+reuse the packed hidden state. This applies to Q8_0 mixers outside
+batched verification and keeps the existing exact-row fallback.
+The usual `TINTERO_QWEN4_OPT_QFUSE` and
+`TINTERO_QWEN4_OPT_HC_FUSED_H` overrides still apply.
+
+For single-token MoE down, the compiler now knows the model width
+(2,048), expert width (512) and route count (eight) for IQ2_XXS,
+IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S. The kernel preserves the expert
+cache lookup and the order of the weighted sum.
+
+Set `TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS=0` to restore the previous
+dispatch. The new paths also require `TINTERO_QWEN4_RDNA4_DECODE`
+and their respective `TINTERO_QWEN4_RDNA4_MIXER` or
+`TINTERO_QWEN4_RDNA4_MOE_DOWN` flag. All default to on for gfx1201.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --decode-reductions
+```
+
+The synthetic GGUF covers separate and merged HC injections. It
+compares prompt logits and greedy output IDs with the switch off
+and on, plus draft traces with both verification arithmetic modes.
+The mixer unit test checks the low-rank vector, scatter weights,
+hidden output and untouched slots bit for bit for 256 and 260 rows.
+A separate GPU comparison matched the original FP32 MoE outputs
+and guard regions bit for bit for all five IQ formats, both with
+direct expert IDs and with a nontrivial cache mapping.
+
+The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+used Qwen4-35B-A3B-GSQ-RCO IQ3_XXS, FP16 KV, a 512 MiB PLE cache
+in VRAM, a 65,536-token context and no prefix reuse. Each process
+generated 65 warm-up tokens. The table compares median tokens/s
+over three requests per input, timing 256 steps after the first token.
+
+| Input | MTP | `6ed78d51` (tok/s) | Optimized (tok/s) | Change |
+| --- | :---: | ---: | ---: | ---: |
+| Python, 57 | Off | 118.19 | 122.46 | +3.61% |
+| Spanish prose, 4,096 | Off | 110.91 | 114.83 | +3.53% |
+| Repository, 32,768 | Off | 109.21 | 113.04 | +3.50% |
+| Python, 57 | On | 228.65 | 234.81 | +2.70% |
+| Spanish prose, 4,096 | On | 165.21 | 170.16 | +3.00% |
+| Repository, 32,768 | On | 212.64 | 219.42 | +3.19% |
+
+All 4,626 token IDs in the 18 paired requests matched within each
+mode. Draft and acceptance counts matched as well. The last two
+requests per input recorded zero physical read bytes during decode.
+Comparing just their means gave gains of 3.51–3.63% without MTP and
+2.76–3.02% with MTP.
+
+The first 32K request without MTP had one 99.1 ms gap between
+tokens and ran at 103.85 tokens/s, down from 105.11. The longest
+gap in its two repeats was 11.8 ms. With MTP the longest gap rose
+from 22.4 to 25.5 ms, also on the first 32K request. The cause is
+unresolved. The medians include the first requests.
+
+Separate `rocprofv3 --kernel-trace` runs used the 4,096-token prose
+prompt with `--ctx 8192 --gen 129`. The table sums GPU kernel time
+for 128 steps after prompt sampling without MTP. Launch counts were
+the same in both runs. The HC rows include the BF16 head.
+
+| GPU work | Launches | `6ed78d51` (ms) | Optimized (ms) | Change |
+| --- | ---: | ---: | ---: | ---: |
+| HC down | 10,368 | 74.716 | 63.401 | −15.14% |
+| HC up and reduction | 10,368 | 65.483 | 54.851 | −16.24% |
+| MoE down and reduction | 5,120 | 65.376 | 51.279 | −21.56% |
+| Total | 25,856 | 205.575 | 169.531 | −17.53% |
+
+For the 128 BF16 head projections, padding the grid reduced median
+kernel time from 27.16 to 8.36 microseconds. Across all kernels,
+GPU time fell from 947.047 to 912.039 ms. These sums exclude host
+work and gaps between dispatches.
+
+With MTP, 4,800 Q8_0 mixers each saved three quantization launches.
+Standalone Q8_1 launches across the model fell from 19,629 to 5,229.
+The fused up projection includes work previously done separately.
+Summing HC projections, HC RMSNorm and all standalone Q8_1 kernels
+gave 110.467 ms before and 104.953 ms after the change.
+
+The first optimized MTP trace recorded 687.391 ms across all kernels
+versus 635.855 ms for the baseline. Two individual Q5_K and Q6_K
+dispatches took 36.625 and 18.744 ms. The medians for those same
+kernel shapes were 18.40 and 684.32 microseconds, close to the
+baseline values of 18.28 and 684.38 microseconds.
+A repeat with the same binary took 629.129 ms across all kernels,
+including 104.283 ms for HC, RMSNorm and standalone Q8_1. No single
+dispatch exceeded 0.7 ms in that repeat. Both traces retained the
+same 80,753 launches, down from 95,153. All 129 IDs matched the
+reference in each mode. All three MTP runs accepted 68 of 116 drafts.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
