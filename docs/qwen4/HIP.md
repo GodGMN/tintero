@@ -2514,6 +2514,81 @@ All 20 Qwen4 CTest targets passed on gfx1201. The engine passed HIP
 syntax checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201,
 including gfx1201 with native WMMA disabled.
 
+### Grouped IQ projections during MTP verification on gfx1201
+
+The [grouped MoE path](../../src/qwen4/gpu_engine.cu) specializes
+single-request verification of two to four rows at model width 2,048,
+expert width 512 and eight routes. The projections cover IQ2_XXS,
+IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
+
+- Gate/up uses eight 256-weight blocks per row. When one or two tokens
+  select an expert, the kernel unrolls four blocks at a time. Larger groups retain
+  the original loop to limit register use. Verification with single-token
+  arithmetic keeps the original floating-point gate/up path.
+- Down assigns two adjacent rows to one wave and visits one slot at a
+  time. Both rows use the same FP32 post-SwiGLU activations. Each lane
+  visits both weight blocks in the original order.
+- The [eight-expert reduction](../../src/qwen4/moe_down.cuh) combines
+  the slots in routing order, including the final shared-expert FMA.
+  This step also applies to other weight types at the same dimensions.
+
+Set `TINTERO_QWEN4_RDNA4_GROUPED_MOE=0` to disable these changes alone.
+The broader `TINTERO_QWEN4_RDNA4_DECODE=0` switch disables them too.
+Prompt processing and ordinary single-token decode keep their previous paths.
+
+Run the [GPU parity check](../../tools/qwen4_gpu_parity.py) with
+`python3 tools/qwen4_gpu_parity.py build-hip/tintero --grouped-verify`.
+It builds a four-layer GGUF with 12 experts and compares the two paths
+in both verification modes. Short generations force one, two or three
+proposals. A longer request exercises successive rounds. All eight
+comparisons matched on prompt logits, greedy IDs and draft traces on
+the R9700. The [reduction test](../../tests/qwen4_moe_down_test.cu)
+also checks two, three and four rows against a scalar reference.
+
+The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+uses the same three inputs, model and settings as the previous section.
+The baseline is `72aa753d`. Values are medians of three unprofiled
+requests per case, each with 256 timed decode steps. The single-token
+arithmetic rows use `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`.
+
+| Verification | Input | Before (tok/s) | After (tok/s) | Change |
+| --- | --- | ---: | ---: | ---: |
+| Default MTP | Python, 57 | 203.70 | 213.83 | +4.97% |
+| Default MTP | Prose, 4K | 147.18 | 153.02 | +3.97% |
+| Default MTP | Code, 32K | 191.87 | 199.47 | +3.96% |
+| Single-token arithmetic | Python, 57 | 190.34 | 197.19 | +3.60% |
+| Single-token arithmetic | Prose, 4K | 145.12 | 149.82 | +3.24% |
+| Single-token arithmetic | Code, 32K | 189.02 | 197.33 | +4.40% |
+| MTP off | Python, 57 | 105.36 | 105.94 | +0.55% |
+| MTP off | Prose, 4K | 99.71 | 100.14 | +0.43% |
+| MTP off | Code, 32K | 98.70 | 98.77 | +0.08% |
+
+All 27 requests matched their references on 257 output IDs and both
+draft counts. With single-token arithmetic all nine outputs matched
+non-MTP decode too. The non-MTP differences were below 0.6% and are
+consistent with run-to-run variation. Other GPUs were syntax-checked
+only (gfx1030, gfx1100, gfx1151 and gfx1200). All 20 Qwen4 CTest targets
+passed on gfx1201.
+
+Separate `rocprofv3` traces on the same 4K prose input with MTP
+and 128 timed steps matched on all 129 generated IDs. The table
+sums GPU kernel durations after prompt sampling. The slot reduction
+includes 37 additional Q4_K groups.
+
+| Operation | Launches | Before (ms) | After (ms) | Change |
+| --- | ---: | ---: | ---: | ---: |
+| IQ gate/up | 2,400 | 67.90 | 63.29 | -6.8% |
+| IQ down | 2,400 | 65.77 | 44.26 | -32.7% |
+| Slot reduction | 2,437 | 7.31 | 3.79 | -48.1% |
+| Combined | | 140.98 | 111.34 | -21.0% |
+
+The grouped IQ timings include the unchanged IQ1_M gate/up layer.
+The 37 Q4_K groups used the generic reduction in both traces.
+The two traces accepted the same 68 of 116 proposals. Instrumented
+wall time for decode rose from 1.568 to 1.602 s despite lower kernel
+times. The traces include profiler overhead and gaps between launches.
+Use the separate unprofiled measurements above for throughput.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

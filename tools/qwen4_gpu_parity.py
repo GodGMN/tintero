@@ -314,7 +314,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
-                     n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256):
+                     n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256, k_used: int = 4):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -352,7 +352,6 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     ple_vocab_sizes = [ple_vocab_per_head] * ple_n_heads
 
     # MoE
-    k_used = 4
     sh_ff_dim = 256
 
     kvs = [
@@ -1811,21 +1810,53 @@ CASES = [
 ]
 
 
-def iq_tile_models(tmp: Path):
+def iq_experts(tensors, shift=0, q4_down=False):
     formats = (GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ4_XS)
+    rng = np.random.default_rng(763)
+    result = []
+    for name, shape, typ, data in tensors:
+        if name.endswith("_exps.weight"):
+            layer = int(name.split(".")[1])
+            typ = formats[(layer + shift + (2 if "down_exps" in name else 0)) % len(formats)]
+            if q4_down and "down_exps" in name:
+                typ = GGML_Q4_K
+            data = make_quant_bytes(rng, shape, typ, 0.04)
+        result.append((name, shape, typ, data))
+    return result
+
+
+def test_grouped_verify(engine: Path, tmp: Path):
+    """Compare grouped IQ verification with and without the gfx1201 specialization."""
+    model, _, draft = build_mini_qwen4(tmp, width=2048, ff_dim=512, n_experts=12, k_used=8,
+                                       transform_tensors=iq_experts)
+    # After sampling the first token, leave room for one, two or three
+    # proposals and a bonus token. Also check repeated verification rounds.
+    lengths = (3, 4, 5, 24)
+    lines = [f"GEN {n} temperature=0 1,5,17,42,99,3" for n in lengths]
+    env = {"TINTERO_QWEN4_MTP": "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_MTP_MIN_P": "0",
+           "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_SUFFIX_DRAFT": "0", "TINTERO_QWEN4_DRAFT_TRACE": "1",
+           "TINTERO_QWEN4_RDNA4_DECODE": "1"}
+    ok = True
+    for exact in ("0", "1"):
+        env["TINTERO_QWEN4_VERIFY_DECODE_MATH"] = exact
+        env["TINTERO_QWEN4_RDNA4_GROUPED_MOE"] = "0"
+        _, ref = serve_requests(engine, model, lines, tmp, env, draft)
+        env["TINTERO_QWEN4_RDNA4_GROUPED_MOE"] = "1"
+        _, got = serve_requests(engine, model, lines, tmp, env, draft)
+        for n, a, b in zip(lengths, ref, got):
+            first = re.search(r"proposed=([0-9,]+)", b["drafts"][0]) if b["drafts"] else None
+            complete = len(b["ids"]) == n or (len(b["ids"]) >= 5 and b["ids"][-1] == 127)
+            passed = (a == b and not b["error"] and complete and len(b["logits"]) == 128 * 4
+                      and first is not None and len(first.group(1).split(",")) == min(3, n - 2))
+            print(f"[{'PASS' if passed else 'FAIL'}] grouped IQ verification, decode math={exact}, length={n}")
+            ok &= passed
+    return ok
+
+
+def iq_tile_models(tmp: Path):
     for offset in (0, 3):
         def routed(tensors, shift=offset, q4_down=False):
-            rng = np.random.default_rng(763)
-            result = []
-            for name, shape, typ, data in tensors:
-                if name.endswith("_exps.weight"):
-                    layer = int(name.split(".")[1])
-                    typ = formats[(layer + shift + (2 if "down_exps" in name else 0)) % len(formats)]
-                    if q4_down and "down_exps" in name:
-                        typ = GGML_Q4_K
-                    data = make_quant_bytes(rng, shape, typ, 0.04)
-                result.append((name, shape, typ, data))
-            return result
+            return iq_experts(tensors, shift, q4_down)
 
         model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed)
         # Cross the gfx1201 fused SwiGLU/Q8 threshold in both directions.
@@ -1930,6 +1961,8 @@ def main():
     references = parser.add_mutually_exclusive_group()
     references.add_argument("--iq-reference", type=Path,
                             help="run only the IQ tile comparisons against this reference GPU executable")
+    references.add_argument("--grouped-verify", action="store_true",
+                            help="compare grouped IQ projections at two to four verification tokens on gfx1201")
     references.add_argument("--flash-reference", type=Path,
                             help="run only the FlashAttention comparisons against this reference GPU executable")
     parser.add_argument("--vision-model", type=Path,
@@ -1947,6 +1980,8 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.grouped_verify:
+            sys.exit(0 if test_grouped_verify(engine, tmp) else 1)
         if args.flash_reference:
             sys.exit(0 if test_flash_attention(engine, args.flash_reference.resolve(), tmp) else 1)
         if args.iq_reference:
