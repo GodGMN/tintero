@@ -250,6 +250,17 @@ static void quantized_projection_test() {
             }
         }
     }
+#ifdef STRATA_USE_HIP
+    // Compare each slot to an independent launch, including the padded output stride.
+    for (int groups : {2, 5, 8}) {
+        for (int i = 0; i < groups; ++i)
+            df::project_quant_mv8<Bits><<<(n+3)/4,128>>>(packed, scales, x + i*8*k, n, k, output + i*8*ld, ld);
+        const auto expected = read(output, groups*8*ld);
+        gpu(cudaMemset(output, 0, groups*8*ld*sizeof(float)));
+        df::project_quant_mv8<Bits><<<dim3((n+3)/4,groups),128>>>(packed, scales, x, n, k, output, ld);
+        check(read(output, groups*8*ld) == expected, "grouped MV8 differs from independent slots");
+    }
+#endif
     gpu(cudaFree(w)); gpu(cudaFree(x)); gpu(cudaFree(packed)); gpu(cudaFree(scales)); gpu(cudaFree(output));
 }
 
