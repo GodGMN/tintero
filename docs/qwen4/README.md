@@ -4,6 +4,8 @@
 
 Use the CUDA package from [Tintero v0.4.0](https://github.com/GodGMN/tintero/releases/tag/v0.4.0) or later. The presets load the tokenizer and chat template from your Qwen4 GGUF. Supply the model and any optional draft weights yourself. The prebuilt Qwen4 packages require CUDA. The HIP and Metal packages serve Inkling, and Qwen4's Turing support (including Tesla T4) requires a source build.
 
+For the split [ggml-org Q4_K_M model](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF), keep all three shards together and use the first file, `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`, wherever the launch examples use `Qwen4-35B-A3B-Q4_K_M.gguf`. Mount the whole model directory when using Docker.
+
 **Linux tarball.** Extract the CUDA tarball on Ubuntu 24.04 with the CUDA 13.1 runtime libraries and an NVIDIA driver. Run these commands from the extracted directory.
 
 ```sh
@@ -59,14 +61,16 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 3 + 5?"}],"max_tokens":1024}'
 ```
 
-To compare a coding continuation against the reference token IDs, stop the server and run the native CLI check.
+To compare all four greedy continuations with llama.cpp, stop the server and point the checker at the first [Q4_K_M shard](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11). Keep all three files in the same directory.
 
 ```sh
 python3 tools/qwen4_native_check.py --engine build/tintero \
-  --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf --case code
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf --check-hash
 ```
 
-The check compares all four prompts when you omit `--case`. Its default reference uses the llama.cpp model graph with FP32 activations and dequantized projections, matching the arithmetic of the native kernels. Use `--reference llama-cuda` to compare with the stock quantized CUDA path. In the raw arithmetic prompt those two references pick different fourth tokens.
+The check selects `sharded-cuda` for the split model. The original single-file GGUF (36,007,915,136 bytes) still defaults to `fp32` and also supports `--reference llama-cuda`. File sizes are always checked. `--check-hash` reads every file to verify its SHA-256. Add `--case code` to run only the coding prompt or `--check-model` to verify the files without running inference.
+
+The check measures exact token agreement. On an L4 with the three shards, the raw completion of `2 + 2 =` starts with ` 4` in Tintero and ` 5` in the llama.cpp reference. The checker reports this difference and exits with status 1. This prompt has no chat template.
 
 The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 1,024 tokens (2,048 on GPUs with at least 60 GiB of memory), with dense projections, Q4_K experts (`Q4_K × Q8_1` INT8 on Ampere and newer), GatedDeltaNet chunkwise WY updates and fused online-softmax attention on tensor cores. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded.
 
