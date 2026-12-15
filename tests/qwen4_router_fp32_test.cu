@@ -200,8 +200,10 @@ int main() {
     check(hipFree(dy));
     check(hipFree(dw));
     check(hipFree(dx));
-    for (int n : {17, 18, 19, 20, 127, 128, 129, 511, 512, 1023, 1024, 1025, 2047, 2048})
+    for (int n : {1, 2, 3, 4, 5, 8, 16, 17, 18, 19, 20, 127, 128, 129, 511, 512, 1023, 1024, 1025, 2047, 2048})
         test_routing(n);
+    test_routing(1, true);
+    test_routing(16, true);
     test_routing(2048, true);
     std::puts("gfx1201 router projections, top-eight selection and expert buckets passed");
     return 0;

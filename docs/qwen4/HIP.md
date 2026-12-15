@@ -75,6 +75,9 @@ first token. The first run uses the GGUF's built-in MTP head with the
 default three draft steps. The second disables it to measure the target
 model alone. Clear other `TINTERO_QWEN4_*` overrides before running.
 
+Use [`--decode`](#decode-with-and-without-mtp-on-gfx1201) for longer
+generation runs with draft acceptance counts and output hashes.
+
 Pass `--long` to `tools/qwen4_r9700.py` to add inputs of 32,768,
 131,072 and 262,096 tokens. The last request fills the 262,144-token
 context with its 48 generated tokens. This uses the same warm-up and
@@ -2200,11 +2203,12 @@ also passed with native WMMA disabled on gfx1201.
 
 The [routing kernels](../../src/qwen4/moe_route.cuh) run after the
 [FP32 router projection](#stable-fp32-router-products-on-gfx1201).
-They specialize prefill chunks longer than 16 tokens on gfx1201 for
-256 experts and eight routes. Set `TINTERO_QWEN4_RDNA4_MOE_ROUTE=0`
+They specialize prefill chunks longer than 16 tokens and
+[decode and verification](#decode-with-and-without-mtp-on-gfx1201)
+up to 16 tokens on gfx1201 for 256 experts and eight routes.
+Set `TINTERO_QWEN4_RDNA4_MOE_ROUTE=0`
 before startup to restore generic selection and grouping without
-changing the projection. Decode and speculative verification retain
-their previous paths.
+changing the projection.
 
 One Wave32 selects the eight experts for one token. Each lane holds
 eight adjacent scores as ordered integer keys. The wave reduces the
@@ -2416,6 +2420,99 @@ kernel names produced identical logits.
 With `ROCBLAS_USE_HIPBLASLT=0` for the diagnostic only, all 12
 profiled runs matched byte for byte within each prompt length.
 The engine's default BLAS configuration is unchanged.
+
+### Decode with and without MTP on gfx1201
+
+The R9700 showed a latency spike at 65,536 threads (2,048 waves) per grid.
+With 4,096 input tokens and 128 timed steps, a kernel trace of
+`daf04abf` without MTP recorded 312 such launches per step across
+the mixer, GEMV, shared expert, MoE down and conditional QSA projections.
+Most took about 28 µs each. An isolated sweep of the same projections
+also showed the spike when launching 512 four-wave blocks or 256
+eight-wave blocks. Adding four blocks took the single-token Q8
+mixer projection from about 22 to 9 µs with rotating weights.
+
+The [engine](../../src/qwen4/gpu_engine.cu) pads those grids by four
+workgroups on gfx1201 during decode and verification. Each extra
+workgroup exits at the row bound. The number of waves per row and
+the split-K summation order stay the same. The Wave32 router also
+handles decode and verification with up to 16 tokens, 256 experts
+and eight routes. Set `TINTERO_QWEN4_RDNA4_DECODE=0` before startup to
+disable both changes. `TINTERO_QWEN4_RDNA4_MOE_ROUTE=0` disables the
+Wave32 router independently.
+
+To repeat the [resident benchmark](../../tools/qwen4_r9700.py), use
+the first IQ3_XXS shard and the [PLE corpus](#hybrid-ple-cache-on-gfx1201).
+Omit `--document` for the two shorter prompts.
+
+```sh
+for mtp in 0 1
+do
+    TINTERO_QWEN4_MTP="$mtp" TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 \
+      python3 tools/qwen4_r9700.py --model "$model" --decode \
+        --document ple-corpus.txt --log "decode-$mtp.log"
+done
+```
+
+The test used FP16 KV, resident experts, a 65,536-token context
+and no prefix reuse. After one warm-up on repeated text, each process
+ran three requests per input. The table shows median tokens/s for
+256 greedy steps after the first output token. Startup and prefill
+are excluded. The short task requested Python code. The 4K task
+requested Spanish prose after repeated text. The 32K task prepended
+a repository excerpt to the Python request.
+
+| Input | MTP | Before (tok/s) | After (tok/s) | Change | Accepted / offered |
+| --- | :---: | ---: | ---: | ---: | ---: |
+| Python, 57 | Off | 63.95 | 105.36 | +64.8% | — |
+| Python, 57 | On | 138.60 | 203.70 | +47.0% | 174 / 210 |
+| Prose, 4K | Off | 61.84 | 99.71 | +61.2% | — |
+| Prose, 4K | On | 100.33 | 147.18 | +46.7% | 142 / 233 |
+| Code, 32K | Off | 61.28 | 98.70 | +61.1% | — |
+| Code, 32K | On | 134.51 | 191.87 | +42.6% | 175 / 206 |
+
+All 18 timed requests matched the reference for their mode
+on all 257 output IDs and both draft counts.
+In the reference, the modes first differed at output indices 20, 76
+and 50 respectively (zero-based).
+Default MTP [verifies with multi-row arithmetic](README.md#comparing-mtp-and-dflash2-with-greedy-single-token-decoding).
+A comparison between the modes can therefore include different work.
+
+For a comparison on identical continuations, the optimized binary
+also ran with `TINTERO_QWEN4_MTP=1 TINTERO_QWEN4_VERIFY_DECODE_MATH=1`.
+All nine requests matched all 257 greedy IDs from the non-MTP run.
+This agreement applies to these inputs and this checkpoint.
+
+| Input | MTP with single-token arithmetic (tok/s) | Speedup over optimized non-MTP | Accepted / offered |
+| --- | ---: | ---: | ---: |
+| Python, 57 | 190.34 | 1.81× | 172 / 208 |
+| Prose, 4K | 145.12 | 1.46× | 149 / 240 |
+| Code, 32K | 189.02 | 1.92× | 180 / 201 |
+
+Separate `rocprofv3 --kernel-trace` runs used the 4K prose input
+with `--ctx 8192 --gen 129`. The table sums device kernel durations
+after prompt sampling over 128 steps, excluding host time and gaps
+between launches. These sums are diagnostic. The throughput table
+above uses unprofiled runs.
+
+| Mode | Before (ms) | After (ms) | Top-eight selection (ms) | Grouping (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| No MTP | 1,905.63 | 1,131.73 | 32.39 → 15.51 | — |
+| MTP | 1,241.71 | 811.16 | 16.59 → 8.15 | 20.89 → 5.00 |
+
+Of the GEMV, mixer-up, shared gate/up and MoE down launches that
+used 65,536 threads, all 39,936 moved off that size without MTP.
+With MTP, 284 of 20,263 remained at that size (184 Q4_K and 100
+split-K launches, 7.75 ms combined). The two grouped MoE kernels
+accounted for 133.7 ms or 16.5% of the new MTP kernel time.
+
+The median of the 5,120 eight-wave split-K GEMV launches dropped
+from about 28 to 4.72 µs without MTP. All 129 output IDs matched
+the old binary in each trace. The [router test](../../tests/qwen4_router_fp32_test.cu)
+now includes one to 16 tokens, with signed-zero ties for one and 16.
+All 20 Qwen4 CTest targets passed on gfx1201. The engine passed HIP
+syntax checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201,
+including gfx1201 with native WMMA disabled.
 
 ## Test kit
 

@@ -1229,6 +1229,7 @@ __global__ void gemv_quant_multi_kernel(const uint8_t* __restrict__ w, size_t ro
                                         const float* __restrict__ x, float* __restrict__ y,
                                         int K, int N, int M) {
     const int row = blockIdx.x;
+    if (row >= N) return;
     const float* xs[NT];
     #pragma unroll
     for (int t = 0; t < NT; ++t) xs[t] = x + size_t(min(t, M - 1)) * K;
@@ -11295,20 +11296,40 @@ __global__ void add_sigmoid_scaled_kernel(float* __restrict__ acc, const float* 
     if (i < n) acc[i] = fmaf(src[i], d_sigmoid(logit_ptr[0]), acc[i]);
 }
 
-void launch_gemv(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, cudaStream_t s) {
+// On gfx1201 a grid of exactly 2,048 waves takes ~28 us even for small
+// decode projections. Add four empty workgroups only to row-guarded
+// kernels. Keep the split-K geometry and FP32 reduction order intact.
+struct DecodeGrid {
+    bool pad = false;
+
+    constexpr int blocks(int count, int warps) const {
+        return pad && count == 2048 / warps ? count + 4 : count;
+    }
+
+    constexpr int rows(int n, int warps) const {
+        return blocks((n + warps - 1) / warps, warps);
+    }
+};
+
+static_assert(DecodeGrid{true}.rows(2048, 4) == 516);
+static_assert(DecodeGrid{true}.blocks(256, 8) == 260);
+static_assert(DecodeGrid{true}.blocks(512, 8) == 512);
+static_assert(DecodeGrid{}.rows(2048, 4) == 512);
+
+void launch_gemv(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, cudaStream_t s, DecodeGrid grid) {
     const int N = tv.rows;
     const int K = tv.width;
     // Use split-K multi-warp per row for small-N projections to saturate all SMs!
     if (N <= 1024 && K >= 1024) {
         const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
         dispatch_quant(tv.type, [&](auto tag) {
-            gemv_quant_splitk_kernel<decltype(tag)::value><<<N, dim3(32, nwarps), 0, s>>>(
+            gemv_quant_splitk_kernel<decltype(tag)::value><<<grid.blocks(N, nwarps), dim3(32, nwarps), 0, s>>>(
                 w_ptr, tv.row_bytes, d_x, d_y, K, N);
         });
         return;
     }
     const int warps = (N >= 16384) ? 8 : 4;
-    const int blocks = (N + warps - 1) / warps;
+    const int blocks = grid.rows(N, warps);
     dispatch_quant(tv.type, [&](auto tag) {
         gemv_quant_kernel<decltype(tag)::value><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
     });
@@ -11348,20 +11369,20 @@ __global__ void gemv_iq4xs_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w,
 
 void launch_gemv_q4k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 const int8_t* d_xq, const __half2* d_xds,
-                                float* d_y, int M, cudaStream_t s) {
+                                float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int K = tv.width, N = tv.rows;
     with_exact_token_count_2_8(M, [&](auto nt) {
-        gemv_q4k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + 7) / 8, dim3(32, 8), 0, s>>>(
+        gemv_q4k_q8_1_multi_rows_kernel<decltype(nt)::value><<<grid.rows(N, 8), dim3(32, 8), 0, s>>>(
             w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
 
 void launch_gemv_iq4xs_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                   const int8_t* d_xq, const __half2* d_xds,
-                                  float* d_y, int M, cudaStream_t s) {
+                                  float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int K = tv.width, N = tv.rows;
     with_exact_token_count_2_8(M, [&](auto nt) {
-        gemv_iq4xs_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + 7) / 8, dim3(32, 8), 0, s>>>(
+        gemv_iq4xs_q8_1_multi_rows_kernel<decltype(nt)::value><<<grid.rows(N, 8), dim3(32, 8), 0, s>>>(
             w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
@@ -11396,22 +11417,22 @@ __global__ void gemv_q6k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, s
 
 void launch_gemv_q5k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 const int8_t* d_xq, const __half2* d_xds,
-                                float* d_y, int M, cudaStream_t s) {
+                                float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int K = tv.width, N = tv.rows;
     with_exact_token_count_2_8(M, [&](auto nt) {
         constexpr int rows = 4;
-        gemv_q5k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + rows - 1) / rows, dim3(32, rows), 0, s>>>(
+        gemv_q5k_q8_1_multi_rows_kernel<decltype(nt)::value><<<grid.rows(N, rows), dim3(32, rows), 0, s>>>(
             w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
 
 void launch_gemv_q6k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 const int8_t* d_xq, const __half2* d_xds,
-                                float* d_y, int M, cudaStream_t s) {
+                                float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int K = tv.width, N = tv.rows;
     with_exact_token_count_2_8(M, [&](auto nt) {
         constexpr int rows = 4;
-        gemv_q6k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + rows - 1) / rows, dim3(32, rows), 0, s>>>(
+        gemv_q6k_q8_1_multi_rows_kernel<decltype(nt)::value><<<grid.rows(N, rows), dim3(32, rows), 0, s>>>(
             w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
@@ -11572,7 +11593,7 @@ bool launch_verify_k_rows(const TensorView& tv, const float* x, float* y, int M,
 }
 #endif
 
-void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, int M, cudaStream_t s) {
+void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int N = tv.rows;
     const int K = tv.width;
     dispatch_quant(tv.type, [&](auto tag) {
@@ -11581,9 +11602,9 @@ void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d
             constexpr int NT = decltype(nt)::value;
             if (N <= 1024 && K >= 1024) {
                 const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
-                gemv_quant_multi_kernel<Q, NT><<<N, dim3(32, nwarps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
+                gemv_quant_multi_kernel<Q, NT><<<grid.blocks(N, nwarps), dim3(32, nwarps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
             } else {
-                gemv_quant_multi_rows_kernel<Q, NT><<<(N + 3) / 4, dim3(32, 4), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
+                gemv_quant_multi_rows_kernel<Q, NT><<<grid.rows(N, 4), dim3(32, 4), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
             }
         });
     });
@@ -11591,7 +11612,7 @@ void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d
 
 void launch_gemv_q8_0_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                  const int8_t* d_xq, const __half2* d_xds,
-                                 float* d_y, int M, cudaStream_t s, bool sm89 = false) {
+                                 float* d_y, int M, cudaStream_t s, bool sm89, DecodeGrid grid) {
     const int K = tv.width;
     const int N = tv.rows;
     const bool use_splitk = (N <= 512 && K >= 1024);
@@ -11606,10 +11627,10 @@ void launch_gemv_q8_0_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
             return;
         }
         if (use_splitk) {
-            gemv_q8_0_q8_1_multi_splitk_kernel<NT><<<N, dim3(32, warps), 0, s>>>(
+            gemv_q8_0_q8_1_multi_splitk_kernel<NT><<<grid.blocks(N, warps), dim3(32, warps), 0, s>>>(
                 w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
         } else {
-            gemv_q8_0_q8_1_multi_rows_kernel<NT><<<(N + 3) / 4, dim3(32, 4), 0, s>>>(
+            gemv_q8_0_q8_1_multi_rows_kernel<NT><<<grid.rows(N, 4), dim3(32, 4), 0, s>>>(
                 w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
         }
     });
@@ -11659,7 +11680,7 @@ void launch_dequant_f16(const TensorView& tv, const uint8_t* src, __half* dst, c
 void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x, float* d_y,
                    int M, GpuBuf& dequant_ws, GpuBuf& stage_ws, cudaStream_t s, GpuBuf* half_ws = nullptr,
                    int cc_major = 0, GpuBuf* small_q8 = nullptr, GpuBuf* small_ds = nullptr, bool sm89 = false,
-                   bool half_out = false, bool rdna4_prompt = false) {
+                   bool half_out = false, bool rdna4_prompt = false, DecodeGrid grid = {}) {
     const uint8_t* w_ptr = tv.data;
     if (!tv.on_gpu) {
         stage_ws.alloc(tv.total_bytes);
@@ -11667,7 +11688,7 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
         w_ptr = stage_ws.as<uint8_t>();
     }
     if (M == 1) {
-        launch_gemv(tv, w_ptr, d_x, d_y, s);
+        launch_gemv(tv, w_ptr, d_x, d_y, s, grid);
         return;
     }
     const int K = tv.width;
@@ -11687,15 +11708,15 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
             quantize_to_q8_1_kernel<float><<<(n_blks + 3) / 4, dim3(32, 4), 0, s>>>(
                 d_x, small_q8->as<int8_t>(), small_ds->as<__half2>(), n_blks);
             if (tv.type == QUANT_Q8_0) {
-                launch_gemv_q8_0_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, sm89);
+                launch_gemv_q8_0_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, sm89, grid);
             } else if (tv.type == QUANT_Q4_K) {
-                launch_gemv_q4k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s);
+                launch_gemv_q4k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, grid);
             } else if (tv.type == QUANT_Q5_K) {
-                launch_gemv_q5k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s);
+                launch_gemv_q5k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, grid);
             } else if (tv.type == QUANT_Q6_K) {
-                launch_gemv_q6k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s);
+                launch_gemv_q6k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, grid);
             } else {
-                launch_gemv_iq4xs_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s);
+                launch_gemv_iq4xs_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, grid);
             }
             return;
         }
@@ -11705,10 +11726,10 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
             with_token_count(M, [&](auto nt) {
                 constexpr int NT = decltype(nt)::value;
                 if (use_splitk) {
-                    gemv_q5_k_f32_multi_splitk_kernel<NT><<<N, dim3(32, warps), 0, s>>>(
+                    gemv_q5_k_f32_multi_splitk_kernel<NT><<<grid.blocks(N, warps), dim3(32, warps), 0, s>>>(
                         w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
                 } else {
-                    gemv_q5_k_f32_multi_rows_kernel<NT><<<(N + 3) / 4, dim3(32, 4), 0, s>>>(
+                    gemv_q5_k_f32_multi_rows_kernel<NT><<<grid.rows(N, 4), dim3(32, 4), 0, s>>>(
                         w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
                 }
             });
@@ -11718,7 +11739,7 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
             ((reinterpret_cast<uintptr_t>(w_ptr) & 3) == 0) && ((tv.row_bytes & 3) == 0)) {
             with_token_count(M, [&](auto nt) {
                 constexpr int NT = decltype(nt)::value;
-                gemv_q6_k_f32_coalesced_rows_kernel<NT, 1><<<(N + 3) / 4, dim3(32, 4), 0, s>>>(
+                gemv_q6_k_f32_coalesced_rows_kernel<NT, 1><<<grid.rows(N, 4), dim3(32, 4), 0, s>>>(
                     w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
             });
             return;
@@ -11728,10 +11749,10 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
             with_token_count(M, [&](auto nt) {
                 constexpr int NT = decltype(nt)::value;
                 if (use_splitk) {
-                    gemv_quant_multi_kernel<Q::value, NT><<<N, dim3(32, warps), 0, s>>>(
+                    gemv_quant_multi_kernel<Q::value, NT><<<grid.blocks(N, warps), dim3(32, warps), 0, s>>>(
                         w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
                 } else {
-                    gemv_quant_multi_rows_kernel<Q::value, NT><<<(N + 3) / 4, dim3(32, 4), 0, s>>>(
+                    gemv_quant_multi_rows_kernel<Q::value, NT><<<grid.rows(N, 4), dim3(32, 4), 0, s>>>(
                         w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
                 }
             });
@@ -12308,6 +12329,7 @@ struct GpuModel::Impl {
     bool rdna4_recurrent = false;
     bool rdna4_moe_down = false;
     bool rdna4_moe_route = false;
+    bool rdna4_decode = false;
     bool rdna4_moe_gate_q8 = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
     bool is_rdna2() const { return rdna2; }
@@ -12346,6 +12368,9 @@ struct GpuModel::Impl {
     enum Stage { kPle, kMixer, kRecurrent, kAttention, kCombine, kMoe, kExpertUpload, kHead, kDraft, kStages };
     bool profile = env_flag("TINTERO_QWEN4_PROFILE");
     bool reading_prompt = false;
+
+    DecodeGrid decode_grid() const { return {rdna4_decode && (!reading_prompt || verifying)}; }
+
     int prefill_chunk = kDefaultPrefillChunk;
     int prefill_window = kDefaultPrefillWindow;
     // Tensor cores serve a prefill chunk and the attention of a decode step, with activations
@@ -12558,6 +12583,7 @@ struct GpuModel::Impl {
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
             rdna4_recurrent = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
+            rdna4_decode = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE");
             rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
             rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
 #ifndef QWEN4_NO_RDNA4_WMMA
@@ -14595,7 +14621,7 @@ struct GpuModel::Impl {
                 const int rows = off ? M - first : first;
                 launch_linear(cublas, tv, d_x + off * tv.width, d_y + off * tv.rows, rows,
                               d_dequant_ws, d_dense_stage, stream, tile_ws(rows), cc_major,
-                              &d_small_q8, &d_small_ds, is_sm89_plus());
+                              &d_small_q8, &d_small_ds, is_sm89_plus(), false, false, decode_grid());
             }
             return;
         }
@@ -14626,7 +14652,7 @@ struct GpuModel::Impl {
 #ifndef STRATA_USE_HIP
             if (verifying && is_sm89_plus() && launch_verify_k_rows(tv, d_x, d_y, M, stream)) return;
 #endif
-            launch_gemv_rows(tv, tv.data, d_x, d_y, M, stream);
+            launch_gemv_rows(tv, tv.data, d_x, d_y, M, stream, decode_grid());
             return;
         }
         if (tensor_cores && cc_major >= 8 && M >= 2 && M <= kGemvMaxTokens && tv.on_gpu &&
@@ -14639,15 +14665,15 @@ struct GpuModel::Impl {
                (tv.type == QUANT_IQ4_XS && ((reinterpret_cast<uintptr_t>(tv.data) & 1) == 0)))))) {
             ensure_hidden_q8(M);
             if (tv.type == QUANT_Q8_0) {
-                launch_gemv_q8_0_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, is_sm89_plus());
+                launch_gemv_q8_0_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, is_sm89_plus(), decode_grid());
             } else if (tv.type == QUANT_Q4_K) {
-                launch_gemv_q4k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream);
+                launch_gemv_q4k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, decode_grid());
             } else if (tv.type == QUANT_Q5_K) {
-                launch_gemv_q5k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream);
+                launch_gemv_q5k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, decode_grid());
             } else if (tv.type == QUANT_Q6_K) {
-                launch_gemv_q6k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream);
+                launch_gemv_q6k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, decode_grid());
             } else {
-                launch_gemv_iq4xs_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream);
+                launch_gemv_iq4xs_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, decode_grid());
             }
             return;
         }
@@ -14689,7 +14715,7 @@ struct GpuModel::Impl {
         // The same products as the cached path above (which a prefill window takes for more inputs), so the
         // same FP16 output keeps windowed and chunked prompts bit-identical.
         launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds, is_sm89_plus(),
-                      half_gemm_out, rdna4_fp16 && reading_prompt);
+                      half_gemm_out, rdna4_fp16 && reading_prompt, decode_grid());
     }
 
     // run_combine leaves the residual update to the next mixer, which reads the residual anyway.
@@ -14857,7 +14883,7 @@ struct GpuModel::Impl {
                     hidden_q8_rows = M;
                 } else if (can_smem_up) {
                     with_exact_token_count_2_8(M, [&](auto nt) {
-                        hc_up_reduce_q8_smem_kernel<decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
+                        hc_up_reduce_q8_smem_kernel<decltype(nt)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                             mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(),
                             width, streams);
                     });
@@ -14868,21 +14894,21 @@ struct GpuModel::Impl {
                     quantize_to_q8_1_kernel<float><<<(u_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
                         d_low.as<float>(), d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), u_blks);
                     with_exact_token_count_2_8(M, [&](auto nt) {
-                        hc_up_reduce_q8_kernel<decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
+                        hc_up_reduce_q8_kernel<decltype(nt)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                             mx.up.data, mx.up.row_bytes, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
                             d_norm.as<float>(), d_hidden.as<float>(), mx.up.width, width, streams);
                     });
                 }
             } else if (!exact_rows && M >= 2 && mx.up.type == QUANT_BF16 && mx.up.width == 256) {
                 with_exact_token_count_2_8(M, [&](auto nt) {
-                    hc_up_reduce_bf16_256_kernel<decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
+                    hc_up_reduce_bf16_256_kernel<decltype(nt)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                         mx.up.data, mx.up.row_bytes, d_low.as<float>(),
                         d_norm.as<float>(), d_hidden.as<float>(), width, streams);
                 });
             } else {
                 dispatch_quant(mx.up.type, [&](auto tag) {
                     with_token_count(M, [&](auto nt) {
-                        hc_up_reduce_kernel<decltype(tag)::value, decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
+                        hc_up_reduce_kernel<decltype(tag)::value, decltype(nt)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                             mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(),
                             mx.up.width, width, streams, M);
                     });
@@ -15349,19 +15375,19 @@ struct GpuModel::Impl {
             if (fuse_ssm_out_q8) {
                 if (L.ssm_out.type == QUANT_Q8_0) {
                     launch_gemv_q8_0_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                                d_block_out.as<float>(), M, stream, is_sm89_plus());
+                                                d_block_out.as<float>(), M, stream, is_sm89_plus(), decode_grid());
                 } else if (L.ssm_out.type == QUANT_Q4_K) {
                     launch_gemv_q4k_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                               d_block_out.as<float>(), M, stream);
+                                               d_block_out.as<float>(), M, stream, decode_grid());
                 } else if (L.ssm_out.type == QUANT_Q5_K) {
                     launch_gemv_q5k_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                               d_block_out.as<float>(), M, stream);
+                                               d_block_out.as<float>(), M, stream, decode_grid());
                 } else if (L.ssm_out.type == QUANT_Q6_K) {
                     launch_gemv_q6k_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                               d_block_out.as<float>(), M, stream);
+                                               d_block_out.as<float>(), M, stream, decode_grid());
                 } else {
                     launch_gemv_iq4xs_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                                 d_block_out.as<float>(), M, stream);
+                                                 d_block_out.as<float>(), M, stream, decode_grid());
                 }
                 add_lora(L.ssm_out, d_ssm_in.as<float>(), d_block_out.as<float>(), L.ssm_out.rows, M);
                 return;
@@ -15390,10 +15416,10 @@ struct GpuModel::Impl {
         auto launch_hidden_proj_on_qs = [&](const TensorView& tv, float* d_y) {
             if (tensor_cores && cc_major >= 8 && tv.type == QUANT_Q8_0 && (tv.width % 256 == 0)) {
                 launch_gemv_q8_0_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                                            d_y, M, qs, is_sm89_plus());
+                                            d_y, M, qs, is_sm89_plus(), decode_grid());
             } else {
                 launch_linear(cublas, tv, d_hidden.as<float>(), d_y, M, d_dequant_ws, d_dense_stage,
-                              qs, nullptr, cc_major, nullptr, nullptr, is_sm89_plus());
+                              qs, nullptr, cc_major, nullptr, nullptr, is_sm89_plus(), false, false, decode_grid());
             }
         };
         if (run_idx_k) {
@@ -15421,7 +15447,7 @@ struct GpuModel::Impl {
                     const int cnt = std::min(kGemvMaxTokens, M - off);
                     dispatch_quant(L.idx_q_proj.type, [&](auto tag) {
                         with_token_count(cnt, [&](auto nt) {
-                            gemv_quant_multi_qsa_cond_kernel<decltype(tag)::value, decltype(nt)::value><<<N, dim3(32, nwarps), 0, qs>>>(
+                            gemv_quant_multi_qsa_cond_kernel<decltype(tag)::value, decltype(nt)::value><<<decode_grid().blocks(N, nwarps), dim3(32, nwarps), 0, qs>>>(
                                 L.idx_q_proj.data, L.idx_q_proj.row_bytes,
                                 d_hidden.as<float>() + size_t(off) * K,
                                 d_idx_q.as<float>() + size_t(off) * N,
@@ -15774,7 +15800,7 @@ struct GpuModel::Impl {
                 const int K = L.idx_q_proj.width;
                 const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
                 dispatch_quant(L.idx_q_proj.type, [&](auto tag) {
-                    gemv_quant_qsa_cond_kernel<decltype(tag)::value><<<N, dim3(32, nwarps), 0, stream>>>(
+                    gemv_quant_qsa_cond_kernel<decltype(tag)::value><<<decode_grid().blocks(N, nwarps), dim3(32, nwarps), 0, stream>>>(
                         L.idx_q_proj.data, L.idx_q_proj.row_bytes, hidden, d_idx_q.as<float>(),
                         K, N, d_pos.as<int>(), L.pool_size, L.top_pools);
                 });
@@ -15962,7 +15988,7 @@ struct GpuModel::Impl {
         }
         if (attn_in_q8_ready) {
             launch_gemv_q8_0_q8_1_multi(L.attn_o, L.attn_o.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                        d_block_out.as<float>(), M, stream, is_sm89_plus());
+                                        d_block_out.as<float>(), M, stream, is_sm89_plus(), decode_grid());
             add_lora(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), L.attn_o.rows, M);
         } else {
             dense_linear(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), M);
@@ -16003,8 +16029,9 @@ struct GpuModel::Impl {
     }
 
     bool use_wave_router(int M) const {
-        return rdna4_moe_route && reading_prompt && !verifying && M > kMaxVerifyTokens &&
-               n_experts == 256 && k_used == 8;
+        if (!rdna4_moe_route || n_experts != 256 || k_used != 8) return false;
+        if (reading_prompt && !verifying) return M > kMaxVerifyTokens;
+        return rdna4_decode && M > 0 && M <= kMaxVerifyTokens;
     }
 
     void route_experts(int M, int* ids, float* weights) {
@@ -16182,14 +16209,14 @@ struct GpuModel::Impl {
             const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
             dispatch_quant(L.gate_shexp.type, [&](auto tag) {
                 if (M == 1) {
-                    shexp_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<sh_ff_dim, dim3(32, nwarps), 0, stream>>>(
+                    shexp_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
                         L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
                         d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim);
                     return;
                 }
                 with_token_count(M, [&](auto nt) {
                     shexp_fused_gate_up_swiglu_rows_kernel<decltype(tag)::value, decltype(nt)::value>
-                        <<<sh_ff_dim, dim3(32, nwarps), 0, stream>>>(
+                        <<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
                             L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
                             d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim, M);
                 });
@@ -16216,7 +16243,7 @@ struct GpuModel::Impl {
                     });
                 } else {
                     const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
-                    shexp_fused_gate_up_swiglu_kernel<QUANT_Q8_0><<<sh_ff_dim, dim3(32, nwarps), 0, stream>>>(
+                    shexp_fused_gate_up_swiglu_kernel<QUANT_Q8_0><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
                         L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
                         d_hidden.as<float>() + size_t(off) * width, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
                 }
@@ -16671,7 +16698,7 @@ struct GpuModel::Impl {
                 });
             }
             dispatch_quant(L.down_exps.type, [&](auto tag) {
-                moe_down_reduce_kernel<decltype(tag)::value><<<dim3((width + 3) / 4, 1), dim3(32, 4), 0, stream>>>(
+                moe_down_reduce_kernel<decltype(tag)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                     L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
                     d_moe_mid.as<float>(), d_exp_ids.as<int>(), d_exp_w.as<float>(),
                     d_shexp_out.as<float>(), d_shexp_logit.as<float>(), d_block_out.as<float>(),
@@ -20327,7 +20354,7 @@ struct GpuModel::Impl {
             run_combine(L.id, 1);
         }
         run_mixer_read(head_mixer, 1);
-        launch_gemv(output_w, output_w.data, d_hidden.as<float>(), d_logits.as<float>(), stream);
+        launch_gemv(output_w, output_w.data, d_hidden.as<float>(), d_logits.as<float>(), stream, decode_grid());
         inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.as<int>());
     }
 
