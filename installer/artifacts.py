@@ -6,6 +6,7 @@ import os
 import shutil
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -118,11 +119,13 @@ def remember(path, digest):
     VERIFIED.write_text(json.dumps(cache, indent=2) + "\n", encoding="utf-8")
 
 
-def fetch(path, url, size, digest):
+def fetch(path, url, size, digest, report=None):
     if path.exists():
         key, stamp = _stamp(path, digest)
         if _verified().get(key) == stamp:
             return
+        if report:
+            report(f"Verifying {path.name}")
         print(f"Verifying {path}", flush=True)
         if sha256(path) != digest:
             raise RuntimeError(f"Unexpected SHA-256 for {path}. Move it aside and retry.")
@@ -138,18 +141,31 @@ def fetch(path, url, size, digest):
         part.unlink()
     offset = part.stat().st_size if size and part.exists() else 0
     headers = {"Range": f"bytes={offset}-"} if offset else {}
+    if report:
+        report(f"Downloading {path.name}")
     print(f"Downloading {path.name}", flush=True)
     with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as src:
         resume = src.status == 206
         if resume and not src.headers.get("Content-Range", "").startswith(f"bytes {offset}-"):
             raise RuntimeError("Unexpected server range. Retry the download.")
         with part.open("ab" if resume else "wb") as out:
+            start = time.monotonic()
+            initial = out.tell()
+            total = size or int(src.headers.get("Content-Length", 0))
             for block in iter(lambda: src.read(4 << 20), b""):
                 out.write(block)
+                if report and total:
+                    speed = (out.tell() - initial) / max(time.monotonic() - start, 0.001)
+                    report(
+                        f"Downloading {path.name}",
+                        {"name": path.name, "done": out.tell(), "total": total, "speed": speed},
+                    )
                 if size and out.tell() % (512 << 20) < len(block):
                     print(f"  {out.tell() / size:.0%}", flush=True)
     if size and part.stat().st_size < size:
         raise RuntimeError(f"Incomplete download of {path}. Run installer again to resume.")
+    if report:
+        report(f"Verifying {path.name}")
     if sha256(part) != digest:
         part.unlink()
         raise RuntimeError(f"SHA-256 mismatch for {path}")
@@ -179,11 +195,15 @@ def unpack(archive, dest):
     raise RuntimeError("Missing release executable")
 
 
-def prebuilt(asset, home):
+def prebuilt(asset, home, report=None):
     filename = f"tintero-v{RELEASE}-{asset}"
     archive = home / filename
     fetch(
-        archive, f"https://github.com/GodGMN/tintero/releases/download/v{RELEASE}/{filename}", None, ENGINES[asset]
+        archive,
+        f"https://github.com/GodGMN/tintero/releases/download/v{RELEASE}/{filename}",
+        None,
+        ENGINES[asset],
+        report,
     )
     with tempfile.TemporaryDirectory(dir=home) as tmp:
         exe = unpack(archive, Path(tmp))

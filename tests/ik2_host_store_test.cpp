@@ -65,10 +65,14 @@ int main() {
         return true;
     };
 
-    // 3. Test DirectFile concurrent unaligned reads.
-    {
+    // 3. Exercise concurrent unaligned reads with both file opening policies.
+    for (bool prefer_direct : {true, false}) {
         ik2::tier::DirectFile df;
-        df.open(tmp.string(), true);
+        df.open(tmp.string(), prefer_direct);
+        if (!prefer_direct && df.is_direct()) {
+            std::fprintf(stderr, "DirectFile ignored the buffered read request\n");
+            return 3;
+        }
         ik2::tier::IoPool pool(4);
         std::atomic<int> bad{0};
         pool.parallel_for(n_layers * E, [&](int idx) {

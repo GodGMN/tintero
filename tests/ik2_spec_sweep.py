@@ -65,21 +65,22 @@ def measure(p, args, ids, n, reference, pass_number=1):
     return actual
 
 
-def levels(width):
-    return [n for n in (1, 2, 4, 8) if n <= width]
+def levels(width, single_active=False):
+    return [1] if single_active else [n for n in (1, 2, 4, 8) if n <= width]
 
 
 def references(rows, args):
     """Match passes by load, allowing one baseline pass or a full repeated sweep."""
     width = None
     runs = {}
+    single_active = getattr(args, "single_active", False)
     for ref in rows:
         if width is None:
             width = ref["width"]
         n = ref["concurrency"]
         if (ref["draft"] or ref["width"] != width or width not in (1, args.width)
                 or ref.get("prompt_offset", 0) != args.prompt_offset
-                or n not in levels(width) or len(ref["ids"]) != args.count or ref["tokens"] != args.tokens
+                or n not in levels(width, single_active) or len(ref["ids"]) != args.count or ref["tokens"] != args.tokens
                 or any(len(seq) != args.tokens for seq in ref["ids"])):
             raise ValueError("incompatible reference run")
         passes = runs.setdefault(n, {})
@@ -88,13 +89,13 @@ def references(rows, args):
         if type(number) is not int or not 1 <= number <= args.repeat or number in passes:
             raise ValueError("invalid or duplicate reference pass")
         passes[number] = ref["ids"]
-    if not runs or set(runs) != set(levels(width)):
+    if not runs or set(runs) != set(levels(width, single_active)):
         raise ValueError("incomplete reference sweep")
     single = all(set(passes) == {1} for passes in runs.values())
     if not single and any(len(passes) != args.repeat for passes in runs.values()):
         raise ValueError("expected one reference pass or a complete set of passes at each load")
     return {(n, i): runs[1 if width == 1 else n][1 if single else i]
-            for n in levels(args.width) for i in range(1, args.repeat + 1)}
+            for n in levels(args.width, single_active) for i in range(1, args.repeat + 1)}
 
 
 def main():
@@ -109,6 +110,8 @@ def main():
                         help="plain tokens before retrying adaptive speculation (single slot, 0 always probes)")
     parser.add_argument("--prompt-offset", type=int, default=0, help="first lesson index in the prompt corpus")
     parser.add_argument("--width", type=int, default=1)
+    parser.add_argument("--single-active", action="store_true",
+                        help="submit one request at a time without reducing the server slot count")
     parser.add_argument("--count", type=int, default=8)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--reference", type=Path, help="plain JSONL run with one slot or the same slot count")
@@ -122,10 +125,11 @@ def main():
         parser.error("--draft-probe requires a nonnegative int, --draft, one slot and adaptive width")
     cfg = json.loads(args.preset.read_text())
     ids = prompts(cfg["tokenizer"])
-    if (args.width not in (1, 2, 4, 8) or not args.width <= args.count <= len(ids)
+    group = 1 if args.single_active else args.width
+    if (args.width not in (1, 2, 4, 8) or not group <= args.count <= len(ids)
             or not 0 <= args.prompt_offset <= len(ids) - args.count
-            or args.count % args.width or args.tokens < 2):
-        parser.error("use 1/2/4/8 slots, a slot multiple fitting the 32 prompts from the offset and >=2 tokens")
+            or args.count % group or args.tokens < 2):
+        parser.error("use 1/2/4/8 slots, a wave multiple fitting the 32 prompts from the offset and >=2 tokens")
     warmup = ids[-args.width:]
     ids = ids[args.prompt_offset:args.prompt_offset + args.count]
     refs = {}
@@ -153,7 +157,7 @@ def main():
             else:
                 raise RuntimeError(f"startup failed: {p.wait()}")
             baseline = None
-            for n in levels(args.width):
+            for n in levels(args.width, args.single_active):
                 for i in range(1, args.repeat + 1):
                     list(wave(p, args.width > 1, warmup[-n:], 32))
                     reference = refs[n, i] if refs else baseline

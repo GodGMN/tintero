@@ -21,6 +21,7 @@ from .setup import CONFIG, PYTHON, cmake_commands, install, launch
 def arguments(argv):
     parser = argparse.ArgumentParser(description="Install Tintero or inspect hardware without downloads.")
     action = parser.add_mutually_exclusive_group()
+    action.add_argument("--web", action="store_true", help="open the local graphical installer")
     action.add_argument("--check", action="store_true", help="check compatibility only")
     action.add_argument("--list-profiles", action="store_true", help="show profile requirements")
     action.add_argument("--dry-run", action="store_true", help="show installation plan without changes")
@@ -38,7 +39,7 @@ def arguments(argv):
     opts = parser.parse_args(argv)
     if not 1 <= opts.port <= 65535:
         parser.error("port must be 1..65535")
-    if opts.json and (opts.auto or opts.start):
+    if opts.json and (opts.auto or opts.start or opts.web):
         parser.error("--json is only for diagnostics")
     if opts.start and (
         opts.no_start
@@ -91,6 +92,10 @@ def main(argv=None):
     if opts.models_dir:
         opts.models_dir = opts.models_dir.expanduser().resolve()
     os.chdir(ROOT)
+    if opts.web:
+        from .web import serve
+
+        return serve(opts)
     if opts.start:
         if not CONFIG.exists() or not PYTHON.exists():
             raise RuntimeError("No verified installation yet. Run the installer first.")
