@@ -50,7 +50,9 @@ The standalone gfx1100 package accepts `TINTERO_IK2_PRESET` in its shell
 launcher or Compose `.env`. Its older `MAYA_IK2_PRESET` name also works.
 
 CMake accepts `-DTINTERO_ENABLE_HIP=ON`, `-DTINTERO_ENABLE_CUDA=ON`,
-`-DTINTERO_ENABLE_METAL=ON` and `-DTINTERO_BUILD_TESTS=ON`. All three GPU
+`-DTINTERO_ENABLE_METAL=ON`, `-DTINTERO_BUILD_TESTS=ON`, and
+`-DTINTERO_QWEN4_RDNA3_WMMA=ON` (default `ON` for HIP builds, enabling native
+wave32 FP16 WMMA prompt tiles on `gfx1100`). All three GPU
 backends default to `OFF`, and `TINTERO_BUILD_TESTS` defaults to `ON` (honoring
 `MAYA_BUILD_TESTS`, `STRATA_BUILD_TESTS` or `BUILD_TESTING` if set). Select one
 GPU backend per build directory. The `MAYA_*` and `STRATA_*` equivalents still
