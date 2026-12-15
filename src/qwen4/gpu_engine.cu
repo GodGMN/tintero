@@ -9191,6 +9191,16 @@ __device__ __forceinline__ int iq_tile_expert(const int* offsets, int experts, i
 #define QWEN4_IQ_LAUNCH_BOUNDS QWEN4_RDNA2_LAUNCH_BOUNDS(256)
 #endif
 
+// Only the LDS tile passes between waves. Global inputs are read-only
+// and each thread owns its output, so no global cache fence is needed.
+__device__ __forceinline__ void iq_gate_tile_barrier() {
+#if QWEN4_DEVICE_RDNA4_WMMA && defined(__CLK_LOCAL_MEM_FENCE)
+    __work_group_barrier(__CLK_LOCAL_MEM_FENCE);
+#else
+    __syncthreads();
+#endif
+}
+
 // Gate and up may be stored in different IQ types (QG, QU); each half of the block stages its own.
 template <Quant QG, Quant QU = QG>
 __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
@@ -9332,7 +9342,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                     if ((tid & 3) < 2) s_dsx[tok_row1][tid & 1] = __floats2half2_rn(0.0f, 0.0f);
                 }
 #endif
-                __syncthreads();
+                iq_gate_tile_barrier();
 
 #if QWEN4_DEVICE_RDNA2_SDOT4
                 if (warp_groups > 0) {
@@ -9413,7 +9423,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                     }
                 }
 #endif
-                __syncthreads();
+                iq_gate_tile_barrier();
             }
         }
 #if QWEN4_DEVICE_RDNA2_SDOT4

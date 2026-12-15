@@ -1562,6 +1562,99 @@ mode. The first differences between modes remained at output token 30
 at 128K and token 40 at 256K. With MTP disabled, all FP32 prompt
 logits matched byte for byte at each length.
 
+### Scheduling IQ gate/up on gfx1201
+
+The [native INT8 tile](../../src/qwen4/iq_wmma.cuh) now unrolls both
+32-column groups for gate/up. For IQ2_XS and IQ2_S each group requires
+two integer products with separate scales. A compiler scheduling
+barrier at each 16-row tile limits how many of those products stay
+live together. The FP32 accumulation order is unchanged. The down
+projection still processes one group at a time.
+
+The [gate/up kernel](../../src/qwen4/gpu_engine.cu) synchronizes the
+block before consuming and before overwriting each shared tile. On
+gfx1201 the fences cover LDS only. All global inputs are read-only
+and each thread writes its own output. Other targets and the build
+with native WMMA disabled retain the full block fences.
+
+An isolated replay used the recorded per-expert counts from four
+1,024-token chunks and one 512-token chunk. Weights, activations and
+token assignments were synthetic. Each version ran 17 launches per
+case, with launch order alternating by layer. All 195 cases matched
+`1894a3fd` bit for bit. The sums of the per-case medians were lower
+for every format.
+
+| Tokens per chunk | Cases | Before (ms) | After (ms) | Reduction |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 156 | 101.40 | 96.93 | 4.4% |
+| 512 | 39 | 18.72 | 17.71 | 5.4% |
+
+Another 54 isolated cases matched on all FP16 outputs. They covered
+six same-format and twelve mixed gate/up pairs, including partial
+rows, empty experts, remapped slots and multiple tiles per expert.
+The mixed pairs were tested by launching the kernels directly. The
+engine's mixed-format dispatch on gfx1201 is unchanged.
+
+All 19 Qwen4 CTest targets passed on the R9700. The engine passed HIP
+syntax checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201,
+including gfx1201 with `QWEN4_NO_RDNA4_WMMA`. In the gfx1201 binary,
+all 18 gate/up specializations retain the four block barriers and
+have no scratch loads or stores. The four global cache invalidations
+per loop body are gone. Unrolling doubles the static WMMA instruction
+count from 16 to 32 without changing the number of products.
+
+All 60 `--iq-reference` comparisons matched the earlier engine on eight
+greedy IDs and all 128 FP32 prompt logits. The six new checks use
+512 input columns so each projection accumulates across two weight
+blocks. Each expert receives 191, 192 or 193 tokens, crossing the
+third 64-token tile boundary, with resident or cached experts.
+
+Two [128K profile](#qsa-profile-at-128k-on-gfx1201) comparisons used
+identical tokens, FP16 KV, 1,024-token chunks and MTP off. The repeat
+ran the new binary first. Each capture produced token 6374 and identical
+FP32 logits. The table gives summed GPU durations including outliers.
+Each column covers the same number of launches.
+
+| Format | Calls | First before (ms) | First after (ms) | Repeat before (ms) | Repeat after (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| IQ3_S | 2,304 | 1,592.00 | 1,512.54 | 1,584.61 | 1,518.96 |
+| IQ2_S | 1,152 | 821.21 | 790.33 | 826.59 | 796.11 |
+| IQ2_XS | 512 | 366.50 | 348.90 | 363.90 | 355.70 |
+| IQ2_XXS | 640 | 361.97 | 399.66 | 365.29 | 349.36 |
+| IQ3_XXS | 384 | 236.20 | 227.08 | 238.51 | 228.21 |
+| Total | 4,992 | 3,377.89 | 3,278.50 | 3,378.90 | 3,248.35 |
+
+Gate/up took 2.9% and 3.9% less GPU time. The median launch was faster
+for all five formats in both comparisons. The first new IQ2_XXS total
+includes one 52.97 ms launch. Its median fell from 564 to 542 µs.
+In the repeat the longest new IQ2_XXS launch took 0.68 ms and the
+median fell from 566 to 541 µs. LDS remained at 16,384 bytes per
+block and scratch stayed at zero.
+
+The [resident benchmark](#resident-fp16-kv-at-256k-on-gfx1201) used
+the same IQ3_XXS model, FP16 KV and repeated prompt with prefix reuse
+disabled. Each mode ran a 4K warm-up followed by three requests at 4K
+and two each at 128K and 256K. These medians exclude profiling.
+
+| Input | MTP | Prefill before (tok/s) | Prefill after (tok/s) | Decode before (tok/s) | Decode after (tok/s) |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 5,822.24 | 5,847.73 | 60.91 | 60.82 |
+| 4,096 | On | 5,747.11 | 5,786.45 | 88.34 | 88.16 |
+| 131,072 | Off | 5,158.24 | 5,179.03 | 59.69 | 59.60 |
+| 131,072 | On | 5,101.18 | 5,139.95 | 86.37 | 86.47 |
+| 262,096 | Off | 4,627.93 | 4,654.10 | 59.03 | 58.89 |
+| 262,096 | On | 4,589.40 | 4,614.32 | 90.45 | 91.28 |
+
+Prefill throughput increased by 0.4–0.8%. At 256K, median prefill
+time fell by 0.32 seconds without MTP and by 0.31 seconds with MTP.
+Decode throughput varied by less than 1%. These differences are small
+relative to run-to-run variation, especially for 48-token responses.
+
+All 48 greedy IDs matched the previous engine at each input length
+within each mode. The first differences between modes remained at
+output token 30 for 128K and 40 for 256K. Without MTP, all 248,320
+FP32 prompt logits matched byte for byte at each length.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

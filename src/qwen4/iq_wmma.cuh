@@ -45,9 +45,10 @@ struct IqWmmaTile {
         using Sums = int __attribute__((ext_vector_type(8)));
         const int lane = threadIdx.x & 15;
         const int half_k = (threadIdx.x & 16) / 2;
-        // Keep one K32 group live at a time. Unrolling both spills the
-        // split-scale gate/up accumulators to scratch on gfx1201.
-        #pragma unroll 1
+        // Gate/up uses one token tile and can issue both K32 groups
+        // together. Down already keeps two token tiles live.
+        constexpr int groups_per_step = TokenTiles == 1 ? 2 : 1;
+        #pragma unroll groups_per_step
         for (int sub = 0; sub < 2; ++sub) {
             const int k = sub * 32 + half_k;
             #pragma unroll
@@ -59,6 +60,10 @@ struct IqWmmaTile {
                 __builtin_memcpy(scale, ds + sub * kIqWmmaTokens + token(t, 0), sizeof(scale));
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
+                    // Split scales need two independent WMMA results per
+                    // row tile. Keep the scheduler from hoisting the next
+                    // pair while the previous pair is still live.
+                    if constexpr (TokenTiles == 1 && Split) __builtin_amdgcn_sched_barrier(0);
                     Bytes b0, b1;
                     __builtin_memcpy(&b0, &weights[row(r)][k], sizeof(b0));
                     __builtin_memcpy(&b1, &weights[row(r)][k + 16], sizeof(b1));

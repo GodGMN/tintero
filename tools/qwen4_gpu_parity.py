@@ -1833,6 +1833,10 @@ def iq_tile_models(tmp: Path):
             # prompt length. Cover exact and partial 64-token IQ tiles.
             model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed, n_experts=4)
             yield "iq-all", model, split, (64, 65, 127, 128, 129, 257), 1
+            # Accumulate across two 256-column weight blocks with both
+            # scale layouts. Exercise a partial, full and extra token tile.
+            model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed, n_experts=4, width=512)
+            yield "iq-wide", model, split, (191, 192, 193), 2
 
     # Top-4 routing with four experts sends every token to the IQ1_M gate/up
     # tiles. Cross both the 16-token fast path and the 64-token tile boundary.
