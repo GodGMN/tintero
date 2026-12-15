@@ -20,13 +20,30 @@ DECODE_TOKENS = 256
 LONG_CONTEXT = 256 * 1024
 
 
-def generate(engine, ids, limit):
+def generate(engine, ids, limit, *, latency=False):
     stream = engine.generate(ids, limit, {"temperature": 0.0}, threading.Event())
-    tokens = [token for token in stream if token is not None]
+    tokens = []
+    previous = before = None
+    max_gap = 0
+    for token in stream:
+        if token is None:
+            continue
+        if latency:
+            now = time.monotonic_ns()
+            if previous is None:
+                before = storage_read_bytes(engine.proc.pid)
+            else:
+                max_gap = max(max_gap, now - previous)
+            previous = now
+        tokens.append(token)
     timing = engine.last
     if (timing["reused"] or timing["prompt_tokens"] != len(ids) or
             timing["generated"] != len(tokens) or not tokens):
         raise RuntimeError(f"Unexpected token counts or prefix reuse: {timing}")
+    if latency:
+        after = storage_read_bytes(engine.proc.pid)
+        reads = None if before is None or after is None else after - before
+        timing = dict(timing, max_gap_ms=max_gap / 1e6, decode_read_bytes=reads)
     return tokens, timing
 
 
@@ -78,7 +95,7 @@ def measure_document(engine, source, lengths, block, chat):
                   f"process reads {reads}, output SHA256 {digest}", flush=True)
 
 
-def measure_decode(engine, short, prose, document=None):
+def measure_decode(engine, short, prose, document=None, *, latency=False):
     """Measure resident decode after the prompt's first output token."""
     generate(engine, prose, 65)
     cases = [("python", short), ("prose", prose)]
@@ -88,7 +105,7 @@ def measure_decode(engine, short, prose, document=None):
         reference = None
         speeds = []
         for run in range(1, 4):
-            tokens, timing = generate(engine, ids, DECODE_TOKENS + 1)
+            tokens, timing = generate(engine, ids, DECODE_TOKENS + 1, latency=latency)
             if len(tokens) != DECODE_TOKENS + 1 or timing["decode_ms"] <= 0:
                 raise RuntimeError(f"Expected {DECODE_TOKENS} timed tokens for {name}, got {timing}")
             accepted, offered = timing["drafts_accepted"], timing["drafts_offered"]
@@ -99,6 +116,14 @@ def measure_decode(engine, short, prose, document=None):
             speeds.append(DECODE_TOKENS * 1000 / timing["decode_ms"])
             print(f"{name} ({len(ids)} input tokens), run {run}, decode {speeds[-1]:.3f} tok/s, "
                   f"drafts accepted/offered {accepted}/{offered}", flush=True)
+            if latency:
+                reads = timing["decode_read_bytes"]
+                volume = "n/a" if reads is None else f"{reads / 2**20:.2f} MiB"
+                print(f"  Maximum token gap {timing['max_gap_ms']:.3f} ms, process reads {volume}")
+        if latency:
+            repeat = statistics.mean(speeds[1:])
+            print(f"{name} first {speeds[0]:.3f} tok/s, repeat mean {repeat:.3f} tok/s, "
+                  f"first vs repeats {100 * (speeds[0] / repeat - 1):+.2f}%")
         digest = hashlib.sha256(str(tokens).encode("ascii")).hexdigest()
         print(f"{name} median {statistics.median(speeds):.3f} tok/s, output SHA256 {digest}", flush=True)
 
@@ -112,8 +137,11 @@ def main():
     suite.add_argument("--long", action="store_true", help="Also test 32K, 128K and a full 256K context including output")
     suite.add_argument("--decode", action="store_true",
                        help="Time 256 greedy decode steps at short and 4K inputs, plus 32K with --document")
+    suite.add_argument("--decode-latency", action="store_true",
+                       help="Run the decode suite with first vs repeat speeds, token gaps and Linux process reads")
     parser.add_argument("--document", type=Path, help="Benchmark excerpts of this UTF-8 file and their repeats")
     args = parser.parse_args()
+    decode = args.decode or args.decode_latency
     tokenizer, template = gguf_frontend(args.model)
 
     def chat_ids(text):
@@ -121,7 +149,7 @@ def main():
         return tokenizer.encode(prompt, parse_special=True)
 
     repeated = "La luz del sol se refleja en las gotas de lluvia. "
-    if args.decode:
+    if decode:
         context = 65536
         short = chat_ids("Escribe un módulo de Python completo de 150 líneas para procesar ficheros CSV grandes. "
                          "Incluye pruebas unitarias y ejemplos. Empieza con el código.")
@@ -142,7 +170,7 @@ def main():
         if len(source) < required:
             parser.error(f"--document needs at least {required} tokens, got {len(source)}")
     env = dict(os.environ, TINTERO_QWEN4_KV="f16", TINTERO_QWEN4_PREFIX="0")
-    if args.document and not args.decode:
+    if args.document and not decode:
         env["TINTERO_QWEN4_PLE_STATS"] = "1"
     start = time.monotonic()
     engine = StrataEngine(args.engine, ["--model", str(args.model), "--max-context", str(context)],
@@ -151,8 +179,9 @@ def main():
         print(f"Startup {time.monotonic() - start:.3f} s", engine.info, flush=True)
         if engine.info.get("engine") != "qwen4-native" or engine.info.get("gpus") != 1:
             raise RuntimeError("Expected the single-GPU native Qwen4 engine")
-        if args.decode:
-            measure_decode(engine, short, prose, source[:required] + short if args.document else None)
+        if decode:
+            measure_decode(engine, short, prose, source[:required] + short if args.document else None,
+                           latency=args.decode_latency)
             return
         if args.document:
             measure_document(engine, source, lengths, block, chat)

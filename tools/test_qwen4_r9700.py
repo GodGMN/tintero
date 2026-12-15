@@ -1,9 +1,9 @@
 import contextlib
 import io
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from tools.qwen4_r9700 import measure_decode
+from tools.qwen4_r9700 import generate, measure_decode
 
 
 class DecodeBenchmark(unittest.TestCase):
@@ -42,3 +42,28 @@ class DecodeBenchmark(unittest.TestCase):
             with self.subTest(field=field), contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(RuntimeError, "changed for python, run 2"):
                     measure_decode(self.engine, [1], [2])
+
+    def test_latency_uses_only_delivered_tokens(self):
+        self.engine.last = dict(reused=0, prompt_tokens=1, generated=3)
+        self.engine.generate.side_effect = lambda *args: iter([None, 42, 0, None, 1])
+        with patch("tools.qwen4_r9700.time.monotonic_ns", side_effect=[1000000000, 1003000000, 1011000000]), \
+                patch("tools.qwen4_r9700.storage_read_bytes", side_effect=[4096, 16384]):
+            tokens, timing = generate(self.engine, [1], 3, latency=True)
+        self.assertEqual(tokens, [42, 0, 1])
+        self.assertEqual(timing["max_gap_ms"], 8)
+        self.assertEqual(timing["decode_read_bytes"], 12288)
+        self.assertNotIn("max_gap_ms", self.engine.last)
+
+    def test_first_vs_repeats_without_process_counters(self):
+        def slower_first(*args):
+            tokens = self.generate(*args)
+            if len(self.calls) in (2, 5):
+                self.engine.last["decode_ms"] = 4000
+            return tokens
+
+        self.engine.generate.side_effect = slower_first
+        with patch("tools.qwen4_r9700.storage_read_bytes", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            measure_decode(self.engine, [1], [2], latency=True)
+        self.assertEqual(output.getvalue().count("first vs repeats -50.00%"), 2)
+        self.assertEqual(output.getvalue().count("process reads n/a"), 6)

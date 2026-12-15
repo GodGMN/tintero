@@ -12285,6 +12285,8 @@ struct GpuModel::Impl {
     uint64_t ple_device_hits = 0, ple_ahead_skipped = 0;
     PleReadStats demand_stats, ahead_stats;
     PlePageHints ple_pages;
+    bool ple_hint_drafts = false;
+    uint64_t ple_draft_hints = 0;
     uint64_t ple_extra_hints = 0;
     double ple_wait_ms = 0;
     PlePrefetchHash ple_prefetch;
@@ -12515,6 +12517,8 @@ struct GpuModel::Impl {
     }
 
     void report_ple_stats() const {
+        if (ple_stats && ple_hint_drafts)
+            std::fprintf(stderr, "qwen4 PLE MTP: %llu page hints\n", static_cast<unsigned long long>(ple_draft_hints));
         if (ple_stats && ple_pages.depth)
             std::fprintf(stderr, "qwen4 PLE I/O: %llu second-window hints, %.2f ms waiting for read-ahead\n",
                          static_cast<unsigned long long>(ple_extra_hints), ple_wait_ms);
@@ -15138,6 +15142,7 @@ struct GpuModel::Impl {
         const long page = ::sysconf(_SC_PAGESIZE);
         const size_t depth = size_t(std::clamp(parse_env_float("TINTERO_QWEN4_PLE_IO_DEPTH", 64), 0.f, 256.f));
         if (ple_device.size() && page > 0 && depth) {
+            ple_hint_drafts = has_mtp && ple_read_ahead && env_flag_default_on("TINTERO_QWEN4_PLE_MTP_HINTS");
             ple_pages = {ple_table.file_offset, size_t(page), depth, [this](int64_t row, size_t size) {
                 ple_file.will_need(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size);
             }};
@@ -21655,7 +21660,8 @@ struct GpuModel::Impl {
     // Propose up to `count` (1..kMaxMtpSteps) speculative tokens after `token`, chaining the
     // MTP block's own residual for steps j >= 1 (gated by mtp_min_p) and restoring its pool_sum
     // afterwards so the next real backlog pass overwrites speculative positions cleanly.
-    std::vector<int> draft_multi(int token, int count, int limit = 0, bool state_only = false) {
+    std::vector<int> draft_multi(int token, int count, int limit = 0, bool state_only = false,
+                                 const std::vector<int>* output = nullptr) {
         count = std::clamp(count, 1, kMaxMtpSteps);
         enter_decode_mode();
         ensure_kv_capacity(std::min(max_ctx, pos + count + 1));
@@ -21672,6 +21678,14 @@ struct GpuModel::Impl {
         const bool will_chain = (count > 1 && pos + 1 < max_ctx);
         std::vector<int> drafts;
         drafts.reserve(count);
+        // Start SSD reads for each known input while the MTP head predicts
+        // the next token. Verification still gathers the GPU's exact row IDs.
+        PleDraftHints hints;
+        const bool hint = ple_hint_drafts && output && !output->empty() && output->back() == token;
+        if (hint) {
+            hints.begin(*output, ple_prefetch.mults.size());
+            ple_draft_hints += hints.issue(ple_prefetch, ple_pages, ple_table.row_bytes, ple_device, ple_rows);
+        }
         if (state_only && suffix_state_only && count == 1 && !verify_decode_math && !exact_rows &&
             is_sm89_plus() && width == 2048 && image_prompt.images.empty() && !ablate &&
             !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
@@ -21693,6 +21707,10 @@ struct GpuModel::Impl {
             const int ch = streams * width;
             int prev = first.id;
             for (int j = 1; j < count && pos + j < max_ctx; ++j) {
+                if (hint) {
+                    hints.tail.push_back(prev);
+                    ple_draft_hints += hints.issue(ple_prefetch, ple_pages, ple_table.row_bytes, ple_device, ple_rows);
+                }
                 check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_mtp_chain_h.ptr,
                                            size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
                            "load MTP chain residual");
@@ -22419,8 +22437,9 @@ int GpuModel::draft(int token) { return impl_->draft(token); }
 const DraftVocab& GpuModel::draft_vocab() const { return impl_->draft_vocab; }
 int GpuModel::sync_draft_fifo(DraftFifo& fifo) { return impl_->sync_draft_fifo(fifo); }
 int GpuModel::draft_vocab_limit() const { return impl_->draft_vocab_limit; }
-std::vector<int> GpuModel::draft_multi(int token, int count, bool limit_vocab, bool state_only) {
-    return impl_->draft_multi(token, count, limit_vocab ? impl_->draft_vocab_limit : 0, state_only);
+std::vector<int> GpuModel::draft_multi(int token, int count, bool limit_vocab, bool state_only,
+                                       const std::vector<int>* output) {
+    return impl_->draft_multi(token, count, limit_vocab ? impl_->draft_vocab_limit : 0, state_only, output);
 }
 DraftBatch GpuModel::draft_block(int token, int max_draft, double temperature, const double* uniforms) {
     return impl_->draft_block(token, max_draft, temperature, uniforms);

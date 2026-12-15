@@ -927,7 +927,7 @@ struct Session {
             const int direct = suffix_first && want_total > 1
                 ? suffix.propose_direct(batch + 1, want_total, suffix_min_direct) : 0;
             const auto proposed = gpu_model->draft_multi(id, direct ? 1 : std::max(1, want_mtp),
-                                                         limit_vocab, direct && fast_verify && rid.empty());
+                                                         limit_vocab, direct && fast_verify && rid.empty(), &out);
             const auto t_d1 = Clock::now();
             int usable_drafts = direct;
             if (direct) ++suffix_direct_wins;

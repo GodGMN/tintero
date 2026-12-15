@@ -270,6 +270,31 @@ struct PlePrefetchHash {
     }
 };
 
+// Advisory only. Each draft round starts from emitted output, so rejected
+// proposals cannot enter the next round's hash. Never fill either cache here.
+struct PleDraftHints {
+    std::vector<int> tail;
+
+    void begin(const std::vector<int>& output, size_t dilation) {
+        const size_t n = std::min(output.size(), dilation);
+        tail.assign(output.end() - n, output.end());
+    }
+
+    size_t issue(const PlePrefetchHash& hash, const PlePageHints& pages, size_t width,
+                 const PleDeviceRows& device, const PleRowCache& host) const {
+        if (tail.size() < hash.mults.size()) return 0;
+        const int end = static_cast<int>(tail.size());
+        size_t issued = 0;
+        for (int64_t row : hash.rows(tail.data(), end - 1, end)) {
+            if (issued >= pages.depth) break;
+            if (device.find(row) >= 0 || host.find(row)) continue;
+            pages.hint(row, width);
+            ++issued;
+        }
+        return issued;
+    }
+};
+
 // Destruction also joins an in-flight read when a prefill unwinds early.
 struct PleReadAhead {
     using Work = std::function<void(int, int)>;

@@ -217,6 +217,44 @@ void test_device_rows() {
     require(!index.size() && index.find(510) < 0, "disabled directory");
 }
 
+void test_draft_hints() {
+    Fixture f;
+    f.cache.init(f.width);
+    qwen4::PleDeviceRows device;
+    device.init(8);
+    qwen4::PlePrefetchHash hash{{3, 5, 7}, {0, 48}, {47, 53}, 1, 0};
+    std::vector<int64_t> rows;
+    qwen4::PlePageHints pages{0, 4096, 2, [&](int64_t row, size_t bytes) {
+        require(bytes == f.width, "wrong draft hint size");
+        rows.push_back(row);
+    }};
+    qwen4::PleDraftHints hints;
+    auto issue = [&] { return hints.issue(hash, pages, f.width, device, f.cache); };
+    hints.begin({12, 0}, hash.mults.size());
+    require(issue() == 0 && rows.empty(), "draft hint used missing history");
+    hints.tail.push_back(7);
+    require(issue() == 2 && rows == std::vector<int64_t>{21, 69}, "EOS in draft history");
+    rows.clear();
+    hints.tail.push_back(8);
+    require(issue() == 2 && rows == std::vector<int64_t>{12, 54}, "chained draft hint");
+    require(!f.cache.find(12) && device.find(54) < 0, "hint admitted an unread row");
+
+    // Discard the speculative 8. The next round has a different accepted tail.
+    const std::vector<int> output{12, 0, 7, 9};
+    hints.begin(output, hash.mults.size());
+    const auto expected = hash.rows(output.data(), 3, 4);
+    rows.clear();
+    pages.depth = 1;
+    require(issue() == 1 && rows == std::vector<int64_t>{expected[0]}, "rollback or depth limit");
+    rows.clear();
+    f.gather({expected[0]});
+    require(issue() == 1 && rows == std::vector<int64_t>{expected[1]}, "host hit consumed hint budget");
+    rows.clear();
+    int32_t dst;
+    device.admit({expected[1]}, &dst);
+    require(issue() == 0 && rows.empty(), "hinted a resident draft row");
+}
+
 void test_ahead() {
     Fixture f;
     f.cache.init(f.width);
@@ -302,6 +340,7 @@ int main() {
         test_file_cache();
         test_page_reads();
         test_device_rows();
+        test_draft_hints();
         test_ahead();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

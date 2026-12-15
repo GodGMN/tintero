@@ -2659,6 +2659,114 @@ launch (16.96 and 84.12 ms at different steps, with medians near
 is unresolved. These totals include the outliers. Use the unprofiled
 measurements above for throughput.
 
+### First-request decode latency on gfx1201
+
+The [resident benchmark](../../tools/qwen4_r9700.py) accepts
+`--decode-latency` in place of `--decode`. It reports the first request
+for each input separately from the mean of the next two. The largest
+gap measures client token arrivals, including speculative bursts.
+The storage counter covers the engine process from the first output
+token to request completion on Linux. It includes other engine I/O
+and reports `n/a` when unavailable. The engine's decode timer remains
+the source for throughput.
+
+With `c58ffce6`, the first Python request read 16.36 MiB during
+decode, the 4K prose request 11.31 MiB and the 32K code request
+9.73 MiB. All six repeats read zero bytes. In a separate diagnostic
+run, the union of short `pread` intervals across threads took 195,
+187 and 125 ms respectively. The 32K request also spent 16 ms
+instantiating three HIP graphs. There were no such reads or graph
+instantiations during the six repeated decodes.
+
+When the [hybrid PLE cache](#hybrid-ple-cache-on-gfx1201) uses Linux
+page hints, the MTP head can overlap SSD reads with draft generation.
+Before each prediction the host hashes the latest known input from
+emitted tokens and any proposals in this round. It skips incomplete
+n-grams and rows already in RAM or VRAM. Each prediction issues at
+most `TINTERO_QWEN4_PLE_IO_DEPTH` advisory hints. Rejected proposals
+can warm OS pages but never enter the next round's history. The GPU
+still computes all required indices and demand reads validate the bytes
+before cache admission. No extra thread or device buffer is needed.
+
+Set `TINTERO_QWEN4_PLE_MTP_HINTS=0` to disable just the new hints.
+The optimization requires the existing gfx1201 buffered file path,
+a nonempty PLE device cache and enabled page read-ahead. Without
+MTP, the existing demand path is unchanged.
+
+```sh
+for hints in 0 1
+do
+    TINTERO_QWEN4_MTP=1 TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 \
+      TINTERO_QWEN4_PLE_STATS=1 TINTERO_QWEN4_PLE_MTP_HINTS="$hints" \
+      python3 tools/qwen4_r9700.py --model "$model" --decode-latency \
+        --document ple-corpus.txt --log "latency-$hints.log"
+done
+```
+
+For a controlled comparison we ran the same R9700 executable in
+separate processes with the above settings, off first. Before each
+startup we requested `POSIX_FADV_DONTNEED` on the idle, read-only
+Q8_0 n-gram file on the SATA SSD. This is advisory and does not
+flush the system cache. We recorded short reads and HIP calls on
+the host in both runs, without GPU kernel tracing. Each input has
+one first request and two repeats, each with 256 timed decode steps.
+The three inputs are the [same as above](#decode-with-and-without-mtp-on-gfx1201).
+
+| Input | First off (tok/s) | First on (tok/s) | Change | Repeat mean off | Repeat mean on |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python, 57 | 184.60 | 203.63 | +10.3% | 215.34 | 215.57 |
+| Prose, 4K | 138.83 | 148.32 | +6.8% | 154.31 | 152.75 |
+| Code, 32K | 177.82 | 191.79 | +7.9% | 203.20 | 202.96 |
+
+The first requests read 16.50, 15.75 and 9.80 MiB with hints off
+and 16.49, 15.75 and 9.68 MiB with hints on. Time inside short
+`pread` calls, counting overlapping intervals once, went from
+207.48, 197.07 and 125.60 ms to 53.21, 53.03 and 33.90 ms.
+Issuing the hints cost 19.21, 18.48 and 11.49 ms respectively.
+No hints were issued during the repeated decodes.
+All 18 timed outputs matched `c58ffce6` on all 257 IDs and both draft
+counts. Results apply to these inputs on one R9700 with a SATA SSD.
+The 4K input includes repeated text and the same prompt as the warm-up
+request. The numbers are sensitive to OS cache state and scheduling.
+
+An earlier pair of runs without file cache control illustrates this
+variation. With hints on, the first 32K request reached 174.46 tok/s
+with a 98.08 ms gap. With hints off, the first two inputs read zero
+bytes from storage. Two repeated Python requests had gaps of 84.35
+and 62.19 ms even though neither read from storage.
+
+In the controlled run with hints off, a 51.48 ms gap at 32K included
+0.58 ms of short reads. They finished before the verification graph
+launched. About 48 ms elapsed between graph submission and the
+stream synchronization call after result transfer. This interval
+includes GPU work and host activity. The measurement cannot attribute
+the gap to a particular kernel. With hints on, a repeat of the
+4K input had a 44.80 ms gap, including 42 ms in the same interval
+and no physical reads. These pauses are included in the table.
+
+### Checking grouped IQ gate/up latency on gfx1201
+
+Both long launches in the previous traces used IQ3_S. An isolated
+test replayed the same verification kernel with width 2,048, expert
+width 512 and eight routes. The three-token case used 21 active
+experts and the four-token case used 28. Each HIP graph rotated
+through eight weight sets. HIP events timed 6,400 replays per case
+after one warm-up. No PLE, draft head or model file was involved.
+
+| Run | Longest 8-launch graph at 3 tokens (ms) | At 4 tokens (ms) |
+| --- | ---: | ---: |
+| Without profiler, first | 1.42 | 0.99 |
+| With kernel tracing, first | 148.81 | 3.93 |
+| Without profiler, second | 1.43 | 1.42 |
+| With kernel tracing, second | 114.96 | 2.85 |
+
+In the two `rocprofv3 --kernel-trace` runs the longest individual
+launches were 148.45 and 114.61 ms. The unprofiled runs covered
+204,800 timed launches. Neither reproduced a pause of this size.
+Tracing may amplify the stalls. This comparison does not identify
+the underlying driver or profiler mechanism. The grouped IQ kernel
+is unchanged.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
