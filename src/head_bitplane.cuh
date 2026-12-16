@@ -765,7 +765,7 @@ static __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
     const int nb32 = n_in >> 5;
     const int n_tiles = (n_vocab + 15) >> 4;
     const int tile = static_cast<int>(blockIdx.x) * WARPS + warp;
-    if (tile >= n_tiles) return;
+    const bool tile_valid = (tile < n_tiles);
 
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
@@ -796,9 +796,10 @@ static __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
         acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
     }
 
-    const uint2* hi2_base = hi_tiled + static_cast<size_t>(tile) * nb32 * 32u + lane;
-    const uint16_t* dt_base = d_tiled + static_cast<size_t>(tile) * nb32 * 16u;
-    const uint16_t* mt_base = HAS_OFF ? (m_tiled + static_cast<size_t>(tile) * nb32 * 16u) : nullptr;
+    const int safe_tile = tile_valid ? tile : 0;
+    const uint2* hi2_base = hi_tiled + static_cast<size_t>(safe_tile) * nb32 * 32u + lane;
+    const uint16_t* dt_base = d_tiled + static_cast<size_t>(safe_tile) * nb32 * 16u;
+    const uint16_t* mt_base = HAS_OFF ? (m_tiled + static_cast<size_t>(safe_tile) * nb32 * 16u) : nullptr;
 
     for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
         for (int idx = tid; idx < MAX_T * 8; idx += 128) {
@@ -826,6 +827,7 @@ static __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
         }
         __syncthreads();
 
+        if (tile_valid) {
 #pragma unroll
         for (int b = 0; b < 8; ++b) {
             const uint2 pk = __ldg(hi2_base + static_cast<size_t>(k_blk0 + b) * 32u);
@@ -875,8 +877,10 @@ static __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
                 }
             }
         }
+        }
         __syncthreads();
     }
+    if (!tile_valid) return;
 
     // Load 8 FP16 per-group residual norms in one 16B coalesced load per row + row ||w_hat||_2.
     float r0_g[kRhoGroups], r1_g[kRhoGroups];
