@@ -41,7 +41,7 @@ struct SyclAttentionState {
 
     void attend(sycl::queue& q, const AttentionState& state, const std::vector<int>& selected,
                 const float* qg, const float* k, const float* v, float* work, float* scores,
-                sycl::half* split, size_t full) {
+                sycl::half* split, size_t full, sycl::half* gathered) {
         const size_t heads = state.heads, kv_heads = state.kv_heads;
         const size_t width = dim * kv_heads;
         const size_t position = state.positions, pairs = state.rope_freq.size();
@@ -123,8 +123,18 @@ struct SyclAttentionState {
         });
 
         // Queries have no further readers. Reuse their space for the result.
-        if (full)
-            tintero::intel::xmx_attention_values(q, heads, kv_heads, dim, full, kv, split, work);
+        if (full) {
+            // QSA pools can be shorter than a matrix tile. Compact only the
+            // selected V rows and reuse them across all grouped query heads.
+            if (gathered) {
+                q.parallel_for(sycl::range<1>(full * width), [=](sycl::id<1> id) {
+                    const size_t i = id[0], pos = ids[i / width];
+                    gathered[i] = kv[(2 * pos + 1) * width + i % width];
+                });
+            }
+            tintero::intel::xmx_attention_values(q, heads, kv_heads, dim, full,
+                gathered ? gathered : kv + width, gathered ? width : 2 * width, split, work);
+        }
         q.parallel_for(sycl::range<1>(heads * dim), [=](sycl::id<1> id) {
             const size_t i = id[0], h = i / dim;
             const size_t offset = h / (heads / kv_heads) * dim + i % dim;

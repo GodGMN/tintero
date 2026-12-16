@@ -13,9 +13,14 @@ struct SyclAttentionState;
 
 // One layer's sequence state. KV rows are stored in [position, kv head, channel] order.
 struct AttentionState {
-    std::vector<uint16_t> keys, values, pooled_keys;
+    std::vector<uint16_t> keys, values;
 #ifdef TINTERO_SYCL
     std::shared_ptr<SyclAttentionState> device;
+    // [tile, channel, pool within tile], rounded to FP16 on insertion.
+    static constexpr size_t pool_tile = 16;
+    Vec pooled_keys;
+#else
+    std::vector<uint16_t> pooled_keys;
 #endif
     Vec pool_sum, q_norm, k_norm, index_q_norm, index_k_norm, rope_freq;
     int positions = 0;

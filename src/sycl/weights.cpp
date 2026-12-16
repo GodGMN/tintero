@@ -21,7 +21,7 @@ struct Weights::Impl {
     bool subgroup32 = false;
     bool half_attention = false;
     bool xmx = false;
-    std::optional<DeviceBuffer<sycl::half>> split_scores;
+    std::optional<DeviceBuffer<sycl::half>> split_scores, sparse_values;
     size_t xmx_calls = 0;
 
     // Cache one matrix per entry, including only the selected slices of routed experts.
@@ -257,7 +257,8 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     const size_t visible = selected.empty() ? size_t(state.positions) + 1 : selected.size();
     size_t full = 0;
     sycl::half* split = nullptr;
-    if (impl_->xmx && selected.empty() && visible >= tintero::intel::xmx_tile &&
+    sycl::half* gathered = nullptr;
+    if (impl_->xmx && visible >= tintero::intel::xmx_tile &&
         (state.heads / state.kv_heads) % tintero::intel::xmx_heads == 0) {
         constexpr auto tile = tintero::intel::xmx_tile;
         full = visible / tile * tile;
@@ -265,6 +266,12 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
         if (!impl_->split_scores || impl_->split_scores->size() < count)
             impl_->split_scores.emplace(q, 2 * count);
         split = impl_->split_scores->data();
+        if (!selected.empty()) {
+            const size_t elements = full * kv_width;
+            if (!impl_->sparse_values || impl_->sparse_values->size() < elements)
+                impl_->sparse_values.emplace(q, elements);
+            gathered = impl_->sparse_values->data();
+        }
     }
     impl_->reserve(impl_->input, std::max(x.size(), width));
     impl_->reserve(impl_->gate, 2 * width);
@@ -278,7 +285,7 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
         impl_->project(key, wk, *impl_->input, *impl_->up);
         impl_->project(value, wv, *impl_->input, *impl_->activated);
         state.device->attend(q, state, selected, impl_->gate->data(), impl_->up->data(),
-                             impl_->activated->data(), impl_->input->data(), impl_->output->data(), split, full);
+                             impl_->activated->data(), impl_->input->data(), impl_->output->data(), split, full, gathered);
         if (full) ++impl_->xmx_calls;
         impl_->project(out, wo, *impl_->input, *impl_->output);
         q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();

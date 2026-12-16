@@ -141,7 +141,16 @@ std::vector<int> select_positions(Weights& weights, const std::string& prefix, c
     if (length % state.pool_size == 0) {
         for (auto& x : state.pool_sum) x /= state.pool_size;
         normalize_rotate(state.pool_sum.data(), state.index_k_norm, state, length - state.pool_size);
+#ifdef TINTERO_SYCL
+        constexpr size_t tile = AttentionState::pool_tile;
+        const size_t pool = pools - 1;
+        if (pool % tile == 0) state.pooled_keys.resize((pool + tile) * dim);
+        auto* keys = state.pooled_keys.data() + pool / tile * tile * dim;
+        for (size_t i = 0; i < dim; ++i)
+            keys[i * tile + pool % tile] = unpack_half(pack_half(state.pool_sum[i]));
+#else
         append_half(state.pooled_keys, state.pool_sum);
+#endif
         std::fill(state.pool_sum.begin(), state.pool_sum.end(), 0.0f);
     }
     if (pools <= state.top_pools) return {};
@@ -153,12 +162,30 @@ std::vector<int> select_positions(Weights& weights, const std::string& prefix, c
     }
     // The common 1/sqrt(index_dim) multiplier preserves the order of the scores.
     Vec scores(pools, 0.0f);
+#ifdef TINTERO_SYCL
+    // Vectorize over independent pools, preserving the channel and head
+    // accumulation order of dot_cached, including ties at the cutoff.
+    constexpr size_t tile = AttentionState::pool_tile;
+    for (size_t pool = 0; pool < scores.size(); pool += tile) {
+        const auto* keys = state.pooled_keys.data() + pool * dim;
+        for (int h = 0; h < state.index_heads; ++h) {
+            float dots[tile] = {};
+            for (size_t i = 0; i < dim; ++i) {
+                const float q = query[h * dim + i];
+                for (size_t j = 0; j < tile; ++j) dots[j] += q * keys[i * tile + j];
+            }
+            for (size_t j = 0; j < std::min(tile, scores.size() - pool); ++j)
+                scores[pool + j] += std::max(0.0f, dots[j]);
+        }
+    }
+#else
     for (int pool = 0; pool < pools; ++pool) {
         const auto* key = state.pooled_keys.data() + pool * dim;
         for (int h = 0; h < state.index_heads; ++h) {
             scores[pool] += std::max(0.0f, dot_cached(query.data() + h * dim, key, dim));
         }
     }
+#endif
     std::vector<int> ranked(pools);
     std::iota(ranked.begin(), ranked.end(), 0);
     std::nth_element(ranked.begin(), ranked.begin() + state.top_pools, ranked.end(), [&](int a, int b) {
