@@ -427,7 +427,7 @@ inline void launch_dequant_f32(const uint8_t* w, size_t rb, float* out, int K, i
 // Q8_1 activation quantizer (matches gpu_engine.cu quantize_to_q8_1_kernel)
 // ---------------------------------------------------------------------------
 
-__global__ void quantize_q8_1_kernel(const float* __restrict__ src, int8_t* __restrict__ q_out,
+static __global__ void quantize_q8_1_kernel(const float* __restrict__ src, int8_t* __restrict__ q_out,
                                      __half2* __restrict__ ds_out, int n_blocks) {
     const int b = blockIdx.x * blockDim.y + threadIdx.y;
     if (b >= n_blocks) return;
@@ -1199,7 +1199,7 @@ __device__ __forceinline__ void tile_fragment_a(const __half (*s_w)[kTileStride]
 // On CUDA: uses PTX mma.sync.aligned.m16n8k16 (sm_80+) / m16n8k8 (sm_75).
 // On HIP gfx1100: uses native wave32 __builtin_amdgcn_wmma_f32_16x16x16_f16_w32.
 // On other HIP targets: uses qwen4::mma_emu::mma16816.
-__global__ void __launch_bounds__(128) prefill_tq1_0_tile_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
+static __global__ void __launch_bounds__(128) prefill_tq1_0_tile_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                                  const __half* __restrict__ x,
                                                                  float* __restrict__ out,
                                                                  int K, int N, int M) {
@@ -1396,7 +1396,7 @@ __global__ void __launch_bounds__(128) prefill_tq1_0_tile_kernel(const uint8_t* 
 #endif
 }
 
-__global__ void prefill_splitk_reduce_kernel(const float* __restrict__ parts, float* __restrict__ y,
+static __global__ void prefill_splitk_reduce_kernel(const float* __restrict__ parts, float* __restrict__ y,
                                              size_t count, int splits) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
@@ -1405,7 +1405,7 @@ __global__ void prefill_splitk_reduce_kernel(const float* __restrict__ parts, fl
     y[i] = sum;
 }
 
-__global__ void f32_to_f16_vec4_kernel(const float* __restrict__ src, __half* __restrict__ dst, size_t n4) {
+static __global__ void f32_to_f16_vec4_kernel(const float* __restrict__ src, __half* __restrict__ dst, size_t n4) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n4) return;
     const float4 v = reinterpret_cast<const float4*>(src)[i];

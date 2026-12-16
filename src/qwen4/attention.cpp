@@ -33,7 +33,7 @@ void expect_size(const Vec& values, size_t count, const std::string& name) {
 }
 
 int positive_dimension(Weights& weights, const std::string& suffix) {
-    const int64_t value = weights.integer("qwen4exp." + suffix);
+    const int64_t value = weights.integer(weights.key(suffix));
     if (value < 1 || value > std::numeric_limits<int>::max()) {
         throw std::runtime_error("Qwen4: invalid " + suffix);
     }
@@ -45,14 +45,16 @@ void configure(Weights& weights, const std::string& prefix, int layer, Attention
     state.kv_heads = positive_dimension(weights, "attention.head_count_kv");
     state.head_dim = positive_dimension(weights, "attention.key_length");
     const int rope_dim = positive_dimension(weights, "rope.dimension_count");
-    const float rope_base = weights.number("qwen4exp.rope.freq_base");
-    state.epsilon = weights.number("qwen4exp.attention.layer_norm_rms_epsilon");
-    if (state.heads % state.kv_heads || state.head_dim != positive_dimension(weights, "attention.value_length") ||
+    const float rope_base = weights.number(weights.key("rope.freq_base"));
+    state.epsilon = weights.number(weights.key("attention.layer_norm_rms_epsilon"));
+    const bool has_value_length = weights.has(weights.key("attention.value_length"));
+    if (state.heads % state.kv_heads ||
+        (has_value_length && state.head_dim != positive_dimension(weights, "attention.value_length")) ||
         rope_dim % 2 || rope_dim > state.head_dim || !(rope_base > 0) || !(state.epsilon > 0)) {
         throw std::runtime_error("Qwen4: unsupported attention dimensions or normalization");
     }
     // Text positions are [p,p,p,0]. This checkpoint assigns all rotated pairs to the first three axes.
-    const auto sections = weights.integers("qwen4exp.rope.dimension_sections");
+    const auto sections = weights.integers(weights.key("rope.dimension_sections"));
     if (sections.size() != 4 || sections[3] != 0 ||
         sections[0] != (rope_dim / 2 + 2) / 3 ||
         sections[1] != (rope_dim / 2 + 1) / 3 ||
@@ -71,7 +73,8 @@ void configure(Weights& weights, const std::string& prefix, int layer, Attention
     expect_size(state.q_norm, state.head_dim, prefix + "attn_q_norm");
     expect_size(state.k_norm, state.head_dim, prefix + "attn_k_norm");
 
-    const auto ratios = weights.integers("qwen4exp.attention.compress_ratios");
+    if (!weights.arch().qsa) return;
+    const auto ratios = weights.integers(weights.key("attention.compress_ratios"));
     if (layer < 0 || static_cast<size_t>(layer) >= ratios.size() || ratios[layer] < 0 ||
         ratios[layer] > std::numeric_limits<int>::max()) {
         throw std::runtime_error("Qwen4: invalid QSA compression ratio");

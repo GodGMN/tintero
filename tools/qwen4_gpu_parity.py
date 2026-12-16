@@ -95,6 +95,8 @@ def pack_kv(key: str, vtype: int, val) -> bytes:
                 out += struct.pack("<i", item)
             elif elem_type == GGUF_TYPE_UINT64:
                 out += struct.pack("<Q", item)
+            elif elem_type == GGUF_TYPE_STRING:
+                out += pack_str(item)
             else:
                 raise ValueError(elem_type)
     else:

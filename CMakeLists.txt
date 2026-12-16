@@ -72,6 +72,7 @@ set(ik2_engine_sources
 set(qwen4_gpu_sources
   src/qwen4/weights.cu
   src/qwen4/gpu_engine.cu
+  src/qwen4/hadamard.cu
 )
 set(qwen4_sources
   ${qwen4_gpu_sources}
@@ -102,7 +103,7 @@ if(TINTERO_ENABLE_HIP)
     tests/qwen4_mma_wmma_parity_test.cu tests/qwen4_dense_wmma_parity_test.cu
     tests/qwen4_router_fp32_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
     tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu
-    tests/qwen4_tq1_0_test.cu
+    tests/qwen4_hadamard_gpu_test.cu tests/qwen4_tq1_0_test.cu
     PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -233,6 +234,8 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_system_prefix_test COMMAND qwen4_system_prefix_test)
   add_executable(qwen4_lora_test tests/qwen4_lora_test.cpp)
   add_test(NAME qwen4_lora_test COMMAND qwen4_lora_test)
+  add_executable(qwen4_hadamard_test tests/qwen4_hadamard_test.cpp)
+  add_test(NAME qwen4_hadamard_test COMMAND qwen4_hadamard_test)
   add_executable(qwen4_draft_vocab_test tests/qwen4_draft_vocab_test.cpp)
   add_test(NAME qwen4_draft_vocab_test COMMAND qwen4_draft_vocab_test
     "${CMAKE_CURRENT_SOURCE_DIR}/data/qwen4-draft/qwen4-code-es-40960.u32"
@@ -335,6 +338,18 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(qwen4_mma_emulation_test PRIVATE ik2_kernels)
   add_test(NAME qwen4_mma_emulation_test COMMAND qwen4_mma_emulation_test)
   set_tests_properties(qwen4_mma_emulation_test PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(qwen4_hadamard_gpu_test tests/qwen4_hadamard_gpu_test.cu src/qwen4/hadamard.cu)
+  target_link_libraries(qwen4_hadamard_gpu_test PRIVATE ik2_kernels)
+  add_test(NAME qwen4_hadamard_gpu_test COMMAND qwen4_hadamard_gpu_test)
+  set_tests_properties(qwen4_hadamard_gpu_test PROPERTIES SKIP_RETURN_CODE 77)
+  # The same checks against the NumPy reference of the transform.
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME qwen4_hadamard_numpy COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_hadamard_test.py"
+      $<TARGET_FILE:qwen4_hadamard_test> $<TARGET_FILE:qwen4_hadamard_gpu_test>)
+    set_tests_properties(qwen4_hadamard_numpy PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   if(STRATA_ENABLE_HIP)
     # Shared Qwen4 kernel tests through the HIP shim, plus the RDNA 3 WMMA parity checks and the
     # gfx1201 projections, mixer, PLE, recurrent and MoE kernels.
