@@ -35,6 +35,18 @@ layers of the 35B test model use 60 MiB for delta matrices and about
 7.5 MiB for convolution histories and parameters outside the weight cache.
 Other head sizes and scalar reference mode use the host recurrence.
 
+On the B50 with resident experts, prefill processes one causal sequence
+in chunks of eight prompt tokens. The first token primes the cache. Each
+layer then projects a whole chunk before moving to the next layer. The
+Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS kernels reuse each decoded weight across
+the input vectors. Every vector keeps its own FP32 accumulator. The router
+selects and weights experts independently per token. Attention, convolution,
+and delta updates still see positions in order. Unsupported layers can
+fall back to individual projections. The final partial chunk and the token
+that predicts the first output use the single-token path. Cancellation
+and progress reporting occur between chunks. The scalar reference, CPU
+device and nonresident modes continue to advance one token at a time.
+
 The engine supports serial text generation. Image inputs, LoRA, speculative
 decoding, concurrent slots, Intel GPU telemetry and Inkling inference are outside
 this first implementation.
@@ -88,12 +100,18 @@ cmake --build build-intel -j2
 ONEAPI_DEVICE_SELECTOR=level_zero:gpu ctest --test-dir build-intel --output-on-failure
 ```
 
-In dense attention, four query heads share one tile from the value cache.
+In grouped attention, four query heads share one tile from the value cache.
 The kernel multiplies softmax probabilities by cached values in blocks of
 16 positions and 16 channels. Each probability is split into its FP16
 approximation and an FP16 residual. Both products accumulate in FP32.
-The ordinary kernel handles the final partial block, sparse selections
-and groups whose query count per KV head is not divisible by four.
+For sparse attention the host scores 16 pools at a time, retaining the
+FP16 rounding of pooled keys. The GPU gathers selected value rows into
+one reusable buffer in chronological order before each matrix product.
+A full 2,048-position selection with two 256-channel KV heads uses 2 MiB
+of scratch shared across layers. The ordinary kernel handles the final
+partial tile and groups whose query count per KV head is not divisible
+by four. With 256 or more visible positions, a 32-lane subgroup can also
+share a key across four queries in the FP32 score calculation.
 On shutdown, `xmx_attention_calls` counts layers and steps that dispatched
 the matrix kernel. It can be zero for short prompts or uncached attention.
 
@@ -709,3 +727,92 @@ As a final compiler control, we rebuilt the unmodified 6bb94f81 sources
 with the same icpx 2026.2.1 Release settings as dba1d5eb. The 512-token
 warm runs measured 21.303, 21.266 and 21.240 tok/s. All IDs matched.
 The gain with a common compiler was 94.5% (21.266 to 41.360 tok/s).
+
+### Resident prefill and sparse XMX on the B50
+
+We compared 50e81a95 against a saved copy of the installed 6a2a35a7
+executable on the same B50, with icpx 2026.2.1, the original split
+IQ3_XXS GGUF, 13,824 MiB of cache, preloaded experts, XMX, greedy decoding
+and thinking disabled. The board stayed at its factory 70 W setting.
+Measurements and experimental programs are in
+`benchmarks/b50-context-6a2a35a7/` on the Intel host. The original
+executables and source snapshot are also there.
+
+For the 2,048-token preset the table reports medians of three timed
+requests after one warm-up. Decode excludes the first generated token.
+Prompt time includes predicting that token. The 41-token control comes
+from the preceding measurement series. The other controls were rerun.
+
+| Input / output | Control prompt | New prompt | Control decode | New decode |
+| --- | ---: | ---: | ---: | ---: |
+| 41 / 48 | 870.50 ms | 502.21 ms | 41.694 tok/s | 41.721 tok/s |
+| 256 / 48 | 5,419.89 ms | 2,586.61 ms | 41.477 tok/s | 41.799 tok/s |
+| 62 / 512 | 1,324.53 ms | 679.61 ms | 41.082 tok/s | 41.311 tok/s |
+
+All archived IDs matched, including the warm-ups. The 512-token runs
+measured 41.448, 41.311 and 41.263 tok/s. The small decode difference is
+within the variation between runs. Prefill throughput for 256 tokens
+improved from 47.23 to 98.97 tok/s. The three additional 128-token
+prompts also reproduced the control IDs.
+
+The first version batched just mixers and recurrent projections and
+took 3.286 s for 256 tokens. Batching the router, shared experts and
+routed projections brought this to 2.938 s. Batching attention and
+indexer projections brought it to 2.600 s. Keeping the small routing
+arguments for single-token decode recovered the throughput lost when
+passing 64 expert indices per token. In a separate batch-size sweep,
+four, eight and sixteen inputs took 2.875, 2.582 and 2.581 s respectively.
+That sweep used an experimental recurrent kernel retaining a whole row
+in registers across tokens. We kept eight inputs and the existing
+ordered delta updates, which gave essentially the same prompt time.
+
+On this model, pools contain four keys and the budget is 512 pools.
+Sparse selection starts at position 2,052 counting from one. In a
+single-pass comparison with 2,048 input tokens and 48 outputs, decode
+measured 28.43 tok/s in the control, 29.18 with tiled indexer scores
+and 37.69 with sparse XMX as well. Splitting the value product across
+more subgroups gave no clear gain. Sharing keys across four queries
+improved the score kernel without requiring a second reduction.
+
+The short 20-input, 32-output check reproduced all 7,946,240 FP32 logits
+bit for bit. On the padded 2,048-token prompt, 48 full vocabulary
+projections had maximum absolute error 0.001639 and RMS error 0.0000442
+against the control. All argmax IDs agreed. XMX dispatched 20,800
+times in this test. The sparse matrix path changes the summation order
+and rounds the probability residual to FP16, so other prompts can differ.
+The SYCL CPU tests passed 3/3, GPU tests passed 4/4 including XMX, and
+the four standalone FP16 and INT8 matrix tests passed.
+
+#### Longer inputs
+
+We changed the context limit only for these measurements. The benchmark
+prepends the same tokenized Spanish sentence used for the 256-token
+test. It checks that no prefix was reused. The controls through 4,096
+tokens are individual requests after a 41-token warm-up in an 8,192
+token window. We discarded an overlapping 4,096-token timing and repeated
+the control with exclusive GPU access. All subsequent B50 jobs used a
+common lock. The candidate results below use one, two and three requests
+respectively and give the median for repeated runs. Every request
+reproduced the 48 control IDs at its input length.
+
+| Input | Control prompt | New prompt | New prefill | Control decode | New decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 21.882 s | 10.246 s | 99.94 tok/s | 39.73 tok/s | 40.12 tok/s |
+| 2,048 | 44.555 s | 20.701 s | 98.93 tok/s | 28.43 tok/s | 39.04 tok/s |
+| 4,096 | 114.173 s | 42.989 s | 95.28 tok/s | 27.04 tok/s | 38.76 tok/s |
+
+The three 4,096-token requests took 42.989, 42.997 and 42.969 s and
+decoded at 38.802, 38.713 and 38.762 tok/s. The engine reported 521
+weight-cache misses and 1,907,236,864 staged bytes across the complete
+candidate series. These figures matched the control after the sparse
+indexer projections entered the cache.
+
+For independent repetitions with a full-length warm-up, run the following
+from the repository root in the SYCL environment. The extra space in the
+last window accommodates the output and leaves the preset unchanged.
+
+```sh
+.venv/bin/python -m tools.sycl_decode_bench --max-context 8192 --pad-to 2048
+.venv/bin/python -m tools.sycl_decode_bench --max-context 8192 --pad-to 4096
+.venv/bin/python -m tools.sycl_decode_bench --max-context 8448 --pad-to 8192 --runs 1
+```
