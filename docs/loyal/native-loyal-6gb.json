@@ -1,0 +1,32 @@
+{
+  "backend": "cuda",
+  "exe": "build/tintero",
+  "args": [
+    "--model",
+    "models/loyal-6gb.gguf",
+    "--max-context",
+    "65536"
+  ],
+  "tokenizer_from_model": true,
+  "model_name": "loyal-6gb",
+  "reasoning_effort": "xhigh",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "tool_sampling": {
+    "presence_penalty": 1.5
+  },
+  "thinking_budget": 0,
+  "env": {
+    "TINTERO_QWEN4_KV_Q8": "1",
+    "TINTERO_QWEN4_PREFIX": "1",
+    "TINTERO_QWEN4_PREFIX_TRIM": "1",
+    "TINTERO_QWEN4_PREFILL_CHUNK": "1024",
+    "TINTERO_QWEN4_MTP": "0"
+  }
+}
