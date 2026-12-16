@@ -49,6 +49,10 @@ jobs:
         run: |
           c++ -std=c++20 -Isrc tests/spec_metrics_test.cpp -o build-check/spec_metrics_test
           build-check/spec_metrics_test
+      - name: Exact 2-stage bit-plane LM head tests
+        run: |
+          c++ -std=c++20 -O2 -Isrc tests/head_bitplane_test.cpp -o build-check/head_bitplane_test
+          build-check/head_bitplane_test
       - name: Memory pre-check planner and GGUF page release
         run: |
           c++ -std=c++20 -pthread -Isrc/ik2 tests/ik2_memory_plan_test.cpp -o build-check/ik2_memory_plan_test
@@ -106,11 +110,12 @@ jobs:
           cmake --build build-cuda --parallel 2 --target \
             tintero ik2_kernels_test ik2_dflash2_test ik2_host_ref_test \
             ik2_served_policy_test ik2_host_store_test ik2_memory_plan_test ik2_sampler_test \
-            qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test
+            head_bitplane_test qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test
           build-cuda/ik2_sampler_test
           build-cuda/ik2_served_policy_test
           build-cuda/ik2_host_store_test
           build-cuda/ik2_memory_plan_test
+          build-cuda/head_bitplane_test
           ctest --test-dir build-cuda -R ^qwen4_cpu_experts_test$ --output-on-failure
           build-cuda/qwen4_lora_test
           build-cuda/qwen4_ple_file_rows_test
@@ -136,6 +141,8 @@ jobs:
           ik2_host_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_memory_plan_test.cpp /Fe:ik2_memory_plan_test.exe || exit /b 1
           ik2_memory_plan_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc tests\head_bitplane_test.cpp /Fe:head_bitplane_test.exe || exit /b 1
+          head_bitplane_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_sampler_test.cpp /Fe:ik2_sampler_test.exe || exit /b 1
           ik2_sampler_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_lora_test.cpp /Fe:qwen4_lora_test.exe || exit /b 1

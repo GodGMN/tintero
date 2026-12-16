@@ -11,6 +11,7 @@
 #include "prefill_defaults.hpp"
 #include "prefill_fp16.cuh"
 #include "head_proxy.cuh"
+#include "../head_bitplane.cuh"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
 #include "mixer.cuh"
@@ -12158,11 +12159,11 @@ struct GpuModel::Impl {
     uint64_t dma_fence_seq = 0;
 
     // Capture lazily for each projection mode so stock graphs contain only stock kernels.
-    cudaGraphExec_t decode_graph[2] = {};
-    cudaGraphExec_t verify_graph[2][kMaxVerifyTokens + 1] = {};
-    cudaGraphExec_t doorbell_verify_graph[2][kMaxVerifyTokens + 1] = {};
-    cudaGraphExec_t slab_decode_graph[2] = {};
-    cudaGraphExec_t slab_verify_graph[2][kMaxVerifyTokens + 1] = {};
+    cudaGraphExec_t decode_graph[2][2] = {};
+    cudaGraphExec_t verify_graph[2][2][kMaxVerifyTokens + 1] = {};
+    cudaGraphExec_t doorbell_verify_graph[3][kMaxVerifyTokens + 1] = {};
+    cudaGraphExec_t slab_decode_graph[3] = {};
+    cudaGraphExec_t slab_verify_graph[3][kMaxVerifyTokens + 1] = {};
     // A captured graph embeds the number of proxy rows to score.
     int draft_vocab_limit = 0;
     cudaGraphExec_t mtp_graph_exec[2][kGemvMaxTokens + 1] = {};
@@ -12466,6 +12467,10 @@ struct GpuModel::Impl {
     // LM-head shortlist proxies (opt-in 2-bit/4096 for target decode; default 1-bit/2048 lossless for MTP draft)
     HeadProxy decode_proxy;
     HeadProxy draft_proxy;
+    tintero::bitplane::HeadBitplane head_bitplane;
+    GpuBuf d_bp_tokens, d_bp_scores;
+    int* h_bp_tokens = nullptr;
+    float* h_bp_scores = nullptr;
     DraftVocab draft_vocab;
     static constexpr int kFifoSlice = 128;
     GpuBuf d_fifo_tmp;
@@ -12927,6 +12932,26 @@ struct GpuModel::Impl {
 
         // HeadProxy configuration (decode proxy opt-in; MTP 1-bit draft proxy default ON & 100% lossless).
         const bool want_decode_proxy = env_flag("TINTERO_QWEN4_HEAD_PROXY") && (width % 32 == 0) && width <= 4096;
+        // Exact 2-stage bit-plane LM head (CUDA sm_80+, Q8_0 / Q6_K / Q4_K / Q5_K): QWEN4_HEAD_BITPLANE=auto|1|0
+        int head_bitplane_mode = 2;  // 0 = off, 1 = on, 2 = auto
+        {
+            const char* bp_env = std::getenv("QWEN4_HEAD_BITPLANE");
+            if (!bp_env || !*bp_env) bp_env = std::getenv("TINTERO_QWEN4_HEAD_BITPLANE");
+            if (bp_env && *bp_env) {
+                std::string s(bp_env);
+                for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (s == "0" || s == "off" || s == "false" || s == "no") head_bitplane_mode = 0;
+                else if (s == "1" || s == "on" || s == "true" || s == "yes") head_bitplane_mode = 1;
+                else head_bitplane_mode = 2;
+            }
+        }
+        const TensorView pre_out_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
+        const bool bitplane_eligible =
+            tintero::bitplane::HeadBitplane::supported() && (width % 256 == 0) &&
+            tintero::bitplane::is_supported_type(static_cast<int>(pre_out_w.type));
+        const size_t bitplane_est_bytes = bitplane_eligible
+            ? tintero::bitplane::estimate_bitplane_bytes(static_cast<int>(pre_out_w.type), width, vocab, false).total
+            : 0u;
         int decode_proxy_bits = 2;
         if (const char* v = std::getenv("TINTERO_QWEN4_HEAD_PROXY_BITS")) {
             decode_proxy_bits = (std::atoi(v) == 1) ? 1 : 2;
@@ -12999,6 +13024,7 @@ struct GpuModel::Impl {
             : (has_mtp ? (rec_bytes + size_t(mtp_snap_slots) * (size_t(6) << 20) + (size_t(4) << 20)) : 0);
         size_t proxy_reserve = 0;
         if (want_decode_proxy) proxy_reserve += HeadProxy::estimate_bytes(decode_proxy_bits, width, vocab, decode_proxy_k);
+        if (head_bitplane_mode == 1 && bitplane_eligible) proxy_reserve += bitplane_est_bytes;
         if (draft_size) {
             proxy_reserve += HeadProxy::estimate_bytes(1, width, draft_capacity, draft_proxy_k)
                            + size_t(draft_capacity + 1) * sizeof(int) + fifo_scratch;
@@ -13342,6 +13368,28 @@ struct GpuModel::Impl {
         if (want_decode_proxy && output_w.on_gpu) {
             build_proxy_for(decode_proxy, output_w, decode_proxy_bits, decode_proxy_k, "decode");
         }
+#ifndef STRATA_USE_HIP
+        if (bitplane_eligible && output_w.on_gpu && head_bitplane_mode != 0) {
+            bool build_bp = (head_bitplane_mode == 1);
+            if (head_bitplane_mode == 2 && !want_decode_proxy && experts_gpu) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    build_bp = (free_b >= bitplane_est_bytes + vram_headroom + (size_t(512) << 20));
+                }
+            }
+            if (build_bp && head_bitplane.init_attached_raw(static_cast<int>(output_w.type), output_w.data,
+                                                            width, output_w.rows, vocab, stream)) {
+                d_bp_tokens.alloc(size_t(kMaxVerifyTokens) * sizeof(int));
+                d_bp_scores.alloc(size_t(kMaxVerifyTokens) * sizeof(float));
+                check_cuda(cudaHostAlloc(&h_bp_tokens, size_t(kMaxVerifyTokens) * sizeof(int), cudaHostAllocPortable),
+                           "alloc bitplane tokens host");
+                check_cuda(cudaHostAlloc(&h_bp_scores, size_t(kMaxVerifyTokens) * sizeof(float), cudaHostAllocPortable),
+                           "alloc bitplane scores host");
+                std::fprintf(stderr, "tintero: Qwen4 LM-head bitplane: exact 2-stage attached (%.1f MiB)\n",
+                             double(head_bitplane.total_bytes()) / double(size_t(1) << 20));
+            }
+        }
+#endif
         if (draft_size && (!mtp_output.on_gpu || mtp_output.rows != vocab))
             throw std::runtime_error("Qwen4 draft vocabulary needs a resident MTP output with matching rows");
         if (want_draft_proxy && mtp_output.on_gpu) {
@@ -14209,16 +14257,20 @@ struct GpuModel::Impl {
     }
 
     void destroy_graphs() {
-        for (int mode = 0; mode < 2; ++mode) {
-            if (decode_graph[mode]) cudaGraphExecDestroy(std::exchange(decode_graph[mode], nullptr));
+        for (int ab = 0; ab < 2; ++ab) {
+            for (int bp = 0; bp < 2; ++bp) {
+                if (decode_graph[ab][bp]) cudaGraphExecDestroy(std::exchange(decode_graph[ab][bp], nullptr));
+                for (auto& exec : verify_graph[ab][bp]) {
+                    if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+                }
+            }
+        }
+        for (int mode = 0; mode < 3; ++mode) {
             if (slab_decode_graph[mode]) cudaGraphExecDestroy(std::exchange(slab_decode_graph[mode], nullptr));
             for (auto& exec : doorbell_verify_graph[mode]) {
                 if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
             }
             for (auto& exec : slab_verify_graph[mode]) {
-                if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
-            }
-            for (auto& exec : verify_graph[mode]) {
                 if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
             }
         }
@@ -14241,6 +14293,8 @@ struct GpuModel::Impl {
         ple_file.close();
         if (h_ple_idx) cudaFreeHost(h_ple_idx);
         if (h_ple_emb) cudaFreeHost(h_ple_emb);
+        if (h_bp_tokens) cudaFreeHost(h_bp_tokens);
+        if (h_bp_scores) cudaFreeHost(h_bp_scores);
         if (emb_stage_done) cudaEventDestroy(emb_stage_done);
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_route_ids) cudaFreeHost(h_route_ids);
@@ -20457,7 +20511,7 @@ struct GpuModel::Impl {
     }
 
     // Pure GPU forward sequence for M=1 decode (capturable into a single CUDA Graph!)
-    void launch_decode_body_gpu() {
+    void launch_decode_body_gpu(bool use_bitplane = false) {
         begin_cache_graph_body();
         launch_embed_broadcast(token_embd, d_tokens.as<int>(), d_residual.as<float>(), 1);
         for (int i = 0; i < n_layers; ++i) {
@@ -20477,12 +20531,21 @@ struct GpuModel::Impl {
             run_combine(L.id, 1);
         }
         run_mixer_read(head_mixer, 1);
-        launch_gemv(output_w, output_w.data, d_hidden.as<float>(), d_logits.as<float>(), stream);
+#ifndef STRATA_USE_HIP
+        if (use_bitplane) {
+            head_bitplane.argmax_f32(d_hidden.as<float>(), 1, d_bp_tokens.as<int>(), d_bp_scores.as<float>(), stream);
+        } else
+#else
+        (void)use_bitplane;
+#endif
+        {
+            launch_gemv(output_w, output_w.data, d_hidden.as<float>(), d_logits.as<float>(), stream);
+        }
         inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.as<int>());
     }
 
     // Pure GPU forward sequence for M=2..kMaxVerifyTokens verification (capturable into a single CUDA Graph!)
-    void launch_verify_body_gpu(int M) {
+    void launch_verify_body_gpu(int M, bool use_bitplane = false) {
         const int ch = streams * width;
         begin_cache_graph_body();
         combine_pending = false;
@@ -20514,7 +20577,16 @@ struct GpuModel::Impl {
                                        cudaMemcpyDeviceToDevice, stream), "keep residual rows");
         }
         run_mixer_read(head_mixer, M);
-        dense_linear(output_w, d_hidden.as<float>(), d_logits.as<float>(), M);
+#ifndef STRATA_USE_HIP
+        if (use_bitplane) {
+            head_bitplane.argmax_f32(d_hidden.as<float>(), M, d_bp_tokens.as<int>(), d_bp_scores.as<float>(), stream);
+        } else
+#else
+        (void)use_bitplane;
+#endif
+        {
+            dense_linear(output_w, d_hidden.as<float>(), d_logits.as<float>(), M);
+        }
     }
 
     GpuBuf top_keys[2], ranked;
@@ -20590,6 +20662,43 @@ struct GpuModel::Impl {
             fifo_slot = selected_slot;
         }
         return changed ? uploaded : -1;
+    }
+
+    bool can_use_bitplane_greedy(CandidateRows* compact, bool greedy) const {
+#ifndef STRATA_USE_HIP
+        return greedy && compact != nullptr && head_bitplane.ready() && output_w.on_gpu &&
+               h_bp_tokens != nullptr && h_bp_scores != nullptr;
+#else
+        (void)compact; (void)greedy;
+        return false;
+#endif
+    }
+
+    void unpack_bitplane_greedy(int rows, CandidateRows* compact) const {
+        compact->assign(rows, {});
+        for (int r = 0; r < rows; ++r) {
+            if (std::isfinite(h_bp_scores[r])) {
+                (*compact)[r].emplace_back(h_bp_scores[r], h_bp_tokens[r]);
+            }
+        }
+    }
+
+    void read_bitplane_greedy(int rows, CandidateRows* compact) {
+        check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, size_t(rows) * sizeof(int),
+                                   cudaMemcpyDeviceToHost, stream), "copy bitplane tokens");
+        check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, size_t(rows) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream), "copy bitplane scores");
+        check_cuda(cudaStreamSynchronize(stream), "sync bitplane greedy");
+        unpack_bitplane_greedy(rows, compact);
+    }
+
+    void run_head_bitplane_greedy(const float* d_x, int rows, CandidateRows* compact) {
+#ifndef STRATA_USE_HIP
+        head_bitplane.argmax_f32(d_x, rows, d_bp_tokens.as<int>(), d_bp_scores.as<float>(), stream);
+        read_bitplane_greedy(rows, compact);
+#else
+        (void)d_x; (void)rows; (void)compact;
+#endif
     }
 
     // Opt-in 2-bit/1-bit shortlist + exact rescore for single-row target decode top-20.
@@ -20731,8 +20840,8 @@ struct GpuModel::Impl {
             select_slot(row.slot);
             if (any_live_lora || row.lora_generation != 0) select_lora(row.lora_generation);
             *row.logits = (can_use_graph || can_use_slab_verify_graph) && image_prompt.images.empty()
-                ? step_decode(row.token, row.candidates)
-                : run_chunk(&row.token, 1, true, row.candidates);
+                ? step_decode(row.token, row.candidates, row.greedy)
+                : run_chunk(&row.token, 1, true, row.candidates, false, nullptr, row.greedy);
             return;
         }
         enter_decode_mode();
@@ -20893,9 +21002,40 @@ struct GpuModel::Impl {
         }
         copy(batch_residual.ptr, d_residual.ptr, count * stride);
         }
+        bool all_bp_greedy = (count <= kMaxVerifyTokens) && head_bitplane.ready() && output_w.on_gpu &&
+                             h_bp_tokens != nullptr && h_bp_scores != nullptr;
+        for (int r = 0; r < count && all_bp_greedy; ++r) {
+            all_bp_greedy = can_use_bitplane_greedy(rows[r].candidates, rows[r].greedy);
+        }
+        if (all_bp_greedy) {
+            exact_rows = true;
+            run_mixer_read(head_mixer, count);
+            exact_rows = false;
+#ifndef STRATA_USE_HIP
+            head_bitplane.argmax_f32(d_hidden.as<float>(), count, d_bp_tokens.as<int>(), d_bp_scores.as<float>(), stream);
+#endif
+            check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, size_t(count) * sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream), "copy batch bitplane tokens");
+            check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, size_t(count) * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream), "copy batch bitplane scores");
+            check_cuda(cudaStreamSynchronize(stream), "sync batch bitplane greedy");
+            for (int r = 0; r < count; ++r) {
+                select_slot(rows[r].slot);
+                rows[r].candidates->assign(1, {});
+                if (std::isfinite(h_bp_scores[r])) {
+                    (*rows[r].candidates)[0].emplace_back(h_bp_scores[r], h_bp_tokens[r]);
+                }
+                rows[r].logits->clear();
+                ++pos;
+                d_pos_dirty = true;
+            }
+            if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
+                std::fprintf(stderr, "qwen4 decode: gpu_batch_width=%d\n", count);
+            return;
+        }
         bool head_rows = rows_path && output_w.on_gpu;
         for (int r = 0; r < count && head_rows; ++r)
-            head_rows = !(rows[r].candidates && decode_proxy.ready());
+            head_rows = !(rows[r].candidates && (decode_proxy.ready() || can_use_bitplane_greedy(rows[r].candidates, rows[r].greedy)));
         if (head_rows) {
             // d_residual still holds every row: one read of the output matrix for all of them.
             exact_rows = true;
@@ -20916,7 +21056,10 @@ struct GpuModel::Impl {
             select_slot(rows[r].slot);
             copy(d_residual.ptr, batch_residual.as<uint8_t>() + r * stride, stride);
             run_mixer_read(head_mixer, 1);
-            if (rows[r].candidates && decode_proxy.ready() && output_w.on_gpu) {
+            if (can_use_bitplane_greedy(rows[r].candidates, rows[r].greedy)) {
+                run_head_bitplane_greedy(d_hidden.as<float>(), 1, rows[r].candidates);
+                rows[r].logits->clear();
+            } else if (rows[r].candidates && decode_proxy.ready() && output_w.on_gpu) {
                 run_head_proxy_top20(decode_proxy, output_w, d_hidden.as<float>(), rows[r].candidates);
                 rows[r].logits->clear();
             } else {
@@ -20953,7 +21096,7 @@ struct GpuModel::Impl {
             const auto& row = rows.front();
             select_slot(row.slot);
             if (any_live_lora || row.lora_generation != 0) select_lora(row.lora_generation);
-            *row.logits = verify(row.tokens, row.count, row.candidates);
+            *row.logits = verify(row.tokens, row.count, row.candidates, row.greedy);
             return;
         }
         enter_decode_mode();
@@ -21072,7 +21215,10 @@ struct GpuModel::Impl {
                 copy(d_verify_residual.ptr, d_residual.ptr, size_t(m_r) * stride);
             }
             run_mixer_read(head_mixer, m_r);
-            if (m_r == 1 && rows[r].candidates && decode_proxy.ready() && output_w.on_gpu) {
+            if (can_use_bitplane_greedy(rows[r].candidates, rows[r].greedy) && m_r <= kMaxVerifyTokens) {
+                run_head_bitplane_greedy(d_hidden.as<float>(), m_r, rows[r].candidates);
+                rows[r].logits->clear();
+            } else if (m_r == 1 && rows[r].candidates && decode_proxy.ready() && output_w.on_gpu) {
                 run_head_proxy_top20(decode_proxy, output_w, d_hidden.as<float>(), rows[r].candidates);
                 rows[r].logits->clear();
             } else {
@@ -21120,18 +21266,20 @@ struct GpuModel::Impl {
         check_cuda(cudaGraphLaunch(exec, stream), "launch Qwen4 graph");
     }
 
-    Vec step_decode(int token, CandidateRows* compact = nullptr) {
+    Vec step_decode(int token, CandidateRows* compact = nullptr, bool greedy = false) {
         if (pos >= max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         if (token < 0 || token >= vocab) throw std::runtime_error("Qwen4 GPU: token ID outside vocabulary");
         enter_decode_mode();
         ensure_kv_capacity(pos + 1);
 
+        const bool use_bp = can_use_bitplane_greedy(compact, greedy);
+        const bool use_proxy = !use_bp && (compact && decode_proxy.ready() && output_w.on_gpu);
         const bool can_slab_decode = can_use_slab_verify_graph && image_prompt.images.empty() && !ablate &&
                                      !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
                                      (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) &&
-                                     !(compact && decode_proxy.ready() && output_w.on_gpu);
+                                     !use_proxy;
         if (can_slab_decode) {
-            const bool inline_top20 = (compact != nullptr) && (h_ranked_pinned != nullptr);
+            const bool inline_top20 = !use_bp && (compact != nullptr) && (h_ranked_pinned != nullptr);
             if (inline_top20) {
                 const size_t scratch = top20_scratch_bytes(kMaxVerifyTokens, vocab);
                 top_keys[0].alloc(scratch);
@@ -21150,9 +21298,14 @@ struct GpuModel::Impl {
                 const size_t round_exp_bytes = size_t(n_layers) * kMaxMoePlanSlots * sizeof(int);
                 auto emit_slab_decode = [&]() {
                     slab_active_pass = true;
-                    launch_decode_body_gpu();
+                    launch_decode_body_gpu(use_bp);
                     slab_active_pass = false;
-                    if (inline_top20) {
+                    if (use_bp) {
+                        check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, sizeof(int),
+                                                   cudaMemcpyDeviceToHost, stream), "copy slab bitplane token");
+                        check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, sizeof(float),
+                                                   cudaMemcpyDeviceToHost, stream), "copy slab bitplane score");
+                    } else if (inline_top20) {
                         select_top20(d_logits.as<float>(), 1, vocab, top_keys[0].as<uint64_t>(),
                                      top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
                         check_cuda(cudaMemcpyAsync(h_ranked_pinned, ranked.ptr, size_t(shortlist) * sizeof(RankedLogit),
@@ -21161,10 +21314,15 @@ struct GpuModel::Impl {
                     check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
                                                cudaMemcpyDeviceToHost, stream), "copy slab decode routed experts");
                 };
-                launch_graph(slab_decode_graph[inline_top20], emit_slab_decode, true);
+                const int slab_mode = use_bp ? 2 : (inline_top20 ? 1 : 0);
+                launch_graph(slab_decode_graph[slab_mode], emit_slab_decode, true);
                 check_cuda(cudaStreamSynchronize(stream), "sync slab decode graph");
                 adapt_vram_cache_after_round(1);
                 ++pos;
+                if (use_bp) {
+                    unpack_bitplane_greedy(1, compact);
+                    return {};
+                }
                 if (inline_top20) {
                     compact->assign(1, {});
                     if (h_ranked_pinned[0].id >= 0) {
@@ -21186,21 +21344,24 @@ struct GpuModel::Impl {
         }
         check_cuda(cudaMemcpyAsync(d_tokens.ptr, &token, sizeof(int), cudaMemcpyHostToDevice, stream), "upload token");
 
-        if (!can_slab_decode && can_use_graph && !(compact && decode_proxy.ready() && output_w.on_gpu) && graph_step_ready(1)) {
+        if (!can_slab_decode && can_use_graph && !use_proxy && graph_step_ready(1)) {
             stage_token_embd(token_embd, &token, 1);
             prepare_graph_step(1);
-            launch_graph(decode_graph[ablate], [&] { launch_decode_body_gpu(); });
+            launch_graph(decode_graph[ablate][use_bp ? 1 : 0], [&] { launch_decode_body_gpu(use_bp); });
             fetch_graph_status();
-            Vec logits = read_logits(1, compact);
+            Vec logits;
+            if (use_bp) read_bitplane_greedy(1, compact);
+            else logits = read_logits(1, compact);
             if (graph_step_kept(1)) {
                 ++pos;
                 return logits;
             }
         }
-        return run_chunk(&token, 1, true, compact);
+        return run_chunk(&token, 1, true, compact, false, nullptr, greedy);
     }
 
-    Vec run_chunk(const int* tokens, int M, bool need_logits, CandidateRows* compact = nullptr, bool skip_mtp = false, PleReadAhead* ahead = nullptr) {
+    Vec run_chunk(const int* tokens, int M, bool need_logits, CandidateRows* compact = nullptr, bool skip_mtp = false,
+                  PleReadAhead* ahead = nullptr, bool greedy = false) {
         if (M <= 0) return {};
         if (pos + M > max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         for (int m = 0; m < M; ++m) {
@@ -21295,7 +21456,9 @@ struct GpuModel::Impl {
                                            size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "select last residual");
             }
             run_mixer_read(head_mixer, rows);
-            if (rows == 1 && compact && decode_proxy.ready() && output_w.on_gpu) {
+            if (rows <= kMaxVerifyTokens && can_use_bitplane_greedy(compact, greedy)) {
+                run_head_bitplane_greedy(d_hidden.as<float>(), rows, compact);
+            } else if (rows == 1 && compact && decode_proxy.ready() && output_w.on_gpu) {
                 run_head_proxy_top20(decode_proxy, output_w, d_hidden.as<float>(), compact);
             } else {
                 dense_linear(output_w, d_hidden.as<float>(), d_logits.as<float>(), rows);
@@ -21748,7 +21911,7 @@ struct GpuModel::Impl {
     }
 
     // Read `count` tokens (1..kMaxVerifyTokens) and return the logits after each. keep() must follow.
-    Vec verify(const int* tokens, int count, CandidateRows* compact = nullptr) {
+    Vec verify(const int* tokens, int count, CandidateRows* compact = nullptr, bool greedy = false) {
         if (count < 1 || count > kMaxVerifyTokens) throw std::invalid_argument("Qwen4 GPU: invalid verified token count");
         if (pos + count > max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         for (int m = 0; m < count; ++m) {
@@ -21769,6 +21932,7 @@ struct GpuModel::Impl {
         verify_start = pos;
         verify_count = count;
         verify_tokens.assign(tokens, tokens + count);
+        const bool use_bp = can_use_bitplane_greedy(compact, greedy);
         const bool has_snaps = (count - 1 <= verify_snap_slots);
         const bool can_slab_verify = (count >= 2) && can_use_slab_verify_graph && has_snaps &&
                                      !range_has_images(pos, count) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
@@ -21779,7 +21943,7 @@ struct GpuModel::Impl {
                                          !per_tensor_moe() &&
                                          (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         if (can_slab_verify) {
-            const bool inline_top20 = (compact != nullptr) && (h_ranked_pinned != nullptr);
+            const bool inline_top20 = !use_bp && (compact != nullptr) && (h_ranked_pinned != nullptr);
             if (inline_top20) {
                 const size_t scratch = top20_scratch_bytes(kMaxVerifyTokens, vocab);
                 top_keys[0].alloc(scratch);
@@ -21795,9 +21959,14 @@ struct GpuModel::Impl {
                 if (ple_on_host) gather_ple(count);
                 auto emit_slab_body = [&]() {
                     slab_active_pass = true;
-                    launch_verify_body_gpu(count);
+                    launch_verify_body_gpu(count, use_bp);
                     slab_active_pass = false;
-                    if (inline_top20) {
+                    if (use_bp) {
+                        check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, size_t(count) * sizeof(int),
+                                                   cudaMemcpyDeviceToHost, stream), "copy slab verify bitplane tokens");
+                        check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, size_t(count) * sizeof(float),
+                                                   cudaMemcpyDeviceToHost, stream), "copy slab verify bitplane scores");
+                    } else if (inline_top20) {
                         select_top20(d_logits.as<float>(), count, vocab, top_keys[0].as<uint64_t>(),
                                      top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
                         check_cuda(cudaMemcpyAsync(h_ranked_pinned, ranked.ptr, size_t(count) * shortlist * sizeof(RankedLogit),
@@ -21806,12 +21975,17 @@ struct GpuModel::Impl {
                     check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
                                                cudaMemcpyDeviceToHost, stream), "copy slab round routed experts");
                 };
-                launch_graph(slab_verify_graph[inline_top20][count], emit_slab_body, true);
+                const int slab_mode = use_bp ? 2 : (inline_top20 ? 1 : 0);
+                launch_graph(slab_verify_graph[slab_mode][count], emit_slab_body, true);
                 check_cuda(cudaStreamSynchronize(stream), "sync slab verify graph");
                 adapt_vram_cache_after_round(count);
                 pos += count;
                 d_pos_dirty = true;
                 verifying = false;
+                if (use_bp) {
+                    unpack_bitplane_greedy(count, compact);
+                    return {};
+                }
                 if (inline_top20) {
                     compact->assign(count, {});
                     for (int row = 0; row < count; ++row) {
@@ -21832,9 +22006,11 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(count) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify tokens");
             stage_token_embd(token_embd, tokens, count);
             prepare_graph_step(count);
-            launch_graph(verify_graph[ablate][count], [&] { launch_verify_body_gpu(count); });
+            launch_graph(verify_graph[ablate][use_bp ? 1 : 0][count], [&] { launch_verify_body_gpu(count, use_bp); });
             fetch_graph_status();
-            Vec logits = read_logits(count, compact);
+            Vec logits;
+            if (use_bp) read_bitplane_greedy(count, compact);
+            else logits = read_logits(count, compact);
             if (graph_step_kept(count)) {
                 pos += count;
                 d_pos_dirty = true;
@@ -21843,7 +22019,7 @@ struct GpuModel::Impl {
             }
         }
         if (can_doorbell_verify) {
-            const bool inline_top20 = (compact != nullptr) && (h_ranked_pinned != nullptr);
+            const bool inline_top20 = !use_bp && (compact != nullptr) && (h_ranked_pinned != nullptr);
             if (inline_top20) {
                 const size_t scratch = top20_scratch_bytes(kMaxVerifyTokens, vocab);
                 top_keys[0].alloc(scratch);
@@ -21862,9 +22038,14 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(d_round_seq.ptr, &round_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "upload round_seq");
                 auto emit_doorbell_body = [&]() {
                     doorbell_active_pass = true;
-                    launch_verify_body_gpu(count);
+                    launch_verify_body_gpu(count, use_bp);
                     doorbell_active_pass = false;
-                    if (inline_top20) {
+                    if (use_bp) {
+                        check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, size_t(count) * sizeof(int),
+                                                   cudaMemcpyDeviceToHost, stream), "copy doorbell verify bitplane tokens");
+                        check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, size_t(count) * sizeof(float),
+                                                   cudaMemcpyDeviceToHost, stream), "copy doorbell verify bitplane scores");
+                    } else if (inline_top20) {
                         select_top20(d_logits.as<float>(), count, vocab, top_keys[0].as<uint64_t>(),
                                      top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
                         check_cuda(cudaMemcpyAsync(h_ranked_pinned, ranked.ptr, size_t(count) * shortlist * sizeof(RankedLogit),
@@ -21874,11 +22055,16 @@ struct GpuModel::Impl {
                                                cudaMemcpyDeviceToHost, stream), "copy round routed experts");
                     doorbell_finish_kernel<<<1, 1, 0, stream>>>(d_doorbell, d_round_seq.as<uint32_t>());
                 };
-                launch_graph(doorbell_verify_graph[inline_top20][count], emit_doorbell_body, true);
+                const int db_mode = use_bp ? 2 : (inline_top20 ? 1 : 0);
+                launch_graph(doorbell_verify_graph[db_mode][count], emit_doorbell_body, true);
                 run_doorbell_loop(round_seq, count * k_used);
                 pos += count;
                 d_pos_dirty = true;
                 verifying = false;
+                if (use_bp) {
+                    unpack_bitplane_greedy(count, compact);
+                    return {};
+                }
                 if (inline_top20) {
                     compact->assign(count, {});
                     for (int row = 0; row < count; ++row) {
@@ -21898,7 +22084,7 @@ struct GpuModel::Impl {
             d_verify_pre.alloc(prefix_state_bytes());
             copy_prefix(d_verify_pre, true);
         }
-        Vec logits = run_chunk(tokens, count, true, compact);
+        Vec logits = run_chunk(tokens, count, true, compact, false, nullptr, greedy);
         verifying = false;
         return logits;
     }
@@ -22380,11 +22566,11 @@ void GpuModel::set_image_prompt(VisionPrompt prompt) {
     check_cuda(cudaMemcpyAsync(m.d_image_positions.ptr, positions.data(), bytes,
                                cudaMemcpyHostToDevice, m.stream), "upload rotary positions");
 }
-Vec GpuModel::step(int token, bool logits, CandidateRows* compact) {
+Vec GpuModel::step(int token, bool logits, CandidateRows* compact, bool greedy) {
     if (logits && impl_->can_use_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
-        return impl_->step_decode(token, compact);
+        return impl_->step_decode(token, compact, greedy);
     }
-    return impl_->run_chunk(&token, 1, logits, compact);
+    return impl_->run_chunk(&token, 1, logits, compact, false, nullptr, greedy);
 }
 Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int checkpoint_at,
                             CandidateRows* compact, int system_at, int following) {
@@ -22431,7 +22617,9 @@ std::vector<int> GpuModel::draft_multi(int token, int count, bool limit_vocab, b
 DraftBatch GpuModel::draft_block(int token, int max_draft, double temperature, const double* uniforms) {
     return impl_->draft_block(token, max_draft, temperature, uniforms);
 }
-Vec GpuModel::verify(const int* tokens, int count, CandidateRows* compact) { return impl_->verify(tokens, count, compact); }
+Vec GpuModel::verify(const int* tokens, int count, CandidateRows* compact, bool greedy) {
+    return impl_->verify(tokens, count, compact, greedy);
+}
 void GpuModel::keep(int kept) { impl_->keep(kept); }
 GpuModel::ExpertResidency GpuModel::expert_residency() const { return impl_->expert_residency(); }
 GpuModel::ExpertCounters GpuModel::expert_counters() const { return impl_->expert_counters(); }

@@ -72,6 +72,7 @@ struct MemoryPlanInputs {
     size_t dense_vram_bytes = 0;
     size_t lora_vram_bytes = 0;
     size_t drafter_vram_bytes = 0;
+    size_t head_extra_vram_bytes = 0;
     size_t embd_bytes = 0;
 
     // Runtime & KV configuration
@@ -221,8 +222,8 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     const size_t n_rows = static_cast<size_t>(std::max(0, in.n_rows));
     const bool dual = in.dual_ep || in.dual_tp;
 
-    // 1. Resident dense weights, output head, LoRA, drafter on this GPU.
-    est.vram_dense = in.dense_vram_bytes + in.lora_vram_bytes + in.drafter_vram_bytes;
+    // 1. Resident dense weights, output head (including bit-plane delta), LoRA, drafter on this GPU.
+    est.vram_dense = in.dense_vram_bytes + in.lora_vram_bytes + in.drafter_vram_bytes + in.head_extra_vram_bytes;
 
     // 2. KV cache & conv histories on this GPU.
     constexpr int kDraftBlock = 8;

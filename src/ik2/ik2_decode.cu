@@ -527,7 +527,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, Cb, cudaMemcpyDeviceToDevice, g_s));
 #ifndef STRATA_USE_HIP
-        if (g_head_proxy.ready() &&
+        if (out_mode == OutMode::kArgmax && g_head_bitplane.ready()) {
+            g_head_bitplane.argmax_f32(W.xq, 1, W.argmax_d, nullptr, g_s);
+            CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
+        } else if (g_head_proxy.ready() &&
             (out_mode == OutMode::kArgmax || (out_mode == OutMode::kCand && g_head_proxy.k_cand <= kCandCap))) {
             g_head_proxy.shortlist_candidates(W.xq, g_s);
             k::mv_candidates(M.out_w.type, M.out_w.raw, M.out_w.q8, M.out_w.q8d, C, W.xq,
@@ -1155,6 +1158,13 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, TCb, cudaMemcpyDeviceToDevice, g_s));
+#ifndef STRATA_USE_HIP
+        if (out_mode == OutMode::kArgmax && g_head_bitplane.ready()) {
+            g_head_bitplane.argmax_f32(W.xq, T, W.argmax_d, nullptr, g_s);
+            CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, (size_t) T * 4, cudaMemcpyDeviceToHost, g_s));
+            return;
+        }
+#endif
         if (rows && !rows->native_fp4) sequence_product(M.out_w, W.xq, T, W.logits, c.n_rows);
         else tile_rows(M.out_w, 0, c.n_rows, W.x16, T, W.logits, c.n_rows);
         if (out_mode == OutMode::kArgmax || rows) {

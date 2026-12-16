@@ -12,6 +12,7 @@
 #include "ik2_sampler.hpp"
 #include "ik2_spec_policy.hpp"
 #include "ik2_head_proxy.cuh"
+#include "../head_bitplane.cuh"
 #include "../spec_metrics.hpp"
 #ifndef STRATA_USE_HIP
 #include "../qwen4/elastic_vmm.hpp"
@@ -252,6 +253,7 @@ extern cudaEvent_t g_ev;
 extern bool g_overlap;
 extern ik2::cpu::Pool* g_pool;
 extern ik2::HeadProxy g_head_proxy;
+extern tintero::bitplane::HeadBitplane g_head_bitplane;
 extern bool g_kv_vmm_enabled;
 extern double g_t_cpu, g_t_up;
 extern uint64_t g_n_cpu, g_n_wait;

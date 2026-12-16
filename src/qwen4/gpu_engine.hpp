@@ -54,6 +54,7 @@ public:
         Vec* logits;
         CandidateRows* candidates;
         uint64_t lora_generation = 0;
+        bool greedy = false;
     };
     struct VerifyRow {
         int slot;
@@ -62,6 +63,7 @@ public:
         Vec* logits;
         CandidateRows* candidates;
         uint64_t lora_generation = 0;
+        bool greedy = false;
     };
     int configure_slots(int requested);
     void select_slot(int slot);
@@ -100,7 +102,7 @@ public:
     void unload_lora(uint64_t generation);
     bool supports_images() const;
     void set_image_prompt(VisionPrompt prompt);
-    Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);
+    Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr, bool greedy = false);
     // following counts additional contiguous prompt tokens available for advisory PLE reads.
     Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1,
                       CandidateRows* top20 = nullptr, int system_at = -1, int following = 0);
@@ -121,7 +123,7 @@ public:
     // state_only permits an empty result when the caller already has a direct suffix draft.
     std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
-    Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
+    Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr, bool greedy = false);
     void keep(int kept);
 
     // Where the routed experts are, counted once per (layer, expert): VRAM (a resident layer or a

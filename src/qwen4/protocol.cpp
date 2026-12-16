@@ -145,17 +145,20 @@ struct BatchYield {
     int count = 0;
     Vec* logits = nullptr;
     CandidateRows* candidates = nullptr;
+    bool greedy = false;
 
     static BatchYield prefill(int slot, uint64_t lora_gen) {
-        return {Kind::Prefill, slot, lora_gen, {}, 0, nullptr, nullptr};
+        return {Kind::Prefill, slot, lora_gen, {}, 0, nullptr, nullptr, false};
     }
-    static BatchYield decode(int slot, uint64_t lora_gen, int token, Vec* logits, CandidateRows* candidates) {
-        BatchYield y{Kind::Decode, slot, lora_gen, {}, 1, logits, candidates};
+    static BatchYield decode(int slot, uint64_t lora_gen, int token, Vec* logits, CandidateRows* candidates,
+                             bool greedy = false) {
+        BatchYield y{Kind::Decode, slot, lora_gen, {}, 1, logits, candidates, greedy};
         y.tokens[0] = token;
         return y;
     }
-    static BatchYield verify(int slot, uint64_t lora_gen, const int* toks, int count, Vec* logits, CandidateRows* candidates) {
-        BatchYield y{Kind::Verify, slot, lora_gen, {}, count, logits, candidates};
+    static BatchYield verify(int slot, uint64_t lora_gen, const int* toks, int count, Vec* logits,
+                             CandidateRows* candidates, bool greedy = false) {
+        BatchYield y{Kind::Verify, slot, lora_gen, {}, count, logits, candidates, greedy};
         std::copy_n(toks, count, y.tokens);
         return y;
     }
@@ -357,8 +360,8 @@ struct Session {
         else cpu_model->reset();
     }
 
-    Vec step_model(int token, bool need_logits, CandidateRows* compact = nullptr) {
-        if (gpu_model) return gpu_model->step(token, need_logits, compact);
+    Vec step_model(int token, bool need_logits, CandidateRows* compact = nullptr, bool greedy = false) {
+        if (gpu_model) return gpu_model->step(token, need_logits, compact, greedy);
         return cpu_model->step(token, need_logits);
     }
 
@@ -409,6 +412,7 @@ struct Session {
                                !req.sampling.penalizes() && (req.sampling.temp <= 0 ||
                                (req.sampling.top_k > 0 && req.sampling.top_k <= 20));
         auto* compact = use_top20 ? &candidates : nullptr;
+        const bool greedy_only = use_top20 && req.sampling.temp <= 0;
         const char* dump_path = std::getenv("TINTERO_QWEN4_DUMP_LOGITS");
         // A checkpoint can be used later with different penalties. Keep its full last row.
         auto* prompt_candidates = cache || (dump_path && *dump_path) ? nullptr : compact;
@@ -772,9 +776,9 @@ struct Session {
                 // room for the last output, so the discarded padding row always fits.
                 const int rows[2] = {id, 0};
                 const auto t_v0 = spec_metrics_on ? Clock::now() : Clock::time_point{};
-                if (rid.empty()) verify_rows = gpu_model->verify(rows, 2, compact);
+                if (rid.empty()) verify_rows = gpu_model->verify(rows, 2, compact, greedy_only);
                 else {
-                    co_yield BatchYield::verify(slot, req.lora_generation, rows, 2, &verify_rows, compact);
+                    co_yield BatchYield::verify(slot, req.lora_generation, rows, 2, &verify_rows, compact, greedy_only);
                     if (stop) break;
                 }
                 if (spec_metrics_on && !serial_verify)
@@ -785,8 +789,8 @@ struct Session {
                 continue;
             }
             if (!drafting) {
-                if (rid.empty()) logits = step_model(id, true, compact);
-                else co_yield BatchYield::decode(slot, req.lora_generation, id, &logits, compact);
+                if (rid.empty()) logits = step_model(id, true, compact, greedy_only);
+                else co_yield BatchYield::decode(slot, req.lora_generation, id, &logits, compact, greedy_only);
                 if (stop) break;
                 id = pick_row(logits, 0);
                 continue;
@@ -804,9 +808,9 @@ struct Session {
                 if (n_draft <= 0) {
                     const int one[1] = {id};
                     const auto t_v0 = spec_metrics_on ? Clock::now() : Clock::time_point{};
-                    if (rid.empty()) verify_rows = gpu_model->verify(one, 1, compact);
+                    if (rid.empty()) verify_rows = gpu_model->verify(one, 1, compact, greedy_only);
                     else {
-                        co_yield BatchYield::verify(slot, req.lora_generation, one, 1, &verify_rows, compact);
+                        co_yield BatchYield::verify(slot, req.lora_generation, one, 1, &verify_rows, compact, greedy_only);
                         if (stop) break;
                     }
                     if (spec_metrics_on)
@@ -836,9 +840,9 @@ struct Session {
                 int seq[kMaxDflashVerify + 1];
                 seq[0] = id;
                 for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
-                if (rid.empty()) verify_rows = gpu_model->verify(seq, got + 1, compact);
+                if (rid.empty()) verify_rows = gpu_model->verify(seq, got + 1, compact, greedy_only);
                 else {
-                    co_yield BatchYield::verify(slot, req.lora_generation, seq, got + 1, &verify_rows, compact);
+                    co_yield BatchYield::verify(slot, req.lora_generation, seq, got + 1, &verify_rows, compact, greedy_only);
                     if (stop) break;
                 }
                 const auto t_v1 = Clock::now();
@@ -1000,9 +1004,9 @@ struct Session {
                 }
             }
             suffix_extra_proposed += suffix_extra;
-            if (rid.empty()) verify_rows = gpu_model->verify(batch, 1 + usable_drafts, compact);
+            if (rid.empty()) verify_rows = gpu_model->verify(batch, 1 + usable_drafts, compact, greedy_only);
             else {
-                co_yield BatchYield::verify(slot, req.lora_generation, batch, 1 + usable_drafts, &verify_rows, compact);
+                co_yield BatchYield::verify(slot, req.lora_generation, batch, 1 + usable_drafts, &verify_rows, compact, greedy_only);
                 if (stop) break;
             }
             const auto t_v1 = Clock::now();
@@ -1441,10 +1445,10 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                     const auto& step = job->generation.task.promise().step;
                     if (step.kind == BatchYield::Kind::Decode) {
                         decode_rows.push_back(GpuModel::DecodeRow{
-                            step.slot, step.tokens[0], step.logits, step.candidates, step.lora_generation});
+                            step.slot, step.tokens[0], step.logits, step.candidates, step.lora_generation, step.greedy});
                     } else if (step.kind == BatchYield::Kind::Verify) {
                         verify_rows.push_back(GpuModel::VerifyRow{
-                            step.slot, step.tokens, step.count, step.logits, step.candidates, step.lora_generation});
+                            step.slot, step.tokens, step.count, step.logits, step.candidates, step.lora_generation, step.greedy});
                     }
                 }
             } catch (const std::exception& e) {
