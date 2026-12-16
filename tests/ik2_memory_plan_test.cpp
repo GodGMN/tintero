@@ -400,6 +400,32 @@ int test_memory_plan_scenarios() {
         }
     }
 
+    // 1l. Bit-plane LM head VRAM accounting: split-plane (~4.4 MiB net) fits comfortably on 12 GB,
+    // while attached mode (+253 MiB) increases vram_dense and vram_required by the exact delta.
+    {
+        auto base = make_inkling2_mini_inputs();
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(20) << 30};
+        const auto res_base = check_memory_plan(base, dev, ram);
+
+        auto split = base;
+        split.head_extra_vram_bytes = size_t(4560000);  // ~4.35 MiB net delta for split-plane Q8_0
+        const auto res_split = check_memory_plan(split, dev, ram);
+        if (!res_split.ok || res_split.estimate.vram_dense != res_base.estimate.vram_dense + split.head_extra_vram_bytes ||
+            res_split.vram_required != res_base.vram_required + split.head_extra_vram_bytes) {
+            std::fprintf(stderr, "1l expected split-plane bitplane delta to fit on 4070 and match exact vram_dense\n");
+            return 12;
+        }
+
+        auto attached = base;
+        attached.head_extra_vram_bytes = size_t(253) << 20;
+        const auto res_att = check_memory_plan(attached, dev, ram);
+        if (res_att.vram_required != res_base.vram_required + attached.head_extra_vram_bytes) {
+            std::fprintf(stderr, "1l expected attached bitplane delta in vram_required\n");
+            return 13;
+        }
+    }
+
     // 2d. 16 GB CUDA card with coda transcode (L0..19 4-bit + L20..23 Q8_0 -> 4-bit): 12.81 GiB uniform fits resident.
     {
         auto in = make_inkling2_mini_inputs();

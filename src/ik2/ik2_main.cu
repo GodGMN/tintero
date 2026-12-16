@@ -783,6 +783,12 @@ bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int 
 
 // one token's product over a dense matrix kept as the GGUF's blocks, or planar
 void mv1(const Mat& m, const float* x, float* y) {
+#ifndef STRATA_USE_HIP
+    if (!m.q8 && !m.raw && !m.f16 && g_head_bitplane.owns_q8_planes()) {
+        g_head_bitplane.mv_exact_f32(x, y, g_s);
+        return;
+    }
+#endif
     if (m.q8) k::mv_q8p(m.q8, m.q8d, m.N, m.K, x, y, g_s);
     else k::mv_blocks(m.type, m.raw, m.N, m.K, x, y, g_s);
 }
@@ -808,6 +814,21 @@ size_t g_w16_n = 0;          // values it holds
 // Y [T][N] = X [T][K] . W^T: one token straight over the blocks (x32), more through an FP16 decode and a GEMM (x16).
 // A matrix larger than the decode buffer (the head: its few rows of logits) goes a token at a time over its blocks.
 void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y, int ldy) {
+#ifndef STRATA_USE_HIP
+    if (!m.q8 && !m.raw && !m.f16 && g_head_bitplane.owns_q8_planes()) {
+        if (T >= 4 && g_w16_n >= (size_t)m.K) {
+            const int rows = (int)(g_w16_n / m.K);
+            for (int r = 0; r < m.N; r += rows) {
+                const int n = std::min(rows, m.N - r);
+                g_head_bitplane.decode_rows_f16(r, n, g_w16, g_s);
+                gemm16(g_w16, n, m.K, x16, T, Y + r, ldy);
+            }
+            return;
+        }
+        for (int t = 0; t < T; ++t) g_head_bitplane.mv_exact_f32(x32 + (size_t)t * m.K, Y + (size_t)t * ldy, g_s);
+        return;
+    }
+#endif
 #ifdef STRATA_USE_HIP
     static const bool planar = getenv("IK2_DENSE_WMMA") && atoi(getenv("IK2_DENSE_WMMA"));
     static const bool selective = getenv("IK2_PREFILL_DENSE") && atoi(getenv("IK2_PREFILL_DENSE")) == 2;
@@ -1413,6 +1434,7 @@ void abl(float* y, int T, int C, int kind) {
 
 Cand g_cand;
 ik2::HeadProxy g_head_proxy;
+tintero::bitplane::HeadBitplane g_head_bitplane;
 bool g_kv_vmm_enabled = false;
 
 #ifndef STRATA_USE_HIP
@@ -2362,6 +2384,9 @@ int main(int argc, char** argv) {
     if (!out_w_ti) die("no tensor output.weight");
     c.n_rows = (int) (out_w_ti->elements() / C);
 
+    bool use_head_bitplane = false;
+    bool use_head_bitplane_split = false;
+
     // Precompute drafter VRAM and dense/LoRA estimates used by both coda auto-fit and the pre-load memory check.
     size_t drafter_vram_est = 0;
     if (!draft_path.empty()) {
@@ -2784,6 +2809,55 @@ int main(int argc, char** argv) {
                                             plan_max_lora_rank, transcode_active,
                                             transcode_active ? coda_plan.target_type : 0,
                                             transcode_active ? coda_plan.n_coda_layers : 0);
+
+#ifndef STRATA_USE_HIP
+            if (d == 0 && n_gpu == 1 && !dual() && g_fast_want && g_dense_q8 && (C % 256 == 0) &&
+                tintero::bitplane::is_supported_type((int) out_w_ti->type) &&
+                tintero::bitplane::HeadBitplane::supported()) {
+                int bp_mode = 2;  // 0 = off, 1 = on, 2 = auto
+                if (const char* v = getenv("IK2_HEAD_BITPLANE"); v && *v) {
+                    std::string s(v);
+                    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (s == "0" || s == "off" || s == "false" || s == "no") bp_mode = 0;
+                    else if (s == "1" || s == "on" || s == "true" || s == "yes") bp_mode = 1;
+                    else bp_mode = 2;
+                }
+                const bool want_proxy = getenv("IK2_HEAD_PROXY") && std::atoi(getenv("IK2_HEAD_PROXY")) != 0;
+                const bool can_split = ((int) out_w_ti->type == tintero::bitplane::kTypeQ8_0) &&
+                                       draft_path.empty() && batch_width == 1 && pin_in.suffix_window == 0 && !want_proxy;
+                const auto bp_est = tintero::bitplane::estimate_bitplane_bytes(
+                    (int) out_w_ti->type, (int) C, can_split ? c.n_rows : c.n_vocab, can_split);
+                if (bp_mode == 1) {
+                    use_head_bitplane = true;
+                    use_head_bitplane_split = can_split;
+                    pin_in.head_extra_vram_bytes = bp_est.net_extra;
+                } else if (bp_mode == 2 && !want_proxy) {
+                    if (can_split) {
+                        // Split-plane Q8_0 replaces planar Q8_0 with ~4.4 MiB net VRAM delta.
+                        auto probe = pin_in;
+                        probe.head_extra_vram_bytes = bp_est.net_extra;
+                        const auto probe_chk = ik2::memplan::check_memory_plan(probe, initial_dev_mem[d], host_ram_info, false);
+                        if (probe_chk.vram_ok) {
+                            use_head_bitplane = true;
+                            use_head_bitplane_split = true;
+                            pin_in.head_extra_vram_bytes = bp_est.net_extra;
+                        }
+                    } else if (fits) {
+                        // Attached mode needs an extra 4-bit plane (~250 MiB): auto-enable only with >= 512 MiB spare.
+                        auto probe = pin_in;
+                        probe.head_extra_vram_bytes = bp_est.net_extra;
+                        const auto probe_chk = ik2::memplan::check_memory_plan(probe, initial_dev_mem[d], host_ram_info, false);
+                        if (probe_chk.vram_ok &&
+                            probe_chk.estimate.vram_expert_cache_avail >=
+                                probe_chk.estimate.vram_expert_cache_min + (size_t(512) << 20)) {
+                            use_head_bitplane = true;
+                            use_head_bitplane_split = false;
+                            pin_in.head_extra_vram_bytes = bp_est.net_extra;
+                        }
+                    }
+                }
+            }
+#endif
             const auto chk = ik2::memplan::check_memory_plan(pin_in, initial_dev_mem[d], host_ram_info, d == 0);
             std::printf("%s\n", chk.summary.c_str());
             std::fflush(stdout);
@@ -3111,7 +3185,33 @@ int main(int argc, char** argv) {
         }
         lora_stack.clear();
     }
-    M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
+    if (use_head_bitplane && (!g_fast_want || !g_dense_q8)) {
+        use_head_bitplane = false;
+        use_head_bitplane_split = false;
+    }
+#ifndef STRATA_USE_HIP
+    if (use_head_bitplane && use_head_bitplane_split) {
+        const auto* ti = S.info("output.weight");
+        if (g_head_bitplane.init_q8_split_from_host_raw(S.data("output.weight"), (int) C, c.n_rows, c.n_vocab, g_s)) {
+            M.out_w = {};
+            M.out_w.type = (int) ti->type;
+            M.out_w.N = c.n_rows;
+            M.out_w.K = (int) C;
+            device_allocated += g_head_bitplane.total_bytes();
+            std::printf("LM-head bitplane: exact 2-stage Q8_0 split-plane (%.1f MiB total, +%.1f MiB net vs planar)\n",
+                        g_head_bitplane.total_bytes() / 1048576.0,
+                        g_head_bitplane.net_extra_bytes() / 1048576.0);
+            std::fflush(stdout);
+        } else {
+            use_head_bitplane = false;
+            use_head_bitplane_split = false;
+            M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
+        }
+    } else
+#endif
+    {
+        M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
+    }
     if (g_dense_q8) {   // (a layer's largest; the head's logits go a token at a time over its blocks)
         g_w16_n = (2 * HD + 2 * KD + (size_t) c.H * c.d_rel) * C;
         g_w16 = dalloc<uint16_t>(g_w16_n);
@@ -3620,6 +3720,20 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (d == 0 && use_head_bitplane && !use_head_bitplane_split && !g_head_bitplane.ready()) {
+        bool ok = false;
+        if (M.out_w.q8) {
+            ok = g_head_bitplane.init_q8_attached_planar(M.out_w.q8, M.out_w.q8d, (int) C, c.n_rows, c.n_vocab, g_s);
+        } else if (M.out_w.raw) {
+            ok = g_head_bitplane.init_attached_raw(M.out_w.type, M.out_w.raw, (int) C, c.n_rows, c.n_vocab, g_s);
+        }
+        if (ok) {
+            device_allocated += g_head_bitplane.total_bytes();
+            std::printf("LM-head bitplane: exact 2-stage attached (%.1f MiB)\n",
+                        g_head_bitplane.total_bytes() / 1048576.0);
+            std::fflush(stdout);
+        }
+    }
 #endif
     ExpertCache& EC = g_dev[d].EC;
     CU(cudaMemGetInfo(&fr, &tot));
@@ -3774,7 +3888,7 @@ int main(int argc, char** argv) {
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
-        bool all = !EC.pools.empty(), raw = blocks(M.out_w);
+        bool all = !EC.pools.empty(), raw = blocks(M.out_w) || g_head_bitplane.owns_q8_planes();
         for (const auto& P : EC.pools) all = all && P.n_active >= P.n_layers * c.E;
         for (const auto& Ly : M.L)
             raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
