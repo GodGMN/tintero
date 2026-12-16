@@ -204,6 +204,18 @@ same arguments and result: a note after it`, `tintero:loop_guard_tool_repeats_to
 Off for the server: `TINTERO_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
 with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completions, Anthropic Messages).
 
+## Qwen4 concurrent batching
+
+By default the native Qwen4 engine serves one active request at a time. Set `TINTERO_QWEN4_BATCH` to serve multiple concurrent conversations on one GPU; admission is independent of the 16-token speculative verification window and scales down automatically when VRAM is tight.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `TINTERO_QWEN4_BATCH` | `1` | Requested concurrent active slots on one GPU (`1` to `32`, with or without MTP / DFlash2 drafters, block projection, or live LoRA). Actual `active_slots` is clamped to what fits in free VRAM plus shrinkable expert cache after reserving per-slot state and batch workspace scratch. |
+| `TINTERO_QWEN4_CACHE_SLOTS` | `TINTERO_QWEN4_BATCH` | Total reusable prefix slots (`TINTERO_QWEN4_BATCH` to `64`). Slots beyond `active_slots` park inactive prefixes in host RAM when `TINTERO_QWEN4_PREFIX=1` and `TINTERO_QWEN4_SLOT_PARK_MIB > 0`. |
+| `TINTERO_QWEN4_SLOT_PARK_MIB` | `0` | Host RAM budget in MiB (`0` to `65536`) for parked conversation prefixes beyond `active_slots`. |
+
+See [docs/qwen4/README.md](qwen4/README.md#concurrent-requests-and-prefix-slots) for examples and benchmark commands.
+
 ## Qwen4 block projection
 
 The native Qwen4 CUDA engine can load a rank-2 projection for the 2048-wide target model. It

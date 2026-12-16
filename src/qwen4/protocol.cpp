@@ -1514,9 +1514,9 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         Weights weights(path, draft_path, lora_args);
         const int64_t trained_context = weights.integer("qwen4exp.context_length");
         if (context > trained_context) throw std::invalid_argument("requested context exceeds Qwen4 model context");
-        const int requested = env_int("TINTERO_QWEN4_BATCH", 1, 8);
+        const int requested = env_int("TINTERO_QWEN4_BATCH", 1, GpuModel::kMaxActiveSlots);
         const int park_mib = env_int("TINTERO_QWEN4_SLOT_PARK_MIB", 0, 65536);
-        const int slots = env_int("TINTERO_QWEN4_CACHE_SLOTS", requested, 32);
+        const int slots = env_int("TINTERO_QWEN4_CACHE_SLOTS", requested, std::max(64, GpuModel::kMaxActiveSlots));
         const bool multi_requested = serve && (requested > 1 || (park_mib && slots > 1));
         const bool batch_enabled = multi_requested;
         const bool enable_mtp = !draft_path.empty() || env_flag_default_on("TINTERO_QWEN4_MTP");
