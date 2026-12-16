@@ -155,10 +155,13 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             } else if constexpr (quant == qwen4::QUANT_IQ4_XS) {
                 sum = iq4_dot(p, x, width, lane);
             } else if constexpr (quant == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(quant)) {
+                // Each IQ2_XS and IQ2_XXS code describes eight consecutive
+                // weights. Keep its grid lookup and signs in one lane.
+                constexpr bool adjacent = quant == qwen4::QUANT_IQ2_XS || quant == qwen4::QUANT_IQ2_XXS;
                 for (size_t base = 0; base < width; base += 256) {
 #pragma unroll
                     for (int g = 0; g < 8; ++g) {
-                        const size_t i = base + g * lanes + lane;
+                        const size_t i = base + (adjacent ? lane * 8 + g : g * lanes + lane);
                         sum += qwen4::unpack<quant>(p, int(i)) * x[i];
                     }
                 }

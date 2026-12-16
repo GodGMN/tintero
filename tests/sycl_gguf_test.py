@@ -18,6 +18,9 @@ def check_formats(run):
         name = GGMLQuantizationType(kind).name
         payload = make_quant_bytes(rng, (2048, 64), kind)
         run(2048, 64, kind, payload, f"{name} 64x2048", success=True)
+        if kind in (GGMLQuantizationType.IQ2_XS, GGMLQuantizationType.IQ2_XXS):
+            # Down projections span two 256-weight blocks per row.
+            run(512, 64, kind, payload[:len(payload) // 4], f"{name} 64x512", success=True)
 
 
 def main():

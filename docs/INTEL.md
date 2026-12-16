@@ -58,6 +58,23 @@ is available, restrict visibility with `ONEAPI_DEVICE_SELECTOR` and check
 the printed device name. A missing Intel GPU is an error. CPU execution
 requires an explicit option. Use a separate build directory from HIP or CUDA.
 
+### Optional B50 matrix check
+
+The standalone check uses the experimental oneAPI `joint_matrix` extension.
+Run it on the B50 in the oneAPI shell after the normal build.
+
+```sh
+icpx -O3 -std=c++20 -fsycl -Isrc tests/sycl_b50_matrix.cpp -o build-intel/b50-matrix-check
+ONEAPI_DEVICE_SELECTOR=level_zero:gpu build-intel/b50-matrix-check
+```
+
+The four cases compare every output to a scalar host reference. FP16 uses
+FP32 accumulation and tiles of 1×16×16 and 8×16×16 (M×N×K). Signed INT8
+uses INT32 accumulation and tiles of 1×16×32 and 8×16×32. A pass establishes
+that these operations work on the selected GPU. The Qwen4 projections still
+decode packed IQ weights directly and use subgroup reductions. The check
+does not measure XMX utilization during inference.
+
 ## First model run
 
 Use the [Qwen4 GGUF instructions](qwen4/README.md) to put both IQ3_XXS shards
@@ -395,3 +412,62 @@ The 14.6% and 10.4% warm decode gains measure the platform change as a whole.
 CPU, memory, storage and PCIe changed together. The resident preset keeps
 expert weights and much of the inference state on the B50, so the transfer
 benchmark by itself is a poor predictor of decode speed.
+
+### Intel compute runtime update on the 9900X
+
+On the same host we upgraded seven packages together on 16 December 2026.
+The Level Zero GPU driver and OpenCL runtime moved from 26.31.39395.14 to
+26.44.40734.11, the Level Zero loader and headers from 1.32.0 to 1.34.0,
+IGC and its OpenCL frontend from 2.40.13 to 2.43.10, and GMM from 22.10.1
+to 22.10.2. Linux, the xe kernel driver, firmware and the 70 W power cap
+stayed unchanged.
+
+We reused the e1522d10 executable and the resident preset above. A fresh
+control run preceded the upgrade. Each of two processes after the upgrade
+ran one warm-up, three short requests and three padded requests. The last
+column pools the six warm samples for each input length.
+
+| Input tokens | Original reference | Fresh control | Updated run 1 | Updated run 2 | Updated median |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 41 | 16.69 | 16.71 | 19.25 | 18.92 | 19.07 tok/s |
+| 256 | 16.21 | 16.28 | 18.69 | 18.53 | 18.61 tok/s |
+
+Median warm prompt time fell from 2.099 s to 1.983 s for 41 tokens and
+from 13.251 s to 12.565 s for 256. The 14 post-upgrade generations all
+matched the corresponding 48 greedy token IDs. These results measure the
+seven packages together. They cannot isolate the effect of any one library.
+
+During the two updated runs, the engine used the B50 at `0000:07:00.0`.
+Peak sampled resident VRAM was 13.39 GiB. The package reached 66 °C and
+VRAM reached 62 °C. Of 258 half-second samples with an active engine, 252
+reported `pl2` and six reported `none`. Neither `reason_thermal` nor
+`reason_prochot` was asserted. The xe boot warning about the thermal mailbox
+coexisted with working temperature sensors.
+
+### IQ2 expert projections on the B50
+
+For IQ2_XS and IQ2_XXS, each of 32 lanes now reads eight adjacent values
+in a 256-weight block. This lets a single lane reuse the grid index and
+sign bits. In an isolated test with eight experts from the two GGUF shards,
+the median time per projection fell by roughly 6–9% at widths 512 and
+2,048. IQ2_S, IQ3_S and IQ3_XXS slowed down with this layout, so they keep
+the strided mapping. Grouping four or eight rows per work-group also failed
+to improve these IQ3 measurements.
+
+With the updated runtime, two consecutive runs using matching compiler
+options measured the following warm medians. Each cell represents three
+generations after warm-up.
+
+| Input tokens | Original mapping | Adjacent IQ2_XS and IQ2_XXS | Decode gain |
+| ---: | ---: | ---: | ---: |
+| 41 | 18.90 tok/s | 19.46 tok/s | 2.9% |
+| 256 | 18.51 tok/s | 19.07 tok/s | 3.0% |
+
+The changed accumulation order can affect FP32 rounding. All seven greedy
+sequences in this comparison matched the original IDs. Other prompts can
+still diverge, especially when competing logits are close.
+
+A clean Release build with the new mapping passed all three SYCL tests
+and matched the same seven sequences. Its three warm runs per prompt gave
+medians of 19.65 tok/s for 41 input tokens and 19.19 tok/s for 256.
+Median prompt times were 1.920 s and 12.178 s respectively.
