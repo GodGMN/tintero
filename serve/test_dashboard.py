@@ -113,8 +113,15 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(json.loads(self.cfg.read_text())["args"], args)
 
     def test_inkling_context_reload_with_host_slot_park(self):
+        self.check_parked_context(slot_park_mib=8192)
+
+    def test_inkling_context_reload_with_disk_slot_park(self):
+        self.check_parked_context(slot_park_mib=0, slot_disk_mib=4096)
+        self.assertEqual(json.loads(self.req("GET", "/health")[2])["slot_disk_mib"], 4096)
+
+    def check_parked_context(self, **budgets):
         self.cfg.write_text(json.dumps({"exe": "tintero", "args": ["--max-context", "65536", "--cache-slots", "4"]}))
-        self.engine.info.update(engine_kind="ik2", cache_slots=4, slot_park_mib=8192)
+        self.engine.info.update(engine_kind="ik2", cache_slots=4, **budgets)
         self.engine.shutdown = lambda: None
         self.engine.restart = lambda: None
         seen = []

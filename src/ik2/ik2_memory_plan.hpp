@@ -86,6 +86,7 @@ struct MemoryPlanInputs {
     int cache_slots = 1;
     bool slot_park_host = false;
     size_t slot_park_mib = 0;
+    size_t slot_disk_mib = 0;
     std::string kv_format = "f16";
     size_t kv_row_bytes_sliding = 0;
     size_t kv_row_bytes_global = 0;
@@ -559,8 +560,16 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
 
     if (in.slot_park_host && in.batch_width == 1 && in.cache_slots > 1) {
-        // SlotStorage::allocate immediately pins slab(0) (one conversation cache).
-        est.ram_slot_park = kv_full_single + conv_hist_single;
+        const size_t full = kv_full_single + conv_hist_single;
+        if (in.slot_disk_mib) {
+            // Packed slots stage the incoming and outgoing payloads during a swap.
+            const size_t ram = in.slot_park_mib << 20;
+            const size_t transfer = std::min(full, std::max(ram, in.slot_disk_mib << 20));
+            est.ram_slot_park = 2 * transfer + std::min(ram, size_t(in.cache_slots - 2) * full);
+        } else {
+            // Pinned-only mode immediately allocates the first full slab.
+            est.ram_slot_park = full;
+        }
     }
     if (in.serve_mode && in.fits_all_experts && in.host_mmap && !in.managed_experts) {
         est.ram_embd_owned = in.embd_bytes;

@@ -3057,11 +3057,12 @@ class Service:
         with self.fifo:                                  # the request in flight finishes first
             with self.status_lock:
                 self.reload["state"] = "running"
+            # Only VRAM-backed Inkling slots divide the requested context.
+            info = getattr(self.engine, "info", {}) or {}
+            parked = any(int(info.get(key) or 0) > 0 for key in ("slot_park_mib", "slot_disk_mib"))
+            cache_slots = int(info.get("cache_slots", 1)) if info.get("engine_kind") == "ik2" and not parked else 1
             if self.unloaded and hasattr(self.engine, "alive") and not self.engine.alive():
                 # the model is not loaded: nothing to restart - the next load starts with the new size
-                info = getattr(self.engine, "info", {}) or {}
-                host_park = int(info.get("slot_park_mib", 0) or 0) > 0
-                cache_slots = int(info.get("cache_slots", 1)) if info.get("engine_kind") == "ik2" and not host_park else 1
                 if hasattr(self.engine, "set_context"):
                     self.engine.set_context(n * cache_slots)
                 self.engine.max_context = n
@@ -3073,11 +3074,6 @@ class Service:
             print(f"[tintero] reloading the model with a {n}-token context (was {old}) ...", flush=True)
             err = None
             t0 = time.time()
-            # Inkling reports per-conversation capacity in READY and takes the sum across caches in --max-context,
-            # except when pinned host slot parking keeps --max-context per slot.
-            info = getattr(self.engine, "info", {}) or {}
-            host_park = int(info.get("slot_park_mib", 0) or 0) > 0
-            cache_slots = int(info.get("cache_slots", 1)) if info.get("engine_kind") == "ik2" and not host_park else 1
             try:
                 self._restart_with(n, cache_slots)
                 self.engine.load_s = round(time.time() - t0, 1)
@@ -5525,7 +5521,7 @@ def make_handler(svc: Service):
                     rec["reasoning_effort"] = (effort_name if named else effort_level)(
                         svc.default_effort) or svc.default_effort
                 engine_info = getattr(svc.engine, "info", {})
-                slot_info = {key: engine_info[key] for key in ("cache_slots", "active_slots", "slot_park_mib")
+                slot_info = {key: engine_info[key] for key in ("cache_slots", "active_slots", "slot_park_mib", "slot_disk_mib")
                              if key in engine_info}
                 status = "reloading" if svc.reloading() else "ok"
                 engine_ready = getattr(svc.engine, "ready", getattr(svc.engine, "alive", None))

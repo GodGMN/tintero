@@ -241,6 +241,94 @@ same arguments and result: a note after it`, `tintero:loop_guard_tool_repeats_to
 Off for the server: `TINTERO_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
 with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completions, Anthropic Messages).
 
+## Parking inactive conversations on disk
+
+Use an existing private directory on a local SSD. The native CUDA and HIP engines use temporary files.
+Set `TINTERO_SLOT_DISK_DIR` to choose their location. The system temporary directory is the default
+and may be a RAM filesystem. The files contain unencrypted model state and disappear when closed.
+To reuse prompts across restarts, see [Persistent text prefixes](#persistent-text-prefixes).
+
+For Qwen4, this example keeps one conversation active and up to seven inactive, with 1 GiB
+of RAM and 16 GiB of disk space for parked payloads. Add these values to the run config.
+
+```json
+{
+  "env": {
+    "TINTERO_QWEN4_PREFIX": "1",
+    "TINTERO_QWEN4_BATCH": "1",
+    "TINTERO_QWEN4_CACHE_SLOTS": "8",
+    "TINTERO_QWEN4_SLOT_PARK_MIB": "1024",
+    "TINTERO_QWEN4_SLOT_DISK_MIB": "16384"
+  }
+}
+```
+
+For Inkling use `IK2_BATCH=1`, `IK2_CACHE_SLOTS=8`, `IK2_SLOT_PARK_MIB=1024` and
+`IK2_SLOT_DISK_MIB=16384`. Each conversation can use the full requested context.
+The engine keeps the active KV allocation on the GPU. Multiple Inkling slots disable
+elastic VMM and slab growth, so check the VRAM required for the selected context.
+
+With disk enabled, the engine packs live rows and moves the least recently used RAM entries to disk.
+Set the RAM budget to zero for disk-only parking. The budgets cover retained payloads.
+Allow additional RAM for session metadata, checkpoints, OS file caching and up to two payloads
+during a swap. One background writer runs at a time. Switching again may wait for it.
+Restoring a prefix reads and checks the file synchronously before uploading it to the GPU.
+Oversized entries, I/O errors and damaged files cause a fresh prefill.
+
+Check `slot_disk_mib` in `/health`. Enable `TINTERO_QWEN4_BATCH_TRACE=1` or `IK2_SLOT_TRACE=1`
+to log restored bytes and file read time. To compare cold prefill, RAM and disk on a single model,
+run the following with the server stopped. The benchmark uses synthetic token IDs, switches between
+three prompts and checks the first prompt's greedy output on return. It reports time to first token,
+reused tokens and memory. File reads may hit the OS page cache.
+
+```sh
+python3 tools/prefix_disk_bench.py --engine build/tintero --model /path/to/model.gguf --directory /path/to/ssd
+```
+
+## Persistent text prefixes
+
+On Linux the native engine can save a completed text prompt, including its KV, recurrent state
+and final logits, before generating the reply. After restarting, load the same model and send the
+conversation history as usual. An exact match can use the saved logits. For an extended prompt,
+Inkling resumes at the saved length and Qwen4 can replay the last incomplete chunk. The client
+still manages the chat history. Model startup and processing new tokens still take time.
+
+This feature is off by default. Create a dedicated local directory owned by the account running
+the engine, for example with `install -d -m 700 "$HOME/.local/share/tintero/prefixes"`.
+Set both variables in the engine environment. Use the absolute path visible to the engine in
+a JSON run config. The example allows up to 8 GiB.
+
+```sh
+export TINTERO_PREFIX_PERSIST_DIR="$HOME/.local/share/tintero/prefixes"
+export TINTERO_PREFIX_PERSIST_MIB=8192
+```
+
+- Inkling requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-backed KV and no drafter.
+  Select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed.
+- Qwen4 requires `TINTERO_QWEN4_PREFIX=1`. DFlash and requests with system-prefix hints are excluded.
+- Image requests, LoRA and block projection configurations skip persistence. A single slot works.
+  The persistent budget is independent of temporary slot parking. Enabling both can write the same
+  context twice. Allow RAM for one additional packed snapshot and disk bandwidth for each new prompt.
+- Files contain **unencrypted token IDs, logits and model state**. Use a separate directory per trusted
+  user and engine. One process holds the directory lock. A busy or unsafe directory disables persistence.
+  To clear the cache, stop the engine and remove the dedicated directory. Unsetting the variables
+  stops future use and leaves existing files on disk.
+- At most 64 snapshots share the budget. The engine evicts older entries and removes files unused for
+  seven days on the next cache operation. It publishes writes atomically and waits for the background
+  writer on normal shutdown. An interrupted write can lose the newest prompt.
+- Matching requires the same executable and GGUF shard identities (local file metadata), context size,
+  compatible engine settings and matching token IDs. Changing builds or moving weights can invalidate
+  entries. A missing, incompatible or damaged snapshot falls back to prompt processing.
+
+To test with synthetic prompts, add `--restart` to the benchmark. It uses a private temporary directory,
+starts a new engine for each request and checks greedy output for the original prompt and a four-token
+extension against cold runs. It reports engine startup separately from time to first token. Use a depth
+aligned to the Qwen4 prefill chunk to measure full reuse.
+
+```sh
+python3 tools/prefix_disk_bench.py --restart --engine build/tintero --model /path/to/model.gguf --directory /path/to/ssd --depth 32768 --context 36864
+```
+
 ## Qwen4 concurrent batching
 
 By default the native Qwen4 engine serves one active request at a time. Set `TINTERO_QWEN4_BATCH` to serve multiple concurrent conversations on one GPU; admission is independent of the 16-token speculative verification window and scales down automatically when VRAM is tight.
@@ -248,8 +336,9 @@ By default the native Qwen4 engine serves one active request at a time. Set `TIN
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `TINTERO_QWEN4_BATCH` | `1` | Requested concurrent active slots on one GPU (`1` to `32`, with or without MTP / DFlash2 drafters, block projection, or live LoRA). Actual `active_slots` is clamped to what fits in free VRAM plus shrinkable expert cache after reserving per-slot state and batch workspace scratch. |
-| `TINTERO_QWEN4_CACHE_SLOTS` | `TINTERO_QWEN4_BATCH` | Total reusable prefix slots (`TINTERO_QWEN4_BATCH` to `64`). Slots beyond `active_slots` park inactive prefixes in host RAM when `TINTERO_QWEN4_PREFIX=1` and `TINTERO_QWEN4_SLOT_PARK_MIB > 0`. |
+| `TINTERO_QWEN4_CACHE_SLOTS` | `TINTERO_QWEN4_BATCH` | Total reusable prefix slots (`TINTERO_QWEN4_BATCH` to `64`). With `TINTERO_QWEN4_PREFIX=1`, slots beyond `active_slots` use the RAM and disk budgets below. |
 | `TINTERO_QWEN4_SLOT_PARK_MIB` | `0` | Host RAM budget in MiB (`0` to `65536`) for parked conversation prefixes beyond `active_slots`. |
+| `TINTERO_QWEN4_SLOT_DISK_MIB` | `0` | Additional disk budget in MiB for [inactive conversations](#parking-inactive-conversations-on-disk). Zero disables disk writes. |
 
 See [docs/qwen4/README.md](qwen4/README.md#concurrent-requests-and-prefix-slots) for examples and benchmark commands.
 
@@ -379,8 +468,9 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_KV` | `f16` | Accepted values: `f16` (alias `fp16`), `fp8` (alias `e4m3`), `fp8-global`, `fp4-global`, and `fp4` (HIP only). `fp8` stores all KV layers in FP8 E4M3 (half the bytes of FP16: 16 KB vs 32 KB per token for global layers; against the reference it changed 5 of 48 top-1 tokens where FP16 changed none, docs/INKLING2.md 6.1). `fp8-global` stores global layers in FP8 E4M3 and keeps sliding layers in FP16. On CUDA (SM 80+) and HIP (RDNA 3/3.5), `fp4-global` packs global K and V into E2M1 blocks (72 bytes per 128-channel head for K and 72 for V, including scales) and keeps sliding layers in FP8 E4M3. On HIP, `fp4` also packs the sliding-window ring in E2M1; CUDA rejects `fp4` at startup. Both FP4 modes require 128-wide heads. |
 | `IK2_PAGED_KV` | `0` | HIP only (CUDA rejects `1` at startup). Set `1` to store global KV in 16-token pages. Requires quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`) and 128-wide heads. |
 | `IK2_BATCH` | `1` | Maximum concurrent active requests in `--serve` mode (`1` to `32`; up to `8` when combined with `--draft`). When `> 1`, `--max-context` is divided across the batch slots and `--cache-slots` must be omitted or equal to `IK2_BATCH`. |
-| `IK2_CACHE_SLOTS` | `1` | Number of resident conversation cache slots (same as `--cache-slots`). Single-GPU `--serve` only. Without `IK2_SLOT_PARK_MIB`, `--max-context` is divided evenly across slots. |
-| `IK2_SLOT_PARK_MIB` | `0` | Pinned host RAM budget in MiB for non-active conversation caches when `--cache-slots` / `IK2_CACHE_SLOTS > 1` and `IK2_BATCH == 1` (ignored with a warning when `IK2_BATCH > 1`). Keeps one full `--max-context` cache per slot instead of dividing `--max-context` across slots, lazily pinning each slot's host slab on first park; caches that exceed the budget or OS pin limit are dropped gracefully and their conversations restart when selected again. |
+| `IK2_CACHE_SLOTS` | `1` | Number of resident conversation cache slots (same as `--cache-slots`). Single-GPU `--serve` only. When both parking budgets are zero, `--max-context` is divided evenly across slots. |
+| `IK2_SLOT_DISK_MIB` | `0` | Disk budget in MiB for [inactive conversations](#parking-inactive-conversations-on-disk). Requires multiple slots and `IK2_BATCH=1`. |
+| `IK2_SLOT_PARK_MIB` | `0` | With disk enabled, the budget covers packed live rows in host RAM. Otherwise this is the pinned host RAM budget in MiB for non-active conversation caches when `--cache-slots` / `IK2_CACHE_SLOTS > 1` and `IK2_BATCH == 1` (ignored with a warning when `IK2_BATCH > 1`). Keeps one full `--max-context` cache per slot instead of dividing `--max-context` across slots, lazily pinning each slot's host slab on first park; caches that exceed the budget or OS pin limit are dropped gracefully and their conversations restart when selected again. |
 | `IK2_SEED` | random each start | Base seed for sampled requests that send no `seed`. Unset, each engine start draws a fresh one, so a restart does not repeat earlier samples. A request's own `seed` always reproduces. |
 | `IK2_WARM` | model profile | Read expert counts from this file at startup. An empty value starts cold. |
 | `IK2_POP_OUT` | model profile | Save the updated counts here on clean shutdown. An empty value disables saving. The resident decoder normally counts on the GPU. An explicit output path selects the existing host profiling path. |

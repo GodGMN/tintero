@@ -26,6 +26,8 @@
 #include "ik2_draft_weights.hpp"
 #include "ik2_loop_q8.hpp"
 #include "ik2_memory_plan.hpp"
+#include "ik2_slot_rows.hpp"
+#include "../persistent_prefix.hpp"
 #include <cerrno>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
@@ -266,13 +268,8 @@ size_t device_allocated = 0;  // Single-GPU allocations charged against an expli
 // Captured graphs point at the active cache. Exchange its live rows with another
 // slot between requests, leaving every recorded device address valid.
 struct SlotStorage {
-    struct Region {
-        uint8_t* active;
-        size_t rows, stride, page;
-        size_t bytes(size_t length) const {
-            return std::min(rows, (length + page - 1) / page * page) * stride;
-        }
-    };
+    using Region = SlotRegion;
+    std::unique_ptr<PackedSlots> packed;
     std::vector<Region> regions;
     std::vector<uint8_t*> parked;   // host_park: slot i's pinned slab, locked when that slot is first parked
     std::vector<uint8_t> valid;     // host_park: parked[i] holds slot i's rows (0: nothing kept for that slot)
@@ -319,9 +316,25 @@ struct SlotStorage {
         pinned += per_cache;
         return parked[slot];
     }
-    bool kept(int slot) const { return !host_park || valid[slot] != 0; }
+    bool kept(int slot) const { return packed ? packed->kept(slot) : !host_park || valid[slot] != 0; }
+    void discard(int slot) {
+        if (packed) packed->discard(slot);
+        else if (host_park) valid[slot] = 0;
+    }
+    static void download(uint8_t* dst, const uint8_t* src, size_t n) {
+        CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, g_s));
+    }
+    static void upload(uint8_t* dst, const uint8_t* src, size_t n) {
+        CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, g_s));
+    }
+    static void sync() { CU(cudaStreamSynchronize(g_s)); }
 
-    void allocate(int slots, size_t park_mib = 0) {
+    void allocate(int slots, size_t park_mib, size_t disk_mib) {
+        if (disk_mib) {
+            packed = std::make_unique<PackedSlots>(regions, slots, park_mib << 20, disk_mib << 20,
+                                                   tintero::prefix_directory(), env_enabled("IK2_SLOT_TRACE"));
+            return;
+        }
         size_t bytes = 0;
         for (const Region& r : regions) bytes += r.rows * r.stride;
         per_cache = bytes;
@@ -348,7 +361,11 @@ struct SlotStorage {
                          slots, bytes / 1048576., tile / 1048576.);
         }
     }
-    void exchange(int from, int to, size_t outgoing, size_t incoming) {
+    bool exchange(int from, int to, size_t outgoing, size_t incoming) {
+        if (packed) {
+            auto zero = [](uint8_t* dst, size_t n) { CU(cudaMemsetAsync(dst, 0, n, g_s)); };
+            return packed->exchange(from, to, outgoing, incoming, download, upload, zero, sync);
+        }
         if (host_park) {
             // The active slot's live rows go out to its own pinned slab over PCIe and the incoming slot's come back
             // the same way.  No swap: parked[i] is slot i's rows throughout (the VRAM path reaches that invariant by
@@ -367,7 +384,7 @@ struct SlotStorage {
             }
             CU(cudaStreamSynchronize(g_s));
             valid[from] = saved ? 1 : 0;
-            return;
+            return incoming != 0;
         }
         uint8_t* stored = parked[to];
         auto copy = [](uint8_t* dst, const uint8_t* src, size_t n) {
@@ -389,9 +406,15 @@ struct SlotStorage {
         }
         CU(cudaStreamSynchronize(g_s));
         std::swap(parked[from], parked[to]);
+        return incoming != 0;
     }
     // Fork the active history in place. The victim's backing allocation now holds the original.
     void preserve(int from, int to, size_t length) {
+        if (packed) {
+            packed->discard(to);
+            packed->save(from, length, download, sync);
+            return;
+        }
         // The rows go to the fork's new home: on the host path the slab of the slot that gives up the active cache
         // (from) - it is the one that becomes parked - and on the VRAM path parked[to], which the swap below then
         // moves onto from's index. (The receiving slot's own slab turns stale; its next park overwrites it.)
@@ -1806,10 +1829,20 @@ int main(int argc, char** argv) {
             if (end != park_env && park_value > 0) slot_park_mib = (size_t) park_value;
         }
     }
+    size_t slot_disk_mib = 0;
+    if (const char* value = getenv("IK2_SLOT_DISK_MIB"); value && *value) {
+        char* end = nullptr;
+        errno = 0;
+        const auto mib = std::strtoull(value, &end, 10);
+        if (errno || *end || *value == '-' || mib > (~size_t{0} >> 20)) die("invalid IK2_SLOT_DISK_MIB");
+        slot_disk_mib = size_t(mib);
+    }
+    if (slot_disk_mib && (cache_slots < 2 || batch_width != 1))
+        die("IK2_SLOT_DISK_MIB needs multiple cache slots and IK2_BATCH=1");
     if (slot_park_mib && cache_slots < 2) die("IK2_SLOT_PARK_MIB needs more than one cache slot");
     if (slot_park_mib > 0 && batch_width > 1)
         std::fprintf(stderr, "conversation slots: IK2_SLOT_PARK_MIB is ignored when IK2_BATCH > 1\n");
-    const bool slot_park_host = slot_park_mib > 0 && cache_slots > 1 && batch_width == 1;   // (the exchange path)
+    const bool slot_park_host = (slot_park_mib || slot_disk_mib) && cache_slots > 1 && batch_width == 1;   // (the exchange path)
     const int user_ctx = ctx;
     if (!slot_park_host) ctx /= cache_slots;
     std::vector<int> prompt;
@@ -2505,6 +2538,7 @@ int main(int argc, char** argv) {
         pin_in.cache_slots = cache_slots;
         pin_in.slot_park_host = slot_park_host;
         pin_in.slot_park_mib = slot_park_mib;
+        pin_in.slot_disk_mib = slot_disk_mib;
         pin_in.kv_format = kv_format_name();
         pin_in.kv_row_bytes_sliding = kv_row_bytes(KD, true);
         pin_in.kv_row_bytes_global = kv_row_bytes(KD, false);
@@ -3364,8 +3398,16 @@ int main(int argc, char** argv) {
     } else
         suffix_window = 0;
 
+    tintero::PersistentPrefixes persistent;
+    if (serve) {
+        const std::string layout = std::string("inkling/") + kv_format_name() + "/" + std::to_string(chunk) +
+                                   "/" + std::to_string(paged_kv);
+        persistent.open(S.paths, layout, ctx, c.n_vocab,
+                        n_gpu == 1 && batch_width == 1 && !use_kv_slabs && !drafter &&
+                        !live_lora && lora_args.empty() && g_abl_r.empty());
+    }
     SlotStorage slot_storage;
-    if (batch_width == 1 && cache_slots > 1) {
+    if (batch_width == 1 && (cache_slots > 1 || persistent)) {
         for (const Visit& v : M.V) {
             const size_t page = M.L[v.l].paged_kv ? 16 : 1;
             const size_t row = kv_row_bytes(KD, M.L[v.l].sliding);
@@ -3377,7 +3419,7 @@ int main(int argc, char** argv) {
         if (drafter)
             for (const auto& span : ik2::draft::cache_spans(drafter))
                 slot_storage.add(span.ptr, span.rows, span.row_bytes);
-        slot_storage.allocate(cache_slots, slot_park_host ? slot_park_mib : 0);
+        if (cache_slots > 1) slot_storage.allocate(cache_slots, slot_park_host ? slot_park_mib : 0, slot_disk_mib);
     }
     // the work buffers and the expert cache, a set a GPU
     for (int d = 0; d < n_gpu; ++d) {
@@ -4667,7 +4709,7 @@ int main(int argc, char** argv) {
                     if (i == active_slot) reset(conversations[i]);
                     else {
                         clear_meta(conversations[i]);
-                        if (slot_storage.host_park && i < (int) slot_storage.valid.size()) slot_storage.valid[i] = 0;
+                        slot_storage.discard(i);
                     }
                 }
             }
@@ -4816,9 +4858,9 @@ int main(int argc, char** argv) {
             const bool drafts = drafter && g_fast && g_block;   // (the request loop's spec_on)
             const bool adaptive_suffix = !getenv("IK2_SPEC_SUFFIX") || atoi(getenv("IK2_SPEC_SUFFIX"));   // (SpecCtl::suffix_on)
             const int lookup = suffix_window > 0 || (drafts && adaptive_suffix) ? 1 : 0;
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu live_lora=%d dflash=%d mtp=%d lookup=%d%s\n",
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu slot_disk_mib=%zu live_lora=%d dflash=%d mtp=%d lookup=%d%s\n",
                         kv_format_name(), ctx, n_gpu, cache_slots, has_ablate, has_ablate,
-                        slot_storage.host_park ? slot_park_mib : 0, live_lora ? 1 : 0, drafts && dflash ? 1 : 0,
+                        slot_park_host ? slot_park_mib : 0, slot_disk_mib, live_lora ? 1 : 0, drafts && dflash ? 1 : 0,
                         drafts && !dflash ? 1 : 0, lookup, g_expert_info.c_str());
             std::printf("READY %d stop\n", ctx);
         } else {
@@ -5022,6 +5064,8 @@ int main(int argc, char** argv) {
             size_t L = 0, best_reusable = 0;
             int selected = active_slot, restore = -1;
             for (int i = 0; i < cache_slots; ++i) {
+                if (slot_storage.packed && i != active_slot && !slot_storage.kept(i) && !conversations[i].hist.empty())
+                    clear_meta(conversations[i]);
                 const auto& candidate = conversations[i];
                 const bool live = (i == active_slot || slot_storage.kept(i)) &&
                                   candidate.ablate == req_ablate &&
@@ -5047,15 +5091,12 @@ int main(int argc, char** argv) {
             }
             if (selected != active_slot) {
                 const int previous = active_slot;
-                if (!slot_storage.kept(selected)) {
-                    // The pinned budget ran out, so nothing was kept for this slot: start it over instead of
-                    // feeding the engine rows that are not there.
+                const size_t incoming = slot_storage.kept(selected) ? conversations[selected].hist.size() : 0;
+                if (!slot_storage.exchange(previous, selected, conversations[previous].hist.size(), incoming)) {
                     clear_meta(conversations[selected]);
                     L = 0;
                     restore = -1;
                 }
-                slot_storage.exchange(previous, selected, conversations[previous].hist.size(),
-                                      conversations[selected].hist.size());
                 if (!slot_storage.kept(previous)) clear_meta(conversations[previous]);
                 active_slot = selected;
             }
@@ -5119,6 +5160,23 @@ int main(int argc, char** argv) {
                 }
             }
             slot.ablate = req_ablate;
+            const bool persist_text = persistent && emb_path.empty() && !req_ablate;
+            bool loaded = false;
+            if (persist_text && L < ids.size()) {
+                auto hit = persistent.load(ids, L, [&](size_t n, size_t boundary) {
+                    return boundary ? size_t(0) : packed_bytes(slot_storage.regions, n);
+                });
+                if (hit.length) {
+                    clear_meta(slot);
+                    L = hit.length;
+                    ensure_kv_slabs(M, (int)L);
+                    unpack_rows(slot_storage.regions, L, hit.data, SlotStorage::upload, SlotStorage::sync);
+                    hist.assign(ids.begin(), ids.begin() + L);
+                    hist_sig.assign(L, 0);
+                    last = std::move(hit.logits);
+                    loaded = true;
+                }
+            }
             const int cached = (int) L;
             if (live_lora && lora_cache_budget > 0) {
                 std::fprintf(stderr, "ik2 live prefix: %d reused, %zu/%zu archived bytes\n",
@@ -5193,9 +5251,14 @@ int main(int argc, char** argv) {
                 busy = false;
                 continue;
             }
-            if (L < ids.size()) {
+            if (L < ids.size() || loaded) {
                 hist = ids;
                 hist_sig = sig;
+                if (persist_text && L < ids.size()) {
+                    persistent.save(ids, 0, last, packed_bytes(slot_storage.regions, ids.size()), [&] {
+                        return pack_rows(slot_storage.regions, ids.size(), SlotStorage::download, SlotStorage::sync);
+                    });
+                }
                 // Branching invalidates newer snapshots. Reuse an empty slot before evicting a shared prefix.
                 for (size_t i = 0; i < snaps.size(); ++i) {
                     const int s_idx = (snap_next + (int)i) % (int)snaps.size();
