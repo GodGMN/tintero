@@ -15223,6 +15223,15 @@ struct GpuModel::Impl {
             w = d_dense_stage.as<uint8_t>();
         }
         if (M <= kGemvMaxTokens || exact_rows || !tensor_cores) {
+            // Eight-bit activations turn the row sums into integer dot products, which is what
+            // lets a decode step keep up with the memory it reads.
+            if (tensor_cores && !exact_rows && use_dense_q8(tv.width) &&
+                size_t(M) * tv.width <= d_small_q8.bytes) {
+                tq1_0::launch_quantize_q8_1(d_x, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), tv.width, M, stream);
+                tq1_0::launch_gemv_q8_1(w, tv.row_bytes, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), d_y,
+                                        tv.width, tv.rows, M, stream);
+                return;
+            }
             tq1_0::launch_gemv(w, tv.row_bytes, d_x, d_y, tv.width, tv.rows, M, stream);
             return;
         }
