@@ -20,9 +20,9 @@ struct Weights::Impl {
     std::optional<sycl::queue> queue;
     bool subgroup32 = false;
     bool half_attention = false;
-    bool xmx = false;
+    bool xmx = false, xmx8 = false;
     std::optional<DeviceBuffer<sycl::half>> split_scores, sparse_values;
-    size_t xmx_calls = 0;
+    size_t xmx_calls = 0, xmx_launches = 0;
 
     // Cache one matrix per entry, including only the selected slices of routed experts.
     // Copy directly from the file mapping. Keeping host mirrors would exhaust small systems.
@@ -85,6 +85,7 @@ struct Weights::Impl {
             if (!half_attention || !tintero::intel::supports_xmx_attention(device))
                 throw std::runtime_error("--xmx requires Intel GPU FP16 joint_matrix support for 4x16x16");
             xmx = true;
+            xmx8 = tintero::intel::supports_xmx_attention(device, 8);
         }
         const size_t memory = device.get_info<sycl::info::device::global_mem_size>();
         const size_t max_alloc = device.get_info<sycl::info::device::max_mem_alloc_size>();
@@ -209,7 +210,7 @@ struct Weights::Impl {
     }
 
     ~Impl() {
-        if (xmx) std::cerr << "SYCL xmx_attention_calls=" << xmx_calls << '\n';
+        if (xmx) std::cerr << "SYCL xmx_attention_calls=" << xmx_calls << " xmx_attention_launches=" << xmx_launches << '\n';
         if (queue)
             std::cerr << "SYCL weights cache_hits=" << hits << " misses=" << misses
                       << " cached_bytes=" << cached << " staged_bytes=" << staged_bytes << '\n';
@@ -263,7 +264,15 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
         max_selected = std::max(max_selected, n);
         visible = std::max(visible, n ? n : size_t(state.positions) + t + 1);
     }
-    state.device->reserve(q, state, max_selected, batch);
+    // Keep the host selection rows alive through the final queue wait.
+    // All dense rows in a run address the original KV cache directly.
+    std::vector<int> packed;
+    if (max_selected && batch > 1) {
+        packed.resize(batch * visible);
+        for (size_t t = 0; t < batch; ++t)
+            std::copy(selections[t].begin(), selections[t].end(), packed.data() + t * visible);
+    }
+    state.device->reserve(q, state, max_selected ? batch * visible : 0, batch);
     const auto& wq = impl_->matrix(query.data, query.total_bytes);
     const auto& wk = impl_->matrix(key.data, key.total_bytes);
     const auto& wv = impl_->matrix(value.data, value.total_bytes);
@@ -275,12 +284,12 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
         (state.heads / state.kv_heads) % tintero::intel::xmx_heads == 0) {
         constexpr auto tile = tintero::intel::xmx_tile;
         full = visible / tile * tile;
-        const size_t count = 2 * full * state.heads;
+        const size_t count = batch * 2 * full * state.heads;
         if (!impl_->split_scores || impl_->split_scores->size() < count)
             impl_->split_scores.emplace(q, 2 * count);
         split = impl_->split_scores->data();
         if (max_selected) {
-            const size_t elements = full * kv_width;
+            const size_t elements = batch * full * kv_width;
             if (!impl_->sparse_values || impl_->sparse_values->size() < elements)
                 impl_->sparse_values.emplace(q, elements);
             gathered = impl_->sparse_values->data();
@@ -290,24 +299,37 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     impl_->reserve(impl_->gate, batch * 2 * width);
     impl_->reserve(impl_->up, batch * kv_width);
     impl_->reserve(impl_->activated, batch * kv_width);
-    impl_->reserve(impl_->output, std::max(x.size(), visible * state.heads));
+    impl_->reserve(impl_->output, std::max(x.size(), batch * visible * state.heads));
     output.resize(x.size());
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
         impl_->project(query, wq, *impl_->input, *impl_->gate, batch);
         impl_->project(key, wk, *impl_->input, *impl_->up, batch);
         impl_->project(value, wv, *impl_->input, *impl_->activated, batch);
-        for (size_t t = 0; t < batch; ++t) {
-            const size_t pos = state.positions + t;
-            const auto& selected = selections[t];
-            const size_t n = selected.empty() ? pos + 1 : selected.size();
-            constexpr size_t tile = tintero::intel::xmx_tile;
-            const size_t tiled = full ? n / tile * tile : 0;
-            state.device->attend(q, state, pos, selected, impl_->gate->data() + t * 2 * width,
-                                 impl_->up->data() + t * kv_width, impl_->activated->data() + t * kv_width,
-                                 impl_->input->data() + t * width, impl_->output->data(),
-                                 split, tiled, selected.empty() ? nullptr : gathered, impl_->subgroup32);
-            if (tiled) ++impl_->xmx_calls;
+        // A run shares its dense/sparse layout and full matrix tile count.
+        // Partial tails remain causal and keep the original summation order.
+        constexpr size_t tile = tintero::intel::xmx_tile;
+        auto length = [&](size_t t) {
+            return selections[t].empty() ? size_t(state.positions) + t + 1 : selections[t].size();
+        };
+        for (size_t t = 0; t < batch;) {
+            const bool sparse = !selections[t].empty();
+            const size_t tiled = full ? length(t) / tile * tile : 0;
+            size_t end = t + 1;
+            while (end < batch && !selections[end].empty() == sparse &&
+                   (!full || length(end) / tile * tile == tiled)) ++end;
+            const int* ids = sparse ? (batch == 1 ? selections[t].data() : packed.data() + t * visible)
+                                    : nullptr;
+            state.device->attend(q, state, state.positions + t, end - t, visible, ids,
+                                 impl_->gate->data() + t * 2 * width, impl_->up->data() + t * kv_width,
+                                 impl_->activated->data() + t * kv_width, impl_->input->data() + t * width,
+                                 impl_->output->data(), split, tiled, sparse ? gathered : nullptr,
+                                 impl_->subgroup32, impl_->xmx8);
+            if (tiled) {
+                impl_->xmx_calls += end - t;
+                ++impl_->xmx_launches;
+            }
+            t = end;
         }
         impl_->project(out, wo, *impl_->input, *impl_->output, batch);
         q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();

@@ -33,6 +33,11 @@ def run(model, *flags, prompt=PROMPT, count=4, expect_xmx=None):
         calls = re.search(r"xmx_attention_calls=(\d+)", result.stderr)
         if not calls or int(calls[1]) != expect_xmx:
             raise AssertionError(f"Unexpected XMX dispatch: {result.stderr}")
+        launches = re.search(r"xmx_attention_launches=(\d+)", result.stderr)
+        if not launches or not 0 <= int(launches[1]) <= expect_xmx:
+            raise AssertionError(f"Unexpected XMX launch count: {result.stderr}")
+        if expect_xmx and (int(launches[1]) == 0 or (len(prompt) >= 64 and int(launches[1]) >= expect_xmx)):
+            raise AssertionError(f"XMX prompt batching failed: {result.stderr}")
     ids = list(map(int, result.stdout.split("generated:")[1].split()))
     logits = np.fromfile(dump, dtype=np.float32).reshape(count, 128)
     if not np.isfinite(logits).all() or ids != logits.argmax(axis=1).tolist():
@@ -121,7 +126,7 @@ def check_xmx(directory):
     # A 16-token budget switches to sparse selection at the fifth pool (20).
     for heads, budget, length, calls in ((8, 128, 14, 4), (16, 256, 129, 119),
                                          (8, 16, 24, 14), (8, 64, 130, 120),
-                                         (8, 272, 281, 271), (4, 128, 33, 0)):
+                                         (8, 272, 281, 271), (16, 20, 66, 56), (4, 128, 33, 0)):
         model, _, _ = build_mini_qwen4(directory, attn_heads=heads, idx_top_k=budget)
         prompt = [i % 96 + 1 for i in range(length)]
         expected, ref = run(model, "--scalar-reference", prompt=prompt, count=6)

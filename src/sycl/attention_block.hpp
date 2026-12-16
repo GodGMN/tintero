@@ -39,28 +39,37 @@ struct SyclAttentionState {
             positions.emplace(q, 2 * selected);
     }
 
-    void attend(sycl::queue& q, const AttentionState& state, size_t position, const std::vector<int>& selected,
+    void attend(sycl::queue& q, const AttentionState& state, size_t first_pos, size_t batch,
+                size_t pitch, const int* selected,
                 const float* qg, const float* k, const float* v, float* work, float* scores,
-                sycl::half* split, size_t full, sycl::half* gathered, bool subgroup32) {
+                sycl::half* split, size_t full, sycl::half* gathered, bool subgroup32, bool xmx8) {
         const size_t heads = state.heads, kv_heads = state.kv_heads;
         const size_t width = dim * kv_heads;
         const size_t pairs = state.rope_freq.size();
-        const size_t visible = selected.empty() ? position + 1 : selected.size();
+        const size_t hidden = heads * dim;
+        const size_t pool = state.pool_size, budget = pool * state.top_pools;
+        // A sparse row has all selected complete pools plus its partial pool.
+        auto length = [=, sparse = selected != nullptr](size_t token) {
+            const size_t n = first_pos + token + 1;
+            return sparse ? budget + n % pool : n;
+        };
         const float eps = state.epsilon;
         const auto* norm = params.data();
         auto* kv = cache->data();
         const int* ids = nullptr;
-        if (!selected.empty()) {
-            q.memcpy(positions->data(), selected.data(), selected.size() * sizeof(int));
+        if (selected) {
+            q.memcpy(positions->data(), selected, batch * pitch * sizeof(int));
             ids = positions->data();
         }
 
         // Read the original vectors throughout the split-half rotation. The
         // scratch query and new cache row are separate from the projections.
-        q.parallel_for(sycl::nd_range<1>((heads + kv_heads) * dim, dim), [=](sycl::nd_item<1> it) {
-            const size_t h = it.get_group(0), i = it.get_local_id(0);
+        q.parallel_for(sycl::nd_range<2>({batch, (heads + kv_heads) * dim}, {1, dim}), [=](sycl::nd_item<2> it) {
+            const size_t token = it.get_group(0), position = first_pos + token;
+            const size_t h = it.get_group(1), i = it.get_local_id(1);
             const bool query = h < heads;
-            const auto* src = query ? qg + 2 * h * dim : k + (h - heads) * dim;
+            const auto* src = query ? qg + 2 * (token * hidden + h * dim)
+                                    : k + token * width + (h - heads) * dim;
             const auto* gamma = query ? norm : norm + dim;
             const float energy = sycl::reduce_over_group(it.get_group(), src[i] * src[i], sycl::plus<float>());
             const float inv = 1.0f / sycl::sqrt(energy / dim + eps);
@@ -73,24 +82,25 @@ struct SyclAttentionState {
                 value = sycl::cos(theta) * value + sycl::sin(theta) * (i < pairs ? -peer : peer);
             }
             if (query) {
-                work[h * dim + i] = value;
+                work[token * hidden + h * dim + i] = value;
             } else {
                 const size_t j = (h - heads) * dim + i;
                 kv[2 * position * width + j] = sycl::half(value);
-                kv[(2 * position + 1) * width + j] = sycl::half(v[j]);
+                kv[(2 * position + 1) * width + j] = sycl::half(v[token * width + j]);
             }
         });
 
         constexpr size_t lanes = 32;
         constexpr size_t shared = 4;
-        if (subgroup32 && (heads / kv_heads) % shared == 0 && visible >= 256) {
+        if (subgroup32 && (heads / kv_heads) % shared == 0 && pitch >= 256) {
             // Each lane loads eight channels of one key and reuses them
             // across neighbouring queries belonging to the same KV head.
-            q.parallel_for(sycl::nd_range<1>(heads / shared * visible * lanes, lanes),
-                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-                const size_t index = it.get_group(0), lane = it.get_local_id(0);
-                const size_t h = index / visible * shared, j = index % visible;
-                const size_t pos = ids ? size_t(ids[j]) : j;
+            q.parallel_for(sycl::nd_range<2>({batch, heads / shared * pitch * lanes}, {1, lanes}),
+                           [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                const size_t token = it.get_group(0), index = it.get_group(1), lane = it.get_local_id(1);
+                const size_t h = index / pitch * shared, j = index % pitch;
+                if (j >= length(token)) return;
+                const size_t pos = ids ? size_t(ids[token * pitch + j]) : j;
                 const auto* key = kv + 2 * pos * width + h / (heads / kv_heads) * dim;
                 float dots[shared] = {};
 #pragma unroll
@@ -98,32 +108,35 @@ struct SyclAttentionState {
                     const float value = float(key[i]);
 #pragma unroll
                     for (size_t t = 0; t < shared; ++t)
-                        dots[t] += work[(h + t) * dim + i] * value;
+                        dots[t] += work[token * hidden + (h + t) * dim + i] * value;
                 }
 #pragma unroll
                 for (size_t t = 0; t < shared; ++t) {
                     float dot = sycl::reduce_over_group(it.get_sub_group(), dots[t], sycl::plus<float>());
-                    if (!lane) scores[(h + t) * visible + j] = dot * (1.0f / 16.0f);
+                    if (!lane) scores[(token * heads + h + t) * pitch + j] = dot * (1.0f / 16.0f);
                 }
             });
         } else {
-            q.parallel_for(sycl::nd_range<1>(heads * visible * lanes, lanes), [=](sycl::nd_item<1> it) {
-                const size_t index = it.get_group(0), lane = it.get_local_id(0);
-                const size_t h = index / visible, j = index % visible;
-                const size_t pos = ids ? size_t(ids[j]) : j;
+            q.parallel_for(sycl::nd_range<2>({batch, heads * pitch * lanes}, {1, lanes}), [=](sycl::nd_item<2> it) {
+                const size_t token = it.get_group(0), index = it.get_group(1), lane = it.get_local_id(1);
+                const size_t h = index / pitch, j = index % pitch;
+                if (j >= length(token)) return;
+                const size_t pos = ids ? size_t(ids[token * pitch + j]) : j;
                 const auto* key = kv + 2 * pos * width + h / (heads / kv_heads) * dim;
                 float dot = 0;
                 for (size_t i = lane; i < dim; i += lanes)
-                    dot += work[h * dim + i] * float(key[i]);
+                    dot += work[token * hidden + h * dim + i] * float(key[i]);
                 dot = sycl::reduce_over_group(it.get_group(), dot, sycl::plus<float>());
-                if (lane == 0) scores[index] = dot * (1.0f / 16.0f);
+                if (lane == 0) scores[token * heads * pitch + index] = dot * (1.0f / 16.0f);
             });
         }
 
         constexpr size_t group = 128;
-        q.parallel_for(sycl::nd_range<1>(heads * group, group), [=](sycl::nd_item<1> it) {
-            auto* row = scores + it.get_group(0) * visible;
-            const size_t lane = it.get_local_id(0);
+        q.parallel_for(sycl::nd_range<2>({batch, heads * group}, {1, group}), [=](sycl::nd_item<2> it) {
+            const size_t token = it.get_group(0), h = token * heads + it.get_group(1);
+            const size_t visible = length(token);
+            auto* row = scores + h * pitch;
+            const size_t lane = it.get_local_id(1);
             float peak = -std::numeric_limits<float>::infinity();
             for (size_t j = lane; j < visible; j += group) peak = sycl::fmax(peak, row[j]);
             peak = sycl::reduce_over_group(it.get_group(), peak, sycl::maximum<float>());
@@ -138,7 +151,7 @@ struct SyclAttentionState {
                 if (j < full) {
                     // Store the FP16 rounding residual separately to retain
                     // small probabilities in the FP32 matrix accumulation.
-                    const size_t index = 2 * it.get_group(0) * full + j;
+                    const size_t index = 2 * h * full + j;
                     const sycl::half hi(p);
                     split[index] = hi;
                     split[index + full] = sycl::half(p - float(hi));
@@ -153,23 +166,29 @@ struct SyclAttentionState {
             // QSA pools can be shorter than a matrix tile. Compact only the
             // selected V rows and reuse them across all grouped query heads.
             if (gathered) {
-                q.parallel_for(sycl::range<1>(full * width), [=](sycl::id<1> id) {
-                    const size_t i = id[0], pos = ids[i / width];
-                    gathered[i] = kv[(2 * pos + 1) * width + i % width];
+                q.parallel_for(sycl::range<2>(batch, full * width), [=](sycl::id<2> id) {
+                    const size_t i = id[1], pos = ids[id[0] * pitch + i / width];
+                    gathered[id[0] * full * width + i] = kv[(2 * pos + 1) * width + i % width];
                 });
             }
-            tintero::intel::xmx_attention_values(q, heads, kv_heads, dim, full,
-                gathered ? gathered : kv + width, gathered ? width : 2 * width, split, work);
+            auto values = [&]<size_t M>() {
+                tintero::intel::xmx_attention_values<M>(q, heads, kv_heads, dim, full,
+                    gathered ? gathered : kv + width, gathered ? width : 2 * width,
+                    split, work, batch, gathered ? full * width : 0);
+            };
+            if (batch > 1 && xmx8 && (heads / kv_heads) % 8 == 0) values.template operator()<8>();
+            else values.template operator()<4>();
         }
-        q.parallel_for(sycl::range<1>(heads * dim), [=](sycl::id<1> id) {
-            const size_t i = id[0], h = i / dim;
+        q.parallel_for(sycl::range<2>(batch, hidden), [=](sycl::id<2> id) {
+            const size_t token = id[0], i = id[1], h = i / dim, visible = length(token);
             const size_t offset = h / (heads / kv_heads) * dim + i % dim;
-            float sum = full ? work[i] : 0.0f;
+            float sum = full ? work[token * hidden + i] : 0.0f;
             for (size_t j = full; j < visible; ++j) {
-                const size_t pos = ids ? size_t(ids[j]) : j;
-                sum += scores[h * visible + j] * float(kv[(2 * pos + 1) * width + offset]);
+                const size_t pos = ids ? size_t(ids[token * pitch + j]) : j;
+                sum += scores[(token * heads + h) * pitch + j] * float(kv[(2 * pos + 1) * width + offset]);
             }
-            work[i] = sum / (1.0f + sycl::exp(-qg[2 * h * dim + dim + i % dim]));
+            const size_t gate = 2 * (token * hidden + h * dim) + dim + i % dim;
+            work[token * hidden + i] = sum / (1.0f + sycl::exp(-qg[gate]));
         });
     }
 };
