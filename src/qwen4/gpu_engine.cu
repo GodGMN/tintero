@@ -13457,7 +13457,7 @@ struct GpuModel::Impl {
         if (elastic_enabled && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
+                const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                 if (free_b < need_extra + min_free) {
                     shrink_vram_pools((need_extra + min_free) - free_b);
                 }

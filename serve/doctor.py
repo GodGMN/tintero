@@ -2699,8 +2699,20 @@ def _wait_server_ready(client: TinteroClient, proc: subprocess.Popen, timeout_s:
 
 
 def _stop_managed_server(proc: subprocess.Popen) -> None:
+    stdin = getattr(proc, "stdin", None)
+    if stdin is not None:
+        try:
+            stdin.close()
+        except OSError:
+            pass
     if proc.poll() is not None:
         return
+    if stdin is not None:
+        try:
+            proc.wait(timeout=30)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
     if sys.platform == "win32" and hasattr(signal, "CTRL_BREAK_EVENT"):
         try:
             proc.send_signal(signal.CTRL_BREAK_EVENT)
@@ -2828,6 +2840,7 @@ def run_doctor(
                 "--config", str(managed_cfg_path),
                 "--host", "127.0.0.1",
                 "--port", str(port),
+                "--parent-pipe",
             ]
             if model_path:
                 cmd.extend(["--model", str(model_path)])
@@ -2838,6 +2851,7 @@ def run_doctor(
             popen_kwargs: dict[str, Any] = {
                 "cwd": str(root),
                 "env": env,
+                "stdin": subprocess.PIPE,
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
             }
