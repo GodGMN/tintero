@@ -244,7 +244,7 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     constexpr size_t dim = SyclAttentionState::dim;
     if (!impl_->half_attention || state.head_dim != dim) return false;
     const size_t batch = selections.size();
-    if (batch != 1 && (batch != prompt_batch || !can_batch() || x.size() % batch)) return false;
+    if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
     const auto& query = impl_->get(prefix + "attn_q.weight");
     const auto& key = impl_->get(prefix + "attn_k.weight");
     const auto& value = impl_->get(prefix + "attn_v.weight");
@@ -344,7 +344,7 @@ bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
                               size_t key_heads, size_t heads, float eps,
                               std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch) {
     constexpr size_t dim = SyclDeltaState::dim;
-    if (batch != 1 && (batch != prompt_batch || !can_batch() || x.size() % batch)) return false;
+    if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !has(prefix + "attn_qkv_gate.weight") ||
         !has(prefix + "ssm_beta_alpha.weight")) return false;
     const auto& qkv = impl_->get(prefix + "attn_qkv_gate.weight");
@@ -441,7 +441,7 @@ bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
 // cache. Once both matrices are present the entire chain can run in order.
 bool Weights::mix_streams(const std::string& down, const std::string& up,
                           const Vec& x, size_t width, size_t batch, Vec& result) {
-    if (batch != 1 && (batch != prompt_batch || !can_batch() || x.size() % batch)) return false;
+    if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !width || x.empty() || x.size() % width) return false;
     const auto& a = impl_->get(down);
     const auto& b = impl_->get(up);
@@ -500,15 +500,16 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
 
 bool Weights::mul_batch(const std::string& name, const Vec& x, Vec& result) {
     const auto& matrix = impl_->get(name);
-    if (!can_batch() || !impl_->cached_matrix(matrix) || x.size() != prompt_batch * matrix.width)
+    const size_t batch = x.size() / matrix.width;
+    if (!is_prompt_batch(batch) || x.size() % matrix.width || !can_batch() || !impl_->cached_matrix(matrix))
         return false;
     auto& q = *impl_->queue;
-    result.resize(prompt_batch * matrix.rows);
+    result.resize(batch * matrix.rows);
     impl_->reserve(impl_->input, x.size());
     impl_->reserve(impl_->output, result.size());
     try {
         q.copy(x.data(), impl_->input->data(), x.size());
-        impl_->project_cached(matrix, *impl_->input, *impl_->output, prompt_batch);
+        impl_->project_cached(matrix, *impl_->input, *impl_->output, batch);
         q.copy(impl_->output->data(), result.data(), result.size()).wait_and_throw();
     } catch (...) {
         q.wait();
@@ -522,7 +523,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
     using tintero::intel::Routes;
     Routes routes;
     if (impl_->resident.empty() || ids.size() > routes.ids.size() || ids.empty() ||
-        (batch != 1 && (batch != prompt_batch || !can_batch())) ||
+        (batch != 1 && (!is_prompt_batch(batch) || !can_batch())) ||
         ids.size() % batch || ids.size() / batch > Routes::max_active || x.size() % batch) return ExpertBatch::none;
     const size_t width = x.size() / batch;
     routes.tokens = batch;

@@ -5,7 +5,7 @@
 namespace qwen4 {
 
 #ifdef TINTERO_SYCL
-Vec moe_batch(Weights& weights, int layer, const Vec& hidden);
+Vec moe_batch(Weights& weights, int layer, const Vec& hidden, size_t n);
 #endif
 Vec moe(Weights& weights, int layer, const Vec& hidden);
 

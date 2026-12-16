@@ -27,7 +27,7 @@ struct AttentionState {
 };
 
 #ifdef TINTERO_SYCL
-Vec attention_batch(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state);
+Vec attention_batch(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state, size_t n);
 #endif
 Vec attention(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state);
 

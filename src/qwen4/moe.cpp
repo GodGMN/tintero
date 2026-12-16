@@ -62,10 +62,9 @@ void add_scaled(Vec& sum, const Vec& output, float scale) {
 } // namespace
 
 #ifdef TINTERO_SYCL
-Vec moe_batch(Weights& weights, int layer, const Vec& hidden) {
+Vec moe_batch(Weights& weights, int layer, const Vec& hidden, size_t n) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
     const auto count = weights.integer("qwen4exp.expert_used_count");
-    constexpr size_t n = Weights::prompt_batch;
     Vec logits, scales, output;
     if (count > 8 || !weights.mul_batch(prefix + "gate_inp.weight", hidden, logits)) return {};
     std::vector<int> ids;

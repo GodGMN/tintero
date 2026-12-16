@@ -6,6 +6,7 @@
 #include "recurrent.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -299,11 +300,12 @@ Vec Model::step(int token, bool logits) {
 }
 #ifdef TINTERO_SYCL
 size_t Model::prefill(std::span<const int> tokens) {
-    constexpr size_t n = Weights::prompt_batch;
     if (tokens.empty()) return 0;
+    // Use smaller kernels at the tail without padding KV or recurrent state.
+    const size_t n = std::bit_floor(std::min(tokens.size(), Weights::prompt_batch));
     auto& m = *impl_;
     // Warm the cache and initialize layer state with a normal token first.
-    if (!m.position || tokens.size() < n || !m.weights.can_batch()) {
+    if (!m.position || !Weights::is_prompt_batch(n) || !m.weights.can_batch()) {
         m.advance(tokens.front(), false);
         return 1;
     }
@@ -334,14 +336,14 @@ size_t Model::prefill(std::span<const int> tokens) {
             }
         };
         apply(mixes, [&](const Vec& x) {
-            return layer.is_recurrent ? recurrent_batch(m.weights, i, x, layer.recurrence)
-                                      : attention_batch(m.weights, i, x, m.position, layer.kv);
+            return layer.is_recurrent ? recurrent_batch(m.weights, i, x, layer.recurrence, n)
+                                      : attention_batch(m.weights, i, x, m.position, layer.kv, n);
         }, [&](const Vec& x, size_t t) {
             return layer.is_recurrent ? recurrent(m.weights, i, x, layer.recurrence)
                                       : attention(m.weights, i, x, m.position + t, layer.kv);
         });
         apply(layer.ffn_mixer.read_batch(m.weights, residuals),
-              [&](const Vec& x) { return moe_batch(m.weights, i, x); },
+              [&](const Vec& x) { return moe_batch(m.weights, i, x, n); },
               [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
     }
     m.position += n;

@@ -214,13 +214,12 @@ std::vector<int> select_positions(Weights& weights, const std::string& prefix, c
 } // namespace
 
 #ifdef TINTERO_SYCL
-Vec attention_batch(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state) {
+Vec attention_batch(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state, size_t n) {
     if (!state.device) return {};
-    constexpr size_t n = Weights::prompt_batch;
     if (position != state.positions || position > std::numeric_limits<int>::max() - int(n))
         throw std::runtime_error("Qwen4: nonsequential attention batch");
     const std::string prefix = "blk." + std::to_string(layer) + ".";
-    std::array<std::vector<int>, n> selections;
+    std::vector<std::vector<int>> selections(n);
     if (state.pool_size) {
         const size_t dim = state.index_k_norm.size();
         Vec keys, queries;

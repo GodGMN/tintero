@@ -95,7 +95,7 @@ void l2_normalize(float* x, size_t size, float eps) {
 } // namespace
 
 #ifdef TINTERO_SYCL
-Vec recurrent_batch(Weights& weights, int layer, const Vec& input, RecurrentState& state) {
+Vec recurrent_batch(Weights& weights, int layer, const Vec& input, RecurrentState& state, size_t n) {
     // The initial single step has already checked the model dimensions.
     if (!state.device_memory || ssm_size(weights, "state_size") != 128 ||
         ssm_size(weights, "conv_kernel") != 4) return {};
@@ -103,7 +103,7 @@ Vec recurrent_batch(Weights& weights, int layer, const Vec& input, RecurrentStat
     if (!weights.recurrent_block("blk." + std::to_string(layer) + ".", input,
                                  ssm_size(weights, "group_count"), ssm_size(weights, "time_step_rank"),
                                  weights.number("qwen4exp.attention.layer_norm_rms_epsilon"),
-                                 state.device_memory, output, Weights::prompt_batch)) return {};
+                                 state.device_memory, output, n)) return {};
     return output;
 }
 #endif

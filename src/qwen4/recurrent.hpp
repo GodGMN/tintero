@@ -17,7 +17,7 @@ struct RecurrentState {
 };
 
 #ifdef TINTERO_SYCL
-Vec recurrent_batch(Weights& weights, int layer, const Vec& input, RecurrentState& state);
+Vec recurrent_batch(Weights& weights, int layer, const Vec& input, RecurrentState& state, size_t n);
 #endif
 Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentState& state);
 

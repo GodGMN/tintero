@@ -27,6 +27,23 @@ void check_pool_scores() {
         score_pools(keys.data(), q.data(), actual.data(), pools, dim, heads);
         if (actual != ref) throw std::runtime_error("Mismatched QSA pool scores");
     }
+    for (size_t n : {512, 513, 1024, 8179, 8192}) {
+        std::vector<float> scores(n, 0.0f);
+        auto check_rank = [&] {
+            for (size_t k : {size_t(1), n / 3, size_t(512), n - 1})
+                if (top_pools(scores, k) != rank_pools(scores, k))
+                    throw std::runtime_error("Mismatched QSA selection");
+        };
+        check_rank();
+        for (auto& v : scores) v = float(rng() % 17);
+        check_rank();
+        for (auto& v : scores) v = std::max(0.0f, random(rng));
+        check_rank();
+        std::sort(scores.begin(), scores.end());
+        check_rank();
+        std::reverse(scores.begin(), scores.end());
+        check_rank();
+    }
     std::vector<float> tied(129, 1.0f);
     tied[64] = tied[128] = 3.0f;
     tied[63] = 2.0f;
@@ -113,20 +130,22 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
         std::vector<float> inputs(n * width), outputs(n * rows), single(rows);
         for (size_t i = 0; i < inputs.size(); ++i) inputs[i] = std::sin(float(i + 1) * 0.37f);
         queue.copy(inputs.data(), batch_input.data(), inputs.size()).wait_and_throw();
-        tintero::intel::project(queue, type, width, {weights.data(), weights.size()},
-                                batch_input, batch_result, rows,
-                                {.count = n, .separate_inputs = true, .subgroup32 = true,
-                                 .tokens = n, .prompt = true}).wait_and_throw();
-        queue.copy(batch_result.data(), outputs.data(), outputs.size()).wait_and_throw();
         for (size_t t = 0; t < n; ++t) {
             queue.copy(inputs.data() + t * width, input.data(), width).wait_and_throw();
             tintero::intel::project(queue, type, width, {weights.data(), weights.size()},
                                     input, result, rows, {.subgroup32 = true}).wait_and_throw();
-            queue.copy(result.data(), single.data(), rows).wait_and_throw();
-            for (size_t r = 0; r < rows; ++r) {
-                const float v = outputs[t * rows + r];
-                if (!std::isfinite(v) || std::abs(v - single[r]) > 1e-5f * (1 + std::abs(single[r])))
-                    throw std::runtime_error("Prompt projection mismatch at token " + std::to_string(t));
+            queue.copy(result.data(), outputs.data() + t * rows, rows).wait_and_throw();
+        }
+        for (size_t batch = 4; batch <= n; batch *= 2) {
+            tintero::intel::project(queue, type, width, {weights.data(), weights.size()},
+                                    batch_input, batch_result, rows,
+                                    {.count = batch, .separate_inputs = true, .subgroup32 = true,
+                                     .tokens = batch, .prompt = true}).wait_and_throw();
+            std::vector<float> batched(batch * rows);
+            queue.copy(batch_result.data(), batched.data(), batched.size()).wait_and_throw();
+            for (size_t i = 0; i < batched.size(); ++i) {
+                if (!std::isfinite(batched[i]) || std::abs(batched[i] - outputs[i]) > 1e-5f * (1 + std::abs(outputs[i])))
+                    throw std::runtime_error("Prompt projection mismatch at token " + std::to_string(i / rows));
             }
         }
         if (type == qwen4::QUANT_IQ3_XXS && rows >= 4) {
