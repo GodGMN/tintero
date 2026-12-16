@@ -2133,6 +2133,47 @@ def write_engine_info(path: Path | None, key: dict | None, engine) -> None:
         print(f"[tintero] could not save the engine's info in {path}: {e}", flush=True)
 
 
+def gguf_architecture(model_path: Path) -> str | None:
+    """Read general.architecture from a GGUF header, or None if unavailable."""
+    from gguf_reader import GGUFFile
+
+    try:
+        arch = GGUFFile(model_path).metadata.get("general.architecture")
+    except (OSError, ValueError, EOFError, KeyError, IndexError, struct.error):
+        return None
+    return arch if isinstance(arch, str) and arch else None
+
+
+def gguf_sampling_defaults(model_path: Path) -> tuple[dict, dict]:
+    """Read architecture-aware fallback sampling defaults from a GGUF header."""
+    from gguf_reader import GGUFFile
+
+    try:
+        md = GGUFFile(model_path).metadata
+    except (OSError, ValueError, EOFError, KeyError, IndexError, struct.error):
+        return {}, {}
+    if md.get("general.architecture") != "qwen35":
+        return {}, {}
+    out: dict[str, object] = {}
+    temp = md.get("general.sampling.temp")
+    if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp >= 0:
+        out["temperature"] = round(float(temp), 6)
+    top_p = md.get("general.sampling.top_p")
+    if isinstance(top_p, (int, float)) and not isinstance(top_p, bool) and 0 < top_p <= 1:
+        out["top_p"] = round(float(top_p), 6)
+    top_k = md.get("general.sampling.top_k")
+    if isinstance(top_k, int) and not isinstance(top_k, bool) and 0 <= top_k <= TOP_K_MAX:
+        out["top_k"] = top_k
+    out.setdefault("temperature", 1.0)
+    out.setdefault("top_p", 0.95)
+    out.setdefault("top_k", 20)
+    out["min_p"] = 0.0
+    out["presence_penalty"] = 0.0
+    out["repetition_penalty"] = 1.0
+    tool_out = {"presence_penalty": 1.5}
+    return out, tool_out
+
+
 def trained_context(model_path: Path) -> int | None:
     """Read the declared context length from the configured GGUF's header."""
     from gguf_reader import GGUFFile
@@ -2245,10 +2286,15 @@ def detect_ablation_target(cfg: dict) -> str | None:
                 if isinstance(blocks, int) and isinstance(nextn, int) and width == 2048 and blocks - nextn == 40:
                     return "qwen4"
                 return None
+            if arch == "qwen35":
+                return None
             if arch in ("inkling2_loop", "inkling2"):
                 return "ik2" if md.get(f"{arch}.embedding_length") == 2304 else None
             return None
     name = str(cfg.get("model_name") or "").lower()
+    model_arg = str(args[args.index("--model") + 1]).lower() if "--model" in args[:-1] else ""
+    if name.startswith("loyal") or "qwen35" in name or "loyal" in model_arg or "qwen35" in model_arg:
+        return None
     if cfg.get("tokenizer_from_model") is True or name.startswith("qwen4"):
         return "qwen4"
     tok = str(cfg.get("tokenizer") or "").replace("\\", "/")
@@ -2647,10 +2693,11 @@ class Service:
 
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
-                 fit_max_tokens: bool = False):
+                 fit_max_tokens: bool = False, tool_sampling_defaults: dict | None = None):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
+        self.tool_sampling_defaults = dict(tool_sampling_defaults or {})  # overrides applied when tools are present
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
@@ -4219,9 +4266,10 @@ class Service:
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
         defaults = self.sampling_defaults                     # the run config's
-        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
+        tool_defaults = getattr(self, "tool_sampling_defaults", None) if tools else None
+        if defaults or tool_defaults:  # the request's own fields win (explicit 0 stays greedy / disables penalty)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**defaults, **req_values}
+            sampling = {**defaults, **(tool_defaults or {}), **req_values}
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         def new_parser(in_thinking=None):
@@ -6156,6 +6204,59 @@ def checked_config_effort(cfg: dict, template, maya: bool) -> dict:
     return cfg
 
 
+def _parse_sampling_block(block: dict | None, label: str = "sampling") -> dict:
+    out = {}
+    for key, value in (block or {}).items():
+        if value is None:
+            continue
+        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if key == "temperature":
+            if not number or value < 0:
+                raise SystemExit(f"[tintero] config {label}.temperature={value!r}: expected a number >= 0 (0 = greedy)")
+            out[key] = float(value)
+        elif key == "top_p":
+            if not number or not 0 < value <= 1:
+                raise SystemExit(f"[tintero] config {label}.top_p={value!r}: expected 0 < top_p <= 1")
+            out[key] = float(value)
+        elif key == "min_p":
+            if not number or not 0 <= value <= 1:
+                raise SystemExit(f"[tintero] config {label}.min_p={value!r}: expected 0 <= min_p <= 1")
+            out[key] = float(value)
+        elif key == "top_k":
+            if not number or value != int(value) or not 0 <= value <= TOP_K_MAX:
+                raise SystemExit(f"[tintero] config {label}.top_k={value!r}: expected an integer 0..{TOP_K_MAX} (0 = no cut)")
+            out[key] = int(value)
+        elif key == "presence_penalty":
+            if not number or value < 0:
+                raise SystemExit(f"[tintero] config {label}.presence_penalty={value!r}: expected a number >= 0")
+            out[key] = float(value)
+        elif key == "frequency_penalty":
+            if not number or value < 0:
+                raise SystemExit(f"[tintero] config {label}.frequency_penalty={value!r}: expected a number >= 0")
+            out[key] = float(value)
+        elif key == "repetition_penalty":
+            if not number or value <= 0:
+                raise SystemExit(f"[tintero] config {label}.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
+            out[key] = float(value)
+        elif key == "penalty_last_n":
+            if not number or value != int(value) or value < -1:
+                raise SystemExit(f"[tintero] config {label}.penalty_last_n={value!r}: expected an integer >= -1 (0 = no "
+                                 "penalties, -1 = the whole context)")
+            out[key] = int(value)
+        elif key == "seed":
+            if not number or value != int(value) or value <= 0:
+                raise SystemExit(f"[tintero] config {label}.seed={value!r}: expected a positive integer")
+            out[key] = int(value)
+        elif key == "ablate":
+            if not isinstance(value, bool):
+                raise SystemExit(f"[tintero] config {label}.ablate={value!r}: expected true or false (the refusal "
+                                 "ablation default for requests that leave it out, when the model has a direction)")
+            out[key] = value
+        else:
+            print(f"[tintero] config {label}.{key}={value!r}: unknown key, ignored", flush=True)
+    return out
+
+
 def sampling_defaults_from_config(cfg: dict, env: dict | None = None) -> dict:
     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
     a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
@@ -6163,61 +6264,18 @@ def sampling_defaults_from_config(cfg: dict, env: dict | None = None) -> dict:
     always win - an explicit temperature=0 still means greedy, a field set to null falls back to the default.
     A bad value refuses to start the server (a typo'd config should not quietly change sampling); unknown keys
     are named at startup and ignored."""
-    out = {}
-    for key, value in (cfg.get("sampling") or {}).items():
-        if value is None:
-            continue
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "temperature":
-            if not number or value < 0:
-                raise SystemExit(f"[tintero] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
-            out[key] = float(value)
-        elif key == "top_p":
-            if not number or not 0 < value <= 1:
-                raise SystemExit(f"[tintero] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
-            out[key] = float(value)
-        elif key == "min_p":
-            if not number or not 0 <= value <= 1:
-                raise SystemExit(f"[tintero] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
-            out[key] = float(value)
-        elif key == "top_k":
-            if not number or value != int(value) or not 0 <= value <= TOP_K_MAX:
-                raise SystemExit(f"[tintero] config sampling.top_k={value!r}: expected an integer 0..{TOP_K_MAX} (0 = no cut)")
-            out[key] = int(value)
-        elif key == "presence_penalty":
-            if not number or value < 0:
-                raise SystemExit(f"[tintero] config sampling.presence_penalty={value!r}: expected a number >= 0")
-            out[key] = float(value)
-        elif key == "frequency_penalty":
-            if not number or value < 0:
-                raise SystemExit(f"[tintero] config sampling.frequency_penalty={value!r}: expected a number >= 0")
-            out[key] = float(value)
-        elif key == "repetition_penalty":
-            if not number or value <= 0:
-                raise SystemExit(f"[tintero] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
-            out[key] = float(value)
-        elif key == "penalty_last_n":
-            if not number or value != int(value) or value < -1:
-                raise SystemExit(f"[tintero] config sampling.penalty_last_n={value!r}: expected an integer >= -1 (0 = no "
-                                 "penalties, -1 = the whole context)")
-            out[key] = int(value)
-        elif key == "seed":
-            if not number or value != int(value) or value <= 0:
-                raise SystemExit(f"[tintero] config sampling.seed={value!r}: expected a positive integer")
-            out[key] = int(value)
-        elif key == "ablate":
-            if not isinstance(value, bool):
-                raise SystemExit(f"[tintero] config sampling.ablate={value!r}: expected true or false (the refusal "
-                                 "ablation default for requests that leave it out, when the model has a direction)")
-            out[key] = value
-        else:
-            print(f"[tintero] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
+    out = _parse_sampling_block(cfg.get("sampling"), "sampling")
     ablate = cfg.get("ablate")
     if isinstance(ablate, dict) and isinstance(ablate.get("default"), bool):
         out.setdefault("ablate", ablate["default"])
     if env is not None and detect_ablation_target(cfg) == "ik2" and parse_ik2_ablate_mode(env.get("IK2_ABLATE_MODE")) == "on":
         out.setdefault("ablate", True)
     return out
+
+
+def tool_sampling_defaults_from_config(cfg: dict) -> dict:
+    """Optional `tool_sampling` overrides merged on top of `sampling` when a request includes tools."""
+    return _parse_sampling_block(cfg.get("tool_sampling"), "tool_sampling")
 
 
 def request_stop(stop: threading.Event, why: str) -> None:
@@ -6574,12 +6632,20 @@ def main(argv=None) -> int:
             env["IK2_LIVE_LORA"] = "1"
             env["IK2_LORA_CACHE_MIB"] = str(cache_mib)
         sampling_defaults = sampling_defaults_from_config(cfg, env)
+        tool_sampling_defaults = tool_sampling_defaults_from_config(cfg)
+        arch_sampling, arch_tool_sampling = gguf_sampling_defaults(model_path) if embedded else ({}, {})
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
-            sampling_defaults = {"temperature": 1.0, "top_p": 1.0, **sampling_defaults}
+            base_sampling = arch_sampling or {"temperature": 1.0, "top_p": 1.0}
+            sampling_defaults = {**base_sampling, **sampling_defaults}
+        if "tool_sampling" not in cfg and arch_tool_sampling:
+            tool_sampling_defaults = {**arch_tool_sampling, **tool_sampling_defaults}
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[tintero] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                   flush=True)
+        if tool_sampling_defaults:
+            pretty = ", ".join(f"{k}={v}" for k, v in tool_sampling_defaults.items())
+            print(f"[tintero] tool-call sampling overrides: {pretty}", flush=True)
         vcfg = cfg.get("vision") or None
         vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
         venv = dict(env)
@@ -6634,15 +6700,16 @@ def main(argv=None) -> int:
             engine.load_s = round(time.time() - t0, 1)
     else:
         mock = LoadableMockEngine if start_unloaded or idle_unload_s else MockEngine
-        engine, vision, sampling_defaults = mock(tok, a.script or [
+        engine, vision, sampling_defaults, tool_sampling_defaults = mock(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],
             tok_s=float(os.environ.get("MAYA_MOCK_TOK_S") or 0) or None,
-            **({"start": not start_unloaded} if mock is LoadableMockEngine else {})), None, {}
+            **({"start": not start_unloaded} if mock is LoadableMockEngine else {})), None, {}, {}
         load_checks = []
     svc = Service(engine, tok, template,
                   model_name=cfg.get("model_name", "inkling-2-mini" if a.engine == "tintero" else "mock"), vision=vision,
                   sampling_defaults=sampling_defaults,
-                  fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+                  fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True,
+                  tool_sampling_defaults=tool_sampling_defaults)
     if start_unloaded:
         svc.start_unloaded = svc.unloaded = True
         svc.load_checks = load_checks
