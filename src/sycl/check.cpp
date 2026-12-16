@@ -195,20 +195,28 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                     throw std::runtime_error("Prompt projection mismatch at token " + std::to_string(i / rows));
             }
         }
-        if (type == qwen4::QUANT_IQ3_XXS && rows >= 4) {
-            // Nonconsecutive experts with runs of 1, 2, 3 and >4 slots.
+        if (type == qwen4::QUANT_IQ3_XXS && rows >= 8) {
+            // Nonconsecutive experts, all group sizes and repeated full groups.
             // Test gate/up (two routes share each input) and down (distinct inputs).
             using namespace tintero::intel;
-            constexpr size_t count = 12;
-            const size_t height = rows / 4;
-            const std::span<const uint8_t> matrices(weights.data(), height * 4 * stride);
+            constexpr size_t count = 44;
+            const size_t height = rows / 8;
+            const std::span<const uint8_t> matrices(weights.data(), height * 8 * stride);
             DeviceBuffer<float> xs(queue, count * width), ys(queue, count * height);
             inputs.resize(count * width);
             for (size_t i = 0; i < inputs.size(); ++i) inputs[i] = std::sin(float(i + 1) * 0.37f);
             queue.copy(inputs.data(), xs.data(), inputs.size()).wait_and_throw();
-            Routes routes{{3, 0, 3, 1, 3, 2, 1, 3, 0, 3, 0, 3}, count};
+            Routes routes;
+            routes.count = count;
+            size_t k = 0;
+            for (int i = 0; i < 8; ++i)
+                for (int id = i; id < 8; ++id) routes.ids[k++] = id;
+            while (k < count) routes.ids[k++] = 7;
             routes.subgroup32 = true;
             routes.tokens = count / 2;
+            ExpertGroups groups;
+            DeviceBuffer<uint64_t> table(queue, Routes::capacity);
+            groups.upload(queue, routes, table);
             for (bool separate : {false, true}) {
                 routes.separate_inputs = separate;
                 project(queue, type, width, matrices, xs, ys, height, routes).wait_and_throw();

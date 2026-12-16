@@ -30,6 +30,7 @@ struct Weights::Impl {
         const uint8_t* key;
         DeviceBuffer<uint8_t> buffer;
     };
+    std::optional<DeviceBuffer<uint64_t>> expert_groups;
     std::optional<DeviceBuffer<float>> input, output, gate, up, activated;
     struct Candidate { float score; int id; };
     std::optional<DeviceBuffer<Candidate>> maxima;
@@ -584,9 +585,15 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
                                 *input, *output, t.info->shape[1], routes);
     };
 
+    tintero::intel::ExpertGroups groups;
     // The in-order queue keeps intermediate activations on device until down is done.
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        if (batch > 1 && gate.info->shape[2] <= 256 && up.info->shape[2] <= 256 &&
+            down.info->shape[2] <= 256) {
+            if (!impl_->expert_groups) impl_->expert_groups.emplace(q, Routes::capacity);
+            groups.upload(q, routes, *impl_->expert_groups);
+        }
         project(gate, impl_->input, impl_->gate);
         if (!fused) project(up, impl_->input, impl_->up);
         auto* g = impl_->gate->data();

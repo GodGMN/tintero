@@ -2,6 +2,7 @@
 #include "qwen4/weight_codec.hpp"
 #include "ik2/gguf_reader.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <stdexcept>
 
@@ -359,22 +360,11 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         if (routes.tokens > 1) {
             const size_t fanout = routes.separate_inputs ? 1 : routes.count / routes.tokens;
             if constexpr (quant == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(quant)) {
-                if (matrices <= 256) {
-                    // Pack the expert ID and up to 8 route slots into one kernel argument.
-                    // Slot zero can only occur first, so later zeroes are padding.
-                    static_assert(Routes::capacity <= 128);
-                    std::array<uint8_t, 256> pending{}, used{};
-                    std::array<uint64_t, Routes::capacity> groups{};
-                    size_t jobs = 0;
-                    for (size_t i = 0; i < routes.count; ++i) {
-                        const auto id = routes.ids[i];
-                        if (!used[id]) {
-                            pending[id] = uint8_t(jobs);
-                            groups[jobs++] = uint64_t(id);
-                        }
-                        groups[pending[id]] |= uint64_t(i) << (8 + 7 * used[id]);
-                        used[id] = (used[id] + 1) % 8;
-                    }
+                if (!routes.grouped.empty() && matrices <= 256 && std::has_single_bit(fanout) &&
+                    width <= UINT32_MAX / Routes::capacity) {
+                    const unsigned shift = std::countr_zero(fanout);
+                    const auto* groups = routes.grouped.data();
+                    const size_t jobs = routes.grouped.size();
                     const sycl::nd_range<2> tasks({jobs, rows * lanes}, {1, lanes});
                     done = queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
                         const size_t row = it.get_group(1), lane = it.get_local_id(1);
@@ -385,17 +375,22 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                             std::array<const float*, count> columns;
 #pragma unroll
                             for (size_t i = 0; i < count; ++i)
-                                columns[i] = inputs + slot(i) / fanout * width;
+                                columns[i] = inputs + (unsigned(slot(i)) >> shift) * unsigned(width);
                             auto sums = iq_dot<quant>(p, columns, width, lane);
 #pragma unroll
                             for (size_t i = 0; i < count; ++i) {
-                                if (i && !slot(i)) continue;
                                 float v = sycl::reduce_over_group(it.get_sub_group(), sums.sums[i], sycl::plus<float>());
                                 if (!lane) y[slot(i) * rows + row] = v;
                             }
                         };
-                        if (slot(4)) evaluate.template operator()<8>();
-                        else if (slot(2)) evaluate.template operator()<4>();
+                        // Specialize odd group sizes as well. Loading extra columns
+                        // from slot zero wastes input bandwidth on sparse experts.
+                        if (slot(7)) evaluate.template operator()<8>();
+                        else if (slot(6)) evaluate.template operator()<7>();
+                        else if (slot(5)) evaluate.template operator()<6>();
+                        else if (slot(4)) evaluate.template operator()<5>();
+                        else if (slot(3)) evaluate.template operator()<4>();
+                        else if (slot(2)) evaluate.template operator()<3>();
                         else if (slot(1)) evaluate.template operator()<2>();
                         else evaluate.template operator()<1>();
                     });
