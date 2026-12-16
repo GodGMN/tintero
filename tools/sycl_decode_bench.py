@@ -1,4 +1,4 @@
-"""Reproduce the resident SYCL decode benchmark from the repository root."""
+"""Measure resident SYCL prefill and decode throughput from the repository root."""
 import argparse
 import json
 from pathlib import Path
@@ -52,7 +52,8 @@ def main():
             stream = engine.generate(ids, options.tokens, {"temperature": 0}, threading.Event())
             output = [token for token in stream if token is not None]
             timing = engine.last
-            if len(output) < 2 or timing["decode_ms"] <= 0 or timing.get("reused", 0):
+            if (len(output) < 2 or timing["decode_ms"] <= 0 or timing.get("reused", 0)
+                    or timing["prompt_tokens"] != len(ids) or timing["prompt_ms"] <= 0):
                 raise RuntimeError(f"Unusable timing or reused prompt: {timing}")
             speed = (len(output) - 1) * 1000 / timing["decode_ms"]
             if i == 0:
@@ -66,7 +67,9 @@ def main():
             print(i or "warmup", timing, f"{speed:.3f} tok/s", flush=True)
     finally:
         engine.close()
-    print(f"Median: {statistics.median(speeds):.3f} tok/s, prompt {statistics.median(prompts):.2f} ms")
+    prompt_ms = statistics.median(prompts)
+    print(f"Median: {statistics.median(speeds):.3f} tok/s, prompt {prompt_ms:.2f} ms, "
+          f"prefill {len(ids) * 1000 / prompt_ms:.3f} tok/s")
 
 
 if __name__ == "__main__":
