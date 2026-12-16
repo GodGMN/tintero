@@ -94,12 +94,18 @@ __device__ __forceinline__ void hadamard_warp_signs(float (&v)[32], const uint32
 }
 
 // Signs and rotation of block `block` of the input, in the order of the sign mode. The caller
-// has already loaded v through t.source().
+// has already loaded v through hadamard_source().
 __device__ __forceinline__ void hadamard_warp_transform(const HadamardInput& t, int block, float (&v)[32]) {
     const uint32_t* words = t.sign_words + block * 32;
     if (t.signs == HadamardSigns::Before) hadamard_warp_signs(v, words);
     hadamard_warp_fwht(v);
     if (t.signs == HadamardSigns::After) hadamard_warp_signs(v, words);
+}
+
+// HadamardTransform::source for device code.
+__device__ __forceinline__ int hadamard_source(const HadamardInput& t, int col) {
+    const int d = col % t.perm_hd, head = col / t.perm_hd;
+    return d + t.perm_hd * (head / t.perm_rep + t.perm_nk * (head % t.perm_rep));
 }
 
 struct HadamardLoadF32 {
@@ -151,9 +157,9 @@ static __global__ void hadamard_kernel(HadamardInput t, Load load, Store store, 
     if (row >= rows) return;
     const int first = block * hadamard_block + (threadIdx.x & 31);
     float v[32];
-    if (t.permuted()) {
+    if (t.perm_rep > 1) {
         #pragma unroll
-        for (int k = 0; k < 32; ++k) v[k] = load(row, t.source(first + k * 32));
+        for (int k = 0; k < 32; ++k) v[k] = load(row, hadamard_source(t, first + k * 32));
     } else {
         #pragma unroll
         for (int k = 0; k < 32; ++k) v[k] = load(row, first + k * 32);
