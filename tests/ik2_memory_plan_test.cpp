@@ -151,6 +151,21 @@ bool write_synthetic_gguf(const fs::path& path, int n_layers, size_t layer_bytes
 }
 
 int test_memory_plan_scenarios() {
+    {
+        auto in = make_inkling2_mini_inputs();
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        const auto single = estimate_memory_plan(in, dev);
+        in.cache_slots = 3;
+        in.slot_park_host = true;
+        in.slot_park_mib = 16;
+        in.slot_disk_mib = 64;
+        const auto packed = estimate_memory_plan(in, dev);
+        if (packed.vram_kv_full != single.vram_kv_full || packed.ram_slot_park != (144u << 20)) {
+            std::fprintf(stderr, "expected one device cache, two 64 MiB transfers and 16 MiB retained\n");
+            return 1;
+        }
+    }
+
     // 1a. Healthy RTX 4070 12 GB (Windows) with cuda-12gb-tiered.json (GPU-served, 32K FP4-global).
     {
         auto in = make_inkling2_mini_inputs();

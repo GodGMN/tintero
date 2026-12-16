@@ -590,6 +590,8 @@ export TINTERO_QWEN4_PREFIX=1 TINTERO_QWEN4_CACHE_SLOTS=2 TINTERO_QWEN4_SLOT_PAR
 export TINTERO_QWEN4_PREFILL_CHUNK=1024 TINTERO_QWEN4_PREFILL_WINDOW=32768
 ```
 
+For more conversations than fit in RAM, set `TINTERO_QWEN4_SLOT_DISK_MIB` and increase `TINTERO_QWEN4_CACHE_SLOTS`. The [disk parking guide](../SETTINGS.md#parking-inactive-conversations-on-disk) covers storage, temporary RAM and a three-conversation benchmark.
+
 With a fresh log directory, the native benchmark uses the GGUF's tokenizer, compares generated token IDs to serial with embedded MTP disabled, and reports admitted widths, overlapping streams, targeted cancellation, slot reuse, time to first token, throughput and sampled memory. Run this with the HTTP server stopped so that both processes do not compete for VRAM:
 
 ```sh
