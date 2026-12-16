@@ -76,6 +76,12 @@ the live cache when the next prompt extends the cached tokens. Vision, token
 log probabilities and biases, quantized KV, speculation, continuous batching,
 expert tiering, and runtime abliteration are unavailable on Metal.
 
+Local attention layers cache their sliding window plus space for a batch.
+Global attention layers keep the full context. With the default 8,192-token
+context and 128-token chunks, Inkling-2-Mini allocates 200 MiB of local KV
+buffers and 256 MiB of global KV buffers. These figures exclude model
+weights, recurrent state and compute buffers.
+
 ## Smoke check
 
 Run the serving protocol test against the built engine and model:
@@ -83,3 +89,6 @@ Run the serving protocol test against the built engine and model:
 ```sh
 python tests/ik2_metal_smoke.py models/Inkling-2-Mini-UD-Q3_K_XL.gguf
 ```
+
+Add `--check-window` to compare a cached continuation with a cold replay
+after the local cache wraps. This check uses a 2,048-token context.

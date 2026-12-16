@@ -922,7 +922,6 @@ extern bool gpu_served;
 extern bool g_sparse_decode;
 extern bool g_graph;
 extern bool g_block;
-extern uint64_t g_block_windows;
 extern int g_attn_mma;
 extern int g_mma_split;
 

@@ -346,5 +346,351 @@ int main() {
         }
     }
 
-    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU, arena pool, elastic shrink, and prefill hits-first batch schedule passed");
+    // Short-prompt GPU-served grouped MoE planner: Direct, SingleWave, MultiWave, Fallback, and wave simulation.
+    {
+        constexpr int E = 128;
+        constexpr int K = 8;
+        constexpr int kGroupMax = 8;
+        constexpr std::size_t kSlotBytes = 16;
+        constexpr std::size_t kStageStride = 32;  // padded stride >= slot_bytes
+        constexpr int kStageRing = 3;
+
+        std::vector<uint8_t> cold(std::size_t(E) * kSlotBytes);
+        for (int e = 0; e < E; ++e) {
+            for (std::size_t b = 0; b < kSlotBytes; ++b) {
+                cold[std::size_t(e) * kSlotBytes + b] = uint8_t((e * 7 + int(b)) & 0xff);
+            }
+        }
+        // Hot experts: multiples of 4 (32 hot experts in VRAM cache, 96 cold experts in host RAM).
+        std::vector<int> hot_ids;
+        for (int e = 0; e < E; e += 4) hot_ids.push_back(e);
+        std::vector<uint8_t> cache(hot_ids.size() * kSlotBytes);
+        for (std::size_t s = 0; s < hot_ids.size(); ++s) {
+            const int e = hot_ids[s];
+            for (std::size_t b = 0; b < kSlotBytes; ++b) {
+                cache[s * kSlotBytes + b] = cold[std::size_t(e) * kSlotBytes + b];
+            }
+        }
+        ik2::ServedHotPool pool;
+        pool.init(int(hot_ids.size()), int(hot_ids.size()), E, hot_ids);
+        std::vector<const uint8_t*> tab(E, nullptr);
+        pool.write_table(tab.data(), E, cold.data(), cache.data(), kSlotBytes);
+
+        auto in_cold = [&](const uint8_t* p) {
+            return p >= cold.data() && p < cold.data() + cold.size();
+        };
+
+        auto verify_plan_execution = [&](const std::vector<int>& top, const ik2::ServedShortPlan& plan,
+                                         const std::vector<const uint8_t*>& gb, const std::vector<int>& gn,
+                                         const std::vector<int>& gtok, const std::vector<int>& grow,
+                                         std::vector<uint8_t>& stage, int stage_slots) -> int {
+            const int S = int(top.size());
+            const int max_groups = E + S / kGroupMax;
+            if (plan.total_groups > max_groups) return 101;
+            if (plan.hit_groups < 0 || plan.hit_groups > plan.total_groups) return 102;
+
+            // Every group pointer must reside in VRAM (never cold host RAM).
+            for (int g = 0; g < plan.total_groups; ++g) {
+                if (!gb[g] || in_cold(gb[g])) return 103;
+                if (gn[g] <= 0 || gn[g] > kGroupMax) return 104;
+            }
+
+            std::vector<int> seen_slot(S, 0);
+            std::vector<uint8_t> out_byte(S, 0);
+            auto eval_groups = [&](int g0, int g1) -> int {
+                for (int g = g0; g < g1; ++g) {
+                    for (int j = 0; j < gn[g]; ++j) {
+                        const int tok = gtok[std::size_t(g) * kGroupMax + j];
+                        const int row = grow[std::size_t(g) * kGroupMax + j];
+                        if (row < 0 || row >= S || tok != row / K) return 105;
+                        ++seen_slot[row];
+                        out_byte[row] = gb[g][0];
+                    }
+                }
+                return 0;
+            };
+
+            if (int err = eval_groups(0, plan.hit_groups)) return err;
+
+            int prev_g = plan.hit_groups;
+            for (const auto& wv : plan.waves) {
+                if (wv.group_begin != prev_g || wv.group_end <= wv.group_begin) return 106;
+                if (wv.miss_begin >= wv.miss_end) return 107;
+                if (wv.ring_slot < 0 || wv.ring_slot >= kStageRing) return 108;
+                // Simulate copying this wave's cold experts into VRAM staging slots.
+                for (int m = wv.miss_begin; m < wv.miss_end; ++m) {
+                    const int e = plan.miss_experts[m];
+                    const int slot = plan.miss_dst_slots[m];
+                    if (slot < 0 || slot >= stage_slots) return 109;
+                    if (plan.mode == ik2::ServedShortMode::MultiWave) {
+                        if (slot < wv.ring_slot * plan.wave_cap || slot >= (wv.ring_slot + 1) * plan.wave_cap) {
+                            return 110;
+                        }
+                    }
+                    uint8_t* dst = stage.data() + std::size_t(slot) * kStageStride;
+                    for (std::size_t b = 0; b < kSlotBytes; ++b) {
+                        dst[b] = cold[std::size_t(e) * kSlotBytes + b];
+                    }
+                }
+                if (int err = eval_groups(wv.group_begin, wv.group_end)) return err;
+                prev_g = wv.group_end;
+            }
+            if (prev_g != plan.total_groups) return 111;
+
+            for (int i = 0; i < S; ++i) {
+                if (seen_slot[i] != 1) return 112;
+                if (out_byte[i] != cold[std::size_t(top[i]) * kSlotBytes]) return 113;
+            }
+            return 0;
+        };
+
+        // 1. All-hit prompt (n_miss == 0): Direct mode even with stage_base == nullptr.
+        {
+            std::vector<int> top;
+            for (int t = 0; t < 4; ++t)
+                for (int k = 0; k < K; ++k) top.push_back(((t + k) % 32) * 4);
+            const int max_g = E + int(top.size()) / kGroupMax;
+            std::vector<const uint8_t*> gb(max_g, nullptr);
+            std::vector<int> gn(max_g, 0), gtok(max_g * kGroupMax, -1), grow(max_g * kGroupMax, -1);
+            std::vector<uint8_t> empty_stage;
+            const auto plan = ik2::plan_served_short_groups(
+                top.data(), int(top.size()), K, E, kGroupMax, tab.data(), cold.data(), kSlotBytes,
+                nullptr, 0, 0, kStageRing, false, gb.data(), gn.data(), gtok.data(), grow.data());
+            if (plan.mode != ik2::ServedShortMode::Direct || plan.miss_expert_count != 0 || !plan.waves.empty() ||
+                plan.hit_groups != plan.total_groups) {
+                std::fprintf(stderr, "short-prompt Direct plan failed\n");
+                return 15;
+            }
+            if (int err = verify_plan_execution(top, plan, gb, gn, gtok, grow, empty_stage, 0)) {
+                std::fprintf(stderr, "short-prompt Direct verify failed (%d)\n", err);
+                return 16;
+            }
+        }
+
+        // 2. T == 1 off-graph with hits + misses: SingleWave stages cold picks into VRAM.
+        {
+            std::vector<int> top = {0, 1, 4, 5, 8, 9, 13, 17};  // 3 hot, 5 cold
+            const int stage_slots = 24;
+            std::vector<uint8_t> stage(std::size_t(stage_slots) * kStageStride, 0);
+            const int max_g = E + int(top.size()) / kGroupMax;
+            std::vector<const uint8_t*> gb(max_g, nullptr);
+            std::vector<int> gn(max_g, 0), gtok(max_g * kGroupMax, -1), grow(max_g * kGroupMax, -1);
+            const auto plan = ik2::plan_served_short_groups(
+                top.data(), int(top.size()), K, E, kGroupMax, tab.data(), cold.data(), kSlotBytes,
+                stage.data(), kStageStride, stage_slots, kStageRing, false,
+                gb.data(), gn.data(), gtok.data(), grow.data());
+            if (plan.mode != ik2::ServedShortMode::SingleWave || plan.hit_experts != 3 || plan.miss_expert_count != 5 ||
+                plan.hit_groups != 3 || plan.total_groups != 8 || plan.waves.size() != 1) {
+                std::fprintf(stderr, "T==1 off-graph SingleWave plan failed\n");
+                return 17;
+            }
+            if (int err = verify_plan_execution(top, plan, gb, gn, gtok, grow, stage, stage_slots)) {
+                std::fprintf(stderr, "T==1 off-graph SingleWave verify failed (%d)\n", err);
+                return 18;
+            }
+        }
+
+        // 3. SingleWave with cold expert picked > kGroupMax times (multi-group per expert) + LoRA enabled.
+        {
+            std::vector<int> top;
+            for (int t = 0; t < 18; ++t) {
+                top.push_back(1);           // cold expert 1 picked 18 times -> 3 groups (8, 8, 2), copied once
+                top.push_back(0);           // hot expert 0 picked 18 times -> 3 hit groups
+                for (int k = 2; k < K; ++k) top.push_back((t * 3 + k) % 32);
+            }
+            const int stage_slots = 24;  // <= 24 cold experts in [0..31]
+            std::vector<uint8_t> stage(std::size_t(stage_slots) * kStageStride, 0);
+            const int max_g = E + int(top.size()) / kGroupMax;
+            std::vector<const uint8_t*> gb(max_g, nullptr);
+            std::vector<int> gn(max_g, 0), gtok(max_g * kGroupMax, -1), grow(max_g * kGroupMax, -1);
+            const auto plan = ik2::plan_served_short_groups(
+                top.data(), int(top.size()), K, E, kGroupMax, tab.data(), cold.data(), kSlotBytes,
+                stage.data(), kStageStride, stage_slots, kStageRing, /*has_lora=*/true,
+                gb.data(), gn.data(), gtok.data(), grow.data());
+            if (plan.mode != ik2::ServedShortMode::SingleWave || plan.miss_expert_count != 24 ||
+                plan.waves.size() != 1) {
+                std::fprintf(stderr, "SingleWave boundary + LoRA failed (mode=%d, miss=%d)\n",
+                             int(plan.mode), plan.miss_expert_count);
+                return 19;
+            }
+            if (int err = verify_plan_execution(top, plan, gb, gn, gtok, grow, stage, stage_slots)) {
+                std::fprintf(stderr, "SingleWave boundary verify failed (%d)\n", err);
+                return 20;
+            }
+        }
+
+        // 4. MultiWave when n_miss > stage_slots (!has_lora): test both 24-slot and 56-slot (arena) pools,
+        //    including cold experts with > kGroupMax occurrences staying inside a single wave.
+        for (int stage_slots : {24, 56}) {
+            std::vector<int> top;
+            // 64 tokens * 8 picks = 512 slots; touches all 128 experts (32 hot, 96 cold) + heavy cold expert 3.
+            for (int t = 0; t < 64; ++t) {
+                top.push_back(3);  // cold expert 3 picked 64 times -> 8 groups in one wave, staged once!
+                for (int k = 1; k < K; ++k) top.push_back((t * 7 + k * 13) % E);
+            }
+            std::vector<uint8_t> stage(std::size_t(stage_slots) * kStageStride, 0);
+            const int max_g = E + int(top.size()) / kGroupMax;
+            std::vector<const uint8_t*> gb(max_g, nullptr);
+            std::vector<int> gn(max_g, 0), gtok(max_g * kGroupMax, -1), grow(max_g * kGroupMax, -1);
+            const auto plan = ik2::plan_served_short_groups(
+                top.data(), int(top.size()), K, E, kGroupMax, tab.data(), cold.data(), kSlotBytes,
+                stage.data(), kStageStride, stage_slots, kStageRing, false,
+                gb.data(), gn.data(), gtok.data(), grow.data());
+            const int expected_cap = stage_slots / kStageRing;
+            const int expected_waves = (plan.miss_expert_count + expected_cap - 1) / expected_cap;
+            if (plan.mode != ik2::ServedShortMode::MultiWave || plan.wave_cap != expected_cap ||
+                int(plan.waves.size()) != expected_waves || plan.miss_expert_count <= stage_slots) {
+                std::fprintf(stderr, "MultiWave (%d slots) plan failed (mode=%d, cap=%d, waves=%zu, miss=%d)\n",
+                             stage_slots, int(plan.mode), plan.wave_cap, plan.waves.size(), plan.miss_expert_count);
+                return 21;
+            }
+            // Verify cold expert 3 (first miss) appears once in miss_experts and all 8 of its groups are in wave 0.
+            if (plan.miss_experts[0] != 3) return 22;
+            const uint8_t* exp3_ptr = stage.data() + std::size_t(plan.miss_dst_slots[0]) * kStageStride;
+            int exp3_groups = 0;
+            for (int g = plan.waves[0].group_begin; g < plan.waves[0].group_end; ++g) {
+                if (gb[g] == exp3_ptr) ++exp3_groups;
+            }
+            if (exp3_groups < 8) return 23;
+            if (int err = verify_plan_execution(top, plan, gb, gn, gtok, grow, stage, stage_slots)) {
+                std::fprintf(stderr, "MultiWave (%d slots) verify failed (%d)\n", stage_slots, err);
+                return 24;
+            }
+        }
+
+        // 5. Fallback cases: (a) no staging buffer (IK2_SERVED_STAGE=0), (b) LoRA with n_miss > stage_slots,
+        //    (c) all-miss SingleWave (hit_groups == 0).
+        {
+            std::vector<int> top;
+            for (int t = 0; t < 10; ++t)
+                for (int k = 0; k < K; ++k) top.push_back((t * 8 + k) % E);
+            const int max_g = E + int(top.size()) / kGroupMax;
+            std::vector<const uint8_t*> gb(max_g, nullptr);
+            std::vector<int> gn(max_g, -1), gtok(max_g * kGroupMax, -1), grow(max_g * kGroupMax, -1);
+
+            // (a) stage_base == nullptr -> Fallback, tables untouched.
+            const auto fb_no_stage = ik2::plan_served_short_groups(
+                top.data(), int(top.size()), K, E, kGroupMax, tab.data(), cold.data(), kSlotBytes,
+                nullptr, 0, 0, kStageRing, false, gb.data(), gn.data(), gtok.data(), grow.data());
+            if (fb_no_stage.mode != ik2::ServedShortMode::Fallback || gb[0] != nullptr || gn[0] != -1) {
+                std::fprintf(stderr, "Fallback (no stage) failed\n");
+                return 25;
+            }
+
+            // (b) has_lora == true with n_miss > stage_slots -> Fallback.
+            std::vector<uint8_t> stage(24 * kStageStride, 0);
+            const auto fb_lora = ik2::plan_served_short_groups(
+                top.data(), int(top.size()), K, E, kGroupMax, tab.data(), cold.data(), kSlotBytes,
+                stage.data(), kStageStride, 24, kStageRing, /*has_lora=*/true,
+                gb.data(), gn.data(), gtok.data(), grow.data());
+            if (fb_lora.mode != ik2::ServedShortMode::Fallback || gb[0] != nullptr || gn[0] != -1) {
+                std::fprintf(stderr, "Fallback (LoRA overflow) failed\n");
+                return 26;
+            }
+
+            // (c) All misses (0 hits): hit_groups == 0, wave 0 begins at 0.
+            std::vector<int> all_cold = {1, 2, 3, 5, 6, 7, 9, 10};
+            const auto all_miss = ik2::plan_served_short_groups(
+                all_cold.data(), int(all_cold.size()), K, E, kGroupMax, tab.data(), cold.data(), kSlotBytes,
+                stage.data(), kStageStride, 24, kStageRing, false,
+                gb.data(), gn.data(), gtok.data(), grow.data());
+            if (all_miss.mode != ik2::ServedShortMode::SingleWave || all_miss.hit_experts != 0 ||
+                all_miss.hit_groups != 0 || all_miss.waves.size() != 1 || all_miss.waves[0].group_begin != 0) {
+                std::fprintf(stderr, "All-miss SingleWave failed\n");
+                return 27;
+            }
+            if (int err = verify_plan_execution(all_cold, all_miss, gb, gn, gtok, grow, stage, 24)) {
+                std::fprintf(stderr, "All-miss verify failed (%d)\n", err);
+                return 28;
+            }
+        }
+    }
+
+    // Multi-token decay matches repeated single-token decay.
+    {
+        const uint64_t counts[]{100, 50, 25, 0};
+        ik2::ServedScores a, b;
+        a.init(1, 4, counts);
+        b.init(1, 4, counts);
+        for (int t = 0; t < 5; ++t) a.next_token();
+        b.next_tokens(5);
+        for (int e = 0; e < 4; ++e) {
+            if (std::fabs(a.layer(0)[e] - b.layer(0)[e]) > 1e-5f) {
+                std::fprintf(stderr, "next_tokens mismatch at %d: %f vs %f\n", e, a.layer(0)[e], b.layer(0)[e]);
+                return 30;
+            }
+        }
+    }
+
+    // Non-arena ServedSlots block-verify reserve fills: deduplicate, skip already-resident, respect reserve cap,
+    // and only promote experts that beat the coldest resident slots.
+    {
+        ik2::ServedSlots slots(5, 2, {0, 1, 2});   // 3 hot slots [0,1,2], 2 reserve slots [3,4]
+        float scores[]{5.f, 1.f, 8.f, 4.f, 9.f, 0.5f, 6.f};
+        auto fills = slots.plan_reserve_fills({{0, -1}, {5, -1}, {4, -1}, {6, -1}, {4, -1}, {3, -1}}, scores);
+        if (fills.size() != 2 || fills[0].first != 3 || fills[0].second != 4 ||
+            fills[1].first != 4 || fills[1].second != 6) {
+            std::fprintf(stderr, "plan_reserve_fills mismatch (n=%zu)\n", fills.size());
+            return 31;
+        }
+        for (const auto& [slot, e] : fills) slots.owner[slot] = e;
+        slots.refill(scores);
+        bool has2 = false, has4 = false, has6 = false;
+        int resident_count = 0;
+        for (int e : slots.owner) {
+            if (e >= 0) ++resident_count;
+            if (e == 2) has2 = true;
+            if (e == 4) has4 = true;
+            if (e == 6) has6 = true;
+        }
+        if (resident_count != 3 || !has2 || !has4 || !has6 || slots.reserve.size() != 2) {
+            std::fprintf(stderr, "plan_reserve_fills + refill state mismatch\n");
+            return 32;
+        }
+        auto cold_only = slots.plan_reserve_fills({{5, -1}, {1, -1}}, scores);
+        if (!cold_only.empty()) {
+            std::fprintf(stderr, "expected no reserve fills for colder misses (got %zu)\n", cold_only.size());
+            return 33;
+        }
+    }
+
+    // Per-visit VRAM staging capacity and verify-block width policy for GPU-served decode.
+    {
+        constexpr std::size_t kLg256MiB = 256ULL << 20;
+        const std::vector<std::size_t> nvfp4_layers(24, 4478976);
+        if (ik2::served_aligned_slot_bytes(4478976) != 4478976 || ik2::served_aligned_slot_bytes(1) != 256) return 34;
+        if (ik2::served_block_stage_capacity(kLg256MiB, 4478976, 8) != 67) return 35;
+        if (ik2::served_max_block_tokens(nvfp4_layers, 128, 8, kLg256MiB, 8, 8) != 8) return 36;
+        if (ik2::served_max_block_tokens(nvfp4_layers, 128, 8, kLg256MiB, 0, 8) != 7) return 37;
+
+        const std::vector<std::size_t> mixed_layers = {4478976, 8460288, 4478976};
+        const int max_q8 = ik2::served_max_block_tokens(mixed_layers, 128, 8, kLg256MiB, 8, 8);
+        if (max_q8 != 4) {
+            std::fprintf(stderr, "expected Q8 max block tokens 4, got %d\n", max_q8);
+            return 38;
+        }
+        const auto clamped = ik2::plan_served_block(max_q8, /*batch_width=*/1, /*requested_wmax=*/5);
+        if (!clamped.allow_batch || !clamped.allow_block || clamped.clamped_wmax != 4 || !clamped.wmax_clamped) return 39;
+
+        const auto unclamped = ik2::plan_served_block(8, /*batch_width=*/1, /*requested_wmax=*/5);
+        if (!unclamped.allow_batch || !unclamped.allow_block || unclamped.clamped_wmax != 5 || unclamped.wmax_clamped) return 40;
+
+        const auto batched = ik2::plan_served_block(8, /*batch_width=*/2, /*requested_wmax=*/7);
+        if (batched.allow_batch || batched.allow_block || batched.clamped_wmax != 1) return 41;
+
+        const std::vector<std::size_t> huge_layers = {64ULL << 20};
+        const int max_huge = ik2::served_max_block_tokens(huge_layers, 128, 8, kLg256MiB, 8, 8);
+        if (max_huge != 1) return 42;
+        const auto disabled = ik2::plan_served_block(max_huge, /*batch_width=*/1, /*requested_wmax=*/5);
+        if (!disabled.allow_batch || disabled.allow_block || disabled.clamped_wmax != 1 || !disabled.wmax_clamped) return 43;
+
+        if (ik2::served_max_block_tokens({1024 * 1024}, 32, 8, kLg256MiB, 0, 8) != 8) return 44;
+
+        if (!ik2::served_allow_spec_at_pos(false, 4096, ik2::kServedDefaultSpecMaxCtx)) return 45;
+        if (!ik2::served_allow_spec_at_pos(true, 2047, ik2::kServedDefaultSpecMaxCtx)) return 46;
+        if (ik2::served_allow_spec_at_pos(true, 2048, ik2::kServedDefaultSpecMaxCtx)) return 47;
+        if (!ik2::served_allow_spec_at_pos(true, 16384, 0)) return 48;
+    }
+
+    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU, arena pool, elastic shrink, prefill hits-first batch, short-prompt and block staging passed");
 }

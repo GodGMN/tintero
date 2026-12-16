@@ -194,6 +194,8 @@ public:
         auto ctx_params = llama_context_default_params();
         ctx_params.n_ctx = options.context;
         ctx_params.n_batch = ctx_params.n_ubatch = std::min(options.chunk, options.context);
+        // Keep only the sliding window plus batch space for local attention layers.
+        ctx_params.swa_full = false;
         if (options.threads) ctx_params.n_threads = ctx_params.n_threads_batch = options.threads;
         // Inkling attention adds a learned relative-position bias to the scores.
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;

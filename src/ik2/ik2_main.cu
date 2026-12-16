@@ -1535,15 +1535,13 @@ void shrink_kv_slabs(Model& M, int keep_slabs = 1) {
 std::string g_expert_info;
 
 // The expert-cache counters a request's DONE reports as differences: VRAM hits and lookups in decode,
-// and the expert bytes uploaded to VRAM and read from disk. GPU-served decode counts its hot-slot hits;
-// otherwise the VRAM cache's hits, summed over the GPUs. All host-side counters, read without a sync.
-// GPU-served verify windows (fast_block) read their missing experts in place and count no hits: a decode
-// that ran one reports its hit rate as unknown (lookups 0), not one taken from its few single-token steps.
+// and the expert bytes uploaded to VRAM and read from disk. GPU-served decode (including verify windows
+// staged through fast_block) counts its hot-slot hits; otherwise the VRAM cache's hits, summed over the
+// GPUs. All host-side counters, read without a sync.
 struct ExpertTraffic {
-    uint64_t hits = 0, lookups = 0, upload_bytes = 0, disk_bytes = 0, blind = 0;
+    uint64_t hits = 0, lookups = 0, upload_bytes = 0, disk_bytes = 0;
     static ExpertTraffic now() {
         ExpertTraffic t;
-        t.blind = gpu_served ? g_block_windows : 0;
         if (gpu_served) {
             t.hits = served.hits;
             t.lookups = served.hits + served.misses;
@@ -1994,6 +1992,8 @@ int main(int argc, char** argv) {
     gpu_served = getenv("IK2_GPU_SERVED") && atoi(getenv("IK2_GPU_SERVED"));
     if (gpu_served && (resident_only || n_gpu != 1 || g_pool))
         die("IK2_GPU_SERVED requires one GPU, pinned experts and a partial cache");
+    if (gpu_served && batch_width > 1)
+        die("IK2_GPU_SERVED requires IK2_BATCH=1 (batched serving requires resident experts)");
 #ifdef STRATA_USE_HIP
     if (gpu_served) die("IK2_GPU_SERVED requires CUDA");
 #endif
@@ -3423,6 +3423,24 @@ int main(int argc, char** argv) {
                 }
             }
             served.init(M, budget - EC.total_bytes(), counts, served_stage, g_kv_vmm_enabled);
+            served.init_block_staging(M, W.lg_cap * sizeof(float));
+            if (g_block && (drafter || suffix_window)) {
+                const int req_wmax = getenv("IK2_DRAFT_WIDTH")
+                    ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax)
+                    : 5;
+                const auto plan = ik2::plan_served_block(served.max_block_tokens, batch_width, req_wmax);
+                if (!plan.allow_block) {
+                    g_block = false;
+                    std::fprintf(stderr,
+                                 "GPU-served block verification disabled: per-visit VRAM staging fits at most %d token(s); "
+                                 "falling back to single-token / forward path\n",
+                                 served.max_block_tokens);
+                } else if (plan.wmax_clamped) {
+                    std::fprintf(stderr,
+                                 "GPU-served block verification: clamping draft width from %d to %d to fit per-visit VRAM staging\n",
+                                 req_wmax, plan.clamped_wmax);
+                }
+            }
             g_fast = true;
         } else if (all && raw) {
             const double tw = now();
@@ -3670,6 +3688,10 @@ int main(int argc, char** argv) {
     const bool spec_metrics_on = env_enabled("TINTERO_SPEC_METRICS");
     const bool dflash = ik2::draft::is_dflash2(drafter);
     const char* draft_mode = dflash ? "dflash2" : "mtp";
+    const int served_spec_max_ctx =
+        gpu_served ? (getenv("IK2_SERVED_SPEC_MAX_CTX") ? std::max(0, atoi(getenv("IK2_SERVED_SPEC_MAX_CTX")))
+                                                        : ik2::kServedDefaultSpecMaxCtx)
+                   : 0;
     if (serve) {
         // Where each (layer, expert) is, counted once at its fastest place: VRAM (a cache slot on any GPU,
         // or a GPU-served hot slot), else host RAM (the pinned copy or the 3-tier store's RAM slots), else
@@ -4302,6 +4324,8 @@ int main(int argc, char** argv) {
         const int def_wmax = 5;
 #endif
         sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
+        if (gpu_served && spec_on)
+            sctl.wmax = ik2::plan_served_block(served.max_block_tokens, batch_width, sctl.wmax).clamped_wmax;
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         while (next_line(line)) {
             std::istringstream in(line);
@@ -4762,7 +4786,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 const int room = std::min(max_new - i - 1, ctx - (int) hist.size());
-                const int B = spec_on ? sctl.choose(room) : 1;
+                const bool allow_spec = spec_on && ik2::served_allow_spec_at_pos(gpu_served, (int) hist.size(), served_spec_max_ctx);
+                const int B = allow_spec ? sctl.choose(room) : 1;
                 if (B >= 2) {
                     ensure_kv_slabs(M, (int)hist.size() + std::min(sctl.wmax, room));
                     std::vector<int> next;
@@ -4839,15 +4864,14 @@ int main(int argc, char** argv) {
             // Fields 9-12: the request's expert-cache decode hits and lookups, then the MiB of experts it
             // uploaded to VRAM and read from disk (prompt and decode).
             const ExpertTraffic traffic1 = ExpertTraffic::now();
-            const bool hits_known = traffic1.blind == decode0.blind;
             if (serve_maya)
                 std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %d %llu %llu %.1f %.1f\n", n_out, ids.size(),
                             (t1 - t0) * 1e3, (decode_end - t1) * 1e3,
                             std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
                             (unsigned long long) (sctl.accepted + suffix_stats.accepted),
                             (unsigned long long) (sctl.drafted + suffix_stats.offered), cached,
-                            (unsigned long long) (hits_known ? traffic1.hits - decode0.hits : 0),
-                            (unsigned long long) (hits_known ? traffic1.lookups - decode0.lookups : 0),
+                            (unsigned long long) (traffic1.hits - decode0.hits),
+                            (unsigned long long) (traffic1.lookups - decode0.lookups),
                             (traffic1.upload_bytes - traffic0.upload_bytes) / 1048576.0,
                             (traffic1.disk_bytes - traffic0.disk_bytes) / 1048576.0);
             else
@@ -5047,6 +5071,8 @@ int main(int argc, char** argv) {
         const int def_wmax = 5;
 #endif
         ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
+        if (gpu_served)
+            ctl.wmax = ik2::plan_served_block(served.max_block_tokens, batch_width, ctl.wmax).clamped_wmax;
         ctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         std::vector<int> spec_hist = prompt;
         if (ctl.suffix_on) ctl.suffix.sync(spec_hist.data(), spec_hist.size(), /*verify_prefix=*/true);
@@ -5057,7 +5083,8 @@ int main(int argc, char** argv) {
         std::vector<int> next;
         while ((int) out.size() < gen && P < ctx) {
             const int room = std::min(gen - (int) out.size(), ctx - P);
-            const int B = ctl.choose(room);
+            const bool allow_spec = ik2::served_allow_spec_at_pos(gpu_served, P, served_spec_max_ctx);
+            const int B = allow_spec ? ctl.choose(room) : 1;
             ensure_kv_slabs(M, P + std::max(1, B >= 2 ? std::min(ctl.wmax, room) : 1));
             if (B < 2) {
                 const double ts = now();

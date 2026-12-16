@@ -1850,6 +1850,20 @@ class RequestSettings(unittest.TestCase):
                         self.assertEqual(self.engine.last_sampling["temperature"], override)
                         self.assertIn(low, self.engine.tok.decode(self.engine.last_prompt))
 
+    def test_inkling_cuda_presets_enable_decode_perf_flags(self):
+        presets = sorted((ROOT / "docs/inkling2-mini").glob("*.json"))
+        cuda_presets = [
+            p for p in presets
+            if json.loads(p.read_text(encoding="utf-8")).get("backend", "cuda") == "cuda"
+        ]
+        self.assertGreaterEqual(len(cuda_presets), 11)
+        for preset in cuda_presets:
+            with self.subTest(preset=preset.name):
+                env = json.loads(preset.read_text(encoding="utf-8")).get("env", {})
+                self.assertEqual(env.get("IK2_GATE_BF16"), "1")
+                self.assertEqual(env.get("IK2_GATE_TILE"), "64")
+                self.assertEqual(env.get("IK2_Q8_UNROLL"), "1")
+
     def test_top_k_and_min_p_off_win_over_the_run_config(self):
         """The page's Top-k / Min-p "off" (0, sent as such): the run config's applied while the page said off; and /health shows the config's min-p, so the page's slider starts at the model's own."""
         self.svc.sampling_defaults = {"temperature": 1.0, "top_p": 0.95, "top_k": 40, "min_p": 0.02}
