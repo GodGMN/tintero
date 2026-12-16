@@ -52,6 +52,17 @@ struct ServedExperts {
     int cold_min = 0, cold_cap = 0, cold_first_layer = 0, cold_last_pad = 0;
     float cold_mass = 0.0f;
 
+    // Coalesced VRAM staging metadata for multi-token verify blocks (fast_block_launches).
+    const uint8_t** block_tab = nullptr;        // [E] effective per-visit blob table (device)
+    int* block_records = nullptr;               // [n_visit * kBlockMax * K] per-pick hit/miss records (device)
+    int* block_published = nullptr;             // [n_visit * kBlockMax * K] pinned host copy
+    int* block_arena_slots_d = nullptr;         // [n_visit * kBlockMax * K] arena slot or -1 (device, arena_mode)
+    int* block_arena_slots_h = nullptr;         // [n_visit * kBlockMax * K] pinned host copy (arena_mode)
+    int* block_copy_e = nullptr;                // [kBlockMax * K] deduplicated cold expert ids to copy (device)
+    uint8_t** block_copy_dst = nullptr;         // [kBlockMax * K] staging destinations for block_copy_e (device)
+    int* block_copy_count = nullptr;            // [1] count of unique cold experts to copy on this visit (device)
+    int max_block_tokens = 0;                   // max T in [0..kBlockMax] guaranteed to fit per-visit VRAM staging
+
     static size_t stage_bytes_for(const Model& m) {
         size_t largest = 0;
         for (const Layer& ly : m.L) largest = std::max(largest, (ly.slot_bytes + 255) / 256 * 256);
@@ -63,6 +74,38 @@ struct ServedExperts {
     cudaStream_t side = nullptr;
     cudaEvent_t fork = nullptr, join = nullptr;
     const uint8_t **hit_blob = nullptr, **miss_blob = nullptr;
+
+    bool block_ready() const {
+        return max_block_tokens >= 2 && block_tab && block_records && block_published &&
+               block_copy_e && block_copy_dst && block_copy_count &&
+               (!arena_mode || (block_arena_slots_d && block_arena_slots_h));
+    }
+
+    int block_extra_stage_slots(int K) const {
+        if (arena_mode) return scratch_buf ? K : 0;
+        return stage ? (kStageBatch * kStageRing) : 0;
+    }
+
+    void init_block_staging(const Model& m, size_t lg_bytes) {
+        const auto& c = m.c;
+        std::vector<size_t> layer_sb(c.n_layer, 0);
+        for (int l = 0; l < c.n_layer; ++l) layer_sb[l] = m.L[l].slot_bytes;
+        max_block_tokens = ik2::served_max_block_tokens(
+            layer_sb, c.E, c.K, lg_bytes, block_extra_stage_slots(c.K), kBlockMax);
+        if (max_block_tokens < 2) return;
+        const size_t max_picks = size_t(c.n_visit) * kBlockMax * c.K;
+        const size_t max_visit_picks = size_t(kBlockMax) * c.K;
+        block_tab = dalloc<const uint8_t*>(c.E);
+        block_records = dalloc<int>(max_picks);
+        CU(cudaMallocHost(&block_published, max_picks * sizeof(int)));
+        if (arena_mode) {
+            block_arena_slots_d = dalloc<int>(max_picks);
+            CU(cudaMallocHost(&block_arena_slots_h, max_picks * sizeof(int)));
+        }
+        block_copy_e = dalloc<int>(max_visit_picks);
+        block_copy_dst = dalloc<uint8_t*>(max_visit_picks);
+        block_copy_count = dalloc<int>(1);
+    }
 
     bool is_cold(int l, const uint8_t* p) const {
         const auto& s = layers[l];
@@ -496,6 +539,97 @@ struct ServedExperts {
             if (decayed) s.slots.refill(scores.layer(l));
             else s.slots.refill(w.use.data() + l * c.E);
             build_table(m.L[l], s, c.E);
+        }
+        CU(cudaMemcpyAsync(device, host, entries * sizeof(*host), cudaMemcpyHostToDevice, g_s));
+    }
+
+    void finish_block(Model& m, Work& w, int T) {
+        const auto& c = m.c;
+        const int S = T * c.K;
+        if (S <= 0) return;
+        if (w.use.empty()) w.use.assign(c.n_layer * c.E, 0), w.use_tot.assign(c.n_layer, 0);
+        if (layer_misses.empty()) layer_misses.assign(c.n_layer, 0);
+        bool changed = false;
+        std::vector<bool> dirty(c.n_layer, false);
+        std::vector<std::vector<std::pair<int, int>>> layer_miss_list(c.n_layer);
+
+        if (decayed) scores.next_tokens(T);
+        for (int v = 0; v < c.n_visit; ++v) {
+            const int l = m.V[v].l;
+            for (int i = 0; i < S; ++i) {
+                const int idx = v * S + i;
+                const int record = block_published[idx];
+                if (arena_mode && record == ik2::kServedPruned) {
+                    ++pruned;
+                    continue;
+                }
+                const int e = record < 0 ? ~record : record;
+                ++w.use[l * c.E + e];
+                if (decayed) scores.pick(l, e);
+                if (record >= 0) {
+                    ++hits;
+                    if (m.L[l].tab_h[e] == layers[l].cold + size_t(e) * layers[l].bytes) ++loop_reuses;
+                } else {
+                    ++misses;
+                    ++copies;
+                    ++layer_misses[l];
+                    miss_bytes += layers[l].bytes;
+                    const int aslot = arena_mode ? block_arena_slots_h[idx] : -1;
+                    layer_miss_list[l].push_back({e, aslot});
+                    dirty[l] = changed = true;
+                }
+            }
+            w.use_tot[l] += S;
+        }
+        if (!changed) return;
+
+        if (arena_mode) {
+            for (int l = 0; l < c.n_layer; ++l) {
+                if (!dirty[l]) continue;
+                auto& s = layers[l];
+                auto& ly = m.L[l];
+                const auto promos = decayed
+                    ? s.pool.plan_promotions(layer_miss_list[l], scores.layer(l))
+                    : s.pool.plan_promotions(layer_miss_list[l], w.use.data() + size_t(l) * c.E);
+                for (const auto& pr : promos) {
+                    uint8_t* dst = s.cache + size_t(pr.slot) * s.bytes;
+                    if (pr.arena_slot >= 0 && arena_buf) {
+                        CU(cudaMemcpyAsync(dst, arena_buf + size_t(pr.arena_slot) * arena_slot_stride,
+                                           s.bytes, cudaMemcpyDeviceToDevice, g_s));
+                        ++d2d_promos;
+                    } else {
+                        CU(cudaMemcpyAsync(dst, ly.host[0] + size_t(pr.expert) * s.bytes,
+                                           s.bytes, cudaMemcpyHostToDevice, g_s));
+                        ++h2d_promos;
+                    }
+                    ++refills;
+                }
+                build_table(ly, s, c.E);
+                CU(cudaMemcpyAsync(device + s.offset, host + s.offset,
+                                   size_t(c.E) * sizeof(*host), cudaMemcpyHostToDevice, g_s));
+            }
+            return;
+        }
+
+        for (int l = 0; l < c.n_layer; ++l) {
+            if (!dirty[l]) continue;
+            auto& s = layers[l];
+            auto& ly = m.L[l];
+            const auto promoted = decayed
+                ? s.slots.plan_reserve_fills(layer_miss_list[l], scores.layer(l))
+                : s.slots.plan_reserve_fills(layer_miss_list[l], w.use.data() + size_t(l) * c.E);
+            for (const auto& [slot, e] : promoted) {
+                CU(cudaMemcpyAsync(s.cache + size_t(slot) * s.bytes,
+                                   ly.host[0] + size_t(e) * s.bytes,
+                                   s.bytes, cudaMemcpyHostToDevice, g_s));
+                s.slots.owner[slot] = e;
+                ++refills;
+            }
+            if (!promoted.empty()) {
+                if (decayed) s.slots.refill(scores.layer(l));
+                else s.slots.refill(w.use.data() + size_t(l) * c.E);
+            }
+            build_table(ly, s, c.E);
         }
         CU(cudaMemcpyAsync(device, host, entries * sizeof(*host), cudaMemcpyHostToDevice, g_s));
     }

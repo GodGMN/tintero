@@ -13,6 +13,72 @@ namespace ik2 {
 // Sentinel in GPU-served pick records meaning a cold miss was skipped by opt-in cold-expert pruning.
 inline constexpr int kServedPruned = (-2147483647 - 1);
 
+// Default sequence position past which GPU-served partial-cache decode disables speculative
+// verification (can be overridden with IK2_SERVED_SPEC_MAX_CTX; 0 disables the cutoff).
+inline constexpr int kServedDefaultSpecMaxCtx = 2048;
+
+inline std::size_t served_aligned_slot_bytes(std::size_t slot_bytes) {
+    return (slot_bytes + 255) / 256 * 256;
+}
+
+// Per-visit coalesced VRAM staging capacity for multi-token verify blocks: `lg_bytes` (the idle
+// attention scratch buffer `W.lg`) plus `extra_slots` (idle single-token scratch or prefill stage).
+inline int served_block_stage_capacity(std::size_t lg_bytes, std::size_t slot_bytes, int extra_slots) {
+    const std::size_t aligned = served_aligned_slot_bytes(slot_bytes);
+    const std::size_t lg_slots = aligned > 0 ? (lg_bytes / aligned) : 0;
+    const std::size_t total = lg_slots + static_cast<std::size_t>(std::max(0, extra_slots));
+    constexpr std::size_t kMaxInt = 2147483647u;
+    return static_cast<int>(std::min(total, kMaxInt));
+}
+
+// Maximum verify window width T in [0, block_max] such that every layer visit is guaranteed to fit
+// all worst-case distinct cold misses (min(experts, T * top_k)) in per-visit VRAM staging without
+// falling back to uncoalesced zero-copy PCIe reads.
+inline int served_max_block_tokens(const std::vector<std::size_t>& layer_slot_bytes, int experts, int top_k,
+                                   std::size_t lg_bytes, int extra_slots, int block_max) {
+    if (layer_slot_bytes.empty() || experts <= 0 || top_k <= 0 || block_max <= 0) return 0;
+    int min_cap = 2147483647;
+    for (std::size_t sb : layer_slot_bytes) {
+        if (sb == 0) return 0;
+        min_cap = std::min(min_cap, served_block_stage_capacity(lg_bytes, sb, extra_slots));
+    }
+    if (min_cap >= experts) return block_max;
+    return std::min(block_max, min_cap / top_k);
+}
+
+struct ServedBlockPlan {
+    bool allow_batch = false;
+    bool allow_block = false;
+    int max_block_tokens = 0;
+    int clamped_wmax = 1;
+    bool wmax_clamped = false;
+};
+
+// Validate GPU-served multi-slot batching and speculative verify window width against per-visit
+// VRAM staging capacity.
+inline ServedBlockPlan plan_served_block(int max_block_tokens, int batch_width, int requested_wmax) {
+    ServedBlockPlan p{};
+    p.allow_batch = (batch_width <= 1);
+    p.max_block_tokens = std::max(0, max_block_tokens);
+    p.allow_block = p.allow_batch && (p.max_block_tokens >= 2);
+    if (!p.allow_block) {
+        p.clamped_wmax = 1;
+        p.wmax_clamped = requested_wmax > 1;
+        return p;
+    }
+    const int req = std::max(2, requested_wmax);
+    p.clamped_wmax = std::min(req, p.max_block_tokens);
+    p.wmax_clamped = (p.clamped_wmax < req);
+    return p;
+}
+
+// Returns true when speculative verification may run at sequence position `pos` under GPU-served
+// partial expert caching. `spec_max_ctx <= 0` disables the context-length cutoff.
+inline bool served_allow_spec_at_pos(bool gpu_served, int pos, int spec_max_ctx) {
+    if (!gpu_served || spec_max_ctx <= 0) return true;
+    return pos < spec_max_ctx;
+}
+
 // Rank expert indices descending by saved profile count (tie-broken by expert index) and return the top `hot`.
 inline std::vector<int> rank_hot_experts(const uint64_t* layer_counts, int experts, int hot) {
     const int k = std::clamp(hot, 0, experts);
@@ -135,6 +201,11 @@ struct ServedScores {
     void next_token() {
         for (float& v : score) v *= decay;
     }
+    void next_tokens(int n) {
+        if (n <= 0) return;
+        const float factor = (n == 1) ? decay : std::pow(decay, float(n));
+        for (float& v : score) v *= factor;
+    }
     void pick(int layer, int expert) {
         float& v = score[std::size_t(layer) * experts + expert];
         v = std::min(cap, v + 1.0f);
@@ -165,6 +236,57 @@ struct ServedSlots {
         for (int s = 0; s < int(owner.size()); ++s)
             if (owner[s] >= 0) table[owner[s]] = cache + s * bytes;
         for (int i = 0; i < int(reserve.size()); ++i) table[experts + i] = cache + reserve[i] * bytes;
+    }
+
+    // Select up to reserve.size() unique non-resident missed experts that outscore the coldest resident slots,
+    // returning (reserve_slot, expert_id) pairs ready to copy into cache before calling refill().
+    template <class Score>
+    std::vector<std::pair<int, int>> plan_reserve_fills(const std::vector<std::pair<int, int>>& misses,
+                                                        const Score* frequency) const {
+        std::vector<std::pair<int, int>> out;
+        if (hot <= 0 || reserve.empty() || misses.empty()) return out;
+
+        std::vector<int> cand;
+        cand.reserve(misses.size());
+        for (const auto& [e, _] : misses) {
+            if (e < 0) continue;
+            if (std::find(owner.begin(), owner.end(), e) != owner.end()) continue;
+            if (std::find(cand.begin(), cand.end(), e) != cand.end()) continue;
+            cand.push_back(e);
+        }
+        if (cand.empty()) return out;
+
+        std::sort(cand.begin(), cand.end(), [&](int a, int b) {
+            if (frequency[a] != frequency[b]) return frequency[a] > frequency[b];
+            return a < b;
+        });
+
+        std::vector<int> resident;
+        resident.reserve(owner.size());
+        for (int e : owner)
+            if (e >= 0) resident.push_back(e);
+        std::sort(resident.begin(), resident.end(), [&](int a, int b) {
+            if (frequency[a] != frequency[b]) return frequency[a] < frequency[b];
+            return a > b;
+        });
+
+        const int empty_hot = std::max(0, hot - int(resident.size()));
+        const std::size_t cap = std::min(cand.size(), reserve.size());
+        std::size_t ri = 0;
+        for (std::size_t ci = 0; ci < cap; ++ci) {
+            const int e = cand[ci];
+            bool take = false;
+            if (int(ci) < empty_hot) {
+                take = true;
+            } else if (ri < resident.size()) {
+                const int old_e = resident[ri];
+                take = (frequency[e] > frequency[old_e]) || (frequency[e] == frequency[old_e] && e < old_e);
+                if (take) ++ri;
+            }
+            if (!take) break;
+            out.push_back({reserve[out.size()], e});
+        }
+        return out;
     }
 
     template <class Score>

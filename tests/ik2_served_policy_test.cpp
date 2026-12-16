@@ -386,5 +386,91 @@ int main() {
         }
     }
 
-    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU, arena pool, elastic shrink and short-prompt staging passed");
+    // Multi-token decay matches repeated single-token decay.
+    {
+        const uint64_t counts[]{100, 50, 25, 0};
+        ik2::ServedScores a, b;
+        a.init(1, 4, counts);
+        b.init(1, 4, counts);
+        for (int t = 0; t < 5; ++t) a.next_token();
+        b.next_tokens(5);
+        for (int e = 0; e < 4; ++e) {
+            if (std::fabs(a.layer(0)[e] - b.layer(0)[e]) > 1e-5f) {
+                std::fprintf(stderr, "next_tokens mismatch at %d: %f vs %f\n", e, a.layer(0)[e], b.layer(0)[e]);
+                return 30;
+            }
+        }
+    }
+
+    // Non-arena ServedSlots block-verify reserve fills: deduplicate, skip already-resident, respect reserve cap,
+    // and only promote experts that beat the coldest resident slots.
+    {
+        ik2::ServedSlots slots(5, 2, {0, 1, 2});   // 3 hot slots [0,1,2], 2 reserve slots [3,4]
+        float scores[]{5.f, 1.f, 8.f, 4.f, 9.f, 0.5f, 6.f};
+        auto fills = slots.plan_reserve_fills({{0, -1}, {5, -1}, {4, -1}, {6, -1}, {4, -1}, {3, -1}}, scores);
+        if (fills.size() != 2 || fills[0].first != 3 || fills[0].second != 4 ||
+            fills[1].first != 4 || fills[1].second != 6) {
+            std::fprintf(stderr, "plan_reserve_fills mismatch (n=%zu)\n", fills.size());
+            return 31;
+        }
+        for (const auto& [slot, e] : fills) slots.owner[slot] = e;
+        slots.refill(scores);
+        bool has2 = false, has4 = false, has6 = false;
+        int resident_count = 0;
+        for (int e : slots.owner) {
+            if (e >= 0) ++resident_count;
+            if (e == 2) has2 = true;
+            if (e == 4) has4 = true;
+            if (e == 6) has6 = true;
+        }
+        if (resident_count != 3 || !has2 || !has4 || !has6 || slots.reserve.size() != 2) {
+            std::fprintf(stderr, "plan_reserve_fills + refill state mismatch\n");
+            return 32;
+        }
+        auto cold_only = slots.plan_reserve_fills({{5, -1}, {1, -1}}, scores);
+        if (!cold_only.empty()) {
+            std::fprintf(stderr, "expected no reserve fills for colder misses (got %zu)\n", cold_only.size());
+            return 33;
+        }
+    }
+
+    // Per-visit VRAM staging capacity and verify-block width policy for GPU-served decode.
+    {
+        constexpr std::size_t kLg256MiB = 256ULL << 20;
+        const std::vector<std::size_t> nvfp4_layers(24, 4478976);
+        if (ik2::served_aligned_slot_bytes(4478976) != 4478976 || ik2::served_aligned_slot_bytes(1) != 256) return 34;
+        if (ik2::served_block_stage_capacity(kLg256MiB, 4478976, 8) != 67) return 35;
+        if (ik2::served_max_block_tokens(nvfp4_layers, 128, 8, kLg256MiB, 8, 8) != 8) return 36;
+        if (ik2::served_max_block_tokens(nvfp4_layers, 128, 8, kLg256MiB, 0, 8) != 7) return 37;
+
+        const std::vector<std::size_t> mixed_layers = {4478976, 8460288, 4478976};
+        const int max_q8 = ik2::served_max_block_tokens(mixed_layers, 128, 8, kLg256MiB, 8, 8);
+        if (max_q8 != 4) {
+            std::fprintf(stderr, "expected Q8 max block tokens 4, got %d\n", max_q8);
+            return 38;
+        }
+        const auto clamped = ik2::plan_served_block(max_q8, /*batch_width=*/1, /*requested_wmax=*/5);
+        if (!clamped.allow_batch || !clamped.allow_block || clamped.clamped_wmax != 4 || !clamped.wmax_clamped) return 39;
+
+        const auto unclamped = ik2::plan_served_block(8, /*batch_width=*/1, /*requested_wmax=*/5);
+        if (!unclamped.allow_batch || !unclamped.allow_block || unclamped.clamped_wmax != 5 || unclamped.wmax_clamped) return 40;
+
+        const auto batched = ik2::plan_served_block(8, /*batch_width=*/2, /*requested_wmax=*/7);
+        if (batched.allow_batch || batched.allow_block || batched.clamped_wmax != 1) return 41;
+
+        const std::vector<std::size_t> huge_layers = {64ULL << 20};
+        const int max_huge = ik2::served_max_block_tokens(huge_layers, 128, 8, kLg256MiB, 8, 8);
+        if (max_huge != 1) return 42;
+        const auto disabled = ik2::plan_served_block(max_huge, /*batch_width=*/1, /*requested_wmax=*/5);
+        if (!disabled.allow_batch || disabled.allow_block || disabled.clamped_wmax != 1 || !disabled.wmax_clamped) return 43;
+
+        if (ik2::served_max_block_tokens({1024 * 1024}, 32, 8, kLg256MiB, 0, 8) != 8) return 44;
+
+        if (!ik2::served_allow_spec_at_pos(false, 4096, ik2::kServedDefaultSpecMaxCtx)) return 45;
+        if (!ik2::served_allow_spec_at_pos(true, 2047, ik2::kServedDefaultSpecMaxCtx)) return 46;
+        if (ik2::served_allow_spec_at_pos(true, 2048, ik2::kServedDefaultSpecMaxCtx)) return 47;
+        if (!ik2::served_allow_spec_at_pos(true, 16384, 0)) return 48;
+    }
+
+    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU, arena pool, elastic shrink, short-prompt and block staging passed");
 }
