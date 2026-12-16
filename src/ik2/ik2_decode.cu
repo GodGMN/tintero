@@ -17,7 +17,6 @@ ServedExperts served;
 bool g_sparse_decode = false;
 bool g_graph = true;        // IK2_GRAPH=0: the resident path's launches one by one
 bool g_block = true;        // IK2_BLOCK=0: a verify window through forward() instead of the block path
-uint64_t g_block_windows = 0;   // windows through fast_block (they skip the GPU-served hit counters)
 int g_attn_mma = 1;         // IK2_ATTN_MMA=0 uses scalar kernels; 2 uses tensor cores only without a window.
 int g_mma_split = 1;        // its blocks a K / V head (k::attn_decode_mma_blocks: the device filled once)
 bool tier_active = false;
@@ -63,6 +62,7 @@ void prepare_host_experts(Model& model, size_t bytes_needed, int depth) {
     std::vector<Choice> choices;
     for (int l = 0; l < c.n_layer; ++l) {
         const auto& layer = model.L[l];
+        if (!layer.host[0]) continue;
         const bool q8 = layer.ty[0] == k::kQ8_0;
         if (layer.ty[1] != layer.ty[0] || layer.ty[2] != layer.ty[0] || (!q8 && layer.ty[0] != k::kNVFP4)) continue;
         const size_t bytes = (size_t)c.E * (layer.eb[0] + layer.eb[1] + layer.eb[2]);
@@ -206,7 +206,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
     abl(W.h, 1, C, 0);
     CU(cudaMemcpyAsync(W.pos, W.pos_h, 4, cudaMemcpyHostToDevice, g_s));
     if (gpu_served && served.arena_mode) {
-        reset_served_arena<<<1, 1, 0, g_s>>>(served.arena_next);
+        reset_served_arena<<<1, 32, 0, g_s>>>(served.arena_next,
+                                              served.direct_fetch ? served.direct_used_d : nullptr,
+                                              served.direct_fetch ? c.n_layer : 0);
     }
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
     int nb = 0, nb_pre = 0, n_bank = 0;
@@ -260,7 +262,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
                              Ly.lp_forget[j],
                              Ly.lp_gain[j],
                              x3[j],
-                             {Ly.lp_bf[j][0], Ly.lp_bf[j][1], Ly.lp_bf[j][2]}};
+                             {Ly.lp_bf[j][0], Ly.lp_bf[j][1], Ly.lp_bf[j][2]},
+                             {Ly.lp_q8[j][0], Ly.lp_q8[j][1], Ly.lp_q8[j][2]}};
                 k::loop_gates(gt, 3, 1, C, c.rank, 1e-6f, W.lp_g, g_s);
                 k::rms_multi(k::RmsJobs{{x3[0], x3[1], x3[2]}, {nw[0], nw[1], nw[2]}, {x3[0], x3[1], x3[2]}}, 3, C, c.eps,
                              g_s);
@@ -375,7 +378,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
                                      Ly.lp_forget[3],
                                      Ly.lp_gain[3],
                                      W.xq,
-                                     {Ly.lp_bf[3][0], Ly.lp_bf[3][1], Ly.lp_bf[3][2]}};
+                                     {Ly.lp_bf[3][0], Ly.lp_bf[3][1], Ly.lp_bf[3][2]},
+                                     {Ly.lp_q8[3][0], Ly.lp_q8[3][1], Ly.lp_q8[3][2]}};
                 k::loop_gates(&gt, 1, 1, C, c.rank, 1e-6f, W.lp_g, g_s);
                 k::rms(W.xq, Ly.ffn_norm, 1, C, c.eps, W.xq, g_s);
             } else {
@@ -420,7 +424,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
                 const int can_reuse = (layer.is_core && M.V[vis].pass + 1 < c.n_pass) ? 1 : 0;
                 const bool prune = served.cold_prune_for_layer(l, c.n_layer);
                 split_served_picks_arena<<<1, 1, 0, g_s>>>(
-                    c.K, rtop, Ly.tab_blob, layer.cold, layer.bytes,
+                    c.K, c.E, rtop, Ly.tab_blob, layer.cold, layer.cache, layer.bytes,
                     served.scratch_buf, served.arena_buf, served.arena_slot_stride,
                     served.arena_cap, can_reuse, served.arena_next,
                     records, aslots, served.dst_ptrs_d,
@@ -429,7 +433,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
                     W.blob, rw, W.wt,
                     prune ? served.cold_min : 0,
                     prune ? served.cold_cap : 0,
-                    prune ? served.cold_mass : 0.0f);
+                    prune ? served.cold_mass : 0.0f,
+                    served.direct_fetch ? (served.victims_d + l) : nullptr,
+                    served.direct_fetch ? (served.scores_d + size_t(l) * c.E) : nullptr,
+                    served.direct_fetch ? (served.direct_used_d + l) : nullptr,
+                    served.direct_score_decay(),
+                    served.direct_score_cap(),
+                    served.direct_margin);
                 if (served.overlap) {
                     CU(cudaEventRecord(served.fork, g_s));
                     CU(cudaStreamWaitEvent(served.side, served.fork, 0));
@@ -813,6 +823,8 @@ bool blackwell_verify_enabled() {
 void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& buf,
                          const SequenceRows* rows, int attn_bkt) {
     AblDecodeScope abl_decode;
+    if (gpu_served && (T > served.max_block_tokens || !served.block_ready()))
+        die("fast_block_launches: verify window exceeds GPU-served VRAM staging capacity");
     const Config& c = M.c;
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel, S = T * c.K;
     const size_t TC = (size_t) T * C, TCb = TC * 4;
@@ -822,6 +834,9 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
     k::rms(W.tmp, M.embd_norm, T, C, c.eps, W.h, g_s);
     abl(W.h, T, C, 0);
     CU(cudaMemcpyAsync(W.pos, buf.pos_h, (size_t) T * 4, cudaMemcpyHostToDevice, g_s));
+    if (gpu_served && served.arena_mode) {
+        reset_served_arena<<<1, 1, 0, g_s>>>(served.arena_next, nullptr, 0);
+    }
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
     int nb = 0, nb_pre = 0, n_bank = 0;
     for (int vis = 0; vis < c.n_visit; ++vis) {
@@ -867,7 +882,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                 k::LoopGate gt[3];
                 for (int j = 0; j < 3; ++j)
                     gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
-                             Ly.lp_forget[j], Ly.lp_gain[j], x3[j], {Ly.lp_bf[j][0], Ly.lp_bf[j][1], Ly.lp_bf[j][2]}};
+                             Ly.lp_forget[j], Ly.lp_gain[j], x3[j], {Ly.lp_bf[j][0], Ly.lp_bf[j][1], Ly.lp_bf[j][2]},
+                             {Ly.lp_q8[j][0], Ly.lp_q8[j][1], Ly.lp_q8[j][2]}};
                 k::loop_gates(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s, rows != nullptr);
                 for (int j = 0; j < 3; ++j) k::rms_f16(x3[j], nw[j], T, C, c.eps, y16[j], x3[j], g_s);
                 sep = true;
@@ -998,7 +1014,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             if (msg) {
                 k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, W.xq, g_s);
                 const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq,
-                                     {Ly.lp_bf[3][0], Ly.lp_bf[3][1], Ly.lp_bf[3][2]}};
+                                     {Ly.lp_bf[3][0], Ly.lp_bf[3][1], Ly.lp_bf[3][2]},
+                                     {Ly.lp_q8[3][0], Ly.lp_q8[3][1], Ly.lp_q8[3][2]}};
                 k::loop_gates(&gt, 1, T, C, c.rank, 1e-6f, W.lp_g, g_s, rows != nullptr);
                 if (rows && !buf.row) k::rms(W.xq, Ly.ffn_norm, T, C, c.eps, W.xq, g_s);
                 else k::rms_f16(W.xq, Ly.ffn_norm, T, C, c.eps, W.x16, W.xq, g_s);
@@ -1020,15 +1037,46 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
         }
         if (g_pop_device) k::count_routes(rtop, S, device_counts(l), g_s);
+        const uint8_t* const* expert_tab = Ly.tab_blob;
+        if (gpu_served) {
+            const auto& layer = served.layers[l];
+            const size_t stage_stride = ik2::served_aligned_slot_bytes(layer.bytes);
+            const int stage_cap = stage_stride > 0 ? int((W.lg_cap * sizeof(float)) / stage_stride) : 0;
+            uint8_t* extra_buf = served.arena_mode ? served.scratch_buf : served.stage;
+            const size_t extra_stride = served.arena_mode ? served.arena_slot_stride : served.stage_slot;
+            const int extra_cap = served.block_extra_stage_slots(c.K);
+            const int can_reuse = (served.arena_mode && layer.is_core && M.V[vis].pass + 1 < c.n_pass) ? 1 : 0;
+            int* records = served.block_records + (size_t) vis * S;
+            int* aslots = served.arena_mode ? (served.block_arena_slots_d + (size_t) vis * S) : nullptr;
+            plan_served_block_picks<<<1, 128, 0, g_s>>>(
+                c.E, S, rtop, Ly.tab_blob, served.block_tab, layer.cold, layer.bytes,
+                reinterpret_cast<uint8_t*>(W.lg), stage_stride, stage_cap,
+                extra_buf, extra_stride, extra_cap,
+                served.arena_buf, served.arena_slot_stride, served.arena_cap,
+                can_reuse, served.arena_next, records, aslots,
+                served.block_copy_e, served.block_copy_dst, served.block_copy_count);
+            const int max_unique = std::min(c.E, S);
+            if (served.overlap) {
+                CU(cudaEventRecord(served.fork, g_s));
+                CU(cudaStreamWaitEvent(served.side, served.fork, 0));
+                copy_served_block_records<<<dim3(32, max_unique), 256, 0, served.side>>>(
+                    served.block_copy_e, served.block_copy_dst, served.block_copy_count, layer.cold, layer.bytes);
+                CU(cudaEventRecord(served.join, served.side));
+            } else {
+                copy_served_block_records<<<dim3(32, max_unique), 256, 0, g_s>>>(
+                    served.block_copy_e, served.block_copy_dst, served.block_copy_count, layer.cold, layer.bytes);
+            }
+            expert_tab = served.block_tab;
+        }
 #ifdef STRATA_USE_HIP
         if (!Ly.lora.experts() && rows && (rows->window || buf.row) && !W.batch_group_mma &&
             k::rdna3_indexed_experts_fit(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F, c.E, S)) {
-            k::rdna3_indexed_experts(rtop, rw, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], S, c.K,
+            k::rdna3_indexed_experts(rtop, rw, expert_tab, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], S, c.K,
                                      buf.blob, buf.tok, buf.inv, buf.sg, buf.su, buf.wt, W.gidx, Ly.ty[0], Ly.eb[0],
                                      Ly.eb[0] + Ly.eb[1], W.xq, W.h16, W.y32, c.gate_cap, c.up_cap, g_s);
         } else if (!Ly.lora.experts() && buf.n && buf.row &&
                    ((!rows && S <= 64) || (rows && S <= k::kGroupRouteSlots))) {
-            k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
+            k::group_route(rtop, rw, S, c.K, expert_tab, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
                            buf.tok, buf.row, buf.sg, buf.su, buf.wt, buf.inv, g_s);
             // Each distinct expert needs one pick, and each additional chunk needs eight.
             const int distinct = std::min(c.E, S);
@@ -1055,18 +1103,20 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
 #else
         if (!Ly.lora.experts() && rows && rows->native_fp4 && blackwell_verify_enabled() &&
             k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F)) {
-            auto batch = k::blackwell_prefill_groups(rtop, rw, S, c.K, c.E, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1],
+            auto batch = k::blackwell_prefill_groups(rtop, rw, S, c.K, c.E, expert_tab, Ly.tab_sc[0], Ly.tab_sc[1],
                                                      Ly.tab_sc[2], W.w16, buf.sg, buf.su, buf.wt, buf.inv, g_s);
             auto* x = reinterpret_cast<k::BlackwellActivation*>(W.ex16);
             auto* h = reinterpret_cast<k::BlackwellActivation*>(W.gu32);
             k::blackwell_pack_rows(W.x16, T, C, x, g_s);
+            if (gpu_served && served.overlap) CU(cudaStreamWaitEvent(g_s, served.join, 0));
             k::blackwell_expert_product(true, batch, Ly.eb[0], C, c.F, W.x16, x, buf.sg, buf.su,
                                         c.gate_cap, c.up_cap, W.h16, nullptr, g_s, h);
             k::blackwell_expert_product(false, batch, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, h,
                                         nullptr, nullptr, 0, 0, nullptr, W.y32, g_s);
         } else if (!Ly.lora.experts() && (!rows || (buf.row && S <= k::kGroupRouteSlots))) {
-            k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
+            k::group_route(rtop, rw, S, c.K, expert_tab, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
                            buf.tok, buf.row, buf.sg, buf.su, buf.wt, buf.inv, g_s);
+            if (gpu_served && served.overlap) CU(cudaStreamWaitEvent(g_s, served.join, 0));
             // Each distinct expert needs one pick, and each additional chunk needs eight.
             const int distinct = std::min(c.E, S);
             const int groups = rows ? distinct + (S - distinct) / k::kGroupMax : S;
@@ -1122,8 +1172,9 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
                 if (!said) said = true, std::fprintf(stderr, "expert adapter: block window (%d picks) on the flat"
                                                               " expert route\n", S);
             }
-            k::route_gather(rtop, rw, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], S, c.K,
+            k::route_gather(rtop, rw, expert_tab, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], S, c.K,
                             buf.blob, buf.tok, buf.inv, buf.sg, buf.su, buf.wt, g_s, rows && c.E == 128);
+            if (gpu_served && served.overlap) CU(cudaStreamWaitEvent(g_s, served.join, 0));
             if (Ly.lora.experts()) {
                 // the grouped route above reorders the picks by expert (blob/tok/sg/su and inv: slot i owns row
                 // inv[i]), so the delta's expert a row needs is the one of the slot that owns it - not top[row]
@@ -1196,9 +1247,10 @@ static bool g_last_block_captured = false;
 void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std::vector<float>& logits_out,
                 std::vector<int>* argmax_out) {
     g_last_block_captured = false;
-    ++g_block_windows;
     const Config& c = M.c;
     if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. 8 tokens");
+    if (gpu_served && (T > served.max_block_tokens || !served.block_ready()))
+        die("fast_block: verify window exceeds GPU-served VRAM staging capacity");
     if (!g_blk.ready) block_init(M);
     Work& W = dev_work(0);
     const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
@@ -1245,7 +1297,16 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         }
         CU(cudaGraphLaunch(G.exec, g_s));
     }
+    if (gpu_served) {
+        const size_t total_picks = (size_t) c.n_visit * T * c.K;
+        CU(cudaMemcpyAsync(served.block_published, served.block_records, total_picks * sizeof(int),
+                           cudaMemcpyDeviceToHost, g_s));
+        if (served.arena_mode)
+            CU(cudaMemcpyAsync(served.block_arena_slots_h, served.block_arena_slots_d, total_picks * sizeof(int),
+                               cudaMemcpyDeviceToHost, g_s));
+    }
     CU(cudaStreamSynchronize(g_s));
+    if (gpu_served) served.finish_block(M, W, T);
     if (out_mode == OutMode::kArgmax) {
         argmax_out->assign(W.argmax_h, W.argmax_h + T);
     } else if (out_mode == OutMode::kLogits) {

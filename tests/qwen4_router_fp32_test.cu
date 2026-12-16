@@ -1,4 +1,5 @@
 #include "../src/qwen4/router_fp32.cuh"
+#include "../src/qwen4/moe_route.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,108 @@ static void check(hipError_t status) {
         std::fprintf(stderr, "HIP error: %s\n", hipGetErrorString(status));
         std::exit(1);
     }
+}
+
+// Use the same device expf as the generic router with independently
+// ranked expert IDs. The order of the eight FP32 additions matters.
+static __global__ void reference_weights(const float* logits, const int* ids, float* weights) {
+    const int row = blockIdx.x;
+    const float* x = logits + row * 256;
+    const int* top = ids + row * 8;
+    float sum = 0.0f, values[8];
+    for (int i = 0; i < 8; ++i) {
+        values[i] = expf(x[top[i]] - x[top[0]]);
+        sum += values[i];
+    }
+    for (int i = 0; i < 8; ++i) weights[row * 8 + i] = values[i] / sum;
+}
+
+template<class T>
+static std::vector<T> download(const T* p, int n) {
+    std::vector<T> v(n);
+    check(hipMemcpy(v.data(), p, n * sizeof(T), hipMemcpyDeviceToHost));
+    return v;
+}
+
+static void test_routing(int tokens, bool tied = false) {
+    const int pairs = tokens * 8;
+    const auto require = [&](bool ok, const char* message) {
+        if (!ok) {
+            std::fprintf(stderr, "MoE routing at %d tokens: %s\n", tokens, message);
+            std::exit(1);
+        }
+    };
+    std::mt19937 rng(tokens);
+    std::uniform_real_distribution<float> sample(-8, 8);
+    std::vector<float> logits(tokens * 256);
+    std::vector<int> expected(pairs), offsets(257), active;
+    for (int m = 0; m < tokens; ++m) {
+        float* row = logits.data() + m * 256;
+        int order[256];
+        for (int e = 0; e < 256; ++e) {
+            order[e] = e;
+            if (tied) row[e] = e % 2 ? 0.0f : -0.0f;
+            else if (m % 4 == 0) row[e] = float(rng() % 5);
+            else if (m % 4 == 1) row[e] = e / 8 == m % 32 ? 1.0f : -INFINITY;
+            else if (m % 4 == 2) row[e] = e == 255 ? std::nextafter(1.0f, 2.0f) : 1.0f;
+            else row[e] = sample(rng);
+        }
+        std::stable_sort(order, order + 256, [&](int a, int b) { return row[a] > row[b]; });
+        for (int i = 0; i < 8; ++i) {
+            expected[m * 8 + i] = order[i];
+            ++offsets[order[i] + 1];
+        }
+    }
+    for (int e = 0; e < 256; ++e) {
+        if (offsets[e + 1]) active.push_back(e);
+        offsets[e + 1] += offsets[e];
+    }
+
+    int *ids, *ref, *off, *tok, *pos, *experts, *count;
+    float *x, *w, *ref_w, *bucket_w;
+    check(hipMalloc(&x, logits.size() * sizeof(float)));
+    check(hipMemcpy(x, logits.data(), logits.size() * sizeof(float), hipMemcpyHostToDevice));
+    check(hipMalloc(&ref, pairs * sizeof(int)));
+    check(hipMemcpy(ref, expected.data(), pairs * sizeof(int), hipMemcpyHostToDevice));
+    check(hipMalloc(&off, 257 * sizeof(int)));
+    check(hipMalloc(&experts, 256 * sizeof(int)));
+    check(hipMalloc(&count, sizeof(int)));
+    check(hipMalloc(&tok, pairs * sizeof(int)));
+    check(hipMalloc(&pos, pairs * sizeof(int)));
+    check(hipMalloc(&ref_w, pairs * sizeof(float)));
+    check(hipMalloc(&bucket_w, pairs * sizeof(float)));
+    constexpr int guard = 4 * 8;
+    check(hipMalloc(&ids, (pairs + guard) * sizeof(int)));
+    check(hipMalloc(&w, (pairs + guard) * sizeof(float)));
+    check(hipMemset(ids, 0xff, (pairs + guard) * sizeof(int)));
+    check(hipMemset(w, 0xff, (pairs + guard) * sizeof(float)));
+    reference_weights<<<tokens, 1>>>(x, ref, ref_w);
+    qwen4::moe_route8_kernel<<<(tokens + 3) / 4, 128>>>(x, ids, w, tokens);
+    check(hipGetLastError());
+    const auto got = download(ids, pairs + guard);
+    const auto weights = download(w, pairs + guard);
+    require(std::equal(expected.begin(), expected.end(), got.begin()), "expert order");
+    require(!std::memcmp(download(ref_w, pairs).data(), weights.data(), pairs * sizeof(float)), "weights");
+    for (int i = pairs; i < pairs + guard; ++i)
+        require(got[i] == -1 && std::isnan(weights[i]), "write past final token");
+
+    qwen4::moe_bucket8_kernel<<<1, 1024>>>(ids, w, tokens, off, tok, bucket_w, pos, experts, count);
+    check(hipGetLastError());
+    require(download(off, 257) == offsets, "expert offsets");
+    require(download(count, 1)[0] == int(active.size()), "active count");
+    require(download(experts, int(active.size())) == active, "active list");
+    const auto slots = download(pos, pairs);
+    const auto rows = download(tok, pairs);
+    const auto values = download(bucket_w, pairs);
+    std::vector<bool> seen(pairs);
+    for (int i = 0; i < pairs; ++i) {
+        const int e = got[i], dst = slots[i];
+        require(dst >= offsets[e] && dst < offsets[e + 1], "slot outside expert");
+        require(!seen[dst] && rows[dst] == i / 8 && values[dst] == weights[i], "slot mapping");
+        seen[dst] = true;
+    }
+    for (auto p : {ids, ref, off, tok, pos, experts, count}) check(hipFree(p));
+    for (auto p : {x, w, ref_w, bucket_w}) check(hipFree(p));
 }
 
 int main() {
@@ -97,6 +200,11 @@ int main() {
     check(hipFree(dy));
     check(hipFree(dw));
     check(hipFree(dx));
-    std::puts("gfx1201 FP32 router and shared gate match host FMA");
+    for (int n : {1, 2, 3, 4, 5, 8, 16, 17, 18, 19, 20, 127, 128, 129, 511, 512, 1023, 1024, 1025, 2047, 2048})
+        test_routing(n);
+    test_routing(1, true);
+    test_routing(16, true);
+    test_routing(2048, true);
+    std::puts("gfx1201 router projections, top-eight selection and expert buckets passed");
     return 0;
 }

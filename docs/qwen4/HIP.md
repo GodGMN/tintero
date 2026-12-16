@@ -30,7 +30,7 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20_test \
   qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test qwen4_qsa_topk_test \
   qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test qwen4_router_fp32_test \
-  qwen4_prefill_fp16_test qwen4_mixer_test qwen4_recurrent_test qwen4_moe_down_test
+  qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test qwen4_moe_down_test
 ```
 
 `TINTERO_QWEN4_RDNA3_WMMA` is on by default for HIP. The fast path is limited to `gfx1100`; other targets keep the portable paths. Configure with `-DTINTERO_QWEN4_RDNA3_WMMA=OFF` to turn off all native WMMA tiles, or set `TINTERO_QWEN4_DENSE_WMMA=0` to disable only the dense projection tiles at runtime.
@@ -139,6 +139,9 @@ the warm-up at that length. Decode throughput counts the 47 steps after the
 first token. The first run uses the GGUF's built-in MTP head with the
 default three draft steps. The second disables it to measure the target
 model alone. Clear other `TINTERO_QWEN4_*` overrides before running.
+
+Use [`--decode`](#decode-with-and-without-mtp-on-gfx1201) for longer
+generation runs with draft acceptance counts and output hashes.
 
 Pass `--long` to `tools/qwen4_r9700.py` to add inputs of 32,768,
 131,072 and 262,096 tokens. The last request fills the 262,144-token
@@ -1983,6 +1986,1338 @@ All 48 IDs matched between repeats and across builds for A and B.
 The first-pass differences include both the host row cache and OS
 caching. These samples illustrate how much I/O depends on the input
 and prior requests. Both tests used the same SATA drives and DDR4 memory.
+
+### Hybrid PLE cache on gfx1201
+
+The optional VRAM cache stores packed rows of a single immutable PLE
+tensor. The host tracks four slots per set and replaces them in round-robin
+order. Next-window reads skip rows already on the card. Demand uses the
+GPU's indices, including the actual n-gram history at window boundaries.
+Only misses go through the RAM cache and file reader. The GPU gathers
+from the old slots and a contiguous upload of misses, then updates slots
+on the same stream. A collision cannot overwrite an input to that gather.
+The [memory limits](README.md#overlapping-ple-reads-across-prompt-windows)
+apply at startup. The feature is opt-in.
+
+To reproduce the inputs from the repository root, set `model` to the first
+IQ3_XXS shard and use a checkout containing the baseline commit.
+
+```sh
+export LC_ALL=C
+for file in docs/qwen4/README.md docs/qwen4/HIP.md src/qwen4/gpu_engine.cu src/ik2/*.cu
+do
+    git show "35284c7a:$file"
+done > ple-corpus.txt
+for budget in 0 2048 512
+do
+    TINTERO_QWEN4_MTP=0 TINTERO_QWEN4_PLE_IO_DEPTH=0 \
+      TINTERO_QWEN4_PLE_VRAM_CACHE_MIB="$budget" \
+      python3 tools/qwen4_r9700.py --model "$model" --document ple-corpus.txt \
+        --long --log "ple-$budget.log"
+done
+```
+
+With `--document`, the resident benchmark warms up once on repeated
+text at 4K. It then uses disjoint excerpts at token offsets 0, 4,096,
+36,864 and 167,936 with the same Spanish chat suffix. It requires enough
+UTF-8 text to fill the excerpts. Omit `--long` to test only 4K. Each run
+prints the first 16 hex digits of a SHA-256 digest of the 48 output IDs.
+The engine log includes cumulative PLE counters without enabling the
+synchronizing GPU profiler.
+
+The R9700 ran the baseline at `35284c7a`, then the new engine with a
+2,048 MiB limit, then a 512 MiB limit. Each process used the IQ3_XXS
+model with Q8_0 n-grams, resident experts, FP16 KV, MTP off and no prefix
+reuse. The baseline and 2,048 MiB runs also dumped FP32 prompt logits.
+The startup and warm-up times are excluded. The first request at each
+length is a single sample. Repeat is the mean of two more requests at
+4K and 32K and a single additional request at 128K and 256K.
+
+| Input | Pass | Base (s) | 512 MiB (s) | 2 GiB (s) | Base reads (MiB) | 512 MiB reads (MiB) | 2 GiB reads (MiB) |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | First | 2.437 | 2.395 | 2.509 | 169.23 | 169.21 | 169.23 |
+| 4K | Repeat | 0.743 | 0.727 | 0.726 | 0.00 | 0.00 | 0.00 |
+| 32K | First | 14.666 | 12.800 | 14.213 | 1,024.16 | 951.34 | 959.25 |
+| 32K | Repeat | 12.478 | 6.171 | 6.158 | 858.14 | 0.01 | 0.00 |
+| 128K | First | 32.620 | 29.376 | 38.932 | 1,780.82 | 1,514.07 | 1,525.83 |
+| 128K | Repeat | 33.422 | 26.543 | 26.402 | 1,808.46 | 0.96 | 0.00 |
+| 256K | First | 70.758 | 60.022 | 60.210 | 4,018.52 | 2,663.80 | 2,653.53 |
+| 256K | Repeat | 70.818 | 58.498 | 58.365 | 4,014.03 | 20.25 | 0.13 |
+
+Times cover prefill only. Linux `read_bytes` covers the whole request
+including decode, other reads and the effects of the OS page cache.
+The page cache was left intact. The machine was shared and had only
+7.2 GiB of usable RAM. During the 2 GiB test swap usage grew from
+roughly 2.4 to 3.4 GiB. Its warm-up took 11.6 s of prefill versus 2.7 s
+for the baseline. Its first 32K decode ran at 21.23 tok/s versus 57.30,
+then recovered above 60 tok/s on both repeats. At 128K the first prefill
+took 19% longer despite fewer reads. These runs cannot isolate the cause
+of the outliers or predict first-pass gains on another host.
+
+The 2 GiB allocation held 15,773,452 packed slots plus upload scratch.
+Its directory used about 75 MiB of RAM. Total VRAM in use after the
+256K request rose from 20.83 to 22.83 GiB. On the second 256K input,
+the read-ahead worker skipped 4,177,088 resident rows. Process reads
+fell from 4,014.03 to 0.13 MiB. Prefill still took 58.365 s on the GPU
+and host together.
+
+All 48 generated IDs and all 248,320 FP32 prompt logits matched byte
+for byte between baseline and 2 GiB in each of the ten measured requests.
+The 512 MiB run checked the generated ID digests. A separate four-layer
+model matched the baseline with Q8_0, Q5_0 and IQ4_NL rows, including
+MTP, split weights and a 32-slot cache forced to evict rows.
+
+For this workload, start with 512 MiB. Its 3,930,712 slots used an
+index of about 19 MiB. Larger or more diverse working sets can change
+the trade-off. The experiment measures repeated input processing without
+prefix reuse. It does not establish a general decode speedup.
+
+### Linux page read-ahead for PLE on gfx1201
+
+The [hybrid cache](#hybrid-ple-cache-on-gfx1201) enables page-aware
+buffered reads on Linux. For each sorted batch the reader coalesces
+rows over at most 16 KiB, breaking at gaps of one or more unused pages.
+The calculation includes the file offset of the tensor and both pages
+of any row that crosses a boundary. Small batches read directly. With the
+default depth of 64, batches larger than 64 ranges start by requesting
+the first 64 via `POSIX_FADV_WILLNEED`. Each worker requests another
+range before reading its own. The OS may ignore these hints. After
+each read the engine leaves the pages available for reuse. Only
+successful exact reads populate the row cache. Setting the depth to
+zero restores the old grouping and page discard policy.
+
+When the worker finishes reading the next window early, it can request
+pages for one more window. It skips resident rows, stops issuing hints when the
+current window finishes and joins before the caller releases the prompt.
+The second window only warms the OS cache. This keeps the next window's
+packed rows in the host cache. The GPU still computes all demand indices.
+
+To compare both policies on the same binary, use the corpus above and
+run the following commands. The standard tool adds a second repeat
+at 4K and 32K.
+
+```sh
+for depth in 0 64
+do
+    TINTERO_QWEN4_MTP=0 TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 \
+      TINTERO_QWEN4_PLE_IO_DEPTH="$depth" python3 tools/qwen4_r9700.py \
+        --model "$model" --document ple-corpus.txt --long --log "io-$depth.log"
+done
+```
+
+On the R9700 with the SATA SSD, the baseline at `a440e961` and the
+updated engine used 512 MiB of PLE VRAM, FP16 KV, no prefix reuse and
+no MTP. Both ran the same warm-up and four disjoint excerpts, with one
+repeat per excerpt. Each row reports the first pass only. Seconds are
+prefill time. MiB are Linux process storage reads over the entire request,
+including decode. Hints count advisory ranges in the second upcoming
+window. Wait measures time the host spent joining the worker at window
+boundaries. It can overlap outstanding GPU execution.
+
+| Input | Base (s) | New (s) | Change | Base (MiB) | New (MiB) | Hints | Wait (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | 2.938 | 9.496 | +223.2% | 169.22 | 168.16 | 0 | 1.528 |
+| 32K | 13.312 | 23.557 | +77.0% | 963.71 | 942.27 | 1,234 | 18.083 |
+| 128K | 29.555 | 28.207 | -4.6% | 1,545.64 | 1,504.70 | 3,254 | 13.399 |
+| 256K | 60.150 | 58.855 | -2.2% | 2,720.44 | 2,652.91 | 3,469 | 22.711 |
+
+This first run had large outliers. The new process took 13.02 s for
+the warm-up including decode versus 3.61 s for the baseline. Its first
+4K and 32K inputs coincided with memory pressure on the shared machine.
+Linux reported a 10-second full memory stall average of 41.86% during
+the first 32K request. The page cache was left intact. These single
+observations cannot establish the cause of the slowdown. The four repeat
+prefills were within 0.4% of baseline. All 48 generated IDs and all
+248,320 FP32 prompt logits matched byte for byte on each of the eight
+requests.
+
+An isolated buffered reader test used eight workers, 12 batches of
+10,000 random 136-byte rows per policy and a fresh host row cache per
+batch. It rotated the order of the three policies. Median elapsed time
+was 511 ms with the previous reader, 518 ms with page grouping and
+retention alone and 438 ms with the 64-run look-ahead as well. This
+measures the reader without model execution or the second window.
+
+To check the short inputs, we ran the same binary at depth 64 and
+then depth 0. Each process alternated three disjoint 4K excerpts with
+three 32K excerpts. The page cache appears to have favored depth 0
+on the first pair. The first 32K request read 370 MiB at depth 0 and
+938 MiB at depth 64, making those times hard to compare.
+
+We repeated the six excerpts at depth 0 and then 64, starting a fresh
+process per setting. Before the warm-up and each request, outside the
+timed interval, we asked Linux to discard cached pages of the Q8_0
+n-gram file alone. The engine's RAM and VRAM caches stayed populated
+between requests. The following call is advisory and can affect other
+processes using the same file.
+
+```python
+import os
+
+with ngram_path.open("rb") as shard:
+    os.posix_fadvise(shard.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+```
+
+Offsets are in corpus tokens. Stall is the increase in the system-wide
+memory pressure counter (the `full` total in `/proc/pressure/memory`)
+during each entire request, converted to seconds.
+
+| Input | Offset | Depth 0 (s) | Depth 64 (s) | Change | Reads 0 (MiB) | Reads 64 (MiB) | Stall 0 (s) | Stall 64 (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | 0 | 2.373 | 2.091 | -11.9% | 169.27 | 167.95 | 0.000 | 0.000 |
+| 32K | 4,096 | 12.681 | 10.984 | -13.4% | 954.27 | 947.20 | 0.011 | 0.019 |
+| 4K | 36,864 | 1.472 | 1.234 | -16.2% | 92.60 | 92.20 | 0.000 | 0.000 |
+| 32K | 40,960 | 8.310 | 7.473 | -10.1% | 576.95 | 573.77 | 0.000 | 0.000 |
+| 4K | 73,728 | 1.294 | 1.153 | -10.9% | 84.89 | 84.47 | 0.000 | 0.000 |
+| 32K | 77,824 | 6.462 | 6.371 | -1.4% | 269.74 | 268.88 | 0.000 | 0.000 |
+
+Across the three excerpts per size, mean prefill fell from 1.713 to
+1.493 s at 4K (12.8%) and from 9.151 to 8.276 s at 32K (9.6%).
+The amount read differed by less than 1% in each pair. The two
+excluded warm-ups had different process reads (6.47 and 128.31 MiB).
+Benefits varied with the excerpt and the rows already in RAM or VRAM.
+There was no consistent decode gain. All 12 pairs from the two
+short-input comparisons matched on all 48 generated IDs and all
+248,320 FP32 prompt logits, byte for byte. A small GPU model also
+matched the baseline with Q8_0, Q5_0 and IQ4_NL, including MTP and
+a 32-slot cache.
+
+### PLE normalization and dilated convolution on gfx1201
+
+The 35B model has one PLE layer. Its four streams each have 2,048
+channels. The gate kernel now unrolls the eight columns per lane while
+keeping the same 256-thread reduction order. The convolution uses four
+taps spaced three tokens apart. Three groups of blocks start at offsets
+0, 1 and 2 within a 24-token tile. For one channel, each lane loads
+eleven normalized values and four weights to produce eight outputs.
+The original loop read four samples per output.
+
+Only the first tile reads the ten-slot history ring. It skips samples
+before the start of the sequence. A partial last tile loads only valid
+rows and writes only the outputs present. The separate history update
+still runs after the convolution. The specialization runs on gfx1201
+for this geometry and chunks of at least 17 tokens, independently of
+the PLE cache policy. Other shapes and GPUs use the generic kernels.
+Decode and speculative verification keep their existing per-token path.
+
+On the R9700, HIP events measured the two kernels together, excluding
+the projections, history update and file reads. The test alternated
+the order of the original kernels from `41cd271f`, the specialization
+and the generic path. Each cell is the median time per pair in µs over
+18 batches of 24 pairs after two warm-ups. All three paths produced
+identical FP32 gates, normalized values and residuals on the same
+random inputs before timing.
+
+| Tokens | Start position | Original (µs) | Specialized (µs) | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 33 | 17 | 23.03 | 13.75 | -40.3% |
+| 129 | 9 | 65.48 | 30.24 | -53.8% |
+| 256 | 257 | 122.76 | 69.94 | -43.0% |
+| 512 | 0 | 219.37 | 113.27 | -48.4% |
+| 1,024 | 0 | 464.32 | 325.34 | -29.9% |
+| 1,024 | 1,024 | 470.83 | 328.29 | -30.3% |
+| 2,048 | 2,048 | 947.04 | 727.01 | -23.2% |
+
+A separate `rocprofv3 --kernel-trace` run used the same 128K repeated
+text, 1,024-token chunks and buffered PLE reads without the VRAM cache
+as the earlier mixer profile at `35284c7a`. The PLE normalization and
+convolution kernels were unchanged between that build and `41cd271f`.
+Across 128 launches each, gate normalization fell from 27.704 to
+23.713 ms and convolution from 31.747 to 22.564 ms. Together they
+saved 13.174 ms (22.2%). The prompt logits matched byte for byte.
+These kernels accounted for only 0.20% of the earlier profiled prefill.
+The full traced run took 30.613 s versus 29.968 s previously. The
+instrumented runs use a synchronizing profiler and cannot establish
+a speedup for the whole model.
+
+For the full-model comparison, the R9700 ran the IQ3_XXS model with
+Q8_0 n-grams, FP16 KV, 512 MiB of PLE VRAM, default page read-ahead,
+no prefix reuse and MTP off. Both binaries processed the same
+[document excerpts](#hybrid-ple-cache-on-gfx1201) in order, in separate
+processes. Only repeats are shown here. Each cell uses the median of
+seven repeats at 4K, three at 32K and one at each longer length. Times
+measure prefill, decode rates are in tokens/s and process reads include
+decode. The 256K context includes 48 generated tokens.
+
+| Context | Old (s) | New (s) | Change | Old decode | New decode | Old reads (MiB) | New reads (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | 0.7266 | 0.7239 | -0.38% | 61.04 | 61.12 | 0.00 | 0.00 |
+| 32K | 6.1753 | 6.1660 | -0.15% | 60.65 | 60.69 | 0.02 | 0.02 |
+| 128K | 26.5043 | 26.4412 | -0.24% | 60.32 | 60.27 | 1.05 | 1.23 |
+| 256K | 58.4266 | 58.3405 | -0.15% | 59.46 | 59.56 | 22.39 | 23.41 |
+
+The differences in whole-document prefill are small relative to
+run-to-run variation. For example, the original 32K repeats spanned
+38 ms and the two medians differed by 9 ms. The two longer contexts
+have only one repeat each. First-pass prefill changed from 2.079 to
+2.018 s at 4K, 11.019 to 10.945 s at 32K, 28.034 to 28.176 s at 128K
+and 58.942 to 58.957 s at 256K. First-pass decode at 128K fell from
+60.00 to 56.11 tokens/s and recovered on the repeat. This experiment
+does not establish a consistent decode change.
+
+All 16 requests including first passes matched the original binary on
+all 248,320 FP32 prompt logits and 48 greedy IDs, byte for byte.
+`qwen4_ple_prefill_test` compares the generic and specialized GPU paths
+at 47 combinations of length and position, including all remainders
+modulo 24, partial history and zero inputs. All 20 Qwen4 CTest targets
+passed on the R9700. The engine and the new test passed HIP syntax
+checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201. The engine
+also passed with native WMMA disabled on gfx1201.
+
+### Selecting and grouping MoE experts on gfx1201
+
+The [routing kernels](../../src/qwen4/moe_route.cuh) run after the
+[FP32 router projection](#stable-fp32-router-products-on-gfx1201).
+They specialize prefill chunks longer than 16 tokens and
+[decode and verification](#decode-with-and-without-mtp-on-gfx1201)
+up to 16 tokens on gfx1201 for 256 experts and eight routes.
+Set `TINTERO_QWEN4_RDNA4_MOE_ROUTE=0`
+before startup to restore generic selection and grouping without
+changing the projection.
+
+One Wave32 selects the eight experts for one token. Each lane holds
+eight adjacent scores as ordered integer keys. The wave reduces the
+maximum eight times, retiring each winner. The first matching lane
+and its lowest matching ID resolve ties, including signed zeros.
+The softmax accumulates the eight exponentials in rank order, as in
+the original FP32 router.
+
+A single 1,024-thread block groups up to 16,384 assignments. The first
+atomic increment gives each assignment its slot within the expert.
+One wave computes the assignment offsets and the sorted list of active
+experts in the same prefix scan. The scatter reuses the saved slots.
+Order within a bucket can vary. The inverse map lets the final reduction
+visit the experts in the original routing order. Layer-major windows
+above 2,048 tokens keep the generic grouping kernel.
+
+On the R9700 a HIP event benchmark alternated the original pair from
+`a48650b4` and the new pair. Times below are medians per pair over
+18 batches of 32 launches of each pair, following two warm-up batches.
+The input logits were uniform random FP32 values in [-5, 5]. IDs,
+weights, offsets and active lists matched. The test also verified the
+inverse maps, including the case where every score was equal.
+
+| Tokens | Original (µs) | Wave32 and parallel grouping (µs) | Change |
+| ---: | ---: | ---: | ---: |
+| 17 | 21.82 | 10.54 | -51.7% |
+| 64 | 23.68 | 10.52 | -55.6% |
+| 128 | 25.70 | 10.62 | -58.7% |
+| 256 | 47.23 | 11.08 | -76.5% |
+| 512 | 45.34 | 12.66 | -72.1% |
+| 1,024 | 90.52 | 15.97 | -82.4% |
+| 2,048 | 139.69 | 44.76 | -68.0% |
+
+Two [128K traces](#qsa-profile-at-128k-on-gfx1201) used identical
+tokens, FP16 KV, 1,024-token chunks, buffered PLE reads without the
+VRAM cache and MTP off. Both generated token 6374 with byte-identical
+prompt logits. Totals include every launch, including outliers.
+
+| Stage | Calls | Old (ms) | New (ms) | Old median (µs) | New median (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Top eight | 5,120 | 299.51 | 38.93 | 63.68 | 7.56 |
+| Grouping | 5,120 | 155.65 | 43.33 | 30.48 | 8.44 |
+| IQ gate/up | 4,992 | 3,253.58 | 3,248.03 | 649.88 | 648.16 |
+| IQ down | 10,240 | 1,752.70 | 1,749.55 | 171.12 | 171.00 |
+| IQ1_M gate/up | 128 | 344.94 | 342.65 | 2685.72 | 2673.51 |
+| Eight-way sum | 10,240 | 316.52 | 292.15 | 28.12 | 28.04 |
+
+Selection and grouping fell from 455.15 to 82.26 ms in total (81.9%).
+The two stages together took 112.9–114.7 ms per 32K interval before
+and 20.4–20.7 ms after. Neither new kernel used scratch. Allocation
+rose from 24 to 40 VGPRs per lane for selection and from 16 to 56 for
+grouping. The two large IQ projection medians changed by less than
+0.3%. The old eight-way sum total includes an 18.99 ms outlier. The
+full traced prompt took 30.613 s before and 29.895 s after. Changes
+in other kernels and profiler overhead also affect that difference.
+
+The full-engine test used IQ3_XXS with Q8_0 n-grams, FP16 KV, resident
+experts, 512 MiB of PLE VRAM, prefix reuse off and no profiler. It
+compared `a48650b4` with the optimized engine on the same
+[disjoint excerpts](#hybrid-ple-cache-on-gfx1201). The reference without
+MTP reuses the previous PLE benchmark's binary, timings and logits.
+Times are median prefill seconds for repeats, excluding the first pass.
+With MTP off there were seven repeats at 4K, three at 32K and one each
+at 128K and 256K. With MTP on there were three at 4K and two at 32K.
+Decode rates are in tokens/s. The 256K context includes 48 output tokens.
+
+| Context | MTP | Old (s) | New (s) | Change | Old decode | New decode |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | Off | 0.7239 | 0.7159 | -1.10% | 61.12 | 61.03 |
+| 32K | Off | 6.1660 | 6.0851 | -1.31% | 60.69 | 60.62 |
+| 128K | Off | 26.4412 | 26.1350 | -1.16% | 60.27 | 60.25 |
+| 256K | Off | 58.3405 | 57.6896 | -1.12% | 59.56 | 59.50 |
+| 4K | On | 0.7294 | 0.7229 | -0.90% | 89.49 | 89.16 |
+| 32K | On | 6.1968 | 6.1362 | -0.98% | 92.40 | 93.11 |
+
+Without MTP, all 12 repeats took less prefill time than the matching
+reference. At 128K the difference was 306 ms and at 256K it was 651 ms.
+The two longer contexts have only one repeat each. First-pass timings
+were mixed. Without MTP they rose from 2.018 to 2.081 s at 4K and
+10.945 to 11.095 s at 32K, then fell from 28.176 to 27.907 s at 128K
+and 58.957 to 58.382 s at 256K. First passes include SSD reads and
+depend on the OS page cache. The MTP baseline overlapped a CPU build
+on a shared host with 7.2 GiB of RAM and memory pressure during model
+startup, so treat its timings as indicative.
+
+The expanded `qwen4_router_fp32_test` compares the winners with a
+stable CPU sort and the weights with a serial GPU softmax. It covers
+ties, signed zeros, adjacent FP32 scores, negative infinity, partial
+blocks and all tokens choosing the same eight experts. It checks every
+slot, weight and inverse mapping against the expected expert ranges.
+All 20 Qwen4 CTest targets passed on the R9700. The engine and test
+passed HIP syntax checks for gfx1030, gfx1100, gfx1151, gfx1200 and
+gfx1201, and the engine also passed on gfx1201 with WMMA disabled.
+
+Across the 16 requests without MTP and seven with MTP, including first
+passes, the original and new engines matched byte for byte on all
+248,320 FP32 prompt logits and all 48 generated IDs within each mode.
+A separate four-layer model with 256 experts per layer and eight
+routes matched on all 128 FP32 logits and eight greedy IDs between the
+old binary, the new binary and the new binary with the switch off.
+It used 16, 17, 129, 1,024 and 2,048 tokens with resident experts.
+A split model with a 44 MiB expert cache (361 of 1,024 experts) also
+matched at 273 and 2,065 tokens with window sizes of 256 and 4,096.
+
+### Fused IQ gate/up and Q8 output on gfx1201
+
+The [IQ gate/up kernel](../../src/qwen4/gpu_engine.cu) can now write the
+quantized input of the IQ down projection directly. Each 16-lane group
+owns 32 rows for one routed token. Each lane rounds two SwiGLU results
+through FP16 before the [Q8 reduction](../../src/qwen4/iq_wmma.cuh).
+This preserves the rounding of the old intermediate buffer. The scale
+is stored in the low half of the usual pair. The high half is zero
+because the IQ tile only reads the scale. Q4_K down still uses the
+separate quantizer to compute the sum. The fused tile also fetches the
+four input scales for each 128-column step together.
+
+This applies to native gfx1201 WMMA during normal prompt processing,
+with at least 160 tokens, matching IQ gate/up types, tiled gate/up and
+INT8 IQ down. Grouped, mixed, layer-major window, verification and
+decode paths retain their existing stores. Set
+`TINTERO_QWEN4_RDNA4_MOE_GATE_Q8=0` to restore the separate pass.
+At 1,024 tokens, eight routes and 512 intermediate rows, the fused
+path avoids writing and reading an 8 MiB FP16 buffer per eligible
+layer. Other layers can still allocate that buffer.
+
+An isolated replay compared the fused kernel with `c8ae2869` gate/up
+followed by its FP16-to-Q8 kernel. It used the recorded expert counts
+from four 1,024-token chunks and one 512-token chunk, synthetic
+weights, input activations and bucket assignments, 2,048 input columns
+and 512 output rows. Each case used 17 timed launches per version,
+alternating order by layer. All 195 cases matched byte for byte on
+the INT8 outputs and FP16 scales. The fused path was faster in 188
+cases. Summed medians fell from 104.46 to 100.42 ms at 1,024 tokens
+and from 18.79 to 18.18 ms at 512 tokens.
+
+Two [128K traces](#qsa-profile-at-128k-on-gfx1201) compared the same
+131,072 tokens with FP16 KV, MTP off, 1,024-token chunks and buffered
+PLE reads without a PLE VRAM cache. Both generated token 6374 with
+byte-identical FP32 prompt logits. For each of the 39 eligible layers,
+the reference time adds the gate/up launch and the following FP16-to-Q8
+launch in dispatch order. The new time covers both operations in one
+launch. The other layer uses IQ1_M and kept its separate pass.
+
+| Format | Calls | Old (ms) | Fused (ms) | Old median (µs) | Fused median (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| IQ3_S | 2,304 | 1,643.43 | 1,575.20 | 709.58 | 681.38 |
+| IQ2_S | 1,152 | 854.42 | 838.57 | 743.66 | 728.08 |
+| IQ2_XS | 512 | 373.41 | 374.98 | 729.66 | 719.32 |
+| IQ2_XXS | 640 | 378.81 | 362.49 | 588.72 | 564.04 |
+| IQ3_XXS | 384 | 255.29 | 234.52 | 653.22 | 626.08 |
+| Total | 4,992 | 3,505.35 | 3,385.76 | | |
+
+Previously gate/up took 3,248.03 ms and quantizing its FP16 output
+took 257.32 ms. Fusion removed 4,992 launches and saved 119.60 ms
+(3.41%) across the two operations. All four 32K intervals were faster.
+Totals include outliers, including a 9.06 ms fused IQ2_XS launch.
+The median fell for each format. The fused kernels used 120–128 VGPRs
+per lane, 16 KiB LDS per block and zero scratch. Total profiled prefill
+fell from 29.895 to 29.594 s, which also includes profiler overhead
+and timing variation in other kernels.
+
+The [WMMA test](../../tests/qwen4_mma_emulation_test.cu) checks zero
+blocks, half-way ties after FP16 conversion, maxima in either half
+and a guarded tail with one active half-wave. All 20 Qwen4 CTest
+targets passed on the R9700. The engine and test passed HIP syntax checks for
+gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201, including gfx1201 with
+native WMMA disabled. Disassembly of all 24 gate/up specializations
+showed 32 static INT8 WMMA instructions per kernel and no scratch
+loads or stores.
+
+The unprofiled [document benchmark](#hybrid-ple-cache-on-gfx1201)
+compared the same IQ3_XXS GGUF, Q8_0 n-grams, FP16 KV, resident
+experts, 512 MiB PLE VRAM cache and prefix reuse disabled. The reference
+uses the previous routing benchmark's binary, timings and logits.
+Times below are medians after the first request at each length.
+The 256K context includes 48 output tokens.
+
+| Context | MTP | Repeats | Old prefill (s) | New prefill (s) | Change | Old decode (tok/s) | New decode (tok/s) |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | Off | 7 | 0.7159 | 0.7107 | -0.73% | 61.03 | 61.13 |
+| 32K | Off | 3 | 6.0851 | 6.0443 | -0.67% | 60.62 | 60.74 |
+| 128K | Off | 1 | 26.1350 | 25.9757 | -0.61% | 60.25 | 60.26 |
+| 256K | Off | 1 | 57.6896 | 57.3489 | -0.59% | 59.50 | 59.58 |
+| 4K | On | 3 | 0.7229 | 0.7179 | -0.69% | 89.16 | 89.75 |
+| 32K | On | 2 | 6.1362 | 6.0896 | -0.76% | 93.11 | 93.21 |
+
+The long contexts have only one repeat each. First passes include SSD
+reads and were mixed. Without MTP, 32K took 12.941 s versus 11.095 s
+before, while 128K fell from 27.907 to 27.647 s and 256K from 58.382
+to 57.969 s. These runs used a shared host with 7.2 GiB of RAM.
+
+All 23 document requests, including first passes, matched the reference
+within each MTP mode on all 248,320 FP32 prompt logits and 48 greedy
+IDs. All 76 unprofiled [IQ comparisons](../../tools/qwen4_gpu_parity.py)
+also matched the previous binary on all 128 FP32 logits and eight
+greedy IDs. These include resident and cached experts at 159, 160 and
+161 tokens, plus an IQ gate/up and Q4_K down fixture at 161 tokens.
+
+A separate `rocprofv3` check on the four-layer IQ fixture used 159,
+160 and 161 tokens. At each length the old binary and new binary with
+fusion off issued four separate FP16-to-Q8 launches. With fusion on
+the counts were four, zero and zero. Q4_K down retained all four at
+161 tokens. Across 18 serial IQ runs the eight greedy IDs matched
+at each length. With the default BLAS backend the profiled logits
+varied, even between repetitions of the old binary at 159 and 160.
+The traces show different FP32 BLAS tiles, including 128×64×8 and
+128×64×16. Runs at a given length with the same sequence of BLAS
+kernel names produced identical logits.
+With `ROCBLAS_USE_HIPBLASLT=0` for the diagnostic only, all 12
+profiled runs matched byte for byte within each prompt length.
+The engine's default BLAS configuration is unchanged.
+
+### Decode with and without MTP on gfx1201
+
+The R9700 showed a latency spike at 65,536 threads (2,048 waves) per grid.
+With 4,096 input tokens and 128 timed steps, a kernel trace of
+`daf04abf` without MTP recorded 312 such launches per step across
+the mixer, GEMV, shared expert, MoE down and conditional QSA projections.
+Most took about 28 µs each. An isolated sweep of the same projections
+also showed the spike when launching 512 four-wave blocks or 256
+eight-wave blocks. Adding four blocks took the single-token Q8
+mixer projection from about 22 to 9 µs with rotating weights.
+
+The [engine](../../src/qwen4/gpu_engine.cu) pads those grids by four
+workgroups on gfx1201 during decode and verification. Each extra
+workgroup exits at the row bound. The number of waves per row and
+the split-K summation order stay the same. The Wave32 router also
+handles decode and verification with up to 16 tokens, 256 experts
+and eight routes. Set `TINTERO_QWEN4_RDNA4_DECODE=0` before startup to
+disable both changes. `TINTERO_QWEN4_RDNA4_MOE_ROUTE=0` disables the
+Wave32 router independently.
+
+To repeat the [resident benchmark](../../tools/qwen4_r9700.py), use
+the first IQ3_XXS shard and the [PLE corpus](#hybrid-ple-cache-on-gfx1201).
+Omit `--document` for the two shorter prompts.
+
+```sh
+for mtp in 0 1
+do
+    TINTERO_QWEN4_MTP="$mtp" TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 \
+      python3 tools/qwen4_r9700.py --model "$model" --decode \
+        --document ple-corpus.txt --log "decode-$mtp.log"
+done
+```
+
+The test used FP16 KV, resident experts, a 65,536-token context
+and no prefix reuse. After one warm-up on repeated text, each process
+ran three requests per input. The table shows median tokens/s for
+256 greedy steps after the first output token. Startup and prefill
+are excluded. The short task requested Python code. The 4K task
+requested Spanish prose after repeated text. The 32K task prepended
+a repository excerpt to the Python request.
+
+| Input | MTP | Before (tok/s) | After (tok/s) | Change | Accepted / offered |
+| --- | :---: | ---: | ---: | ---: | ---: |
+| Python, 57 | Off | 63.95 | 105.36 | +64.8% | — |
+| Python, 57 | On | 138.60 | 203.70 | +47.0% | 174 / 210 |
+| Prose, 4K | Off | 61.84 | 99.71 | +61.2% | — |
+| Prose, 4K | On | 100.33 | 147.18 | +46.7% | 142 / 233 |
+| Code, 32K | Off | 61.28 | 98.70 | +61.1% | — |
+| Code, 32K | On | 134.51 | 191.87 | +42.6% | 175 / 206 |
+
+All 18 timed requests matched the reference for their mode
+on all 257 output IDs and both draft counts.
+In the reference, the modes first differed at output indices 20, 76
+and 50 respectively (zero-based).
+Default MTP [verifies with multi-row arithmetic](README.md#comparing-mtp-and-dflash2-with-greedy-single-token-decoding).
+A comparison between the modes can therefore include different work.
+
+For a comparison on identical continuations, the optimized binary
+also ran with `TINTERO_QWEN4_MTP=1 TINTERO_QWEN4_VERIFY_DECODE_MATH=1`.
+All nine requests matched all 257 greedy IDs from the non-MTP run.
+This agreement applies to these inputs and this checkpoint.
+
+| Input | MTP with single-token arithmetic (tok/s) | Speedup over optimized non-MTP | Accepted / offered |
+| --- | ---: | ---: | ---: |
+| Python, 57 | 190.34 | 1.81× | 172 / 208 |
+| Prose, 4K | 145.12 | 1.46× | 149 / 240 |
+| Code, 32K | 189.02 | 1.92× | 180 / 201 |
+
+Separate `rocprofv3 --kernel-trace` runs used the 4K prose input
+with `--ctx 8192 --gen 129`. The table sums device kernel durations
+after prompt sampling over 128 steps, excluding host time and gaps
+between launches. These sums are diagnostic. The throughput table
+above uses unprofiled runs.
+
+| Mode | Before (ms) | After (ms) | Top-eight selection (ms) | Grouping (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| No MTP | 1,905.63 | 1,131.73 | 32.39 → 15.51 | — |
+| MTP | 1,241.71 | 811.16 | 16.59 → 8.15 | 20.89 → 5.00 |
+
+Of the GEMV, mixer-up, shared gate/up and MoE down launches that
+used 65,536 threads, all 39,936 moved off that size without MTP.
+With MTP, 284 of 20,263 remained at that size (184 Q4_K and 100
+split-K launches, 7.75 ms combined). The two grouped MoE kernels
+accounted for 133.7 ms or 16.5% of the new MTP kernel time.
+
+The median of the 5,120 eight-wave split-K GEMV launches dropped
+from about 28 to 4.72 µs without MTP. All 129 output IDs matched
+the old binary in each trace. The [router test](../../tests/qwen4_router_fp32_test.cu)
+now includes one to 16 tokens, with signed-zero ties for one and 16.
+All 20 Qwen4 CTest targets passed on gfx1201. The engine passed HIP
+syntax checks for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201,
+including gfx1201 with native WMMA disabled.
+
+### Grouped IQ projections during MTP verification on gfx1201
+
+The [grouped MoE path](../../src/qwen4/gpu_engine.cu) specializes
+single-request verification of two to four rows at model width 2,048,
+expert width 512 and eight routes. The projections cover IQ2_XXS,
+IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
+
+- Gate/up uses eight 256-weight blocks per row. When one or two tokens
+  select an expert, the kernel unrolls four blocks at a time. Larger groups retain
+  the original loop to limit register use. Verification with single-token
+  arithmetic keeps the original floating-point gate/up path.
+- Down assigns two adjacent rows to one wave and visits one slot at a
+  time. Both rows use the same FP32 post-SwiGLU activations. Each lane
+  visits both weight blocks in the original order.
+- The [eight-expert reduction](../../src/qwen4/moe_down.cuh) combines
+  the slots in routing order, including the final shared-expert FMA.
+  This step also applies to other weight types at the same dimensions.
+
+Set `TINTERO_QWEN4_RDNA4_GROUPED_MOE=0` to disable these changes alone.
+The broader `TINTERO_QWEN4_RDNA4_DECODE=0` switch disables them too.
+Prompt processing and ordinary single-token decode keep their previous paths.
+
+Run the [GPU parity check](../../tools/qwen4_gpu_parity.py) with
+`python3 tools/qwen4_gpu_parity.py build-hip/tintero --grouped-verify`.
+It builds a four-layer GGUF with 12 experts and compares the two paths
+in both verification modes. Short generations force one, two or three
+proposals. A longer request exercises successive rounds. All eight
+comparisons matched on prompt logits, greedy IDs and draft traces on
+the R9700. The [reduction test](../../tests/qwen4_moe_down_test.cu)
+also checks two, three and four rows against a scalar reference.
+
+The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+uses the same three inputs, model and settings as the previous section.
+The baseline is `72aa753d`. Values are medians of three unprofiled
+requests per case, each with 256 timed decode steps. The single-token
+arithmetic rows use `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`.
+
+| Verification | Input | Before (tok/s) | After (tok/s) | Change |
+| --- | --- | ---: | ---: | ---: |
+| Default MTP | Python, 57 | 203.70 | 213.83 | +4.97% |
+| Default MTP | Prose, 4K | 147.18 | 153.02 | +3.97% |
+| Default MTP | Code, 32K | 191.87 | 199.47 | +3.96% |
+| Single-token arithmetic | Python, 57 | 190.34 | 197.19 | +3.60% |
+| Single-token arithmetic | Prose, 4K | 145.12 | 149.82 | +3.24% |
+| Single-token arithmetic | Code, 32K | 189.02 | 197.33 | +4.40% |
+| MTP off | Python, 57 | 105.36 | 105.94 | +0.55% |
+| MTP off | Prose, 4K | 99.71 | 100.14 | +0.43% |
+| MTP off | Code, 32K | 98.70 | 98.77 | +0.08% |
+
+All 27 requests matched their references on 257 output IDs and both
+draft counts. With single-token arithmetic all nine outputs matched
+non-MTP decode too. The non-MTP differences were below 0.6% and are
+consistent with run-to-run variation. Other GPUs were syntax-checked
+only (gfx1030, gfx1100, gfx1151 and gfx1200). All 20 Qwen4 CTest targets
+passed on gfx1201.
+
+Separate `rocprofv3` traces on the same 4K prose input with MTP
+and 128 timed steps matched on all 129 generated IDs. The table
+sums GPU kernel durations after prompt sampling. The slot reduction
+includes 37 additional Q4_K groups.
+
+| Operation | Launches | Before (ms) | After (ms) | Change |
+| --- | ---: | ---: | ---: | ---: |
+| IQ gate/up | 2,400 | 67.90 | 63.29 | -6.8% |
+| IQ down | 2,400 | 65.77 | 44.26 | -32.7% |
+| Slot reduction | 2,437 | 7.31 | 3.79 | -48.1% |
+| Combined | | 140.98 | 111.34 | -21.0% |
+
+The grouped IQ timings include the unchanged IQ1_M gate/up layer.
+The 37 Q4_K groups used the generic reduction in both traces.
+The two traces accepted the same 68 of 116 proposals. Instrumented
+wall time for decode rose from 1.568 to 1.602 s despite lower kernel
+times. The traces include profiler overhead and gaps between launches.
+Use the separate unprofiled measurements above for throughput.
+
+### Q5_K and Q6_K projections during verification on gfx1201
+
+The [multi-token GEMV kernels](../../src/qwen4/gpu_engine.cu) use
+constant input strides for two to four verification tokens at widths
+2,048 and 4,096. Unrolling two consecutive 256-weight blocks lets the
+compiler overlap their loads. Each lane keeps one FP32 accumulator
+per token, with the original FMA sequence and wave reduction. At width
+2,048, Q5_K with two tokens retains the generic loop. In isolated
+measurements on the R9700, specializing that case cost about 3% on
+both the 8,192-row and 12,288-row projections.
+
+Set `TINTERO_QWEN4_RDNA4_K_GEMV=0` to disable just this specialization.
+It also respects `TINTERO_QWEN4_RDNA4_DECODE=0`. Prompt processing
+and ordinary single-token decoding use the previous dispatch.
+
+Run `python3 tools/qwen4_gpu_parity.py build-hip/tintero --k-gemv-verify`
+to compare the two paths with a four-layer GGUF. The Q5_K attention
+projections and Q6_K recurrent and vocabulary projections exercise
+both widths. The test compares prompt logits, greedy IDs and draft
+traces for one to three proposals and repeated verification rounds.
+All eight comparisons passed on the R9700.
+
+The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+uses the same three inputs, model and settings as the previous section.
+The baseline is `2063107a`. Values are medians of three unprofiled
+requests per case, each with 256 timed decode steps. The single-token
+arithmetic rows use `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`.
+
+| Verification | Input | Before (tok/s) | After (tok/s) | Change |
+| --- | --- | ---: | ---: | ---: |
+| Default MTP | Python, 57 | 213.83 | 215.76 | +0.90% |
+| Default MTP | Prose, 4K | 153.02 | 154.41 | +0.91% |
+| Default MTP | Code, 32K | 199.47 | 203.13 | +1.83% |
+| Single-token arithmetic | Python, 57 | 197.19 | 197.62 | +0.22% |
+| Single-token arithmetic | Prose, 4K | 149.82 | 148.37 | -0.97% |
+| Single-token arithmetic | Code, 32K | 197.33 | 197.10 | -0.12% |
+| MTP off | Python, 57 | 105.94 | 105.98 | +0.04% |
+| MTP off | Prose, 4K | 100.14 | 99.92 | -0.21% |
+| MTP off | Code, 32K | 98.77 | 98.74 | -0.04% |
+
+All 27 timed requests matched their references on all 257 output IDs
+and both draft counts. With single-token arithmetic all nine outputs
+also matched non-MTP decode. Only default MTP uses the optimized
+kernels in this benchmark. The other modes serve as controls.
+
+With default MTP, the first request for each input was about 10–13% slower
+than the mean of the two repeats in both builds. The medians therefore
+describe repeated requests better than the first use of a new input.
+Prefix reuse was disabled throughout.
+
+One baseline and two optimized `rocprofv3` runs with MTP on the 4K
+prose input matched on 129 output IDs and accepted 68 of 116 proposals.
+The table sums GPU kernel times across 128 timed steps in each run.
+It excludes gaps between launches and profiler overhead on the host.
+
+| Operation | Launches | Before (ms) | After 1 (ms) | After 2 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Q5_K | 2,220 | 53.90 | 53.24 | 53.23 |
+| Q6_K internal | 540 | 11.31 | 10.81 | 10.78 |
+| Q6_K vocabulary | 60 | 45.47 | 40.68 | 40.69 |
+| Combined | 2,820 | 110.69 | 104.73 | 104.70 |
+
+Q5_K and Q6_K together took 5.4% less GPU time in both traces.
+Total decode kernel time rose from 706.49 ms to 723.81 and 785.25 ms.
+Each optimized trace had one unusually long grouped IQ gate/up
+launch (16.96 and 84.12 ms at different steps, with medians near
+26 µs). The baseline maximum for that kernel was 45 µs. The cause
+is unresolved. These totals include the outliers. Use the unprofiled
+measurements above for throughput.
+
+### First-request decode latency on gfx1201
+
+The [resident benchmark](../../tools/qwen4_r9700.py) accepts
+`--decode-latency` in place of `--decode`. It reports the first request
+for each input separately from the mean of the next two. The largest
+gap measures client token arrivals, including speculative bursts.
+The storage counter covers the engine process from the first output
+token to request completion on Linux. It includes other engine I/O
+and reports `n/a` when unavailable. The engine's decode timer remains
+the source for throughput.
+
+With `c58ffce6`, the first Python request read 16.36 MiB during
+decode, the 4K prose request 11.31 MiB and the 32K code request
+9.73 MiB. All six repeats read zero bytes. In a separate diagnostic
+run, the union of short `pread` intervals across threads took 195,
+187 and 125 ms respectively. The 32K request also spent 16 ms
+instantiating three HIP graphs. There were no such reads or graph
+instantiations during the six repeated decodes.
+
+When the [hybrid PLE cache](#hybrid-ple-cache-on-gfx1201) uses Linux
+page hints, the MTP head can overlap SSD reads with draft generation.
+Before each prediction the host hashes the latest known input from
+emitted tokens and any proposals in this round. It skips incomplete
+n-grams and rows already in RAM or VRAM. Each prediction issues at
+most `TINTERO_QWEN4_PLE_IO_DEPTH` advisory hints. Rejected proposals
+can warm OS pages but never enter the next round's history. The GPU
+still computes all required indices and demand reads validate the bytes
+before cache admission. No extra thread or device buffer is needed.
+
+Set `TINTERO_QWEN4_PLE_MTP_HINTS=0` to disable just the new hints.
+The optimization requires the existing gfx1201 buffered file path,
+a nonempty PLE device cache and enabled page read-ahead. Without
+MTP, the existing demand path is unchanged.
+
+```sh
+for hints in 0 1
+do
+    TINTERO_QWEN4_MTP=1 TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 \
+      TINTERO_QWEN4_PLE_STATS=1 TINTERO_QWEN4_PLE_MTP_HINTS="$hints" \
+      python3 tools/qwen4_r9700.py --model "$model" --decode-latency \
+        --document ple-corpus.txt --log "latency-$hints.log"
+done
+```
+
+For a controlled comparison we ran the same R9700 executable in
+separate processes with the above settings, off first. Before each
+startup we requested `POSIX_FADV_DONTNEED` on the idle, read-only
+Q8_0 n-gram file on the SATA SSD. This is advisory and does not
+flush the system cache. We recorded short reads and HIP calls on
+the host in both runs, without GPU kernel tracing. Each input has
+one first request and two repeats, each with 256 timed decode steps.
+The three inputs are the [same as above](#decode-with-and-without-mtp-on-gfx1201).
+
+| Input | First off (tok/s) | First on (tok/s) | Change | Repeat mean off | Repeat mean on |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python, 57 | 184.60 | 203.63 | +10.3% | 215.34 | 215.57 |
+| Prose, 4K | 138.83 | 148.32 | +6.8% | 154.31 | 152.75 |
+| Code, 32K | 177.82 | 191.79 | +7.9% | 203.20 | 202.96 |
+
+The first requests read 16.50, 15.75 and 9.80 MiB with hints off
+and 16.49, 15.75 and 9.68 MiB with hints on. Time inside short
+`pread` calls, counting overlapping intervals once, went from
+207.48, 197.07 and 125.60 ms to 53.21, 53.03 and 33.90 ms.
+Issuing the hints cost 19.21, 18.48 and 11.49 ms respectively.
+No hints were issued during the repeated decodes.
+All 18 timed outputs matched `c58ffce6` on all 257 IDs and both draft
+counts. Results apply to these inputs on one R9700 with a SATA SSD.
+The 4K input includes repeated text and the same prompt as the warm-up
+request. The numbers are sensitive to OS cache state and scheduling.
+
+An earlier pair of runs without file cache control illustrates this
+variation. With hints on, the first 32K request reached 174.46 tok/s
+with a 98.08 ms gap. With hints off, the first two inputs read zero
+bytes from storage. Two repeated Python requests had gaps of 84.35
+and 62.19 ms even though neither read from storage.
+
+In the controlled run with hints off, a 51.48 ms gap at 32K included
+0.58 ms of short reads. They finished before the verification graph
+launched. About 48 ms elapsed between graph submission and the
+stream synchronization call after result transfer. This interval
+includes GPU work and host activity. The measurement cannot attribute
+the gap to a particular kernel. With hints on, a repeat of the
+4K input had a 44.80 ms gap, including 42 ms in the same interval
+and no physical reads. These pauses are included in the table.
+
+### Checking grouped IQ gate/up latency on gfx1201
+
+Both long launches in the previous traces used IQ3_S. An isolated
+test replayed the same verification kernel with width 2,048, expert
+width 512 and eight routes. The three-token case used 21 active
+experts and the four-token case used 28. Each HIP graph rotated
+through eight weight sets. HIP events timed 6,400 replays per case
+after one warm-up. No PLE, draft head or model file was involved.
+
+| Run | Longest 8-launch graph at 3 tokens (ms) | At 4 tokens (ms) |
+| --- | ---: | ---: |
+| Without profiler, first | 1.42 | 0.99 |
+| With kernel tracing, first | 148.81 | 3.93 |
+| Without profiler, second | 1.43 | 1.42 |
+| With kernel tracing, second | 114.96 | 2.85 |
+
+In the two `rocprofv3 --kernel-trace` runs the longest individual
+launches were 148.45 and 114.61 ms. The unprofiled runs covered
+204,800 timed launches. Neither reproduced a pause of this size.
+Tracing may amplify the stalls. This comparison does not identify
+the underlying driver or profiler mechanism. The grouped IQ kernel
+is unchanged.
+
+### Timing resident verification and returning the top 20 on gfx1201
+
+Set `TINTERO_QWEN4_VERIFY_LATENCY_MS=20` to print resident verification
+graph calls taking at least 20 ms to stderr. This requires the gfx1201
+decode path. A zero or unset threshold disables the two timing events.
+The host intervals in each line are consecutive.
+
+* `prepare_ms` covers entry to verification through input staging and PLE.
+* `submit_ms` includes graph maintenance, capture, instantiation and submission.
+  `captures` counts new instantiations in this call.
+* `result_ms` covers waiting for the result, copying it and unpacking
+  candidates when `compact=1`.
+* `total_ms` spans those three intervals. Drafting, token sampling and
+  transport to the client are outside this timer.
+
+`gpu_ms` measures the interval on the stream around graph replay, after
+capture and before candidate selection. It overlaps the host intervals.
+The existing result synchronization completes both events. Timing adds
+event overhead even for calls below the threshold.
+
+On the R9700 we used an external HIP event probe without kernel tracing
+to alternate three result paths separately for each verification width.
+The same resident Qwen4 35B engine ran 2,619 verification graphs, including
+warm-up. The table gives medians. The last column subtracts the replay
+interval from the wall time from submission through synchronization
+for each call before taking the median.
+
+| Rows | Host memory and wait | Calls | Replay (ms) | Top 20 (µs) | Transfer interval (µs) | Wall minus replay (µs) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | Pageable | 269 | 10.97 | 87 | 46 | 177 |
+| 2 | Pinned | 270 | 10.96 | 87 | 11 | 143 |
+| 2 | Pinned with blocking event | 269 | 10.98 | 87 | 10 | 151 |
+| 3 | Pageable | 79 | 11.66 | 131 | 46 | 222 |
+| 3 | Pinned | 80 | 11.78 | 131 | 12 | 186 |
+| 3 | Pinned with blocking event | 79 | 11.85 | 130 | 10 | 192 |
+| 4 | Pageable | 524 | 12.41 | 150 | 47 | 241 |
+| 4 | Pinned | 525 | 12.39 | 150 | 12 | 206 |
+| 4 | Pinned with blocking event | 524 | 12.41 | 151 | 10 | 213 |
+
+With pageable memory the copy call itself waited for the graph. With
+pinned memory it returned in about 3 µs and the wait moved to stream
+synchronization. Both paths consumed close to one CPU core during
+replay, even when we added a blocking event before synchronization.
+The transfer interval includes event and submission overhead. The
+roughly 35 µs saving is a small fraction of a verification round.
+
+Resident gfx1201 graph engines now reuse a 2,560-byte pinned host
+buffer for compact results, with or without MTP. The first compact
+read reserves GPU scratch for the configured verification width.
+That avoids invalidating captured graphs when the shortlist grows
+from one row to several. Set `TINTERO_QWEN4_RDNA4_PINNED_TOP20=0`
+to restore the previous allocation and copy path. A failed host
+allocation falls back automatically. Full logits and expert-cache
+graphs retain their own result paths.
+
+The parity check below alternates greedy, penalized and seeded requests
+on a small model. It compares tokens, prompt logits and draft traces
+with the optimization disabled and enabled, first without MTP and then
+with MTP. It also checks the timer on compact and full results. On the
+R9700 both comparisons passed, including a separate run that forced
+the 2,560-byte host allocations to fail.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --resident-top20
+TINTERO_QWEN4_MTP=1 TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 \
+  TINTERO_QWEN4_VERIFY_LATENCY_MS=20 python3 tools/qwen4_r9700.py \
+    --model "$model" --decode-latency --document ple-corpus.txt --log verify.log
+```
+
+An earlier external probe around the original `a4c5d6d8` executable
+recorded 1,639 verification graphs. The longest replay was 13.50 ms.
+In a 41.27 ms gap during a repeated 4K request, 29.28 ms passed before
+submission. In the first 32K request, 32.43 ms of a 46.97 ms gap
+preceded submission. These differ from the earlier stalls observed
+after submission. Neither this run nor the alternating experiment
+reproduced a 48 ms replay.
+
+With the built-in timer set to 0.1 ms, the new engine logged 3,207
+verification calls over the warm-up, 15 Python and 15 prose requests
+and three 32K code requests. All eight calls above 20 ms instantiated
+graphs. Five occurred during warm-up. The other three occurred at
+positions 32,768, 32,770 and 32,772 on the first code request, for
+three, two and four rows respectively. Their submission phases took
+10.72, 8.06 and 7.51 ms. Neither 32K repeat needed a new capture.
+The longest GPU interval across all calls was 13.63 ms. The 3,199
+calls without capture had a median total of 12.44 ms, a p99 of
+13.70 ms and a maximum of 15.12 ms. These timings isolate the cost
+of recapture on this run. They leave the previous post-launch delays
+unexplained.
+
+We also compared `a4c5d6d8` with the new executable without HIP timing
+or kernel tracing. We used the [resident decode inputs](#decode-with-and-without-mtp-on-gfx1201)
+and the 512 MiB PLE device cache. Each process warmed up once. We ran
+seven requests per shorter input without MTP, ten with MTP and three
+32K requests per mode. Speeds are medians, including the first request.
+The gap columns show before / after in milliseconds across all client
+token intervals for that input and mode. The p99 uses the nearest rank.
+
+| Input | MTP | Before (tok/s) | After (tok/s) | Change | Gap p99 (ms) | Max gap (ms) |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| Python, 57 | Off | 105.04 | 105.58 | +0.51% | 12.34 / 11.67 | 20.65 / 17.32 |
+| Prose, 4K | Off | 99.09 | 99.38 | +0.29% | 12.64 / 12.57 | 66.06 / 23.93 |
+| Code, 32K | Off | 97.79 | 98.19 | +0.41% | 12.96 / 12.96 | 92.36 / 24.99 |
+| Python, 57 | On | 214.34 | 215.59 | +0.59% | 16.83 / 16.03 | 20.29 / 17.97 |
+| Prose, 4K | On | 152.78 | 153.54 | +0.50% | 17.18 / 16.84 | 316.94 / 17.92 |
+| Code, 32K | On | 201.61 | 202.87 | +0.63% | 19.40 / 17.76 | 43.38 / 32.46 |
+
+All 40 paired requests matched on all 257 IDs and both draft counts
+within each mode. The 66.06 ms and 316.94 ms gaps occurred during
+repeated 4K requests with zero and 16 KiB of process reads respectively.
+Host compilation overlapped some runs, including the 316.94 ms outlier.
+Storage cache state and host load varied. The sub-percent throughput
+changes are small enough to include run-to-run noise, and the lower
+maxima do not establish that the rare stalls are gone.
+
+### Reusing attention graphs across prompt lengths on gfx1201
+
+The resident engine used to invalidate every graph whenever any GPU
+buffer grew and freed its old address. With `8eef68fc`, an external
+probe of HIP allocations, frees, launches and graph destruction
+identified two sources of unnecessary invalidation on the R9700.
+
+* During MTP warm-up, attention in the draft head grew three Split-KV
+  buffers. This discarded two verification graphs. Short eager passes
+  now use the existing verification workspace when available. They
+  execute serially on the same stream and fit its row and split limits.
+* At longer prompts, the QSA raw dot products and pool scores grew
+  with each chunk. Graphs of up to 16 rows skip the raw dot products
+  and use separate storage for scores. Growing these two eager buffers
+  no longer invalidates graphs. The first sparse chunk reserves space
+  for the remaining full chunks, subject to the 32 MiB raw-dot budget.
+  Selection and GEMM still use the actual pool count. The protocol
+  supplies the remaining prompt length and PLE still looks ahead at
+  most two windows.
+
+The change requires resident experts, enabled graphs and the gfx1201
+decode path. `TINTERO_QWEN4_RDNA4_REUSE_ATTN=0` restores the previous
+attention allocation behavior. Buffers that can be referenced by a
+graph still invalidate it when their addresses change.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --resident-graph-reuse
+```
+
+The synthetic check uses 128-token chunks and prompt lengths of 128,
+256, 384, 451 and 128. It compares tokens, prompt logits, proposals
+and verification positions and widths. The longer inputs went from
+six captures to zero with both default and single-token arithmetic.
+
+On the 35B IQ3_XXS model, each MTP process used FP16 KV, a 135,168-token
+context, a 512 MiB PLE device cache and no prefix reuse. After the 4K
+warm-up it ran the 57-token Python and 4K prose prompts, three 32K code
+requests and one 128K code request. Both code inputs used the same
+corpus prefix followed by the Python task. The engine timed graph
+verification with `TINTERO_QWEN4_VERIFY_LATENCY_MS=0.1` alongside the
+external HIP probe. No kernel tracing was enabled.
+
+| MTP request | Captures before / after | First token gap (ms) before / after | Decode (tok/s) before / after |
+| --- | ---: | ---: | ---: |
+| 4K warm-up | 5 / 3 | 27.96 / 27.98 | 149.93 / 158.01 |
+| First 32K | 3 / 0 | 32.10 / 19.77 | 191.98 / 194.50 |
+| Second 32K | 0 / 0 | 17.74 / 17.94 | 203.87 / 203.55 |
+| Third 32K | 0 / 0 | 17.82 / 17.76 | 203.05 / 203.28 |
+| 128K | 0 / 0 | 17.00 / 17.07 | 168.43 / 168.91 |
+
+The gap measures client time between the first and second output tokens.
+At 32K, QSA grew the two buffers 56 times in total before the change
+and twice afterwards. The first three verification calls at positions
+32,768, 32,770 and 32,772 took 68.41 ms combined before and 40.55 ms
+after. Their submission phases fell from 27.26 to 0.34 ms. GPU replay
+time was similar at 37.46 and 37.29 ms. At 128K the buffers were
+already at their 32 MiB and 8 MiB limits in both runs. All 1,607
+output IDs and both draft counts matched across the seven requests.
+
+These are individual measurements, sensitive to disk and host activity.
+The first 32K prefill took 11.35 s before and 12.07 s after. Time
+waiting for PLE read-ahead rose from 9.32 to 10.53 s in that request.
+Both repeats took about 6.1 s in each process. At 128K prefill took
+37.92 and 35.93 s. These results establish a reduction in graph
+captures but do not show a consistent prefill or steady decode speedup.
+
+Without MTP we repeated the sequence through 32K with a 65,536-token
+context. All 1,350 IDs matched across six requests. The first 32K
+request went from 56 QSA reallocations to two and from one decode
+graph replacement to zero. The first output gap fell from 28.27 to
+13.62 ms. During the Python request both runs still replaced the
+decode graph after a shared projection buffer grew.
+
+The initial 4K warm-up without MTP had a 20.45 ms first gap before
+and 109.06 ms after. In the latter, the probe recorded the first
+graph launch 9.03 ms into the gap, leaving 100.02 ms until the
+next client token. No buffer was freed in that interval. The probe
+cannot separate GPU execution from host or client delays here.
+
+### Recurrent decode and speculative rollback on gfx1201
+
+On the R9700, the recurrent kernels in `50f1bb40` accounted for 14.0%
+of summed decode kernel time with MTP and 5.1% without it. With MTP,
+the largest recurrent costs were the DeltaNet update during verification
+and replaying the accepted prefix after a rejection. Without MTP, the
+single-token update took 10.04 µs per layer at the median. Convolution
+and Q/K normalization added two launches per recurrent layer.
+
+The [engine](../../src/qwen4/gpu_engine.cu) now assigns four 256-thread
+blocks per value head to short DeltaNet updates and rollback with
+128-channel heads, 16, 32 or 48 value heads and up to 16 tokens.
+Each wave processes four independent rows in sequence. The reduction
+order within a row stays the same, and the kernel still saves the
+original state before verification. A HIP event sweep with 30 rotating layer
+states found regressions for some rounds with four and 64 heads, so
+those shapes keep the original grid. Longer chunks are unchanged.
+
+For single-token decode, [one wave](../../src/qwen4/recurrent.cuh)
+now computes the four-tap convolution, SiLU and Q/K normalization
+for one 128-channel head. The device position selects the ring slot
+on each graph replay. The kernel saves the unfiltered input there
+and leaves the adjacent gate values untouched. Other tap counts and
+channel widths keep the separate kernels.
+
+Set `TINTERO_QWEN4_RDNA4_RECURRENT_DECODE=0` to disable these two
+changes. They also require both `TINTERO_QWEN4_RDNA4_DECODE` and
+`TINTERO_QWEN4_RDNA4_RECURRENT` to be enabled. The prefill WY path
+is independent of the new switch.
+
+```sh
+ctest --test-dir build-hip -R qwen4_recurrent_test --output-on-failure
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --recurrent-decode
+```
+
+The unit test compares the fused output, gate and ring bit for bit
+at all four starting slots. An additional isolated comparison covered
+180 cases across 16, 32 and 48 value heads, two and 16 key heads,
+merged and separate projections, and verification widths 2 through
+16. The raw output, final state, initial snapshot and rollback state
+all matched the original grid bit for bit.
+
+The synthetic parity test compares token IDs, logits and draft traces
+with the switch off and on for each of the three head counts. All
+nine cases passed, covering plain decode and MTP with both settings
+of `TINTERO_QWEN4_VERIFY_DECODE_MATH`. Each MTP case requires a
+rejection followed by another round to exercise the restored state.
+
+The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+used Qwen4-35B-A3B-GSQ-RCO IQ3_XXS, FP16 KV, a 512 MiB PLE cache
+in VRAM and a 65,536-token context without prefix reuse. After a
+65-token warm-up, each process ran three requests per input. The
+table reports median tokens/s for the 256 greedy steps after the
+first token. All 4,626 output IDs across the 18 paired requests
+matched within each mode, as did the counts of drafts offered and
+accepted.
+
+| Input | MTP | `50f1bb40` (tok/s) | Optimized (tok/s) | Change |
+| --- | :---: | ---: | ---: | ---: |
+| Python, 57 | Off | 105.58 | 107.05 | +1.39% |
+| Spanish prose, 4,096 | Off | 99.24 | 100.79 | +1.56% |
+| Repository, 32,768 | Off | 98.29 | 99.83 | +1.56% |
+| Python, 57 | On | 215.45 | 228.30 | +5.96% |
+| Spanish prose, 4,096 | On | 152.48 | 164.99 | +8.20% |
+| Repository, 32,768 | On | 200.62 | 213.68 | +6.51% |
+
+Physical reads varied on the first request for each input. Comparing
+only the means of the last two requests, when the engine recorded
+zero physical read bytes during decode, gave gains of 1.19–1.39%
+without MTP and 5.92–7.72% with MTP. These are small samples on
+one card. The throughput gains do not imply shorter worst-case gaps
+between tokens.
+
+For the kernel breakdown, each binary ran the 4,096-token prose
+prompt once per mode under `rocprofv3 --kernel-trace` with
+`--ctx 8192 --gen 129`. Times below sum the GPU dispatches for
+128 steps after the prefill top-20 result was copied back. They
+exclude the host and gaps between dispatches. The throughput table
+above uses separate runs without the profiler.
+
+| GPU work | MTP | `50f1bb40` (ms) | Optimized (ms) | Change |
+| --- | :---: | ---: | ---: | ---: |
+| Convolution, SiLU and Q/K normalization | Off | 15.769 | 7.290 | −53.8% |
+| All recurrent kernels | Off | 54.420 | 46.380 | −14.8% |
+| DeltaNet verification | On | 57.579 | 14.819 | −74.3% |
+| DeltaNet rollback | On | 24.449 | 8.198 | −66.5% |
+| All recurrent kernels | On | 97.237 | 38.006 | −60.9% |
+
+Without MTP, the fused kernel replaced 7,680 launches with 3,840.
+The single-token DeltaNet update was unchanged. Quantized GEMV
+remained the largest cost at 355.3 ms, including 94.1 ms for the
+128 Q6_K vocabulary projections over 248,320 rows.
+
+With MTP, both traces contained 1,800 DeltaNet verification launches
+and 900 rollback launches. Both runs accepted 68 of 116 drafts.
+Grouped IQ gate/up took 62.6 ms after the change, followed by Q5_K
+and Q6_K multi-row GEMV at 52.7 and 51.4 ms respectively. All 129
+output IDs matched the baseline in each mode.
+
+### Single-token GEMV and IQ expert projections on gfx1201
+
+The [engine](../../src/qwen4/gpu_engine.cu) overlaps loads from
+consecutive 256-weight blocks in two decode paths on the R9700.
+Each lane keeps the original FP32 accumulation order, and the wave
+reduces the same partial sums.
+
+* Single-token Q5_K and Q6_K GEMV unrolls four blocks at input width
+  2,048 and two at width 4,096. Split-K and the multi-token Q8_1
+  verification kernels keep their existing dispatch.
+* For separate gate and up tensors, single-token decode unrolls all
+  eight blocks for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S. This
+  requires model width 2,048, expert width 512 and eight routes.
+  The expert cache still maps the selected IDs to physical rows.
+
+Set `TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS=0` to turn off both
+specializations. They also respect `TINTERO_QWEN4_RDNA4_DECODE=0`.
+The dense kernels additionally require `TINTERO_QWEN4_RDNA4_K_GEMV`.
+All three switches default to on for gfx1201.
+
+The engine retains grouped MTP verification. An experimental build
+that processed one IQ2_S or IQ3_S slot at a time lost about 3% on
+the three resident inputs. Restoring the previous gate/up kernel
+alone left the slowdown in place. The shared dot product also
+forced an unroll count of one on generic callers, including the
+two-block grouped down projection. Only the new specializations
+now set an explicit unroll count.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --decode-projections
+```
+
+The synthetic test toggles the new switch on a four-layer GGUF
+with Q5_K attention, Q6_K recurrent output and separate IQ3_S
+expert tensors. It checks prompt logits and greedy output IDs
+without MTP, then includes proposal traces in both verification
+modes. A separate direct kernel comparison matched FP32 outputs
+and guard regions bit for bit in 35 cases. The 25 dense cases
+included 2,047, 2,048 and 2,049 output rows. The ten MoE cases
+covered all five IQ formats with direct and remapped expert IDs.
+
+The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+compared the new build with `22905678` on Qwen4-35B-A3B-GSQ-RCO
+IQ3_XXS. It used FP16 KV, a 512 MiB PLE cache in VRAM, a 65,536-token
+context and no prefix reuse. Each process generated 65 warm-up tokens,
+then ran three requests per input. The table shows median tokens/s
+for 256 greedy steps after the first token.
+
+| Input | MTP | `22905678` (tok/s) | Optimized (tok/s) | Change |
+| --- | :---: | ---: | ---: | ---: |
+| Python, 57 | Off | 107.50 | 118.19 | +9.95% |
+| Spanish prose, 4,096 | Off | 101.24 | 110.91 | +9.56% |
+| Repository, 32,768 | Off | 100.22 | 109.21 | +8.97% |
+| Python, 57 | On | 226.80 | 228.65 | +0.81% |
+| Spanish prose, 4,096 | On | 164.19 | 165.21 | +0.62% |
+| Repository, 32,768 | On | 212.73 | 212.64 | −0.04% |
+
+All 4,626 IDs across the 18 paired requests matched within each
+mode, including the first token. Draft counts also matched. The
+differences with MTP were under 1% and are consistent with variation
+between runs. Comparing the means of just the last two requests per
+input, all with zero physical read bytes during decode, gave gains
+of 9.06–9.86% without MTP.
+
+First-request latency varied on this host. A preliminary non-MTP
+baseline run during compilation had a 7.93 s gap on the 32K input.
+The table uses a fresh baseline run without concurrent compilation.
+An intermediate build also had 48 gaps over 25 ms on its first 32K
+request without a concurrent build. The longest gap on that request
+in the final run was 12.4 ms. The cause of the earlier stalls is
+unresolved.
+
+Separate `rocprofv3 --kernel-trace` runs used the 4,096-token prose
+input, `--ctx 8192 --gen 129` and the same FP16 KV and PLE settings.
+The table sums GPU time over the 128 steps after prompt sampling
+without MTP. Gate/up includes the unchanged IQ1_M layer.
+
+| Projection | Launches | `22905678` (ms) | Optimized (ms) | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Q5_K | 4,736 | 115.370 | 108.839 | −5.66% |
+| Q6_K internal | 1,152 | 19.919 | 18.935 | −4.94% |
+| Q6_K vocabulary | 128 | 94.051 | 85.075 | −9.54% |
+| IQ gate/up | 5,120 | 191.919 | 98.175 | −48.85% |
+
+With MTP, the sum of grouped and separate MoE down kernel times
+was 45.145 ms on the baseline, 67.614 ms with forced single-block
+iteration and 45.037 ms in the final build. Each trace included
+2,500 down launches. All 129 output IDs matched the baseline in
+each mode. Both final and baseline MTP traces accepted 68 of 116
+proposals.
+
+### HC mixing and IQ expert reduction during decode on gfx1201
+
+The [mixer](../../src/qwen4/mixer.cuh) specializes Q8_0 projections
+for four streams of width 2,048 and rank 256. For one token, a lane
+loads eight weights and two FP32 vectors per group. Eight waves
+split the down projection and add their partial sums in the original
+order. The up projection accumulates the four streams in order.
+A 256-row down projection launches four extra blocks that return
+before accessing memory. This avoids the slow 2,048-wave grid on
+the R9700. The guard also covers the BF16 and Q4_K heads.
+
+For two to four verification tokens, the engine can quantize the
+normalized input during RMSNorm and quantize both the low-rank and
+hidden activations inside the up projection. The next projection can
+reuse the packed hidden state. This applies to Q8_0 mixers outside
+batched verification and keeps the existing exact-row fallback.
+The usual `TINTERO_QWEN4_OPT_QFUSE` and
+`TINTERO_QWEN4_OPT_HC_FUSED_H` overrides still apply.
+
+For single-token MoE down, the compiler now knows the model width
+(2,048), expert width (512) and route count (eight) for IQ2_XXS,
+IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S. The kernel preserves the expert
+cache lookup and the order of the weighted sum.
+
+Set `TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS=0` to restore the previous
+dispatch. The new paths also require `TINTERO_QWEN4_RDNA4_DECODE`
+and their respective `TINTERO_QWEN4_RDNA4_MIXER` or
+`TINTERO_QWEN4_RDNA4_MOE_DOWN` flag. All default to on for gfx1201.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --decode-reductions
+```
+
+The synthetic GGUF covers separate and merged HC injections. It
+compares prompt logits and greedy output IDs with the switch off
+and on, plus draft traces with both verification arithmetic modes.
+The mixer unit test checks the low-rank vector, scatter weights,
+hidden output and untouched slots bit for bit for 256 and 260 rows.
+A separate GPU comparison matched the original FP32 MoE outputs
+and guard regions bit for bit for all five IQ formats, both with
+direct expert IDs and with a nontrivial cache mapping.
+
+The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+used Qwen4-35B-A3B-GSQ-RCO IQ3_XXS, FP16 KV, a 512 MiB PLE cache
+in VRAM, a 65,536-token context and no prefix reuse. Each process
+generated 65 warm-up tokens. The table compares median tokens/s
+over three requests per input, timing 256 steps after the first token.
+
+| Input | MTP | `6ed78d51` (tok/s) | Optimized (tok/s) | Change |
+| --- | :---: | ---: | ---: | ---: |
+| Python, 57 | Off | 118.19 | 122.46 | +3.61% |
+| Spanish prose, 4,096 | Off | 110.91 | 114.83 | +3.53% |
+| Repository, 32,768 | Off | 109.21 | 113.04 | +3.50% |
+| Python, 57 | On | 228.65 | 234.81 | +2.70% |
+| Spanish prose, 4,096 | On | 165.21 | 170.16 | +3.00% |
+| Repository, 32,768 | On | 212.64 | 219.42 | +3.19% |
+
+All 4,626 token IDs in the 18 paired requests matched within each
+mode. Draft and acceptance counts matched as well. The last two
+requests per input recorded zero physical read bytes during decode.
+Comparing just their means gave gains of 3.51–3.63% without MTP and
+2.76–3.02% with MTP.
+
+The first 32K request without MTP had one 99.1 ms gap between
+tokens and ran at 103.85 tokens/s, down from 105.11. The longest
+gap in its two repeats was 11.8 ms. With MTP the longest gap rose
+from 22.4 to 25.5 ms, also on the first 32K request. The cause is
+unresolved. The medians include the first requests.
+
+Separate `rocprofv3 --kernel-trace` runs used the 4,096-token prose
+prompt with `--ctx 8192 --gen 129`. The table sums GPU kernel time
+for 128 steps after prompt sampling without MTP. Launch counts were
+the same in both runs. The HC rows include the BF16 head.
+
+| GPU work | Launches | `6ed78d51` (ms) | Optimized (ms) | Change |
+| --- | ---: | ---: | ---: | ---: |
+| HC down | 10,368 | 74.716 | 63.401 | −15.14% |
+| HC up and reduction | 10,368 | 65.483 | 54.851 | −16.24% |
+| MoE down and reduction | 5,120 | 65.376 | 51.279 | −21.56% |
+| Total | 25,856 | 205.575 | 169.531 | −17.53% |
+
+For the 128 BF16 head projections, padding the grid reduced median
+kernel time from 27.16 to 8.36 microseconds. Across all kernels,
+GPU time fell from 947.047 to 912.039 ms. These sums exclude host
+work and gaps between dispatches.
+
+With MTP, 4,800 Q8_0 mixers each saved three quantization launches.
+Standalone Q8_1 launches across the model fell from 19,629 to 5,229.
+The fused up projection includes work previously done separately.
+Summing HC projections, HC RMSNorm and all standalone Q8_1 kernels
+gave 110.467 ms before and 104.953 ms after the change.
+
+The first optimized MTP trace recorded 687.391 ms across all kernels
+versus 635.855 ms for the baseline. Two individual Q5_K and Q6_K
+dispatches took 36.625 and 18.744 ms. The medians for those same
+kernel shapes were 18.40 and 684.32 microseconds, close to the
+baseline values of 18.28 and 684.38 microseconds.
+A repeat with the same binary took 629.129 ms across all kernels,
+including 104.283 ms for HC, RMSNorm and standalone Q8_1. No single
+dispatch exceeded 0.7 ms in that repeat. Both traces retained the
+same 80,753 launches, down from 95,153. All 129 IDs matched the
+reference in each mode. All three MTP runs accepted 68 of 116 drafts.
 
 ## Test kit
 

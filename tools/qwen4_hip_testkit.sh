@@ -8,7 +8,7 @@
 # logs into DIR.tar.gz. A step that fails on the real model is retried with the fallbacks of docs/qwen4/HIP.md
 # (no decode graph, no elastic VMM, FP16 MoE, FP32 kernels) to show which part breaks.
 #
-#   step 1  unit tests (MMA emulation, RDNA 3 WMMA parity, top-20, head proxy, IQ decoding, top-k, elastic VMM, gfx1201 projections, mixer, recurrent and MoE kernels)
+#   step 1  unit tests (MMA emulation, RDNA 3 WMMA parity, top-20, head proxy, IQ decoding, top-k, elastic VMM, gfx1201 projections, mixer, PLE, recurrent and MoE kernels)
 #   step 2  tools/qwen4_gpu_parity.py on a synthetic model (no download)
 #   step 3  tools/qwen4_native_check.py on the real Q4_K_M GGUF (with --model)
 #   step 4  prompt reading (4K and 16K tokens) and decode, KV f16 and q8, with and without the MTP head
@@ -100,7 +100,7 @@ note "system: $(grep -m1 'Marketing Name' "$out/system.log" | sed 's/.*: *//') /
 unit_tests=(
     qwen4_mma_emulation_test qwen4_top20_test qwen4_head_proxy_test qwen4_iq_lowbit_test
     qwen4_elastic_vmm_test qwen4_qsa_topk_test qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
-    qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_recurrent_test qwen4_moe_down_test
+    qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test qwen4_moe_down_test
 )
 if [ $do_build -eq 1 ] || [ ! -x "$engine" ]; then
     rocm=${ROCM_PATH:-/opt/rocm}

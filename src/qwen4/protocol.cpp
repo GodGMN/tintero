@@ -8,6 +8,8 @@
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
 #include "../spec_metrics.hpp"
+#include "../prefix_store.hpp"
+#include "../persistent_prefix.hpp"
 
 #include <algorithm>
 #include <array>
@@ -233,6 +235,7 @@ struct Session {
         }
     };
     Prefix prefix;
+    tintero::PersistentPrefixes* persistent = nullptr;
     SystemPrefixCache systems;
     bool live_lora = false;
     size_t lora_cache_budget = 0;
@@ -331,7 +334,7 @@ struct Session {
 
     bool image_input_enabled() const { return gpu_model && gpu_model->supports_images(); }
 
-    void ready(int active = 1, int cached = 1, int park_mib = 0, bool multi = false) const {
+    void ready(int active = 1, int cached = 1, int park_mib = 0, bool multi = false, int disk_mib = 0) const {
         const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
         const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
         const int has_ablate = gpu_model && gpu_model->supports_ablate();
@@ -339,6 +342,7 @@ struct Session {
                     cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
                     systems.budget ? gpu_model->prefill_chunk_size() : 0,
                     is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
+        if (disk_mib) std::printf(" slot_disk_mib=%d", disk_mib);
         if (gpu_model) {
             // Where the routed experts are at startup (GpuModel::expert_residency).
             const auto r = gpu_model->expert_residency();
@@ -442,6 +446,23 @@ struct Session {
         // as a parked checkpoint, even when two templates emit identical IDs.
         if (shared && (prefix.system_key.position || system_key.position) &&
             (prefix.system_key != system_key || shared < system_key.tokens)) shared = 0;
+        const bool persist_text = persistent && cache && !req.ablate && req.image_file.empty() && req.system_hint.empty();
+        if (persist_text && shared < total) {
+            auto hit = persistent->load(req.prompt, shared, [&](size_t n, size_t boundary) -> size_t {
+                if (boundary % chunk_sz || (n < total && n % chunk_sz && boundary <= shared)) return 0;
+                return gpu_model->checkpoint_bytes(int(n)) + (boundary ? gpu_model->checkpoint_bytes(0) : 0);
+            });
+            if (hit.length) {
+                gpu_model->import_prefix({std::move(hit.data), int(hit.length), int(hit.boundary)});
+                prefix = {};
+                prefix.tokens.assign(req.prompt.begin(), req.prompt.begin() + hit.length);
+                prefix.boundary = hit.boundary;
+                prefix.logits = std::move(hit.logits);
+                prefix_ablate = false;
+                prefix_lora_generation = 0;
+                shared = hit.length;
+            }
+        }
         const auto* system_hit = system_key.position ? systems.find(system_key, req.prompt) : nullptr;
         std::optional<SystemPrefixCache::Entry> staged_system;
         // For repeated edits, save the last complete chunk shared by both prompts.
@@ -565,7 +586,7 @@ struct Session {
                 const int system_at = point > off && point < off + n ? static_cast<int>(point - off) : -1;
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
                                                   is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates, system_at,
-                                                  static_cast<int>(span(off + n)));
+                                                  static_cast<int>(total - off - n));
                 read = off + n;
                 if (branch && !stop && branch > off && branch <= read) {
                     if (branch == read) windows.emplace(branch, gpu_model->save_window_state(static_cast<int>(branch)));
@@ -603,6 +624,11 @@ struct Session {
                 prefix.images = std::move(images);
                 prefix.boundary = boundary;
                 prefix.logits = logits;
+                if (persist_text) {
+                    persistent->save(prefix.tokens, boundary, logits, gpu_model->snapshot_bytes(int(boundary)), [&] {
+                        return gpu_model->snapshot_prefix(int(boundary)).data;
+                    });
+                }
                 std::fprintf(stderr, "qwen4 prefix: %zu tokens, %zu reused, %zu images, %zu device bytes\n", total, reused,
                              prefix.images.size(), bytes);
             }
@@ -966,7 +992,7 @@ struct Session {
             const int direct = suffix_first && want_total > 1
                 ? suffix.propose_direct(batch + 1, want_total, suffix_min_direct) : 0;
             const auto proposed = gpu_model->draft_multi(id, direct ? 1 : std::max(1, want_mtp),
-                                                         limit_vocab, direct && fast_verify && rid.empty());
+                                                         limit_vocab, direct && fast_verify && rid.empty(), &out);
             const auto t_d1 = Clock::now();
             int usable_drafts = direct;
             if (direct) ++suffix_direct_wins;
@@ -1164,7 +1190,7 @@ struct Session {
 };
 
 // The input thread handles STOP immediately. Only the scheduler touches CUDA and prefix slots.
-void serve_batch(const Session& prototype, std::istream& input, int active, int cached, int park_mib) {
+void serve_batch(const Session& prototype, std::istream& input, int active, int cached, int park_mib, int disk_mib) {
     using Stop = std::shared_ptr<std::atomic_bool>;
     struct Command {
         std::string rid, line;
@@ -1172,7 +1198,6 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     };
     struct Slot {
         std::unique_ptr<Session> session;
-        std::vector<uint8_t> parked;
         uint64_t used = 0;
     };
     struct Job {
@@ -1190,8 +1215,9 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     std::vector<Slot> parked;
     std::vector<std::optional<Job>> running(active);
     GpuModel& gpu = *prototype.gpu_model;
-    const size_t budget = size_t(park_mib) << 20;
-    size_t parked_bytes = 0;
+    tintero::PrefixStore store(cached - active, size_t(park_mib) << 20, size_t(disk_mib) << 20,
+                               disk_mib ? tintero::prefix_directory() : std::filesystem::path{},
+                               env_flag("TINTERO_QWEN4_BATCH_TRACE"));
     uint64_t clock = 0;
     auto forget = [&](int slot) {
         gpu.select_slot(slot);
@@ -1202,18 +1228,15 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
         gpu.select_slot(slot);
         auto& current = resident[slot];
         const size_t need = current.session && !current.session->prefix.tokens.empty() ? gpu.parked_prefix_bytes() : 0;
-        if (need && need <= budget && cached > active) {
-            while (parked.size() >= size_t(cached - active) || parked_bytes > budget - need) {
-                auto oldest = std::min_element(parked.begin(), parked.end(),
-                                               [](const Slot& a, const Slot& b) { return a.used < b.used; });
-                parked_bytes -= oldest->parked.size();
-                parked.erase(oldest);
+        if (store.prepare(need)) {
+            // Each activation has a unique, monotonically increasing timestamp.
+            try {
+                store.put(current.used, gpu.park_prefix(), current.used);
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "qwen4 prefix: host allocation failed, dropping prefix\n");
             }
-            auto data = gpu.park_prefix();
-            parked_bytes += data.size();
-            parked.push_back({std::move(current.session), std::move(data), current.used});
-            if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
-                std::fprintf(stderr, "qwen4 prefix: parked_bytes=%zu total_parked_bytes=%zu\n", need, parked_bytes);
+            std::erase_if(parked, [&](const Slot& s) { return !store.contains(s.used); });
+            if (store.contains(current.used)) parked.push_back(std::move(current));
         }
         forget(slot);
     };
@@ -1250,21 +1273,23 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             if (restore != parked.end()) {
                 Slot saved = std::move(*restore);
                 parked.erase(restore);
-                parked_bytes -= saved.parked.size();
+                auto data = store.take(saved.used);
                 park(target);
-                gpu.set_ablate(saved.session->prefix_ablate);
-                gpu.unpark_prefix(saved.parked);
-                if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
-                    std::fprintf(stderr, "qwen4 prefix: restored_bytes=%zu total_parked_bytes=%zu\n",
-                                 saved.parked.size(), parked_bytes);
-                std::vector<uint8_t>().swap(saved.parked);
-                resident[target] = std::move(saved);
+                if (!data.empty()) {
+                    gpu.set_ablate(saved.session->prefix_ablate);
+                    gpu.unpark_prefix(data);
+                    if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
+                        std::fprintf(stderr, "qwen4 prefix: restored_bytes=%zu total_parked_bytes=%zu\n",
+                                     data.size(), store.ram_bytes());
+                    resident[target] = std::move(saved);
+                }
             } else if (!best) {
                 park(target);
             }
             if (!resident[target].session) {
                 resident[target].session = std::make_unique<Session>(
                     prototype.weights, prototype.gpu_model, nullptr, prototype.context, prototype.eos);
+                resident[target].session->persistent = prototype.persistent;
                 resident[target].session->live_lora = prototype.live_lora;
                 resident[target].session->lora_cache_budget = prototype.lora_cache_budget;
             }
@@ -1302,7 +1327,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 }
                 for (auto it = parked.begin(); it != parked.end(); ) {
                     if (it->session && it->session->prefix_lora_generation == generation) {
-                        parked_bytes -= it->parked.size();
+                        store.erase(it->used);
                         it = parked.erase(it);
                     } else {
                         ++it;
@@ -1310,7 +1335,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 }
                 gpu.unload_lora(generation);
             }
-            std::printf("LORA_OK %zu\n", parked_bytes);
+            std::printf("LORA_OK %zu\n", store.ram_bytes());
         } catch (const std::exception& e) {
             std::string message(e.what());
             std::replace(message.begin(), message.end(), '\n', ' ');
@@ -1323,7 +1348,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     std::vector<GpuModel::VerifyRow> verify_rows;
     decode_rows.reserve(active);
     verify_rows.reserve(active);
-    prototype.ready(active, cached, park_mib, true);
+    prototype.ready(active, cached, park_mib, true, disk_mib);
     std::thread reader([&] {
         try {
             std::string line;
@@ -1518,10 +1543,11 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         Weights weights(path, draft_path, lora_args);
         const int64_t trained_context = weights.integer("qwen4exp.context_length");
         if (context > trained_context) throw std::invalid_argument("requested context exceeds Qwen4 model context");
-        const int requested = env_int("TINTERO_QWEN4_BATCH", 1, 8);
+        const int requested = env_int("TINTERO_QWEN4_BATCH", 1, GpuModel::kMaxActiveSlots);
         const int park_mib = env_int("TINTERO_QWEN4_SLOT_PARK_MIB", 0, 65536);
-        const int slots = env_int("TINTERO_QWEN4_CACHE_SLOTS", requested, 32);
-        const bool multi_requested = serve && (requested > 1 || (park_mib && slots > 1));
+        const int disk_mib = env_int("TINTERO_QWEN4_SLOT_DISK_MIB", 0, 2147483647);
+        const int slots = env_int("TINTERO_QWEN4_CACHE_SLOTS", requested, std::max(64, GpuModel::kMaxActiveSlots));
+        const bool multi_requested = serve && (requested > 1 || ((park_mib || disk_mib) && slots > 1));
         const bool batch_enabled = multi_requested;
         const bool enable_mtp = !draft_path.empty() || env_flag_default_on("TINTERO_QWEN4_MTP");
         const bool use_cpu_ref = env_flag("TINTERO_QWEN4_CPU_REF");
@@ -1532,7 +1558,16 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         } else {
             gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp);
         }
+        tintero::PersistentPrefixes persistent;
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos};
+        if (serve && gpu_model) {
+            const std::string layout = "qwen4/" + std::to_string(gpu_model->prefill_chunk_size()) + "/" +
+                                       std::to_string(gpu_model->has_draft());
+            persistent.open(weights.shard_paths(), layout, context, weights.dims("token_embd.weight").at(1),
+                            env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
+                            !gpu_model->supports_ablate() && !gpu_model->has_dflash());
+            if (persistent) session.persistent = &persistent;
+        }
         session.live_lora = live_lora;
         session.lora_cache_budget = lora_cache_budget;
         if (serve && !batch_enabled && gpu_model && !gpu_model->has_dflash() && env_flag("TINTERO_QWEN4_PREFIX"))
@@ -1547,13 +1582,14 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
                 const int effective_park_mib = park_mib ? park_mib
                     : (live_lora ? static_cast<int>(lora_cache_budget >> 20) : 0);
                 const bool prefix_enabled = env_flag("TINTERO_QWEN4_PREFIX") || (live_lora && lora_cache_budget > 0);
-                const int cached = (prefix_enabled && effective_park_mib)
+                const int cached = (prefix_enabled && (effective_park_mib || disk_mib))
                     ? std::max(std::max(active, slots), live_lora ? active + 8 : active)
                     : active;
                 std::fprintf(stderr, "qwen4: active_slots=%d requested=%d cache_slots=%d slot_park_mib=%d dflash=%d mtp=%d live_lora=%d\n",
                              active, requested, cached, cached > active ? effective_park_mib : 0,
                              int(gpu_model->has_dflash()), int(gpu_model->has_draft() && !gpu_model->has_dflash()), int(live_lora));
-                serve_batch(session, std::cin, active, cached, cached > active ? effective_park_mib : 0);
+                serve_batch(session, std::cin, active, cached, cached > active ? effective_park_mib : 0,
+                            cached > active ? disk_mib : 0);
             } else {
                 if (multi_requested)
                     std::fprintf(stderr, "qwen4: active_slots=1; CPU reference uses serial generation\n");

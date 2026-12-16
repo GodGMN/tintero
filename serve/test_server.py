@@ -232,7 +232,19 @@ class MaxTokens(unittest.TestCase):
                 self.assertEqual(b["error"]["code"], "context_length_exceeded")
                 self.assertEqual(b["error"]["type"], "invalid_request_error")
                 self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
+                self.assertIn(f"({CTX_SLACK} reserved,", b["error"]["message"])
                 self.assertIn(f"max tokens ({CTX})", b["error"]["message"])   # (the counts kept)
+
+    def test_budget_hitting_exact_context_explains_reserved_slack(self):
+        _, _, pt0, _ = self.call("openai", max_tokens=1)
+        max_new = CTX - pt0
+        room = CTX - CTX_SLACK - pt0
+        s, b, _, _ = self.call("openai", max_tokens=max_new)
+        self.assertEqual(s, 400, b)
+        msg = b["error"]["message"]
+        self.assertEqual(b["error"]["code"], "context_length_exceeded")
+        self.assertIn(f"({CTX_SLACK} reserved, {room} available)", msg)
+        self.assertIn(f"prompt ({pt0} tokens) + max tokens ({max_new}) exceeds the context", msg)
 
     def test_unset_budget_with_a_near_full_prompt(self):
         _, _, pt0, _ = self.call("openai", max_tokens=1)

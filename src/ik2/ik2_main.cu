@@ -22,8 +22,12 @@
 // prompt position, F32 raw files ([T][C], [T][n_vocab]) - what tools/ik2_compare.py holds against ref/inkling2.py's
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_engine_internal.cuh"
+#include "ik2_coda_transcode.hpp"
 #include "ik2_draft_weights.hpp"
+#include "ik2_loop_q8.hpp"
 #include "ik2_memory_plan.hpp"
+#include "ik2_slot_rows.hpp"
+#include "../persistent_prefix.hpp"
 #include <cerrno>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
@@ -264,13 +268,8 @@ size_t device_allocated = 0;  // Single-GPU allocations charged against an expli
 // Captured graphs point at the active cache. Exchange its live rows with another
 // slot between requests, leaving every recorded device address valid.
 struct SlotStorage {
-    struct Region {
-        uint8_t* active;
-        size_t rows, stride, page;
-        size_t bytes(size_t length) const {
-            return std::min(rows, (length + page - 1) / page * page) * stride;
-        }
-    };
+    using Region = SlotRegion;
+    std::unique_ptr<PackedSlots> packed;
     std::vector<Region> regions;
     std::vector<uint8_t*> parked;   // host_park: slot i's pinned slab, locked when that slot is first parked
     std::vector<uint8_t> valid;     // host_park: parked[i] holds slot i's rows (0: nothing kept for that slot)
@@ -317,9 +316,25 @@ struct SlotStorage {
         pinned += per_cache;
         return parked[slot];
     }
-    bool kept(int slot) const { return !host_park || valid[slot] != 0; }
+    bool kept(int slot) const { return packed ? packed->kept(slot) : !host_park || valid[slot] != 0; }
+    void discard(int slot) {
+        if (packed) packed->discard(slot);
+        else if (host_park) valid[slot] = 0;
+    }
+    static void download(uint8_t* dst, const uint8_t* src, size_t n) {
+        CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, g_s));
+    }
+    static void upload(uint8_t* dst, const uint8_t* src, size_t n) {
+        CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, g_s));
+    }
+    static void sync() { CU(cudaStreamSynchronize(g_s)); }
 
-    void allocate(int slots, size_t park_mib = 0) {
+    void allocate(int slots, size_t park_mib, size_t disk_mib) {
+        if (disk_mib) {
+            packed = std::make_unique<PackedSlots>(regions, slots, park_mib << 20, disk_mib << 20,
+                                                   tintero::prefix_directory(), env_enabled("IK2_SLOT_TRACE"));
+            return;
+        }
         size_t bytes = 0;
         for (const Region& r : regions) bytes += r.rows * r.stride;
         per_cache = bytes;
@@ -346,7 +361,11 @@ struct SlotStorage {
                          slots, bytes / 1048576., tile / 1048576.);
         }
     }
-    void exchange(int from, int to, size_t outgoing, size_t incoming) {
+    bool exchange(int from, int to, size_t outgoing, size_t incoming) {
+        if (packed) {
+            auto zero = [](uint8_t* dst, size_t n) { CU(cudaMemsetAsync(dst, 0, n, g_s)); };
+            return packed->exchange(from, to, outgoing, incoming, download, upload, zero, sync);
+        }
         if (host_park) {
             // The active slot's live rows go out to its own pinned slab over PCIe and the incoming slot's come back
             // the same way.  No swap: parked[i] is slot i's rows throughout (the VRAM path reaches that invariant by
@@ -365,7 +384,7 @@ struct SlotStorage {
             }
             CU(cudaStreamSynchronize(g_s));
             valid[from] = saved ? 1 : 0;
-            return;
+            return incoming != 0;
         }
         uint8_t* stored = parked[to];
         auto copy = [](uint8_t* dst, const uint8_t* src, size_t n) {
@@ -387,9 +406,15 @@ struct SlotStorage {
         }
         CU(cudaStreamSynchronize(g_s));
         std::swap(parked[from], parked[to]);
+        return incoming != 0;
     }
     // Fork the active history in place. The victim's backing allocation now holds the original.
     void preserve(int from, int to, size_t length) {
+        if (packed) {
+            packed->discard(to);
+            packed->save(from, length, download, sync);
+            return;
+        }
         // The rows go to the fork's new home: on the host path the slab of the slot that gives up the active cache
         // (from) - it is the one that becomes parked - and on the VRAM path parked[to], which the swap below then
         // moves onto from's index. (The receiving slot's own slab turns stale; its next park overwrites it.)
@@ -885,6 +910,13 @@ uint16_t* exact_bf16(const std::vector<float>& values) {
     return device;
 }
 
+uint8_t* dev_q8_row(const std::vector<float>& values, int rows, int cols) {
+    const auto q8 = ik2::loop_q8::quantize_f32_to_q8_row(values, rows, cols);
+    uint8_t* device = dalloc<uint8_t>(q8.size());
+    CU(cudaMemcpy(device, q8.data(), q8.size(), cudaMemcpyHostToDevice));
+    return device;
+}
+
 float* load_f32(const Shards& S, const std::string& n, size_t expect) { return dev_f32(host_f32(S, n, expect)); }
 uint16_t* load_f16(const Shards& S, const std::string& n, size_t expect) { return dev_f16(host_f32(S, n, expect)); }
 
@@ -951,6 +983,75 @@ void read_into_strided(const std::string& path, uint64_t off, int n_exp, size_t 
 #endif
 }
 
+void read_and_transcode_strided(const std::string& path, uint64_t off, int n_exp, size_t raw_exp_bytes,
+                                size_t dst_stride, uint8_t* dst, Layer& Ly, const std::vector<int>& roles, int C,
+                                int F) {
+    const size_t nr = roles.size();
+    const size_t raw_role_bytes = raw_exp_bytes / nr;
+    const int target_type = Ly.ty[roles[0]];
+    std::vector<uint8_t> raw_buf(raw_exp_bytes);
+#ifdef _WIN32
+    ik2::tier::DirectFile df;
+    df.open(path, !(getenv("IK2_DIRECT_IO") && !std::atoi(getenv("IK2_DIRECT_IO"))));
+    for (int e = 0; e < n_exp; ++e) {
+        df.pread_exact(off + (uint64_t)e * raw_exp_bytes, raw_exp_bytes, raw_buf.data());
+        size_t dst_role_off = 0;
+        for (size_t i = 0; i < nr; ++i) {
+            const int r = roles[i];
+            const int rows = r < 2 ? F : C;
+            const int cols = r < 2 ? C : F;
+            const uint8_t* src_r = raw_buf.data() + i * raw_role_bytes;
+            uint8_t* dst_r = dst + (size_t)e * dst_stride + dst_role_off;
+            if (target_type == k::kNVFP4) {
+                Ly.scale[r][e] = ik2::coda::q8_0_to_nvfp4_matrix(src_r, dst_r, rows, cols);
+            } else {
+                ik2::coda::q8_0_to_iq4_nl_matrix(src_r, dst_r, rows, cols);
+            }
+            dst_role_off += Ly.eb[r];
+        }
+    }
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) die("cannot open " + path);
+    const size_t chunk = 64ull << 20;
+    uint64_t advised_off = off;
+    for (int e = 0; e < n_exp; ++e) {
+        size_t done = 0;
+        const uint64_t eoff = off + (uint64_t)e * raw_exp_bytes;
+        while (done < raw_exp_bytes) {
+            const ssize_t r = ::pread(fd, raw_buf.data() + done, std::min(chunk, raw_exp_bytes - done),
+                                      (off_t)(eoff + done));
+            if (r <= 0) die("read failed: " + path);
+            done += (size_t)r;
+        }
+        size_t dst_role_off = 0;
+        for (size_t i = 0; i < nr; ++i) {
+            const int r = roles[i];
+            const int rows = r < 2 ? F : C;
+            const int cols = r < 2 ? C : F;
+            const uint8_t* src_r = raw_buf.data() + i * raw_role_bytes;
+            uint8_t* dst_r = dst + (size_t)e * dst_stride + dst_role_off;
+            if (target_type == k::kNVFP4) {
+                Ly.scale[r][e] = ik2::coda::q8_0_to_nvfp4_matrix(src_r, dst_r, rows, cols);
+            } else {
+                ik2::coda::q8_0_to_iq4_nl_matrix(src_r, dst_r, rows, cols);
+            }
+            dst_role_off += Ly.eb[r];
+        }
+        const uint64_t cur_end = eoff + raw_exp_bytes;
+        if (cur_end - advised_off >= chunk) {
+            ::posix_fadvise(fd, (off_t)advised_off, (off_t)(cur_end - advised_off), POSIX_FADV_DONTNEED);
+            advised_off = cur_end;
+        }
+    }
+    const uint64_t total_end = off + (uint64_t)n_exp * raw_exp_bytes;
+    if (total_end > advised_off) {
+        ::posix_fadvise(fd, (off_t)advised_off, (off_t)(total_end - advised_off), POSIX_FADV_DONTNEED);
+    }
+    ::close(fd);
+#endif
+}
+
 struct ExpJob {
     int l;
     std::string name;   // a tensor read whole into pinned memory
@@ -979,13 +1080,19 @@ struct ExpertMappingFailure {
 };
 
 ExpertMappingFailure load_pinned_experts(const Shards& S, Model& M, const std::vector<ExpJob>& exp_jobs,
-                                        size_t host_total, int threads, bool mapped, Pinned& pin) {
+                                        size_t host_total, int threads, bool mapped, Pinned& pin,
+                                        const std::vector<bool>& layer_transcoded = {}) {
     const auto& c = M.c;
     const double t_host = now();
     const auto slot_bytes = [&](int l) {
         const auto& ly = M.L[l];
         return ly.eb[0] + ly.eb[1] + ly.eb[2];
     };
+    for (int l = 0; l < c.n_layer; ++l) {
+        if (l < (int)layer_transcoded.size() && layer_transcoded[l] && M.L[l].ty[0] == k::kNVFP4) {
+            for (int r = 0; r < 3; ++r) M.L[l].scale[r].assign(c.E, 1.0f);
+        }
+    }
     // Pinned host memory: anonymous mappings read into and then registered with CUDA, a layer as soon as its
     // reads are done (323 GiB in ~60 s from VAST); IK2_ALLOC=hostalloc: cudaHostAlloc instead, which pins at
     // ~3 GiB/s (the driver serializes it; 110-190 s)
@@ -1133,12 +1240,17 @@ ExpertMappingFailure load_pinned_experts(const Shards& S, Model& M, const std::v
                 while (!ready[J.l].load(std::memory_order_acquire) && !stop.load())
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 if (stop.load()) return;
-                const Layer& Ly = M.L[J.l];
+                Layer& Ly = M.L[J.l];
                 const size_t role_off = J.roles[0] == 0 ? 0 : (J.roles[0] == 1 ? Ly.eb[0] : Ly.eb[0] + Ly.eb[1]);
                 const size_t exp_bytes = tensor_bytes(*S.info(J.name)) / c.E;
                 uint8_t* dst = (uint8_t*) pin.blocks[J.l].ptr + role_off;
-                read_into_strided(S.paths[S.file_of(J.name)], S.file_offset(J.name), c.E, exp_bytes,
-                                  slot_bytes(J.l), dst);
+                if (J.l < (int)layer_transcoded.size() && layer_transcoded[J.l]) {
+                    read_and_transcode_strided(S.paths[S.file_of(J.name)], S.file_offset(J.name), c.E, exp_bytes,
+                                               slot_bytes(J.l), dst, Ly, J.roles, c.C, c.F);
+                } else {
+                    read_into_strided(S.paths[S.file_of(J.name)], S.file_offset(J.name), c.E, exp_bytes,
+                                      slot_bytes(J.l), dst);
+                }
                 if (--jobs_left[J.l] == 0) layer_read(J.l);
             }
         });
@@ -1557,15 +1669,13 @@ void shrink_kv_slabs(Model& M, int keep_slabs = 1) {
 std::string g_expert_info;
 
 // The expert-cache counters a request's DONE reports as differences: VRAM hits and lookups in decode,
-// and the expert bytes uploaded to VRAM and read from disk. GPU-served decode counts its hot-slot hits;
-// otherwise the VRAM cache's hits, summed over the GPUs. All host-side counters, read without a sync.
-// GPU-served verify windows (fast_block) read their missing experts in place and count no hits: a decode
-// that ran one reports its hit rate as unknown (lookups 0), not one taken from its few single-token steps.
+// and the expert bytes uploaded to VRAM and read from disk. GPU-served decode (including verify windows
+// staged through fast_block) counts its hot-slot hits; otherwise the VRAM cache's hits, summed over the
+// GPUs. All host-side counters, read without a sync.
 struct ExpertTraffic {
-    uint64_t hits = 0, lookups = 0, upload_bytes = 0, disk_bytes = 0, blind = 0;
+    uint64_t hits = 0, lookups = 0, upload_bytes = 0, disk_bytes = 0;
     static ExpertTraffic now() {
         ExpertTraffic t;
-        t.blind = gpu_served ? g_block_windows : 0;
         if (gpu_served) {
             t.hits = served.hits;
             t.lookups = served.hits + served.misses;
@@ -1741,10 +1851,20 @@ int main(int argc, char** argv) {
             if (end != park_env && park_value > 0) slot_park_mib = (size_t) park_value;
         }
     }
+    size_t slot_disk_mib = 0;
+    if (const char* value = getenv("IK2_SLOT_DISK_MIB"); value && *value) {
+        char* end = nullptr;
+        errno = 0;
+        const auto mib = std::strtoull(value, &end, 10);
+        if (errno || *end || *value == '-' || mib > (~size_t{0} >> 20)) die("invalid IK2_SLOT_DISK_MIB");
+        slot_disk_mib = size_t(mib);
+    }
+    if (slot_disk_mib && (cache_slots < 2 || batch_width != 1))
+        die("IK2_SLOT_DISK_MIB needs multiple cache slots and IK2_BATCH=1");
     if (slot_park_mib && cache_slots < 2) die("IK2_SLOT_PARK_MIB needs more than one cache slot");
     if (slot_park_mib > 0 && batch_width > 1)
         std::fprintf(stderr, "conversation slots: IK2_SLOT_PARK_MIB is ignored when IK2_BATCH > 1\n");
-    const bool slot_park_host = slot_park_mib > 0 && cache_slots > 1 && batch_width == 1;   // (the exchange path)
+    const bool slot_park_host = (slot_park_mib || slot_disk_mib) && cache_slots > 1 && batch_width == 1;   // (the exchange path)
     const int user_ctx = ctx;
     if (!slot_park_host) ctx /= cache_slots;
     std::vector<int> prompt;
@@ -2016,6 +2136,8 @@ int main(int argc, char** argv) {
     gpu_served = getenv("IK2_GPU_SERVED") && atoi(getenv("IK2_GPU_SERVED"));
     if (gpu_served && (resident_only || n_gpu != 1 || g_pool))
         die("IK2_GPU_SERVED requires one GPU, pinned experts and a partial cache");
+    if (gpu_served && batch_width > 1)
+        die("IK2_GPU_SERVED requires IK2_BATCH=1 (batched serving requires resident experts)");
 #ifdef STRATA_USE_HIP
     if (gpu_served) die("IK2_GPU_SERVED requires CUDA");
 #endif
@@ -2123,57 +2245,11 @@ int main(int argc, char** argv) {
     for (int d = 0; d < n_gpu; ++d) initial_dev_mem[d] = query_device_vram(d, d == 0);
     use_dev(0);
 
-    bool fits = false;
-    const bool dense_q8_requested = g_dense_q8;
-    const auto configure_decode = [&] {
-        g_dense_q8 = dense_q8_requested || ((fits || gpu_served) && !getenv("IK2_DENSE"));
-        g_fast_want = (fits || gpu_served) && g_dense_q8 && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")));
-        if (gpu_served && !g_fast_want) die("IK2_GPU_SERVED requires planar dense weights and fast decode");
-        if (resident_only && !g_fast_want) die("resident-only loading: the model, KV cache and requested expert budget must fit on the GPU with planar dense weights");
-        g_managed_experts = !gpu_served && g_fast_want && g_kv_managed && getenv("IK2_TIER") && atoi(getenv("IK2_TIER"));
-    };
-    if (n_gpu == 1 && !g_pool) {
-        size_t exp_b = 0, dense_b = 0, kv_b = 0;
-        for (const auto& kv : S.by_name) {
-            const auto& t = *kv.second.second;
-            if (!k::block_values((int) t.type)) continue;
-            if (t.name.find("_exps.weight") != std::string::npos) exp_b += tensor_bytes(t);
-            else if (t.name != "token_embd.weight") dense_b += tensor_bytes(t);
-        }
-        for (int l = 0; l < c.n_layer; ++l) {
-            const size_t cap = c.sliding[l]
-                                   ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock))
-                                   : (size_t) (use_kv_slabs ? k::kKvSlabTokens
-#ifndef STRATA_USE_HIP
-                                                            : (g_kv_vmm_enabled ? g_kv_vmm_floor : ctx)
-#else
-                                                            : ctx
-#endif
-                                              );
-            if (!g_kv_managed || c.sliding[l])
-                kv_b += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * kv_row_bytes(c.KV * c.D, c.sliding[l]) * 2;
-        }
-        kv_b *= (size_t) (slot_park_host ? 1 : cache_slots);   // parked slots keep their KV in host RAM
-        const size_t fr0 = initial_dev_mem[0].free_bytes;
-        // With resident-only loading the actual post-workspace budget decides how many experts fit.
-        const size_t reserve = resident_only ? size_t{256} << 20 : size_t{3} << 29;
-        fits = exp_b + dense_b + kv_b + reserve <= fr0 && exp_b <= cache_limit;
-        if (gpu_served && !fits && (host_ram_budget < exp_b || force_tier_store)) {
-            std::printf("host RAM budget %.1f GiB < %.1f GiB experts: switching from GPU-served decode to 3-tier VRAM / RAM / disk cache\n",
-                        host_ram_budget / 1073741824.0, exp_b / 1073741824.0);
-            gpu_served = false;
-        }
-        configure_decode();
-        stage_cold = getenv("IK2_STAGE_COLD") && atoi(getenv("IK2_STAGE_COLD"));
-        std::printf("experts %.1f GiB, dense weights %.1f GiB as blocks, K / V cache %.1f GiB, %.1f GiB free: %s\n",
-                    exp_b / 1073741824.0, dense_b / 1073741824.0, kv_b / 1073741824.0, fr0 / 1073741824.0,
-                    fits ? "every expert stays in VRAM"
-                         : (host_ram_budget < exp_b || force_tier_store
-                                ? "3-tier VRAM / RAM / disk expert cache"
-                                : "the experts in host memory, a cache of them in VRAM"));
-    }
+    const auto transcode_mode = ik2::coda::parse_mode(getenv("IK2_TRANSCODE_CODA"));
+    if (transcode_mode == ik2::coda::Mode::Invalid)
+        die("IK2_TRANSCODE_CODA expects off, auto, nvfp4 or iq4");
 
-    // the dense weights
+    // the dense weights & expert metadata
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
     M.L.resize(c.n_layer);
     // two layouts: llama.cpp PR #32187's (ref/inkling2.py's: the short convs folded, gate and up apart) and unsloth's
@@ -2239,7 +2315,16 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("layout: %s\n", rw ? "GGUF_shard_rewrite tensor layout" : "llama.cpp PR #32187");
-    size_t host_total = 0;
+
+    struct RawExpertMeta {
+        int ty[3] = {0, 0, 0};
+        size_t eb[3] = {0, 0, 0};
+        size_t stride[3] = {0, 0, 0};
+        std::vector<float> scale[3];
+    };
+    std::vector<RawExpertMeta> raw_exp_meta(c.n_layer);
+    std::vector<ik2::coda::LayerQuantSummary> quant_summary(c.n_layer);
+    size_t raw_host_total = 0;
     std::vector<ExpJob> exp_jobs;
     for (int l = 0; l < c.n_layer; ++l) {
         Layer& Ly = M.L[l];
@@ -2268,14 +2353,19 @@ int main(int argc, char** argv) {
                 Ly.eb[r] = per / nr;
                 Ly.stride[r] = per;
                 Ly.scale[r] = sc;
+                raw_exp_meta[l].ty[r] = Ly.ty[r];
+                raw_exp_meta[l].eb[r] = Ly.eb[r];
+                raw_exp_meta[l].stride[r] = Ly.stride[r];
+                raw_exp_meta[l].scale[r] = sc;
+                quant_summary[l].ty[r] = Ly.ty[r];
+                quant_summary[l].eb[r] = Ly.eb[r];
             }
-            host_total += tensor_bytes(*ti);
+            raw_host_total += tensor_bytes(*ti);
             exp_jobs.push_back({l, n, pr.second});
         }
     }
-    Pinned pin;
-    bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want && !gpu_served;
-    if (gpu_served && host_mmap) die("IK2_GPU_SERVED requires IK2_HOST=pinned");
+    const auto coda_plan = ik2::coda::detect_coda_plan(quant_summary, c.E, (int)C, c.F, transcode_mode);
+    if (!coda_plan.error.empty()) die(coda_plan.error);
 
     // Validate KV flags early so invalid combinations and memory shortfalls fail before any heavy allocation.
     const bool paged_kv = getenv("IK2_PAGED_KV") && atoi(getenv("IK2_PAGED_KV"));
@@ -2300,20 +2390,69 @@ int main(int argc, char** argv) {
     bool use_head_bitplane = false;
     bool use_head_bitplane_split = false;
 
-    // Pre-load VRAM and host RAM feasibility check (runs before pinning experts or uploading weights).
-    {
-        const bool precheck_enabled = !(getenv("IK2_PRECHECK") && !std::atoi(getenv("IK2_PRECHECK")));
-        const bool plan_use_host_store = !host_mmap && !gpu_served && !g_pool && !dual() &&
-                                         (host_ram_budget < host_total || force_tier_store);
-        const bool compact_gates = g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
-        std::vector<size_t> dense_vram_gpu(n_gpu, 0);
-        std::vector<size_t> lora_vram_gpu(n_gpu, 0);
-        int plan_max_lora_rank = 0;
+    // Precompute drafter VRAM and dense/LoRA estimates used by both coda auto-fit and the pre-load memory check.
+    size_t drafter_vram_est = 0;
+    if (!draft_path.empty()) {
+        try {
+            const auto st = ik2::draft::st_open(draft_path);
+            bool is_df2 = false;
+            size_t raw_st_bytes = 0;
+            for (const auto& kv : st.t) {
+                raw_st_bytes += static_cast<size_t>(kv.second.end - kv.second.begin);
+                if (kv.first.find("dflash") != std::string::npos || kv.first.find("fc.weight") != std::string::npos)
+                    is_df2 = true;
+            }
+            if (is_df2) {
+                const char* q = getenv("IK2_DFLASH2_QUANT");
+                const std::string qmode = q ? q : "q8";
+                if (qmode == "q4") drafter_vram_est = raw_st_bytes * 35 / 100;
+                else if (qmode == "bf16") drafter_vram_est = raw_st_bytes;
+                else drafter_vram_est = raw_st_bytes * 55 / 100;
+            } else {
+                const int dctx = getenv("IK2_DRAFT_CTX") ? std::atoi(getenv("IK2_DRAFT_CTX")) : ctx;
+                const size_t kv_pos = static_cast<size_t>(std::max(0, std::min(ctx, dctx)));
+                const size_t kv_mult = (batch_width == 1 && cache_slots > 1 && !slot_park_host)
+                                           ? static_cast<size_t>(cache_slots)
+                                           : static_cast<size_t>(batch_width);
+                drafter_vram_est = raw_st_bytes + kv_pos * 4096 * kv_mult;
+            }
+        } catch (...) {
+            drafter_vram_est = 0;
+        }
+    }
 
+    const bool gate_q8 = env_enabled("IK2_GATE_Q8");
+
+    const bool flash_only = g_flash && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
+    const bool use_relb = !getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"));
+    const bool served_arena = !(getenv("IK2_SERVED_ARENA") && !std::atoi(getenv("IK2_SERVED_ARENA")));
+    const bool served_overlap = !(getenv("IK2_SERVED_OVERLAP") && !std::atoi(getenv("IK2_SERVED_OVERLAP")));
+    const bool served_core_want = c.n_pass > 1 && getenv("IK2_SERVED_CORE") && std::atoi(getenv("IK2_SERVED_CORE"));
+    const char* fast_load_env = getenv("IK2_FAST_LOAD");
+#ifdef STRATA_USE_HIP
+    const bool plan_fast_load = fast_load_env && std::atoi(fast_load_env) != 0;
+    constexpr int kMaxSuffix = 512;
+#else
+    const bool plan_fast_load = !fast_load_env || std::atoi(fast_load_env) != 0;
+    constexpr int kMaxSuffix = 128;
+#endif
+    const char* group_moe_env = getenv("IK2_BATCH_GROUP_MOE");
+    const bool plan_batch_group = batch_draft || (batch_width > 1 && group_moe_env && std::atoi(group_moe_env));
+    const double ep_share = getenv("IK2_EP_SPLIT") ? std::atof(getenv("IK2_EP_SPLIT")) : 0.5;
+    const size_t embd_bytes = S.info("token_embd.weight") ? tensor_bytes(*S.info("token_embd.weight")) : 0;
+
+    auto compute_dense_and_lora_vram = [&](bool dense_q8_flag, bool fast_flag,
+                                           std::vector<size_t>& dense_vram_gpu,
+                                           std::vector<size_t>& lora_vram_gpu,
+                                           int& plan_max_lora_rank) {
+        dense_vram_gpu.assign(n_gpu, 0);
+        lora_vram_gpu.assign(n_gpu, 0);
+        plan_max_lora_rank = 0;
+        const bool compact_gates = !gate_q8 && fast_flag && env_enabled("IK2_GATE_BF16");
         auto dense_mat_bytes = [&](const std::string& name) -> size_t {
             const auto* ti = S.info(name);
             if (!ti) return 0;
-            return g_dense_q8 ? tensor_bytes(*ti) : static_cast<size_t>(ti->elements()) * sizeof(uint16_t);
+            return dense_q8_flag ? tensor_bytes(*ti) : static_cast<size_t>(ti->elements()) * sizeof(uint16_t);
         };
         dense_vram_gpu[0] += C * sizeof(float);  // token_embd_norm.weight
         for (int l = 0; l < c.n_layer; ++l) {
@@ -2343,8 +2482,11 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 3; ++r)
                 if (!M.L[l].scale[r].empty()) lb += M.L[l].scale[r].size() * sizeof(float);
             if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {
-                const size_t gate_f32 = 4 * (static_cast<size_t>(c.rank) * 2 * C + 2 * C * static_cast<size_t>(c.rank)) * sizeof(float);
-                lb += gate_f32 + (compact_gates ? gate_f32 / 2 : 0) + 4 * C * sizeof(float);
+                const size_t gate_bytes = gate_q8
+                                              ? ik2::loop_q8::layer_q8_bytes(c.rank, C)
+                                              : (ik2::loop_q8::layer_f32_bytes(c.rank, C) +
+                                                 (compact_gates ? ik2::loop_q8::layer_bf16_bytes(c.rank, C) : 0));
+                lb += gate_bytes + 4 * C * sizeof(float);
                 if (l == c.core1 - 1) lb += static_cast<size_t>(n_core) * 4 * C * sizeof(float);  // lp_query_all
             }
             dense_vram_gpu[ld] += lb;
@@ -2366,63 +2508,292 @@ int main(int argc, char** argv) {
         }
         const int out_dev = dual() ? 0 : (c.n_layer - 1) * n_gpu / c.n_layer;
         dense_vram_gpu[out_dev] += dense_mat_bytes("output.weight");
-        if (g_dense_q8) dense_vram_gpu[out_dev] += (2 * HD + 2 * KD + static_cast<size_t>(c.H) * c.d_rel) * C * sizeof(uint16_t);
+        if (dense_q8_flag) dense_vram_gpu[out_dev] += (2 * HD + 2 * KD + static_cast<size_t>(c.H) * c.d_rel) * C * sizeof(uint16_t);
         dense_vram_gpu[out_dev] += 2 * C * sizeof(float);  // output_norm, output_res_score
+    };
 
-        size_t drafter_vram_est = 0;
-        if (!draft_path.empty()) {
-            try {
-                const auto st = ik2::draft::st_open(draft_path);
-                bool is_df2 = false;
-                size_t raw_st_bytes = 0;
-                for (const auto& kv : st.t) {
-                    raw_st_bytes += static_cast<size_t>(kv.second.end - kv.second.begin);
-                    if (kv.first.find("dflash") != std::string::npos || kv.first.find("fc.weight") != std::string::npos)
-                        is_df2 = true;
-                }
-                if (is_df2) {
-                    const char* q = getenv("IK2_DFLASH2_QUANT");
-                    const std::string qmode = q ? q : "q8";
-                    if (qmode == "q4") drafter_vram_est = raw_st_bytes * 35 / 100;
-                    else if (qmode == "bf16") drafter_vram_est = raw_st_bytes;
-                    else drafter_vram_est = raw_st_bytes * 55 / 100;
-                } else {
-                    const int dctx = getenv("IK2_DRAFT_CTX") ? std::atoi(getenv("IK2_DRAFT_CTX")) : ctx;
-                    const size_t kv_pos = static_cast<size_t>(std::max(0, std::min(ctx, dctx)));
-                    const size_t kv_mult = (batch_width == 1 && cache_slots > 1 && !slot_park_host)
-                                               ? static_cast<size_t>(cache_slots)
-                                               : static_cast<size_t>(batch_width);
-                    drafter_vram_est = raw_st_bytes + kv_pos * 4096 * kv_mult;
-                }
-            } catch (...) {
-                drafter_vram_est = 0;
-            }
-        }
-
-        const bool flash_only = g_flash && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
-        const bool use_relb = !getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"));
-        const bool served_arena = !(getenv("IK2_SERVED_ARENA") && !std::atoi(getenv("IK2_SERVED_ARENA")));
-        const bool served_stage_plan = gpu_served && !(getenv("IK2_SERVED_STAGE") && !std::atoi(getenv("IK2_SERVED_STAGE")));
-        const bool served_overlap = !(getenv("IK2_SERVED_OVERLAP") && !std::atoi(getenv("IK2_SERVED_OVERLAP")));
-        const bool served_core_want = c.n_pass > 1 && getenv("IK2_SERVED_CORE") && std::atoi(getenv("IK2_SERVED_CORE"));
-        const char* fast_load_env = getenv("IK2_FAST_LOAD");
-#ifdef STRATA_USE_HIP
-        const bool plan_fast_load = fast_load_env && std::atoi(fast_load_env) != 0;
-        constexpr int kMaxSuffix = 512;
-#else
-        const bool plan_fast_load = !fast_load_env || std::atoi(fast_load_env) != 0;
-        constexpr int kMaxSuffix = 128;
-#endif
+    auto build_plan_inputs = [&](int d, bool fits_flag, bool gpu_served_flag, bool host_mmap_flag,
+                                 bool use_host_store_flag, bool dense_q8_flag, bool fast_flag,
+                                 const std::vector<ik2::memplan::LayerMemorySpec>& layer_specs,
+                                 const std::vector<size_t>& dense_vram_gpu,
+                                 const std::vector<size_t>& lora_vram_gpu,
+                                 int plan_max_lora_rank,
+                                 bool tc_active, int tc_target, int tc_layers) {
         int plan_suffix = 0;
-        if (getenv("IK2_SUFFIX") && n_gpu == 1 && g_fast_want && draft_path.empty()) {
+        if (getenv("IK2_SUFFIX") && n_gpu == 1 && fast_flag && draft_path.empty()) {
             const int sw = std::min({std::max(0, atoi(getenv("IK2_SUFFIX"))), chunk, kMaxSuffix});
             if (sw >= 8) plan_suffix = sw;
         }
-        const char* group_moe_env = getenv("IK2_BATCH_GROUP_MOE");
-        const bool plan_batch_group = batch_draft || (batch_width > 1 && group_moe_env && std::atoi(group_moe_env));
-        const double ep_share = getenv("IK2_EP_SPLIT") ? std::atof(getenv("IK2_EP_SPLIT")) : 0.5;
-        const size_t embd_bytes = S.info("token_embd.weight") ? tensor_bytes(*S.info("token_embd.weight")) : 0;
+        ik2::memplan::MemoryPlanInputs pin_in{};
+        pin_in.n_layer = c.n_layer;
+        pin_in.n_visit = c.n_visit;
+        pin_in.n_pass = c.n_pass;
+        pin_in.core0 = c.core0;
+        pin_in.core1 = c.core1;
+        pin_in.rank = c.rank;
+        pin_in.C = c.C;
+        pin_in.H = c.H;
+        pin_in.KV = c.KV;
+        pin_in.D = c.D;
+        pin_in.E = c.E;
+        pin_in.K = c.K;
+        pin_in.F = c.F;
+        pin_in.window = c.window;
+        pin_in.d_rel = c.d_rel;
+        pin_in.extent = c.extent;
+        pin_in.extent_swa = c.extent_swa;
+        pin_in.block = c.block;
+        pin_in.n_vocab = c.n_vocab;
+        pin_in.n_rows = c.n_rows;
+        pin_in.layers = layer_specs;
+        pin_in.n_gpu = n_gpu;
+        pin_in.gpu_index = d;
+        pin_in.dual_ep = g_ep;
+        pin_in.dual_tp = g_tp;
+        pin_in.ep_share = ep_share;
+        pin_in.dense_vram_bytes = dense_vram_gpu[d];
+        pin_in.lora_vram_bytes = lora_vram_gpu[d];
+        pin_in.drafter_vram_bytes = (d == 0) ? drafter_vram_est : 0;
+        pin_in.embd_bytes = embd_bytes;
+        pin_in.ctx = ctx;
+        pin_in.user_ctx = user_ctx;
+        pin_in.chunk = chunk;
+        pin_in.batch_width = batch_width;
+        pin_in.batch_rows = batch_rows;
+        pin_in.cache_slots = cache_slots;
+        pin_in.slot_park_host = slot_park_host;
+        pin_in.slot_park_mib = slot_park_mib;
+        pin_in.slot_disk_mib = slot_disk_mib;
+        pin_in.kv_format = kv_format_name();
+        pin_in.kv_row_bytes_sliding = kv_row_bytes(KD, true);
+        pin_in.kv_row_bytes_global = kv_row_bytes(KD, false);
+        pin_in.kv_managed = g_kv_managed;
+        pin_in.kv_paged = paged_kv;
+#ifndef STRATA_USE_HIP
+        pin_in.kv_vmm_enabled = g_kv_vmm_enabled;
+        pin_in.kv_vmm_floor = g_kv_vmm_floor;
+        pin_in.kv_vmm_granularity = g_kv_vmm_enabled ? qwen4::ElasticBuf::min_granularity(0) : (size_t(2) << 20);
+#endif
+        pin_in.kv_slabs_enabled = use_kv_slabs;
+        pin_in.kv_slab_tokens = k::kKvSlabTokens;
+        pin_in.dense_q8 = dense_q8_flag;
+        pin_in.gate_q8 = gate_q8;
+        pin_in.fast_want = fast_flag;
+        pin_in.flash_only = flash_only;
+        pin_in.use_relb = use_relb;
+        pin_in.sparse_decode = g_sparse_decode;
+        pin_in.byte_cache_global = byte_cache(false);
+#ifdef STRATA_USE_HIP
+        pin_in.is_hip = true;
+#endif
+#ifdef _WIN32
+        pin_in.is_windows = true;
+#endif
+        pin_in.fits_all_experts = fits_flag;
+        pin_in.resident_only = resident_only;
+        pin_in.gpu_served = gpu_served_flag;
+        pin_in.served_arena = served_arena;
+        pin_in.served_stage = gpu_served_flag && !(getenv("IK2_SERVED_STAGE") && !std::atoi(getenv("IK2_SERVED_STAGE")));
+        pin_in.served_core_pinned = served_core_want;
+        pin_in.served_overlap = served_overlap;
+        pin_in.use_host_store = use_host_store_flag;
+        pin_in.host_mmap = host_mmap_flag;
+        pin_in.has_cpu_pool = g_pool != nullptr;
+        pin_in.serve_mode = serve;
+        pin_in.has_drafter = !draft_path.empty();
+        pin_in.managed_experts = g_managed_experts;
+        pin_in.use_fast_load = plan_fast_load;
+        pin_in.suffix_window = plan_suffix;
+        pin_in.max_lora_rank = plan_max_lora_rank;
+        pin_in.lora_experts = startup_lora_experts || live_lora;
+        if (const char* v = getenv("IK2_RG_SLOTS")) pin_in.rg_slots_want = std::atoi(v);
+        const size_t fr_d = initial_dev_mem[d].free_bytes;
+        int t_sup_est = ((n_gpu == 1 || dual()) && draft_path.empty() && c.n_pass == 1 && !fast_flag && fr_d >= (20ULL << 30))
+                            ? (fr_d >= (60ULL << 30) ? 16384 : 4096)
+                            : 0;
+        if (t_sup_est > 0 && getenv("IK2_SUP")) t_sup_est = std::max(std::max(batch_rows, chunk), std::atoi(getenv("IK2_SUP")));
+        pin_in.t_sup = t_sup_est;
+#ifdef STRATA_USE_HIP
+        pin_in.head_rows = (plan_suffix >= 32) ? std::min(64, plan_suffix / 16 * 16) : 1;
+#else
+        pin_in.head_rows = 1;
+#endif
+        pin_in.batch_group_moe = plan_batch_group;
+        pin_in.cand_scratch_ints = k::cand_scratch(c.n_vocab);
+        pin_in.transcode_coda = tc_active;
+        pin_in.transcode_coda_target = tc_target;
+        pin_in.transcode_coda_layers = tc_layers;
+        pin_in.vram_limit = vram_limit;
+        pin_in.cache_limit = cache_limit;
+        pin_in.ram_limit = ram_limit;
+        pin_in.ram_limit_set = ram_limit_set;
+        pin_in.host_ram_budget = host_ram_budget;
+        if (const char* v = getenv("IK2_VRAM_MARGIN_MIB"); v && *v) {
+            pin_in.has_vram_margin_override = true;
+            pin_in.vram_margin_override = static_cast<size_t>(std::max(0LL, std::atoll(v))) << 20;
+        }
+        if (const char* v = getenv("IK2_RAM_MARGIN_MIB"); v && *v) {
+            pin_in.has_ram_margin_override = true;
+            pin_in.ram_margin_override = static_cast<size_t>(std::max(0LL, std::atoll(v))) << 20;
+        }
+        return pin_in;
+    };
 
+    bool fits = false;
+    bool transcode_active = false;
+    std::vector<bool> layer_transcoded(c.n_layer, false);
+    size_t host_total = raw_host_total;
+    const bool dense_q8_requested = g_dense_q8;
+    const auto configure_decode = [&] {
+        g_dense_q8 = dense_q8_requested || ((fits || gpu_served) && !getenv("IK2_DENSE"));
+        g_fast_want = (fits || gpu_served) && g_dense_q8 && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")));
+        if (gpu_served && !g_fast_want) die("IK2_GPU_SERVED requires planar dense weights and fast decode");
+        if (resident_only && !g_fast_want) die("resident-only loading: the model, KV cache and requested expert budget must fit on the GPU with planar dense weights");
+        g_managed_experts = !gpu_served && g_fast_want && g_kv_managed && getenv("IK2_TIER") && atoi(getenv("IK2_TIER"));
+    };
+
+    auto apply_coda_metadata = [&](bool enable) {
+        transcode_active = enable;
+        layer_transcoded.assign(c.n_layer, false);
+        host_total = raw_host_total;
+        for (int l = 0; l < c.n_layer; ++l) {
+            Layer& Ly = M.L[l];
+            for (int r = 0; r < 3; ++r) {
+                Ly.ty[r] = raw_exp_meta[l].ty[r];
+                Ly.eb[r] = raw_exp_meta[l].eb[r];
+                Ly.stride[r] = raw_exp_meta[l].stride[r];
+                Ly.scale[r] = raw_exp_meta[l].scale[r];
+            }
+        }
+        if (!enable || !coda_plan.eligible()) return;
+        for (int l = coda_plan.coda_start; l < c.n_layer; ++l) {
+            Layer& Ly = M.L[l];
+            layer_transcoded[l] = true;
+            for (int r = 0; r < 3; ++r) {
+                Ly.ty[r] = coda_plan.target_type;
+                Ly.eb[r] = coda_plan.target_role_bytes;
+                Ly.stride[r] = coda_plan.target_slot_bytes;
+                Ly.scale[r].clear();
+            }
+        }
+        host_total = raw_host_total - coda_plan.savings_bytes;
+    };
+
+    if (n_gpu == 1 && !g_pool) {
+        size_t exp_b_raw = 0, dense_b = 0, kv_b = 0;
+        for (const auto& kv : S.by_name) {
+            const auto& t = *kv.second.second;
+            if (!k::block_values((int) t.type)) continue;
+            if (t.name.find("_exps.weight") != std::string::npos) exp_b_raw += tensor_bytes(t);
+            else if (t.name != "token_embd.weight") dense_b += tensor_bytes(t);
+        }
+        for (int l = 0; l < c.n_layer; ++l) {
+            const size_t cap = c.sliding[l]
+                                   ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock))
+                                   : (size_t) (use_kv_slabs ? k::kKvSlabTokens
+#ifndef STRATA_USE_HIP
+                                                            : (g_kv_vmm_enabled ? g_kv_vmm_floor : ctx)
+#else
+                                                            : ctx
+#endif
+                                              );
+            if (!g_kv_managed || c.sliding[l])
+                kv_b += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * kv_row_bytes(c.KV * c.D, c.sliding[l]) * 2;
+        }
+        kv_b *= (size_t) (slot_park_host ? 1 : cache_slots);   // parked slots keep their KV in host RAM
+        const size_t fr0 = initial_dev_mem[0].free_bytes;
+        // With resident-only loading the actual post-workspace budget decides how many experts fit.
+        const size_t reserve = resident_only ? size_t{256} << 20 : size_t{3} << 29;
+        const bool fits_raw = exp_b_raw + dense_b + kv_b + reserve <= fr0 && exp_b_raw <= cache_limit;
+        fits = fits_raw;
+
+        bool fits_tc = false;
+        if (coda_plan.eligible() && !fits_raw) {
+            const bool res_dense_q8 = dense_q8_requested || !getenv("IK2_DENSE");
+            const bool res_fast = res_dense_q8 && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")));
+            std::vector<size_t> probe_dense, probe_lora;
+            int probe_lora_rank = 0;
+            compute_dense_and_lora_vram(res_dense_q8, res_fast, probe_dense, probe_lora, probe_lora_rank);
+            std::vector<ik2::memplan::LayerMemorySpec> probe_specs(c.n_layer);
+            for (int l = 0; l < c.n_layer; ++l) {
+                auto& sp = probe_specs[l];
+                sp.dev = 0;
+                sp.sliding = c.sliding[l];
+                sp.is_core = c.n_pass > 1 && l >= c.core0 && l < c.core1;
+                sp.visits = sp.is_core ? c.n_pass : 1;
+                sp.raw_slot_bytes = raw_exp_meta[l].eb[0] + raw_exp_meta[l].eb[1] + raw_exp_meta[l].eb[2];
+                sp.expert_type = raw_exp_meta[l].ty[0];
+            }
+            auto probe_in = build_plan_inputs(0, true, false, true, false, res_dense_q8, res_fast, probe_specs,
+                                              probe_dense, probe_lora, probe_lora_rank, false, 0, 0);
+            ik2::memplan::apply_coda_transcode(probe_in, coda_plan.target_type);
+            fits_tc = ik2::memplan::can_fit_resident(probe_in, initial_dev_mem[0]);
+        }
+
+        if (coda_plan.eligible()) {
+            if (transcode_mode == ik2::coda::Mode::Nvfp4 || transcode_mode == ik2::coda::Mode::Iq4Nl) {
+                apply_coda_metadata(true);
+                if (!fits_raw && fits_tc) fits = true;
+            } else if (transcode_mode == ik2::coda::Mode::Auto) {
+                if (!fits_raw && fits_tc) {
+                    apply_coda_metadata(true);
+                    fits = true;
+                } else if (gpu_served && !fits_raw) {
+                    apply_coda_metadata(true);
+                }
+            }
+        }
+
+        const size_t exp_b = transcode_active ? (exp_b_raw - coda_plan.savings_bytes) : exp_b_raw;
+        if (gpu_served && !fits && (host_ram_budget < exp_b || force_tier_store)) {
+            std::printf("host RAM budget %.1f GiB < %.1f GiB experts: switching from GPU-served decode to 3-tier VRAM / RAM / disk cache\n",
+                        host_ram_budget / 1073741824.0, exp_b / 1073741824.0);
+            gpu_served = false;
+        }
+        configure_decode();
+        stage_cold = getenv("IK2_STAGE_COLD") && atoi(getenv("IK2_STAGE_COLD"));
+        std::printf("experts %.1f GiB, dense weights %.1f GiB as blocks, K / V cache %.1f GiB, %.1f GiB free: %s\n",
+                    exp_b / 1073741824.0, dense_b / 1073741824.0, kv_b / 1073741824.0, fr0 / 1073741824.0,
+                    fits ? "every expert stays in VRAM"
+                         : (host_ram_budget < exp_b || force_tier_store
+                                ? "3-tier VRAM / RAM / disk expert cache"
+                                : "the experts in host memory, a cache of them in VRAM"));
+    } else if (coda_plan.eligible() &&
+               (transcode_mode == ik2::coda::Mode::Nvfp4 || transcode_mode == ik2::coda::Mode::Iq4Nl)) {
+        apply_coda_metadata(true);
+    }
+
+    Pinned pin;
+    bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want && !gpu_served;
+    if (gpu_served && host_mmap) die("IK2_GPU_SERVED requires IK2_HOST=pinned");
+
+    const bool plan_use_host_store = !host_mmap && !gpu_served && !g_pool && !dual() &&
+                                     (host_ram_budget < host_total || force_tier_store);
+    if (plan_use_host_store && transcode_active) {
+        std::fprintf(stderr,
+                     "tintero: IK2_TRANSCODE_CODA disabled on 3-tier disk streaming (reads raw GGUF blocks directly)\n");
+        apply_coda_metadata(false);
+    }
+    if (transcode_active) {
+        std::printf("coda transcode: layers %d..%d Q8_0 -> %s (%.2f -> %.2f GiB, saving %.2f GiB; %.2f MiB/expert)\n",
+                    coda_plan.coda_start, c.n_layer - 1, ik2::coda::type_name(coda_plan.target_type),
+                    coda_plan.raw_coda_bytes / 1073741824.0, coda_plan.transcoded_coda_bytes / 1073741824.0,
+                    coda_plan.savings_bytes / 1073741824.0, coda_plan.target_slot_bytes / 1048576.0);
+        std::fflush(stdout);
+    }
+
+    // Pre-load VRAM and host RAM feasibility check (runs before pinning experts or uploading weights).
+    {
+        const bool precheck_enabled = !(getenv("IK2_PRECHECK") && !std::atoi(getenv("IK2_PRECHECK")));
+        std::vector<size_t> dense_vram_gpu, lora_vram_gpu;
+        int plan_max_lora_rank = 0;
+        compute_dense_and_lora_vram(g_dense_q8, g_fast_want, dense_vram_gpu, lora_vram_gpu, plan_max_lora_rank);
+        if (transcode_active && coda_plan.target_type == k::kNVFP4) {
+            for (int l = coda_plan.coda_start; l < c.n_layer; ++l) {
+                const int ld = dual() ? 0 : l * n_gpu / c.n_layer;
+                dense_vram_gpu[ld] += 3 * static_cast<size_t>(c.E) * sizeof(float);
+            }
+        }
         std::vector<ik2::memplan::LayerMemorySpec> layer_specs(c.n_layer);
         for (int l = 0; l < c.n_layer; ++l) {
             auto& sp = layer_specs[l];
@@ -2431,116 +2802,16 @@ int main(int argc, char** argv) {
             sp.is_core = c.n_pass > 1 && l >= c.core0 && l < c.core1;
             sp.visits = sp.is_core ? c.n_pass : 1;
             sp.raw_slot_bytes = M.L[l].eb[0] + M.L[l].eb[1] + M.L[l].eb[2];
+            sp.expert_type = M.L[l].ty[0];
+            sp.transcoded = layer_transcoded[l];
         }
 
         for (int d = 0; d < n_gpu; ++d) {
-            ik2::memplan::MemoryPlanInputs pin_in{};
-            pin_in.n_layer = c.n_layer;
-            pin_in.n_visit = c.n_visit;
-            pin_in.n_pass = c.n_pass;
-            pin_in.core0 = c.core0;
-            pin_in.core1 = c.core1;
-            pin_in.rank = c.rank;
-            pin_in.C = c.C;
-            pin_in.H = c.H;
-            pin_in.KV = c.KV;
-            pin_in.D = c.D;
-            pin_in.E = c.E;
-            pin_in.K = c.K;
-            pin_in.F = c.F;
-            pin_in.window = c.window;
-            pin_in.d_rel = c.d_rel;
-            pin_in.extent = c.extent;
-            pin_in.extent_swa = c.extent_swa;
-            pin_in.block = c.block;
-            pin_in.n_vocab = c.n_vocab;
-            pin_in.n_rows = c.n_rows;
-            pin_in.layers = layer_specs;
-            pin_in.n_gpu = n_gpu;
-            pin_in.gpu_index = d;
-            pin_in.dual_ep = g_ep;
-            pin_in.dual_tp = g_tp;
-            pin_in.ep_share = ep_share;
-            pin_in.dense_vram_bytes = dense_vram_gpu[d];
-            pin_in.lora_vram_bytes = lora_vram_gpu[d];
-            pin_in.drafter_vram_bytes = (d == 0) ? drafter_vram_est : 0;
-            pin_in.embd_bytes = embd_bytes;
-            pin_in.ctx = ctx;
-            pin_in.user_ctx = user_ctx;
-            pin_in.chunk = chunk;
-            pin_in.batch_width = batch_width;
-            pin_in.batch_rows = batch_rows;
-            pin_in.cache_slots = cache_slots;
-            pin_in.slot_park_host = slot_park_host;
-            pin_in.slot_park_mib = slot_park_mib;
-            pin_in.kv_format = kv_format_name();
-            pin_in.kv_row_bytes_sliding = kv_row_bytes(KD, true);
-            pin_in.kv_row_bytes_global = kv_row_bytes(KD, false);
-            pin_in.kv_managed = g_kv_managed;
-            pin_in.kv_paged = paged_kv;
-#ifndef STRATA_USE_HIP
-            pin_in.kv_vmm_enabled = g_kv_vmm_enabled;
-            pin_in.kv_vmm_floor = g_kv_vmm_floor;
-            pin_in.kv_vmm_granularity = g_kv_vmm_enabled ? qwen4::ElasticBuf::min_granularity(0) : (size_t(2) << 20);
-#endif
-            pin_in.kv_slabs_enabled = use_kv_slabs;
-            pin_in.kv_slab_tokens = k::kKvSlabTokens;
-            pin_in.dense_q8 = g_dense_q8;
-            pin_in.fast_want = g_fast_want;
-            pin_in.flash_only = flash_only;
-            pin_in.use_relb = use_relb;
-            pin_in.sparse_decode = g_sparse_decode;
-            pin_in.byte_cache_global = byte_cache(false);
-#ifdef STRATA_USE_HIP
-            pin_in.is_hip = true;
-#endif
-#ifdef _WIN32
-            pin_in.is_windows = true;
-#endif
-            pin_in.fits_all_experts = fits;
-            pin_in.resident_only = resident_only;
-            pin_in.gpu_served = gpu_served;
-            pin_in.served_arena = served_arena;
-            pin_in.served_stage = served_stage_plan;
-            pin_in.served_core_pinned = served_core_want;
-            pin_in.served_overlap = served_overlap;
-            pin_in.use_host_store = plan_use_host_store;
-            pin_in.host_mmap = host_mmap;
-            pin_in.has_cpu_pool = g_pool != nullptr;
-            pin_in.serve_mode = serve;
-            pin_in.has_drafter = !draft_path.empty();
-            pin_in.managed_experts = g_managed_experts;
-            pin_in.use_fast_load = plan_fast_load;
-            pin_in.suffix_window = plan_suffix;
-            pin_in.max_lora_rank = plan_max_lora_rank;
-            pin_in.lora_experts = startup_lora_experts || live_lora;
-            if (const char* v = getenv("IK2_RG_SLOTS")) pin_in.rg_slots_want = std::atoi(v);
-            const size_t fr_d = initial_dev_mem[d].free_bytes;
-            int t_sup_est = ((n_gpu == 1 || dual()) && draft_path.empty() && c.n_pass == 1 && !g_fast_want && fr_d >= (20ULL << 30))
-                                ? (fr_d >= (60ULL << 30) ? 16384 : 4096)
-                                : 0;
-            if (t_sup_est > 0 && getenv("IK2_SUP")) t_sup_est = std::max(std::max(batch_rows, chunk), std::atoi(getenv("IK2_SUP")));
-            pin_in.t_sup = t_sup_est;
-#ifdef STRATA_USE_HIP
-            pin_in.head_rows = (plan_suffix >= 32) ? std::min(64, plan_suffix / 16 * 16) : 1;
-#else
-            pin_in.head_rows = 1;
-#endif
-            pin_in.batch_group_moe = plan_batch_group;
-            pin_in.cand_scratch_ints = k::cand_scratch(c.n_vocab);
-            pin_in.vram_limit = vram_limit;
-            pin_in.cache_limit = cache_limit;
-            pin_in.ram_limit = ram_limit;
-            pin_in.ram_limit_set = ram_limit_set;
-            pin_in.host_ram_budget = host_ram_budget;
-            if (const char* v = getenv("IK2_VRAM_MARGIN_MIB"); v && *v) {
-                pin_in.has_vram_margin_override = true;
-                pin_in.vram_margin_override = static_cast<size_t>(std::max(0LL, std::atoll(v))) << 20;
-            }
-            if (const char* v = getenv("IK2_RAM_MARGIN_MIB"); v && *v) {
-                pin_in.has_ram_margin_override = true;
-                pin_in.ram_margin_override = static_cast<size_t>(std::max(0LL, std::atoll(v))) << 20;
-            }
+            auto pin_in = build_plan_inputs(d, fits, gpu_served, host_mmap, plan_use_host_store, g_dense_q8,
+                                            g_fast_want, layer_specs, dense_vram_gpu, lora_vram_gpu,
+                                            plan_max_lora_rank, transcode_active,
+                                            transcode_active ? coda_plan.target_type : 0,
+                                            transcode_active ? coda_plan.n_coda_layers : 0);
 
 #ifndef STRATA_USE_HIP
             if (d == 0 && n_gpu == 1 && !dual() && g_fast_want && g_dense_q8 && (C % 256 == 0) &&
@@ -2556,7 +2827,7 @@ int main(int argc, char** argv) {
                 }
                 const bool want_proxy = getenv("IK2_HEAD_PROXY") && std::atoi(getenv("IK2_HEAD_PROXY")) != 0;
                 const bool can_split = ((int) out_w_ti->type == tintero::bitplane::kTypeQ8_0) &&
-                                       draft_path.empty() && batch_width == 1 && plan_suffix == 0 && !want_proxy;
+                                       draft_path.empty() && batch_width == 1 && pin_in.suffix_window == 0 && !want_proxy;
                 const auto bp_est = tintero::bitplane::estimate_bitplane_bytes(
                     (int) out_w_ti->type, (int) C, can_split ? c.n_rows : c.n_vocab, can_split);
                 if (bp_mode == 1) {
@@ -2590,7 +2861,6 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-
             const auto chk = ik2::memplan::check_memory_plan(pin_in, initial_dev_mem[d], host_ram_info, d == 0);
             std::printf("%s\n", chk.summary.c_str());
             std::fflush(stdout);
@@ -2600,7 +2870,7 @@ int main(int argc, char** argv) {
 
     // Commit to the GPU-served dense layout and work buffers only after all expert mappings are usable.
     if (gpu_served) {
-        const auto failure = load_pinned_experts(S, M, exp_jobs, host_total, threads, true, pin);
+        const auto failure = load_pinned_experts(S, M, exp_jobs, host_total, threads, true, pin, layer_transcoded);
         if (failure.status != cudaSuccess) {
             pin.release();
             if (!failure.can_use_mmap()) die(failure.message());
@@ -2608,6 +2878,7 @@ int main(int argc, char** argv) {
                          failure.message().c_str());
             gpu_served = false;
             host_mmap = true;
+            if (transcode_active) apply_coda_metadata(false);
             configure_decode();
         }
     }
@@ -2745,19 +3016,28 @@ int main(int argc, char** argv) {
             static const char* const legacy[4] = {"attn", "k", "v", "mlp"};
             static const char* const per_layer[4] = {"q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"};
             const auto& mod = physical_layers ? per_layer : legacy;
+            const bool gate_q8 = env_enabled("IK2_GATE_Q8");
+            const bool compact = !gate_q8 && g_fast_want && env_enabled("IK2_GATE_BF16");
             for (int m = 0; m < 4; ++m) {
                 const std::string p = b + "loop_" + mod[m] + "_";
-                const bool compact = g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
                 const auto down = host_f32(S, p + "down.weight", (size_t)c.rank * 2 * C);
-                Ly.lp_down[m] = dev_f32(down);
-                if (compact) Ly.lp_bf[m][0] = exact_bf16(down);
-                for (int fg = 0; fg < 2; ++fg) {   // (the file's [C][rank] by rank, [rank][C]: k::loop_gate's layout)
-                    const auto w = host_f32(S, p + (fg ? "gain.weight" : "forget.weight"), C * c.rank);
-                    std::vector<float> t(w.size());
-                    for (size_t ch = 0; ch < C; ++ch)
-                        for (int r = 0; r < c.rank; ++r) t[(size_t) r * C + ch] = w[ch * c.rank + r];
-                    (fg ? Ly.lp_gain[m] : Ly.lp_forget[m]) = dev_f32(t);
-                    if (compact) Ly.lp_bf[m][fg + 1] = exact_bf16(t);
+                if (gate_q8) {
+                    Ly.lp_q8[m][0] = dev_q8_row(down, c.rank, 2 * C);
+                } else {
+                    Ly.lp_down[m] = dev_f32(down);
+                    if (compact) Ly.lp_bf[m][0] = exact_bf16(down);
+                }
+                for (int fg = 0; fg < 2; ++fg) {   // file layout is [C][rank]; Q8_ROW keeps [C][rank], F32/BF16 transposes to [rank][C]
+                    const auto w = host_f32(S, p + (fg ? "gain.weight" : "forget.weight"), (size_t) C * c.rank);
+                    if (gate_q8) {
+                        Ly.lp_q8[m][fg + 1] = dev_q8_row(w, C, c.rank);
+                    } else {
+                        std::vector<float> t(w.size());
+                        for (size_t ch = 0; ch < (size_t) C; ++ch)
+                            for (int r = 0; r < c.rank; ++r) t[(size_t) r * C + ch] = w[ch * c.rank + r];
+                        (fg ? Ly.lp_gain[m] : Ly.lp_forget[m]) = dev_f32(t);
+                        if (compact) Ly.lp_bf[m][fg + 1] = exact_bf16(t);
+                    }
                 }
             }
             // loop_res_query: rows 2 i (q's) and 2 i + 1 (the MoE's) of core layer i; loop_kv_res_query: k's and v's
@@ -2989,6 +3269,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
+    std::vector<std::vector<uint8_t>> transcoded_host_bufs(c.n_layer);
     const bool use_host_store = !host_mmap && !gpu_served && !g_pool && !dual() &&
                                 (host_ram_budget < host_total || force_tier_store);
     if (use_host_store) {
@@ -3044,6 +3325,12 @@ int main(int argc, char** argv) {
         const bool readahead_all = !fits && host_total + (size_t(2) << 30) <= host_ram_info.avail;
         for (const auto& J : exp_jobs) {
             Layer& Ly = M.L[J.l];
+            if (layer_transcoded[J.l]) {
+                // Transcoded resident layers are read from S.data() during VRAM upload;
+                // non-resident mmap layers are transcoded into transcoded_host_bufs below.
+                for (size_t i = 0; i < J.roles.size(); ++i) Ly.host[J.roles[i]] = nullptr;
+                continue;
+            }
             const uint8_t* p = S.data(J.name);
             for (size_t i = 0; i < J.roles.size(); ++i) Ly.host[J.roles[i]] = p + i * Ly.eb[J.roles[i]];
 #ifndef _WIN32
@@ -3053,10 +3340,88 @@ int main(int argc, char** argv) {
             }
 #endif
         }
+        if (transcode_active && !fits) {
+            const double t_tc = now();
+            for (int l = 0; l < c.n_layer; ++l) {
+                if (!layer_transcoded[l]) continue;
+                Layer& Ly = M.L[l];
+                const size_t sb = Ly.eb[0] + Ly.eb[1] + Ly.eb[2];
+                transcoded_host_bufs[l].resize((size_t)c.E * sb);
+                if (Ly.ty[0] == k::kNVFP4) {
+                    for (int r = 0; r < 3; ++r) Ly.scale[r].assign(c.E, 1.0f);
+                }
+                const uint8_t* raw_p[3] = {};
+                std::vector<Shards::FileSpan> spans;
+                for (const auto& J : exp_jobs) {
+                    if (J.l != l) continue;
+                    const uint8_t* p = S.data(J.name);
+                    for (size_t i = 0; i < J.roles.size(); ++i)
+                        raw_p[J.roles[i]] = p + i * raw_exp_meta[l].eb[J.roles[i]];
+                    const auto* ti = S.info(J.name);
+                    if (ti) {
+                        const uint64_t off = S.file_offset(J.name);
+                        spans.push_back({S.file_of(J.name), off, off + tensor_bytes(*ti)});
+                    }
+                }
+                const int nt = std::max(1, std::min(threads > 0 ? threads : 8, c.E));
+                auto work_fn = [&](int lo, int hi) {
+                    for (int e = lo; e < hi; ++e) {
+                        uint8_t* dst_e = transcoded_host_bufs[l].data() + (size_t)e * sb;
+                        size_t off_r = 0;
+                        for (int r = 0; r < 3; ++r) {
+                            const uint8_t* src_r = raw_p[r] + (size_t)e * raw_exp_meta[l].stride[r];
+                            const int rows = r < 2 ? c.F : (int)C, cols = r < 2 ? (int)C : c.F;
+                            if (Ly.ty[r] == k::kNVFP4)
+                                Ly.scale[r][e] = ik2::coda::q8_0_to_nvfp4_matrix(src_r, dst_e + off_r, rows, cols);
+                            else
+                                ik2::coda::q8_0_to_iq4_nl_matrix(src_r, dst_e + off_r, rows, cols);
+                            off_r += Ly.eb[r];
+                        }
+                    }
+                };
+                if (nt <= 1) {
+                    work_fn(0, c.E);
+                } else {
+                    std::vector<std::thread> workers;
+                    workers.reserve(nt - 1);
+                    for (int t = 0; t < nt; ++t) {
+                        const int lo = c.E * t / nt, hi = c.E * (t + 1) / nt;
+                        if (t + 1 < nt) workers.emplace_back(work_fn, lo, hi);
+                        else work_fn(lo, hi);
+                    }
+                    for (auto& w : workers) w.join();
+                }
+                Ly.host[0] = transcoded_host_bufs[l].data();
+                Ly.host[1] = Ly.host[0] + Ly.eb[0];
+                Ly.host[2] = Ly.host[1] + Ly.eb[1];
+                Ly.host_contig = true;
+                Ly.slot_bytes = sb;
+                Ly.stride[0] = Ly.stride[1] = Ly.stride[2] = sb;
+                if (Ly.ty[0] == k::kNVFP4) {
+                    use_dev(Ly.dev);
+                    for (int r = 0; r < 3; ++r)
+                        if (!Ly.tab_sc[r] && !Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+                }
+                S.release_spans(spans);
+            }
+            use_dev(0);
+            std::printf("coda transcode (host): %d layers in %.0f ms\n", coda_plan.n_coda_layers,
+                        (now() - t_tc) * 1000.0);
+        }
         std::printf("experts: read where the files are mapped (IK2_HOST=mmap)\n");
         std::fflush(stdout);
     } else if (!gpu_served) {
-        load_pinned_experts(S, M, exp_jobs, host_total, threads, false, pin);
+        load_pinned_experts(S, M, exp_jobs, host_total, threads, false, pin, layer_transcoded);
+        if (transcode_active && coda_plan.target_type == k::kNVFP4) {
+            for (int l = 0; l < c.n_layer; ++l) {
+                if (!layer_transcoded[l]) continue;
+                Layer& Ly = M.L[l];
+                use_dev(Ly.dev);
+                for (int r = 0; r < 3; ++r)
+                    if (!Ly.tab_sc[r] && !Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+            }
+            use_dev(0);
+        }
     }
 
     // the drafter (before the expert cache takes what VRAM is left)
@@ -3133,8 +3498,16 @@ int main(int argc, char** argv) {
     } else
         suffix_window = 0;
 
+    tintero::PersistentPrefixes persistent;
+    if (serve) {
+        const std::string layout = std::string("inkling/") + kv_format_name() + "/" + std::to_string(chunk) +
+                                   "/" + std::to_string(paged_kv);
+        persistent.open(S.paths, layout, ctx, c.n_vocab,
+                        n_gpu == 1 && batch_width == 1 && !use_kv_slabs && !drafter &&
+                        !live_lora && lora_args.empty() && g_abl_r.empty());
+    }
     SlotStorage slot_storage;
-    if (batch_width == 1 && cache_slots > 1) {
+    if (batch_width == 1 && (cache_slots > 1 || persistent)) {
         for (const Visit& v : M.V) {
             const size_t page = M.L[v.l].paged_kv ? 16 : 1;
             const size_t row = kv_row_bytes(KD, M.L[v.l].sliding);
@@ -3146,7 +3519,7 @@ int main(int argc, char** argv) {
         if (drafter)
             for (const auto& span : ik2::draft::cache_spans(drafter))
                 slot_storage.add(span.ptr, span.rows, span.row_bytes);
-        slot_storage.allocate(cache_slots, slot_park_host ? slot_park_mib : 0);
+        if (cache_slots > 1) slot_storage.allocate(cache_slots, slot_park_host ? slot_park_mib : 0, slot_disk_mib);
     }
     // the work buffers and the expert cache, a set a GPU
     for (int d = 0; d < n_gpu; ++d) {
@@ -3321,7 +3694,7 @@ int main(int argc, char** argv) {
         W.lp_in = work_alloc<float>(3 * Tm * C);
         W.lp_g = work_alloc<float>(3 * Tm * (2 * (size_t)c.rank + 2));
         W.lp_a = work_alloc<float>(3 * Tm * (size_t)c.rank);
-        W.lp_f = work_alloc<float>(2 * Tm * C);
+        W.lp_f = work_alloc<float>(env_enabled("IK2_GATE_Q8") ? (2 * (size_t) c.rank * C) : (2 * Tm * C));
     }
     for (auto& Vi : M.V) {   // the conv histories start at zero
         if (M.L[Vi.l].dev != d) continue;
@@ -3445,7 +3818,7 @@ int main(int argc, char** argv) {
         for (size_t p = 0; p < EC.pools.size(); ++p) {
             std::vector<int> idx;
             for (int l = 0; l < c.n_layer; ++l)
-                if (EC.layer_pool[l] == (int) p)
+                if (EC.layer_pool[l] == (int) p && !(host_mmap && fits && layer_transcoded[l]))
                     for (int e = 0; e < c.E; ++e)
                         if (g_ep ? ep_owner(l, e) == d : cnt[l * c.E + e] > 0) idx.push_back(l * c.E + e);
             // the most picked first; the chosen ones then go in least picked first, so that the evictions that
@@ -3537,6 +3910,24 @@ int main(int argc, char** argv) {
                 }
             }
             served.init(M, budget - EC.total_bytes(), counts, served_stage, g_kv_vmm_enabled);
+            served.init_block_staging(M, W.lg_cap * sizeof(float));
+            if (g_block && (drafter || suffix_window)) {
+                const int req_wmax = getenv("IK2_DRAFT_WIDTH")
+                    ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax)
+                    : 5;
+                const auto plan = ik2::plan_served_block(served.max_block_tokens, batch_width, req_wmax);
+                if (!plan.allow_block) {
+                    g_block = false;
+                    std::fprintf(stderr,
+                                 "GPU-served block verification disabled: per-visit VRAM staging fits at most %d token(s); "
+                                 "falling back to single-token / forward path\n",
+                                 served.max_block_tokens);
+                } else if (plan.wmax_clamped) {
+                    std::fprintf(stderr,
+                                 "GPU-served block verification: clamping draft width from %d to %d to fit per-visit VRAM staging\n",
+                                 req_wmax, plan.clamped_wmax);
+                }
+            }
             g_fast = true;
         } else if (all && raw) {
             const double tw = now();
@@ -3595,11 +3986,215 @@ int main(int argc, char** argv) {
                 (void)layer_idx;
 #endif
             };
+            // Temporary GPU scratch for load-time Q8_0 -> 4-bit transcoding on resident mmap layers.
+            uint8_t* d_tc_q8 = nullptr;
+            unsigned int* d_tc_amax = nullptr;
+            float* d_tc_scales = nullptr;
+            int tc_gpu_chunk_e = 0;
+            bool has_mmap_tc = false;
+            size_t max_tc_raw_slot = 0;
+            if (host_mmap && transcode_active) {
+                for (int l = 0; l < c.n_layer; ++l) {
+                    if (!layer_transcoded[l]) continue;
+                    has_mmap_tc = true;
+                    max_tc_raw_slot = std::max(max_tc_raw_slot,
+                                               raw_exp_meta[l].eb[0] + raw_exp_meta[l].eb[1] + raw_exp_meta[l].eb[2]);
+                }
+            }
+            if (has_mmap_tc && max_tc_raw_slot > 0) {
+                for (int try_e : {4, 2, 1}) {
+                    if (cudaMalloc(&d_tc_q8, (size_t)try_e * max_tc_raw_slot) == cudaSuccess) {
+                        tc_gpu_chunk_e = try_e;
+                        break;
+                    }
+                    (void)cudaGetLastError();
+                    d_tc_q8 = nullptr;
+                }
+                if (d_tc_q8 && coda_plan.target_type == k::kNVFP4) {
+                    if (cudaMalloc(&d_tc_amax, sizeof(unsigned int)) != cudaSuccess ||
+                        cudaMalloc(&d_tc_scales, (size_t)3 * c.E * sizeof(float)) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        if (d_tc_amax) (void)cudaFree(d_tc_amax);
+                        if (d_tc_scales) (void)cudaFree(d_tc_scales);
+                        (void)cudaFree(d_tc_q8);
+                        d_tc_q8 = nullptr;
+                        d_tc_amax = nullptr;
+                        d_tc_scales = nullptr;
+                        tc_gpu_chunk_e = 0;
+                    }
+                }
+            }
+            double t_tc_total = 0.0;
+            int n_tc_layers_done = 0;
+
             prefetch_layer_mmap(0);
             for (int l = 0; l < c.n_layer; ++l) {
                 if (l + 1 < c.n_layer) prefetch_layer_mmap(l + 1);
-                const Layer& ly = M.L[l];
+                Layer& ly = M.L[l];
                 const size_t pitch = EC.pools[EC.layer_pool[l]].slot_bytes;
+                if (host_mmap && layer_transcoded[l]) {
+                    const double t_tc0 = now();
+                    if (ly.ty[0] == k::kNVFP4) {
+                        for (int r = 0; r < 3; ++r) ly.scale[r].assign(c.E, 1.0f);
+                    }
+                    const uint8_t* raw_p[3] = {};
+                    for (const auto& J : exp_jobs) {
+                        if (J.l != l) continue;
+                        const uint8_t* p = S.data(J.name);
+                        for (size_t i = 0; i < J.roles.size(); ++i)
+                            raw_p[J.roles[i]] = p + i * raw_exp_meta[l].eb[J.roles[i]];
+                    }
+                    std::vector<uint8_t*> dst_ptrs(c.E, nullptr);
+                    for (int e = 0; e < c.E; ++e) {
+                        if (EC.has(l, e)) continue;
+                        dst_ptrs[e] = EC.get(ly, l, e, EC.tick, g_cs, nullptr, false, true);
+                        ++n;
+                    }
+                    const size_t raw_eb0 = raw_exp_meta[l].eb[0];
+                    const size_t raw_eb1 = raw_exp_meta[l].eb[1];
+                    const size_t raw_eb2 = raw_exp_meta[l].eb[2];
+                    const size_t raw_slot = raw_eb0 + raw_eb1 + raw_eb2;
+                    const size_t active_bytes = ly.eb[0] + ly.eb[1] + ly.eb[2];
+                    const size_t raw_role_off[3] = {0, raw_eb0, raw_eb0 + raw_eb1};
+                    const size_t dst_role_off[3] = {0, ly.eb[0], ly.eb[0] + ly.eb[1]};
+
+                    if (tc_gpu_chunk_e > 0) {
+                        const int chunk_e = use_fast_load
+                            ? std::min(tc_gpu_chunk_e, std::max(1, (int)(kStageBytes / raw_slot)))
+                            : tc_gpu_chunk_e;
+                        std::vector<uint8_t> fallback_buf;
+                        if (!use_fast_load) fallback_buf.resize((size_t)chunk_e * raw_slot);
+                        for (int e0 = 0; e0 < c.E; e0 += chunk_e) {
+                            const int cnt = std::min(chunk_e, c.E - e0);
+                            uint8_t* hbuf = nullptr;
+                            int b = 0;
+                            if (use_fast_load) {
+                                b = stage_idx++ & 1;
+                                if (stage_used[b]) CU(cudaEventSynchronize(stage_done[b]));
+                                hbuf = stage[b];
+                            } else {
+                                hbuf = fallback_buf.data();
+                            }
+                            const int nt = std::min(pack_threads, cnt);
+                            auto pack_raw = [&](int lo, int hi) {
+                                for (int k = lo; k < hi; ++k) {
+                                    uint8_t* dp = hbuf + (size_t)k * raw_slot;
+                                    for (int r = 0; r < 3; ++r) {
+                                        std::memcpy(dp + raw_role_off[r],
+                                                    raw_p[r] + (size_t)(e0 + k) * raw_exp_meta[l].stride[r],
+                                                    raw_exp_meta[l].eb[r]);
+                                    }
+                                }
+                            };
+                            if (nt <= 1) {
+                                pack_raw(0, cnt);
+                            } else {
+                                std::vector<std::thread> workers;
+                                workers.reserve(nt - 1);
+                                for (int t = 0; t < nt; ++t) {
+                                    const int lo = cnt * t / nt, hi = cnt * (t + 1) / nt;
+                                    if (t + 1 < nt) workers.emplace_back(pack_raw, lo, hi);
+                                    else pack_raw(lo, hi);
+                                }
+                                for (auto& w : workers) w.join();
+                            }
+                            CU(cudaMemcpyAsync(d_tc_q8, hbuf, (size_t)cnt * raw_slot, cudaMemcpyHostToDevice, g_cs));
+                            if (use_fast_load) {
+                                CU(cudaEventRecord(stage_done[b], g_cs));
+                                stage_used[b] = true;
+                            }
+                            for (int i = 0; i < cnt; ++i) {
+                                const int e = e0 + i;
+                                uint8_t* dst_e = dst_ptrs[e];
+                                if (!dst_e) continue;
+                                const uint8_t* d_src_e = d_tc_q8 + (size_t)i * raw_slot;
+                                if (ly.ty[0] == k::kNVFP4) {
+                                    const size_t n_vals = (size_t)c.F * C;
+                                    for (int r = 0; r < 3; ++r) {
+                                        k::transcode_q8_0_to_nvfp4(d_src_e + raw_role_off[r],
+                                                                   dst_e + dst_role_off[r], d_tc_amax,
+                                                                   d_tc_scales + (size_t)r * c.E + e, n_vals, g_cs);
+                                    }
+                                } else {
+                                    k::transcode_q8_0_to_iq4_nl(d_src_e, dst_e, (size_t)3 * c.F * C, g_cs);
+                                }
+                            }
+                            if (!use_fast_load) CU(cudaStreamSynchronize(g_cs));
+                            EC.bytes_up += (size_t)cnt * active_bytes;
+                        }
+                        if (ly.ty[0] == k::kNVFP4) {
+                            for (int r = 0; r < 3; ++r) {
+                                CU(cudaMemcpyAsync(ly.scale[r].data(), d_tc_scales + (size_t)r * c.E,
+                                                   (size_t)c.E * sizeof(float), cudaMemcpyDeviceToHost, g_cs));
+                            }
+                            CU(cudaStreamSynchronize(g_cs));
+                        }
+                    } else {
+                        // Zero-extra-VRAM fallback: transcode on parallel host threads into pinned stage ring.
+                        const int chunk_e = use_fast_load ? std::max(1, (int)(kStageBytes / pitch)) : 8;
+                        std::vector<uint8_t> fallback_buf;
+                        if (!use_fast_load) fallback_buf.resize((size_t)chunk_e * pitch);
+                        for (int e0 = 0; e0 < c.E; e0 += chunk_e) {
+                            const int cnt = std::min(chunk_e, c.E - e0);
+                            uint8_t* hbuf = nullptr;
+                            int b = 0;
+                            if (use_fast_load) {
+                                b = stage_idx++ & 1;
+                                if (stage_used[b]) CU(cudaEventSynchronize(stage_done[b]));
+                                hbuf = stage[b];
+                            } else {
+                                hbuf = fallback_buf.data();
+                            }
+                            const int nt = std::min(pack_threads, cnt);
+                            auto tc_host = [&](int lo, int hi) {
+                                for (int k = lo; k < hi; ++k) {
+                                    const int e = e0 + k;
+                                    uint8_t* dst_e = hbuf + (size_t)k * pitch;
+                                    for (int r = 0; r < 3; ++r) {
+                                        const uint8_t* src_r = raw_p[r] + (size_t)e * raw_exp_meta[l].stride[r];
+                                        const int rows = r < 2 ? c.F : (int)C, cols = r < 2 ? (int)C : c.F;
+                                        if (ly.ty[r] == k::kNVFP4)
+                                            ly.scale[r][e] = ik2::coda::q8_0_to_nvfp4_matrix(src_r, dst_e + dst_role_off[r], rows, cols);
+                                        else
+                                            ik2::coda::q8_0_to_iq4_nl_matrix(src_r, dst_e + dst_role_off[r], rows, cols);
+                                    }
+                                }
+                            };
+                            if (nt <= 1) {
+                                tc_host(0, cnt);
+                            } else {
+                                std::vector<std::thread> workers;
+                                workers.reserve(nt - 1);
+                                for (int t = 0; t < nt; ++t) {
+                                    const int lo = cnt * t / nt, hi = cnt * (t + 1) / nt;
+                                    if (t + 1 < nt) workers.emplace_back(tc_host, lo, hi);
+                                    else tc_host(lo, hi);
+                                }
+                                for (auto& w : workers) w.join();
+                            }
+                            for (int k = 0; k < cnt; ++k) {
+                                if (dst_ptrs[e0 + k]) {
+                                    CU(cudaMemcpyAsync(dst_ptrs[e0 + k], hbuf + (size_t)k * pitch, active_bytes,
+                                                       cudaMemcpyHostToDevice, g_cs));
+                                }
+                            }
+                            if (use_fast_load) {
+                                CU(cudaEventRecord(stage_done[b], g_cs));
+                                stage_used[b] = true;
+                            } else {
+                                CU(cudaStreamSynchronize(g_cs));
+                            }
+                            EC.bytes_up += (size_t)cnt * active_bytes;
+                        }
+                    }
+                    if (!exp_spans[l].empty()) {
+                        if (!use_fast_load) CU(cudaStreamSynchronize(g_cs));
+                        S.release_spans(exp_spans[l]);
+                    }
+                    t_tc_total += now() - t_tc0;
+                    ++n_tc_layers_done;
+                    continue;
+                }
                 const bool bulk = use_fast_load && pitch <= kStageBytes;
                 // Warm profiles can leave holes. Only combine consecutive missing
                 // experts that the allocator placed in consecutive physical slots.
@@ -3665,6 +4260,14 @@ int main(int argc, char** argv) {
                 }
             }
             CU(cudaStreamSynchronize(g_cs));
+            if (d_tc_q8) CU(cudaFree(d_tc_q8));
+            if (d_tc_amax) CU(cudaFree(d_tc_amax));
+            if (d_tc_scales) CU(cudaFree(d_tc_scales));
+            if (n_tc_layers_done > 0) {
+                std::printf("coda transcode (%s): %d layers (%d experts) in %.0f ms\n",
+                            tc_gpu_chunk_e > 0 ? "GPU" : "host fallback", n_tc_layers_done,
+                            n_tc_layers_done * c.E, t_tc_total * 1000.0);
+            }
             if (use_fast_load) {
                 CU(cudaEventDestroy(stage_done[0]));
                 CU(cudaEventDestroy(stage_done[1]));
@@ -3784,6 +4387,10 @@ int main(int argc, char** argv) {
     const bool spec_metrics_on = env_enabled("TINTERO_SPEC_METRICS");
     const bool dflash = ik2::draft::is_dflash2(drafter);
     const char* draft_mode = dflash ? "dflash2" : "mtp";
+    const int served_spec_max_ctx =
+        gpu_served ? (getenv("IK2_SERVED_SPEC_MAX_CTX") ? std::max(0, atoi(getenv("IK2_SERVED_SPEC_MAX_CTX")))
+                                                        : ik2::kServedDefaultSpecMaxCtx)
+                   : 0;
     if (serve) {
         // Where each (layer, expert) is, counted once at its fastest place: VRAM (a cache slot on any GPU,
         // or a GPU-served hot slot), else host RAM (the pinned copy or the 3-tier store's RAM slots), else
@@ -4216,7 +4823,7 @@ int main(int argc, char** argv) {
                     if (i == active_slot) reset(conversations[i]);
                     else {
                         clear_meta(conversations[i]);
-                        if (slot_storage.host_park && i < (int) slot_storage.valid.size()) slot_storage.valid[i] = 0;
+                        slot_storage.discard(i);
                     }
                 }
             }
@@ -4365,9 +4972,9 @@ int main(int argc, char** argv) {
             const bool drafts = drafter && g_fast && g_block;   // (the request loop's spec_on)
             const bool adaptive_suffix = !getenv("IK2_SPEC_SUFFIX") || atoi(getenv("IK2_SPEC_SUFFIX"));   // (SpecCtl::suffix_on)
             const int lookup = suffix_window > 0 || (drafts && adaptive_suffix) ? 1 : 0;
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu live_lora=%d dflash=%d mtp=%d lookup=%d%s\n",
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu slot_disk_mib=%zu live_lora=%d dflash=%d mtp=%d lookup=%d%s\n",
                         kv_format_name(), ctx, n_gpu, cache_slots, has_ablate, has_ablate,
-                        slot_storage.host_park ? slot_park_mib : 0, live_lora ? 1 : 0, drafts && dflash ? 1 : 0,
+                        slot_park_host ? slot_park_mib : 0, slot_disk_mib, live_lora ? 1 : 0, drafts && dflash ? 1 : 0,
                         drafts && !dflash ? 1 : 0, lookup, g_expert_info.c_str());
             std::printf("READY %d stop\n", ctx);
         } else {
@@ -4416,6 +5023,8 @@ int main(int argc, char** argv) {
         const int def_wmax = 5;
 #endif
         sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
+        if (gpu_served && spec_on)
+            sctl.wmax = ik2::plan_served_block(served.max_block_tokens, batch_width, sctl.wmax).clamped_wmax;
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         while (next_line(line)) {
             std::istringstream in(line);
@@ -4569,6 +5178,8 @@ int main(int argc, char** argv) {
             size_t L = 0, best_reusable = 0;
             int selected = active_slot, restore = -1;
             for (int i = 0; i < cache_slots; ++i) {
+                if (slot_storage.packed && i != active_slot && !slot_storage.kept(i) && !conversations[i].hist.empty())
+                    clear_meta(conversations[i]);
                 const auto& candidate = conversations[i];
                 const bool live = (i == active_slot || slot_storage.kept(i)) &&
                                   candidate.ablate == req_ablate &&
@@ -4594,15 +5205,12 @@ int main(int argc, char** argv) {
             }
             if (selected != active_slot) {
                 const int previous = active_slot;
-                if (!slot_storage.kept(selected)) {
-                    // The pinned budget ran out, so nothing was kept for this slot: start it over instead of
-                    // feeding the engine rows that are not there.
+                const size_t incoming = slot_storage.kept(selected) ? conversations[selected].hist.size() : 0;
+                if (!slot_storage.exchange(previous, selected, conversations[previous].hist.size(), incoming)) {
                     clear_meta(conversations[selected]);
                     L = 0;
                     restore = -1;
                 }
-                slot_storage.exchange(previous, selected, conversations[previous].hist.size(),
-                                      conversations[selected].hist.size());
                 if (!slot_storage.kept(previous)) clear_meta(conversations[previous]);
                 active_slot = selected;
             }
@@ -4666,6 +5274,23 @@ int main(int argc, char** argv) {
                 }
             }
             slot.ablate = req_ablate;
+            const bool persist_text = persistent && emb_path.empty() && !req_ablate;
+            bool loaded = false;
+            if (persist_text && L < ids.size()) {
+                auto hit = persistent.load(ids, L, [&](size_t n, size_t boundary) {
+                    return boundary ? size_t(0) : packed_bytes(slot_storage.regions, n);
+                });
+                if (hit.length) {
+                    clear_meta(slot);
+                    L = hit.length;
+                    ensure_kv_slabs(M, (int)L);
+                    unpack_rows(slot_storage.regions, L, hit.data, SlotStorage::upload, SlotStorage::sync);
+                    hist.assign(ids.begin(), ids.begin() + L);
+                    hist_sig.assign(L, 0);
+                    last = std::move(hit.logits);
+                    loaded = true;
+                }
+            }
             const int cached = (int) L;
             if (live_lora && lora_cache_budget > 0) {
                 std::fprintf(stderr, "ik2 live prefix: %d reused, %zu/%zu archived bytes\n",
@@ -4740,9 +5365,14 @@ int main(int argc, char** argv) {
                 busy = false;
                 continue;
             }
-            if (L < ids.size()) {
+            if (L < ids.size() || loaded) {
                 hist = ids;
                 hist_sig = sig;
+                if (persist_text && L < ids.size()) {
+                    persistent.save(ids, 0, last, packed_bytes(slot_storage.regions, ids.size()), [&] {
+                        return pack_rows(slot_storage.regions, ids.size(), SlotStorage::download, SlotStorage::sync);
+                    });
+                }
                 // Branching invalidates newer snapshots. Reuse an empty slot before evicting a shared prefix.
                 for (size_t i = 0; i < snaps.size(); ++i) {
                     const int s_idx = (snap_next + (int)i) % (int)snaps.size();
@@ -4876,7 +5506,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 const int room = std::min(max_new - i - 1, ctx - (int) hist.size());
-                const int B = spec_on ? sctl.choose(room) : 1;
+                const bool allow_spec = spec_on && ik2::served_allow_spec_at_pos(gpu_served, (int) hist.size(), served_spec_max_ctx);
+                const int B = allow_spec ? sctl.choose(room) : 1;
                 if (B >= 2) {
                     ensure_kv_slabs(M, (int)hist.size() + std::min(sctl.wmax, room));
                     std::vector<int> next;
@@ -4953,15 +5584,14 @@ int main(int argc, char** argv) {
             // Fields 9-12: the request's expert-cache decode hits and lookups, then the MiB of experts it
             // uploaded to VRAM and read from disk (prompt and decode).
             const ExpertTraffic traffic1 = ExpertTraffic::now();
-            const bool hits_known = traffic1.blind == decode0.blind;
             if (serve_maya)
                 std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %d %llu %llu %.1f %.1f\n", n_out, ids.size(),
                             (t1 - t0) * 1e3, (decode_end - t1) * 1e3,
                             std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
                             (unsigned long long) (sctl.accepted + suffix_stats.accepted),
                             (unsigned long long) (sctl.drafted + suffix_stats.offered), cached,
-                            (unsigned long long) (hits_known ? traffic1.hits - decode0.hits : 0),
-                            (unsigned long long) (hits_known ? traffic1.lookups - decode0.lookups : 0),
+                            (unsigned long long) (traffic1.hits - decode0.hits),
+                            (unsigned long long) (traffic1.lookups - decode0.lookups),
                             (traffic1.upload_bytes - traffic0.upload_bytes) / 1048576.0,
                             (traffic1.disk_bytes - traffic0.disk_bytes) / 1048576.0);
             else
@@ -5161,6 +5791,8 @@ int main(int argc, char** argv) {
         const int def_wmax = 5;
 #endif
         ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
+        if (gpu_served)
+            ctl.wmax = ik2::plan_served_block(served.max_block_tokens, batch_width, ctl.wmax).clamped_wmax;
         ctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         std::vector<int> spec_hist = prompt;
         if (ctl.suffix_on) ctl.suffix.sync(spec_hist.data(), spec_hist.size(), /*verify_prefix=*/true);
@@ -5171,7 +5803,8 @@ int main(int argc, char** argv) {
         std::vector<int> next;
         while ((int) out.size() < gen && P < ctx) {
             const int room = std::min(gen - (int) out.size(), ctx - P);
-            const int B = ctl.choose(room);
+            const bool allow_spec = ik2::served_allow_spec_at_pos(gpu_served, P, served_spec_max_ctx);
+            const int B = allow_spec ? ctl.choose(room) : 1;
             ensure_kv_slabs(M, P + std::max(1, B >= 2 ? std::min(ctl.wmax, room) : 1));
             if (B < 2) {
                 const double ts = now();
@@ -5402,8 +6035,10 @@ int main(int argc, char** argv) {
                     served.miss_bytes / 1073741824.0,
                     (unsigned long long)served.refills, (unsigned long long)served.loop_reuses);
         if (served.arena_mode)
-            std::printf(" d2d_promos=%llu h2d_promos=%llu",
-                        (unsigned long long)served.d2d_promos, (unsigned long long)served.h2d_promos);
+            std::printf(" direct_promos=%llu d2d_promos=%llu h2d_promos=%llu",
+                        (unsigned long long)served.direct_promos,
+                        (unsigned long long)served.d2d_promos,
+                        (unsigned long long)served.h2d_promos);
         if (served.pruned > 0)
             std::printf(" pruned=%llu", (unsigned long long)served.pruned);
         std::printf("\n");

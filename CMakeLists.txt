@@ -101,7 +101,7 @@ if(TINTERO_ENABLE_HIP)
     tests/qwen4_elastic_vmm_test.cu tests/qwen4_iq_lowbit_test.cu tests/qwen4_qsa_topk_test.cu
     tests/qwen4_mma_wmma_parity_test.cu tests/qwen4_dense_wmma_parity_test.cu
     tests/qwen4_router_fp32_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
-    tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu
+    tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu
     PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -142,7 +142,7 @@ add_library(ik2_kernels STATIC ${ik2_kernel_sources})
 target_include_directories(ik2_kernels PUBLIC src/ik2)
 add_library(ik2_draft STATIC src/ik2/ik2_draft.cu)
 target_link_libraries(ik2_draft PUBLIC ik2_kernels)
-add_executable(tintero ${ik2_engine_sources} src/ik2/ik2_cpu.cpp)
+add_executable(tintero ${ik2_engine_sources} src/ik2/ik2_cpu.cpp src/prefix_store.cpp src/persistent_prefix.cpp)
 target_link_libraries(tintero PRIVATE ik2_draft Threads::Threads)
 
 if(TINTERO_ENABLE_HIP)
@@ -200,6 +200,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILE
 endif()
 
 if(STRATA_BUILD_TESTS)
+  add_executable(prefix_store_test tests/prefix_store_test.cpp src/prefix_store.cpp)
+  target_link_libraries(prefix_store_test PRIVATE Threads::Threads)
+  add_test(NAME prefix_store_test COMMAND prefix_store_test)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(persistent_prefix_test tests/persistent_prefix_test.cpp src/persistent_prefix.cpp)
+    target_link_libraries(persistent_prefix_test PRIVATE Threads::Threads)
+    add_test(NAME persistent_prefix_test COMMAND persistent_prefix_test)
+  endif()
   if(TARGET qwen4_cpu_experts)
     add_executable(qwen4_cpu_experts_test tests/qwen4_cpu_experts_test.cpp)
     target_link_libraries(qwen4_cpu_experts_test PRIVATE qwen4_cpu_experts)
@@ -257,6 +265,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(ik2_memory_plan_test PRIVATE src/ik2)
   target_link_libraries(ik2_memory_plan_test PRIVATE Threads::Threads)
   add_test(NAME ik2_memory_plan_test COMMAND ik2_memory_plan_test)
+  add_executable(ik2_coda_transcode_test tests/ik2_coda_transcode_test.cpp)
+  target_include_directories(ik2_coda_transcode_test PRIVATE src/ik2)
+  add_test(NAME ik2_coda_transcode_test COMMAND ik2_coda_transcode_test)
+  add_executable(ik2_loop_q8_test tests/ik2_loop_q8_test.cpp)
+  target_include_directories(ik2_loop_q8_test PRIVATE src/ik2)
+  add_test(NAME ik2_loop_q8_test COMMAND ik2_loop_q8_test)
   enable_testing()
   add_executable(ik2_host_ref_test tests/ik2_host_ref_test.cpp src/ik2/ik2_cpu.cpp)
   target_link_libraries(ik2_host_ref_test PRIVATE ik2_kernels Threads::Threads)
@@ -319,10 +333,10 @@ if(STRATA_BUILD_TESTS)
   set_tests_properties(qwen4_mma_emulation_test PROPERTIES SKIP_RETURN_CODE 77)
   if(STRATA_ENABLE_HIP)
     # Shared Qwen4 kernel tests through the HIP shim, plus the RDNA 3 WMMA parity checks and the
-    # gfx1201 projections, mixer, recurrent and MoE kernels.
+    # gfx1201 projections, mixer, PLE, recurrent and MoE kernels.
     foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test
                  qwen4_qsa_topk_test qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
-                 qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_recurrent_test
+                 qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test
                  qwen4_moe_down_test)
       add_executable(${test} tests/${test}.cu)
       target_link_libraries(${test} PRIVATE ik2_kernels)
