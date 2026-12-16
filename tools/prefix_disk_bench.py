@@ -10,6 +10,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.server import StrataEngine
+from gguf_reader import GGUFFile
 from tools.qwen4_batch_bench import generate, memory_peaks, parity, summarize
 
 
@@ -17,12 +18,16 @@ def run(args, mode, directory, prompts):
     disk = args.disk_mib if mode == "disk" else 0
     ram = args.ram_mib if mode == "ram" else 0
     slots = 1 if mode == "cold" else 3
-    env = dict(os.environ, TINTERO_SLOT_DISK_DIR=str(directory),
-               TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_BATCH="1", TINTERO_QWEN4_BATCH_TRACE="1",
-               TINTERO_QWEN4_CACHE_SLOTS=str(slots), TINTERO_QWEN4_SLOT_PARK_MIB=str(ram),
-               TINTERO_QWEN4_SLOT_DISK_MIB=str(disk), TINTERO_QWEN4_MTP="0",
-               IK2_BATCH="1", IK2_CACHE_SLOTS=str(slots), IK2_SLOT_PARK_MIB=str(ram),
-               IK2_SLOT_DISK_MIB=str(disk), IK2_SLOT_TRACE="1")
+    # The common launcher checks Inkling's slot count before dispatching to Qwen4.
+    env = dict(os.environ, TINTERO_SLOT_DISK_DIR=str(directory), IK2_BATCH="1",
+               IK2_CACHE_SLOTS="1", IK2_SLOT_PARK_MIB="0", IK2_SLOT_DISK_MIB="0")
+    if args.arch == "qwen4exp":
+        env.update(TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_BATCH="1", TINTERO_QWEN4_BATCH_TRACE="1",
+                   TINTERO_QWEN4_CACHE_SLOTS=str(slots), TINTERO_QWEN4_SLOT_PARK_MIB=str(ram),
+                   TINTERO_QWEN4_SLOT_DISK_MIB=str(disk), TINTERO_QWEN4_MTP="0")
+    else:
+        env.update(IK2_CACHE_SLOTS=str(slots), IK2_SLOT_PARK_MIB=str(ram),
+                   IK2_SLOT_DISK_MIB=str(disk), IK2_SLOT_TRACE="1")
     log = directory / f"{mode}.log"
     config = ["--model", str(args.model), "--max-context", str(args.context), "--eos", "999999"]
     engine = StrataEngine(str(args.engine.resolve()), config, log=str(log), env=env)
@@ -69,6 +74,9 @@ def main():
         parser.error("use at least two generated tokens and a prompt that fits with the reply")
     if args.disk_mib <= 0 or args.ram_mib < 0:
         parser.error("invalid cache budget")
+    args.arch = GGUFFile(args.model).metadata.get("general.architecture")
+    if args.arch not in ("qwen4exp", "inkling2", "inkling2_loop"):
+        parser.error(f"unsupported model architecture: {args.arch}")
     # Distinct token IDs from the first position prevent accidental shared prefixes.
     prompts = [[1000 + i + 3 * ((j * 47 + j // 127) % 4000) for j in range(args.depth)] for i in range(3)]
     with tempfile.TemporaryDirectory(dir=args.directory) as tmp:
