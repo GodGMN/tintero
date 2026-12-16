@@ -39,6 +39,92 @@ float q6_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
     return sum;
 }
 
+// Expand four sign bits to the low bit of each byte. The magnitudes
+// are nonzero, so negating a byte this way cannot carry into its neighbour.
+uint32_t signed_grid(uint32_t grid, uint32_t signs) {
+    const uint32_t mask = ((signs & 15u) * 0x00204081u) & 0x01010101u;
+    return (grid ^ (mask * 255u)) + mask;
+}
+
+uint32_t even_parity(uint32_t signs) {
+    return signs | ((sycl::popcount(signs) & 1u) << 7);
+}
+
+// Each lane owns an eight-weight code. Read the scale, signs and grid
+// indices once, then accumulate the two packed words in FP32.
+template<qwen4::Quant quant>
+float iq_dot(const uint8_t* p, const float* x, size_t width, unsigned lane) {
+    using namespace qwen4::iq_lowbit;
+    constexpr int bytes = quant == qwen4::QUANT_IQ3_XXS ? 98 : block_bytes(quant);
+    const unsigned group = lane / 4;
+    const unsigned sub = lane % 4;
+    float sum = 0;
+    for (unsigned base = 0; base < width; base += 256, p += bytes) {
+        uint32_t lo, hi, signs = 0;
+        float d, delta = 0;
+        if constexpr (quant == qwen4::QUANT_IQ3_S) {
+            const unsigned h = p[66 + group] >> (2 * sub);
+            lo = h_iq3s_grid[p[2 + 2 * lane] | ((h & 1) << 8)];
+            hi = h_iq3s_grid[p[3 + 2 * lane] | ((h & 2) << 7)];
+            signs = p[74 + lane];
+            const unsigned sc = (p[106 + group / 2] >> (4 * (group % 2))) & 15;
+            d = qwen4::half_at(p) * float(1 + 2 * sc);
+        } else if constexpr (quant == qwen4::QUANT_IQ3_XXS) {
+            const uint32_t aux = u32_at(p + 66 + group * 4);
+            signs = even_parity((aux >> (7 * sub)) & 127);
+            lo = qwen4::q4_iq3xxs_grid_at(p[2 + 2 * lane]);
+            hi = qwen4::q4_iq3xxs_grid_at(p[3 + 2 * lane]);
+            d = qwen4::half_at(p) * (0.5f + float(aux >> 28)) * 0.5f;
+        } else {
+            uint64_t grid;
+            if constexpr (quant == qwen4::QUANT_IQ2_S) {
+                const unsigned h = (p[66 + group] >> (2 * sub)) & 3;
+                grid = h_iq2s_grid[p[2 + lane] | (h << 8)];
+                signs = p[34 + lane];
+                const unsigned sc = (p[74 + group] >> (4 * (sub / 2))) & 15;
+                d = qwen4::half_at(p) * (0.5f + float(sc)) * 0.25f;
+            } else if constexpr (quant == qwen4::QUANT_IQ2_XS) {
+                const uint32_t code = u16_at(p + 2 + 2 * lane);
+                grid = h_iq2xs_grid[code & 511];
+                signs = even_parity(code >> 9);
+                const unsigned sc = (p[66 + group] >> (4 * (sub / 2))) & 15;
+                d = qwen4::half_at(p) * (0.5f + float(sc)) * 0.25f;
+            } else if constexpr (quant == qwen4::QUANT_IQ2_XXS) {
+                const auto* q = p + 2 + group * 8;
+                const uint32_t aux = u32_at(q + 4);
+                grid = h_iq2xxs_grid[q[sub]];
+                signs = even_parity((aux >> (7 * sub)) & 127);
+                d = qwen4::half_at(p) * (0.5f + float(aux >> 28)) * 0.25f;
+            } else {
+                static_assert(quant == qwen4::QUANT_IQ1_M);
+                // IQ1_M stores the half scale in four high nibbles.
+                const auto* sc = p + 48;
+                const uint16_t bits = (sc[1] >> 4) | (sc[3] & 0xf0) |
+                                      ((sc[5] & 0xf0) << 4) | ((sc[7] & 0xf0) << 8);
+                const unsigned s = u16_at(sc + 2 * (group / 2));
+                d = half_bits_to_float(bits) * float(1 + 2 * ((s >> (3 * ((lane / 2) % 4))) & 7));
+                const unsigned h = p[32 + lane / 2] >> (4 * (lane % 2));
+                grid = h_iq1s_grid[p[lane] | ((h & 7) << 8)];
+                delta = (h & 8) ? -0.125f : 0.125f;
+            }
+            lo = uint32_t(grid);
+            hi = uint32_t(grid >> 32);
+        }
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            uint32_t word = k ? hi : lo;
+            if constexpr (quant != qwen4::QUANT_IQ1_M)
+                word = signed_grid(word, signs >> (4 * k));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float v = float(int8_t(word >> (8 * j))) + delta;
+                sum += d * v * x[base + lane * 8 + 4 * k + j];
+            }
+        }
+    }
+    return sum;
+}
+
 // Four immediate words avoid a divergent table load for every IQ4 nibble.
 constexpr uint32_t pack4(int a, int b, int c, int d) {
     return uint32_t(uint8_t(a)) | (uint32_t(uint8_t(b)) << 8) |
@@ -155,16 +241,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             } else if constexpr (quant == qwen4::QUANT_IQ4_XS) {
                 sum = iq4_dot(p, x, width, lane);
             } else if constexpr (quant == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(quant)) {
-                // Each IQ2_XS and IQ2_XXS code describes eight consecutive
-                // weights. Keep its grid lookup and signs in one lane.
-                constexpr bool adjacent = quant == qwen4::QUANT_IQ2_XS || quant == qwen4::QUANT_IQ2_XXS;
-                for (size_t base = 0; base < width; base += 256) {
-#pragma unroll
-                    for (int g = 0; g < 8; ++g) {
-                        const size_t i = base + (adjacent ? lane * 8 + g : g * lanes + lane);
-                        sum += qwen4::unpack<quant>(p, int(i)) * x[i];
-                    }
-                }
+                sum = iq_dot<quant>(p, x, width, lane);
             } else {
                 for (size_t i = lane; i < width; i += lanes)
                     sum += qwen4::unpack<quant>(p, int(i)) * x[i];

@@ -186,9 +186,10 @@ build-intel/tintero-sycl-check models/model.gguf output.weight
 
 It checks up to 64 rows against a scalar reference with a deterministic input.
 The width limit is 1,048,576 elements. Non-finite results and absolute errors
-above `1e-4 * (1 + abs(reference))` fail. Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS have specialized kernels.
-The general kernel shares the Qwen4 scalar decoders for F32, F16, BF16, Q5_0,
-Q2_K, Q3_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_NL.
+above `1e-4 * (1 + abs(reference))` fail. Specialized kernels cover Q8_0,
+Q4_K, Q5_K, Q6_K, IQ4_XS, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
+The general kernel shares the Qwen4 scalar decoders for F32, F16, BF16,
+Q5_0, Q2_K, Q3_K and IQ4_NL.
 On GPUs advertising 32-wide subgroups, each row uses a single subgroup
 for reduction except Q8_0, which measured faster with the default work-group
 reduction. Wide single-matrix Q8_0 projections with at least 4,096 columns
@@ -484,8 +485,8 @@ For IQ2_XS and IQ2_XXS, each of 32 lanes now reads eight adjacent values
 in a 256-weight block. This lets a single lane reuse the grid index and
 sign bits. In an isolated test with eight experts from the two GGUF shards,
 the median time per projection fell by roughly 6–9% at widths 512 and
-2,048. IQ2_S, IQ3_S and IQ3_XXS slowed down with this layout, so they keep
-the strided mapping. Grouping four or eight rows per work-group also failed
+2,048. IQ2_S, IQ3_S and IQ3_XXS slowed down with this layout alone, so that
+build kept the strided mapping. Grouping four or eight rows per work-group also failed
 to improve these IQ3 measurements.
 
 With the updated runtime, two consecutive runs using matching compiler
@@ -541,3 +542,37 @@ python3 -m tools.sycl_decode_bench --pad-to 256
 python3 -m tools.sycl_decode_bench --tokens 512 --runs 1 \
   --prompt 'Escribe una lista numerada del 1 al 500 con una fruta o verdura en cada línea. Se admiten repeticiones. Empieza por el número 1.'
 ```
+
+### Packed IQ expert projections on the B50
+
+For the next comparison on 16 December, the 9900X host was running Ubuntu
+26.04.1, Linux 7.0.0-48 and icpx 2026.2.1 with the same B50 compute driver.
+We reran the installed 6bb94f81 binary under the current runtime. All runs
+used the resident preset, XMX attention, both original GGUF shards and the
+factory power limit. Each median excludes one warm-up and uses three fresh
+requests. For the long prompt above, replace `--runs 1` with `--runs 3`.
+
+In a separate instrumented build we summed SYCL command start-to-end times
+over 16 decode steps following 20 input tokens. Per step, 66 IQ3_S projections
+took 8.81 ms, 22 IQ2_S took 2.79 ms, ten IQ3_XXS took 1.86 ms and two IQ1_M
+took 1.49 ms. The two Q8_0 stream mixer projections across 80 mixers took
+5.85 ms. Profiling adds overhead, so throughput below uses ordinary queues.
+
+Each lane now decodes eight consecutive weights from one block. The kernel
+reuses scales, grid indices and signs, applies four signs at a time to packed
+bytes and performs the dot product in FP32. IQ1_M uses signed grid bytes
+and its separate offset. The stored weights and weight cache are unchanged.
+Comparing eight real experts per available format and width against the
+previous mapping gave a maximum absolute projection difference of 6.26e-7.
+The reduction order changed for four formats, so other prompts can diverge.
+
+| Projection implementation | 41 in / 48 out | 62 in / 512 out |
+| --- | ---: | ---: |
+| 6bb94f81 control | 21.900 tok/s | 21.284 tok/s |
+| Packed IQ3_S, IQ3_XXS and IQ2_S | 27.626 tok/s | 27.126 tok/s |
+| Also pack IQ1_M, IQ2_XS and IQ2_XXS | 29.999 tok/s | 29.473 tok/s |
+
+The six-format build measured 29.473, 29.460 and 29.505 tok/s over 511
+timed steps per request. Median prompt time for 41 tokens fell from
+1,714.67 to 1,208.19 ms. Both prompts matched the archived XMX token IDs
+on every run, including warm-up.
