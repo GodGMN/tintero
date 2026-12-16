@@ -586,6 +586,10 @@ size_t block_bytes(int type);
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s);
 /// ... on the host (the reference of the tests, and the embedding's rows).
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out);
+/// Load-time GPU transcode of Q8_0 expert matrices into NVFP4 (36 B / 64 vals + outer scale) or IQ4_NL (18 B / 32 vals).
+void transcode_q8_0_to_nvfp4(const uint8_t* src_q8, uint8_t* dst_nvfp4, unsigned int* d_amax_u32,
+                             float* d_outer_scale, size_t n_values, cudaStream_t s);
+void transcode_q8_0_to_iq4_nl(const uint8_t* src_q8, uint8_t* dst_iq4, size_t n_values, cudaStream_t s);
 
 // ---- the block path: a few tokens at once (2 .. 8, a speculative step's verify window) on the resident path, every
 // position read from the device (pos [T]: the tokens' positions, consecutive) so that a step's launches replay

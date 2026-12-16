@@ -62,6 +62,7 @@ void prepare_host_experts(Model& model, size_t bytes_needed, int depth) {
     std::vector<Choice> choices;
     for (int l = 0; l < c.n_layer; ++l) {
         const auto& layer = model.L[l];
+        if (!layer.host[0]) continue;
         const bool q8 = layer.ty[0] == k::kQ8_0;
         if (layer.ty[1] != layer.ty[0] || layer.ty[2] != layer.ty[0] || (!q8 && layer.ty[0] != k::kNVFP4)) continue;
         const size_t bytes = (size_t)c.E * (layer.eb[0] + layer.eb[1] + layer.eb[2]);
