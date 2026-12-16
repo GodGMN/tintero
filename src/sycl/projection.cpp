@@ -72,13 +72,14 @@ uint32_t even_parity(uint32_t signs) {
 
 // Each lane owns an eight-weight code. Read the scale, signs and grid
 // indices once, then accumulate the two packed words in FP32.
-template<qwen4::Quant quant>
-float iq_dot(const uint8_t* p, const float* x, size_t width, unsigned lane) {
+template<qwen4::Quant quant, size_t N = 1>
+Dots<N> iq_dot(const uint8_t* p, const float* x, size_t width, unsigned lane,
+                    const float* other = nullptr, const float* third = nullptr, const float* fourth = nullptr) {
     using namespace qwen4::iq_lowbit;
     constexpr int bytes = quant == qwen4::QUANT_IQ3_XXS ? 98 : block_bytes(quant);
     const unsigned group = lane / 4;
     const unsigned sub = lane % 4;
-    float sum = 0;
+    Dots<N> sum;
     for (unsigned base = 0; base < width; base += 256, p += bytes) {
         uint32_t lo, hi, signs = 0;
         float d, delta = 0;
@@ -139,7 +140,13 @@ float iq_dot(const uint8_t* p, const float* x, size_t width, unsigned lane) {
             for (int j = 0; j < 4; ++j) {
                 float v = float(int8_t(word >> (8 * j)));
                 if constexpr (quant == qwen4::QUANT_IQ1_M) v += delta;
-                sum += d * v * x[base + lane * 8 + 4 * k + j];
+                const size_t index = base + lane * 8 + 4 * k + j;
+                sum.sums[0] += d * v * x[index];
+                if constexpr (N >= 2) sum.sums[1] += d * v * other[index];
+                if constexpr (N == 4) {
+                    sum.sums[2] += d * v * third[index];
+                    sum.sums[3] += d * v * fourth[index];
+                }
             }
         }
     }
@@ -312,7 +319,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             } else if constexpr (quant == qwen4::QUANT_IQ4_XS) {
                 sum = iq4_dot(p, x, width, lane).sums[0];
             } else if constexpr (quant == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(quant)) {
-                sum = iq_dot<quant>(p, x, width, lane);
+                sum = iq_dot<quant>(p, x, width, lane).sums[0];
             } else {
                 for (size_t i = lane; i < width; i += lanes)
                     sum += qwen4::unpack<quant>(p, int(i)) * x[i];
@@ -338,6 +345,53 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         // Leave the common single-token kernel's argument footprint unchanged.
         if (routes.tokens > 1) {
             const size_t fanout = routes.separate_inputs ? 1 : routes.count / routes.tokens;
+            if constexpr (quant == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(quant)) {
+                if (matrices <= 256) {
+                    // Pack one expert ID and up to four six-bit route slots.
+                    // Slot zero can only occur first, so later zeroes are padding.
+                    static_assert(Routes::capacity <= 64);
+                    std::array<uint8_t, 256> pending{}, used{};
+                    std::array<uint32_t, Routes::capacity> groups{};
+                    size_t jobs = 0;
+                    for (size_t i = 0; i < routes.count; ++i) {
+                        const auto id = routes.ids[i];
+                        if (!used[id]) {
+                            pending[id] = uint8_t(jobs);
+                            groups[jobs++] = uint32_t(id);
+                        }
+                        groups[pending[id]] |= uint32_t(i) << (8 + 6 * used[id]);
+                        used[id] = (used[id] + 1) % 4;
+                    }
+                    const sycl::nd_range<2> tasks({jobs, rows * lanes}, {1, lanes});
+                    done = queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                        const size_t row = it.get_group(1), lane = it.get_local_id(1);
+                        const uint32_t task = groups[it.get_group(0)];
+                        const size_t first = (task >> 8) & 63, second = (task >> 14) & 63;
+                        const size_t third = (task >> 20) & 63, fourth = task >> 26;
+                        const auto* p = data + ((task & 255) * rows + row) * stride;
+                        auto input = [&](size_t i) { return inputs + i / fanout * width; };
+                        auto emit = [&](size_t i, float sum) {
+                            float v = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+                            if (!lane) y[i * rows + row] = v;
+                        };
+                        if (third) {
+                            auto sums = iq_dot<quant, 4>(p, input(first), width, lane, input(second),
+                                                         input(third), input(fourth));
+                            emit(first, sums.sums[0]);
+                            emit(second, sums.sums[1]);
+                            emit(third, sums.sums[2]);
+                            if (fourth) emit(fourth, sums.sums[3]);
+                        } else if (second) {
+                            auto sums = iq_dot<quant, 2>(p, input(first), width, lane, input(second));
+                            emit(first, sums.sums[0]);
+                            emit(second, sums.sums[1]);
+                        } else {
+                            emit(first, iq_dot<quant>(p, input(first), width, lane).sums[0]);
+                        }
+                    });
+                    return;
+                }
+            }
             const auto ids = routes.ids;
             done = queue.parallel_for(range, [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(32)]] {
                 const size_t row = item.get_group(0), slot = item.get_group(1);

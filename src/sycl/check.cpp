@@ -129,6 +129,36 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                     throw std::runtime_error("Prompt projection mismatch at token " + std::to_string(t));
             }
         }
+        if (type == qwen4::QUANT_IQ3_XXS && rows >= 4) {
+            // Nonconsecutive experts with runs of 1, 2, 3 and >4 slots.
+            // Test gate/up (two routes share each input) and down (distinct inputs).
+            using namespace tintero::intel;
+            constexpr size_t count = 12;
+            const size_t height = rows / 4;
+            const std::span<const uint8_t> matrices(weights.data(), height * 4 * stride);
+            DeviceBuffer<float> xs(queue, count * width), ys(queue, count * height);
+            inputs.resize(count * width);
+            for (size_t i = 0; i < inputs.size(); ++i) inputs[i] = std::sin(float(i + 1) * 0.37f);
+            queue.copy(inputs.data(), xs.data(), inputs.size()).wait_and_throw();
+            Routes routes{{3, 0, 3, 1, 3, 2, 1, 3, 0, 3, 0, 3}, count};
+            routes.subgroup32 = true;
+            routes.tokens = count / 2;
+            for (bool separate : {false, true}) {
+                routes.separate_inputs = separate;
+                project(queue, type, width, matrices, xs, ys, height, routes).wait_and_throw();
+                queue.copy(ys.data(), outputs.data(), ys.size()).wait_and_throw();
+                for (size_t slot = 0; slot < count; ++slot) {
+                    const size_t index = separate ? slot : slot / 2;
+                    queue.copy(inputs.data() + index * width, input.data(), width).wait_and_throw();
+                    project(queue, type, width, matrices, input, result, height,
+                            {.ids = {routes.ids[slot]}, .subgroup32 = true}).wait_and_throw();
+                    queue.copy(result.data(), single.data(), height).wait_and_throw();
+                    for (size_t r = 0; r < height; ++r)
+                        if (outputs[slot * height + r] != single[r])
+                            throw std::runtime_error("IQ expert mismatch at slot " + std::to_string(slot));
+                }
+            }
+        }
     }
     double max_error = 0;
     for (size_t r = 0; r < rows; ++r) {
@@ -248,6 +278,7 @@ int main(int argc, char** argv) try {
         fixture(queue, qwen4::QUANT_Q8_0);
         fixture(queue, qwen4::QUANT_Q4_K);
         fixture(queue, qwen4::QUANT_Q6_K);
+        fixture(queue, qwen4::QUANT_IQ3_XXS);
     } else {
         check_file(queue, argv[first], argv[first+1]);
     }
