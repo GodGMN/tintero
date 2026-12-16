@@ -1,6 +1,7 @@
 #include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
 #include "block_projection.hpp"
+#include "hadamard.cuh"
 #include "cache_decay.hpp"
 #include "cpu_experts.hpp"
 #include "dense_rdna3_wmma.cuh"
@@ -12124,6 +12125,11 @@ struct GpuMixer {
     float eps = 0.0f;
     // One stream read through a weighted RMSNorm and nothing else (a model without hyper-connections).
     bool plain = false;
+    // Plain mixers only. The weights that read this mixer are stored folded with a Hadamard
+    // rotation: the mixer hands them the rotated activation. `keep_plain` also keeps the
+    // unrotated one in d_norm, for the weights of the same sublayer that are not folded.
+    const HadamardInput* rotate = nullptr;
+    bool keep_plain = false;
 
     void init_plain(Weights& w, const std::string& norm, int width_, float eps_) {
         plain = true;
@@ -12157,6 +12163,11 @@ struct GpuLayer {
 
     bool qkv_merged = false;
     bool ba_merged = false;
+    // Folded weights (prism.hadamard) and the transform of their input. attn_mixer and ffn_mixer
+    // rotate what the first projections of each sublayer read: attn_qkv and attn_gate or attn_q,
+    // attn_k and attn_v, then ffn_gate and ffn_up. These two are the inputs made inside the sublayer.
+    const HadamardInput* rotate_out = nullptr;    // input of ssm_out or attn_output
+    const HadamardInput* rotate_down = nullptr;   // input of ffn_down
     TensorView attn_qkv_gate, attn_qkv, attn_gate;
     TensorView ssm_beta_alpha, ssm_beta, ssm_alpha;
     TensorView ssm_out;
@@ -12430,6 +12441,7 @@ struct GpuModel::Impl {
     int device_id = 0;
     int width = 0;
     Arch arch;
+    HadamardGpu hadamard;
     int streams = 0;
     int rank = 0;
     int vocab = 0;
@@ -13223,6 +13235,28 @@ struct GpuModel::Impl {
         if (arch.hyper_connections) head_mixer.init(w, "output_hc", false, width, streams, rank, eps);
         else head_mixer.init_plain(w, "output_norm.weight", width, eps);
 
+        // Folded weights that read the same activation share one rotation of it, so they must agree.
+        size_t rotations_bound = 0;
+        if (!w.hadamard().empty()) hadamard = HadamardGpu(w.hadamard());
+        const auto rotation = [&](std::initializer_list<std::string> names) -> const HadamardInput* {
+            const HadamardInput* first = nullptr;
+            size_t found = 0;
+            for (const std::string& name : names) {
+                const HadamardInput* t = hadamard.find(name);
+                if (!t) continue;
+                if (found++ == 0) first = t;
+                else if (t->width != first->width || t->signs != first->signs || t->sign_words != first->sign_words ||
+                         t->permuted() != first->permuted())
+                    throw std::runtime_error("Qwen4 GPU: prism.hadamard transforms differ between weights with one input: " + name);
+            }
+            if (found && found != names.size())
+                throw std::runtime_error("Qwen4 GPU: prism.hadamard folds only some of the weights that read one input: " +
+                                         *names.begin());
+            rotations_bound += found;
+            return first;
+        };
+        head_mixer.rotate = rotation({w.has("output.weight") ? "output.weight" : "token_embd.weight"});
+
         std::vector<float> h_rope(rope_pairs);
         const float step = std::pow(rope_base, -2.0f / float(rope_dim));
         for (int i = 0; i < rope_pairs; ++i) h_rope[i] = std::pow(step, float(i));
@@ -13312,6 +13346,16 @@ struct GpuModel::Impl {
             } else {
                 L.attn_mixer.init_plain(w, p + "attn_norm.weight", width, eps);
                 L.ffn_mixer.init_plain(w, p + "post_attention_norm.weight", width, eps);
+                if (L.is_recurrent) {
+                    L.attn_mixer.rotate = rotation({p + "attn_qkv.weight", p + "attn_gate.weight"});
+                    L.attn_mixer.keep_plain = L.attn_mixer.rotate != nullptr;   // ssm_beta and ssm_alpha
+                    L.rotate_out = rotation({p + "ssm_out.weight"});
+                } else {
+                    L.attn_mixer.rotate = rotation({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"});
+                    L.rotate_out = rotation({p + "attn_output.weight"});
+                }
+                L.ffn_mixer.rotate = rotation({p + "ffn_gate.weight", p + "ffn_up.weight"});
+                L.rotate_down = rotation({p + "ffn_down.weight"});
             }
 
             if (L.has_ple) {
@@ -13424,6 +13468,9 @@ struct GpuModel::Impl {
                               && L.gate_shexp.on_gpu && L.up_shexp.on_gpu
                               && L.gate_inp_shexp.on_gpu && L.down_shexp.on_gpu;
         }
+
+        if (rotations_bound != w.hadamard().size())
+            throw std::runtime_error("Qwen4 GPU: prism.hadamard folds a weight this engine reads unrotated");
 
         if (has_mtp) {
             mtp_eh_proj = w.view(mtp_prefix + "nextn.eh_proj.weight");
@@ -15303,6 +15350,12 @@ struct GpuModel::Impl {
 
     void run_mixer_read(const GpuMixer& mx, int M) {
         invalidate_hidden_cache();
+        if (mx.plain && mx.rotate) {
+            flush_combine(M);
+            hadamard_rmsnorm(*mx.rotate, d_residual.as<float>(), mx.d_gamma, eps, d_hidden.as<float>(),
+                             mx.keep_plain ? d_norm.as<float>() : nullptr, M, stream);
+            return;
+        }
         if (mx.plain) {
             // residual += block_out (the scatter of a single stream is one), then the weighted RMSNorm.
             hc_rmsnorm_kernel<<<dim3(1, M), 256, 0, stream>>>(
@@ -15938,10 +15991,10 @@ struct GpuModel::Impl {
             dense_linear(L.attn_gate, d_hidden.as<float>(), d_z.as<float>(), M);
         }
         if (L.ba_merged) {
-            dense_linear(L.ssm_beta_alpha, d_hidden.as<float>(), d_ba.as<float>(), M);
+            dense_linear(L.ssm_beta_alpha, plain_hidden(L), d_ba.as<float>(), M);
         } else {
-            dense_linear(L.ssm_beta, d_hidden.as<float>(), d_beta.as<float>(), M);
-            dense_linear(L.ssm_alpha, d_hidden.as<float>(), d_alpha.as<float>(), M);
+            dense_linear(L.ssm_beta, plain_hidden(L), d_beta.as<float>(), M);
+            dense_linear(L.ssm_alpha, plain_hidden(L), d_alpha.as<float>(), M);
         }
 
         if (M == 1) {
@@ -16033,7 +16086,7 @@ struct GpuModel::Impl {
                                          (L.ssm_out.type == QUANT_Q5_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 3) == 0)) ||
                                          (L.ssm_out.type == QUANT_Q6_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)) ||
                                          (L.ssm_out.type == QUANT_IQ4_XS && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)))));
-            const bool fuse_ssm_out_q8 = !exact_rows && dense_opt_qfuse(is_sm89_plus()) && tensor_cores && cc_major >= 8 &&
+            const bool fuse_ssm_out_q8 = !L.rotate_out && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && tensor_cores && cc_major >= 8 &&
                                          M >= 2 && M <= kGemvMaxTokens && ssm_dim == 128 && ssm_out_dp4a;
             if (fuse_ssm_out_q8) {
                 const int s_blks = M * (L.ssm_out.width >> 5);
@@ -16065,7 +16118,25 @@ struct GpuModel::Impl {
                 return;
             }
         }
-        dense_linear(L.ssm_out, d_ssm_in.as<float>(), d_block_out.as<float>(), M);
+        dense_linear(L.ssm_out, ssm_out_input(L, M), d_block_out.as<float>(), M);
+    }
+
+    // What ssm_beta and ssm_alpha read: the normalized residual, never rotated.
+    const float* plain_hidden(const GpuLayer& L) const {
+        return L.attn_mixer.keep_plain ? d_norm.as<float>() : d_hidden.as<float>();
+    }
+
+    // The input of ssm_out, rotated for a folded weight. The rotation may reorder the value
+    // heads, so it goes to d_z: the output gate it held is already inside d_ssm_in.
+    const float* ssm_out_input(const GpuLayer& L, int M) {
+        if (!L.rotate_out) return d_ssm_in.as<float>();
+        hadamard_apply(*L.rotate_out, d_ssm_in.as<float>(), d_z.as<float>(), M, stream);
+        return d_z.as<float>();
+    }
+
+    const float* attn_output_input(const GpuLayer& L, int M) {
+        if (L.rotate_out) hadamard_apply(*L.rotate_out, d_attn_in.as<float>(), d_attn_in.as<float>(), M, stream);
+        return d_attn_in.as<float>();
     }
 
     // The tensor-core attention kernels need sparse selection, which bounds the visible keys,
@@ -16634,7 +16705,8 @@ struct GpuModel::Impl {
         bool attn_in_q8_ready = false;
         if (M == 1) {
             attention_decode_row(L, 0, start_pos_host, graph_mode);
-        } else if (run_attention_mma(L, M, start_pos_host, graph_mode, &attn_in_q8_ready, use_qsa_stream)) {
+        } else if (run_attention_mma(L, M, start_pos_host, graph_mode, L.rotate_out ? nullptr : &attn_in_q8_ready,
+                                     use_qsa_stream)) {
         } else {
             const bool any_sparse = (L.pool_size > 0) && ((start_pos_host + M) / L.pool_size > L.top_pools);
             if (!any_sparse) {
@@ -16692,7 +16764,7 @@ struct GpuModel::Impl {
                                         d_block_out.as<float>(), M, stream, is_sm89_plus(), decode_grid());
             add_lora(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), L.attn_o.rows, M);
         } else {
-            dense_linear(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), M);
+            dense_linear(L.attn_o, attn_output_input(L, M), d_block_out.as<float>(), M);
         }
     }
 
@@ -16783,6 +16855,9 @@ struct GpuModel::Impl {
 
     // The SwiGLU of L.gate_shexp, L.up_shexp and L.down_shexp over d_hidden, written to `out`.
     void run_swiglu_ffn(GpuLayer& L, int M, bool batch_decode, bool batch_verify, float* out) {
+        // A folded down projection reads the rotated product. The fused gate/up kernels leave the
+        // product in d_shexp_g, which is then rotated in place.
+        bool rotate_product = L.rotate_down != nullptr;
         if ((M == 1 || batch_decode || exact_rows) && !L.gate_shexp.lora && !L.up_shexp.lora &&
             L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type) {
             const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
@@ -16843,8 +16918,15 @@ struct GpuModel::Impl {
             project_rows(L.gate_shexp, d_hidden.as<float>(), d_shexp_g.as<float>(), M, batch_decode, batch_verify);
             project_rows(L.up_shexp, d_hidden.as<float>(), d_shexp_u.as<float>(), M, batch_decode, batch_verify);
             const int n_sh = M * sh_ff_dim;
-            swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
+            if (rotate_product) {
+                hadamard_swiglu(*L.rotate_down, d_shexp_g.as<float>(), d_shexp_u.as<float>(), d_shexp_g.as<float>(), M, stream);
+                rotate_product = false;
+            } else {
+                swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
+            }
         }
+        if (rotate_product)
+            hadamard_apply(*L.rotate_down, d_shexp_g.as<float>(), d_shexp_g.as<float>(), M, stream);
         if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
             !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
             L.down_shexp.width == 512) {
@@ -21615,16 +21697,16 @@ struct GpuModel::Impl {
                     dense_linear(L.attn_gate, d_hidden.as<float>(), d_z.as<float>(), count);
                 }
                 if (L.ba_merged) {
-                    dense_linear(L.ssm_beta_alpha, d_hidden.as<float>(), d_ba.as<float>(), count);
+                    dense_linear(L.ssm_beta_alpha, plain_hidden(L), d_ba.as<float>(), count);
                 } else {
-                    dense_linear(L.ssm_beta, d_hidden.as<float>(), d_beta.as<float>(), count);
-                    dense_linear(L.ssm_alpha, d_hidden.as<float>(), d_alpha.as<float>(), count);
+                    dense_linear(L.ssm_beta, plain_hidden(L), d_beta.as<float>(), count);
+                    dense_linear(L.ssm_alpha, plain_hidden(L), d_alpha.as<float>(), count);
                 }
                 for (int r = 0; r < count; ++r) {
                     select_row(r);
                     recurrent_decode_row(L, r);
                 }
-                dense_linear(L.ssm_out, d_ssm_in.as<float>(), d_block_out.as<float>(), count);
+                dense_linear(L.ssm_out, ssm_out_input(L, count), d_block_out.as<float>(), count);
             } else {
                 dense_linear(L.attn_q, d_hidden.as<float>(), d_qg.as<float>(), count);
                 dense_linear(L.attn_k, d_hidden.as<float>(), d_k.as<float>(), count);
@@ -21636,7 +21718,7 @@ struct GpuModel::Impl {
                                     d_qg.as<float>() + r * qg_row);
                     attention_decode_row(L, r, positions[r], false);
                 }
-                dense_linear(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), count);
+                dense_linear(L.attn_o, attn_output_input(L, count), d_block_out.as<float>(), count);
             }
             const uint8_t* ablate_mask = any_ablate ? batch_ablate.as<uint8_t>() : nullptr;
             run_combine_masked(L.id, count, ablate_mask);

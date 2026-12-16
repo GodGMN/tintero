@@ -1,6 +1,7 @@
 #include "weights.hpp"
 #include "device_arch.cuh"
 #include "draft_vocab.hpp"
+#include "hadamard.hpp"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
 #include "../ik2/gguf_reader.hpp"
@@ -349,6 +350,11 @@ struct Weights::Impl {
             throw std::runtime_error("Qwen4: " + this->arch.name + " with hyper-connections but no experts, or the reverse");
         if (this->arch.dense() && (this->arch.ple || this->arch.qsa))
             throw std::runtime_error("Qwen4: " + this->arch.name + " dense blocks with PLE or sparse attention");
+        hadamard = HadamardPlan(*files[0]);
+        if (!hadamard.empty() && !this->arch.dense())
+            throw std::runtime_error("Qwen4: prism.hadamard weights are only supported in dense blocks");
+        if (!hadamard.empty() && !lora_args.empty())
+            throw std::runtime_error("Qwen4: LoRA adapters cannot be applied to prism.hadamard weights");
 
         for (const auto& shard_path : resolve_shard_paths(path, *files[0])) {
             files.push_back(std::make_unique<strata::GgufFile>(shard_path));
@@ -508,6 +514,7 @@ struct Weights::Impl {
     std::vector<Upload> uploads;
     size_t expert_cache = 0;
     Arch arch;
+    HadamardPlan hadamard;
     int draft_blocks = 0;
     const strata::GgufFile* dflash_file = nullptr;
 
@@ -845,6 +852,10 @@ const Arch& Weights::arch() const {
     return impl_->arch;
 }
 
+const HadamardPlan& Weights::hadamard() const {
+    return impl_->hadamard;
+}
+
 bool Weights::has(const std::string& name) const {
     return impl_->tensors.count(name) != 0 || impl_->files[0]->get(name) != nullptr;
 }
@@ -960,10 +971,16 @@ Vec Weights::tensor(const std::string& name) {
     return result;
 }
 
-Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
+Vec Weights::mul(const std::string& name, const Vec& input, int expert) {
     const auto& t = impl_->get(name);
     const auto& shape = t.info->shape;
-    if (x.size() != size_t(t.width)) throw std::runtime_error("Qwen4: input width mismatch for " + name);
+    if (input.size() != size_t(t.width)) throw std::runtime_error("Qwen4: input width mismatch for " + name);
+    Vec rotated;
+    if (const HadamardTransform* transform = impl_->hadamard.find(name)) {
+        rotated.resize(input.size());
+        impl_->hadamard.apply(*transform, input.data(), rotated.data(), 1);
+    }
+    const Vec& x = rotated.empty() ? input : rotated;
     if ((expert == -1 && shape.size() > 2) ||
         (expert != -1 && (expert < 0 || shape.size() != 3 || uint64_t(expert) >= shape[2]))) {
         throw std::runtime_error("Qwen4: invalid expert selection for " + name);
@@ -1026,6 +1043,8 @@ const float* Weights::device_f32(const std::string& name) {
 }
 
 void Weights::load_lora(uint64_t generation, const std::string& spec) {
+    if (!impl_->hadamard.empty())
+        throw std::invalid_argument("LoRA adapters cannot be applied to prism.hadamard weights");
     if (!generation || impl_->live_loras.count(generation))
         throw std::invalid_argument("invalid or duplicate LoRA generation");
     Impl::Adapter adapter;
