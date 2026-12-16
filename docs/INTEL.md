@@ -1271,3 +1271,24 @@ tok/s on the saved engine and 41.204, 41.163 and 41.177 on the new one.
 | 41 / 48 | 381.96 ms | 346.76 ms | 41.678 tok/s | 41.287 tok/s |
 | 256 / 48 | 1,915.89 ms | 1,569.43 ms | 41.808 tok/s | 41.311 tok/s |
 | 62 / 512 | 507.46 ms | 451.13 ms | 41.225 tok/s | 41.177 tok/s |
+
+For a second long-context check, we padded the 62-token list request
+to 16,384 inputs in the 32K preset. Each binary first processed the
+unpadded prompt with 48 outputs. Both then produced the same 512 IDs
+on the padded input with no prefix reuse. The control took 134.666 s
+for prefill (121.66 tok/s) and decoded at 35.81 tok/s. The candidate
+took 105.839 s (154.80 tok/s) and decoded at 38.57 tok/s. This is one
+paired run. The shorter repeated tests do not show a consistent decode
+speedup.
+
+#### Installation
+
+The Intel workspace uses the engine and checker from `stage64-build/`.
+The engine SHA-256 is
+`2b551796f21fd9746b0fb5be0f88483aba66a67902613dcad47249227a3bde5e`.
+The previous executables and original sources remain under
+`benchmarks/b50-moe-2fc72ee0/`. The installed engine reproduced all
+512 archived IDs on the 2K preset at 39.81 tok/s in a separate run.
+The 26 high-residency samples averaged 69.99 W with no thermal or
+PROCHOT events. The 32K preset reproduced all 48 IDs after a full
+256-token warm-up at 163.34 input tok/s and 41.43 decode tok/s.
