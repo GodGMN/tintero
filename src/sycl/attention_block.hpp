@@ -30,7 +30,7 @@ struct SyclAttentionState {
         const size_t stride = 2 * dim * state.kv_heads;
         const size_t size = stride * state.positions;
         if (!cache || size + batch * stride > cache->size()) {
-            KV next(q, cache ? cache->size() * 2 : 16 * stride);
+            KV next(q, std::max(cache ? cache->size() * 2 : 16 * stride, 2 * batch * stride));
             if (size)
                 q.memcpy(next.data(), cache->data(), size * sizeof(sycl::half)).wait_and_throw();
             cache.emplace(std::move(next));

@@ -8,6 +8,7 @@
 #include <iostream>
 #include <list>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 
 namespace qwen4 {
@@ -30,7 +31,8 @@ struct Weights::Impl {
         const uint8_t* key;
         DeviceBuffer<uint8_t> buffer;
     };
-    std::optional<DeviceBuffer<uint64_t>> expert_groups;
+    std::optional<DeviceBuffer<tintero::intel::ExpertGroup>> expert_groups;
+    std::optional<DeviceBuffer<float>> expert_scales;
     std::optional<DeviceBuffer<float>> input, output, gate, up, activated;
     struct Candidate { float score; int id; };
     std::optional<DeviceBuffer<Candidate>> maxima;
@@ -503,15 +505,18 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
 bool Weights::mul_batch(const std::string& name, const Vec& x, Vec& result) {
     const auto& matrix = impl_->get(name);
     const size_t batch = x.size() / matrix.width;
-    if (!is_prompt_batch(batch) || x.size() % matrix.width || !can_batch() || !impl_->cached_matrix(matrix))
+    if (!is_prompt_batch(batch) || x.size() % matrix.width || !can_batch() || !impl_->fits({&matrix}))
         return false;
+    // The indexer query is first needed at the dense-to-sparse boundary.
+    // Stage it before submission so a cold miss does not serialize the chunk.
+    const auto& weights = impl_->matrix(matrix.data, matrix.total_bytes);
     auto& q = *impl_->queue;
     result.resize(batch * matrix.rows);
     impl_->reserve(impl_->input, x.size());
     impl_->reserve(impl_->output, result.size());
     try {
         q.copy(x.data(), impl_->input->data(), x.size());
-        impl_->project_cached(matrix, *impl_->input, *impl_->output, batch);
+        impl_->project(matrix, weights, *impl_->input, *impl_->output, batch);
         q.copy(impl_->output->data(), result.data(), result.size()).wait_and_throw();
     } catch (...) {
         q.wait();
@@ -589,6 +594,12 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
     // The in-order queue keeps intermediate activations on device until down is done.
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        // Large prompt route tables and mixture weights exceed the B50's
+        // kernel parameter limit. The queue orders both uploads before use.
+        if (batch > 1) {
+            if (!impl_->expert_scales) impl_->expert_scales.emplace(q, Routes::capacity);
+            q.copy(scales.data(), impl_->expert_scales->data(), scales.size());
+        }
         if (batch > 1 && gate.info->shape[2] <= 256 && up.info->shape[2] <= 256 &&
             down.info->shape[2] <= 256) {
             if (!impl_->expert_groups) impl_->expert_groups.emplace(q, Routes::capacity);
@@ -623,9 +634,10 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
         auto* sum = impl_->input->data();
         const size_t active = routes.count / batch;
         auto accumulate = [&](auto factors) {
-            std::copy(scales.begin(), scales.end(), factors.begin());
+            if constexpr (!std::is_pointer_v<decltype(factors)>)
+                std::copy(scales.begin(), scales.end(), factors.begin());
             q.parallel_for(sycl::range<1>(x.size()), [=](sycl::id<1> id) {
-                constexpr bool single = std::tuple_size_v<decltype(factors)> == Routes::max_active;
+                constexpr bool single = !std::is_pointer_v<decltype(factors)>;
                 const size_t token = single ? 0 : id[0] / width;
                 const size_t col = single ? id[0] : id[0] % width;
                 float value = 0;
@@ -638,7 +650,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
             });
         };
         if (batch == 1) accumulate(std::array<float, Routes::max_active>{});
-        else accumulate(std::array<float, Routes::capacity>{});
+        else accumulate(impl_->expert_scales->data());
         q.memcpy(output.data(), sum, output.size() * sizeof(float)).wait_and_throw();
     } catch (...) {
         q.wait();

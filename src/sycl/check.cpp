@@ -62,7 +62,7 @@ void check_recurrence(sycl::queue& queue) {
     constexpr size_t channels = 2 * keys * State::dim + width;
     constexpr size_t stride = channels + width, cells = width * State::dim;
     // Prime the ring once, cross chunk boundaries, then resume one-token decode.
-    constexpr size_t tokens = 1 + 16 + 8 + 4 + 1;
+    constexpr size_t tokens = 1 + 64 + 32 + 16 + 8 + 4 + 1;
     std::mt19937 rng(934);
     std::uniform_real_distribution<float> random(-1, 1);
     std::vector<float> params(4 * channels + 2 * heads + State::dim);
@@ -74,11 +74,11 @@ void check_recurrence(sycl::queue& queue) {
     auto run = [&](bool batched) {
         State state(queue, cells, channels, params);
         State::Buffer x(queue, raw.size()), b(queue, controls.size()), y(queue, tokens * width);
-        State::Buffer scratch(queue, 16 * channels);
+        State::Buffer scratch(queue, 64 * channels);
         queue.copy(raw.data(), x.data(), raw.size());
         queue.copy(controls.data(), b.data(), controls.size());
         size_t pos = 0;
-        for (size_t chunk : {1, 16, 8, 4, 1}) {
+        for (size_t chunk : {1, 64, 32, 16, 8, 4, 1}) {
             if (batched && chunk > 1) {
                 state.prefill(queue, keys, heads, 1e-6f, chunk, x.data() + pos * stride,
                               b.data() + pos * 2 * heads, scratch.data(), y.data() + pos * width);
@@ -215,7 +215,7 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
             routes.subgroup32 = true;
             routes.tokens = count / 2;
             ExpertGroups groups;
-            DeviceBuffer<uint64_t> table(queue, Routes::capacity);
+            DeviceBuffer<ExpertGroup> table(queue, Routes::capacity);
             groups.upload(queue, routes, table);
             for (bool separate : {false, true}) {
                 routes.separate_inputs = separate;
@@ -231,6 +231,21 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                         if (outputs[slot * height + r] != single[r])
                             throw std::runtime_error("IQ expert mismatch at slot " + std::to_string(slot));
                 }
+            }
+            // Compare all 512 route slots, including indices above 255, to
+            // the generic projection split across several submissions.
+            if (width <= 2048) {
+                Routes full{.count = Routes::capacity, .subgroup32 = true, .tokens = n};
+                for (size_t i = 0; i < full.count; ++i) full.ids[i] = int((i + i / 8) % 8);
+                std::vector<float> generic(full.count * height), grouped(generic.size());
+                DeviceBuffer<float> all(queue, generic.size());
+                project(queue, type, width, matrices, batch_input, all, height, full).wait_and_throw();
+                queue.copy(all.data(), generic.data(), generic.size()).wait_and_throw();
+                queue.fill(all.data(), 0.0f, all.size()).wait_and_throw();
+                groups.upload(queue, full, table);
+                project(queue, type, width, matrices, batch_input, all, height, full).wait_and_throw();
+                queue.copy(all.data(), grouped.data(), grouped.size()).wait_and_throw();
+                if (generic != grouped) throw std::runtime_error("Mismatched full IQ routing table");
             }
         }
     }
