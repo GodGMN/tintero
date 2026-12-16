@@ -23,6 +23,7 @@
 #include "qsa_topk.cuh"
 #include "recurrent.cuh"
 #include "router_fp32.cuh"
+#include "ternary.cuh"
 #include "top20.cuh"
 
 #include <cublas_v2.h>
@@ -15205,7 +15206,30 @@ struct GpuModel::Impl {
 
     bool use_dense_q8(int k) const { return allow_adapter_q8() && dense_k_q8_enabled(k); }
 
+    // TQ1_0 has kernels of its own (ternary.cuh) in place of the per-format templates of this file:
+    // a GEMV whose rows do not depend on how many are computed together, and tiles for a prompt chunk.
+    void ternary_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
+        const uint8_t* w = tv.data;
+        if (!tv.on_gpu) {
+            d_dense_stage.alloc(tv.total_bytes);
+            check_cuda(cudaMemcpyAsync(d_dense_stage.ptr, tv.host, tv.total_bytes, cudaMemcpyHostToDevice, stream),
+                       "stage ternary tensor");
+            w = d_dense_stage.as<uint8_t>();
+        }
+        if (M <= kGemvMaxTokens || exact_rows || !tensor_cores) {
+            tq1_0::launch_gemv(w, tv.row_bytes, d_x, d_y, tv.width, tv.rows, M, stream);
+            return;
+        }
+        d_linear_half.alloc(size_t(M) * tv.width * sizeof(__half));
+        tq1_0::launch_prefill_f32(w, tv.row_bytes, d_x, d_linear_half.as<__half>(), d_y, tv.width, tv.rows, M,
+                                  nullptr, 0, stream);
+    }
+
     void dense_base_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
+        if (tv.type == QUANT_TQ1_0) {
+            ternary_linear(tv, d_x, d_y, M);
+            return;
+        }
         if (wide_verify(M) && tv.on_gpu) {
             // Keep both groups on multi-row GEMV even for nine rows (4 + 5).
             const int first = M / 2;
@@ -16859,7 +16883,8 @@ struct GpuModel::Impl {
         // product in d_shexp_g, which is then rotated in place.
         bool rotate_product = L.rotate_down != nullptr;
         if ((M == 1 || batch_decode || exact_rows) && !L.gate_shexp.lora && !L.up_shexp.lora &&
-            L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type) {
+            L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type &&
+            L.gate_shexp.type != QUANT_TQ1_0) {
             const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
             dispatch_quant(L.gate_shexp.type, [&](auto tag) {
                 if (M == 1) {

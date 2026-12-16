@@ -23,6 +23,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+from tq1_0_ref import TQ1_0_TYPE_ID, quantize_tq1_0  # noqa: E402
 from qwen4_hadamard_reference import BLOCK, hadamard, tiled_to_grouped  # noqa: E402
 from qwen4_gpu_parity import (  # noqa: E402
     GGML_BF16, GGML_F16, GGML_F32, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_Q8_0,
@@ -35,9 +36,10 @@ NO_DENSE_Q8 = {"TINTERO_QWEN4_DENSE_Q8": "0"}
 
 def build_mini_qwen35(tmpdir: Path, *, width: int = 256, ff_dim: int = 512, attn_heads: int = 6, attn_kv_heads: int = 2,
                       attn_head_dim: int = 256, ssm_key_heads: int = 2, ssm_val_heads: int = 6, vocab: int = 128,
-                      ctx_len: int = 512, filename: str = "mini_qwen35.gguf"):
+                      ctx_len: int = 512, filename: str = "mini_qwen35.gguf", ternary: bool = False):
     """Four blocks, the fourth with attention. Value heads repeat the key heads three times, six
-    query heads share two KV heads and the query projection carries the output gate, as in Qwen3.5."""
+    query heads share two KV heads and the query projection carries the output gate, as in Qwen3.5.
+    ternary: the matmul weights of the blocks in TQ1_0, as in a file quantized to 1.6875 bits."""
     rng = np.random.default_rng(35)
     n_layers = 4
     ssm_dim = 128
@@ -74,6 +76,10 @@ def build_mini_qwen35(tmpdir: Path, *, width: int = 256, ff_dim: int = 512, attn
     tensors = []
 
     def add(name, shape_ne, qtype, scale=0.05):
+        if ternary and name.startswith("blk.") and qtype not in (GGML_F32, GGML_F16):
+            data = quantize_tq1_0((rng.standard_normal((shape_ne[1], shape_ne[0])) * scale).astype(np.float32))
+            tensors.append((name, shape_ne, TQ1_0_TYPE_ID, data))
+            return
         tensors.append((name, shape_ne, qtype, make_quant_bytes(rng, shape_ne, qtype, scale)))
 
     def add_norm(name, n):
@@ -107,11 +113,11 @@ def build_mini_qwen35(tmpdir: Path, *, width: int = 256, ff_dim: int = 512, attn
             add(p + "attn_output.weight", (attn_heads * attn_head_dim, width), GGML_Q4_K, 0.04)
             add_norm(p + "attn_q_norm.weight", attn_head_dim)
             add_norm(p + "attn_k_norm.weight", attn_head_dim)
-        gate_up = (GGML_Q4_K, GGML_Q8_0, GGML_Q6_K, GGML_BF16)[i]
+        gate_up = (GGML_Q4_K, GGML_Q8_0, GGML_Q6_K, GGML_Q4_K if ternary else GGML_BF16)[i]
         add(p + "ffn_gate.weight", (width, ff_dim), gate_up, 0.04)
         # Block 2 stores gate and up in different formats, which the fused gate/up kernel cannot take.
         add(p + "ffn_up.weight", (width, ff_dim), GGML_Q5_K if i == 2 else gate_up, 0.04)
-        add(p + "ffn_down.weight", (ff_dim, width), (GGML_Q5_K, GGML_Q8_0, GGML_Q4_K, GGML_F16)[i], 0.04)
+        add(p + "ffn_down.weight", (ff_dim, width), (GGML_Q5_K, GGML_Q8_0, GGML_Q4_K, GGML_Q4_K if ternary else GGML_F16)[i], 0.04)
 
     path = tmpdir / filename
     write_gguf(path, kvs, tensors)
@@ -322,6 +328,8 @@ def main():
         # A head of 64 channels takes the attention kernels that do not assume the Qwen layout.
         narrow = build_mini_qwen35(tmp, attn_head_dim=64, attn_heads=4, filename="mini_qwen35_narrow.gguf")
         ok &= compare(engine, narrow, tmp, "qwen35, narrow heads")
+        tq1 = build_mini_qwen35(tmp, filename="mini_qwen35_tq1_0.gguf", ternary=True)
+        ok &= compare(engine, tq1, tmp, "qwen35, TQ1_0")
         for chunk in (8, 32):
             ok &= test_prefix(engine, model, tmp, chunk, "qwen35")
         for sign_mode in ("explicit-post", "explicit", "identity"):
