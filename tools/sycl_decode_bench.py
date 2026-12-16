@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--exe", help="Override the executable from the preset")
     parser.add_argument("--no-xmx", action="store_true", help="Remove --xmx from the preset for comparison")
     parser.add_argument("--prompt", default="Explica en español cómo se forma un arcoíris en unas 60 palabras.")
+    parser.add_argument("--max-context", type=int, help="Override the context for this benchmark only")
     parser.add_argument("--pad-to", type=int, help="Prepend synthetic context to reach this many input tokens")
     parser.add_argument("--tokens", type=int, default=48)
     parser.add_argument("--runs", type=int, default=3, help="Timed repetitions after one warm-up")
@@ -23,17 +24,25 @@ def main():
         parser.error("Choose at least two tokens and one timed repetition")
     cfg = json.loads(options.config.read_text())
     args = engine_args(cfg)
+    if options.max_context is not None:
+        if options.max_context < 1:
+            parser.error("Choose a positive context length")
+        if "--max-context" in args:
+            args[args.index("--max-context") + 1] = str(options.max_context)
+        else:
+            args.extend(["--max-context", str(options.max_context)])
     if options.no_xmx:
         args = [arg for arg in args if arg != "--xmx"]
     tokenizer, template = gguf_frontend(Path(args[args.index("--model") + 1]))
     prompt = template.render([dict(role="user", content=options.prompt)], **effort_kwargs("none"))
     ids = tokenizer.encode(prompt, parse_special=True)
+    length = options.pad_to if options.pad_to is not None else len(ids)
+    if "--max-context" in args and length + options.tokens - 1 > int(args[args.index("--max-context") + 1]):
+        parser.error("Prompt and generation exceed the configured context")
     if options.pad_to is not None:
         extra = options.pad_to - len(ids)
         if extra < 0:
             parser.error(f"The rendered prompt already has {len(ids)} tokens")
-        if "--max-context" in args and options.pad_to + options.tokens - 1 > int(args[args.index("--max-context") + 1]):
-            parser.error("Padded prompt and generation exceed the configured context")
         block = tokenizer.encode("La luz del sol se refleja en las gotas de lluvia. " * 32, parse_special=False)
         ids = (block * ((extra + len(block) - 1) // len(block)))[:extra] + ids
     engine = StrataEngine(options.exe or cfg["exe"], args)
