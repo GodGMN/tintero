@@ -18,6 +18,10 @@ def check_formats(run):
         name = GGMLQuantizationType(kind).name
         payload = make_quant_bytes(rng, (2048, 64), kind)
         run(2048, 64, kind, payload, f"{name} 64x2048", success=True)
+        if kind in (GGMLQuantizationType.F32, GGMLQuantizationType.BF16):
+            # Exercise the wide router path with a partial final work-group stride.
+            tail = make_quant_bytes(np.random.default_rng(7), (2049, 1), kind)
+            run(2049, 1, kind, tail, f"{name} 1x2049", success=True)
         if kind in (
             GGMLQuantizationType.IQ1_M, GGMLQuantizationType.IQ2_XXS, GGMLQuantizationType.IQ2_XS,
             GGMLQuantizationType.IQ2_S, GGMLQuantizationType.IQ3_XXS, GGMLQuantizationType.IQ3_S,

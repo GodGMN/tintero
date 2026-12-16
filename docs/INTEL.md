@@ -194,6 +194,8 @@ On GPUs advertising 32-wide subgroups, each dense row normally uses one
 subgroup for reduction. Batched Q8_0 retains a work-group reduction.
 Wide single-matrix Q8_0 projections with at least 4,096 columns
 and at most 512 rows use 256 work-items per row on supported GPUs.
+Single F32 and BF16 matrices use the same work-group size with at least
+2,048 columns and at most 256 rows.
 Devices without 32-wide subgroups use work-group reductions throughout.
 
 ## Development without an Intel GPU
@@ -639,3 +641,66 @@ With XMX disabled on 91421b4b, the 41-token prompt gave 37.525 tok/s and
 the 512-token generation gave 35.060 tok/s. The corresponding XMX rates
 were 36.947 and 36.243. The preset retains XMX for sustained generation.
 The expert projections use packed integer decoding and FP32 arithmetic.
+
+### XMX experiment on routed IQ3_S weights
+
+We compared direct IQ decoding with an isolated XMX projection using the
+first eight experts in `blk.7.ffn_gate_exps.weight`. The projection has
+2,048 inputs and 4,096 outputs. The XMX prototype expanded and transposed
+the weights before timing. Each repetition reused the same weights and
+input. These are warm kernel timings, excluding conversion, upload and
+routing. They favor the expanded layout compared with real decoding.
+
+For one vector, FP16 1×16×16 tiles with FP32 accumulation took 20.5–31.2 µs
+in two sweeps. Against a double-precision dot product with the original
+decoded weights, 1,775 of 4,096 outputs exceeded the projection checker's
+tolerance. Splitting both operands into a leading FP16 value and an FP16
+residual and accumulating all four products reduced maximum absolute error
+from 0.0006925 to 0.00000164. It took 145.6–146.2 µs, versus about 31 µs
+for direct packed IQ3_S. The two FP16 weight planes also require 32 MiB
+for this slice alone, compared with 3.44 MiB in GGUF. Four-row tiles with
+duplicate inputs still took 147–148 µs with residuals. We retained the
+packed expert path and kept XMX for grouped attention.
+
+### Q4_K, Q5_K, IQ4_XS and wide floating-point projections
+
+Q4_K and Q5_K now load the 12-byte scale and minimum field as three words.
+IQ4_XS uses a 16-entry table. An isolated comparison across the tested
+dense shapes produced byte-identical projections. The next change splits
+wide F32 and BF16 projections over 256 work-items per row, including the
+router and recurrent controls. Unrolling the original 32-lane loop alone
+and fusing the shared expert's scalar gate with its activation did not
+produce consistent gains. The preset and the GGUF shards are unchanged.
+
+| Input / output | 5f43fc14 | New Q4_K, Q5_K and IQ4_XS | Also split F32 and BF16 | Final prompt |
+| --- | ---: | ---: | ---: | ---: |
+| 41 / 48 | 39.121 tok/s | 39.891 tok/s | 41.694 tok/s | 870.50 ms |
+| 256 / 48 | 38.298 tok/s | 39.554 tok/s | 41.325 tok/s | 5444.55 ms |
+| 62 / 512 | 38.208 tok/s | 39.383 tok/s | 41.360 tok/s | 1311.07 ms |
+
+With the resident preset and XMX, the three warm long runs measured
+41.424, 41.360 and 41.303 tok/s. That median is 94.3% above the 21.284
+tok/s fresh baseline. Peak sampled VRAM was 13.43 GiB. Each of the twelve
+requests matched the archived IDs, including the three warm-ups.
+The wider reduction changes the order of addition. In the 32-step
+full-logit comparison against 6bb94f81 the maximum absolute difference
+was 0.000377, RMS was 0.0000284, and all argmax IDs agreed.
+
+Three additional prompts requested a Python queue, a comparison of
+photosynthesis and respiration, and a Madrid walking itinerary. All
+384 greedy IDs matched the original executable. The SYCL CPU suite
+passed 3/3 tests and the B50 suite passed 4/4 including XMX. Both 2,049
+column F32 and BF16 cases exercise a partial final stride.
+
+A separate 512-token check on the installed executable measured 41.336
+tok/s and reproduced all IDs, with 5,580 XMX attention dispatches.
+During the 24 half-second samples with over 14,000,000 KiB resident, the
+card averaged 69.98 W from its energy counter. Package and VRAM temperatures
+peaked at 64 °C and 62 °C. Both upstream ports reported 32 GT/s ×8. The
+driver reported `pl2` in 23 samples, with no thermal or PROCHOT flags.
+The board retained its 70 W limit.
+
+In the final event profile, the two Q8_0 stream mixer projections cost
+3.22 ms per step, IQ3_S experts 2.39 ms and the Q6_K vocabulary projection
+2.16 ms. These measurements identify remaining work. Power limiting during
+this run does not establish a maximum token rate for the hardware.
