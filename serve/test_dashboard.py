@@ -138,6 +138,26 @@ class Dashboard(unittest.TestCase):
         args = json.loads(self.cfg.read_text())["args"]
         self.assertEqual(args, ["--max-context", "49152", "--cache-slots", "4"])
 
+    def test_inkling_context_reload_with_batch_prefix_park(self):
+        self.cfg.write_text(json.dumps({"exe": "tintero", "args": ["--max-context", "65536", "--cache-slots", "4"]}))
+        self.engine.multi = 4
+        self.engine.info.update(engine_kind="ik2", cache_slots=4, slot_park_mib=512)
+        self.engine.shutdown = lambda: None
+        self.engine.restart = lambda: None
+        seen = []
+
+        def apply_per_slot(total):
+            seen.append(total)
+            self.engine.max_context = total // 4
+
+        self.engine.set_context = apply_per_slot
+        status, _, _ = self.req("POST", "/api/context", {"max_context": 16384})
+        self.assertEqual(status, 202)
+        self.assertEqual(self.wait_reload()["context"], 16384)
+        self.assertEqual(seen, [65536])
+        args = json.loads(self.cfg.read_text())["args"]
+        self.assertEqual(args, ["--max-context", "65536", "--cache-slots", "4"])
+
     def test_metrics_list_the_drafters_that_run(self):
         # the Monitor's Speculation: the drafters this engine runs with, per model engine; empty = drafting is off
         from serve.server import speculation_modes

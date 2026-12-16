@@ -968,6 +968,7 @@ void test_rdna3_loop_gate() {
     expect("three in-place BF16 loop gates vs FP64", host(dx, expected.size()), expected, 2e-5, 2e-6);
     release({dx, dm, scratch, dw});
 }
+#endif
 
 void test_loop_gate_q8() {
     using namespace ik2::loop_q8;
@@ -1084,6 +1085,7 @@ void test_loop_gate_q8() {
     }
 }
 
+#ifdef STRATA_USE_HIP
 void test_iq4nl_gate_cancellation() {
     constexpr int C = 512, F = 2;
     constexpr size_t row_bytes = C / 32 * 18, gate_bytes = F * row_bytes;
@@ -1838,17 +1840,13 @@ float e4m3fn_to_f32_host(uint8_t q);
 // 1 to 8 heads a K / V head, linear and ring caches, a window, the bias within and past its extent, the sink, a
 // first token, a context shorter than a step, splits with and without keys; the FP8 cache with every finite byte
 // (the subnormals among them).
-#ifdef STRATA_USE_HIP
 constexpr int attention_formats[] = {0, 1, 2, 3, 4}; // Half, E4M3 rows/pages, E2M1 rows/pages.
-#else
-constexpr int attention_formats[] = {0, 1, 3};
-#endif
 
 k::Fp8KvLayout test_fp8_layout(int format, int ring) {
+    if (format == 2 || format == 4) return k::Fp8KvLayout::global_pages(format == 4);
     if (format == 3) return k::Fp8KvLayout::global_fp4();
 #ifdef STRATA_USE_HIP
     if (format == 5) return k::Fp8KvLayout::fp4_ring(ring);
-    if (format == 2 || format == 4) return k::Fp8KvLayout::global_pages(format == 4);
 #endif
     return ring;
 }
@@ -5391,8 +5389,8 @@ int main(int argc, char** argv) {
     test_attn_res(1, 2304);
     test_attn_probs();
     test_route(384);
-#ifdef STRATA_USE_HIP
     test_fp4_kv_write(true);
+#ifdef STRATA_USE_HIP
     test_route(128);
     test_project_route();
 #endif
@@ -5449,8 +5447,8 @@ int main(int argc, char** argv) {
     test_q8_sequence_widths();
     test_q8_verify_widths();
 #endif
-#ifdef STRATA_USE_HIP
     test_sequence_attention(257, 8, false, false, true);
+#ifdef STRATA_USE_HIP
     test_sequence_attention(238, 8, false, true, false, true);
 #endif
     test_sequence_attention(256, 1, false);

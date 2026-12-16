@@ -11949,7 +11949,7 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
                    int M, GpuBuf& dequant_ws, GpuBuf& stage_ws, cudaStream_t s, GpuBuf* half_ws = nullptr,
                    int cc_major = 0, GpuBuf* small_q8 = nullptr, GpuBuf* small_ds = nullptr, bool sm89 = false,
                    bool half_out = false, bool rdna4_prompt = false, DecodeGrid grid = {},
-                   bool wmma_prefill = false) {
+                   bool wmma_prefill = false, bool allow_activation_q8 = true) {
     const uint8_t* w_ptr = tv.data;
     if (!tv.on_gpu) {
         stage_ws.alloc(tv.total_bytes);
@@ -11963,7 +11963,7 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
     const int K = tv.width;
     const int N = tv.rows;
     if (M <= kGemvMaxTokens) {
-        const bool allow_k_q8 = dense_k_q8_enabled(K);
+        const bool allow_k_q8 = allow_activation_q8 && dense_k_q8_enabled(K);
         if (half_ws && cc_major >= 8 && (K % 256 == 0) && small_q8 && small_ds &&
             (tv.type == QUANT_Q8_0 ||
              (allow_k_q8 &&
@@ -15107,6 +15107,16 @@ struct GpuModel::Impl {
                M > kGemvMaxTokens && M <= kMaxVerifyTokens;
     }
 
+    // K-quant activation rounding before adding a LoRA delta can change expert routing.
+    // Use the single-token precision for those projections during prefill and verification.
+    bool allow_adapter_q8() const {
+        // A live binding with zero scale has no factors and must match the base model.
+        const bool live = active_lora_binding && (active_lora_binding->dense_rank || active_lora_binding->expert_rank);
+        return !dense_lora_rank && !expert_lora_rank && !live && !layers_lora_mixed;
+    }
+
+    bool use_dense_q8(int k) const { return allow_adapter_q8() && dense_k_q8_enabled(k); }
+
     void dense_base_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
         if (wide_verify(M) && tv.on_gpu) {
             // Keep both groups on multi-row GEMV even for nine rows (4 + 5).
@@ -15115,7 +15125,7 @@ struct GpuModel::Impl {
                 const int rows = off ? M - first : first;
                 launch_linear(cublas, tv, d_x + off * tv.width, d_y + off * tv.rows, rows,
                               d_dequant_ws, d_dense_stage, stream, tile_ws(rows), cc_major,
-                              &d_small_q8, &d_small_ds, is_sm89_plus(), false, false, decode_grid());
+                              &d_small_q8, &d_small_ds, is_sm89_plus(), false, false, decode_grid(), false, allow_adapter_q8());
             }
             return;
         }
@@ -15141,7 +15151,7 @@ struct GpuModel::Impl {
             }
         }
 #endif
-        const bool allow_k_q8 = dense_k_q8_enabled(tv.width);
+        const bool allow_k_q8 = use_dense_q8(tv.width);
         if (exact_rows && M >= 2 && tv.on_gpu) {
             if (M <= kGemvMaxTokens) {
 #ifndef STRATA_USE_HIP
@@ -15238,7 +15248,7 @@ struct GpuModel::Impl {
         launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major,
                       &d_small_q8, &d_small_ds, is_sm89_plus(), half_gemm_out,
                       rdna4_fp16 && reading_prompt, decode_grid(),
-                      in_prefill_mode && !verifying && tensor_cores && dense_wmma_enabled());
+                      in_prefill_mode && !verifying && tensor_cores && dense_wmma_enabled(), allow_adapter_q8());
     }
 
     // run_combine leaves the residual update to the next mixer, which reads the residual anyway.
@@ -15408,7 +15418,8 @@ struct GpuModel::Impl {
             }
             if (mx.has_inject && !mx.merged) {
                 launch_linear(cublas, mx.inject, d_norm.as<float>(), d_scatter.as<float>(), M,
-                              d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds);
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds,
+                              false, false, false, {}, false, allow_adapter_q8());
                 hc_scatter_act_kernel<<<(M * streams + 255) / 256, 256, 0, stream>>>(d_scatter.as<float>(), streams, M);
             }
 #ifdef STRATA_USE_HIP
@@ -15968,7 +15979,7 @@ struct GpuModel::Impl {
             const bool ssm_out_dp4a = L.ssm_out.on_gpu && (L.ssm_out.width == ssm_val_heads * ssm_dim) &&
                                       (L.ssm_out.width % 256 == 0) &&
                                       (L.ssm_out.type == QUANT_Q8_0 ||
-                                       (dense_k_q8_enabled(L.ssm_out.width) &&
+                                       (use_dense_q8(L.ssm_out.width) &&
                                         ((L.ssm_out.type == QUANT_Q4_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 3) == 0)) ||
                                          (L.ssm_out.type == QUANT_Q5_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 3) == 0)) ||
                                          (L.ssm_out.type == QUANT_Q6_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)) ||
@@ -16924,10 +16935,10 @@ struct GpuModel::Impl {
         const bool iq_dp4a_gate_up = !batch_decode && M >= 2 && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                      (width % 256 == 0) && gate_tv.type == up_tv.type &&
                                      (iq_lowbit::is_type(gate_tv.type) ||
-                                      (is_iq_dp4a_type(gate_tv.type) && dense_k_q8_enabled(width)));
+                                      (is_iq_dp4a_type(gate_tv.type) && use_dense_q8(width)));
         const bool q4k_dp4a_gate_up = !batch_decode && (M >= 2) && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                       (width % 256 == 0) && gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
-                                      (L.down_exps.type == QUANT_Q4_K || dense_k_q8_enabled(width));
+                                      (L.down_exps.type == QUANT_Q4_K || use_dense_q8(width));
 
         auto launch_grouped_hit = [&](int slots) {
             if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
@@ -20066,7 +20077,7 @@ struct GpuModel::Impl {
                is_iq_mixed_tile_type(L.gate_exps.type) && is_iq_mixed_tile_type(L.up_exps.type) &&
                !L.gate_exps.lora && !L.up_exps.lora && !L.down_exps.lora &&
                !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0) &&
-               dense_k_q8_enabled(width);
+               use_dense_q8(width);
     }
 
     void launch_mixed_gate_up_tile(const GpuLayer& L, dim3 grid, const int8_t* hidden_q, const __half2* hidden_ds,
@@ -20107,12 +20118,12 @@ struct GpuModel::Impl {
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
         const bool iq_i8 = iq_i8_tiles_ported() || env_flag("TINTERO_QWEN4_IQ_I8");
         const bool gate_i8 = allow_i8 &&
-            (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(gate.type)))));
+            (q4k_pair_i8 || (use_dense_q8(width) && (gate.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(gate.type)))));
         // On short IQ3_XXS chunks, rounding post-SwiGLU outliers to Q8 can
         // change routing in later layers. Keep tensor cores but use FP16 for down.
         const bool short_iq3 = M < 32 && down.type == QUANT_IQ3_XXS;
         const bool down_i8 = allow_i8 && !short_iq3 &&
-                             (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) &&
+                             (q4k_pair_i8 || (use_dense_q8(ff_dim) &&
                                               (down.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(down.type)))));
         int down_cols = width;
 #ifdef STRATA_USE_HIP
@@ -20678,9 +20689,9 @@ struct GpuModel::Impl {
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
         const bool iq_i8 = iq_i8_tiles_ported() || env_flag("TINTERO_QWEN4_IQ_I8");
         const bool gate_i8 = allow_i8 &&
-            (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(gate.type)))));
+            (q4k_pair_i8 || (use_dense_q8(width) && (gate.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(gate.type)))));
         const bool down_i8 = allow_i8 &&
-            (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(down.type)))));
+            (q4k_pair_i8 || (use_dense_q8(ff_dim) && (down.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(down.type)))));
 
         // Preserve the single-chunk grouped dp4a gate on resumed and cold
         // prefill. Combining these rows would select MMA only on the cold path.
@@ -22280,12 +22291,14 @@ struct GpuModel::Impl {
                     d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
                 if (M * streams <= kGemvMaxTokens || M > kGemvMaxTokens) {
                     launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>(), d_residual.as<float>(), M * streams,
-                                  d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds);
+                                  d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds,
+                                  false, false, false, {}, false, allow_adapter_q8());
                 } else {
                     for (int m = 0; m < M; ++m) {
                         launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>() + size_t(m) * 2 * ch,
                                       d_residual.as<float>() + size_t(m) * ch, streams,
-                                      d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds);
+                                      d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds,
+                                      false, false, false, {}, false, allow_adapter_q8());
                     }
                 }
                 GpuLayer& L = layers[n_layers];
@@ -22354,12 +22367,14 @@ struct GpuModel::Impl {
             d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
         if (M * streams <= kGemvMaxTokens || M > kGemvMaxTokens) {
             launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>(), d_residual.as<float>(), M * streams,
-                          d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds);
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds,
+                          false, false, false, {}, false, allow_adapter_q8());
         } else {
             for (int m = 0; m < M; ++m) {
                 launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>() + size_t(m) * 2 * ch,
                               d_residual.as<float>() + size_t(m) * ch, streams,
-                              d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds);
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds,
+                              false, false, false, {}, false, allow_adapter_q8());
             }
         }
 

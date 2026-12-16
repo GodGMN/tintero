@@ -38,12 +38,12 @@ struct Fp8KvLayout {
     uint8_t* const* const v_slabs;
 #ifdef STRATA_USE_HIP
     static constexpr Fp8KvLayout fp4_ring(int capacity) { return Fp8KvLayout(false, true, capacity); }
-    static constexpr Fp8KvLayout global_pages(bool fp4 = false) { return Fp8KvLayout(true, fp4); }
     static constexpr Fp8KvLayout global_slabs(bool paged, bool fp4, int slab_shift,
                                               uint8_t* const* k_slabs, uint8_t* const* v_slabs) {
         return Fp8KvLayout(paged, fp4, 0, slab_shift, k_slabs, v_slabs);
     }
 #endif
+    static constexpr Fp8KvLayout global_pages(bool fp4 = false) { return Fp8KvLayout(true, fp4); }
     static constexpr Fp8KvLayout global_fp4() { return Fp8KvLayout(false, true); }
 private:
     constexpr Fp8KvLayout(bool pages, bool packed, int capacity = 0, int shift = 0,

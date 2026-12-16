@@ -196,9 +196,9 @@ struct Layer {
 #ifdef STRATA_USE_HIP
         if (kv_slab_shift > 0 && kc8_slabs && vc8_slabs)
             return k::Fp8KvLayout::global_slabs(paged_kv, fp4_kv, kv_slab_shift, kc8_slabs, vc8_slabs);
-        if (paged_kv) return k::Fp8KvLayout::global_pages(fp4_kv);
         if (fp4_kv && sliding) return k::Fp8KvLayout::fp4_ring(kv_cap);
 #endif
+        if (paged_kv) return k::Fp8KvLayout::global_pages(fp4_kv);
         if (fp4_kv) return k::Fp8KvLayout::global_fp4();
         return sliding ? kv_cap : 0;
     }

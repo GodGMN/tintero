@@ -700,7 +700,9 @@ struct Session {
             }
         }
         const int suffix_min_prompt = std::max(0, env_int("TINTERO_QWEN4_SUFFIX_MIN_PROMPT", 256));
-        const bool use_suffix = drafting && !dflash_drafting && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT") &&
+        const bool suffix_only = gpu_model && !gpu_model->has_draft() && rid.empty() && !has_images &&
+                                 env_flag("TINTERO_QWEN4_SUFFIX_ONLY");
+        const bool use_suffix = (suffix_only || (drafting && !dflash_drafting && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT"))) &&
                                 static_cast<int>(req.prompt.size()) >= suffix_min_prompt;
         const int suffix_min_confirm = std::max(4, env_int("TINTERO_QWEN4_SUFFIX_MIN_CONFIRM", 6));
         const int suffix_min_direct = env_int("TINTERO_QWEN4_SUFFIX_MIN_DIRECT", 7);
@@ -814,7 +816,19 @@ struct Session {
                 id = pick_row(verify_rows, 0);
                 continue;
             }
-            if (!drafting) {
+            int batch[kMaxVerifyTokens];
+            batch[0] = id;
+            int usable_drafts = 0;
+            if (suffix_only && use_suffix && suffix_min_direct >= 4) {
+                const int room = std::min({1 + suffix_max_extra, limit - int(out.size()) - 1,
+                                           context - int(req.prompt.size() + out.size())});
+                if (room > 0) usable_drafts = suffix.propose_direct(batch + 1, room, suffix_min_direct);
+                if (usable_drafts > 0) {
+                    ++suffix_direct_wins;
+                    suffix_extra_proposed += usable_drafts;
+                }
+            }
+            if (!drafting && !usable_drafts) {
                 if (rid.empty()) logits = step_model(id, true, compact, greedy_only);
                 else co_yield BatchYield::decode(slot, req.lora_generation, id, &logits, compact, greedy_only);
                 if (stop) break;
@@ -986,23 +1000,22 @@ struct Session {
                 }
             }
             const bool limit_vocab = draft_limit && read + 1 >= full_vocab_until;
-            int batch[kMaxVerifyTokens];
-            batch[0] = id;
             // Keep the MTP backlog current even when the prompt supplies the entire draft.
-            const int direct = suffix_first && want_total > 1
+            const int direct = !suffix_only && suffix_first && want_total > 1
                 ? suffix.propose_direct(batch + 1, want_total, suffix_min_direct) : 0;
-            const auto proposed = gpu_model->draft_multi(id, direct ? 1 : std::max(1, want_mtp),
-                                                         limit_vocab, direct && fast_verify && rid.empty(), &out);
+            const auto proposed = suffix_only ? std::vector<int>{}
+                : gpu_model->draft_multi(id, direct ? 1 : std::max(1, want_mtp),
+                                         limit_vocab, direct && fast_verify && rid.empty(), &out);
             const auto t_d1 = Clock::now();
-            int usable_drafts = direct;
+            if (!suffix_only) usable_drafts = direct;
             if (direct) ++suffix_direct_wins;
-            for (int j = 0; !direct && j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < kMaxMtpDrafts; ++j) {
+            for (int j = 0; !suffix_only && !direct && j < want_mtp && j < static_cast<int>(proposed.size()) && usable_drafts < kMaxMtpDrafts; ++j) {
                 const int d = proposed[j];
                 if (d < 0 || d >= vocab) break;
                 batch[1 + usable_drafts++] = d;
             }
             int suffix_extra = direct ? direct - 1 : 0;
-            if (use_suffix && usable_drafts == 1 && want_total > 1) {
+            if (!suffix_only && use_suffix && usable_drafts == 1 && want_total > 1) {
                 const int room = std::min(suffix_max_extra, want_total - 1);
                 int ext[kMaxMtpDrafts];
                 const int got = suffix.extend_confirmed(batch[1], ext, room, suffix_min_confirm);
@@ -1047,7 +1060,8 @@ struct Session {
                 }
                 next = pick_row(verify_rows, acc);
             }
-            if (suffix_extra > 0) suffix_extra_accepted += std::max(0, acc - 1);
+            if (suffix_only) suffix_extra_accepted += acc;
+            else if (suffix_extra > 0) suffix_extra_accepted += std::max(0, acc - 1);
             drafted += usable_drafts;
             accepted += acc;
             if (draft_trace) {
@@ -1090,7 +1104,7 @@ struct Session {
             std::fprintf(stderr,
                          "qwen4 spec: mode=%s rounds=%d drafted=%d accepted=%d acc_per_step=%.3f "
                          "t_draft_ms=%.3f t_verify_ms=%.3f t_keep_ms=%.3f hist=",
-                         dflash_drafting ? "dflash2" : "mtp", spec_rounds, drafted, accepted,
+                         dflash_drafting ? "dflash2" : suffix_only ? "suffix" : "mtp", spec_rounds, drafted, accepted,
                          double(accepted) / double(spec_rounds),
                          spec_draft_ms / double(spec_rounds),
                          spec_verify_ms / double(spec_rounds),
@@ -1105,7 +1119,7 @@ struct Session {
         const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - prefilled).count();
         if (spec_metrics_on)
             tintero::write_spec_metrics(stderr, "qwen4", stream ? "serve" : "cli", out.size(),
-                                       {{dflash_drafting ? "dflash2" : "mtp", &metrics}});
+                                       {{dflash_drafting ? "dflash2" : suffix_only ? "suffix" : "mtp", &metrics}});
         if (stream) {
             // Fields 9-12: this request's expert-cache decode hits and lookups, and the MiB of experts it
             // uploaded to VRAM and read from disk. With several slots the counters cover every slot's

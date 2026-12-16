@@ -1425,7 +1425,7 @@ def test_mtp_window(engine, model, tmp, chunk, draft, settings=None, check_lazy=
     return ok
 
 
-def test_vision_prefix(engine, model, tmp):
+def test_vision_prefix(engine, model, tmp, drafts=()):
     """On the real model: a request with images continues from a checkpoint while its token IDs,
     rotary coordinates and image rows agree with the saved prompt, and reads on from a cold
     model where they stop agreeing."""
@@ -1479,6 +1479,19 @@ def test_vision_prefix(engine, model, tmp):
         ok = False
         print("  the prompt logits do not follow the picture")
     print(f"[{'PASS' if ok else 'FAIL'}] image requests and the prefix checkpoints")
+    for draft in drafts:
+        info, rows = serve_requests(engine, model, [lines[0], lines[2]], tmp,
+                                    dict(env, TINTERO_QWEN4_PREFIX="0"), draft=draft)
+        mtp = "mtp=1" in info.split()
+        dflash = "dflash=1" in info.split()
+        text_row, image_row = rows
+        passed = (mtp != dflash and all(not row["error"] and row["ids"] for row in rows)
+                  and text_row["drafted"] > 0 and (image_row["drafted"] > 0) == mtp)
+        if dflash:
+            passed = passed and image_row["ids"] == cold[2]["ids"]
+        print(f"[{'PASS' if passed else 'FAIL'}] {draft.name} proposals on text and image: "
+              f"{text_row['drafted']}, {image_row['drafted']}")
+        ok = ok and passed
     return ok
 
 
@@ -2471,6 +2484,8 @@ def main():
                         help="run only prompt-end reuse and cold prefill KL checks on the miniature model")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
+    parser.add_argument("--vision-draft", type=Path, action="append", default=[],
+                        help="also check a real MTP or DFlash2 head with --vision-model (repeatable)")
     parser.add_argument("--cpu-miss", action="store_true", help="check full, partial and cold CPU expert pools on x86-64 CUDA")
     parser.add_argument("--draft-vocab", action="store_true", help="check the MTP draft vocabulary limit")
     parser.add_argument("--window-residual", action="store_true",
@@ -2481,6 +2496,12 @@ def main():
     parser.add_argument("--expert-gate-model", type=Path,
                         help="stock Qwen4 UD-Q4_K_XL GGUF for the routed gate/up input-sharing check")
     args = parser.parse_args()
+    if args.vision_draft and (
+        not args.vision_model or args.flash_reference or args.iq_reference or args.append_model or
+        args.cpu_miss or args.draft_vocab or args.window_residual or args.projection or
+        args.ple_model or args.expert_gate_model
+    ):
+        parser.error("--vision-draft requires the --vision-model prefix check")
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -2519,7 +2540,7 @@ def main():
         if args.ple_model:
             sys.exit(0 if test_ple_host(engine, args.ple_model, tmp) else 1)
         if args.vision_model:
-            sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
+            sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp, args.vision_draft) else 1)
         single, split1, draft = build_mini_qwen4(tmp)
         if args.append_end:
             sys.exit(0 if test_append_end(engine, split1, tmp, args.append_max_kl) else 1)
