@@ -285,7 +285,7 @@ CASES = [
 ]
 
 CONFIGS = [
-    # label, environment, largest prompt logit difference from the reference (None: tokens only)
+    # label, environment, largest prompt logit difference from the reference (None: TIE)
     ("FP32 kernels", {"TINTERO_QWEN4_FP32": "1"}, 2e-3),
     ("tensor cores", {**NO_DENSE_Q8}, None),
     ("Q8 activations", {}, None),
@@ -296,6 +296,30 @@ CONFIGS = [
 ]
 
 
+# Greedy decoding picks between two tokens whose reference logits are this close on rounding alone.
+TIE = 2e-2
+
+
+def same_tokens(engine: Path, model: Path, tmp: Path, prompt: list, cpu_ids: list, ids: list):
+    """True when the engine generated the reference tokens, following it through the ties: where the
+    two differ, the reference must hold both tokens within TIE and agree again after the engine's."""
+    ties = 0
+    while ids != cpu_ids:
+        if len(ids) != len(cpu_ids):
+            return False, ties
+        at = next(i for i, (a, b) in enumerate(zip(cpu_ids, ids)) if a != b)
+        _, logits, _, _ = run_engine(engine, model, prompt + ids[:at], 1, "cpu", tmp / "tie.bin")
+        logits = np.asarray(logits).reshape(-1)
+        if logits[cpu_ids[at]] - logits[ids[at]] >= TIE:
+            return False, ties
+        ties += 1
+        if at + 1 == len(ids):
+            break
+        rest, _, _, _ = run_engine(engine, model, prompt + ids[:at + 1], len(ids) - at - 1, "cpu", tmp / "tie.bin")
+        cpu_ids = ids[:at + 1] + rest
+    return True, ties
+
+
 def compare(engine: Path, model: Path, tmp: Path, label: str):
     ok = True
     for name, prompt, gen in CASES:
@@ -304,10 +328,13 @@ def compare(engine: Path, model: Path, tmp: Path, label: str):
             for mode in ("gpu", "gpu_nograph"):
                 ids, logits, _, err = run_engine(engine, model, prompt, gen, mode, tmp / "gpu.bin", settings)
                 worst = float(np.abs(cpu_logits - logits).max())
-                passed = ids == cpu_ids and (tolerance is None or worst < tolerance)
+                same, ties = same_tokens(engine, model, tmp, prompt, cpu_ids, ids)
+                passed = same and worst < (TIE if tolerance is None else tolerance)
                 graph = "" if mode == "gpu" else ", no graph"
+                tied = f", {ties} tie{'s' if ties > 1 else ''} followed" if same and ties else ""
                 print(f"[{'PASS' if passed else 'FAIL'}] {label}, {name} ({config}{graph}): "
-                      f"{sum(a == b for a, b in zip(cpu_ids, ids))}/{gen} tokens, max logit difference {worst:.2e}")
+                      f"{sum(a == b for a, b in zip(cpu_ids, ids))}/{gen} tokens{tied}, "
+                      f"max logit difference {worst:.2e}")
                 if not passed:
                     print("  reference:", cpu_ids)
                     print("  engine:   ", ids)
@@ -330,7 +357,7 @@ def main():
         ok &= compare(engine, narrow, tmp, "qwen35, narrow heads")
         tq1 = build_mini_qwen35(tmp, filename="mini_qwen35_tq1_0.gguf", ternary=True)
         ok &= compare(engine, tq1, tmp, "qwen35, TQ1_0")
-        for chunk in (8, 32):
+        for chunk in (10, 40):
             ok &= test_prefix(engine, model, tmp, chunk, "qwen35")
         for sign_mode in ("explicit-post", "explicit", "identity"):
             ok &= test_folded(engine, tmp, sign_mode)
