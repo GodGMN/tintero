@@ -17,7 +17,6 @@ struct AttentionState {
 #ifdef TINTERO_SYCL
     std::shared_ptr<SyclAttentionState> device;
     // [tile, channel, pool within tile], rounded to FP16 on insertion.
-    static constexpr size_t pool_tile = 16;
     Vec tiled_keys;
 #endif
     Vec pool_sum, q_norm, k_norm, index_q_norm, index_k_norm, rope_freq;

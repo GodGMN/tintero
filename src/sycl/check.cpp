@@ -1,13 +1,39 @@
 #include "intel_device.hpp"
+#include "pool_scores.hpp"
 #include "projection.hpp"
 #include "ik2/gguf_reader.hpp"
 #include "qwen4/weight_codec.hpp"
 #include <bit>
 #include <cmath>
 #include <iostream>
+#include <random>
 #include <string_view>
 
 namespace {
+
+void check_pool_scores() {
+    using namespace tintero::intel;
+    constexpr size_t dim = 128, heads = 4;
+    std::mt19937 rng(457);
+    std::uniform_real_distribution<float> random(-1, 1);
+    std::vector<float> q(heads * dim), keys(8192 * dim);
+    for (float& x : q) x = random(rng);
+    for (float& x : keys) x = random(rng);
+    for (size_t pools : {1, 15, 16, 17, 513, 4096, 8179, 8192}) {
+        // Check the final masked store and values near the selection boundary.
+        std::vector<float> ref(pools + 1), actual(pools + 1);
+        ref.back() = actual.back() = -1;
+        score_tiles(keys.data(), q.data(), ref.data(), pools, dim, heads);
+        score_pools(keys.data(), q.data(), actual.data(), pools, dim, heads);
+        if (actual != ref) throw std::runtime_error("Mismatched QSA pool scores");
+    }
+    std::vector<float> tied(129, 1.0f);
+    tied[64] = tied[128] = 3.0f;
+    tied[63] = 2.0f;
+    if (top_pools(tied, 5) != std::vector<int>{0, 1, 63, 64, 128})
+        throw std::runtime_error("Mismatched QSA pool order or tie break");
+    std::cout << "QSA pool scores PASS\n";
+}
 
 void check_half_scales(sycl::queue& queue) {
     constexpr size_t count = 1u << 16;
@@ -216,6 +242,7 @@ int main(int argc, char** argv) try {
     std::cout << (cpu ? "CPU " : "Intel GPU ") << device.get_info<sycl::info::device::name>()
               << " memory_bytes=" << device.get_info<sycl::info::device::global_mem_size>() << '\n';
     if (argc == first) {
+        check_pool_scores();
         check_half_scales(queue);
         check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);

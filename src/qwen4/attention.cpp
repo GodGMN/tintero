@@ -1,6 +1,7 @@
 #include "attention.hpp"
 
 #ifdef TINTERO_SYCL
+#include "sycl/pool_scores.hpp"
 #include <array>
 #include <bit>
 #include <sycl/sycl.hpp>
@@ -149,7 +150,7 @@ std::vector<int> select_positions(Weights& weights, const std::string& prefix, c
         normalize_rotate(state.pool_sum.data(), state.index_k_norm, state, length - state.pool_size);
 #ifdef TINTERO_SYCL
         if (state.device) {
-            constexpr size_t tile = AttentionState::pool_tile;
+            constexpr size_t tile = tintero::intel::pool_tile;
             const size_t pool = pools - 1;
             if (pool % tile == 0) state.tiled_keys.resize((pool + tile) * dim);
             auto* keys = state.tiled_keys.data() + pool / tile * tile * dim;
@@ -174,21 +175,8 @@ std::vector<int> select_positions(Weights& weights, const std::string& prefix, c
     Vec scores(pools, 0.0f);
 #ifdef TINTERO_SYCL
     if (state.device) {
-        // Vectorize over independent pools, preserving the channel and head
-        // accumulation order of dot_cached, including ties at the cutoff.
-        constexpr size_t tile = AttentionState::pool_tile;
-        for (size_t pool = 0; pool < scores.size(); pool += tile) {
-            const auto* keys = state.tiled_keys.data() + pool * dim;
-            for (int h = 0; h < state.index_heads; ++h) {
-                float dots[tile] = {};
-                for (size_t i = 0; i < dim; ++i) {
-                    const float q = query[h * dim + i];
-                    for (size_t j = 0; j < tile; ++j) dots[j] += q * keys[i * tile + j];
-                }
-                for (size_t j = 0; j < std::min(tile, scores.size() - pool); ++j)
-                    scores[pool + j] += std::max(0.0f, dots[j]);
-            }
-        }
+        tintero::intel::score_pools(state.tiled_keys.data(), query.data(), scores.data(),
+                                     scores.size(), dim, state.index_heads);
     } else
 #endif
     {
@@ -199,13 +187,21 @@ std::vector<int> select_positions(Weights& weights, const std::string& prefix, c
             }
         }
     }
-    std::vector<int> ranked(pools);
-    std::iota(ranked.begin(), ranked.end(), 0);
-    std::nth_element(ranked.begin(), ranked.begin() + state.top_pools, ranked.end(), [&](int a, int b) {
-        return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
-    });
-    ranked.resize(state.top_pools);
-    std::sort(ranked.begin(), ranked.end());
+    std::vector<int> ranked;
+#ifdef TINTERO_SYCL
+    if (state.device) {
+        ranked = tintero::intel::top_pools(scores, state.top_pools);
+    } else
+#endif
+    {
+        ranked.resize(pools);
+        std::iota(ranked.begin(), ranked.end(), 0);
+        std::nth_element(ranked.begin(), ranked.begin() + state.top_pools, ranked.end(), [&](int a, int b) {
+            return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+        });
+        ranked.resize(state.top_pools);
+        std::sort(ranked.begin(), ranked.end());
+    }
     std::vector<int> positions;
     positions.reserve(size_t(state.pool_size) * state.top_pools + length % state.pool_size);
     for (int pool : ranked) {
