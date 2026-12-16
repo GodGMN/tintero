@@ -23,6 +23,7 @@
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_engine_internal.cuh"
 #include "ik2_draft_weights.hpp"
+#include "ik2_loop_q8.hpp"
 #include "ik2_memory_plan.hpp"
 #include <cerrno>
 #include <list>
@@ -861,6 +862,13 @@ uint16_t* exact_bf16(const std::vector<float>& values) {
     }
     uint16_t* device = dalloc<uint16_t>(bits.size());
     CU(cudaMemcpy(device, bits.data(), bits.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    return device;
+}
+
+uint8_t* dev_q8_row(const std::vector<float>& values, int rows, int cols) {
+    const auto q8 = ik2::loop_q8::quantize_f32_to_q8_row(values, rows, cols);
+    uint8_t* device = dalloc<uint8_t>(q8.size());
+    CU(cudaMemcpy(device, q8.data(), q8.size(), cudaMemcpyHostToDevice));
     return device;
 }
 
@@ -2280,7 +2288,8 @@ int main(int argc, char** argv) {
         const bool precheck_enabled = !(getenv("IK2_PRECHECK") && !std::atoi(getenv("IK2_PRECHECK")));
         const bool plan_use_host_store = !host_mmap && !gpu_served && !g_pool && !dual() &&
                                          (host_ram_budget < host_total || force_tier_store);
-        const bool compact_gates = g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
+        const bool gate_q8 = env_enabled("IK2_GATE_Q8");
+        const bool compact_gates = !gate_q8 && g_fast_want && env_enabled("IK2_GATE_BF16");
         std::vector<size_t> dense_vram_gpu(n_gpu, 0);
         std::vector<size_t> lora_vram_gpu(n_gpu, 0);
         int plan_max_lora_rank = 0;
@@ -2318,8 +2327,11 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 3; ++r)
                 if (!M.L[l].scale[r].empty()) lb += M.L[l].scale[r].size() * sizeof(float);
             if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {
-                const size_t gate_f32 = 4 * (static_cast<size_t>(c.rank) * 2 * C + 2 * C * static_cast<size_t>(c.rank)) * sizeof(float);
-                lb += gate_f32 + (compact_gates ? gate_f32 / 2 : 0) + 4 * C * sizeof(float);
+                const size_t gate_bytes = gate_q8
+                                              ? ik2::loop_q8::layer_q8_bytes(c.rank, C)
+                                              : (ik2::loop_q8::layer_f32_bytes(c.rank, C) +
+                                                 (compact_gates ? ik2::loop_q8::layer_bf16_bytes(c.rank, C) : 0));
+                lb += gate_bytes + 4 * C * sizeof(float);
                 if (l == c.core1 - 1) lb += static_cast<size_t>(n_core) * 4 * C * sizeof(float);  // lp_query_all
             }
             dense_vram_gpu[ld] += lb;
@@ -2461,6 +2473,7 @@ int main(int argc, char** argv) {
             pin_in.kv_slabs_enabled = use_kv_slabs;
             pin_in.kv_slab_tokens = k::kKvSlabTokens;
             pin_in.dense_q8 = g_dense_q8;
+            pin_in.gate_q8 = gate_q8;
             pin_in.fast_want = g_fast_want;
             pin_in.flash_only = flash_only;
             pin_in.use_relb = use_relb;
@@ -2671,19 +2684,28 @@ int main(int argc, char** argv) {
             static const char* const legacy[4] = {"attn", "k", "v", "mlp"};
             static const char* const per_layer[4] = {"q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"};
             const auto& mod = physical_layers ? per_layer : legacy;
+            const bool gate_q8 = env_enabled("IK2_GATE_Q8");
+            const bool compact = !gate_q8 && g_fast_want && env_enabled("IK2_GATE_BF16");
             for (int m = 0; m < 4; ++m) {
                 const std::string p = b + "loop_" + mod[m] + "_";
-                const bool compact = g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
                 const auto down = host_f32(S, p + "down.weight", (size_t)c.rank * 2 * C);
-                Ly.lp_down[m] = dev_f32(down);
-                if (compact) Ly.lp_bf[m][0] = exact_bf16(down);
-                for (int fg = 0; fg < 2; ++fg) {   // (the file's [C][rank] by rank, [rank][C]: k::loop_gate's layout)
-                    const auto w = host_f32(S, p + (fg ? "gain.weight" : "forget.weight"), C * c.rank);
-                    std::vector<float> t(w.size());
-                    for (size_t ch = 0; ch < C; ++ch)
-                        for (int r = 0; r < c.rank; ++r) t[(size_t) r * C + ch] = w[ch * c.rank + r];
-                    (fg ? Ly.lp_gain[m] : Ly.lp_forget[m]) = dev_f32(t);
-                    if (compact) Ly.lp_bf[m][fg + 1] = exact_bf16(t);
+                if (gate_q8) {
+                    Ly.lp_q8[m][0] = dev_q8_row(down, c.rank, 2 * C);
+                } else {
+                    Ly.lp_down[m] = dev_f32(down);
+                    if (compact) Ly.lp_bf[m][0] = exact_bf16(down);
+                }
+                for (int fg = 0; fg < 2; ++fg) {   // file layout is [C][rank]; Q8_ROW keeps [C][rank], F32/BF16 transposes to [rank][C]
+                    const auto w = host_f32(S, p + (fg ? "gain.weight" : "forget.weight"), (size_t) C * c.rank);
+                    if (gate_q8) {
+                        Ly.lp_q8[m][fg + 1] = dev_q8_row(w, C, c.rank);
+                    } else {
+                        std::vector<float> t(w.size());
+                        for (size_t ch = 0; ch < (size_t) C; ++ch)
+                            for (int r = 0; r < c.rank; ++r) t[(size_t) r * C + ch] = w[ch * c.rank + r];
+                        (fg ? Ly.lp_gain[m] : Ly.lp_forget[m]) = dev_f32(t);
+                        if (compact) Ly.lp_bf[m][fg + 1] = exact_bf16(t);
+                    }
                 }
             }
             // loop_res_query: rows 2 i (q's) and 2 i + 1 (the MoE's) of core layer i; loop_kv_res_query: k's and v's
@@ -3221,7 +3243,7 @@ int main(int argc, char** argv) {
         W.lp_in = work_alloc<float>(3 * Tm * C);
         W.lp_g = work_alloc<float>(3 * Tm * (2 * (size_t)c.rank + 2));
         W.lp_a = work_alloc<float>(3 * Tm * (size_t)c.rank);
-        W.lp_f = work_alloc<float>(2 * Tm * C);
+        W.lp_f = work_alloc<float>(env_enabled("IK2_GATE_Q8") ? (2 * (size_t) c.rank * C) : (2 * Tm * C));
     }
     for (auto& Vi : M.V) {   // the conv histories start at zero
         if (M.L[Vi.l].dev != d) continue;

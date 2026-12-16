@@ -11,6 +11,7 @@
 //     real model's seams cover them.)
 #include "../src/ik2/ik2_iq_tables.h"
 #include "../src/ik2/ik2_kernels.cuh"
+#include "../src/ik2/ik2_loop_q8.hpp"
 
 #include <cuda_fp16.h>
 
@@ -20,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace ik2::k {
@@ -964,6 +967,121 @@ void test_rdna3_loop_gate() {
     k::loop_gates(gates, jobs, 1, C, R, 1e-6f, scratch, 0);
     expect("three in-place BF16 loop gates vs FP64", host(dx, expected.size()), expected, 2e-5, 2e-6);
     release({dx, dm, scratch, dw});
+}
+
+void test_loop_gate_q8() {
+    using namespace ik2::loop_q8;
+    std::mt19937 gen(202607);
+    std::normal_distribution<float> dist_act(0.0f, 1.0f);
+    std::normal_distribution<float> dist_d(0.0f, 0.015f);
+    std::normal_distribution<float> dist_fg(0.0f, 0.03f);
+
+    // 1. GPU f32_to_q8_row and q8_row_to_f32 parity against host Q8_ROW helpers (including odd sizes).
+    for (const auto [rows, cols] : {std::pair{64, 4608}, std::pair{2304, 64}, std::pair{7, 13}}) {
+        std::vector<float> src((size_t) rows * cols);
+        for (float& v : src) v = dist_fg(gen);
+        for (int c = 0; c < cols; ++c) src[c] = 0.0f;                 // row 0: all zeros
+        if (rows > 1) for (int c = 0; c < cols; ++c) src[cols + c] = -2.5f;  // row 1: constant
+        if (rows > 2) src[2 * cols] = 50.0f;                          // row 2: outlier
+
+        const auto h_q8 = quantize_f32_to_q8_row(src, rows, cols);
+        std::vector<float> h_deq(src.size());
+        dequantize_q8_row_to_f32(h_q8.data(), rows, cols, h_deq.data());
+        std::vector<double> h_deq_d(h_deq.begin(), h_deq.end());
+
+        float* d_src = dev(src);
+        uint8_t* d_q8 = dev_n<uint8_t>(h_q8.size());
+        float* d_deq = dev_n<float>(src.size());
+        k::f32_to_q8_row(d_src, rows, cols, d_q8, 0);
+        const auto g_q8 = host(d_q8, h_q8.size());
+        expect_true("f32_to_q8_row matches host bytes", g_q8 == h_q8);
+        k::q8_row_to_f32(d_q8, rows, cols, d_deq, 0);
+        expect("q8_row_to_f32 matches host", host(d_deq, src.size()), h_deq_d, 1e-6, 1e-6);
+        release({d_src, d_deq});
+        release({d_q8});
+    }
+
+    // 2. Small-M (T=1, T=4, T=8) and tiled (T=11) Q8_ROW loop_gates vs CPU Q8 reference (exact Inkling-2-Mini C=2304, R=64).
+    for (const auto [T, n_gates, C, R] : {std::tuple{1, 3, 2304, 64}, std::tuple{4, 3, 2304, 64},
+                                          std::tuple{8, 1, 2304, 64}, std::tuple{11, 1, 2304, 64},
+                                          std::tuple{3, 2, 17, 13}}) {
+        const float eps = 1e-6f;
+        const size_t TC = (size_t) T * C;
+        std::vector<float> x(n_gates * TC), m(n_gates * TC);
+        for (float& v : x) v = dist_act(gen);
+        for (float& v : m) v = dist_act(gen);
+        float *dx = dev(x), *dm = dev(m);
+        float* dsc = dev_n<float>((size_t) n_gates * T * (2 * R + 2));
+        std::vector<uint8_t*> d_blobs;
+        k::LoopGate gt[3]{};
+        std::vector<double> want(n_gates * TC);
+        for (int j = 0; j < n_gates; ++j) {
+            std::vector<float> D((size_t) R * 2 * C), F((size_t) C * R), G((size_t) C * R);
+            for (float& v : D) v = dist_d(gen);
+            for (float& v : F) v = dist_fg(gen);
+            for (float& v : G) v = dist_fg(gen);
+            const auto Dq = quantize_f32_to_q8_row(D, R, 2 * C);
+            const auto Fq = quantize_f32_to_q8_row(F, C, R);
+            const auto Gq = quantize_f32_to_q8_row(G, C, R);
+            std::vector<float> y_cpu(TC);
+            loop_gate_q8_cpu(x.data() + j * TC, m.data() + j * TC, Dq.data(), Fq.data(), Gq.data(), T, C, R, eps,
+                             y_cpu.data(), false);
+            for (size_t i = 0; i < TC; ++i) want[j * TC + i] = y_cpu[i];
+            uint8_t *dD = dev(Dq), *dF = dev(Fq), *dG = dev(Gq);
+            d_blobs.push_back(dD);
+            d_blobs.push_back(dF);
+            d_blobs.push_back(dG);
+            // Exercise in-place y == x aliasing on every call.
+            gt[j] = {dx + j * TC, dm + j * TC, nullptr, nullptr, nullptr, dx + j * TC, {}, {dD, dF, dG}};
+        }
+        k::loop_gates(gt, n_gates, T, C, R, eps, dsc, 0);
+        expect("loop_gates Q8_ROW in-place vs CPU Q8 reference", host(dx, want.size()), want, 2e-4, 2e-4);
+        release({dx, dm, dsc});
+        for (uint8_t* p : d_blobs) release({p});
+    }
+
+    // 3. Prefill fused 2-limb DP4A apply+blend kernel (R=64 Inkling-2-Mini and R=80 > 64 non-aligned C).
+    for (const auto [T, C, R] : {std::tuple{32, 2304, 64}, std::tuple{17, 131, 80}}) {
+        const size_t TC = (size_t) T * C;
+        std::vector<float> x(TC), m(TC), g((size_t) T * R), F((size_t) C * R), G((size_t) C * R);
+        for (float& v : x) v = dist_act(gen);
+        for (float& v : m) v = dist_act(gen);
+        for (float& v : g) v = dist_act(gen);
+        for (float& v : F) v = dist_fg(gen);
+        for (float& v : G) v = dist_fg(gen);
+        const auto Fq = quantize_f32_to_q8_row(F, C, R);
+        const auto Gq = quantize_f32_to_q8_row(G, C, R);
+        std::vector<double> want(TC);
+        const float* f_sc = scales_ptr(Fq.data());
+        const int8_t* f_w = weights_ptr(Fq.data(), C);
+        const float* g_sc = scales_ptr(Gq.data());
+        const int8_t* g_w = weights_ptr(Gq.data(), C);
+        const size_t stride = row_stride(R);
+        std::vector<int8_t> ghi(R), glo(R);
+        for (int t = 0; t < T; ++t) {
+            float gs = 0.0f;
+            quantize_two_limb_i8(g.data() + (size_t) t * R, R, ghi.data(), glo.data(), gs);
+            for (int c = 0; c < C; ++c) {
+                int32_t afh = 0, afl = 0, agh = 0, agl = 0;
+                for (int r = 0; r < R; ++r) {
+                    afh += (int32_t) f_w[(size_t) c * stride + r] * ghi[r];
+                    afl += (int32_t) f_w[(size_t) c * stride + r] * glo[r];
+                    agh += (int32_t) g_w[(size_t) c * stride + r] * ghi[r];
+                    agl += (int32_t) g_w[(size_t) c * stride + r] * glo[r];
+                }
+                const double fv = ((double) afh + (double) afl / 254.0) * (double) (f_sc[c] * gs);
+                const double gv = ((double) agh + (double) agl / 254.0) * (double) (g_sc[c] * gs);
+                const size_t idx = (size_t) t * C + c;
+                want[idx] = (1.0 - std::tanh(fv)) * x[idx] + std::tanh(gv) * m[idx];
+            }
+        }
+        float *dx = dev(x), *dm = dev(m), *dg = dev(g);
+        uint8_t *dF = dev(Fq), *dG = dev(Gq);
+        k::loop_gate_apply_q8_dp4a(dx, dm, dg, dF, dG, T, C, R, dx, 0);
+        expect("loop_gate_apply_q8_dp4a in-place vs CPU 2-limb reference", host(dx, want.size()), want, 1e-4, 1e-4);
+        release({dx, dm, dg});
+        release({dF, dG});
+    }
 }
 
 void test_iq4nl_gate_cancellation() {
@@ -5304,6 +5422,7 @@ int main(int argc, char** argv) {
     test_argmax();
     test_attn_f16();
     test_round2_fused();
+    test_loop_gate_q8();
     test_fp8_kv();
     test_fp4_kv_write();
     test_round6();
