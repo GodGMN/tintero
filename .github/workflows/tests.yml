@@ -71,6 +71,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_loop_q8_test.cpp -o build-check/ik2_loop_q8_test
           build-check/ik2_loop_q8_test
+      - name: prism.hadamard plan against the NumPy reference
+        run: |
+          c++ -std=c++20 -O2 tests/qwen4_hadamard_test.cpp -o build-check/qwen4_hadamard_test
+          "$RUNNER_TEMP/venv/bin/python" tests/qwen4_hadamard_test.py build-check/qwen4_hadamard_test
       - name: Qwen4 block projection direction fixture
         run: |
           c++ -std=c++20 tests/qwen4_block_projection_test.cpp -o build-check/qwen4_block_projection_test
