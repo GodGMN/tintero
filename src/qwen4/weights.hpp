@@ -64,16 +64,18 @@ public:
         bool xmx = false;
     };
     Weights(const std::string& path, SyclOptions options);
+    static constexpr size_t prompt_batch = 8;
+    bool can_batch() const;
     int greedy(const std::string& name, const Vec& x);
     bool attention_block(const std::string& prefix, const Vec& x,
                          const std::vector<int>& selected, AttentionState& state, Vec& output);
     bool recurrent_block(const std::string& prefix, const Vec& x,
                          size_t key_heads, size_t heads, float eps,
-                         std::shared_ptr<SyclDeltaState>& state, Vec& output);
+                         std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1);
     bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
                     size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
     bool mix_streams(const std::string& down, const std::string& up,
-                     const Vec& x, size_t width, Vec& hidden, Vec& scatter);
+                     const Vec& x, size_t width, size_t batch, Vec& result);
     enum class ExpertBatch { none, routed, complete };
     ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
                              const std::vector<int>& ids, const Vec& scales, Vec& output);

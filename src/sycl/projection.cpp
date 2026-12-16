@@ -7,10 +7,22 @@
 namespace tintero::intel {
 namespace {
 
+// Decode a weight once for all prompt columns. Each accumulator follows
+// exactly the same channel order and lane reduction as a single input.
+template<size_t N>
+struct Dots {
+    float sums[N] = {};
+    void add(float weight, const float* x, size_t width, size_t i) {
+#pragma unroll
+        for (size_t t = 0; t < N; ++t) sums[t] += weight * x[t * width + i];
+    }
+};
+
 // Each lane consumes eight values per Q6_K block in column order. Reuse
 // the half scale and packed low/high bits across groups of 32 columns.
-float q6_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
-    float sum = 0;
+template<size_t N = 1>
+Dots<N> q6_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
+    Dots<N> sum;
     for (size_t b = 0; b < width / 256; ++b) {
         const auto* p = data + b * 210;
         const float d = qwen4::half_at(p + 208);
@@ -30,7 +42,7 @@ float q6_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
                 const int low = ((g % 2 ? lo1 : lo0) >> (4 * (g / 2))) & 15;
                 const int high = (hi >> (2 * g)) & 3;
                 const int s = int8_t((g < 2 ? first : second) >> (16 * (g % 2) + 8 * (lane / 16)));
-                sum += d * s * ((low | (high << 4)) - 32) * x[b * 256 + group * 32 + lane];
+                sum.add(d * s * ((low | (high << 4)) - 32), x, width, b * 256 + group * 32 + lane);
             }
         }
     }
@@ -133,8 +145,9 @@ float iq_dot(const uint8_t* p, const float* x, size_t width, unsigned lane) {
     return sum;
 }
 
-float iq4_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
-    float sum = 0;
+template<size_t N = 1>
+Dots<N> iq4_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
+    Dots<N> sum;
     for (size_t base = 0; base < width; base += 256) {
         const auto* blk = data + (base / 256) * 136;
         const float d = qwen4::half_at(blk);
@@ -146,26 +159,26 @@ float iq4_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
             constexpr int8_t values[] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                          1, 13, 25, 38, 53, 69, 89, 113};
             const int v = values[idx];
-            sum += d * (s - 32) * v * x[base + g * 32 + lane];
+            sum.add(d * (s - 32) * v, x, width, base + g * 32 + lane);
         }
     }
     return sum;
 }
 
-template<qwen4::Quant quant, size_t lanes = 32>
-float block_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
+template<qwen4::Quant quant, size_t lanes = 32, size_t N = 1>
+Dots<N> block_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
     constexpr bool q8 = quant == qwen4::QUANT_Q8_0;
     constexpr bool q5 = quant == qwen4::QUANT_Q5_K;
     static_assert(q8 || ((q5 || quant == qwen4::QUANT_Q4_K) && lanes == 32));
     constexpr size_t block = q8 ? 32 : 256;
     constexpr size_t bytes = q8 ? 34 : (q5 ? 176 : 144);
-    float sum = 0;
+    Dots<N> sum;
 #pragma unroll 4
     for (size_t b = lane / 32; b < width / block; b += lanes / 32) {
         const auto* p = data + b * bytes;
         const float d = qwen4::half_at(p);
         if constexpr (q8) {
-            sum += d * static_cast<int8_t>(p[2 + lane % 32]) * x[b * block + lane % 32];
+            sum.add(d * static_cast<int8_t>(p[2 + lane % 32]), x, width, b * block + lane % 32);
         } else {
             const float m = qwen4::half_at(p + 2);
             uint32_t scales[3];
@@ -183,7 +196,7 @@ float block_dot(const uint8_t* data, const float* x, size_t width, size_t lane) 
                 const int z = g < 4 ? z0 & 63 : (az >> 4) | ((z0 >> 6) << 4);
                 int q = (low[(g / 2) * 32 + lane] >> (4 * (g % 2))) & 15;
                 if constexpr (q5) q |= ((high >> g) & 1) << 4;
-                sum += (d * a * q - m * z) * x[b * block + g * 32 + lane];
+                sum.add((d * a * q - m * z), x, width, b * block + g * 32 + lane);
             }
         }
     }
@@ -215,6 +228,50 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
     sycl::event done;
     qwen4::dispatch(type, [&](auto format) {
         constexpr auto quant = decltype(format)::value;
+        if (routes.prompt) {
+            constexpr size_t n = qwen4::Weights::prompt_batch;
+            if (!routes.subgroup32 || !routes.separate_inputs || routes.count != n || matrices != 1)
+                throw std::invalid_argument("Invalid SYCL prompt projection");
+            constexpr bool q8 = quant == qwen4::QUANT_Q8_0;
+            constexpr bool control = quant == qwen4::QUANT_F32 || quant == qwen4::QUANT_BF16;
+            if constexpr (q8 || control) {
+                const bool wide = q8 ? width >= 4096 && rows <= 512 : width >= 2048 && rows <= 256;
+                if (wide) {
+                    done = queue.parallel_for(sycl::nd_range<1>(rows * 256, 256), [=](sycl::nd_item<1> it) {
+                        const size_t row = it.get_group(0), lane = it.get_local_id(0);
+                        const auto* p = data + row * stride;
+                        Dots<n> acc;
+                        if constexpr (q8) acc = block_dot<quant, 256, n>(p, inputs, width, lane);
+                        else for (size_t j = lane; j < width; j += 256)
+                            acc.add(qwen4::unpack<quant>(p, int(j)), inputs, width, j);
+#pragma unroll
+                        for (size_t t = 0; t < n; ++t) {
+                            float v = sycl::reduce_over_group(it.get_group(), acc.sums[t], sycl::plus<float>());
+                            if (!lane) y[t * rows + row] = v;
+                        }
+                    });
+                    return;
+                }
+            }
+            if constexpr (q8 || quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K ||
+                          quant == qwen4::QUANT_Q6_K || quant == qwen4::QUANT_IQ4_XS) {
+                done = queue.parallel_for(sycl::nd_range<1>(rows * 32, 32),
+                                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                    const size_t row = it.get_group(0), lane = it.get_local_id(0);
+                    const auto* p = data + row * stride;
+                    Dots<n> acc;
+                    if constexpr (quant == qwen4::QUANT_Q6_K) acc = q6_dot<n>(p, inputs, width, lane);
+                    else if constexpr (quant == qwen4::QUANT_IQ4_XS) acc = iq4_dot<n>(p, inputs, width, lane);
+                    else acc = block_dot<quant, 32, n>(p, inputs, width, lane);
+#pragma unroll
+                    for (size_t t = 0; t < n; ++t) {
+                        float v = sycl::reduce_over_group(it.get_sub_group(), acc.sums[t], sycl::plus<float>());
+                        if (!lane) y[t * rows + row] = v;
+                    }
+                });
+                return;
+            }
+        }
         // Routers, recurrent controls and wide Q8 mixers have too few
         // rows for one subgroup per row. Split their columns across 256 lanes.
         constexpr bool q8 = quant == qwen4::QUANT_Q8_0;
@@ -229,7 +286,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     const auto* p = first + row * stride;
                     float sum = 0;
                     if constexpr (q8) {
-                        sum = block_dot<quant, 256>(p, inputs, width, lane);
+                        sum = block_dot<quant, 256>(p, inputs, width, lane).sums[0];
                     } else {
 #pragma unroll 4
                         for (size_t j = lane; j < width; j += 256)
@@ -246,11 +303,11 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             float sum = 0;
             if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K ||
                           quant == qwen4::QUANT_Q8_0) {
-                sum = block_dot<quant>(p, x, width, lane);
+                sum = block_dot<quant>(p, x, width, lane).sums[0];
             } else if constexpr (quant == qwen4::QUANT_Q6_K) {
-                sum = q6_dot(p, x, width, lane);
+                sum = q6_dot(p, x, width, lane).sums[0];
             } else if constexpr (quant == qwen4::QUANT_IQ4_XS) {
-                sum = iq4_dot(p, x, width, lane);
+                sum = iq4_dot(p, x, width, lane).sums[0];
             } else if constexpr (quant == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(quant)) {
                 sum = iq_dot<quant>(p, x, width, lane);
             } else {

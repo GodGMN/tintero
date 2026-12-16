@@ -35,6 +35,7 @@ struct Routes {
     size_t count = 1;
     bool separate_inputs = false;
     bool subgroup32 = false;
+    bool prompt = false;  // Dense projection shared across a full input batch.
 };
 
 // One row-major matrix per expert. The default selects a single dense matrix.

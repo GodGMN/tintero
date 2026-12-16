@@ -3,6 +3,9 @@
 #include "weights.hpp"
 
 #include <memory>
+#ifdef TINTERO_SYCL
+#include <span>
+#endif
 
 namespace qwen4 {
 
@@ -17,6 +20,8 @@ public:
     // Prompt tokens before the last one need only update the sequence state.
     Vec step(int token, bool logits = true);
 #ifdef TINTERO_SYCL
+    // Advance one bounded chunk, leaving logits and sampling to the caller.
+    size_t prefill(std::span<const int> tokens);
     int greedy_step(int token);
 #endif
     void reset();

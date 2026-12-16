@@ -16,6 +16,9 @@ struct RecurrentState {
     Vec memory;      // [value head][value channel][key channel]
 };
 
+#ifdef TINTERO_SYCL
+Vec recurrent_batch(Weights& weights, int layer, const Vec& input, RecurrentState& state);
+#endif
 Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentState& state);
 
 } // namespace qwen4

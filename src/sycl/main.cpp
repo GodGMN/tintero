@@ -71,14 +71,14 @@ struct Session {
             else logits = model.step(token);
         };
         auto progress = start;
-        for (size_t i = 0; i < req.prompt.size() && !stop; ++i) {
-            if (i + 1 == req.prompt.size()) predict(req.prompt[i]);
-            else model.step(req.prompt[i], false);
+        for (size_t i = 0; i < req.prompt.size() && !stop;) {
+            if (i + 1 == req.prompt.size()) predict(req.prompt[i++]);
+            else i += model.prefill(std::span(req.prompt).subspan(i, req.prompt.size() - i - 1));
             if (stream && Clock::now() - progress >= std::chrono::seconds(2)) {
                 progress = Clock::now();
                 const double ms = std::chrono::duration<double, std::milli>(progress - start).count();
-                std::cout << "PP " << i + 1 << ' ' << req.prompt.size() << ' ' << ms << ' '
-                          << (i + 1) * 1000 / ms << " 0" << std::endl;
+                std::cout << "PP " << i << ' ' << req.prompt.size() << ' ' << ms << ' '
+                          << i * 1000 / ms << " 0" << std::endl;
             }
         }
         auto prefilled = Clock::now();

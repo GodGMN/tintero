@@ -187,9 +187,10 @@ struct Weights::Impl {
     }
 
     void project(const Tensor& t, const DeviceBuffer<uint8_t>& w,
-                 const DeviceBuffer<float>& src, DeviceBuffer<float>& dst) {
+                 const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
         tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()},
-                                src, dst, t.rows, {.subgroup32 = subgroup32});
+                                src, dst, t.rows, {.count = batch, .separate_inputs = batch > 1,
+                                                   .subgroup32 = subgroup32, .prompt = batch > 1});
     }
 
     bool cached_matrix(const Tensor& t) const {
@@ -199,11 +200,11 @@ struct Weights::Impl {
 
     // Only use after checking every matrix in the chain. A miss could evict
     // a buffer still referenced by an earlier asynchronous projection.
-    void project_cached(const Tensor& t, const DeviceBuffer<float>& src, DeviceBuffer<float>& dst) {
+    void project_cached(const Tensor& t, const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
         auto entry = index.at(t.data);
         ++hits;
         cache.splice(cache.begin(), cache, entry);
-        project(t, entry->buffer, src, dst);
+        project(t, entry->buffer, src, dst, batch);
     }
 
     ~Impl() {
@@ -231,6 +232,10 @@ Weights::Weights(const std::string& path, SyclOptions options)
 Weights::~Weights() = default;
 
 #include "qwen4/weight_accessors.inc"
+
+bool Weights::can_batch() const {
+    return impl_->subgroup32 && impl_->half_attention && !impl_->resident.empty();
+}
 
 bool Weights::attention_block(const std::string& prefix, const Vec& x,
                               const std::vector<int>& selected, AttentionState& state, Vec& output) {
@@ -298,8 +303,9 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
 
 bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
                               size_t key_heads, size_t heads, float eps,
-                              std::shared_ptr<SyclDeltaState>& state, Vec& output) {
+                              std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch) {
     constexpr size_t dim = SyclDeltaState::dim;
+    if (batch != 1 && (batch != prompt_batch || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !has(prefix + "attn_qkv_gate.weight") ||
         !has(prefix + "ssm_beta_alpha.weight")) return false;
     const auto& qkv = impl_->get(prefix + "attn_qkv_gate.weight");
@@ -309,9 +315,9 @@ bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
     const size_t width = product(heads, dim, prefix);
     if (!key_heads || heads % key_heads || width > INT32_MAX) return false;
     const size_t channels = 2 * key_heads * dim + width;
-    Impl::check_projection(qkv, x.size(), channels + width);
-    Impl::check_projection(ba, x.size(), 2 * heads);
-    Impl::check_projection(out, width, x.size());
+    Impl::check_projection(qkv, x.size() / batch, channels + width);
+    Impl::check_projection(ba, x.size() / batch, 2 * heads);
+    Impl::check_projection(out, width, x.size() / batch);
     auto& q = *impl_->queue;
     if (!state) {
         Vec params;
@@ -333,18 +339,21 @@ bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
     const auto& wb = impl_->matrix(ba.data, ba.total_bytes);
     const auto& wo = impl_->matrix(out.data, out.total_bytes);
     impl_->reserve(impl_->input, x.size());
-    impl_->reserve(impl_->gate, qkv.rows);
-    impl_->reserve(impl_->up, ba.rows);
-    impl_->reserve(impl_->activated, width);
+    impl_->reserve(impl_->gate, batch * qkv.rows);
+    impl_->reserve(impl_->up, batch * ba.rows);
+    impl_->reserve(impl_->activated, batch * width);
     impl_->reserve(impl_->output, x.size());
     output.resize(x.size());
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
-        impl_->project(qkv, wq, *impl_->input, *impl_->gate);
-        impl_->project(ba, wb, *impl_->input, *impl_->up);
-        state->step(q, key_heads, heads, eps, impl_->gate->data(), impl_->up->data(),
-                    impl_->activated->data());
-        impl_->project(out, wo, *impl_->activated, *impl_->output);
+        impl_->project(qkv, wq, *impl_->input, *impl_->gate, batch);
+        impl_->project(ba, wb, *impl_->input, *impl_->up, batch);
+        // The dense projections are independent. Ring slots and the delta
+        // matrix still advance in chronological order on the in-order queue.
+        for (size_t t = 0; t < batch; ++t)
+            state->step(q, key_heads, heads, eps, impl_->gate->data() + t * qkv.rows,
+                        impl_->up->data() + t * ba.rows, impl_->activated->data() + t * width);
+        impl_->project(out, wo, *impl_->activated, *impl_->output, batch);
         q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
     } catch (...) {
         q.wait();
@@ -392,14 +401,18 @@ bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
 // A cold or partially evicted mixer goes through mul(), which populates the
 // cache. Once both matrices are present the entire chain can run in order.
 bool Weights::mix_streams(const std::string& down, const std::string& up,
-                          const Vec& x, size_t width, Vec& hidden, Vec& scatter) {
+                          const Vec& x, size_t width, size_t batch, Vec& result) {
+    if (batch != 1 && (batch != prompt_batch || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !width || x.empty() || x.size() % width) return false;
     const auto& a = impl_->get(down);
     const auto& b = impl_->get(up);
-    const size_t streams = x.size() / width;
+    const size_t channels = x.size() / batch;
+    if (channels % width) return false;
+    const size_t streams = channels / width;
+    const size_t stride = width + streams;
     const size_t rank = b.width;
     if (a.info->shape.size() != 2 || b.info->shape.size() != 2 ||
-        size_t(a.width) != x.size() || a.rows != rank + streams || b.rows != x.size() ||
+        size_t(a.width) != channels || a.rows != rank + streams || b.rows != channels ||
         !impl_->cached_matrix(a) || !impl_->cached_matrix(b)) return false;
     auto& q = *impl_->queue;
     auto& input = impl_->input;
@@ -407,41 +420,42 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
     auto& gates = impl_->up;
     auto& output = impl_->output;
     impl_->reserve(input, x.size());
-    impl_->reserve(low, a.rows);
+    impl_->reserve(low, batch * a.rows);
+    impl_->reserve(impl_->activated, batch * rank);
     impl_->reserve(gates, x.size());
-    impl_->reserve(output, width + streams);
-    hidden.resize(width + streams);
+    impl_->reserve(output, batch * stride);
+    result.resize(batch * stride);
     const float mean = 1.0f / streams;
     const auto* src = input->data();
     auto* l = low->data();
+    auto* active = impl_->activated->data();
     const auto* g = gates->data();
     auto* dst = output->data();
     try {
         q.memcpy(input->data(), x.data(), x.size() * sizeof(float));
-        impl_->project_cached(a, *input, *low);
-        q.parallel_for(sycl::range<1>(a.rows), [=](sycl::id<1> id) {
-            const size_t i = id[0];
-            const float v = l[i] * mean;
+        impl_->project_cached(a, *input, *low, batch);
+        q.parallel_for(sycl::range<1>(batch * a.rows), [=](sycl::id<1> id) {
+            const size_t t = id[0] / (rank + streams), i = id[0] % (rank + streams);
+            const float v = l[id[0]] * mean;
             const float s = 1.0f / (1.0f + sycl::exp(-v));
-            if (i < rank) l[i] = v * s;
-            else dst[width + i - rank] = 2.0f * s;
+            if (i < rank) active[t * rank + i] = v * s;
+            else dst[t * stride + width + i - rank] = 2.0f * s;
         });
-        impl_->project_cached(b, *low, *gates);
-        q.parallel_for(sycl::range<1>(width), [=](sycl::id<1> id) {
+        impl_->project_cached(b, *impl_->activated, *gates, batch);
+        q.parallel_for(sycl::range<1>(batch * width), [=](sycl::id<1> id) {
+            const size_t t = id[0] / width, col = id[0] % width;
             float sum = 0;
             for (size_t s = 0; s < streams; ++s) {
-                const size_t i = s * width + id[0];
+                const size_t i = t * channels + s * width + col;
                 sum += src[i] * (1.0f / (1.0f + sycl::exp(-g[i])));
             }
-            dst[id[0]] = sum * mean;
+            dst[t * stride + col] = sum * mean;
         });
-        q.memcpy(hidden.data(), dst, hidden.size() * sizeof(float)).wait_and_throw();
+        q.memcpy(result.data(), dst, result.size() * sizeof(float)).wait_and_throw();
     } catch (...) {
         q.wait();
         throw;
     }
-    scatter.assign(hidden.begin() + width, hidden.end());
-    hidden.resize(width);
     return true;
 }
 
