@@ -14,6 +14,9 @@
   "env": {
     "IK2_KV": "fp8",
     "IK2_FAST_LOAD": "1",
+    "IK2_GATE_TILE": "64",
+    "IK2_GATE_BF16": "1",
+    "IK2_Q8_UNROLL": "1",
     "IK2_BATCH": "8",
     "IK2_BATCH_PREFILL": "1",
     "IK2_BLACKWELL_NVFP4": "1",
