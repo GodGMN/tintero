@@ -25,7 +25,7 @@ docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   "ghcr.io/godgmn/tintero:${TAG}-cuda"
 ```
 
-**Windows ZIP.** The x86-64 archive bundles the CUDA 12.8 runtime DLLs for RTX 30/40/50. Use an NVIDIA driver compatible with CUDA 12.8. The Qwen4 text launcher is experimental on Windows. The GPU measurements in this guide are from Linux.
+**Windows ZIP.** The x86-64 archive bundles the CUDA 12.8 runtime DLLs for RTX 30/40/50. Use an NVIDIA driver compatible with CUDA 12.8. The Qwen4 text launcher is experimental on Windows. The GPU measurements in this guide are from Linux. Under the default WDDM driver, the engine turns off the doorbell verify path (`TINTERO_QWEN4_DOORBELL`), because a copy queued behind its spinning kernel can wait forever and hang MTP or DFlash2 decoding. Set `TINTERO_QWEN4_DOORBELL=1` to force it on. Windows builds also turn on zero-copy slabs by default (`TINTERO_QWEN4_ZERO_COPY`): when every offloaded expert fits in pinned host RAM, decode reads missed experts straight from it instead of uploading them first. Set `TINTERO_QWEN4_ZERO_COPY=0` to turn it off.
 
 ```powershell
 py -3 -m venv .venv
@@ -130,7 +130,7 @@ The short 32-token continuations after warm 8K reads ran at 49.39 and 48.98 toke
 
 ### Expert loading after prefill
 
-The IQ3_XXS preset sets `TINTERO_QWEN4_LAZY_AFTER_PREFILL=1`. When the elastic cache grows after prefill and all offloaded experts fit in host RAM, the engine fills the newly available rows as the router requests them. This skips a synchronous copy before the second output token. Startup still loads the saved expert profile. Disk-backed tiers and zero-copy slabs retain their usual behavior. Set the option to `0` to restore eager loading.
+The IQ3_XXS preset sets `TINTERO_QWEN4_LAZY_AFTER_PREFILL=1`. When the elastic cache grows after prefill and all offloaded experts fit in host RAM, the engine fills the newly available rows as the router requests them. This skips a synchronous copy before the second output token. Startup still loads the saved expert profile. Disk-backed tiers retain their usual behavior. With zero-copy slabs (`TINTERO_QWEN4_ZERO_COPY`), decode reads missed experts straight from host RAM and copies each one into a free VRAM row after its first miss; once the rows are full, the usual adaptation decides what to replace. Set the option to `0` to restore eager loading.
 
 On an L4 with 10,600 MiB free, the gap between the first two tokens after an 8,192-token prompt fell from 363 to 224 ms. Throughput over the 128-token answer rose from 85.1 to 91.3 tokens/s. Beyond the first 32 tokens it was 118.3 versus 119.2 tokens/s. These are medians from two runs per setting in ABBA order with the same saved profile, greedy sampling and strict MTP verification. On short text and code prompts with 256-token answers, throughput changed by less than 1%. On-demand loading increased decode misses from 14.61 to 14.89 per token across the mixed workload.
 
