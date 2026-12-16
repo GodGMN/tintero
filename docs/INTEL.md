@@ -1,7 +1,7 @@
 # Experimental Intel SYCL backend
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json)
-and [latest prefill measurements](#b50-prefill-with-four-row-expert-projections).
+and [latest prefill measurements](#long-context-prefill-on-the-b50).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
 
@@ -41,12 +41,15 @@ layers of the 35B test model use 60 MiB for delta matrices and about
 Other head sizes and scalar reference mode use the host recurrence.
 
 On the B50 with resident experts, prefill processes one causal sequence
-in chunks of up to 64 prompt tokens. The first token primes the cache. Each
+in chunks of up to 256 prompt tokens. The first token primes the cache. Each
 layer then projects a whole chunk before moving to the next layer. The
 Q4_K, Q5_K, Q6_K and IQ4_XS kernels reuse each decoded weight across
 tiles of up to 16 input vectors. Q8_0, BF16 and F32 use up to eight
-vectors and can reuse each input across four rows. PLE projects all
-keys and values in a chunk before applying the causal convolution.
+vectors and can reuse each input across four rows. PLE hashes each
+token against its own causal prefix and the history of earlier chunks.
+On Linux the SYCL loader gives the kernel a random-access hint for
+the mapped n-gram table. PLE projects all keys and values in a chunk
+before applying the causal convolution.
 Each dot product has its own FP32 accumulator. The router
 selects and weights experts independently per token. For IQ3_XXS, IQ3_S,
 IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M matrices with up to 256 experts, the
@@ -57,7 +60,7 @@ hardware thread. It decodes each eight-weight code once and accumulates
 the selected inputs separately. Results go back to the original slots before the weighted
 sum in router order. Attention, convolution and delta updates respect
 causal order. Unsupported layers can fall back to individual projections.
-Chunks of 32, 16, eight and four handle the tail. Up to three remaining
+Chunks of 128, 64, 32, 16, eight and four handle the tail. Up to three remaining
 tokens and the token predicting the first output use the single-token
 path. Cancellation and progress reporting occur between chunks. The
 scalar reference, CPU device and nonresident modes continue to advance
@@ -85,6 +88,13 @@ The SYCL executables select the first visible Intel GPU. If more than one
 is available, restrict visibility with `ONEAPI_DEVICE_SELECTOR` and check
 the printed device name. A missing Intel GPU is an error. CPU execution
 requires an explicit option. Use a separate build directory from HIP or CUDA.
+
+CMake uses oneTBB 2021 or later when its package is visible. During
+batched prefill the host uses up to six threads to normalize independent
+residuals, look up PLE embeddings and rank sparse keys. The serial
+fallback keeps the same
+per-token reduction order. To test it, configure a separate build with
+`-DCMAKE_DISABLE_FIND_PACKAGE_TBB=ON`.
 
 ### Optional B50 matrix check
 
@@ -128,14 +138,18 @@ approximation and an FP16 residual. Both products accumulate in FP32.
 For sparse attention the host scores 16 pools at a time, retaining the
 FP16 rounding of pooled keys. On x86-64 hosts with AVX-512F, the
 four-head, 128-channel indexer reuses a key across all four heads and
-rounds each FP32 product before adding. The GPU gathers selected value
-rows in chronological order before each matrix product.
-A full 2,048-position selection with two 256-channel KV heads uses 2 MiB
-per query. The batch shares the scratch buffer across layers. The ordinary
-kernel handles the final partial tile and groups whose query count per
-KV head is not divisible by four. With 256 or more visible positions, a
-32-lane subgroup can also share a key across four queries in the FP32
-score calculation.
+rounds each FP32 product before adding. The host appends pooled keys
+in token order while the GPU projects Q, K and V. Each query ranks only
+the pools complete at its own position.
+
+Sparse prefill loads selected rows directly from the KV cache into
+the XMX value tile with Intel's indexed `joint_matrix_apply`. Single-token
+decode still gathers the rows into a compact buffer (2 MiB for 2,048
+positions and two 256-channel KV heads). The ordinary kernel handles
+the final partial tile and groups whose query count per KV head is not
+divisible by four. With at least 256 positions in the score buffer, a
+32-lane subgroup can share a key across four query heads, or eight in
+a prompt batch when the group size permits.
 On shutdown, `xmx_attention_calls` counts layer/token pairs using XMX.
 `xmx_attention_launches` counts the actual value-product kernel launches.
 Both can be zero for short prompts or uncached attention.
@@ -1451,3 +1465,202 @@ with the same two GGUF shards and no competing GPU workload.
 python3 -m tools.sycl_decode_bench --config docs/qwen4/sycl-b50-32k.json --pad-to 1024 --runs 2
 python3 -m tools.sycl_decode_bench --config docs/qwen4/sycl-b50-32k.json --pad-to 1024 --runs 2 --no-xmx
 ```
+
+### Long-context prefill on the B50
+
+The control is the saved `70e745aa` engine (SHA-256 starting with
+`7104d686d504`). The hardware, IQ3_XXS shards, 13,824 MiB weight
+cache, resident experts and XMX settings match the preceding tests.
+
+#### Profiling and implementation
+
+A separate instrumented control run reached 185.19 tok/s at 16,384
+inputs. The time spent on host selection across ten attention layers
+grew from 81 µs per input token around position 3,073 to 199 µs around
+8,193 and 366 µs around 15,361. The device attention block, including
+projections and transfers, rose from 605 µs just before sparse selection
+to 1,166 µs just after it. In a separate event trace, copying selected
+values alone took about 399 µs per token, compared with 267 µs for
+query-key scores and 120 µs for the XMX value product.
+
+Reading selected values directly into matrix B removed a 128 MiB
+temporary for a 64-token batch. At position 3,073 the attention block
+fell to 742 µs, then to 666 µs with eight heads sharing each key.
+The direct load was slower for single-token decode, which retains the
+compact buffer. With oneTBB, host selection at this point fell to
+about 28 µs. The combined build also overlaps selection with GPU
+projections and normalizes independent mixer inputs concurrently.
+It preserves each dot product's reduction order and the two FP16
+probability terms accumulated in FP32.
+
+#### First comparison with 64-token chunks
+
+At `9b0ec88e`, the 32K preset ran one 41-input warm-up, then two requests at each
+length in the same process. Each generated 48 greedy tokens with
+thinking off and zero prefix reuse. The input uses the same repeated
+Spanish sentence and question as `tools.sycl_decode_bench`. The control
+column uses the archived single run per length from the preceding
+section. Medians use the two new timings.
+
+| Inputs | Control tok/s | Run 1 tok/s | Run 2 tok/s | Median tok/s | Median prefill | Median decode tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 183.71 | 209.54 | 208.43 | 208.98 | 78.400 s | 38.35 |
+| 32,721 | 177.60 | 207.13 | 207.09 | 207.11 | 157.989 s | 38.31 |
+
+All four requests matched all 48 control IDs. The last prompt and 47
+subsequent positions fill the 32,768-position window. Median prefill
+throughput increased by 13.8% and 16.6%. Over the warm-up and four
+requests the engine recorded 23,120 XMX attention launches, 521 cache
+misses and 1,907,236,864 bytes staged. Sampling the process every two
+seconds gave a peak of 14.13 GiB resident in VRAM.
+
+Excluding the first and last two seconds of each request, the four
+runs averaged 70.00 W each. All 461 one-second samples reported PL2.
+None reported thermal throttling or PROCHOT. Package and VRAM
+temperatures peaked at 69 and 66 °C. Power limits were unchanged.
+
+For independent measurements with a full-length warm-up per command,
+use the same preset and GGUF shards in a oneAPI shell.
+
+```sh
+export ONEAPI_DEVICE_SELECTOR=level_zero:gpu OPENBLAS_NUM_THREADS=1
+python3 -m tools.sycl_decode_bench --config docs/qwen4/sycl-b50-32k.json --pad-to 16384 --tokens 48 --runs 2
+python3 -m tools.sycl_decode_bench --config docs/qwen4/sycl-b50-32k.json --pad-to 32721 --tokens 48 --runs 2
+```
+
+#### Precision and cache state with 64-token chunks
+
+The SYCL CPU tests passed 3/3. The B50 passed 4/4 with and without
+oneTBB, including the 386-token test with eight heads per KV head, a
+dense-to-sparse transition and a subsequent fully sparse chunk. The four
+standalone FP16 and INT8 XMX checks passed.
+
+Fresh processes dumped 32, 48 and 48 steps of 248,320 logits for
+prompts of 20, 2,048 and 4,096 tokens. All 31,784,960 finite FP32
+values matched the saved control byte for byte. The 4,096-token dump
+also matched with oneTBB disabled.
+
+Cache state matters on the 4,096-token prompt. With both the saved
+control and the new build, the first server response matched the CLI
+dump. On the second request the first change was at output token 30.
+Comparing like for like, the two builds agreed on all 48 IDs for both
+the first and second requests. With a warm weight cache, prefill rose
+from 197.41 to 211.48 tok/s on this pair. No prompt prefix was reused.
+
+The short list prompt reproduced the 512 reference IDs in three warm
+runs, with median decode of 41.25 tok/s. Padding it to 16,384 inputs
+gave 208.59 tok/s prefill and 35.26 tok/s decode, again matching all
+512 IDs. This run followed substantial host paging during the document
+tests below.
+
+#### File-backed embeddings and larger MoE batches
+
+The synthetic prompt repeats a small set of n-grams. To exercise a
+larger set, we tokenized the following files from `70e745aa`, joined
+by two newlines in this order.
+
+1. `docs/INTEL.md`
+2. `docs/API.md`
+3. `docs/BENCHMARK.md`
+4. `docs/qwen4/README.md`
+
+We decoded the first 16,343 or 32,680 document tokens, appended a
+newline and the question “Resume las limitaciones técnicas en español.
+Incluye las cifras significativas y sus unidades.” and rendered the user
+message with thinking disabled. This gave 16,384 and 32,721 inputs
+respectively. The first request in each process used just the question
+and its leading newline (40 tokens).
+
+On the first document pair, the 64-token build reached 120.38 and
+182.20 tok/s. The saved control subsequently reached 143.13 and
+161.56 tok/s. All IDs matched. These are measurements with different
+file cache states. On the first 16K request the process read over 10 GB
+from storage and the host experienced memory pressure. The n-gram
+shard alone occupies about 20.27 GiB on a machine with 32 GiB of RAM.
+
+On Linux we applied `MADV_RANDOM` to the embedding table mapping to
+avoid reading neighboring pages on each scattered lookup. Independent
+lookups run concurrently when oneTBB is available. The convolution
+still advances the history in token order, including at EOS boundaries.
+With 64-token chunks, the next pair of requests read 621 and 496 MiB
+from storage and reached 187.39 and 191.25 tok/s. Repeating the pair
+with zero physical reads gave 195.29 and 194.94 tok/s. File cache
+warmth and reuse of a model's KV prefix are independent. Every request
+in these comparisons processed every prompt token again.
+
+With the direct XMX value loads, the B50 had room for larger chunks.
+More tokens per chunk let the engine reuse a routed expert's weights
+across more inputs. Groups still contain at most eight slots. A full
+chunk can now contain 2,048 routes. On the first 4,055 document tokens
+plus the same question and template, two warm requests per setting gave
+the following prefill rates.
+
+| Chunk size | Run 1 tok/s | Run 2 tok/s |
+| ---: | ---: | ---: |
+| 64 | 198.94 | 199.00 |
+| 128 | 206.66 | 206.68 |
+| 256 | 207.84 | 207.86 |
+
+The second requests all generated the same 48 IDs. Parallelizing the
+router with 128-token chunks gave 207.04 and 207.46 tok/s. We kept
+the serial router and the 256-token chunk. This increases the interval
+between cancellation checks to about 1.25 seconds at 205 tok/s.
+
+#### Results with 256-token chunks
+
+We ran each workload in a separate warm process with oneTBB enabled.
+The sentence benchmark used the 41-token warm-up and length order
+described above. The technical benchmark used a 40-token warm-up, then
+alternated the two lengths twice. All four technical requests recorded
+zero physical reads in the engine's Linux `/proc/PID/io` counters.
+Medians divide input length by median prompt time.
+
+| Input | Tokens | Run 1 tok/s | Run 2 tok/s | Median tok/s | Median prefill | Median decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Repeated sentence | 16,384 | 210.76 | 210.92 | 210.84 | 77.708 s | 38.35 |
+| Repeated sentence | 32,721 | 209.92 | 210.06 | 209.99 | 155.820 s | 38.21 |
+| Technical document | 16,384 | 205.86 | 205.05 | 205.45 | 79.745 s | 38.55 |
+| Technical document | 32,721 | 204.58 | 204.46 | 204.52 | 159.990 s | 38.18 |
+
+All eight requests processed the complete prompt without prefix reuse.
+The 384 output IDs agreed with the corresponding saved control outputs.
+On the repeated sentence the two median rates improved by 14.8% and
+18.2% over `70e745aa`. Warm technical throughput improved by 5.2%
+and 4.9% over the 64-token version with the same PLE changes. These
+tests do not establish cold-storage performance, long-range retrieval
+quality or an absolute hardware limit.
+
+On the repeated sentence, the warm-up and four requests used 11,680
+XMX attention launches, 521 cache misses and 1,907,236,864 bytes staged.
+Peak sampled VRAM residency was 14.24 GiB. All 456 interior one-second
+samples reported PL2, with no thermal or PROCHOT events. The four
+requests averaged 70.00 W each. Package and VRAM temperatures peaked
+at 69 and 66 °C.
+
+#### Validation of `919efae9`
+
+The 256-token build passed 3/3 SYCL CPU tests and 4/4 GPU tests.
+The 450-token XMX test covers an EOS inside the first full chunk,
+another at its end, a mixed dense/sparse chunk and a fully sparse
+chunk. Its maximum absolute logit error against the miniature scalar
+model was 0.000063. The standalone FP16 and INT8 checks passed both
+tile sizes. All three full-model dumps again matched the saved
+`70e745aa` control byte for byte across 31,784,960 FP32 logits.
+
+The 16,384-input list prompt reached 212.24 tok/s prefill and 38.71
+tok/s decode over 512 outputs. The corresponding saved control reached
+183.71 and 38.68. On the 2,048-position preset, the 62-token list
+prompt reached 41.328, 41.309 and 41.302 decode tok/s in three warm
+512-output runs. Every list generation matched the 512 reference IDs.
+The standard 41- and 256-token prompts also matched all 48 IDs each.
+
+The separate build without oneTBB passed 4/4 GPU tests and matched
+the 4,096-input FP32 dump exactly. The regular build reproduced both
+the first and second 4,096-input server responses of the saved control
+at 214.32 and 215.61 tok/s respectively. The cache-state difference
+described above remains observable.
+
+The validated engine SHA-256 is
+`e13b30a68615d305fa0aa19b6901f3bed74d676096764e8e472ec593059471f1`.
+The previous engine, checker and raw measurements are in
+`benchmarks/b50-long-70e745aa/` in the Intel benchmark workspace.
