@@ -18,11 +18,18 @@ float q6_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
             const int lo0 = p[half * 64 + lane];
             const int lo1 = p[half * 64 + 32 + lane];
             const int hi = p[128 + half * 32 + lane];
+            // Each pair of signed scales covers one group of 32 columns.
+            // Block stride is 210 bytes, so use unaligned word loads.
+            const auto* scales = p + 192 + 8 * half;
+            uint32_t first, second;
+            std::memcpy(&first, scales, 4);
+            std::memcpy(&second, scales + 4, 4);
+#pragma unroll
             for (int g = 0; g < 4; ++g) {
                 const int group = half * 4 + g;
                 const int low = ((g % 2 ? lo1 : lo0) >> (4 * (g / 2))) & 15;
                 const int high = (hi >> (2 * g)) & 3;
-                const int s = static_cast<int8_t>(p[192 + 2 * group + lane / 16]);
+                const int s = int8_t((g < 2 ? first : second) >> (16 * (g % 2) + 8 * (lane / 16)));
                 sum += d * s * ((low | (high << 4)) - 32) * x[b * 256 + group * 32 + lane];
             }
         }

@@ -610,3 +610,32 @@ was 0.000282 (rounded up) and the RMS difference was 0.0000293. The two
 optimized builds produced identical logit dumps. The CPU suite passed all
 three tests, the B50 suite passed all four including XMX, and both shapes
 of the standalone FP16 and INT8 matrix checks passed.
+
+### Q6_K scale loads
+
+The output head still reads the original 210-byte Q6_K blocks. For each
+half block, two unaligned word loads fetch all eight signed scales. Lanes
+select the byte for their 16-column group. This leaves both the order of
+accumulation and the cache size unchanged.
+
+In two isolated sweeps of a 39,945-row chunk from `output.weight`, median
+time fell from 669 and 671 µs to 423 and 449 µs. Every FP32 output matched
+bit for bit. An experimental 256-byte layout with precomputed FP32 scales
+took 440 and 448 µs and used more memory. It was discarded. Flattening the
+eight expert routes also showed inconsistent gains across IQ formats.
+
+| Input / output | 91421b4b | Paired Q6_K scale loads | Median prompt |
+| --- | ---: | ---: | ---: |
+| 41 / 48 | 36.947 tok/s | 39.121 tok/s | 932.91 ms |
+| 256 / 48 | 36.135 tok/s | 38.298 tok/s | 5926.25 ms |
+| 62 / 512 | 36.243 tok/s | 38.208 tok/s | 1433.19 ms |
+
+Warm long runs measured 38.359, 38.208 and 38.126 tok/s. All three prompts
+matched their reference IDs on warm-up and all three repetitions. The
+32-step logit dump was byte-identical to 91421b4b. Peak sampled resident
+memory was 13.43 GiB.
+
+With XMX disabled on 91421b4b, the 41-token prompt gave 37.525 tok/s and
+the 512-token generation gave 35.060 tok/s. The corresponding XMX rates
+were 36.947 and 36.243. The preset retains XMX for sustained generation.
+The expert projections use packed integer decoding and FP32 arithmetic.
