@@ -13668,8 +13668,7 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_iota.ptr, iota.data(), size_t(kMaxVerifyTokens) * sizeof(int), cudaMemcpyHostToDevice), "init d_iota");
             iota_cap = kMaxVerifyTokens;
         }
-        if (ple_auto_window && ple_rows.enabled() && req_batch == 1 && !live_lora_reserve)
-            init_ple_device_rows(elastic_kv_extra, prefix_bytes);
+        init_ple_device_rows(elastic_kv_extra, prefix_bytes, req_batch, live_lora_reserve != 0);
         layer_lora_gen.assign(layers.size(), 0);
         reset();
     }
@@ -15563,15 +15562,22 @@ struct GpuModel::Impl {
         return false;
     }
 
-    void init_ple_device_rows(size_t kv_growth, size_t prefix_bytes) {
+    void init_ple_device_rows(size_t kv_growth, size_t prefix_bytes, int batch, bool live_lora) {
         size_t limit = 0;
         if (!parse_env_mib("TINTERO_QWEN4_PLE_VRAM_CACHE_MIB", limit) || !limit) return;
+        auto ignored = [](const char* reason) {
+            std::fprintf(stderr, "tintero: TINTERO_QWEN4_PLE_VRAM_CACHE_MIB ignored (%s)\n", reason);
+        };
+        if (!has_any_ple) return ignored("model has no PLE");
+        if (!gfx1201) return ignored("requires gfx1201");
+        if (batch != 1 || live_lora) return ignored("requires one sequence and no live LoRA");
+        if (!ple_auto_window || !ple_rows.enabled()) return ignored("requires automatic buffered PLE reads");
         // Only formats with a matching packed gather and host unpack path.
         if (ple_table.type != QUANT_Q8_0 && ple_table.type != QUANT_IQ4_NL &&
-            ple_table.type != QUANT_Q5_0) return;
+            ple_table.type != QUANT_Q5_0) return ignored("unsupported PLE format");
         const size_t stride = ple_table.row_bytes;
         if (ple_table.width != ple_head_dim || ple_head_dim < 32 || ple_head_dim % 32 ||
-            stride + 8 > size_t(ple_head_dim) * sizeof(float)) return;
+            stride + 8 > size_t(ple_head_dim) * sizeof(float)) return ignored("unsupported PLE row layout");
         size_t free = 0, total = 0;
         check_cuda(cudaMemGetInfo(&free, &total), "query PLE cache headroom");
         size_t available = 0;
@@ -15580,7 +15586,7 @@ struct GpuModel::Impl {
         const size_t chunk = size_t(std::max(prefill_chunk, kMaxVerifyTokens)) * ple_n_heads;
         const size_t keep = kv_growth + prefix_bytes + vram_headroom;
         const size_t slots = PleDeviceRows::capacity(limit, free, keep, available, stride, ple_table.rows, chunk);
-        if (!slots) return;
+        if (!slots) return ignored("no slots fit the cache budget and memory limits");
         try {
             PleDeviceRows index;
             index.init(slots);
