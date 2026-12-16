@@ -7246,13 +7246,20 @@ __global__ void moe_grouped_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gat
     const int start = exp_offsets[exp];
     const int end = exp_offsets[exp + 1];
     if (start == end) return;
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+#if defined(__gfx1201__)
+    // One Wave32 owns a row, so its weight address is uniform.
+    if constexpr (Verify2048) row = __builtin_amdgcn_readfirstlane(row);
+#endif
     if (row >= ff_dim) return;
     const int lane = threadIdx.x;
     const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
     const uint8_t* g_row = gate_exps + e_idx * g_eb + size_t(row) * g_rb;
     const uint8_t* u_row = up_exps + e_idx * u_eb + size_t(row) * u_rb;
-    for (int t = start; t < end; ) {
+    // Top-k selects an expert at most once per token. During short
+    // verification the entire bucket therefore fits in one group.
+    static_assert(MAX_NT == 2 || MAX_NT == 4);
+    for (int t = start; t < end; t = Verify2048 ? end : t + MAX_NT) {
         const int rem = end - t;
         if constexpr (MAX_NT >= 4) {
             if (rem >= 4) {
@@ -7263,7 +7270,6 @@ __global__ void moe_grouped_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gat
                     #pragma unroll
                     for (int k = 0; k < 4; ++k) moe_mid[size_t(t + k) * ff_dim + row] = (g[k] * d_sigmoid(g[k])) * u[k];
                 }
-                t += 4;
                 continue;
             }
             if (rem == 3) {
@@ -7274,7 +7280,6 @@ __global__ void moe_grouped_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gat
                     #pragma unroll
                     for (int k = 0; k < 3; ++k) moe_mid[size_t(t + k) * ff_dim + row] = (g[k] * d_sigmoid(g[k])) * u[k];
                 }
-                t += 3;
                 continue;
             }
         }
@@ -7286,13 +7291,11 @@ __global__ void moe_grouped_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gat
                 moe_mid[size_t(t + 0) * ff_dim + row] = (g[0] * d_sigmoid(g[0])) * u[0];
                 moe_mid[size_t(t + 1) * ff_dim + row] = (g[1] * d_sigmoid(g[1])) * u[1];
             }
-            t += 2;
         } else {
             const int tids[1] = {bucket_tok[t]};
             float g[1], u[1];
             dot_iq_q8_1_gate_up_rows<Q, 1, step>(g_row, u_row, hidden_q, hidden_ds, tids, K, lane, g, u);
             if (lane == 0) moe_mid[size_t(t) * ff_dim + row] = (g[0] * d_sigmoid(g[0])) * u[0];
-            t += 1;
         }
     }
 }
@@ -8013,7 +8016,10 @@ __global__ void moe_grouped_down_slot_kernel(const uint8_t* __restrict__ down_ex
     const int start = exp_offsets[exp];
     const int end = exp_offsets[exp + 1];
     if (start == end) return;
-    const int row = (blockIdx.x * blockDim.y + threadIdx.y) * (Verify2048 ? 2 : 1);
+    int row = (blockIdx.x * blockDim.y + threadIdx.y) * (Verify2048 ? 2 : 1);
+#if defined(__gfx1201__)
+    if constexpr (Verify2048) row = __builtin_amdgcn_readfirstlane(row);
+#endif
     if (row >= width) return;
     const int lane = threadIdx.x;
     const uint8_t* w_row = down_exps + size_t(slot_of ? slot_of[exp] : exp) * expert_bytes + size_t(row) * row_bytes;
@@ -16626,8 +16632,7 @@ struct GpuModel::Impl {
 #ifdef STRATA_USE_HIP
         // Layer-major windows can contain more assignments than one block can hold.
         if (use_wave_router(M) && M <= 2048) {
-            moe_bucket8_kernel<<<1, 1024, 0, stream>>>(
-                ids, weights, M, offsets, tokens, bucket_w, positions, active, n_active);
+            launch_moe_bucket8(ids, weights, M, offsets, tokens, bucket_w, positions, active, n_active, stream);
             return;
         }
 #endif

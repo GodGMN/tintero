@@ -3319,6 +3319,66 @@ dispatch exceeded 0.7 ms in that repeat. Both traces retained the
 same 80,753 launches, down from 95,153. All 129 IDs matched the
 reference in each mode. All three MTP runs accepted 68 of 116 drafts.
 
+### Short MoE groups on gfx1201
+
+The [eight-way router](../../src/qwen4/moe_route.cuh) uses a block of
+256 threads for up to 16 tokens. One slot per thread covers all 128
+possible assignments and lets the block clear all 256 expert counters
+in parallel. Windows of 17 to 2,048 tokens keep 1,024 threads and
+16 slots per thread. The [router test](../../tests/qwen4_router_fp32_test.cu)
+checks ties on both sides of the cutoff, including the inverse mapping
+from each route to its position in the bucket.
+
+During single-request MTP verification with two to four tokens, each
+token can select a given expert only once. The grouped IQ gate/up
+kernel therefore processes each nonempty bucket in a single pass.
+At model width 2,048, expert width 512 and eight routes, the gate/up
+and down kernels also tell the compiler that the weight row index
+is uniform across each Wave32. The arithmetic order stays the same.
+
+Use `TINTERO_QWEN4_RDNA4_GROUPED_MOE=0` to disable the grouped
+verification specialization. `TINTERO_QWEN4_RDNA4_MOE_ROUTE=0`
+disables the wave router and its bucket kernel.
+
+The Radeon AI PRO R9700 ran two gfx1201 release binaries on
+Ubuntu 24.04.5 LTS, one built from `b49925a5` and one with these
+changes. Both used Qwen4-35B-A3B-GSQ-RCO IQ3_XXS, an FP16 KV cache,
+512 MiB of PLE cache in VRAM, greedy sampling and no prefix reuse.
+After a warm-up, each measurement covered 256 decode steps following
+the first output token. The table reports medians of three requests
+per input and mode.
+
+| MTP | Input | Baseline (tok/s) | Updated (tok/s) | Change |
+| --- | --- | ---: | ---: | ---: |
+| On | Python, 57 | 248.24 | 249.30 | +0.42% |
+| On | Prose, 4K | 179.65 | 180.63 | +0.55% |
+| On | Code, 32K | 231.58 | 233.36 | +0.77% |
+| Off | Python, 57 | 126.00 | 125.72 | -0.22% |
+| Off | Prose, 4K | 114.66 | 118.60 | +3.43% |
+| Off | Code, 32K | 116.95 | 117.62 | +0.57% |
+
+All 4,626 output IDs matched within each mode, along with the counts
+of drafts offered and accepted.
+
+Two alternating pairs of `rocprofv3` traces used the 4K prose prompt
+with MTP, `--ctx 8192 --gen 129`. Times sum the kernel durations over
+the 128 decode steps after prompt sampling.
+
+| GPU work | Launches | Base 1 (ms) | Updated 1 (ms) | Base 2 (ms) | Updated 2 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Grouped IQ gate/up | 2,400 | 62.558 | 61.208 | 62.860 | 71.014 |
+| Grouped down | 2,400 | 52.873 | 41.474 | 47.334 | 41.812 |
+| Expert buckets | 2,437 | 5.101 | 4.397 | 4.955 | 4.281 |
+| Combined | 7,237 | 120.533 | 107.079 | 115.148 | 117.107 |
+| All kernels | 80,753 | 624.094 | 601.645 | 635.910 | 629.108 |
+
+The median dispatch fell from 25.28 to 24.72 microseconds for gate/up,
+17.28 to 16.40 for down and 2.00 to 1.72 for bucketing in the first
+pair. The second pair moved in the same direction. Individual stalls
+of 3.67 to 9.69 ms affected the sums for both binaries. The host was
+also copying files during part of the run. The small MTP throughput
+changes fall within the variation seen in the control without MTP.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

@@ -58,6 +58,7 @@ static __global__ void moe_route8_kernel(const float* __restrict__ logits, int* 
 
 // One block handles at most 2,048 tokens. Retain the slot returned by
 // the histogram atomic so the scatter needs no second atomic cursor.
+template<int Steps>
 static __global__ void moe_bucket8_kernel(
         const int* __restrict__ ids, const float* __restrict__ weights, int tokens,
         int* __restrict__ offsets, int* __restrict__ bucket_tok, float* __restrict__ bucket_w,
@@ -66,10 +67,10 @@ static __global__ void moe_bucket8_kernel(
     const int tid = threadIdx.x;
     if (tid < 256) counts[tid] = 0;
     __syncthreads();
-    int slots[16];
+    int slots[Steps];
     #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int i = tid + j * 1024;
+    for (int j = 0; j < Steps; ++j) {
+        const int i = tid + j * blockDim.x;
         if (i < tokens * 8) {
             const int e = ids[i];
             slots[j] = (atomicAdd(counts + e, 1) << 8) | e;
@@ -108,14 +109,28 @@ static __global__ void moe_bucket8_kernel(
     }
     __syncthreads();
     #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int i = tid + j * 1024;
+    for (int j = 0; j < Steps; ++j) {
+        const int i = tid + j * blockDim.x;
         if (i < tokens * 8) {
             const int dst = prefix[slots[j] & 255] + (slots[j] >> 8);
             bucket_tok[dst] = i / 8;
             bucket_w[dst] = weights[i];
             bucket_pos[i] = dst;
         }
+    }
+}
+
+// Short verification needs only one slot per thread. Keep 256 threads
+// to clear all expert counters in parallel.
+inline void launch_moe_bucket8(const int* ids, const float* weights, int tokens,
+                               int* offsets, int* bucket_tok, float* bucket_w, int* bucket_pos,
+                               int* active, int* n_active, hipStream_t stream) {
+    if (tokens <= 16) {
+        moe_bucket8_kernel<1><<<1, 256, 0, stream>>>(
+            ids, weights, tokens, offsets, bucket_tok, bucket_w, bucket_pos, active, n_active);
+    } else {
+        moe_bucket8_kernel<16><<<1, 1024, 0, stream>>>(
+            ids, weights, tokens, offsets, bucket_tok, bucket_w, bucket_pos, active, n_active);
     }
 }
 
