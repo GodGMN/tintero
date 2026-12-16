@@ -71,6 +71,96 @@ struct SyclDeltaState {
         });
     }
 
+    // All prompt chunks contain a multiple of four tokens. Read raw QKV
+    // projections without overwriting earlier taps, then commit the last
+    // four samples to the ring. Its next write position stays unchanged.
+    void prefill(sycl::queue& q, size_t key_heads, size_t heads, float eps, size_t batch,
+                 const float* qkv, float* beta, float* filtered, float* output) {
+        const size_t n = channels, width = heads * dim, stride = n + width;
+        const size_t current = slot;
+        auto* past = history->data();
+        const auto* kernel = parameters->data();
+        const auto* dt = kernel + 4 * n;
+        const auto* a = dt + heads;
+        const auto* norm = a + heads;
+        auto* alpha = beta + heads;
+        q.parallel_for(sycl::nd_range<1>(batch * n, dim), [=](sycl::nd_item<1> item) {
+            const size_t index = item.get_global_id(0), pos = index / n, i = index % n;
+            // Collect the four samples before the dot product. Interleaving
+            // selection with accumulation changed rounding on the B50.
+            float taps[4];
+            float v = 0;
+#pragma unroll
+            for (size_t t = 0; t < 4; ++t) {
+                const size_t j = pos + t;
+                const float raw = j < 3 ? past[((current + j + 1) % 4) * n + i]
+                                        : qkv[(j - 3) * stride + i];
+                taps[t] = raw;
+            }
+            for (size_t t = 0; t < 4; ++t) v += taps[t] * kernel[i * 4 + t];
+            v *= 1.0f / (1.0f + sycl::exp(-v));
+            if (i < 2 * key_heads * dim) {
+                const float energy = sycl::reduce_over_group(item.get_group(), v * v, sycl::plus<float>());
+                v *= 1.0f / sycl::sqrt(energy + eps);
+            }
+            filtered[index] = v;
+            if (i < heads) {
+                const size_t j = pos * 2 * heads + i;
+                const float u = alpha[j] + dt[i];
+                alpha[j] = sycl::exp(a[i] * (sycl::fmax(u, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(u)))));
+                beta[j] = 1.0f / (1.0f + sycl::exp(-beta[j]));
+            }
+        });
+        q.parallel_for(sycl::range<1>(4 * n), [=](sycl::id<1> id) {
+            const size_t pos = id[0] / n, i = id[0] % n;
+            past[((current + pos) % 4) * n + i] = qkv[(batch - 4 + pos) * stride + i];
+        });
+
+        // One subgroup owns a state row for the full chunk. The two
+        // reductions per token keep the same FP32 channel order as decode.
+        constexpr size_t lanes = 32;
+        auto* matrix = memory.data();
+        q.parallel_for(sycl::nd_range<1>(width * lanes, lanes),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+            const size_t row = item.get_group(0), lane = item.get_local_id(0), h = row / dim;
+            auto* values = matrix + row * dim;
+            float state[dim / lanes];
+            for (size_t j = 0; j < dim / lanes; ++j) state[j] = values[lane + j * lanes];
+#pragma unroll 1
+            for (size_t pos = 0; pos < batch; ++pos) {
+                const auto* input = filtered + pos * n;
+                const auto* query = input + (h % key_heads) * dim;
+                const auto* key = query + key_heads * dim;
+                const size_t control = pos * 2 * heads + h;
+                float prediction = 0;
+                for (size_t j = 0; j < dim / lanes; ++j) {
+                    state[j] *= alpha[control];
+                    prediction += state[j] * key[lane + j * lanes];
+                }
+                prediction = sycl::reduce_over_group(item.get_sub_group(), prediction, sycl::plus<float>());
+                const float delta = (input[2 * key_heads * dim + row] - prediction) * beta[control];
+                float sum = 0;
+                for (size_t j = 0; j < dim / lanes; ++j) {
+                    const size_t i = lane + j * lanes;
+                    state[j] += delta * key[i];
+                    sum += state[j] * query[i];
+                }
+                sum = sycl::reduce_over_group(item.get_sub_group(), sum, sycl::plus<float>());
+                if (!lane) output[pos * width + row] = sum;
+            }
+            for (size_t j = 0; j < dim / lanes; ++j) values[lane + j * lanes] = state[j];
+        });
+
+        q.parallel_for(sycl::nd_range<1>(batch * width, dim), [=](sycl::nd_item<1> item) {
+            const size_t i = item.get_global_id(0);
+            const float v = output[i] * (1.0f / sycl::sqrt(float(dim)));
+            const float energy = sycl::reduce_over_group(item.get_group(), v * v, sycl::plus<float>());
+            const float inv = 1.0f / sycl::sqrt(energy / dim + eps);
+            const float z = qkv[(i / width) * stride + n + i % width];
+            output[i] = v * (inv * norm[item.get_local_id(0)] * (1.0f / (1.0f + sycl::exp(-z))));
+        });
+    }
+
     void update(sycl::queue& q, size_t key_heads, size_t width, const float* x,
                 const float* d, const float* u, float* y) {
         constexpr size_t lanes = 32;

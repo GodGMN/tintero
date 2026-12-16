@@ -381,17 +381,18 @@ bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
     impl_->reserve(impl_->gate, batch * qkv.rows);
     impl_->reserve(impl_->up, batch * ba.rows);
     impl_->reserve(impl_->activated, batch * width);
-    impl_->reserve(impl_->output, x.size());
+    impl_->reserve(impl_->output, batch > 1 ? std::max(x.size(), batch * channels) : x.size());
     output.resize(x.size());
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
         impl_->project(qkv, wq, *impl_->input, *impl_->gate, batch);
         impl_->project(ba, wb, *impl_->input, *impl_->up, batch);
-        // The dense projections are independent. Ring slots and the delta
-        // matrix still advance in chronological order on the in-order queue.
-        for (size_t t = 0; t < batch; ++t)
-            state->step(q, key_heads, heads, eps, impl_->gate->data() + t * qkv.rows,
-                        impl_->up->data() + t * ba.rows, impl_->activated->data() + t * width);
+        if (batch > 1) {
+            state->prefill(q, key_heads, heads, eps, batch, impl_->gate->data(), impl_->up->data(),
+                           impl_->output->data(), impl_->activated->data());
+        } else {
+            state->step(q, key_heads, heads, eps, impl_->gate->data(), impl_->up->data(), impl_->activated->data());
+        }
         impl_->project(out, wo, *impl_->activated, *impl_->output, batch);
         q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
     } catch (...) {

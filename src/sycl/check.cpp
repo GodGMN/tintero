@@ -1,6 +1,7 @@
 #include "intel_device.hpp"
 #include "pool_scores.hpp"
 #include "projection.hpp"
+#include "recurrent.hpp"
 #include "ik2/gguf_reader.hpp"
 #include "qwen4/weight_codec.hpp"
 #include <bit>
@@ -50,6 +51,52 @@ void check_pool_scores() {
     if (top_pools(tied, 5) != std::vector<int>{0, 1, 63, 64, 128})
         throw std::runtime_error("Mismatched QSA pool order or tie break");
     std::cout << "QSA pool scores PASS\n";
+}
+
+void check_recurrence(sycl::queue& queue) {
+    using namespace tintero::intel;
+    using State = qwen4::SyclDeltaState;
+    if (!supports_subgroup32(queue.get_device()) ||
+        queue.get_device().get_info<sycl::info::device::max_work_group_size>() < State::dim) return;
+    constexpr size_t heads = 4, keys = 2, width = heads * State::dim;
+    constexpr size_t channels = 2 * keys * State::dim + width;
+    constexpr size_t stride = channels + width, cells = width * State::dim;
+    // Prime the ring once, cross chunk boundaries, then resume one-token decode.
+    constexpr size_t tokens = 1 + 16 + 8 + 4 + 1;
+    std::mt19937 rng(934);
+    std::uniform_real_distribution<float> random(-1, 1);
+    std::vector<float> params(4 * channels + 2 * heads + State::dim);
+    std::vector<float> raw(tokens * stride), controls(tokens * 2 * heads);
+    for (auto* values : {&params, &raw, &controls})
+        for (auto& v : *values) v = random(rng);
+    for (size_t h = 0; h < heads; ++h)
+        params[4 * channels + heads + h] = -std::abs(params[4 * channels + heads + h]);
+    auto run = [&](bool batched) {
+        State state(queue, cells, channels, params);
+        State::Buffer x(queue, raw.size()), b(queue, controls.size()), y(queue, tokens * width);
+        State::Buffer scratch(queue, 16 * channels);
+        queue.copy(raw.data(), x.data(), raw.size());
+        queue.copy(controls.data(), b.data(), controls.size());
+        size_t pos = 0;
+        for (size_t chunk : {1, 16, 8, 4, 1}) {
+            if (batched && chunk > 1) {
+                state.prefill(queue, keys, heads, 1e-6f, chunk, x.data() + pos * stride,
+                              b.data() + pos * 2 * heads, scratch.data(), y.data() + pos * width);
+                pos += chunk;
+            } else {
+                for (size_t i = 0; i < chunk; ++i, ++pos)
+                    state.step(queue, keys, heads, 1e-6f, x.data() + pos * stride,
+                               b.data() + pos * 2 * heads, y.data() + pos * width);
+            }
+        }
+        std::vector<float> result(y.size() + cells + 4 * channels);
+        queue.copy(y.data(), result.data(), y.size());
+        queue.copy(state.memory.data(), result.data() + y.size(), cells);
+        queue.copy(state.history->data(), result.data() + y.size() + cells, 4 * channels).wait_and_throw();
+        return result;
+    };
+    if (run(false) != run(true)) throw std::runtime_error("Mismatched SYCL prompt recurrence");
+    std::cout << "Batched recurrence PASS\n";
 }
 
 void check_half_scales(sycl::queue& queue) {
@@ -292,6 +339,7 @@ int main(int argc, char** argv) try {
               << " memory_bytes=" << device.get_info<sycl::info::device::global_mem_size>() << '\n';
     if (argc == first) {
         check_pool_scores();
+        check_recurrence(queue);
         check_half_scales(queue);
         check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);
