@@ -816,3 +816,47 @@ last window accommodates the output and leaves the preset unchanged.
 .venv/bin/python -m tools.sycl_decode_bench --max-context 8192 --pad-to 4096
 .venv/bin/python -m tools.sycl_decode_bench --max-context 8448 --pad-to 8192 --runs 1
 ```
+
+At 8,192 input tokens the warm-up took 88.227 s and decoded at 38.428
+tok/s. The timed request took 88.153 s (92.93 input tok/s) and decoded
+at 38.394 tok/s. These requests matched each other on all 48 output IDs.
+There is no previous-binary control at this length. Peak sampled process
+residency was 13.80 GiB. These padded inputs measure throughput and cache
+growth. They do not measure long-range retrieval quality.
+
+On the installed binary with XMX disabled, a full 2,048-token warm-up
+followed by one timed request took 24.136 s for the timed prompt and
+decoded at 30.525 tok/s. Both reproduced the control IDs. The resident
+preset keeps XMX enabled.
+
+#### Installed executable and remaining limits
+
+An independent 512-token generation on the installed executable reproduced
+all 512 archived IDs at 41.322 tok/s and dispatched 5,580 XMX calls.
+The 25 samples with over 14,000,000 KiB resident showed a peak of
+13.46 GiB, mean board power of 70.07 W from the energy counter and
+peak package and memory temperatures of 67 °C and 68 °C. Both upstream
+ports reported 32 GT/s ×8. The driver reported PL2 in 24 samples and
+no thermal or PROCHOT events. No power settings were changed.
+
+An isolated SYCL read test streamed through 512 MiB of device memory,
+summing 16-byte vectors into one result per work-item. With 262,144
+work-items the median input rate across 40 profiled kernels was
+244.83 GB/s. The 1,886,265,344 bytes of cached matrices and 378,404,864
+bytes of selected expert slices per short decode step correspond to
+about 93.6 GB/s of logical weights at 41.311 tok/s. This estimate
+excludes KV, recurrent state, activations and other traffic. Caching
+can also change the number of bytes read from VRAM. Weight decoding,
+data reuse and kernel launches still warrant investigation. The absolute
+token-rate ceiling remains unknown.
+
+We also tested a Q8_0 layout grouping eight signed bytes per lane with
+a separate FP16 scale plane. Cycling through 16 matrices reduced the
+8,192 × 260 mixer projection from 22.24 to 19.18 µs and the 256 × 8,192
+projection from 18.01 to 17.19 µs. Repeating a single matrix slowed both
+projections. A full-engine prototype kept a second layout for decode,
+using about 343 MiB of additional device storage. The 41-token and
+512-output cases measured 41.699 and 41.359 tok/s with matching IDs.
+The maximum absolute difference in the short logit dump was 0.000376.
+The sustained difference of 0.048 tok/s was smaller than the spread of
+the original runs. We discarded the extra layout.
