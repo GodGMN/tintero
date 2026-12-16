@@ -704,3 +704,8 @@ In the final event profile, the two Q8_0 stream mixer projections cost
 3.22 ms per step, IQ3_S experts 2.39 ms and the Q6_K vocabulary projection
 2.16 ms. These measurements identify remaining work. Power limiting during
 this run does not establish a maximum token rate for the hardware.
+
+As a final compiler control, we rebuilt the unmodified 6bb94f81 sources
+with the same icpx 2026.2.1 Release settings as dba1d5eb. The 512-token
+warm runs measured 21.303, 21.266 and 21.240 tok/s. All IDs matched.
+The gain with a common compiler was 94.5% (21.266 to 41.360 tok/s).
