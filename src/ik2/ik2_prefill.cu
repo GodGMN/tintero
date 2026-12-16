@@ -499,8 +499,18 @@ bool blackwell_prefill_enabled() {
 }
 #endif
 
+bool prefill_exact_order_enabled() {
+    static const bool enabled = getenv("IK2_PREFILL_EXACT_ORDER") && atoi(getenv("IK2_PREFILL_EXACT_ORDER"));
+    return enabled;
+}
+
+bool served_prefill_warm_enabled() {
+    static const bool enabled = !(getenv("IK2_SERVED_PREFILL_WARM") && !atoi(getenv("IK2_SERVED_PREFILL_WARM")));
+    return enabled;
+}
+
 void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq16, const int* top, const float* w,
-                     const float* r_in, float* h_out, Work& W, ExpertCache& EC, double& t_exp) {
+                     const float* r_in, float* h_out, Work& W, ExpertCache& EC, double& t_exp, int pass = 0) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, S = T * c.K;
     const double te0 = now();
@@ -522,9 +532,6 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         else if (pfd) ++g_src_hist[3];
     }
     W.use_tot[l] += S;
-    W.start[0] = 0;
-    for (int e = 0; e < c.E; ++e) W.start[e + 1] = W.start[e] + W.cnt[e];
-    for (int e = 0; e < c.E; ++e) W.fill[e] = W.start[e];
 
     const int ps = l & 1;
     int* gidx = W.gidx_h[ps];
@@ -533,15 +540,30 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
     float* su = W.su_h[ps];
     float* wt = W.wt_h[ps];
     float* wtr = W.wtr_h[ps];
-    for (int i = 0; i < S; ++i) {
-        const int e = top[i], row = W.fill[e]++;
-        gidx[row] = i / c.K;
-        inv[i] = row;
-        sg[row] = Ly.scale[0].empty() ? 1.0f : Ly.scale[0][e];
-        su[row] = Ly.scale[1].empty() ? 1.0f : Ly.scale[1][e];
-        wt[i] = w[i] * (Ly.scale[2].empty() ? 1.0f : Ly.scale[2][e]);
-        wtr[row] = wt[i];
-    }
+    auto pack_rows = [&](const std::vector<int>* order) {
+        if (order) {
+            std::fill(W.start.begin(), W.start.end(), 0);
+            int cursor = 0;
+            for (int e : *order) {
+                W.start[e] = cursor;
+                W.fill[e] = cursor;
+                cursor += W.cnt[e];
+            }
+        } else {
+            W.start[0] = 0;
+            for (int e = 0; e < c.E; ++e) W.start[e + 1] = W.start[e] + W.cnt[e];
+            for (int e = 0; e < c.E; ++e) W.fill[e] = W.start[e];
+        }
+        for (int i = 0; i < S; ++i) {
+            const int e = top[i], row = W.fill[e]++;
+            gidx[row] = i / c.K;
+            inv[i] = row;
+            sg[row] = Ly.scale[0].empty() ? 1.0f : Ly.scale[0][e];
+            su[row] = Ly.scale[1].empty() ? 1.0f : Ly.scale[1][e];
+            wt[i] = w[i] * (Ly.scale[2].empty() ? 1.0f : Ly.scale[2][e]);
+            wtr[row] = wt[i];
+        }
+    };
 
     // the experts on a GPU: d -1 all of them (one GPU), else the ones it owns (IK2_EP), into X.tmp
     auto exec = [&](int d, Work& X, ExpertCache& XC, const uint16_t* xin) {
@@ -621,19 +643,66 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
 #else
         constexpr bool blackwell = false;
 #endif
+        const int pr = l % Work::kPfRing;
+        const bool pf = X.pf_layers[pr] == l && (int) X.pf_bs[pr].size() == c.E;
+        const int* pf_bs_ptr = (!staged && pf) ? X.pf_bs[pr].data() : nullptr;
         static const bool batch_prefill = getenv("IK2_BATCH_PREFILL") && atoi(getenv("IK2_BATCH_PREFILL"));
-        const bool batch = !blackwell && batch_prefill && d == -1 && !Ly.tab_h.empty() && n_miss == 0 && T >= 64 && C % 8 == 0 &&
-                           (size_t)S * (2 * std::max(C, F) + 4 * C) <= X.lg_cap * 4 &&
-                           (size_t)S * 2 * F * sizeof(float) <= X.gu32_bytes;
-        if (batch) {
-            for (int t = 0; t < T; ++t)
-                std::sort(inv + t * c.K, inv + (t + 1) * c.K);
-        }
+        const bool exact_order = prefill_exact_order_enabled();
+        const bool want_batch = !blackwell && batch_prefill && d == -1 && T >= 64 && C % 8 == 0;
+        const auto plan = ik2::plan_prefill_moe(W.cnt.data(), X.hit_exps, X.miss_exps, pf_bs_ptr,
+                                                staged ? kSB : Work::kMissBatch, want_batch, C, F, S,
+                                                X.lg_cap * sizeof(float), X.gu32_bytes);
+        if (d < 0) pack_rows(plan.use_batch ? &plan.row_order : nullptr);
+        if (plan.use_batch) ik2::sort_token_rows_by_expert(top, inv, T, c.K);
         CU(cudaMemcpyAsync(X.gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-        CU(cudaMemcpyAsync(X.inv, inv, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+        if (plan.use_batch) CU(cudaMemcpyAsync(X.inv, inv, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
         CU(cudaMemcpyAsync(X.sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
         CU(cudaMemcpyAsync(X.su, su, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
         CU(cudaMemcpyAsync(X.wtr, wtr, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+
+        // On the layer's last pass in a chunk, D2D-promote hot missed experts straight from the staging
+        // ring into VRAM hot slots (zero extra PCIe traffic) once all resident hits have finished on g_s.
+        const bool last_pass = staged && l < (int) served.layers.size() && pass + 1 >= served.layers[l].visits;
+        const bool staged_promote = staged && served.arena_mode && served_prefill_warm_enabled() && last_pass &&
+                                    n_miss > 0 && (plan.use_batch || !exact_order);
+        std::vector<int> promo_slot;
+        bool has_promos = false;
+        if (staged_promote) {
+            auto& sl = served.layers[l];
+            std::vector<std::pair<int, int>> miss_pairs;
+            miss_pairs.reserve(X.miss_exps.size());
+            for (int e : X.miss_exps) miss_pairs.push_back({e, -1});
+            const auto promos = served.decayed
+                ? sl.pool.plan_promotions(miss_pairs, served.scores.layer(l))
+                : sl.pool.plan_promotions(miss_pairs, W.use.data() + (size_t) l * c.E);
+            if (!promos.empty()) {
+                promo_slot.assign(c.E, -1);
+                for (const auto& pr_item : promos) promo_slot[pr_item.expert] = pr_item.slot;
+                has_promos = true;
+            }
+        }
+        auto promote_staged_batch = [&](int b) {
+            if (!has_promos) return;
+            auto& sl = served.layers[l];
+            for (int m = b * kSB; m < std::min(n_miss, (b + 1) * kSB); ++m) {
+                const int e = X.miss_exps[m];
+                const int dst_slot = promo_slot[e];
+                if (dst_slot >= 0) {
+                    CU(cudaMemcpyAsync(sl.cache + (size_t) dst_slot * sl.bytes, X.slot_ptrs[e], sl.bytes,
+                                       cudaMemcpyDeviceToDevice, g_s));
+                    ++served.d2d_promos;
+                    ++served.refills;
+                }
+            }
+        };
+        auto commit_promos = [&]() {
+            if (!has_promos) return;
+            auto& sl = served.layers[l];
+            served.build_table(Ly, sl, c.E);
+            CU(cudaMemcpyAsync(served.device + sl.offset, served.host + sl.offset,
+                               (size_t) c.E * sizeof(*served.host), cudaMemcpyHostToDevice, g_s));
+        };
+
         auto gate_up_product = [&](int e, const uint16_t* input, float* output) {
             const uint8_t* blob = X.slot_ptrs[e];
             if (Ly.ty[0] == Ly.ty[1]) {
@@ -649,33 +718,58 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             k::decode_f16(Ly.ty[2], down, (size_t)C * F, X.w16, g_s);
             gemm16(X.w16, C, F, hidden, W.cnt[e], output, C);
         };
-        if (batch) {
-            // Attention has finished. Its temporary output is free until the next visit.
-            uint16_t* sorted_input = (uint16_t*)X.lg;
-            float* sorted_out = (float*)(sorted_input + (size_t)S * std::max(C, F));
-            gather_f16_16_kernel<<<S, 256, 0, g_s>>>(xin, X.gidx, S, C, sorted_input);
-            for (int e : X.hit_exps) {
-                const size_t offset = W.start[e];
-                gate_up_product(e, sorted_input + offset * C, X.gu32 + offset * 2 * F);
-                add_expert_lora_h16(Ly, false, sorted_input + offset * C, nullptr, nullptr, e, W.cnt[e], nullptr, 0,
-                                    2 * F, X.gu32 + offset * 2 * F, 2 * F);
-            }
-            k::swiglu_cap_f32(X.gu32, S, F, X.sg, X.su, c.gate_cap, c.up_cap, sorted_input, g_s);
-            for (int e : X.hit_exps) {
-                const size_t offset = W.start[e];
-                down_product(e, sorted_input + offset * F, sorted_out + offset * C);
-                add_expert_lora_h16(Ly, true, sorted_input + offset * F, nullptr, nullptr, e, W.cnt[e], nullptr, 0, C,
-                                    sorted_out + offset * C, C);
+        if (plan.use_batch) {
+            // Attention has finished. Its temporary output holds [S][C] f32 outputs followed by one group's
+            // [max_group_rows][max(C, F)] f16 inputs/hidden activations. Resident hits run first with zero
+            // waits while g_cs stages misses; combine_prefill_groups still reduces in exact ascending expert order.
+            float* sorted_out = X.lg;
+            uint16_t* sorted_input = (uint16_t*) (X.lg + (size_t) S * C);
+            int pf_waited = -1, miss_waited = -1;
+            for (const auto& g : plan.groups) {
+                if (g.kind == ik2::PrefillMoeGroup::Kind::kPrefetchHits) {
+                    if (g.wait_batch > pf_waited)
+                        CU(cudaStreamWaitEvent(g_s, X.pf_evs[pr][pf_waited = g.wait_batch], 0));
+                } else if (g.kind == ik2::PrefillMoeGroup::Kind::kMissBatch) {
+                    if (staged) {
+                        CU(cudaStreamWaitEvent(g_s, served.stage_copied[g.wait_batch % kSR], 0));
+                    } else if (cst != g_s && g.wait_batch > miss_waited) {
+                        CU(cudaStreamWaitEvent(g_s, X.miss_ev[miss_waited = g.wait_batch], 0));
+                    }
+                }
+                const int g_off = g.row_start;
+                const int g_rows = g.row_count;
+                gather_f16_16_kernel<<<g_rows, 256, 0, g_s>>>(xin, X.gidx + g_off, g_rows, C, sorted_input);
+                for (int e : g.exps) {
+                    const size_t local = (size_t) (W.start[e] - g_off);
+                    gate_up_product(e, sorted_input + local * C, X.gu32 + local * 2 * F);
+                    add_expert_lora_h16(Ly, false, sorted_input + local * C, nullptr, nullptr, e, W.cnt[e], nullptr, 0,
+                                        2 * F, X.gu32 + local * 2 * F, 2 * F);
+                }
+                k::swiglu_cap_f32(X.gu32, g_rows, F, X.sg + g_off, X.su + g_off, c.gate_cap, c.up_cap, sorted_input, g_s);
+                for (int e : g.exps) {
+                    const size_t local = (size_t) (W.start[e] - g_off);
+                    const size_t out_row = (size_t) W.start[e];
+                    down_product(e, sorted_input + local * F, sorted_out + out_row * C);
+                    add_expert_lora_h16(Ly, true, sorted_input + local * F, nullptr, nullptr, e, W.cnt[e], nullptr, 0, C,
+                                        sorted_out + out_row * C, C);
+                }
+                if (staged && g.kind == ik2::PrefillMoeGroup::Kind::kMissBatch) {
+                    const int b = g.wait_batch;
+                    promote_staged_batch(b);
+                    CU(cudaEventRecord(served.stage_done[b % kSR], g_s));
+                    if (b + kSR < n_stage) stage_batch(b + kSR);
+                }
             }
             combine_prefill_groups<<<T, 256, 0, g_s>>>(sorted_out, X.inv, X.wtr, C, c.K, X.tmp);
-            X.pf_layers[l % Work::kPfRing] = -1;
+            commit_promos();
+            X.pf_layers[pr] = -1;
             return;
         }
         CU(cudaMemsetAsync(X.tmp, 0, (size_t) T * C * 4, g_s));
 
-        // Each expert: its tokens gathered, gate/up, SwiGLU, down, then added into tmp with their weights. The experts run
-        // in index order whatever is cached (each waiting for its copies), so the sums' order and the result do not
-        // depend on the cache. Only [T][C] of scratch: no [T * K][C] copies of the inputs or the outputs.
+        // Each expert: its tokens gathered, gate/up, SwiGLU, down, then added into tmp with their weights.
+        // By default, resident hits run before misses so compute overlaps with H2D staging on g_cs (which can
+        // change FP32 scatter_add order by ~1 ULP); set IK2_PREFILL_EXACT_ORDER=1 for strict index order.
         auto run_exp = [&](int e) {
             const int cnt_e = W.cnt[e], st_e = W.start[e];
 #ifndef STRATA_USE_HIP
@@ -697,32 +791,55 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             }
             scatter_add_rows_kernel<<<cnt_e, 256, 0, g_s>>>(X.y32, X.gidx + st_e, X.wtr + st_e, C, X.tmp, C);
         };
-        const bool pf = X.pf_layers[l % Work::kPfRing] == l;
-        X.miss_pos.assign(c.E, -1);
-        for (int m = 0; m < n_miss; ++m) X.miss_pos[X.miss_exps[m]] = m;
         int pf_waited = -1, miss_waited = -1;
-        for (int e = 0; e < c.E; ++e) {
-            if (!W.cnt[e] || (d >= 0 && ep_owner(l, e) != d)) continue;
-            if (staged) {
-                const int m = X.miss_pos[e];
-                if (m >= 0 && m / kSB > miss_waited)
-                    CU(cudaStreamWaitEvent(g_s, served.stage_copied[(miss_waited = m / kSB) % kSR], 0));
-                run_exp(e);
-                if (m >= 0 && (m % kSB == kSB - 1 || m == n_miss - 1)) {   // the batch's last expert has run
-                    const int b = m / kSB;
+        if (!exact_order) {
+            for (const auto& g : plan.groups) {
+                if (g.kind == ik2::PrefillMoeGroup::Kind::kPrefetchHits) {
+                    if (g.wait_batch > pf_waited)
+                        CU(cudaStreamWaitEvent(g_s, X.pf_evs[pr][pf_waited = g.wait_batch], 0));
+                } else if (g.kind == ik2::PrefillMoeGroup::Kind::kMissBatch) {
+                    if (staged) {
+                        CU(cudaStreamWaitEvent(g_s, served.stage_copied[g.wait_batch % kSR], 0));
+                    } else if (cst != g_s && g.wait_batch > miss_waited) {
+                        CU(cudaStreamWaitEvent(g_s, X.miss_ev[miss_waited = g.wait_batch], 0));
+                    }
+                }
+                for (int e : g.exps) run_exp(e);
+                if (staged && g.kind == ik2::PrefillMoeGroup::Kind::kMissBatch) {
+                    const int b = g.wait_batch;
+                    promote_staged_batch(b);
                     CU(cudaEventRecord(served.stage_done[b % kSR], g_s));
                     if (b + kSR < n_stage) stage_batch(b + kSR);
                 }
-                continue;
             }
-            if (pf && X.pf_bs[l % Work::kPfRing][e] >= 0 && X.pf_bs[l % Work::kPfRing][e] > pf_waited)
-                CU(cudaStreamWaitEvent(g_s, X.pf_evs[l % Work::kPfRing][pf_waited = X.pf_bs[l % Work::kPfRing][e]], 0));
-            if (X.miss_pos[e] >= 0 && cst != g_s && X.miss_pos[e] / Work::kMissBatch > miss_waited)
-                CU(cudaStreamWaitEvent(g_s, X.miss_ev[miss_waited = X.miss_pos[e] / Work::kMissBatch], 0));
-            run_exp(e);
+            commit_promos();
+        } else {
+            X.miss_pos.assign(c.E, -1);
+            for (int m = 0; m < n_miss; ++m) X.miss_pos[X.miss_exps[m]] = m;
+            for (int e = 0; e < c.E; ++e) {
+                if (!W.cnt[e] || (d >= 0 && ep_owner(l, e) != d)) continue;
+                if (staged) {
+                    const int m = X.miss_pos[e];
+                    if (m >= 0 && m / kSB > miss_waited)
+                        CU(cudaStreamWaitEvent(g_s, served.stage_copied[(miss_waited = m / kSB) % kSR], 0));
+                    run_exp(e);
+                    if (m >= 0 && (m % kSB == kSB - 1 || m == n_miss - 1)) {   // the batch's last expert has run
+                        const int b = m / kSB;
+                        CU(cudaEventRecord(served.stage_done[b % kSR], g_s));
+                        if (b + kSR < n_stage) stage_batch(b + kSR);
+                    }
+                    continue;
+                }
+                if (pf && X.pf_bs[pr][e] >= 0 && X.pf_bs[pr][e] > pf_waited)
+                    CU(cudaStreamWaitEvent(g_s, X.pf_evs[pr][pf_waited = X.pf_bs[pr][e]], 0));
+                if (X.miss_pos[e] >= 0 && cst != g_s && X.miss_pos[e] / Work::kMissBatch > miss_waited)
+                    CU(cudaStreamWaitEvent(g_s, X.miss_ev[miss_waited = X.miss_pos[e] / Work::kMissBatch], 0));
+                run_exp(e);
+            }
         }
-        X.pf_layers[l % Work::kPfRing] = -1;
+        X.pf_layers[pr] = -1;
     };
+    if (dual()) pack_rows(nullptr);
     if (g_ep) {   // GPU 1's experts on GPU 1 (the input over, its sums back), GPU 0's meanwhile
         CU(cudaEventRecord(g_ep_x, g_s));
         use_dev(1);
@@ -1151,6 +1268,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         const int* top = W.route_h;
         const float* w = (const float*) (W.route_h + S);
         pop_count(l, top, S);
+        if (gpu_served && served.decayed && served_prefill_warm_enabled()) {
+            served.scores.observe_prefill(l, top, T, c.K, M.V[vis].pass == 0);
+        }
         g_pf.lap(g_pf.route);
         if (!dump.empty()) {   // the experts picked, [T][K] int32 (compare with the reference's blk.L.picks)
             FILE* f = std::fopen((dump + "/blk." + std::to_string(vis) + ".picks.i32").c_str(), "wb");
@@ -1774,7 +1894,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
-        run_prefill_moe(M, Ly, l, T, W.x16, top, w, W.r, W.h, W, EC, t_exp);
+        run_prefill_moe(M, Ly, l, T, W.x16, top, w, W.r, W.h, W, EC, t_exp, M.V[vis].pass);
         g_pf.lap(g_pf.rest);
         dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
     }
@@ -1979,13 +2099,16 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         const int* top_h = W.route_h;
         const float* w_h = (const float*) (W.route_h + S);
         pop_count(l, top_h, S);
+        if (gpu_served && served.decayed && served_prefill_warm_enabled()) {
+            served.scores.observe_prefill(l, top_h, T, c.K, M.V[vis].pass == 0);
+        }
         g_pf.lap(g_pf.route);
         if (g_trace) {
             const int hdr[3] = {l, T, c.K};
             std::fwrite(hdr, 4, 3, g_trace);
             std::fwrite(top_h, 4, S, g_trace);
         }
-        run_prefill_moe(M, Ly, l, T, W.xq16_sup, top_h, w_h, W.r, W.h, W, EC, t_exp);
+        run_prefill_moe(M, Ly, l, T, W.xq16_sup, top_h, w_h, W.r, W.h, W, EC, t_exp, M.V[vis].pass);
         if (pf) prefetch(l + depth, depth);
         g_pf.lap(g_pf.rest);
     }

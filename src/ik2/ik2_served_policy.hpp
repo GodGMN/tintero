@@ -201,6 +201,9 @@ struct ServedScores {
     void next_token() {
         for (float& v : score) v *= decay;
     }
+    // Default prompt-end window for prefill score warming: at decay=0.96, 0.96^128 ~= 0.0054.
+    static constexpr int kPrefillTailWindow = 128;
+
     void next_tokens(int n) {
         if (n <= 0) return;
         const float factor = (n == 1) ? decay : std::pow(decay, float(n));
@@ -209,6 +212,32 @@ struct ServedScores {
     void pick(int layer, int expert) {
         float& v = score[std::size_t(layer) * experts + expert];
         v = std::min(cap, v + 1.0f);
+    }
+
+    // Update one layer's decayed LFU scores from a prefill chunk's routing picks (`top[T * K]`).
+    // Pass `decay_layer = true` once per physical layer per chunk (e.g. pass 0 of a looped core),
+    // and `false` on later passes of the same chunk so all passes accumulate onto one decayed baseline.
+    void observe_prefill(int layer, const int* top, int T, int K, bool decay_layer,
+                         int tail_window = kPrefillTailWindow) {
+        if (!top || T <= 0 || K <= 0 || experts <= 0 || layer < 0) return;
+        const std::size_t base = std::size_t(layer) * std::size_t(experts);
+        if (base + std::size_t(experts) > score.size()) return;
+        float* s = score.data() + base;
+        if (decay_layer) {
+            const float factor = std::pow(decay, float(T));
+            for (int e = 0; e < experts; ++e) s[e] *= factor;
+        }
+        const int win = std::max(1, tail_window);
+        const int t0 = std::max(0, T - win);
+        float w = 1.0f;
+        for (int t = T - 1; t >= t0; --t) {
+            const int* picks = top + std::size_t(t) * std::size_t(K);
+            for (int k = 0; k < K; ++k) {
+                const int e = picks[k];
+                if (e >= 0 && e < experts) s[e] = std::min(cap, s[e] + w);
+            }
+            w *= decay;
+        }
     }
     const float* layer(int l) const { return score.data() + std::size_t(l) * experts; }
 };
@@ -493,6 +522,145 @@ struct ServedHotPool {
         active = std::clamp(new_active, active, max_slots);
     }
 };
+
+// Execution schedule for one layer's prefill MoE: separates VRAM-resident hits from prefetched
+// hits and missing experts so compute runs all resident hits first while H2D DMA stages misses.
+struct PrefillMoeGroup {
+    enum class Kind { kResidentHits, kPrefetchHits, kMissBatch };
+    Kind kind = Kind::kResidentHits;
+    int wait_batch = -1;       // -1: ready immediately; >= 0: prefetch or miss/stage batch index
+    int row_start = 0;         // contiguous slice start in packed [0..S) rows when batched
+    int row_count = 0;         // total routed token rows in this group
+    std::vector<int> exps;     // experts executed in this group
+};
+
+struct PrefillMoePlan {
+    std::vector<PrefillMoeGroup> groups;
+    std::vector<int> row_order;   // active experts ordered group-by-group for contiguous batching
+    int max_group_rows = 0;
+    bool use_batch = false;
+};
+
+// Build a hits-first execution plan for `run_prefill_moe`.
+// - Resident hits run first with zero stream waits.
+// - Optional prefetched hits (`pf_batch[e] >= 0`) are grouped by ascending prefetch batch.
+// - Missing experts are grouped into `miss_batch_size` batches matching the staging ring or H2D copy batches.
+// When `want_batch` is true and the largest group fits in the prefill scratch (`lg_bytes` and `gu32_bytes`),
+// `use_batch` is enabled even with misses: each group runs one gather + SwiGLU + per-expert GEMMs into
+// `sorted_out`, and one `combine_prefill_groups` reduces in exact ascending expert order.
+inline PrefillMoePlan plan_prefill_moe(const int* cnt, const std::vector<int>& hit_exps,
+                                       const std::vector<int>& miss_exps, const int* pf_batch,
+                                       int miss_batch_size, bool want_batch, int C, int F, int S,
+                                       std::size_t lg_bytes, std::size_t gu32_bytes) {
+    PrefillMoePlan plan;
+    if (!cnt || S <= 0) return plan;
+
+    PrefillMoeGroup resident;
+    resident.kind = PrefillMoeGroup::Kind::kResidentHits;
+    std::vector<std::pair<int, int>> pf_pairs;
+    for (int e : hit_exps) {
+        const int n = cnt[e];
+        if (n <= 0) continue;
+        const int pb = pf_batch ? pf_batch[e] : -1;
+        if (pb >= 0) {
+            pf_pairs.push_back({pb, e});
+        } else {
+            resident.exps.push_back(e);
+            resident.row_count += n;
+        }
+    }
+
+    int row_cursor = 0;
+    auto emit_group = [&](PrefillMoeGroup&& g) {
+        if (g.exps.empty() || g.row_count <= 0) return;
+        g.row_start = row_cursor;
+        row_cursor += g.row_count;
+        plan.max_group_rows = std::max(plan.max_group_rows, g.row_count);
+        plan.row_order.insert(plan.row_order.end(), g.exps.begin(), g.exps.end());
+        plan.groups.push_back(std::move(g));
+    };
+
+    emit_group(std::move(resident));
+
+    if (!pf_pairs.empty()) {
+        std::stable_sort(pf_pairs.begin(), pf_pairs.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+        });
+        for (std::size_t i = 0; i < pf_pairs.size();) {
+            PrefillMoeGroup g;
+            g.kind = PrefillMoeGroup::Kind::kPrefetchHits;
+            g.wait_batch = pf_pairs[i].first;
+            while (i < pf_pairs.size() && pf_pairs[i].first == g.wait_batch) {
+                const int e = pf_pairs[i].second;
+                g.exps.push_back(e);
+                g.row_count += cnt[e];
+                ++i;
+            }
+            emit_group(std::move(g));
+        }
+    }
+
+    const int bs = std::max(1, miss_batch_size);
+    const int n_miss = int(miss_exps.size());
+    for (int b0 = 0, b = 0; b0 < n_miss; b0 += bs, ++b) {
+        const int b1 = std::min(n_miss, b0 + bs);
+        PrefillMoeGroup g;
+        g.kind = PrefillMoeGroup::Kind::kMissBatch;
+        g.wait_batch = b;
+        g.exps.reserve(std::size_t(b1 - b0));
+        for (int m = b0; m < b1; ++m) {
+            const int e = miss_exps[m];
+            if (cnt[e] <= 0) continue;
+            g.exps.push_back(e);
+            g.row_count += cnt[e];
+        }
+        emit_group(std::move(g));
+    }
+
+    if (want_batch && !plan.groups.empty() && C > 0 && F > 0 && (C % 8) == 0 && plan.max_group_rows > 0) {
+        // sorted_out occupies [S][C] floats at X.lg; sorted_input follows it with [max_group_rows][max(C, F)] f16.
+        const std::size_t out_bytes = std::size_t(S) * std::size_t(C) * sizeof(float);
+        const std::size_t in_bytes =
+            std::size_t(plan.max_group_rows) * std::size_t(std::max(C, F)) * sizeof(uint16_t);
+        const std::size_t gu_bytes =
+            std::size_t(plan.max_group_rows) * 2 * std::size_t(F) * sizeof(float);
+        plan.use_batch =
+            (out_bytes <= lg_bytes) && (in_bytes <= lg_bytes - out_bytes) && (gu_bytes <= gu32_bytes);
+    }
+    return plan;
+}
+
+// Sort each token's K packed row indices in `inv[t*K .. (t+1)*K)` by ascending expert id `top[t*K + k]`.
+// Keeps `combine_prefill_groups` FP32 summation order identical to ascending expert index order
+// regardless of hits-first or staged-batch row packing.
+inline void sort_token_rows_by_expert(const int* top, int* inv, int T, int K) {
+    if (!top || !inv || T <= 0 || K <= 1) return;
+    int exp_stack[64];
+    std::vector<int> exp_heap;
+    int* exps = exp_stack;
+    if (K > 64) {
+        exp_heap.resize(std::size_t(K));
+        exps = exp_heap.data();
+    }
+    for (int t = 0; t < T; ++t) {
+        const std::size_t base = std::size_t(t) * std::size_t(K);
+        for (int k = 0; k < K; ++k) exps[k] = top[base + k];
+        int* rows = inv + base;
+        for (int i = 1; i < K; ++i) {
+            const int e = exps[i];
+            const int r = rows[i];
+            int j = i - 1;
+            while (j >= 0 && (exps[j] > e || (exps[j] == e && rows[j] > r))) {
+                exps[j + 1] = exps[j];
+                rows[j + 1] = rows[j];
+                --j;
+            }
+            exps[j + 1] = e;
+            rows[j + 1] = r;
+        }
+    }
+}
 
 // Execution strategy for short-prompt grouped MoE under GPU-served experts.
 enum class ServedShortMode {
