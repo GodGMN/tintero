@@ -246,6 +246,7 @@ bool test_gemv_and_prefill(std::mt19937& rng) {
         {1539, 1024, 3, "multi-row M=3"},
         {1539, 1024, 8, "multi-row M=8"},
         {1539, 1024, 11, "chunked M=11"},
+        {8201, 512, 8, "wide-N single-pass M=8"},
         {197, 768, 17, "prefill partial tile M=17"},
         {128, 1024, 64, "prefill full tile M=64"},
         {300, 1024, 131, "prefill multi-tile M=131"},
@@ -466,6 +467,36 @@ bool test_python_fixture(const char* path) {
     return ok;
 }
 
+__global__ void bench_read_ceiling_kernel(const uint4* __restrict__ src, uint32_t* __restrict__ sink, size_t n_u4) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    uint32_t acc = 0u;
+    for (size_t i = idx; i < n_u4; i += stride) {
+        const uint4 v = src[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (acc == 0xdeadbeefu) sink[idx & 1023u] = acc;
+}
+
+template <typename Fn>
+double bench_median_us(cudaEvent_t start, cudaEvent_t stop, int warmup, int iters, int trials, Fn fn) {
+    for (int i = 0; i < warmup; ++i) fn(i);
+    CHECK(cudaDeviceSynchronize());
+    std::vector<double> samples;
+    samples.reserve(trials);
+    for (int t = 0; t < trials; ++t) {
+        CHECK(cudaEventRecord(start));
+        for (int i = 0; i < iters; ++i) fn(i);
+        CHECK(cudaEventRecord(stop));
+        CHECK(cudaEventSynchronize(stop));
+        float ms = 0.0f;
+        CHECK(cudaEventElapsedTime(&ms, start, stop));
+        samples.push_back(double(ms) * 1e3 / double(iters));
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[trials / 2];
+}
+
 void run_benchmarks() {
     cudaDeviceProp prop{};
     CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -473,31 +504,39 @@ void run_benchmarks() {
     CHECK(cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, 0));
     CHECK(cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, 0));
     const double peak_gbs = 2.0 * double(mem_khz) * 1e3 * (double(bus_bits) / 8.0) / 1e9;
-    std::printf("Device: %s (reported theoretical peak ~%.1f GB/s)\n", prop.name, peak_gbs);
+    std::printf("Device: %s (SMs=%d, reported theoretical peak ~%.1f GB/s)\n",
+                prop.name, prop.multiProcessorCount, peak_gbs);
 
     cudaEvent_t start, stop;
     CHECK(cudaEventCreate(&start));
     CHECK(cudaEventCreate(&stop));
 
-    // Measure empirical DRAM copy ceiling (256 MiB D2D memcpy) so bandwidth efficiency is clear.
+    // Measure empirical DRAM ceilings (128 MiB D2D memcpy + 256 MiB pure-read kernel) and warm GPU clocks.
     {
         constexpr size_t kCopyBytes = size_t(128) << 20;
         void *a = nullptr, *b = nullptr;
+        uint32_t* sink = nullptr;
         CHECK(cudaMalloc(&a, kCopyBytes));
         CHECK(cudaMalloc(&b, kCopyBytes));
+        CHECK(cudaMalloc(&sink, 4096));
         CHECK(cudaMemset(a, 0x11, kCopyBytes));
         CHECK(cudaMemcpy(b, a, kCopyBytes, cudaMemcpyDeviceToDevice));
         CHECK(cudaDeviceSynchronize());
-        CHECK(cudaEventRecord(start));
-        for (int i = 0; i < 8; ++i) CHECK(cudaMemcpyAsync(b, a, kCopyBytes, cudaMemcpyDeviceToDevice));
-        CHECK(cudaEventRecord(stop));
-        CHECK(cudaEventSynchronize(stop));
-        float ms = 0.0f;
-        CHECK(cudaEventElapsedTime(&ms, start, stop));
-        const double copy_gbs = (2.0 * double(kCopyBytes) * 8.0) / (double(ms) * 1e6);
-        std::printf("Empirical D2D memcpy ceiling (128 MiB): %.1f GB/s\n", copy_gbs);
+        const double copy_us = bench_median_us(start, stop, 4, 8, 5, [&](int) {
+            CHECK(cudaMemcpyAsync(b, a, kCopyBytes, cudaMemcpyDeviceToDevice));
+        });
+        const double copy_gbs = (2.0 * double(kCopyBytes)) / (copy_us * 1e3);
+
+        const int grid = std::max(64, prop.multiProcessorCount * 6);
+        const double read_us = bench_median_us(start, stop, 8, 16, 5, [&](int) {
+            bench_read_ceiling_kernel<<<grid, 256>>>(static_cast<const uint4*>(a), sink, kCopyBytes / 16);
+        });
+        const double read_gbs = double(kCopyBytes) / (read_us * 1e3);
+        std::printf("Empirical DRAM ceilings (128 MiB): pure-read %.1f GB/s (%.1f%% peak), D2D memcpy %.1f GB/s\n",
+                    read_gbs, 100.0 * read_gbs / peak_gbs, copy_gbs);
         CHECK(cudaFree(a));
         CHECK(cudaFree(b));
+        CHECK(cudaFree(sink));
     }
 
     struct Shape { int N, K; };
@@ -531,80 +570,55 @@ void run_benchmarks() {
         CHECK(cudaMemset(d_x, 0x3C, size_t(kMaxM) * s.K * sizeof(float)));
         CHECK(cudaMemset(d_xh, 0x3C, size_t(kMaxM) * s.K * sizeof(__half)));
         launch_quantize_q8_1(d_x, d_xq, d_xds, s.K, 8);
+        // Stabilize boost clocks before timing this shape.
+        for (int i = 0; i < 128; ++i) {
+            launch_gemv_q8_1(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_xq, d_xds, d_y, s.K, s.N, 1);
+        }
         CHECK(cudaDeviceSynchronize());
 
         std::printf("\n=== Matrix %dx%d (TQ1_0 = %.2f MB, ring = %d x %.2f MB = %.1f MB) ===\n",
                     s.N, s.K, double(mat_bytes) / 1e6, n_bufs, double(mat_bytes) / 1e6, double(ring_bytes) / 1e6);
 
         constexpr int kWarmup = 16;
-        constexpr int kIters = 128;
+        constexpr int kIters = 64;
+        constexpr int kTrials = 5;
 
         for (int M : cols_list) {
             // FP32 GEMV
-            for (int i = 0; i < kWarmup; ++i) {
+            const double us_f32 = bench_median_us(start, stop, kWarmup, kIters, kTrials, [&](int i) {
                 launch_gemv(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_x, d_y, s.K, s.N, M);
-            }
-            CHECK(cudaDeviceSynchronize());
-            CHECK(cudaEventRecord(start));
-            for (int i = 0; i < kIters; ++i) {
-                launch_gemv(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_x, d_y, s.K, s.N, M);
-            }
-            CHECK(cudaEventRecord(stop));
-            CHECK(cudaEventSynchronize(stop));
-            float ms_f32 = 0.0f;
-            CHECK(cudaEventElapsedTime(&ms_f32, start, stop));
-            const double us_f32 = double(ms_f32) * 1e3 / kIters;
+            });
             const double w_gbs_f32 = double(mat_bytes) / (us_f32 * 1e3);
             const double tot_bytes_f32 = double(mat_bytes) + double(M) * (s.K + s.N) * sizeof(float);
             const double tot_gbs_f32 = tot_bytes_f32 / (us_f32 * 1e3);
 
             // Q8_1 GEMV (kernel only — activations quantized once per layer in the engine)
-            for (int i = 0; i < kWarmup; ++i) {
+            const double us_q8 = bench_median_us(start, stop, kWarmup, kIters, kTrials, [&](int i) {
                 launch_gemv_q8_1(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_xq, d_xds, d_y, s.K, s.N, M);
-            }
-            CHECK(cudaDeviceSynchronize());
-            CHECK(cudaEventRecord(start));
-            for (int i = 0; i < kIters; ++i) {
-                launch_gemv_q8_1(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_xq, d_xds, d_y, s.K, s.N, M);
-            }
-            CHECK(cudaEventRecord(stop));
-            CHECK(cudaEventSynchronize(stop));
-            float ms_q8 = 0.0f;
-            CHECK(cudaEventElapsedTime(&ms_q8, start, stop));
-            const double us_q8 = double(ms_q8) * 1e3 / kIters;
+            });
             const double w_gbs_q8 = double(mat_bytes) / (us_q8 * 1e3);
             const double tot_bytes_q8 = double(mat_bytes) + double(M) * (s.K + (s.K / 32) * 4 + s.N * 4);
             const double tot_gbs_q8 = tot_bytes_q8 / (us_q8 * 1e3);
 
-            std::printf("  M=%d | GEMV-F32: %6.1f us (%6.1f GB/s W, %6.1f GB/s tot) | "
-                        "GEMV-Q8_1: %6.1f us (%6.1f GB/s W, %6.1f GB/s tot)\n",
-                        M, us_f32, w_gbs_f32, tot_gbs_f32, us_q8, w_gbs_q8, tot_gbs_q8);
+            std::printf("  M=%d | GEMV-F32: %6.1f us (%5.1f GB/s W, %5.1f GB/s tot) | "
+                        "GEMV-Q8_1: %6.1f us (%5.1f GB/s W, %5.1f GB/s tot, %4.1f%% peak)\n",
+                        M, us_f32, w_gbs_f32, tot_gbs_f32, us_q8, w_gbs_q8, tot_gbs_q8,
+                        100.0 * tot_gbs_q8 / peak_gbs);
         }
 
         // Dequant -> FP16 bandwidth
-        for (int i = 0; i < 8; ++i) launch_dequant_f16(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_wh, s.K, s.N);
-        CHECK(cudaDeviceSynchronize());
-        CHECK(cudaEventRecord(start));
-        for (int i = 0; i < 32; ++i) launch_dequant_f16(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_wh, s.K, s.N);
-        CHECK(cudaEventRecord(stop));
-        CHECK(cudaEventSynchronize(stop));
-        float ms_dq = 0.0f;
-        CHECK(cudaEventElapsedTime(&ms_dq, start, stop));
-        const double us_dq = double(ms_dq) * 1e3 / 32.0;
+        const double us_dq = bench_median_us(start, stop, 8, 16, kTrials, [&](int i) {
+            launch_dequant_f16(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_wh, s.K, s.N);
+        });
         const double dq_bytes = double(mat_bytes) + double(s.N) * s.K * sizeof(__half);
-        std::printf("  Dequant->FP16: %6.1f us (%6.1f GB/s R+W)\n", us_dq, dq_bytes / (us_dq * 1e3));
+        std::printf("  Dequant->FP16: %6.1f us (%6.1f GB/s R+W, %4.1f%% peak)\n",
+                    us_dq, dq_bytes / (us_dq * 1e3), 100.0 * (dq_bytes / (us_dq * 1e3)) / peak_gbs);
 
         // Fused tiled prefill M=64, 128
         for (int M : {64, 128}) {
-            for (int i = 0; i < 4; ++i) launch_prefill(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_xh, d_y, s.K, s.N, M);
-            CHECK(cudaDeviceSynchronize());
-            CHECK(cudaEventRecord(start));
-            for (int i = 0; i < 16; ++i) launch_prefill(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_xh, d_y, s.K, s.N, M);
-            CHECK(cudaEventRecord(stop));
-            CHECK(cudaEventSynchronize(stop));
-            float ms_pf = 0.0f;
-            CHECK(cudaEventElapsedTime(&ms_pf, start, stop));
-            const double us_pf = double(ms_pf) * 1e3 / 16.0;
+            const double us_pf = bench_median_us(start, stop, 4, 16, kTrials, [&](int i) {
+                launch_prefill(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_xh, d_y, s.K, s.N, M);
+            });
             const double tflops = (2.0 * double(M) * double(s.N) * double(s.K)) / (us_pf * 1e6);
             std::printf("  Prefill fused tile M=%3d: %6.1f us (%5.2f TFLOP/s)\n", M, us_pf, tflops);
         }
