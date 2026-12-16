@@ -6,6 +6,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 ## Unreleased
 
 - `start_unloaded` (`--start-unloaded`): the server listens without loading the model, and the first generation request loads it. With `idle_unload_s`, one always-running server can replace socket activation, and polling `/health`, `/metrics` or the web app never loads the model. Idle unload now also ends the vision encoder. [Settings](docs/SETTINGS.md#loading-the-model-on-demand).
+- Try suffix speculation on single-stream Qwen4 text without draft weights. Set `TINTERO_QWEN4_MTP=0` and `TINTERO_QWEN4_SUFFIX_ONLY=1` and omit `--draft`.
+- Reuse Inkling text prefixes from host RAM and switch live LoRA adapters with continuous batching. CUDA also supports paged global FP8 and FP4 KV.
 
 ## v0.4.1 - 2026-12-13
 

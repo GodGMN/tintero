@@ -1423,11 +1423,15 @@ int g_kv_vmm_mapped = 0;
 int g_kv_vmm_max_ctx = 0;
 size_t g_kv_vmm_headroom = size_t(512) << 20;
 
+size_t kv_storage_rows(const Layer& layer, size_t tokens) {
+    return layer.paged_kv ? (tokens + 15) / 16 * 16 : tokens;
+}
+
 size_t kv_vmm_short_bytes(const Model& M, int target_ctx) {
     size_t need = 0;
     for (size_t v = 0; v < M.V.size(); ++v) {
         if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
-        const size_t want_b = size_t(target_ctx) * g_kv_vmm_row_bytes[v];
+        const size_t want_b = kv_storage_rows(M.L[M.V[v].l], target_ctx) * g_kv_vmm_row_bytes[v];
         need += g_kv_vmm_k[v].short_of(want_b) + g_kv_vmm_v[v].short_of(want_b);
     }
     return need;
@@ -1436,7 +1440,7 @@ size_t kv_vmm_short_bytes(const Model& M, int target_ctx) {
 bool kv_vmm_map_to(const Model& M, int target_ctx) {
     for (size_t v = 0; v < M.V.size(); ++v) {
         if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
-        const size_t want_b = size_t(target_ctx) * g_kv_vmm_row_bytes[v];
+        const size_t want_b = kv_storage_rows(M.L[M.V[v].l], target_ctx) * g_kv_vmm_row_bytes[v];
         if (!g_kv_vmm_k[v].ensure_mapped(want_b) || !g_kv_vmm_v[v].ensure_mapped(want_b)) return false;
     }
     return true;
@@ -1480,7 +1484,7 @@ void shrink_kv_vmm(Model& M, int keep_tokens) {
     for (size_t v = 0; v < M.V.size(); ++v) {
         if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
         const size_t prev = g_kv_vmm_k[v].mapped + g_kv_vmm_v[v].mapped;
-        const size_t want_b = size_t(target) * g_kv_vmm_row_bytes[v];
+        const size_t want_b = kv_storage_rows(M.L[M.V[v].l], target) * g_kv_vmm_row_bytes[v];
         g_kv_vmm_k[v].resize(want_b);
         g_kv_vmm_v[v].resize(want_b);
         const size_t cur = g_kv_vmm_k[v].mapped + g_kv_vmm_v[v].mapped;
@@ -1840,8 +1844,6 @@ int main(int argc, char** argv) {
     if (slot_disk_mib && (cache_slots < 2 || batch_width != 1))
         die("IK2_SLOT_DISK_MIB needs multiple cache slots and IK2_BATCH=1");
     if (slot_park_mib && cache_slots < 2) die("IK2_SLOT_PARK_MIB needs more than one cache slot");
-    if (slot_park_mib > 0 && batch_width > 1)
-        std::fprintf(stderr, "conversation slots: IK2_SLOT_PARK_MIB is ignored when IK2_BATCH > 1\n");
     const bool slot_park_host = (slot_park_mib || slot_disk_mib) && cache_slots > 1 && batch_width == 1;   // (the exchange path)
     const int user_ctx = ctx;
     if (!slot_park_host) ctx /= cache_slots;
@@ -1876,7 +1878,6 @@ int main(int argc, char** argv) {
     if (live_lora_want && !serve) die("live LoRA requires --serve");
     if (live_lora_want && !serve_maya) die("live LoRA requires --serve (Maya/Tintero protocol)");
     if (live_lora && !lora_args.empty()) die("live LoRA requires a base model without startup --lora");
-    if (live_lora && batch_width > 1) die("live LoRA requires IK2_BATCH=1");
     if (live_lora && n_gpu != 1) die("live LoRA requires a single-GPU server");
     size_t lora_cache_budget = size_t(256) << 20;
     if (live_lora) {
@@ -2356,11 +2357,7 @@ int main(int argc, char** argv) {
 #endif
     if (packed_cache(false) && c.D != 128)
         die("FP4 KV requires 128-wide heads");
-#ifdef STRATA_USE_HIP
     if (paged_kv && (!byte_cache(false) || c.D != 128)) die("IK2_PAGED_KV requires quantized global KV with 128-wide heads");
-#else
-    if (paged_kv) die("IK2_PAGED_KV requires the HIP backend");
-#endif
     const auto* out_w_ti = S.info("output.weight");
     if (!out_w_ti) die("no tensor output.weight");
     c.n_rows = (int) (out_w_ti->elements() / C);
@@ -3027,7 +3024,7 @@ int main(int argc, char** argv) {
 #ifndef STRATA_USE_HIP
             } else if (g_kv_vmm_enabled && !Ly.sliding) {
                 const size_t rb = kv_row_bytes(KD, false);
-                const size_t full_b = (size_t)Vi.kv_cap * rb;
+                const size_t full_b = kv_storage_rows(Ly, Vi.kv_cap) * rb;
                 const size_t init_b = (size_t)g_kv_vmm_floor * rb;
                 g_kv_vmm_row_bytes[v] = rb;
                 g_kv_vmm_k[v].reserve_vmm(full_b, kv_vmm_gran, 0);
@@ -4323,11 +4320,6 @@ int main(int argc, char** argv) {
             S.by_name.clear();
             S.files.clear();
         }
-        if (batch_width > 1) {
-            serve_sequences(M, batch_width, ctx, chunk, image_token, eos_ids, drafter, draft_head);
-            pop_dump();
-            return 0;
-        }
         // --serve: requests on stdin, a line each - "GEN max_new temperature top_p seed stop,stop ids,ids,..." - and
         // the answer on stdout as "@TOK id" lines then "@END reason prompt_tokens cached_tokens prompt_s gen_s".  The
         // tokens whose state the model holds are kept: a request that starts with them runs only what follows.
@@ -4367,7 +4359,7 @@ int main(int argc, char** argv) {
         std::vector<Conversation> conversations(cache_slots);
         int active_slot = 0;
         uint64_t request_order = 0;
-        for (auto& convo : conversations) convo.snaps.resize(std::max(1, 8 / cache_slots));
+        if (batch_width == 1) for (auto& convo : conversations) convo.snaps.resize(std::max(1, 8 / cache_slots));
         for (auto& convo : conversations) for (auto& sn : convo.snaps) {
             sn.kv_k.resize(M.V.size());
             sn.kv_v.resize(M.V.size());
@@ -4505,12 +4497,13 @@ int main(int argc, char** argv) {
         };
         std::vector<LiveRegion> live_regions;
         size_t live_snap_conv_bytes = 0;
-        if (live_lora) {
+        if (live_lora && batch_width == 1) {
             for (const Visit& v : M.V) {
                 const size_t page = M.L[v.l].paged_kv ? 16 : 1;
                 const size_t row = kv_row_bytes(KD, M.L[v.l].sliding);
-                live_regions.push_back({v.kc8 ? v.kc8 : (uint8_t*) v.kc, (size_t) v.kv_cap, row, page});
-                live_regions.push_back({v.vc8 ? v.vc8 : (uint8_t*) v.vc, (size_t) v.kv_cap, row, page});
+                const size_t padded = (size_t(v.kv_cap) + page - 1) / page * page;
+                live_regions.push_back({v.kc8 ? v.kc8 : (uint8_t*) v.kc, padded, row, page});
+                live_regions.push_back({v.vc8 ? v.vc8 : (uint8_t*) v.vc, padded, row, page});
                 for (auto* h : {v.h_k, v.h_v}) live_regions.push_back({(uint8_t*) h, 1, 3 * KD * sizeof(float), 1});
                 for (auto* h : {v.h_attn, v.h_mlp}) live_regions.push_back({(uint8_t*) h, 1, 3 * C * sizeof(float), 1});
                 live_snap_conv_bytes += (2 * 3 * KD + 2 * 3 * C) * sizeof(float);
@@ -4721,6 +4714,38 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ik2 LoRA %llu unloaded: %zu allocation bytes released, %zu -> %zu device bytes free\n",
                          static_cast<unsigned long long>(generation), released, before, after);
         };
+        auto lora_command = [&](const std::string& cmd, std::istringstream& in, auto busy) {
+            try {
+                if (!live_lora) throw std::invalid_argument("live LoRA is disabled");
+                std::string id, encoded, extra;
+                if (!(in >> id)) throw std::invalid_argument("missing LoRA generation");
+                const uint64_t generation = parse_generation(id);
+                if (!generation) throw std::invalid_argument("LoRA generation 0 is reserved");
+                if (cmd == "LORA_LOAD") {
+                    if (!(in >> encoded) || (in >> extra))
+                        throw std::invalid_argument("expected an encoded LoRA spec");
+                    load_live_lora(generation, ik2::decode_lora_spec_hex(encoded));
+                } else {
+                    if (in >> extra) throw std::invalid_argument("unexpected LoRA unload argument");
+                    if (busy(generation)) throw std::invalid_argument("LoRA generation is in use");
+                    unload_live_lora(generation);
+                }
+                std::printf("LORA_OK %zu\n", saved_prefix_bytes());
+            } catch (const std::exception& e) {
+                std::string msg(e.what());
+                std::replace(msg.begin(), msg.end(), '\n', ' ');
+                std::replace(msg.begin(), msg.end(), '\r', ' ');
+                std::printf("LORA_ERR %s\n", msg.c_str());
+            }
+            std::fflush(stdout);
+        };
+        if (batch_width > 1) {
+            serve_sequences(M, batch_width, ctx, chunk, image_token, eos_ids, drafter, draft_head,
+                            slot_park_mib, live_lora, lora_command, select_live_lora,
+                            [&](uint64_t id) { return id == 0 || live_loras.count(id); });
+            pop_dump();
+            return 0;
+        }
         auto archive_active_prefix = [&](Conversation& slot) {
             if (!live_lora || lora_cache_budget == 0 || slot.hist.empty()) return;
             const size_t len = slot.hist.size();
@@ -4928,28 +4953,7 @@ int main(int argc, char** argv) {
                 break;
             }
             if (serve_maya && (cmd == "LORA_LOAD" || cmd == "LORA_UNLOAD")) {
-                try {
-                    if (!live_lora) throw std::invalid_argument("live LoRA is disabled");
-                    std::string id, encoded, extra;
-                    if (!(in >> id)) throw std::invalid_argument("missing LoRA generation");
-                    const uint64_t generation = parse_generation(id);
-                    if (!generation) throw std::invalid_argument("LoRA generation 0 is reserved");
-                    if (cmd == "LORA_LOAD") {
-                        if (!(in >> encoded) || (in >> extra))
-                            throw std::invalid_argument("expected an encoded LoRA spec");
-                        load_live_lora(generation, ik2::decode_lora_spec_hex(encoded));
-                    } else {
-                        if (in >> extra) throw std::invalid_argument("unexpected LoRA unload argument");
-                        unload_live_lora(generation);
-                    }
-                    std::printf("LORA_OK %zu\n", saved_prefix_bytes());
-                } catch (const std::exception& e) {
-                    std::string msg(e.what());
-                    std::replace(msg.begin(), msg.end(), '\n', ' ');
-                    std::replace(msg.begin(), msg.end(), '\r', ' ');
-                    std::printf("LORA_ERR %s\n", msg.c_str());
-                }
-                std::fflush(stdout);
+                lora_command(cmd, in, [](uint64_t) { return false; });
                 continue;
             }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
