@@ -15426,7 +15426,7 @@ struct GpuModel::Impl {
                     with_token_count(cnt, [&](auto nt) {
                         hc_down_kernel<decltype(tag)::value, decltype(nt)::value><<<down_rows, dim3(32, 8), 0, stream>>>(
                             mx.down.data, mx.down.row_bytes, norm_chunk, low_chunk, scatter_chunk,
-                            mx.down.width, cnt, rank, streams);
+                            mx.down.width, cnt, rank, streams, down_rows);
                     });
                 });
                 if (mx.has_inject && !mx.merged) {
