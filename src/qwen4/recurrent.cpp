@@ -130,6 +130,7 @@ Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentSta
     }
     check_size(state.memory, state_size, "delta state");
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(dim));
+    const bool silu_gate = weights.arch().silu_recurrent_gate;
     Vec output(value_width);
     for (size_t head = 0; head < value_heads; ++head) {
         const float* q = qkv.data() + (head % key_heads) * dim;
@@ -158,7 +159,8 @@ Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentSta
         }
         const float inv_rms = 1.0f / std::sqrt(squares / static_cast<float>(dim) + eps);
         for (size_t j = 0; j < dim; ++j) {
-            output[offset + j] *= inv_rms * norm[j] * sigmoid(z[offset + j]);
+            const float gate = z[offset + j];
+            output[offset + j] *= inv_rms * norm[j] * sigmoid(gate) * (silu_gate ? gate : 1.0f);
         }
     }
     return weights.mul(prefix + "ssm_out.weight", output);

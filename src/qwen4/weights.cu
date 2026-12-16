@@ -350,6 +350,7 @@ struct Weights::Impl {
         this->arch.moe = files[0]->get(this->arch.key("expert_count")) != nullptr;
         this->arch.ple = listed("ple.layers");
         this->arch.qsa = listed("attention.compress_ratios");
+        this->arch.silu_recurrent_gate = this->arch.name == "qwen35";
         if (this->arch.hyper_connections != this->arch.moe)
             throw std::runtime_error("Qwen4: " + this->arch.name + " with hyper-connections but no experts, or the reverse");
         if (this->arch.dense() && (this->arch.ple || this->arch.qsa))

@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -232,6 +234,18 @@ struct Model::Impl {
         }
     }
 
+    // TINTERO_QWEN4_DUMP_DIR: the reference leaves there the states of its last token, one
+    // <name>.f32 per state, for tools/loyal_parity.py to compare against another implementation.
+    const char* dump_dir = std::getenv("TINTERO_QWEN4_DUMP_DIR");
+
+    void dump(const std::string& name, const Vec& state) const {
+        if (!dump_dir || !*dump_dir) return;
+        std::ofstream out(std::string(dump_dir) + "/" + name + ".f32", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(state.data()),
+                  static_cast<std::streamsize>(state.size() * sizeof(float)));
+        if (!out) throw std::runtime_error("cannot write " + name + " to TINTERO_QWEN4_DUMP_DIR");
+    }
+
     Vec step(int token, bool logits) {
         if (token < 0 || token >= vocab) {
             throw std::runtime_error("Qwen4 token ID outside vocabulary");
@@ -240,6 +254,7 @@ struct Model::Impl {
             throw std::runtime_error("Qwen4 sequence exceeds model context length");
         }
         const Vec embed = weights.row("token_embd.weight", token);
+        dump("embd", embed);
         Vec residual(static_cast<size_t>(streams) * width);
         for (int stream = 0; stream < streams; ++stream) {
             std::copy(embed.begin(), embed.end(), residual.data() + static_cast<size_t>(stream) * width);
@@ -259,9 +274,13 @@ struct Model::Impl {
             const Mix ffn = layer.ffn_mixer.read(weights, residual);
             combine(residual, weights.arch().moe ? moe(weights, i, ffn.hidden)
                                                  : swiglu_ffn(weights, i, ffn.hidden), ffn);
+            if (streams == 1) dump("blk." + std::to_string(i) + ".out", residual);
         }
         ++position;
-        return logits ? weights.mul(output, head.read(weights, residual).hidden) : Vec{};
+        if (!logits) return {};
+        const Vec normalized = head.read(weights, residual).hidden;
+        dump("final_norm", normalized);
+        return weights.mul(output, normalized);
     }
 };
 

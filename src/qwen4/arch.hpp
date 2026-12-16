@@ -18,6 +18,9 @@ struct Arch {
     bool ple = false;
     // Sparse attention over pooled keys. Without it every position is visible.
     bool qsa = false;
+    // The gate on a GatedDeltaNet layer's output: SiLU of its projection where set, sigmoid
+    // otherwise. No metadata records it; it follows the family.
+    bool silu_recurrent_gate = false;
 
     std::string key(const std::string& field) const { return name + "." + field; }
     bool dense() const { return !hyper_connections && !moe; }

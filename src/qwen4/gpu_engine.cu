@@ -707,6 +707,11 @@ __device__ __forceinline__ float d_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+// The gate on a GatedDeltaNet layer's output (Arch::silu_recurrent_gate).
+__device__ __forceinline__ float d_recurrent_gate(float x, bool silu) {
+    return silu ? x * d_sigmoid(x) : d_sigmoid(x);
+}
+
 __device__ __forceinline__ float d_softplus(float x) {
     return fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
 }
@@ -4155,7 +4160,8 @@ __global__ void recurrent_deltanet_decode_kernel(const float* __restrict__ qkv,
                                                  const float* __restrict__ ssm_norm,
                                                  float* __restrict__ state_mem,
                                                  float* __restrict__ output,
-                                                 int dim, int key_heads, int value_heads, float eps) {
+                                                 int dim, int key_heads, int value_heads, float eps,
+                                                 bool silu_gate) {
     const int head = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -4245,7 +4251,7 @@ __global__ void recurrent_deltanet_decode_kernel(const float* __restrict__ qkv,
     const float inv_rms = s_inv_rms;
     float* out_h = output + head * dim;
     for (int j = tid; j < dim; j += blockDim.x) {
-        out_h[j] = sout[j] * inv_rms * ssm_norm[j] * d_sigmoid(z_g[j]);
+        out_h[j] = sout[j] * inv_rms * ssm_norm[j] * d_recurrent_gate(z_g[j], silu_gate);
     }
 }
 
@@ -5049,7 +5055,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __
 __global__ void recurrent_rmsnorm_gate_chunk_kernel(float* __restrict__ out,
                                                     const float* __restrict__ z_base, size_t z_stride,
                                                     const float* __restrict__ ssm_norm,
-                                                    int dim, int value_heads, float eps,
+                                                    int dim, int value_heads, float eps, bool silu_gate,
                                                     int8_t* __restrict__ q_out = nullptr,
                                                     __half2* __restrict__ ds_out = nullptr) {
     const int head = blockIdx.x;
@@ -5082,7 +5088,7 @@ __global__ void recurrent_rmsnorm_gate_chunk_kernel(float* __restrict__ out,
     __syncthreads();
     const float inv = s_inv;
     if (q_out && ds_out && dim == 128 && blockDim.x == 128) {
-        const float val = oh[tid] * inv * ssm_norm[tid] * d_sigmoid(zh[tid]);
+        const float val = oh[tid] * inv * ssm_norm[tid] * d_recurrent_gate(zh[tid], silu_gate);
         oh[tid] = val;
         float amax = fabsf(val);
         #pragma unroll
@@ -5098,7 +5104,7 @@ __global__ void recurrent_rmsnorm_gate_chunk_kernel(float* __restrict__ out,
         return;
     }
     for (int j = tid; j < dim; j += blockDim.x) {
-        oh[j] = oh[j] * inv * ssm_norm[j] * d_sigmoid(zh[j]);
+        oh[j] = oh[j] * inv * ssm_norm[j] * d_recurrent_gate(zh[j], silu_gate);
     }
 }
 
@@ -16001,7 +16007,7 @@ struct GpuModel::Impl {
         recurrent_deltanet_decode_kernel<<<ssm_val_heads, 256, 0, stream>>>(
             qkv, z, b, a, L.d_ssm_dt, L.d_ssm_a, L.d_ssm_norm,
             L.d_ssm_state.as<float>(), d_ssm_in.as<float>() + size_t(r) * ssm_vw,
-            ssm_dim, ssm_key_heads, ssm_val_heads, eps);
+            ssm_dim, ssm_key_heads, ssm_val_heads, eps, arch.silu_recurrent_gate);
     }
 
     void run_recurrent(GpuLayer& L, int M, int start_pos_host) {
@@ -16118,7 +16124,7 @@ struct GpuModel::Impl {
                 d_small_ds.alloc(size_t(s_blks) * sizeof(__half2));
             }
             recurrent_rmsnorm_gate_chunk_kernel<<<dim3(ssm_val_heads, M), 128, 0, stream>>>(
-                d_ssm_in.as<float>(), z_base, z_stride, L.d_ssm_norm, ssm_dim, ssm_val_heads, eps,
+                d_ssm_in.as<float>(), z_base, z_stride, L.d_ssm_norm, ssm_dim, ssm_val_heads, eps, arch.silu_recurrent_gate,
                 fuse_ssm_out_q8 ? d_small_q8.as<int8_t>() : nullptr,
                 fuse_ssm_out_q8 ? d_small_ds.as<__half2>() : nullptr);
             if (fuse_ssm_out_q8) {
