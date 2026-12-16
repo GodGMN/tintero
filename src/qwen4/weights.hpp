@@ -32,6 +32,7 @@ enum Quant : uint32_t {
     QUANT_IQ4_XS  = 23,
     QUANT_IQ1_M   = 29,
     QUANT_BF16    = 30,
+    QUANT_TQ1_0   = 34,
 };
 
 struct TensorView {
