@@ -13,6 +13,7 @@ on:
       - tools/qwen4_gpu_parity.py
       - docs/METAL.md
       - docs/inkling2-mini/metal-apple-silicon.json
+      - 'docs/qwen4/metal-*.json'
       - tintero.py
       - tintero.sh
       - maya.py
@@ -53,6 +54,7 @@ jobs:
           python-version: '3.12'
       - name: Exercise Qwen4 prefill and decode
         run: |
+          python3 tests/qwen4_metal_testkit_test.py
           python3 -m pip install numpy
           if swift -e 'import Metal; import Darwin; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)'; then
             python3 tests/qwen4_metal_smoke.py build-metal/tintero

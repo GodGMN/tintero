@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Download verified GGUF shards and benchmark Tintero's text protocol on Apple Silicon."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
@@ -111,6 +113,23 @@ def benchmark(cmd, cases, out, timeout=1800, reference=None):
             proc.wait()
 
 
+def memory_summary(log):
+    # sysctl uses the Mac's decimal separator, including in vm.swapusage.
+    swap = [float(value.replace(",", ".")) for value in re.findall(
+        r"vm\.swapusage:.*?used\s*=\s*(\d+(?:[.,]\d+)?)M", log)]
+    free = [int(value) for value in re.findall(r"System-wide memory free percentage:\s*(\d+)%", log)]
+    summary = {}
+    if swap:
+        summary.update(swap_start_mib=swap[0], swap_peak_mib=max(swap), swap_last_mib=swap[-1])
+    if free:
+        summary["min_free_percent"] = min(free)
+    page_size = re.search(r"page size of (\d+) bytes", log)
+    wired = [int(value) for value in re.findall(r"Pages wired down:\s*(\d+)", log)]
+    if page_size and wired:
+        summary["peak_wired_mib"] = round(max(wired) * int(page_size[1]) / (1 << 20), 2)
+    return summary
+
+
 def monitor(out, stop):
     with (out / "memory.log").open("w") as log:
         while True:
@@ -121,25 +140,59 @@ def monitor(out, stop):
                 return
 
 
+@contextmanager
+def wired_limit(out, raise_limit):
+    key = "iogpu.wired_limit_mb"
+    previous = None
+    try:
+        if raise_limit:
+            value = int(subprocess.check_output(["sysctl", "-n", key]))
+            if value < 13312:
+                subprocess.run(["sudo", "sysctl", f"{key}=13312"], check=True)
+                previous = value
+        with (out / "system.log").open("a") as log:
+            subprocess.run(["sysctl", key], stdout=log, stderr=log)
+        yield
+    finally:
+        if previous is not None:
+            subprocess.run(["sudo", "sysctl", f"{key}={previous}"], check=True)
+            restored = int(subprocess.check_output(["sysctl", "-n", key]))
+            with (out / "system.log").open("a") as log:
+                print(f"{key} after restore: {restored}", file=log)
+            if restored != previous:
+                raise RuntimeError(f"Expected {key}={previous} after restore, got {restored}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("quant", choices=MODELS, default="iq2", nargs="?")
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--cpu-moe", action="store_true",
+                        help="map routed experts on CPU with the same IQ2 shards (already on for iq3-mmap)")
     parser.add_argument("--wired-13", action="store_true", help="temporarily request 13312 MiB via sudo")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("Use an Apple Silicon Mac with native Python 3")
     os.chdir(ROOT)
-    cfg = json.loads(Path(f"docs/qwen4/metal-16gb-{args.quant}.json").read_text())
-    out = Path(tempfile.mkdtemp(prefix=f"metal-{args.quant}-", dir="."))
+    run(args)
+
+
+def run(args):
+    cfg = json.loads((ROOT / f"docs/qwen4/metal-16gb-{args.quant}.json").read_text())
+    engine_args = cfg["args"]
+    if args.cpu_moe and "--cpu-moe" not in engine_args:
+        engine_args.append("--cpu-moe")
+    mode = "iq2-mmap" if args.quant == "iq2" and "--cpu-moe" in engine_args else args.quant
+    out = Path(tempfile.mkdtemp(prefix=f"metal-{mode}-", dir="."))
     try:
         with (out / "system.log").open("w") as log:
             subprocess.run(["sw_vers"], stdout=log)
             subprocess.run(["sysctl", "machdep.cpu.brand_string", "hw.memsize", "iogpu.wired_limit_mb"],
                            stdout=log, stderr=log)
             print("free_bytes", shutil.disk_usage(".").free, file=log)
+            print("engine_args", json.dumps(engine_args), file=log)
         subprocess.run([cfg["exe"], "--help"], check=True)
-        download(args.quant, Path(cfg["args"][1]))
+        download(args.quant, Path(engine_args[engine_args.index("--model") + 1]))
         cases = [("smoke", SMOKE, 8)]
         for n in ([512] if args.quick else [512, 2048, 8192]):
             for label, ids in [("code", CODE), ("prose", PROSE)]:
@@ -147,23 +200,18 @@ def main():
         stop = threading.Event()
         thread = threading.Thread(target=monitor, args=(out, stop), daemon=True)
         thread.start()
-        previous = None
         try:
-            if args.wired_13:
-                key = "iogpu.wired_limit_mb"
-                value = int(subprocess.check_output(["sysctl", "-n", key]))
-                if value < 13312:
-                    subprocess.run(["sudo", "sysctl", f"{key}=13312"], check=True)
-                    previous = value
-            with (out / "system.log").open("a") as log:
-                subprocess.run(["sysctl", "iogpu.wired_limit_mb"], stdout=log, stderr=log)
-            benchmark([cfg["exe"], "--serve", *cfg["args"]], cases, out,
-                      reference=IQ2_REFERENCE if args.quant == "iq2" else None)
+            with wired_limit(out, args.wired_13):
+                benchmark([cfg["exe"], "--serve", *engine_args], cases, out,
+                          reference=IQ2_REFERENCE if args.quant == "iq2" else None)
         finally:
             stop.set()
-            if previous is not None:
-                subprocess.run(["sudo", "sysctl", f"{key}={previous}"], check=True)
             thread.join()
+            memory = out / "memory.log"
+            if memory.exists():
+                summary = memory_summary(memory.read_text(errors="replace"))
+                (out / "memory.json").write_text(json.dumps(summary, indent=2) + "\n")
+                print("System memory:", summary, flush=True)
     except BaseException:
         (out / "failure.log").write_text(traceback.format_exc())
         raise
