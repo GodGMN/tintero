@@ -1878,7 +1878,8 @@ int main(int argc, char** argv) {
     const double t_start = now();
     Shards S(model);
     const auto* arch = S.get("general.architecture");
-    if (arch && arch->s == "qwen4exp") {
+    // qwen35 is the same engine without hyper-connections, experts, PLE or sparse attention.
+    if (arch && (arch->s == "qwen4exp" || arch->s == "qwen35")) {
 #ifdef TINTERO_QWEN4_CUDA
         if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty())
             die("native Qwen4 requires a single CUDA stream and does not support layer dumps");

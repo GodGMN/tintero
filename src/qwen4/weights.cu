@@ -334,7 +334,21 @@ struct Weights::Impl {
     Impl(const std::string& path, const std::string& draft_path, const std::vector<std::string>& lora_args) {
         files.push_back(std::make_unique<strata::GgufFile>(path));
         const auto* arch = files[0]->get("general.architecture");
-        if (!arch || arch->s != "qwen4exp") throw std::runtime_error("Qwen4: expected qwen4exp GGUF");
+        if (!arch || (arch->s != "qwen4exp" && arch->s != "qwen35"))
+            throw std::runtime_error("Qwen4: expected a qwen4exp or qwen35 GGUF");
+        this->arch.name = arch->s;
+        const auto listed = [&](const char* field) {
+            const auto* value = files[0]->get(this->arch.key(field));
+            return value && value->type == strata::MetaType::ARRAY && value->count > 0;
+        };
+        this->arch.hyper_connections = files[0]->get(this->arch.key("hyper_connection.count")) != nullptr;
+        this->arch.moe = files[0]->get(this->arch.key("expert_count")) != nullptr;
+        this->arch.ple = listed("ple.layers");
+        this->arch.qsa = listed("attention.compress_ratios");
+        if (this->arch.hyper_connections != this->arch.moe)
+            throw std::runtime_error("Qwen4: " + this->arch.name + " with hyper-connections but no experts, or the reverse");
+        if (this->arch.dense() && (this->arch.ple || this->arch.qsa))
+            throw std::runtime_error("Qwen4: " + this->arch.name + " dense blocks with PLE or sparse attention");
 
         for (const auto& shard_path : resolve_shard_paths(path, *files[0])) {
             files.push_back(std::make_unique<strata::GgufFile>(shard_path));
@@ -347,7 +361,9 @@ struct Weights::Impl {
             files.push_back(std::make_unique<strata::GgufFile>(draft_path));
             draft_file = files.back().get();
             const auto* draft_arch = draft_file->get("general.architecture");
-            if (draft_arch && draft_arch->s == "qwen4exp") {
+            if (this->arch.dense()) {
+                throw std::runtime_error("Qwen4: " + this->arch.name + " takes no draft head");
+            } else if (draft_arch && draft_arch->s == "qwen4exp") {
                 draft_blocks = 1;
             } else if (draft_arch && draft_arch->s == "dflash") {
                 dflash_file = draft_file;
@@ -405,9 +421,9 @@ struct Weights::Impl {
     };
 
     LoraAdapters read_lora(const std::vector<std::string>& lora_args) const {
-        const auto* auxiliary = files[0]->get("qwen4exp.nextn_predict_layers");
-        const int64_t blocks = as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count");
-        const int64_t draft = auxiliary ? as_integer(*auxiliary, "qwen4exp.nextn_predict_layers") : 0;
+        const auto* auxiliary = files[0]->get(arch.key("nextn_predict_layers"));
+        const int64_t blocks = as_integer(metadata(arch.key("block_count")), arch.key("block_count"));
+        const int64_t draft = auxiliary ? as_integer(*auxiliary, arch.key("nextn_predict_layers")) : 0;
         if (draft < 0 || draft >= blocks) throw std::runtime_error("Qwen4: invalid number of prediction layers");
         return load_lora_adapters(lora_args, blocks - draft, [&](const std::string& name) -> const std::vector<uint64_t>* {
             if (name.ends_with(".ffn_gate_exps.weight") || name.ends_with(".ffn_up_exps.weight")) {
@@ -491,6 +507,7 @@ struct Weights::Impl {
     };
     std::vector<Upload> uploads;
     size_t expert_cache = 0;
+    Arch arch;
     int draft_blocks = 0;
     const strata::GgufFile* dflash_file = nullptr;
 
@@ -613,9 +630,9 @@ struct Weights::Impl {
         upload_lora(startup_lora, budget);
         gpu_bytes += initial_budget - budget;
 
-        const auto* nextn = files[0]->get("qwen4exp.nextn_predict_layers");
+        const auto* nextn = files[0]->get(arch.key("nextn_predict_layers"));
         const int embedded_draft = (nextn && nextn->is_num()) ? static_cast<int>(nextn->u) : 0;
-        const int total_blocks_in_file = static_cast<int>(as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count"));
+        const int total_blocks_in_file = static_cast<int>(as_integer(metadata(arch.key("block_count")), arch.key("block_count")));
         const int n_blocks = total_blocks_in_file + draft_blocks;
         const int trunk_blocks = total_blocks_in_file - embedded_draft;
         const bool drop_mtp = (dflash_file != nullptr) || skip_mtp;
@@ -824,6 +841,10 @@ Weights::Weights(const std::string& path, const std::string& draft_path, const s
     : impl_(std::make_unique<Impl>(path, draft_path, lora_args)) {}
 Weights::~Weights() = default;
 
+const Arch& Weights::arch() const {
+    return impl_->arch;
+}
+
 bool Weights::has(const std::string& name) const {
     return impl_->tensors.count(name) != 0 || impl_->files[0]->get(name) != nullptr;
 }
@@ -855,7 +876,7 @@ std::vector<int64_t> Weights::integers(const std::string& key) const {
     }
     std::vector<int64_t> out;
     out.reserve(array->items.size());
-    const bool bool_flags = array->elem == strata::MetaType::BOOL && key == "qwen4exp.attention.recurrent_layers";
+    const bool bool_flags = array->elem == strata::MetaType::BOOL && key == impl_->arch.key("attention.recurrent_layers");
     for (const auto& item : array->items) out.push_back(bool_flags ? int64_t(item.u != 0) : as_integer(item, key));
     return out;
 }

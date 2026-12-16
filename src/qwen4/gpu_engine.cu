@@ -12122,6 +12122,16 @@ struct GpuMixer {
     int streams = 0;
     int rank = 0;
     float eps = 0.0f;
+    // One stream read through a weighted RMSNorm and nothing else (a model without hyper-connections).
+    bool plain = false;
+
+    void init_plain(Weights& w, const std::string& norm, int width_, float eps_) {
+        plain = true;
+        width = width_;
+        streams = 1;
+        eps = eps_;
+        d_gamma = w.device_f32(norm);
+    }
 
     void init(Weights& w, const std::string& prefix, bool block, int width_, int streams_, int rank_, float eps_) {
         width = width_;
@@ -12190,6 +12200,8 @@ struct GpuLayer {
     TensorView gate_inp;
     bool moe_fused = false;
     TensorView gate_up_exps, gate_exps, up_exps, down_exps;
+    // The SwiGLU every token goes through: the shared expert of a MoE block, or the whole
+    // feed-forward of a block without experts (which has no gate_inp_shexp).
     TensorView gate_shexp, up_shexp, gate_inp_shexp, down_shexp;
 
     // With an expert cache, points into flat d_row_of + id * n_experts. Null when resident.
@@ -12417,6 +12429,7 @@ struct GpuModel::Impl {
 
     int device_id = 0;
     int width = 0;
+    Arch arch;
     int streams = 0;
     int rank = 0;
     int vocab = 0;
@@ -12861,10 +12874,10 @@ struct GpuModel::Impl {
     }
 
     Impl(Weights& w, int requested_ctx, bool enable_mtp) : weights(w) {
-        width = static_cast<int>(w.integer("qwen4exp.embedding_length"));
-        n_layers = static_cast<int>(w.integer("qwen4exp.block_count"));
-        if (w.has("qwen4exp.nextn_predict_layers")) {
-            n_layers -= static_cast<int>(w.integer("qwen4exp.nextn_predict_layers"));
+        width = static_cast<int>(w.integer(w.key("embedding_length")));
+        n_layers = static_cast<int>(w.integer(w.key("block_count")));
+        if (w.has(w.key("nextn_predict_layers"))) {
+            n_layers -= static_cast<int>(w.integer(w.key("nextn_predict_layers")));
         }
         if (const char* path = std::getenv("QWEN4_ABLATE_VEC"); path && *path) {
             if (const char* site = std::getenv("QWEN4_ABLATE_SITE"); site && *site && std::string_view(site) != "block")
@@ -12944,38 +12957,45 @@ struct GpuModel::Impl {
         // ten mantissa bits and runs them on tensor cores.
         if (tensor_cores) check_cublas(cublasSetMathMode(cublas, CUBLAS_TF32_TENSOR_OP_MATH), "set cublas math mode");
 
-        streams = static_cast<int>(w.integer("qwen4exp.hyper_connection.count"));
-        rank = static_cast<int>(w.integer("qwen4exp.hyper_connection.low_rank"));
-        eps = w.number("qwen4exp.attention.layer_norm_rms_epsilon");
-        const int trained_ctx = static_cast<int>(w.integer("qwen4exp.context_length"));
+        arch = w.arch();
+        streams = arch.hyper_connections ? static_cast<int>(w.integer(w.key("hyper_connection.count"))) : 1;
+        rank = arch.hyper_connections ? static_cast<int>(w.integer(w.key("hyper_connection.low_rank"))) : 0;
+        eps = w.number(w.key("attention.layer_norm_rms_epsilon"));
+        const int trained_ctx = static_cast<int>(w.integer(w.key("context_length")));
         max_ctx = (requested_ctx > 0) ? std::min(requested_ctx, trained_ctx) : std::min(8192, trained_ctx);
 
         const auto emb_dims = w.dims("token_embd.weight");
         vocab = static_cast<int>(emb_dims.at(1));
 
-        attn_heads = static_cast<int>(w.integer("qwen4exp.attention.head_count"));
-        attn_kv_heads = static_cast<int>(w.integer("qwen4exp.attention.head_count_kv"));
-        attn_head_dim = static_cast<int>(w.integer("qwen4exp.attention.key_length"));
-        const int rope_dim = static_cast<int>(w.integer("qwen4exp.rope.dimension_count"));
+        attn_heads = static_cast<int>(w.integer(w.key("attention.head_count")));
+        attn_kv_heads = static_cast<int>(w.integer(w.key("attention.head_count_kv")));
+        attn_head_dim = static_cast<int>(w.integer(w.key("attention.key_length")));
+        const int rope_dim = static_cast<int>(w.integer(w.key("rope.dimension_count")));
         rope_pairs = rope_dim / 2;
-        const float rope_base = w.number("qwen4exp.rope.freq_base");
+        const float rope_base = w.number(w.key("rope.freq_base"));
 
-        ssm_dim = static_cast<int>(w.integer("qwen4exp.ssm.state_size"));
-        ssm_key_heads = static_cast<int>(w.integer("qwen4exp.ssm.group_count"));
-        ssm_val_heads = static_cast<int>(w.integer("qwen4exp.ssm.time_step_rank"));
-        ssm_taps = static_cast<int>(w.integer("qwen4exp.ssm.conv_kernel"));
+        ssm_dim = static_cast<int>(w.integer(w.key("ssm.state_size")));
+        ssm_key_heads = static_cast<int>(w.integer(w.key("ssm.group_count")));
+        ssm_val_heads = static_cast<int>(w.integer(w.key("ssm.time_step_rank")));
+        ssm_taps = static_cast<int>(w.integer(w.key("ssm.conv_kernel")));
 
-        n_experts = static_cast<int>(w.integer("qwen4exp.expert_count"));
-        k_used = static_cast<int>(w.integer("qwen4exp.expert_used_count"));
-        ff_dim = static_cast<int>(w.integer("qwen4exp.expert_feed_forward_length"));
-        sh_ff_dim = w.has("qwen4exp.expert_shared_feed_forward_length")
-            ? static_cast<int>(w.integer("qwen4exp.expert_shared_feed_forward_length")) : ff_dim;
+        if (arch.moe) {
+            n_experts = static_cast<int>(w.integer(w.key("expert_count")));
+            k_used = static_cast<int>(w.integer(w.key("expert_used_count")));
+            ff_dim = static_cast<int>(w.integer(w.key("expert_feed_forward_length")));
+            sh_ff_dim = w.has(w.key("expert_shared_feed_forward_length"))
+                ? static_cast<int>(w.integer(w.key("expert_shared_feed_forward_length"))) : ff_dim;
+        } else {
+            // No routed experts: every routing buffer is empty and the feed-forward is the always-on SwiGLU.
+            n_experts = k_used = ff_dim = 0;
+            sh_ff_dim = static_cast<int>(w.integer(w.key("feed_forward_length")));
+        }
 
         std::vector<int64_t> recurrent_flags;
-        if (w.has("qwen4exp.attention.recurrent_layers")) {
-            recurrent_flags = w.integers("qwen4exp.attention.recurrent_layers");
+        if (w.has(w.key("attention.recurrent_layers"))) {
+            recurrent_flags = w.integers(w.key("attention.recurrent_layers"));
         } else {
-            const int iv = w.has("qwen4exp.full_attention_interval") ? int(w.integer("qwen4exp.full_attention_interval")) : 4;
+            const int iv = w.has(w.key("full_attention_interval")) ? int(w.integer(w.key("full_attention_interval"))) : 4;
             for (int i = 0; i < n_layers; ++i) recurrent_flags.push_back((i + 1) % iv != 0);
         }
         int n_attn = 0, n_rec = 0;
@@ -13200,7 +13220,8 @@ struct GpuModel::Impl {
 
         token_embd = w.view("token_embd.weight");
         output_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
-        head_mixer.init(w, "output_hc", false, width, streams, rank, eps);
+        if (arch.hyper_connections) head_mixer.init(w, "output_hc", false, width, streams, rank, eps);
+        else head_mixer.init_plain(w, "output_norm.weight", width, eps);
 
         std::vector<float> h_rope(rope_pairs);
         const float step = std::pow(rope_base, -2.0f / float(rope_dim));
@@ -13209,20 +13230,20 @@ struct GpuModel::Impl {
         check_cuda(cudaMemcpy(d_rope_freq.ptr, h_rope.data(), h_rope.size() * sizeof(float), cudaMemcpyHostToDevice), "upload rope freq");
 
         std::vector<int64_t> ple_layers;
-        if (w.has("qwen4exp.ple.layers")) ple_layers = w.integers("qwen4exp.ple.layers");
+        if (arch.ple) ple_layers = w.integers(w.key("ple.layers"));
         std::vector<int64_t> compress_ratios;
-        if (w.has("qwen4exp.attention.compress_ratios")) compress_ratios = w.integers("qwen4exp.attention.compress_ratios");
+        if (arch.qsa) compress_ratios = w.integers(w.key("attention.compress_ratios"));
 
         if (!ple_layers.empty()) {
             has_any_ple = true;
             ple_table = w.view("per_layer_token_embd.weight");
             if (w.has("per_layer_token_embd.scale")) ple_table_scale = w.tensor("per_layer_token_embd.scale").at(0);
-            ple_kernel = static_cast<int>(w.integer("qwen4exp.ple.conv_kernel"));
-            ple_heads_per_ngram = static_cast<int>(w.integer("qwen4exp.ple.heads_per_ngram"));
-            const auto mults = w.integers("qwen4exp.ple.layer_multipliers");
-            const auto offsets = w.integers("qwen4exp.ple.head_offsets");
-            const auto vocabs = w.integers("qwen4exp.ple.head_vocab_sizes");
-            ple_eos = w.integer("qwen4exp.ple.eos_token_id");
+            ple_kernel = static_cast<int>(w.integer(w.key("ple.conv_kernel")));
+            ple_heads_per_ngram = static_cast<int>(w.integer(w.key("ple.heads_per_ngram")));
+            const auto mults = w.integers(w.key("ple.layer_multipliers"));
+            const auto offsets = w.integers(w.key("ple.head_offsets"));
+            const auto vocabs = w.integers(w.key("ple.head_vocab_sizes"));
+            ple_eos = w.integer(w.key("ple.eos_token_id"));
             ple_n_heads = static_cast<int>(offsets.size());
             ple_head_dim = width / ple_n_heads;
             ple_dilation = static_cast<int>(mults.size());
@@ -13240,7 +13261,7 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_ple_vocabs.ptr, vocabs.data(), vocabs.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "upload ple vocabs");
         }
 
-        bool all_gpu = output_w.on_gpu && head_mixer.down.on_gpu && head_mixer.up.on_gpu;
+        bool all_gpu = output_w.on_gpu && (head_mixer.plain || (head_mixer.down.on_gpu && head_mixer.up.on_gpu));
         bool experts_gpu = true;   // Expert tensors, which the expert cache may hold instead.
 
         if (has_mtp) {
@@ -13281,12 +13302,17 @@ struct GpuModel::Impl {
             L.is_recurrent = (recurrent_flags[i] != 0);
             L.has_ple = (!ple_layers.empty() && ple_layers[0] == i);
             const std::string p = "blk." + std::to_string(i) + ".";
-            L.attn_mixer.init(w, p + "hc_attn", true, width, streams, rank, eps);
-            L.ffn_mixer.init(w, p + "hc_ffn", true, width, streams, rank, eps);
-            all_gpu = all_gpu && L.attn_mixer.down.on_gpu && L.attn_mixer.up.on_gpu
-                              && L.ffn_mixer.down.on_gpu && L.ffn_mixer.up.on_gpu;
-            if (!L.attn_mixer.merged) all_gpu = all_gpu && L.attn_mixer.inject.on_gpu;
-            if (!L.ffn_mixer.merged) all_gpu = all_gpu && L.ffn_mixer.inject.on_gpu;
+            if (arch.hyper_connections) {
+                L.attn_mixer.init(w, p + "hc_attn", true, width, streams, rank, eps);
+                L.ffn_mixer.init(w, p + "hc_ffn", true, width, streams, rank, eps);
+                all_gpu = all_gpu && L.attn_mixer.down.on_gpu && L.attn_mixer.up.on_gpu
+                                  && L.ffn_mixer.down.on_gpu && L.ffn_mixer.up.on_gpu;
+                if (!L.attn_mixer.merged) all_gpu = all_gpu && L.attn_mixer.inject.on_gpu;
+                if (!L.ffn_mixer.merged) all_gpu = all_gpu && L.ffn_mixer.inject.on_gpu;
+            } else {
+                L.attn_mixer.init_plain(w, p + "attn_norm.weight", width, eps);
+                L.ffn_mixer.init_plain(w, p + "post_attention_norm.weight", width, eps);
+            }
 
             if (L.has_ple) {
                 L.ple_key = w.view(p + "ple_key.weight");
@@ -13347,10 +13373,10 @@ struct GpuModel::Impl {
                 }
                 L.pool_size = (i < static_cast<int>(compress_ratios.size())) ? static_cast<int>(compress_ratios[i]) : 0;
                 if (L.pool_size > 0) {
-                    const int budget = static_cast<int>(w.integer("qwen4exp.attention.indexer.top_k"));
+                    const int budget = static_cast<int>(w.integer(w.key("attention.indexer.top_k")));
                     L.top_pools = budget / L.pool_size;
-                    L.index_heads = static_cast<int>(w.integer("qwen4exp.attention.indexer.head_count"));
-                    L.index_dim = static_cast<int>(w.integer("qwen4exp.attention.indexer.key_length"));
+                    L.index_heads = static_cast<int>(w.integer(w.key("attention.indexer.head_count")));
+                    L.index_dim = static_cast<int>(w.integer(w.key("attention.indexer.key_length")));
                     L.idx_k_proj = w.view(p + "indexer.k_proj.weight");
                     L.idx_q_proj = w.view(p + "indexer.q_proj.weight");
                     all_gpu = all_gpu && L.idx_k_proj.on_gpu && L.idx_q_proj.on_gpu;
@@ -13369,6 +13395,15 @@ struct GpuModel::Impl {
                 }
             }
 
+            if (!arch.moe) {
+                L.gate_shexp = w.view(p + "ffn_gate.weight");
+                L.up_shexp = w.view(p + "ffn_up.weight");
+                L.down_shexp = w.view(p + "ffn_down.weight");
+                if (L.gate_shexp.rows != sh_ff_dim || L.up_shexp.rows != sh_ff_dim || L.down_shexp.width != sh_ff_dim)
+                    throw std::runtime_error("Qwen4 GPU: unexpected feed-forward width in " + p);
+                all_gpu = all_gpu && L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.down_shexp.on_gpu;
+                continue;
+            }
             L.gate_inp = w.view(p + "ffn_gate_inp.weight");
             L.moe_fused = w.has(p + "ffn_gate_up_exps.weight");
             if (L.moe_fused) {
@@ -14068,6 +14103,12 @@ struct GpuModel::Impl {
         d_down_out.alloc(size_t(M) * (rank + streams) * sizeof(float));
         d_low.alloc(size_t(M) * rank * sizeof(float));
         d_scatter.alloc(size_t(M) * streams * sizeof(float));
+        if (!arch.hyper_connections) {
+            // No mixer writes the per-stream residual weights: the block output is added whole.
+            const std::vector<float> ones(size_t(M), 1.0f);
+            check_cuda(cudaMemcpy(d_scatter.ptr, ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice),
+                       "fill residual weights");
+        }
         d_gate.alloc(size_t(M) * ch * sizeof(float));
         d_hidden.alloc(size_t(M) * width * sizeof(float));
         d_block_out.alloc(size_t(M) * width * sizeof(float));
@@ -15262,6 +15303,14 @@ struct GpuModel::Impl {
 
     void run_mixer_read(const GpuMixer& mx, int M) {
         invalidate_hidden_cache();
+        if (mx.plain) {
+            // residual += block_out (the scatter of a single stream is one), then the weighted RMSNorm.
+            hc_rmsnorm_kernel<<<dim3(1, M), 256, 0, stream>>>(
+                d_residual.as<float>(), mx.d_gamma, d_hidden.as<float>(), width, 1, eps,
+                combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(), 0);
+            combine_pending = false;
+            return;
+        }
         const int down_rows = mx.down.rows;
         const bool can_compact_chunk = !exact_rows && tensor_cores && M > 2 * kTileTokens && mx.down.on_gpu && mx.up.on_gpu &&
             (mx.merged || !mx.has_inject) && (width & 3) == 0 &&
@@ -16021,9 +16070,13 @@ struct GpuModel::Impl {
 
     // The tensor-core attention kernels need sparse selection, which bounds the visible keys,
     // and at most eight query heads for each KV head.
-    bool attention_mma_fits(const GpuLayer& L) const {
-        return tensor_cores && L.pool_size > 0 && attn_heads % attn_kv_heads == 0 &&
+    bool attention_mma_shape_fits() const {
+        return tensor_cores && attn_heads % attn_kv_heads == 0 &&
                attn_heads <= 8 * attn_kv_heads && attn_head_dim % 16 == 0;
+    }
+
+    bool attention_mma_fits(const GpuLayer& L) const {
+        return L.pool_size > 0 && attention_mma_shape_fits();
     }
 
     bool attention_splitkv_fits() const {
@@ -16194,13 +16247,17 @@ struct GpuModel::Impl {
     // of the chunk are already computed. Returns false when the layer needs the FP32 kernels.
     bool run_attention_mma(GpuLayer& L, int M, int start_pos_host, bool graph_mode = false,
                            bool* attn_in_q8_out = nullptr, bool qsa_on_side_stream = false) {
-        if (M < 2 || !attention_mma_fits(L)) return false;
+        if (M < 2 || !attention_mma_shape_fits()) return false;
+        // A layer without sparse selection sees every key: the selection buffers stay empty.
+        const bool every_key = L.pool_size <= 0;
         const int selected_stride = (L.top_pools + 1) * L.pool_size;
         const int cap = (selected_stride + 15) & ~15;
         const size_t rows = size_t(M) * attn_heads;
         const bool use_flash = !graph_mode && (M > 16) && (attn_head_dim <= 256) && (attn_head_dim % 16 == 0) &&
                                !env_flag("TINTERO_QWEN4_NO_FLASH_ATTN");
         const bool use_splitkv = !use_flash && attention_splitkv_fits();
+        // The score and value tiles are sized by the selection, which bounds the visible keys.
+        if (every_key && !use_flash && !use_splitkv) return false;
 
         GpuBuf& sel_buf = graph_mode ? d_verify2_selected : d_chunk_selected;
         GpuBuf& vis_buf = graph_mode ? d_verify2_visible : d_chunk_visible;
@@ -16220,7 +16277,11 @@ struct GpuModel::Impl {
             }
         }
 
-        if (qsa_on_side_stream) {
+        if (every_key) {
+            qsa_topk_select_kernel<<<M, 256, 0, stream>>>(
+                nullptr, d_pos.as<int>(), 0, 0, 0,
+                sel_buf.as<int>(), vis_buf.as<int>(), usesel_buf.as<int>(), 0, 0);
+        } else if (qsa_on_side_stream) {
             check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait qsa_join_ev");
         } else if (M <= kMaxVerifyTokens) {
             if (!graph_mode) {
@@ -16329,7 +16390,7 @@ struct GpuModel::Impl {
             return true;
         }
 
-        const int pools = (start_pos_host + M) / L.pool_size;
+        const int pools = every_key ? 0 : (start_pos_host + M) / L.pool_size;
         const size_t qg_count = rows * 2 * attn_head_dim;
         launch_float_to_half(d_qg.as<float>(), d_qg_half.as<__half>(), qg_count, stream);
         dispatch_kv([&](auto kv_tag) {
@@ -16700,7 +16761,118 @@ struct GpuModel::Impl {
             ids, weights, M, k_used, n_experts, offsets, tokens, bucket_w, positions, active, n_active);
     }
 
+    // Keep the serial projection arithmetic for routing and the shared expert.
+    void project_rows(const TensorView& tv, const float* x, float* y, int M, bool batch_decode, bool batch_verify) {
+        if (batch_decode && (!live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed)) {
+            for (int row = 0; row < M; ++row)
+                dense_linear(tv, x + size_t(row) * tv.width, y + size_t(row) * tv.rows, 1);
+        } else if (batch_decode) {
+            const bool saved = exact_rows;
+            exact_rows = true;
+            dense_linear(tv, x, y, M);
+            exact_rows = saved;
+        } else if (batch_verify && M > kGemvMaxTokens) {
+            for (int off = 0; off < M; off += kGemvMaxTokens) {
+                const int cnt = std::min(kGemvMaxTokens, M - off);
+                dense_linear(tv, x + size_t(off) * tv.width, y + size_t(off) * tv.rows, cnt);
+            }
+        } else {
+            dense_linear(tv, x, y, M);
+        }
+    }
+
+    // The SwiGLU of L.gate_shexp, L.up_shexp and L.down_shexp over d_hidden, written to `out`.
+    void run_swiglu_ffn(GpuLayer& L, int M, bool batch_decode, bool batch_verify, float* out) {
+        if ((M == 1 || batch_decode || exact_rows) && !L.gate_shexp.lora && !L.up_shexp.lora &&
+            L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type) {
+            const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
+            dispatch_quant(L.gate_shexp.type, [&](auto tag) {
+                if (M == 1) {
+                    shexp_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
+                        L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
+                        d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim);
+                    return;
+                }
+                const int group = exact_rows_group(M);
+                for (int off = 0; off < M; off += group) {
+                    const int cnt = std::min(group, M - off);
+                    const float* x_chunk = d_hidden.as<float>() + size_t(off) * width;
+                    float* y_chunk = d_shexp_g.as<float>() + size_t(off) * sh_ff_dim;
+                    if (cnt == 1) {
+                        shexp_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
+                            L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
+                            x_chunk, y_chunk, width, sh_ff_dim);
+                    } else {
+                        with_token_count(cnt, [&](auto nt) {
+                            shexp_fused_gate_up_swiglu_rows_kernel<decltype(tag)::value, decltype(nt)::value>
+                                <<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
+                                    L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
+                                    x_chunk, y_chunk, width, sh_ff_dim, cnt);
+                        });
+                    }
+                }
+            });
+        } else if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
+                   !L.gate_shexp.lora && !L.up_shexp.lora &&
+                   L.gate_shexp.on_gpu && L.up_shexp.on_gpu &&
+                   L.gate_shexp.type == QUANT_Q8_0 && L.up_shexp.type == QUANT_Q8_0 &&
+                   L.gate_shexp.width == width && L.up_shexp.width == width && (width % 256 == 0) &&
+                   ((reinterpret_cast<uintptr_t>(L.gate_shexp.data) & 3) == 0) &&
+                   ((reinterpret_cast<uintptr_t>(L.up_shexp.data) & 3) == 0)) {
+            ensure_hidden_q8(M);
+            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
+            for (int off = 0; off < M; off += group) {
+                const int cnt = std::min(group, M - off);
+                if (cnt >= 2) {
+                    with_exact_token_count_2_8(cnt, [&](auto nt) {
+                        shexp_fused_gate_up_swiglu_q8_multi_kernel<decltype(nt)::value><<<sh_ff_dim, dim3(32, 4), 0, stream>>>(
+                            L.gate_shexp.data, L.gate_shexp.row_bytes,
+                            L.up_shexp.data, L.up_shexp.row_bytes,
+                            d_hidden_q8.as<int8_t>() + size_t(off) * width,
+                            d_hidden_ds.as<__half2>() + size_t(off) * (width >> 5),
+                            d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
+                    });
+                } else {
+                    const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
+                    shexp_fused_gate_up_swiglu_kernel<QUANT_Q8_0><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
+                        L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
+                        d_hidden.as<float>() + size_t(off) * width, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
+                }
+            }
+        } else {
+            project_rows(L.gate_shexp, d_hidden.as<float>(), d_shexp_g.as<float>(), M, batch_decode, batch_verify);
+            project_rows(L.up_shexp, d_hidden.as<float>(), d_shexp_u.as<float>(), M, batch_decode, batch_verify);
+            const int n_sh = M * sh_ff_dim;
+            swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
+        }
+        if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
+            !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
+            L.down_shexp.width == 512) {
+            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
+            for (int off = 0; off < M; off += group) {
+                const int cnt = std::min(group, M - off);
+                if (cnt >= 2) {
+                    with_exact_token_count_2_8(cnt, [&](auto nt) {
+                        shexp_down_q8_smem_multi_kernel<decltype(nt)::value><<<(L.down_shexp.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
+                            L.down_shexp.data, L.down_shexp.row_bytes,
+                            d_shexp_g.as<float>() + size_t(off) * sh_ff_dim,
+                            out + size_t(off) * width, L.down_shexp.rows);
+                    });
+                } else {
+                    dense_linear(L.down_shexp, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim,
+                                 out + size_t(off) * width, 1);
+                }
+            }
+        } else {
+            project_rows(L.down_shexp, d_shexp_g.as<float>(), out, M, batch_decode, batch_verify);
+        }
+    }
+
     void run_moe(GpuLayer& L, int M, bool graph_mode = false, bool batch_decode = false, bool batch_verify = false) {
+        if (!arch.moe) {
+            run_swiglu_ffn(L, M, batch_decode, batch_verify, d_block_out.as<float>());
+            return;
+        }
         const bool cached = (cache.total_rows > 0 && L.slot_of() != nullptr);
         // While a cache-mode graph is captured the host is out of the loop: see moe_graph_rows_kernel.
         const bool graph_rows = cached && capturing_cache_graph;
@@ -16735,23 +16907,7 @@ struct GpuModel::Impl {
                                          (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts);
         const bool cpu_miss_layer = cpu_miss_opt && !reading_prompt && use_overlap && use_cache && !cold_prune && !graph_rows && cpu_miss_layer_ok(L);
         auto project = [&](const TensorView& tv, const float* x, float* y) {
-            // Keep the serial projection arithmetic for routing and the shared expert.
-            if (batch_decode && (!live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed)) {
-                for (int row = 0; row < M; ++row)
-                    dense_linear(tv, x + size_t(row) * tv.width, y + size_t(row) * tv.rows, 1);
-            } else if (batch_decode) {
-                const bool saved = exact_rows;
-                exact_rows = true;
-                dense_linear(tv, x, y, M);
-                exact_rows = saved;
-            } else if (batch_verify && M > kGemvMaxTokens) {
-                for (int off = 0; off < M; off += kGemvMaxTokens) {
-                    const int cnt = std::min(kGemvMaxTokens, M - off);
-                    dense_linear(tv, x + size_t(off) * tv.width, y + size_t(off) * tv.rows, cnt);
-                }
-            } else {
-                dense_linear(tv, x, y, M);
-            }
+            project_rows(tv, x, y, M, batch_decode, batch_verify);
         };
         const bool fuse_router_shexp = !batch_decode && !batch_verify && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && M <= kGemvMaxTokens &&
                                        L.gate_inp.on_gpu && L.gate_inp_shexp.on_gpu &&
@@ -16841,89 +16997,7 @@ struct GpuModel::Impl {
         if (!fuse_router_shexp) {
             project(L.gate_inp_shexp, d_hidden.as<float>(), d_shexp_logit.as<float>());
         }
-        if ((M == 1 || batch_decode || exact_rows) && !L.gate_shexp.lora && !L.up_shexp.lora &&
-            L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type) {
-            const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
-            dispatch_quant(L.gate_shexp.type, [&](auto tag) {
-                if (M == 1) {
-                    shexp_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
-                        L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
-                        d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim);
-                    return;
-                }
-                const int group = exact_rows_group(M);
-                for (int off = 0; off < M; off += group) {
-                    const int cnt = std::min(group, M - off);
-                    const float* x_chunk = d_hidden.as<float>() + size_t(off) * width;
-                    float* y_chunk = d_shexp_g.as<float>() + size_t(off) * sh_ff_dim;
-                    if (cnt == 1) {
-                        shexp_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
-                            L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
-                            x_chunk, y_chunk, width, sh_ff_dim);
-                    } else {
-                        with_token_count(cnt, [&](auto nt) {
-                            shexp_fused_gate_up_swiglu_rows_kernel<decltype(tag)::value, decltype(nt)::value>
-                                <<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
-                                    L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
-                                    x_chunk, y_chunk, width, sh_ff_dim, cnt);
-                        });
-                    }
-                }
-            });
-        } else if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
-                   !L.gate_shexp.lora && !L.up_shexp.lora &&
-                   L.gate_shexp.on_gpu && L.up_shexp.on_gpu &&
-                   L.gate_shexp.type == QUANT_Q8_0 && L.up_shexp.type == QUANT_Q8_0 &&
-                   L.gate_shexp.width == width && L.up_shexp.width == width && (width % 256 == 0) &&
-                   ((reinterpret_cast<uintptr_t>(L.gate_shexp.data) & 3) == 0) &&
-                   ((reinterpret_cast<uintptr_t>(L.up_shexp.data) & 3) == 0)) {
-            ensure_hidden_q8(M);
-            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
-            for (int off = 0; off < M; off += group) {
-                const int cnt = std::min(group, M - off);
-                if (cnt >= 2) {
-                    with_exact_token_count_2_8(cnt, [&](auto nt) {
-                        shexp_fused_gate_up_swiglu_q8_multi_kernel<decltype(nt)::value><<<sh_ff_dim, dim3(32, 4), 0, stream>>>(
-                            L.gate_shexp.data, L.gate_shexp.row_bytes,
-                            L.up_shexp.data, L.up_shexp.row_bytes,
-                            d_hidden_q8.as<int8_t>() + size_t(off) * width,
-                            d_hidden_ds.as<__half2>() + size_t(off) * (width >> 5),
-                            d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
-                    });
-                } else {
-                    const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
-                    shexp_fused_gate_up_swiglu_kernel<QUANT_Q8_0><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
-                        L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
-                        d_hidden.as<float>() + size_t(off) * width, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
-                }
-            }
-        } else {
-            project(L.gate_shexp, d_hidden.as<float>(), d_shexp_g.as<float>());
-            project(L.up_shexp, d_hidden.as<float>(), d_shexp_u.as<float>());
-            const int n_sh = M * sh_ff_dim;
-            swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
-        }
-        if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
-            !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
-            L.down_shexp.width == 512) {
-            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
-            for (int off = 0; off < M; off += group) {
-                const int cnt = std::min(group, M - off);
-                if (cnt >= 2) {
-                    with_exact_token_count_2_8(cnt, [&](auto nt) {
-                        shexp_down_q8_smem_multi_kernel<decltype(nt)::value><<<(L.down_shexp.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
-                            L.down_shexp.data, L.down_shexp.row_bytes,
-                            d_shexp_g.as<float>() + size_t(off) * sh_ff_dim,
-                            d_shexp_out.as<float>() + size_t(off) * width, L.down_shexp.rows);
-                    });
-                } else {
-                    dense_linear(L.down_shexp, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim,
-                                 d_shexp_out.as<float>() + size_t(off) * width, 1);
-                }
-            }
-        } else {
-            project(L.down_shexp, d_shexp_g.as<float>(), d_shexp_out.as<float>());
-        }
+        run_swiglu_ffn(L, M, batch_decode, batch_verify, d_shexp_out.as<float>());
 
         const TensorView& gate_tv = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up_tv = L.moe_fused ? L.gate_up_exps : L.up_exps;
@@ -23177,9 +23251,9 @@ void GpuModel::unload_lora(uint64_t generation) { impl_->unload_lora(generation)
 bool GpuModel::supports_images() const {
     const auto& m = *impl_;
     return m.width == 2048 && m.rope_pairs == 32 &&
-           m.weights.has("qwen4exp.rope.dimension_sections") &&
-           m.weights.integers("qwen4exp.rope.dimension_sections") == std::vector<int64_t>{11, 11, 10, 0} &&
-           m.weights.has("qwen4exp.ple.image_token_id") && m.weights.integer("qwen4exp.ple.image_token_id") == 248056;
+           m.weights.has(m.weights.key("rope.dimension_sections")) &&
+           m.weights.integers(m.weights.key("rope.dimension_sections")) == std::vector<int64_t>{11, 11, 10, 0} &&
+           m.weights.has(m.weights.key("ple.image_token_id")) && m.weights.integer(m.weights.key("ple.image_token_id")) == 248056;
 }
 void GpuModel::set_image_prompt(VisionPrompt prompt) {
     auto& m = *impl_;

@@ -1555,7 +1555,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
             }
         }
         Weights weights(path, draft_path, lora_args);
-        const int64_t trained_context = weights.integer("qwen4exp.context_length");
+        const int64_t trained_context = weights.integer(weights.key("context_length"));
         if (context > trained_context) throw std::invalid_argument("requested context exceeds Qwen4 model context");
         const int requested = env_int("TINTERO_QWEN4_BATCH", 1, GpuModel::kMaxActiveSlots);
         const int park_mib = env_int("TINTERO_QWEN4_SLOT_PARK_MIB", 0, 65536);
@@ -1588,7 +1588,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
             session.systems.budget = size_t(env_int("TINTERO_QWEN4_SYSTEM_PREFIX_MIB", 0, 16384)) << 20;
         std::fprintf(stderr, "tintero: native Qwen4 CUDA (%s), %lld transformer blocks, ctx=%d\n",
                      use_cpu_ref ? "cpu-ref" : "gpu-resident",
-                     static_cast<long long>(weights.integer("qwen4exp.block_count")), context);
+                     static_cast<long long>(weights.integer(weights.key("block_count"))), context);
         if (serve) {
             if (session.eos.empty()) session.eos.push_back(static_cast<int>(weights.integer("tokenizer.ggml.eos_token_id")));
             if (batch_enabled && gpu_model) {

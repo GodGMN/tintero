@@ -1,5 +1,7 @@
 #pragma once
 
+#include "arch.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -61,6 +63,10 @@ public:
     ~Weights();
     Weights(const Weights&) = delete;
     Weights& operator=(const Weights&) = delete;
+
+    const Arch& arch() const;
+    // The model's metadata key for a field: its architecture name, a dot and the field.
+    std::string key(const std::string& field) const { return arch().key(field); }
 
     bool has(const std::string& name) const;
     std::vector<int64_t> dims(const std::string& name) const;

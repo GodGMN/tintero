@@ -27,7 +27,7 @@ size_t product(size_t a, size_t b) {
 }
 
 size_t ssm_size(const Weights& weights, const std::string& field) {
-    const auto value = weights.integer("qwen4exp.ssm." + field);
+    const auto value = weights.integer(weights.key("ssm." + field));
     if (value <= 0) {
         throw std::runtime_error("invalid Qwen4 SSM " + field);
     }
@@ -106,7 +106,7 @@ Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentSta
         throw std::runtime_error("invalid Qwen4 recurrent head dimensions");
     }
     const size_t channels = 2 * key_width + value_width;
-    const float eps = weights.number("qwen4exp.attention.layer_norm_rms_epsilon");
+    const float eps = weights.number(weights.key("attention.layer_norm_rms_epsilon"));
     auto [qkv, z] = project_pair(weights, mixed_hidden, prefix, "attn_qkv_gate", "attn_qkv",
                                  "attn_gate", channels, value_width);
     auto [beta, alpha] = project_pair(weights, mixed_hidden, prefix, "ssm_beta_alpha", "ssm_beta",
