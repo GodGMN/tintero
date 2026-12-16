@@ -561,7 +561,7 @@ struct Session {
                 const int system_at = point > off && point < off + n ? static_cast<int>(point - off) : -1;
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
                                                   is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates, system_at,
-                                                  static_cast<int>(span(off + n)));
+                                                  static_cast<int>(total - off - n));
                 read = off + n;
                 if (branch && !stop && branch > off && branch <= read) {
                     if (branch == read) windows.emplace(branch, gpu_model->save_window_state(static_cast<int>(branch)));
@@ -962,7 +962,7 @@ struct Session {
             const int direct = suffix_first && want_total > 1
                 ? suffix.propose_direct(batch + 1, want_total, suffix_min_direct) : 0;
             const auto proposed = gpu_model->draft_multi(id, direct ? 1 : std::max(1, want_mtp),
-                                                         limit_vocab, direct && fast_verify && rid.empty());
+                                                         limit_vocab, direct && fast_verify && rid.empty(), &out);
             const auto t_d1 = Clock::now();
             int usable_drafts = direct;
             if (direct) ++suffix_direct_wins;

@@ -104,7 +104,8 @@ public:
     bool supports_images() const;
     void set_image_prompt(VisionPrompt prompt);
     Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);
-    // following counts additional contiguous prompt tokens available for advisory PLE reads.
+    // following counts remaining contiguous prompt tokens for QSA scratch sizing
+    // and advisory PLE reads. PLE looks ahead by at most two windows.
     Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1,
                       CandidateRows* top20 = nullptr, int system_at = -1, int following = 0);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);
@@ -122,7 +123,9 @@ public:
     int sync_draft_fifo(DraftFifo& fifo);
     int draft_vocab_limit() const;
     // state_only permits an empty result when the caller already has a direct suffix draft.
-    std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false);
+    // Optional emitted output ends in token and supplies the history for advisory PLE reads.
+    std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false,
+                                 const std::vector<int>* output = nullptr);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
     void keep(int kept);

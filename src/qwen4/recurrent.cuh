@@ -6,6 +6,44 @@
 
 namespace qwen4 {
 
+// One Wave32 owns a whole 128-channel head. Read the other three
+// ring slots and commit the unfiltered input before overwriting QKV.
+static __global__ void recurrent_conv4_decode_kernel(float* __restrict__ qkv,
+                                                      float* __restrict__ state,
+                                                      const float* __restrict__ weights,
+                                                      int channels, const int* __restrict__ pos,
+                                                      int qk_channels, float eps) {
+    const int base = blockIdx.x * 128;
+    const int lane = threadIdx.x;
+    const int slot = *pos & 3;
+    float v[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = base + lane + j * 32;
+        float4 w;
+        __builtin_memcpy(&w, weights + c * 4, sizeof(w));
+        const float x = qkv[c];
+        float y = fmaf(state[((slot + 1) & 3) * channels + c], w.x, 0.0f);
+        y = fmaf(state[((slot + 2) & 3) * channels + c], w.y, y);
+        y = fmaf(state[((slot + 3) & 3) * channels + c], w.z, y);
+        y = fmaf(x, w.w, y);
+        state[slot * channels + c] = x;
+        v[j] = y * (1.0f / (1.0f + expf(-y)));
+    }
+    if (base < qk_channels) {
+        float sq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) sq = fmaf(v[j], v[j], sq);
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) sq += __shfl_down(sq, d);
+        const float scale = rsqrtf(__shfl(sq, 0) + eps);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= scale;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) qkv[base + lane + j * 32] = v[j];
+}
+
 // One Wave32 handles four consecutive tokens of one 128-channel head.
 // Only the first tile reads the ring. Later tiles reuse the previous
 // three input rows, so the state update still runs after all readers.

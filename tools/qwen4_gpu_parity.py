@@ -314,21 +314,20 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
-                     n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256, ctx_len: int = 512):
+                     n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256, k_used: int = 4,
+                     ssm_val_heads: int = 4, rank: int = 64, ctx_len: int = 512):
     rng = np.random.default_rng(42)
 
     streams = 4
     ch = width * streams
-    rank = 64
     n_layers = 4
 
     # Recurrent (GatedDeltaNet) - dim=128 to exercise the float4 fast path!
     ssm_dim = 128
     ssm_key_heads = 2
-    ssm_val_heads = 4
     ssm_kw = ssm_key_heads * ssm_dim   # 256
-    ssm_vw = ssm_val_heads * ssm_dim   # 512
-    ssm_ch = 2 * ssm_kw + ssm_vw       # 1024
+    ssm_vw = ssm_val_heads * ssm_dim
+    ssm_ch = 2 * ssm_kw + ssm_vw
     ssm_taps = 4
 
     # Attention + QSA (layer 3). The default 256 matches the Qwen4 GQA layout.
@@ -351,7 +350,6 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     ple_vocab_sizes = [ple_vocab_per_head] * ple_n_heads
 
     # MoE
-    k_used = 4
     sh_ff_dim = 256
 
     kvs = [
@@ -2131,22 +2129,223 @@ CASES = [
 ]
 
 
-def iq_tile_models(tmp: Path):
+def iq_experts(tensors, shift=0, q4_down=False):
     formats = (GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ4_XS)
+    rng = np.random.default_rng(763)
+    result = []
+    for name, shape, typ, data in tensors:
+        if name.endswith("_exps.weight"):
+            layer = int(name.split(".")[1])
+            typ = formats[(layer + shift + (2 if "down_exps" in name else 0)) % len(formats)]
+            if q4_down and "down_exps" in name:
+                typ = GGML_Q4_K
+            data = make_quant_bytes(rng, shape, typ, 0.04)
+        result.append((name, shape, typ, data))
+    return result
+
+
+def test_grouped_verify(engine: Path, tmp: Path):
+    """Compare grouped IQ verification with and without the gfx1201 specialization."""
+    model, _, draft = build_mini_qwen4(tmp, width=2048, ff_dim=512, n_experts=12, k_used=8,
+                                       transform_tensors=iq_experts)
+    return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_GROUPED_MOE", "grouped IQ")
+
+
+def q5_attention(tensors):
+    rng = np.random.default_rng(763)
+    return [(name, shape, GGML_Q5_K, make_quant_bytes(rng, shape, GGML_Q5_K, 0.04))
+            if name.endswith((".attn_q.weight", ".attn_output.weight")) else (name, shape, typ, data)
+            for name, shape, typ, data in tensors]
+
+
+def test_k_gemv_verify(engine: Path, tmp: Path):
+    """Cover both K widths in Q5_K attention and Q6_K output and recurrent projections."""
+    model, _, draft = build_mini_qwen4(tmp, width=2048, attn_heads=16, ssm_val_heads=32,
+                                      n_experts=8, transform_tensors=q5_attention)
+    return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_K_GEMV", "Q5_K/Q6_K")
+
+
+def test_decode_projections(engine: Path, tmp: Path):
+    """Exercise Q5_K/Q6_K and separate IQ3_S gate/up with and without MTP."""
+    def projections(tensors):
+        return iq_experts(q5_attention(tensors), shift=2)
+
+    model, _, draft = build_mini_qwen4(tmp, width=2048, attn_heads=16, ssm_val_heads=32,
+                                      ff_dim=512, n_experts=12, k_used=8, transform_tensors=projections)
+    return compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS",
+                                      "decode projections")
+
+
+def test_decode_reductions(engine: Path, tmp: Path):
+    """Include separate and merged HC injections, Q8_0 verification and low-bit down projections."""
+    def reductions(tensors):
+        rng = np.random.default_rng(625)
+        result = []
+        for name, shape, typ, data in iq_experts(tensors):
+            if ".hc_" in name and name.endswith(("_down.weight", "_down_inject.weight", "_up.weight")):
+                typ = GGML_Q8_0
+                data = make_quant_bytes(rng, shape, typ, 0.04)
+            result.append((name, shape, typ, data))
+        return result
+
+    model, _, draft = build_mini_qwen4(tmp, width=2048, rank=256, ff_dim=512, n_experts=12, k_used=8,
+                                      transform_tensors=reductions)
+    return compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS",
+                                      "decode reductions")
+
+
+def compare_decode_projections(engine, tmp, model, draft, switch, label):
+    lines = ["GEN 12 temperature=0 16", "GEN 24 temperature=0 1,5,17,42,99,3"]
+    env = {"TINTERO_QWEN4_RDNA4_DECODE": "1", "TINTERO_QWEN4_RDNA4_K_GEMV": "1",
+           "TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_PREFIX": "0"}
+    _, ref = serve_requests(engine, model, lines, tmp, {**env, switch: "0"})
+    _, got = serve_requests(engine, model, lines, tmp, {**env, switch: "1"})
+    ok = ref == got and len(got) == len(lines) and all(
+        not r["error"] and len(r["logits"]) == 128 * 4 and
+        (len(r["ids"]) == n or (len(r["ids"]) >= 5 and r["ids"][-1] == 127))
+        for r, n in zip(got, (12, 24)))
+    print(f"[{'PASS' if ok else 'FAIL'}] {label} without MTP")
+    return compare_verify_projections(engine, tmp, model, draft, switch, label) and ok
+
+
+def test_recurrent_decode(engine: Path, tmp: Path):
+    """Compare single-token convolution and short DeltaNet verification and rollback on gfx1201."""
+    env = {"TINTERO_QWEN4_RDNA4_RECURRENT": "1", "TINTERO_QWEN4_RDNA4_DECODE": "1",
+           "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_MTP_MIN_P": "0", "TINTERO_QWEN4_MTP_STEPS": "7",
+           "TINTERO_QWEN4_SUFFIX_DRAFT": "0", "TINTERO_QWEN4_DRAFT_TRACE": "1"}
+    lines = ["GEN 12 temperature=0 16", "GEN 24 temperature=0 1,5,17,42,99,16"]
+    ok = True
+    for heads in (16, 32, 48):
+        model, _, draft = build_mini_qwen4(tmp, ssm_val_heads=heads)
+        for mtp, exact in (("0", "0"), ("1", "0"), ("1", "1")):
+            env.update(TINTERO_QWEN4_MTP=mtp, TINTERO_QWEN4_VERIFY_DECODE_MATH=exact)
+            head = draft if mtp == "1" else None
+            env["TINTERO_QWEN4_RDNA4_RECURRENT_DECODE"] = "0"
+            _, ref = serve_requests(engine, model, lines, tmp, env, head)
+            env["TINTERO_QWEN4_RDNA4_RECURRENT_DECODE"] = "1"
+            _, got = serve_requests(engine, model, lines, tmp, env, head)
+            passed = ref == got and len(got) == len(lines) and all(
+                not r["error"] and len(r["logits"]) == 128 * 4 and
+                (len(r["ids"]) == n or r["ids"][-1:] == [127])
+                for r, n in zip(got, (12, 24)))
+            passed &= any(len(r["ids"]) >= 4 for r in got)
+            if head:
+                # Require a rejection followed by another round that reads the restored state.
+                passed &= any(len(ids.split(",")) > int(accepted) for r in got for line in r["drafts"][:-1]
+                              for ids, accepted in re.findall(r"proposed=([0-9,]+) accepted=(\d+)", line))
+            print(f"[{'PASS' if passed else 'FAIL'}] recurrent decode, heads={heads}, MTP={mtp}, decode math={exact}")
+            ok &= passed
+    return ok
+
+
+def test_resident_top20(engine: Path, tmp: Path):
+    """Alternate compact and full results on one resident gfx1201 engine per setting."""
+    model, _, draft = build_mini_qwen4(tmp)
+    prompt = "1,5,17,42,99,3"
+    lines = [f"GEN {n} temperature=0 {prompt}" for n in (3, 4, 5)]
+    lines += [f"GEN 12 temperature=0 penalty_freq=.1 {prompt}",
+              f"GEN 12 temperature=.8 top_k=20 seed=42 {prompt}",
+              f"GEN 24 temperature=0 {prompt}"]
+    env = {"TINTERO_QWEN4_RDNA4_DECODE": "1", "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_TOP20": "1",
+           "TINTERO_QWEN4_MTP_MIN_P": "0", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_SUFFIX_DRAFT": "0",
+           "TINTERO_QWEN4_DRAFT_TRACE": "1"}
+    ok = True
+    for mtp in ("0", "1"):
+        env["TINTERO_QWEN4_MTP"] = mtp
+        head = draft if mtp == "1" else None
+        env.update(TINTERO_QWEN4_RDNA4_PINNED_TOP20="0", TINTERO_QWEN4_VERIFY_LATENCY_MS="0")
+        _, ref = serve_requests(engine, model, lines, tmp, env, head)
+        quiet = "Qwen4 verify pos=" not in (tmp / "serve.err").read_text()
+        env.update(TINTERO_QWEN4_RDNA4_PINNED_TOP20="1", TINTERO_QWEN4_VERIFY_LATENCY_MS="0.001")
+        _, got = serve_requests(engine, model, lines, tmp, env, head)
+        log = (tmp / "serve.err").read_text()
+        traces = re.findall(r"Qwen4 verify pos=\d+ rows=(\d+) compact=(\d) .*?gpu_ms=([\d.]+)", log)
+        passed = quiet and ref == got and len(got) == len(lines) and all(
+            not r["error"] and len(r["logits"]) == 128 * 4 and
+            (len(r["ids"]) == int(line.split()[1]) or r["ids"][-1:] == [127])
+            for line, r in zip(lines, got))
+        if head:
+            passed &= {int(n) for n, compact, ms in traces if compact == "1" and float(ms) > 0} >= {2, 3, 4}
+            passed &= any(compact == "0" for _, compact, _ in traces)
+        else:
+            passed &= not traces
+        print(f"[{'PASS' if passed else 'FAIL'}] resident top-20, MTP={mtp}, timed graphs={len(traces)}")
+        ok &= passed
+    return ok
+
+
+def test_resident_graph_reuse(engine: Path, tmp: Path):
+    """Grow sparse attention scratch across requests without replacing verification graphs."""
+    model, _, draft = build_mini_qwen4(tmp)
+    # One full chunk already uses sparse attention. Cross two more chunk
+    # boundaries, exercise a partial tail and return to the original length.
+    lengths = (128, 256, 384, 451, 128)
+    lines = ["GEN 12 temperature=0 " + ",".join(str((i * 7 + 3) % 120) for i in range(n)) for n in lengths]
+    env = {"TINTERO_QWEN4_RDNA4_DECODE": "1", "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_PREFILL_CHUNK": "128",
+           "TINTERO_QWEN4_MTP": "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_MTP_MIN_P": "0",
+           "TINTERO_QWEN4_SUFFIX_DRAFT": "0", "TINTERO_QWEN4_DRAFT_TRACE": "1",
+           "TINTERO_QWEN4_VERIFY_LATENCY_MS": "0.001"}
+
+    def run(reuse):
+        env["TINTERO_QWEN4_RDNA4_REUSE_ATTN"] = reuse
+        _, rows = serve_requests(engine, model, lines, tmp, env, draft)
+        log = (tmp / "serve.err").read_text()
+        events = re.findall(r"Qwen4 verify pos=(\d+) rows=(\d+) compact=\d captures=(\d+)", log)
+        return rows, [(int(p), int(m), int(c)) for p, m, c in events]
+
+    ok = True
+    for exact in ("0", "1"):
+        env["TINTERO_QWEN4_VERIFY_DECODE_MATH"] = exact
+        ref, before = run("0")
+        got, after = run("1")
+        old = sum(c for p, _, c in before if p >= 256)
+        new = sum(c for p, _, c in after if p >= 256)
+        passed = ref == got and len(got) == len(lines) and all(
+            not r["error"] and len(r["logits"]) == 128 * 4 and len(r["ids"]) == 12 and not r["reused"]
+            for r in got)
+        passed &= [(p, m) for p, m, _ in before] == [(p, m) for p, m, _ in after]
+        passed &= {p for p, _, _ in after} >= set(lengths) and old > 0 and new == 0
+        print(f"[{'PASS' if passed else 'FAIL'}] resident attention, decode math={exact}, "
+              f"captures at longer prompts {old} -> {new}")
+        ok &= passed
+    return ok
+
+
+def compare_verify_projections(engine, tmp, model, draft, switch, label):
+    # After sampling the first token, leave room for one, two or three
+    # proposals and a bonus token. Also check repeated verification rounds.
+    lengths = (3, 4, 5, 24)
+    lines = [f"GEN {n} temperature=0 1,5,17,42,99,3" for n in lengths]
+    env = {"TINTERO_QWEN4_MTP": "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_MTP_MIN_P": "0",
+           "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_SUFFIX_DRAFT": "0", "TINTERO_QWEN4_DRAFT_TRACE": "1",
+           "TINTERO_QWEN4_RDNA4_DECODE": "1"}
+    ok = True
+    for exact in ("0", "1"):
+        env["TINTERO_QWEN4_VERIFY_DECODE_MATH"] = exact
+        env[switch] = "0"
+        _, ref = serve_requests(engine, model, lines, tmp, env, draft)
+        env[switch] = "1"
+        _, got = serve_requests(engine, model, lines, tmp, env, draft)
+        if len(ref) != len(lengths) or len(got) != len(lengths):
+            return False
+        for n, a, b in zip(lengths, ref, got):
+            first = re.search(r"proposed=([0-9,]+)", b["drafts"][0]) if b["drafts"] else None
+            complete = len(b["ids"]) == n or (len(b["ids"]) >= 5 and b["ids"][-1] == 127)
+            passed = (a == b and not b["error"] and complete and len(b["logits"]) == 128 * 4
+                      and first is not None and len(first.group(1).split(",")) == min(3, n - 2))
+            print(f"[{'PASS' if passed else 'FAIL'}] {label} verification, decode math={exact}, length={n}")
+            ok &= passed
+    return ok
+
+
+def iq_tile_models(tmp: Path):
     for offset in (0, 3):
-        def routed(tensors, shift=offset):
-            rng = np.random.default_rng(763)
-            result = []
-            for name, shape, typ, data in tensors:
-                if name.endswith("_exps.weight"):
-                    layer = int(name.split(".")[1])
-                    typ = formats[(layer + shift + (2 if "down_exps" in name else 0)) % len(formats)]
-                    data = make_quant_bytes(rng, shape, typ, 0.04)
-                result.append((name, shape, typ, data))
-            return result
+        def routed(tensors, shift=offset, q4_down=False):
+            return iq_experts(tensors, shift, q4_down)
 
         model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed)
-        yield f"iq-{offset}", model, split, (13, 31, 32, 63, 129, 160, 301), 3
+        # Cross the gfx1201 fused SwiGLU/Q8 threshold in both directions.
+        yield f"iq-{offset}", model, split, (13, 31, 32, 63, 129, 159, 160, 161, 301), 3
         if offset == 0:
             # Top-4 routing with four experts makes each count equal to the
             # prompt length. Cover exact and partial 64-token IQ tiles.
@@ -2160,6 +2359,9 @@ def iq_tile_models(tmp: Path):
             # Cross the 32-token wave boundary in the second expert tile.
             model, split, _ = build_mini_qwen4(tmp, transform_tensors=routed, n_experts=4, ff_dim=512)
             yield "iq-down", model, split, (95, 96, 97), 2
+            # Q4_K down requires the Q8 sum in addition to the scale.
+            model, split, _ = build_mini_qwen4(tmp, transform_tensors=lambda ts: routed(ts, q4_down=True))
+            yield "iq-q4-down", model, split, (161,), 3
 
     # Top-4 routing with four experts sends every token to the IQ1_M gate/up
     # tiles. Cross both the 16-token fast path and the 64-token tile boundary.
@@ -2244,6 +2446,20 @@ def main():
     references = parser.add_mutually_exclusive_group()
     references.add_argument("--iq-reference", type=Path,
                             help="run only the IQ tile comparisons against this reference GPU executable")
+    references.add_argument("--grouped-verify", action="store_true",
+                            help="compare grouped IQ projections at two to four verification tokens on gfx1201")
+    references.add_argument("--k-gemv-verify", action="store_true",
+                            help="compare Q5_K and Q6_K projections at two to four verification tokens on gfx1201")
+    references.add_argument("--resident-top20", action="store_true",
+                            help="compare pinned and pageable results and check verify timing on gfx1201")
+    references.add_argument("--recurrent-decode", action="store_true",
+                            help="compare single-token and speculative recurrent decode on gfx1201")
+    references.add_argument("--decode-projections", action="store_true",
+                            help="compare Q5_K, Q6_K and IQ expert projections with and without MTP on gfx1201")
+    references.add_argument("--decode-reductions", action="store_true",
+                            help="compare HC mixing and IQ expert reduction with and without MTP on gfx1201")
+    references.add_argument("--resident-graph-reuse", action="store_true",
+                            help="check graph reuse across increasing QSA prompt lengths on gfx1201")
     references.add_argument("--flash-reference", type=Path,
                             help="run only the FlashAttention comparisons against this reference GPU executable")
     parser.add_argument("--append-model", type=Path, help="run prompt-end checks with this Qwen4 GGUF")
@@ -2265,6 +2481,20 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.grouped_verify:
+            sys.exit(0 if test_grouped_verify(engine, tmp) else 1)
+        if args.k_gemv_verify:
+            sys.exit(0 if test_k_gemv_verify(engine, tmp) else 1)
+        if args.resident_top20:
+            sys.exit(0 if test_resident_top20(engine, tmp) else 1)
+        if args.recurrent_decode:
+            sys.exit(0 if test_recurrent_decode(engine, tmp) else 1)
+        if args.decode_projections:
+            sys.exit(0 if test_decode_projections(engine, tmp) else 1)
+        if args.decode_reductions:
+            sys.exit(0 if test_decode_reductions(engine, tmp) else 1)
+        if args.resident_graph_reuse:
+            sys.exit(0 if test_resident_graph_reuse(engine, tmp) else 1)
         if args.flash_reference:
             sys.exit(0 if test_flash_attention(engine, args.flash_reference.resolve(), tmp) else 1)
         if args.iq_reference:

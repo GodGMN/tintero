@@ -79,6 +79,23 @@ static void test_conv(std::mt19937& rng) {
         check(hipMemcpy(expected.data(), ref, expected.size() * sizeof(float), hipMemcpyDeviceToHost));
         compare("conv", out, expected);
         compare("state", ring, state);
+
+        // The in-place decode path must leave the adjacent gate untouched
+        // and store the original input, not the normalized output, in the ring.
+        std::vector<float> row(x.begin(), x.begin() + stride), history = state;
+        auto* token = upload(row);
+        auto* slots = upload(history);
+        auto* position = upload(std::vector<int>{pos + 8});
+        qwen4::recurrent_conv4_decode_kernel<<<channels / 128, 32>>>(
+            token, slots, w, channels, position, qk, eps);
+        check(hipGetLastError());
+        std::memcpy(history.data() + pos * channels, x.data(), channels * sizeof(float));
+        std::memcpy(row.data(), expected.data(), channels * sizeof(float));
+        compare("decode conv and gate", token, row);
+        compare("decode ring", slots, history);
+        check(hipFree(position));
+        check(hipFree(slots));
+        check(hipFree(token));
         check(hipFree(ref));
         check(hipFree(out));
     }
