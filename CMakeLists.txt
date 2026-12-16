@@ -103,7 +103,7 @@ if(TINTERO_ENABLE_HIP)
     tests/qwen4_mma_wmma_parity_test.cu tests/qwen4_dense_wmma_parity_test.cu
     tests/qwen4_router_fp32_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
     tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu
-    tests/qwen4_hadamard_gpu_test.cu
+    tests/qwen4_hadamard_gpu_test.cu tests/qwen4_tq1_0_test.cu
     PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -305,6 +305,9 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(qwen4_qsa_topk_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(qwen4_iq_lowbit_test tests/qwen4_iq_lowbit_test.cu)
     add_test(NAME qwen4_iq_lowbit_test COMMAND qwen4_iq_lowbit_test)
+    add_executable(qwen4_tq1_0_test tests/qwen4_tq1_0_test.cu)
+    add_test(NAME qwen4_tq1_0_test COMMAND qwen4_tq1_0_test)
+    set_tests_properties(qwen4_tq1_0_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(qwen4_elastic_vmm_test tests/qwen4_elastic_vmm_test.cu)
     target_link_libraries(qwen4_elastic_vmm_test PRIVATE CUDA::cuda_driver)
     add_test(NAME qwen4_elastic_vmm_test COMMAND qwen4_elastic_vmm_test)
@@ -353,7 +356,7 @@ if(STRATA_BUILD_TESTS)
     foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test
                  qwen4_qsa_topk_test qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
                  qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test
-                 qwen4_moe_down_test)
+                 qwen4_moe_down_test qwen4_tq1_0_test)
       add_executable(${test} tests/${test}.cu)
       target_link_libraries(${test} PRIVATE ik2_kernels)
       add_test(NAME ${test} COMMAND ${test})
