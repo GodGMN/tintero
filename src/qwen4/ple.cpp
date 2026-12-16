@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <span>
 #include <stdexcept>
 
 namespace qwen4 {
@@ -62,14 +63,14 @@ PleState load_ple(Weights& w, const std::string& prefix, size_t hidden_size) {
     return s;
 }
 
-Vec hash_embedding(Weights& w, const PleState& s, int token) {
+Vec hash_embedding(Weights& w, const PleState& s, int token, const std::deque<int>& history) {
     Vec result;
     result.reserve(s.width);
     // Multiplication is modulo 2^64. Each longer n-gram extends the previous XOR.
     uint64_t mixed = static_cast<uint64_t>(token) * static_cast<uint64_t>(s.multipliers[0]);
     bool cut = false;
     for (size_t back = 1; back < s.multipliers.size(); ++back) {
-        int64_t prev = back <= s.previous_tokens.size() ? s.previous_tokens[back - 1] : s.eos;
+        int64_t prev = back <= history.size() ? history[back - 1] : s.eos;
         cut = cut || prev == s.eos;
         mixed ^= static_cast<uint64_t>(cut ? s.eos : prev) * static_cast<uint64_t>(s.multipliers[back]);
         for (size_t g = 0; g < s.heads_per_ngram; ++g) {
@@ -99,17 +100,13 @@ float sigmoid(float x) {
     return 1.0f / (1.0f + std::exp(-x));
 }
 
-} // namespace
+void remember(std::deque<int>& history, int token, size_t ngram) {
+    history.push_front(token);
+    if (history.size() >= ngram) history.pop_back();
+}
 
-Vec ple(Weights& w, int layer, const Vec& hidden, int token, int position, PleState& s) {
-    require(token >= 0 && position == s.next_position, "expected consecutive text tokens");
-    const std::string prefix = "blk." + std::to_string(layer) + ".";
-    if (position == 0) {
-        s = load_ple(w, prefix, hidden.size());
-    }
-    const auto embedding = hash_embedding(w, s, token);
-    const auto key = w.mul(prefix + "ple_key.weight", embedding);
-    const auto value = w.mul(prefix + "ple_value.weight", embedding);
+Vec apply_ple(const Vec& hidden, int token, PleState& s,
+              std::span<const float> key, std::span<const float> value) {
     require(key.size() == hidden.size() && value.size() == s.width, "invalid projections");
 
     Vec gated(hidden.size()), normalized(hidden.size());
@@ -150,10 +147,7 @@ Vec ple(Weights& w, int layer, const Vec& hidden, int token, int position, PleSt
     for (size_t i = 0; i < result.size(); ++i) {
         result[i] = hidden[i] + (gated[i] + conv[i] * sigmoid(conv[i]));
     }
-    s.previous_tokens.push_front(token);
-    if (s.previous_tokens.size() >= dilation) {
-        s.previous_tokens.pop_back();
-    }
+    remember(s.previous_tokens, token, dilation);
     s.previous_conv.push_front(std::move(normalized));
     if (s.previous_conv.size() > (s.kernel - 1) * dilation) {
         s.previous_conv.pop_back();
@@ -161,5 +155,53 @@ Vec ple(Weights& w, int layer, const Vec& hidden, int token, int position, PleSt
     ++s.next_position;
     return result;
 }
+
+} // namespace
+
+Vec ple(Weights& w, int layer, const Vec& hidden, int token, int position, PleState& s) {
+    require(token >= 0 && position == s.next_position, "expected consecutive text tokens");
+    const std::string prefix = "blk." + std::to_string(layer) + ".";
+    if (position == 0) {
+        s = load_ple(w, prefix, hidden.size());
+    }
+    const auto embedding = hash_embedding(w, s, token, s.previous_tokens);
+    const auto key = w.mul(prefix + "ple_key.weight", embedding);
+    const auto value = w.mul(prefix + "ple_value.weight", embedding);
+    return apply_ple(hidden, token, s, key, value);
+}
+
+#ifdef TINTERO_SYCL
+bool ple_batch(Weights& w, int layer, std::vector<Vec>& hidden, std::span<const int> tokens,
+               int position, PleState& s) {
+    const auto n = tokens.size();
+    if (!position || !Weights::is_prompt_batch(n)) return false;
+    require(position == s.next_position && hidden.size() == n, "expected consecutive text tokens");
+    const std::string prefix = "blk." + std::to_string(layer) + ".ple_";
+    const auto channels = s.width * s.streams;
+    require(w.dims(prefix + "key.weight") == std::vector<int64_t>{int64_t(s.width), int64_t(channels)} &&
+            w.dims(prefix + "value.weight") == std::vector<int64_t>{int64_t(s.width), int64_t(s.width)},
+            "invalid projections");
+
+    // Compute the hashes in order using a private history. A cache miss
+    // can still fall back to individual tokens without advancing state.
+    auto history = s.previous_tokens;
+    Vec inputs, keys, values;
+    inputs.reserve(n * s.width);
+    for (int token : tokens) {
+        require(token >= 0, "invalid text token");
+        const auto embedding = hash_embedding(w, s, token, history);
+        inputs.insert(inputs.end(), embedding.begin(), embedding.end());
+        remember(history, token, s.multipliers.size());
+    }
+    if (!w.mul_batch(prefix + "key.weight", inputs, keys) ||
+        !w.mul_batch(prefix + "value.weight", inputs, values)) return false;
+
+    // Convolution follows the same causal order as decode.
+    for (size_t t = 0; t < n; ++t)
+        hidden[t] = apply_ple(hidden[t], tokens[t], s, std::span(keys).subspan(t * channels, channels),
+                              std::span(values).subspan(t * s.width, s.width));
+    return true;
+}
+#endif
 
 } // namespace qwen4

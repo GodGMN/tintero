@@ -23,4 +23,9 @@ struct PleState {
 
 Vec ple(Weights& weights, int layer, const Vec& hidden, int token, int position, PleState& state);
 
+#ifdef TINTERO_SYCL
+bool ple_batch(Weights& weights, int layer, std::vector<Vec>& hidden, std::span<const int> tokens,
+               int position, PleState& state);
+#endif
+
 } // namespace qwen4

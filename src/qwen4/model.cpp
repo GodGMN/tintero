@@ -87,10 +87,11 @@ struct Mixer {
     }
 
 #ifdef TINTERO_SYCL
-    std::vector<Mix> read_batch(Weights& weights, const std::vector<Vec>& residuals) const {
+    std::vector<Mix> read_batch(Weights& weights, const std::vector<Vec>& residuals,
+                                Vec& input, Vec& packed) const {
         std::vector<Mix> mixes(residuals.size());
         const size_t channels = size_t(width) * streams;
-        Vec input(channels * residuals.size()), packed;
+        input.resize(channels * residuals.size());
         for (size_t t = 0; t < residuals.size(); ++t)
             normalize(residuals[t], input.data() + t * channels);
         if (merged && weights.mix_streams(down, up, input, width, residuals.size(), packed)) {
@@ -311,17 +312,19 @@ size_t Model::prefill(std::span<const int> tokens) {
     }
     if (size_t(m.context_length - m.position) < n)
         throw std::runtime_error("Qwen4 sequence exceeds model context length");
+    // Reuse the two mixer buffers across all layers of this prompt chunk.
+    Vec normalized, packed;
     std::vector<Vec> residuals(n);
     for (size_t t = 0; t < n; ++t) residuals[t] = m.embed_token(tokens[t]);
     // Cross-token dependencies are local to one layer. Keep each layer's
     // causal operations in token order, sharing its dense weights across n.
     for (int i = 0; i < static_cast<int>(m.layers.size()); ++i) {
         auto& layer = m.layers[i];
-        if (layer.has_ple) {
+        if (layer.has_ple && !ple_batch(m.weights, i, residuals, tokens.first(n), m.position, layer.ple_state)) {
             for (size_t t = 0; t < n; ++t)
                 residuals[t] = ple(m.weights, i, residuals[t], tokens[t], m.position + t, layer.ple_state);
         }
-        auto mixes = layer.attention_mixer.read_batch(m.weights, residuals);
+        auto mixes = layer.attention_mixer.read_batch(m.weights, residuals, normalized, packed);
         auto apply = [&](const std::vector<Mix>& batch, auto project, auto single) {
             Vec input;
             input.reserve(n * m.width);
@@ -342,7 +345,7 @@ size_t Model::prefill(std::span<const int> tokens) {
             return layer.is_recurrent ? recurrent(m.weights, i, x, layer.recurrence)
                                       : attention(m.weights, i, x, m.position + t, layer.kv);
         });
-        apply(layer.ffn_mixer.read_batch(m.weights, residuals),
+        apply(layer.ffn_mixer.read_batch(m.weights, residuals, normalized, packed),
               [&](const Vec& x) { return moe_batch(m.weights, i, x, n); },
               [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
     }

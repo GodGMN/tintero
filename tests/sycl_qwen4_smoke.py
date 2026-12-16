@@ -111,6 +111,8 @@ def check_attention_growth(directory):
     # selecting sparse pools. Compare later positions against the host cache.
     model, _, _ = build_mini_qwen4(directory, idx_top_k=128)
     prompt = [i % 96 + 1 for i in range(129)]
+    # Cut the PLE n-gram history inside the first batch and on its last token.
+    prompt[17] = prompt[64] = 127
     expected, ref = run(model, "--scalar-reference", prompt=prompt, count=6)
     ids, actual = run(model, *DEVICE, "--preload-experts", prompt=prompt, count=6)
     error = np.max(np.abs(actual - ref))
