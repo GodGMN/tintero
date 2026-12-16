@@ -1,5 +1,10 @@
 # Experimental Intel SYCL backend
 
+For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json)
+and [prefill measurements](#b50-prefill-in-a-32768-position-window).
+The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
+2,048-position context.
+
 The initial target is the Intel Arc Pro B50. The hybrid Qwen4 engine uses SYCL
 for dense, shared-expert and routed-expert matrix-vector products. The existing
 Qwen4 reference model handles sparse position selection, routing and
@@ -36,16 +41,22 @@ layers of the 35B test model use 60 MiB for delta matrices and about
 Other head sizes and scalar reference mode use the host recurrence.
 
 On the B50 with resident experts, prefill processes one causal sequence
-in chunks of eight prompt tokens. The first token primes the cache. Each
+in chunks of up to 16 prompt tokens. The first token primes the cache. Each
 layer then projects a whole chunk before moving to the next layer. The
 Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS kernels reuse each decoded weight across
 the input vectors. Every vector keeps its own FP32 accumulator. The router
-selects and weights experts independently per token. Attention, convolution,
-and delta updates still see positions in order. Unsupported layers can
-fall back to individual projections. The final partial chunk and the token
-that predicts the first output use the single-token path. Cancellation
-and progress reporting occur between chunks. The scalar reference, CPU
-device and nonresident modes continue to advance one token at a time.
+selects and weights experts independently per token. For IQ3_XXS, IQ3_S,
+IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M matrices with up to 256 experts, the
+host groups up to eight slots using the same expert. A 32-lane subgroup
+decodes each eight-weight code once and accumulates the selected inputs
+separately. Results go back to the original slots before the weighted
+sum in router order. Attention, convolution and delta updates respect
+causal order. Unsupported layers can fall back to individual projections.
+Smaller chunks of eight and four handle the tail. Up to three remaining
+tokens and the token predicting the first output use the single-token
+path. Cancellation and progress reporting occur between chunks. The
+scalar reference, CPU device and nonresident modes continue to advance
+one token at a time.
 
 The engine supports serial text generation. Image inputs, LoRA, speculative
 decoding, concurrent slots, Intel GPU telemetry and Inkling inference are outside
@@ -76,7 +87,7 @@ The standalone check uses the experimental oneAPI `joint_matrix` extension.
 Run it on the B50 in the oneAPI shell after the normal build.
 
 ```sh
-icpx -O3 -std=c++20 -fsycl -Isrc tests/sycl_b50_matrix.cpp -o build-intel/b50-matrix-check
+icpx -O3 -std=c++20 -fsycl -DTINTERO_SYCL -Isrc tests/sycl_b50_matrix.cpp -o build-intel/b50-matrix-check
 ONEAPI_DEVICE_SELECTOR=level_zero:gpu build-intel/b50-matrix-check
 ```
 
@@ -92,7 +103,7 @@ does not measure XMX utilization during inference.
 The Qwen4 SYCL executable accepts `--xmx` on Intel GPUs that advertise
 16-wide subgroups and FP16 4×16×16 matrix multiplication with FP32
 accumulation. The build uses the experimental oneAPI matrix headers.
-The tested compiler is icpx 2026.1. Use a separate CPU test build.
+Tested compilers include icpx 2026.1 and 2026.2.1. Use a separate CPU test build.
 
 ```sh
 cmake -S . -B build-intel -DTINTERO_SYCL_TEST_XMX=ON
@@ -101,25 +112,35 @@ ONEAPI_DEVICE_SELECTOR=level_zero:gpu ctest --test-dir build-intel --output-on-f
 ```
 
 In grouped attention, four query heads share one tile from the value cache.
+During prefill, a device advertising 8×16×16 FP16 matrix products can
+share it across eight heads when the group size is divisible by eight.
+Consecutive queries with the same number of complete tiles and the same
+dense or sparse layout share a launch. Each query keeps its own causal
+length, softmax and partial tail.
 The kernel multiplies softmax probabilities by cached values in blocks of
 16 positions and 16 channels. Each probability is split into its FP16
 approximation and an FP16 residual. Both products accumulate in FP32.
 For sparse attention the host scores 16 pools at a time, retaining the
-FP16 rounding of pooled keys. The GPU gathers selected value rows into
-one reusable buffer in chronological order before each matrix product.
+FP16 rounding of pooled keys. On x86-64 hosts with AVX-512F, the
+four-head, 128-channel indexer reuses a key across all four heads and
+rounds each FP32 product before adding. The GPU gathers selected value
+rows in chronological order before each matrix product.
 A full 2,048-position selection with two 256-channel KV heads uses 2 MiB
-of scratch shared across layers. The ordinary kernel handles the final
-partial tile and groups whose query count per KV head is not divisible
-by four. With 256 or more visible positions, a 32-lane subgroup can also
-share a key across four queries in the FP32 score calculation.
-On shutdown, `xmx_attention_calls` counts layers and steps that dispatched
-the matrix kernel. It can be zero for short prompts or uncached attention.
+per query. The batch shares the scratch buffer across layers. The ordinary
+kernel handles the final partial tile and groups whose query count per
+KV head is not divisible by four. With 256 or more visible positions, a
+32-lane subgroup can also share a key across four queries in the FP32
+score calculation.
+On shutdown, `xmx_attention_calls` counts layer/token pairs using XMX.
+`xmx_attention_launches` counts the actual value-product kernel launches.
+Both can be zero for short prompts or uncached attention.
 
 The optional test compares logits and greedy tokens against the scalar
 engine, including the switch to sparse attention. It checks the number of
 matrix launches as well. A single multiply in the standalone test did not
 catch an incorrect multi-tile result with a 1×16×16 prototype on the B50.
-The engine uses the verified four-head implementation.
+The smoke test covers four and eight heads per KV head and a sparse budget
+that leaves a partial tile.
 
 ## First model run
 
@@ -158,6 +179,16 @@ Run it from the repository root with
 
 ```sh
 python3 -m serve.server --engine tintero --config docs/qwen4/sycl-b50-resident.json
+```
+
+The [32K preset](qwen4/sycl-b50-32k.json) changes only the context limit
+from 2,048 to 32,768 positions. The engine predicts the first output from
+the final prompt position. Leave at least `generated_tokens - 1` positions
+free for decoding. A request for 48 outputs can use 32,721 prompt tokens,
+including the chat template.
+
+```sh
+python3 -m serve.server --engine tintero --config docs/qwen4/sycl-b50-32k.json
 ```
 
 For the CLI, try `--preload-experts --cache-mib 13824` in place of
@@ -860,3 +891,168 @@ using about 343 MiB of additional device storage. The 41-token and
 The maximum absolute difference in the short logit dump was 0.000376.
 The sustained difference of 0.048 tok/s was smaller than the spread of
 the original runs. We discarded the extra layout.
+
+### B50 prefill in a 32,768-position window
+
+We compared the installed executable at `275aa68d` with the same two
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS shards, 13,824 MiB of cache, preloaded
+experts, greedy decoding, thinking disabled and XMX enabled. The B50
+ran at factory settings with oneAPI 2026.2.1 and Level Zero. The Intel
+workspace contains the control binaries, scripts, logs, prototypes and
+token IDs in `benchmarks/b50-32k-275aa68d/`. All GPU jobs used one lock.
+
+#### Profile and experiments
+
+On the control, host timings around the synchronous stages of a
+3,072-token request gave the following breakdown after sparse selection
+started. The sample covers three 256-token intervals ending at
+positions 2,305, 2,561 and 2,817. These times
+include host work, submissions and waits.
+
+| Stage | ms/input token | Share |
+| --- | ---: | ---: |
+| MoE | 4.938 | 45.7% |
+| Attention | 2.128 | 19.7% |
+| Recurrent blocks | 2.092 | 19.3% |
+| Stream mixers | 1.395 | 12.9% |
+| Residuals and PLE | 0.261 | 2.4% |
+
+In a prompt chunk of eight tokens the 64 routes visited roughly 30
+different experts per layer. Single warm requests with a common prompt
+show the effect of reusing the packed weight codes. The last row also
+includes faster pool ranking above 2,051 positions.
+
+| Prefill variant | 1,024 tokens | 3,072 tokens |
+| --- | ---: | ---: |
+| Batched XMX value product | 10.220 s | 31.445 s |
+| Also using XMX for Q × K | 10.151 s | 31.476 s |
+| Reuse IQ weights across pairs | 8.962 s | 27.898 s |
+| Reuse IQ weights across up to four routes | 8.552 s | 26.644 s |
+
+All these runs matched the 48 reference IDs per length. Gathering K
+and splitting Q into FP16 and residual planes gave no consistent benefit.
+We kept FP32 scores and XMX for the value product. On a 2,048-token
+prompt with 48 outputs, 20,800 logical XMX operations took 4,340 launches.
+The short and sparse checks against the control produced byte-identical
+dumps of 32 and 48 full FP32 vocabulary projections respectively
+(19,865,600 logits total).
+
+We also tried XMX INT8 8×16×32 products with three signed residual
+planes for eight synthetic inputs and the original Q8_0 blocks. Timings
+are medians of nine batches of 40 kernels after three warm-ups. These
+optimistic numbers exclude transposition and input packing.
+
+| Layer 0 matrix | Packed FP32 accumulation | INT8 XMX + FP32 scales |
+| --- | ---: | ---: |
+| hc_attn_down_inject | 37.85 µs | 69.18 µs |
+| hc_attn_up | 26.98 µs | 4.95 µs |
+| ffn_gate_shexp | 13.79 µs | 18.07 µs |
+
+With only one plane all three matrices exceeded the projection tolerance
+of `1e-4 × (1 + abs(reference))`. With two planes the first two matrices
+still had 45 and 17 failures. Three planes passed for these test inputs.
+
+An engine prototype applied INT8 XMX only to the 256-input, 8,192-output
+Q8_0 mixer projections. It transposed the original blocks on the GPU
+and formed four residual planes with a power-of-two scale per batch.
+Two warm 1,024-token requests took 8.424 and 8.454 s. The greedy IDs
+matched, but the maximum absolute logit difference reached 0.670 on the
+2,048-token check (RMS 0.0231). We discarded this variant.
+
+#### Host indexer
+
+For 8,192 pools of 128 channels and four index heads, the AVX-512F scoring
+kernel took 49.87 µs per query and layer versus 194.59 µs for the
+portable tiled loop. The first prototype contracted multiply and add
+and changed a few scores. Explicit FP32 rounding of the product restored
+agreement. The portable selector packs nonnegative scores and reversed
+pool IDs into 64-bit ranks. On AVX-512F hosts the large-pool path instead
+partitions scores in groups of 16, finds the threshold for the requested
+rank, and takes the earliest ties while scanning in causal order.
+At 8,192 pools and a budget of 512, selection took 7.15 µs versus
+33.99 µs for the portable ranking code. The resulting indices matched
+in 10,000 randomized trials. The checker also covers sorted, reversed,
+all-equal, tied and partial-vector inputs.
+
+#### Retuning the chunk size after IQ reuse
+
+With eight-token chunks and up to four slots per expert group, a warm
+16,384-token input took 151.860 s. At 32,721 tokens it took 311.013 s.
+The corresponding decode speeds were 38.20 and 37.91 tok/s. All 48 IDs
+at each length agreed with the control. This run issued 65,640 XMX
+value-product kernels for 492,420 layer/token pairs including warm-up
+and decode. The original executable issued 492,420 kernels.
+
+Reusing expert weights changed the best chunk size. For 16 inputs and
+eight routes per input, a single 64-bit word holds an eight-bit expert ID
+and eight seven-bit slot indices. Slot zero is always first when present,
+so subsequent zeros indicate unused slots. A subgroup evaluates one,
+two, four or eight columns depending on the number of valid slots.
+The following results include the 4- and 8-token tail kernels.
+
+| Layout for 16 inputs | 1,024 tokens | 3,072 tokens |
+| --- | ---: | ---: |
+| Separate ID and slot arrays, four slots | 8.999 s | 28.170 s |
+| Separate ID and slot arrays, eight slots | 10.327 s | 32.121 s |
+| Packed word, four slots | 7.602 s | 23.806 s |
+| Packed word, eight slots | 7.512 s | 23.549 s |
+
+A second sweep reversed the order of the packed variants. Three warm
+1,024-token requests took 7.519, 7.541 and 7.534 s with eight slots,
+versus 7.590, 7.602 and 7.605 s with four. All output IDs agreed.
+We also tried 32 inputs with four slots in separate arrays and 32
+accumulators per dense row. Two 256-token requests took 6.757 and
+6.747 s, versus 2.416 and 2.421 s with 16 inputs and the same layout.
+We stopped the slower experiment before completing the longer cases.
+
+The first use of new SYCL kernels can include device compilation.
+In the initial sweep the first 41-token prompt took 3.355 s with the
+packed eight-slot build. The warm-up of the repeat sweep took 0.558 s.
+The throughput measurements below exclude process startup and warm-up.
+
+#### Reproducing the measurements
+
+For the long-window comparison we started each engine once, warmed it
+with a 41-token prompt and then ran one 16,384-token request followed
+by one 32,721-token request. Each used the same padding sentence as
+`tools.sycl_decode_bench`. The engine reported zero reused tokens.
+The last prompt plus 47 decode steps fills the 32,768 positions.
+These tests measure throughput, memory growth and output agreement.
+They do not measure long-range retrieval.
+
+To repeat each input length with a full-length warm-up and a separate
+timed request, run the following in the oneAPI shell. The regular
+benchmark uses the median prompt time to report prefill throughput and
+excludes the first generated token from the decode rate.
+
+```sh
+export ONEAPI_DEVICE_SELECTOR=level_zero:gpu OPENBLAS_NUM_THREADS=1
+for n in 16384 32721; do
+  .venv/bin/python -m tools.sycl_decode_bench \
+    --config docs/qwen4/sycl-b50-32k.json --pad-to "$n" --tokens 48 --runs 1
+done
+```
+
+#### Long-window results on `f23bc7e3`
+
+| Input | Previous prefill | New prefill | Change | Previous time | New time | Previous decode | New decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 91.43 tok/s | 122.44 tok/s | +33.9% | 179.191 s | 133.816 s | 37.32 tok/s | 38.31 tok/s |
+| 32,721 | 87.13 tok/s | 119.03 tok/s | +36.6% | 375.533 s | 274.904 s | 35.96 tok/s | 38.19 tok/s |
+
+All 48 greedy IDs at each length matched `275aa68d`. The two requests
+and warm-up used 34,970 XMX value-product launches for 492,420 logical
+operations, a 92.9% reduction in launches. Both runs reported 521
+weight-cache misses and 1,907,236,864 staged bytes. We sampled process
+residency on Intel PCI function `0000:07:00.0` every two seconds.
+It peaked at 14.11 GiB for the control and 14.27 GiB for the new build.
+The expert allocation stayed at 12,108,955,648 bytes. The sample interval
+can miss short peaks.
+
+The final build also matched the control byte for byte in the two full
+logit comparisons. Its 2,048-input, 48-output run used 3,050 launches
+for 20,800 logical XMX operations. The CPU suite passed 3/3 tests and
+the B50 suite passed 4/4 including XMX. All four standalone FP16 and
+INT8 matrix checks passed. The GPU tests cover the smaller tail kernels,
+nonconsecutive routes with shared and separate inputs, and a 20-position
+sparse budget with eight query heads per KV head.
