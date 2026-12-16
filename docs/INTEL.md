@@ -1,7 +1,7 @@
 # Experimental Intel SYCL backend
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json)
-and [prefill measurements](#b50-prefill-in-a-32768-position-window).
+and [latest prefill measurements](#b50-recurrent-and-moe-prefill).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
 
@@ -41,18 +41,19 @@ layers of the 35B test model use 60 MiB for delta matrices and about
 Other head sizes and scalar reference mode use the host recurrence.
 
 On the B50 with resident experts, prefill processes one causal sequence
-in chunks of up to 16 prompt tokens. The first token primes the cache. Each
+in chunks of up to 64 prompt tokens. The first token primes the cache. Each
 layer then projects a whole chunk before moving to the next layer. The
 Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS kernels reuse each decoded weight across
-the input vectors. Every vector keeps its own FP32 accumulator. The router
+tiles of up to 16 input vectors. Each has its own FP32 accumulator. The router
 selects and weights experts independently per token. For IQ3_XXS, IQ3_S,
 IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M matrices with up to 256 experts, the
-host groups up to eight slots using the same expert. A 32-lane subgroup
+host groups up to eight slots using the same expert and uploads the
+groups once for the gate, up and down projections. A 32-lane subgroup
 decodes each eight-weight code once and accumulates the selected inputs
 separately. Results go back to the original slots before the weighted
 sum in router order. Attention, convolution and delta updates respect
 causal order. Unsupported layers can fall back to individual projections.
-Smaller chunks of eight and four handle the tail. Up to three remaining
+Chunks of 32, 16, eight and four handle the tail. Up to three remaining
 tokens and the token predicting the first output use the single-token
 path. Cancellation and progress reporting occur between chunks. The
 scalar reference, CPU device and nonresident modes continue to advance
@@ -1097,7 +1098,7 @@ and 41.219 tok/s, and the candidate 41.325, 41.718 and 41.644 tok/s.
 | 256 / 48 | 2,632.74 ms | 1,937.60 ms | 41.178 tok/s | 41.458 tok/s |
 | 62 / 512 | 681.79 ms | 506.96 ms | 41.234 tok/s | 41.644 tok/s |
 
-The Intel workspace now uses the tested binaries from `pack8-build/`.
+The previous installation used the tested binaries from `pack8-build/`.
 The engine SHA-256 is
 `5d65ae0fc12c12e0da5ab34cbdd4013f710e29ca38ba8cb07b5cd357229fd642`.
 The original engine and checker remain in `benchmarks/b50-32k-275aa68d/`.
@@ -1113,3 +1114,160 @@ the 48 archived IDs on a 256-token prompt at 131.82 input tok/s after
 a full warm-up. These rates are measured operating points. Neither
 the power-limit indication nor the batch sweep establishes an absolute
 throughput ceiling for the B50.
+
+### B50 recurrent and MoE prefill
+
+These measurements use the same two-part Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS
+model, 13,824 MiB cache, resident experts, greedy sampling, thinking off
+and XMX attention as the preceding 32K runs. The control is the engine
+installed at `2fc72ee0`. The binaries, scripts, logs, token IDs and
+experimental builds are in `benchmarks/b50-moe-2fc72ee0/` on the Intel
+server. The two presets are unchanged.
+
+#### Recurrent updates
+
+The old loop submitted the convolution, delta update and normalization
+for each token. The new path submits four kernels per chunk. Convolution
+reads the previous ring and the raw inputs in parallel. A separate copy
+saves the last four samples after all reads finish. Chunk lengths are
+multiples of four, so the ring cursor stays in place. Each subgroup of
+32 lanes keeps one 128-element FP32 delta row in registers across the
+chunk, updating it sequentially. The final normalization and gate run
+across the whole chunk.
+
+In a 16-token microbenchmark with 32 value heads and 16 key heads,
+the median time fell from 192.29 to 49.68 µs. This excludes the input
+and output projections. Interleaving tap selection with accumulation
+changed rounding on the B50. We kept the four samples in registers
+before applying the original dot product. The device test primes the
+ring, processes 64, 32, 16, eight and four tokens and resumes decode.
+
+#### Expert projection sweep
+
+The router still chooses and scales experts separately for each input.
+Each IQ kernel evaluates exactly one to eight active columns, including
+odd counts. Power-of-two fanouts use shifts to recover token indices.
+A group can reference any of 512 route slots. Its 16-bit indices and
+the FP32 mixture weights live in device memory. The generic multi-token
+path passes up to 128 IDs per submission. Passing all arguments by value
+exceeded the B50's 2,048-byte kernel argument limit at 64 inputs.
+The single-token path still passes its small arrays by value.
+
+Dense projections cover independent tiles of at most 16 inputs. The
+first sparse query projection now stages its matrix on a cache miss
+before submission. Previously a cold query could force an entire
+64-token chunk through the single-token attention path. The 66-token
+XMX test with a 20-position sparse budget caught this regression.
+
+Screening used a short warm-up, no prefix reuse and 48 greedy outputs.
+At 1,024 inputs the 16-token implementation reached 143.33 tok/s with
+batched recurrence alone. A shared table for expert groups reached
+145.98 tok/s, using shifts reached 150.65 and specializing odd counts
+reached 153.99. Transposing the activations fell to 129.16 tok/s.
+We also rejected vector loads, a fused gate/up experiment and a different
+dense tile order. These screening points are individual measurements or
+two-request averages, not independent speedups to add together.
+
+| Maximum prompt chunk | 1,024 inputs (tok/s) | 3,072 inputs (tok/s) |
+| ---: | ---: | ---: |
+| 16, original engine | 138.76 | 132.56 |
+| 16, new recurrent and expert code | 154.09 | 146.88 |
+| 32 | 167.80 | 159.68 |
+| 64 | 177.18 | 167.78 |
+| 128 | 177.22 | 167.51 |
+| 256 | 172.90 | 160.94 |
+| 512 | 171.57 | 153.87 |
+
+The two 16-token rows use medians of three requests at 1,024 inputs.
+The 256 and 512 rows average two requests at that length and cap the
+attention scratch batch at 32. The remaining cells are single requests.
+Repeating the 64 and 128 tests gave 175.82 and 177.35 tok/s at 1,024
+inputs and 166.71 and 167.34 at 3,072. We chose 64 for its smaller
+temporary buffers and shorter intervals between cancellation checks.
+
+#### End-to-end results on `445ddd67`
+
+All requests used a 32,768-position window with no prefix reuse. The
+first two rows are medians of three timed requests. The other rows use
+one warm request per length. The 16K and 32K controls come from the
+archived `pack8Long` measurements above. The shorter controls were
+rerun from the saved binary. The synthetic prompt includes the same
+rainbow question and padding used by the benchmark.
+
+| Input | Previous tok/s | New tok/s | Change | Previous time | New time | New decode tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 135.22 | 165.70 | +22.5% | 1.893 s | 1.545 s | 41.64 |
+| 1,024 | 138.76 | 176.89 | +27.5% | 7.380 s | 5.789 s | 40.95 |
+| 3,072 | 132.56 | 168.51 | +27.1% | 23.174 s | 18.231 s | 39.39 |
+| 16,384 | 122.44 | 154.79 | +26.4% | 133.816 s | 105.845 s | 37.94 |
+| 32,721 | 119.03 | 150.38 | +26.3% | 274.904 s | 217.591 s | 38.21 |
+
+Each request matched all 48 output IDs. At 32,721 inputs the 47
+subsequent decode steps fill the window. Across the two long requests
+and their shared warm-up, the number of XMX launches fell from 34,970 to
+11,830 for the same 492,420 logical operations. The B50 process peaked
+at 14.32 GiB resident in two-second samples, up from 14.27 GiB.
+Cache misses stayed at 521 with 1,907,236,864 bytes staged.
+
+We sampled the Intel card once per second during the long requests.
+The monitor started partway through the 16K request. Dropping the first
+and last two samples of each interval left 92 and 215 samples. Both
+intervals averaged 70.00 W with a median frequency of 2,050 MHz. All
+307 samples indicated PL2. None indicated thermal throttling or PROCHOT.
+Peak package and VRAM temperatures were 69 and 66 °C. These measurements
+describe the tested workload at factory power. The chunk sweep cannot
+establish an absolute hardware ceiling.
+
+Byte comparisons of the complete FP32 logits passed for 20 inputs and
+32 outputs and for 2,048 inputs and 48 outputs, covering 19,865,600
+finite scores. The latter used 2,110 XMX launches for 20,800 logical
+operations. The CPU suite passed 3/3 tests, the B50 passed 4/4 including
+XMX, and both shapes of the standalone FP16 and INT8 checks passed.
+The IQ routing tests compare all 512 slots against generic projections.
+
+#### Time per input token
+
+We instrumented the host around the layer stages in separate profiling
+builds. These are elapsed times including queue waits, copies and host
+work. They average three consecutive 256-token intervals ending at
+positions 2,305, 2,561 and 2,817 of a 3,072-token request. Each entry
+sums the corresponding work across all layers.
+
+| Stage | Control (ms) | Optimized, 16 inputs (ms) | Optimized, 64 inputs (ms) |
+| --- | ---: | ---: | ---: |
+| Embedding and remaining work | 0.260 | 0.259 | 0.259 |
+| Mixers | 1.231 | 1.243 | 1.071 |
+| Recurrent blocks | 1.864 | 1.522 | 1.506 |
+| Attention | 1.570 | 1.601 | 1.535 |
+| MoE | 3.192 | 2.670 | 2.062 |
+
+The recurrent stage spent 19.2% less time per token and MoE spent
+35.4% less. MoE remains the largest measured stage. Launching a
+separate kernel per group size reached 173.27 tok/s at 1,024 inputs
+and 165.79 at 3,072. At 1,024 inputs a cap of four routes per group
+averaged 169.63 tok/s and a cap of 16 averaged 162.99. We retained one
+grouped submission per projection with at most eight routes per group.
+
+A second paired test after the long runs gave 136.11 and 175.60 input
+tok/s at 1,024 tokens (three-run medians), then 130.50 and 167.83 at
+3,072 tokens (single requests). Decode measured 40.72 and 40.60 tok/s
+at 1,024 and 39.09 on both builds at 3,072. All 48 IDs matched again.
+
+#### Text and sustained decode
+
+Using the same 2,089-token technical excerpt described above, the saved
+engine took 20.803 and 16.543 s. The new build took 13.889 and 12.578 s.
+The second passes reached 126.28 and 166.08 tok/s. All four replies had
+identical 48-token sequences.
+
+With the original 2,048-position preset, the following medians use a
+full warm-up followed by three timed requests. The two binaries matched
+the archived IDs for each input and all three additional 128-output
+prompts. The 512-output decode rates were 41.225, 41.188 and 41.276
+tok/s on the saved engine and 41.204, 41.163 and 41.177 on the new one.
+
+| Input / output | Previous prefill | New prefill | Previous decode | New decode |
+| --- | ---: | ---: | ---: | ---: |
+| 41 / 48 | 381.96 ms | 346.76 ms | 41.678 tok/s | 41.287 tok/s |
+| 256 / 48 | 1,915.89 ms | 1,569.43 ms | 41.808 tok/s | 41.311 tok/s |
+| 62 / 512 | 507.46 ms | 451.13 ms | 41.225 tok/s | 41.177 tok/s |
