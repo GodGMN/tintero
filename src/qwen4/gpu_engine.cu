@@ -15424,6 +15424,10 @@ struct GpuModel::Impl {
         } catch (const std::bad_alloc&) {
             // Optional host index. Keep the existing buffered reader.
         }
+        if (!ple_device.size()) {
+            std::fprintf(stderr, "tintero: Qwen4 PLE VRAM cache allocation failed, keeping buffered host reader\n");
+            return;
+        }
         std::fprintf(stderr, "tintero: Qwen4 PLE VRAM cache %.2f MiB, %zu packed slots\n",
                      double(d_ple_rows.bytes) / (1 << 20), ple_device.size());
 #if defined(__linux__)
