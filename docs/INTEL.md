@@ -360,3 +360,38 @@ samples of the engine's DRM counters reached 13.39 GiB of resident VRAM.
 The upstream port reported 8 GT/s ×1 throughout sampling. A separate
 llama-server process appeared in six of 75 samples, including during
 the benchmark. Treat small throughput differences as indicative.
+
+### Ryzen 9 9900X and PCIe 5.0 ×8
+
+On 16 December 2026 we repeated the resident benchmark on an ASUS ProArt
+X870E-CREATOR WIFI (BIOS 2402) with 32 GiB of RAM and both GGUF shards
+on NVMe. The executable from e1522d10 matched the original 2200G binary
+byte for byte. Level Zero selected the Arc Pro B50 with the xe driver and
+a 16 GiB BAR.
+
+The CPU root port `0000:00:01.3` and Intel upstream bridge `0000:05:00.0`
+both reported 32 GT/s ×8 before the run and in all 159 samples taken at
+half-second intervals. The internal endpoint `0000:07:00.0` reported
+2.5 GT/s ×1. Use the upstream link for the host connection. Five runs of
+the same pinned-memory transfer test (16 copies of 64 MiB per direction)
+gave medians of 28.56 GB/s to the B50 and 28.89 GB/s back to the host.
+
+| Input tokens | Platform | Median warm prompt | Median warm decode |
+| ---: | --- | ---: | ---: |
+| 41 | 2200G, PCIe 3.0 ×1 | 2.45 s | 14.57 tok/s |
+| 41 | 9900X, PCIe 5.0 ×8 | 2.10 s | 16.69 tok/s |
+| 256 | 2200G, PCIe 3.0 ×1 | 15.04 s | 14.69 tok/s |
+| 256 | 9900X, PCIe 5.0 ×8 | 13.28 s | 16.21 tok/s |
+
+One short warm-up preceded three short and three padded requests in the
+same process. Each generated 48 greedy tokens without prefix reuse. All
+seven sequences matched their 2200G counterparts. The first 41-token prompt
+after model loading took 5.40 s and decoded at 16.45 tok/s. Warm decode
+samples were 16.736, 16.694 and 16.645 tok/s for 41 input tokens and
+16.207, 16.248 and 16.198 tok/s for 256. Peak sampled resident VRAM was
+13.39 GiB.
+
+The 14.6% and 10.4% warm decode gains measure the platform change as a whole.
+CPU, memory, storage and PCIe changed together. The resident preset keeps
+expert weights and much of the inference state on the B50, so the transfer
+benchmark by itself is a poor predictor of decode speed.
