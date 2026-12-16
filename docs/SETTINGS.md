@@ -246,7 +246,7 @@ with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completi
 Use an existing private directory on a local SSD. The native CUDA and HIP engines use temporary files.
 Set `TINTERO_SLOT_DISK_DIR` to choose their location. The system temporary directory is the default
 and may be a RAM filesystem. The files contain unencrypted model state and disappear when closed.
-The engine cannot resume them after a restart.
+To reuse prompts across restarts, see [Persistent text prefixes](#persistent-text-prefixes).
 
 For Qwen4, this example keeps one conversation active and up to seven inactive, with 1 GiB
 of RAM and 16 GiB of disk space for parked payloads. Add these values to the run config.
@@ -283,6 +283,50 @@ reused tokens and memory. File reads may hit the OS page cache.
 
 ```sh
 python3 tools/prefix_disk_bench.py --engine build/tintero --model /path/to/model.gguf --directory /path/to/ssd
+```
+
+## Persistent text prefixes
+
+On Linux the native engine can save a completed text prompt, including its KV, recurrent state
+and final logits, before generating the reply. After restarting, load the same model and send the
+conversation history as usual. An exact match can use the saved logits. For an extended prompt,
+Inkling resumes at the saved length and Qwen4 can replay the last incomplete chunk. The client
+still manages the chat history. Model startup and processing new tokens still take time.
+
+This feature is off by default. Create a dedicated local directory owned by the account running
+the engine, for example with `install -d -m 700 "$HOME/.local/share/tintero/prefixes"`.
+Set both variables in the engine environment. Use the absolute path visible to the engine in
+a JSON run config. The example allows up to 8 GiB.
+
+```sh
+export TINTERO_PREFIX_PERSIST_DIR="$HOME/.local/share/tintero/prefixes"
+export TINTERO_PREFIX_PERSIST_MIB=8192
+```
+
+- Inkling requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-backed KV and no drafter.
+  Select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed.
+- Qwen4 requires `TINTERO_QWEN4_PREFIX=1`. DFlash and requests with system-prefix hints are excluded.
+- Image requests, LoRA and block projection configurations skip persistence. A single slot works.
+  The persistent budget is independent of temporary slot parking. Enabling both can write the same
+  context twice. Allow RAM for one additional packed snapshot and disk bandwidth for each new prompt.
+- Files contain **unencrypted token IDs, logits and model state**. Use a separate directory per trusted
+  user and engine. One process holds the directory lock. A busy or unsafe directory disables persistence.
+  To clear the cache, stop the engine and remove the dedicated directory. Unsetting the variables
+  stops future use and leaves existing files on disk.
+- At most 64 snapshots share the budget. The engine evicts older entries and removes files unused for
+  seven days on the next cache operation. It publishes writes atomically and waits for the background
+  writer on normal shutdown. An interrupted write can lose the newest prompt.
+- Matching requires the same executable and GGUF shard identities (local file metadata), context size,
+  compatible engine settings and matching token IDs. Changing builds or moving weights can invalidate
+  entries. A missing, incompatible or damaged snapshot falls back to prompt processing.
+
+To test with synthetic prompts, add `--restart` to the benchmark. It uses a private temporary directory,
+starts a new engine for each request and checks greedy output for the original prompt and a four-token
+extension against cold runs. It reports engine startup separately from time to first token. Use a depth
+aligned to the Qwen4 prefill chunk to measure full reuse.
+
+```sh
+python3 tools/prefix_disk_bench.py --restart --engine build/tintero --model /path/to/model.gguf --directory /path/to/ssd --depth 32768 --context 36864
 ```
 
 ## Qwen4 concurrent batching

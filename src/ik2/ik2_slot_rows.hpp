@@ -14,18 +14,44 @@ struct SlotRegion {
     }
 };
 
+inline size_t packed_bytes(const std::vector<SlotRegion>& regions, size_t length) {
+    size_t n = 0;
+    for (const auto& r : regions) n += r.bytes(length);
+    return n;
+}
+
+template<class Download, class Sync>
+tintero::PrefixStore::Bytes pack_rows(const std::vector<SlotRegion>& regions, size_t length,
+                                      Download download, Sync sync) {
+    tintero::PrefixStore::Bytes data(packed_bytes(regions, length));
+    size_t offset = 0;
+    for (const auto& r : regions) {
+        const size_t n = r.bytes(length);
+        if (n) download(data.data() + offset, r.active, n);
+        offset += n;
+    }
+    sync();
+    return data;
+}
+
+template<class Upload, class Sync>
+void unpack_rows(const std::vector<SlotRegion>& regions, size_t length, const tintero::PrefixStore::Bytes& data,
+                 Upload upload, Sync sync) {
+    size_t offset = 0;
+    for (const auto& r : regions) {
+        const size_t n = r.bytes(length);
+        if (n) upload(r.active, data.data() + offset, n);
+        offset += n;
+    }
+    sync();
+}
+
 // A snapshot is packed in registration order. Never read or upload unused
 // context capacity. Single-row regions hold convolution and drafter state.
 class PackedSlots {
     tintero::PrefixStore store;
     const std::vector<SlotRegion>& regions;
     uint64_t clock = 0;
-
-    size_t bytes(size_t length) const {
-        size_t n = 0;
-        for (const auto& r : regions) n += r.bytes(length);
-        return n;
-    }
 
 public:
     PackedSlots(const std::vector<SlotRegion>& regions, int slots, size_t ram, size_t disk,
@@ -38,18 +64,10 @@ public:
     template<class Download, class Sync>
     void save(int slot, size_t length, Download download, Sync sync) {
         discard(slot);
-        const size_t size = bytes(length);
+        const size_t size = packed_bytes(regions, length);
         if (!store.prepare(size)) return;
         try {
-            tintero::PrefixStore::Bytes data(size);
-            size_t offset = 0;
-            for (const auto& r : regions) {
-                const size_t n = r.bytes(length);
-                if (n) download(data.data() + offset, r.active, n);
-                offset += n;
-            }
-            sync();
-            store.put(slot, std::move(data), ++clock);
+            store.put(slot, pack_rows(regions, length, download, sync), ++clock);
         } catch (const std::bad_alloc&) {
             std::fprintf(stderr, "conversation slots: host allocation failed, dropping prefix\n");
         }
@@ -59,19 +77,14 @@ public:
     bool exchange(int from, int to, size_t outgoing, size_t incoming,
                   Download download, Upload upload, Zero zero, Sync sync) {
         auto data = store.take(to);
-        const bool restored = incoming && !data.empty() && data.size() == bytes(incoming);
+        const bool restored = incoming && !data.empty() && data.size() == packed_bytes(regions, incoming);
         save(from, outgoing, download, sync);
-        size_t offset = 0;
-        for (const auto& r : regions) {
-            if (restored) {
-                const size_t n = r.bytes(incoming);
-                if (n) upload(r.active, data.data() + offset, n);
-                offset += n;
-            } else if (r.rows == 1) {
-                zero(r.active, r.stride);
-            }
+        if (restored) unpack_rows(regions, incoming, data, upload, sync);
+        else {
+            for (const auto& r : regions)
+                if (r.rows == 1) zero(r.active, r.stride);
+            sync();
         }
-        sync();
         return restored;
     }
 };

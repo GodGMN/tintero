@@ -27,6 +27,7 @@
 #include "ik2_loop_q8.hpp"
 #include "ik2_memory_plan.hpp"
 #include "ik2_slot_rows.hpp"
+#include "../persistent_prefix.hpp"
 #include <cerrno>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
@@ -323,6 +324,9 @@ struct SlotStorage {
     static void download(uint8_t* dst, const uint8_t* src, size_t n) {
         CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, g_s));
     }
+    static void upload(uint8_t* dst, const uint8_t* src, size_t n) {
+        CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, g_s));
+    }
     static void sync() { CU(cudaStreamSynchronize(g_s)); }
 
     void allocate(int slots, size_t park_mib, size_t disk_mib) {
@@ -359,9 +363,6 @@ struct SlotStorage {
     }
     bool exchange(int from, int to, size_t outgoing, size_t incoming) {
         if (packed) {
-            auto upload = [](uint8_t* dst, const uint8_t* src, size_t n) {
-                CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, g_s));
-            };
             auto zero = [](uint8_t* dst, size_t n) { CU(cudaMemsetAsync(dst, 0, n, g_s)); };
             return packed->exchange(from, to, outgoing, incoming, download, upload, zero, sync);
         }
@@ -3397,8 +3398,16 @@ int main(int argc, char** argv) {
     } else
         suffix_window = 0;
 
+    tintero::PersistentPrefixes persistent;
+    if (serve) {
+        const std::string layout = std::string("inkling/") + kv_format_name() + "/" + std::to_string(chunk) +
+                                   "/" + std::to_string(paged_kv);
+        persistent.open(S.paths, layout, ctx, c.n_vocab,
+                        n_gpu == 1 && batch_width == 1 && !use_kv_slabs && !drafter &&
+                        !live_lora && lora_args.empty() && g_abl_r.empty());
+    }
     SlotStorage slot_storage;
-    if (batch_width == 1 && cache_slots > 1) {
+    if (batch_width == 1 && (cache_slots > 1 || persistent)) {
         for (const Visit& v : M.V) {
             const size_t page = M.L[v.l].paged_kv ? 16 : 1;
             const size_t row = kv_row_bytes(KD, M.L[v.l].sliding);
@@ -3410,7 +3419,7 @@ int main(int argc, char** argv) {
         if (drafter)
             for (const auto& span : ik2::draft::cache_spans(drafter))
                 slot_storage.add(span.ptr, span.rows, span.row_bytes);
-        slot_storage.allocate(cache_slots, slot_park_host ? slot_park_mib : 0, slot_disk_mib);
+        if (cache_slots > 1) slot_storage.allocate(cache_slots, slot_park_host ? slot_park_mib : 0, slot_disk_mib);
     }
     // the work buffers and the expert cache, a set a GPU
     for (int d = 0; d < n_gpu; ++d) {
@@ -5151,6 +5160,23 @@ int main(int argc, char** argv) {
                 }
             }
             slot.ablate = req_ablate;
+            const bool persist_text = persistent && emb_path.empty() && !req_ablate;
+            bool loaded = false;
+            if (persist_text && L < ids.size()) {
+                auto hit = persistent.load(ids, L, [&](size_t n, size_t boundary) {
+                    return boundary ? size_t(0) : packed_bytes(slot_storage.regions, n);
+                });
+                if (hit.length) {
+                    clear_meta(slot);
+                    L = hit.length;
+                    ensure_kv_slabs(M, (int)L);
+                    unpack_rows(slot_storage.regions, L, hit.data, SlotStorage::upload, SlotStorage::sync);
+                    hist.assign(ids.begin(), ids.begin() + L);
+                    hist_sig.assign(L, 0);
+                    last = std::move(hit.logits);
+                    loaded = true;
+                }
+            }
             const int cached = (int) L;
             if (live_lora && lora_cache_budget > 0) {
                 std::fprintf(stderr, "ik2 live prefix: %d reused, %zu/%zu archived bytes\n",
@@ -5225,9 +5251,14 @@ int main(int argc, char** argv) {
                 busy = false;
                 continue;
             }
-            if (L < ids.size()) {
+            if (L < ids.size() || loaded) {
                 hist = ids;
                 hist_sig = sig;
+                if (persist_text && L < ids.size()) {
+                    persistent.save(ids, 0, last, packed_bytes(slot_storage.regions, ids.size()), [&] {
+                        return pack_rows(slot_storage.regions, ids.size(), SlotStorage::download, SlotStorage::sync);
+                    });
+                }
                 // Branching invalidates newer snapshots. Reuse an empty slot before evicting a shared prefix.
                 for (size_t i = 0; i < snaps.size(); ++i) {
                     const int s_idx = (snap_next + (int)i) % (int)snaps.size();

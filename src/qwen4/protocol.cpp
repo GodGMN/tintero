@@ -9,6 +9,7 @@
 #include "../ik2/ik2_sampler.hpp"
 #include "../spec_metrics.hpp"
 #include "../prefix_store.hpp"
+#include "../persistent_prefix.hpp"
 
 #include <algorithm>
 #include <array>
@@ -231,6 +232,7 @@ struct Session {
         }
     };
     Prefix prefix;
+    tintero::PersistentPrefixes* persistent = nullptr;
     SystemPrefixCache systems;
     bool live_lora = false;
     size_t lora_cache_budget = 0;
@@ -440,6 +442,23 @@ struct Session {
         // as a parked checkpoint, even when two templates emit identical IDs.
         if (shared && (prefix.system_key.position || system_key.position) &&
             (prefix.system_key != system_key || shared < system_key.tokens)) shared = 0;
+        const bool persist_text = persistent && cache && !req.ablate && req.image_file.empty() && req.system_hint.empty();
+        if (persist_text && shared < total) {
+            auto hit = persistent->load(req.prompt, shared, [&](size_t n, size_t boundary) -> size_t {
+                if (boundary % chunk_sz || (n < total && n % chunk_sz && boundary <= shared)) return 0;
+                return gpu_model->checkpoint_bytes(int(n)) + (boundary ? gpu_model->checkpoint_bytes(0) : 0);
+            });
+            if (hit.length) {
+                gpu_model->import_prefix({std::move(hit.data), int(hit.length), int(hit.boundary)});
+                prefix = {};
+                prefix.tokens.assign(req.prompt.begin(), req.prompt.begin() + hit.length);
+                prefix.boundary = hit.boundary;
+                prefix.logits = std::move(hit.logits);
+                prefix_ablate = false;
+                prefix_lora_generation = 0;
+                shared = hit.length;
+            }
+        }
         const auto* system_hit = system_key.position ? systems.find(system_key, req.prompt) : nullptr;
         std::optional<SystemPrefixCache::Entry> staged_system;
         // For repeated edits, save the last complete chunk shared by both prompts.
@@ -601,6 +620,11 @@ struct Session {
                 prefix.images = std::move(images);
                 prefix.boundary = boundary;
                 prefix.logits = logits;
+                if (persist_text) {
+                    persistent->save(prefix.tokens, boundary, logits, gpu_model->snapshot_bytes(int(boundary)), [&] {
+                        return gpu_model->snapshot_prefix(int(boundary)).data;
+                    });
+                }
                 std::fprintf(stderr, "qwen4 prefix: %zu tokens, %zu reused, %zu images, %zu device bytes\n", total, reused,
                              prefix.images.size(), bytes);
             }
@@ -1261,6 +1285,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             if (!resident[target].session) {
                 resident[target].session = std::make_unique<Session>(
                     prototype.weights, prototype.gpu_model, nullptr, prototype.context, prototype.eos);
+                resident[target].session->persistent = prototype.persistent;
                 resident[target].session->live_lora = prototype.live_lora;
                 resident[target].session->lora_cache_budget = prototype.lora_cache_budget;
             }
@@ -1529,7 +1554,16 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         } else {
             gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp);
         }
+        tintero::PersistentPrefixes persistent;
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos};
+        if (serve && gpu_model) {
+            const std::string layout = "qwen4/" + std::to_string(gpu_model->prefill_chunk_size()) + "/" +
+                                       std::to_string(gpu_model->has_draft());
+            persistent.open(weights.shard_paths(), layout, context, weights.dims("token_embd.weight").at(1),
+                            env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
+                            !gpu_model->supports_ablate() && !gpu_model->has_dflash());
+            if (persistent) session.persistent = &persistent;
+        }
         session.live_lora = live_lora;
         session.lora_cache_budget = lora_cache_budget;
         if (serve && !batch_enabled && gpu_model && !gpu_model->has_dflash() && env_flag("TINTERO_QWEN4_PREFIX"))
