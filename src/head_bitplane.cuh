@@ -910,24 +910,24 @@ __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
             const bool active = (tc < T) && isfinite(s_xnorm[tc]);
             const float ap0 = acc[nt][c];
             const float ap1 = acc[nt][2 + c];
-            float rad0 = 0.0f, rad1 = 0.0f;
+            float bound_r0 = 0.0f, bound_r1 = 0.0f;
             if (active) {
 #pragma unroll
                 for (int gg = 0; gg < kRhoGroups; ++gg) {
                     const float xn = s_xnorm_sb[tc][gg];
-                    rad0 = fmaf(r0_g[gg], xn, rad0);
-                    rad1 = fmaf(r1_g[gg], xn, rad1);
+                    bound_r0 = fmaf(r0_g[gg], xn, bound_r0);
+                    bound_r1 = fmaf(r1_g[gg], xn, bound_r1);
                 }
                 const float x_err_scale = s_dxnorm[tc] + fp_eps * s_xnorm[tc];
-                rad0 = fmaf(wn0, x_err_scale, rad0) + 1e-3f * fabsf(ap0) + 1e-4f;
-                rad1 = fmaf(wn1, x_err_scale, rad1) + 1e-3f * fabsf(ap1) + 1e-4f;
+                bound_r0 = fmaf(wn0, x_err_scale, bound_r0) + 1e-3f * fabsf(ap0) + 1e-4f;
+                bound_r1 = fmaf(wn1, x_err_scale, bound_r1) + 1e-3f * fabsf(ap1) + 1e-4f;
             }
-            const bool ok0 = active && v0 && isfinite(ap0) && isfinite(rad0);
-            const bool ok1 = active && v1 && isfinite(ap1) && isfinite(rad1);
-            const float lo0 = ok0 ? (ap0 - rad0) : -INFINITY;
-            const float hi0 = (active && v0) ? (ok0 ? (ap0 + rad0) : INFINITY) : -INFINITY;
-            const float lo1 = ok1 ? (ap1 - rad1) : -INFINITY;
-            const float hi1 = (active && v1) ? (ok1 ? (ap1 + rad1) : INFINITY) : -INFINITY;
+            const bool ok0 = active && v0 && isfinite(ap0) && isfinite(bound_r0);
+            const bool ok1 = active && v1 && isfinite(ap1) && isfinite(bound_r1);
+            const float lo0 = ok0 ? (ap0 - bound_r0) : -INFINITY;
+            const float hi0 = (active && v0) ? (ok0 ? (ap0 + bound_r0) : INFINITY) : -INFINITY;
+            const float lo1 = ok1 ? (ap1 - bound_r1) : -INFINITY;
+            const float hi1 = (active && v1) ? (ok1 ? (ap1 + bound_r1) : INFINITY) : -INFINITY;
 
             float tile_lo = fmaxf(lo0, lo1);
             float tile_hi = fmaxf(hi0, hi1);
