@@ -160,7 +160,7 @@ __device__ __forceinline__ void mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, ui
 // Streamed Q8_0 raw GGUF blocks -> hi_tiled [+ lo_tiled when WRITE_LO] + d_tiled + rho_sb + w_norm.
 // Processes `chunk_tiles` tiles starting at `tile_offset`; `src_chunk` starts at row `tile_offset * 16`.
 template <bool WRITE_LO>
-__global__ void repack_q8_0_raw_chunk_kernel(const uint8_t* __restrict__ src_chunk,
+static __global__ void repack_q8_0_raw_chunk_kernel(const uint8_t* __restrict__ src_chunk,
                                              uint2* __restrict__ hi_tiled,
                                              uint2* __restrict__ lo_tiled,
                                              uint16_t* __restrict__ d_tiled,
@@ -281,7 +281,7 @@ __global__ void repack_q8_0_raw_chunk_kernel(const uint8_t* __restrict__ src_chu
 }
 
 // Attached planar Q8_0 (ik2 Mat::q8 + Mat::q8d) -> hi_tiled + d_tiled + rho_sb + w_norm.
-__global__ void repack_q8_0_planar_kernel(const int8_t* __restrict__ q8,
+static __global__ void repack_q8_0_planar_kernel(const int8_t* __restrict__ q8,
                                           const uint16_t* __restrict__ q8d,
                                           uint2* __restrict__ hi_tiled,
                                           uint16_t* __restrict__ d_tiled,
@@ -401,7 +401,7 @@ __device__ __forceinline__ int decode_q6k_elem_dev(const uint8_t* blk, int sub, 
     return static_cast<int>(low4 | (hi2 << 4)) - 32;
 }
 
-__global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src,
+static __global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src,
                                          uint2* __restrict__ hi_tiled,
                                          uint16_t* __restrict__ d_tiled,
                                          uint16_t* __restrict__ rho_sb,
@@ -526,7 +526,7 @@ __device__ __forceinline__ void get_scale_min_k4_dev(int sub, const uint8_t* sca
 }
 
 template <bool IS_Q5K>
-__global__ void repack_q45_k_tiled_kernel(const uint8_t* __restrict__ src,
+static __global__ void repack_q45_k_tiled_kernel(const uint8_t* __restrict__ src,
                                           uint2* __restrict__ hi_tiled,
                                           uint16_t* __restrict__ d_tiled,
                                           uint16_t* __restrict__ m_tiled,
@@ -650,7 +650,7 @@ __global__ void repack_q45_k_tiled_kernel(const uint8_t* __restrict__ src,
 
 // ---- Per-step Prep kernel: FP32 x -> int8 + FP32 scale, group L2 norms, ||x - x_hat||_2 ----
 
-__global__ void __launch_bounds__(128) bitplane_prep_f32_kernel(
+static __global__ void __launch_bounds__(128) bitplane_prep_f32_kernel(
     const float* __restrict__ x, int n_in, int T,
     int8_t* __restrict__ xq_qs, float* __restrict__ xq_dx, float* __restrict__ x_sum,
     float* __restrict__ x_norm, float* __restrict__ dx_norm, float* __restrict__ x_norm_sb,
@@ -736,7 +736,7 @@ __global__ void __launch_bounds__(128) bitplane_prep_f32_kernel(
 // ---- Stage 1 Screen: INT8 Tensor Core m16n8k32 over 4-bit hi_tiled ----
 // MODE: 0 = Q8_0 (16*hi4 + 8), 1 = Q6_K (zero offset), 2 = Q4_K/Q5_K (m_tiled offset).
 template <int MODE, int MAX_NTILES>
-__global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
+static __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
     const uint2* __restrict__ hi_tiled,
     const uint16_t* __restrict__ d_tiled,
     const uint16_t* __restrict__ m_tiled,
@@ -1227,7 +1227,7 @@ __device__ __forceinline__ float exact_dot_dispatch(const ExactWeightSource& src
 // ---- Seed pass: 1 warp/token evaluates exact dot of top approximate row to tighten d_max_lo ----
 
 template <int SRC>
-__global__ void __launch_bounds__(32) bitplane_eval_seed_kernel(
+static __global__ void __launch_bounds__(32) bitplane_eval_seed_kernel(
     ExactWeightSource src, const float* __restrict__ x, const float* __restrict__ d_x_norm,
     int n_in, int n_vocab,
     const unsigned long long* __restrict__ d_seed_best,
@@ -1251,7 +1251,7 @@ __global__ void __launch_bounds__(32) bitplane_eval_seed_kernel(
 // ---- Stage 2: Exact tile refinement only on surviving tiles (tile_hi >= final_lo) ----
 
 template <int SRC>
-__global__ void __launch_bounds__(128) bitplane_stage2_tiles_kernel(
+static __global__ void __launch_bounds__(128) bitplane_stage2_tiles_kernel(
     ExactWeightSource src, const float* __restrict__ x, const float* __restrict__ d_x_norm,
     int n_in, int n_vocab, int n_tiles,
     const unsigned int* __restrict__ d_max_lo,
@@ -1287,7 +1287,7 @@ __global__ void __launch_bounds__(128) bitplane_stage2_tiles_kernel(
     }
 }
 
-__global__ void __launch_bounds__(32) bitplane_extract_tokens_kernel(
+static __global__ void __launch_bounds__(32) bitplane_extract_tokens_kernel(
     const unsigned long long* __restrict__ d_best,
     const float* __restrict__ d_x_norm,
     int T, int* __restrict__ out_tokens, float* __restrict__ out_scores) {
@@ -1304,7 +1304,7 @@ __global__ void __launch_bounds__(32) bitplane_extract_tokens_kernel(
 
 // ---- Exact full-GEMV and FP16-decode helpers for split-plane Q8_0 (0-ULP match to mv_q8p) ----
 
-__global__ void __launch_bounds__(128) mv_exact_q8_split_kernel(
+static __global__ void __launch_bounds__(128) mv_exact_q8_split_kernel(
     const uint2* __restrict__ hi_tiled,
     const uint2* __restrict__ lo_tiled,
     const uint16_t* __restrict__ d_tiled,
@@ -1317,7 +1317,7 @@ __global__ void __launch_bounds__(128) mv_exact_q8_split_kernel(
     if (lane == 0) y[row] = val;
 }
 
-__global__ void __launch_bounds__(256) decode_q8_split_rows_f16_kernel(
+static __global__ void __launch_bounds__(256) decode_q8_split_rows_f16_kernel(
     const uint2* __restrict__ hi_tiled,
     const uint2* __restrict__ lo_tiled,
     const uint16_t* __restrict__ d_tiled,
