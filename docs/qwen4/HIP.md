@@ -3340,24 +3340,26 @@ Use `TINTERO_QWEN4_RDNA4_GROUPED_MOE=0` to disable the grouped
 verification specialization. `TINTERO_QWEN4_RDNA4_MOE_ROUTE=0`
 disables the wave router and its bucket kernel.
 
-The Radeon AI PRO R9700 ran two gfx1201 release binaries on
-Ubuntu 24.04.5 LTS, one built from `b49925a5` and one with these
-changes. Both used Qwen4-35B-A3B-GSQ-RCO IQ3_XXS, an FP16 KV cache,
-512 MiB of PLE cache in VRAM, greedy sampling and no prefix reuse.
+On Ubuntu 26.04.1 LTS with kernel 7.0.0-48, the Radeon AI PRO R9700
+ran two gfx1201 release binaries built before the OS upgrade. One used
+`b49925a5` and the other used these changes. Both used
+Qwen4-35B-A3B-GSQ-RCO IQ3_XXS, an FP16 KV cache, 512 MiB of PLE
+cache in VRAM, greedy sampling and no prefix reuse.
 After a warm-up, each measurement covered 256 decode steps following
-the first output token. The table reports medians of three requests
-per input and mode.
+the first output token. The table reports medians of six requests
+per input and mode across two rounds of three. The second round
+reversed the order of the binaries.
 
 | MTP | Input | Baseline (tok/s) | Updated (tok/s) | Change |
 | --- | --- | ---: | ---: | ---: |
-| On | Python, 57 | 248.24 | 249.30 | +0.42% |
-| On | Prose, 4K | 179.65 | 180.63 | +0.55% |
-| On | Code, 32K | 231.58 | 233.36 | +0.77% |
-| Off | Python, 57 | 126.00 | 125.72 | -0.22% |
-| Off | Prose, 4K | 114.66 | 118.60 | +3.43% |
-| Off | Code, 32K | 116.95 | 117.62 | +0.57% |
+| On | Python, 57 | 240.79 | 242.54 | +0.73% |
+| On | Prose, 4K | 174.02 | 175.23 | +0.69% |
+| On | Code, 32K | 226.44 | 227.88 | +0.63% |
+| Off | Python, 57 | 123.62 | 123.56 | -0.04% |
+| Off | Prose, 4K | 115.68 | 115.80 | +0.10% |
+| Off | Code, 32K | 114.62 | 114.64 | +0.02% |
 
-All 4,626 output IDs matched within each mode, along with the counts
+All 9,252 output IDs matched within each mode, along with the counts
 of drafts offered and accepted.
 
 Two alternating pairs of `rocprofv3` traces used the 4K prose prompt
@@ -3366,18 +3368,24 @@ the 128 decode steps after prompt sampling.
 
 | GPU work | Launches | Base 1 (ms) | Updated 1 (ms) | Base 2 (ms) | Updated 2 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Grouped IQ gate/up | 2,400 | 62.558 | 61.208 | 62.860 | 71.014 |
-| Grouped down | 2,400 | 52.873 | 41.474 | 47.334 | 41.812 |
-| Expert buckets | 2,437 | 5.101 | 4.397 | 4.955 | 4.281 |
-| Combined | 7,237 | 120.533 | 107.079 | 115.148 | 117.107 |
-| All kernels | 80,753 | 624.094 | 601.645 | 635.910 | 629.108 |
+| Grouped IQ gate/up | 2,400 | 62.513 | 61.515 | 62.236 | 61.383 |
+| Grouped down | 2,400 | 43.158 | 41.553 | 42.883 | 41.486 |
+| Expert buckets | 2,437 | 5.021 | 4.463 | 5.016 | 4.435 |
+| Combined | 7,237 | 110.692 | 107.531 | 110.136 | 107.305 |
+| All kernels | 80,753 | 609.429 | 606.831 | 607.763 | 606.307 |
 
-The median dispatch fell from 25.28 to 24.72 microseconds for gate/up,
-17.28 to 16.40 for down and 2.00 to 1.72 for bucketing in the first
-pair. The second pair moved in the same direction. Individual stalls
-of 3.67 to 9.69 ms affected the sums for both binaries. The host was
-also copying files during part of the run. The small MTP throughput
-changes fall within the variation seen in the control without MTP.
+The combined GPU time for the three operations fell by 2.71% on
+average, from 110.41 to 107.42 ms. The corresponding change across
+all kernels was 0.33%. Each trace produced the same 129 IDs and
+accepted 68 of 116 drafts. A fresh build on Ubuntu 26.04.1 reproduced
+those IDs and acceptance counts on the same input.
+
+The MTP gains are small. The first baseline round included storage
+reads during decode after reboot. The second round recorded none
+for either binary. The short and 4K MTP results changed direction
+between rounds. Only the 32K case improved in both rounds with MTP
+(+0.50% and +0.67%). The measured gains depend on the input and
+cache state.
 
 ## Test kit
 
