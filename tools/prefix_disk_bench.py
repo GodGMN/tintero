@@ -22,7 +22,7 @@ def run(args, mode, directory, prompts):
     # The common launcher checks Inkling's slot count before dispatching to Qwen4.
     env = dict(os.environ, TINTERO_PREFIX_PERSIST_DIR="", TINTERO_SLOT_DISK_DIR=str(directory), IK2_BATCH="1",
                IK2_CACHE_SLOTS="1", IK2_SLOT_PARK_MIB="0", IK2_SLOT_DISK_MIB="0")
-    if args.arch == "qwen4exp":
+    if args.arch in ("qwen4exp", "qwen35"):
         env.update(TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_BATCH="1", TINTERO_QWEN4_BATCH_TRACE="1",
                    TINTERO_QWEN4_CACHE_SLOTS=str(slots), TINTERO_QWEN4_SLOT_PARK_MIB=str(ram),
                    TINTERO_QWEN4_SLOT_DISK_MIB=str(disk), TINTERO_QWEN4_MTP="0")
@@ -117,7 +117,7 @@ def main():
     if args.disk_mib <= 0 or args.ram_mib < 0:
         parser.error("invalid cache budget")
     args.arch = GGUFFile(args.model).metadata.get("general.architecture")
-    if args.arch not in ("qwen4exp", "inkling2", "inkling2_loop"):
+    if args.arch not in ("qwen4exp", "qwen35", "inkling2", "inkling2_loop"):
         parser.error(f"unsupported model architecture: {args.arch}")
     # Distinct token IDs from the first position prevent accidental shared prefixes.
     prompts = [[1000 + i + 3 * ((j * 47 + j // 127) % 4000) for j in range(args.depth)] for i in range(3)]
