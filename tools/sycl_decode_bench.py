@@ -13,6 +13,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("docs/qwen4/sycl-b50-resident.json"))
     parser.add_argument("--exe", help="Override the executable from the preset")
+    parser.add_argument("--no-xmx", action="store_true", help="Remove --xmx from the preset for comparison")
     parser.add_argument("--prompt", default="Explica en español cómo se forma un arcoíris en unas 60 palabras.")
     parser.add_argument("--pad-to", type=int, help="Prepend synthetic context to reach this many input tokens")
     parser.add_argument("--tokens", type=int, default=48)
@@ -22,6 +23,8 @@ def main():
         parser.error("Choose at least two tokens and one timed repetition")
     cfg = json.loads(options.config.read_text())
     args = engine_args(cfg)
+    if options.no_xmx:
+        args = [arg for arg in args if arg != "--xmx"]
     tokenizer, template = gguf_frontend(Path(args[args.index("--model") + 1]))
     prompt = template.render([dict(role="user", content=options.prompt)], **effort_kwargs("none"))
     ids = tokenizer.encode(prompt, parse_special=True)

@@ -61,6 +61,7 @@ public:
         bool scalar_reference = false;
         bool preload_experts = false;
         size_t cache_mib = 512;
+        bool xmx = false;
     };
     Weights(const std::string& path, SyclOptions options);
     int greedy(const std::string& name, const Vec& x);

@@ -9,6 +9,24 @@
 
 namespace {
 
+void check_half_scales(sycl::queue& queue) {
+    constexpr size_t count = 1u << 16;
+    tintero::intel::DeviceBuffer<float> buffer(queue, count);
+    auto* out = buffer.data();
+    queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) {
+        out[i[0]] = qwen4::iq_lowbit::half_bits_to_float(uint16_t(i[0]));
+    }).wait_and_throw();
+    std::vector<float> actual(count);
+    queue.copy(out, actual.data(), count).wait_and_throw();
+    for (size_t i = 0; i < count; ++i) {
+        const float ref = qwen4::iq_lowbit::half_bits_to_float(uint16_t(i));
+        if (std::isnan(ref) && std::isnan(actual[i])) continue;
+        if (std::bit_cast<uint32_t>(actual[i]) != std::bit_cast<uint32_t>(ref))
+            throw std::runtime_error("Binary16 conversion mismatch at " + std::to_string(i));
+    }
+    std::cout << "Binary16 scales 65536 PASS\n";
+}
+
 float half_value(const uint8_t* p) {
     return static_cast<float>(std::bit_cast<sycl::half>(uint16_t(p[0] | p[1] << 8)));
 }
@@ -155,6 +173,7 @@ int main(int argc, char** argv) try {
     std::cout << (cpu ? "CPU " : "Intel GPU ") << device.get_info<sycl::info::device::name>()
               << " memory_bytes=" << device.get_info<sycl::info::device::global_mem_size>() << '\n';
     if (argc == first) {
+        check_half_scales(queue);
         check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);
         fixture(queue, qwen4::QUANT_Q4_K);

@@ -8,6 +8,9 @@
 #include <cstring>
 
 #ifdef TINTERO_SYCL
+#ifdef __SYCL_DEVICE_ONLY__
+#include <sycl/sycl.hpp>
+#endif
 #define Q4_INLINE inline
 #define Q4_HD
 #else
@@ -77,6 +80,10 @@ Q4_HD constexpr int block_bytes(uint32_t q) {
 Q4_INLINE float half_bits_to_float(uint16_t bits) {
 #if QWEN4_DEVICE_PASS
     return __half2float(__ushort_as_half(bits));
+#elif defined(TINTERO_SYCL) && defined(__SYCL_DEVICE_ONLY__)
+    // Let the SYCL compiler lower the binary16 conversion directly. Keep
+    // the scalar reference independent of the device implementation.
+    return static_cast<float>(sycl::bit_cast<sycl::half>(bits));
 #else
     const uint32_t sign = uint32_t(bits >> 15) << 31;
     uint32_t exp = (bits >> 10) & 31u, man = bits & 1023u, out;

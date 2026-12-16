@@ -1,6 +1,7 @@
 #pragma once
 
 #include "projection.hpp"
+#include "xmx_attention.hpp"
 #include "qwen4/attention.hpp"
 #include <algorithm>
 #include <limits>
@@ -39,7 +40,8 @@ struct SyclAttentionState {
     }
 
     void attend(sycl::queue& q, const AttentionState& state, const std::vector<int>& selected,
-                const float* qg, const float* k, const float* v, float* work, float* scores) {
+                const float* qg, const float* k, const float* v, float* work, float* scores,
+                sycl::half* split, size_t full) {
         const size_t heads = state.heads, kv_heads = state.kv_heads;
         const size_t width = dim * kv_heads;
         const size_t position = state.positions, pairs = state.rope_freq.size();
@@ -105,15 +107,29 @@ struct SyclAttentionState {
                 total += row[j];
             }
             total = sycl::reduce_over_group(it.get_group(), total, sycl::plus<float>());
-            for (size_t j = lane; j < visible; j += group) row[j] /= total;
+            for (size_t j = lane; j < visible; j += group) {
+                const float p = row[j] / total;
+                if (j < full) {
+                    // Store the FP16 rounding residual separately to retain
+                    // small probabilities in the FP32 matrix accumulation.
+                    const size_t index = 2 * it.get_group(0) * full + j;
+                    const sycl::half hi(p);
+                    split[index] = hi;
+                    split[index + full] = sycl::half(p - float(hi));
+                } else {
+                    row[j] = p;
+                }
+            }
         });
 
         // Queries have no further readers. Reuse their space for the result.
+        if (full)
+            tintero::intel::xmx_attention_values(q, heads, kv_heads, dim, full, kv, split, work);
         q.parallel_for(sycl::range<1>(heads * dim), [=](sycl::id<1> id) {
             const size_t i = id[0], h = i / dim;
             const size_t offset = h / (heads / kv_heads) * dim + i % dim;
-            float sum = 0;
-            for (size_t j = 0; j < visible; ++j) {
+            float sum = full ? work[i] : 0.0f;
+            for (size_t j = full; j < visible; ++j) {
                 const size_t pos = ids ? size_t(ids[j]) : j;
                 sum += scores[h * visible + j] * float(kv[(2 * pos + 1) * width + offset]);
             }

@@ -20,6 +20,9 @@ struct Weights::Impl {
     std::optional<sycl::queue> queue;
     bool subgroup32 = false;
     bool half_attention = false;
+    bool xmx = false;
+    std::optional<DeviceBuffer<sycl::half>> split_scores;
+    size_t xmx_calls = 0;
 
     // Cache one matrix per entry, including only the selected slices of routed experts.
     // Copy directly from the file mapping. Keeping host mirrors would exhaust small systems.
@@ -78,6 +81,11 @@ struct Weights::Impl {
         subgroup32 = tintero::intel::supports_subgroup32(device);
         half_attention = device.has(sycl::aspect::fp16) &&
             device.get_info<sycl::info::device::max_work_group_size>() >= SyclAttentionState::dim;
+        if (options.xmx) {
+            if (!half_attention || !tintero::intel::supports_xmx_attention(device))
+                throw std::runtime_error("--xmx requires Intel GPU FP16 joint_matrix support for 4x16x16");
+            xmx = true;
+        }
         const size_t memory = device.get_info<sycl::info::device::global_mem_size>();
         const size_t max_alloc = device.get_info<sycl::info::device::max_mem_alloc_size>();
         constexpr size_t mib = 1u << 20;
@@ -199,6 +207,7 @@ struct Weights::Impl {
     }
 
     ~Impl() {
+        if (xmx) std::cerr << "SYCL xmx_attention_calls=" << xmx_calls << '\n';
         if (queue)
             std::cerr << "SYCL weights cache_hits=" << hits << " misses=" << misses
                       << " cached_bytes=" << cached << " staged_bytes=" << staged_bytes << '\n';
@@ -246,6 +255,17 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     const auto& wv = impl_->matrix(value.data, value.total_bytes);
     const auto& wo = impl_->matrix(out.data, out.total_bytes);
     const size_t visible = selected.empty() ? size_t(state.positions) + 1 : selected.size();
+    size_t full = 0;
+    sycl::half* split = nullptr;
+    if (impl_->xmx && selected.empty() && visible >= tintero::intel::xmx_tile &&
+        (state.heads / state.kv_heads) % tintero::intel::xmx_heads == 0) {
+        constexpr auto tile = tintero::intel::xmx_tile;
+        full = visible / tile * tile;
+        const size_t count = 2 * full * state.heads;
+        if (!impl_->split_scores || impl_->split_scores->size() < count)
+            impl_->split_scores.emplace(q, 2 * count);
+        split = impl_->split_scores->data();
+    }
     impl_->reserve(impl_->input, std::max(x.size(), width));
     impl_->reserve(impl_->gate, 2 * width);
     impl_->reserve(impl_->up, kv_width);
@@ -258,7 +278,8 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
         impl_->project(key, wk, *impl_->input, *impl_->up);
         impl_->project(value, wv, *impl_->input, *impl_->activated);
         state.device->attend(q, state, selected, impl_->gate->data(), impl_->up->data(),
-                             impl_->activated->data(), impl_->input->data(), impl_->output->data());
+                             impl_->activated->data(), impl_->input->data(), impl_->output->data(), split, full);
+        if (full) ++impl_->xmx_calls;
         impl_->project(out, wo, *impl_->input, *impl_->output);
         q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
     } catch (...) {

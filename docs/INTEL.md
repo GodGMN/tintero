@@ -75,6 +75,34 @@ that these operations work on the selected GPU. The Qwen4 projections still
 decode packed IQ weights directly and use subgroup reductions. The check
 does not measure XMX utilization during inference.
 
+### XMX attention
+
+The Qwen4 SYCL executable accepts `--xmx` on Intel GPUs that advertise
+16-wide subgroups and FP16 4×16×16 matrix multiplication with FP32
+accumulation. The build uses the experimental oneAPI matrix headers.
+The tested compiler is icpx 2026.1. Use a separate CPU test build.
+
+```sh
+cmake -S . -B build-intel -DTINTERO_SYCL_TEST_XMX=ON
+cmake --build build-intel -j2
+ONEAPI_DEVICE_SELECTOR=level_zero:gpu ctest --test-dir build-intel --output-on-failure
+```
+
+In dense attention, four query heads share one tile from the value cache.
+The kernel multiplies softmax probabilities by cached values in blocks of
+16 positions and 16 channels. Each probability is split into its FP16
+approximation and an FP16 residual. Both products accumulate in FP32.
+The ordinary kernel handles the final partial block, sparse selections
+and groups whose query count per KV head is not divisible by four.
+On shutdown, `xmx_attention_calls` counts layers and steps that dispatched
+the matrix kernel. It can be zero for short prompts or uncached attention.
+
+The optional test compares logits and greedy tokens against the scalar
+engine, including the switch to sparse attention. It checks the number of
+matrix launches as well. A single multiply in the standalone test did not
+catch an incorrect multi-tile result with a 1×16×16 prototype on the B50.
+The engine uses the verified four-head implementation.
+
 ## First model run
 
 Use the [Qwen4 GGUF instructions](qwen4/README.md) to put both IQ3_XXS shards
@@ -105,8 +133,10 @@ cache misses, not measured PCIe traffic.
 
 ### Optional expert preload
 
-The [resident preset](qwen4/sycl-b50-resident.json) disables thinking by default
-and preloads the routed experts. Run it from the repository root with
+The [resident preset](qwen4/sycl-b50-resident.json) disables thinking by default,
+preloads the routed experts and enables XMX attention on the B50. Remove
+`--xmx` from its arguments for devices without the required matrix shape.
+Run it from the repository root with
 
 ```sh
 python3 -m serve.server --engine tintero --config docs/qwen4/sycl-b50-resident.json
@@ -143,6 +173,10 @@ still affect latency. Compare the first request with a repeat in the same
 engine process and record the time to load the model separately.
 
 ## Numerical checks
+
+The projection checker tests all 65,536 binary16 encodings against the host
+decoder, including signed zeros and subnormals. It checks NaNs by class.
+The SYCL device converts packed scales directly through `sycl::half`.
 
 For one 2D tensor, pass its actual shard and name to the diagnostic.
 
@@ -471,3 +505,39 @@ A clean Release build with the new mapping passed all three SYCL tests
 and matched the same seven sequences. Its three warm runs per prompt gave
 medians of 19.65 tok/s for 41 input tokens and 19.19 tok/s for 256.
 Median prompt times were 1.920 s and 12.178 s respectively.
+
+### Native scale conversion and XMX attention on the B50
+
+On 16 December 2026 we reran the resident Qwen4-35B-A3B IQ3_XXS preset
+on the 9900X with compute runtime 26.44.40734.11. The control used de472ac8.
+The next two columns use a single new executable with XMX off and on.
+For the 48-token requests we report the median of three warm generations.
+The 512-token check used a different prompt and one generation per mode.
+Decode timing excludes the first token.
+
+| Input / generated tokens | Control | Native scales | Native scales + XMX |
+| ---: | ---: | ---: | ---: |
+| 41 / 48 | 19.97 tok/s | 21.35 tok/s | 21.80 tok/s |
+| 256 / 48 | 19.40 tok/s | 20.90 tok/s | 21.49 tok/s |
+| 62 / 512 | 19.05 tok/s | 20.96 tok/s | 21.52 tok/s |
+
+All seven short generations and the 512-token output matched the
+corresponding control IDs. The 512-token run dispatched 5,580 XMX attention
+kernels. Its measured gain was 12.9% over the control and 2.7% over the
+same binary without XMX. These single-run differences include clock and
+temperature variation. Other prompts can produce different greedy tokens
+because the matrix path changes the order and precision of accumulation.
+The card energy counter averaged about 70 W under load with the original
+power settings.
+
+To compare the two paths with repeated generations, run the following
+from the repository root in the oneAPI Python environment.
+
+```sh
+export ONEAPI_DEVICE_SELECTOR=level_zero:gpu
+python3 -m tools.sycl_decode_bench --no-xmx
+python3 -m tools.sycl_decode_bench
+python3 -m tools.sycl_decode_bench --pad-to 256
+python3 -m tools.sycl_decode_bench --tokens 512 --runs 1 \
+  --prompt 'Escribe una lista numerada del 1 al 500 con una fruta o verdura en cada línea. Se admiten repeticiones. Empieza por el número 1.'
+```
