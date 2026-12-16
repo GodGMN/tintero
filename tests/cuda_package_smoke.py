@@ -42,6 +42,7 @@ def run(command, expected, env):
 def main(platform):
     for name in (
         "docs/qwen4/native-iq3-xxs.json", "docs/qwen4/native-iq3-xxs-code.json",
+        "docs/qwen4/native-q4-k-s.json",
         PRESET, "docs/qwen4/native-q4-k-m-mtp.json", "docs/qwen4/native-q4-k-m-dflash2.json",
         "docs/qwen4/native-q4-k-m-vision.json", "docs/qwen4/README.md",
         "tools/vision/CMakeLists.txt", "tools/vision/strata_vision.cpp", "tools/vision/ggml_vision_precision.py",

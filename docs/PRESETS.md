@@ -182,7 +182,7 @@ TINTERO_CONFIG=docs/inkling2-mini/cuda-24gb-fp4.json TINTERO_HOST=127.0.0.1 TINT
 
 ## Source-only presets
 
-Run these examples from a checkout containing the preset, with the Python environment and build tools listed in the [Quick start](../README.md#quick-start).
+Run these examples from a checkout containing the preset, with the Python environment and build tools listed in the [build instructions](INKLING-SETUP.md#build-from-source).
 
 ### DGX Spark DFlash2
 

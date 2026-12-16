@@ -227,10 +227,18 @@ struct LoopGate {
     const float *x, *m, *D, *F, *G;
     float* y;
     const uint16_t* compact[3] = {}; // D, F, G if each F32 is exactly its upper 16 bits
+    const uint8_t* q8[3] = {};       // D [R][2 C], F [C][R], G [C][R] in Q8_ROW (IK2_GATE_Q8=1)
 };
 void loop_gates(const LoopGate* gates, int n, int T, int C, int R, float eps, float* sc, cudaStream_t s, bool sequences = false);
 void loop_gate(const float* x, const float* m, const float* D, const float* F, const float* G, int T, int C, int R,
                float eps, float* sc, float* y, cudaStream_t s);
+/// Quantize row-major F32 [rows][cols] to Q8_ROW (per-row FP32 scale + symmetric int8 weights) and back.
+void f32_to_q8_row(const float* src, int rows, int cols, uint8_t* dst, cudaStream_t s);
+void q8_row_to_f32(const uint8_t* src, int rows, int cols, float* dst, cudaStream_t s);
+/// Fused prefill Q8_ROW loop-gate apply+blend: y = (1 - tanh(F_q8 g)) x + tanh(G_q8 g) m using 2-limb INT8 DP4A.
+/// x, m, y: [T][C] (y may alias x); g: [T][R]; F_q8, G_q8: Q8_ROW [C][R]; R <= 128.
+void loop_gate_apply_q8_dp4a(const float* x, const float* m, const float* g, const uint8_t* F_q8, const uint8_t* G_q8,
+                             int T, int C, int R, float* y, cudaStream_t s);
 /// Sampling's candidates found on the device: of x [n] (its values within [lo, hi]: softcapped logits) every value
 /// of the highest bins that together hold K values at least (1024 bins over [lo, hi]) - K and a few more - gathered
 /// in no order, so that the host sorts a thousand or two values and not the vocabulary.  out [2 + 2 cap] ints:

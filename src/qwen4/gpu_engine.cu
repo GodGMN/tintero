@@ -25,6 +25,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #include "../ik2/ik2_cuda_mma.cuh"
 #include "device_arch.cuh"
@@ -74,6 +77,18 @@ enum class KvMode : int {
     Q8 = 1,
     Q4 = 2,
 };
+
+static inline void cpu_spin_pause() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
 
 bool env_flag(const char* name) {
     const char* v = std::getenv(name);
@@ -12216,7 +12231,13 @@ struct GpuModel::Impl {
     bool use_doorbell_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL") && !cpu_miss_opt;
     bool use_verify_graph_opt = env_flag_default_on("TINTERO_QWEN4_VERIFY_GRAPH");
     bool use_mtp_graph_opt = env_flag_default_on("TINTERO_QWEN4_MTP_GRAPH");
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    // On Windows CUDA the doorbell verify path is off under WDDM, so reading missed experts
+    // straight from mapped host RAM is the faster default there.
+    bool zero_copy_opt = env_flag_default_on("TINTERO_QWEN4_ZERO_COPY") && !cpu_miss_opt;
+#else
     bool zero_copy_opt = env_flag("TINTERO_QWEN4_ZERO_COPY") && !cpu_miss_opt;
+#endif
     bool down_q8_opt = env_flag("TINTERO_QWEN4_DOWN_Q8");
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
     bool doorbell_spin_sync = env_flag("TINTERO_QWEN4_DOORBELL_SPIN");
@@ -12293,6 +12314,7 @@ struct GpuModel::Impl {
     static constexpr int kMaxSlabUpdates = 256;
     cudaEvent_t adapt_done_ev = nullptr;
     bool adapt_copy_pending = false;
+    bool slab_ptrs_dirty = false;
     int adapt_round = 0;
     long adapt_swaps_total = 0;
     int adapt_every = []() {
@@ -12474,6 +12496,8 @@ struct GpuModel::Impl {
 
     // Elastic CUDA VMM state for on-demand KV growth + dynamic expert pool resize
     bool elastic_enabled = false;
+    bool windows_wddm = false;
+    bool explicit_vram_reserve = false;
     size_t vmm_gran = size_t(2) << 20;
     size_t vram_headroom = size_t(640) << 20;
     int kv_mapped_ctx = 0;
@@ -12893,7 +12917,12 @@ struct GpuModel::Impl {
 #else
         const bool desktop_35b = width == 2048 && n_layers == 40 && n_experts == 256;
 #endif
-        const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b);
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        int tcc_driver = 0;
+        cudaDeviceGetAttribute(&tcc_driver, cudaDevAttrTccDriver, device_id);
+        windows_wddm = (tcc_driver == 0);
+#endif
+        const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b, windows_wddm);
         prefill_chunk = defaults.chunk;
         prefill_window = defaults.window;
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK"))
@@ -12992,6 +13021,7 @@ struct GpuModel::Impl {
         vram_headroom = size_t(defaults.reserve_mib) << 20;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_VRAM_RESERVE_MIB", parsed)) {
             vram_headroom = parsed;
+            explicit_vram_reserve = true;
         }
         const size_t df_snap_extra = std::max(size_t(128) << 20, size_t(std::max(1, df_max_n)) * (size_t(12) << 20));
         const size_t spec_snap_bytes = has_dflash
@@ -13455,6 +13485,25 @@ struct GpuModel::Impl {
                 cudaGetLastError();
             }
         }
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        // Under WDDM, work queued behind a spinning kernel can hold back copies on other
+        // streams, so the host's miss upload never completes while the doorbell kernel
+        // waits for it. Automatic mode requires a confirmed TCC device.
+        const char* forced = std::getenv("TINTERO_QWEN4_DOORBELL");
+        if (use_doorbell_opt && !(forced && std::string_view(forced) == "1")) {
+            int tcc = 0;
+            const auto status = cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_id);
+            if (status != cudaSuccess) {
+                std::fprintf(stderr, "tintero: Qwen4 doorbell verify off: TCC query failed (%s)\n",
+                             cudaGetErrorString(status));
+                cudaGetLastError();
+                use_doorbell_opt = false;
+            } else if (!tcc) {
+                use_doorbell_opt = false;
+                std::fprintf(stderr, "tintero: Qwen4 doorbell verify off under WDDM (set TINTERO_QWEN4_DOORBELL=1 to force)\n");
+            }
+        }
+#endif
         // Doorbell verify supports both full-RAM and cooperative partial-RAM tiers with D2H demotes and DMA fences.
         can_use_cached_verify_graph = all_gpu && split_hit_overlap &&
                                       (cache.total_rows > 0) && use_doorbell_opt && use_verify_graph_opt &&
@@ -14045,6 +14094,7 @@ struct GpuModel::Impl {
     }
 
     void enter_prefill_mode(int W, int M) {
+        wait_adapt_pending();
         if (M <= kMaxVerifyTokens) return;
         const size_t need_win = (W > prefill_chunk && window_supported())
             ? (size_t(W) * size_t(streams) * size_t(width) * sizeof(float) + draft_window_bytes(W) + (size_t(384) << 20)) : 0;
@@ -14056,7 +14106,7 @@ struct GpuModel::Impl {
         if (elastic_enabled && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
+                const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                 if (free_b < need_extra + min_free) {
                     shrink_vram_pools((need_extra + min_free) - free_b);
                 }
@@ -14079,7 +14129,10 @@ struct GpuModel::Impl {
     }
 
     void enter_decode_mode() {
-        if (!in_prefill_mode) return;
+        if (!in_prefill_mode) {
+            if (zero_copy_slabs_ready && slab_ptrs_dirty) sync_d_row_of_full();
+            return;
+        }
         in_prefill_mode = false;
         if (!elastic_enabled || cache.total_rows == 0) {
             if (!win_offs_records.empty()) {
@@ -14101,7 +14154,9 @@ struct GpuModel::Impl {
         }
         grow_vram_pools();
         if (zero_copy_slabs_ready) {
-            fill_free_vram_rows_from_host();
+            // With lazy loading, zero-copy decode reads missed experts from host RAM and
+            // adapt_vram_cache_after_round fills the free rows with the experts it misses.
+            if (!env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) fill_free_vram_rows_from_host();
             sync_d_row_of_full();
         } else if (!host_store.all_in_ram || !env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) {
             warm_vram_cache_for_decode(/*allow_replace_cold=*/true);
@@ -14149,7 +14204,7 @@ struct GpuModel::Impl {
         if (need > 0 && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
+                const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                 if (free_b < need + min_free) {
                     shrink_vram_pools((need + min_free) - free_b);
                 }
@@ -16190,7 +16245,7 @@ struct GpuModel::Impl {
         const bool per_tensor_experts = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora ||
                                         mixed_types;
         const bool cold_prune = use_cache && !graph_mode && cold_prune_for_layer(L.id, M);
-        const bool use_slab = zero_copy_slabs_ready && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
+        const bool use_slab = zero_copy_slabs_ready && !slab_ptrs_dirty && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
                               (M <= kMaxVerifyTokens) && (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts) &&
                               (L.id < kMaxDoorbellLayers) &&
                               (L.moe_fused || L.gate_exps.type == L.up_exps.type);
@@ -16634,15 +16689,13 @@ struct GpuModel::Impl {
 
         if (use_slab) {
             const int slots = k_used * M;
-            const bool q4k_dp4a_gu = !batch_decode && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
-                                     (width % 256 == 0) && gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K;
             const bool down_iq_dp4a = down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
                                       allow_moe_q8 && (ff_dim % 256 == 0) &&
                                       is_iq_dp4a_type(L.down_exps.type);
             const bool down_q4k_dp4a = down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
                                        L.down_exps.type == QUANT_Q4_K;
-            if (iq_dp4a_gate_up || q4k_dp4a_gu) ensure_hidden_q8(M);
+            if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
 
             auto run_slab = [&](auto max_nt_tag) {
                 if (iq_dp4a_gate_up) {
@@ -16656,7 +16709,7 @@ struct GpuModel::Impl {
                                     d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(), width, ff_dim, k_used);
                         }
                     });
-                } else if (q4k_dp4a_gu) {
+                } else if (q4k_dp4a_gate_up) {
                     moe_gate_up_slab_q4k_q8_kernel<decltype(max_nt_tag)::value>
                         <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                             L.slab_up_off, gate_tv.row_bytes, up_tv.row_bytes,
@@ -17120,6 +17173,10 @@ struct GpuModel::Impl {
 
     void sync_d_row_of_full() {
         sync_adapt_host();
+        if (prefetch_upload_pending) {
+            check_cuda(cudaEventSynchronize(upload_done_ev), "sync prefetch upload_done before full d_row_of");
+            prefetch_upload_pending = false;
+        }
         if (!d_row_of.ptr || cache.row_of.empty()) return;
         check_cuda(cudaMemcpy(d_row_of.ptr, cache.row_of.data(),
                               cache.row_of.size() * sizeof(int), cudaMemcpyHostToDevice),
@@ -17144,6 +17201,7 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_slab_ptrs.ptr, h_slab_ptrs.data(),
                                   n * sizeof(const uint8_t*), cudaMemcpyHostToDevice),
                        "sync full d_slab_ptrs");
+            slab_ptrs_dirty = false;
         }
     }
 
@@ -17461,14 +17519,19 @@ struct GpuModel::Impl {
                 ++cache.decode_misses;
                 ++cache.decode_bypasses;
                 if (cache.seen_freq[key] < 255) ++cache.seen_freq[key];
-                if (cache.seen_freq[key] >= adapt_min_freq) {
+                const int cpi = cache.layer_pool[l];
+                const bool has_free = cpi >= 0 && cache.pools[cpi].free_rows > 0;
+                // A free row costs no eviction, so it takes an expert on its first miss.
+                if (cache.seen_freq[key] >= adapt_min_freq || has_free) {
                     cands.push_back({key, cache.seen_freq[key]});
                 }
             }
         }
 
         ++adapt_round;
-        if (adapt_max_swaps <= 0 || (adapt_round % adapt_every) != 0 || cands.empty() || !h_slab_updates) return;
+        bool any_free = false;
+        for (const auto& P : cache.pools) any_free |= P.free_rows > 0;
+        if (adapt_max_swaps <= 0 || (!any_free && (adapt_round % adapt_every) != 0) || cands.empty() || !h_slab_updates) return;
 
         std::sort(cands.begin(), cands.end(), [](const AdaptCand& a, const AdaptCand& b) {
             return a.freq > b.freq;
@@ -17477,7 +17540,7 @@ struct GpuModel::Impl {
         int n_upd = 0;
         int swaps = 0;
         for (const auto& c : cands) {
-            if (swaps >= adapt_max_swaps || n_upd + 2 > kMaxSlabUpdates) break;
+            if (n_upd + 2 > kMaxSlabUpdates) break;
             const int key = c.key;
             if (cache.row_of[key] >= 0) continue;
             const int lid = key / n_experts;
@@ -17491,6 +17554,10 @@ struct GpuModel::Impl {
 
             const uint16_t cand_score = static_cast<uint16_t>(std::min<int>(512, int(c.freq) * 64));
             int best_r = -1;
+            // Filling free rows runs every round; evictions keep the swap cap, the frequency
+            // threshold and the TINTERO_QWEN4_ADAPT_EVERY cadence.
+            if (P.free_rows <= 0 && (swaps >= adapt_max_swaps || c.freq < adapt_min_freq ||
+                                     (adapt_round % adapt_every) != 0)) continue;
             if (P.free_rows > 0) {
                 for (int r = P.bypass_rows; r < P.rows; ++r) {
                     if (P.owner[r] < 0) { best_r = r; break; }
@@ -17536,7 +17603,7 @@ struct GpuModel::Impl {
             P.stamp[best_r] = cache.call;
             cache.row_of[key] = best_r;
             h_slab_updates[n_upd++] = {key, best_r, dst};
-            ++swaps;
+            if (old_owner >= 0) ++swaps;
             ++adapt_swaps_total;
         }
         if (n_upd > 0) {
@@ -17707,7 +17774,7 @@ struct GpuModel::Impl {
         if (!elastic_enabled || cache.pools.empty()) return;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
-        const size_t keep_free = std::min(vram_headroom, size_t(512) << 20);
+        const size_t keep_free = elastic_pool_keep_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
         if (free_b <= keep_free) return;
         size_t spare = free_b - keep_free;
         size_t pool_bytes = 0;
@@ -18039,11 +18106,12 @@ struct GpuModel::Impl {
                     return static_cast<uint8_t*>(p);
                 }
                 if (want_map) cudaGetLastError();
-                if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) {
-                    cudaGetLastError();
-                    return nullptr;
-                }
-                return static_cast<uint8_t*>(p);
+                const auto status = cudaHostAlloc(&p, n, cudaHostAllocDefault);
+                if (status == cudaSuccess) return static_cast<uint8_t*>(p);
+                std::fprintf(stderr, "tintero: Qwen4 pinned expert allocation failed (%.2f MiB): %s\n",
+                             double(n) / double(size_t(1) << 20), cudaGetErrorString(status));
+                cudaGetLastError();
+                return nullptr;
             };
             auto free_pinned = [](uint8_t* p) {
                 if (p) cudaFreeHost(p);
@@ -18075,6 +18143,10 @@ struct GpuModel::Impl {
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "tintero: host pinned expert store unavailable (%s), falling back to mmap staging\n", e.what());
+                for (auto& ev : cache.stage_ev) {
+                    if (ev) cudaEventDestroy(ev);
+                    ev = nullptr;
+                }
                 host_store.release();
             }
         }
@@ -19063,6 +19135,7 @@ struct GpuModel::Impl {
                                            cudaMemcpyHostToDevice, copy_stream), "upload pruned expert weights");
             }
             if (!cache.row_updates.empty()) {
+                if (zero_copy_slabs_ready) slab_ptrs_dirty = true;
                 const size_t nu = cache.row_updates.size();
                 if (cache.coop_tier && nu <= 16) {
                     InlineRowUpdates u;
@@ -19347,11 +19420,7 @@ struct GpuModel::Impl {
                         const auto st = cudaEventQuery(upload_done_ev);
                         if (st == cudaSuccess) break;
                         if (st != cudaErrorNotReady) check_cuda(st, "spin doorbell upload_done");
-#if defined(__x86_64__) && !defined(_MSC_VER)
-                        asm volatile("pause" ::: "memory");
-#else
-                        std::this_thread::yield();
-#endif
+                        cpu_spin_pause();
                     }
                 } else {
                     check_cuda(cudaStreamSynchronize(copy_stream), "sync doorbell miss upload");
@@ -19387,6 +19456,12 @@ struct GpuModel::Impl {
     }
 
     void run_doorbell_loop_range(uint32_t round_seq, int count_slots, int start_layer, int end_layer) {
+        // Flush queued work before polling mapped host flags. On Windows WDDM,
+        // cudaGraphLaunch buffers in user space until a stream query/sync kicks the GPU.
+        {
+            const auto status = cudaStreamQuery(stream);
+            if (status != cudaErrorNotReady) check_cuda(status, "flush doorbell stream");
+        }
         bool serviced[kMaxDoorbellLayers] = {};
         unsigned polls = 0;
         int scan_from = start_layer;
@@ -19413,11 +19488,7 @@ struct GpuModel::Impl {
                 const auto status = cudaStreamQuery(stream);
                 if (status != cudaErrorNotReady) check_cuda(status, "wait for routed experts");
             }
-#if defined(__x86_64__) && !defined(_MSC_VER)
-            asm volatile("pause" ::: "memory");
-#else
-            std::this_thread::yield();
-#endif
+            cpu_spin_pause();
         }
         moe_done_recorded = false;
     }
@@ -19711,6 +19782,7 @@ struct GpuModel::Impl {
             prefetch_upload_pending = false;
         }
         if (!cache.row_updates.empty()) {
+            if (zero_copy_slabs_ready) slab_ptrs_dirty = true;
             const size_t nu = cache.row_updates.size();
             const size_t cap_need = std::max(nu, size_t(2) * size_t(n_experts));
             if (cap_need > row_updates_capacity) {
@@ -19770,7 +19842,7 @@ struct GpuModel::Impl {
     WindowLayerPrefetch begin_prefetch_layer_experts_for_window(GpuLayer& L, int W) {
         WindowLayerPrefetch pf;
         if (cache.total_rows == 0 || !L.slot_of() || !host_store.active ||
-            zero_copy_slabs_ready || env_flag("TINTERO_QWEN4_NO_PREFILL_PREFETCH")) {
+            env_flag("TINTERO_QWEN4_NO_PREFILL_PREFETCH")) {
             return pf;
         }
         const int pi = cache.layer_pool[L.id];
@@ -21304,7 +21376,7 @@ struct GpuModel::Impl {
             tick(kHead);
         }
 
-        if (M <= kMaxVerifyTokens && zero_copy_slabs_ready && h_round_all_experts &&
+        if (M <= kMaxVerifyTokens && zero_copy_slabs_ready && !slab_ptrs_dirty && h_round_all_experts &&
             (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) && !per_tensor_moe()) {
             const size_t round_exp_bytes = size_t(n_layers) * kMaxMoePlanSlots * sizeof(int);
             check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
@@ -21986,7 +22058,7 @@ struct GpuModel::Impl {
                 size_t free_b = 0, total_b = 0;
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                     const size_t row_bytes_f = size_t(streams) * size_t(width) * sizeof(float);
-                    const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
+                    const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                     const size_t need_act = (alloc_scratch_M < prefill_chunk)
                         ? size_t(prefill_chunk) * ((size_t(380) << 10) + (has_mtp && compact_mtp ? 3 * row_bytes_f : 0)) : 0;
                     const size_t need_other = need_act + size_t(prefill_chunk) * (size_t(520) << 10)

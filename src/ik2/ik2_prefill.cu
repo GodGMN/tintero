@@ -49,8 +49,23 @@ void loop_gates_chunk(Work& W, const k::LoopGate* gt, int n, int T, int C, int R
         k::loop_gates(gt, n, T, C, R, eps, W.lp_g, g_s);
         return;
     }
+    bool use_q8 = true;
+    for (int j = 0; j < n; ++j) use_q8 = use_q8 && gt[j].q8[0] && gt[j].q8[1] && gt[j].q8[2];
     const float one = 1.0f, zero = 0.0f;
     float *a1 = W.lp_a, *a2 = a1 + (size_t) T * R, *g = a2 + (size_t) T * R;
+    if (use_q8) {
+        // Dequantize one D_q8 [R][2 C] (1.125 MiB for R=64, C=2304) into reusable scratch for cuBLAS/hipBLAS,
+        // then fuse F_q8/G_q8 projection + tanh blend with 2-limb DP4A without materializing f/gn [T][C] in VRAM.
+        float* d_f32 = W.lp_f;
+        for (int j = 0; j < n; ++j) {
+            k::q8_row_to_f32(gt[j].q8[0], R, 2 * C, d_f32, g_s);
+            CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, C, &one, d_f32, 2 * C, gt[j].x, C, &zero, a1, R));
+            CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, C, &one, d_f32 + C, 2 * C, gt[j].m, C, &zero, a2, R));
+            k::loop_gate_mix(gt[j].x, gt[j].m, a1, a2, T, C, R, eps, g, g_s);
+            k::loop_gate_apply_q8_dp4a(gt[j].x, gt[j].m, g, gt[j].q8[1], gt[j].q8[2], T, C, R, gt[j].y, g_s);
+        }
+        return;
+    }
     float *f = W.lp_f, *gn = f + (size_t) T * C;
     for (int j = 0; j < n; ++j) {
         // a1 [T][R] = x D_x^T, a2 = m D_m^T (D [R][2 C]: its rows' halves)
@@ -93,7 +108,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         k::LoopGate gt[3];
         for (int j = 0; j < 3; ++j)
             gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
-                     Ly.lp_forget[j], Ly.lp_gain[j], y32[j]};
+                     Ly.lp_forget[j], Ly.lp_gain[j], y32[j], {}, {Ly.lp_q8[j][0], Ly.lp_q8[j][1], Ly.lp_q8[j][2]}};
         loop_gates_chunk(W, gt, 3, T, C, c.rank, 1e-6f);
         for (int j = 0; j < 3; ++j)
             k::rms_f16(y32[j], nw[j], T, C, c.eps, y16[j], need_x32 ? y32[j] : nullptr, g_s);
@@ -890,7 +905,7 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
 #ifndef STRATA_USE_HIP
 bool resident_expert_prefill(const Config& c, const Layer& ly, int T, Work& w, double& t_exp) {
     const int C = c.C, F = c.F, S = T * c.K;
-    if (!g_fast || T < 2 || !ly.tab_blob || c.E > 1024 || ly.lora.experts() ||
+    if (!g_fast || gpu_served || T < 2 || !ly.tab_blob || c.E > 1024 || ly.lora.experts() ||
         !k::experts_mma_fits(ly.ty[0], ly.ty[1], ly.ty[2], C, F) ||
         !blackwell_prefill_enabled()) return false;
     const int groups = k::blackwell_group_capacity(S, c.E);
@@ -1102,7 +1117,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             st.st[nb] = W.r;
             if (msg) {   // (its message gates the input before the norm)
                 k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, W.xq, g_s);
-                const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq};
+                const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq,
+                                     {}, {Ly.lp_q8[3][0], Ly.lp_q8[3][1], Ly.lp_q8[3][2]}};
                 loop_gates_chunk(W, &gt, 1, T, C, c.rank, 1e-6f);
                 k::rms_f16(W.xq, Ly.ffn_norm, T, C, c.eps, W.x16, W.xq, g_s);
             } else {
@@ -1349,6 +1365,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             // Every expert in VRAM and a prompt of a few tokens (a chat turn): the experts straight over their
             // blocks, an expert's blocks read once for up to kGroupMax of the tokens that picked it.  (The GEMM path
             // below decodes a whole expert to FP16 for the two or three tokens it has: a 47-token prompt took 0.34 s.)
+            // Under GPU-served experts, cold misses are bulk-staged into VRAM (`served.stage`) instead of issuing
+            // uncoalesced zero-copy PCIe reads against `Ly.tab_h[e]`.
             const double te0 = now();
             const int GM = W.rg_groups;
             const size_t o_n = (size_t) GM * 8, o_tok = o_n + (size_t) GM * 4, o_row = o_tok + (size_t) GM * k::kGroupMax * 4,
@@ -1358,69 +1376,165 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             int *gn = (int*) (W.rg_h + o_n), *gtok = (int*) (W.rg_h + o_tok), *grow = (int*) (W.rg_h + o_row);
             float *sg = (float*) (W.rg_h + o_sg), *su = (float*) (W.rg_h + o_su), *wt = (float*) (W.rg_h + o_wt);
             int* id = (int*) (W.rg_h + o_id);
-            if (++W.stamp == 0) {
-                std::fill(W.seen_stamp.begin(), W.seen_stamp.end(), 0);
-                std::fill(W.gi_stamp.begin(), W.gi_stamp.end(), 0);
-                W.stamp = 1;
-            }
-            const uint32_t stp = W.stamp;
-            int G = 0;
-            for (int i = 0; i < S; ++i) {   // slot i (token i / K, one of its picks): row i of h16 and y32
-                const int e = top[i];
-                int g = W.gi_stamp[e] == stp ? W.gi_idx[e] : -1;
-                if (g < 0 || gn[g] == k::kGroupMax) {   // the expert's first group, or its next
-                    g = G++;
-                    W.gi_stamp[e] = stp, W.gi_idx[e] = g;
-                    gb[g] = Ly.tab_h[e], gn[g] = 0;
+            bool run_grouped = true;
+            ik2::ServedShortPlan served_plan;
+            if (gpu_served) {
+                const auto& sl = served.layers[l];
+                served_plan = ik2::plan_served_short_groups(
+                    top, S, c.K, c.E, k::kGroupMax, Ly.tab_h.data(), sl.cold, sl.bytes, served.stage,
+                    served.stage_slot, served.stage_slots, ServedExperts::kStageRing, Ly.lora.experts(),
+                    gb, gn, gtok, grow);
+                if (served_plan.mode == ik2::ServedShortMode::Fallback) {
+                    run_grouped = false;
+                } else {
+                    for (int i = 0; i < S; ++i) {
+                        const int e = top[i];
+                        sg[i] = Ly.scale[0].empty() ? 1.0f : Ly.scale[0][e];
+                        su[i] = Ly.scale[1].empty() ? 1.0f : Ly.scale[1][e];
+                        wt[i] = w[i] * (Ly.scale[2].empty() ? 1.0f : Ly.scale[2][e]);
+                        id[i] = i;
+                    }
                 }
-                gtok[(size_t) g * k::kGroupMax + gn[g]] = i / c.K;
-                grow[(size_t) g * k::kGroupMax + gn[g]] = i;
-                ++gn[g];
-                sg[i] = Ly.scale[0].empty() ? 1.0f : Ly.scale[0][e];
-                su[i] = Ly.scale[1].empty() ? 1.0f : Ly.scale[1][e];
-                wt[i] = w[i] * (Ly.scale[2].empty() ? 1.0f : Ly.scale[2][e]);
-                id[i] = i;
-            }
-            // (the stream was synchronised after the routing: the copy of the last layer's tables is done)
-            CU(cudaMemcpyAsync(W.rg_d, W.rg_h, W.rg_bytes, cudaMemcpyHostToDevice, g_s));
-            if (Ly.lora.experts()) {
-                // the adapter's delta needs the pre-activation gate|up: the grouped GEMMs, the delta on the
-                // slots (row i, its expert top[i]), the SwiGLU - and the same after the down GEMM
-                std::vector<int> ltok(S), leid(S);
-                for (int i = 0; i < S; ++i) ltok[i] = i / c.K, leid[i] = top[i];
-                CU(cudaMemcpyAsync(W.gidx, ltok.data(), (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-                CU(cudaMemcpyAsync(W.inv, leid.data(), (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-                k::experts_gate_up_g((const uint8_t* const*)W.rg_d, (const int*)(W.rg_d + o_n),
-                                     (const int*)(W.rg_d + o_tok), (const int*)(W.rg_d + o_row), G, Ly.ty[0],
-                                     Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.lora_gu, g_s);
-                add_expert_lora(Ly, false, W.xq, W.gidx, W.inv, 0, S, nullptr, 0, 2 * c.F, W.lora_gu, 2 * c.F);
-                k::swiglu_cap_f32(W.lora_gu, S, c.F, (const float*)(W.rg_d + o_sg), (const float*)(W.rg_d + o_su),
-                                  c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down_g((const uint8_t* const*) W.rg_d, (const int*) (W.rg_d + o_n),
-                                  (const int*) (W.rg_d + o_row), G, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F,
-                                  W.y32, g_s);
-                add_expert_lora_h16(Ly, true, W.h16, nullptr, W.inv, 0, S, nullptr, 0, C, W.y32, C);
             } else {
-                k::experts_gate_up_swiglu_g((const uint8_t* const*)W.rg_d, (const int*)(W.rg_d + o_n),
-                                            (const int*)(W.rg_d + o_tok), (const int*)(W.rg_d + o_row), G, Ly.ty[0],
-                                            Ly.ty[1], Ly.eb[0], W.xq, C, c.F, (const float*)(W.rg_d + o_sg),
-                                            (const float*)(W.rg_d + o_su), c.gate_cap, c.up_cap, W.h16, g_s, W.x16);
-                k::experts_down_g((const uint8_t* const*) W.rg_d, (const int*) (W.rg_d + o_n),
-                                  (const int*) (W.rg_d + o_row), G, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F,
-                                  W.y32, g_s);
+                if (++W.stamp == 0) {
+                    std::fill(W.seen_stamp.begin(), W.seen_stamp.end(), 0);
+                    std::fill(W.gi_stamp.begin(), W.gi_stamp.end(), 0);
+                    W.stamp = 1;
+                }
+                const uint32_t stp = W.stamp;
+                int G = 0;
+                for (int i = 0; i < S; ++i) {   // slot i (token i / K, one of its picks): row i of h16 and y32
+                    const int e = top[i];
+                    int g = W.gi_stamp[e] == stp ? W.gi_idx[e] : -1;
+                    if (g < 0 || gn[g] == k::kGroupMax) {   // the expert's first group, or its next
+                        g = G++;
+                        W.gi_stamp[e] = stp, W.gi_idx[e] = g;
+                        gb[g] = Ly.tab_h[e], gn[g] = 0;
+                    }
+                    gtok[(size_t) g * k::kGroupMax + gn[g]] = i / c.K;
+                    grow[(size_t) g * k::kGroupMax + gn[g]] = i;
+                    ++gn[g];
+                    sg[i] = Ly.scale[0].empty() ? 1.0f : Ly.scale[0][e];
+                    su[i] = Ly.scale[1].empty() ? 1.0f : Ly.scale[1][e];
+                    wt[i] = w[i] * (Ly.scale[2].empty() ? 1.0f : Ly.scale[2][e]);
+                    id[i] = i;
+                }
+                served_plan.mode = ik2::ServedShortMode::Direct;
+                served_plan.hit_groups = G;
+                served_plan.total_groups = G;
             }
-            k::moe_combine_f32(W.y32, (const int*) (W.rg_d + o_id), (const float*) (W.rg_d + o_wt), T, c.K, C, W.tmp,
-                               false, g_s);
-            g_pf.lap(g_pf.experts);
-            t_exp += now() - te0;
-            conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-            k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h, g_s);
-            abl(W.h, T, C, 2);
-            g_pf.lap(g_pf.rest);
-            dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
-            continue;
+            if (run_grouped) {
+                const cudaStream_t cst = g_overlap && !g_prof ? g_cs : g_s;
+                constexpr int kSR = ServedExperts::kStageRing;
+                auto stage_wave = [&](int b) {
+                    const auto& wv = served_plan.waves[b];
+                    CU(cudaStreamWaitEvent(cst, served.stage_done[wv.ring_slot], 0));
+                    for (int m = wv.miss_begin; m < wv.miss_end; ++m) {
+                        const int e = served_plan.miss_experts[m];
+                        uint8_t* dst = served.stage + (size_t) served_plan.miss_dst_slots[m] * served.stage_slot;
+                        EC.copy_in(Ly, l, e, dst, cst);
+                        served.stage_bytes += Ly.slot_bytes;
+                    }
+                    if (cst != g_s) CU(cudaEventRecord(served.stage_copied[wv.ring_slot], cst));
+                };
+                if (gpu_served && served.stage) {
+                    served.stage_hits += served_plan.hit_experts;
+                    served.stage_misses += served_plan.miss_expert_count;
+                }
+                if (served_plan.mode == ik2::ServedShortMode::SingleWave) {
+                    const double tu = now();
+                    for (int r = 0; r < kSR; ++r) CU(cudaStreamWaitEvent(cst, served.stage_done[r], 0));
+                    for (int m = 0; m < served_plan.miss_expert_count; ++m) {
+                        const int e = served_plan.miss_experts[m];
+                        uint8_t* dst = served.stage + (size_t) served_plan.miss_dst_slots[m] * served.stage_slot;
+                        EC.copy_in(Ly, l, e, dst, cst);
+                        served.stage_bytes += Ly.slot_bytes;
+                    }
+                    if (cst != g_s) CU(cudaEventRecord(served.stage_copied[0], cst));
+                    EC.t_up += now() - tu;
+                    g_pf.lap(g_pf.upload);
+                } else if (served_plan.mode == ik2::ServedShortMode::MultiWave) {
+                    const double tu = now();
+                    const int n_waves = (int) served_plan.waves.size();
+                    for (int b = 0; b < std::min(n_waves, kSR); ++b) stage_wave(b);
+                    EC.t_up += now() - tu;
+                    g_pf.lap(g_pf.upload);
+                }
+                // (the stream was synchronised after the routing: the copy of the last layer's tables is done)
+                CU(cudaMemcpyAsync(W.rg_d, W.rg_h, W.rg_bytes, cudaMemcpyHostToDevice, g_s));
+                const auto* pgb = (const uint8_t* const*) W.rg_d;
+                const int* pgn = (const int*) (W.rg_d + o_n);
+                const int* pgt = (const int*) (W.rg_d + o_tok);
+                const int* pgr = (const int*) (W.rg_d + o_row);
+                const float* psg = (const float*) (W.rg_d + o_sg);
+                const float* psu = (const float*) (W.rg_d + o_su);
+                if (Ly.lora.experts()) {
+                    // the adapter's delta needs the pre-activation gate|up: the grouped GEMMs, the delta on the
+                    // slots (row i, its expert top[i]), the SwiGLU - and the same after the down GEMM
+                    std::vector<int> ltok(S), leid(S);
+                    for (int i = 0; i < S; ++i) ltok[i] = i / c.K, leid[i] = top[i];
+                    CU(cudaMemcpyAsync(W.gidx, ltok.data(), (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+                    CU(cudaMemcpyAsync(W.inv, leid.data(), (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+                    if (served_plan.hit_groups > 0) {
+                        k::experts_gate_up_g(pgb, pgn, pgt, pgr, served_plan.hit_groups, Ly.ty[0],
+                                             Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.lora_gu, g_s);
+                    }
+                    if (served_plan.mode == ik2::ServedShortMode::SingleWave) {
+                        if (cst != g_s) CU(cudaStreamWaitEvent(g_s, served.stage_copied[0], 0));
+                        const auto& wv = served_plan.waves[0];
+                        const int gc = wv.group_end - wv.group_begin;
+                        k::experts_gate_up_g(pgb + wv.group_begin, pgn + wv.group_begin,
+                                             pgt + (size_t) wv.group_begin * k::kGroupMax,
+                                             pgr + (size_t) wv.group_begin * k::kGroupMax, gc, Ly.ty[0],
+                                             Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.lora_gu, g_s);
+                    }
+                    add_expert_lora(Ly, false, W.xq, W.gidx, W.inv, 0, S, nullptr, 0, 2 * c.F, W.lora_gu, 2 * c.F);
+                    k::swiglu_cap_f32(W.lora_gu, S, c.F, psg, psu, c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down_g(pgb, pgn, pgr, served_plan.total_groups, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16,
+                                      C, c.F, W.y32, g_s);
+                    if (served_plan.mode == ik2::ServedShortMode::SingleWave) {
+                        for (int r = 0; r < kSR; ++r) CU(cudaEventRecord(served.stage_done[r], g_s));
+                    }
+                    add_expert_lora_h16(Ly, true, W.h16, nullptr, W.inv, 0, S, nullptr, 0, C, W.y32, C);
+                } else {
+                    auto run_groups = [&](int g0, int gc) {
+                        if (gc <= 0) return;
+                        k::experts_gate_up_swiglu_g(pgb + g0, pgn + g0, pgt + (size_t) g0 * k::kGroupMax,
+                                                    pgr + (size_t) g0 * k::kGroupMax, gc, Ly.ty[0], Ly.ty[1], Ly.eb[0],
+                                                    W.xq, C, c.F, psg, psu, c.gate_cap, c.up_cap, W.h16, g_s, W.x16);
+                        k::experts_down_g(pgb + g0, pgn + g0, pgr + (size_t) g0 * k::kGroupMax, gc, Ly.ty[2],
+                                          Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                    };
+                    run_groups(0, served_plan.hit_groups);
+                    if (served_plan.mode == ik2::ServedShortMode::SingleWave) {
+                        if (cst != g_s) CU(cudaStreamWaitEvent(g_s, served.stage_copied[0], 0));
+                        const auto& wv = served_plan.waves[0];
+                        run_groups(wv.group_begin, wv.group_end - wv.group_begin);
+                        for (int r = 0; r < kSR; ++r) CU(cudaEventRecord(served.stage_done[r], g_s));
+                    } else if (served_plan.mode == ik2::ServedShortMode::MultiWave) {
+                        const int n_waves = (int) served_plan.waves.size();
+                        for (int b = 0; b < n_waves; ++b) {
+                            const auto& wv = served_plan.waves[b];
+                            if (cst != g_s) CU(cudaStreamWaitEvent(g_s, served.stage_copied[wv.ring_slot], 0));
+                            run_groups(wv.group_begin, wv.group_end - wv.group_begin);
+                            CU(cudaEventRecord(served.stage_done[wv.ring_slot], g_s));
+                            if (b + kSR < n_waves) stage_wave(b + kSR);
+                        }
+                    }
+                }
+                k::moe_combine_f32(W.y32, (const int*) (W.rg_d + o_id), (const float*) (W.rg_d + o_wt), T, c.K, C, W.tmp,
+                                   false, g_s);
+                g_pf.lap(g_pf.experts);
+                t_exp += now() - te0;
+                conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
+                k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h, g_s);
+                abl(W.h, T, C, 2);
+                g_pf.lap(g_pf.rest);
+                dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
+                continue;
+            }
         }
-        if (g_mv && S <= 64) {
+        if (g_mv && S <= 64 && !served.stage) {
             const double te0 = now();
             // the token path: each slot (token t's pick i) its expert's blob straight from the cache
             // The slots already in VRAM first, then the ones copied in now: the first group's experts run while the

@@ -24,6 +24,7 @@
 #include "ik2_engine_internal.cuh"
 #include "ik2_coda_transcode.hpp"
 #include "ik2_draft_weights.hpp"
+#include "ik2_loop_q8.hpp"
 #include "ik2_memory_plan.hpp"
 #include <cerrno>
 #include <list>
@@ -865,6 +866,13 @@ uint16_t* exact_bf16(const std::vector<float>& values) {
     return device;
 }
 
+uint8_t* dev_q8_row(const std::vector<float>& values, int rows, int cols) {
+    const auto q8 = ik2::loop_q8::quantize_f32_to_q8_row(values, rows, cols);
+    uint8_t* device = dalloc<uint8_t>(q8.size());
+    CU(cudaMemcpy(device, q8.data(), q8.size(), cudaMemcpyHostToDevice));
+    return device;
+}
+
 float* load_f32(const Shards& S, const std::string& n, size_t expect) { return dev_f32(host_f32(S, n, expect)); }
 uint16_t* load_f16(const Shards& S, const std::string& n, size_t expect) { return dev_f16(host_f32(S, n, expect)); }
 
@@ -1616,15 +1624,13 @@ void shrink_kv_slabs(Model& M, int keep_slabs = 1) {
 std::string g_expert_info;
 
 // The expert-cache counters a request's DONE reports as differences: VRAM hits and lookups in decode,
-// and the expert bytes uploaded to VRAM and read from disk. GPU-served decode counts its hot-slot hits;
-// otherwise the VRAM cache's hits, summed over the GPUs. All host-side counters, read without a sync.
-// GPU-served verify windows (fast_block) read their missing experts in place and count no hits: a decode
-// that ran one reports its hit rate as unknown (lookups 0), not one taken from its few single-token steps.
+// and the expert bytes uploaded to VRAM and read from disk. GPU-served decode (including verify windows
+// staged through fast_block) counts its hot-slot hits; otherwise the VRAM cache's hits, summed over the
+// GPUs. All host-side counters, read without a sync.
 struct ExpertTraffic {
-    uint64_t hits = 0, lookups = 0, upload_bytes = 0, disk_bytes = 0, blind = 0;
+    uint64_t hits = 0, lookups = 0, upload_bytes = 0, disk_bytes = 0;
     static ExpertTraffic now() {
         ExpertTraffic t;
-        t.blind = gpu_served ? g_block_windows : 0;
         if (gpu_served) {
             t.hits = served.hits;
             t.lookups = served.hits + served.misses;
@@ -2075,6 +2081,8 @@ int main(int argc, char** argv) {
     gpu_served = getenv("IK2_GPU_SERVED") && atoi(getenv("IK2_GPU_SERVED"));
     if (gpu_served && (resident_only || n_gpu != 1 || g_pool))
         die("IK2_GPU_SERVED requires one GPU, pinned experts and a partial cache");
+    if (gpu_served && batch_width > 1)
+        die("IK2_GPU_SERVED requires IK2_BATCH=1 (batched serving requires resident experts)");
 #ifdef STRATA_USE_HIP
     if (gpu_served) die("IK2_GPU_SERVED requires CUDA");
 #endif
@@ -2355,6 +2363,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bool gate_q8 = env_enabled("IK2_GATE_Q8");
+
     const bool flash_only = g_flash && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
     const bool use_relb = !getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"));
     const bool served_arena = !(getenv("IK2_SERVED_ARENA") && !std::atoi(getenv("IK2_SERVED_ARENA")));
@@ -2380,7 +2390,7 @@ int main(int argc, char** argv) {
         dense_vram_gpu.assign(n_gpu, 0);
         lora_vram_gpu.assign(n_gpu, 0);
         plan_max_lora_rank = 0;
-        const bool compact_gates = fast_flag && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
+        const bool compact_gates = !gate_q8 && fast_flag && env_enabled("IK2_GATE_BF16");
         auto dense_mat_bytes = [&](const std::string& name) -> size_t {
             const auto* ti = S.info(name);
             if (!ti) return 0;
@@ -2414,8 +2424,11 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 3; ++r)
                 if (!M.L[l].scale[r].empty()) lb += M.L[l].scale[r].size() * sizeof(float);
             if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {
-                const size_t gate_f32 = 4 * (static_cast<size_t>(c.rank) * 2 * C + 2 * C * static_cast<size_t>(c.rank)) * sizeof(float);
-                lb += gate_f32 + (compact_gates ? gate_f32 / 2 : 0) + 4 * C * sizeof(float);
+                const size_t gate_bytes = gate_q8
+                                              ? ik2::loop_q8::layer_q8_bytes(c.rank, C)
+                                              : (ik2::loop_q8::layer_f32_bytes(c.rank, C) +
+                                                 (compact_gates ? ik2::loop_q8::layer_bf16_bytes(c.rank, C) : 0));
+                lb += gate_bytes + 4 * C * sizeof(float);
                 if (l == c.core1 - 1) lb += static_cast<size_t>(n_core) * 4 * C * sizeof(float);  // lp_query_all
             }
             dense_vram_gpu[ld] += lb;
@@ -2505,6 +2518,7 @@ int main(int argc, char** argv) {
         pin_in.kv_slabs_enabled = use_kv_slabs;
         pin_in.kv_slab_tokens = k::kKvSlabTokens;
         pin_in.dense_q8 = dense_q8_flag;
+        pin_in.gate_q8 = gate_q8;
         pin_in.fast_want = fast_flag;
         pin_in.flash_only = flash_only;
         pin_in.use_relb = use_relb;
@@ -2894,19 +2908,28 @@ int main(int argc, char** argv) {
             static const char* const legacy[4] = {"attn", "k", "v", "mlp"};
             static const char* const per_layer[4] = {"q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"};
             const auto& mod = physical_layers ? per_layer : legacy;
+            const bool gate_q8 = env_enabled("IK2_GATE_Q8");
+            const bool compact = !gate_q8 && g_fast_want && env_enabled("IK2_GATE_BF16");
             for (int m = 0; m < 4; ++m) {
                 const std::string p = b + "loop_" + mod[m] + "_";
-                const bool compact = g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
                 const auto down = host_f32(S, p + "down.weight", (size_t)c.rank * 2 * C);
-                Ly.lp_down[m] = dev_f32(down);
-                if (compact) Ly.lp_bf[m][0] = exact_bf16(down);
-                for (int fg = 0; fg < 2; ++fg) {   // (the file's [C][rank] by rank, [rank][C]: k::loop_gate's layout)
-                    const auto w = host_f32(S, p + (fg ? "gain.weight" : "forget.weight"), C * c.rank);
-                    std::vector<float> t(w.size());
-                    for (size_t ch = 0; ch < C; ++ch)
-                        for (int r = 0; r < c.rank; ++r) t[(size_t) r * C + ch] = w[ch * c.rank + r];
-                    (fg ? Ly.lp_gain[m] : Ly.lp_forget[m]) = dev_f32(t);
-                    if (compact) Ly.lp_bf[m][fg + 1] = exact_bf16(t);
+                if (gate_q8) {
+                    Ly.lp_q8[m][0] = dev_q8_row(down, c.rank, 2 * C);
+                } else {
+                    Ly.lp_down[m] = dev_f32(down);
+                    if (compact) Ly.lp_bf[m][0] = exact_bf16(down);
+                }
+                for (int fg = 0; fg < 2; ++fg) {   // file layout is [C][rank]; Q8_ROW keeps [C][rank], F32/BF16 transposes to [rank][C]
+                    const auto w = host_f32(S, p + (fg ? "gain.weight" : "forget.weight"), (size_t) C * c.rank);
+                    if (gate_q8) {
+                        Ly.lp_q8[m][fg + 1] = dev_q8_row(w, C, c.rank);
+                    } else {
+                        std::vector<float> t(w.size());
+                        for (size_t ch = 0; ch < (size_t) C; ++ch)
+                            for (int r = 0; r < c.rank; ++r) t[(size_t) r * C + ch] = w[ch * c.rank + r];
+                        (fg ? Ly.lp_gain[m] : Ly.lp_forget[m]) = dev_f32(t);
+                        if (compact) Ly.lp_bf[m][fg + 1] = exact_bf16(t);
+                    }
                 }
             }
             // loop_res_query: rows 2 i (q's) and 2 i + 1 (the MoE's) of core layer i; loop_kv_res_query: k's and v's
@@ -3529,7 +3552,7 @@ int main(int argc, char** argv) {
         W.lp_in = work_alloc<float>(3 * Tm * C);
         W.lp_g = work_alloc<float>(3 * Tm * (2 * (size_t)c.rank + 2));
         W.lp_a = work_alloc<float>(3 * Tm * (size_t)c.rank);
-        W.lp_f = work_alloc<float>(2 * Tm * C);
+        W.lp_f = work_alloc<float>(env_enabled("IK2_GATE_Q8") ? (2 * (size_t) c.rank * C) : (2 * Tm * C));
     }
     for (auto& Vi : M.V) {   // the conv histories start at zero
         if (M.L[Vi.l].dev != d) continue;
@@ -3731,6 +3754,24 @@ int main(int argc, char** argv) {
                 }
             }
             served.init(M, budget - EC.total_bytes(), counts, served_stage, g_kv_vmm_enabled);
+            served.init_block_staging(M, W.lg_cap * sizeof(float));
+            if (g_block && (drafter || suffix_window)) {
+                const int req_wmax = getenv("IK2_DRAFT_WIDTH")
+                    ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax)
+                    : 5;
+                const auto plan = ik2::plan_served_block(served.max_block_tokens, batch_width, req_wmax);
+                if (!plan.allow_block) {
+                    g_block = false;
+                    std::fprintf(stderr,
+                                 "GPU-served block verification disabled: per-visit VRAM staging fits at most %d token(s); "
+                                 "falling back to single-token / forward path\n",
+                                 served.max_block_tokens);
+                } else if (plan.wmax_clamped) {
+                    std::fprintf(stderr,
+                                 "GPU-served block verification: clamping draft width from %d to %d to fit per-visit VRAM staging\n",
+                                 req_wmax, plan.clamped_wmax);
+                }
+            }
             g_fast = true;
         } else if (all && raw) {
             const double tw = now();
@@ -4190,6 +4231,10 @@ int main(int argc, char** argv) {
     const bool spec_metrics_on = env_enabled("TINTERO_SPEC_METRICS");
     const bool dflash = ik2::draft::is_dflash2(drafter);
     const char* draft_mode = dflash ? "dflash2" : "mtp";
+    const int served_spec_max_ctx =
+        gpu_served ? (getenv("IK2_SERVED_SPEC_MAX_CTX") ? std::max(0, atoi(getenv("IK2_SERVED_SPEC_MAX_CTX")))
+                                                        : ik2::kServedDefaultSpecMaxCtx)
+                   : 0;
     if (serve) {
         // Where each (layer, expert) is, counted once at its fastest place: VRAM (a cache slot on any GPU,
         // or a GPU-served hot slot), else host RAM (the pinned copy or the 3-tier store's RAM slots), else
@@ -4822,6 +4867,8 @@ int main(int argc, char** argv) {
         const int def_wmax = 5;
 #endif
         sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
+        if (gpu_served && spec_on)
+            sctl.wmax = ik2::plan_served_block(served.max_block_tokens, batch_width, sctl.wmax).clamped_wmax;
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         while (next_line(line)) {
             std::istringstream in(line);
@@ -5282,7 +5329,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 const int room = std::min(max_new - i - 1, ctx - (int) hist.size());
-                const int B = spec_on ? sctl.choose(room) : 1;
+                const bool allow_spec = spec_on && ik2::served_allow_spec_at_pos(gpu_served, (int) hist.size(), served_spec_max_ctx);
+                const int B = allow_spec ? sctl.choose(room) : 1;
                 if (B >= 2) {
                     ensure_kv_slabs(M, (int)hist.size() + std::min(sctl.wmax, room));
                     std::vector<int> next;
@@ -5359,15 +5407,14 @@ int main(int argc, char** argv) {
             // Fields 9-12: the request's expert-cache decode hits and lookups, then the MiB of experts it
             // uploaded to VRAM and read from disk (prompt and decode).
             const ExpertTraffic traffic1 = ExpertTraffic::now();
-            const bool hits_known = traffic1.blind == decode0.blind;
             if (serve_maya)
                 std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %d %llu %llu %.1f %.1f\n", n_out, ids.size(),
                             (t1 - t0) * 1e3, (decode_end - t1) * 1e3,
                             std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
                             (unsigned long long) (sctl.accepted + suffix_stats.accepted),
                             (unsigned long long) (sctl.drafted + suffix_stats.offered), cached,
-                            (unsigned long long) (hits_known ? traffic1.hits - decode0.hits : 0),
-                            (unsigned long long) (hits_known ? traffic1.lookups - decode0.lookups : 0),
+                            (unsigned long long) (traffic1.hits - decode0.hits),
+                            (unsigned long long) (traffic1.lookups - decode0.lookups),
                             (traffic1.upload_bytes - traffic0.upload_bytes) / 1048576.0,
                             (traffic1.disk_bytes - traffic0.disk_bytes) / 1048576.0);
             else
@@ -5567,6 +5614,8 @@ int main(int argc, char** argv) {
         const int def_wmax = 5;
 #endif
         ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
+        if (gpu_served)
+            ctl.wmax = ik2::plan_served_block(served.max_block_tokens, batch_width, ctl.wmax).clamped_wmax;
         ctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         std::vector<int> spec_hist = prompt;
         if (ctl.suffix_on) ctl.suffix.sync(spec_hist.data(), spec_hist.size(), /*verify_prefix=*/true);
@@ -5577,7 +5626,8 @@ int main(int argc, char** argv) {
         std::vector<int> next;
         while ((int) out.size() < gen && P < ctx) {
             const int room = std::min(gen - (int) out.size(), ctx - P);
-            const int B = ctl.choose(room);
+            const bool allow_spec = ik2::served_allow_spec_at_pos(gpu_served, P, served_spec_max_ctx);
+            const int B = allow_spec ? ctl.choose(room) : 1;
             ensure_kv_slabs(M, P + std::max(1, B >= 2 ? std::min(ctl.wmax, room) : 1));
             if (B < 2) {
                 const double ts = now();

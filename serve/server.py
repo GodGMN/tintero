@@ -2812,11 +2812,13 @@ class Service:
         with self.status_lock:
             return bool(self.reload) and self.reload.get("state") in ("waiting", "running")
 
-    def context_room(self, prompt_tokens: int) -> int:
-        """The Inkling engine accepts the final position. Strata reserves eight slots."""
+    def context_slack(self) -> int:
+        """The Inkling engine accepts the final position. Qwen4 reserves eight slots."""
         info = getattr(self.engine, "info", {}) or {}
-        slack = 0 if info.get("engine_kind") == "ik2" else CTX_SLACK
-        return self.engine.max_context - slack - prompt_tokens
+        return 0 if info.get("engine_kind") == "ik2" else CTX_SLACK
+
+    def context_room(self, prompt_tokens: int) -> int:
+        return self.engine.max_context - self.context_slack() - prompt_tokens
 
     def context_limits(self) -> dict:
         """The web app's Context size: the range it offers, a reload's state and how long the last load took."""
@@ -3312,16 +3314,20 @@ class Service:
     def _completion_budget(self, prompt_tokens, max_new):
         if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
             raise BadBody(503, "the model is starting; try again in a moment")
+        slack = self.context_slack()
         room = self.context_room(prompt_tokens)
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
-                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
+                slack_note = f" ({slack} reserved)" if slack else ""
+                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens{slack_note}; prompt "
                                       f"({prompt_tokens} tokens) leaves no room to answer in the context; requests are "
                                       "never truncated")
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
-                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
+                avail = max(0, room)
+                slack_note = f" ({slack} reserved, {avail} available)" if slack else f" ({avail} available)"
+                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens{slack_note}; prompt "
                                       f"({prompt_tokens} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400

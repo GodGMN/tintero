@@ -4,6 +4,7 @@
 // Pure C++20 (no CUDA/HIP headers) so it can be unit-tested on CPU-only hosts and MSVC.
 
 #include "ik2_host_store.hpp"
+#include "ik2_loop_q8.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -98,6 +99,7 @@ struct MemoryPlanInputs {
 
     // Execution plan flags
     bool dense_q8 = false;
+    bool gate_q8 = false;
     bool fast_want = false;
     bool flash_only = false;
     bool use_relb = true;
@@ -246,6 +248,17 @@ inline size_t apply_coda_transcode(MemoryPlanInputs& in, int target_type) {
     in.transcode_coda_target = target_type;
     in.transcode_coda_layers = n_coda;
     return savings;
+}
+
+// Total VRAM bytes for looped-core message gate controllers (lp_down, lp_forget, lp_gain) across n_core_layers.
+// When gate_q8 is true, only Q8_ROW weights are stored (no F32 or BF16 copies).
+inline size_t loop_controller_vram_bytes(int n_core_layers, int rank, int C, bool gate_q8, bool gate_bf16) {
+    if (n_core_layers <= 0 || rank <= 0 || C <= 0) return 0;
+    const size_t per_layer = gate_q8
+                                 ? ik2::loop_q8::layer_q8_bytes(rank, C)
+                                 : (ik2::loop_q8::layer_f32_bytes(rank, C) +
+                                    (gate_bf16 ? ik2::loop_q8::layer_bf16_bytes(rank, C) : 0));
+    return static_cast<size_t>(n_core_layers) * per_layer;
 }
 
 inline size_t compute_vram_headroom(const MemoryPlanInputs& in, size_t total_vram_bytes) {
@@ -422,7 +435,11 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
         work_v += 3 * Tm * C * sizeof(float);                                   // lp_in
         work_v += 3 * Tm * (2 * static_cast<size_t>(in.rank) + 2) * sizeof(float);      // lp_g
         work_v += 3 * Tm * static_cast<size_t>(in.rank) * sizeof(float);        // lp_a
-        work_v += 2 * Tm * C * sizeof(float);                                   // lp_f
+        if (in.gate_q8) {
+            work_v += 2 * static_cast<size_t>(in.rank) * C * sizeof(float);     // lp_f (reusable dequantized D scratch)
+        } else {
+            work_v += 2 * Tm * C * sizeof(float);                               // lp_f
+        }
     }
     if (in.suffix_window >= 8 && in.gpu_index == 0) {
         const size_t sw = static_cast<size_t>(in.suffix_window);
@@ -672,6 +689,9 @@ inline MemoryCheckResult check_memory_plan(const MemoryPlanInputs& in, const Dev
             }
             if (in.chunk > 512 && e.vram_work >= (size_t(256) << 20)) {
                 err << "\n    - Reduce --chunk (currently " << in.chunk << ") to shrink work buffers.";
+            }
+            if (in.n_pass > 1 && !in.gate_q8) {
+                err << "\n    - Set IK2_GATE_Q8=1 to quantize looped-core controllers to Q8_ROW and save VRAM.";
             }
             if (in.resident_only) {
                 err << "\n    - Unset IK2_RESIDENT_ONLY to allow streaming experts from RAM/disk.";

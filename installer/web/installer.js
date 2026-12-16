@@ -20,7 +20,7 @@ const PROFILE_INFO = {
   "ik2-mini-gfx1100": ["inkling", t("Inkling · Radeon gfx1100 (RX 7900 class)")],
   "ik2-mini-gfx1201": ["inkling", t("Inkling · Radeon gfx1201, experimental staged loading")],
   "native-iq3-xxs": ["qwen4", t("Qwen4 IQ3_XXS · CUDA 12 GB with 32 GB RAM")],
-  "native-q4-k-m": ["qwen4", t("Qwen4 Q4_K_M · CUDA 24 GB")],
+  "native-q4-k-s": ["qwen4", t("Qwen4 Q4_K_S · CUDA 24 GB")],
 };
 const profileModel = (name) => (PROFILE_INFO[name] || [null])[0];
 const profileText = (name) => (PROFILE_INFO[name] || [null, ""])[1];
@@ -360,7 +360,7 @@ function renderPlan() {
   if (plan.profile) {
     facts.push(
       fact(t("Profile"), plan.profile, profileText(plan.profile) || null),
-      fact(t("Model"), plan.model === "inkling" ? "Inkling" : plan.model === "iq3" ? "Qwen4 IQ3_XXS" : plan.model === "q4" ? "Qwen4 Q4_K_M" : plan.model),
+      fact(t("Model"), plan.model === "inkling" ? "Inkling" : plan.model === "iq3" ? "Qwen4 IQ3_XXS" : plan.model === "q4" ? "Qwen4 Q4_K_S" : plan.model),
       fact(t("Context"), plan.context ? `${Number(plan.context).toLocaleString(locale)} tokens` : "—"),
       fact("GPU", plan.gpu != null ? `GPU ${plan.gpu}` : "—", [plan.backend && plan.backend.toUpperCase(), plan.arch].filter(Boolean).join(" · ") || null),
       fact(t("Engine"), "asset" in plan ? (plan.asset ? t("Prebuilt binary") : t("Source build")) : "—", plan.asset || null),

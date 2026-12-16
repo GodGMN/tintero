@@ -40,7 +40,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                      ik2::draft::Drafter* drafter, const uint16_t* draft_head) {
     const Config& c = M.c;
     Work& W = dev_work(0);
-    if (!g_fast || g_managed_experts || host_plan.forced || !M.out_w.q8 ||
+    if (!g_fast || gpu_served || g_managed_experts || host_plan.forced || !M.out_w.q8 ||
         !std::all_of(M.L.begin(), M.L.end(), [](const Layer& l) {
             return l.wo.q8 && (l.sliding ? l.wqkvrg.q8 != nullptr : l.wqrg.q8 && l.wk.q8 && l.wv.q8);
         })) die("IK2_BATCH requires resident experts and planar Q8 projections");
