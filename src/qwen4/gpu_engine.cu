@@ -15489,6 +15489,7 @@ struct GpuModel::Impl {
             }
         } catch (...) {
             ple_device.init(0);
+            d_ple_rows.free();
             throw;
         }
     }
@@ -15523,13 +15524,20 @@ struct GpuModel::Impl {
         } else {
             const size_t n_rows = size_t(M) * ple_n_heads;
             const size_t n_floats = size_t(M) * width;
+            // A previous cached gather may still be uploading from these pinned buffers.
+            if (n_rows > h_ple_idx_cap || n_floats > h_ple_emb_cap)
+                check_cuda(cudaStreamSynchronize(stream), "sync before growing PLE host buffers");
             if (n_rows > h_ple_idx_cap) {
                 if (h_ple_idx) cudaFreeHost(h_ple_idx);
+                h_ple_idx = nullptr;
+                h_ple_idx_cap = 0;
                 check_cuda(cudaMallocHost(&h_ple_idx, n_rows * sizeof(int64_t)), "alloc h_ple_idx");
                 h_ple_idx_cap = n_rows;
             }
             if (n_floats > h_ple_emb_cap) {
                 if (h_ple_emb) cudaFreeHost(h_ple_emb);
+                h_ple_emb = nullptr;
+                h_ple_emb_cap = 0;
                 check_cuda(cudaMallocHost(&h_ple_emb, n_floats * sizeof(float)), "alloc h_ple_emb");
                 h_ple_emb_cap = n_floats;
             }
