@@ -1,7 +1,7 @@
 # Experimental Intel SYCL backend
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json)
-and [latest prefill measurements](#b50-recurrent-and-moe-prefill).
+and [latest prefill measurements](#b50-prefill-with-four-row-expert-projections).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
 
@@ -43,14 +43,18 @@ Other head sizes and scalar reference mode use the host recurrence.
 On the B50 with resident experts, prefill processes one causal sequence
 in chunks of up to 64 prompt tokens. The first token primes the cache. Each
 layer then projects a whole chunk before moving to the next layer. The
-Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS kernels reuse each decoded weight across
-tiles of up to 16 input vectors. Each has its own FP32 accumulator. The router
+Q4_K, Q5_K, Q6_K and IQ4_XS kernels reuse each decoded weight across
+tiles of up to 16 input vectors. Q8_0, BF16 and F32 use up to eight
+vectors and can reuse each input across four rows. PLE projects all
+keys and values in a chunk before applying the causal convolution.
+Each dot product has its own FP32 accumulator. The router
 selects and weights experts independently per token. For IQ3_XXS, IQ3_S,
 IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M matrices with up to 256 experts, the
 host groups up to eight slots using the same expert and uploads the
 groups once for the gate, up and down projections. A 32-lane subgroup
-decodes each eight-weight code once and accumulates the selected inputs
-separately. Results go back to the original slots before the weighted
+on the B50 can process four rows together with 256 registers per
+hardware thread. It decodes each eight-weight code once and accumulates
+the selected inputs separately. Results go back to the original slots before the weighted
 sum in router order. Attention, convolution and delta updates respect
 causal order. Unsupported layers can fall back to individual projections.
 Chunks of 32, 16, eight and four handle the tail. Up to three remaining
@@ -1292,3 +1296,158 @@ The previous executables and original sources remain under
 The 26 high-residency samples averaged 69.99 W with no thermal or
 PROCHOT events. The 32K preset reproduced all 48 IDs after a full
 256-token warm-up at 163.34 input tok/s and 41.43 decode tok/s.
+
+### B50 prefill with four-row expert projections
+
+We kept the two original Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS shards, 13,824 MiB
+cache, resident experts, greedy decoding, thinking disabled and XMX
+attention. The control is the engine at `08ff9130`. The control binaries,
+profiling builds, XMX prototype and request logs are in
+`benchmarks/b50-moe-08ff9130/` on the Intel server. The B50 ran at the
+factory power limit with oneAPI 2026.2.1 and Level Zero.
+
+#### Routed experts
+
+We profiled the SYCL events for the 15 full 64-token chunks of a
+1,024-token prompt. Across 600 layer calls, 26,325 groups contained
+eight routes each, covering 68.6% of the 307,200 route slots. IQ3_S
+accounted for 57.3% of routed projection time. The profiling build
+waits after each projection, so we measured throughput separately.
+The same route histogram appeared in both runs. Summing the gate,
+up and down kernel times across the 40 layers gave 1.534 ms per
+input token on the control and 1.129 ms on the new build, a 26.4%
+reduction. This excludes routing, the shared expert, uploads and
+the final weighted sum.
+
+Reusing an activation across four rows gives each lane up to 32 live
+FP32 accumulators plus the decoded weights. With default register
+allocation, an early four-row prototype fell to 75.81 input tok/s.
+Requesting 256 general-purpose registers per hardware thread through
+the Intel SYCL GRF property gave 211.28 tok/s with four rows and
+202.63 with two in single warm screening runs including the new dense
+and PLE projections. Automatic allocation gave 211.04 with four rows.
+
+The four-row kernel runs on Battlemage G21 when the compiler provides
+the GRF extension and the row count is divisible by four. Other even
+heights use two rows. Odd heights use individual route slots. The
+single-vector path still uses one row. The router order, per-lane
+channel order and subgroup reduction are unchanged. The projection
+checker covers all six routed IQ formats, including 512 slots, and
+tests six-row and three-row IQ3_S experts.
+
+For shared experts and other dense projections we reuse activations
+across four Q8_0, BF16 or F32 rows where the output height allows it.
+Wide projections with few rows keep their 256-lane reduction. PLE
+constructs the n-gram hashes in order with a temporary token history,
+then projects keys and values in two batches. Only the original causal
+loop updates convolution history. If a matrix does not fit, the token
+path resumes with the previous history intact. The mixer reuses two
+host buffers across the layers of each chunk.
+
+#### XMX INT8 experiment
+
+The isolated test used 64 IQ3_S experts with eight synthetic vectors
+each. Each timing is the median of nine groups of 40 submissions after
+three warm-ups. The XMX kernels used 8×16×32 signed integer tiles,
+applied each 32-channel scale in FP32 and decoded the grids in the
+kernel. Timings exclude the rearrangement of packed codes and splitting
+the inputs into signed residual planes. The control uses the original
+one-row kernel on the same weights and inputs.
+
+| IQ3_S projection | Packed FP32 | XMX 1 plane | XMX 2 planes | XMX 3 planes |
+| --- | ---: | ---: | ---: | ---: |
+| Layer 7 gate, 2,048 → 512 | 1,041.47 µs | 176.61 µs | 263.42 µs | 296.09 µs |
+| Layer 0 down, 512 → 2,048 | 982.16 µs | 231.21 µs | 263.62 µs | 292.40 µs |
+
+One plane failed the projection tolerance. Three planes reduced maximum
+absolute differences to 2.51e-6 or less on these inputs. In a separate
+end-to-end trial, we kept the original GGUF layout in VRAM, gathered
+the actual route groups and formed four residual planes on device.
+This reached 183.16 tok/s at 1,024 inputs versus 195.05 and 195.03 for
+the corresponding two-row FP32 implementation. The 48 greedy IDs
+matched at 2,048 inputs, but the maximum logit difference was 0.670
+and RMS was 0.0232. We discarded this variant. XMX remains in attention.
+
+#### End-to-end results on `899da8fd`
+
+The 32K preset ran a 41-token warm-up followed by timed requests with
+48 greedy outputs and zero prefix reuse. The synthetic prompts use the
+same Spanish padding as `tools.sycl_decode_bench`. The control ran three
+times at 1,024 and once at 3,072. The 256 and long-context controls are
+the archived `stage64` runs above with the same executable hash. The
+new build ran three times at 256, five at 1,024, twice at 3,072 and
+once at each longer length. The table gives medians for repeated runs.
+
+| Input tokens | Control tok/s | New tok/s | New prefill time | New decode tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 165.70 | 194.11 | 1.319 s | 41.62 |
+| 1,024 | 179.71 | 213.13 | 4.805 s | 41.27 |
+| 3,072 | 170.79 | 202.37 | 15.180 s | 39.36 |
+| 16,384 | 154.79 | 183.71 | 89.182 s | 38.34 |
+| 32,721 | 150.38 | 177.60 | 184.245 s | 38.28 |
+
+All 48 IDs matched at each length. At 1,024 inputs the five rates
+ranged from 212.97 to 213.35 tok/s. The two 3,072-token requests reached
+202.79 and 201.95. At 32,721 inputs the 47 additional decode steps fill
+the 32,768-position window. On these two long requests and the warm-up
+the engine recorded 521 cache misses, 1,907,236,864 bytes staged and
+11,830 XMX attention launches. Sampling every two seconds gave a peak
+process residency of 14.25 GiB.
+
+The 2,089-token technical excerpt used above reached 128.64 then
+166.69 tok/s on the saved executable and 197.69 then 198.31 on the
+new one. All four responses matched. The 200 tok/s result depends on
+prompt content and length.
+
+After dropping the first and last two seconds of each long request,
+the 86 and 182 remaining one-second samples averaged 70.00 W on each
+request. All reported PL2. None reported thermal throttling or PROCHOT.
+Peak package and VRAM temperatures were 69 and 66 °C. These measurements
+do not establish an absolute throughput limit.
+
+#### Precision and sustained decode
+
+The CPU suite passed 3/3 tests and the B50 passed 4/4 including XMX.
+The standalone FP16 and INT8 checks passed both tile shapes. The
+20-input / 32-output and 2,048-input / 48-output dumps matched the
+reference byte for byte across 19,865,600 finite FP32 logits.
+
+On the 2,048-position preset, the 62-token list request generated the
+same 512 IDs in a warm-up and three timed runs. Decode reached 41.428,
+41.342 and 41.322 tok/s. The previous median was 41.177 tok/s.
+
+With the list request padded to 16,384 tokens, each run started with
+an unpadded 48-output warm-up. The new engine, the saved control and
+a repeat after installation all reproduced the 512 archived IDs.
+
+| 16,384 inputs / 512 outputs | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| New build | 183.98 | 37.18 |
+| Saved control | 155.00 | 38.50 |
+| Same new build after installation | 183.71 | 38.68 |
+
+Both new runs shortened prefill by more than 16 seconds. The first
+decode slowdown did not repeat. These runs show no consistent change
+in sustained decode.
+
+#### Installed engine and XMX control
+
+The installed engine has SHA-256
+`7104d686d504c5b540ae511efd71f22e6f1837477f91adada8bb6dc11121e4f5`.
+We retained the previous engine and checker in the benchmark directory.
+After a full 1,024-token warm-up, two timed runs per setting of the
+same installed executable gave the following medians. All 48 output
+IDs matched with and without XMX attention.
+
+| Attention | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| XMX disabled | 200.77 | 35.27 |
+| XMX enabled | 209.82 | 40.71 |
+
+To reproduce this comparison, run each command in the Intel environment
+with the same two GGUF shards and no competing GPU workload.
+
+```sh
+python3 -m tools.sycl_decode_bench --config docs/qwen4/sycl-b50-32k.json --pad-to 1024 --runs 2
+python3 -m tools.sycl_decode_bench --config docs/qwen4/sycl-b50-32k.json --pad-to 1024 --runs 2 --no-xmx
+```
