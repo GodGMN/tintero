@@ -346,6 +346,8 @@ def main(argv: list[str] | None = None) -> int:
             row["top1_cand"] = int(np.argmax(cand_logits))
         else:
             with tempfile.TemporaryDirectory(prefix=f"loyal-hidden-{name}-") as htmp:
+                # load_hidden_map reads the states of a prompt from a directory with its name.
+                (pathlib.Path(htmp) / name).mkdir()
                 top1_id, cand_logits = run_engine_prompt(
                     args.engine.expanduser().resolve(),
                     args.model.expanduser().resolve(),
@@ -353,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
                     n_vocab,
                     args.timeout,
                     args.extra_arg,
-                    dump_dir=pathlib.Path(htmp),
+                    dump_dir=pathlib.Path(htmp) / name,
                 )
                 row["top1_cand"] = int(top1_id)
                 cand_hidden = load_hidden_map(pathlib.Path(htmp), name)
