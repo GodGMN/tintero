@@ -1056,3 +1056,60 @@ the B50 suite passed 4/4 including XMX. All four standalone FP16 and
 INT8 matrix checks passed. The GPU tests cover the smaller tail kernels,
 nonconsecutive routes with shared and separate inputs, and a 20-position
 sparse budget with eight query heads per KV head.
+
+For a less repetitive input we tokenized the first 2,048 tokens of
+`docs/INTEL.md` at `275aa68d`, decoded that excerpt and appended
+“Resume las limitaciones técnicas en español. Incluye las cifras
+significativas y sus unidades.” The rendered prompt was 2,089 tokens.
+Two requests after a short warm-up took 24.554 and 21.356 s on the
+control, 18.560 and 18.447 s on the intermediate eight-token build,
+and 20.035 and 16.305 s on the final build. All six responses agreed
+on all 48 output IDs. The second full pass went from 97.82 to 128.12
+input tok/s. Results depend on routing and input content.
+
+#### XMX control on the same binary
+
+The 1,024-token figures are medians of three timed requests. The
+3,072-token case is a single warm request per setting. Both used the
+32K window. All requests produced the same 48 IDs with and without XMX.
+
+| Input | Prefill without XMX | Prefill with XMX | Decode without XMX | Decode with XMX |
+| --- | ---: | ---: | ---: | ---: |
+| 1,024 | 131.79 tok/s | 135.92 tok/s | 35.66 tok/s | 40.63 tok/s |
+| 3,072 | 121.73 tok/s | 130.45 tok/s | 29.56 tok/s | 39.06 tok/s |
+
+The marginal gain from the matrix path is smaller than the total change
+from the older build, which already used XMX. The preset retains XMX for
+attention and the original packed GGUF weights for all projections.
+
+#### Warm resident comparison and installation
+
+A fresh run of the previous binary followed the candidate measurements.
+Each case used the original 2,048-position preset, a full warm-up and
+three timed requests. The figures below are medians. All archived IDs
+matched, including the 512-token sequence and the three independent
+128-token prompts. For 512 outputs the control measured 41.234, 41.275
+and 41.219 tok/s, and the candidate 41.325, 41.718 and 41.644 tok/s.
+
+| Input / output | Previous prompt | New prompt | Previous decode | New decode |
+| --- | ---: | ---: | ---: | ---: |
+| 41 / 48 | 506.35 ms | 384.83 ms | 41.650 tok/s | 41.587 tok/s |
+| 256 / 48 | 2,632.74 ms | 1,937.60 ms | 41.178 tok/s | 41.458 tok/s |
+| 62 / 512 | 681.79 ms | 506.96 ms | 41.234 tok/s | 41.644 tok/s |
+
+The Intel workspace now uses the tested binaries from `pack8-build/`.
+The engine SHA-256 is
+`5d65ae0fc12c12e0da5ab34cbdd4013f710e29ca38ba8cb07b5cd357229fd642`.
+The original engine and checker remain in `benchmarks/b50-32k-275aa68d/`.
+The previous engine SHA-256 is
+`d8b9c44b84ddb3748e857be1814955c5678061ca4a80b36c974a3692dc9752be`.
+
+An independent post-install run reproduced 512/512 IDs at 41.247 tok/s.
+The 25 samples with over 14,000,000 KiB resident showed a mean board
+power of 70.00 W, peak package and memory temperatures of 67 °C and
+66 °C, 32 GT/s ×8 links, PL2 in all samples and no thermal or PROCHOT
+events. No power limits were changed. The 32K preset also reproduced
+the 48 archived IDs on a 256-token prompt at 131.82 input tok/s after
+a full warm-up. These rates are measured operating points. Neither
+the power-limit indication nor the batch sweep establishes an absolute
+throughput ceiling for the B50.
