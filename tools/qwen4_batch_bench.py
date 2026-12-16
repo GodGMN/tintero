@@ -33,9 +33,19 @@ def prompt(i, lines=0):
         "Implement a Python tokenizer for arithmetic expressions.",
         "Implement a Python trie with prefix lookup.",
         "Implement a Python union-find data structure.",
+        "Implement a Python JSON parser using only the standard library.",
+        "Implement a Python min-heap priority queue with decrease-key.",
+        "Implement a Python A* shortest path search on a 2D grid.",
+        "Implement a Python Bloom filter with configurable false-positive rate.",
+        "Implement a Python Myers diff algorithm for lines of text.",
+        "Implement a Python recursive-descent boolean expression evaluator.",
+        "Implement a Python suffix array with binary search queries.",
+        "Implement a Python token-bucket rate limiter with monotonic time.",
     )
+    task = tasks[i % len(tasks)]
+    variant = "" if i < len(tasks) else f" (variant {i // len(tasks) + 1})"
     code = "\n".join(f"def fixture_{i}_{j}(x): return (x + {j}) % {37 + i}" for j in range(lines))
-    return f"{tasks[i]} Include a complete implementation and tests.\n\n{code}"
+    return f"{task}{variant} Include a complete implementation and tests.\n\n{code}"
 
 
 def summarize(results):
@@ -259,7 +269,7 @@ def main():
     parser.add_argument("--mtp", action="store_true", help="Enable embedded MTP during batching")
     parser.add_argument("--context", type=int, default=8192)
     parser.add_argument("--tokens", type=int, default=128)
-    parser.add_argument("--widths", nargs="+", type=int, choices=(1, 2, 4, 8), default=[1, 2, 4, 8])
+    parser.add_argument("--widths", nargs="+", type=int, choices=(1, 2, 4, 8, 9, 10, 12, 16, 24, 32), default=[1, 2, 4, 8])
     parser.add_argument("--logs", type=Path, default=Path("qwen4-batch-logs"))
     parser.add_argument("--gpu", type=int, default=0, help="nvidia-smi device index for VRAM measurements")
     parser.add_argument("--long-lines", type=int, default=0, help="Source lines per history, long-history test is opt-in")

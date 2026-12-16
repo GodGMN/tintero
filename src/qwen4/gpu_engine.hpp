@@ -63,6 +63,9 @@ public:
         CandidateRows* candidates;
         uint64_t lora_generation = 0;
     };
+    // Maximum concurrent active sequences admitted on one GPU, independent of the
+    // per-sequence speculative verification window (16 tokens).
+    static constexpr int kMaxActiveSlots = 32;
     int configure_slots(int requested);
     void select_slot(int slot);
     void decode_batch(const std::vector<DecodeRow>& rows);

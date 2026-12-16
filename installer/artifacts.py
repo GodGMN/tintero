@@ -35,23 +35,18 @@ MODELS = {
         ],
     ),
     "q4": (
-        "ggml-org/Qwen4-35B-A3B-GGUF",
-        "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+        "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        "fb2076cf859b596140ca665b2f51b4d5ed91568d",
         [
             (
-                "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
-                10948032,
-                "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+                "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+                20924383520,
+                "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374",
             ),
             (
-                "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
-                27989660224,
-                "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
-            ),
-            (
-                "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
-                4897230240,
-                "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+                "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                21760487616,
+                "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
             ),
         ],
     ),
@@ -77,7 +72,7 @@ MODELS = {
 def files(key, profile=None, directory=Path("models")):
     repo, revision, parts = MODELS[key]
     for remote, size, digest in parts:
-        name = remote if key != "iq3" or "/" not in remote else parts[0][0].replace("00001", "00002")
+        name = remote if "/" not in remote else parts[0][0].replace("00001", "00002")
         yield directory / name, f"https://huggingface.co/{repo}/resolve/{revision}/{remote}", size, digest
     if profile == "dgx-spark-quality":
         yield (

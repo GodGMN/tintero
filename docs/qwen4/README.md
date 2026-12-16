@@ -14,17 +14,18 @@ TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json TINTERO_HOST=127.0.0.1 TINTERO_PORT
   ./entrypoint.sh --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
-**Linux container.** Put the model in `models/` and set `TAG` to the release tag for the CUDA image.
+**Linux container.** Put all three [Q4_K_M shards](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) in `models/` for a 24 GB GPU. The engine finds the other shards next to the first one. For a 12 GB card, use the [IQ3_XXS preset and its two model files](#ista-gsq-rco-iq3_xxs-on-cuda) instead.
 
 ```sh
+TAG=v0.4.1
 docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" \
   -e TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json \
-  -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M.gguf \
+  -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
   "ghcr.io/godgmn/tintero:${TAG}-cuda"
 ```
 
-**Windows ZIP.** The x86-64 archive bundles the CUDA 12.8 runtime DLLs for RTX 30/40/50. Use an NVIDIA driver compatible with CUDA 12.8. The Qwen4 text launcher is experimental on Windows. The GPU measurements in this guide are from Linux.
+**Windows ZIP.** The x86-64 archive bundles the CUDA 12.8 runtime DLLs for RTX 30/40/50. Use an NVIDIA driver compatible with CUDA 12.8. The Qwen4 text launcher is experimental on Windows. The GPU measurements in this guide are from Linux. Under the default WDDM driver, the engine turns off the doorbell verify path (`TINTERO_QWEN4_DOORBELL`), because a copy queued behind its spinning kernel can wait forever and hang MTP or DFlash2 decoding. Set `TINTERO_QWEN4_DOORBELL=1` to force it on. Windows builds also turn on zero-copy slabs by default (`TINTERO_QWEN4_ZERO_COPY`): when every offloaded expert fits in pinned host RAM, decode reads missed experts straight from it instead of uploading them first. Set `TINTERO_QWEN4_ZERO_COPY=0` to turn it off.
 
 ```powershell
 py -3 -m venv .venv
@@ -129,7 +130,7 @@ The short 32-token continuations after warm 8K reads ran at 49.39 and 48.98 toke
 
 ### Expert loading after prefill
 
-The IQ3_XXS preset sets `TINTERO_QWEN4_LAZY_AFTER_PREFILL=1`. When the elastic cache grows after prefill and all offloaded experts fit in host RAM, the engine fills the newly available rows as the router requests them. This skips a synchronous copy before the second output token. Startup still loads the saved expert profile. Disk-backed tiers and zero-copy slabs retain their usual behavior. Set the option to `0` to restore eager loading.
+The IQ3_XXS preset sets `TINTERO_QWEN4_LAZY_AFTER_PREFILL=1`. When the elastic cache grows after prefill and all offloaded experts fit in host RAM, the engine fills the newly available rows as the router requests them. This skips a synchronous copy before the second output token. Startup still loads the saved expert profile. Disk-backed tiers retain their usual behavior. With zero-copy slabs (`TINTERO_QWEN4_ZERO_COPY`), decode reads missed experts straight from host RAM and copies each one into a free VRAM row after its first miss; once the rows are full, the usual adaptation decides what to replace. Set the option to `0` to restore eager loading.
 
 On an L4 with 10,600 MiB free, the gap between the first two tokens after an 8,192-token prompt fell from 363 to 224 ms. Throughput over the 128-token answer rose from 85.1 to 91.3 tokens/s. Beyond the first 32 tokens it was 118.3 versus 119.2 tokens/s. These are medians from two runs per setting in ABBA order with the same saved profile, greedy sampling and strict MTP verification. On short text and code prompts with 256-token answers, throughput changed by less than 1%. On-demand loading increased decode misses from 14.61 to 14.89 per token across the mixed workload.
 
@@ -575,13 +576,13 @@ A second L4 test compared that Q4_K and Q6_K baseline with the additional Q5_K a
 
 ## Concurrent requests and prefix slots
 
-Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step, each layer runs the attention or recurrence for each row and sends all rows through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.
+Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step without live LoRA, dense projections, mixers, shared experts and the output head process exact single-token rows in balanced groups of up to eight, while all active rows go through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.
 
-The default is one active request. Request 1–8 active contexts, each up to `--max-context` including the reply. The engine may admit fewer based on free VRAM, reclaimable expert cache and its VRAM reserve. The first context keeps elastic KV growth when enabled. Admission reserves full KV for each additional active context, so a smaller `--max-context` can admit more clients. When the HTTP server is running, `/health` reports `active_slots` and `cache_slots`. Requests above the active count wait in the HTTP queue.
+The default is one active request. Request 1–32 active contexts (`TINTERO_QWEN4_BATCH`), each up to `--max-context` including the reply. Active admission is decoupled from the 16-token per-sequence verification window and automatically admits fewer slots when free VRAM, reclaimable expert cache, per-slot state, batch workspace scratch and VRAM headroom do not fit every requested context. The first context keeps elastic KV growth when enabled. Admission reserves full KV for each additional active context, so a smaller `--max-context` can admit more clients. When the HTTP server is running, `/health` reports `active_slots` and `cache_slots`. Requests above the active count wait in the HTTP queue.
 
-Concurrent batching works with embedded MTP, explicit `--draft` MTP or DFlash2 drafters, and live LoRA (`TINTERO_QWEN4_LIVE_LORA=1`). You can disable embedded MTP with `TINTERO_QWEN4_MTP=0`. A configured block projection currently uses one active slot.
+Concurrent batching works with embedded MTP, explicit `--draft` MTP or DFlash2 drafters, per-request block projection (`ablate`), and live LoRA (`TINTERO_QWEN4_LIVE_LORA=1`). You can disable embedded MTP with `TINTERO_QWEN4_MTP=0`.
 
-With `TINTERO_QWEN4_PREFIX=1`, each active slot can keep a reusable prompt. Set `TINTERO_QWEN4_CACHE_SLOTS` and `TINTERO_QWEN4_SLOT_PARK_MIB` to keep extra inactive prompts in RAM. The engine evicts the least recently used parked prompt to stay within the configured slot and payload limits. Restoring a prompt copies its KV and checkpoints back to the GPU. An alternating pair of conversations can reuse their prefixes even if only one fits actively. For example, to try the 131,072-token context preset on a memory-constrained card, launch the server with that context and these settings:
+With `TINTERO_QWEN4_PREFIX=1`, each active slot can keep a reusable prompt. Set `TINTERO_QWEN4_CACHE_SLOTS` (up to 64) and `TINTERO_QWEN4_SLOT_PARK_MIB` to keep extra inactive prompts in RAM. The engine evicts the least recently used parked prompt to stay within the configured slot and payload limits. Restoring a prompt copies its KV and checkpoints back to the GPU. An alternating pair of conversations can reuse their prefixes even if only one fits actively. For example, to try the 131,072-token context preset on a memory-constrained card, launch the server with that context and these settings:
 
 ```sh
 export TINTERO_QWEN4_BATCH=2 TINTERO_QWEN4_KV=q8 TINTERO_QWEN4_ELASTIC=1

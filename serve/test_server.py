@@ -232,7 +232,19 @@ class MaxTokens(unittest.TestCase):
                 self.assertEqual(b["error"]["code"], "context_length_exceeded")
                 self.assertEqual(b["error"]["type"], "invalid_request_error")
                 self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
+                self.assertIn(f"({CTX_SLACK} reserved,", b["error"]["message"])
                 self.assertIn(f"max tokens ({CTX})", b["error"]["message"])   # (the counts kept)
+
+    def test_budget_hitting_exact_context_explains_reserved_slack(self):
+        _, _, pt0, _ = self.call("openai", max_tokens=1)
+        max_new = CTX - pt0
+        room = CTX - CTX_SLACK - pt0
+        s, b, _, _ = self.call("openai", max_tokens=max_new)
+        self.assertEqual(s, 400, b)
+        msg = b["error"]["message"]
+        self.assertEqual(b["error"]["code"], "context_length_exceeded")
+        self.assertIn(f"({CTX_SLACK} reserved, {room} available)", msg)
+        self.assertIn(f"prompt ({pt0} tokens) + max tokens ({max_new}) exceeds the context", msg)
 
     def test_unset_budget_with_a_near_full_prompt(self):
         _, _, pt0, _ = self.call("openai", max_tokens=1)
@@ -1849,6 +1861,20 @@ class RequestSettings(unittest.TestCase):
                         self.assertEqual(self.chat(temperature=override, reasoning_effort="low")[0], 200)
                         self.assertEqual(self.engine.last_sampling["temperature"], override)
                         self.assertIn(low, self.engine.tok.decode(self.engine.last_prompt))
+
+    def test_inkling_cuda_presets_enable_decode_perf_flags(self):
+        presets = sorted((ROOT / "docs/inkling2-mini").glob("*.json"))
+        cuda_presets = [
+            p for p in presets
+            if json.loads(p.read_text(encoding="utf-8")).get("backend", "cuda") == "cuda"
+        ]
+        self.assertGreaterEqual(len(cuda_presets), 11)
+        for preset in cuda_presets:
+            with self.subTest(preset=preset.name):
+                env = json.loads(preset.read_text(encoding="utf-8")).get("env", {})
+                self.assertEqual(env.get("IK2_GATE_BF16"), "1")
+                self.assertEqual(env.get("IK2_GATE_TILE"), "64")
+                self.assertEqual(env.get("IK2_Q8_UNROLL"), "1")
 
     def test_top_k_and_min_p_off_win_over_the_run_config(self):
         """The page's Top-k / Min-p "off" (0, sent as such): the run config's applied while the page said off; and /health shows the config's min-p, so the page's slider starts at the model's own."""

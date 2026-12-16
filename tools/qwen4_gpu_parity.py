@@ -315,13 +315,12 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
                      n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256, k_used: int = 4,
-                     ssm_val_heads: int = 4, rank: int = 64):
+                     ssm_val_heads: int = 4, rank: int = 64, ctx_len: int = 512):
     rng = np.random.default_rng(42)
 
     streams = 4
     ch = width * streams
     n_layers = 4
-    ctx_len = 512
 
     # Recurrent (GatedDeltaNet) - dim=128 to exercise the float4 fast path!
     ssm_dim = 128
@@ -1879,6 +1878,246 @@ def test_batch_spec(engine: Path, model: Path, draft: Path, tmp: Path, label: st
     return ok
 
 
+def test_batch_wide(engine: Path, model: Path, draft: Path, dflash: Path, tmp: Path):
+    """Validate >8 active sequences (10-16): parity with/without drafter, cancel, parking, VRAM admission."""
+    from concurrent.futures import ThreadPoolExecutor
+    import shutil
+    import threading
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from serve.server import StrataEngine
+
+    prompts = [[((i * 7 + j * 13 + 3) % 118) + 1 for j in range(12 + (i % 5) * 6)] for i in range(16)]
+    greedy = {"temperature": 0, "seed": 7}
+    gen = 28
+
+    def run_engine_batch(batch_width: int, req_prompts: list[list[int]], settings: dict,
+                         drafter: Path | None = None, ctx: int = 320,
+                         cancel_map: dict[int, int] | None = None, stagger: bool = True,
+                         tag: str = "wide"):
+        log = tmp / f"batch-{tag}-b{batch_width}.log"
+        log.unlink(missing_ok=True)
+        env = {**os.environ, "TINTERO_QWEN4_BATCH": str(batch_width), "TINTERO_QWEN4_BATCH_TRACE": "1",
+               "TINTERO_QWEN4_PREFIX": "1", **settings}
+        args = ["--model", str(model), "--max-context", str(ctx), "--eos", "999999"]
+        if drafter is not None:
+            args += ["--draft", str(drafter)]
+        eng = StrataEngine(str(engine), args, log=str(log), env=env)
+        try:
+            info = dict(eng.info)
+
+            def one(idx: int, ids: list[int], gate: threading.Event | None = None):
+                cancel = threading.Event()
+                cancel_at = (cancel_map or {}).get(idx)
+                toks = []
+                for tok in eng.generate(ids, gen, greedy, cancel):
+                    if tok is not None:
+                        toks.append(int(tok))
+                        if gate is not None:
+                            gate.set()
+                        if cancel_at is not None and len(toks) == cancel_at:
+                            cancel.set()
+                return toks, dict(eng.last)
+
+            if batch_width == 1 or not stagger:
+                if batch_width == 1:
+                    res = [one(i, p) for i, p in enumerate(req_prompts)]
+                else:
+                    with ThreadPoolExecutor(max_workers=len(req_prompts)) as pool:
+                        futs = [pool.submit(one, i, p) for i, p in enumerate(req_prompts)]
+                        res = [f.result() for f in futs]
+            else:
+                first_tok = threading.Event()
+                with ThreadPoolExecutor(max_workers=len(req_prompts)) as pool:
+                    f0 = pool.submit(one, 0, req_prompts[0], first_tok)
+                    first_tok.wait(timeout=30)
+                    rest = [pool.submit(one, i, p) for i, p in enumerate(req_prompts[1:], 1)]
+                    res = [f0.result(), *(f.result() for f in rest)]
+            return res, info, log.read_text(encoding="utf-8", errors="replace"), eng.multi
+        finally:
+            eng.close()
+
+    ok = True
+    serial_nodraft, _, _, _ = run_engine_batch(1, prompts, {"TINTERO_QWEN4_MTP": "0"}, tag="serial-nodraft")
+    serial_mtp, _, _, _ = run_engine_batch(1, prompts[:12], {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"},
+                                           drafter=draft, tag="serial-mtp")
+    serial_dflash, _, _, _ = run_engine_batch(1, prompts[:12], {"TINTERO_QWEN4_FP32": "0"},
+                                              drafter=dflash, tag="serial-dflash")
+
+    for label, width, ref, settings, drafter, need_draft in (
+        ("no-drafter rows_path B12", 12, serial_nodraft[:12], {"TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_BATCH_ROWS": "1"}, None, False),
+        ("no-drafter fallback B12", 12, serial_nodraft[:12], {"TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_BATCH_ROWS": "0"}, None, False),
+        ("no-drafter rows_path B16", 16, serial_nodraft, {"TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_BATCH_ROWS": "1"}, None, False),
+        ("MTP B12", 12, serial_mtp, {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"}, draft, True),
+        ("DFlash2 B12", 12, serial_dflash, {"TINTERO_QWEN4_FP32": "0"}, dflash, True),
+    ):
+        res, info, log_text, multi = run_engine_batch(width, prompts[:width], settings, drafter=drafter,
+                                                      stagger=False, tag=label.replace(" ", "_"))
+        widths = [int(x) for x in re.findall(r"gpu_batch_width=(\d+)", log_text)]
+        peak = max(widths, default=0)
+        case_ok = (multi == width and info.get("active_slots") == width and peak >= 9)
+        if not case_ok:
+            print(f"[FAIL] wide {label}: multi={multi} active_slots={info.get('active_slots')} peak_width={peak}")
+        for i, ((s_toks, _), (b_toks, b_last)) in enumerate(zip(ref, res)):
+            if s_toks != b_toks:
+                print(f"[FAIL] wide {label} slot {i}: serial={s_toks} batched={b_toks}")
+                case_ok = False
+                break
+            if need_draft and b_last.get("drafts_offered", 0) <= 0:
+                print(f"[FAIL] wide {label} slot {i}: no drafts offered ({b_last})")
+                case_ok = False
+                break
+        if case_ok:
+            print(f"[PASS] wide {label} (active={info.get('active_slots')}, peak_width={peak})")
+        ok &= case_ok
+
+    # Directed cancellation under B=12 followed by slot reuse.
+    cancel_map = {1: 3, 4: 4, 8: 2, 11: 5}
+    log_c = tmp / "batch-wide-cancel-b12.log"
+    log_c.unlink(missing_ok=True)
+    eng = StrataEngine(str(engine), ["--model", str(model), "--max-context", "320", "--eos", "999999"], log=str(log_c),
+                       env={**os.environ, "TINTERO_QWEN4_BATCH": "12", "TINTERO_QWEN4_MTP": "0",
+                            "TINTERO_QWEN4_PREFIX": "1", "TINTERO_QWEN4_BATCH_TRACE": "1"})
+    try:
+        def one_c(idx: int, ids: list[int], cancel_at: int | None):
+            cancel = threading.Event()
+            toks = []
+            for tok in eng.generate(ids, gen, greedy, cancel):
+                if tok is not None:
+                    toks.append(int(tok))
+                    if cancel_at is not None and len(toks) == cancel_at:
+                        cancel.set()
+            return toks, dict(eng.last)
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futs = [pool.submit(one_c, i, prompts[i], cancel_map.get(i)) for i in range(12)]
+            c_res = [f.result() for f in futs]
+        cancel_ok = True
+        for i, (toks, last) in enumerate(c_res):
+            if i in cancel_map:
+                if len(toks) != cancel_map[i] or last.get("finish") != "cancel":
+                    print(f"[FAIL] wide cancel slot {i}: len={len(toks)} finish={last.get('finish')}")
+                    cancel_ok = False
+            elif toks != serial_nodraft[i][0]:
+                print(f"[FAIL] wide cancel survivor {i}: got {toks} expected {serial_nodraft[i][0]}")
+                cancel_ok = False
+        # Reuse slots with fresh prompts 12..15 after cancellation.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            reuse_res = [f.result() for f in [pool.submit(one_c, i, prompts[i], None) for i in range(12, 16)]]
+        for idx, (toks, _) in enumerate(reuse_res, 12):
+            if toks != serial_nodraft[idx][0]:
+                print(f"[FAIL] wide cancel reuse prompt {idx}: got {toks} expected {serial_nodraft[idx][0]}")
+                cancel_ok = False
+        print(f"[{'PASS' if cancel_ok else 'FAIL'}] wide B=12 directed cancellation and slot reuse")
+        ok &= cancel_ok
+    finally:
+        eng.close()
+
+    # Prefix parking and restoration with >8 active slots (10 active, 16 cached, 14 distinct prompts).
+    log_p = tmp / "batch-wide-park-b10.log"
+    log_p.unlink(missing_ok=True)
+    eng = StrataEngine(str(engine), ["--model", str(model), "--max-context", "320", "--eos", "999999"], log=str(log_p),
+                       env={**os.environ, "TINTERO_QWEN4_BATCH": "10", "TINTERO_QWEN4_CACHE_SLOTS": "16",
+                            "TINTERO_QWEN4_SLOT_PARK_MIB": "128", "TINTERO_QWEN4_MTP": "0",
+                            "TINTERO_QWEN4_PREFIX": "1", "TINTERO_QWEN4_BATCH_TRACE": "1"})
+    try:
+        park_ok = (eng.info.get("active_slots") == 10 and eng.info.get("cache_slots") == 16)
+        def gen_one(ids):
+            toks = [int(t) for t in eng.generate(ids, gen, greedy, threading.Event()) if t is not None]
+            return toks, dict(eng.last)
+
+        # Fill all 10 resident slots, then run 4 more prompts to force 4 parks, then replay the first 4 to force restores.
+        for i in range(14):
+            toks, _ = gen_one(prompts[i])
+            if toks != serial_nodraft[i][0]:
+                print(f"[FAIL] wide park prime {i}: mismatch")
+                park_ok = False
+                break
+        restored_hits = 0
+        for i in range(4):
+            toks, last = gen_one(prompts[i])
+            if toks != serial_nodraft[i][0]:
+                print(f"[FAIL] wide park replay {i}: mismatch")
+                park_ok = False
+                break
+            if last.get("reused", 0) > 0:
+                restored_hits += 1
+        p_log = log_p.read_text(encoding="utf-8", errors="replace")
+        parked_events = re.findall(r"parked_bytes=(\d+)", p_log)
+        restored_events = re.findall(r"restored_bytes=(\d+)", p_log)
+        if not parked_events or not restored_events or restored_hits < 4:
+            print(f"[FAIL] wide park/restore: parked={len(parked_events)} restored={len(restored_events)} reused={restored_hits}")
+            park_ok = False
+        print(f"[{'PASS' if park_ok else 'FAIL'}] wide B=10 prefix parking & restore "
+              f"(parked={len(parked_events)}, restored={len(restored_events)})")
+        ok &= park_ok
+    finally:
+        eng.close()
+
+    # Automatic VRAM-pressure slot reduction when requesting 16 active slots.
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            free_mib = int(subprocess.check_output(
+                [smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                text=True, timeout=5, stderr=subprocess.DEVNULL,
+            ).strip().splitlines()[0])
+            # Build a ctx_len=131072 mini model (~268 MiB KV per additional slot) so VRAM headroom
+            # cleanly reduces admission from 16 to an intermediate count (and down to 1 under tighter reserve).
+            vram_dir = tmp / "wide_vram_ctx"
+            vram_dir.mkdir(exist_ok=True)
+            long_model, _, _ = build_mini_qwen4(vram_dir, ctx_len=131072)
+
+            def run_vram_case(reserve_mib: int, tag: str):
+                log_vp = tmp / f"batch-{tag}.log"
+                log_vp.unlink(missing_ok=True)
+                try:
+                    eng_vp = StrataEngine(
+                        str(engine), ["--model", str(long_model), "--max-context", "131072", "--eos", "999999"],
+                        log=str(log_vp),
+                        env={**os.environ, "TINTERO_QWEN4_BATCH": "16", "TINTERO_QWEN4_MTP": "0",
+                             "TINTERO_QWEN4_ELASTIC": "1", "TINTERO_QWEN4_PREFILL_CHUNK": "64",
+                             "TINTERO_QWEN4_VRAM_RESERVE_MIB": str(reserve_mib)},
+                    )
+                except Exception as e:
+                    tail = log_vp.read_text(encoding="utf-8", errors="replace") if log_vp.exists() else ""
+                    raise RuntimeError(f"{tag} startup failed ({e}): {tail.strip()}") from e
+                try:
+                    admitted = eng_vp.info.get("active_slots", 1)
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        vp_res = [f.result() for f in [
+                            pool.submit(lambda ids=p: [int(t) for t in eng_vp.generate(ids, gen, greedy, threading.Event()) if t is not None])
+                            for p in prompts[:4]
+                        ]]
+                finally:
+                    eng_vp.close()
+                return admitted, vp_res, log_vp.read_text(encoding="utf-8", errors="replace")
+
+            # 1) Partial pressure: leave ~2000 MiB below free_mib so ~5-7 of 16 slots are admitted.
+            reserve_mid = max(256, free_mib - 2000)
+            admitted_mid, vp_mid, log_mid = run_vram_case(reserve_mid, "vram-pressure-mid")
+            # 2) Tight pressure: leave ~650 MiB below free_mib so configure_slots scales down to 1 of 16.
+            reserve_min = max(256, free_mib - 650)
+            admitted_1, vp_1, log_1 = run_vram_case(reserve_min, "vram-pressure-min")
+
+            vram_ok = (1 < admitted_mid < 16 and "VRAM admits" in log_mid and
+                       admitted_1 == 1 and "VRAM admits 1 of 16" in log_1)
+            for i in range(4):
+                if vp_mid[i] != serial_nodraft[i][0] or vp_1[i] != serial_nodraft[i][0]:
+                    print(f"[FAIL] wide VRAM pressure slot {i}: parity mismatch")
+                    vram_ok = False
+                    break
+            print(f"[{'PASS' if vram_ok else 'FAIL'}] wide VRAM pressure slot reduction "
+                  f"(partial={admitted_mid}/16, tight={admitted_1}/16)")
+            if not vram_ok:
+                print("  mid log tail:", "\n".join(log_mid.splitlines()[-5:]))
+                print("  min log tail:", "\n".join(log_1.splitlines()[-5:]))
+            ok &= vram_ok
+        except Exception as e:
+            print(f"[FAIL] wide VRAM pressure test raised: {e}")
+            ok = False
+    return ok
+
+
 CASES = [
     # name, split GGUF, prompt, generated tokens
     ("short dense", False, [1, 5, 17, 42, 99, 3], 12),
@@ -2398,6 +2637,8 @@ def main():
             all_ok = False
         if not test_batch_spec(engine, single, draft, tmp, "MTP expert cache",
                                {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"}, batch_prompts):
+            all_ok = False
+        if not test_batch_wide(engine, single, draft, dflash, tmp):
             all_ok = False
         # Intermediate chunk sizes M = 10, 12, 16, 20, 24, 31 exercise run_moe_mma (including non-multiple-of-16
         # padding/masks, Q4_K, IQ3_XXS/IQ4_XS/IQ3_S/IQ2_*/IQ1_M, both resident and expert-cache slots_of).
