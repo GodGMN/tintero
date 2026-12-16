@@ -4,6 +4,9 @@
 #include "moe.hpp"
 #include "ple.hpp"
 #include "recurrent.hpp"
+#ifdef TINTERO_SYCL
+#include "sycl/prompt_parallel.hpp"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -92,8 +95,9 @@ struct Mixer {
         std::vector<Mix> mixes(residuals.size());
         const size_t channels = size_t(width) * streams;
         input.resize(channels * residuals.size());
-        for (size_t t = 0; t < residuals.size(); ++t)
+        tintero::intel::for_prompt_tokens(residuals.size(), [&](size_t t) {
             normalize(residuals[t], input.data() + t * channels);
+        });
         if (merged && weights.mix_streams(down, up, input, width, residuals.size(), packed)) {
             auto it = packed.begin();
             for (auto& mix : mixes) {

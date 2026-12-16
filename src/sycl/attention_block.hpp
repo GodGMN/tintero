@@ -91,31 +91,34 @@ struct SyclAttentionState {
         });
 
         constexpr size_t lanes = 32;
-        constexpr size_t shared = 4;
-        if (subgroup32 && (heads / kv_heads) % shared == 0 && pitch >= 256) {
+        if (subgroup32 && (heads / kv_heads) % 4 == 0 && pitch >= 256) {
             // Each lane loads eight channels of one key and reuses them
             // across neighbouring queries belonging to the same KV head.
-            q.parallel_for(sycl::nd_range<2>({batch, heads / shared * pitch * lanes}, {1, lanes}),
-                           [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
-                const size_t token = it.get_group(0), index = it.get_group(1), lane = it.get_local_id(1);
-                const size_t h = index / pitch * shared, j = index % pitch;
-                if (j >= length(token)) return;
-                const size_t pos = ids ? size_t(ids[token * pitch + j]) : j;
-                const auto* key = kv + 2 * pos * width + h / (heads / kv_heads) * dim;
-                float dots[shared] = {};
+            auto score = [&]<size_t shared>() {
+                q.parallel_for(sycl::nd_range<2>({batch, heads / shared * pitch * lanes}, {1, lanes}),
+                               [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                    const size_t token = it.get_group(0), index = it.get_group(1), lane = it.get_local_id(1);
+                    const size_t h = index / pitch * shared, j = index % pitch;
+                    if (j >= length(token)) return;
+                    const size_t pos = ids ? size_t(ids[token * pitch + j]) : j;
+                    const auto* key = kv + 2 * pos * width + h / (heads / kv_heads) * dim;
+                    float dots[shared] = {};
 #pragma unroll
-                for (size_t i = lane; i < dim; i += lanes) {
-                    const float value = float(key[i]);
+                    for (size_t i = lane; i < dim; i += lanes) {
+                        const float value = float(key[i]);
 #pragma unroll
-                    for (size_t t = 0; t < shared; ++t)
-                        dots[t] += work[token * hidden + (h + t) * dim + i] * value;
-                }
+                        for (size_t t = 0; t < shared; ++t)
+                            dots[t] += work[token * hidden + (h + t) * dim + i] * value;
+                    }
 #pragma unroll
-                for (size_t t = 0; t < shared; ++t) {
-                    float dot = sycl::reduce_over_group(it.get_sub_group(), dots[t], sycl::plus<float>());
-                    if (!lane) scores[(token * heads + h + t) * pitch + j] = dot * (1.0f / 16.0f);
-                }
-            });
+                    for (size_t t = 0; t < shared; ++t) {
+                        float dot = sycl::reduce_over_group(it.get_sub_group(), dots[t], sycl::plus<float>());
+                        if (!lane) scores[(token * heads + h + t) * pitch + j] = dot * (1.0f / 16.0f);
+                    }
+                });
+            };
+            if (batch > 1 && (heads / kv_heads) % 8 == 0) score.template operator()<8>();
+            else score.template operator()<4>();
         } else {
             q.parallel_for(sycl::nd_range<2>({batch, heads * pitch * lanes}, {1, lanes}), [=](sycl::nd_item<2> it) {
                 const size_t token = it.get_group(0), index = it.get_group(1), lane = it.get_local_id(1);
@@ -163,8 +166,7 @@ struct SyclAttentionState {
 
         // Queries have no further readers. Reuse their space for the result.
         if (full) {
-            // QSA pools can be shorter than a matrix tile. Compact only the
-            // selected V rows and reuse them across all grouped query heads.
+            // Keep the compact V buffer for single-token decode only.
             if (gathered) {
                 q.parallel_for(sycl::range<2>(batch, full * width), [=](sycl::id<2> id) {
                     const size_t i = id[1], pos = ids[id[0] * pitch + i / width];
@@ -172,9 +174,14 @@ struct SyclAttentionState {
                 });
             }
             auto values = [&]<size_t M>() {
-                tintero::intel::xmx_attention_values<M>(q, heads, kv_heads, dim, full,
-                    gathered ? gathered : kv + width, gathered ? width : 2 * width,
-                    split, work, batch, gathered ? full * width : 0);
+                if (ids && !gathered) {
+                    tintero::intel::xmx_attention_values<M, true>(q, heads, kv_heads, dim, full,
+                        kv + width, 2 * width, split, work, batch, ids, pitch);
+                } else {
+                    tintero::intel::xmx_attention_values<M, false>(q, heads, kv_heads, dim, full,
+                        gathered ? gathered : kv + width, gathered ? width : 2 * width,
+                        split, work, batch, nullptr, 0);
+                }
             };
             if (batch > 1 && xmx8 && (heads / kv_heads) % 8 == 0) values.template operator()<8>();
             else values.template operator()<4>();

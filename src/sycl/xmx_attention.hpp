@@ -27,11 +27,13 @@ inline bool supports_xmx_attention(const sycl::device& device, size_t m = xmx_he
 
 // P * V for one causal batch. Each subgroup reuses one value tile across
 // four or eight query heads sharing a KV head.
-// V rows are either interleaved with K or gathered into contiguous storage.
-template<size_t M>
+// Sparse prefill reads the selected rows directly into matrix B. Dense
+// attention and the compact single-query buffer use a regular strided load.
+template<size_t M, bool indexed>
 inline void xmx_attention_values(sycl::queue& q, size_t heads, size_t kv_heads, size_t dim,
                                  size_t full, const sycl::half* rows, size_t stride,
-                                 const sycl::half* split, float* work, size_t batch, size_t row_pitch) {
+                                 const sycl::half* split, float* work, size_t batch,
+                                 const int* ids, size_t pitch) {
     constexpr size_t tile = xmx_tile;
     q.parallel_for(sycl::nd_range<2>({batch, heads * dim / M}, {1, tile}),
                    [=](sycl::nd_item<2> it)
@@ -42,15 +44,24 @@ inline void xmx_attention_values(sycl::queue& q, size_t heads, size_t kv_heads, 
         const size_t h = it.get_group(1) / (dim / tile) * M;
         const size_t col = it.get_group(1) % (dim / tile) * tile;
         const auto* prob = split + 2 * (token * heads + h) * full;
-        const auto* values = rows + token * row_pitch + h / (heads / kv_heads) * dim + col;
+        const auto* values = rows + h / (heads / kv_heads) * dim + col;
         mx::joint_matrix<SG, sycl::half, mx::use::a, M, tile, mx::layout::row_major> a;
         mx::joint_matrix<SG, sycl::half, mx::use::b, tile, tile, mx::layout::row_major> b;
         mx::joint_matrix<SG, float, mx::use::accumulator, M, tile> acc;
         mx::joint_matrix_fill(sg, acc, 0.0f);
         for (size_t j = 0; j < full; j += tile) {
-            const auto v = sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                     sycl::access::decorated::no>(values + stride * j);
-            mx::joint_matrix_load(sg, b, v, stride);
+            if constexpr (indexed) {
+                mx::joint_matrix_fill(sg, b, sycl::half(0));
+                sycl::ext::intel::experimental::matrix::joint_matrix_apply(
+                    sg, b, [=](sycl::half& value, size_t r, size_t c) {
+                        const size_t pos = ids[token * pitch + j + r];
+                        value = values[pos * stride + c];
+                    });
+            } else {
+                const auto v = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                         sycl::access::decorated::no>(values + stride * j);
+                mx::joint_matrix_load(sg, b, v, stride);
+            }
             for (size_t part = 0; part < 2; ++part) {
                 const auto p = sycl::address_space_cast<sycl::access::address_space::global_space,
                                                          sycl::access::decorated::no>(prob + part * full + j);

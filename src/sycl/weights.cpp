@@ -243,7 +243,8 @@ bool Weights::can_batch() const {
 }
 
 bool Weights::attention_block(const std::string& prefix, const Vec& x,
-                              std::span<const std::vector<int>> selections, AttentionState& state, Vec& output) {
+                              std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
+                              const std::function<void()>& prepare_selections) {
     constexpr size_t dim = SyclAttentionState::dim;
     if (!impl_->half_attention || state.head_dim != dim) return false;
     const size_t batch = selections.size();
@@ -261,54 +262,58 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
 
     auto& q = *impl_->queue;
     if (!state.device) state.device = std::make_shared<SyclAttentionState>(q, state);
-    size_t max_selected = 0, visible = 0;
-    for (size_t t = 0; t < batch; ++t) {
-        const size_t n = selections[t].size();
-        max_selected = std::max(max_selected, n);
-        visible = std::max(visible, n ? n : size_t(state.positions) + t + 1);
-    }
-    // Keep the host selection rows alive through the final queue wait.
-    // All dense rows in a run address the original KV cache directly.
-    std::vector<int> packed;
-    if (max_selected && batch > 1) {
-        packed.resize(batch * visible);
-        for (size_t t = 0; t < batch; ++t)
-            std::copy(selections[t].begin(), selections[t].end(), packed.data() + t * visible);
-    }
-    state.device->reserve(q, state, max_selected ? batch * visible : 0, batch);
     const auto& wq = impl_->matrix(query.data, query.total_bytes);
     const auto& wk = impl_->matrix(key.data, key.total_bytes);
     const auto& wv = impl_->matrix(value.data, value.total_bytes);
     const auto& wo = impl_->matrix(out.data, out.total_bytes);
-    size_t full = 0;
-    sycl::half* split = nullptr;
-    sycl::half* gathered = nullptr;
-    if (impl_->xmx && visible >= tintero::intel::xmx_tile &&
-        (state.heads / state.kv_heads) % tintero::intel::xmx_heads == 0) {
-        constexpr auto tile = tintero::intel::xmx_tile;
-        full = visible / tile * tile;
-        const size_t count = batch * 2 * full * state.heads;
-        if (!impl_->split_scores || impl_->split_scores->size() < count)
-            impl_->split_scores.emplace(q, 2 * count);
-        split = impl_->split_scores->data();
-        if (max_selected) {
-            const size_t elements = batch * full * kv_width;
-            if (!impl_->sparse_values || impl_->sparse_values->size() < elements)
-                impl_->sparse_values.emplace(q, elements);
-            gathered = impl_->sparse_values->data();
-        }
-    }
     impl_->reserve(impl_->input, std::max(x.size(), width * batch));
     impl_->reserve(impl_->gate, batch * 2 * width);
     impl_->reserve(impl_->up, batch * kv_width);
     impl_->reserve(impl_->activated, batch * kv_width);
-    impl_->reserve(impl_->output, std::max(x.size(), batch * visible * state.heads));
+    // Keep host selection rows alive through the final queue wait.
+    std::vector<int> packed;
     output.resize(x.size());
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
         impl_->project(query, wq, *impl_->input, *impl_->gate, batch);
         impl_->project(key, wk, *impl_->input, *impl_->up, batch);
         impl_->project(value, wv, *impl_->input, *impl_->activated, batch);
+
+        // The CPU indexer can run while the in-order queue projects Q, K and V.
+        if (prepare_selections) prepare_selections();
+        size_t max_selected = 0, visible = 0;
+        for (size_t t = 0; t < batch; ++t) {
+            const size_t n = selections[t].size();
+            max_selected = std::max(max_selected, n);
+            visible = std::max(visible, n ? n : size_t(state.positions) + t + 1);
+        }
+        // All dense rows in a run address the original KV cache directly.
+        if (max_selected && batch > 1) {
+            packed.resize(batch * visible);
+            for (size_t t = 0; t < batch; ++t)
+                std::copy(selections[t].begin(), selections[t].end(), packed.data() + t * visible);
+        }
+        state.device->reserve(q, state, max_selected ? batch * visible : 0, batch);
+        size_t full = 0;
+        sycl::half* split = nullptr;
+        sycl::half* gathered = nullptr;
+        if (impl_->xmx && visible >= tintero::intel::xmx_tile &&
+            (state.heads / state.kv_heads) % tintero::intel::xmx_heads == 0) {
+            constexpr auto tile = tintero::intel::xmx_tile;
+            full = visible / tile * tile;
+            const size_t count = batch * 2 * full * state.heads;
+            if (!impl_->split_scores || impl_->split_scores->size() < count)
+                impl_->split_scores.emplace(q, 2 * count);
+            split = impl_->split_scores->data();
+            if (max_selected && batch == 1) {
+                const size_t elements = full * kv_width;
+                if (!impl_->sparse_values || impl_->sparse_values->size() < elements)
+                    impl_->sparse_values.emplace(q, elements);
+                gathered = impl_->sparse_values->data();
+            }
+        }
+        impl_->reserve(impl_->output, std::max(x.size(), batch * visible * state.heads));
+
         // A run shares its dense/sparse layout and full matrix tile count.
         // Partial tails remain causal and keep the original summation order.
         constexpr size_t tile = tintero::intel::xmx_tile;

@@ -23,6 +23,13 @@ add_executable(tintero-qwen4-sycl
   src/qwen4/ple.cpp src/qwen4/model.cpp)
 target_link_libraries(tintero-qwen4-sycl PRIVATE tintero_sycl Threads::Threads)
 
+# The host can rank independent causal queries concurrently during prefill.
+find_package(TBB 2021 QUIET CONFIG COMPONENTS tbb)
+if(TARGET TBB::tbb)
+  target_link_libraries(tintero-qwen4-sycl PRIVATE TBB::tbb)
+  target_compile_definitions(tintero-qwen4-sycl PRIVATE TINTERO_SYCL_TBB=1)
+endif()
+
 if(TINTERO_BUILD_TESTS)
   enable_testing()
   option(TINTERO_SYCL_TEST_CPU "Explicitly run SYCL tests on a CPU instead of Intel GPU" OFF)

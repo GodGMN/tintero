@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #ifdef TINTERO_SYCL
+#include <functional>
 #include <span>
 #endif
 #include <cstdint>
@@ -74,7 +75,8 @@ public:
     bool can_batch() const;
     int greedy(const std::string& name, const Vec& x);
     bool attention_block(const std::string& prefix, const Vec& x,
-                         std::span<const std::vector<int>> selections, AttentionState& state, Vec& output);
+                         std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
+                         const std::function<void()>& prepare_selections = {});
     bool recurrent_block(const std::string& prefix, const Vec& x,
                          size_t key_heads, size_t heads, float eps,
                          std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1);

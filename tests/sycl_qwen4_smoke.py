@@ -126,9 +126,12 @@ def check_xmx(directory):
     # gathering after pool selection, and a group too small for a matrix.
     # One attention layer runs for the prompt and five subsequent tokens.
     # A 16-token budget switches to sparse selection at the fifth pool (20).
+    # With 16 heads and budget 256, cover a mixed chunk and a full sparse chunk
+    # using eight-head score sharing and indexed XMX value loads.
     for heads, budget, length, calls in ((8, 128, 14, 4), (16, 256, 129, 119),
                                          (8, 16, 24, 14), (8, 64, 130, 120),
-                                         (8, 272, 281, 271), (16, 20, 66, 56), (4, 128, 33, 0)):
+                                         (8, 272, 281, 271), (16, 20, 66, 56),
+                                         (16, 256, 386, 376), (4, 128, 33, 0)):
         model, _, _ = build_mini_qwen4(directory, attn_heads=heads, idx_top_k=budget)
         prompt = [i % 96 + 1 for i in range(length)]
         expected, ref = run(model, "--scalar-reference", prompt=prompt, count=6)
