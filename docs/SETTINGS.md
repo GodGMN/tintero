@@ -61,6 +61,43 @@ The other `MAYA_MOCK_*` and the `MAYA_TEST_*` variables are test controls.
 Removed native engine settings in the changelog have no Tintero alias. `MAYA_VERSION` is read from the
 `VERSION` file, and `MAYA_TOKENIZER` occurs only in tests.
 
+## Loading the model on demand
+
+Two run config keys let one always-running server hold the GPU only while it is used:
+
+```json
+"start_unloaded": true,
+"idle_unload_s": 600
+```
+
+- `start_unloaded` (`--start-unloaded`, default off): the server starts listening in a few seconds without
+  starting the engine or the vision encoder, as after an idle unload. The first generation request loads both
+  (`/v1/chat/completions`, `/v1/messages`, `/v1/responses` including background jobs, `POST /models/load`, and
+  `/v1/load_lora_adapter` when the adapter needs the engine). Requests that arrive during the load wait for the
+  same load and show as queued in `/v1/status`. A client that disconnects during the load does not cancel it.
+- `idle_unload_s` (`--idle-unload SECONDS`, default 0 = never): after this long without a generation request, the
+  engine and the vision encoder end and give back their GPU memory and RAM.
+
+Without `idle_unload_s`, `start_unloaded` logs a note: the first load stays until the server stops.
+
+Status routes never load the model and never reset the idle timer: the web app, `/health`, `/metrics`,
+`/metrics/prometheus`, `/status`, `/v1/status`, `/v1/models`, `/models`, `/models/sse`, `/props`, `/slots`,
+`GET /api/context`, `GET /api/thinking-budget`, `/mcp`, `/tokenize`, `/detokenize` and `OPTIONS`.
+With the model unloaded, `POST /api/context` and `POST /api/thinking-budget` save the new value in the run config
+and the next load uses it.
+
+Before the first load, the server reports the facts the engine gave on its last load with the same config: its
+context, `--parallel` places and `INFO` fields. It keeps them in
+`$XDG_STATE_HOME/tintero/` (`~/.local/state/tintero/`; `%LOCALAPPDATA%\tintero\` on Windows), one
+`engine-info-<config>-<hash>.json` per run config. Another model file (path, size or modification time), engine
+or argument list makes the file stale. Without a valid file, the context comes from `--max-context` in `args`,
+then from the GGUF's trained context; the other fields stay empty. Deleting the files is safe. A directory
+that cannot be written only means empty fields until the first load.
+
+Checks that need a running engine (Qwen4 image input, live LoRA support) run after each load instead of at
+start. A failed load or check returns 503 with the reason, `/health` shows it in `load_error`, and the next
+request tries again. Stopping the server during a load ends the half-started engine.
+
 ## Persistent image projections
 
 Add this `cache` object to the existing `vision` section of the run config to

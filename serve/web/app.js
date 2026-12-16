@@ -102,6 +102,10 @@ function masthead() {
     notice.className = "notice bad";
     notice.textContent = "The server is not answering. The page reconnects by itself when it is back.";
     notice.hidden = false;
+  } else if (h && h.load_error && s !== "loading") {
+    notice.className = "notice bad";
+    notice.textContent = `The model did not load: ${h.load_error}. The next message tries again.`;
+    notice.hidden = false;
   } else {
     notice.hidden = true;
   }

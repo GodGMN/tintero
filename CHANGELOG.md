@@ -3,6 +3,10 @@
 Tintero releases are published on GitHub (Releases). Changes that are merged but not yet in a release are listed under
 Unreleased. `VERSION` holds the number of the latest release.
 
+## Unreleased
+
+- `start_unloaded` (`--start-unloaded`): the server listens without loading the model, and the first generation request loads it. With `idle_unload_s`, one always-running server can replace socket activation, and polling `/health`, `/metrics` or the web app never loads the model. Idle unload now also ends the vision encoder. [Settings](docs/SETTINGS.md#loading-the-model-on-demand).
+
 ## v0.4.1 - 2026-12-13
 
 - **Bundled runtime abliteration for Qwen4-35B-A3B and Inkling-2-Mini:** ship the Qwen4-35B-A3B rank-2 block projection direction (`tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.f32`) alongside Inkling's `v21-pc4.f32` across Linux, Windows and Metal release archives and Docker images. `serve/server.py` loads both automatically while keeping ablation **off by default** (stock output unless a request sends `"ablate": true` or a preset enables it), and unifies `IK2_ABLATE_MODE` (`auto` / `on` / `off`) between native launches and Docker. Disable direction loading completely with `IK2_ABLATE_MODE=off`, `IK2_ABLATE=`, or `QWEN4_ABLATE_VEC=`.
