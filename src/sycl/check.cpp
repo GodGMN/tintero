@@ -136,6 +136,13 @@ void check_routes(sycl::queue& queue) {
     routes.separate_inputs = true;
     if (run() != std::array<float, 4>{10, 12, 3, 6})
         throw std::runtime_error("Incorrect per-expert input");
+    // A single route uses the dense kernel on a 32-wide GPU. Select
+    // a nonzero matrix and leave the previous second output untouched.
+    routes.count = 1;
+    routes.ids[0] = 1;
+    if (run() != std::array<float, 4>{6, 8, 3, 6})
+        throw std::runtime_error("Incorrect single expert offset or output extent");
+    routes.count = 2;
     routes.ids[1] = 3;
     try {
         run();

@@ -190,9 +190,9 @@ above `1e-4 * (1 + abs(reference))` fail. Specialized kernels cover Q8_0,
 Q4_K, Q5_K, Q6_K, IQ4_XS, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
 The general kernel shares the Qwen4 scalar decoders for F32, F16, BF16,
 Q5_0, Q2_K, Q3_K and IQ4_NL.
-On GPUs advertising 32-wide subgroups, each row uses a single subgroup
-for reduction except Q8_0, which measured faster with the default work-group
-reduction. Wide single-matrix Q8_0 projections with at least 4,096 columns
+On GPUs advertising 32-wide subgroups, each dense row normally uses one
+subgroup for reduction. Batched Q8_0 retains a work-group reduction.
+Wide single-matrix Q8_0 projections with at least 4,096 columns
 and at most 512 rows use 256 work-items per row on supported GPUs.
 Devices without 32-wide subgroups use work-group reductions throughout.
 
@@ -576,3 +576,37 @@ The six-format build measured 29.473, 29.460 and 29.505 tok/s over 511
 timed steps per request. Median prompt time for 41 tokens fell from
 1,714.67 to 1,208.19 ms. Both prompts matched the archived XMX token IDs
 on every run, including warm-up.
+
+### Dense dispatch and XXS loads
+
+For a single matrix, the host now resolves the selected expert offset and
+launches a one-dimensional kernel. This also covers the common dense case.
+The Q4_K, Q5_K and Q8_0 loops unroll four blocks at a time. The specialized
+dense kernels use the same binary16 conversion as the IQ kernels. Two
+16-bit loads read the packed scale and signs in IQ2_XXS and IQ3_XXS, even
+when the word begins two bytes past a four-byte boundary.
+
+We repeated the same three warm generations per case, including the
+synthetic 256-token input. The baseline and final results use the 6bb94f81
+control and the new build respectively. Times before the slash are median
+prompt milliseconds and rates after the slash are median decode tokens/s.
+
+| Input / output | Control | Packed IQ (1cd20847) | Packed IQ + dense dispatch and XXS loads |
+| --- | ---: | ---: | ---: |
+| 41 / 48 | 1714.67 / 21.900 | 1208.19 / 29.999 | 940.65 / 36.947 |
+| 256 / 48 | 10856.90 / 21.426 | 7607.87 / 29.661 | 5970.51 / 36.135 |
+| 62 / 512 | 2653.53 / 21.284 | 1845.81 / 29.473 | 1441.89 / 36.243 |
+
+The 512-token runs measured 36.356, 36.224 and 36.243 tok/s, a median gain
+of 70.3% over the fresh control. All twelve requests reproduced the archived
+token IDs. Peak sampled resident memory on the xe device at 0000:07:00.0
+was 13.43 GiB. The profile now puts IQ3_S at 2.39 ms per step and the Q8_0
+mixer pair at 3.25 ms. The Q6_K vocabulary projection took 3.27 ms.
+
+A separate full-logit test used `--tokens 1,7,3,5,7,1,7,3,1,2,3,4,5,6,7,8,9,10,11,12`
+and `--gen 32` with `TINTERO_QWEN4_DUMP_LOGITS` set. All 32 argmax IDs agreed
+with the control. Across 7,946,240 logits, the maximum absolute difference
+was 0.000282 (rounded up) and the RMS difference was 0.0000293. The two
+optimized builds produced identical logit dumps. The CPU suite passed all
+three tests, the B50 suite passed all four including XMX, and both shapes
+of the standalone FP16 and INT8 matrix checks passed.
