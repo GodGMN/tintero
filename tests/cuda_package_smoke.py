@@ -42,15 +42,38 @@ def run(command, expected, env):
 def main(platform):
     for name in (
         "docs/qwen4/native-iq3-xxs.json", "docs/qwen4/native-iq3-xxs-code.json",
+        "docs/qwen4/native-q4-k-s.json",
         PRESET, "docs/qwen4/native-q4-k-m-mtp.json", "docs/qwen4/native-q4-k-m-dflash2.json",
         "docs/qwen4/native-q4-k-m-vision.json", "docs/qwen4/README.md",
         "tools/vision/CMakeLists.txt", "tools/vision/strata_vision.cpp", "tools/vision/ggml_vision_precision.py",
         "tools/qwen4_native_check.py", "tests/qwen4_native_greedy.json",
         "serve/doctor.py", "docs/DOCTOR.md", "tools/spec_metrics.py",
         "docs/inkling2-mini/cuda-24gb-fp4.json", "tools/ik2/chat_template.jinja",
+        "tools/ik2_ablate/directions/v21-pc4.f32", "tools/ik2_ablate/directions/v21-pc4.json",
+        "tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.f32",
+        "tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.json",
     ):
         if not Path(name).is_file():
             raise AssertionError(f"Missing package file: {name}")
+    qwen4_dir = ROOT / "tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.f32"
+    if qwen4_dir.stat().st_size != 40 * 2 * 2048 * 4:
+        raise AssertionError(f"Invalid Qwen4 refusal direction size: {qwen4_dir}")
+    ik2_dir = ROOT / "tools/ik2_ablate/directions/v21-pc4.f32"
+    if ik2_dir.stat().st_size != 2304 * 4:
+        raise AssertionError(f"Invalid Inkling refusal direction size: {ik2_dir}")
+    sys.path.insert(0, str(ROOT))
+    from serve.server import child_env
+    qwen4_cfg = json.loads(Path(PRESET).read_text(encoding="utf-8"))
+    ik2_cfg = json.loads(Path("docs/inkling2-mini/cuda-24gb-fp4.json").read_text(encoding="utf-8"))
+    if Path(child_env(qwen4_cfg)["QWEN4_ABLATE_VEC"]).resolve() != qwen4_dir.resolve():
+        raise AssertionError("Qwen4 preset did not auto-resolve bundled direction relative to install root")
+    ik2_env = child_env(ik2_cfg)
+    if Path(ik2_env["IK2_ABLATE"]).resolve() != ik2_dir.resolve():
+        raise AssertionError("Inkling preset did not auto-resolve bundled direction relative to install root")
+    if (ik2_env.get("IK2_ABLATE_SCALE"), ik2_env.get("IK2_ABLATE_VISITS"), ik2_env.get("IK2_ABLATE_KEEP_NORM")) != (
+        "1.6", "22:48", "1"
+    ):
+        raise AssertionError(f"Unexpected bundled Inkling ablation defaults: {ik2_env}")
     coding = json.loads(Path("docs/qwen4/native-iq3-xxs-code.json").read_text(encoding="utf-8"))
     table = ROOT / coding["env"]["TINTERO_QWEN4_DRAFT_VOCAB_FILE"]
     if table.stat().st_size != 40960 * 4:

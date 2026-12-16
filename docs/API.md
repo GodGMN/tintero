@@ -11,8 +11,8 @@ BASE=http://127.0.0.1:8085
 KEY=your-key   # leave out the Authorization header when the server has no key
 ```
 
-Text generation requires a loaded model. The [quick start](../README.md#quick-start) covers
-24 GB+ GPUs and the 12 GB CUDA preset. The HTTP server can continue answering status requests after a model unload.
+Text generation requires a loaded model. Follow the [Qwen4 quick start](../README.md#quick-start)
+or [Inkling setup guide](INKLING-SETUP.md). The HTTP server can continue answering status requests after a model unload.
 To exercise the API with canned responses, run
 `python3 serve/server.py --engine mock`.
 
@@ -122,8 +122,9 @@ that waits 300 seconds on one socket read or write is dropped (`TINTERO_REQUEST_
 
 ## Readiness
 
-The port opens after the initial model load. Poll the public `/health` endpoint and check
-that `ready` is true. Docker Compose checks the same field.
+The port opens after the initial model load. With `start_unloaded` it opens at once and `ready` stays
+false until a generation request loads the model ([Loading the model on demand](SETTINGS.md#loading-the-model-on-demand)).
+Poll the public `/health` endpoint and check that `ready` is true. Docker Compose checks the same field.
 
 ```sh
 until curl -fsS "$BASE/health" | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["ready"] is not True)' 2>/dev/null; do
@@ -133,19 +134,23 @@ curl -fsS "$BASE/health"
 ```
 
 ```json
-{"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.3.0",
- "api_key": true, "images": false, "videos": false, "unloaded": false, "mcp_tools": false,
- "defaults": {}, "history_thinking": true, "ablate": {"available": false, "default": false}}
+{"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.4.1",
+ "api_key": true, "images": false, "videos": false, "unloaded": false, "start_unloaded": false,
+ "load_error": null, "mcp_tools": false,
+ "defaults": {}, "history_thinking": true, "ablate": {"available": true, "default": false, "why": ""}}
 ```
 
 (`max_context` is the preset's context, set by `--max-context` in its `args`. Fields vary a
 little with the model and config.)
 
-- `status` is `ok`, `reloading` (the model is restarting after a context change) or `updating`.
-  The HTTP status stays 200 in all three. `ready` is false during reload, update, unload or engine failure.
-- `unloaded: true` means idle unload freed the GPU. The next generation request loads the model
-  again, which takes about as long as a start.
-- While `reloading` or `updating`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`
+- `status` is `ok` or `reloading` (the model is restarting after a context change).
+  The HTTP status stays 200 in both. `ready` is false during reload, unload or engine failure.
+- `unloaded: true` means the model is not loaded: idle unload freed the GPU, or the server started
+  with `start_unloaded`. The next generation request loads the model, which takes about as long as
+  a start. During that load `unloaded` and `ready` are both false.
+- `start_unloaded` reports the setting. `load_error` holds the reason the last load failed, or
+  `null`. A failed load returns 503 to its request, and the next request tries again.
+- While `reloading`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`
   return 503 with `Retry-After: 30` and `{"error": {"type": "overloaded_error", ...}}`.
 
 ## Models
@@ -183,20 +188,23 @@ Settings worth knowing (the model-specific ones are in [SETTINGS.md](SETTINGS.md
 - Sampling: `temperature`, `top_p`, `top_k` (0 to 1,000; 0 disables the cut), `min_p` (0 to 1),
   `seed`, `repetition_penalty` (or llama.cpp's `repeat_penalty`, > 0), `frequency_penalty`,
   `presence_penalty`, and `penalty_last_n` (or `repeat_last_n`: `-1` for the full context, `0` to
-  disable penalties, or a positive token count). On the native `tintero` engine, `logprobs`,
-  `top_logprobs`, `logit_bias`, `ignore_eos`, `think_*` / `_think_*`, and legacy GLM/DeepSeek
-  tuning parameters (`cvec`, `strata_tune`, `experimental_speed_projection`, `pcie_frac`, `spec`,
+  disable penalties, or a positive token count). `logprobs`, `top_logprobs`, `logit_bias`,
+  `ignore_eos`, `think_*` / `_think_*`, and the tuning parameters of engines Tintero no longer
+  has (`cvec`, `strata_tune`, `experimental_speed_projection`, `pcie_frac`, `spec`,
   `spec_min_p`, `spec_cum`, `spec_n_min`, `suffix_draft`, `lookup_trust`, `cpu_threads`,
-  `read_chunks`, `miss_skip_w`, `miss_skip_from`, `_restore`) are rejected with HTTP 400.
+  `read_chunks`, `miss_skip_w`, `miss_skip_from`, `_restore`) are rejected with HTTP 400 on
+  both Inkling and Qwen4.
 - `reasoning_effort`: `none` (also `off` and `minimal`) turns thinking off, `low`, `medium`,
   `high`, `xhigh` and `max` pick a level, and `auto` uses the model's default. Any other word is a
   400 that lists the accepted ones. Without the field the preset's default applies.
 - `thinking_budget`: a per-request cap on thinking tokens (0 removes the cap).
 - `loop_guard`: boolean override for the repetition guard on this request.
-- `ablate`: per-request boolean toggle when the engine loaded a refusal direction (`IK2_ABLATE*`
-  or `QWEN4_ABLATE_VEC`). When omitted or `null`, the preset's `sampling.ablate` or
-  `ablate.default` value applies (off by default). Passing `true` without a loaded direction
-  returns HTTP 400.
+- `ablate`: per-request boolean toggle when the engine loaded a refusal direction. Native and Docker
+  launches automatically load the bundled direction for Qwen4-35B-A3B and single-GPU Inkling-2-Mini
+  while keeping ablation **off by default** (`ablate.available: true, ablate.default: false`). When
+  omitted or `null`, the preset's `sampling.ablate` / `ablate.default` (or `IK2_ABLATE_MODE=on` on
+  Inkling) applies. If direction loading was disabled (`QWEN4_ABLATE_VEC=` or `IK2_ABLATE_MODE=off`)
+  or is unsupported on the backend, passing `true` returns HTTP 400.
 - `max_tokens` / `max_completion_tokens`: unset, 0 or -1 means "whatever the context has left".
 - `tools` and `tool_choice`, and image parts when the preset has vision (`"images": true` in
   `/health`).
@@ -236,7 +244,7 @@ curl -fsS -X DELETE "$BASE/v1/responses/$ID" -H "Authorization: Bearer $KEY"
 ```
 
 Unknown, expired, deleted and other-key ids all return 404. Unsupported parameters return 400
-before generation (`conversation` and `strata_mcp` among them).
+before generation (`conversation` and `tintero_mcp` / `strata_mcp` among them).
 
 ## Anthropic Messages
 
@@ -272,13 +280,51 @@ the live request and recent request timings as JSON (`?requests=all` keeps every
 shape follows the Monitor and can change between releases. `GET /props` and `GET /slots`
 mirror llama.cpp's: context size, template and slot activity.
 
+### Experts in `/metrics`
+
+On the Qwen4 and Inkling engines, `/metrics` has an `experts` object that shows where the routed
+experts are and how well the VRAM expert cache works. Engines that say nothing about experts
+give `"experts": null`.
+
+| Field | Meaning |
+|---|---|
+| `total` | Routed experts, one per (layer, expert) pair |
+| `vram`, `ram`, `disk` | Each expert counted once, where its fastest copy was at startup: in VRAM (a resident layer or a cache slot), in pinned host RAM, or only in the model file |
+| `cache_mib` | VRAM held for the expert cache (Inkling GPU-served: the hot slots plus the miss arena or visit reserves) |
+| `host_pool_mib` | Pinned host RAM that holds experts. `null` when the experts are read from the mapped file |
+| `hit_rate_session` | Decode lookups that found the expert in VRAM, over the requests that reported them. `null` before the first one |
+| `lookups_session` | Those decode lookups |
+| `upload_mib_session`, `disk_mib_session` | Expert MiB copied to VRAM, and read from disk, by the requests (prompt and decode) |
+
+The cache counts only the layers it serves, so a fully resident model has no lookups and a
+`null` hit rate. Each row in `requests` has `hit_rate`, `expert_upload_mib` and
+`expert_disk_mib` for that request. When several requests run at once on Qwen4
+(`--parallel`), each request's figures cover every step taken while it ran. `totals` sums
+`expert_hits`, `expert_lookups`, `expert_upload_mib` and `expert_disk_mib`, and gives
+`expert_hit_rate`.
+
+`engine.speculation` lists the drafters in use. Inkling reports `DFlash2` or `MTP`, and
+`Lookup` for suffix drafts. On Inkling, a request's `drafts_offered` and `drafts_accepted` count
+the drafter's windows plus `IK2_SUFFIX` suffix verification. In `IK2_BATCH` mode they count the
+drafter's windows only.
+
+The engine line protocol carries these figures. INFO adds `experts_total`, `experts_vram`,
+`experts_ram`, `experts_disk`, `expert_cache_mib` and `host_pool_mib`, and on Inkling `dflash`,
+`mtp` and `lookup`. Fields 9 to 12 of DONE hold the request's decode hits and lookups and
+the MiB it uploaded and read from disk. The server still accepts DONE lines with 5, 8 or 10
+fields.
+
 ### Metrics
 
 `GET /metrics/prometheus` is the stable scraping route (`text/plain; version=0.0.4`). It carries
 llama.cpp's counters (`llamacpp:prompt_tokens_total`, `llamacpp:tokens_predicted_total`,
 `llamacpp:predicted_tokens_seconds`, `llamacpp:requests_processing`, ...) and Tintero's own
-(`maya:requests_total`, `maya:engine_alive`, `maya:loop_guard_*`, `maya:responses_cache_*`,
-`maya:responses_jobs_*`). None contain prompts or key material. A scrape job with a key:
+(`tintero:requests_total`, `tintero:engine_alive`, `tintero:loop_guard_*`,
+`tintero:responses_cache_*`, `tintero:responses_jobs_*`, `tintero:expert_cache_decode_hits_total`,
+`tintero:expert_cache_decode_lookups_total`, `tintero:expert_upload_mib_total`,
+`tintero:expert_disk_read_mib_total`). Each `tintero:` series is also sent
+under its older `maya:` name for one release; move dashboards to the new prefix. None contain
+prompts or key material. A scrape job with a key:
 
 ```yaml
 scrape_configs:
@@ -303,20 +349,23 @@ The server starts them in the background and names each tool `<server>__<tool>`.
 curl -fsS "$BASE/mcp" -H "Authorization: Bearer $KEY"
 ```
 
-Tools are offered only when a Chat Completions request asks for them with `"strata_mcp": true`;
+Tools are offered only when a Chat Completions request asks for them with `"tintero_mcp": true`
+(the older `"strata_mcp": true` still works);
 every other request behaves as if no MCP server existed. The server then runs the tool loop
 itself (at most 8 rounds, tool output capped at 20,000 characters) and the response message
-carries a `strata_mcp` list describing each call.
+carries a `tintero_mcp` list describing each call (and the same list as `strata_mcp`, for older
+clients; streamed chunks carry both fields too).
 
 ```sh
 curl -fsS "$BASE/v1/chat/completions" \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Add 2 and 3."}],"strata_mcp":true,"max_tokens":128}'
+  -d '{"messages":[{"role":"user","content":"Add 2 and 3."}],"tintero_mcp":true,"max_tokens":128}'
 ```
 
 Scope and limits:
 
-- Chat Completions only. `/v1/responses` rejects `strata_mcp` with 400; `/v1/messages` ignores it.
+- Chat Completions only. `/v1/responses` rejects `tintero_mcp` and `strata_mcp` with 400;
+  `/v1/messages` ignores them.
 - The request must be `application/json` (415 otherwise) and carry no foreign `Origin` (403), so a
   web page elsewhere cannot trigger tools.
 - Tools run on the host with the server's own permissions. Anyone who can reach the port with a
@@ -335,7 +384,10 @@ wins over the config.
   every five seconds, with `loaded`, `unloaded` or `loading`.
 
 When it is off these return 404. `--idle-unload SECONDS` (or `"idle_unload_s"`) does the same
-automatically after a quiet period.
+automatically after a quiet period, and `--start-unloaded` (or `"start_unloaded": true`) starts the
+server in the unloaded state ([Loading the model on demand](SETTINGS.md#loading-the-model-on-demand)).
+`/v1/models` reports the same `loaded`, `loading` or `unloaded` state in `status.value`. Unloading
+also ends the vision encoder.
 
 ## Runtime controls
 
@@ -343,8 +395,10 @@ automatically after a quiet period.
   `{"max_context": N}` reloads the model at a new size, for every client.
 - `GET /api/thinking-budget` reports the budget; `POST` with `{"budget": N}` changes it without a
   restart (`"supported": false` when the engine has no cap).
-- `GET /api/update` reports the running version and whether a newer release exists
-  (`"enabled": false` when `TINTERO_UPDATE_CHECK=0`).
+- `GET /api/update` reports the running version (`current`), the latest GitHub release
+  (`latest`), whether it is `newer`, and `by_hand`: how to install it for this copy (a git
+  checkout, a Docker container or a release archive). The server does not update itself.
+  `"enabled": false` when `TINTERO_UPDATE_CHECK=0`.
 
 Both POSTs need `application/json` and no foreign `Origin`, the same rule as MCP. They change the
 server for everyone, so protect them with a key.

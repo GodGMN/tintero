@@ -291,5 +291,57 @@ for line in sys.stdin:
                 server.gguf_frontend(model)
 
 
+class HistoryInTheModelsIds(unittest.TestCase):
+    """Service._as_written: the history keeps the ids the model wrote, however many answers ago."""
+
+    class Tok:
+        """Words, and the same words in two pieces; one special token."""
+        pieces = {0: b"<end>", 1: b"ask ", 2: b"plain ", 3: b"answer ", 4: b"ans", 5: b"wer ", 6: b"other "}
+        token_types = [3, 1, 1, 1, 1, 1, 1]
+
+        def token_bytes(self, i):
+            return self.pieces[i]
+
+    END, ASK, PLAIN, ANSWER, SPLIT = 0, 1, 2, 3, [4, 5]
+
+    def setUp(self):
+        self.svc = server.Service.__new__(server.Service)
+        self.svc.tok, self.svc.template, self.svc.stop_ids = self.Tok(), MagicMock(qwen=True), {self.END}
+
+    def conversation(self, split, turns=12):
+        """Each turn's prompt starts with everything the engine holds -> the turns where it does not."""
+        history, held, lost = [], [], []
+        for turn in range(turns):
+            history += [self.ASK] * 3
+            ids = self.svc._as_written(list(history))       # (the client's text, tokenized again)
+            if ids[:len(held)] != held:
+                lost.append(turn)
+            answer = [self.PLAIN] + (self.SPLIT if turn in split else [self.ANSWER])
+            self.svc._note_written(ids, answer + [self.END], False)
+            held = ids + answer
+            history += [self.PLAIN, self.ANSWER, self.END]
+        return lost
+
+    def test_an_old_answer_in_other_ids_keeps_the_cache(self):
+        for split in ((), (2,), (2, 4), (1, 2, 3, 7), range(12)):
+            with self.subTest(split=tuple(split)):
+                self.assertEqual(self.conversation(split), [])
+
+    def test_other_conversations_in_between(self):
+        history = [self.ASK, self.PLAIN, self.ANSWER, self.END, self.ASK]
+        self.svc._note_written([self.ASK], [self.PLAIN, *self.SPLIT, self.END], False)
+        for n in range(2, 5):
+            self.svc._note_written([6] * n, [self.PLAIN, self.END], False)
+        self.assertEqual(self.svc._as_written(history), [self.ASK, self.PLAIN, *self.SPLIT, self.END, self.ASK])
+
+    def test_changed_text_is_left_as_rendered(self):
+        self.svc._note_written([self.ASK], [self.PLAIN, *self.SPLIT, self.END], False)
+        for new in ([6, self.PLAIN, self.ANSWER, self.END, self.ASK],          # (another question)
+                    [self.ASK, self.PLAIN, self.ANSWER, 6, self.END],          # (the answer goes on)
+                    [self.ASK, self.PLAIN, self.ANSWER]):                      # (the answer is cut short)
+            with self.subTest(new=new):
+                self.assertEqual(self.svc._as_written(list(new)), new)
+
+
 if __name__ == "__main__":
     unittest.main()

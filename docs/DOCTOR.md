@@ -88,7 +88,7 @@ From a release container or tarball entrypoint:
 
 - **`null` / `N/A` means unavailable, never zero.** A numeric `0` or `0.0` is an actual measured zero.
 - **Draft acceptance**: distinguishes `N/A` (engine did not report draft counters), `0 offered` (`drafts_offered == 0`, so acceptance rate is undefined), and `0.0% (0/N)` (drafts were offered and none were accepted).
-- **Expert cache**: when attaching to an already-running Qwen4 server over HTTP only, per-request `hit_rate` is `N/A` because Qwen4's `DONE` protocol line currently omits per-request `hits`/`lookups`. Aggregate expert-cache hits/misses, MiB/token uploaded, and host-store RAM/disk ratios are captured automatically in `--config` managed mode or when passing `--log`.
+- **Expert cache**: per-request `hit_rate` comes from the engine's `DONE` line (decode hits and lookups). It is `N/A` with engines built before these fields were added, and when no layer goes through the cache (every expert resident). Aggregate expert-cache hits/misses, MiB/token uploaded, and host-store RAM/disk ratios are captured automatically in `--config` managed mode or when passing `--log`.
 - **PCIe throughput**: NVML reports instantaneous 20 ms sampling windows (`MB/s`), not cumulative transferred bytes, and some drivers or backends (such as Windows DXGI/PDH or AMD sysfs) do not expose PCIe transfer rates.
 - **Do not treat runs with different settings as equivalent.** Compare reports only when GPU/VRAM headroom, GGUF quant mix, `max_context`, KV mode, prefix reuse, reasoning effort (`--reasoning-effort`), temperature (`--temperature`), and cold vs. warm state match.
 

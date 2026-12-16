@@ -1,4 +1,4 @@
-"""tools/test_maya_names.py - the settings' names: MAYA_* on disk and on screen, the older STRATA_* still read.
+"""tools/test_maya_names.py - the settings' names: TINTERO_* shown, MAYA_* read by the code, the older STRATA_* still read.
 
     python -m unittest tools.test_maya_names -v
 """
@@ -50,6 +50,33 @@ class Names(unittest.TestCase):
         both = {}                                                  # (a config naming one setting both ways: MAYA_ wins)
         N.export_env(both, {"MAYA_Z": "new", "STRATA_Z": "old"})
         self.assertEqual(both, {"MAYA_Z": "new", "STRATA_Z": "new"})
+
+
+class TinteroNames(unittest.TestCase):
+    def test_new_public_names_reach_the_readers(self):
+        for public, read in (("TINTERO_DEBUG", "MAYA_DEBUG"), ("TINTERO_TURN_TRACE", "MAYA_TURN_TRACE"),
+                             ("TINTERO_VIDEO_MAX_FRAMES", "MAYA_VIDEO_MAX_FRAMES"),
+                             ("TINTERO_MOCK_TOK_S", "MAYA_MOCK_TOK_S"),
+                             ("TINTERO_THINK_RESERVE", "MAYA_GLM_THINK_RESERVE"),
+                             ("TINTERO_RESPONSES_JOB_WORKERS", "MAYA_GLM_RESPONSES_JOB_WORKERS"),
+                             ("TINTERO_GLM_RESPONSES_JOB_WORKERS", "MAYA_GLM_RESPONSES_JOB_WORKERS")):
+            with self.subTest(public=public):
+                env = {public: "7"}
+                N.alias_env(env)
+                self.assertEqual(env[read], "7")
+                self.assertEqual(N.lookup({public: "7"}, read), "7")
+        self.assertEqual(N.shown("MAYA_GLM_THINK_RESERVE"), "TINTERO_THINK_RESERVE")
+        self.assertEqual(N.shown("MAYA_GLM_RESPONSES_CACHE_TTL_S"), "TINTERO_RESPONSES_CACHE_TTL_S")
+
+    def test_the_shown_responses_name_wins_over_its_older_spelling(self):
+        old, new, read = ("TINTERO_GLM_RESPONSES_JOB_WORKERS", "TINTERO_RESPONSES_JOB_WORKERS",
+                          "MAYA_GLM_RESPONSES_JOB_WORKERS")
+        for env in ({old: "1", new: "2"}, {new: "2", old: "1"}):
+            with self.subTest(order=list(env)):
+                self.assertEqual(N.lookup(env, read), "2")
+                N.alias_env(env)
+                self.assertEqual(env[read], "2")
+                self.assertEqual(N.env_in({"env": {old: "1", new: "2"}})["env"], {read: "2"})
 
 
 class EngineSeesMayaOnlySettings(unittest.TestCase):

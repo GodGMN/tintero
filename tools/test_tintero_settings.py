@@ -48,14 +48,14 @@ class ConfigSettings(unittest.TestCase):
 
         cfg = {"env": {
             "TINTERO_SERVER_LOG": "", "MAYA_SERVER_LOG": "old.log", "STRATA_SERVER_LOG": "older.log",
-            "IK2_KV": "fp8", "MAYA_DEBUG": "1", "TINTERO_DEBUG": "custom",
+            "IK2_KV": "fp8", "MAYA_TEST_FLAG": "1", "TINTERO_TEST_FLAG": "custom",
         }}
         maya_names.env_in(cfg)
         self.assertEqual(cfg["env"], {
-            "MAYA_SERVER_LOG": "", "IK2_KV": "fp8", "MAYA_DEBUG": "1", "TINTERO_DEBUG": "custom",
+            "MAYA_SERVER_LOG": "", "IK2_KV": "fp8", "MAYA_TEST_FLAG": "1", "TINTERO_TEST_FLAG": "custom",
         })
         self.assertEqual(maya_names.env_out(cfg)["env"], {
-            "TINTERO_SERVER_LOG": "", "IK2_KV": "fp8", "MAYA_DEBUG": "1", "TINTERO_DEBUG": "custom",
+            "TINTERO_SERVER_LOG": "", "IK2_KV": "fp8", "MAYA_TEST_FLAG": "1", "TINTERO_TEST_FLAG": "custom",
         })
 
 
@@ -98,7 +98,7 @@ class ServerSettings(unittest.TestCase):
 
     def test_api_key(self):
         cases = [
-            ("default", {"TINTERO_MOCK_TOK_S": "private-name"}, None, (), None, None),
+            ("default", {"TINTERO_TEST_FLAG": "private-name"}, None, (), None, None),
             ("legacy", {"MAYA_API_KEY": "old"}, None, (), "old", None),
             ("public", {"TINTERO_API_KEY": "new"}, None, (), "new", None),
             ("conflict", {"TINTERO_API_KEY": "new", "MAYA_API_KEY": "old"}, None, (), "new", "old"),

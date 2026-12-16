@@ -11,6 +11,7 @@
 //     real model's seams cover them.)
 #include "../src/ik2/ik2_iq_tables.h"
 #include "../src/ik2/ik2_kernels.cuh"
+#include "../src/ik2/ik2_loop_q8.hpp"
 
 #include <cuda_fp16.h>
 
@@ -20,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace ik2::k {
@@ -965,7 +968,124 @@ void test_rdna3_loop_gate() {
     expect("three in-place BF16 loop gates vs FP64", host(dx, expected.size()), expected, 2e-5, 2e-6);
     release({dx, dm, scratch, dw});
 }
+#endif
 
+void test_loop_gate_q8() {
+    using namespace ik2::loop_q8;
+    std::mt19937 gen(202607);
+    std::normal_distribution<float> dist_act(0.0f, 1.0f);
+    std::normal_distribution<float> dist_d(0.0f, 0.015f);
+    std::normal_distribution<float> dist_fg(0.0f, 0.03f);
+
+    // 1. GPU f32_to_q8_row and q8_row_to_f32 parity against host Q8_ROW helpers (including odd sizes).
+    for (const auto [rows, cols] : {std::pair{64, 4608}, std::pair{2304, 64}, std::pair{7, 13}}) {
+        std::vector<float> src((size_t) rows * cols);
+        for (float& v : src) v = dist_fg(gen);
+        for (int c = 0; c < cols; ++c) src[c] = 0.0f;                 // row 0: all zeros
+        if (rows > 1) for (int c = 0; c < cols; ++c) src[cols + c] = -2.5f;  // row 1: constant
+        if (rows > 2) src[2 * cols] = 50.0f;                          // row 2: outlier
+
+        const auto h_q8 = quantize_f32_to_q8_row(src, rows, cols);
+        std::vector<float> h_deq(src.size());
+        dequantize_q8_row_to_f32(h_q8.data(), rows, cols, h_deq.data());
+        std::vector<double> h_deq_d(h_deq.begin(), h_deq.end());
+
+        float* d_src = dev(src);
+        uint8_t* d_q8 = dev_n<uint8_t>(h_q8.size());
+        float* d_deq = dev_n<float>(src.size());
+        k::f32_to_q8_row(d_src, rows, cols, d_q8, 0);
+        const auto g_q8 = host(d_q8, h_q8.size());
+        expect_true("f32_to_q8_row matches host bytes", g_q8 == h_q8);
+        k::q8_row_to_f32(d_q8, rows, cols, d_deq, 0);
+        expect("q8_row_to_f32 matches host", host(d_deq, src.size()), h_deq_d, 1e-6, 1e-6);
+        release({d_src, d_deq});
+        release({d_q8});
+    }
+
+    // 2. Small-M (T=1, T=4, T=8) and tiled (T=11) Q8_ROW loop_gates vs CPU Q8 reference (exact Inkling-2-Mini C=2304, R=64).
+    for (const auto [T, n_gates, C, R] : {std::tuple{1, 3, 2304, 64}, std::tuple{4, 3, 2304, 64},
+                                          std::tuple{8, 1, 2304, 64}, std::tuple{11, 1, 2304, 64},
+                                          std::tuple{3, 2, 17, 13}}) {
+        const float eps = 1e-6f;
+        const size_t TC = (size_t) T * C;
+        std::vector<float> x(n_gates * TC), m(n_gates * TC);
+        for (float& v : x) v = dist_act(gen);
+        for (float& v : m) v = dist_act(gen);
+        float *dx = dev(x), *dm = dev(m);
+        float* dsc = dev_n<float>((size_t) n_gates * T * (2 * R + 2));
+        std::vector<uint8_t*> d_blobs;
+        k::LoopGate gt[3]{};
+        std::vector<double> want(n_gates * TC);
+        for (int j = 0; j < n_gates; ++j) {
+            std::vector<float> D((size_t) R * 2 * C), F((size_t) C * R), G((size_t) C * R);
+            for (float& v : D) v = dist_d(gen);
+            for (float& v : F) v = dist_fg(gen);
+            for (float& v : G) v = dist_fg(gen);
+            const auto Dq = quantize_f32_to_q8_row(D, R, 2 * C);
+            const auto Fq = quantize_f32_to_q8_row(F, C, R);
+            const auto Gq = quantize_f32_to_q8_row(G, C, R);
+            std::vector<float> y_cpu(TC);
+            loop_gate_q8_cpu(x.data() + j * TC, m.data() + j * TC, Dq.data(), Fq.data(), Gq.data(), T, C, R, eps,
+                             y_cpu.data(), false);
+            for (size_t i = 0; i < TC; ++i) want[j * TC + i] = y_cpu[i];
+            uint8_t *dD = dev(Dq), *dF = dev(Fq), *dG = dev(Gq);
+            d_blobs.push_back(dD);
+            d_blobs.push_back(dF);
+            d_blobs.push_back(dG);
+            // Exercise in-place y == x aliasing on every call.
+            gt[j] = {dx + j * TC, dm + j * TC, nullptr, nullptr, nullptr, dx + j * TC, {}, {dD, dF, dG}};
+        }
+        k::loop_gates(gt, n_gates, T, C, R, eps, dsc, 0);
+        expect("loop_gates Q8_ROW in-place vs CPU Q8 reference", host(dx, want.size()), want, 2e-4, 2e-4);
+        release({dx, dm, dsc});
+        for (uint8_t* p : d_blobs) release({p});
+    }
+
+    // 3. Prefill fused 2-limb DP4A apply+blend kernel (R=64 Inkling-2-Mini and R=80 > 64 non-aligned C).
+    for (const auto [T, C, R] : {std::tuple{32, 2304, 64}, std::tuple{17, 131, 80}}) {
+        const size_t TC = (size_t) T * C;
+        std::vector<float> x(TC), m(TC), g((size_t) T * R), F((size_t) C * R), G((size_t) C * R);
+        for (float& v : x) v = dist_act(gen);
+        for (float& v : m) v = dist_act(gen);
+        for (float& v : g) v = dist_act(gen);
+        for (float& v : F) v = dist_fg(gen);
+        for (float& v : G) v = dist_fg(gen);
+        const auto Fq = quantize_f32_to_q8_row(F, C, R);
+        const auto Gq = quantize_f32_to_q8_row(G, C, R);
+        std::vector<double> want(TC);
+        const float* f_sc = scales_ptr(Fq.data());
+        const int8_t* f_w = weights_ptr(Fq.data(), C);
+        const float* g_sc = scales_ptr(Gq.data());
+        const int8_t* g_w = weights_ptr(Gq.data(), C);
+        const size_t stride = row_stride(R);
+        std::vector<int8_t> ghi(R), glo(R);
+        for (int t = 0; t < T; ++t) {
+            float gs = 0.0f;
+            quantize_two_limb_i8(g.data() + (size_t) t * R, R, ghi.data(), glo.data(), gs);
+            for (int c = 0; c < C; ++c) {
+                int32_t afh = 0, afl = 0, agh = 0, agl = 0;
+                for (int r = 0; r < R; ++r) {
+                    afh += (int32_t) f_w[(size_t) c * stride + r] * ghi[r];
+                    afl += (int32_t) f_w[(size_t) c * stride + r] * glo[r];
+                    agh += (int32_t) g_w[(size_t) c * stride + r] * ghi[r];
+                    agl += (int32_t) g_w[(size_t) c * stride + r] * glo[r];
+                }
+                const double fv = ((double) afh + (double) afl / 254.0) * (double) (f_sc[c] * gs);
+                const double gv = ((double) agh + (double) agl / 254.0) * (double) (g_sc[c] * gs);
+                const size_t idx = (size_t) t * C + c;
+                want[idx] = (1.0 - std::tanh(fv)) * x[idx] + std::tanh(gv) * m[idx];
+            }
+        }
+        float *dx = dev(x), *dm = dev(m), *dg = dev(g);
+        uint8_t *dF = dev(Fq), *dG = dev(Gq);
+        k::loop_gate_apply_q8_dp4a(dx, dm, dg, dF, dG, T, C, R, dx, 0);
+        expect("loop_gate_apply_q8_dp4a in-place vs CPU 2-limb reference", host(dx, want.size()), want, 1e-4, 1e-4);
+        release({dx, dm, dg});
+        release({dF, dG});
+    }
+}
+
+#ifdef STRATA_USE_HIP
 void test_iq4nl_gate_cancellation() {
     constexpr int C = 512, F = 2;
     constexpr size_t row_bytes = C / 32 * 18, gate_bytes = F * row_bytes;
@@ -1439,6 +1559,28 @@ void test_attn_f16() {
     for (float* p : {dq, dr, ds, dp, scratch, out, one}) release({p});
 }
 
+#ifdef STRATA_USE_HIP
+bool match_projection_rows() {
+    const char* mode = std::getenv("IK2_DECODE_PROJ");
+    if (!mode || std::atoi(mode) != 2) return false;
+    cudaDeviceProp p{};
+    CU(cudaGetDeviceProperties(&p, 0));
+    return !std::strncmp(p.gcnArchName, "gfx1201", 7) && (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
+}
+
+// Compare against a real seven-row verification launch, including a nonzero row.
+void expect_projection_rows(const char* label, const uint16_t* w, int n, const float* x, const float* actual) {
+    constexpr int K = 2304, T = 7, row = 3;
+    auto* inputs = dev_n<float>(T * K);
+    auto* outputs = dev_n<float>(T * n);
+    CU(cudaMemcpy(inputs + row * K, x, K * sizeof(float), cudaMemcpyDeviceToDevice));
+    k::mv_f16_rows(w, n, K, inputs, K, T, outputs, n, 0);
+    const auto a = host(actual, n), b = host(outputs + row * n, n);
+    expect_true(label, !std::memcmp(a.data(), b.data(), n * sizeof(float)));
+    release({inputs, outputs});
+}
+#endif
+
 // The resident token path's kernels: the planar Q8 product (with a short conv on some rows, with rows that take
 // another input) and the FP16 one against a double reference; the launches that stand for several - rms_multi,
 // attn_res_jobs, moe_combine_conv, the sinks in the clips' launch - against the ones they replace, to the bit; a
@@ -1530,6 +1672,11 @@ void test_token_path() {
                     for (int i = 0; i < K; ++i)
                         reference[r] += (double)h2f_host(wf[(size_t)(base + r) * K + i]) * inputs[j][i];
                 expect("attention side projection", host(side.job[j].output, reference.size()), reference, 2e-4, 1e-3);
+                if (match_projection_rows()) {
+                    const auto& job = side.job[j];
+                    expect_projection_rows("fused side projection matches verification", job.weights, job.rows,
+                                           job.input, job.output);
+                }
                 base += side.job[j].rows;
             }
             std::vector<double> main_rows(N);
@@ -1693,17 +1840,13 @@ float e4m3fn_to_f32_host(uint8_t q);
 // 1 to 8 heads a K / V head, linear and ring caches, a window, the bias within and past its extent, the sink, a
 // first token, a context shorter than a step, splits with and without keys; the FP8 cache with every finite byte
 // (the subnormals among them).
-#ifdef STRATA_USE_HIP
 constexpr int attention_formats[] = {0, 1, 2, 3, 4}; // Half, E4M3 rows/pages, E2M1 rows/pages.
-#else
-constexpr int attention_formats[] = {0, 1, 3};
-#endif
 
 k::Fp8KvLayout test_fp8_layout(int format, int ring) {
+    if (format == 2 || format == 4) return k::Fp8KvLayout::global_pages(format == 4);
     if (format == 3) return k::Fp8KvLayout::global_fp4();
 #ifdef STRATA_USE_HIP
     if (format == 5) return k::Fp8KvLayout::fp4_ring(ring);
-    if (format == 2 || format == 4) return k::Fp8KvLayout::global_pages(format == 4);
 #endif
     return ring;
 }
@@ -3781,7 +3924,9 @@ void test_rdna3_small_dense() {
         k::mv_f16(dw, rows, K, dx, dy, 0);
         expect("RDNA3 small dense matvec", host(dy, rows), std::vector<double>(ref.begin(), ref.begin() + rows),
                2e-4, 1e-3);
-        if (std::getenv("IK2_F16_MV") && std::atoi(std::getenv("IK2_F16_MV")) == 2) {
+        if (match_projection_rows()) {
+            expect_projection_rows("router / dynamic taps match verification", dw, rows, dx, dy);
+        } else if (std::getenv("IK2_F16_MV") && std::atoi(std::getenv("IK2_F16_MV")) == 2) {
             const auto actual = host(dy, rows);
             bool exact = true;
             for (int r = 0; r < rows; ++r) {
@@ -4157,6 +4302,42 @@ void test_experts_mma(int C, int F, int S) {
 }
 
 #ifdef STRATA_USE_HIP
+// One row always uses the generic FP32 path. Check full windows, repeated
+// tiles and partial tiles with an offset like the split sliding projections.
+void test_q8_sequence_widths() {
+    constexpr int N = 35, ld = 39, max_rows = 64, guard = 0xa5;
+    constexpr int size = (max_rows + 1) * ld;
+    std::mt19937 gen(9517);
+    for (int K : {2304, 3072}) {
+        std::vector<int8_t> weights(N * K);
+        std::vector<uint16_t> scales(N * K / 32);
+        std::vector<float> inputs(max_rows * K);
+        for (auto& w : weights) w = (int8_t)gen();
+        for (auto& d : scales) d = f2h_host((1 + gen() % 256) * 0x1p-14f);
+        for (auto& v : inputs) v = (int(gen() % 2097152) - 1048576) * 0x1p-20f;
+        auto* q = dev(weights);
+        auto* d = dev(scales);
+        auto* x = dev(inputs);
+        auto* y = dev_n<float>(size);
+        for (int t = 0; t < max_rows; ++t)
+            k::mv_q8p_sequences(q, d, N, K, x + t * K, 1, y + t * N, N, 0);
+        const auto reference = host(y, max_rows * N);
+        std::vector<float> expected(size);
+        for (int T : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 22, 28, 32, 56, 64}) {
+            std::memset(expected.data(), guard, size * sizeof(float));
+            for (int t = 0; t < T; ++t)
+                std::copy_n(reference.data() + t * N, N, expected.data() + t * ld + 1);
+            CU(cudaMemset(y, guard, size * sizeof(float)));
+            k::mv_q8p_sequences(q, d, N, K, x, T, y + 1, ld, 0);
+            const auto actual = host(y, size);
+            char label[96];
+            std::snprintf(label, sizeof label, "FP32 Q8 sequences vs single (K=%d T=%d)", K, T);
+            expect_true(label, !std::memcmp(actual.data(), expected.data(), size * sizeof(float)));
+        }
+        release({q, d, x, y});
+    }
+}
+
 // A single row of tokens takes the generic loop. Compare every verification
 // width against that loop with the same weights, separate inputs and padded ld.
 void test_q8_verify_widths() {
@@ -5131,6 +5312,14 @@ int main(int argc, char** argv) {
     CU(cudaGetDeviceProperties(&p, 0));
 #ifdef STRATA_USE_HIP
     std::printf("ik2_kernels_test on %s (%s)\n", p.name, p.gcnArchName);
+    if (argc == 2 && !std::strcmp(argv[1], "--projection-parity")) {
+        set_test_env("IK2_F16_MV", "2");
+        set_test_env("IK2_DECODE_PROJ", "2");
+        test_token_path();
+        test_rdna3_small_dense();
+        test_q8_sequence_widths();
+        return g_fail ? 1 : 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--indexed-verify")) {
         set_test_env("IK2_IQ4_MV", "1");
         set_test_env("IK2_Q8_MV", "1");
@@ -5200,8 +5389,8 @@ int main(int argc, char** argv) {
     test_attn_res(1, 2304);
     test_attn_probs();
     test_route(384);
-#ifdef STRATA_USE_HIP
     test_fp4_kv_write(true);
+#ifdef STRATA_USE_HIP
     test_route(128);
     test_project_route();
 #endif
@@ -5231,6 +5420,7 @@ int main(int argc, char** argv) {
     test_argmax();
     test_attn_f16();
     test_round2_fused();
+    test_loop_gate_q8();
     test_fp8_kv();
     test_fp4_kv_write();
     test_round6();
@@ -5254,10 +5444,11 @@ int main(int argc, char** argv) {
 #ifdef STRATA_USE_HIP
     test_experts_mma(2304, 1152, 1);
     test_rdna3_speculative_kernels();
+    test_q8_sequence_widths();
     test_q8_verify_widths();
 #endif
-#ifdef STRATA_USE_HIP
     test_sequence_attention(257, 8, false, false, true);
+#ifdef STRATA_USE_HIP
     test_sequence_attention(238, 8, false, true, false, true);
 #endif
     test_sequence_attention(256, 1, false);

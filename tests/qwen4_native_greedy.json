@@ -2,7 +2,14 @@
   "model": "ggml-org/Qwen4-35B-A3B-GGUF, Q4_K_M",
   "model_sha256": "064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea",
   "model_bytes": 36007915136,
+  "shard_revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+  "shards": [
+    {"bytes": 10948032, "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"},
+    {"bytes": 27989660224, "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"},
+    {"bytes": 4897230240, "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"}
+  ],
   "references": {
+    "sharded-cuda": "llama.cpp 74e7f4465 (b12969), NVIDIA L4, CUDA 12.8, -b 512 -ub 1 -c 512 -np 1 --cpu-moe -ngl all, greedy, raw prompt IDs, no added special tokens",
     "fp32": "llama.cpp 74e7f4465 CPU, F32 activations and dot products for Q4_K/Q6_K/BF16 weights, other graph ops and KV unchanged; 1 token per step; no added special tokens",
     "llama-cuda": "llama.cpp 74e7f4465, Tesla T4, -b 1 -ub 1 -c 512 -np 1 --cpu-moe -ngl all, greedy, no added special tokens"
   },
@@ -11,6 +18,10 @@
       "name": "hello",
       "prompt": "Hello",
       "prompt_ids": [9419],
+      "sharded-cuda": {
+        "generated_ids": [11, 353, 2688, 4313, 310],
+        "top_two_logprob_gaps": [0.897182, 0.448387, 0.307417, 0.344352, 5.403658]
+      },
       "fp32": {
         "generated_ids": [11, 353, 2688, 4313, 310],
         "top_two_logprob_gaps": [0.846294, 0.722169, 0.295099, 0.042667, 5.432764]
@@ -24,6 +35,10 @@
       "name": "code",
       "prompt": "def add(a, b):\n    return",
       "prompt_ids": [727, 884, 2784, 11, 292, 1590, 198, 262, 460],
+      "sharded-cuda": {
+        "generated_ids": [264, 478, 292, 271, 727, 31192, 2784, 11],
+        "top_two_logprob_gaps": [4.151001, 2.238419, 7.110712, 0.474758, 2.260841, 0.156426, 5.648445, 5.941868]
+      },
       "fp32": {
         "generated_ids": [264, 478, 292, 271, 727, 31192, 2784, 11],
         "top_two_logprob_gaps": [3.834084, 2.123865, 7.38471, 0.280649, 2.538649, 0.587, 5.538368, 6.732147]
@@ -37,6 +52,10 @@
       "name": "arithmetic",
       "prompt": "2 + 2 =",
       "prompt_ids": [17, 478, 220, 17, 283],
+      "sharded-cuda": {
+        "generated_ids": [220, 20, 271, 760, 22868, 220],
+        "top_two_logprob_gaps": [1.448902, 0.30954, 0.169754, 0.145695, 0.100996, 2.69133]
+      },
       "fp32": {
         "generated_ids": [220, 20, 271, 40, 2688, 14169],
         "top_two_logprob_gaps": [2.23403, 1.929569, 0.281626, 0.458432, 0.647522, 0.762284]
@@ -50,6 +69,10 @@
       "name": "capital",
       "prompt": "The capital of France is",
       "prompt_ids": [760, 6511, 314, 9338, 369],
+      "sharded-cuda": {
+        "generated_ids": [11751, 13, 561, 6511, 314],
+        "top_two_logprob_gaps": [0.966917, 0.296185, 0.744036, 3.32881, 4.183697]
+      },
       "fp32": {
         "generated_ids": [11751, 13, 561, 6511, 314],
         "top_two_logprob_gaps": [0.678375, 0.467369, 1.11338, 3.240098, 4.160547]

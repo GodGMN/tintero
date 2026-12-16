@@ -113,8 +113,15 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(json.loads(self.cfg.read_text())["args"], args)
 
     def test_inkling_context_reload_with_host_slot_park(self):
+        self.check_parked_context(slot_park_mib=8192)
+
+    def test_inkling_context_reload_with_disk_slot_park(self):
+        self.check_parked_context(slot_park_mib=0, slot_disk_mib=4096)
+        self.assertEqual(json.loads(self.req("GET", "/health")[2])["slot_disk_mib"], 4096)
+
+    def check_parked_context(self, **budgets):
         self.cfg.write_text(json.dumps({"exe": "tintero", "args": ["--max-context", "65536", "--cache-slots", "4"]}))
-        self.engine.info.update(engine_kind="ik2", cache_slots=4, slot_park_mib=8192)
+        self.engine.info.update(engine_kind="ik2", cache_slots=4, **budgets)
         self.engine.shutdown = lambda: None
         self.engine.restart = lambda: None
         seen = []
@@ -131,9 +138,29 @@ class Dashboard(unittest.TestCase):
         args = json.loads(self.cfg.read_text())["args"]
         self.assertEqual(args, ["--max-context", "49152", "--cache-slots", "4"])
 
+    def test_inkling_context_reload_with_batch_prefix_park(self):
+        self.cfg.write_text(json.dumps({"exe": "tintero", "args": ["--max-context", "65536", "--cache-slots", "4"]}))
+        self.engine.multi = 4
+        self.engine.info.update(engine_kind="ik2", cache_slots=4, slot_park_mib=512)
+        self.engine.shutdown = lambda: None
+        self.engine.restart = lambda: None
+        seen = []
+
+        def apply_per_slot(total):
+            seen.append(total)
+            self.engine.max_context = total // 4
+
+        self.engine.set_context = apply_per_slot
+        status, _, _ = self.req("POST", "/api/context", {"max_context": 16384})
+        self.assertEqual(status, 202)
+        self.assertEqual(self.wait_reload()["context"], 16384)
+        self.assertEqual(seen, [65536])
+        args = json.loads(self.cfg.read_text())["args"]
+        self.assertEqual(args, ["--max-context", "65536", "--cache-slots", "4"])
+
     def test_metrics_list_the_drafters_that_run(self):
         # the Monitor's Speculation: the drafters this engine runs with, per model engine; empty = drafting is off
-        from serve.server import request_spec_off, speculation_modes
+        from serve.server import speculation_modes
         cases = [
             ({"engine_kind": "glm-fast", "mtp": 1, "dflash": 0}, {}, ["MTP"]),
             ({"engine_kind": "glm-fast", "mtp": 1, "dflash": 1}, {}, ["DFlash2"]),      # (DFlash decode takes the request first)
@@ -152,10 +179,6 @@ class Dashboard(unittest.TestCase):
         for info, kw, want in cases:
             with self.subTest(info=info, kw=kw):
                 self.assertEqual(speculation_modes(info, **kw), want)
-        self.assertTrue(request_spec_off({"strata_tune": {"spec": 1}}))
-        self.assertFalse(request_spec_off({"strata_tune": {"spec": 4}}))
-        self.assertFalse(request_spec_off({}))
-        self.assertFalse(request_spec_off(None))
         s, _, b = self.req("GET", "/metrics")
         self.assertEqual(json.loads(b)["engine"]["speculation"], [])               # (the mock engine drafts nothing)
         self.engine.info.update(mtp=1)
@@ -167,8 +190,6 @@ class Dashboard(unittest.TestCase):
         self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
         row = json.loads(self.req("GET", "/metrics")[2])["requests"][0]
         self.assertIn("drafts_offered", row)
-        self.assertIn("spec_off", row)
-        self.assertFalse(row["spec_off"])
 
     def test_chat_gets_503_while_reloading(self):
         os.environ["MAYA_MOCK_RELOAD_S"] = "1.5"

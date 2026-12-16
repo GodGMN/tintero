@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
@@ -294,6 +295,8 @@ __global__ void proxy_gemv_smem_kernel(const void* __restrict__ codes_v,
 // 8 warps/block = 256 threads, ~2.5 KB SMEM (100% occupancy on SM89).
 // Quantizes x per 32-element group to int8 and stores transposed sx_q8[b * n_groups + g]
 // so consecutive lanes access consecutive SMEM banks with zero bank conflicts.
+// Portable to the HIP build: the shim maps __dp4a to AMD's packed signed dot product and every shuffle here
+// is a full-wave 0xffffffff mask, which is what require_full_wave_mask accepts on wave32 RDNA.
 template <int BITS>
 __global__ void proxy_gemv_dp4a_kernel(const void* __restrict__ codes_v,
                                        const __half* __restrict__ scales,
@@ -302,7 +305,7 @@ __global__ void proxy_gemv_dp4a_kernel(const void* __restrict__ codes_v,
                                        float* __restrict__ scores,
                                        uint32_t* __restrict__ aux,
                                        int K, int vocab) {
-#if !defined(STRATA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
+#if defined(STRATA_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     extern __shared__ uint32_t smem_u32[];
     const int n_groups = K >> 5;
     const int tid = threadIdx.x;
@@ -426,7 +429,11 @@ inline bool proxy_opt_enabled() {
 inline bool proxy_carveout_enabled(int cc_major, int cc_minor) {
     const int tri = proxy_opt_tristate();
     if (tri >= 0) return tri != 0;
-    return cc_major == 8 && cc_minor == 9;
+#ifdef STRATA_USE_HIP
+    return false;
+#else
+    return (cc_major == 8 && cc_minor == 9) || cc_major >= 9;
+#endif
 }
 
 __global__ void proxy_hist_kernel(const float* __restrict__ scores,
@@ -704,6 +711,12 @@ struct HeadProxy {
 
     bool ready() const { return d_codes != nullptr && bits > 0; }
 
+    // Which screen shortlist_candidates() launches: the packed dp4a GEMV or the portable shared-memory one.
+    // Printed with the proxy's startup line so a run records which kernel it measured.
+    const char* screen() const {
+        return (use_dp4a && head_proxy_detail::proxy_opt_enabled()) ? "dp4a" : "smem";
+    }
+
     static size_t estimate_bytes(int bits_, int width_, int vocab_, int k_cand_) {
         const size_t n_groups = static_cast<size_t>(width_ >> 5);
         const size_t code_bytes = size_t(vocab_) * n_groups * (bits_ == 1 ? sizeof(uint32_t) : sizeof(uint2));
@@ -750,7 +763,17 @@ struct HeadProxy {
         vocab = vocab_;
         k_cand = std::clamp(k_cand_, 64, vocab_);
 
-#ifndef STRATA_USE_HIP
+#ifdef STRATA_USE_HIP
+        {
+            // __dp4a is one v_dot4_i32_i8 (RDNA 2) or v_dot4_i32_iu8 (RDNA 3/4) instruction on these archs.
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                const char* arch = prop.gcnArchName;
+                use_dp4a = (std::strncmp(arch, "gfx103", 6) == 0 || std::strncmp(arch, "gfx11", 5) == 0 ||
+                            std::strncmp(arch, "gfx12", 5) == 0) && (width % 32 == 0) && (width <= 4096);
+            }
+        }
+#else
         int cc_maj = 0, cc_min = 0;
         cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);

@@ -25,8 +25,8 @@ def _arguments(text):
     return value
 
 
-SEP = "::"                    # a namespace's function inside Maya: "ns::name" (DeepSeek's encoder's own form)
-SEALED = "maya-r1:"           # Maya's encrypted_content: the reasoning itself, base64 - opaque, not encrypted
+SEP = "::"                    # a namespace's function inside the server: "ns::name"
+SEALED = "maya-r1:"           # the encrypted_content: the reasoning itself, base64 - opaque, not encrypted
 SUMMARIES = (None, "auto", "concise", "detailed")
 
 

@@ -54,6 +54,7 @@ public:
         Vec* logits;
         CandidateRows* candidates;
         uint64_t lora_generation = 0;
+        bool greedy = false;
     };
     struct VerifyRow {
         int slot;
@@ -62,7 +63,11 @@ public:
         Vec* logits;
         CandidateRows* candidates;
         uint64_t lora_generation = 0;
+        bool greedy = false;
     };
+    // Maximum concurrent active sequences admitted on one GPU, independent of the
+    // per-sequence speculative verification window (16 tokens).
+    static constexpr int kMaxActiveSlots = 32;
     int configure_slots(int requested);
     void select_slot(int slot);
     void decode_batch(const std::vector<DecodeRow>& rows);
@@ -71,7 +76,7 @@ public:
     std::vector<uint8_t> park_prefix();
     void unpark_prefix(const std::vector<uint8_t>& data);
     void forget_prefix();
-    void replace_prefix(int prompt_tokens);
+    void replace_prefix(int prompt_tokens, bool extension);
 
     void reset();
     bool supports_ablate() const;
@@ -84,7 +89,7 @@ public:
     int restore_prefix(PrefixPoint point);
     // Host checkpoints contain only the recurrent state. KV stays in the active sequence.
     std::vector<uint8_t> save_window_state(int position);
-    std::vector<uint8_t> download_prompt_state(int position);
+    std::vector<uint8_t> download_prompt_state(int position, PrefixPoint point = PrefixPoint::PromptEnd);
     int restore_window_state(int position, const std::vector<uint8_t>& data);
     struct PrefixSnapshot {
         std::vector<uint8_t> data;
@@ -100,8 +105,9 @@ public:
     void unload_lora(uint64_t generation);
     bool supports_images() const;
     void set_image_prompt(VisionPrompt prompt);
-    Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);
-    // following counts additional contiguous prompt tokens available for advisory PLE reads.
+    Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr, bool greedy = false);
+    // following counts remaining contiguous prompt tokens for QSA scratch sizing
+    // and advisory PLE reads. PLE looks ahead by at most two windows.
     Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1,
                       CandidateRows* top20 = nullptr, int system_at = -1, int following = 0);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);
@@ -119,10 +125,28 @@ public:
     int sync_draft_fifo(DraftFifo& fifo);
     int draft_vocab_limit() const;
     // state_only permits an empty result when the caller already has a direct suffix draft.
-    std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false);
+    // Optional emitted output ends in token and supplies the history for advisory PLE reads.
+    std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false,
+                                 const std::vector<int>* output = nullptr);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
-    Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
+    Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr, bool greedy = false);
     void keep(int kept);
+
+    // Where the routed experts are, counted once per (layer, expert): VRAM (a resident layer or a
+    // cache row), else pinned host RAM, else only in the model file. host_pool_bytes is 0 without
+    // a pinned host store.
+    struct ExpertResidency {
+        int total = 0, vram = 0, ram = 0, disk = 0;
+        size_t cache_bytes = 0, host_pool_bytes = 0;
+    };
+    ExpertResidency expert_residency() const;
+    // Running expert-cache totals since load. Callers take differences around a request.
+    // Lookups count only the layers that go through the cache, so resident layers add nothing.
+    struct ExpertCounters {
+        long decode_hits = 0, decode_lookups = 0;
+        size_t upload_bytes = 0, disk_bytes = 0;
+    };
+    ExpertCounters expert_counters() const;
 
     int max_context() const;
     int position() const;

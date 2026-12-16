@@ -430,8 +430,15 @@ public:
     uint64_t file_size() const { return size_; }
     const std::string& path() const { return path_; }
 
+#if defined(__linux__)
+    // Advisory only. A later pread still checks the exact bytes and reports errors.
+    void will_need(uint64_t offset, size_t bytes) const {
+        (void)::posix_fadvise(fd_, (off_t)offset, (off_t)bytes, POSIX_FADV_WILLNEED);
+    }
+#endif
+
     // Thread-safe exact read of `bytes` at 64-bit `offset` into `dst` (arbitrary alignment).
-    void pread_exact(uint64_t offset, size_t bytes, uint8_t* dst) const {
+    void pread_exact(uint64_t offset, size_t bytes, uint8_t* dst, bool discard = true) const {
         if (bytes == 0) return;
         if (offset + bytes > size_) throw std::runtime_error("DirectFile: read past EOF in " + path_);
 
@@ -446,7 +453,7 @@ public:
                 done += got;
             }
 #ifndef _WIN32
-            ::posix_fadvise(fd_, (off_t)offset, (off_t)bytes, POSIX_FADV_DONTNEED);
+            if (discard) ::posix_fadvise(fd_, (off_t)offset, (off_t)bytes, POSIX_FADV_DONTNEED);
 #endif
             return;
         }
@@ -683,25 +690,39 @@ struct HostExpertStore {
     using VramScoreFn = std::function<int(int, int)>;
 
     static constexpr int kReservedOwner = -2;
+    // Cap each individual pinned host allocation so Windows WDDM does not reject a single
+    // multi-GiB cudaHostAlloc call even when ample physical RAM is available.
+    static constexpr size_t kDefaultMaxChunkBytes = 256ULL << 20;
 
     struct Pool {
         size_t slot_bytes = 0;
         int n_slots = 0;
         int n_layers = 0;
+        int chunk_slots = 0;
         int clock_hand = 0;
         int vram_reclaim_hand = 0;
         int free_slots = 0;
-        uint8_t* data = nullptr;
+        std::vector<uint8_t*> chunks;
         std::vector<int> owner;       // slot -> expert idx (l * E + e), -1 if free, kReservedOwner if uncommitted
         std::vector<uint8_t> freq;    // clock / LFU score [0..7]
         std::vector<uint64_t> stamp;  // last access tick (protects current-batch slots)
         std::vector<uint64_t> fence;  // DMA fence sequence (must wait before overwriting)
+
+        uint8_t* slot_ptr(int s) const {
+            const int ci = s / chunk_slots;
+            const int off = s % chunk_slots;
+            return chunks[ci] + (size_t)off * slot_bytes;
+        }
+        int slot_chunk(int s) const { return s / chunk_slots; }
+        size_t slot_chunk_offset(int s) const { return (size_t)(s % chunk_slots) * slot_bytes; }
     };
 
     int n_layers = 0;
     int E = 0;
     bool active = false;
     bool all_in_ram = false;
+    size_t requested_ram_budget = 0;
+    bool budget_backed_off = false;
     uint64_t tick = 0;
     uint64_t ram_hits = 0;
     std::atomic<uint64_t> disk_hits{0};
@@ -748,23 +769,39 @@ struct HostExpertStore {
         bg_loading.clear();
     }
 
+    void free_pool_allocations() {
+        if (free_fn) {
+            for (auto& p : pools) {
+                for (auto* ptr : p.chunks)
+                    if (ptr) free_fn(ptr);
+                p.chunks.clear();
+                p.chunk_slots = 0;
+            }
+            for (auto* b : stage_bufs)
+                if (b) free_fn(b);
+        } else {
+            for (auto& p : pools) {
+                p.chunks.clear();
+                p.chunk_slots = 0;
+            }
+        }
+        stage_bufs.clear();
+        stage_bytes = 0;
+    }
+
     void release() {
         stop_bg_warm();
         io_pool.stop();
-        if (free_fn) {
-            for (auto& p : pools)
-                if (p.data) free_fn(p.data), p.data = nullptr;
-            for (auto* b : stage_bufs)
-                if (b) free_fn(b);
-        }
+        free_pool_allocations();
         pools.clear();
-        stage_bufs.clear();
         files.clear();
         disk.clear();
         layer_pool.clear();
         loc.clear();
         active = false;
         all_in_ram = false;
+        requested_ram_budget = 0;
+        budget_backed_off = false;
     }
 
     size_t total_ram_bytes() const {
@@ -782,10 +819,13 @@ struct HostExpertStore {
 
     // Configure per-size-class RAM pools to fit within `ram_budget`, open DirectFile handles,
     // and start the parallel disk I/O worker pool.
+    // Backing buffers are allocated in chunks of at most `max_chunk_bytes` and, if pinned host
+    // allocation hits an OS/driver limit (e.g. Windows WDDM), chunk size and RAM budget back off
+    // gracefully instead of discarding the entire pinned host store.
     void init(const std::vector<std::string>& shard_paths, int n_layers_in, int E_in,
               std::vector<DiskExpertLoc> disk_locs, size_t ram_budget, int io_threads, bool prefer_direct,
               AllocFn alloc_cb, FreeFn free_cb, WaitFenceFn wait_fence_cb = nullptr, int max_stage = 32,
-              bool always_stage = false) {
+              bool always_stage = false, size_t max_chunk_bytes = kDefaultMaxChunkBytes) {
         release();
         n_layers = n_layers_in;
         E = E_in;
@@ -793,6 +833,8 @@ struct HostExpertStore {
         alloc_fn = std::move(alloc_cb);
         free_fn = std::move(free_cb);
         wait_fence_fn = std::move(wait_fence_cb);
+        requested_ram_budget = ram_budget;
+        budget_backed_off = false;
         layer_pool.assign(n_layers, -1);
         loc.assign((size_t)n_layers * E, -1);
         bg_loading.assign((size_t)n_layers * E, 0);
@@ -826,69 +868,147 @@ struct HostExpertStore {
             ++pi;
         }
 
-        all_in_ram = (ram_budget >= total_model_exp);
-        if (all_in_ram) {
-            for (size_t p = 0; p < pools.size(); ++p) pools[p].n_slots = pmax[p];
-        } else {
-            // Distribute RAM slots proportionally across layer size classes.
-            auto used_for = [&](double spl) {
-                size_t u = 0;
-                for (size_t p = 0; p < pools.size(); ++p) {
-                    const int ns = std::clamp((int)std::floor(pools[p].n_layers * spl), 0, pmax[p]);
-                    u += (size_t)ns * pools[p].slot_bytes;
+        auto try_allocate = [&](size_t attempt_budget, size_t chunk_cap, size_t& allocated_bytes_out,
+                                size_t& max_ok_chunk_out, size_t& failed_chunk_out) -> bool {
+            free_pool_allocations();
+            allocated_bytes_out = 0;
+            max_ok_chunk_out = 0;
+            failed_chunk_out = 0;
+            all_in_ram = (attempt_budget >= total_model_exp);
+            if (all_in_ram) {
+                for (size_t p = 0; p < pools.size(); ++p) pools[p].n_slots = pmax[p];
+            } else {
+                // Distribute RAM slots proportionally across layer size classes.
+                auto used_for = [&](double spl) {
+                    size_t u = 0;
+                    for (size_t p = 0; p < pools.size(); ++p) {
+                        const int ns = std::clamp((int)std::floor(pools[p].n_layers * spl), 0, pmax[p]);
+                        u += (size_t)ns * pools[p].slot_bytes;
+                    }
+                    return u;
+                };
+                double lo = 0.0, hi = (double)E;
+                for (int it = 0; it < 60; ++it) {
+                    const double mid = 0.5 * (lo + hi);
+                    if (used_for(mid) <= attempt_budget) lo = mid;
+                    else hi = mid;
                 }
-                return u;
-            };
-            double lo = 0.0, hi = (double)E;
-            for (int it = 0; it < 60; ++it) {
-                const double mid = 0.5 * (lo + hi);
-                if (used_for(mid) <= ram_budget) lo = mid;
-                else hi = mid;
-            }
-            size_t used = 0;
-            for (size_t p = 0; p < pools.size(); ++p) {
-                pools[p].n_slots = std::clamp((int)std::floor(pools[p].n_layers * lo), 0, pmax[p]);
-                used += (size_t)pools[p].n_slots * pools[p].slot_bytes;
-            }
-            size_t rem = ram_budget > used ? ram_budget - used : 0;
-            bool grew = true;
-            while (grew) {
-                grew = false;
+                size_t used = 0;
                 for (size_t p = 0; p < pools.size(); ++p) {
-                    if (pools[p].n_slots < pmax[p] && pools[p].slot_bytes <= rem) {
-                        ++pools[p].n_slots;
-                        rem -= pools[p].slot_bytes;
-                        grew = true;
+                    pools[p].n_slots = std::clamp((int)std::floor(pools[p].n_layers * lo), 0, pmax[p]);
+                    used += (size_t)pools[p].n_slots * pools[p].slot_bytes;
+                }
+                size_t rem = attempt_budget > used ? attempt_budget - used : 0;
+                bool grew = true;
+                while (grew) {
+                    grew = false;
+                    for (size_t p = 0; p < pools.size(); ++p) {
+                        if (pools[p].n_slots < pmax[p] && pools[p].slot_bytes <= rem) {
+                            ++pools[p].n_slots;
+                            rem -= pools[p].slot_bytes;
+                            grew = true;
+                        }
                     }
                 }
             }
-        }
 
-        // Allocate pinned host buffers per pool.
-        for (auto& P : pools) {
-            if (P.n_slots <= 0) continue;
-            P.data = alloc_fn((size_t)P.n_slots * P.slot_bytes);
-            if (!P.data) throw std::bad_alloc();
-            P.owner.assign(P.n_slots, -1);
-            P.freq.assign(P.n_slots, 0);
-            P.stamp.assign(P.n_slots, 0);
-            P.fence.assign(P.n_slots, 0);
-            P.free_slots = P.n_slots;
-            P.vram_reclaim_hand = 0;
-        }
-
-        // Allocate small staging ring if any pool has fewer slots than a batch (or caller wants streaming bypass).
-        bool need_stage = always_stage && !all_in_ram;
-        for (const auto& P : pools)
-            if (P.n_slots < max_stage) need_stage = true;
-        if (need_stage && max_stage > 0 && max_sb > 0) {
-            stage_bytes = max_sb;
-            stage_bufs.resize(max_stage, nullptr);
-            for (int i = 0; i < max_stage; ++i) {
-                stage_bufs[i] = alloc_fn(stage_bytes);
-                if (!stage_bufs[i]) throw std::bad_alloc();
+            // Allocate chunked pinned host buffers per pool.
+            for (auto& P : pools) {
+                if (P.n_slots <= 0) continue;
+                const size_t cap = std::max(chunk_cap, P.slot_bytes);
+                P.chunk_slots = (int)std::clamp<size_t>(cap / P.slot_bytes, 1, (size_t)P.n_slots);
+                const int n_chunks = (P.n_slots + P.chunk_slots - 1) / P.chunk_slots;
+                P.chunks.reserve(n_chunks);
+                for (int c = 0; c < n_chunks; ++c) {
+                    const int sc = std::min(P.chunk_slots, P.n_slots - c * P.chunk_slots);
+                    const size_t cbytes = (size_t)sc * P.slot_bytes;
+                    uint8_t* ptr = alloc_fn(cbytes);
+                    if (!ptr) {
+                        failed_chunk_out = cbytes;
+                        free_pool_allocations();
+                        return false;
+                    }
+                    P.chunks.push_back(ptr);
+                    allocated_bytes_out += cbytes;
+                    max_ok_chunk_out = std::max(max_ok_chunk_out, cbytes);
+                }
             }
+
+            // Allocate small staging ring if any pool has fewer slots than a batch (or caller wants streaming bypass).
+            bool need_stage = always_stage && !all_in_ram;
+            for (const auto& P : pools)
+                if (P.n_slots < max_stage) need_stage = true;
+            if (need_stage && max_stage > 0 && max_sb > 0) {
+                stage_bytes = max_sb;
+                stage_bufs.reserve(max_stage);
+                for (int i = 0; i < max_stage; ++i) {
+                    uint8_t* ptr = alloc_fn(stage_bytes);
+                    if (!ptr) {
+                        failed_chunk_out = stage_bytes;
+                        free_pool_allocations();
+                        return false;
+                    }
+                    stage_bufs.push_back(ptr);
+                    allocated_bytes_out += stage_bytes;
+                    max_ok_chunk_out = std::max(max_ok_chunk_out, stage_bytes);
+                }
+            }
+
+            for (auto& P : pools) {
+                if (P.n_slots <= 0) {
+                    P.owner.clear();
+                    P.freq.clear();
+                    P.stamp.clear();
+                    P.fence.clear();
+                    P.free_slots = 0;
+                    P.clock_hand = 0;
+                    P.vram_reclaim_hand = 0;
+                    continue;
+                }
+                P.owner.assign(P.n_slots, -1);
+                P.freq.assign(P.n_slots, 0);
+                P.stamp.assign(P.n_slots, 0);
+                P.fence.assign(P.n_slots, 0);
+                P.free_slots = P.n_slots;
+                P.clock_hand = 0;
+                P.vram_reclaim_hand = 0;
+            }
+            return true;
+        };
+
+        size_t attempt = ram_budget;
+        size_t cur_chunk = (max_chunk_bytes > 0) ? max_chunk_bytes : kDefaultMaxChunkBytes;
+        const size_t min_budget = (ram_budget > 0 && max_sb > 0)
+            ? std::min(max_sb * 16, std::max(max_sb, ram_budget / 4))
+            : 0;
+        const size_t stage_reserve = (max_stage > 0 && max_sb > 0) ? (size_t)max_stage * max_sb : 0;
+        bool allocated_ok = false;
+        for (int tries = 0; tries < 32; ++tries) {
+            size_t got = 0, max_ok_chunk = 0, failed_chunk = 0;
+            if (try_allocate(attempt, cur_chunk, got, max_ok_chunk, failed_chunk)) {
+                budget_backed_off = (attempt < ram_budget);
+                allocated_ok = true;
+                break;
+            }
+            if (attempt == 0) break;
+            if (failed_chunk > max_ok_chunk && failed_chunk > max_sb && cur_chunk > max_sb) {
+                // Failed on a larger chunk than any that succeeded so far (e.g. Windows per-allocation cap):
+                // halve chunk size before reducing total RAM budget.
+                const size_t next_chunk = std::max(max_sb, std::min(cur_chunk, failed_chunk) / 2);
+                if (next_chunk < cur_chunk) {
+                    cur_chunk = next_chunk;
+                    continue;
+                }
+            }
+            if (got == 0) break;
+            const size_t cap_from_got = (got > stage_reserve) ? ((got - stage_reserve) * 7 / 8) : 0;
+            const size_t cap_from_prev = (attempt * 3) / 4;
+            size_t next_budget = (cap_from_got > 0) ? std::min(cap_from_prev, cap_from_got) : cap_from_prev;
+            if (next_budget >= attempt) next_budget = (attempt > max_sb) ? (attempt - max_sb) : 0;
+            if (next_budget < min_budget) break;
+            attempt = next_budget;
         }
+        if (!allocated_ok) throw std::bad_alloc();
 
         io_pool.start(std::max(1, io_threads));
         active = true;
@@ -921,7 +1041,7 @@ struct HostExpertStore {
         Pool& P = pools[p];
         for (int s = 0; s < P.n_slots; ++s) {
             if (P.owner[s] == -1) {
-                std::memcpy(P.data + (size_t)s * P.slot_bytes, src, disk[idx].slot_bytes());
+                std::memcpy(P.slot_ptr(s), src, disk[idx].slot_bytes());
                 P.owner[s] = idx;
                 P.freq[s] = init_freq;
                 P.stamp[s] = 0;
@@ -1016,7 +1136,7 @@ struct HostExpertStore {
                 loc[idx] = s;
                 if (P.free_slots > 0) --P.free_slots;
                 const size_t sb = disk[idx].slot_bytes();
-                jobs.push_back({l, e, (int)p, s, P.data + (size_t)s * P.slot_bytes, sb});
+                jobs.push_back({l, e, (int)p, s, P.slot_ptr(s), sb});
                 res.bytes += sb;
             }
         }
@@ -1198,7 +1318,7 @@ struct HostExpertStore {
         P.stamp[s] = cur_tick;
         P.freq[s] = 0;
         P.fence[s] = 0;
-        return {p, s, idx, init_freq, cur_tick, P.data + (size_t)s * P.slot_bytes, disk[idx].slot_bytes()};
+        return {p, s, idx, init_freq, cur_tick, P.slot_ptr(s), disk[idx].slot_bytes()};
     }
 
     void commit_demote(const DemoteReservation& r, uint64_t fence_seq) {
@@ -1276,7 +1396,7 @@ struct HostExpertStore {
                     P.stamp[s] = 0;
                     P.fence[s] = 0;
                     bg_loading[idx] = 1;
-                    dst = P.data + (size_t)s * P.slot_bytes;
+                    dst = P.slot_ptr(s);
                 }
                 bool ok = true;
                 try {
@@ -1340,7 +1460,7 @@ struct HostExpertStore {
                     P.stamp[s] = cur_tick;
                     if (allow_evict && P.freq[s] < 7) ++P.freq[s];
                     P.fence[s] = fence_seq;
-                    on_ready(i, P.data + (size_t)s * P.slot_bytes, disk[idx].slot_bytes());
+                    on_ready(i, P.slot_ptr(s), disk[idx].slot_bytes());
                 } else {
                     disk_jobs.push_back({i, l, e, p, -1, false, nullptr, disk[idx].slot_bytes()});
                 }
@@ -1357,7 +1477,7 @@ struct HostExpertStore {
                     P.stamp[s] = cur_tick;
                     if (allow_evict && P.freq[s] < 7) ++P.freq[s];
                     P.fence[s] = fence_seq;
-                    on_ready(i, P.data + (size_t)s * P.slot_bytes, disk[idx].slot_bytes());
+                    on_ready(i, P.slot_ptr(s), disk[idx].slot_bytes());
                 } else {
                     disk_jobs.push_back({i, l, e, p, -1, false, nullptr, disk[idx].slot_bytes()});
                 }
@@ -1416,7 +1536,7 @@ struct HostExpertStore {
                     if (loc[idx] >= 0) {
                         J.slot = loc[idx];
                         J.dup = true;
-                        J.dst = P.data + (size_t)J.slot * P.slot_bytes;
+                        J.dst = P.slot_ptr(J.slot);
                         continue;
                     }
                     const int s = alloc_ram_slot(P, cur_tick, allow_evict, vram_score, false);
@@ -1428,7 +1548,7 @@ struct HostExpertStore {
                         if (sync_bg) bg_loading[idx] = 1;
                         else loc[idx] = s;
                         J.slot = s;
-                        J.dst = P.data + (size_t)s * P.slot_bytes;
+                        J.dst = P.slot_ptr(s);
                     } else {
                         if (stage_bufs.empty() || stage_next >= (int)stage_bufs.size())
                             throw std::runtime_error("HostExpertStore: staging buffer exhausted (chunk batch <= max_stage)");

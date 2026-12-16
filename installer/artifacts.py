@@ -11,14 +11,14 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-RELEASE = "0.4.0"
+RELEASE = "0.4.1"
 # Size, mtime and digest of files already checked, so a re-run skips hashing tens of GB.
 VERIFIED = Path(__file__).resolve().parents[1] / ".tintero" / "verified.json"
 ENGINES = {
-    "linux-aarch64-cuda.tar.gz": "2ae12e7988cb3bb6da014b5244b959324a5962a9fc81531d4c5baaaa1723c315",
-    "linux-x86_64-cuda.tar.gz": "ad1127a255f7195f87e9c3d1aea41b9cb3cb1e4c5ee542cf6ef0f3acc86cb5f9",
-    "linux-x86_64-hip-gfx1100.tar.gz": "32fbf8158380d77daf76c2cd0c6ddf10717f471c05278c44b0184d29cd82e7c6",
-    "windows-x86_64-cuda.zip": "bd812d91749de3daee4c1795a95257ebe9fb4cfdd397ca46b5a310e8d92c5e93",
+    "linux-aarch64-cuda.tar.gz": "5a114aa0df0544e91b49c098cd38730769f54b7d1ea774dcf37f8df06019ec9d",
+    "linux-x86_64-cuda.tar.gz": "738543a1a94a6c7b7c975fdcefeaf77739472fdb8af864d2dcd337d8ce0728ea",
+    "linux-x86_64-hip-gfx1100.tar.gz": "ae73c0c172828140a9689a51d5741cb76e19aac49a207d531533b053a1175966",
+    "windows-x86_64-cuda.zip": "237f4f47c2486e2d7ac0a0d49e4a0cdbf496bd37401eb6d20839e3a7e649b893",
 }
 
 # Remote path, exact size, LFS SHA-256. The engine discovers adjacent numbered shards.
@@ -35,23 +35,18 @@ MODELS = {
         ],
     ),
     "q4": (
-        "ggml-org/Qwen4-35B-A3B-GGUF",
-        "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+        "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        "fb2076cf859b596140ca665b2f51b4d5ed91568d",
         [
             (
-                "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
-                10948032,
-                "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+                "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+                20924383520,
+                "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374",
             ),
             (
-                "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
-                27989660224,
-                "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
-            ),
-            (
-                "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
-                4897230240,
-                "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+                "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                21760487616,
+                "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
             ),
         ],
     ),
@@ -77,7 +72,7 @@ MODELS = {
 def files(key, profile=None, directory=Path("models")):
     repo, revision, parts = MODELS[key]
     for remote, size, digest in parts:
-        name = remote if key != "iq3" or "/" not in remote else parts[0][0].replace("00001", "00002")
+        name = remote if "/" not in remote else parts[0][0].replace("00001", "00002")
         yield directory / name, f"https://huggingface.co/{repo}/resolve/{revision}/{remote}", size, digest
     if profile == "dgx-spark-quality":
         yield (

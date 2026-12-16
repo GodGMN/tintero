@@ -516,6 +516,130 @@ class Serving(unittest.TestCase):
         self.assertIn(EFFORT + "0" + END, tok.decode(eng.prompts[0]))   # (thinking off for a required call)
         self.assertEqual(got["calls"], [("get_weather", {"city": "Rome"})])
 
+    def test_required_single_tool_prefills_call_with_and_without_thinking_budget(self):
+        calc = [{"type": "function", "function": {
+            "name": "calculator", "description": "Evaluate an arithmetic expression",
+            "parameters": {"type": "object", "properties": {"expression": {"type": "string"}},
+                           "required": ["expression"]}}}]
+        ask = [{"role": "user", "content": "What is 7 times 8?"}]
+        payload = '{"name":"calculator","args":{"expression":"7*8"}}' + END
+        for fields, default_budget in (
+            ({}, 0),
+            ({"thinking_budget": 0}, 0),
+            ({"thinking_budget": 64}, 0),
+            ({}, 64),
+            ({"reasoning_effort": "high", "thinking_budget": 0}, 64),
+        ):
+            with self.subTest(fields=fields, default_budget=default_budget):
+                svc, eng, tok = service(payload, model_name="inkling-2-mini")
+                svc.think_budget = default_budget
+                got = answer(svc, {"messages": ask, "tools": calc, "tool_choice": "required", **fields})
+                want = tok.encode(MODEL + "calculator" + CALL, parse_special=True)
+                self.assertEqual(eng.prompts[0][-len(want):], want)
+                self.assertIn(EFFORT + "0" + END, tok.decode(eng.prompts[0]))
+                self.assertEqual(got["calls"], [("calculator", {"expression": "7*8"})])
+                self.assertEqual((got["reasoning"], got["content"], len(eng.prompts)), ("", "", 1))
+
+    def test_required_single_tool_over_http(self):
+        fn = TOOLS[0]["function"]
+        payload = '{"name":"get_weather","args":{"city":"Rome"}}' + END + EOS
+        for path in ("chat/completions", "messages", "responses"):
+            with self.subTest(path=path):
+                svc, eng, tok = service(payload, model_name="inkling-2-mini")
+                httpd = server.serve(svc, port=0)
+                try:
+                    if path == "responses":
+                        body = {"input": "Weather in Rome?", "tools": [{"type": "function", **fn}],
+                                "tool_choice": "required"}
+                    elif path == "messages":
+                        body = {"messages": ASK, "max_tokens": 256,
+                                "tools": [{"name": fn["name"], "input_schema": fn["parameters"]}],
+                                "tool_choice": {"type": "any"}}
+                    else:
+                        body = {"messages": ASK, "max_tokens": 256, "tools": TOOLS, "tool_choice": "required",
+                                "thinking_budget": 0}
+                    req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}/v1/{path}",
+                                                 json.dumps(body).encode(), {"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=10) as response:
+                        out = json.loads(response.read().decode())
+                    want = tok.encode(MODEL + "get_weather" + CALL, parse_special=True)
+                    self.assertEqual(eng.prompts[0][-len(want):], want)
+                    if path == "chat/completions":
+                        self.assertEqual(out["choices"][0]["finish_reason"], "tool_calls")
+                        tc = out["choices"][0]["message"]["tool_calls"][0]["function"]
+                        self.assertEqual((tc["name"], json.loads(tc["arguments"])), ("get_weather", {"city": "Rome"}))
+                    elif path == "messages":
+                        self.assertEqual(out["stop_reason"], "tool_use")
+                        use = [c for c in out["content"] if c["type"] == "tool_use"]
+                        self.assertEqual((use[0]["name"], use[0]["input"]), ("get_weather", {"city": "Rome"}))
+                    else:
+                        self.assertEqual(out["status"], "completed")
+                        fcs = [item for item in out["output"] if item["type"] == "function_call"]
+                        self.assertEqual((fcs[0]["name"], json.loads(fcs[0]["arguments"])),
+                                         ("get_weather", {"city": "Rome"}))
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+    def test_required_multiple_tools_instructs_call_and_respects_thinking_budget(self):
+        tools = TOOLS + [{"type": "function", "function": {
+            "name": "calculator", "description": "Evaluate arithmetic",
+            "parameters": {"type": "object", "properties": {"expression": {"type": "string"}},
+                           "required": ["expression"]}}}]
+        ask = [{"role": "user", "content": "What is 7 times 8?"}]
+
+        # Without a thinking budget (or thinking_budget=0), thinking stays enabled and does not prefill bare MODEL.
+        for extra in ({}, {"thinking_budget": 0}):
+            with self.subTest(case="no_budget", extra=extra):
+                svc, eng, tok = service(
+                    MODEL + THINK + "Use calculator." + END + call("calculator", {"expression": "7*8"}),
+                    model_name="inkling-2-mini",
+                )
+                got = answer(svc, {"messages": ask, "tools": tools, "tool_choice": "required", **extra})
+                prompt = tok.decode(eng.prompts[0])
+                self.assertFalse(prompt.endswith(MODEL))
+                self.assertIn("You must call one of the available tools", prompt)
+                self.assertNotIn(EFFORT + "0" + END, prompt)
+                self.assertEqual(got["reasoning"], "Use calculator.")
+                self.assertEqual(got["calls"], [("calculator", {"expression": "7*8"})])
+                self.assertEqual(len(eng.prompts), 1)
+
+        # With a positive thinking budget, reaching the budget closes only with END so a tool call can follow.
+        with self.subTest(case="positive_budget"):
+            svc, eng, tok = service(
+                MODEL + THINK + "abcdef",
+                call("calculator", {"expression": "7*8"}),
+                model_name="inkling-2-mini",
+            )
+            got = answer(svc, {"messages": ask, "tools": tools, "tool_choice": "required",
+                               "thinking_budget": 3, "max_tokens": 256})
+            self.assertEqual(got["reasoning"], "abc")
+            self.assertEqual(got["calls"], [("calculator", {"expression": "7*8"})])
+            self.assertEqual(len(eng.prompts), 2)
+            self.assertEqual(tok.decode(eng.prompts[1][len(eng.prompts[0]):]), MODEL + THINK + "abc" + END)
+
+        # With thinking explicitly disabled by the caller, empty thinking is closed with END and a tool call follows.
+        with self.subTest(case="thinking_disabled"):
+            svc, eng, tok = service(
+                MODEL + THINK + "secret",
+                call("calculator", {"expression": "7*8"}),
+                model_name="inkling-2-mini",
+            )
+            got = answer(svc, {"messages": ask, "tools": tools, "tool_choice": "required",
+                               "reasoning_effort": "none", "max_tokens": 256})
+            self.assertEqual(got["reasoning"], "")
+            self.assertEqual(got["calls"], [("calculator", {"expression": "7*8"})])
+            self.assertEqual(tok.decode(eng.prompts[1][len(eng.prompts[0]):]), MODEL + THINK + END)
+
+    def test_inkling_guard_counts_prompt_trailing_model_marker(self):
+        tok = InkTok()
+        marks = {m: tok.special_tokens[m] for m in InklingRewriter.MARKS if m in tok.special_tokens}
+        guard = loop_guard.InklingGuard(marks, marks[MODEL])
+        self.assertEqual(guard.empty_span, 1)
+        self.assertIsNone(guard.push(marks[THINK], 1))
+        self.assertIsNone(guard.push(marks[END], 2))
+        self.assertEqual(guard.empty_span, 3)
+
     def test_pictures_are_refused_in_plain_words(self):
         for name in ("inkling-2-small", "inkling-2-mini"):
             with self.subTest(name=name):

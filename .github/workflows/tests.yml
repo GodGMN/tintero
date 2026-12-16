@@ -44,15 +44,33 @@ jobs:
       - name: The AMD build's CUDA names all mapped (include/strata/hip_compat)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
       - name: Configure without a GPU SDK
-        run: cmake -S . -B build-check -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF
+        run: cmake -S . -B build-check -DTINTERO_ENABLE_CUDA=OFF -DTINTERO_ENABLE_HIP=OFF
       - name: Speculative metrics record fixture
         run: |
           c++ -std=c++20 -Isrc tests/spec_metrics_test.cpp -o build-check/spec_metrics_test
           build-check/spec_metrics_test
+      - name: Exact 2-stage bit-plane LM head tests
+        run: |
+          c++ -std=c++20 -O2 -Isrc tests/head_bitplane_test.cpp -o build-check/head_bitplane_test
+          build-check/head_bitplane_test
       - name: Memory pre-check planner and GGUF page release
         run: |
           c++ -std=c++20 -pthread -Isrc/ik2 tests/ik2_memory_plan_test.cpp -o build-check/ik2_memory_plan_test
           build-check/ik2_memory_plan_test
+      - name: Coda 4-bit transcoding (Q8_0 to NVFP4 / IQ4_NL) and 16 GB resident plan
+        run: |
+          c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_coda_transcode_test.cpp -o build-check/ik2_coda_transcode_test
+          build-check/ik2_coda_transcode_test
+      - name: RAM and disk prefix parking
+        run: |
+          c++ -std=c++20 -O2 -pthread tests/prefix_store_test.cpp src/prefix_store.cpp -o build-check/prefix_store_test
+          build-check/prefix_store_test
+          c++ -std=c++20 -O2 -pthread tests/persistent_prefix_test.cpp src/persistent_prefix.cpp -o build-check/persistent_prefix_test
+          build-check/persistent_prefix_test
+      - name: Q8_ROW loop-controller quantization and memory plan tests
+        run: |
+          c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_loop_q8_test.cpp -o build-check/ik2_loop_q8_test
+          build-check/ik2_loop_q8_test
       - name: Qwen4 block projection direction fixture
         run: |
           c++ -std=c++20 tests/qwen4_block_projection_test.cpp -o build-check/qwen4_block_projection_test
@@ -67,7 +85,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/venv/bin/python" -m unittest \
             tools.test_ablate_fit tools.test_hip_compat tools.test_ik2_ablate_packaging \
-            tools.test_maya_names tools.test_spec_metrics tools.test_strata_tokenizer tools.test_tintero_settings \
+            tools.test_maya_names tools.test_qwen4_native_check tools.test_spec_metrics tools.test_strata_tokenizer tools.test_tintero_settings \
             tools.test_tokenizer_inkling
       - name: Docker startup and Compose profiles
         run: |
@@ -100,17 +118,20 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ccache cmake g++ ninja-build python3-numpy
           cmake -S /src -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON \
+            -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON \
             -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;89-real" \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-cuda --parallel 2 --target \
             tintero ik2_kernels_test ik2_dflash2_test ik2_host_ref_test \
-            ik2_served_policy_test ik2_host_store_test ik2_memory_plan_test ik2_sampler_test \
-            qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test
+            ik2_served_policy_test ik2_host_store_test ik2_memory_plan_test ik2_coda_transcode_test ik2_loop_q8_test ik2_sampler_test \
+            head_bitplane_test qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test
           build-cuda/ik2_sampler_test
           build-cuda/ik2_served_policy_test
           build-cuda/ik2_host_store_test
           build-cuda/ik2_memory_plan_test
+          build-cuda/head_bitplane_test
+          build-cuda/ik2_coda_transcode_test
+          build-cuda/ik2_loop_q8_test
           ctest --test-dir build-cuda -R ^qwen4_cpu_experts_test$ --output-on-failure
           build-cuda/qwen4_lora_test
           build-cuda/qwen4_ple_file_rows_test
@@ -129,13 +150,21 @@ jobs:
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
           call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cmake -S . -B build-check -G Ninja -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF || exit /b 1
+          cmake -S . -B build-check -G Ninja -DTINTERO_ENABLE_CUDA=OFF -DTINTERO_ENABLE_HIP=OFF || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_served_policy_test.cpp /Fe:ik2_served_policy_test.exe || exit /b 1
           ik2_served_policy_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_host_store_test.cpp /Fe:ik2_host_store_test.exe || exit /b 1
           ik2_host_store_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\prefix_store_test.cpp src\prefix_store.cpp /Fe:prefix_store_test.exe || exit /b 1
+          prefix_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_memory_plan_test.cpp /Fe:ik2_memory_plan_test.exe || exit /b 1
           ik2_memory_plan_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc tests\head_bitplane_test.cpp /Fe:head_bitplane_test.exe || exit /b 1
+          head_bitplane_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_coda_transcode_test.cpp /Fe:ik2_coda_transcode_test.exe || exit /b 1
+          ik2_coda_transcode_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_loop_q8_test.cpp /Fe:ik2_loop_q8_test.exe || exit /b 1
+          ik2_loop_q8_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_sampler_test.cpp /Fe:ik2_sampler_test.exe || exit /b 1
           ik2_sampler_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_lora_test.cpp /Fe:qwen4_lora_test.exe || exit /b 1

@@ -8,7 +8,7 @@
 # logs into DIR.tar.gz. A step that fails on the real model is retried with the fallbacks of docs/qwen4/HIP.md
 # (no decode graph, no elastic VMM, FP16 MoE, FP32 kernels) to show which part breaks.
 #
-#   step 1  unit tests of the ported pieces (mma emulation, top-20, head proxy, elastic VMM)
+#   step 1  unit tests (MMA emulation, RDNA 3 WMMA parity, top-20, head proxy, IQ decoding, top-k, elastic VMM, gfx1201 projections, mixer, PLE, recurrent and MoE kernels)
 #   step 2  tools/qwen4_gpu_parity.py on a synthetic model (no download)
 #   step 3  tools/qwen4_native_check.py on the real Q4_K_M GGUF (with --model)
 #   step 4  prompt reading (4K and 16K tokens) and decode, KV f16 and q8, with and without the MTP head
@@ -97,13 +97,17 @@ note "results: $out"
 note "system: $(grep -m1 'Marketing Name' "$out/system.log" | sed 's/.*: *//') / $(awk '/^Mem:/{print $2" MiB RAM"}' "$out/system.log")"
 
 # ---------------------------------------------------------------- build
+unit_tests=(
+    qwen4_mma_emulation_test qwen4_top20_test qwen4_head_proxy_test qwen4_iq_lowbit_test
+    qwen4_elastic_vmm_test qwen4_qsa_topk_test qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
+    qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test qwen4_moe_down_test
+)
 if [ $do_build -eq 1 ] || [ ! -x "$engine" ]; then
     rocm=${ROCM_PATH:-/opt/rocm}
     run build-configure 600 cmake -S "$root" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="$rocm" \
         -DCMAKE_HIP_COMPILER="$rocm/llvm/bin/clang++" -DCMAKE_HIP_ARCHITECTURES="$arch" -DGPU_TARGETS="$arch"
-    run build 5400 cmake --build "$build_dir" -j"$(nproc)" --target tintero qwen4_mma_emulation_test \
-        qwen4_top20_test qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test
+    run build 5400 cmake --build "$build_dir" -j"$(nproc)" --target tintero "${unit_tests[@]}"
 fi
 if [ ! -x "$engine" ]; then
     note "no engine at $engine; stopping"
@@ -112,7 +116,7 @@ if [ ! -x "$engine" ]; then
 fi
 
 # ---------------------------------------------------------------- step 1: unit tests
-for test in qwen4_mma_emulation_test qwen4_top20_test qwen4_head_proxy_test qwen4_iq_lowbit_test qwen4_elastic_vmm_test; do
+for test in "${unit_tests[@]}"; do
     if [ -x "$build_dir/$test" ]; then
         run "1-$test" 300 "$build_dir/$test"
     else
@@ -139,10 +143,8 @@ if [ -z "$model" ] || [ ! -f "$model" ]; then
     [ -n "$model" ] && failures=$((failures + 1)) && note "   no file at $model"
 else
     note "page cache before loading: $(free -m | awk '/^Mem:/{print "available "$7" MiB"}')"
-    reference_bytes=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["model_bytes"])' \
-        "$root/tests/qwen4_native_greedy.json")
     check() { "$python" "$root/tools/qwen4_native_check.py" --engine "$engine" --model "$model" "$@"; }
-    if [ "$(stat -c %s "$model")" = "$reference_bytes" ]; then
+    if check --check-model > /dev/null 2>&1; then
         if ! run 3-native-check 3600 check; then
             # Which fallback fixes it, one at a time, on the code prompt.
             TINTERO_QWEN4_NO_GRAPH=1 run 3-native-check-no-graph 1800 check --case code
@@ -152,9 +154,9 @@ else
             TINTERO_QWEN4_FP32=1 run 3-native-check-fp32 1800 check --case code
         fi
     else
-        # The reference tokens belong to ggml-org's single-file Q4_K_M; any other GGUF only shows it runs
+        # Other GGUFs have no reference tokens. Check that they run
         # (prompt: the "code" case, "def add(a, b):\n    return").
-        note "== 3-native-check: SKIP, $(basename "$model") is not the $reference_bytes-byte reference GGUF"
+        note "== 3-native-check: SKIP, $(basename "$model") does not match a reference GGUF"
         run 3-smoke 1800 "$engine" --model "$model" --tokens 727,884,2784,11,292,1590,198,262,460 \
             --gen 64 --ctx 4096
         TINTERO_QWEN4_FP32=1 run 3-smoke-fp32 1800 "$engine" --model "$model" \

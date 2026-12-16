@@ -1,5 +1,5 @@
 // The page shell: polls /health and /metrics, keeps the masthead's state current and switches pages by the URL hash.
-import {ApiError, S, api, emit, onChange, setText} from "./lib.js";
+import {ApiError, S, api, emit, icon, onChange, setText} from "./lib.js";
 import * as monitor from "./monitor.js";
 import * as chat from "./chat.js";
 import * as settings from "./settings.js";
@@ -48,9 +48,6 @@ async function pollMetrics() {
       S.metrics = await api(monitor.showAll() ? "metrics?requests=all" : "metrics");
       metricFails = 0;
       if (S.conn === "key") S.conn = "ok";
-      const state = S.metrics.live && S.metrics.live.state;
-      // what a running request is writing (any client's: an agent's tool call too) - only while one runs
-      S.live = state === "generating" || state === "reading" ? await api("status").catch(() => null) : null;
       // capacity and queue, and the models a request can name (LoRA aliases): they change rarely
       if (tick % 5 === 0) S.status = await api("v1/status").catch(() => S.status);
       if (tick % 30 === 0) S.models = await api("v1/models").then((r) => r.data || []).catch(() => S.models);
@@ -67,14 +64,13 @@ async function pollMetrics() {
 // ---------------------------------------------------------------- masthead
 const STATES = {
   idle: "Ready", generating: "Writing", reading: "Reading the prompt", unloaded: "Model unloaded",
-  reloading: "Reloading the model", updating: "Updating", loading: "Loading the model",
+  reloading: "Reloading the model", loading: "Loading the model",
   down: "Server unreachable", key: "API key needed", connecting: "Connecting",
 };
 export function serverState() {
   if (S.conn === "down" || S.conn === "key" || S.conn === "connecting") return S.conn;
   const h = S.health;
   if (h && h.status === "reloading") return "reloading";
-  if (h && h.status === "updating") return "updating";
   if (h && h.unloaded) return "unloaded";
   if (h && !h.ready) return "loading";
   return (S.metrics && S.metrics.live && S.metrics.live.state) || "idle";
@@ -106,10 +102,32 @@ function masthead() {
     notice.className = "notice bad";
     notice.textContent = "The server is not answering. The page reconnects by itself when it is back.";
     notice.hidden = false;
+  } else if (h && h.load_error && s !== "loading") {
+    notice.className = "notice bad";
+    notice.textContent = `The model did not load: ${h.load_error}. The next message tries again.`;
+    notice.hidden = false;
   } else {
     notice.hidden = true;
   }
 }
+
+// ---------------------------------------------------------------- light and dark
+// theme.js picked one before the first paint; the button switches and remembers it, and until it is pressed the page
+// follows the system's
+const system = matchMedia("(prefers-color-scheme: dark)");
+function theme(name, keep) {
+  document.documentElement.dataset.theme = name;
+  if (keep) localStorage.setItem("tintero.theme", name);
+  const b = $("theme");
+  const next = name === "dark" ? "light" : "dark";
+  b.replaceChildren(icon(next === "dark" ? "moon" : "sun", 18));
+  b.title = `Switch to ${next} mode`;
+  b.setAttribute("aria-label", b.title);
+}
+$("theme").addEventListener("click", () =>
+  theme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true));
+system.addEventListener("change", (e) => { if (!localStorage.getItem("tintero.theme")) theme(e.matches ? "dark" : "light"); });
+theme(document.documentElement.dataset.theme || "light");
 
 onChange(masthead);
 onChange(() => { if (current && mounted.has(current)) pages[current].update?.(); });

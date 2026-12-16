@@ -260,16 +260,20 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
                     CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        "gemm_bf");
 }
-void project_backbone(Drafter* d, Backbone w, int n, int kdim, const uint16_t* x, int rows, float* y, int ld) {
+void project_backbone(Drafter* d, Backbone w, int n, int kdim, const uint16_t* x, int rows, float* y, int ld,
+                      [[maybe_unused]] int active = 1) {
     if (d->bits == 16) return gemm_bf(d, w.data, n, kdim, x, rows, y, ld);
 #ifndef STRATA_USE_HIP
     if (d->bits == 8) df2::project_rows<false, 8>(w.data, x, n, kdim, rows, y, ld, d->s, w.scales);
     else df2::project_rows<false, 4>(w.data, x, n, kdim, rows, y, ld, d->s, w.scales);
 #else
     auto* weights = reinterpret_cast<const uint8_t*>(w.data);
-    static const bool df2_mv8 = !getenv("IK2_DF2_MV8") || atoi(getenv("IK2_DF2_MV8"));
-    if (df2_mv8 && rows == 8 && kdim % 256 == 0 && ((uintptr_t)weights & 7) == 0 && ((uintptr_t)x & 15) == 0) {
-        const unsigned blocks = (unsigned)((n + 3) / 4);
+    // Mode 2 keeps the independent eight-row reduction order across proposal slots.
+    // Context writes still use the original dispatch even for multiples of eight.
+    static const int df2_mv8 = getenv("IK2_DF2_MV8") ? atoi(getenv("IK2_DF2_MV8")) : 1;
+    const int groups = df2_mv8 == 2 ? active : 1;
+    if (df2_mv8 && rows == groups * kBlock && kdim % 256 == 0 && ((uintptr_t)weights & 7) == 0 && ((uintptr_t)x & 15) == 0) {
+        const dim3 blocks((n + 3) / 4, groups);
         if (d->bits == 8) df2::project_quant_mv8<8><<<blocks, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, y, ld);
         else df2::project_quant_mv8<4><<<blocks, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, y, ld);
         return;

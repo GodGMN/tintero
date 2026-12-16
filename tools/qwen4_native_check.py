@@ -50,6 +50,33 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def select_reference(model, fixture, requested=None, check_hash=False):
+    size = model.stat().st_size
+    if size == fixture["model_bytes"]:
+        files = [(model, fixture["model_sha256"])]
+        available = ("fp32", "llama-cuda")
+    else:
+        shards = fixture["shards"]
+        suffix = f"-00001-of-{len(shards):05d}.gguf"
+        if not model.name.endswith(suffix):
+            raise ValueError(f"expected the single-file Q4_K_M or its first shard (*{suffix})")
+        stem = model.name[:-len(suffix)]
+        files = []
+        for i, shard in enumerate(shards, 1):
+            path = model.with_name(f"{stem}-{i:05d}-of-{len(shards):05d}.gguf")
+            if path.stat().st_size != shard["bytes"]:
+                raise ValueError(f"{path.name}: size differs from the reference Q4_K_M shard")
+            files.append((path, shard["sha256"]))
+        available = ("sharded-cuda",)
+    if requested and requested not in available:
+        raise ValueError(f"reference {requested} does not apply to this model, use {', '.join(available)}")
+    if check_hash:
+        for path, digest in files:
+            if sha256(path) != digest:
+                raise ValueError(f"{path.name}: SHA-256 differs from the reference Q4_K_M")
+    return requested or available[0]
+
+
 def main():
     reference = json.loads(FIXTURE.read_text())
     cases = reference["cases"]
@@ -58,26 +85,29 @@ def main():
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--case", action="append", choices=[case["name"] for case in cases],
                         help="run a named prompt (repeatable); defaults to all prompts")
-    parser.add_argument("--reference", choices=reference["references"], default="fp32",
-                        help="fp32 matches native activation arithmetic; llama-cuda compares quantized GPU activations")
-    parser.add_argument("--check-hash", action="store_true", help="also read and hash the full model")
+    parser.add_argument("--reference", choices=reference["references"],
+                        help="default: fp32 for the original GGUF, sharded-cuda for the split release")
+    parser.add_argument("--check-hash", action="store_true", help="verify SHA-256 for every model file")
+    parser.add_argument("--check-model", action="store_true", help="only check that the model has a matching reference")
     parser.add_argument("--timeout", type=int, default=600, help="maximum seconds for each prompt")
     args = parser.parse_args()
     engine = args.engine.resolve()
     try:
-        if args.model.stat().st_size != reference["model_bytes"]:
-            parser.error("model size differs from the reference Q4_K_M GGUF")
-        if args.check_hash and sha256(args.model) != reference["model_sha256"]:
-            parser.error("model SHA-256 differs from the reference Q4_K_M GGUF")
+        try:
+            target = select_reference(args.model, reference, args.reference, args.check_hash)
+        except ValueError as exc:
+            parser.error(str(exc))
         if args.timeout <= 0:
             parser.error("--timeout must be positive")
-        print(reference["references"][args.reference], flush=True)
+        print(reference["references"][target], flush=True)
+        if args.check_model:
+            return 0
         failed = False
         for case in cases:
             if args.case and case["name"] not in args.case:
                 continue
             try:
-                count = check_case(engine, args.model, case, args.timeout, args.reference)
+                count = check_case(engine, args.model, case, args.timeout, target)
                 print(f"{case['name']}: {count}/{count} greedy token IDs matched", flush=True)
             except (ValueError, subprocess.TimeoutExpired) as exc:
                 print(f"{case['name']}: {exc}", file=sys.stderr, flush=True)

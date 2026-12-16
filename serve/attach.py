@@ -454,7 +454,7 @@ def _result(text: str, fmt: str, text_limit: int) -> dict:
 
 def extract(name: str, data: bytes, *, want_images: bool, text_limit: int, text_only: str | None = None) -> dict:
     """Any attached file -> the chat page's attachment (see the module's doc).  text_only: the name of a model with
-    no vision tower at all (GLM-5.3): its errors say it reads text only, never "when its images are on"."""
+    no vision tower at all: its errors say it reads text only, never "when its images are on"."""
     try:
         return _extract(name, data, want_images=want_images, text_limit=text_limit, text_only=text_only)
     except Unreadable as e:
@@ -571,7 +571,7 @@ def _image_part(api: str, url: str) -> dict:
 def expand_content(content, api: str, *, want_images: bool, text_limit: int, text_only: str | None = None):
     """A message's content with every file part replaced by its text part (and a scanned PDF's page pictures);
     content without file parts comes back as it was.  An unreadable file is a ValueError (the request's 400).
-    text_only: as extract's (GLM-5.3: the errors say it reads text only)."""
+    text_only: as extract's (the errors say it reads text only)."""
     if not isinstance(content, list) or not any(isinstance(p, dict) and p.get("type") in FILE_PARTS
                                                 for p in content):
         return content

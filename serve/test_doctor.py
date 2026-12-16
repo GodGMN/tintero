@@ -139,7 +139,6 @@ class _FakeTinteroState:
                 "hit_rate": 0.99,
                 "drafts_offered": 100,
                 "drafts_accepted": 99,
-                "spec_off": False,
                 "secret_note": "SECRET_PRIOR_SESSION_DATA",
             }
         ]
@@ -188,7 +187,6 @@ def start_fake_server(state: _FakeTinteroState):
                     "ready": True,
                     "max_context": state.max_context,
                     "model": state.model,
-                    "model_label": "Qwen4-35B-A3B",
                     "images": False,
                     "api_key": bool(state.api_key),
                     "defaults": {
@@ -216,7 +214,6 @@ def start_fake_server(state: _FakeTinteroState):
                     "model": state.model,
                     "engine": "qwen4-native",
                     "context": {"native": state.max_context, "max_positions": state.max_context},
-                    "memory_note": None,
                 })
                 return
             if path == "/props":
@@ -228,7 +225,7 @@ def start_fake_server(state: _FakeTinteroState):
                     "total_slots": 1,
                     "model_alias": state.model,
                     "chat_template": state.secret_template,
-                    "build_info": "Strata qwen4-native",
+                    "build_info": "Tintero qwen4-native",
                 }
                 if state.model_path_prop:
                     props["model_path"] = state.model_path_prop
@@ -238,8 +235,7 @@ def start_fake_server(state: _FakeTinteroState):
                 self._send_json(200, {
                     "engine": {
                         "model": state.model,
-                        "model_label": "Qwen4-35B-A3B",
-                        "max_context": state.max_context,
+                            "max_context": state.max_context,
                         "trained_context": 262144,
                         "maya_version": "0.4.0",
                         "version": "qwen4-native",
@@ -364,7 +360,6 @@ def start_fake_server(state: _FakeTinteroState):
                 "hit_rate": state.hit_rate,
                 "drafts_offered": d_off,
                 "drafts_accepted": d_acc,
-                "spec_off": False,
             }
             state.requests.append(row)
 
@@ -495,6 +490,16 @@ class DoctorContextAndPromptTests(unittest.TestCase):
             self.assertGreater(actual, 300)
 
 
+class DoctorBuildVersionTests(unittest.TestCase):
+    def test_version_from_metrics_prefers_the_new_key_and_reads_the_old(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(D, "MAYA_VERSION", None):
+            root = Path(tmp)                              # (no VERSION file: the server's /metrics says)
+            for engine, want in (({"tintero_version": "0.5.0", "maya_version": "0.4.0"}, "0.5.0"),
+                                 ({"maya_version": "0.4.0"}, "0.4.0")):
+                with self.subTest(engine=engine):
+                    self.assertEqual(D.probe_build(root, server_metrics={"engine": engine})["tintero_version"], want)
+
+
 class DoctorGgufAndLogTests(unittest.TestCase):
     def test_probe_gguf_extracts_mixed_quant_metadata_without_path_leak(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -561,6 +566,55 @@ class DoctorGgufAndLogTests(unittest.TestCase):
         self.assertNotIn("SECRET_RAW_LOG_LINE", raw)
         self.assertNotIn("Alice", raw)
         self.assertNotIn("sk-1234567890", raw)
+
+    def test_parse_engine_log_surfaces_pinned_host_store_fallback_and_backoff(self):
+        # 1. Windows WDDM bad allocation fallback to mmap staging
+        diag = D.parse_engine_log([
+            "tintero: Qwen4 GPU weights loaded: 2.24 GiB on GPU (1/41 MoE expert layers GPU-resident, embd on host, PLE on host-mmap)",
+            "tintero: Qwen4 expert cache: 9839 of 10240 experts, 11.02 GiB (4 size buckets, overlap=on)",
+            "tintero: host pinned expert store unavailable (bad allocation), falling back to mmap staging",
+        ])
+        self.assertTrue(diag["available"])
+        self.assertEqual(diag["host_pool_fallback_reason"], "bad_alloc")
+        self.assertEqual(diag["host_pool_tier"], "mmap-staging")
+        report = {
+            "schema_version": D.SCHEMA_VERSION,
+            "tool": {"name": "tintero doctor", "version": "0.4.1"},
+            "generated_at_utc": "2026-12-14T00:00:00Z",
+            "mode": "attach",
+            "environment": {},
+            "hardware": {"cpu": {}, "memory": {}, "drivers": {}, "gpus": []},
+            "build": {},
+            "gguf": {"available": False},
+            "engine_config": {},
+            "benchmark": {"enabled": False},
+            "engine_diagnostics": diag,
+            "availability": {},
+            "comparability_notes": [],
+        }
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("pinned host pool `unavailable` (reason `bad_alloc`, fallback `mmap-staging`)", md)
+
+        # 2. Privacy: DirectFile path in error message must never leak into diagnostics
+        diag_path = D.parse_engine_log([
+            r"tintero: host pinned expert store unavailable (DirectFile: cannot open C:\Users\SecretAlice\model.gguf), falling back to mmap staging",
+        ])
+        self.assertEqual(diag_path["host_pool_fallback_reason"], "direct_file_open_failed")
+        self.assertNotIn("SecretAlice", json.dumps(diag_path))
+        self.assertNotIn("C:\\Users", json.dumps(diag_path))
+
+        # 3. Graceful pinned budget backoff
+        diag_backoff = D.parse_engine_log([
+            "tintero: Qwen4 pinned host store backed off from 11.47 GiB to 7.20 GiB after pinned allocation limit",
+            "tintero: Qwen4 pinned host expert pool: 6400 of 10240 experts, 7.20 GiB (direct=on, threads=8, tier=cooperative)",
+        ])
+        self.assertEqual(diag_backoff["host_pool_requested_gib"], 11.47)
+        self.assertEqual(diag_backoff["host_pool_backed_off_gib"], 7.2)
+        report["engine_diagnostics"] = diag_backoff
+        D.validate_report_schema(report)
+        md_backoff = D.render_markdown(report)
+        self.assertIn("Pinned host pool backoff: requested `11.47 GiB` -> allocated `7.20 GiB`", md_backoff)
 
 
 class DoctorEndToEndAndPrivacyTests(unittest.TestCase):
@@ -890,6 +944,74 @@ for line in sys.stdin:
             self.assertGreater(by_d[256]["reuse_runs"][0]["reused_tokens"], 0)
             self.assertEqual(by_d[2048]["status"], "skipped")
             self.assertEqual(by_d[2048]["skip_reason"], "depth_exceeds_max_context")
+
+    def test_cleanup_temp_dir_retries_and_never_raises_on_file_lock(self):
+        class FlakyTempDir:
+            def __init__(self, fail_times):
+                self.fail_times = fail_times
+                self.calls = 0
+
+            def cleanup(self):
+                self.calls += 1
+                if self.calls <= self.fail_times:
+                    raise PermissionError(32, "The process cannot access the file because it is being used by another process")
+
+        logs = []
+        flaky = FlakyTempDir(fail_times=2)
+        D._cleanup_temp_dir(flaky, log=logs.append, retries=3, delay_s=0.0)
+        self.assertEqual(flaky.calls, 3)
+        self.assertEqual(logs, [])
+
+        locked = FlakyTempDir(fail_times=10)
+        D._cleanup_temp_dir(locked, log=logs.append, retries=3, delay_s=0.0)
+        self.assertEqual(locked.calls, 3)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("continuing to save report", logs[0])
+
+    def test_stop_managed_server_closes_parent_pipe_before_signaling(self):
+        events = []
+
+        class FakeStdin:
+            def close(self):
+                events.append("stdin.close")
+
+        class FakeProc:
+            def __init__(self, *, exit_on_pipe_close=True):
+                self.stdin = FakeStdin()
+                self.exit_on_pipe_close = exit_on_pipe_close
+                self.alive = True
+
+            def poll(self):
+                return None if self.alive else 0
+
+            def wait(self, timeout=None):
+                events.append(f"wait:{timeout}")
+                if self.exit_on_pipe_close and "stdin.close" in events:
+                    self.alive = False
+                    return 0
+                if not self.alive:
+                    return 0
+                raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+
+            def send_signal(self, sig):
+                events.append(f"signal:{sig}")
+
+            def terminate(self):
+                events.append("terminate")
+                self.alive = False
+
+            def kill(self):
+                events.append("kill")
+                self.alive = False
+
+        D._stop_managed_server(FakeProc(exit_on_pipe_close=True))
+        self.assertEqual(events, ["stdin.close", "wait:30"])
+
+        events.clear()
+        D._stop_managed_server(FakeProc(exit_on_pipe_close=False))
+        self.assertEqual(events[0], "stdin.close")
+        self.assertIn("terminate", events)
+        self.assertNotIn("kill", events)
 
 
 class DoctorCliAndPackagingTests(unittest.TestCase):

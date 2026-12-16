@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -133,19 +134,19 @@ static int test_selector_from_scores(const char* label,
         }
     }
 
-    cudaFree(d_scores);
-    cudaFree(d_pos);
-    cudaFree(d_hist);
-    cudaFree(d_pivot);
-    cudaFree(d_gt_idx);
-    cudaFree(d_eq_idx);
-    cudaFree(d_eq_key);
-    cudaFree(d_sel_ref);
-    cudaFree(d_vis_ref);
-    cudaFree(d_use_ref);
-    cudaFree(d_sel_got);
-    cudaFree(d_vis_got);
-    cudaFree(d_use_got);
+    check(cudaFree(d_scores));
+    check(cudaFree(d_pos));
+    check(cudaFree(d_hist));
+    check(cudaFree(d_pivot));
+    check(cudaFree(d_gt_idx));
+    check(cudaFree(d_eq_idx));
+    check(cudaFree(d_eq_key));
+    check(cudaFree(d_sel_ref));
+    check(cudaFree(d_vis_ref));
+    check(cudaFree(d_use_ref));
+    check(cudaFree(d_sel_got));
+    check(cudaFree(d_vis_got));
+    check(cudaFree(d_use_got));
     return rc;
 }
 
@@ -292,28 +293,107 @@ static int test_end_to_end_sequence(const char* label,
         if (rc != 0) break;
     }
 
-    cudaFree(d_iq);
-    cudaFree(d_pk);
-    cudaFree(d_sc_ref);
-    cudaFree(d_sc_got);
-    cudaFree(d_pos);
-    cudaFree(d_hist);
-    cudaFree(d_pivot);
-    cudaFree(d_gt_idx);
-    cudaFree(d_eq_idx);
-    cudaFree(d_eq_key);
-    cudaFree(d_sel_ref);
-    cudaFree(d_vis_ref);
-    cudaFree(d_use_ref);
-    cudaFree(d_sel_got);
-    cudaFree(d_vis_got);
-    cudaFree(d_use_got);
+    check(cudaFree(d_iq));
+    check(cudaFree(d_pk));
+    check(cudaFree(d_sc_ref));
+    check(cudaFree(d_sc_got));
+    check(cudaFree(d_pos));
+    check(cudaFree(d_hist));
+    check(cudaFree(d_pivot));
+    check(cudaFree(d_gt_idx));
+    check(cudaFree(d_eq_idx));
+    check(cudaFree(d_eq_key));
+    check(cudaFree(d_sel_ref));
+    check(cudaFree(d_vis_ref));
+    check(cudaFree(d_use_ref));
+    check(cudaFree(d_sel_got));
+    check(cudaFree(d_vis_got));
+    check(cudaFree(d_use_got));
     return rc;
+}
+
+// Exercise the prefill selector directly. Compare every output slot (including
+// padding) with a CPU sort that breaks ties by ascending pool index.
+static void test_prefill_selection(int pools, int top_pools) {
+    constexpr int M = 7, pool_size = 4, offset = 13;
+    const int pos = pools * pool_size - offset - 1;
+    const int stride = (pools + 2) | 1;
+    const int out_stride = top_pools * pool_size + 7;
+    std::vector<float> scores(size_t(M) * stride, 1.e9f);
+    std::vector<int> expected(M * out_stride, -1), actual(expected.size());
+    std::vector<int> visible(M), selected(M);
+    std::mt19937 rng(59);
+    for (int m = 0; m < M; ++m) {
+        const int length = pos + offset + m + 1;
+        const int n = length / pool_size;
+        float* row = scores.data() + size_t(m) * stride;
+        for (int p = 0; p < n; ++p) {
+            switch (m) {
+                case 0: row[p] = p & 1 ? -0.0f : 0.0f; break;
+                case 1: row[p] = float(int(rng() % 17) - 8); break;
+                case 2: row[p] = 4.0f + float(rng() % 32) * 0x1p-21f; break;
+                case 3: row[p] = float(p); break;
+                case 4: row[p] = float(n - p); break;
+                case 5: row[p] = p < top_pools ? 2.0f + float(p % 7) : 0.5f; break;
+                default: row[p] = p % 257 == 0 ? 2.0f : 1.0f; break;
+            }
+        }
+        if (n <= top_pools) continue;
+        std::vector<int> indices(n);
+        std::iota(indices.begin(), indices.end(), 0);
+        std::partial_sort(indices.begin(), indices.begin() + top_pools, indices.end(), [&](int a, int b) {
+            return row[a] == row[b] ? a < b : row[a] > row[b];
+        });
+        std::sort(indices.begin(), indices.begin() + top_pools);
+        int* dst = expected.data() + m * out_stride;
+        for (int i = 0; i < top_pools; ++i)
+            for (int j = 0; j < pool_size; ++j) *dst++ = indices[i] * pool_size + j;
+        for (int p = n * pool_size; p < length; ++p) *dst++ = p;
+    }
+
+    float* d_scores;
+    int *d_pos, *d_out, *d_visible, *d_selected;
+    check(cudaMalloc(&d_scores, scores.size() * sizeof(float)));
+    check(cudaMalloc(&d_pos, sizeof(int)));
+    check(cudaMalloc(&d_out, actual.size() * sizeof(int)));
+    check(cudaMalloc(&d_visible, M * sizeof(int)));
+    check(cudaMalloc(&d_selected, M * sizeof(int)));
+    check(cudaMemcpy(d_scores, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice));
+    check(cudaMemset(d_out, 0xff, actual.size() * sizeof(int)));
+    qsa_topk_select_kernel<<<M, 256>>>(d_scores, d_pos, offset, pool_size, top_pools,
+                                        d_out, d_visible, d_selected, stride, out_stride);
+    check(cudaGetLastError());
+    check(cudaMemcpy(actual.data(), d_out, actual.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(visible.data(), d_visible, M * sizeof(int), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(selected.data(), d_selected, M * sizeof(int), cudaMemcpyDeviceToHost));
+    check(cudaFree(d_scores));
+    check(cudaFree(d_pos));
+    check(cudaFree(d_out));
+    check(cudaFree(d_visible));
+    check(cudaFree(d_selected));
+    for (int m = 0; m < M; ++m) {
+        const int length = pos + offset + m + 1;
+        const bool active = length / pool_size > top_pools;
+        const int count = active ? top_pools * pool_size + length % pool_size : length;
+        if (visible[m] != count || selected[m] != int(active))
+            throw std::runtime_error("prefill selector metadata mismatch");
+    }
+    if (actual != expected) {
+        const auto i = std::mismatch(actual.begin(), actual.end(), expected.begin()).first - actual.begin();
+        std::fprintf(stderr, "pools=%d k=%d slot=%zu expected=%d got=%d\n",
+                     pools, top_pools, size_t(i), expected[i], actual[i]);
+        throw std::runtime_error("prefill selector output mismatch");
+    }
 }
 
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+
+    for (int pools : {512, 513, 2047, 2048, 4095, 4096, 32768, 65536, 65539})
+        test_prefill_selection(pools, 512);
+    test_prefill_selection(4097, 37);
 
     // 1. M=2 crossing pools = top_pools -> top_pools + 1 between row 0 (inactive) and row 1 (active),
     //    plus preceding both-inactive step and succeeding both-active step on the same persistent d_hist.

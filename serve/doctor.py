@@ -16,6 +16,7 @@ import os
 import platform
 import random
 import re
+import signal
 import socket
 import statistics
 import subprocess
@@ -45,8 +46,11 @@ except OSError:
     MAYA_VERSION = None
 
 SAFE_RUNTIME_ENV_KEYS = frozenset({
-    "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_ELASTIC_KV",
+    "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_ELASTIC_KV",
+    "TINTERO_QWEN4_VRAM_RESERVE_MIB",
+    "TINTERO_QWEN4_BUFFERED_EXPERTS",
     "TINTERO_QWEN4_PREFIX", "TINTERO_QWEN4_PREFIX_TRIM", "TINTERO_QWEN4_PREFIX_FORK",
+    "TINTERO_QWEN4_APPEND_END",
     "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
     "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_PREFILL_WINDOW",
     "TINTERO_QWEN4_WIN_MOE_BM", "TINTERO_QWEN4_WIN_MOE_SLICE",
@@ -56,6 +60,7 @@ SAFE_RUNTIME_ENV_KEYS = frozenset({
     "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_EDIT",
     "TINTERO_QWEN4_SAMPLE_VICTIMS", "TINTERO_QWEN4_RECENT_VICTIMS", "TINTERO_QWEN4_COMPACT_MTP",
     "TINTERO_QWEN4_RETAIN_SHORT", "TINTERO_QWEN4_REQUEST_VICTIMS", "TINTERO_QWEN4_FAST_CACHE_DECAY",
+    "TINTERO_QWEN4_CACHE_DECAY_INTERVAL",
     "TINTERO_QWEN4_DRAFT_VOCAB", "TINTERO_QWEN4_DRAFT_FIFO", "TINTERO_QWEN4_DRAFT_N",
     "TINTERO_QWEN4_DFLASH_COUPLED", "TINTERO_QWEN4_DFLASH_MIN_P", "TINTERO_QWEN4_DFLASH_PREFILL_WINDOW",
     "TINTERO_QWEN4_BATCH", "TINTERO_QWEN4_CACHE_SLOTS", "TINTERO_QWEN4_SLOT_PARK_MIB",
@@ -161,14 +166,14 @@ ALLOWED_GGUF_KEYS = frozenset({
 
 ALLOWED_ENGINE_CONFIG_KEYS = frozenset({
     "server_target", "api_key_configured", "sources",
-    "backend", "engine", "engine_kind", "model_id", "model_label",
+    "backend", "engine", "engine_kind", "model_id",
     "preset_name", "max_context", "trained_context",
     "active_slots", "cache_slots", "slot_park_mib",
     "kv_cache_mode", "kv_elastic_vmm", "prefix_cache_enabled",
     "reasoning_effort_default", "thinking_budget", "fit_max_tokens", "loop_guard",
     "sampling_defaults", "speculation_modes", "mtp_enabled", "dflash_enabled",
     "suffix_limit", "system_prefix_chunk", "images_enabled", "live_lora_enabled",
-    "memory_note", "prior_server_requests", "effective_env_knobs",
+    "prior_server_requests", "effective_env_knobs",
 })
 
 ALLOWED_TELEMETRY_WINDOW_KEYS = frozenset({
@@ -186,7 +191,7 @@ ALLOWED_REQUEST_RESULT_KEYS = frozenset({
     "prompt_ms", "decode_ms", "ttft_ms", "wall_s",
     "prefill_tok_s", "effective_prompt_tok_s", "decode_tok_s",
     "drafts_offered", "drafts_accepted", "draft_acceptance_rate", "draft_acceptance_status",
-    "expert_cache_hit_rate", "spec_off",
+    "expert_cache_hit_rate",
     "telemetry_prefill", "telemetry_decode", "telemetry_overall",
 })
 
@@ -230,6 +235,7 @@ ALLOWED_DIAGNOSTICS_KEYS = frozenset({
     "kv_cache_mode", "kv_mapped_gib", "kv_mapped_ctx", "kv_max_ctx", "kv_elastic_mode",
     "expert_cache_gpu_experts", "expert_cache_total_experts", "expert_cache_gib", "expert_cache_overlap",
     "host_pool_experts", "host_pool_total_experts", "host_pool_gib", "host_pool_tier",
+    "host_pool_fallback_reason", "host_pool_requested_gib", "host_pool_backed_off_gib",
     "mtp_draft_vocab_fixed", "mtp_draft_vocab_fifo", "mtp_draft_vocab_total",
     "expert_cache_summary", "expert_traffic", "host_store_summary", "ple_stats",
     "cache_trace_summary", "spec_metrics",
@@ -967,7 +973,8 @@ def probe_build(root: Path = ROOT, config: dict[str, Any] | None = None,
     if not version and isinstance(server_health, dict):
         version = server_health.get("version")
     if not version and isinstance(server_metrics, dict):
-        version = (server_metrics.get("engine") or {}).get("maya_version")
+        engine = server_metrics.get("engine") or {}
+        version = engine.get("tintero_version") or engine.get("maya_version")   # (maya_version: older servers)
 
     git_commit = None
     git_dirty = None
@@ -1150,6 +1157,24 @@ _RE_ECACHE = re.compile(
 _RE_HOST_POOL = re.compile(
     r"tintero:\s+Qwen4 pinned host expert pool:\s+(\d+)\s+of\s+(\d+)\s+experts,\s+([0-9.]+)\s+GiB\s+\([^)]*tier=([^\s)]+)\)"
 )
+_RE_HOST_POOL_UNAVAIL = re.compile(
+    r"tintero:\s+host pinned expert store unavailable\s+\(([^)]+)\),\s+falling back to mmap staging"
+)
+_RE_HOST_POOL_BACKOFF = re.compile(
+    r"tintero:\s+Qwen4 pinned host store backed off from\s+([0-9.]+)\s+GiB to\s+([0-9.]+)\s+GiB"
+)
+
+
+def _classify_host_store_error(raw_reason: str) -> str:
+    """Map host pinned store exception text to a privacy-safe category (never echo paths)."""
+    low = raw_reason.strip().lower()
+    if "bad alloc" in low or "bad_alloc" in low or "out of memory" in low:
+        return "bad_alloc"
+    if "cannot open" in low or "directfile" in low:
+        return "direct_file_open_failed"
+    if "eof" in low or "read" in low:
+        return "direct_file_read_failed"
+    return "unavailable"
 _RE_MTP_VOCAB = re.compile(
     r"tintero:\s+Qwen4 MTP draft vocabulary:\s+(\d+)\s+fixed,\s+(\d+)\s+FIFO,\s+(\d+)\s+total rows"
 )
@@ -1221,6 +1246,19 @@ def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, 
             out["host_pool_total_experts"] = int(m.group(2))
             out["host_pool_gib"] = clean_float(float(m.group(3)), 3)
             out["host_pool_tier"] = m.group(4).strip()[:32]
+            out["available"] = True
+            continue
+        m = _RE_HOST_POOL_UNAVAIL.search(line)
+        if m:
+            out["host_pool_fallback_reason"] = _classify_host_store_error(m.group(1))
+            if out.get("host_pool_tier") is None:
+                out["host_pool_tier"] = "mmap-staging"
+            out["available"] = True
+            continue
+        m = _RE_HOST_POOL_BACKOFF.search(line)
+        if m:
+            out["host_pool_requested_gib"] = clean_float(float(m.group(1)), 3)
+            out["host_pool_backed_off_gib"] = clean_float(float(m.group(2)), 3)
             out["available"] = True
             continue
         m = _RE_MTP_VOCAB.search(line)
@@ -1699,7 +1737,6 @@ def collect_engine_config(
             else str((config_data or {}).get("model_name")) if isinstance(config_data, dict) and (config_data or {}).get("model_name")
             else None
         ),
-        "model_label": sanitize_text(eng.get("model_label") or (server_health or {}).get("model_label"), 120),
         "preset_name": safe_basename(config_path) or safe_basename(srv_rc.get("preset_name")),
         "max_context": max_context,
         "trained_context": clean_int(eng.get("trained_context")),
@@ -1725,7 +1762,6 @@ def collect_engine_config(
             bool((server_health or {}).get("images")) if isinstance((server_health or {}).get("images"), bool) else None
         ),
         "live_lora_enabled": _flag_bool(eng.get("live_lora")),
-        "memory_note": sanitize_text((server_status or {}).get("memory_note"), 200),
         "prior_server_requests": prior_requests,
         "effective_env_knobs": env_knobs,
     }, ALLOWED_ENGINE_CONFIG_KEYS)
@@ -1822,7 +1858,6 @@ def _extract_request_result(
         draft_status = "measured"
 
     hit_rate = clean_float(mrow.get("hit_rate"), 4)
-    spec_off = mrow.get("spec_off") if isinstance(mrow.get("spec_off"), bool) else None
     finish_reason = mrow.get("finish") or stream_res.get("finish_reason")
     failed = bool(
         stream_res.get("stream_error")
@@ -1857,7 +1892,6 @@ def _extract_request_result(
         "draft_acceptance_rate": draft_rate,
         "draft_acceptance_status": draft_status,
         "expert_cache_hit_rate": hit_rate,
-        "spec_off": spec_off,
         "telemetry_prefill": tel_prefill,
         "telemetry_decode": tel_decode,
         "telemetry_overall": tel_overall,
@@ -1891,7 +1925,6 @@ def _error_request_result(phase: str, repeat: int, target_prompt_tokens: int, er
         "draft_acceptance_rate": None,
         "draft_acceptance_status": "unavailable",
         "expert_cache_hit_rate": None,
-        "spec_off": None,
         "telemetry_prefill": empty_tel,
         "telemetry_decode": empty_tel,
         "telemetry_overall": empty_tel,
@@ -2498,10 +2531,29 @@ def render_markdown(report: dict[str, Any]) -> str:
     if diag.get("available"):
         lines += ["", "## Engine Diagnostics (Structured Log Counters)", ""]
         if diag.get("expert_cache_gpu_experts") is not None:
+            if diag.get("host_pool_fallback_reason") is not None and diag.get("host_pool_experts") is None:
+                host_pool_desc = (
+                    f"pinned host pool `unavailable` "
+                    f"(reason `{diag['host_pool_fallback_reason']}`, fallback `mmap-staging`)"
+                )
+            else:
+                host_pool_desc = (
+                    f"pinned host pool `{_fmt(diag.get('host_pool_experts'))}/{_fmt(diag.get('host_pool_total_experts'))}` "
+                    f"(`{_fmt(diag.get('host_pool_gib'), ' GiB', 2)}`, tier `{_fmt(diag.get('host_pool_tier'))}`)"
+                )
             lines.append(
                 f"- Startup residency: GPU weights `{_fmt(diag.get('gpu_weights_gib'), ' GiB', 2)}`, "
                 f"GPU expert cache `{diag['expert_cache_gpu_experts']}/{_fmt(diag.get('expert_cache_total_experts'))}` (`{_fmt(diag.get('expert_cache_gib'), ' GiB', 2)}`), "
-                f"pinned host pool `{_fmt(diag.get('host_pool_experts'))}/{_fmt(diag.get('host_pool_total_experts'))}` (`{_fmt(diag.get('host_pool_gib'), ' GiB', 2)}`, tier `{_fmt(diag.get('host_pool_tier'))}`)"
+                f"{host_pool_desc}"
+            )
+        elif diag.get("host_pool_fallback_reason") is not None:
+            lines.append(
+                f"- Pinned host pool: `unavailable` (reason `{diag['host_pool_fallback_reason']}`, fallback `mmap-staging`)"
+            )
+        if diag.get("host_pool_requested_gib") is not None and diag.get("host_pool_backed_off_gib") is not None:
+            lines.append(
+                f"- Pinned host pool backoff: requested `{_fmt(diag.get('host_pool_requested_gib'), ' GiB', 2)}` -> "
+                f"allocated `{_fmt(diag.get('host_pool_backed_off_gib'), ' GiB', 2)}` (pinned allocation limit)"
             )
         if diag.get("kv_cache_mode") is not None:
             lines.append(
@@ -2648,8 +2700,27 @@ def _wait_server_ready(client: TinteroClient, proc: subprocess.Popen, timeout_s:
 
 
 def _stop_managed_server(proc: subprocess.Popen) -> None:
+    stdin = getattr(proc, "stdin", None)
+    if stdin is not None:
+        try:
+            stdin.close()
+        except OSError:
+            pass
     if proc.poll() is not None:
         return
+    if stdin is not None:
+        try:
+            proc.wait(timeout=30)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if sys.platform == "win32" and hasattr(signal, "CTRL_BREAK_EVENT"):
+        try:
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+            proc.wait(timeout=30)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
     try:
         proc.terminate()
         proc.wait(timeout=30)
@@ -2659,6 +2730,28 @@ def _stop_managed_server(proc: subprocess.Popen) -> None:
             proc.wait(timeout=10)
         except (OSError, subprocess.SubprocessError):
             pass
+
+
+def _cleanup_temp_dir(
+    temp_dir: tempfile.TemporaryDirectory,
+    log: Any = None,
+    *,
+    retries: int = 5,
+    delay_s: float = 0.2,
+) -> None:
+    """Clean up a temporary directory without discarding a completed report on Windows file-lock errors."""
+    last_exc: OSError | None = None
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        try:
+            temp_dir.cleanup()
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(delay_s)
+    if log is not None and last_exc is not None:
+        log(f"[doctor] warning: could not remove temporary directory ({last_exc}); continuing to save report.")
 
 
 # ------------------------------------------------------------------------------------------------ orchestrator
@@ -2748,6 +2841,7 @@ def run_doctor(
                 "--config", str(managed_cfg_path),
                 "--host", "127.0.0.1",
                 "--port", str(port),
+                "--parent-pipe",
             ]
             if model_path:
                 cmd.extend(["--model", str(model_path)])
@@ -2755,10 +2849,16 @@ def run_doctor(
                 cmd.extend(["--api-key", api_key])
             env = {**os.environ, "MAYA_SERVER_LOG": "0"}
             log(f"[doctor] starting temporary local Tintero server on 127.0.0.1:{port} ...")
-            managed_proc = subprocess.Popen(
-                cmd, cwd=str(root), env=env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(root),
+                "env": env,
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if sys.platform == "win32" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+                popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            managed_proc = subprocess.Popen(cmd, **popen_kwargs)
             effective_url = f"http://127.0.0.1:{port}"
             client = TinteroClient(effective_url, api_key=api_key, timeout=request_timeout)
             _wait_server_ready(client, managed_proc, timeout_s=startup_timeout)
@@ -2935,7 +3035,7 @@ def run_doctor(
         if managed_proc is not None:
             _stop_managed_server(managed_proc)
         if temp_dir is not None:
-            temp_dir.cleanup()
+            _cleanup_temp_dir(temp_dir, log=log)
         if own_nvml:
             reader._stop()
 

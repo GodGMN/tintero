@@ -4,7 +4,7 @@ Set `IK2_SPARSE_DECODE=1` with `IK2_ATTN_MMA=3` and quantized global KV to run s
 
 Supported KV formats and speculative decoding:
 
-- **CUDA (SM 80+):** token-major `IK2_KV=fp8`, `fp8-global`, and `fp4-global`, with or without `--draft` (DFlash2 block verification). `IK2_PAGED_KV=1` is not supported on CUDA.
+- **CUDA (SM 80+):** token-major `IK2_KV=fp8`, `fp8-global`, and `fp4-global`, with or without `--draft` (DFlash2 block verification). `IK2_PAGED_KV=1` is incompatible with sparse decode on CUDA.
 - **HIP (RDNA 3 / RDNA 3.5):** `IK2_KV=fp8`, `fp8-global`, `fp4-global`, and `fp4` (with `IK2_PAGED_KV=1` requiring `fp4` or `fp4-global`), with or without `--draft`.
 
 ## Page selection

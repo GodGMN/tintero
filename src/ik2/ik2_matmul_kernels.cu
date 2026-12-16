@@ -2239,7 +2239,35 @@ __global__ void mv_f16_kernel(const uint16_t* __restrict__ W, int N, int K, cons
     if (lane == 0) y[row] = a;
 }
 
+// Keep the FP32 accumulation order identical for a fused token projection and a row of a block.
+template <int TFixed>
+__device__ __forceinline__ void mv_f16_vec_row(const uint16_t* W, int K, const float* x, int x_ld,
+                                               float* y, int y_ld, int row, int lane) {
+    const uint16_t* w = W + (size_t) row * K;
+    float acc[TFixed] = {};
+    for (int i = lane * 4; i < K; i += 128) {
+        const uint2 wh = *(const uint2*)(w + i);
+        const float2 w01 = u32_to_f2(wh.x), w23 = u32_to_f2(wh.y);
+#pragma unroll
+        for (int t = 0; t < TFixed; ++t) {
+            const float4 xv = *(const float4*)(x + (size_t) t * x_ld + i);
+            acc[t] = fmaf(w01.x, xv.x, fmaf(w01.y, xv.y, fmaf(w23.x, xv.z, fmaf(w23.y, xv.w, acc[t]))));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TFixed; ++t) {
+        const float a = wsum(acc[t]);
+        if (lane == 0) y[(size_t) t * y_ld + row] = a;
+    }
+}
+
 #ifdef STRATA_USE_HIP
+// Mode 2 keeps the fused Q8 launch but gives the small FP16 products the sequence path's sums.
+inline bool match_sequence_projections() {
+    static const bool enabled = getenv("IK2_DECODE_PROJ") && atoi(getenv("IK2_DECODE_PROJ")) == 2 && is_gfx1201();
+    return enabled;
+}
+
 // Keep the original 32-lane accumulation order while giving each row its own workgroup.
 __device__ __forceinline__ float rdna3_f16_dot_2304(const uint16_t* weights, const float* x, int lane) {
     constexpr int K = 2304, batch = 8;
@@ -2390,31 +2418,34 @@ __device__ __forceinline__ void mv_q8p_row(const int8_t* __restrict__ q, const u
     acc = wsum(acc);
     if (lane == 0 && !mv_conv_row(c0, row, acc) && !mv_conv_row(c1, row, acc)) y[row] = acc;
 }
-// Four sequences share each planar weight load. Each wave reduces one output channel
-// in the same lane and iteration order as mv_q8p_row.
-template <int Rows>
-__global__ void mv_q8p_sequences_kernel(const int8_t* q, const uint16_t* d, int N, int K,
+// Share each planar weight load across Rows FP32 inputs. Keep the lane and
+// iteration order of mv_q8p_row, including the scale after the four products.
+template <int Rows, int StaticK = 0>
+__global__ void mv_q8p_sequences_kernel(const int8_t* q, const uint16_t* d, int N, int runtime_k,
                                         const float* x, int T, float* y, int ldy) {
+    const int K = StaticK ? StaticK : runtime_k;
     const int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (r >= N) return;
     const int first = blockIdx.y * Rows;
     const uint32_t* qr = (const uint32_t*)(q + (size_t)r * K);
     const uint16_t* dr = d + (size_t)r * (K >> 5);
     float acc[Rows] = {};
-#pragma unroll 4
+    // Fixed shapes have complete tiles and 18 or 24 iterations.
+    constexpr int steps = StaticK ? 3 : 4;
+#pragma unroll steps
     for (int i = 0; i < K / 128; ++i) {
         const uint32_t w = qr[i * 32 + lane];
         const float scale = h2f(dr[i * 4 + (lane >> 3)]);
 #pragma unroll
         for (int t = 0; t < Rows; ++t) {
-            if (first + t >= T) break;
+            if (!StaticK && first + t >= T) break;
             const float4 v = ((const float4*)(x + (size_t)(first + t) * K))[i * 32 + lane];
             acc[t] += scale * ((int8_t)w * v.x + (int8_t)(w >> 8) * v.y +
                                (int8_t)(w >> 16) * v.z + (int8_t)(w >> 24) * v.w);
         }
     }
 #pragma unroll
-    for (int t = 0; t < Rows && first + t < T; ++t) {
+    for (int t = 0; t < Rows && (StaticK || first + t < T); ++t) {
         const float sum = wsum(acc[t]);
         if (!lane) y[(size_t)(first + t) * ldy + r] = sum;
     }
@@ -2438,6 +2469,7 @@ __global__ void mv_q8p_kernel(const int8_t* q, const uint16_t* d, int N, int K, 
 }
 
 #ifdef STRATA_USE_HIP
+template <bool MatchRows>
 __global__ void rdna3_attention_projections(const int8_t* q, const uint16_t* d, int N, const float* x, float* y,
                                            MvConv c0, MvConv c1, MvAlt a0, MvAlt a1, MvF16Jobs side) {
     int row = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -2446,6 +2478,12 @@ __global__ void rdna3_attention_projections(const int8_t* q, const uint16_t* d, 
     for (int i = 0; i < 3; ++i) {
         const MvF16Job& job = side.job[i];
         if (row < job.rows) {
+            if constexpr (MatchRows) {
+                if (((uintptr_t)job.weights & 7) == 0 && ((uintptr_t)job.input & 15) == 0) {
+                    mv_f16_vec_row<1>(job.weights, 2304, job.input, 2304, job.output, job.rows, row, lane);
+                    return;
+                }
+            }
             const float sum = rdna3_f16_dot_2304(job.weights + (size_t)row * 2304, job.input, lane);
             if (!lane) job.output[row] = sum;
             return;
@@ -2836,22 +2874,7 @@ __global__ void mv_f16_rows_vec_kernel(const uint16_t* __restrict__ W, int N, in
     constexpr int WARPS = 4;
     const int row = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= N) return;
-    const uint16_t* w = W + (size_t) row * K;
-    float acc[TFixed] = {};
-    for (int i = lane * 4; i < K; i += 128) {
-        const uint2 wh = *(const uint2*)(w + i);
-        const float2 w01 = u32_to_f2(wh.x), w23 = u32_to_f2(wh.y);
-#pragma unroll
-        for (int t = 0; t < TFixed; ++t) {
-            const float4 xv = *(const float4*)(x + (size_t) t * x_ld + i);
-            acc[t] = fmaf(w01.x, xv.x, fmaf(w01.y, xv.y, fmaf(w23.x, xv.z, fmaf(w23.y, xv.w, acc[t]))));
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < TFixed; ++t) {
-        const float a = wsum(acc[t]);
-        if (lane == 0) y[(size_t) t * y_ld + row] = a;
-    }
+    mv_f16_vec_row<TFixed>(W, K, x, x_ld, y, y_ld, row, lane);
 }
 
 // x [T][C] as two FP16 limbs a token, out [T][2][C] (hi, lo; x = hi + lo)
@@ -3695,6 +3718,27 @@ void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x
 #endif
 void mv_q8p_sequences(const int8_t* q, const uint16_t* d, int N, int K, const float* x, int rows,
                       float* y, int ldy, cudaStream_t s) {
+#ifdef STRATA_USE_HIP
+    if (rows >= 2 && (K == 2304 || K == 3072) && is_gfx1201()) {
+        // The verifier can batch several windows. Only drop bounds checks
+        // when every tile is full, without adding a separate tail launch.
+        auto project = [&]<int Rows>() {
+            const dim3 grid((N + 3) / 4, rows / Rows);
+            if (K == 2304)
+                mv_q8p_sequences_kernel<Rows, 2304><<<grid, 128, 0, s>>>(q, d, N, K, x, rows, y, ldy);
+            else
+                mv_q8p_sequences_kernel<Rows, 3072><<<grid, 128, 0, s>>>(q, d, N, K, x, rows, y, ldy);
+            check("mv_q8p_sequences");
+        };
+        if (rows % 8 == 0) return project.template operator()<8>();
+        if (rows % 7 == 0) return project.template operator()<7>();
+        if (rows % 6 == 0) return project.template operator()<6>();
+        if (rows % 5 == 0) return project.template operator()<5>();
+        if (rows % 4 == 0) return project.template operator()<4>();
+        if (rows % 3 == 0) return project.template operator()<3>();
+        if (rows == 2) return project.template operator()<2>();
+    }
+#endif
     mv_q8p_sequences_kernel<4><<<dim3((N + 3) / 4, (rows + 3) / 4), 128, 0, s>>>(q, d, N, K, x, rows, y, ldy);
     check("mv_q8p_sequences");
 }
@@ -3715,7 +3759,11 @@ void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* 
     if (extras) {
 #ifdef STRATA_USE_HIP
         if (K == 2304) {
-            rdna3_attention_projections<<<(extras + N + 3) / 4, 128, 0, s>>>(q, d, N, x, y, c0, c1, a0, a1, side);
+            const int blocks = (extras + N + 3) / 4;
+            if (match_sequence_projections())
+                rdna3_attention_projections<true><<<blocks, 128, 0, s>>>(q, d, N, x, y, c0, c1, a0, a1, side);
+            else
+                rdna3_attention_projections<false><<<blocks, 128, 0, s>>>(q, d, N, x, y, c0, c1, a0, a1, side);
             check("attention projections");
             return;
         }
@@ -3776,6 +3824,11 @@ void mv_candidates(int type, const uint8_t* raw, const int8_t* q8, const uint16_
 void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStream_t s) {
     if (N <= 0) return;
 #ifdef STRATA_USE_HIP
+    // Router and unfused dynamic K/V projections. mv_f16_rows handles unaligned inputs too.
+    if (K == 2304 && (N == 32 || N == 128) && match_sequence_projections()) {
+        mv_f16_rows(W, N, K, x, K, 1, y, N, s);
+        return;
+    }
     static const int mode = getenv("IK2_F16_MV") ? atoi(getenv("IK2_F16_MV")) : 0;
     if (mode == 2 && K == 2304 && (N == 32 || N == 128)) {
         rdna3_mv_f16_exact<<<N, 32, 0, s>>>(W, x, y);
@@ -4033,6 +4086,224 @@ void experts_block_down_linear(int type, const uint8_t* const* blob, const int* 
     }
     check("experts_block_down_linear");
 #endif
+}
+
+namespace {
+
+__device__ __forceinline__ uint8_t transcode_quantize_e2m1(float x) {
+    const uint8_t s = (x < 0.0f) ? 8u : 0u;
+    const float a = fabsf(x);
+    const uint8_t m = (a < 0.25f) ? 0u : (a < 0.75f) ? 1u : (a < 1.25f) ? 2u : (a < 1.75f) ? 3u
+                    : (a < 2.5f)  ? 4u : (a < 3.5f)  ? 5u : (a < 5.0f)  ? 6u : 7u;
+    return m == 0u ? 0u : (uint8_t)(s | m);
+}
+
+__device__ __forceinline__ uint8_t transcode_nearest_iq4nl(float v) {
+    int lo = 0;
+    if (v >= -4.5f) {
+        lo = 8;
+        if (v >= 45.5f) {
+            lo = 12;
+            if (v >= 79.0f) lo = (v >= 101.0f) ? 15 : 14;
+            else lo = (v >= 61.0f) ? 13 : 12;
+        } else {
+            if (v >= 19.0f) lo = (v >= 31.5f) ? 11 : 10;
+            else lo = (v >= 7.0f) ? 9 : 8;
+        }
+    } else {
+        if (v >= -57.0f) {
+            lo = 4;
+            if (v >= -28.5f) lo = (v >= -16.0f) ? 7 : 6;
+            else lo = (v >= -42.0f) ? 5 : 4;
+        } else {
+            if (v >= -93.5f) lo = (v >= -74.0f) ? 3 : 2;
+            else lo = (v >= -115.5f) ? 1 : 0;
+        }
+    }
+    return (uint8_t)lo;
+}
+
+__global__ void __launch_bounds__(256) transcode_q8_0_amax_kernel(
+    const uint8_t* __restrict__ src_q8,
+    size_t n_q8_blocks,
+    unsigned int* __restrict__ d_amax_u32) {
+    const size_t stride = (size_t)gridDim.x * 256u;
+    float am = 0.0f;
+    for (size_t bi = (size_t)blockIdx.x * 256u + threadIdx.x; bi < n_q8_blocks; bi += stride) {
+        const uint8_t* b = src_q8 + bi * 34u;
+        const float d = fabsf(half_bits_to_float((uint16_t)(b[0] | ((uint16_t)b[1] << 8))));
+        if (!isfinite(d) || d == 0.0f) continue;
+        int mq = 0;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int q = (int)(int8_t)b[2 + j];
+            const int aq = q < 0 ? -q : q;
+            if (aq > mq) mq = aq;
+        }
+        am = fmaxf(am, d * (float)mq);
+    }
+    __shared__ float sh[256];
+    const float block_m = bmax(am, sh);
+    if (threadIdx.x == 0 && block_m > 0.0f) {
+        atomicMax(d_amax_u32, (unsigned int)float_to_bits(block_m));
+    }
+}
+
+__global__ void __launch_bounds__(256) transcode_q8_0_to_nvfp4_kernel(
+    const uint8_t* __restrict__ src_q8,
+    uint8_t* __restrict__ dst_nvfp4,
+    const unsigned int* __restrict__ d_amax_u32,
+    float* __restrict__ d_outer_scale,
+    size_t n_nv_blocks) {
+    const float amax = bits_to_float(*d_amax_u32);
+    const float outer_scale = (amax > 0.0f) ? fmaxf(amax / (6.0f * 448.0f), 1e-30f) : 1.0f;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *d_outer_scale = outer_scale;
+
+    const size_t blk = (size_t)blockIdx.x * 256u + threadIdx.x;
+    if (blk >= n_nv_blocks) return;
+
+    const uint8_t* q8_0 = src_q8 + (2u * blk) * 34u;
+    const uint8_t* q8_1 = q8_0 + 34u;
+    uint8_t* dst = dst_nvfp4 + blk * 36u;
+
+    float d0 = half_bits_to_float((uint16_t)(q8_0[0] | ((uint16_t)q8_0[1] << 8)));
+    float d1 = half_bits_to_float((uint16_t)(q8_1[0] | ((uint16_t)q8_1[1] << 8)));
+    if (!isfinite(d0)) d0 = 0.0f;
+    if (!isfinite(d1)) d1 = 0.0f;
+
+#pragma unroll
+    for (int sb = 0; sb < 4; ++sb) {
+        const uint8_t* qs = ((sb < 2) ? q8_0 : q8_1) + 2 + ((sb & 1) ? 16 : 0);
+        const float d_q8 = (sb < 2) ? d0 : d1;
+        float v[16];
+        float am_sub = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            v[i] = d_q8 * (float)(int8_t)qs[i];
+            am_sub = fmaxf(am_sub, fabsf(v[i]));
+        }
+
+        uint8_t sc_byte = 0u;
+        float inv = 0.0f;
+        if (am_sub > 0.0f) {
+            const float sc_f = fminf(am_sub / (outer_scale * 6.0f), 448.0f);
+            sc_byte = f32_to_e4m3fn(sc_f) & 0x7Fu;
+            if (sc_byte == 0x7Fu) sc_byte = 0x7Eu;
+            const float s_sub = e4m3fn_to_f32(sc_byte);
+            const float denom = outer_scale * s_sub;
+            if (denom > 0.0f) inv = 1.0f / denom;
+        }
+        dst[sb] = sc_byte;
+
+        uint8_t* dp = dst + 4 + sb * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t lo = transcode_quantize_e2m1(v[j] * inv);
+            const uint8_t hi = transcode_quantize_e2m1(v[j + 8] * inv);
+            dp[j] = (uint8_t)(lo | (hi << 4));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) transcode_q8_0_to_iq4_nl_kernel(
+    const uint8_t* __restrict__ src_q8,
+    uint8_t* __restrict__ dst_iq4,
+    size_t n_blocks) {
+    const size_t bi = (size_t)blockIdx.x * 256u + threadIdx.x;
+    if (bi >= n_blocks) return;
+
+    const uint8_t* s = src_q8 + bi * 34u;
+    uint8_t* dst = dst_iq4 + bi * 18u;
+
+    float d_q8 = half_bits_to_float((uint16_t)(s[0] | ((uint16_t)s[1] << 8)));
+    if (!isfinite(d_q8)) d_q8 = 0.0f;
+
+    float x[32];
+    float amax = 0.0f;
+    float max_val = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        x[i] = d_q8 * (float)(int8_t)s[2 + i];
+        const float ax = fabsf(x[i]);
+        if (ax > amax) {
+            amax = ax;
+            max_val = x[i];
+        }
+    }
+
+    if (amax == 0.0f) {
+        dst[0] = 0u;
+        dst[1] = 0u;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) dst[2 + j] = 0x88u;
+        return;
+    }
+
+    const float d0 = max_val / -127.0f;
+    const float id0 = 1.0f / d0;
+    float sum_xq = 0.0f;
+    float sum_qq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const uint8_t qi = transcode_nearest_iq4nl(x[i] * id0);
+        const float qv = (float)iq4nl_at((int)qi);
+        sum_xq += x[i] * qv;
+        sum_qq += qv * qv;
+    }
+
+    const float d_ref = (sum_qq > 0.0f) ? (sum_xq / sum_qq) : d0;
+    uint16_t d_f16 = f2h(fminf(fmaxf(d_ref, -65504.0f), 65504.0f));
+    float d_act = half_bits_to_float(d_f16);
+    if (d_act == 0.0f) {
+        d_f16 = f2h(fminf(fmaxf(d0, -65504.0f), 65504.0f));
+        d_act = half_bits_to_float(d_f16);
+    }
+
+    uint8_t q[32];
+    if (d_act != 0.0f) {
+        const float inv_d = 1.0f / d_act;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) q[i] = transcode_nearest_iq4nl(x[i] * inv_d);
+    } else {
+        d_f16 = 0u;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) q[i] = 8u;
+    }
+
+    dst[0] = (uint8_t)(d_f16 & 0xFFu);
+    dst[1] = (uint8_t)(d_f16 >> 8);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        dst[2 + j] = (uint8_t)(q[j] | (q[j + 16] << 4));
+    }
+}
+
+}  // namespace
+
+void transcode_q8_0_to_nvfp4(const uint8_t* src_q8, uint8_t* dst_nvfp4, unsigned int* d_amax_u32,
+                             float* d_outer_scale, size_t n_values, cudaStream_t s) {
+    const size_t n_q8 = n_values / 32u;
+    const size_t n_nv = n_values / 64u;
+    if (n_nv == 0) return;
+    const cudaError_t me = cudaMemsetAsync(d_amax_u32, 0, sizeof(unsigned int), s);
+    if (me != cudaSuccess) {
+        std::fprintf(stderr, "ik2::k::transcode_q8_0_to_nvfp4: cudaMemsetAsync failed: %s\n", cudaGetErrorString(me));
+        std::abort();
+    }
+    const unsigned amax_blocks = (unsigned)std::min<size_t>(256u, (n_q8 + 255u) / 256u);
+    transcode_q8_0_amax_kernel<<<amax_blocks, 256, 0, s>>>(src_q8, n_q8, d_amax_u32);
+    check("transcode_q8_0_amax");
+    const unsigned nv_blocks = (unsigned)((n_nv + 255u) / 256u);
+    transcode_q8_0_to_nvfp4_kernel<<<nv_blocks, 256, 0, s>>>(src_q8, dst_nvfp4, d_amax_u32, d_outer_scale, n_nv);
+    check("transcode_q8_0_to_nvfp4");
+}
+
+void transcode_q8_0_to_iq4_nl(const uint8_t* src_q8, uint8_t* dst_iq4, size_t n_values, cudaStream_t s) {
+    const size_t n_blocks = n_values / 32u;
+    if (n_blocks == 0) return;
+    const unsigned grid_x = (unsigned)((n_blocks + 255u) / 256u);
+    transcode_q8_0_to_iq4_nl_kernel<<<grid_x, 256, 0, s>>>(src_q8, dst_iq4, n_blocks);
+    check("transcode_q8_0_to_iq4_nl");
 }
 
 }  // namespace ik2::k
