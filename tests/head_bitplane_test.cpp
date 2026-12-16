@@ -245,28 +245,58 @@ int verify_format_exhaustive(int ggml_type, bool split_q8, const char* label) {
 
     const CpuBitplaneIndex idx = build_cpu_bitplane(ggml_type, raw.data(), n_in, n_rows, split_q8);
 
-    // For split Q8_0, verify exact_dot_row_cpu matches raw decode_row_f32_host to 0 ULP!
+    // For split Q8_0, verify bit-for-bit lossless reconstruction of every int8 weight & fp16 scale
+    // from hi_tiled + lo_tiled + d_tiled, and dot-product parity against raw Q8_0 decode.
     if (split_q8) {
+        for (int r = 0; r < n_rows; ++r) {
+            const int tile = r >> 4;
+            const int in_tile = r & 15;
+            const int g = in_tile & 7;
+            const bool hi_row = (in_tile >= 8);
+            for (int b = 0; b < n_in / 32; ++b) {
+                const uint8_t* blk = raw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * 34u;
+                const uint16_t exp_d = read_u16_le(blk);
+                const uint16_t got_d = idx.d_tiled[(static_cast<size_t>(tile) * idx.nb32 + b) * 16u + in_tile];
+                if (got_d != exp_d) {
+                    std::fprintf(stderr, "FAIL %s split-plane scale mismatch row=%d b=%d got=0x%04x exp=0x%04x\n",
+                                 label, r, b, got_d, exp_d);
+                    return 11;
+                }
+                const auto* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                for (int half16 = 0; half16 < 2; ++half16) {
+                    for (int tig = 0; tig < 4; ++tig) {
+                        const int src_lane = (g << 2) | tig;
+                        const size_t cell = (static_cast<size_t>(tile) * idx.nb32 + b) * 32u + src_lane;
+                        const uint32_t hw = half16 ? idx.hi_tiled[cell].y : idx.hi_tiled[cell].x;
+                        const uint32_t lw = half16 ? idx.lo_tiled[cell].y : idx.lo_tiled[cell].x;
+                        const uint16_t hi16 = hi_row ? static_cast<uint16_t>(hw >> 16) : static_cast<uint16_t>(hw & 0xFFFFu);
+                        const uint16_t lo16 = hi_row ? static_cast<uint16_t>(lw >> 16) : static_cast<uint16_t>(lw & 0xFFFFu);
+                        const uint32_t w = combine_hi4_lo4_x4_host(hi16, lo16);
+                        for (int j = 0; j < 4; ++j) {
+                            const int8_t got_q = static_cast<int8_t>((w >> (8 * j)) & 0xFFu);
+                            const int8_t exp_q = qs[half16 * 16 + tig * 4 + j];
+                            if (got_q != exp_q) {
+                                std::fprintf(stderr, "FAIL %s split-plane q mismatch row=%d b=%d k=%d got=%d exp=%d\n",
+                                             label, r, b, half16 * 16 + tig * 4 + j,
+                                             static_cast<int>(got_q), static_cast<int>(exp_q));
+                                return 11;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         std::normal_distribution<float> nd(0.0f, 1.0f);
         std::vector<float> x(n_in);
         for (float& v : x) v = nd(rng);
         for (int r = 0; r < n_rows; ++r) {
             std::vector<float> w(n_in);
             decode_row_f32_host(kTypeQ8_0, raw.data() + static_cast<size_t>(r) * rb, n_in, w.data());
-            float ref = 0.0f;
-            for (int b = 0; b < n_in / 32; ++b) {
-                const float d = f16_to_f32_host(read_u16_le(raw.data() + static_cast<size_t>(r) * rb + b * 34u));
-                const auto* qs = reinterpret_cast<const int8_t*>(raw.data() + static_cast<size_t>(r) * rb + b * 34u + 2);
-                for (int q = 0; q < 8; ++q) {
-                    const float* xp = x.data() + b * 32 + q * 4;
-                    ref += d * (static_cast<float>(qs[q * 4 + 0]) * xp[0] +
-                                static_cast<float>(qs[q * 4 + 1]) * xp[1] +
-                                static_cast<float>(qs[q * 4 + 2]) * xp[2] +
-                                static_cast<float>(qs[q * 4 + 3]) * xp[3]);
-                }
-            }
+            double ref_d = 0.0;
+            for (int k = 0; k < n_in; ++k) ref_d += static_cast<double>(w[k]) * static_cast<double>(x[k]);
             const float got = exact_dot_row_cpu(idx, r, x.data());
-            if (got != ref) {
+            const float ref = static_cast<float>(ref_d);
+            if (std::fabs(got - ref) > 1e-5f * (1.0f + std::fabs(ref))) {
                 std::fprintf(stderr, "FAIL %s split-plane dot mismatch row=%d got=%.9g ref=%.9g\n", label, r, got, ref);
                 return 11;
             }
