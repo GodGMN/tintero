@@ -36,6 +36,13 @@
 #include <unordered_map>
 #include <vector>
 
+// HadamardTransform is also read inside kernels, where nvcc only calls functions marked for the device.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define QWEN4_HADAMARD_DEVICE __host__ __device__
+#else
+#define QWEN4_HADAMARD_DEVICE
+#endif
+
 namespace qwen4 {
 
 constexpr int hadamard_block = 1024;
@@ -54,9 +61,9 @@ struct HadamardTransform {
     // rep > 1: permute tiled to grouped value heads first.
     int perm_hd = 0, perm_nk = 0, perm_rep = 1;
 
-    constexpr bool permuted() const { return perm_rep > 1; }
+    QWEN4_HADAMARD_DEVICE constexpr bool permuted() const { return perm_rep > 1; }
     // The input feature that position `col` of the permuted vector reads.
-    constexpr int source(int col) const {
+    QWEN4_HADAMARD_DEVICE constexpr int source(int col) const {
         if (!permuted()) return col;
         const int d = col % perm_hd, head = col / perm_hd;
         return d + perm_hd * (head / perm_rep + perm_nk * (head % perm_rep));
