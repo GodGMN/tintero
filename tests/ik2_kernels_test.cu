@@ -968,6 +968,7 @@ void test_rdna3_loop_gate() {
     expect("three in-place BF16 loop gates vs FP64", host(dx, expected.size()), expected, 2e-5, 2e-6);
     release({dx, dm, scratch, dw});
 }
+#endif
 
 void test_loop_gate_q8() {
     using namespace ik2::loop_q8;
@@ -1084,6 +1085,7 @@ void test_loop_gate_q8() {
     }
 }
 
+#ifdef STRATA_USE_HIP
 void test_iq4nl_gate_cancellation() {
     constexpr int C = 512, F = 2;
     constexpr size_t row_bytes = C / 32 * 18, gate_bytes = F * row_bytes;
