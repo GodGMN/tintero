@@ -50,14 +50,20 @@ __global__ void copy_served_records(const int* records, const uint8_t* cold, con
         dst[i] = src[i];
 }
 
-__global__ void reset_served_arena(int* arena_next) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) *arena_next = 0;
+__global__ void reset_served_arena(int* arena_next, uint32_t* direct_used, int n_layers) {
+    if (blockIdx.x != 0) return;
+    if (threadIdx.x == 0) *arena_next = 0;
+    if (direct_used) {
+        for (int l = threadIdx.x; l < n_layers; l += blockDim.x) direct_used[l] = 0u;
+    }
 }
 
-// Shared-arena + scratch pick splitter with optional GPU-side cold-expert pruning and L2-RMS weight
-// renormalization (CUDA-graph capturable, zero host sync, warp-size agnostic).
-__global__ void split_served_picks_arena(int K, const int* __restrict__ picks, const uint8_t** table,
-                                         const uint8_t* cold, size_t bytes,
+// Shared-arena + scratch pick splitter with optional GPU-side direct fetch-admission and
+// cold-expert pruning + L2-RMS weight renormalization (CUDA-graph capturable, zero host sync,
+// warp-size agnostic).
+__global__ void split_served_picks_arena(int K, int n_experts, const int* __restrict__ picks,
+                                         const uint8_t** table, const uint8_t* cold, uint8_t* cache,
+                                         size_t bytes,
                                          uint8_t* scratch_buf, uint8_t* arena_buf, size_t slot_stride,
                                          int arena_cap, int can_reuse, int* arena_next,
                                          int* __restrict__ records, int* __restrict__ arena_slots,
@@ -66,9 +72,13 @@ __global__ void split_served_picks_arena(int K, const int* __restrict__ picks, c
                                          const uint8_t** __restrict__ miss,
                                          const uint8_t** __restrict__ all,
                                          const float* __restrict__ rw, float* __restrict__ wt,
-                                         int cold_min, int cold_cap, float cold_mass) {
+                                         int cold_min, int cold_cap, float cold_mass,
+                                         const ik2::ServedLayerVictims* __restrict__ victims,
+                                         const float* __restrict__ layer_scores,
+                                         uint32_t* __restrict__ direct_used_mask,
+                                         float score_decay, float score_cap, float direct_margin) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    constexpr int kMaxK = 32;
+    constexpr int kMaxK = ik2::kServedMaxPicks;
     const int n = K < kMaxK ? K : kMaxK;
     int exp_id[kMaxK];
     bool is_miss[kMaxK];
@@ -147,6 +157,19 @@ __global__ void split_served_picks_arena(int K, const int* __restrict__ picks, c
         }
     }
 
+    int direct_slot[kMaxK];
+    int evicted_exp[kMaxK];
+    if (cache && victims && layer_scores && direct_used_mask) {
+        ik2::plan_served_direct_admissions(n, n_experts, exp_id, is_miss, keep, victims, layer_scores,
+                                           direct_used_mask, score_decay, score_cap, direct_margin,
+                                           direct_slot, evicted_exp);
+    } else {
+        for (int k = 0; k < n; ++k) {
+            direct_slot[k] = -1;
+            evicted_exp[k] = -1;
+        }
+    }
+
     for (int k = 0; k < n; ++k) {
         if (!keep[k]) {
             records[k] = IK2_SERVED_PRUNED;
@@ -166,6 +189,18 @@ __global__ void split_served_picks_arena(int K, const int* __restrict__ picks, c
             if (hit) hit[k] = ptr;
             if (miss) miss[k] = nullptr;
             all[k] = ptr;
+        } else if (direct_slot[k] >= 0) {
+            const int hslot = direct_slot[k];
+            const int ve = evicted_exp[k];
+            uint8_t* dst = cache + size_t(hslot) * bytes;
+            if (ve >= 0) table[ve] = cold + size_t(ve) * bytes;
+            table[e] = dst;
+            records[k] = ~e;
+            arena_slots[k] = ik2::encode_served_direct_slot(hslot);
+            dst_ptrs[k] = dst;
+            if (hit) hit[k] = nullptr;
+            if (miss) miss[k] = dst;
+            all[k] = dst;
         } else {
             uint8_t* dst = nullptr;
             int aslot = -1;
