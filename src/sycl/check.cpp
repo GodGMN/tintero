@@ -195,7 +195,7 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                     throw std::runtime_error("Prompt projection mismatch at token " + std::to_string(i / rows));
             }
         }
-        if (type == qwen4::QUANT_IQ3_XXS && rows >= 8) {
+        if ((type == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(type)) && rows >= 8) {
             // Nonconsecutive experts, all group sizes and repeated full groups.
             // Test gate/up (two routes share each input) and down (distinct inputs).
             using namespace tintero::intel;
