@@ -1,4 +1,7 @@
 #include "ple.hpp"
+#ifdef TINTERO_SYCL
+#include "sycl/prompt_parallel.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -63,14 +66,17 @@ PleState load_ple(Weights& w, const std::string& prefix, size_t hidden_size) {
     return s;
 }
 
-Vec hash_embedding(Weights& w, const PleState& s, int token, const std::deque<int>& history) {
+Vec hash_embedding(Weights& w, const PleState& s, int token, const std::deque<int>& history,
+                   std::span<const int> prefix = {}) {
     Vec result;
     result.reserve(s.width);
     // Multiplication is modulo 2^64. Each longer n-gram extends the previous XOR.
     uint64_t mixed = static_cast<uint64_t>(token) * static_cast<uint64_t>(s.multipliers[0]);
     bool cut = false;
     for (size_t back = 1; back < s.multipliers.size(); ++back) {
-        int64_t prev = back <= history.size() ? history[back - 1] : s.eos;
+        int64_t prev = s.eos;
+        if (back <= prefix.size()) prev = prefix[prefix.size() - back];
+        else if (back - prefix.size() <= history.size()) prev = history[back - prefix.size() - 1];
         cut = cut || prev == s.eos;
         mixed ^= static_cast<uint64_t>(cut ? s.eos : prev) * static_cast<uint64_t>(s.multipliers[back]);
         for (size_t g = 0; g < s.heads_per_ngram; ++g) {
@@ -182,17 +188,14 @@ bool ple_batch(Weights& w, int layer, std::vector<Vec>& hidden, std::span<const 
             w.dims(prefix + "value.weight") == std::vector<int64_t>{int64_t(s.width), int64_t(s.width)},
             "invalid projections");
 
-    // Compute the hashes in order using a private history. A cache miss
-    // can still fall back to individual tokens without advancing state.
-    auto history = s.previous_tokens;
-    Vec inputs, keys, values;
-    inputs.reserve(n * s.width);
-    for (int token : tokens) {
-        require(token >= 0, "invalid text token");
-        const auto embedding = hash_embedding(w, s, token, history);
-        inputs.insert(inputs.end(), embedding.begin(), embedding.end());
-        remember(history, token, s.multipliers.size());
-    }
+    // Each hash sees the saved history followed by earlier tokens in
+    // this chunk. Only the ordered convolution below advances the state.
+    Vec inputs(n * s.width), keys, values;
+    tintero::intel::for_prompt_tokens(n, [&](size_t t) {
+        require(tokens[t] >= 0, "invalid text token");
+        const auto embedding = hash_embedding(w, s, tokens[t], s.previous_tokens, tokens.first(t));
+        std::copy(embedding.begin(), embedding.end(), inputs.begin() + t * s.width);
+    });
     if (!w.mul_batch(prefix + "key.weight", inputs, keys) ||
         !w.mul_batch(prefix + "value.weight", inputs, values)) return false;
 

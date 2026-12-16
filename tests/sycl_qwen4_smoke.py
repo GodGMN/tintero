@@ -131,9 +131,12 @@ def check_xmx(directory):
     for heads, budget, length, calls in ((8, 128, 14, 4), (16, 256, 129, 119),
                                          (8, 16, 24, 14), (8, 64, 130, 120),
                                          (8, 272, 281, 271), (16, 20, 66, 56),
-                                         (16, 256, 386, 376), (4, 128, 33, 0)):
+                                         (16, 256, 450, 440), (4, 128, 33, 0)):
         model, _, _ = build_mini_qwen4(directory, attn_heads=heads, idx_top_k=budget)
         prompt = [i % 96 + 1 for i in range(length)]
+        if length == 450:
+            # Break the n-gram inside the chunk and at the 256-token boundary.
+            prompt[17] = prompt[256] = 127
         expected, ref = run(model, "--scalar-reference", prompt=prompt, count=6)
         ids, actual = run(model, "--xmx", "--preload-experts", prompt=prompt, count=6,
                           expect_xmx=calls)

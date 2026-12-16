@@ -68,9 +68,9 @@ public:
         bool xmx = false;
     };
     Weights(const std::string& path, SyclOptions options);
-    static constexpr size_t prompt_batch = 64;
+    static constexpr size_t prompt_batch = 256;
     static constexpr bool is_prompt_batch(size_t n) {
-        return n == 4 || n == 8 || n == 16 || n == 32 || n == prompt_batch;
+        return n == 4 || n == 8 || n == 16 || n == 32 || n == 64 || n == 128 || n == prompt_batch;
     }
     bool can_batch() const;
     int greedy(const std::string& name, const Vec& x);

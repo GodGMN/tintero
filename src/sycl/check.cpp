@@ -232,7 +232,7 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                             throw std::runtime_error("IQ expert mismatch at slot " + std::to_string(slot));
                 }
             }
-            // Compare all 512 route slots, including indices above 255, to
+            // Compare all 2,048 route slots, including indices above 255, to
             // the generic projection split across several submissions.
             if (width <= 2048) {
                 Routes full{.count = Routes::capacity, .subgroup32 = true, .tokens = n};

@@ -5,6 +5,10 @@
 #include "qwen4/weight_file.hpp"
 
 #include <cmath>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <iostream>
 #include <list>
 #include <optional>
@@ -79,6 +83,18 @@ struct Weights::Impl {
             }
         }
         if (options.scalar_reference) return;
+#ifdef __linux__
+        // PLE probes unrelated rows of a large, file-backed hash table.
+        // Avoid bringing unrelated pages into RAM on each cache miss.
+        if (const auto it = tensors.find("per_layer_token_embd.weight"); it != tensors.end()) {
+            const auto& table = it->second;
+            const auto page = ::sysconf(_SC_PAGESIZE);
+            if (page > 0) {
+                const auto offset = reinterpret_cast<uintptr_t>(table.data) % size_t(page);
+                ::madvise(const_cast<uint8_t*>(table.data) - offset, table.total_bytes + offset, MADV_RANDOM);
+            }
+        }
+#endif
         queue.emplace(tintero::intel::make_queue(options.cpu));
         const auto device = queue->get_device();
         subgroup32 = tintero::intel::supports_subgroup32(device);
