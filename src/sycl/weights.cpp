@@ -190,7 +190,8 @@ struct Weights::Impl {
                  const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
         tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()},
                                 src, dst, t.rows, {.count = batch, .separate_inputs = batch > 1,
-                                                   .subgroup32 = subgroup32, .prompt = batch > 1});
+                                                   .subgroup32 = subgroup32, .tokens = batch,
+                                                   .prompt = batch > 1});
     }
 
     bool cached_matrix(const Tensor& t) const {
@@ -238,28 +239,35 @@ bool Weights::can_batch() const {
 }
 
 bool Weights::attention_block(const std::string& prefix, const Vec& x,
-                              const std::vector<int>& selected, AttentionState& state, Vec& output) {
+                              std::span<const std::vector<int>> selections, AttentionState& state, Vec& output) {
     constexpr size_t dim = SyclAttentionState::dim;
     if (!impl_->half_attention || state.head_dim != dim) return false;
+    const size_t batch = selections.size();
+    if (batch != 1 && (batch != prompt_batch || !can_batch() || x.size() % batch)) return false;
     const auto& query = impl_->get(prefix + "attn_q.weight");
     const auto& key = impl_->get(prefix + "attn_k.weight");
     const auto& value = impl_->get(prefix + "attn_v.weight");
     const auto& out = impl_->get(prefix + "attn_output.weight");
     if (!impl_->fits({&query, &key, &value, &out})) return false;
     const size_t width = dim * state.heads, kv_width = dim * state.kv_heads;
-    Impl::check_projection(query, x.size(), 2 * width);
-    Impl::check_projection(key, x.size(), kv_width);
-    Impl::check_projection(value, x.size(), kv_width);
-    Impl::check_projection(out, width, x.size());
+    Impl::check_projection(query, x.size() / batch, 2 * width);
+    Impl::check_projection(key, x.size() / batch, kv_width);
+    Impl::check_projection(value, x.size() / batch, kv_width);
+    Impl::check_projection(out, width, x.size() / batch);
 
     auto& q = *impl_->queue;
     if (!state.device) state.device = std::make_shared<SyclAttentionState>(q, state);
-    state.device->reserve(q, state, selected.size());
+    size_t max_selected = 0, visible = 0;
+    for (size_t t = 0; t < batch; ++t) {
+        const size_t n = selections[t].size();
+        max_selected = std::max(max_selected, n);
+        visible = std::max(visible, n ? n : size_t(state.positions) + t + 1);
+    }
+    state.device->reserve(q, state, max_selected, batch);
     const auto& wq = impl_->matrix(query.data, query.total_bytes);
     const auto& wk = impl_->matrix(key.data, key.total_bytes);
     const auto& wv = impl_->matrix(value.data, value.total_bytes);
     const auto& wo = impl_->matrix(out.data, out.total_bytes);
-    const size_t visible = selected.empty() ? size_t(state.positions) + 1 : selected.size();
     size_t full = 0;
     sycl::half* split = nullptr;
     sycl::half* gathered = nullptr;
@@ -271,28 +279,37 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
         if (!impl_->split_scores || impl_->split_scores->size() < count)
             impl_->split_scores.emplace(q, 2 * count);
         split = impl_->split_scores->data();
-        if (!selected.empty()) {
+        if (max_selected) {
             const size_t elements = full * kv_width;
             if (!impl_->sparse_values || impl_->sparse_values->size() < elements)
                 impl_->sparse_values.emplace(q, elements);
             gathered = impl_->sparse_values->data();
         }
     }
-    impl_->reserve(impl_->input, std::max(x.size(), width));
-    impl_->reserve(impl_->gate, 2 * width);
-    impl_->reserve(impl_->up, kv_width);
-    impl_->reserve(impl_->activated, kv_width);
+    impl_->reserve(impl_->input, std::max(x.size(), width * batch));
+    impl_->reserve(impl_->gate, batch * 2 * width);
+    impl_->reserve(impl_->up, batch * kv_width);
+    impl_->reserve(impl_->activated, batch * kv_width);
     impl_->reserve(impl_->output, std::max(x.size(), visible * state.heads));
     output.resize(x.size());
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
-        impl_->project(query, wq, *impl_->input, *impl_->gate);
-        impl_->project(key, wk, *impl_->input, *impl_->up);
-        impl_->project(value, wv, *impl_->input, *impl_->activated);
-        state.device->attend(q, state, selected, impl_->gate->data(), impl_->up->data(),
-                             impl_->activated->data(), impl_->input->data(), impl_->output->data(), split, full, gathered);
-        if (full) ++impl_->xmx_calls;
-        impl_->project(out, wo, *impl_->input, *impl_->output);
+        impl_->project(query, wq, *impl_->input, *impl_->gate, batch);
+        impl_->project(key, wk, *impl_->input, *impl_->up, batch);
+        impl_->project(value, wv, *impl_->input, *impl_->activated, batch);
+        for (size_t t = 0; t < batch; ++t) {
+            const size_t pos = state.positions + t;
+            const auto& selected = selections[t];
+            const size_t n = selected.empty() ? pos + 1 : selected.size();
+            constexpr size_t tile = tintero::intel::xmx_tile;
+            const size_t tiled = full ? n / tile * tile : 0;
+            state.device->attend(q, state, pos, selected, impl_->gate->data() + t * 2 * width,
+                                 impl_->up->data() + t * kv_width, impl_->activated->data() + t * kv_width,
+                                 impl_->input->data() + t * width, impl_->output->data(),
+                                 split, tiled, selected.empty() ? nullptr : gathered, impl_->subgroup32);
+            if (tiled) ++impl_->xmx_calls;
+        }
+        impl_->project(out, wo, *impl_->input, *impl_->output, batch);
         q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
     } catch (...) {
         q.wait();
@@ -459,10 +476,34 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
     return true;
 }
 
+bool Weights::mul_batch(const std::string& name, const Vec& x, Vec& result) {
+    const auto& matrix = impl_->get(name);
+    if (!can_batch() || !impl_->cached_matrix(matrix) || x.size() != prompt_batch * matrix.width)
+        return false;
+    auto& q = *impl_->queue;
+    result.resize(prompt_batch * matrix.rows);
+    impl_->reserve(impl_->input, x.size());
+    impl_->reserve(impl_->output, result.size());
+    try {
+        q.copy(x.data(), impl_->input->data(), x.size());
+        impl_->project_cached(matrix, *impl_->input, *impl_->output, prompt_batch);
+        q.copy(impl_->output->data(), result.data(), result.size()).wait_and_throw();
+    } catch (...) {
+        q.wait();
+        throw;
+    }
+    return true;
+}
+
 Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec& x,
-                                           const std::vector<int>& ids, const Vec& scales, Vec& output) {
-    tintero::intel::Routes routes;
-    if (impl_->resident.empty() || ids.size() > routes.ids.size()) return ExpertBatch::none;
+                                           const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch) {
+    using tintero::intel::Routes;
+    Routes routes;
+    if (impl_->resident.empty() || ids.size() > routes.ids.size() || ids.empty() ||
+        (batch != 1 && (batch != prompt_batch || !can_batch())) ||
+        ids.size() % batch || ids.size() / batch > Routes::max_active || x.size() % batch) return ExpertBatch::none;
+    const size_t width = x.size() / batch;
+    routes.tokens = batch;
     routes.subgroup32 = impl_->subgroup32;
     routes.count = ids.size();
     std::copy(ids.begin(), ids.end(), routes.ids.begin());
@@ -481,18 +522,15 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
             if (id < 0 || size_t(id) >= shape[2])
                 throw std::runtime_error("Invalid routed expert index: " + t.info->name);
     };
-    validate(gate, x.size(), gate_rows);
-    validate(up, x.size(), gate_rows);
-    validate(down, hidden, x.size());
+    validate(gate, width, gate_rows);
+    validate(up, width, gate_rows);
+    validate(down, hidden, width);
 
     auto& q = *impl_->queue;
     if (scales.size() != ids.size()) throw std::runtime_error("Invalid routing scales");
-    std::array<float, 8> factors{};
-    std::copy(scales.begin(), scales.end(), factors.begin());
-    const size_t width = x.size();
     const size_t count = hidden * routes.count;
-    output.resize(width);
-    impl_->reserve(impl_->input, width);
+    output.resize(x.size());
+    impl_->reserve(impl_->input, x.size());
     impl_->reserve(impl_->output, width * routes.count);
     impl_->reserve(impl_->gate, gate_rows * routes.count);
     if (!fused) impl_->reserve(impl_->up, count);
@@ -510,10 +548,11 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
     const size_t shared_width = sd.width;
     const bool shared = ready(sg, width, shared_width) && ready(su, width, shared_width) &&
                         ready(sd, shared_width, width) && ready(ss, width, 1);
+    if (batch > 1 && !shared) return ExpertBatch::none;
     if (shared) {
-        impl_->reserve(impl_->gate, std::max(width, shared_width));
-        impl_->reserve(impl_->up, shared_width);
-        impl_->reserve(impl_->activated, shared_width);
+        impl_->reserve(impl_->gate, batch * std::max(width, shared_width));
+        impl_->reserve(impl_->up, batch * shared_width);
+        impl_->reserve(impl_->activated, batch * shared_width);
     }
     auto project = [&](const Tensor& t, const auto& input, auto& output) {
         const auto& w = impl_->resident.at(t.data);
@@ -541,25 +580,35 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
         project(down, impl_->activated, impl_->output);
         const float* logit = nullptr;
         if (shared) {
-            impl_->project_cached(sg, *impl_->input, *impl_->gate);
-            impl_->project_cached(su, *impl_->input, *impl_->up);
-            activate(shared_width, shared_width, false);
-            impl_->project_cached(sd, *impl_->activated, *impl_->gate);
-            impl_->project_cached(ss, *impl_->input, *impl_->up);
+            impl_->project_cached(sg, *impl_->input, *impl_->gate, batch);
+            impl_->project_cached(su, *impl_->input, *impl_->up, batch);
+            activate(batch * shared_width, shared_width, false);
+            impl_->project_cached(sd, *impl_->activated, *impl_->gate, batch);
+            impl_->project_cached(ss, *impl_->input, *impl_->up, batch);
             logit = impl_->up->data();
         }
         // Reuse the now-dead input for the sum in router order.
-        const auto* batch = impl_->output->data();
+        const auto* routed = impl_->output->data();
         auto* sum = impl_->input->data();
-        const size_t active = routes.count;
-        q.parallel_for(sycl::range<1>(width), [=](sycl::id<1> id) {
-            float value = 0;
-            for (size_t i = 0; i < active; ++i)
-                value += batch[i * width + id[0]] * factors[i];
-            if (logit) value += g[id[0]] * (1.0f / (1.0f + sycl::exp(-logit[0])));
-            sum[id[0]] = value;
-        });
-        q.memcpy(output.data(), sum, width * sizeof(float)).wait_and_throw();
+        const size_t active = routes.count / batch;
+        auto accumulate = [&](auto factors) {
+            std::copy(scales.begin(), scales.end(), factors.begin());
+            q.parallel_for(sycl::range<1>(x.size()), [=](sycl::id<1> id) {
+                constexpr bool single = std::tuple_size_v<decltype(factors)> == Routes::max_active;
+                const size_t token = single ? 0 : id[0] / width;
+                const size_t col = single ? id[0] : id[0] % width;
+                float value = 0;
+                for (size_t i = 0; i < active; ++i) {
+                    const size_t slot = token * active + i;
+                    value += routed[slot * width + col] * factors[slot];
+                }
+                if (logit) value += g[id[0]] * (1.0f / (1.0f + sycl::exp(-logit[token])));
+                sum[id[0]] = value;
+            });
+        };
+        if (batch == 1) accumulate(std::array<float, Routes::max_active>{});
+        else accumulate(std::array<float, Routes::capacity>{});
+        q.memcpy(output.data(), sum, output.size() * sizeof(float)).wait_and_throw();
     } catch (...) {
         q.wait();
         throw;

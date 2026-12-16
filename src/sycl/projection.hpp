@@ -1,5 +1,6 @@
 #pragma once
 
+#include "qwen4/weights.hpp"
 #include <sycl/sycl.hpp>
 #include <array>
 #include <cstdint>
@@ -31,10 +32,13 @@ public:
 
 // Pass the routing decision as kernel arguments, avoiding another PCIe transfer.
 struct Routes {
-    std::array<int, 8> ids{};
+    static constexpr size_t max_active = 8;
+    static constexpr size_t capacity = max_active * qwen4::Weights::prompt_batch;
+    std::array<int, capacity> ids{};
     size_t count = 1;
     bool separate_inputs = false;
     bool subgroup32 = false;
+    size_t tokens = 1;    // Contiguous groups of routes, one per input token.
     bool prompt = false;  // Dense projection shared across a full input batch.
 };
 

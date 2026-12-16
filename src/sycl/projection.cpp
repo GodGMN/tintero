@@ -1,6 +1,7 @@
 #include "projection.hpp"
 #include "qwen4/weight_codec.hpp"
 #include "ik2/gguf_reader.hpp"
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -212,7 +213,9 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
     if (!strata::block_geometry(type, block, bytes) || !rows || rows > INT32_MAX ||
         !width || width > INT32_MAX || width % block ||
         !routes.count || routes.count > routes.ids.size() ||
-        input.size() < width * (routes.separate_inputs ? routes.count : 1) ||
+        !routes.tokens || routes.count % routes.tokens || routes.count / routes.tokens > Routes::max_active ||
+        (routes.tokens > 1 && !routes.subgroup32) ||
+        input.size() < width * (routes.separate_inputs ? routes.count : routes.tokens) ||
         output.size() < rows * routes.count || input.data() == output.data())
         throw std::invalid_argument("Invalid SYCL matrix format or dimensions");
     const size_t stride = width / block * bytes;
@@ -230,7 +233,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         constexpr auto quant = decltype(format)::value;
         if (routes.prompt) {
             constexpr size_t n = qwen4::Weights::prompt_batch;
-            if (!routes.subgroup32 || !routes.separate_inputs || routes.count != n || matrices != 1)
+            if (!routes.subgroup32 || !routes.separate_inputs || routes.count != n || routes.tokens != n || matrices != 1)
                 throw std::invalid_argument("Invalid SYCL prompt projection");
             constexpr bool q8 = quant == qwen4::QUANT_Q8_0;
             constexpr bool control = quant == qwen4::QUANT_F32 || quant == qwen4::QUANT_BF16;
@@ -331,12 +334,30 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             return;
         }
         const sycl::nd_range<2> range({rows * lanes, routes.count}, {lanes, 1});
+        // Only a multi-token expert projection needs the full routing table.
+        // Leave the common single-token kernel's argument footprint unchanged.
+        if (routes.tokens > 1) {
+            const size_t fanout = routes.separate_inputs ? 1 : routes.count / routes.tokens;
+            const auto ids = routes.ids;
+            done = queue.parallel_for(range, [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(32)]] {
+                const size_t row = item.get_group(0), slot = item.get_group(1);
+                const size_t lane = item.get_local_id(0);
+                const auto* p = data + (size_t(ids[slot]) * rows + row) * stride;
+                const float sum = dot(p, inputs + slot / fanout * width, lane);
+                float v = sycl::reduce_over_group(item.get_sub_group(), sum, sycl::plus<float>());
+                if (!lane) y[slot * rows + row] = v;
+            });
+            return;
+        }
+        std::array<int, Routes::max_active> ids;
+        std::copy_n(routes.ids.begin(), ids.size(), ids.begin());
+        const bool separate = routes.separate_inputs;
         auto project_row = [=](sycl::nd_item<2> item, auto group) {
             const size_t row = item.get_group(0);
             const size_t lane = item.get_local_id(0);
             const size_t slot = item.get_group(1);
-            const auto* p = data + (size_t(routes.ids[slot]) * rows + row) * stride;
-            const auto* x = inputs + (routes.separate_inputs ? slot * width : 0);
+            const auto* p = data + (size_t(ids[slot]) * rows + row) * stride;
+            const auto* x = inputs + (separate ? slot * width : 0);
             const float sum = dot(p, x, lane);
             const float value = sycl::reduce_over_group(group, sum, sycl::plus<float>());
             if (lane == 0) y[slot * rows + row] = value;

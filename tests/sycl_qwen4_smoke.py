@@ -120,7 +120,8 @@ def check_xmx(directory):
     # One attention layer runs for the prompt and five subsequent tokens.
     # A 16-token budget switches to sparse selection at the fifth pool (20).
     for heads, budget, length, calls in ((8, 128, 14, 4), (16, 256, 129, 119),
-                                         (8, 16, 24, 14), (8, 64, 130, 120), (4, 128, 33, 0)):
+                                         (8, 16, 24, 14), (8, 64, 130, 120),
+                                         (8, 272, 281, 271), (4, 128, 33, 0)):
         model, _, _ = build_mini_qwen4(directory, attn_heads=heads, idx_top_k=budget)
         prompt = [i % 96 + 1 for i in range(length)]
         expected, ref = run(model, "--scalar-reference", prompt=prompt, count=6)

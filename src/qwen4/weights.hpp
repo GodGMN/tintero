@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#ifdef TINTERO_SYCL
+#include <span>
+#endif
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -68,7 +71,7 @@ public:
     bool can_batch() const;
     int greedy(const std::string& name, const Vec& x);
     bool attention_block(const std::string& prefix, const Vec& x,
-                         const std::vector<int>& selected, AttentionState& state, Vec& output);
+                         std::span<const std::vector<int>> selections, AttentionState& state, Vec& output);
     bool recurrent_block(const std::string& prefix, const Vec& x,
                          size_t key_heads, size_t heads, float eps,
                          std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1);
@@ -76,9 +79,10 @@ public:
                     size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
     bool mix_streams(const std::string& down, const std::string& up,
                      const Vec& x, size_t width, size_t batch, Vec& result);
+    bool mul_batch(const std::string& name, const Vec& x, Vec& result);
     enum class ExpertBatch { none, routed, complete };
     ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
-                             const std::vector<int>& ids, const Vec& scales, Vec& output);
+                             const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch = 1);
 #else
     // draft_path: the MTP head or DFlash2 drafter GGUF, or empty. An MTP head's block keeps its
     // name (blk.N after the main blocks) and its other tensors get the prefix "mtp.". A DFlash2

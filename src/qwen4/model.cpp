@@ -150,7 +150,8 @@ struct Mixer {
     }
 };
 
-void combine(Vec& residual, const Vec& output, const Mix& mix) {
+template<class Output>
+void combine(Vec& residual, const Output& output, const Mix& mix) {
     if (output.size() != mix.hidden.size()) {
         throw std::runtime_error("unexpected Qwen4 block output width");
     }
@@ -319,28 +320,29 @@ size_t Model::prefill(std::span<const int> tokens) {
                 residuals[t] = ple(m.weights, i, residuals[t], tokens[t], m.position + t, layer.ple_state);
         }
         auto mixes = layer.attention_mixer.read_batch(m.weights, residuals);
-        Vec outputs;
-        if (layer.is_recurrent) {
+        auto apply = [&](const std::vector<Mix>& batch, auto project, auto single) {
             Vec input;
             input.reserve(n * m.width);
-            for (auto& mix : mixes) input.insert(input.end(), mix.hidden.begin(), mix.hidden.end());
-            outputs = recurrent_batch(m.weights, i, input, layer.recurrence);
-        }
-        for (size_t t = 0; t < n; ++t) {
-            const auto& mix = mixes[t];
-            if (!outputs.empty()) {
-                auto first = outputs.begin() + t * m.width;
-                combine(residuals[t], Vec(first, first + m.width), mix);
-            } else {
-                const Vec y = layer.is_recurrent
-                    ? recurrent(m.weights, i, mix.hidden, layer.recurrence)
-                    : attention(m.weights, i, mix.hidden, m.position + t, layer.kv);
-                combine(residuals[t], y, mix);
+            for (const auto& mix : batch) input.insert(input.end(), mix.hidden.begin(), mix.hidden.end());
+            Vec outputs = project(input);
+            for (size_t t = 0; t < n; ++t) {
+                if (outputs.empty()) {
+                    combine(residuals[t], single(batch[t].hidden, t), batch[t]);
+                } else {
+                    combine(residuals[t], std::span(outputs).subspan(t * m.width, m.width), batch[t]);
+                }
             }
-        }
-        auto ffn = layer.ffn_mixer.read_batch(m.weights, residuals);
-        for (size_t t = 0; t < n; ++t)
-            combine(residuals[t], moe(m.weights, i, ffn[t].hidden), ffn[t]);
+        };
+        apply(mixes, [&](const Vec& x) {
+            return layer.is_recurrent ? recurrent_batch(m.weights, i, x, layer.recurrence)
+                                      : attention_batch(m.weights, i, x, m.position, layer.kv);
+        }, [&](const Vec& x, size_t t) {
+            return layer.is_recurrent ? recurrent(m.weights, i, x, layer.recurrence)
+                                      : attention(m.weights, i, x, m.position + t, layer.kv);
+        });
+        apply(layer.ffn_mixer.read_batch(m.weights, residuals),
+              [&](const Vec& x) { return moe_batch(m.weights, i, x); },
+              [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
     }
     m.position += n;
     return n;

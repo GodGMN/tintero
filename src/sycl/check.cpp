@@ -78,6 +78,32 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                             {.subgroup32 = tintero::intel::supports_subgroup32(queue.get_device())}).wait_and_throw();
     std::vector<float> actual(rows);
     queue.memcpy(actual.data(), result.data(), rows * sizeof(float)).wait_and_throw();
+    if (tintero::intel::supports_subgroup32(queue.get_device()) &&
+        queue.get_device().get_info<sycl::info::device::max_work_group_size>() >= 256) {
+        // Every column has a different input. Check against independent
+        // projections, including the wide mixers and partial final strides.
+        constexpr size_t n = qwen4::Weights::prompt_batch;
+        DeviceBuffer<float> batch_input(queue, n * width), batch_result(queue, n * rows);
+        std::vector<float> inputs(n * width), outputs(n * rows), single(rows);
+        for (size_t i = 0; i < inputs.size(); ++i) inputs[i] = std::sin(float(i + 1) * 0.37f);
+        queue.copy(inputs.data(), batch_input.data(), inputs.size()).wait_and_throw();
+        tintero::intel::project(queue, type, width, {weights.data(), weights.size()},
+                                batch_input, batch_result, rows,
+                                {.count = n, .separate_inputs = true, .subgroup32 = true,
+                                 .tokens = n, .prompt = true}).wait_and_throw();
+        queue.copy(batch_result.data(), outputs.data(), outputs.size()).wait_and_throw();
+        for (size_t t = 0; t < n; ++t) {
+            queue.copy(inputs.data() + t * width, input.data(), width).wait_and_throw();
+            tintero::intel::project(queue, type, width, {weights.data(), weights.size()},
+                                    input, result, rows, {.subgroup32 = true}).wait_and_throw();
+            queue.copy(result.data(), single.data(), rows).wait_and_throw();
+            for (size_t r = 0; r < rows; ++r) {
+                const float v = outputs[t * rows + r];
+                if (!std::isfinite(v) || std::abs(v - single[r]) > 1e-5f * (1 + std::abs(single[r])))
+                    throw std::runtime_error("Prompt projection mismatch at token " + std::to_string(t));
+            }
+        }
+    }
     double max_error = 0;
     for (size_t r = 0; r < rows; ++r) {
         const double expected = reference(type, data + r * stride, x);
@@ -142,6 +168,16 @@ void check_routes(sycl::queue& queue) {
     routes.ids[0] = 1;
     if (run() != std::array<float, 4>{6, 8, 3, 6})
         throw std::runtime_error("Incorrect single expert offset or output extent");
+    if (routes.subgroup32) {
+        DeviceBuffer<float> batch(queue, 8);
+        Routes grouped{{2, 0, 1, 2}, 4, false, true, 2};
+        project(queue, qwen4::QUANT_F32, 1, {weights.data(), weights.size()},
+                input, batch, 2, grouped).wait_and_throw();
+        std::array<float, 8> result;
+        queue.copy(batch.data(), result.data(), result.size()).wait_and_throw();
+        if (result != std::array<float, 8>{10, 12, 2, 4, 9, 12, 15, 18})
+            throw std::runtime_error("Incorrect grouped expert inputs");
+    }
     routes.count = 2;
     routes.ids[1] = 3;
     try {

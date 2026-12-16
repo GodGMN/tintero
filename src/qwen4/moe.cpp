@@ -61,6 +61,28 @@ void add_scaled(Vec& sum, const Vec& output, float scale) {
 
 } // namespace
 
+#ifdef TINTERO_SYCL
+Vec moe_batch(Weights& weights, int layer, const Vec& hidden) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
+    const auto count = weights.integer("qwen4exp.expert_used_count");
+    constexpr size_t n = Weights::prompt_batch;
+    Vec logits, scales, output;
+    if (count > 8 || !weights.mul_batch(prefix + "gate_inp.weight", hidden, logits)) return {};
+    std::vector<int> ids;
+    const size_t experts = logits.size() / n;
+    for (size_t t = 0; t < n; ++t) {
+        auto first = logits.begin() + t * experts;
+        for (auto e : route(Vec(first, first + experts), count)) {
+            ids.push_back(e.id);
+            scales.push_back(e.weight);
+        }
+    }
+    if (weights.expert_batch(prefix, hidden, ids, scales, output, n) != Weights::ExpertBatch::complete)
+        return {};
+    return output;
+}
+#endif
+
 Vec moe(Weights& weights, int layer, const Vec& hidden) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
     const Vec logits = weights.mul(prefix + "gate_inp.weight", hidden);
