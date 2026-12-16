@@ -49,8 +49,23 @@ void loop_gates_chunk(Work& W, const k::LoopGate* gt, int n, int T, int C, int R
         k::loop_gates(gt, n, T, C, R, eps, W.lp_g, g_s);
         return;
     }
+    bool use_q8 = true;
+    for (int j = 0; j < n; ++j) use_q8 = use_q8 && gt[j].q8[0] && gt[j].q8[1] && gt[j].q8[2];
     const float one = 1.0f, zero = 0.0f;
     float *a1 = W.lp_a, *a2 = a1 + (size_t) T * R, *g = a2 + (size_t) T * R;
+    if (use_q8) {
+        // Dequantize one D_q8 [R][2 C] (1.125 MiB for R=64, C=2304) into reusable scratch for cuBLAS/hipBLAS,
+        // then fuse F_q8/G_q8 projection + tanh blend with 2-limb DP4A without materializing f/gn [T][C] in VRAM.
+        float* d_f32 = W.lp_f;
+        for (int j = 0; j < n; ++j) {
+            k::q8_row_to_f32(gt[j].q8[0], R, 2 * C, d_f32, g_s);
+            CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, C, &one, d_f32, 2 * C, gt[j].x, C, &zero, a1, R));
+            CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, C, &one, d_f32 + C, 2 * C, gt[j].m, C, &zero, a2, R));
+            k::loop_gate_mix(gt[j].x, gt[j].m, a1, a2, T, C, R, eps, g, g_s);
+            k::loop_gate_apply_q8_dp4a(gt[j].x, gt[j].m, g, gt[j].q8[1], gt[j].q8[2], T, C, R, gt[j].y, g_s);
+        }
+        return;
+    }
     float *f = W.lp_f, *gn = f + (size_t) T * C;
     for (int j = 0; j < n; ++j) {
         // a1 [T][R] = x D_x^T, a2 = m D_m^T (D [R][2 C]: its rows' halves)
@@ -93,7 +108,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         k::LoopGate gt[3];
         for (int j = 0; j < 3; ++j)
             gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
-                     Ly.lp_forget[j], Ly.lp_gain[j], y32[j]};
+                     Ly.lp_forget[j], Ly.lp_gain[j], y32[j], {}, {Ly.lp_q8[j][0], Ly.lp_q8[j][1], Ly.lp_q8[j][2]}};
         loop_gates_chunk(W, gt, 3, T, C, c.rank, 1e-6f);
         for (int j = 0; j < 3; ++j)
             k::rms_f16(y32[j], nw[j], T, C, c.eps, y16[j], need_x32 ? y32[j] : nullptr, g_s);
@@ -1102,7 +1117,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             st.st[nb] = W.r;
             if (msg) {   // (its message gates the input before the norm)
                 k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, W.xq, g_s);
-                const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq};
+                const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq,
+                                     {}, {Ly.lp_q8[3][0], Ly.lp_q8[3][1], Ly.lp_q8[3][2]}};
                 loop_gates_chunk(W, &gt, 1, T, C, c.rank, 1e-6f);
                 k::rms_f16(W.xq, Ly.ffn_norm, T, C, c.eps, W.x16, W.xq, g_s);
             } else {
