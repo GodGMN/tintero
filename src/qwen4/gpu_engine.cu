@@ -14360,7 +14360,8 @@ struct GpuModel::Impl {
         const size_t need_act = (alloc_scratch_M < M)
             ? size_t(M) * ((size_t(380) << 10) + mtp_row) + lora_scratch_bytes(M) : 0;
         const size_t updates = fuse_window_residual(W) ? size_t(W) * (width + streams) * sizeof(float) : 0;
-        const size_t need_extra = need_win + updates + need_act + size_t(M) * (size_t(520) << 10) + (size_t(256) << 20);
+        const size_t pad = (W == M && M <= 64) ? (size_t(64) << 20) : (size_t(256) << 20);
+        const size_t need_extra = need_win + updates + need_act + size_t(M) * (size_t(520) << 10) + pad;
         if (elastic_enabled && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
@@ -14370,8 +14371,9 @@ struct GpuModel::Impl {
                 }
             }
         }
-        // Keeping a small first chunk avoids recapturing the decode graphs on every request.
-        retain_short = retain_graphs && W == M && M <= 64 && pos == 0 &&
+        // Keeping a small chunk (short request or warm multi-turn append) avoids recapturing
+        // the decode/verify graphs on every turn.
+        retain_short = retain_graphs && W == M && M <= 64 &&
                        host_store.all_in_ram && elastic_enabled && cache.total_rows > 0 &&
                        sequences.size() <= 1 && has_mtp && !has_dflash && !zero_copy_slabs_ready;
         with_expert_reclaim([&] { alloc_activation_scratch(M); });
@@ -15014,6 +15016,42 @@ struct GpuModel::Impl {
         verify_from_batch = false;
         df_ctx_len = pos;
         return pos;
+    }
+
+    void advance_mtp(int token) {
+        if (!has_mtp) return;
+        enter_decode_mode();
+        ensure_kv_capacity(std::min(max_ctx, pos + 1));
+        std::vector<int> tokens = mtp_backlog;
+        tokens.push_back(token);
+        mtp_backlog.clear();
+        const int M = static_cast<int>(tokens.size());
+        run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::DirectSuffix);
+        tick(kDraft);
+    }
+
+    int prepare_live_turn() {
+        if (verifying) return -1;
+        if (combine_pending) flush_combine(1);
+        if (has_mtp && !mtp_backlog.empty()) {
+            const int M = static_cast<int>(mtp_backlog.size());
+            const int ch = streams * width;
+            // d_mtp_h[0..M-1] holds residuals of positions [pos-M-1..pos-2] paired with
+            // mtp_backlog[0..M-1] at [pos-M..pos-1]; d_mtp_h[M] holds the residual of pos-1.
+            run_mtp_pick(mtp_backlog.data(), M, pos - M, MtpPass::DirectSuffix);
+            check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_mtp_h.as<float>() + size_t(M) * ch,
+                                       size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
+                       "keep turn-end MTP residual");
+            mtp_backlog.clear();
+        }
+        return pos;
+    }
+
+    int resume_live_turn(int position) {
+        if (position <= 0 || position != pos || combine_pending || verifying || !mtp_backlog.empty())
+            throw std::logic_error("Qwen4 GPU: invalid live turn resume position");
+        ensure_kv_capacity(position);
+        return resume_prefix(position);
     }
 
     template <class Visit>
@@ -23364,6 +23402,9 @@ bool GpuModel::supports_ablate() const { return impl_->d_ablate_directions.ptr !
 void GpuModel::set_ablate(bool enabled) { impl_->set_ablate(enabled); }
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
+int GpuModel::prepare_live_turn() { return impl_->prepare_live_turn(); }
+int GpuModel::resume_live_turn(int position) { return impl_->resume_live_turn(position); }
+void GpuModel::advance_mtp(int token) { impl_->advance_mtp(token); }
 std::vector<uint8_t> GpuModel::save_window_state(int position) { return impl_->save_window_state(position); }
 std::vector<uint8_t> GpuModel::download_prompt_state(int position, PrefixPoint point) { return impl_->download_prompt_state(position, point); }
 int GpuModel::restore_window_state(int position, const std::vector<uint8_t>& data) {
