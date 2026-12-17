@@ -152,5 +152,38 @@ int main() {
         CHECK(cudaFree(d_cpu_slots) == cudaSuccess);
         printf("PASS hybrid CPU-solved doorbell miss compaction and scatter\n");
     }
+    // Verify mixed CPU (-1), VRAM (>= 0), and zero-copy host slab (kDoorbellMissZeroCopy == -2) compaction.
+    {
+        constexpr int kN = 8;
+        std::fill(p->rows, p->rows + 512, -1);
+        p->rows[10] = 5;
+        int ids[kN] = {10, 30, 31, 32, 30, 33, 32, 31};
+        std::copy(ids, ids + kN, p->ids);
+        p->seq = 888;
+        p->db.gpu_seq = 0;
+        moe_plan_hits_doorbell_kernel<<<1, 32>>>(p->ids, p->rows, p->hits, p->logged, &p->plan, &p->db, &p->seq, kN);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(p->plan.n_misses == 4);
+        const auto* zc_a = reinterpret_cast<const uint8_t*>(uintptr_t(0x12340000ULL));
+        const auto* zc_b = reinterpret_cast<const uint8_t*>(uintptr_t(0x56780000ULL));
+        p->db.n_updates = 0;
+        p->db.n_cpu_slots = 2;
+        p->db.miss_rows[0] = -1;                      p->db.miss_slabs[0] = nullptr; // exp 30 -> CPU
+        p->db.miss_rows[1] = kDoorbellMissZeroCopy;   p->db.miss_slabs[1] = zc_a;    // exp 31 -> ZC
+        p->db.miss_rows[2] = 202;                     p->db.miss_slabs[2] = nullptr; // exp 32 -> VRAM
+        p->db.miss_rows[3] = kDoorbellMissZeroCopy;   p->db.miss_slabs[3] = zc_b;    // exp 33 -> ZC
+        p->db.host_done = 888;
+        moe_wait_miss_doorbell_kernel<<<1, 32>>>(p->rows, &p->plan, &p->db, &p->seq);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(p->plan.n_unique_misses == 3);
+        CHECK(p->plan.u_miss_row[0] == kDoorbellMissZeroCopy && p->plan.u_miss_slab[0] == zc_a &&
+              p->plan.u_miss_count[0] == 2 && p->plan.u_miss_slots[0] == 2 && p->plan.u_miss_slots[1] == 7);
+        CHECK(p->plan.u_miss_row[1] == 202 && p->plan.u_miss_slab[1] == nullptr &&
+              p->plan.u_miss_count[1] == 2 && p->plan.u_miss_slots[kMaxVerifyTokens] == 3 &&
+              p->plan.u_miss_slots[kMaxVerifyTokens + 1] == 6);
+        CHECK(p->plan.u_miss_row[2] == kDoorbellMissZeroCopy && p->plan.u_miss_slab[2] == zc_b &&
+              p->plan.u_miss_count[2] == 1 && p->plan.u_miss_slots[2 * kMaxVerifyTokens] == 5);
+        printf("PASS doorbell zero-copy cold-miss bypass compaction\n");
+    }
     CHECK(cudaFree(p) == cudaSuccess);
 }

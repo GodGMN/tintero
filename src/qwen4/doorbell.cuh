@@ -12,6 +12,7 @@ constexpr int kMaxTopExperts = 16;
 constexpr int kMaxMoePlanSlots = kMaxVerifyTokens * kMaxTopExperts;
 constexpr int kMaxDoorbellLayers = 64;
 constexpr uint32_t kDoorbellError = 0xFFFFFFFFu;
+constexpr int kDoorbellMissZeroCopy = -2;
 constexpr int kMissGridBlocks = 116;
 
 constexpr int doorbell_threads(int slots) {
@@ -28,6 +29,7 @@ struct MoeLayerPlan {
     int u_hit_count[kMaxMoePlanSlots];
     int u_hit_slots[kMaxMoePlanSlots * kMaxVerifyTokens];
     int u_miss_row[kMaxMoePlanSlots];
+    const uint8_t* u_miss_slab[kMaxMoePlanSlots];
     int u_miss_count[kMaxMoePlanSlots];
     int u_miss_slots[kMaxMoePlanSlots * kMaxVerifyTokens];
     const uint8_t* u_slab[kMaxMoePlanSlots];
@@ -45,6 +47,7 @@ struct alignas(64) DoorbellLayerSlot {
     int n_cpu_slots;
     int miss_experts[kMaxMoePlanSlots];
     int miss_rows[kMaxMoePlanSlots];
+    const uint8_t* miss_slabs[kMaxMoePlanSlots];
     int all_experts[kMaxMoePlanSlots];
     int2 updates[kMaxMoePlanSlots * 2];
 };
@@ -157,8 +160,11 @@ __global__ void moe_wait_miss_doorbell_kernel(int* __restrict__ d_row_of,
         int out_g = 0;
         for (int i = 0; i < nm; ++i) {
             const int r = *reinterpret_cast<const volatile int*>(&db_layer->miss_rows[i]);
-            if (r >= 0) {
+            if (r >= 0 || r == kDoorbellMissZeroCopy) {
                 plan->u_miss_row[out_g] = r;
+                plan->u_miss_slab[out_g] = (r == kDoorbellMissZeroCopy)
+                    ? *reinterpret_cast<const uint8_t* const volatile*>(&db_layer->miss_slabs[i])
+                    : nullptr;
                 if (out_g != i) {
                     const int cnt = plan->u_miss_count[i];
                     plan->u_miss_count[out_g] = cnt;

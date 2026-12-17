@@ -6915,23 +6915,67 @@ __global__ void moe_down_parts_grouped_hit_kernel(const uint8_t* __restrict__ do
                                      plan->u_hit_count[u], down_parts, row, ff_dim, width, threadIdx.x);
 }
 
+static constexpr int kMaxSmemGateUpRowBytes = 1280;
+static constexpr int kMaxSmemDownRowBytes   = 640;
+
+// Coalesced streaming load of one 4-byte-aligned quantized weight row into warp-private shared memory.
+// Issues full 128B PCIe cache-line reads via __ldcs without polluting L1/L2, then lets format decoders
+// read arbitrary 1B/2B fields from smem at 1-cycle latency.
+__device__ __forceinline__ void ldcs_row_to_smem(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                                 int row_bytes, int lane) {
+    const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
+    uint32_t* d32 = reinterpret_cast<uint32_t*>(dst);
+    const int n32 = row_bytes >> 2;
+    for (int i = lane; i < n32; i += 32) {
+#ifdef STRATA_USE_HIP
+        d32[i] = __builtin_nontemporal_load(s32 + i);
+#else
+        d32[i] = __ldcs(s32 + i);
+#endif
+    }
+    __syncwarp();
+}
+
 template <Quant Q, int MAX_NT>
 __global__ void moe_sep_gate_up_grouped_miss_kernel(const uint8_t* __restrict__ gate_exps, size_t g_row_bytes, size_t g_exp_bytes,
                                                     const uint8_t* __restrict__ up_exps, size_t u_row_bytes, size_t u_exp_bytes,
+                                                    size_t slab_up_off,
                                                     const float* __restrict__ hidden,
                                                     const MoeLayerPlan* __restrict__ plan,
                                                     float* __restrict__ moe_mid,
                                                     int K, int ff_dim, int k_used, bool share_input) {
     const int n_u = plan->n_unique_misses;
     if (n_u == 0) return;
+    __shared__ alignas(16) uint8_t s_g[4][kMaxSmemGateUpRowBytes];
+    __shared__ alignas(16) uint8_t s_u[4][kMaxSmemGateUpRowBytes];
     const int total = n_u * ff_dim;
     const int stride = gridDim.x * blockDim.y;
     for (int task = blockIdx.x * blockDim.y + threadIdx.y; task < total; task += stride) {
         const int u = task / ff_dim;
         const int row = task - u * ff_dim;
-        const int slot_row = plan->u_miss_row[u];
-        const uint8_t* g_row = gate_exps + size_t(slot_row) * g_exp_bytes + size_t(row) * g_row_bytes;
-        const uint8_t* u_row = up_exps + size_t(slot_row) * u_exp_bytes + size_t(row) * u_row_bytes;
+        const uint8_t* zc = plan->u_miss_slab[u];
+        const uint8_t* g_row;
+        const uint8_t* u_row;
+        if (zc) {
+            const uint8_t* g_src = zc + size_t(row) * g_row_bytes;
+            const uint8_t* u_src = zc + slab_up_off + size_t(row) * u_row_bytes;
+            if (g_row_bytes <= kMaxSmemGateUpRowBytes && u_row_bytes <= kMaxSmemGateUpRowBytes &&
+                ((g_row_bytes & 3) == 0) && ((u_row_bytes & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(g_src) & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(u_src) & 3) == 0)) {
+                ldcs_row_to_smem(g_src, s_g[threadIdx.y], static_cast<int>(g_row_bytes), threadIdx.x);
+                ldcs_row_to_smem(u_src, s_u[threadIdx.y], static_cast<int>(u_row_bytes), threadIdx.x);
+                g_row = s_g[threadIdx.y];
+                u_row = s_u[threadIdx.y];
+            } else {
+                g_row = g_src;
+                u_row = u_src;
+            }
+        } else {
+            const int slot_row = plan->u_miss_row[u];
+            g_row = gate_exps + size_t(slot_row) * g_exp_bytes + size_t(row) * g_row_bytes;
+            u_row = up_exps + size_t(slot_row) * u_exp_bytes + size_t(row) * u_row_bytes;
+        }
         moe_grouped_gate_up_exec<Q, MAX_NT>(g_row, u_row, hidden, plan->u_miss_slots + u * kMaxVerifyTokens,
                                             plan->u_miss_count[u], moe_mid, row, K, ff_dim, k_used, threadIdx.x, share_input);
     }
@@ -6950,7 +6994,8 @@ __global__ void moe_fused_gate_up_grouped_miss_kernel(const uint8_t* __restrict_
     for (int task = blockIdx.x * blockDim.y + threadIdx.y; task < total; task += stride) {
         const int u = task / ff_dim;
         const int row = task - u * ff_dim;
-        const uint8_t* base = gate_up_exps + size_t(plan->u_miss_row[u]) * exp_bytes;
+        const uint8_t* zc = plan->u_miss_slab[u];
+        const uint8_t* base = zc ? zc : (gate_up_exps + size_t(plan->u_miss_row[u]) * exp_bytes);
         moe_grouped_gate_up_exec<Q, MAX_NT>(base + size_t(row) * row_bytes, base + size_t(row + ff_dim) * row_bytes,
                                             hidden, plan->u_miss_slots + u * kMaxVerifyTokens,
                                             plan->u_miss_count[u], moe_mid, row, K, ff_dim, k_used, threadIdx.x, share_input);
@@ -6959,18 +7004,33 @@ __global__ void moe_fused_gate_up_grouped_miss_kernel(const uint8_t* __restrict_
 
 template <Quant Q, int MAX_NT>
 __global__ void moe_down_parts_grouped_miss_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t exp_bytes,
+                                                   size_t slab_dn_off,
                                                    const float* __restrict__ moe_mid,
                                                    const MoeLayerPlan* __restrict__ plan,
                                                    float* __restrict__ down_parts,
                                                    int ff_dim, int width) {
     const int n_u = plan->n_unique_misses;
     if (n_u == 0) return;
+    __shared__ alignas(16) uint8_t s_d[4][kMaxSmemDownRowBytes];
     const int total = n_u * width;
     const int stride = gridDim.x * blockDim.y;
     for (int task = blockIdx.x * blockDim.y + threadIdx.y; task < total; task += stride) {
         const int u = task / width;
         const int row = task - u * width;
-        const uint8_t* w_row = down_exps + size_t(plan->u_miss_row[u]) * exp_bytes + size_t(row) * row_bytes;
+        const uint8_t* zc = plan->u_miss_slab[u];
+        const uint8_t* w_row;
+        if (zc) {
+            const uint8_t* d_src = zc + slab_dn_off + size_t(row) * row_bytes;
+            if (row_bytes <= kMaxSmemDownRowBytes && ((row_bytes & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(d_src) & 3) == 0)) {
+                ldcs_row_to_smem(d_src, s_d[threadIdx.y], static_cast<int>(row_bytes), threadIdx.x);
+                w_row = s_d[threadIdx.y];
+            } else {
+                w_row = d_src;
+            }
+        } else {
+            w_row = down_exps + size_t(plan->u_miss_row[u]) * exp_bytes + size_t(row) * row_bytes;
+        }
         moe_grouped_down_exec<Q, MAX_NT>(w_row, moe_mid, plan->u_miss_slots + u * kMaxVerifyTokens,
                                          plan->u_miss_count[u], down_parts, row, ff_dim, width, threadIdx.x);
     }
@@ -7072,26 +7132,7 @@ __device__ __forceinline__ void dot_iq_q8_1_rows(const uint8_t* __restrict__ w_r
     for (int t = 0; t < NT; ++t) out[t] = warp_reduce_sum(sum[t]);
 }
 
-static constexpr int kMaxSmemGateUpRowBytes = 1280;
-static constexpr int kMaxSmemDownRowBytes   = 640;
-
-// Coalesced streaming load of one 4-byte-aligned quantized weight row into warp-private shared memory.
-// Issues full 128B PCIe cache-line reads via __ldcs without polluting L1/L2, then lets format decoders
-// read arbitrary 1B/2B fields from smem at 1-cycle latency.
-__device__ __forceinline__ void ldcs_row_to_smem(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
-                                                 int row_bytes, int lane) {
-    const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
-    uint32_t* d32 = reinterpret_cast<uint32_t*>(dst);
-    const int n32 = row_bytes >> 2;
-    for (int i = lane; i < n32; i += 32) {
-#ifdef STRATA_USE_HIP
-        d32[i] = __builtin_nontemporal_load(s32 + i);
-#else
-        d32[i] = __ldcs(s32 + i);
-#endif
-    }
-    __syncwarp();
-}
+// (kMaxSmemGateUpRowBytes, kMaxSmemDownRowBytes, and ldcs_row_to_smem moved above grouped_miss kernels)
 
 // Fused gate + up __dp4a dot product reading d_hidden_q8/d_hidden_ds ONCE for both gate and up across NT tokens.
 template <Quant Q, int NT, int BlocksPerStep = 1>
@@ -7258,20 +7299,43 @@ __global__ void moe_gate_up_grouped_hit_iq_q8_kernel(const uint8_t* __restrict__
 template <Quant Q, int MAX_NT>
 __global__ void moe_gate_up_grouped_miss_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, size_t g_rb, size_t g_eb,
                                                       const uint8_t* __restrict__ up_exps, size_t u_rb, size_t u_eb,
+                                                      size_t slab_up_off,
                                                       const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
                                                       const MoeLayerPlan* __restrict__ plan,
                                                       float* __restrict__ moe_mid,
                                                       int K, int ff_dim, int k_used) {
     const int n_u = plan->n_unique_misses;
     if (n_u == 0) return;
+    __shared__ alignas(16) uint8_t s_g[8][kMaxSmemGateUpRowBytes];
+    __shared__ alignas(16) uint8_t s_u[8][kMaxSmemGateUpRowBytes];
     const int total = n_u * ff_dim;
     const int stride = gridDim.x * blockDim.y;
     for (int task = blockIdx.x * blockDim.y + threadIdx.y; task < total; task += stride) {
         const int u = task / ff_dim;
         const int row = task - u * ff_dim;
-        const size_t slot_row = size_t(plan->u_miss_row[u]);
-        const uint8_t* g_row = gate_exps + slot_row * g_eb + size_t(row) * g_rb;
-        const uint8_t* u_row = up_exps + slot_row * u_eb + size_t(row) * u_rb;
+        const uint8_t* zc = plan->u_miss_slab[u];
+        const uint8_t* g_row;
+        const uint8_t* u_row;
+        if (zc) {
+            const uint8_t* g_src = zc + size_t(row) * g_rb;
+            const uint8_t* u_src = zc + slab_up_off + size_t(row) * u_rb;
+            if (g_rb <= kMaxSmemGateUpRowBytes && u_rb <= kMaxSmemGateUpRowBytes &&
+                ((g_rb & 3) == 0) && ((u_rb & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(g_src) & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(u_src) & 3) == 0)) {
+                ldcs_row_to_smem(g_src, s_g[threadIdx.y], static_cast<int>(g_rb), threadIdx.x);
+                ldcs_row_to_smem(u_src, s_u[threadIdx.y], static_cast<int>(u_rb), threadIdx.x);
+                g_row = s_g[threadIdx.y];
+                u_row = s_u[threadIdx.y];
+            } else {
+                g_row = g_src;
+                u_row = u_src;
+            }
+        } else {
+            const size_t slot_row = size_t(plan->u_miss_row[u]);
+            g_row = gate_exps + slot_row * g_eb + size_t(row) * g_rb;
+            u_row = up_exps + slot_row * u_eb + size_t(row) * u_rb;
+        }
         moe_grouped_gate_up_iq_q8_exec<Q, MAX_NT>(g_row, u_row, hidden_q, hidden_ds,
                                                   plan->u_miss_slots + u * kMaxVerifyTokens, plan->u_miss_count[u],
                                                   moe_mid, row, K, ff_dim, k_used, threadIdx.x);
@@ -7607,20 +7671,43 @@ __global__ void moe_gate_up_grouped_hit_q4k_q8_kernel(const uint8_t* __restrict_
 template <int MAX_NT>
 __global__ void moe_gate_up_grouped_miss_q4k_q8_kernel(const uint8_t* __restrict__ gate_exps, size_t g_rb, size_t g_eb,
                                                        const uint8_t* __restrict__ up_exps, size_t u_rb, size_t u_eb,
+                                                       size_t slab_up_off,
                                                        const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
                                                        const MoeLayerPlan* __restrict__ plan,
                                                        float* __restrict__ moe_mid,
                                                        int K, int ff_dim, int k_used) {
     const int n_u = plan->n_unique_misses;
     if (n_u == 0) return;
+    __shared__ alignas(16) uint8_t s_g[8][kMaxSmemGateUpRowBytes];
+    __shared__ alignas(16) uint8_t s_u[8][kMaxSmemGateUpRowBytes];
     const int total = n_u * ff_dim;
     const int stride = gridDim.x * blockDim.y;
     for (int task = blockIdx.x * blockDim.y + threadIdx.y; task < total; task += stride) {
         const int u = task / ff_dim;
         const int row = task - u * ff_dim;
-        const size_t slot_row = size_t(plan->u_miss_row[u]);
-        const uint8_t* g_row = gate_exps + slot_row * g_eb + size_t(row) * g_rb;
-        const uint8_t* u_row = up_exps + slot_row * u_eb + size_t(row) * u_rb;
+        const uint8_t* zc = plan->u_miss_slab[u];
+        const uint8_t* g_row;
+        const uint8_t* u_row;
+        if (zc) {
+            const uint8_t* g_src = zc + size_t(row) * g_rb;
+            const uint8_t* u_src = zc + slab_up_off + size_t(row) * u_rb;
+            if (g_rb <= kMaxSmemGateUpRowBytes && u_rb <= kMaxSmemGateUpRowBytes &&
+                ((g_rb & 3) == 0) && ((u_rb & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(g_src) & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(u_src) & 3) == 0)) {
+                ldcs_row_to_smem(g_src, s_g[threadIdx.y], static_cast<int>(g_rb), threadIdx.x);
+                ldcs_row_to_smem(u_src, s_u[threadIdx.y], static_cast<int>(u_rb), threadIdx.x);
+                g_row = s_g[threadIdx.y];
+                u_row = s_u[threadIdx.y];
+            } else {
+                g_row = g_src;
+                u_row = u_src;
+            }
+        } else {
+            const size_t slot_row = size_t(plan->u_miss_row[u]);
+            g_row = gate_exps + slot_row * g_eb + size_t(row) * g_rb;
+            u_row = up_exps + slot_row * u_eb + size_t(row) * u_rb;
+        }
         moe_grouped_gate_up_q4k_q8_exec<MAX_NT>(g_row, u_row, hidden_q, hidden_ds,
                                                 plan->u_miss_slots + u * kMaxVerifyTokens, plan->u_miss_count[u],
                                                 moe_mid, row, K, ff_dim, k_used, threadIdx.x);
@@ -7730,6 +7817,7 @@ __global__ void moe_gate_up_grouped_hit_to_q8_kernel(const uint8_t* __restrict__
 template <Quant Q, int MAX_NT, bool IsQ4K>
 __global__ void moe_gate_up_grouped_miss_to_q8_kernel(const uint8_t* __restrict__ gate_exps, size_t g_rb, size_t g_eb,
                                                       const uint8_t* __restrict__ up_exps, size_t u_rb, size_t u_eb,
+                                                      size_t slab_up_off,
                                                       const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
                                                       const MoeLayerPlan* __restrict__ plan,
                                                       int8_t* __restrict__ mid_q, __half2* __restrict__ mid_ds,
@@ -7741,9 +7829,11 @@ __global__ void moe_gate_up_grouped_miss_to_q8_kernel(const uint8_t* __restrict_
     for (int blk_task = blockIdx.x; blk_task < total_blks; blk_task += gridDim.x) {
         const int u = blk_task / n_row_blks;
         const int row_blk = blk_task - u * n_row_blks;
-        const size_t slot_row = size_t(plan->u_miss_row[u]);
+        const uint8_t* zc = plan->u_miss_slab[u];
+        const uint8_t* g_exp = zc ? zc : (gate_exps + size_t(plan->u_miss_row[u]) * g_eb);
+        const uint8_t* u_exp = zc ? (zc + slab_up_off) : (up_exps + size_t(plan->u_miss_row[u]) * u_eb);
         moe_grouped_gate_up_to_q8_exec<Q, MAX_NT, IsQ4K>(
-            gate_exps + slot_row * g_eb, g_rb, up_exps + slot_row * u_eb, u_rb,
+            g_exp, g_rb, u_exp, u_rb,
             hidden_q, hidden_ds, plan->u_miss_slots + u * kMaxVerifyTokens, plan->u_miss_count[u],
             mid_q, mid_ds, row_blk, K, ff_dim, k_used);
     }
@@ -7766,18 +7856,33 @@ __global__ void moe_down_parts_grouped_hit_iq_q8_kernel(const uint8_t* __restric
 
 template <Quant Q, int MAX_NT>
 __global__ void moe_down_parts_grouped_miss_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t exp_bytes,
+                                                         size_t slab_dn_off,
                                                          const int8_t* __restrict__ mid_q, const __half2* __restrict__ mid_ds,
                                                          const MoeLayerPlan* __restrict__ plan,
                                                          float* __restrict__ down_parts,
                                                          int ff_dim, int width) {
     const int n_u = plan->n_unique_misses;
     if (n_u == 0) return;
+    __shared__ alignas(16) uint8_t s_d[8][kMaxSmemDownRowBytes];
     const int total = n_u * width;
     const int stride = gridDim.x * blockDim.y;
     for (int task = blockIdx.x * blockDim.y + threadIdx.y; task < total; task += stride) {
         const int u = task / width;
         const int row = task - u * width;
-        const uint8_t* w_row = down_exps + size_t(plan->u_miss_row[u]) * exp_bytes + size_t(row) * row_bytes;
+        const uint8_t* zc = plan->u_miss_slab[u];
+        const uint8_t* w_row;
+        if (zc) {
+            const uint8_t* d_src = zc + slab_dn_off + size_t(row) * row_bytes;
+            if (row_bytes <= kMaxSmemDownRowBytes && ((row_bytes & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(d_src) & 3) == 0)) {
+                ldcs_row_to_smem(d_src, s_d[threadIdx.y], static_cast<int>(row_bytes), threadIdx.x);
+                w_row = s_d[threadIdx.y];
+            } else {
+                w_row = d_src;
+            }
+        } else {
+            w_row = down_exps + size_t(plan->u_miss_row[u]) * exp_bytes + size_t(row) * row_bytes;
+        }
         moe_grouped_down_iq_q8_exec<Q, MAX_NT>(w_row, mid_q, mid_ds, plan->u_miss_slots + u * kMaxVerifyTokens,
                                                plan->u_miss_count[u], down_parts, row, ff_dim, width, threadIdx.x);
     }
@@ -7800,18 +7905,33 @@ __global__ void moe_down_parts_grouped_hit_q4k_q8_kernel(const uint8_t* __restri
 
 template <int MAX_NT>
 __global__ void moe_down_parts_grouped_miss_q4k_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t exp_bytes,
+                                                          size_t slab_dn_off,
                                                           const int8_t* __restrict__ mid_q, const __half2* __restrict__ mid_ds,
                                                           const MoeLayerPlan* __restrict__ plan,
                                                           float* __restrict__ down_parts,
                                                           int ff_dim, int width) {
     const int n_u = plan->n_unique_misses;
     if (n_u == 0) return;
+    __shared__ alignas(16) uint8_t s_d[8][kMaxSmemDownRowBytes];
     const int total = n_u * width;
     const int stride = gridDim.x * blockDim.y;
     for (int task = blockIdx.x * blockDim.y + threadIdx.y; task < total; task += stride) {
         const int u = task / width;
         const int row = task - u * width;
-        const uint8_t* w_row = down_exps + size_t(plan->u_miss_row[u]) * exp_bytes + size_t(row) * row_bytes;
+        const uint8_t* zc = plan->u_miss_slab[u];
+        const uint8_t* w_row;
+        if (zc) {
+            const uint8_t* d_src = zc + slab_dn_off + size_t(row) * row_bytes;
+            if (row_bytes <= kMaxSmemDownRowBytes && ((row_bytes & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(d_src) & 3) == 0)) {
+                ldcs_row_to_smem(d_src, s_d[threadIdx.y], static_cast<int>(row_bytes), threadIdx.x);
+                w_row = s_d[threadIdx.y];
+            } else {
+                w_row = d_src;
+            }
+        } else {
+            w_row = down_exps + size_t(plan->u_miss_row[u]) * exp_bytes + size_t(row) * row_bytes;
+        }
         moe_grouped_down_q4k_q8_exec<MAX_NT>(w_row, mid_q, mid_ds, plan->u_miss_slots + u * kMaxVerifyTokens,
                                              plan->u_miss_count[u], down_parts, row, ff_dim, width, threadIdx.x);
     }
@@ -12784,6 +12904,9 @@ struct GpuModel::Impl {
 #endif
     bool down_q8_opt = env_flag("TINTERO_QWEN4_DOWN_Q8");
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
+    bool doorbell_zc_bypass_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL_ZC_BYPASS");
+    int doorbell_zc_admit_freq = std::clamp(parse_env_int("TINTERO_QWEN4_DOORBELL_ZC_ADMIT", 2), 1, 16);
+    int doorbell_zc_max_promote = std::clamp(parse_env_int("TINTERO_QWEN4_DOORBELL_ZC_MAX_PROMOTE", 4), 0, 64);
     bool doorbell_spin_sync = env_flag_default_on("TINTERO_QWEN4_DOORBELL_SPIN");
     bool doorbell_down_q8_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL_DOWN_Q8");
     bool fused_swiglu_q8_opt = env_flag("TINTERO_QWEN4_FUSED_SWIGLU_Q8");
@@ -18246,6 +18369,7 @@ struct GpuModel::Impl {
                                 <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
                                     gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
                                     up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                                    L.slab_up_off,
                                     d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                                     d_moe_plan.as<MoeLayerPlan>(),
                                     d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
@@ -18257,6 +18381,7 @@ struct GpuModel::Impl {
                         <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
                             gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
                             up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                            L.slab_up_off,
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                             d_moe_plan.as<MoeLayerPlan>(),
                             d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
@@ -18269,6 +18394,7 @@ struct GpuModel::Impl {
                                 <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
                                     gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
                                     up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                                    L.slab_up_off,
                                     d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                                     d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(), width, ff_dim, k_used);
                         }
@@ -18278,6 +18404,7 @@ struct GpuModel::Impl {
                         <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
                             gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
                             up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                            L.slab_up_off,
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                             d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(), width, ff_dim, k_used);
                 } else if (L.moe_fused) {
@@ -18294,6 +18421,7 @@ struct GpuModel::Impl {
                             <<<kMissGridBlocks, dim3(32, 4), 0, stream>>>(
                                 L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
                                 L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
+                                L.slab_up_off,
                                 d_hidden.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(),
                                 width, ff_dim, k_used, share_gate_up_input);
                     });
@@ -18311,6 +18439,7 @@ struct GpuModel::Impl {
                                 moe_down_parts_grouped_miss_iq_q8_kernel<Q::value, decltype(max_nt_tag)::value>
                                     <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
                                         L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                                        L.slab_dn_off,
                                         d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
                                         d_moe_plan.as<MoeLayerPlan>(), d_moe_down_parts.as<float>(), ff_dim, width);
                             }
@@ -18319,6 +18448,7 @@ struct GpuModel::Impl {
                         moe_down_parts_grouped_miss_q4k_q8_kernel<decltype(max_nt_tag)::value>
                             <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
                                 L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                                L.slab_dn_off,
                                 d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
                                 d_moe_plan.as<MoeLayerPlan>(), d_moe_down_parts.as<float>(), ff_dim, width);
                     }
@@ -18327,6 +18457,7 @@ struct GpuModel::Impl {
                         moe_down_parts_grouped_miss_kernel<decltype(tag)::value, decltype(max_nt_tag)::value>
                             <<<kMissGridBlocks, dim3(32, 4), 0, stream>>>(
                                 L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                                L.slab_dn_off,
                                 d_moe_mid.as<float>(), d_moe_plan.as<MoeLayerPlan>(), d_moe_down_parts.as<float>(),
                                 ff_dim, width);
                     });
@@ -20084,7 +20215,7 @@ struct GpuModel::Impl {
                 resident_union_startup = wr.loaded;
                 cache.all_in_memory = (wr.loaded == n_offloaded * n_experts);
 
-                if (zero_copy_opt && wr.loaded == n_offloaded * n_experts) {
+                if ((zero_copy_opt || doorbell_zc_bypass_opt) && wr.loaded == n_offloaded * n_experts) {
                     host_pool_chunk_dev_ptrs.assign(host_store.pools.size(), {});
                     bool all_mapped = !host_store.pools.empty();
                     for (size_t p = 0; p < host_store.pools.size() && all_mapped; ++p) {
@@ -20103,7 +20234,6 @@ struct GpuModel::Impl {
                         }
                     }
                     if (all_mapped) {
-                        host_pools_mapped = true;
                         h_host_slab_dev.assign(layers.size() * n_experts, nullptr);
                         bool all_valid = true;
                         for (int ol = 0; ol < n_offloaded; ++ol) {
@@ -20120,14 +20250,17 @@ struct GpuModel::Impl {
                             if (!all_valid) break;
                         }
                         if (all_valid) {
-                            d_slab_ptrs.alloc(layers.size() * n_experts * sizeof(const uint8_t*));
-                            zero_copy_slabs_ready = true;
-                            const auto tf0 = std::chrono::steady_clock::now();
-                            fill_free_vram_rows_from_host();
-                            sync_d_row_of_full();
-                            const double fsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
-                            std::fprintf(stderr, "tintero: Qwen4 zero-copy mapped slabs: on (VRAM prefilled in %.2f s, adapt=%d/%d/%d, down_q8=%s)\n",
-                                         fsec, adapt_every, adapt_min_freq, adapt_max_swaps, down_q8_opt ? "on" : "off");
+                            host_pools_mapped = true;
+                            if (zero_copy_opt) {
+                                d_slab_ptrs.alloc(layers.size() * n_experts * sizeof(const uint8_t*));
+                                zero_copy_slabs_ready = true;
+                                const auto tf0 = std::chrono::steady_clock::now();
+                                fill_free_vram_rows_from_host();
+                                sync_d_row_of_full();
+                                const double fsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
+                                std::fprintf(stderr, "tintero: Qwen4 zero-copy mapped slabs: on (VRAM prefilled in %.2f s, adapt=%d/%d/%d, down_q8=%s)\n",
+                                             fsec, adapt_every, adapt_min_freq, adapt_max_swaps, down_q8_opt ? "on" : "off");
+                            }
                         }
                     }
                 }
@@ -21258,12 +21391,17 @@ struct GpuModel::Impl {
                     }
                 }
             }
+            const bool can_zc_bypass = doorbell_zc_bypass_opt && host_pools_mapped && !L.moe_fused &&
+                                       !h_host_slab_dev.empty();
+            const int tok0_end = std::min(slot.all_count, k_used);
             int bypass_used = 0;
+            int zc_promoted = 0;
             for (int j = 0; j < nm; ++j) {
                 const int expert = slot.miss_experts[j];
                 const int key = L.id * n_experts + expert;
                 if (cache.row_of[key] >= 0) {
                     slot.miss_rows[j] = cache.row_of[key];
+                    slot.miss_slabs[j] = nullptr;
                     continue;
                 }
                 if (cache.seen_freq[key] < 255) ++cache.seen_freq[key];
@@ -21290,13 +21428,61 @@ struct GpuModel::Impl {
                     if (job.nt > 0) {
                         cpu_jobs.push_back(job);
                         slot.miss_rows[j] = -1;
+                        slot.miss_slabs[j] = nullptr;
                         continue;
                     }
                 }
                 int row = -1;
                 bool bypassed = false;
+                if (can_zc_bypass && h_host_slab_dev[key] != nullptr && P.free_rows == 0) {
+                    bool in_tok0 = false;
+                    for (int s = 0; s < tok0_end; ++s) {
+                        if (slot.all_experts[s] == expert) { in_tok0 = true; break; }
+                    }
+                    bool do_zc = false;
+                    if (zc_promoted >= doorbell_zc_max_promote) {
+                        do_zc = true;
+                    } else if (P.score_buckets[0] > 0) {
+                        // Cold score==0 rows exist: let token-0 or repeated misses fill them,
+                        // but stream 1-shot speculative-only misses over zero-copy PCIe.
+                        if (!in_tok0 && int(cache.seen_freq[key]) < 2) do_zc = true;
+                    } else {
+                        // Steady state: all VRAM residents have score > 0. Stream cold misses
+                        // directly from mapped pinned RAM without evicting hot residents or
+                        // stalling copy_stream; promote only genuinely hotter experts.
+                        const int min_f = in_tok0 ? doorbell_zc_admit_freq : std::max(doorbell_zc_admit_freq + 1, 3);
+                        if (int(cache.seen_freq[key]) < min_f) {
+                            do_zc = true;
+                        } else if (cache.selective_admit && !cache.usage.empty()) {
+                            float victim_u = 0.0f;
+                            const int cand_row = pick_vram_victim_by_usage(P, victim_u);
+                            if (P.owner[cand_row] >= 0 &&
+                                !qwen4::should_admit_vram(cache.usage[key], victim_u,
+                                                          cache.admit_params.fetch_min, cache.admit_params.fetch_margin)) {
+                                do_zc = true;
+                            } else {
+                                row = cand_row;
+                            }
+                        } else {
+                            const uint16_t cand_score = static_cast<uint16_t>(std::min<int>(512, int(cache.seen_freq[key]) * 64));
+                            const int cand_row = pick_vram_victim(P, /*is_prefill=*/false, L.id);
+                            if (P.owner[cand_row] >= 0 && cand_score <= P.score[cand_row]) {
+                                do_zc = true;
+                            } else {
+                                row = cand_row;
+                            }
+                        }
+                    }
+                    if (do_zc) {
+                        slot.miss_rows[j] = qwen4::kDoorbellMissZeroCopy;
+                        slot.miss_slabs[j] = h_host_slab_dev[key];
+                        ++cache.decode_bypasses;
+                        continue;
+                    }
+                    ++zc_promoted;
+                }
                 if (cache.selective_admit && !cache.usage.empty() && P.bypass_rows > 0 && P.free_rows == 0 &&
-                    bypass_used < P.bypass_rows) {
+                    bypass_used < P.bypass_rows && row < 0) {
                     float victim_u = 0.0f;
                     const int cand_row = pick_vram_victim_by_usage(P, victim_u);
                     const float cand_u = cache.usage[key];
@@ -21309,7 +21495,7 @@ struct GpuModel::Impl {
                         row = cand_row;
                     }
                 } else if (doorbell_bypass_opt && P.bypass_rows > 0 && P.free_rows == 0 && P.score_buckets[0] == 0 &&
-                           bypass_used < P.bypass_rows) {
+                           bypass_used < P.bypass_rows && row < 0) {
                     const uint16_t cand_score = static_cast<uint16_t>(std::min<int>(512, int(cache.seen_freq[key]) * 64));
                     if (int(cache.seen_freq[key]) < doorbell_admit_freq) {
                         bypassed = true;
@@ -21363,6 +21549,7 @@ struct GpuModel::Impl {
                     cache.row_updates.push_back(make_int2(key, row));
                 }
                 slot.miss_rows[j] = row;
+                slot.miss_slabs[j] = nullptr;
                 cache.missed.push_back({expert, row});
             }
 
