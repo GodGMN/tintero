@@ -240,7 +240,7 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
     constexpr bool control = quant == qwen4::QUANT_F32 || quant == qwen4::QUANT_BF16;
     if constexpr (q8 || control) {
         const bool wide = q8 ? width >= 4096 && rows <= 512 : width >= 2048 && rows <= 256;
-        if (wide) {
+        if (wide && queue.get_device().get_info<sycl::info::device::max_work_group_size>() >= 256) {
             done = queue.parallel_for(sycl::nd_range<2>({tiles, rows * 256}, {1, 256}), [=](sycl::nd_item<2> it) {
                 const size_t row = it.get_group(1), lane = it.get_local_id(1), start = it.get_group(0) * n;
                 const auto* p = data + row * stride;

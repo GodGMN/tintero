@@ -146,7 +146,8 @@ void append_pool(int position, AttentionState& state, const float* keys) {
         if (state.device) {
             constexpr size_t tile = tintero::intel::pool_tile;
             const size_t pool = pools - 1;
-            if (pool % tile == 0) state.tiled_keys.resize((pool + tile) * dim);
+            const size_t required = (pool / tile + 1) * tile * dim;
+            if (state.tiled_keys.size() < required) state.tiled_keys.resize(required);
             auto* keys = state.tiled_keys.data() + pool / tile * tile * dim;
             for (size_t i = 0; i < dim; ++i)
                 keys[i * tile + pool % tile] = unpack_half(pack_half(state.pool_sum[i]));
@@ -208,6 +209,7 @@ std::vector<int> rank_positions(int position, const AttentionState& state, float
     return positions;
 }
 
+#ifndef TINTERO_SYCL
 // Empty means every causal key is visible.
 std::vector<int> select_positions(Weights& weights, const std::string& prefix, const Vec& hidden,
                                   int position, AttentionState& state) {
@@ -221,6 +223,7 @@ std::vector<int> select_positions(Weights& weights, const std::string& prefix, c
     expect_size(query, dim * state.index_heads, prefix + "indexer.q_proj");
     return rank_positions(position, state, query.data());
 }
+#endif
 
 } // namespace
 
@@ -271,13 +274,33 @@ Vec attention(Weights& weights, int layer, const Vec& hidden, int position, Atte
     if (position == 0) configure(weights, prefix, layer, state);
     const size_t d = state.head_dim;
     const size_t kv_stride = d * state.kv_heads;
-    const auto selected = select_positions(weights, prefix, hidden, position, state);
 #ifdef TINTERO_SYCL
+    Vec idx_keys, idx_query;
+    if (state.pool_size) {
+        const size_t dim = state.index_k_norm.size();
+        idx_keys = weights.mul(prefix + "indexer.k_proj.weight", hidden);
+        expect_size(idx_keys, dim, prefix + "indexer.k_proj");
+        if ((position + 1) / state.pool_size > state.top_pools) {
+            idx_query = weights.mul(prefix + "indexer.q_proj.weight", hidden);
+            expect_size(idx_query, dim * state.index_heads, prefix + "indexer.q_proj");
+        }
+    }
+    std::vector<int> selected;
+    // Update the pool and rank after attention_block() initializes state.device
+    // on position 0, so pool 0 uses tiled_keys even when pool_size == 1.
+    auto prepare_selections = [&] {
+        if (!state.pool_size) return;
+        append_pool(position, state, idx_keys.data());
+        if (!idx_query.empty()) selected = rank_positions(position, state, idx_query.data());
+    };
     Vec projected;
-    if (weights.attention_block(prefix, hidden, {&selected, 1}, state, projected)) {
+    if (weights.attention_block(prefix, hidden, {&selected, 1}, state, projected, prepare_selections)) {
         ++state.positions;
         return projected;
     }
+    prepare_selections();
+#else
+    const auto selected = select_positions(weights, prefix, hidden, position, state);
 #endif
     Vec qg = weights.mul(prefix + "attn_q.weight", hidden);
     Vec k = weights.mul(prefix + "attn_k.weight", hidden);
