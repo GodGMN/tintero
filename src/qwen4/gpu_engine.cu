@@ -12622,6 +12622,17 @@ struct GpuModel::Impl {
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
     bool doorbell_spin_sync = env_flag_default_on("TINTERO_QWEN4_DOORBELL_SPIN");
     bool doorbell_down_q8_opt = env_flag("TINTERO_QWEN4_DOORBELL_DOWN_Q8");
+    bool doorbell_cpu_opt = env_flag("TINTERO_QWEN4_DOORBELL_CPU") && host_preload_opt && qwen4::cpu::available();
+    bool doorbell_cpu_ready = false;
+    float doorbell_pcie_frac = std::clamp(parse_env_float("TINTERO_QWEN4_DOORBELL_PCIE_FRAC", 0.55f), 0.0f, 1.0f);
+    int doorbell_cpu_admit = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_DOORBELL_CPU_ADMIT");
+        return (v && *v) ? std::max(0, std::atoi(v)) : 0;
+    }();
+    float* h_db_hidden = nullptr;
+    float* h_db_cpu_parts = nullptr;
+    int* h_db_cpu_slots = nullptr;
+    GpuBuf d_db_cpu_parts, d_db_cpu_slots;
     bool hot_seed_opt = env_flag_default_on("TINTERO_QWEN4_HOT_SEED");
     int doorbell_admit_freq = []() {
         const char* v = std::getenv("TINTERO_QWEN4_DOORBELL_ADMIT_FREQ");
@@ -14052,6 +14063,30 @@ struct GpuModel::Impl {
             } else {
                 cudaGetLastError();
             }
+            if (h_doorbell && doorbell_cpu_opt && host_store.active && host_store.all_in_ram &&
+                (width % 256) == 0 && (ff_dim % 256) == 0) {
+                void *hh = nullptr, *hp_p = nullptr, *hs = nullptr;
+                const size_t hid_bytes = size_t(kMaxVerifyTokens) * width * sizeof(float);
+                const size_t part_bytes = size_t(kMaxMoePlanSlots) * width * sizeof(float);
+                const size_t slot_bytes = size_t(kMaxMoePlanSlots) * sizeof(int);
+                if (cudaMallocHost(&hh, hid_bytes) == cudaSuccess &&
+                    cudaMallocHost(&hp_p, part_bytes) == cudaSuccess &&
+                    cudaMallocHost(&hs, slot_bytes) == cudaSuccess) {
+                    h_db_hidden = static_cast<float*>(hh);
+                    h_db_cpu_parts = static_cast<float*>(hp_p);
+                    h_db_cpu_slots = static_cast<int*>(hs);
+                    d_db_cpu_parts.alloc(part_bytes);
+                    d_db_cpu_slots.alloc(slot_bytes);
+                    doorbell_cpu_ready = true;
+                    std::fprintf(stderr, "tintero: Qwen4 doorbell hybrid CPU+PCIe misses on (pcie_frac=%.2f, admit=%d, threads=%d)\n",
+                                 doorbell_pcie_frac, doorbell_cpu_admit, cpu_miss_threads);
+                } else {
+                    if (hh) cudaFreeHost(hh);
+                    if (hp_p) cudaFreeHost(hp_p);
+                    if (hs) cudaFreeHost(hs);
+                    cudaGetLastError();
+                }
+            }
         }
 #if defined(_WIN32) && !defined(STRATA_USE_HIP)
         // Under WDDM, work queued behind a spinning kernel can hold back copies on other
@@ -15070,6 +15105,9 @@ struct GpuModel::Impl {
         if (h_draft_id_pinned) cudaFreeHost(h_draft_id_pinned);
         if (h_draft_pick_pinned) cudaFreeHost(h_draft_pick_pinned);
         if (h_doorbell) cudaFreeHost(h_doorbell);
+        if (h_db_hidden) cudaFreeHost(h_db_hidden);
+        if (h_db_cpu_parts) cudaFreeHost(h_db_cpu_parts);
+        if (h_db_cpu_slots) cudaFreeHost(h_db_cpu_slots);
         if (h_slab_updates) cudaFreeHost(h_slab_updates);
         if (h_win_offs_pinned) cudaFreeHost(h_win_offs_pinned);
         if (adapt_done_ev) cudaEventDestroy(adapt_done_ev);
@@ -17536,6 +17574,7 @@ struct GpuModel::Impl {
         auto project = [&](const TensorView& tv, const float* x, float* y) {
             project_rows(tv, x, y, M, batch_decode, batch_verify);
         };
+        const bool db_cpu = use_doorbell && doorbell_cpu_layer_ok(L);
         const bool fuse_router_shexp = !batch_decode && !batch_verify && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && M <= kGemvMaxTokens &&
                                        L.gate_inp.on_gpu && L.gate_inp_shexp.on_gpu &&
                                        L.gate_inp.type == L.gate_inp_shexp.type &&
@@ -17959,6 +17998,11 @@ struct GpuModel::Impl {
             moe_wait_miss_doorbell_kernel<<<1, 32, 0, stream>>>(
                 d_row_of.as<int>(), d_moe_plan.as<MoeLayerPlan>(), &d_doorbell->layers[L.id], d_round_seq.as<uint32_t>());
             launch_grouped_miss();
+            if (db_cpu) {
+                moe_scatter_doorbell_cpu_kernel<<<dim3(((width >> 2) + 255) / 256, slots), 256, 0, stream>>>(
+                    d_moe_plan.as<MoeLayerPlan>(),
+                    d_db_cpu_parts.as<float>(), d_db_cpu_slots.as<int>(), d_moe_down_parts.as<float>(), width);
+            }
             moe_reduce_parts_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
                 d_moe_down_parts.as<float>(), d_exp_w.as<float>(),
                 d_shexp_out.as<float>(), d_shexp_logit.as<float>(),
@@ -18484,8 +18528,8 @@ struct GpuModel::Impl {
     uint64_t expert_hotness(int key) const {
         return uint64_t(cache.seen_freq[key]) * 512ULL +
                uint64_t(cache.decode_total_freq[key]) * 16ULL +
-               uint64_t(cache.prefill_freq[key]) * 4ULL +
-               uint64_t(cache.profile_hot[key]);
+               uint64_t(cache.profile_hot[key]) +
+               std::min<uint64_t>(cache.prefill_freq[key], 512ULL);
     }
 
     std::string resolve_expert_profile_path() const {
@@ -19924,6 +19968,14 @@ struct GpuModel::Impl {
 
     static_assert(qwen4::cpu::kMaxTokens >= kMaxVerifyTokens, "host expert jobs hold one verify pass");
 
+    bool doorbell_cpu_layer_ok(const GpuLayer& L) const {
+        return doorbell_cpu_ready && host_store.active && host_store.all_in_ram && !L.moe_fused &&
+               cache.offload_layer[L.id] >= 0 &&
+               qwen4::cpu::supported(L.gate_exps.type) && qwen4::cpu::supported(L.up_exps.type) &&
+               qwen4::cpu::supported(L.down_exps.type) &&
+               (width % 256) == 0 && (ff_dim % 256) == 0;
+    }
+
     bool cpu_miss_layer_ok(GpuLayer& L) {
         if (!host_store.active || L.moe_fused) return false;
         // A full-size pool can still be loading in the background. Partial pools are
@@ -20433,6 +20485,7 @@ struct GpuModel::Impl {
     void service_doorbell_misses_layer(int layer_id, uint32_t round_seq) {
         GpuLayer& L = layers[layer_id];
         DoorbellLayerSlot& slot = h_doorbell->layers[layer_id];
+        slot.n_cpu_slots = 0;
         if (L.slot_of() == nullptr) {
             slot.n_updates = 0;
             std::atomic_ref(slot.host_done).store(round_seq, std::memory_order_release);
@@ -20444,11 +20497,58 @@ struct GpuModel::Impl {
         cache.demotes.clear();
         cache.reserved_demotes.clear();
         cache.row_updates.clear();
-        stamp_routed_hits(L, slot.all_count / k_used, slot.all_experts);
+        cpu_jobs.clear();
+        int db_cpu_rows = 0;
+        const int M_cur = slot.all_count / k_used;
+        stamp_routed_hits(L, M_cur, slot.all_experts);
 
         try {
-            // Pass 2: allocate resident rows or transient DMA bypass rows for each unique missed expert.
+            // Pass 2: partition misses between GPU PCIe (VRAM admission) and overlapped host CPU AVX2.
             const int nm = slot.n_misses;
+            bool run_on_cpu[kMaxMoePlanSlots] = {};
+            const bool can_db_cpu = doorbell_cpu_layer_ok(L) && cache.all_in_memory && nm > 0 && M_cur > 0;
+            const int ol_cpu = can_db_cpu ? cache.offload_layer[L.id] : -1;
+            if (can_db_cpu && ol_cpu >= 0) {
+                int miss_nt[kMaxMoePlanSlots] = {};
+                int pending[kMaxMoePlanSlots];
+                int np = 0;
+                for (int j = 0; j < nm; ++j) {
+                    const int expert = slot.miss_experts[j];
+                    const int key = L.id * n_experts + expert;
+                    if (cache.row_of[key] >= 0) continue;
+                    int cnt = 0;
+                    for (int s = 0; s < slot.all_count; ++s) {
+                        if (slot.all_experts[s] == expert) ++cnt;
+                    }
+                    miss_nt[j] = cnt;
+                    pending[np++] = j;
+                }
+                if (np == 1) {
+                    const int j = pending[0];
+                    const int expert = slot.miss_experts[j];
+                    const int key = L.id * n_experts + expert;
+                    const int hslot = host_store.loc[size_t(ol_cpu) * n_experts + expert];
+                    if (hslot >= 0 && doorbell_cpu_admit > 0 && miss_nt[j] == 1 &&
+                        int(cache.seen_freq[key]) + 1 < doorbell_cpu_admit) {
+                        run_on_cpu[j] = true;
+                    }
+                } else if (np >= 2 && (M_cur >= 2 || np >= 3)) {
+                    std::sort(pending, pending + np, [&](int a, int b) {
+                        if (miss_nt[a] != miss_nt[b]) return miss_nt[a] > miss_nt[b];
+                        const int ka = L.id * n_experts + slot.miss_experts[a];
+                        const int kb = L.id * n_experts + slot.miss_experts[b];
+                        return cache.seen_freq[ka] > cache.seen_freq[kb];
+                    });
+                    const int n_gpu = std::clamp(static_cast<int>(std::lround(double(np) * doorbell_pcie_frac)), 0, np);
+                    for (int k = n_gpu; k < np; ++k) {
+                        const int j = pending[k];
+                        const int expert = slot.miss_experts[j];
+                        if (host_store.loc[size_t(ol_cpu) * n_experts + expert] >= 0) {
+                            run_on_cpu[j] = true;
+                        }
+                    }
+                }
+            }
             int bypass_used = 0;
             for (int j = 0; j < nm; ++j) {
                 const int expert = slot.miss_experts[j];
@@ -20461,6 +20561,29 @@ struct GpuModel::Impl {
                 if (cache.decode_total_freq[key] < 0x3FFFFFFFu) ++cache.decode_total_freq[key];
                 ++cache.misses;
                 ++cache.decode_misses;
+                if (run_on_cpu[j]) {
+                    const auto& HP = host_store.pools[host_store.layer_pool[ol_cpu]];
+                    const int hslot = host_store.loc[size_t(ol_cpu) * n_experts + expert];
+                    const uint8_t* base = HP.slot_ptr(hslot);
+                    qwen4::cpu::ExpertJob job;
+                    job.gate = base;
+                    job.up = base + L.slab_up_off;
+                    job.down = base + L.slab_dn_off;
+                    for (int s = 0; s < slot.all_count; ++s) {
+                        if (slot.all_experts[s] == expert && job.nt < qwen4::cpu::kMaxTokens) {
+                            job.token[job.nt] = s / k_used;
+                            job.slot[job.nt] = db_cpu_rows;
+                            h_db_cpu_slots[db_cpu_rows] = s;
+                            ++job.nt;
+                            ++db_cpu_rows;
+                        }
+                    }
+                    if (job.nt > 0) {
+                        cpu_jobs.push_back(job);
+                        slot.miss_rows[j] = -1;
+                        continue;
+                    }
+                }
                 int row = -1;
                 bool bypassed = false;
                 if (doorbell_bypass_opt && P.bypass_rows > 0 && P.free_rows == 0 && P.score_buckets[0] == 0 &&
@@ -20510,6 +20633,15 @@ struct GpuModel::Impl {
                 }
                 slot.miss_rows[j] = row;
                 cache.missed.push_back({expert, row});
+            }
+
+            // Queue tiny d_hidden D2H FIRST (before H2D weight uploads) ONLY when CPU misses exist.
+            // d_hidden is already coherent in VRAM when db_layer->gpu_seq arrives and stays immutable
+            // until the GPU leaves moe_wait_miss_doorbell_kernel after host_done.
+            if (!cpu_jobs.empty()) {
+                check_cuda(cudaMemcpyAsync(h_db_hidden, d_hidden.ptr, size_t(M_cur) * width * sizeof(float),
+                                           cudaMemcpyDeviceToHost, copy_stream), "copy doorbell hidden D2H");
+                check_cuda(cudaEventRecord(route_d2h_ev, copy_stream), "record doorbell hidden D2H");
             }
 
             bool fast_ram_dma = false;
@@ -20654,7 +20786,32 @@ struct GpuModel::Impl {
             const int nu = static_cast<int>(cache.row_updates.size());
             slot.n_updates = nu;
             for (int i = 0; i < nu; ++i) slot.updates[i] = cache.row_updates[i];
-            if (!cache.missed.empty()) {
+            // Overlap CPU AVX2 miss evaluation with in-flight PCIe H2D weight DMA on copy_stream!
+            if (!cpu_jobs.empty()) {
+                if (doorbell_spin_sync && route_d2h_ev) {
+                    while (true) {
+                        const auto st = cudaEventQuery(route_d2h_ev);
+                        if (st == cudaSuccess) break;
+                        if (st != cudaErrorNotReady) check_cuda(st, "spin doorbell hidden D2H");
+                        cpu_spin_pause();
+                    }
+                } else {
+                    check_cuda(cudaEventSynchronize(route_d2h_ev), "sync doorbell hidden D2H");
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                qwen4::cpu::run_layer(cpu_layer_desc(L), cpu_jobs.data(), static_cast<int>(cpu_jobs.size()),
+                                      h_db_hidden, M_cur, h_db_cpu_parts, cpu_miss_threads);
+                check_cuda(cudaMemcpyAsync(d_db_cpu_parts.ptr, h_db_cpu_parts, size_t(db_cpu_rows) * width * sizeof(float),
+                                           cudaMemcpyHostToDevice, copy_stream), "upload doorbell cpu parts");
+                check_cuda(cudaMemcpyAsync(d_db_cpu_slots.ptr, h_db_cpu_slots, size_t(db_cpu_rows) * sizeof(int),
+                                           cudaMemcpyHostToDevice, copy_stream), "upload doorbell cpu slots");
+                cpu_stat_experts += long(cpu_jobs.size());
+                cpu_stat_rows += db_cpu_rows;
+                ++cpu_stat_calls;
+                cpu_stat_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+            slot.n_cpu_slots = db_cpu_rows;
+            if (!cache.missed.empty() || db_cpu_rows > 0) {
                 if (doorbell_spin_sync && upload_done_ev) {
                     check_cuda(cudaEventRecord(upload_done_ev, copy_stream), "record doorbell upload_done");
                     while (true) {
