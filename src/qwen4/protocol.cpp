@@ -404,7 +404,7 @@ struct Session {
         const auto start = Clock::now();
         const GpuModel::ExpertCounters experts0 = gpu_model ? gpu_model->expert_counters() : GpuModel::ExpertCounters{};
         const size_t total = req.prompt.size();
-        const size_t chunk_sz = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
+        const size_t compute_chunk = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
         const bool archive = rid.empty() && live_lora && lora_cache_budget > 0;
         const bool cache = stream && gpu_model &&
             (live_lora ? (lora_cache_budget > 0 || env_flag("TINTERO_QWEN4_PREFIX")) : env_flag("TINTERO_QWEN4_PREFIX"));
@@ -440,10 +440,18 @@ struct Session {
         // the final incomplete chunk. Replay it in full once it becomes complete.
         const bool tiled = gpu_model && stream && rid.empty() && !live_lora && images.empty() &&
             !systems.budget && !gpu_model->has_dflash() && env_flag("TINTERO_QWEN4_APPEND_END") &&
-            !env_flag("TINTERO_QWEN4_PREFIX_FORK") && chunk_sz >= 64 && chunk_sz % 4 == 0;
+            !env_flag("TINTERO_QWEN4_PREFIX_FORK") && compute_chunk >= 64 && compute_chunk % 4 == 0;
         const bool turn_resume = cache && gpu_model && rid.empty() && !live_lora && !archive &&
             images.empty() && !gpu_model->has_dflash() && !env_flag("TINTERO_QWEN4_SERIAL_VERIFY") &&
             prefix_turn_enabled(*gpu_model);
+        // In resident split prefill a 2048-row product is equivalent to two
+        // 1024-row products. Only the last checkpoint needs the finer spacing.
+        const bool adaptive = cache && gpu_model->split_prompt_gemm() && rid.empty() &&
+            !live_lora && images.empty() && !gpu_model->has_dflash() && !systems.budget &&
+            !window_limit && !tiled && !turn_resume && !env_flag("TINTERO_QWEN4_PREFIX_FORK") &&
+            env_flag_default_on("TINTERO_QWEN4_RDNA4_ADAPTIVE_PREFIX") &&
+            static_cast<size_t>(gpu_model->prefill_window_size()) == compute_chunk;
+        const size_t chunk_sz = adaptive ? compute_chunk / 2 : compute_chunk;
         const size_t tile = tiled ? std::min<size_t>(128, chunk_sz / 4) : chunk_sz;
         const size_t tail_start = tiled ? total / chunk_sz * chunk_sz : total;
         const size_t tail_at = tail_start + (total - tail_start) / tile * tile;
@@ -574,6 +582,7 @@ struct Session {
         if (gpu_model) {
             const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
             const auto span = [&](size_t off) {
+                if (adaptive) return next_prefix_span(off, total, boundary, compute_chunk);
                 if (off < tail_start) return next_aligned_span(off, tail_start, chunk_sz, step_w);
                 return std::min(total - off, tile);
             };

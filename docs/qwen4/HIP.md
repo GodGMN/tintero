@@ -2,6 +2,12 @@
 
 The native Qwen4 engine builds for RDNA 2 (`gfx1030`–`gfx1036`), RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`), and RDNA 4 (`gfx1200`, `gfx1201`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. Support is experimental. The mixed-quant port was built with ROCm 7.2 and run on an RX 7900 XT (`gfx1100`). Other AMD targets were not covered by this run.
 
+On the R9700, eligible resident Qwen4-35B-A3B IQ3_XXS runs with FP16 KV
+use 2,048-token prefill and preserve sensitive 1,024-token GEMM shapes by default.
+With prefix reuse enabled, the last checkpoint can fall halfway through
+a block. See [adaptive prefill](#r9700-adaptive-prefill) for eligibility,
+overrides and measurements with and without MTP.
+
 ## What differs from CUDA
 
 | Piece | CUDA | HIP |
@@ -48,8 +54,8 @@ To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and se
 ## RX 7900 XT verification
 
 These measurements use the default FP16 IQ expert tiles on HIP (`QWEN4_IQ_I8_TILES_PORTED = 0`)
-and predate the latest `main` merge. The automatic 2,048-token prefill chunk stays gated at
-60 GiB (matching `main`); set `TINTERO_QWEN4_PREFILL_CHUNK=2048` to opt in on 20–24 GiB RDNA 3 cards.
+and predate the latest `main` merge. On RDNA 3 the automatic 2,048-token prefill chunk requires
+60 GiB. Set `TINTERO_QWEN4_PREFILL_CHUNK=2048` to opt in on 20–24 GiB RDNA 3 cards.
 
 - `qwen4_iq_lowbit_test`: GPU decode matched ggml for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S and IQ1_M; `qwen4_qsa_topk_test` also passed.
 - Two split synthetic models, covering the newer low-bit formats and IQ3_XXS/IQ4_XS, matched the CPU reference on all eight greedy tokens in both FP32 and Q8 KV runs. The FP32 max logit delta was below 0.0007 in each case.
@@ -5001,16 +5007,16 @@ down, 2048×4096 output and 8192×2048 query/gate. The two FP32 router
 calls per projection also use 1,024 tokens. The MoE tiles, attention,
 conversions and other projections still process the larger block.
 
-The opt-in requires gfx1201, 40 layers, width 2048, 8 of 256 experts,
+The original opt-in required gfx1201, 40 layers, width 2048, 8 of 256 experts,
 tensor cores and FP32 GEMM output. A final resident window of
 1,025–2,047 tokens runs as 1,024 plus the remainder. The persistent
-prefix layout has a separate suffix for split 2,048. The default
-chunk size and the existing plain 2,048 override are unchanged.
-To enable the experiment, set both variables in the benchmark process.
+prefix layout has a separate suffix for split 2,048. To reproduce
+the fixed split experiment with the current defaults, set these variables.
 
 ```sh
 export TINTERO_QWEN4_PREFILL_CHUNK=2048
 export TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM=1
+export TINTERO_QWEN4_RDNA4_ADAPTIVE_PREFIX=0
 ```
 
 **Kernel costs.** Each column is one 32K rocprofv3 trace without
@@ -5079,8 +5085,8 @@ long prefill, with paired gains of 5.92–6.47%. Each 120K median
 uses two samples. At 120K with MTP this saves about 1.38 seconds
 per prompt. Decode medians moved by at most 0.11%. One 32K MTP
 sample at 232.92 tokens/s brought the first pair down by 1.64%,
-but the reverse pair gained 0.05%. Keep the split as an opt-in
-for this resident configuration. The evidence supports a long
+but the reverse pair gained 0.05%. The split remained opt-in
+pending prefix tests. The evidence supports a long
 prefill improvement and no reproducible decode change.
 
 **Checks and artifacts.** Qwen4 CTest passed 25 targets and skipped
@@ -5126,7 +5132,7 @@ by default. It replays an unfinished block and generated text as
 prompt rows on the next turn. Setting `TINTERO_QWEN4_PREFIX_TURN=1`
 explicitly retains live continuation at the cost of cold parity.
 Other chunk modes keep their defaults. For a strict 1,024 reference,
-set `TINTERO_QWEN4_PREFIX_TURN=0`. Persistent snapshots from split
+set `TINTERO_QWEN4_PREFILL_CHUNK=1024` and `TINTERO_QWEN4_PREFIX_TURN=0`. Persistent snapshots from split
 replay have their own layout, separate from ordinary 2,048 and
 older live-turn snapshots.
 
@@ -5180,8 +5186,8 @@ done
 
 **Resident latency.** A and B used the same release binary, prefix
 reuse enabled, no profiler, no dumps and no disk persistence. A used
-1,024 with live turns explicitly off. B used split 2,048 with the
-new default. Each mode ran twice per configuration in A/B/B/A or
+1,024 with live turns explicitly off. B used fixed split 2,048 with
+replay enabled. Each mode ran twice per configuration in A/B/B/A or
 B/A/A/B order. Each process warmed on 4K and invalidated that
 checkpoint before the measured requests. Each length used the same
 six operations as above. The repeat generated 257 IDs for a separate
@@ -5215,11 +5221,146 @@ speedup. In particular one 4K run of A without MTP fell to 114.19
 tokens/s. These timings compare two replay policies. They do not
 measure the latency of continuing directly from live decode.
 
-Keep split 2,048 opt-in for long, mostly cold prompts. Prefer 1,024
-with live turns disabled when cold parity and frequent suffix edits
-matter. The running service was unchanged. All 9,474 power cap
+Fixed split 2,048 helped long cold prompts but cost more on suffix
+edits. This motivated the finer checkpoint below.
+The running service was unchanged. All 9,474 power cap
 readings were 250 W. The raw logs, row hashes and benchmark scripts
 are in `bench/prefix.T1Lz` on inference-motor.
+
+### R9700 adaptive prefill
+
+The engine selects split 2,048 by default on gfx1201 with at least
+30 GiB of VRAM, FP16 KV, tensor cores and FP32 GEMM output. It checks
+for 40 layers, width 2,048, expert width 512, 8 of 256 experts, PLE,
+QSA, matching gate/up formats per layer and at least one IQ3_XXS
+expert gate. The measured GGUF mixes quantizations across layers.
+The engine budgets scratch before weight placement and promotes the
+chunk only if dense weights and experts are resident, with no expert
+row cache, DFlash or LoRA weights. MTP is optional.
+
+With `TINTERO_QWEN4_PREFIX=1`, single-session text requests use
+adaptive checkpoints by default. Without prefix reuse, the split
+compute path still applies. The startup log confirms the compute
+path with `gfx1201 prefill 2048, split GEMM 1024`.
+
+- Set `TINTERO_QWEN4_PREFILL_CHUNK=1024` for the smaller chunk.
+  Add `TINTERO_QWEN4_PREFIX_TURN=0` for the cold parity reference.
+- Set `TINTERO_QWEN4_RDNA4_ADAPTIVE_PREFIX=0` for fixed checkpoints.
+- Set `TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM=0` to disable automatic
+  promotion and splitting. Combining this with an explicit 2,048
+  chunk reproduces the plain 2,048 arithmetic that diverged above.
+
+The experiment on 17 December 2026 starts at `8cee099e`. A fixed
+2,048-token block made a late edit twice as expensive to replay as
+a 1,024-token block. The adaptive path keeps the 2,048 compute size
+for the body but saves the last full 1,024 boundary strictly before
+the prompt end. It stops a launch at this checkpoint and never
+subdivides a running kernel. A restored half block first advances
+to the next aligned 2,048 boundary. There is still just one saved
+block boundary in addition to the prompt end.
+
+For example, 4,096 tokens run as 2,048 + 1,024 + 1,024, saving at
+3,072. A 5,123-token prompt runs as 2,048 + 2,048 + 1,024 + 3,
+saving at 5,120. Editing token N − 8 at 120K reuses 121,856 tokens.
+After an append of 1,027, the next turn can restore 123,904 and
+read the remaining 93, just like the 1,024 reference.
+
+The original benchmark explicitly selected the new defaults.
+
+```sh
+export TINTERO_QWEN4_PREFIX=1
+export TINTERO_QWEN4_PREFILL_CHUNK=2048
+export TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM=1
+export TINTERO_QWEN4_RDNA4_ADAPTIVE_PREFIX=1
+```
+
+The scheduler skips live turns, DFlash, live LoRA, image requests,
+system-prefix caching, prefix windows, forks, tiled appends and
+larger prefill windows. Explicit overrides are part of the existing
+persistent cache fingerprint. The `--prefix-parity` helper checks
+the finer reuse counts unless adaptive spacing is disabled.
+
+**Numerical validation.** The same IQ3_XXS model, FP16 KV, 512 MiB
+PLE, hipBLASLt, 128K capacity and 250 W cap ran with MTP off and
+with three-step MTP. With top-20 disabled, all 96 prompt pairs
+matched the cold 1,024 reference on SHA-256 of the full 248,320
+FP32 prompt logits and all subsequent decode or verification rows,
+greedy IDs and draft counts. All expected reuse counts matched,
+including 80 nonzero hits.
+
+- The six operations from the previous section at 4K, 32K and
+  120K used the saved cold hashes from the previous prefix experiment. They
+  covered 33 IDs per request.
+- The 14-request edit and chat sequence used the saved cold hashes
+  for nine IDs per request.
+- A fresh cold reference checked nine IDs at each of 16 growing
+  lengths, including 1,023/1,024/1,025, 2,047/2,048/2,049,
+  3,071/3,072/3,073, 4,095/4,096/4,097, 5,120/5,121, 9,216
+  and 13,312. These exercise single-token tails and resuming from
+  a half block before several full blocks.
+
+After each of two restarts per mode, the isolated disk cache
+restored a 5,123-token prompt. Extending it by 57 tokens restored
+5,120. Results matched a fresh cold 1,024 process. A fixed split
+2,048 process sharing the directory correctly missed. The release
+helper passed the 4K prefix suite in both modes.
+
+**Timing.** The same release binary ran all three modes without
+profiling, dumps or disk persistence. A used 1,024 with live turns
+disabled, B used fixed split 2,048, and C enabled adaptive prefix
+spacing on top of B. The process order was A/B/C/C/B/A without
+MTP and C/B/A/A/B/C with MTP, interleaved across the two modes.
+Each process warmed up, invalidated its warm-up prefix, then ran
+the same initial prompt, repeat, edit, undo, append and follow-up
+as the preceding experiment. The repeat generated 257 IDs for
+256 decode steps. The other requests generated 33.
+
+Each cell lists A / B / C. Times are median prompt milliseconds
+except for repeat decode in tokens/s. Edit includes both the edit
+and undo, giving four observations per variant. Other cells have
+two observations per variant.
+
+| Input | MTP | Initial | Repeat | Edit | Append | Follow-up | Repeat decode |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 628.9 / 635.2 / 623.7 | 0.357 / 0.369 / 0.320 | 173.5 / 339.1 / 174.0 | 202.1 / 205.7 / 204.1 | 173.4 / 355.8 / 174.8 | 121.11 / 120.76 / 120.77 |
+| 32,768 | Off | 5730.0 / 5432.8 / 5435.6 | 0.372 / 0.394 / 0.384 | 185.8 / 356.7 / 186.9 | 201.7 / 203.4 / 202.0 | 174.4 / 361.1 / 175.6 | 120.17 / 119.84 / 119.91 |
+| 122,880 | Off | 22766.8 / 21452.9 / 21448.7 | 0.472 / 0.365 / 0.477 | 206.8 / 397.5 / 207.1 | 221.4 / 221.5 / 222.2 | 175.0 / 382.6 / 175.3 | 116.97 / 116.99 / 116.98 |
+| 4,096 | On | 639.7 / 645.4 / 632.7 | 0.373 / 0.385 / 0.250 | 175.1 / 342.6 / 175.1 | 206.7 / 207.9 / 206.7 | 175.6 / 358.9 / 175.9 | 185.97 / 185.94 / 186.01 |
+| 32,768 | On | 5805.8 / 5487.7 / 5487.9 | 0.368 / 0.402 / 0.379 | 188.6 / 359.9 / 188.9 | 205.0 / 217.0 / 204.1 | 176.4 / 364.8 / 176.4 | 241.50 / 241.19 / 241.46 |
+| 122,880 | On | 23011.0 / 21656.3 / 21667.1 | 0.489 / 0.476 / 0.469 | 210.9 / 401.7 / 209.9 | 225.7 / 223.8 / 225.1 | 176.0 / 385.7 / 176.5 | 205.34 / 205.32 / 205.49 |
+
+All 216 measured requests agreed on input IDs, generated IDs and
+draft counts across variants and repetitions for each case and mode.
+Compared with A, C improved initial throughput by 5.42–5.79% at
+32K and 6.15–6.20% at 120K. B and C were within 0.06% of each
+other at those lengths. Compared with B, C reduced edit latency by
+47.5–48.9% and follow-up latency by 50.9–54.2%. At 120K with MTP
+this saved 1.34 s on cold prefill versus A and 209 ms on the
+follow-up versus B. Repeat decode medians for C stayed within
+0.3% of A. These samples do not establish a decode gain.
+
+The benefit depends on suffix alignment and the amount of shared
+text. The short sample series does not establish a speedup at 4K.
+The service and launch profiles were left unchanged.
+All 7,824 cap readings were 250 W. The raw timing
+logs, scripts and comparison hashes are in `bench/adaptive.FuIC`
+on inference-motor.
+
+**Automatic selection.** After integrating `main` at `07c91d9e`, we
+rebuilt for gfx1201 and repeated the 96 comparisons above with
+`TINTERO_QWEN4_PREFILL_CHUNK`, `TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM`
+and `TINTERO_QWEN4_RDNA4_ADAPTIVE_PREFIX` unset for the candidate.
+The startup log confirmed the split. Every checked FP32 row, ID,
+draft count and reuse count matched expectations. The release binary
+also loaded at a capacity of 260,096 tokens with MTP off and on.
+It reused 4,096 tokens for an identical prompt and 3,072 for the edit.
+This was a capacity check with a 4K input. The longest timed input
+was 122,880 tokens. Qwen4 CTest passed 25 targets and skipped three.
+Hadamard passed separately with NumPy, leaving two WMMA tests skipped.
+The isolated disk restart and extension tests passed again in both
+MTP modes, including the fixed-checkpoint cache miss. All 2,351
+cap readings during automatic selection and disk tests were 250 W.
+The validation artifacts are in `bench/defaults.6Xs5` on inference-motor.
 
 ## Test kit
 

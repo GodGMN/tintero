@@ -13409,11 +13409,11 @@ struct GpuModel::Impl {
         const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b, windows_wddm);
         prefill_chunk = defaults.chunk;
         prefill_window = defaults.window;
-        if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK"))
-            prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
-        split_prompt_gemm = gfx1201 && prefill_chunk == 2048 && width == 2048 && n_layers == 40 &&
-                            n_experts == 256 && k_used == 8 && tensor_cores && !half_gemm_out &&
-                            env_flag("TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM");
+        const char* chunk_override = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK");
+        if (chunk_override) prefill_chunk = std::clamp(std::atoi(chunk_override), 1, kMaxPrefillChunk);
+        const bool split_compatible = gfx1201 && width == 2048 && n_layers == 40 &&
+                                      n_experts == 256 && k_used == 8 && tensor_cores && !half_gemm_out;
+        const int split_override = env_tristate("TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM");
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_WINDOW"))
             prefill_window = std::clamp(std::atoi(v), 0, kMaxPrefillWindow);
         if (prefill_window > prefill_chunk) {
@@ -13546,22 +13546,30 @@ struct GpuModel::Impl {
         } else if (want_draft_proxy && !want_decode_proxy) {
             proxy_reserve += HeadProxy::estimate_bytes(1, width, vocab, draft_proxy_k);
         }
-        // Under elastic VMM, prefill scratch is allocated transiently and reclaimed into the expert pool
-        // during decode, so we reserve only the decode baseline + proxy + spec snapshots + headroom before prepare_gpu().
-        const size_t scratch = elastic_enabled
-            ? ((size_t(180) << 20) + size_t(prefill_chunk) * (size_t(260) << 10) + spec_snap_bytes + proxy_reserve + vram_headroom)
-            : ((size_t(550) << 20) + size_t(prefill_chunk) * (size_t(550) << 10) + win_res_bytes + spec_snap_bytes + proxy_reserve + vram_headroom);
         // TINTERO_QWEN4_PREFIX keeps two prompt checkpoints (~128 MiB on 35B-A3B).
         const size_t prefix_bytes = env_flag("TINTERO_QWEN4_PREFIX") ? 2 * rec_bytes + (size_t(32) << 20) : 0;
         dense_lora_rank = w.dense_lora_rank();
         expert_lora_rank = w.expert_lora_rank();
+        bool iq3_experts = false;
         for (int i = 0; i <= n_layers && !mixed_gate_up_layers; ++i) {
             const std::string p = "blk." + std::to_string(i) + ".";
             if (!w.has(p + "ffn_gate_exps.weight") || !w.has(p + "ffn_up_exps.weight")) continue;
             const TensorView g = w.view(p + "ffn_gate_exps.weight");
             const TensorView u = w.view(p + "ffn_up_exps.weight");
+            if (i < n_layers && g.type == QUANT_IQ3_XXS) iq3_experts = true;
             mixed_gate_up_layers = g.type != u.type || g.row_bytes != u.row_bytes || g.expert_bytes != u.expert_bytes;
         }
+        // Budget the larger scratch before placing weights. Commit to it
+        // only after checking that the dense and expert weights fit.
+        const bool auto_split = split_compatible && (initial_total >> 20) >= 30 * 1024 &&
+            ff_dim == 512 && arch.ple && arch.qsa && iq3_experts && !mixed_gate_up_layers &&
+            kv_mode == KvMode::F16 && !has_dflash && !dense_lora_rank && !expert_lora_rank;
+        const auto candidate = prefill_plan(prefill_chunk, chunk_override != nullptr, split_override,
+                                            split_compatible, auto_split);
+        // Elastic VMM reclaims transient prefill scratch for the expert pool during decode.
+        const size_t scratch = elastic_enabled
+            ? ((size_t(180) << 20) + size_t(candidate.chunk) * (size_t(260) << 10) + spec_snap_bytes + proxy_reserve + vram_headroom)
+            : ((size_t(550) << 20) + size_t(candidate.chunk) * (size_t(550) << 10) + win_res_bytes + spec_snap_bytes + proxy_reserve + vram_headroom);
         const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes +
                                lora_scratch_bytes(std::max(prefill_chunk, kMaxVerifyTokens));
 
@@ -13999,6 +14007,12 @@ struct GpuModel::Impl {
             cache_graph = experts_gpu && k_used <= 32 && env_flag_default_on("TINTERO_QWEN4_CACHE_GRAPH") && !cpu_miss_opt;
             experts_gpu = cache_graph;
         }
+        const auto plan = prefill_plan(prefill_chunk, chunk_override != nullptr, split_override, split_compatible,
+                                       auto_split && has_any_ple && all_gpu && experts_gpu && !cache.total_rows);
+        prefill_chunk = plan.chunk;
+        split_prompt_gemm = plan.split;
+        if (split_prompt_gemm)
+            std::fprintf(stderr, "tintero: Qwen4 gfx1201 prefill 2048, split GEMM 1024\n");
         if (has_any_ple) {
             init_ple_gather();
             // With resident experts each window is one chunk. Fetch the following

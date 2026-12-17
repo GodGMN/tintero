@@ -26,6 +26,13 @@ constexpr size_t next_aligned_span(size_t off, size_t total, size_t chunk, size_
     return std::min(total - off, step_w);
 }
 
+// Never cross the checkpoint inside a single GPU launch. A restored half
+// block first runs to the next compute boundary, then full blocks resume.
+constexpr size_t next_prefix_span(size_t off, size_t total, size_t checkpoint, size_t compute_chunk) {
+    const size_t stop = off < checkpoint ? checkpoint : total;
+    return next_aligned_span(off, stop, compute_chunk, compute_chunk);
+}
+
 // Input positions are strictly increasing. They include surviving checkpoints
 // and the boundaries we will actually cross while reading the rest of the prompt.
 inline std::vector<size_t> prefix_window_plan(const std::vector<size_t>& positions, size_t limit, bool spread,

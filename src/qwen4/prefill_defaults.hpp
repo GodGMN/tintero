@@ -23,6 +23,21 @@ constexpr PrefillDefaults prefill_defaults(std::size_t free_mib, std::size_t tot
     return {total_mib >= 60 * 1024 ? 2048 : 1024, 8192, reserve_mib};
 }
 
+struct PrefillPlan {
+    int chunk;
+    bool split;
+};
+
+// An explicit split request retains the original opt-in on compatible
+// shapes. Never promote a smaller user chunk or pair an automatic 2048
+// chunk with an explicit request for unsplit arithmetic.
+constexpr PrefillPlan prefill_plan(int chunk, bool explicit_chunk, int split_override,
+                                   bool compatible, bool automatic) {
+    if (!compatible || split_override == 0) return {chunk, false};
+    if (automatic && !explicit_chunk) chunk = 2048;
+    return {chunk, chunk == 2048 && (automatic || split_override > 0)};
+}
+
 // Full 2048-token windows can share MoE work. Keep an incomplete final
 // window on the original 1024 + remainder schedule, including small tails.
 constexpr int prefill_window_rows(int window, int remaining, bool split_prompt_gemm) {

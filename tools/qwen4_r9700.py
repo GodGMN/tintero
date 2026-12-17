@@ -140,6 +140,7 @@ def measure_decode(engine, short, prose, document=None, *, document_120k=None, l
 def check_chunk_parity(args, context, env, prompts, *, followup=None):
     """Compare every prompt logit, greedy IDs and draft counts across resident runs."""
     reference = {}
+    spacing = 2048 if env.get("TINTERO_QWEN4_RDNA4_ADAPTIVE_PREFIX") == "0" else 1024
     with tempfile.TemporaryDirectory() as tmp:
         dump = Path(tmp) / "prompt.bin"
         for chunk in (1024, 2048):
@@ -151,7 +152,8 @@ def check_chunk_parity(args, context, env, prompts, *, followup=None):
             # Exercise the default checkpoint policy in a fresh resident process.
             if cached:
                 for key in ("TINTERO_PREFIX_PERSIST_DIR", "TINTERO_QWEN4_PREFIX_TURN",
-                            "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_APPEND_END"):
+                            "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_APPEND_END",
+                            "TINTERO_QWEN4_PREFIX_FORK", "TINTERO_QWEN4_SYSTEM_PREFIX_MIB"):
                     settings.pop(key, None)
             engine = StrataEngine(args.engine, ["--model", str(args.model), "--max-context", str(context)],
                                   log=args.log, env=settings)
@@ -181,12 +183,12 @@ def check_chunk_parity(args, context, env, prompts, *, followup=None):
                     n = len(ids)
                     if cached:
                         check("seed", ids, n)
-                    check("edit", ids[:-8] + [300 if ids[-8] != 300 else 301] + ids[-7:], n - 2048)
+                    check("edit", ids[:-8] + [300 if ids[-8] != 300 else 301] + ids[-7:], n - spacing)
                     if cached:
-                        check("seed", ids, n - 2048)
+                        check("seed", ids, n - spacing)
                     partial = ids + prompts[0][:1027]
                     reply = check("append", partial, n)
-                    check("turn", partial + reply + followup, n)
+                    check("turn", partial + reply + followup, len(partial) // spacing * spacing)
             finally:
                 engine.close()
 

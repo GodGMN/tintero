@@ -3,7 +3,19 @@
 using qwen4::elastic_kv_min_free_bytes;
 using qwen4::elastic_pool_keep_free_bytes;
 using qwen4::prefill_defaults;
+using qwen4::prefill_plan;
 using qwen4::prefill_window_rows;
+
+constexpr auto resident = prefill_plan(1024, false, -1, true, true);
+static_assert(resident.chunk == 2048 && resident.split);
+static_assert(prefill_plan(1024, true, -1, true, true).chunk == 1024);
+static_assert(!prefill_plan(1024, true, 1, true, true).split);
+static_assert(prefill_plan(1024, false, 0, true, true).chunk == 1024);
+static_assert(!prefill_plan(2048, true, 0, true, true).split);
+static_assert(prefill_plan(1024, false, -1, true, false).chunk == 1024);
+static_assert(!prefill_plan(2048, true, -1, true, false).split);
+static_assert(prefill_plan(2048, true, 1, true, false).split);
+static_assert(!prefill_plan(2048, true, 1, false, false).split);
 
 static_assert(prefill_window_rows(2048, 2049, true) == 2048);
 static_assert(prefill_window_rows(2048, 2048, true) == 2048);

@@ -51,11 +51,16 @@ class DecodeBenchmark(unittest.TestCase):
         self.assertEqual(self.engine.close.call_count, 2)
 
     def test_prefix_parity_checks_reuse_and_replays_the_partial_turn(self):
+        self.check_prefix_hits(None, [0, 4096, 3072, 3072, 4096, 5120])
+        self.check_prefix_hits("0", [0, 4096, 2048, 2048, 4096, 4096])
+        self.check_prefix_hits("1", [0, 4096, 3072, 3072, 4096, 5120])
+
+    def check_prefix_hits(self, adaptive, expected):
         requests = []
 
         def start(*args, env, **kwargs):
             cached = env["TINTERO_QWEN4_PREFIX"] == "1"
-            hits = iter([0, 4096, 2048, 2048, 4096, 4096] if cached else [0] * 4)
+            hits = iter(expected if cached else [0] * 4)
             if cached:
                 self.assertNotIn("TINTERO_QWEN4_PREFIX_TURN", env)
                 self.assertNotIn("TINTERO_PREFIX_PERSIST_DIR", env)
@@ -71,6 +76,8 @@ class DecodeBenchmark(unittest.TestCase):
             return self.engine
 
         env = {"TINTERO_QWEN4_PREFIX_TURN": "1", "TINTERO_PREFIX_PERSIST_DIR": "/unused"}
+        if adaptive is not None:
+            env["TINTERO_QWEN4_RDNA4_ADAPTIVE_PREFIX"] = adaptive
         with patch("tools.qwen4_r9700.StrataEngine", side_effect=start), contextlib.redirect_stdout(io.StringIO()):
             check_chunk_parity(Mock(), 8192, env, [[1] * 4096], followup=[42])
         self.assertEqual(requests[4:], [requests[i] for i in (0, 0, 1, 0, 2, 3)])
