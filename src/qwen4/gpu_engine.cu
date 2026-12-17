@@ -595,6 +595,7 @@ struct GpuBuf {
     // that is never referenced during capture may grow without invalidation.
     enum class GraphUse { Possible, Never };
     static inline uint64_t generation = 0;
+    static inline int suppress_generation = 0;
 
     GpuBuf() = default;
     GpuBuf(const GpuBuf&) = delete;
@@ -617,7 +618,7 @@ struct GpuBuf {
             cudaFree(ptr);
             ptr = nullptr;
             bytes = 0;
-            if (use == GraphUse::Possible) ++generation;
+            if (use == GraphUse::Possible && suppress_generation == 0) ++generation;
         }
     }
     void alloc(size_t n, GraphUse use = GraphUse::Possible) {
@@ -12599,6 +12600,9 @@ struct GpuModel::Impl {
     int kv_floor_ctx = 0;
     bool in_prefill_mode = false;
     bool retain_short = false;
+    std::vector<GpuBuf> stashed_decode_bufs;
+    int stashed_decode_M = 0;
+    int stashed_iota_cap = 0;
     const bool compact_mtp = env_flag("TINTERO_QWEN4_COMPACT_MTP");
     const bool retain_graphs = env_flag("TINTERO_QWEN4_RETAIN_SHORT");
     const bool favor_request = env_flag("TINTERO_QWEN4_REQUEST_VICTIMS");
@@ -14201,70 +14205,171 @@ struct GpuModel::Impl {
         d_shexp_u.alloc(size_t(M) * sh_ff_dim * sizeof(float));
         d_shexp_logit.alloc(size_t(M) * sizeof(float));
         d_shexp_out.alloc(size_t(M) * width * sizeof(float));
-        if (M != alloc_scratch_M) destroy_graphs();
+        if (M != alloc_scratch_M && stashed_decode_M == 0) destroy_graphs();
         alloc_scratch_M = M;
     }
 
-    void release_prefill_scratch() {
-        destroy_graphs();
-        d_win_res.free();
-        d_win_df_taps.free();
-        d_win_tokens.free();
-        d_win_hidden_q8.free();
-        d_win_hidden_ds.free();
-        d_win_hidden_half.free();
-        d_win_scatter.free();
-        d_win_exp_ids.free();
-        d_win_exp_w.free();
-        d_win_shexp_out.free();
-        d_win_shexp_logit.free();
-        d_win_block_out.free();
-        d_win_bucket_tok.free();
-        d_win_bucket_w.free();
-        d_win_bucket_pos.free();
+    template <class Fn>
+    void visit_decode_graph_bufs(Fn&& fn) {
+        if (has_mtp && compact_mtp) {
+            fn(d_last_residual);
+            fn(d_mtp_cat);
+        }
+        fn(d_tokens);
+        fn(d_residual);
+        fn(d_norm);
+        fn(d_down_out);
+        fn(d_low);
+        fn(d_scatter);
+        fn(d_gate);
+        fn(d_hidden);
+        fn(d_block_out);
+        fn(d_qkv_gate);
+        fn(d_qkv);
+        fn(d_z);
+        fn(d_ba);
+        fn(d_beta);
+        fn(d_alpha);
+        fn(d_ssm_in);
+        fn(d_qg);
+        fn(d_k);
+        fn(d_v);
+        fn(d_attn_in);
+        fn(d_idx_k);
+        fn(d_idx_q);
+        fn(d_ple_indices);
+        fn(d_ple_emb);
+        fn(d_ple_key);
+        fn(d_ple_val);
+        fn(d_router_logits);
+        fn(d_exp_ids);
+        fn(d_exp_w);
+        fn(d_moe_mid);
+        fn(d_lora_low);
+        fn(d_lora_moe);
+        fn(d_bucket_tok);
+        fn(d_bucket_w);
+        fn(d_bucket_pos);
+        fn(d_shexp_g);
+        fn(d_shexp_u);
+        fn(d_shexp_logit);
+        fn(d_shexp_out);
+        fn(d_hidden_q8);
+        fn(d_hidden_ds);
+        fn(d_moe_mid_q8);
+        fn(d_moe_mid_ds);
+        fn(d_small_q8);
+        fn(d_small_ds);
+        fn(d_linear_half);
+        fn(d_hidden_f16);
+        fn(d_hidden_bf16);
+        fn(d_ple_norm_buf);
+        fn(d_ple_gates);
+        fn(d_dequant_ws);
+        fn(d_dense_stage);
+        fn(d_gemm_half_out);
+        fn(top_keys[0]);
+        fn(top_keys[1]);
+        fn(ranked);
+        if (!token_embd.on_gpu) {
+            fn(d_emb_stage);
+            fn(d_iota);
+        }
+    }
+
+    void stash_decode_scratch() {
+        if (stashed_decode_M > 0 || alloc_scratch_M <= 0) return;
+        stashed_decode_bufs.clear();
+        visit_decode_graph_bufs([&](GpuBuf& b) {
+            stashed_decode_bufs.emplace_back(std::move(b));
+        });
+        stashed_decode_M = alloc_scratch_M;
+        stashed_iota_cap = iota_cap;
+        alloc_scratch_M = 0;
+        if (!token_embd.on_gpu) iota_cap = 0;
+        invalidate_hidden_cache();
+        ++GpuBuf::suppress_generation;
+    }
+
+    void restore_decode_scratch() {
+        if (stashed_decode_M == 0) return;
+        size_t idx = 0;
+        visit_decode_graph_bufs([&](GpuBuf& b) {
+            b.free(GpuBuf::GraphUse::Never);
+            b = std::move(stashed_decode_bufs[idx++]);
+        });
+        stashed_decode_bufs.clear();
+        alloc_scratch_M = stashed_decode_M;
+        stashed_decode_M = 0;
+        if (!token_embd.on_gpu) iota_cap = stashed_iota_cap;
+        stashed_iota_cap = 0;
+        invalidate_hidden_cache();
+        --GpuBuf::suppress_generation;
+    }
+
+    void release_prefill_scratch(bool preserve_graphs = false) {
+        const auto use = preserve_graphs ? GpuBuf::GraphUse::Never : GpuBuf::GraphUse::Possible;
+        if (!preserve_graphs) destroy_graphs();
+        d_win_res.free(use);
+        d_win_df_taps.free(use);
+        d_win_tokens.free(use);
+        d_win_hidden_q8.free(use);
+        d_win_hidden_ds.free(use);
+        d_win_hidden_half.free(use);
+        d_win_scatter.free(use);
+        d_win_exp_ids.free(use);
+        d_win_exp_w.free(use);
+        d_win_shexp_out.free(use);
+        d_win_shexp_logit.free(use);
+        d_win_block_out.free(use);
+        d_win_bucket_tok.free(use);
+        d_win_bucket_w.free(use);
+        d_win_bucket_pos.free(use);
         win_f16_cache.free_all();
-        d_wy_W.free();
-        d_wy_U.free();
-        d_wy_Qs.free();
-        d_wy_Ks.free();
-        d_wy_M.free();
-        d_wy_g_end.free();
-        d_qsa_raw_dots.free();
-        d_chunk_pool_scores.free();
-        d_chunk_selected.free();
-        d_chunk_visible.free();
-        d_chunk_use_selected.free();
-        d_chunk_part_m.free();
-        d_chunk_part_l.free();
-        d_chunk_part_o.free();
-        d_attn_scores.free();
-        d_attn_probs.free();
-        d_qg_half.free();
-        d_moe_mid_half.free();
-        d_moe_slot_out.free();
-        d_hidden_half.free();
-        d_hidden_q8.free();
-        d_hidden_ds.free();
-        d_moe_mid_q8.free();
-        d_moe_mid_ds.free();
-        if (width % 32 == 0) {
-            d_hidden_q8.alloc(size_t(kMaxVerifyTokens) * width * sizeof(int8_t));
-            d_hidden_ds.alloc(size_t(kMaxVerifyTokens) * (width >> 5) * sizeof(__half2));
-        }
-        if (ff_dim % 32 == 0) {
-            d_moe_mid_q8.alloc(size_t(kMaxVerifyTokens) * k_used * ff_dim * sizeof(int8_t));
-            d_moe_mid_ds.alloc(size_t(kMaxVerifyTokens) * k_used * (ff_dim >> 5) * sizeof(__half2));
-        }
-        d_linear_half.free();
-        d_hidden_f16.free();
-        d_hidden_bf16.free();
-        d_ple_norm_buf.free();
-        d_ple_gates.free();
-        d_dequant_ws.free();
-        d_dense_stage.free();
-        if (!token_embd.on_gpu && d_emb_stage.bytes > size_t(kMaxVerifyTokens) * token_embd.row_bytes) {
-            d_emb_stage.free();
-            d_emb_stage.alloc(size_t(kMaxVerifyTokens) * token_embd.row_bytes);
+        d_wy_W.free(use);
+        d_wy_U.free(use);
+        d_wy_Qs.free(use);
+        d_wy_Ks.free(use);
+        d_wy_M.free(use);
+        d_wy_g_end.free(use);
+        d_qsa_raw_dots.free(use);
+        d_chunk_pool_scores.free(use);
+        d_chunk_selected.free(use);
+        d_chunk_visible.free(use);
+        d_chunk_use_selected.free(use);
+        d_chunk_part_m.free(use);
+        d_chunk_part_l.free(use);
+        d_chunk_part_o.free(use);
+        d_attn_scores.free(use);
+        d_attn_probs.free(use);
+        d_qg_half.free(use);
+        d_moe_mid_half.free(use);
+        d_moe_slot_out.free(use);
+        d_hidden_half.free(use);
+        if (!preserve_graphs) {
+            d_hidden_q8.free();
+            d_hidden_ds.free();
+            d_moe_mid_q8.free();
+            d_moe_mid_ds.free();
+            if (width % 32 == 0) {
+                d_hidden_q8.alloc(size_t(kMaxVerifyTokens) * width * sizeof(int8_t));
+                d_hidden_ds.alloc(size_t(kMaxVerifyTokens) * (width >> 5) * sizeof(__half2));
+            }
+            if (ff_dim % 32 == 0) {
+                d_moe_mid_q8.alloc(size_t(kMaxVerifyTokens) * k_used * ff_dim * sizeof(int8_t));
+                d_moe_mid_ds.alloc(size_t(kMaxVerifyTokens) * k_used * (ff_dim >> 5) * sizeof(__half2));
+            }
+            d_linear_half.free();
+            d_hidden_f16.free();
+            d_hidden_bf16.free();
+            d_ple_norm_buf.free();
+            d_ple_gates.free();
+            d_dequant_ws.free();
+            d_dense_stage.free();
+            if (!token_embd.on_gpu && d_emb_stage.bytes > size_t(kMaxVerifyTokens) * token_embd.row_bytes) {
+                d_emb_stage.free();
+                d_emb_stage.alloc(size_t(kMaxVerifyTokens) * token_embd.row_bytes);
+            }
         }
     }
 
@@ -14376,7 +14481,19 @@ struct GpuModel::Impl {
         retain_short = retain_graphs && W == M && M <= 64 &&
                        host_store.all_in_ram && elastic_enabled && cache.total_rows > 0 &&
                        sequences.size() <= 1 && has_mtp && !has_dflash && !zero_copy_slabs_ready;
-        with_expert_reclaim([&] { alloc_activation_scratch(M); });
+        // Stash the tiny (~10 MiB) decode/verify scratch buffers before growing for prefill
+        // so all captured decode/verify/MTP CUDA graphs keep their exact device pointers
+        // and survive across 4K-64K prefills without recapture.
+        const bool want_stash = !retain_short && elastic_enabled && cache.total_rows > 0 &&
+                                stashed_decode_M == 0 && alloc_scratch_M == decode_scratch_rows() &&
+                                M > alloc_scratch_M && sequences.size() <= 1 && !active_lora_generation;
+        if (want_stash) stash_decode_scratch();
+        try {
+            with_expert_reclaim([&] { alloc_activation_scratch(M); });
+        } catch (...) {
+            if (want_stash) restore_decode_scratch();
+            throw;
+        }
         in_prefill_mode = true;
     }
 
@@ -14455,8 +14572,13 @@ struct GpuModel::Impl {
             cudaMemGetInfo(&remain, &cap) == cudaSuccess && remain >= (size_t(448) << 20);
         retain_short = false;
         if (!retain) {
-            release_prefill_scratch();
-            shrink_activation_scratch(decode_scratch_rows());
+            if (stashed_decode_M > 0) {
+                release_prefill_scratch(/*preserve_graphs=*/true);
+                restore_decode_scratch();
+            } else {
+                release_prefill_scratch();
+                shrink_activation_scratch(decode_scratch_rows());
+            }
         }
         grow_vram_pools();
         if (zero_copy_slabs_ready) {
@@ -14601,6 +14723,7 @@ struct GpuModel::Impl {
         if (copy_stream) cudaStreamSynchronize(copy_stream);
         if (qsa_stream) cudaStreamSynchronize(qsa_stream);
         if (stream) cudaStreamSynchronize(stream);
+        if (stashed_decode_M > 0) restore_decode_scratch();
         host_store.release();
         ple_io.stop();
         ple_file.close();
@@ -15123,6 +15246,11 @@ struct GpuModel::Impl {
     }
 
     void reset() {
+        if (stashed_decode_M > 0) {
+            release_prefill_scratch(/*preserve_graphs=*/true);
+            restore_decode_scratch();
+            in_prefill_mode = false;
+        }
         request_start = cache.call;
         image_prompt = {};
         combine_pending = false;
@@ -18174,10 +18302,10 @@ struct GpuModel::Impl {
                                "seed free vram row");
                     const uint16_t init_sc = cache.seen_freq[key] > 0
                         ? static_cast<uint16_t>(std::clamp<int>(int(cache.seen_freq[key]) * 64, 64, 256))
-                        : (allow_replace_cold ? uint16_t(16) : uint16_t(1));
+                        : uint16_t(16);
                     P.owner[r] = key;
                     P.score[r] = init_sc;
-                    P.stamp[r] = 0;
+                    P.stamp[r] = cache.call;
                     ++P.score_buckets[score_bucket(init_sc)];
                     --P.free_rows;
                     cache.row_of[key] = r;
@@ -18206,13 +18334,14 @@ struct GpuModel::Impl {
                 std::sort(cold_rows.begin(), cold_rows.end(), [](const ColdRow& a, const ColdRow& b) {
                     return a.hot < b.hot;
                 });
-                const int max_swaps = std::min<int>(64, nrows / 4);
+                const int max_swaps = static_cast<int>(cold_rows.size());
                 int swaps = 0;
                 for (const auto& cr : cold_rows) {
                     if (swaps >= max_swaps || ci >= cands.size()) break;
                     while (ci < cands.size()) {
                         const int ck = cands[ci].key;
-                        if (cache.seen_freq[ck] > 0 || cache.profile_hot[ck] > 0 || cache.prefill_freq[ck] >= 16) break;
+                        if (cache.seen_freq[ck] > 0 || cache.decode_total_freq[ck] > 0 ||
+                            cache.profile_hot[ck] > 0 || cache.prefill_freq[ck] >= 16) break;
                         ++ci;
                     }
                     if (ci >= cands.size() || cands[ci].hot <= cr.hot) break;
@@ -18234,7 +18363,7 @@ struct GpuModel::Impl {
                         : uint16_t(16);
                     set_occupied_score(P, cr.row, init_sc);
                     P.owner[cr.row] = key;
-                    P.stamp[cr.row] = 0;
+                    P.stamp[cr.row] = cache.call;
                     cache.row_of[key] = cr.row;
                     total_copied += nbytes;
                     ++total_seeded;
@@ -18418,14 +18547,19 @@ struct GpuModel::Impl {
             std::sort(dsts.begin(), dsts.end(), [&](int a, int b) {
                 const bool ea = (P.owner[a] < 0), eb = (P.owner[b] < 0);
                 if (ea != eb) return ea;
-                return P.score[a] < P.score[b];
+                if (P.score[a] != P.score[b]) return P.score[a] < P.score[b];
+                if (!ea) return expert_hotness(P.owner[a]) < expert_hotness(P.owner[b]);
+                return a < b;
             });
 
             std::vector<int> srcs;
             for (int r = new_rows; r < P.rows; ++r) {
                 if (P.owner[r] >= 0) srcs.push_back(r);
             }
-            std::sort(srcs.begin(), srcs.end(), [&](int a, int b) { return P.score[a] > P.score[b]; });
+            std::sort(srcs.begin(), srcs.end(), [&](int a, int b) {
+                if (P.score[a] != P.score[b]) return P.score[a] > P.score[b];
+                return expert_hotness(P.owner[a]) > expert_hotness(P.owner[b]);
+            });
 
             // Plan compaction first so any VRAM-only expert being dropped can be demoted to pinned
             // host RAM via D2H before its VRAM row is overwritten or unmapped.
@@ -18434,7 +18568,12 @@ struct GpuModel::Impl {
             std::vector<int> dropped_rows;
             size_t di = 0;
             for (int src : srcs) {
-                if (di < dsts.size() && (P.owner[dsts[di]] < 0 || P.score[dsts[di]] < P.score[src])) {
+                const bool hotter = di < dsts.size() && (
+                    P.owner[dsts[di]] < 0 ||
+                    P.score[dsts[di]] < P.score[src] ||
+                    (P.score[dsts[di]] == P.score[src] &&
+                     expert_hotness(P.owner[dsts[di]]) < expert_hotness(P.owner[src])));
+                if (hotter) {
                     const int dst = dsts[di++];
                     if (P.owner[dst] >= 0) dropped_rows.push_back(dst);
                     moves.push_back({src, dst});
@@ -18488,7 +18627,7 @@ struct GpuModel::Impl {
                                "compact hot expert row");
                     P.owner[mv.dst] = key;
                     P.score[mv.dst] = P.score[mv.src];
-                    P.stamp[mv.dst] = 0;
+                    P.stamp[mv.dst] = P.stamp[mv.src];
                     cache.row_of[key] = mv.dst;
                     P.owner[mv.src] = -1;
                     P.score[mv.src] = 0;
@@ -19235,7 +19374,7 @@ struct GpuModel::Impl {
                     const int pool = cache.layer_pool[layer];
                     if (pool < 0 || &cache.pools[pool] != &P) continue;
                     const int r = cache.row_of[layer * n_experts + P.far_next % n_experts];
-                    if (r >= base && r < P.rows && P.stamp[r] != cur_call && P.score[r] <= 1) {
+                    if (r >= base && r < P.rows && P.stamp[r] != cur_call && P.score[r] == 0) {
                         if (P.far_ram_only && !is_ram_backed(P.owner[r])) continue;
                         ++P.far_next;
                         return r;
@@ -19257,6 +19396,7 @@ struct GpuModel::Impl {
                 }
                 int best = -1;
                 uint64_t best_rank = std::numeric_limits<uint64_t>::max();
+                uint64_t best_hot = std::numeric_limits<uint64_t>::max();
                 const int start = P.prefill_hand - base;
                 for (int step = 0; step < nrows; ++step) {
                     const int r = base + ((start + step) % nrows);
@@ -19268,10 +19408,12 @@ struct GpuModel::Impl {
                     const int owner = P.owner[r];
                     const uint64_t has_decode = (P.score[r] > 0) ? 1ULL : 0ULL;
                     const uint64_t same_layer = ((owner / n_experts) == cur_layer) ? 1ULL : 0ULL;
+                    const uint64_t hot = has_decode ? expert_hotness(owner) : uint64_t(cache.prefill_freq[owner]);
                     const uint64_t rank = (has_decode << 41) | (same_layer << 40) |
-                                          (uint64_t(P.score[r]) << 24) | uint64_t(cache.prefill_freq[owner] & 0xFFFFFFu);
-                    if (rank < best_rank) {
+                                          (uint64_t(P.score[r]) << 24) | std::min<uint64_t>(hot, 0xFFFFFFu);
+                    if (rank < best_rank || (rank == best_rank && hot < best_hot)) {
                         best_rank = rank;
+                        best_hot = hot;
                         best = r;
                         if (rank == 0) break;
                     }
@@ -19326,10 +19468,11 @@ struct GpuModel::Impl {
                     if (++P.hand == P.rows) P.hand = base;
                     if (P.stamp[r] == cur_call) continue;
                     const uint32_t age = cur_call - P.stamp[r];
-                    const int freq = std::min<int>(64, cache.seen_freq[P.owner[r]]);
+                    const int freq = std::min<int>(64, std::max<int>(cache.seen_freq[P.owner[r]], P.score[r] >= 16 ? 2 : 0));
                     // Compare unsigned ages so a wrap in cache.call preserves request order.
-                    const bool current = favor_request && age < uint32_t(cur_call - request_start);
-                    const int64_t rank = int64_t(age) - credit * freq - (current ? 8192 : 0);
+                    const bool current = favor_request && P.score[r] > 0 && age < uint32_t(cur_call - request_start);
+                    const int64_t cold_prefill_bonus = (P.score[r] == 0) ? (1LL << 20) : 0LL;
+                    const int64_t rank = cold_prefill_bonus + int64_t(age) - credit * freq - (current ? 8192 : 0);
                     if (best < 0 || rank > best_rank) {
                         best = r;
                         best_rank = rank;
@@ -23478,6 +23621,9 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
         out = impl_->run_window(tokens + off, w, logits && is_last, boundary, is_last ? compact : nullptr, system,
                                  is_last ? following : count - off - w);
         off += w;
+    }
+    if (!following && logits && impl_->in_prefill_mode) {
+        impl_->enter_decode_mode();
     }
     if (!following && impl_->ple_stats) impl_->report_ple_stats();
     return out;
