@@ -45,6 +45,14 @@ bool env_flag_default_on(const char* name) {
     return !v || v[0] == '\0' || std::string_view(v) != "0";
 }
 
+// Decoded rows and partial prompt tiles can have a different reduction
+// order from a cold prefill. In split mode replay the unfinished chunk
+// from its checkpoint unless the caller explicitly requests live turns.
+bool prefix_turn_enabled(const GpuModel& gpu) {
+    return gpu.split_prompt_gemm() ? env_flag("TINTERO_QWEN4_PREFIX_TURN")
+                                   : env_flag_default_on("TINTERO_QWEN4_PREFIX_TURN");
+}
+
 int env_int(const char* name, int fallback) {
     const char* v = std::getenv(name);
     if (!v || v[0] == '\0') return fallback;
@@ -435,7 +443,7 @@ struct Session {
             !env_flag("TINTERO_QWEN4_PREFIX_FORK") && chunk_sz >= 64 && chunk_sz % 4 == 0;
         const bool turn_resume = cache && gpu_model && rid.empty() && !live_lora && !archive &&
             images.empty() && !gpu_model->has_dflash() && !env_flag("TINTERO_QWEN4_SERIAL_VERIFY") &&
-            env_flag_default_on("TINTERO_QWEN4_PREFIX_TURN");
+            prefix_turn_enabled(*gpu_model);
         const size_t tile = tiled ? std::min<size_t>(128, chunk_sz / 4) : chunk_sz;
         const size_t tail_start = tiled ? total / chunk_sz * chunk_sz : total;
         const size_t tail_at = tail_start + (total - tail_start) / tile * tile;
@@ -1623,10 +1631,10 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos};
         if (serve && gpu_model) {
             std::string layout = "qwen4/" + std::to_string(gpu_model->prefill_chunk_size()) + "/" +
-                                       std::to_string(gpu_model->has_draft());
-            // Separate checkpoints from the ordinary 2048-token reduction order.
-            if (gpu_model->prefill_chunk_size() == 2048 && env_flag("TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM"))
-                layout += "/split1024";
+                                 std::to_string(gpu_model->has_draft());
+            // Older split snapshots may contain states continued from decode.
+            if (gpu_model->split_prompt_gemm())
+                layout += prefix_turn_enabled(*gpu_model) ? "/split1024" : "/split1024-replay";
             persistent.open(weights.shard_paths(), layout, context, weights.dims("token_embd.weight").at(1),
                             env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
                             !gpu_model->supports_ablate() && !gpu_model->has_dflash());

@@ -50,6 +50,36 @@ class DecodeBenchmark(unittest.TestCase):
                          ["1024", "2048"])
         self.assertEqual(self.engine.close.call_count, 2)
 
+    def test_prefix_parity_checks_reuse_and_replays_the_partial_turn(self):
+        requests = []
+
+        def start(*args, env, **kwargs):
+            cached = env["TINTERO_QWEN4_PREFIX"] == "1"
+            hits = iter([0, 4096, 2048, 2048, 4096, 4096] if cached else [0] * 4)
+            if cached:
+                self.assertNotIn("TINTERO_QWEN4_PREFIX_TURN", env)
+                self.assertNotIn("TINTERO_PREFIX_PERSIST_DIR", env)
+
+            def generate_with_dump(ids, *args):
+                requests.append(ids)
+                tokens = self.generate(ids, *args)
+                self.engine.last["reused"] = next(hits)
+                Path(env["TINTERO_QWEN4_DUMP_LOGITS"]).write_bytes(bytes([ids[-8] % 256]) * (248320 * 4))
+                return tokens
+
+            self.engine.generate.side_effect = generate_with_dump
+            return self.engine
+
+        env = {"TINTERO_QWEN4_PREFIX_TURN": "1", "TINTERO_PREFIX_PERSIST_DIR": "/unused"}
+        with patch("tools.qwen4_r9700.StrataEngine", side_effect=start), contextlib.redirect_stdout(io.StringIO()):
+            check_chunk_parity(Mock(), 8192, env, [[1] * 4096], followup=[42])
+        self.assertEqual(requests[4:], [requests[i] for i in (0, 0, 1, 0, 2, 3)])
+        self.assertEqual(requests[-1], requests[-2] + list(range(33)) + [42])
+
+    def test_expected_prefix_hit_cannot_silently_run_cold(self):
+        with self.assertRaisesRegex(RuntimeError, "prefix reuse"):
+            generate(self.engine, [1] * 4096, 33, expected_reuse=2048)
+
     def test_rejects_changed_output_or_speculation(self):
         for field in ("token", "drafts_accepted", "drafts_offered"):
             def changed(*args, field=field):

@@ -21,7 +21,7 @@ DECODE_TOKENS = 256
 LONG_CONTEXT = 256 * 1024
 
 
-def generate(engine, ids, limit, *, latency=False):
+def generate(engine, ids, limit, *, latency=False, expected_reuse=0):
     stream = engine.generate(ids, limit, {"temperature": 0.0}, threading.Event())
     tokens = []
     previous = before = None
@@ -38,7 +38,7 @@ def generate(engine, ids, limit, *, latency=False):
             previous = now
         tokens.append(token)
     timing = engine.last
-    if (timing["reused"] or timing["prompt_tokens"] != len(ids) or
+    if (timing["reused"] != expected_reuse or timing["prompt_tokens"] != len(ids) or
             timing["generated"] != len(tokens) or not tokens):
         raise RuntimeError(f"Unexpected token counts or prefix reuse: {timing}")
     if latency:
@@ -137,32 +137,56 @@ def measure_decode(engine, short, prose, document=None, *, document_120k=None, l
         print(f"{name} median {statistics.median(speeds):.3f} tok/s, output SHA256 {digest}", flush=True)
 
 
-def check_chunk_parity(args, context, env, prompts):
+def check_chunk_parity(args, context, env, prompts, *, followup=None):
     """Compare every prompt logit, greedy IDs and draft counts across resident runs."""
     reference = {}
     with tempfile.TemporaryDirectory() as tmp:
         dump = Path(tmp) / "prompt.bin"
         for chunk in (1024, 2048):
+            cached = chunk == 2048 and followup is not None
             settings = dict(env, TINTERO_QWEN4_PREFILL_CHUNK=str(chunk), TINTERO_QWEN4_TOP20="0",
+                            TINTERO_QWEN4_PREFIX=str(int(cached)),
                             TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM=str(int(chunk == 2048)),
                             TINTERO_QWEN4_DUMP_LOGITS=str(dump))
+            # Exercise the default checkpoint policy in a fresh resident process.
+            if cached:
+                for key in ("TINTERO_PREFIX_PERSIST_DIR", "TINTERO_QWEN4_PREFIX_TURN",
+                            "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_APPEND_END"):
+                    settings.pop(key, None)
             engine = StrataEngine(args.engine, ["--model", str(args.model), "--max-context", str(context)],
                                   log=args.log, env=settings)
             try:
-                for ids in prompts:
+                def check(name, ids, reuse=0):
                     dump.unlink(missing_ok=True)
-                    tokens, timing = generate(engine, ids, 33)
+                    tokens, timing = generate(engine, ids, 33, expected_reuse=reuse if cached else 0)
                     logits = dump.read_bytes()
                     if len(logits) != 248320 * 4 or len(tokens) != 33:
                         raise RuntimeError(f"Incomplete IQ3_XXS output at {len(ids)} tokens")
                     result = logits, tokens, timing["drafts_accepted"], timing["drafts_offered"]
+                    key = len(ids), name
                     if chunk == 1024:
-                        reference[len(ids)] = result
-                        continue
-                    for field, a, b in zip(("logits", "IDs", "accepted", "offered"), reference[len(ids)], result):
+                        reference[key] = result
+                        return tokens
+                    for field, a, b in zip(("logits", "IDs", "accepted", "offered"), reference[key], result):
                         if a != b:
-                            raise RuntimeError(f"Different {field} at {len(ids)} tokens")
-                    print(f"{len(ids)} tokens matched, prompt SHA256 {hashlib.sha256(logits).hexdigest()}", flush=True)
+                            raise RuntimeError(f"Different {field} at {len(ids)} tokens ({name})")
+                    print(f"{name}: {len(ids)} tokens matched, reused {timing['reused']}, "
+                          f"prompt SHA256 {hashlib.sha256(logits).hexdigest()}", flush=True)
+                    return tokens
+
+                for ids in prompts:
+                    check("seed", ids)
+                    if followup is None:
+                        continue
+                    n = len(ids)
+                    if cached:
+                        check("seed", ids, n)
+                    check("edit", ids[:-8] + [300 if ids[-8] != 300 else 301] + ids[-7:], n - 2048)
+                    if cached:
+                        check("seed", ids, n - 2048)
+                    partial = ids + prompts[0][:1027]
+                    reply = check("append", partial, n)
+                    check("turn", partial + reply + followup, n)
             finally:
                 engine.close()
 
@@ -180,13 +204,15 @@ def main():
                        help="Run the decode suite with first vs repeat speeds, token gaps and Linux process reads")
     suite.add_argument("--chunk-parity", action="store_true",
                        help="Compare 1024 and split 2048 prefill on the R9700 with full FP32 prompt logits")
+    suite.add_argument("--prefix-parity", action="store_true",
+                       help="Compare cold 1024 with cached split 2048 across repeats, edits and chat turns")
     parser.add_argument("--document", type=Path, help="Benchmark excerpts of this UTF-8 file and their repeats")
     parser.add_argument("--include-120k", action="store_true",
                         help="Also decode after 122880 input tokens from --document in a 128K context")
     args = parser.parse_args()
-    decode = args.decode or args.decode_latency or args.chunk_parity
+    decode = args.decode or args.decode_latency or args.chunk_parity or args.prefix_parity
     if args.include_120k and not (decode and args.document):
-        parser.error("--include-120k requires --document and a decode or chunk parity test")
+        parser.error("--include-120k requires --document and a decode or parity test")
     tokenizer, template = gguf_frontend(args.model)
 
     def chat_ids(text):
@@ -215,13 +241,13 @@ def main():
         if len(source) < required:
             parser.error(f"--document needs at least {required} tokens, got {len(source)}")
     env = dict(os.environ, TINTERO_QWEN4_KV="f16", TINTERO_QWEN4_PREFIX="0")
-    if args.chunk_parity:
-        prompts = [prose[-n:] for n in (1025, 2047, 2048, 2049, 3073, 4095, 4096)]
+    if args.chunk_parity or args.prefix_parity:
+        prompts = [prose] if args.prefix_parity else [prose[-n:] for n in (1025, 2047, 2048, 2049, 3073, 4095, 4096)]
         if args.document:
             prompts.append(source[:32768 - len(short)] + short)
             if args.include_120k:
                 prompts.append(source[:required] + short)
-        check_chunk_parity(args, context, env, prompts)
+        check_chunk_parity(args, context, env, prompts, followup=short if args.prefix_parity else None)
         return
     if args.document and not decode:
         env["TINTERO_QWEN4_PLE_STATS"] = "1"

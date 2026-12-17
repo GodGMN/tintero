@@ -24401,6 +24401,7 @@ GpuModel::ExpertCounters GpuModel::expert_counters() const { return impl_->exper
 int GpuModel::max_context() const { return impl_->max_ctx; }
 int GpuModel::position() const { return impl_->pos; }
 int GpuModel::prefill_chunk_size() const { return impl_->prefill_chunk; }
+bool GpuModel::split_prompt_gemm() const { return impl_->split_prompt_gemm; }
 int GpuModel::prefill_window_size() const { return impl_->effective_prefill_window(); }
 
 } // namespace qwen4

@@ -5096,6 +5096,130 @@ probes, BLAS replay, logs, traces and raw comparisons. File stems
 release timings. The reference binaries and service profile were
 left in place.
 
+### R9700 — prefix reuse with split 2,048-token prefill
+
+On 17 December 2026 the same R9700 ran the IQ3_XXS model with FP16
+KV, 512 MiB PLE, hipBLASLt enabled, a 128K context and the 250 W cap.
+Both MTP off and three-step MTP were tested. The checkpoint before
+this investigation is `edb69d83`.
+
+**Live turns.** A sequence of 14 requests covered exact repeats,
+extensions of partial blocks, a half-block boundary, edits, a new
+first token, truncation and a follow-up containing the previous
+greedy response. Cold 1,024 and cold split 2,048 matched throughout.
+With the old default live-turn policy, both sizes differed from cold
+on seven requests per mode. Two continuations changed IDs without
+MTP and three with MTP. These counts include later requests that
+inherited the first changed state.
+
+The first difference appeared when growing from 2,054 to 3,072
+tokens. The repeated prose also matched eight tokens from decode, so
+the engine continued at 2,062. Cold prefill would have read from
+2,048. A separate chat continuation resumed at 4,131 after a
+4,123-token prompt. Both paths changed FP32 logits. Restoring the
+last full block instead fixed all 14 cases in each mode.
+
+**Policy.** With `TINTERO_QWEN4_PREFIX=1`, active split 2,048 now
+reuses full prompt repeats, aligned extensions and saved boundaries
+by default. It replays an unfinished block and generated text as
+prompt rows on the next turn. Setting `TINTERO_QWEN4_PREFIX_TURN=1`
+explicitly retains live continuation at the cost of cold parity.
+Other chunk modes keep their defaults. For a strict 1,024 reference,
+set `TINTERO_QWEN4_PREFIX_TURN=0`. Persistent snapshots from split
+replay have their own layout, separate from ordinary 2,048 and
+older live-turn snapshots.
+
+**Long-context parity.** The instrumented run compared cached split
+2,048 with cold 1,024 for the same input IDs. Each mode used the
+following six requests at N = 4,096, 32,768 and 122,880.
+
+| Request | Expected and observed reused tokens |
+| --- | ---: |
+| Initial prompt | 0 |
+| Identical repeat | N |
+| Replace the eighth token from the end | N − 2,048 |
+| Undo the edit | N − 2,048 |
+| Append 1,027 tokens | N |
+| Append the 33 generated IDs and a 57-token follow-up | N |
+
+All 36 comparisons matched on SHA-256 of the full 248,320-element
+FP32 prompt row, the following 32 decode or verification steps,
+33 greedy IDs and draft counts. The decode and verification hashes
+covered 572,129,280 bytes without MTP and 702,248,960 with MTP.
+All 30 nonzero reuse counts matched. Inputs reached 123,997 tokens.
+
+**Restart and isolation.** Two fresh processes per MTP mode loaded a
+4,123-token prompt from the same private disk cache. Appending 57
+tokens after reload restored the 4,096-token boundary. The repeats
+and extensions matched cold prompt logits, greedy IDs, draft counts
+and FP32 decode or verification rows. Ordinary 2,048, explicit
+live continuation and a change of MTP mode all missed as expected.
+These checks exercise both configuration and layout isolation. Keep
+the same `TINTERO_QWEN4_DUMP_LOGITS` path across restarts. The first
+diagnostic changed it between processes and got an expected miss
+because the persistent fingerprint includes Qwen4 environment settings.
+
+The new `--prefix-parity` check compares a cold 1,024 process with
+a resident split 2,048 process. It verifies actual reuse counts,
+prompt bytes, greedy IDs and draft counts and disables persistent
+cache reads for the test. The follow-up contains the generated reply.
+The helper uses a prose extension of 1,027 tokens, while the
+instrumented experiment above used a code extension and additionally
+hashed full decode rows. The release helper passed at 4K in both
+modes. To cover all lengths, use the normal benchmark environment
+with the GPU lock held.
+
+```sh
+for mtp in 0 1; do
+    TINTERO_QWEN4_MTP=$mtp TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 \
+        python3 tools/qwen4_r9700.py --engine "$engine" --model "$model" \
+        --prefix-parity --document "$corpus" --include-120k
+done
+```
+
+**Resident latency.** A and B used the same release binary, prefix
+reuse enabled, no profiler, no dumps and no disk persistence. A used
+1,024 with live turns explicitly off. B used split 2,048 with the
+new default. Each mode ran twice per configuration in A/B/B/A or
+B/A/A/B order. Each process warmed on 4K and invalidated that
+checkpoint before the measured requests. Each length used the same
+six operations as above. The repeat generated 257 IDs for a separate
+256-step decode measurement. Other requests generated 33.
+
+Values below are median engine prompt times in milliseconds for
+A → B. The edit column pools the edit and undo (four measurements
+per configuration). Other columns have two measurements per
+configuration. A repeat restores logits and reads no new rows, so
+dividing the entire prefix length by its elapsed time would inflate
+prefill throughput.
+
+| Input | MTP | Initial | Repeat | Edit | Append | Follow-up | Repeat decode (tok/s) |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 629.6 → 635.3 | 0.364 → 0.344 | 173.6 → 339.0 | 204.3 → 204.0 | 174.3 → 356.6 | 117.45 → 120.74 |
+| 32,768 | Off | 5735.5 → 5437.1 | 0.405 → 0.406 | 186.9 → 357.0 | 201.5 → 203.3 | 175.8 → 361.8 | 119.67 → 119.79 |
+| 122,880 | Off | 22789.1 → 21471.2 | 0.478 → 0.504 | 207.0 → 398.1 | 222.0 → 221.7 | 174.8 → 382.8 | 117.02 → 116.96 |
+| 4,096 | On | 639.4 → 645.1 | 0.338 → 0.336 | 175.0 → 342.5 | 207.4 → 207.3 | 176.2 → 358.8 | 185.96 → 184.58 |
+| 32,768 | On | 5806.6 → 5489.9 | 0.399 → 0.401 | 188.6 → 359.5 | 204.9 → 206.7 | 176.4 → 365.4 | 241.30 → 239.74 |
+| 122,880 | On | 23002.6 → 21658.9 | 0.478 → 0.482 | 210.0 → 401.5 | 224.8 → 223.4 | 176.0 → 386.1 | 205.28 → 205.33 |
+
+All 144 timed requests agreed across variants and repetitions on
+input IDs, greedy outputs and draft counts for each case and mode.
+At 120K with MTP, B saved 1.34 s on the initial prompt. It spent
+0.19 s more on the edit and 0.21 s more on the follow-up. At that
+follow-up A could restore N + 1,024 and read 93 tokens while B
+restored N and read 1,117. The extra cost depends on alignment.
+The aligned append and exact repeat cost about the same. With only
+two samples per size, the repeat decode data do not establish a
+speedup. In particular one 4K run of A without MTP fell to 114.19
+tokens/s. These timings compare two replay policies. They do not
+measure the latency of continuing directly from live decode.
+
+Keep split 2,048 opt-in for long, mostly cold prompts. Prefer 1,024
+with live turns disabled when cold parity and frequent suffix edits
+matter. The running service was unchanged. All 9,474 power cap
+readings were 250 W. The raw logs, row hashes and benchmark scripts
+are in `bench/prefix.T1Lz` on inference-motor.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
