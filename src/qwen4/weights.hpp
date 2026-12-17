@@ -1,5 +1,7 @@
 #pragma once
 
+#include "arch.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -11,6 +13,7 @@ namespace qwen4 {
 
 using Vec = std::vector<float>;
 struct LoraPair;
+class HadamardPlan;
 
 // GGUF quant type IDs supported by native Qwen4 CUDA kernels.
 enum Quant : uint32_t {
@@ -32,6 +35,7 @@ enum Quant : uint32_t {
     QUANT_IQ4_XS  = 23,
     QUANT_IQ1_M   = 29,
     QUANT_BF16    = 30,
+    QUANT_TQ1_0   = 34,
 };
 
 struct TensorView {
@@ -62,6 +66,12 @@ public:
     Weights(const Weights&) = delete;
     Weights& operator=(const Weights&) = delete;
 
+    const Arch& arch() const;
+    // The weights stored folded with a Hadamard rotation and the transform each expects of its input.
+    const HadamardPlan& hadamard() const;
+    // The model's metadata key for a field: its architecture name, a dot and the field.
+    std::string key(const std::string& field) const { return arch().key(field); }
+
     bool has(const std::string& name) const;
     std::vector<int64_t> dims(const std::string& name) const;
     int64_t integer(const std::string& key) const;
@@ -79,6 +89,7 @@ public:
     // Host reference accessors (kept for CPU reference verification & metadata).
     Vec row(const std::string& name, int64_t index);
     Vec tensor(const std::string& name);
+    // W·x for the weight as trained: the input of a folded weight is transformed first.
     Vec mul(const std::string& name, const Vec& x, int expert = -1);
 
     // GPU-resident engine accessors.

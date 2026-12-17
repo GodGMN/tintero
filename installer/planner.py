@@ -28,7 +28,7 @@ PROFILES = {
     # docs/HIP-PORT.md documents staged loading on a 5.7 GiB host.
     "ik2-mini-gfx1201": ("inkling", "gfx1201", 32, 21, 6),
     "native-iq3-xxs": ("iq3", "cuda", 12, 9, 32),
-    "native-q4-k-m": ("q4", "cuda", 24, 22, 16),
+    "native-q4-k-s": ("q4", "cuda", 24, 22, 16),
 }
 
 

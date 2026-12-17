@@ -151,6 +151,21 @@ bool write_synthetic_gguf(const fs::path& path, int n_layers, size_t layer_bytes
 }
 
 int test_memory_plan_scenarios() {
+    {
+        auto in = make_inkling2_mini_inputs();
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        const auto single = estimate_memory_plan(in, dev);
+        in.cache_slots = 3;
+        in.slot_park_host = true;
+        in.slot_park_mib = 16;
+        in.slot_disk_mib = 64;
+        const auto packed = estimate_memory_plan(in, dev);
+        if (packed.vram_kv_full != single.vram_kv_full || packed.ram_slot_park != (144u << 20)) {
+            std::fprintf(stderr, "expected one device cache, two 64 MiB transfers and 16 MiB retained\n");
+            return 1;
+        }
+    }
+
     // 1a. Healthy RTX 4070 12 GB (Windows) with cuda-12gb-tiered.json (GPU-served, 32K FP4-global).
     {
         auto in = make_inkling2_mini_inputs();
@@ -382,6 +397,67 @@ int test_memory_plan_scenarios() {
             std::fprintf(stderr, "2c expected --cache-gb failure, got ok=%d err:\n%s\n",
                          (int)res.ok, res.error.c_str());
             return 13;
+        }
+    }
+
+    // 1l. Bit-plane LM head VRAM accounting: split-plane (~4.4 MiB net) fits comfortably on 12 GB,
+    // while attached mode (+253 MiB) increases vram_dense and vram_required by the exact delta.
+    {
+        auto base = make_inkling2_mini_inputs();
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(20) << 30};
+        const auto res_base = check_memory_plan(base, dev, ram);
+
+        auto split = base;
+        split.head_extra_vram_bytes = size_t(4560000);  // ~4.35 MiB net delta for split-plane Q8_0
+        const auto res_split = check_memory_plan(split, dev, ram);
+        if (!res_split.ok || res_split.estimate.vram_dense != res_base.estimate.vram_dense + split.head_extra_vram_bytes ||
+            res_split.vram_required != res_base.vram_required + split.head_extra_vram_bytes) {
+            std::fprintf(stderr, "1l expected split-plane bitplane delta to fit on 4070 and match exact vram_dense\n");
+            return 12;
+        }
+
+        auto attached = base;
+        attached.head_extra_vram_bytes = size_t(253) << 20;
+        const auto res_att = check_memory_plan(attached, dev, ram);
+        if (res_att.vram_required != res_base.vram_required + attached.head_extra_vram_bytes) {
+            std::fprintf(stderr, "1l expected attached bitplane delta in vram_required\n");
+            return 13;
+        }
+    }
+
+    // 2d. 16 GB CUDA card with coda transcode (L0..19 4-bit + L20..23 Q8_0 -> 4-bit): 12.81 GiB uniform fits resident.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.is_windows = false;
+        in.H = 24;
+        in.rank = 64;
+        in.dense_vram_bytes = size_t(1380) << 20;
+        in.chunk = 512;
+        in.fits_all_experts = true;
+        in.gpu_served = false;
+        in.host_mmap = true;
+        in.use_fast_load = true;
+        const size_t sb4 = expert_slot_bytes_for_type(20, in.C, in.F);
+        const size_t sb8 = expert_slot_bytes_for_type(8, in.C, in.F);
+        for (int l = 0; l < in.n_layer; ++l) {
+            in.layers[l].expert_type = l < 20 ? 20 : 8;
+            in.layers[l].raw_slot_bytes = l < 20 ? sb4 : sb8;
+        }
+        DeviceMemoryInfo dev16{size_t(15900) << 20, size_t(16384) << 20, false, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(16) << 30};
+        if (can_fit_resident(in, dev16)) {
+            std::fprintf(stderr, "2d raw 14.71 GiB experts should not fit resident on 16 GB\n");
+            return 14;
+        }
+        apply_coda_transcode(in, 20);
+        const auto res = check_memory_plan(in, dev16, ram);
+        if (!res.ok || !res.estimate.uniform_expert_slots ||
+            res.estimate.total_expert_bytes != 13759414272ULL ||
+            res.estimate.max_expert_slot_bytes != 4478976ULL) {
+            std::fprintf(stderr, "2d expected 16 GB resident with coda transcode to pass, got ok=%d err:\n%s\n",
+                         (int)res.ok, res.error.c_str());
+            return 15;
         }
     }
 

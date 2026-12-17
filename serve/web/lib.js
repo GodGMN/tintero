@@ -29,7 +29,7 @@ export async function api(path, {method = "GET", body, signal} = {}) {
 }
 
 // ---------------------------------------------------------------- state shared by the pages
-export const S = {health: null, metrics: null, conn: "connecting", mcp: null, status: null, live: null, models: null};
+export const S = {health: null, metrics: null, conn: "connecting", mcp: null, status: null, models: null};
 const listeners = new Set();
 export const onChange = (f) => { listeners.add(f); return () => listeners.delete(f); };
 export const emit = () => listeners.forEach((f) => f());
@@ -155,3 +155,142 @@ export const prefs = {
     return next;
   },
 };
+
+// ---------------------------------------------------------------- controls
+// Drawn here rather than left to the browser: they look the same on every system and follow the theme.
+
+const ICONS = {
+  chevron: "M4 6l4 4 4-4",
+  check: "M3.5 8.5l3 3 6-7",
+  sun: "M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1M8 5a3 3 0 100 6 3 3 0 000-6z",
+  moon: "M13.5 9.5A5.5 5.5 0 016.5 2.5a5.5 5.5 0 107 7z",
+  copy: "M5.5 5.5h7v7h-7zM3.5 10.5v-7h7",
+  close: "M4 4l8 8M12 4l-8 8",
+  plus: "M8 3v10M3 8h10",
+  clip: "M10.5 5L5.8 9.7a1.3 1.3 0 001.8 1.8l5-5a2.6 2.6 0 00-3.7-3.7l-5 5a3.9 3.9 0 005.5 5.5L13 9.7",
+  send: "M8 13V3M3.5 7.5L8 3l4.5 4.5",
+  stop: "M4.5 4.5h7v7h-7z",
+  retry: "M3 8a5 5 0 109-3M12 2v3h-3",
+};
+export function icon(name, size = 16) {
+  const svg = document.createElementNS(SVG, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", size);
+  svg.setAttribute("height", size);
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "icon");
+  const p = document.createElementNS(SVG, "path");
+  p.setAttribute("d", ICONS[name] || "");
+  svg.append(p);
+  return svg;
+}
+
+// A drop-down: a button that opens a list. options: [{value, label}]. el.value reads and sets; onchange(value).
+export function select({label, options = [], value, onchange, title} = {}) {
+  const text = h("span", {class: "select-text"});
+  const btn = h("button", {type: "button", class: "select-btn", "aria-haspopup": "listbox", "aria-expanded": "false",
+    "aria-label": label, title}, text, icon("chevron", 14));
+  const list = h("ul", {class: "select-list", role: "listbox", tabindex: "-1", hidden: true, "aria-label": label});
+  const root = h("div", {class: "select"}, btn, list);
+  let opts = [], cur = value, active = -1;
+
+  const draw = () => {
+    const o = opts.find((x) => x.value === cur);
+    setText(text, o ? o.label : "");
+    list.replaceChildren(...opts.map((x, i) => h("li", {role: "option", "aria-selected": String(x.value === cur),
+      class: i === active ? "active" : "", onmousedown: (e) => e.preventDefault(),
+      onclick: () => pick(x.value), onmousemove: () => mark(i)}, h("span", null, x.label), icon("check", 14))));
+  };
+  const mark = (i) => {
+    if (i === active) return;
+    active = i;
+    [...list.children].forEach((li, k) => li.classList.toggle("active", k === i));
+    list.children[i]?.scrollIntoView({block: "nearest"});
+  };
+  const open = () => {
+    if (!list.hidden) return;
+    active = Math.max(0, opts.findIndex((x) => x.value === cur));
+    draw();
+    list.hidden = false;
+    btn.setAttribute("aria-expanded", "true");
+    // upwards when there is no room below (the chat's composer sits at the bottom of the window)
+    const r = btn.getBoundingClientRect();
+    root.classList.toggle("up", window.innerHeight - r.bottom < Math.min(320, list.scrollHeight + 16) && r.top > window.innerHeight - r.bottom);
+    list.focus({preventScroll: true});
+    list.children[active]?.scrollIntoView({block: "nearest"});
+  };
+  const close = (focus = true) => {
+    if (list.hidden) return;
+    list.hidden = true;
+    btn.setAttribute("aria-expanded", "false");
+    if (focus) btn.focus({preventScroll: true});
+  };
+  const pick = (v) => {
+    close();
+    if (v === cur) return;
+    cur = v;
+    draw();
+    onchange?.(v);
+  };
+  btn.addEventListener("click", () => (list.hidden ? open() : close()));
+  btn.addEventListener("keydown", (e) => {
+    if (["ArrowDown", "ArrowUp", "Enter", " "].includes(e.key)) { e.preventDefault(); open(); }
+  });
+  list.addEventListener("keydown", (e) => {
+    const n = opts.length;
+    if (e.key === "ArrowDown") mark((active + 1) % n);
+    else if (e.key === "ArrowUp") mark((active - 1 + n) % n);
+    else if (e.key === "Home") mark(0);
+    else if (e.key === "End") mark(n - 1);
+    else if (e.key === "Enter" || e.key === " ") { if (opts[active]) pick(opts[active].value); }
+    else if (e.key === "Escape") close();
+    else if (e.key === "Tab") { close(false); return; }
+    else return;
+    e.preventDefault();
+  });
+  list.addEventListener("blur", () => close(false));
+
+  root.setOptions = (o) => { opts = o; draw(); };
+  Object.defineProperty(root, "value", {get: () => cur, set: (v) => { if (v !== cur) { cur = v; draw(); } }});
+  root.setOptions(options);
+  return root;
+}
+
+// An on/off switch with its label. el.checked reads and sets; onchange(checked).
+export function toggle({label, checked = false, onchange, title} = {}) {
+  const sw = h("span", {class: "switch-track"}, h("span", {class: "switch-knob"}));
+  const root = h("button", {type: "button", class: "switch", role: "switch", "aria-checked": String(checked), title},
+    sw, label ? h("span", null, label) : null);
+  let on = checked;
+  root.addEventListener("click", () => { root.checked = !on; onchange?.(on); });
+  Object.defineProperty(root, "checked", {get: () => on, set: (v) => { on = !!v; root.setAttribute("aria-checked", String(on)); }});
+  return root;
+}
+
+// A row of buttons of which one is chosen (tabs over one panel, or presets). el.value reads and sets.
+export function segmented({label, options = [], value, onchange, cls = ""} = {}) {
+  const root = h("div", {class: `segmented ${cls}`.trim(), role: "group", "aria-label": label});
+  let cur = value;
+  const draw = () => root.replaceChildren(...options.map((o) => h("button", {type: "button",
+    "aria-pressed": String(o.value === cur), onclick: () => { cur = o.value; draw(); onchange?.(o.value); }}, o.label)));
+  Object.defineProperty(root, "value", {get: () => cur, set: (v) => { cur = v; draw(); }});
+  draw();
+  return root;
+}
+
+// A question in a dialog of the page's own (not the browser's confirm()): resolves true on the action, false else.
+export function ask(text, {action = "OK", danger = false} = {}) {
+  return new Promise((done) => {
+    const yes = h("button", {type: "button", class: `btn ${danger ? "danger" : "primary"}`}, action);
+    const no = h("button", {type: "button", class: "btn"}, "Cancel");
+    const dlg = h("dialog", {class: "dialog"}, h("p", null, text), h("div", {class: "dialog-actions"}, no, yes));
+    const end = (v) => { dlg.close(); dlg.remove(); done(v); };
+    yes.addEventListener("click", () => end(true));
+    no.addEventListener("click", () => end(false));
+    dlg.addEventListener("cancel", (e) => { e.preventDefault(); end(false); });
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) end(false); });
+    document.body.append(dlg);
+    dlg.showModal();
+    (danger ? no : yes).focus();
+  });
+}

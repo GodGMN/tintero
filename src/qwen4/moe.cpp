@@ -64,7 +64,7 @@ void add_scaled(Vec& sum, const Vec& output, float scale) {
 Vec moe(Weights& weights, int layer, const Vec& hidden) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
     const Vec logits = weights.mul(prefix + "gate_inp.weight", hidden);
-    const auto experts = route(logits, weights.integer("qwen4exp.expert_used_count"));
+    const auto experts = route(logits, weights.integer(weights.key("expert_used_count")));
     Vec output(hidden.size(), 0.0f);
     const std::string fused_name = prefix + "gate_up_exps.weight";
     const bool fused = weights.has(fused_name);
@@ -92,6 +92,13 @@ Vec moe(Weights& weights, int layer, const Vec& hidden) {
     add_scaled(output, weights.mul(prefix + "down_shexp.weight", gate),
                1.0f / (1.0f + std::exp(-shared_logit)));
     return output;
+}
+
+Vec swiglu_ffn(Weights& weights, int layer, const Vec& hidden) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
+    Vec gate = weights.mul(prefix + "gate.weight", hidden);
+    swiglu(gate, weights.mul(prefix + "up.weight", hidden));
+    return weights.mul(prefix + "down.weight", gate);
 }
 
 } // namespace qwen4
