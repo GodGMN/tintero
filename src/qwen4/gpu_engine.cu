@@ -14149,7 +14149,10 @@ struct GpuModel::Impl {
                 active_draft_proxy = &decode_proxy;
             } else {
                 build_proxy_for(draft_proxy, mtp_output, 1, draft_proxy_k, "MTP draft");
-                if (draft_proxy.ready()) active_draft_proxy = &draft_proxy;
+                if (draft_proxy.ready()) {
+                    draft_proxy.full_vocab = mtp_output.rows;
+                    active_draft_proxy = &draft_proxy;
+                }
             }
         }
 
