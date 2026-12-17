@@ -75,6 +75,7 @@ struct MemoryPlanInputs {
     size_t dense_vram_bytes = 0;
     size_t lora_vram_bytes = 0;
     size_t drafter_vram_bytes = 0;
+    size_t head_extra_vram_bytes = 0;
     size_t embd_bytes = 0;
 
     // Runtime & KV configuration
@@ -86,6 +87,7 @@ struct MemoryPlanInputs {
     int cache_slots = 1;
     bool slot_park_host = false;
     size_t slot_park_mib = 0;
+    size_t slot_disk_mib = 0;
     std::string kv_format = "f16";
     size_t kv_row_bytes_sliding = 0;
     size_t kv_row_bytes_global = 0;
@@ -201,6 +203,21 @@ inline size_t align_up(size_t n, size_t align) {
     return ((n + align - 1) / align) * align;
 }
 
+// Keep dense weights in their GGUF blocks (planar Q8 when supported) unless IK2_DENSE
+// explicitly overrides the layout (e.g. IK2_DENSE=f16), including partial-cache / 16 GB /
+// 3-tier fallbacks where experts do not all fit and GPU-served decode is off.
+inline bool should_use_dense_q8(bool dense_q8_requested, bool dense_env_set, bool fits, bool gpu_served,
+                                bool dense_planar_q8) {
+    return dense_q8_requested || (!dense_env_set && (fits || gpu_served || dense_planar_q8));
+}
+
+// W.kv_k16 / W.kv_v16 are only read by the non-flash tiled attention path in run_layer_attn.
+// When flash_only is active (g_flash && relb), flash attention reads the quantized KV cache
+// directly regardless of g_fast_want.
+inline bool needs_kv_f16_unpack_scratch(bool byte_cache_global, bool flash_only) {
+    return byte_cache_global && !flash_only;
+}
+
 inline size_t expert_slot_bytes_for_type(int ggml_type, int C, int F) {
     const size_t elems = static_cast<size_t>(std::max(0, C)) * static_cast<size_t>(std::max(0, F));
     if (ggml_type == 40) return 3 * (elems / 64) * 36;  // NVFP4: 36 B / 64 vals
@@ -291,8 +308,8 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     const size_t n_rows = static_cast<size_t>(std::max(0, in.n_rows));
     const bool dual = in.dual_ep || in.dual_tp;
 
-    // 1. Resident dense weights, output head, LoRA, drafter on this GPU.
-    est.vram_dense = in.dense_vram_bytes + in.lora_vram_bytes + in.drafter_vram_bytes;
+    // 1. Resident dense weights, output head (including bit-plane delta), LoRA, drafter on this GPU.
+    est.vram_dense = in.dense_vram_bytes + in.lora_vram_bytes + in.drafter_vram_bytes + in.head_extra_vram_bytes;
 
     // 2. KV cache & conv histories on this GPU.
     constexpr int kDraftBlock = 8;
@@ -335,7 +352,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
 
     // 3. Work buffers on this GPU (mirrors ik2_main.cu Work allocations).
-    constexpr int kBlockMax = 8;
+    constexpr int kBlockMax = 16;
     constexpr int kRelbRows = 512;
     constexpr int kGroupMax = 8;
     constexpr int kGroupRouteSlots = 512;
@@ -357,8 +374,8 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     work_v += (Tm * static_cast<size_t>(in.H) * static_cast<size_t>(in.d_rel) + Tm * static_cast<size_t>(in.H) +
                2 * Tm * static_cast<size_t>(in.KV) * 4) * sizeof(float);        // rr, sink, dyn
 
-    size_t lg_cap = std::max(size_t(8) * static_cast<size_t>(in.H) * static_cast<size_t>(in.ctx) +
-                                 size_t(8) * static_cast<size_t>(in.H) * 128 * 130,
+    size_t lg_cap = std::max(size_t(kBlockMax) * static_cast<size_t>(in.H) * static_cast<size_t>(in.ctx) +
+                                 size_t(kBlockMax) * static_cast<size_t>(in.H) * 128 * 130,
                              size_t(64) << 20);
     if (in.flash_only && in.fast_want) {
         if (in.is_hip) {
@@ -368,7 +385,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
             const size_t exp_lg = (S8 * std::max(C, F) * sizeof(uint16_t) + sizeof(float) - 1) / sizeof(float);
             lg_cap = std::max({flash, short_attn, exp_lg});
         } else {
-            lg_cap = std::max(size_t(64) << 20, size_t(8) * static_cast<size_t>(in.H) * 128 * 130);
+            lg_cap = std::max(size_t(64) << 20, size_t(kBlockMax) * static_cast<size_t>(in.H) * 128 * 130);
         }
     }
     work_v += lg_cap * sizeof(float);                                           // lg
@@ -380,13 +397,13 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
         const size_t rows = in.fast_want ? std::min<size_t>(Tm, kRelbRows) : size_t(kRelbRows);
         work_v += rows * static_cast<size_t>(in.H) * relb_ext * sizeof(float);  // relb
     }
-    if (in.byte_cache_global && !(in.flash_only && in.fast_want)) {
+    if (needs_kv_f16_unpack_scratch(in.byte_cache_global, in.flash_only)) {
         const size_t kv_tmp_cap = static_cast<size_t>(std::min(in.ctx, 32768));
         work_v += 2 * kv_tmp_cap * KD * sizeof(uint16_t);                       // kv_k16, kv_v16
     }
     if (in.sparse_decode) work_v += static_cast<size_t>(in.KV) * kSparsePages * sizeof(int);
     work_v += T_buf * sizeof(int) + T_buf * E * sizeof(float) + S_buf * 2 * sizeof(int);  // pos, rlog, route_d
-    const size_t max_rows_h = std::max({size_t(64), T_buf, static_cast<size_t>(in.batch_rows) * K});
+    const size_t max_rows_h = std::max({size_t(kBlockMax) * K, size_t(64), T_buf, static_cast<size_t>(in.batch_rows) * K});
     work_v += (T_buf * C + 2 * F * C + max_rows_h * F) * sizeof(uint16_t);      // ex16, w16, h16
     const size_t gu32_bytes = 4 * std::max({
         Tm * C,
@@ -423,7 +440,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
     work_v += (2 + 2 * size_t(kCandCap)) * sizeof(int);                         // cand_d
     work_v += in.cand_scratch_ints * sizeof(int);                               // cand_part
-    const size_t eff_head_rows = static_cast<size_t>(std::max(in.head_rows, in.batch_rows));
+    const size_t eff_head_rows = static_cast<size_t>(std::max({in.head_rows, kBlockMax, in.batch_rows}));
     work_v += eff_head_rows * n_rows * sizeof(float);                           // logits
     if (in.n_pass > 1) {
         const size_t n_core = static_cast<size_t>(std::max(0, in.core1 - in.core0));
@@ -559,8 +576,16 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
 
     if (in.slot_park_host && in.batch_width == 1 && in.cache_slots > 1) {
-        // SlotStorage::allocate immediately pins slab(0) (one conversation cache).
-        est.ram_slot_park = kv_full_single + conv_hist_single;
+        const size_t full = kv_full_single + conv_hist_single;
+        if (in.slot_disk_mib) {
+            // Packed slots stage the incoming and outgoing payloads during a swap.
+            const size_t ram = in.slot_park_mib << 20;
+            const size_t transfer = std::min(full, std::max(ram, in.slot_disk_mib << 20));
+            est.ram_slot_park = 2 * transfer + std::min(ram, size_t(in.cache_slots - 2) * full);
+        } else {
+            // Pinned-only mode immediately allocates the first full slab.
+            est.ram_slot_park = full;
+        }
     }
     if (in.serve_mode && in.fits_all_experts && in.host_mmap && !in.managed_experts) {
         est.ram_embd_owned = in.embd_bytes;

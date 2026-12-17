@@ -13,6 +13,11 @@ on:
     paths:
       - .github/workflows/metal-package.yml
       - .github/workflows/release.yml
+      - 'src/ik2/*metal*'
+      - 'docs/qwen4/metal-*.json'
+      - tools/qwen4_metal_testkit.py
+      - tests/qwen4_metal_smoke.py
+      - tools/qwen4_gpu_parity.py
       - tintero.py
       - tintero.sh
       - maya.py
@@ -55,6 +60,7 @@ jobs:
             ':!serve/test_*' ':!serve/fixtures' docker/requirements.txt \
             tools/strata_tokenizer.py tools/gguf_reader.py tools/maya_names.py tools/spec_metrics.py \
             tools/ik2/chat_template.jinja tools/ik2_ablate/directions tools/qwen4_ablate/directions \
+            docs/qwen4/metal-16gb-*.json tools/qwen4_metal_testkit.py \
             docs/METAL.md docs/DOCTOR.md \
             docs/inkling2-mini/metal-apple-silicon.json tests/ik2_metal_smoke.py | tar -x -C "$bundle"
           cp build-metal/tintero "$bundle/build-metal/"
@@ -87,6 +93,7 @@ jobs:
           lipo "$engine" -verify_arch arm64
           otool -L "$engine" | awk 'NR > 1 && $1 !~ /^\/(System\/Library|usr\/lib)\// {print "Unexpected library:", $1; bad=1} END {exit bad}'
           "./$engine" --help | grep '^usage: tintero --serve --model'
+          python3 tools/qwen4_metal_testkit.py --help
           python3 -m venv .venv
           .venv/bin/python -m pip install --quiet -r docker/requirements.txt
           .venv/bin/python tools/strata_tokenizer.py --help

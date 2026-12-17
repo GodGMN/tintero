@@ -161,7 +161,7 @@ The single-user DGX Spark preset and both RX 7900 XTX coding presets use adaptiv
 hf download thinkingmachines/Inkling-2-Mini mtp.safetensors --local-dir models
 ```
 
-On CUDA, the default single-stream verification window has room for the current token and up to four guesses (`IK2_DRAFT_WIDTH=5`); single-stream HIP defaults to eight (`IK2_DRAFT_WIDTH=8`, also set explicitly in the RX 7900 XTX coding presets), and batched DFlash2 defaults to seven. Set `IK2_DRAFT_WIDTH` (2–8) to change the maximum window. For plain decoding, use a copy of the preset with `--draft` and its filename removed from `args`.
+On CUDA, the default single-stream verification window has room for the current token and up to four guesses (`IK2_DRAFT_WIDTH=5`); single-stream HIP defaults to eight (`IK2_DRAFT_WIDTH=8`, also set explicitly in the RX 7900 XTX coding presets), and batched DFlash2 defaults to seven. Set `IK2_DRAFT_WIDTH` (`2–16` with DFlash2, `2–8` with DSpark/MTP) to change the maximum window. For plain decoding, use a copy of the preset with `--draft` and its filename removed from `args`.
 
 For CUDA containers, mount both directories under `/opt/tintero`.
 

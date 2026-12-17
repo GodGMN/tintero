@@ -54,6 +54,7 @@ public:
         Vec* logits;
         CandidateRows* candidates;
         uint64_t lora_generation = 0;
+        bool greedy = false;
     };
     struct VerifyRow {
         int slot;
@@ -62,6 +63,7 @@ public:
         Vec* logits;
         CandidateRows* candidates;
         uint64_t lora_generation = 0;
+        bool greedy = false;
     };
     // Maximum concurrent active sequences admitted on one GPU, independent of the
     // per-sequence speculative verification window (16 tokens).
@@ -85,6 +87,11 @@ public:
     enum class PrefixPoint { PromptEnd, ChunkBoundary };
     size_t save_prefix(PrefixPoint point);
     int restore_prefix(PrefixPoint point);
+    // Flush any deferred combine/MTP backlog at turn end so the live GPU state
+    // can be resumed directly by the next turn without a full checkpoint copy.
+    int prepare_live_turn();
+    int resume_live_turn(int position);
+    void advance_mtp(int token);
     // Host checkpoints contain only the recurrent state. KV stays in the active sequence.
     std::vector<uint8_t> save_window_state(int position);
     std::vector<uint8_t> download_prompt_state(int position, PrefixPoint point = PrefixPoint::PromptEnd);
@@ -103,7 +110,7 @@ public:
     void unload_lora(uint64_t generation);
     bool supports_images() const;
     void set_image_prompt(VisionPrompt prompt);
-    Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);
+    Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr, bool greedy = false);
     // following counts remaining contiguous prompt tokens for QSA scratch sizing
     // and advisory PLE reads. PLE looks ahead by at most two windows.
     Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1,
@@ -127,7 +134,7 @@ public:
     std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false,
                                  const std::vector<int>* output = nullptr);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
-    Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr);
+    Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr, bool greedy = false);
     void keep(int kept);
 
     // Where the routed experts are, counted once per (layer, expert): VRAM (a resident layer or a

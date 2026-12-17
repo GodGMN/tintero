@@ -10,7 +10,7 @@
 
 namespace ik2::engine {
 
-constexpr int kBlockMax = 8;
+constexpr int kBlockMax = 16;
 
 // Fast O(1) trigram + 8-gram rolling suffix index (adapted from Basalt's SuffixDrafter,
 // https://github.com/jesdga95/basalt, MIT License) for simultaneous context-copy drafting
@@ -201,7 +201,7 @@ struct SpecCtl {
     static constexpr double kMargin = 0.05;
 
 #ifdef STRATA_USE_HIP
-    int wmax = kBlockMax;
+    int wmax = 8;
 #else
     int wmax = 5;
 #endif
@@ -234,9 +234,13 @@ struct SpecCtl {
 
     static constexpr double shape_prior(int t) {
 #ifdef STRATA_USE_HIP
-        constexpr double s[kBlockMax + 1] = {0.0, 1.0, 1.84, 2.10, 2.39, 2.78, 2.92, 3.05, 3.17};
+        constexpr double s[kBlockMax + 1] = {
+            0.0, 1.0, 1.84, 2.10, 2.39, 2.78, 2.92, 3.05, 3.17,
+            3.29, 3.41, 3.52, 3.63, 3.74, 3.84, 3.94, 4.04};
 #else
-        constexpr double s[kBlockMax + 1] = {0.0, 1.0, 1.70, 1.94, 2.14, 2.33, 2.54, 2.73, 2.92};
+        constexpr double s[kBlockMax + 1] = {
+            0.0, 1.0, 1.70, 1.94, 2.14, 2.33, 2.54, 2.73, 2.92,
+            3.10, 3.28, 3.45, 3.62, 3.78, 3.94, 4.09, 4.24};
 #endif
         return (t >= 1 && t <= kBlockMax) ? s[t] : 1.0;
     }

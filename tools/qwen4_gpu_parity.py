@@ -95,6 +95,8 @@ def pack_kv(key: str, vtype: int, val) -> bytes:
                 out += struct.pack("<i", item)
             elif elem_type == GGUF_TYPE_UINT64:
                 out += struct.pack("<Q", item)
+            elif elem_type == GGUF_TYPE_STRING:
+                out += pack_str(item)
             else:
                 raise ValueError(elem_type)
     else:
@@ -377,6 +379,7 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
         ("qwen4exp.expert_used_count", GGUF_TYPE_UINT32, k_used),
         ("qwen4exp.expert_feed_forward_length", GGUF_TYPE_UINT32, ff_dim),
         ("qwen4exp.expert_shared_feed_forward_length", GGUF_TYPE_UINT32, sh_ff_dim),
+        ("qwen4exp.embedding_length_per_layer_input", GGUF_TYPE_UINT32, ple_head_dim),
         ("qwen4exp.ple.layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, [1])),
         ("qwen4exp.ple.conv_kernel", GGUF_TYPE_UINT32, ple_kernel),
         ("qwen4exp.ple.ngram_size", GGUF_TYPE_UINT32, ple_ngram),
@@ -384,7 +387,7 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
         ("qwen4exp.ple.layer_multipliers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT64, ple_multipliers)),
         ("qwen4exp.ple.head_offsets", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT64, ple_offsets)),
         ("qwen4exp.ple.head_vocab_sizes", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT64, ple_vocab_sizes)),
-        ("qwen4exp.ple.eos_token_id", GGUF_TYPE_INT64, 127),
+        ("qwen4exp.ple.eos_token_id", GGUF_TYPE_UINT32, 127),
         ("tokenizer.ggml.eos_token_id", GGUF_TYPE_UINT32, 127),
     ]
 
@@ -498,6 +501,8 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
         tensors = [entry for entry in tensors if not entry[0].startswith(("per_layer_token_embd.", "blk.1.ple_"))]
     if transform_tensors is not None:
         tensors = transform_tensors(tensors)
+    kvs.extend([("tokenizer.ggml.model", GGUF_TYPE_STRING, "no_vocab"),
+                ("qwen4exp.vocab_size", GGUF_TYPE_UINT32, vocab)])
     single_path = tmpdir / "mini-qwen4.gguf"
     # The single-file Q4_K_M records a boolean for each layer. Split weights can omit the array.
     flags = [(i + 1) % 4 != 0 for i in range(n_layers)]
@@ -850,6 +855,25 @@ def test_invalid_cache_limit(engine, model):
             print(f"[FAIL] invalid expert cache limit {value!r}", result.stderr)
             return False
     print("[PASS] invalid expert cache limits rejected before READY")
+    return True
+
+
+def test_ple_vram_cache_fallback(engine, model, tmp):
+    """An explicit row-cache policy disables automatic PLE reads on every GPU."""
+    key = "TINTERO_QWEN4_PLE_VRAM_CACHE_MIB"
+    reference = None
+    for budget, notices in (("0", 0), ("512", 1)):
+        settings = {"TINTERO_QWEN4_PLE_ROW_CACHE": "0", key: budget}
+        ids, logits, _, log = run_engine(engine, model, [1, 5, 17], 4, "gpu", tmp / "ple.bin", settings)
+        result = ids, logits.tobytes()
+        if len(ids) != 4 or not logits.size or log.count(f"{key} ignored") != notices:
+            print("[FAIL] PLE VRAM cache fallback", log)
+            return False
+        if reference is not None and result != reference:
+            print("[FAIL] ignored PLE VRAM cache request changed logits or tokens")
+            return False
+        reference = result
+    print("[PASS] ignored PLE VRAM cache request preserves logits and tokens")
     return True
 
 
@@ -1419,7 +1443,7 @@ def test_mtp_window(engine, model, tmp, chunk, draft, settings=None, check_lazy=
     return ok
 
 
-def test_vision_prefix(engine, model, tmp):
+def test_vision_prefix(engine, model, tmp, drafts=()):
     """On the real model: a request with images continues from a checkpoint while its token IDs,
     rotary coordinates and image rows agree with the saved prompt, and reads on from a cold
     model where they stop agreeing."""
@@ -1473,6 +1497,19 @@ def test_vision_prefix(engine, model, tmp):
         ok = False
         print("  the prompt logits do not follow the picture")
     print(f"[{'PASS' if ok else 'FAIL'}] image requests and the prefix checkpoints")
+    for draft in drafts:
+        info, rows = serve_requests(engine, model, [lines[0], lines[2]], tmp,
+                                    dict(env, TINTERO_QWEN4_PREFIX="0"), draft=draft)
+        mtp = "mtp=1" in info.split()
+        dflash = "dflash=1" in info.split()
+        text_row, image_row = rows
+        passed = (mtp != dflash and all(not row["error"] and row["ids"] for row in rows)
+                  and text_row["drafted"] > 0 and (image_row["drafted"] > 0) == mtp)
+        if dflash:
+            passed = passed and image_row["ids"] == cold[2]["ids"]
+        print(f"[{'PASS' if passed else 'FAIL'}] {draft.name} proposals on text and image: "
+              f"{text_row['drafted']}, {image_row['drafted']}")
+        ok = ok and passed
     return ok
 
 
@@ -2542,6 +2579,8 @@ def main():
                         help="run only prompt-end reuse and cold prefill KL checks on the miniature model")
     parser.add_argument("--vision-model", type=Path,
                         help="Qwen4-35B-A3B GGUF: run only the image check of the prefix checkpoints")
+    parser.add_argument("--vision-draft", type=Path, action="append", default=[],
+                        help="also check a real MTP or DFlash2 head with --vision-model (repeatable)")
     parser.add_argument("--cpu-miss", action="store_true", help="check full, partial and cold CPU expert pools on x86-64 CUDA")
     parser.add_argument("--draft-vocab", action="store_true", help="check the MTP draft vocabulary limit")
     parser.add_argument("--window-residual", action="store_true",
@@ -2552,6 +2591,12 @@ def main():
     parser.add_argument("--expert-gate-model", type=Path,
                         help="stock Qwen4 UD-Q4_K_XL GGUF for the routed gate/up input-sharing check")
     args = parser.parse_args()
+    if args.vision_draft and (
+        not args.vision_model or args.flash_reference or args.iq_reference or args.append_model or
+        args.cpu_miss or args.draft_vocab or args.window_residual or args.projection or
+        args.ple_model or args.expert_gate_model
+    ):
+        parser.error("--vision-draft requires the --vision-model prefix check")
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -2596,13 +2641,14 @@ def main():
         if args.ple_model:
             sys.exit(0 if test_ple_host(engine, args.ple_model, tmp) else 1)
         if args.vision_model:
-            sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp) else 1)
+            sys.exit(0 if test_vision_prefix(engine, args.vision_model, tmp, args.vision_draft) else 1)
         single, split1, draft = build_mini_qwen4(tmp)
         if args.append_end:
             sys.exit(0 if test_append_end(engine, split1, tmp, args.append_max_kl) else 1)
         dflash = build_mini_dflash2(tmp)
         dflash16 = build_mini_dflash2(tmp, block_size=16, filename="mini_qwen4_dflash2_16.gguf")
         all_ok = test_invalid_cache_limit(engine, single)
+        all_ok &= test_ple_vram_cache_fallback(engine, single, tmp)
         with tempfile.TemporaryDirectory() as vd:
             all_ok &= test_draft_vocab(engine, Path(vd))
         with tempfile.TemporaryDirectory() as vd:

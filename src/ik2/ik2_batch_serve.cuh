@@ -10,6 +10,8 @@ inline uint64_t serve_base_seed() {
 struct BatchRequest {
     int rid = 0, limit = 0, generated = 0, pos = 0, token = 0;
     bool ablate = false;
+    uint64_t generation = 0;
+    int reused = 0;
     std::vector<int> ids, stops;
     std::string image_path;
     SampleCfg sampling;
@@ -36,8 +38,92 @@ struct BatchInbox {
     bool eof = false;
 };
 
+struct BatchPrefixCache {
+    struct Prefix {
+        std::vector<int> ids;
+        uint64_t generation;
+        bool ablate;
+        size_t bytes;
+        uint8_t* data = nullptr;
+        ~Prefix() { if (data) cudaFreeHost(data); }
+    };
+    size_t budget, used = 0;
+    std::list<Prefix> entries;
+
+    void invalidate(uint64_t generation) {
+        entries.remove_if([&](const Prefix& p) {
+            if (p.generation != generation) return false;
+            used -= p.bytes;
+            return true;
+        });
+    }
+
+    void transfer(BatchRequest& r, Model& M, ik2::draft::Drafter* drafter, bool save) {
+        if (!budget || !r.image_path.empty()) return;
+        auto hit = entries.end();
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->generation != r.generation || it->ablate != r.ablate) continue;
+            if (save && it->ids == r.ids) {
+                entries.splice(entries.begin(), entries, it);
+                return;
+            }
+            if (!save && it->ids.size() < r.ids.size() &&
+                (hit == entries.end() || it->ids.size() > hit->ids.size()) &&
+                std::equal(it->ids.begin(), it->ids.end(), r.ids.begin())) hit = it;
+        }
+        if (!save && hit == entries.end()) return;
+        const size_t length = save ? r.ids.size() : hit->ids.size();
+        SlotStorage spans;
+        const size_t kd = M.c.KV * M.c.D;
+        for (const auto& v : M.V) {
+            const auto& layer = M.L[v.l];
+            const size_t row = kv_row_bytes(kd, layer.sliding);
+            for (auto ptr : {v.kc8 ? v.kc8 : (uint8_t*)v.kc, v.vc8 ? v.vc8 : (uint8_t*)v.vc})
+                spans.add(ptr, v.kv_cap, row, layer.paged_kv ? 16 : 1);
+            for (auto* ptr : {v.h_k, v.h_v}) spans.add(ptr, 1, 3 * kd * sizeof(float));
+            for (auto* ptr : {v.h_attn, v.h_mlp}) spans.add(ptr, 1, 3 * M.c.C * sizeof(float));
+        }
+        if (drafter)
+            for (const auto& span : ik2::draft::cache_spans(drafter)) spans.add(span.ptr, span.rows, span.row_bytes);
+        if (save) {
+            size_t bytes = 0;
+            for (const auto& span : spans.regions) bytes += span.bytes(length);
+            if (bytes > budget) return;
+            while (used > budget - bytes) {
+                used -= entries.back().bytes;
+                entries.pop_back();
+            }
+            auto& p = entries.emplace_front();
+            if (cudaHostAlloc(reinterpret_cast<void**>(&p.data), bytes, cudaHostAllocPortable) != cudaSuccess) {
+                (void)cudaGetLastError();
+                entries.pop_front();
+                return;
+            }
+            p.ids = r.ids;
+            p.generation = r.generation;
+            p.ablate = r.ablate;
+            p.bytes = bytes;
+            used += bytes;
+        } else {
+            entries.splice(entries.begin(), entries, hit);
+            r.pos = r.reused = int(length);
+        }
+        auto* host = entries.front().data;
+        for (const auto& span : spans.regions) {
+            const size_t bytes = span.bytes(length);
+            if (save) CU(cudaMemcpyAsync(host, span.active, bytes, cudaMemcpyDeviceToHost, g_s));
+            else CU(cudaMemcpyAsync(span.active, host, bytes, cudaMemcpyHostToDevice, g_s));
+            host += bytes;
+        }
+        CU(cudaStreamSynchronize(g_s));
+    }
+};
+
+template<class Command, class Select, class Known>
 void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, std::vector<int> eos,
-                     ik2::draft::Drafter* drafter, const uint16_t* draft_head) {
+                     ik2::draft::Drafter* drafter, const uint16_t* draft_head,
+                     size_t park_mib, bool live_lora, Command command, Select select, Known known) {
+    BatchPrefixCache prefixes{park_mib << 20};
     const Config& c = M.c;
     Work& W = dev_work(0);
     if (!g_fast || gpu_served || g_managed_experts || host_plan.forced || !M.out_w.q8 ||
@@ -55,9 +141,11 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             }
         }
     };
+    const int max_draft_width = drafter ? ik2::draft::max_block(drafter) : 1;
     const int draft_width = drafter ? std::clamp(getenv("IK2_DRAFT_WIDTH") ? atoi(getenv("IK2_DRAFT_WIDTH")) : 7,
-                                                  2, kBlockMax) : 1;
-    const int max_rows = width * draft_width;
+                                                  2, max_draft_width) : 1;
+    const int solo_wmax = drafter ? (getenv("IK2_DRAFT_WIDTH") ? draft_width : std::min(SpecCtl().wmax, max_draft_width)) : 1;
+    const int max_rows = std::max(width * draft_width, solo_wmax);
     k::ConvRec* rollback = nullptr;
     if (drafter) {
         const int channels[] = {KD, KD, c.C, c.C};
@@ -96,6 +184,8 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
 #endif
     rows.device_slots = dalloc<int>(max_rows);
     std::vector<int> tokens(max_rows);
+    std::vector<ik2::draft::DraftMass> mass(max_rows);
+    std::vector<ik2::draft::Draws> draws(width);
     struct VerifyGraph {
         FastGraph graph;
         std::vector<int> slots, buckets;
@@ -120,7 +210,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     std::deque<std::unique_ptr<BatchRequest>> waiting;
     std::vector<SpecCtl> solo_ctl(width);
     for (auto& ctl : solo_ctl) {
-        if (getenv("IK2_DRAFT_WIDTH")) ctl.wmax = draft_width;
+        ctl.wmax = solo_wmax;
         ctl.adapt = !getenv("IK2_DRAFT_ADAPT") || atoi(getenv("IK2_DRAFT_ADAPT"));
     }
     const bool stats = env_enabled("IK2_STATS");
@@ -134,10 +224,10 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             tintero::write_spec_metrics(stderr, "ik2", "batch", r.generated,
                                        {{dflash ? "dflash2_solo" : "mtp_solo", &r.solo_metrics},
                                         {dflash ? "dflash2_shared" : "mtp_shared", &r.shared_metrics}});
-        // Fields 6-7: the drafter's drafts accepted / offered. The slots keep no conversation cache (reused 0).
+        // Fields 6-7: the drafter's drafts accepted / offered. Field 8: reused prefix tokens.
         // Requests share every step here, so no per-request expert-cache fields.
-        std::printf("DONE %d %d %zu %.1f %.1f %s %d %d 0\n", r.rid, r.generated, r.ids.size(),
-                    (start - r.start) * 1e3, (t - start) * 1e3, reason, r.drafts_accepted, r.drafts_offered);
+        std::printf("DONE %d %d %zu %.1f %.1f %s %d %d %d\n", r.rid, r.generated, r.ids.size(),
+                    (start - r.start) * 1e3, (t - start) * 1e3, reason, r.drafts_accepted, r.drafts_offered, r.reused);
     };
     auto finish = [&](int s, const char* reason) {
         // Keep this slot's measured kernel times. Acceptance and probe history belong to the request.
@@ -166,7 +256,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         r.rng.seed(seeds());
         in >> r.limit;
         std::string word, ids;
-        bool ablate_ok = true;
+        bool ablate_ok = true, adapter_ok = true;
         while (in >> word) {
             const size_t eq = word.find('=');
             if (eq == std::string::npos) {
@@ -177,6 +267,11 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             const std::string key = word.substr(0, eq);
             const char* value = word.c_str() + eq + 1;
             if (key == "rid") r.rid = std::atoi(value);
+            else if (key == "lora_generation") {
+                const auto end = word.data() + word.size();
+                const auto parsed = std::from_chars(value, end, r.generation);
+                adapter_ok = live_lora && parsed.ec == std::errc{} && parsed.ptr == end && known(r.generation);
+            }
             else if (key == "seed" && std::atoll(value) >= 0) { r.rng.seed(std::atoll(value)); r.seeded = true; }
             else if (key == "stop_token") r.stops.push_back(std::atoi(value));
             else if (key == "ablate") {
@@ -194,6 +289,10 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             p = *end ? end + 1 : end;
         }
         const auto free = std::find(slots.begin(), slots.end(), nullptr);
+        if (!adapter_ok) {
+            std::printf("ERR %d unknown LoRA generation\n", r.rid);
+            return;
+        }
         if (!ablate_ok) {
             std::printf("ERR %d IK2_ABLATE: expected ablate=0 or ablate=1\n", r.rid);
             return;
@@ -213,12 +312,12 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     };
 
     const int has_ablate = g_abl_r.empty() ? 0 : 1;
-    std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=1 cache_slots=%d ablate=%d ablate_per_request=%d dflash=%d mtp=%d%s\n",
+    std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=1 cache_slots=%d ablate=%d ablate_per_request=%d dflash=%d mtp=%d live_lora=%d slot_park_mib=%zu%s\n",
                 kv_format_name(), ctx, width, has_ablate, has_ablate, drafter && dflash ? 1 : 0, drafter && !dflash ? 1 : 0,
-                g_expert_info.c_str());
+                int(live_lora), park_mib, g_expert_info.c_str());
     std::printf("READY %d stop multi=%d\n", ctx, width);
     std::fflush(stdout);
-    int next_prefill = 0;
+    int next_prefill = 0, next_decode = 0;
     double t_exp = 0;
     for (;;) {
         std::deque<std::string> lines;
@@ -234,6 +333,14 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             std::string cmd;
             in >> cmd;
             if (cmd == "QUIT") return;
+            if (cmd == "LORA_LOAD" || cmd == "LORA_UNLOAD") {
+                command(cmd, in, [&](uint64_t generation) {
+                    for (const auto& r : slots) if (r && r->generation == generation) return true;
+                    for (const auto& r : waiting) if (r->generation == generation) return true;
+                    prefixes.invalidate(generation);
+                    return false;
+                });
+            }
             if (cmd == "GEN" || cmd == "GENI") admit(in, cmd == "GENI");
             if (cmd == "STOP") {
                 int rid;
@@ -261,7 +368,12 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             if (!slots[s] || slots[s]->ready) continue;
             next_prefill = (s + 1) % width;
             BatchRequest& r = *slots[s];
+            select(r.generation);
             bind_slot(s, r.pos == 0);
+            if (!r.pos && park_mib) {
+                if (drafter) ik2::draft::select_slot(drafter, s);
+                prefixes.transfer(r, M, drafter, false);
+            }
             g_img.clear();
             if (!r.image_path.empty()) {
                 std::vector<uint64_t> sig(r.ids.size(), 0);
@@ -289,8 +401,9 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 if (last) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
             }
             r.pos += n;
+            if (last) prefixes.transfer(r, M, drafter, true);
             const double ms = (now() - r.start) * 1e3;
-            std::printf("PP %d %d %zu %.1f %.1f 0\n", r.rid, r.pos, r.ids.size(), ms, 1e3 * r.pos / ms);
+            std::printf("PP %d %d %zu %.1f %.1f %d\n", r.rid, r.pos, r.ids.size(), ms, 1e3 * (r.pos - r.reused) / ms, r.reused);
             if (last) {
                 r.decode_start = now();
                 r.ready = true;
@@ -307,8 +420,20 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         // The output limit is applied by emit; only the KV capacity bounds speculative input.
         int B = draft_width;
         std::vector<int> active, positions;
+        // A launch shares one set of adapter pointers. Rotate between generations each decode step.
+        uint64_t generation = 0;
+        if (live_lora) {
+            for (int i = 0; i < width; ++i) {
+                const int s = (next_decode + i) % width;
+                if (!slots[s] || !slots[s]->ready) continue;
+                generation = slots[s]->generation;
+                next_decode = (s + 1) % width;
+                break;
+            }
+            select(generation);
+        }
         for (int s = 0; s < width; ++s) {
-            if (!slots[s] || !slots[s]->ready) continue;
+            if (!slots[s] || !slots[s]->ready || slots[s]->generation != generation) continue;
             active.push_back(s);
             positions.push_back(slots[s]->pos);
             B = std::min(B, ctx - slots[s]->pos);
@@ -338,7 +463,6 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         M.V = base;
         const int T = rows.slots.size();
         const size_t rb = (size_t)c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
-        ik2::draft::DraftMass mass[kBlockMax * (kBlockMax-1)];
         const bool sample = B > 1 && stochastic && ik2::draft::probabilistic(drafter);
         const bool measure_window = spec_metrics_on && B > 1;
         const double draft_start = measure_window ? now() : 0.0;
@@ -348,7 +472,6 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 k::decode_host(M.embd_type, M.embd + size_t(tokens[i * B]) * rb, c.C, W.emb_h + i * c.C);
             CU(cudaMemcpyAsync(W.tmp, W.emb_h, size_t(count) * c.C * sizeof(float), cudaMemcpyHostToDevice, g_s));
             k::rms(W.tmp, M.embd_norm, count, c.C, c.eps, W.xq, g_s);
-            ik2::draft::Draws draws[kBlockMax];
             if (sample) for (int i = 0; i < count; ++i) {
                 auto& request = *slots[active[i]];
                 if (request.sampling.temp <= 0) draws[i] = {};
@@ -361,7 +484,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 }
             }
             ik2::draft::propose_batch(drafter, count, active.data(), positions.data(), W.xq,
-                                      draft_head, c.n_rows, c.n_vocab, B, tokens.data(), sample ? draws : nullptr, sample ? mass : nullptr);
+                                      draft_head, c.n_rows, c.n_vocab, B, tokens.data(), sample ? draws.data() : nullptr, sample ? mass.data() : nullptr);
         }
         const double verify_start = measure_window ? now() : 0.0;
         for (int t = 0; t < T; ++t)
@@ -391,7 +514,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         }
         g_abl_active = any_ablate;
         g_abl_use_srow = any_ablate;
-        if (g_graph) {
+        if (g_graph && !generation) {
             auto& cached = verify_graphs[solo ? B : 0][std::max(0, block_bucket)][any_ablate ? 1 : 0];
             auto& graph = cached.graph;
             if (!graph.exec || cached.slots != rows.slots || cached.buckets != rows.buckets || cached.mode != mode) {

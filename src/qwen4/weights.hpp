@@ -1,6 +1,12 @@
 #pragma once
 
+#include "arch.hpp"
+
 #include <cstddef>
+#ifdef TINTERO_SYCL
+#include <functional>
+#include <span>
+#endif
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -11,8 +17,11 @@ namespace qwen4 {
 
 using Vec = std::vector<float>;
 struct LoraPair;
+struct SyclDeltaState;
+struct AttentionState;
+class HadamardPlan;
 
-// GGUF quant type IDs supported by native Qwen4 CUDA kernels.
+// GGUF quant type IDs used by the Qwen4 weight decoders.
 enum Quant : uint32_t {
     QUANT_F32     = 0,
     QUANT_F16     = 1,
@@ -32,6 +41,7 @@ enum Quant : uint32_t {
     QUANT_IQ4_XS  = 23,
     QUANT_IQ1_M   = 29,
     QUANT_BF16    = 30,
+    QUANT_TQ1_0   = 34,
 };
 
 struct TensorView {
@@ -53,14 +63,51 @@ struct TensorView {
 // GGUF dimensions are returned in file order. Dimension zero varies fastest.
 class Weights {
 public:
+#ifdef TINTERO_SYCL
+    struct SyclOptions {
+        bool cpu = false;
+        bool scalar_reference = false;
+        bool preload_experts = false;
+        size_t cache_mib = 512;
+        bool xmx = false;
+    };
+    Weights(const std::string& path, SyclOptions options);
+    static constexpr size_t prompt_batch = 256;
+    static constexpr bool is_prompt_batch(size_t n) {
+        return n == 4 || n == 8 || n == 16 || n == 32 || n == 64 || n == 128 || n == prompt_batch;
+    }
+    bool can_batch() const;
+    int greedy(const std::string& name, const Vec& x);
+    bool attention_block(const std::string& prefix, const Vec& x,
+                         std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
+                         const std::function<void()>& prepare_selections = {});
+    bool recurrent_block(const std::string& prefix, const Vec& x,
+                         size_t key_heads, size_t heads, float eps,
+                         std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1);
+    bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
+                    size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
+    bool mix_streams(const std::string& down, const std::string& up,
+                     const Vec& x, size_t width, size_t batch, Vec& result);
+    bool mul_batch(const std::string& name, const Vec& x, Vec& result);
+    enum class ExpertBatch { none, routed, complete };
+    ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
+                             const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch = 1);
+#else
     // draft_path: the MTP head or DFlash2 drafter GGUF, or empty. An MTP head's block keeps its
     // name (blk.N after the main blocks) and its other tensors get the prefix "mtp.". A DFlash2
     // drafter's tensors all get the prefix "dflash.".
     explicit Weights(const std::string& path, const std::string& draft_path = "",
                      const std::vector<std::string>& lora_args = {});
+#endif
     ~Weights();
     Weights(const Weights&) = delete;
     Weights& operator=(const Weights&) = delete;
+
+    const Arch& arch() const;
+    // The weights stored folded with a Hadamard rotation and the transform each expects of its input.
+    const HadamardPlan& hadamard() const;
+    // The model's metadata key for a field: its architecture name, a dot and the field.
+    std::string key(const std::string& field) const { return arch().key(field); }
 
     bool has(const std::string& name) const;
     std::vector<int64_t> dims(const std::string& name) const;
@@ -79,6 +126,7 @@ public:
     // Host reference accessors (kept for CPU reference verification & metadata).
     Vec row(const std::string& name, int64_t index);
     Vec tensor(const std::string& name);
+    // W·x for the weight as trained: the input of a folded weight is transformed first.
     Vec mul(const std::string& name, const Vec& x, int expert = -1);
 
     // GPU-resident engine accessors.

@@ -12,6 +12,7 @@
 #include "../src/ik2/ik2_iq_tables.h"
 #include "../src/ik2/ik2_kernels.cuh"
 #include "../src/ik2/ik2_loop_q8.hpp"
+#include "../src/ik2/ik2_served_policy.hpp"
 
 #include <cuda_fp16.h>
 
@@ -968,6 +969,7 @@ void test_rdna3_loop_gate() {
     expect("three in-place BF16 loop gates vs FP64", host(dx, expected.size()), expected, 2e-5, 2e-6);
     release({dx, dm, scratch, dw});
 }
+#endif
 
 void test_loop_gate_q8() {
     using namespace ik2::loop_q8;
@@ -1084,6 +1086,7 @@ void test_loop_gate_q8() {
     }
 }
 
+#ifdef STRATA_USE_HIP
 void test_iq4nl_gate_cancellation() {
     constexpr int C = 512, F = 2;
     constexpr size_t row_bytes = C / 32 * 18, gate_bytes = F * row_bytes;
@@ -1838,17 +1841,13 @@ float e4m3fn_to_f32_host(uint8_t q);
 // 1 to 8 heads a K / V head, linear and ring caches, a window, the bias within and past its extent, the sink, a
 // first token, a context shorter than a step, splits with and without keys; the FP8 cache with every finite byte
 // (the subnormals among them).
-#ifdef STRATA_USE_HIP
 constexpr int attention_formats[] = {0, 1, 2, 3, 4}; // Half, E4M3 rows/pages, E2M1 rows/pages.
-#else
-constexpr int attention_formats[] = {0, 1, 3};
-#endif
 
 k::Fp8KvLayout test_fp8_layout(int format, int ring) {
+    if (format == 2 || format == 4) return k::Fp8KvLayout::global_pages(format == 4);
     if (format == 3) return k::Fp8KvLayout::global_fp4();
 #ifdef STRATA_USE_HIP
     if (format == 5) return k::Fp8KvLayout::fp4_ring(ring);
-    if (format == 2 || format == 4) return k::Fp8KvLayout::global_pages(format == 4);
 #endif
     return ring;
 }
@@ -2220,12 +2219,14 @@ void test_sparse_decode() {
                 CU(cudaFree(dgate)); CU(cudaFree(out)); CU(cudaFree(scratch)); CU(cudaFree(out16));
             }
 
-            // Block sparse decode (attn_block_fp8 with sparse_pages) across NT=1, 2, 3 and page-boundary crossings.
+            // Block sparse decode (attn_block_fp8 with sparse_pages) across NT=1, 2, 3, multi-tile (T=12, 16) and page-boundary crossings.
             struct BlockCase { int pos0, T; const char* tag; };
             const BlockCase block_cases[] = {
                 {32768, 2, "T=2 (NT=1)"},
                 {32830, 5, "T=5 page-crossing (NT=2)"},
                 {32828, 8, "T=8 page-crossing (NT=3)"},
+                {32824, 12, "T=12 page-crossing (multi-tile)"},
+                {32820, 16, "T=16 page-crossing (multi-tile)"},
             };
             for (const auto& bc : block_cases) {
                 const int T = bc.T, pos0 = bc.pos0;
@@ -2575,10 +2576,11 @@ void test_attn_flash() {
         {3, 0, 1 << 30, 23, 0, 7, "verify attention from 0, empty splits", true},
         {1, 33, 1 << 30, 23, 0, 3, "verify one column tile", true},
         {2, 95, 1 << 30, 23, 0, 3, "verify two column tiles", true},
-#ifdef STRATA_USE_HIP
         {8, 127, 64, 35, 0, 3, "verify attention with an unaligned window", true},
         {8, 127, 64, 35, 80, 3, "verify attention ring, three column tiles", true},
-#endif
+        {12, 127, 64, 35, 0, 3, "verify attention 12 tokens", true},
+        {16, 127, 64, 35, 0, 3, "verify attention 16 tokens", true},
+        {16, 127, 64, 35, 80, 3, "verify attention 16 tokens ring", true},
     };
 #ifdef STRATA_USE_HIP
     for (int t = 4; t <= 7; ++t)
@@ -4596,6 +4598,68 @@ void test_draft_attn_online() {
     CU(cudaGraphDestroy(graph));
     CU(cudaStreamDestroy(stream));
     release({dk16, dv16});
+
+    // Verify DFlash2 online attention for 12 and 16 queries (single and batched active=2).
+    for (int nq_wide : {12, 16}) {
+        constexpr int active = 2;
+        const int nk_w = nc + nq_wide;
+        auto qw = fvec((size_t) active * nq_wide * H * D, 1.5f);
+        auto kcw = fvec((size_t) active * cap * Hkv * D, 1.0f);
+        auto vcw = fvec((size_t) active * cap * Hkv * D, 1.0f);
+        auto kbw = fvec((size_t) active * nq_wide * Hkv * D, 1.0f);
+        auto vbw = fvec((size_t) active * nq_wide * Hkv * D, 1.0f);
+        std::vector<int> pos_w(active * nq_wide);
+        const int p_slot[active] = {P, P - 7};
+        for (int a = 0; a < active; ++a)
+            for (int qi = 0; qi < nq_wide; ++qi) pos_w[a * nq_wide + qi] = p_slot[a] + qi;
+        std::vector<int> slot_ids = {1, 0};
+        auto *dqw = dev(qw), *dkcw = dev(kcw), *dvcw = dev(vcw), *dkbw = dev(kbw), *dvbw = dev(vbw);
+        auto *dpw = dev(pos_w), *dslots = dev(slot_ids);
+        auto *scrw = dev_n<float>((size_t) active * 8 * H * 16 * 130);
+        auto *outw = dev_n<float>((size_t) active * nq_wide * H * D);
+        std::vector<double> want_w((size_t) active * nq_wide * H * D, 0.0);
+        for (int a = 0; a < active; ++a) {
+            const int ps = p_slot[a], sl = slot_ids[a];
+            const int klo = std::max(0, ps - window), ncs = ps - klo, nks = ncs + nq_wide;
+            for (int h = 0; h < H; ++h) {
+                const int g = h / (H / Hkv);
+                for (int qi = 0; qi < nq_wide; ++qi) {
+                    std::vector<double> sc(nks, -INFINITY);
+                    double mx = -INFINITY;
+                    for (int j = 0; j < nks; ++j) {
+                        if (j < ncs && klo + j < ps + qi - window) continue;
+                        const float* kr = j < ncs
+                            ? kcw.data() + ((size_t) sl * cap + (klo + j) % cap) * Hkv * D + (size_t) g * D
+                            : kbw.data() + ((size_t) a * nq_wide + (j - ncs)) * Hkv * D + (size_t) g * D;
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d)
+                            dot += (double) qw[((size_t) (a * nq_wide + qi) * H + h) * D + d] * kr[d];
+                        sc[j] = dot * scale;
+                        mx = std::max(mx, sc[j]);
+                    }
+                    double den = 0.0;
+                    for (int j = 0; j < nks; ++j) if (sc[j] > -INFINITY) { sc[j] = std::exp(sc[j] - mx); den += sc[j]; }
+                    for (int d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (int j = 0; j < nks; ++j) {
+                            if (sc[j] == -INFINITY) continue;
+                            const float* vr = j < ncs
+                                ? vcw.data() + ((size_t) sl * cap + (klo + j) % cap) * Hkv * D + (size_t) g * D
+                                : vbw.data() + ((size_t) a * nq_wide + (j - ncs)) * Hkv * D + (size_t) g * D;
+                            acc += sc[j] * vr[d];
+                        }
+                        want_w[((size_t) (a * nq_wide + qi) * H + h) * D + d] = acc / den;
+                    }
+                }
+            }
+        }
+        k::dflash2_attn(dqw, dkcw, dvcw, dpw, window, dkbw, dvbw, nq_wide, H, Hkv, scale, 8, scrw, outw, 0, cap, active, dslots);
+        expect(nq_wide == 12 ? "dflash2_attn nq=12 active=2" : "dflash2_attn nq=16 active=2",
+               host(outw, want_w.size()), want_w, 1e-4, 2e-5);
+        (void) nk_w;
+        release({dqw, dkcw, dvcw, dkbw, dvbw, scrw, outw});
+        release({dpw, dslots});
+    }
     // Also verify vectorized multi-token mv_f16_rows (T=5, K=256)
     constexpr int N = 35, K = 256, T = 5;
     std::vector<uint16_t> W(N * K);
@@ -5391,8 +5455,8 @@ int main(int argc, char** argv) {
     test_attn_res(1, 2304);
     test_attn_probs();
     test_route(384);
-#ifdef STRATA_USE_HIP
     test_fp4_kv_write(true);
+#ifdef STRATA_USE_HIP
     test_route(128);
     test_project_route();
 #endif
@@ -5449,8 +5513,8 @@ int main(int argc, char** argv) {
     test_q8_sequence_widths();
     test_q8_verify_widths();
 #endif
-#ifdef STRATA_USE_HIP
     test_sequence_attention(257, 8, false, false, true);
+#ifdef STRATA_USE_HIP
     test_sequence_attention(238, 8, false, true, false, true);
 #endif
     test_sequence_attention(256, 1, false);

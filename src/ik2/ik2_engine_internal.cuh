@@ -12,6 +12,7 @@
 #include "ik2_sampler.hpp"
 #include "ik2_spec_policy.hpp"
 #include "ik2_head_proxy.cuh"
+#include "../head_bitplane.cuh"
 #include "../spec_metrics.hpp"
 #ifndef STRATA_USE_HIP
 #include "../qwen4/elastic_vmm.hpp"
@@ -195,9 +196,9 @@ struct Layer {
 #ifdef STRATA_USE_HIP
         if (kv_slab_shift > 0 && kc8_slabs && vc8_slabs)
             return k::Fp8KvLayout::global_slabs(paged_kv, fp4_kv, kv_slab_shift, kc8_slabs, vc8_slabs);
-        if (paged_kv) return k::Fp8KvLayout::global_pages(fp4_kv);
         if (fp4_kv && sliding) return k::Fp8KvLayout::fp4_ring(kv_cap);
 #endif
+        if (paged_kv) return k::Fp8KvLayout::global_pages(fp4_kv);
         if (fp4_kv) return k::Fp8KvLayout::global_fp4();
         return sliding ? kv_cap : 0;
     }
@@ -253,6 +254,7 @@ extern cudaEvent_t g_ev;
 extern bool g_overlap;
 extern ik2::cpu::Pool* g_pool;
 extern ik2::HeadProxy g_head_proxy;
+extern tintero::bitplane::HeadBitplane g_head_bitplane;
 extern bool g_kv_vmm_enabled;
 extern double g_t_cpu, g_t_up;
 extern uint64_t g_n_cpu, g_n_wait;

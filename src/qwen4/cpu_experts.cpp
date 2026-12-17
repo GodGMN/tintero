@@ -1,8 +1,11 @@
 // Host (AVX2 + FMA) evaluation of routed MoE experts from GGUF blocks. See cpu_experts.hpp.
 #include "cpu_experts.hpp"
+#include "../ik2/ik2_iq_tables.h"
+#include "iq_lowbit_tables.h"
 
 #include <immintrin.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <atomic>
@@ -13,7 +16,10 @@
 namespace qwen4::cpu {
 namespace {
 
-enum : uint32_t { T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23 };
+enum : uint32_t { T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ3_XXS = 18, T_IQ3_S = 21, T_IQ4_XS = 23 };
+
+alignas(64) static constexpr uint32_t kIQ3XXSGrid[256] = {IK2_IQ3XXS_GRID};
+alignas(64) static constexpr uint32_t kIQ3SGrid[512] = {Q4_IQ3S_GRID};
 
 inline float half_at(const uint8_t* p) {
     uint16_t h;
@@ -26,13 +32,13 @@ inline int block_bytes(uint32_t type) {
         case T_Q4_K: return 144;
         case T_Q5_K: return 176;
         case T_Q6_K: return 210;
+        case T_IQ3_XXS: return 98;
+        case T_IQ3_S: return 110;
         case T_IQ4_XS: return 136;
         default: return 0;
     }
 }
 
-// One 32-weight sub-block: 32 signed bytes q and w[i] = a(half) * q[i] - b, where a0 scales q[0..15]
-// and a1 scales q[16..31].
 struct Sub {
     __m256i q;
     float a0, a1, b;
@@ -47,7 +53,7 @@ inline BlockHead head_of(uint32_t type, const uint8_t* blk) {
         case T_Q4_K:
         case T_Q5_K: return {half_at(blk), half_at(blk + 2)};
         case T_Q6_K: return {half_at(blk + 208), 0.0f};
-        default: return {half_at(blk), 0.0f};   // IQ4_XS
+        default: return {half_at(blk), 0.0f};   // IQ4_XS, IQ3_XXS, IQ3_S
     }
 }
 
@@ -103,11 +109,80 @@ inline Sub sub_iq4xs(const uint8_t* blk, int ib, BlockHead h) {
     return {_mm256_set_m128i(hi, lo), dl, dl, 0.0f};
 }
 
+inline __m256i expand_sign_bits32(uint32_t s32) {
+    const __m256i shuf = _mm256_setr_epi8(
+        0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    const __m256i bits = _mm256_setr_epi8(
+        1,2,4,8,16,32,64,-128, 1,2,4,8,16,32,64,-128,
+        1,2,4,8,16,32,64,-128, 1,2,4,8,16,32,64,-128);
+    const __m256i sb = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(s32)), shuf);
+    const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(sb, bits), bits);
+    return _mm256_or_si256(neg, _mm256_set1_epi8(1));
+}
+
+inline __m256i load_iq3xxs_mag_sgn(const uint8_t* blk, int ib32, BlockHead h, float& db, __m256i& sgn) {
+    uint32_t aux;
+    std::memcpy(&aux, blk + 66 + 4 * ib32, 4);
+    db = h.d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+    const uint8_t* gp = blk + 2 + 8 * ib32;
+    const __m128i lo = _mm_setr_epi32(
+        static_cast<int>(kIQ3XXSGrid[gp[0]]), static_cast<int>(kIQ3XXSGrid[gp[1]]),
+        static_cast<int>(kIQ3XXSGrid[gp[2]]), static_cast<int>(kIQ3XXSGrid[gp[3]]));
+    const __m128i hi = _mm_setr_epi32(
+        static_cast<int>(kIQ3XXSGrid[gp[4]]), static_cast<int>(kIQ3XXSGrid[gp[5]]),
+        static_cast<int>(kIQ3XXSGrid[gp[6]]), static_cast<int>(kIQ3XXSGrid[gp[7]]));
+    uint32_t s32 = 0;
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t s7 = (aux >> (7 * l)) & 127u;
+        const uint32_t s8 = s7 | (static_cast<uint32_t>(std::popcount(s7) & 1) << 7);
+        s32 |= s8 << (8 * l);
+    }
+    sgn = expand_sign_bits32(s32);
+    return _mm256_set_m128i(hi, lo);
+}
+
+inline __m256i load_iq3s_mag_sgn(const uint8_t* blk, int ib32, BlockHead h, float& db, __m256i& sgn) {
+    const uint32_t sc = (blk[106 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 15u;
+    db = h.d * static_cast<float>(1u + 2u * sc);
+    const uint8_t* gp = blk + 2 + 8 * ib32;
+    const uint32_t qh = blk[66 + ib32];
+    const __m128i lo = _mm_setr_epi32(
+        static_cast<int>(kIQ3SGrid[gp[0] | ((qh & 1u) << 8)]),
+        static_cast<int>(kIQ3SGrid[gp[1] | (((qh >> 1) & 1u) << 8)]),
+        static_cast<int>(kIQ3SGrid[gp[2] | (((qh >> 2) & 1u) << 8)]),
+        static_cast<int>(kIQ3SGrid[gp[3] | (((qh >> 3) & 1u) << 8)]));
+    const __m128i hi = _mm_setr_epi32(
+        static_cast<int>(kIQ3SGrid[gp[4] | (((qh >> 4) & 1u) << 8)]),
+        static_cast<int>(kIQ3SGrid[gp[5] | (((qh >> 5) & 1u) << 8)]),
+        static_cast<int>(kIQ3SGrid[gp[6] | (((qh >> 6) & 1u) << 8)]),
+        static_cast<int>(kIQ3SGrid[gp[7] | (((qh >> 7) & 1u) << 8)]));
+    uint32_t s32;
+    std::memcpy(&s32, blk + 74 + 4 * ib32, 4);
+    sgn = expand_sign_bits32(s32);
+    return _mm256_set_m128i(hi, lo);
+}
+
+inline Sub sub_iq3xxs(const uint8_t* blk, int ib32, BlockHead h) {
+    float db;
+    __m256i sgn;
+    const __m256i mag = load_iq3xxs_mag_sgn(blk, ib32, h, db, sgn);
+    return {_mm256_sign_epi8(mag, sgn), db, db, 0.0f};
+}
+
+inline Sub sub_iq3s(const uint8_t* blk, int ib32, BlockHead h) {
+    float db;
+    __m256i sgn;
+    const __m256i mag = load_iq3s_mag_sgn(blk, ib32, h, db, sgn);
+    return {_mm256_sign_epi8(mag, sgn), db, db, 0.0f};
+}
+
 inline Sub sub_of(uint32_t type, const uint8_t* blk, int g, BlockHead h) {
     switch (type) {
         case T_Q4_K: return sub_q4k_q5k(blk, g, h, false);
         case T_Q5_K: return sub_q4k_q5k(blk, g, h, true);
         case T_Q6_K: return sub_q6k(blk, g, h);
+        case T_IQ3_XXS: return sub_iq3xxs(blk, g, h);
+        case T_IQ3_S: return sub_iq3s(blk, g, h);
         default: return sub_iq4xs(blk, g, h);
     }
 }
@@ -250,6 +325,167 @@ private:
     std::atomic<int> spin_us_{2000};
 };
 
+struct alignas(32) Q8Block {
+    int8_t q[32];
+    float d;
+    float s;
+};
+
+inline void quantize_q8_1(const float* x, int K, Q8Block* out) {
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const int nb = K / 32;
+    for (int i = 0; i < nb; ++i) {
+        const float* xp = x + i * 32;
+        const __m256 v0 = _mm256_loadu_ps(xp);
+        const __m256 v1 = _mm256_loadu_ps(xp + 8);
+        const __m256 v2 = _mm256_loadu_ps(xp + 16);
+        const __m256 v3 = _mm256_loadu_ps(xp + 24);
+        out[i].s = hsum(_mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3)));
+        const __m256 am = _mm256_max_ps(
+            _mm256_max_ps(_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask)),
+            _mm256_max_ps(_mm256_and_ps(v2, abs_mask), _mm256_and_ps(v3, abs_mask)));
+        __m128 am128 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+        am128 = _mm_max_ps(am128, _mm_movehl_ps(am128, am128));
+        am128 = _mm_max_ss(am128, _mm_movehdup_ps(am128));
+        const float maxv = _mm_cvtss_f32(am128);
+        out[i].d = maxv / 127.0f;
+        const __m256 vid = _mm256_set1_ps(maxv > 0.0f ? (127.0f / maxv) : 0.0f);
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m128i b01 = _mm_packs_epi16(
+            _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1)),
+            _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1)));
+        const __m128i b23 = _mm_packs_epi16(
+            _mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extracti128_si256(i2, 1)),
+            _mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extracti128_si256(i3, 1)));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(out[i].q), _mm256_set_m128i(b23, b01));
+    }
+}
+
+inline __m256i dot32_u8_s8(__m256i wu, __m256i xs) {
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(wu, xs), _mm256_set1_epi16(1));
+}
+
+template <uint32_t TYPE, int NT_STATIC>
+void matvec_rows_q8_t(const uint8_t* w, size_t rb, int K, int r0, int r1,
+                      const Q8Block* const* xq, int nt_dyn, float* const* y) {
+    const int nt = (NT_STATIC > 0) ? NT_STATIC : nt_dyn;
+    constexpr int kCap = (NT_STATIC > 0) ? NT_STATIC : kMaxTokens;
+    const int nb = K / 256;
+    const int bb = block_bytes(TYPE);
+    const __m256i mask4 = _mm256_set1_epi8(0x0F);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + size_t(r) * rb;
+        __m256 acc[kCap];
+        float off[kCap];
+        for (int t = 0; t < nt; ++t) {
+            acc[t] = _mm256_setzero_ps();
+            off[t] = 0.0f;
+        }
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + size_t(b) * bb;
+            const BlockHead h = head_of(TYPE, blk);
+            if constexpr (TYPE == T_Q4_K) {
+                const uint8_t* sc = blk + 4;
+                for (int s = 0; s < 4; ++s) {
+                    const int g0 = 2 * s, g1 = g0 + 1;
+                    int s0, m0, s1, m1;
+                    if (g0 < 4) {
+                        s0 = sc[g0] & 63; m0 = sc[g0 + 4] & 63;
+                        s1 = sc[g1] & 63; m1 = sc[g1 + 4] & 63;
+                    } else {
+                        s0 = (sc[g0 + 4] & 15) | ((sc[g0 - 4] >> 6) << 4);
+                        m0 = (sc[g0 + 4] >> 4) | ((sc[g0] >> 6) << 4);
+                        s1 = (sc[g1 + 4] & 15) | ((sc[g1 - 4] >> 6) << 4);
+                        m1 = (sc[g1 + 4] >> 4) | ((sc[g1] >> 6) << 4);
+                    }
+                    const __m256i packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 16 + 32 * s));
+                    const __m256i v0 = _mm256_and_si256(packed, mask4);
+                    const __m256i v1 = _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask4);
+                    const float ds0 = h.d * static_cast<float>(s0), dm0 = h.dmin * static_cast<float>(m0);
+                    const float ds1 = h.d * static_cast<float>(s1), dm1 = h.dmin * static_cast<float>(m1);
+                    const int ib0 = b * 8 + g0;
+                    for (int t = 0; t < nt; ++t) {
+                        const Q8Block& qb0 = xq[t][ib0];
+                        const Q8Block& qb1 = xq[t][ib0 + 1];
+                        const __m256i p0 = dot32_u8_s8(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(qb0.q)));
+                        const __m256i p1 = dot32_u8_s8(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(qb1.q)));
+                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds0 * qb0.d), _mm256_cvtepi32_ps(p0), acc[t]);
+                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds1 * qb1.d), _mm256_cvtepi32_ps(p1), acc[t]);
+                        off[t] = std::fmaf(dm1, qb1.s, std::fmaf(dm0, qb0.s, off[t]));
+                    }
+                }
+            } else if constexpr (TYPE == T_IQ3_XXS || TYPE == T_IQ3_S) {
+                for (int g = 0; g < 8; ++g) {
+                    float db;
+                    __m256i sgn;
+                    const __m256i mag = (TYPE == T_IQ3_XXS)
+                        ? load_iq3xxs_mag_sgn(blk, g, h, db, sgn)
+                        : load_iq3s_mag_sgn(blk, g, h, db, sgn);
+                    const int ib = b * 8 + g;
+                    for (int t = 0; t < nt; ++t) {
+                        const Q8Block& qb = xq[t][ib];
+                        const __m256i xs = _mm256_sign_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(qb.q)), sgn);
+                        const __m256i p = dot32_u8_s8(mag, xs);
+                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(db * qb.d), _mm256_cvtepi32_ps(p), acc[t]);
+                    }
+                }
+            } else {
+                for (int g = 0; g < 8; ++g) {
+                    const Sub s = sub_of(TYPE, blk, g, h);
+                    const int ib = b * 8 + g;
+                    if constexpr (TYPE == T_Q5_K) {
+                        for (int t = 0; t < nt; ++t) {
+                            const Q8Block& qb = xq[t][ib];
+                            const __m256i p = dot32_u8_s8(s.q, _mm256_load_si256(reinterpret_cast<const __m256i*>(qb.q)));
+                            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(s.a0 * qb.d), _mm256_cvtepi32_ps(p), acc[t]);
+                            off[t] = std::fmaf(s.b, qb.s, off[t]);
+                        }
+                    } else {
+                        const __m256i q_abs = _mm256_abs_epi8(s.q);
+                        for (int t = 0; t < nt; ++t) {
+                            const Q8Block& qb = xq[t][ib];
+                            const __m256i xs = _mm256_sign_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(qb.q)), s.q);
+                            const __m256i p = dot32_u8_s8(q_abs, xs);
+                            if constexpr (TYPE == T_Q6_K) {
+                                const __m256 scv = _mm256_set_m128(_mm_set1_ps(s.a1 * qb.d), _mm_set1_ps(s.a0 * qb.d));
+                                acc[t] = _mm256_fmadd_ps(scv, _mm256_cvtepi32_ps(p), acc[t]);
+                            } else {
+                                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(s.a0 * qb.d), _mm256_cvtepi32_ps(p), acc[t]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < nt; ++t) y[t][r] = hsum(acc[t]) - off[t];
+    }
+}
+
+template <uint32_t TYPE>
+void matvec_rows_q8_dispatch(const uint8_t* w, size_t rb, int K, int r0, int r1,
+                             const Q8Block* const* xq, int nt, float* const* y) {
+    if (nt == 1) { matvec_rows_q8_t<TYPE, 1>(w, rb, K, r0, r1, xq, 1, y); return; }
+    if (nt == 2) { matvec_rows_q8_t<TYPE, 2>(w, rb, K, r0, r1, xq, 2, y); return; }
+    if (nt == 3) { matvec_rows_q8_t<TYPE, 3>(w, rb, K, r0, r1, xq, 3, y); return; }
+    if (nt == 4) { matvec_rows_q8_t<TYPE, 4>(w, rb, K, r0, r1, xq, 4, y); return; }
+    matvec_rows_q8_t<TYPE, 0>(w, rb, K, r0, r1, xq, nt, y);
+}
+
+void matvec_rows_q8(uint32_t type, const uint8_t* w, size_t rb, int K, int r0, int r1,
+                    const Q8Block* const* xq, int nt, float* const* y) {
+    switch (type) {
+        case T_Q4_K: matvec_rows_q8_dispatch<T_Q4_K>(w, rb, K, r0, r1, xq, nt, y); break;
+        case T_Q5_K: matvec_rows_q8_dispatch<T_Q5_K>(w, rb, K, r0, r1, xq, nt, y); break;
+        case T_Q6_K: matvec_rows_q8_dispatch<T_Q6_K>(w, rb, K, r0, r1, xq, nt, y); break;
+        case T_IQ3_XXS: matvec_rows_q8_dispatch<T_IQ3_XXS>(w, rb, K, r0, r1, xq, nt, y); break;
+        case T_IQ3_S: matvec_rows_q8_dispatch<T_IQ3_S>(w, rb, K, r0, r1, xq, nt, y); break;
+        default: matvec_rows_q8_dispatch<T_IQ4_XS>(w, rb, K, r0, r1, xq, nt, y); break;
+    }
+}
+
 SpinPool& pool() {
     static SpinPool p;
     return p;
@@ -257,7 +493,9 @@ SpinPool& pool() {
 
 }  // namespace
 
-bool supported(uint32_t t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_IQ4_XS; }
+bool supported(uint32_t t) {
+    return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
+}
 
 size_t row_bytes(uint32_t t, int K) { return size_t(K / 256) * size_t(block_bytes(t)); }
 
@@ -297,6 +535,41 @@ void dequant_row_scalar(uint32_t type, const uint8_t* row, int K, float* dst) {
                     dst[b * 256 + g * 32 + lane] = d * sc * ((low | (high << 4)) - 32);
                 }
             }
+        } else if (type == T_IQ3_XXS) {
+            const float d = half_at(blk);
+            for (int ib = 0; ib < 8; ++ib) {
+                uint32_t aux;
+                std::memcpy(&aux, blk + 66 + 4 * ib, 4);
+                const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t s7 = (aux >> (7 * l)) & 127u;
+                    const uint32_t signs = s7 | (static_cast<uint32_t>(std::popcount(s7) & 1) << 7);
+                    const uint32_t g0 = kIQ3XXSGrid[blk[2 + 8 * ib + 2 * l]];
+                    const uint32_t g1 = kIQ3XXSGrid[blk[2 + 8 * ib + 2 * l + 1]];
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t g = (j < 4) ? g0 : g1;
+                        const float w = static_cast<float>((g >> (8 * (j & 3))) & 0xFFu);
+                        dst[b * 256 + ib * 32 + l * 8 + j] = db * w * (((signs >> j) & 1u) ? -1.0f : 1.0f);
+                    }
+                }
+            }
+        } else if (type == T_IQ3_S) {
+            const float d = half_at(blk);
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint32_t sc = (blk[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15u;
+                const float db = d * static_cast<float>(1u + 2u * sc);
+                const uint32_t qh = blk[66 + ib];
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t signs = blk[74 + 4 * ib + l];
+                    const uint32_t g0 = kIQ3SGrid[blk[2 + 8 * ib + 2 * l] | (((qh >> (2 * l)) & 1u) << 8)];
+                    const uint32_t g1 = kIQ3SGrid[blk[2 + 8 * ib + 2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8)];
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t g = (j < 4) ? g0 : g1;
+                        const float w = static_cast<float>((g >> (8 * (j & 3))) & 0xFFu);
+                        dst[b * 256 + ib * 32 + l * 8 + j] = db * w * (((signs >> j) & 1u) ? -1.0f : 1.0f);
+                    }
+                }
+            }
         } else {
             const float d = half_at(blk);
             const uint32_t sh = uint32_t(blk[2]) | (uint32_t(blk[3]) << 8);
@@ -319,6 +592,8 @@ void matvec_rows(uint32_t type, const uint8_t* w, size_t rb, int K, int r0, int 
         case T_Q4_K: matvec_rows_t<T_Q4_K>(w, rb, K, r0, r1, x, xsum32, nt, y); break;
         case T_Q5_K: matvec_rows_t<T_Q5_K>(w, rb, K, r0, r1, x, xsum32, nt, y); break;
         case T_Q6_K: matvec_rows_t<T_Q6_K>(w, rb, K, r0, r1, x, xsum32, nt, y); break;
+        case T_IQ3_XXS: matvec_rows_t<T_IQ3_XXS>(w, rb, K, r0, r1, x, xsum32, nt, y); break;
+        case T_IQ3_S: matvec_rows_t<T_IQ3_S>(w, rb, K, r0, r1, x, xsum32, nt, y); break;
         default: matvec_rows_t<T_IQ4_XS>(w, rb, K, r0, r1, x, xsum32, nt, y); break;
     }
 }
@@ -336,22 +611,28 @@ void run_layer(const LayerDesc& d, const ExpertJob* jobs, int n_jobs, const floa
     if (n_jobs <= 0) return;
     const int W = d.width, F = d.ff;
     // The scheduler thread is the only caller, so these scratch buffers can be static.
-    static std::vector<float> xsum, g, u, mid, msum;
-    xsum.resize(size_t(M) * (W / 32));
-    for (int m = 0; m < M; ++m) block_sums32(hidden + size_t(m) * W, W, xsum.data() + size_t(m) * (W / 32));
+    static std::vector<Q8Block> xq, mq;
+    static std::vector<float> g, u, mid;
+    xq.resize(size_t(M) * (W / 32));
+    for (int m = 0; m < M; ++m) quantize_q8_1(hidden + size_t(m) * W, W, xq.data() + size_t(m) * (W / 32));
     const size_t per_job = size_t(kMaxTokens) * F;
     g.resize(size_t(n_jobs) * per_job);
     u.resize(size_t(n_jobs) * per_job);
     mid.resize(size_t(n_jobs) * per_job);
-    msum.resize(size_t(n_jobs) * kMaxTokens * (F / 32));
+    mq.resize(size_t(n_jobs) * kMaxTokens * (F / 32));
 
-    constexpr int kGateChunk = 64, kDownChunk = 256;
-    const int gate_chunks = (F + kGateChunk - 1) / kGateChunk;
-    const int down_chunks = (W + kDownChunk - 1) / kDownChunk;
-    if (threads <= 0) threads = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 16);
+    if (threads <= 0) {
+        const int hw = static_cast<int>(std::thread::hardware_concurrency());
+        // Physical cores avoid SMT contention on AVX2 FMA/load units (e.g. 6 threads on 6C/12T).
+        threads = std::clamp(hw >= 8 ? (hw / 2) : hw, 1, 16);
+    }
     SpinPool& P = pool();
     P.set_spin_us(spin_us);
     P.resize(threads);
+
+    // Balance task granularity across physical workers so nj=1..3 avoids partial last waves.
+    const int gate_chunks = (n_jobs == 1) ? std::max(1, (threads + 1) / 2) : std::max(1, (F + 127) / 128);
+    const int down_chunks = (n_jobs == 1) ? std::max(1, threads) : std::max(1, (W + 341) / 342);
 
     // Phase A: gate and up rows of every missed expert.
     P.run(n_jobs * gate_chunks * 2, [&](int task) {
@@ -360,27 +641,25 @@ void run_layer(const LayerDesc& d, const ExpertJob* jobs, int n_jobs, const floa
         const bool is_up = rem >= gate_chunks;
         const int c = is_up ? rem - gate_chunks : rem;
         const ExpertJob& job = jobs[j];
-        const float* xs[kMaxTokens];
-        const float* sums[kMaxTokens];
+        const Q8Block* xs[kMaxTokens];
         float* ys[kMaxTokens];
         float* base = (is_up ? u.data() : g.data()) + size_t(j) * per_job;
         for (int t = 0; t < job.nt; ++t) {
-            xs[t] = hidden + size_t(job.token[t]) * W;
-            sums[t] = xsum.data() + size_t(job.token[t]) * (W / 32);
+            xs[t] = xq.data() + size_t(job.token[t]) * (W / 32);
             ys[t] = base + size_t(t) * F;
         }
-        const int r0 = c * kGateChunk, r1 = std::min(F, r0 + kGateChunk);
-        if (is_up) matvec_rows(d.up_type, job.up, d.up_rb, W, r0, r1, xs, sums, job.nt, ys);
-        else matvec_rows(d.gate_type, job.gate, d.gate_rb, W, r0, r1, xs, sums, job.nt, ys);
+        const int r0 = (c * F) / gate_chunks, r1 = ((c + 1) * F) / gate_chunks;
+        if (is_up) matvec_rows_q8(d.up_type, job.up, d.up_rb, W, r0, r1, xs, job.nt, ys);
+        else matvec_rows_q8(d.gate_type, job.gate, d.gate_rb, W, r0, r1, xs, job.nt, ys);
     });
-    // SwiGLU, as the GPU kernels: (g * sigmoid(g)) * u.
+    // SwiGLU, as the GPU kernels: (g * sigmoid(g)) * u, then quantize mid to Q8_1 for down.
     for (int j = 0; j < n_jobs; ++j) {
         for (int t = 0; t < jobs[j].nt; ++t) {
             const float* gp = g.data() + size_t(j) * per_job + size_t(t) * F;
             const float* up = u.data() + size_t(j) * per_job + size_t(t) * F;
             float* mp = mid.data() + size_t(j) * per_job + size_t(t) * F;
             for (int i = 0; i < F; ++i) mp[i] = (gp[i] * (1.0f / (1.0f + std::exp(-gp[i])))) * up[i];
-            block_sums32(mp, F, msum.data() + (size_t(j) * kMaxTokens + t) * (F / 32));
+            quantize_q8_1(mp, F, mq.data() + (size_t(j) * kMaxTokens + t) * (F / 32));
         }
     }
     // Phase B: down rows, written straight into each routed slot's down_parts row.
@@ -388,16 +667,14 @@ void run_layer(const LayerDesc& d, const ExpertJob* jobs, int n_jobs, const floa
         const int j = task / down_chunks;
         const int c = task % down_chunks;
         const ExpertJob& job = jobs[j];
-        const float* xs[kMaxTokens];
-        const float* sums[kMaxTokens];
+        const Q8Block* xs[kMaxTokens];
         float* ys[kMaxTokens];
         for (int t = 0; t < job.nt; ++t) {
-            xs[t] = mid.data() + size_t(j) * per_job + size_t(t) * F;
-            sums[t] = msum.data() + (size_t(j) * kMaxTokens + t) * (F / 32);
+            xs[t] = mq.data() + (size_t(j) * kMaxTokens + t) * (F / 32);
             ys[t] = parts + size_t(job.slot[t]) * W;
         }
-        const int r0 = c * kDownChunk, r1 = std::min(W, r0 + kDownChunk);
-        matvec_rows(d.down_type, job.down, d.down_rb, F, r0, r1, xs, sums, job.nt, ys);
+        const int r0 = (c * W) / down_chunks, r1 = ((c + 1) * W) / down_chunks;
+        matvec_rows_q8(d.down_type, job.down, d.down_rb, F, r0, r1, xs, job.nt, ys);
     });
 }
 

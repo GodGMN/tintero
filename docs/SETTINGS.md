@@ -241,6 +241,94 @@ same arguments and result: a note after it`, `tintero:loop_guard_tool_repeats_to
 Off for the server: `TINTERO_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
 with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completions, Anthropic Messages).
 
+## Parking inactive conversations on disk
+
+Use an existing private directory on a local SSD. The native CUDA and HIP engines use temporary files.
+Set `TINTERO_SLOT_DISK_DIR` to choose their location. The system temporary directory is the default
+and may be a RAM filesystem. The files contain unencrypted model state and disappear when closed.
+To reuse prompts across restarts, see [Persistent text prefixes](#persistent-text-prefixes).
+
+For Qwen4, this example keeps one conversation active and up to seven inactive, with 1 GiB
+of RAM and 16 GiB of disk space for parked payloads. Add these values to the run config.
+
+```json
+{
+  "env": {
+    "TINTERO_QWEN4_PREFIX": "1",
+    "TINTERO_QWEN4_BATCH": "1",
+    "TINTERO_QWEN4_CACHE_SLOTS": "8",
+    "TINTERO_QWEN4_SLOT_PARK_MIB": "1024",
+    "TINTERO_QWEN4_SLOT_DISK_MIB": "16384"
+  }
+}
+```
+
+For Inkling use `IK2_BATCH=1`, `IK2_CACHE_SLOTS=8`, `IK2_SLOT_PARK_MIB=1024` and
+`IK2_SLOT_DISK_MIB=16384`. Each conversation can use the full requested context.
+The engine keeps the active KV allocation on the GPU. Multiple Inkling slots disable
+elastic VMM and slab growth, so check the VRAM required for the selected context.
+
+With disk enabled, the engine packs live rows and moves the least recently used RAM entries to disk.
+Set the RAM budget to zero for disk-only parking. The budgets cover retained payloads.
+Allow additional RAM for session metadata, checkpoints, OS file caching and up to two payloads
+during a swap. One background writer runs at a time. Switching again may wait for it.
+Restoring a prefix reads and checks the file synchronously before uploading it to the GPU.
+Oversized entries, I/O errors and damaged files cause a fresh prefill.
+
+Check `slot_disk_mib` in `/health`. Enable `TINTERO_QWEN4_BATCH_TRACE=1` or `IK2_SLOT_TRACE=1`
+to log restored bytes and file read time. To compare cold prefill, RAM and disk on a single model,
+run the following with the server stopped. The benchmark uses synthetic token IDs, switches between
+three prompts and checks the first prompt's greedy output on return. It reports time to first token,
+reused tokens and memory. File reads may hit the OS page cache.
+
+```sh
+python3 tools/prefix_disk_bench.py --engine build/tintero --model /path/to/model.gguf --directory /path/to/ssd
+```
+
+## Persistent text prefixes
+
+On Linux the native engine can save a completed text prompt, including its KV, recurrent state
+and final logits, before generating the reply. After restarting, load the same model and send the
+conversation history as usual. An exact match can use the saved logits. For an extended prompt,
+Inkling resumes at the saved length and Qwen4 can replay the last incomplete chunk. The client
+still manages the chat history. Model startup and processing new tokens still take time.
+
+This feature is off by default. Create a dedicated local directory owned by the account running
+the engine, for example with `install -d -m 700 "$HOME/.local/share/tintero/prefixes"`.
+Set both variables in the engine environment. Use the absolute path visible to the engine in
+a JSON run config. The example allows up to 8 GiB.
+
+```sh
+export TINTERO_PREFIX_PERSIST_DIR="$HOME/.local/share/tintero/prefixes"
+export TINTERO_PREFIX_PERSIST_MIB=8192
+```
+
+- Inkling requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-backed KV and no drafter.
+  Select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed.
+- Qwen4 requires `TINTERO_QWEN4_PREFIX=1`. DFlash and requests with system-prefix hints are excluded.
+- Image requests, LoRA and block projection configurations skip persistence. A single slot works.
+  The persistent budget is independent of temporary slot parking. Enabling both can write the same
+  context twice. Allow RAM for one additional packed snapshot and disk bandwidth for each new prompt.
+- Files contain **unencrypted token IDs, logits and model state**. Use a separate directory per trusted
+  user and engine. One process holds the directory lock. A busy or unsafe directory disables persistence.
+  To clear the cache, stop the engine and remove the dedicated directory. Unsetting the variables
+  stops future use and leaves existing files on disk.
+- At most 64 snapshots share the budget. The engine evicts older entries and removes files unused for
+  seven days on the next cache operation. It publishes writes atomically and waits for the background
+  writer on normal shutdown. An interrupted write can lose the newest prompt.
+- Matching requires the same executable and GGUF shard identities (local file metadata), context size,
+  compatible engine settings and matching token IDs. Changing builds or moving weights can invalidate
+  entries. A missing, incompatible or damaged snapshot falls back to prompt processing.
+
+To test with synthetic prompts, add `--restart` to the benchmark. It uses a private temporary directory,
+starts a new engine for each request and checks greedy output for the original prompt and a four-token
+extension against cold runs. It reports engine startup separately from time to first token. Use a depth
+aligned to the Qwen4 prefill chunk to measure full reuse.
+
+```sh
+python3 tools/prefix_disk_bench.py --restart --engine build/tintero --model /path/to/model.gguf --directory /path/to/ssd --depth 32768 --context 36864
+```
+
 ## Qwen4 concurrent batching
 
 By default the native Qwen4 engine serves one active request at a time. Set `TINTERO_QWEN4_BATCH` to serve multiple concurrent conversations on one GPU; admission is independent of the 16-token speculative verification window and scales down automatically when VRAM is tight.
@@ -248,8 +336,9 @@ By default the native Qwen4 engine serves one active request at a time. Set `TIN
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `TINTERO_QWEN4_BATCH` | `1` | Requested concurrent active slots on one GPU (`1` to `32`, with or without MTP / DFlash2 drafters, block projection, or live LoRA). Actual `active_slots` is clamped to what fits in free VRAM plus shrinkable expert cache after reserving per-slot state and batch workspace scratch. |
-| `TINTERO_QWEN4_CACHE_SLOTS` | `TINTERO_QWEN4_BATCH` | Total reusable prefix slots (`TINTERO_QWEN4_BATCH` to `64`). Slots beyond `active_slots` park inactive prefixes in host RAM when `TINTERO_QWEN4_PREFIX=1` and `TINTERO_QWEN4_SLOT_PARK_MIB > 0`. |
+| `TINTERO_QWEN4_CACHE_SLOTS` | `TINTERO_QWEN4_BATCH` | Total reusable prefix slots (`TINTERO_QWEN4_BATCH` to `64`). With `TINTERO_QWEN4_PREFIX=1`, slots beyond `active_slots` use the RAM and disk budgets below. |
 | `TINTERO_QWEN4_SLOT_PARK_MIB` | `0` | Host RAM budget in MiB (`0` to `65536`) for parked conversation prefixes beyond `active_slots`. |
+| `TINTERO_QWEN4_SLOT_DISK_MIB` | `0` | Additional disk budget in MiB for [inactive conversations](#parking-inactive-conversations-on-disk). Zero disables disk writes. |
 
 See [docs/qwen4/README.md](qwen4/README.md#concurrent-requests-and-prefix-slots) for examples and benchmark commands.
 
@@ -265,6 +354,7 @@ residual stream. The same setting applies while reading the prompt, decoding and
 | `QWEN4_ABLATE_LAYERS` | `8:36` | Half-open range of zero-based target layers, specified as `LO:HI`. |
 | `QWEN4_ABLATE_SCALE` | `1.55` | Positive finite scale applied to both directions. |
 | `QWEN4_ABLATE_RANK`, `QWEN4_ABLATE_SITE` | `2`, `block` | These are the supported rank and projection site. |
+| `QWEN4_HEAD_BITPLANE` (alias `TINTERO_QWEN4_HEAD_BITPLANE`) | `auto` | Exact 2-stage Cauchy-Schwarz bit-plane LM head for greedy decoding and speculative verification on CUDA SM 80+ (`Q8_0`, `Q6_K`, `Q4_K`, `Q5_K`; CUDA-graph safe, 0 false negatives). Streams a coalesced 4-bit upper plane (~50% bandwidth) via INT8 Tensor Cores (`m16n8k32`), tightens the bound with a 1-warp exact seed pass, and evaluates exact FP32 dot products only on surviving 16-row tiles. `auto` enables when all experts fit on GPU with >= 512 MiB spare VRAM and `TINTERO_QWEN4_HEAD_PROXY` is off; `1` forces it and reserves its VRAM upfront; `0` disables it. |
 
 The stock presets load the bundled direction automatically and keep ablation off by default,
 so requests get the stock model unless they pass `"ablate": true`. To enable ablation by default
@@ -317,7 +407,7 @@ The adapter stack is fixed for the engine process. Prefill, decode and DFlash2 v
 
 ### Serve adapter aliases
 
-Set `lora_directory` in a native Qwen4 or Inkling run config whose engine arguments load the base model. The directory must exist and be writable only by trusted operators. Live aliases require model management, a build that supports live LoRA, and single-slot serving on Inkling (`IK2_BATCH=1`; Qwen4 also supports multi-slot live LoRA). Startup `--lora` and live aliases are separate modes.
+Set `lora_directory` in a native Qwen4 or Inkling run config whose engine arguments load the base model. The directory must exist and be writable only by trusted operators. Live aliases require model management and a build that supports live LoRA. Both engines can serve multiple slots. Inkling groups ready requests by adapter generation and rotates between groups after each decode step. Startup `--lora` and live aliases are separate modes.
 
 ```json
 {
@@ -350,7 +440,7 @@ Use the base model ID from `GET /v1/models` to return to the base. Chat Completi
 
 A successful load of an existing alias replaces it for subsequent requests. Tintero stages a private copy of the adapter before validating and uploading it. If validation or allocation fails, the previous alias remains available. Unload removes an alias from discovery immediately. Requests already accepted keep their original generation, including queued and streaming work. Tintero releases retired factors after the last such request finishes. Requests for an unknown model ID in live mode receive HTTP 404. Use an atomic file replacement when publishing a new GGUF to the directory.
 
-`lora_cache_mib` caps the saved prompt data in host RAM across all variants. The default is 256 MiB, and 0 disables live prefix reuse. Tintero retains the latest reusable prompt for each variant and evicts the least recently used entry when needed. It saves KV rows, recurrent state and prompt logits so a return to a variant can restore an exact prompt or continue at a saved chunk boundary. Replacing an adapter creates a new generation with its own scale and cache identity. Cache misses use normal prefill.
+For Qwen4 and single-slot Inkling, `lora_cache_mib` caps the saved prompt data in host RAM across all variants. The default is 256 MiB, and 0 disables live prefix reuse. Tintero retains the latest reusable prompt for each variant and evicts the least recently used entry when needed. It saves KV rows, recurrent state and prompt logits so a return to a variant can restore an exact prompt or continue at a saved chunk boundary. Replacing an adapter creates a new generation with its own scale and cache identity. Cache misses use normal prefill.
 
 Run the HTTP protocol fixture without CUDA using `python3 -m unittest serve.test_live_lora`. On a CUDA machine, run `python3 tools/qwen4_live_lora_check.py build/tintero` for Qwen4 or `python3 tools/ik2_live_lora_check.py <model.gguf> build/tintero` for Inkling to check cold-process parity, cache reuse and eviction, and memory release. Pass `--batch` to `qwen4_live_lora_check.py` to test concurrent multi-slot live LoRA with live load/unload while serving, `--dflash` to exercise a synthetic drafter, or `--projection` to check cache reuse across per-request projection modes.
 
@@ -377,10 +467,11 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | --- | --- | --- |
 | `IK2_FUSED_ROUTER` | `0` | HIP only. Fuse FP16 router projection, biased sigmoid top-8 selection and weight normalization for 128 experts and 16–64 batched rows. Single-token decode keeps the wider `mv_f16` + `route_token` path. |
 | `IK2_KV` | `f16` | Accepted values: `f16` (alias `fp16`), `fp8` (alias `e4m3`), `fp8-global`, `fp4-global`, and `fp4` (HIP only). `fp8` stores all KV layers in FP8 E4M3 (half the bytes of FP16: 16 KB vs 32 KB per token for global layers; against the reference it changed 5 of 48 top-1 tokens where FP16 changed none, docs/INKLING2.md 6.1). `fp8-global` stores global layers in FP8 E4M3 and keeps sliding layers in FP16. On CUDA (SM 80+) and HIP (RDNA 3/3.5), `fp4-global` packs global K and V into E2M1 blocks (72 bytes per 128-channel head for K and 72 for V, including scales) and keeps sliding layers in FP8 E4M3. On HIP, `fp4` also packs the sliding-window ring in E2M1; CUDA rejects `fp4` at startup. Both FP4 modes require 128-wide heads. |
-| `IK2_PAGED_KV` | `0` | HIP only (CUDA rejects `1` at startup). Set `1` to store global KV in 16-token pages. Requires quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`) and 128-wide heads. |
+| `IK2_PAGED_KV` | `0` | Set `1` to store global KV in 16-token pages on HIP or CUDA. CUDA sparse decode requires this option to stay off. Requires quantized global KV (`fp8`, `fp8-global`, `fp4-global` or HIP-only `fp4`) and 128-wide heads. |
 | `IK2_BATCH` | `1` | Maximum concurrent active requests in `--serve` mode (`1` to `32`; up to `8` when combined with `--draft`). When `> 1`, `--max-context` is divided across the batch slots and `--cache-slots` must be omitted or equal to `IK2_BATCH`. |
-| `IK2_CACHE_SLOTS` | `1` | Number of resident conversation cache slots (same as `--cache-slots`). Single-GPU `--serve` only. Without `IK2_SLOT_PARK_MIB`, `--max-context` is divided evenly across slots. |
-| `IK2_SLOT_PARK_MIB` | `0` | Pinned host RAM budget in MiB for non-active conversation caches when `--cache-slots` / `IK2_CACHE_SLOTS > 1` and `IK2_BATCH == 1` (ignored with a warning when `IK2_BATCH > 1`). Keeps one full `--max-context` cache per slot instead of dividing `--max-context` across slots, lazily pinning each slot's host slab on first park; caches that exceed the budget or OS pin limit are dropped gracefully and their conversations restart when selected again. |
+| `IK2_CACHE_SLOTS` | `1` | Number of resident conversation cache slots (same as `--cache-slots`). Single-GPU `--serve` only. When both parking budgets are zero, `--max-context` is divided evenly across slots. |
+| `IK2_SLOT_DISK_MIB` | `0` | Disk budget in MiB for [inactive conversations](#parking-inactive-conversations-on-disk). Requires multiple slots and `IK2_BATCH=1`. |
+| `IK2_SLOT_PARK_MIB` | `0` | With disk enabled and `IK2_BATCH=1`, the budget covers packed live rows in host RAM. Otherwise in single-slot mode (`--cache-slots` / `IK2_CACHE_SLOTS > 1` and `IK2_BATCH == 1`), this is the pinned host RAM budget in MiB for non-active conversation caches, keeping one full `--max-context` cache per slot instead of dividing `--max-context` across slots and lazily pinning each slot's host slab on first park; caches that exceed the budget or OS pin limit are dropped gracefully and their conversations restart when selected again. With batching (`IK2_BATCH > 1`), this budget instead saves text prompt checkpoints in pinned RAM and evicts the least recently used first; a longer prompt can reuse a matching prefix with the same adapter generation and ablation setting while active slots still share the context budget. |
 | `IK2_SEED` | random each start | Base seed for sampled requests that send no `seed`. Unset, each engine start draws a fresh one, so a restart does not repeat earlier samples. A request's own `seed` always reproduces. |
 | `IK2_WARM` | model profile | Read expert counts from this file at startup. An empty value starts cold. |
 | `IK2_POP_OUT` | model profile | Save the updated counts here on clean shutdown. An empty value disables saving. The resident decoder normally counts on the GPU. An explicit output path selects the existing host profiling path. |
@@ -407,6 +498,7 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_SERVED_ARENA`, `IK2_SERVED_ARENA_SLOTS` | `1`, `48` | `IK2_GPU_SERVED` shared per-token miss arena. Replaces fixed per-visit reserve slots across all layers (~1.88 GiB on Inkling-2-Mini) with a compact shared arena (default 48 slots for looped-core cross-pass reuse) plus a K-slot scratch buffer (reused as the prefill staging ring), freeing ~1.6-1.7 GiB for hot VRAM experts and promoting winners via fast D2D/H2D copies. Set `IK2_SERVED_ARENA=0` to restore per-visit reserves. |
 | `IK2_SERVED_DIRECT_FETCH`, `IK2_SERVED_DIRECT_MARGIN` | `1`, `0` | `IK2_GPU_SERVED` direct fetch-admission (requires `IK2_SERVED_ARENA=1` and hot VRAM slots). Pre-computes each layer's coldest active hot-slot candidates at token end and uploads them with expert scores so the CUDA-graph pick splitter writes qualifying misses directly into an unrouted, unclaimed victim slot (updating `tab_blob` in place on GPU). Eliminates post-token D2D/H2D promotion copies for admitted misses, frees shared arena slots, makes promoted experts immediately resident for later looped-core passes, and respects `IK2_KV_VMM` elastic hot-pool shrinking. `IK2_SERVED_DIRECT_MARGIN` adds a non-negative score margin required above the victim's decayed score. Set `IK2_SERVED_DIRECT_FETCH=0` to promote only via post-token D2D/H2D copies. |
 | `IK2_KV_VMM` | auto (CUDA) | CUDA only (single-GPU, single-slot, unmanaged KV, `--max-context > 4096`, global KV > 64 MiB). Reserves global KV caches via CUDA Virtual Memory Management (`cuMemAddressReserve`), maps only the active context (starting at 4,096 tokens), keeps one contiguous virtual address space so CUDA graphs stay valid across growth, trades elastic hot-expert VRAM chunks when context grows to 128K-256K under `IK2_GPU_SERVED=1`, and unmaps excess pages on reset. Provides the CUDA counterpart to HIP's `IK2_KV_SLABS`. Set `0` to pre-allocate full KV upfront. |
+| `IK2_HEAD_BITPLANE` | `auto` | Exact 2-stage Cauchy-Schwarz bit-plane LM head for greedy argmax (`kArgmax`, single-token and `fast_block`, CUDA SM 80+, CUDA-graph safe, 0 false negatives). Supports `Q8_0`, `Q6_K`, `Q4_K`, and `Q5_K`. For single-stream `Q8_0` without `--draft`, `IK2_BATCH > 1`, `IK2_SUFFIX`, or `IK2_HEAD_PROXY`, partitions `output.weight` losslessly into `hi_tiled + lo_tiled + d_tiled` (replacing the planar `Q8_0` copy for ~4.4 MiB net VRAM delta on 201K×2304 with zero transient load spike) while keeping 0-ULP exact full logits for sampled requests; otherwise runs in attached mode (~253 MiB extra). `auto` enables split-plane on all SM 80+ cards and attached mode only when all experts fit with >= 512 MiB spare VRAM; `1` forces it (tracked in the pre-load memory planner); `0` disables it. |
 | `IK2_HEAD_PROXY`, `IK2_HEAD_PROXY_BITS`, `IK2_HEAD_PROXY_K` | `0`, `2`, `4096` | Opt-in CUDA LM-head shortlist proxy for single-token decode (`kArgmax` and `kCand`, CUDA-graph safe). Packs a 2-bit (or 1-bit) Lloyd-Max proxy of `output.weight` at startup, screens all vocab rows with a conflict-free 4-element LUT4 in shared memory (using dynamic opt-in SMEM up to `C=4096` on SM 80+), and exact-rescores the top `K` candidates. Off by default. |
 | `IK2_COLD_MIN`, `IK2_COLD_CAP`, `IK2_COLD_MASS`, `IK2_COLD_FIRST_LAYER`, `IK2_COLD_LAST_PAD` | `0`, `0`, `0`, `0`, `0` | Opt-in GPU-side cold-expert pruning under `IK2_GPU_SERVED=1` (shared arena mode, off by default). Skips low-weight cold misses once `COLD_MIN` experts are kept (bounded by `COLD_CAP` misses and `COLD_MASS` cumulative router weight) and applies L2-RMS weight renormalization to the surviving experts inside the CUDA graph. |
 | `IK2_SERVED_CORE` | off | `1`: under `IK2_GPU_SERVED`, keep every expert of the looped layers 6–17 in VRAM when they fit, and give the rest of the budget to the other 12 layers. Slower with a 10.5 GiB budget (26.0 vs 32.5 tok/s): the looped layers already reuse a copied expert on later passes. |
@@ -423,7 +515,7 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_DRAFT_GRAPH` | `1` | Replay the Q8-head MTP proposal graph on CUDA and HIP. Batched DFlash2 caches a graph for each active count and window width. Set to `0` for eager launches. |
 | `IK2_DRAFT_SEQUENCE_VERIFY` | `0` | On gfx1201, use the multi-slot target verifier for dedicated DFlash2 windows. Requires resident planar Q8 block verification with sparse decode off. Multi-slot servers already use this path. See [R9700 reproducibility](RDNA4.md#repeatable-adaptive-dflash2-checks-on-the-r9700). |
 | `IK2_GROUP_MMA` | `0` | CUDA only (rejected on HIP). NVFP4 block verification uses FP16 grouped MMA for gate/up with bit 1 and down with bit 2. `IK2_BLACKWELL_NVFP4=1` selects both on supported Blackwell devices. |
-| `IK2_DRAFT_WIDTH` | `5` CUDA, `8` HIP single; `7` batched | Verification window from 2 to 8 tokens, including the anchor. On HIP, single-stream defaults to `8` because the calibrated confidence-guided controller trims uncertain windows dynamically down to `2..7`. DFlash2 serves up to eight concurrent draft requests with `IK2_BATCH=2..8`. A lone active request uses the single-stream controller. |
+| `IK2_DRAFT_WIDTH` | `5` CUDA, `8` HIP single; `7` batched | Maximum verification window including the anchor: `2..16` with DFlash2, `2..8` with DSpark/MTP. On HIP, single-stream defaults to `8` because the calibrated confidence-guided controller trims uncertain windows dynamically down to `2..7`. DFlash2 serves up to eight concurrent draft requests with `IK2_BATCH=2..8`. A lone active request uses the single-stream controller. |
 | `IK2_DRAFT_ADAPT`, `IK2_DRAFT_PROBE`, `IK2_DRAFT_DECAY` | `1`, `8`, `0.85` | the controller: for DFlash2, calibrated per-token confidence bins and depth-tracking window costs select the optimal verify width `2..IK2_DRAFT_WIDTH` each step (using unbiased top-16 peak probability for stochastic sampling); after `PROBE` plain tokens one window checks acceptance again; `DECAY` how fast acceptance is forgotten. `IK2_DRAFT_ADAPT=0`: always `IK2_DRAFT_WIDTH` wide |
 | `IK2_SPEC_SUFFIX` | `1` | Simultaneous O(1) trigram + 8-gram context suffix lookup alongside DFlash2 (lossless for greedy and stochastic sampling). Strong `>= 6`-token matches with calibrated acceptance `>= 0.85` fast-skip DFlash2 and sync DFlash2 context after verification. Set `0` to disable. |
 | `TINTERO_SPEC_METRICS` | `0` | Set to `1` to log [speculative decoding metrics](SPEC-METRICS.md) to stderr for native Inkling and Qwen4. |
@@ -439,7 +531,7 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_CAND` | on | sampling takes the largest logits found on the device (a thousand and a few more) instead of the vocabulary's logits every token (100 -> 110 tok/s at temperature 1; the same tokens for the same seed). `0`: the logits |
 | `IK2_FLASH` | `1` (CUDA), `0` (HIP) | Prefill flash attention. On CUDA, `0` falls back to materialized logits in memory. On HIP, `0` (default) uses hipBLAS tiled attention and `1` enables RDNA3 WMMA flash prefill (enabled in the gfx1100 presets). |
 | `IK2_MV`, `IK2_GROUP`, `IK2_OVERLAP`, `IK2_PREFETCH`, `IK2_SCAN`, `IK2_RELB`, `IK2_BORROW` | on | A/B switches (`0`): the paths these replaced - few tokens' experts through the GEMMs, no grouping, copies on the compute stream, no prefetch, plain LRU in prompt passes, no relative-bias table, no scratch lent from the cache for long prompts |
-| `IK2_DENSE` | FP16; `q8` when every expert stays in VRAM | `q8`: the dense weights kept as the GGUF's Q8_0 blocks (half an FP16 copy's bytes), a token's products straight over them, planar (`mv_q8p`); a prompt chunk decodes a matrix to FP16 for its GEMM. `f16`: the FP16 copy |
+| `IK2_DENSE` | `q8` on one GPU when dense weights support planar Q8 (or experts fit / GPU-served); otherwise FP16 | `q8`: the dense weights kept as the GGUF's Q8_0 blocks (half an FP16 copy's bytes), a token's products straight over them, planar (`mv_q8p`); a prompt chunk decodes a matrix to FP16 for its GEMM. `f16`: the FP16 copy |
 | `IK2_GATE_BF16` | `0` | On looped models with fast decode (resident or `IK2_GPU_SERVED=1`), verifies that the F32 loop-gate weights have zero lower 16 bits and uploads a bit-exact BF16 copy for decode, batching and draft verification (halving loop-gate reads from 226.5 MB to 113.25 MB per token on Inkling-2-Mini). Works on all CUDA (`sm_75`+) and HIP targets via bit-shift unpacking. Uses 54 MiB VRAM alongside the F32 prefill weights; set `0` to reclaim that VRAM on tight 12 GB cards. Ignored when `IK2_GATE_Q8=1`. |
 | `IK2_GATE_Q8` | `0` | Opt-in (`0` or `1`). Quantizes looped-core controllers (`lp_down`, `lp_forget`, `lp_gain`) to per-row symmetric INT8 (`Q8_ROW`: one FP32 scale per row + `int8_t` weights) at load time and omits both the F32 (108 MiB) and BF16 (+54 MiB) copies. On Inkling-2-Mini (`C=2304, rank=64`, 12 core layers), controller weights drop from 162 MiB (with `IK2_GATE_BF16=1`) or 108 MiB (F32) to ~27.9 MiB (~134 MiB saved vs `IK2_GATE_BF16=1`, plus ~35 MiB saved in the prefill `lp_f` scratch at `--chunk 2048` for ~169 MiB total VRAM saved), with 4× fewer controller weight bytes read per decode token vs F32. Supports single-token decode (`M=1`), multi-token block verification (`M=2..8`) with CUDA/HIP graph capture, and fused 2-limb INT8 DP4A prefill apply+blend on both CUDA (`sm_75`+) and HIP (RDNA 2/3/4). Takes precedence over `IK2_GATE_BF16=1`. |
 | `IK2_GATE_TILE` | `0` | Loop-gate apply block size for rank-64 single-token decode (`T=1`). On CUDA, `32`, `64` or `128` specializes the rank-64 kernel (`64` in CUDA presets: 36 blocks per gate instead of 9). On HIP, `256` enables the RDNA 3/4 vectorized gate kernels. Falls back to the generic 256-thread kernel for `T > 1` or other ranks. |

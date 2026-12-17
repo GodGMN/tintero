@@ -1,0 +1,62 @@
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_FLAGS "-fsycl")
+check_cxx_source_compiles("#include <sycl/sycl.hpp>
+int main() { sycl::queue q; q.single_task([] {}).wait_and_throw(); }" TINTERO_HAS_SYCL)
+cmake_pop_check_state()
+if(NOT TINTERO_HAS_SYCL)
+  message(FATAL_ERROR "SYCL requires a compiler and runtime with -fsycl. Configure a fresh build with -DCMAKE_CXX_COMPILER=icpx.")
+endif()
+
+add_library(tintero_sycl STATIC src/sycl/projection.cpp)
+target_include_directories(tintero_sycl PUBLIC src)
+target_compile_definitions(tintero_sycl PUBLIC TINTERO_SYCL=1)
+target_compile_options(tintero_sycl PUBLIC -fsycl)
+target_link_options(tintero_sycl PUBLIC -fsycl)
+add_executable(tintero-sycl-check src/sycl/check.cpp)
+target_link_libraries(tintero-sycl-check PRIVATE tintero_sycl)
+
+add_executable(tintero-qwen4-sycl
+  src/sycl/main.cpp src/sycl/weights.cpp
+  src/qwen4/attention.cpp src/qwen4/recurrent.cpp src/qwen4/moe.cpp
+  src/qwen4/ple.cpp src/qwen4/model.cpp)
+target_link_libraries(tintero-qwen4-sycl PRIVATE tintero_sycl Threads::Threads)
+
+# The host can rank independent causal queries concurrently during prefill.
+find_package(TBB 2021 QUIET CONFIG COMPONENTS tbb)
+if(TARGET TBB::tbb)
+  target_link_libraries(tintero-qwen4-sycl PRIVATE TBB::tbb)
+  target_compile_definitions(tintero-qwen4-sycl PRIVATE TINTERO_SYCL_TBB=1)
+endif()
+
+if(TINTERO_BUILD_TESTS)
+  enable_testing()
+  option(TINTERO_SYCL_TEST_CPU "Explicitly run SYCL tests on a CPU instead of Intel GPU" OFF)
+  option(TINTERO_SYCL_TEST_XMX "Run grouped attention tests on an XMX-capable Intel GPU" OFF)
+  if(TINTERO_SYCL_TEST_CPU AND TINTERO_SYCL_TEST_XMX)
+    message(FATAL_ERROR "XMX tests require an Intel GPU. Disable TINTERO_SYCL_TEST_CPU.")
+  endif()
+  if(TINTERO_SYCL_TEST_CPU)
+    set(sycl_test_args --cpu)
+  endif()
+  add_test(NAME sycl_projection COMMAND tintero-sycl-check ${sycl_test_args})
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME sycl_gguf COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_gguf_test.py
+           $<TARGET_FILE:tintero-sycl-check> ${sycl_test_args})
+  add_test(NAME sycl_qwen4 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_qwen4_smoke.py
+           $<TARGET_FILE:tintero-qwen4-sycl> ${sycl_test_args})
+  set_tests_properties(sycl_qwen4 PROPERTIES TIMEOUT 300)
+  if(TINTERO_SYCL_TEST_XMX)
+    add_test(NAME sycl_qwen4_xmx COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_qwen4_smoke.py
+             $<TARGET_FILE:tintero-qwen4-sycl> --xmx)
+    set_tests_properties(sycl_qwen4_xmx PROPERTIES TIMEOUT 300)
+  endif()
+  if(TINTERO_SYCL_TEST_CPU)
+    find_program(TINTERO_OCLOC ocloc)
+    if(TINTERO_OCLOC)
+      add_test(NAME sycl_b50_offline COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_b50_offline.py
+               $<TARGET_FILE:tintero-sycl-check> ${TINTERO_OCLOC})
+    endif()
+  endif()
+endif()

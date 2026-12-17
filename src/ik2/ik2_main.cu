@@ -26,6 +26,8 @@
 #include "ik2_draft_weights.hpp"
 #include "ik2_loop_q8.hpp"
 #include "ik2_memory_plan.hpp"
+#include "ik2_slot_rows.hpp"
+#include "../persistent_prefix.hpp"
 #include <cerrno>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
@@ -266,13 +268,8 @@ size_t device_allocated = 0;  // Single-GPU allocations charged against an expli
 // Captured graphs point at the active cache. Exchange its live rows with another
 // slot between requests, leaving every recorded device address valid.
 struct SlotStorage {
-    struct Region {
-        uint8_t* active;
-        size_t rows, stride, page;
-        size_t bytes(size_t length) const {
-            return std::min(rows, (length + page - 1) / page * page) * stride;
-        }
-    };
+    using Region = SlotRegion;
+    std::unique_ptr<PackedSlots> packed;
     std::vector<Region> regions;
     std::vector<uint8_t*> parked;   // host_park: slot i's pinned slab, locked when that slot is first parked
     std::vector<uint8_t> valid;     // host_park: parked[i] holds slot i's rows (0: nothing kept for that slot)
@@ -319,9 +316,25 @@ struct SlotStorage {
         pinned += per_cache;
         return parked[slot];
     }
-    bool kept(int slot) const { return !host_park || valid[slot] != 0; }
+    bool kept(int slot) const { return packed ? packed->kept(slot) : !host_park || valid[slot] != 0; }
+    void discard(int slot) {
+        if (packed) packed->discard(slot);
+        else if (host_park) valid[slot] = 0;
+    }
+    static void download(uint8_t* dst, const uint8_t* src, size_t n) {
+        CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, g_s));
+    }
+    static void upload(uint8_t* dst, const uint8_t* src, size_t n) {
+        CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, g_s));
+    }
+    static void sync() { CU(cudaStreamSynchronize(g_s)); }
 
-    void allocate(int slots, size_t park_mib = 0) {
+    void allocate(int slots, size_t park_mib, size_t disk_mib) {
+        if (disk_mib) {
+            packed = std::make_unique<PackedSlots>(regions, slots, park_mib << 20, disk_mib << 20,
+                                                   tintero::prefix_directory(), env_enabled("IK2_SLOT_TRACE"));
+            return;
+        }
         size_t bytes = 0;
         for (const Region& r : regions) bytes += r.rows * r.stride;
         per_cache = bytes;
@@ -348,7 +361,11 @@ struct SlotStorage {
                          slots, bytes / 1048576., tile / 1048576.);
         }
     }
-    void exchange(int from, int to, size_t outgoing, size_t incoming) {
+    bool exchange(int from, int to, size_t outgoing, size_t incoming) {
+        if (packed) {
+            auto zero = [](uint8_t* dst, size_t n) { CU(cudaMemsetAsync(dst, 0, n, g_s)); };
+            return packed->exchange(from, to, outgoing, incoming, download, upload, zero, sync);
+        }
         if (host_park) {
             // The active slot's live rows go out to its own pinned slab over PCIe and the incoming slot's come back
             // the same way.  No swap: parked[i] is slot i's rows throughout (the VRAM path reaches that invariant by
@@ -367,7 +384,7 @@ struct SlotStorage {
             }
             CU(cudaStreamSynchronize(g_s));
             valid[from] = saved ? 1 : 0;
-            return;
+            return incoming != 0;
         }
         uint8_t* stored = parked[to];
         auto copy = [](uint8_t* dst, const uint8_t* src, size_t n) {
@@ -389,9 +406,15 @@ struct SlotStorage {
         }
         CU(cudaStreamSynchronize(g_s));
         std::swap(parked[from], parked[to]);
+        return incoming != 0;
     }
     // Fork the active history in place. The victim's backing allocation now holds the original.
     void preserve(int from, int to, size_t length) {
+        if (packed) {
+            packed->discard(to);
+            packed->save(from, length, download, sync);
+            return;
+        }
         // The rows go to the fork's new home: on the host path the slab of the slot that gives up the active cache
         // (from) - it is the one that becomes parked - and on the VRAM path parked[to], which the swap below then
         // moves onto from's index. (The receiving slot's own slab turns stale; its next park overwrites it.)
@@ -760,6 +783,12 @@ bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int 
 
 // one token's product over a dense matrix kept as the GGUF's blocks, or planar
 void mv1(const Mat& m, const float* x, float* y) {
+#ifndef STRATA_USE_HIP
+    if (!m.q8 && !m.raw && !m.f16 && g_head_bitplane.owns_q8_planes()) {
+        g_head_bitplane.mv_exact_f32(x, y, g_s);
+        return;
+    }
+#endif
     if (m.q8) k::mv_q8p(m.q8, m.q8d, m.N, m.K, x, y, g_s);
     else k::mv_blocks(m.type, m.raw, m.N, m.K, x, y, g_s);
 }
@@ -785,6 +814,21 @@ size_t g_w16_n = 0;          // values it holds
 // Y [T][N] = X [T][K] . W^T: one token straight over the blocks (x32), more through an FP16 decode and a GEMM (x16).
 // A matrix larger than the decode buffer (the head: its few rows of logits) goes a token at a time over its blocks.
 void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y, int ldy) {
+#ifndef STRATA_USE_HIP
+    if (!m.q8 && !m.raw && !m.f16 && g_head_bitplane.owns_q8_planes()) {
+        if (T >= 4 && g_w16_n >= (size_t)m.K) {
+            const int rows = (int)(g_w16_n / m.K);
+            for (int r = 0; r < m.N; r += rows) {
+                const int n = std::min(rows, m.N - r);
+                g_head_bitplane.decode_rows_f16(r, n, g_w16, g_s);
+                gemm16(g_w16, n, m.K, x16, T, Y + r, ldy);
+            }
+            return;
+        }
+        for (int t = 0; t < T; ++t) g_head_bitplane.mv_exact_f32(x32 + (size_t)t * m.K, Y + (size_t)t * ldy, g_s);
+        return;
+    }
+#endif
 #ifdef STRATA_USE_HIP
     static const bool planar = getenv("IK2_DENSE_WMMA") && atoi(getenv("IK2_DENSE_WMMA"));
     static const bool selective = getenv("IK2_PREFILL_DENSE") && atoi(getenv("IK2_PREFILL_DENSE")) == 2;
@@ -1390,6 +1434,7 @@ void abl(float* y, int T, int C, int kind) {
 
 Cand g_cand;
 ik2::HeadProxy g_head_proxy;
+tintero::bitplane::HeadBitplane g_head_bitplane;
 bool g_kv_vmm_enabled = false;
 
 #ifndef STRATA_USE_HIP
@@ -1400,11 +1445,15 @@ int g_kv_vmm_mapped = 0;
 int g_kv_vmm_max_ctx = 0;
 size_t g_kv_vmm_headroom = size_t(512) << 20;
 
+size_t kv_storage_rows(const Layer& layer, size_t tokens) {
+    return layer.paged_kv ? (tokens + 15) / 16 * 16 : tokens;
+}
+
 size_t kv_vmm_short_bytes(const Model& M, int target_ctx) {
     size_t need = 0;
     for (size_t v = 0; v < M.V.size(); ++v) {
         if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
-        const size_t want_b = size_t(target_ctx) * g_kv_vmm_row_bytes[v];
+        const size_t want_b = kv_storage_rows(M.L[M.V[v].l], target_ctx) * g_kv_vmm_row_bytes[v];
         need += g_kv_vmm_k[v].short_of(want_b) + g_kv_vmm_v[v].short_of(want_b);
     }
     return need;
@@ -1413,7 +1462,7 @@ size_t kv_vmm_short_bytes(const Model& M, int target_ctx) {
 bool kv_vmm_map_to(const Model& M, int target_ctx) {
     for (size_t v = 0; v < M.V.size(); ++v) {
         if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
-        const size_t want_b = size_t(target_ctx) * g_kv_vmm_row_bytes[v];
+        const size_t want_b = kv_storage_rows(M.L[M.V[v].l], target_ctx) * g_kv_vmm_row_bytes[v];
         if (!g_kv_vmm_k[v].ensure_mapped(want_b) || !g_kv_vmm_v[v].ensure_mapped(want_b)) return false;
     }
     return true;
@@ -1457,7 +1506,7 @@ void shrink_kv_vmm(Model& M, int keep_tokens) {
     for (size_t v = 0; v < M.V.size(); ++v) {
         if (v >= g_kv_vmm_row_bytes.size() || !g_kv_vmm_row_bytes[v]) continue;
         const size_t prev = g_kv_vmm_k[v].mapped + g_kv_vmm_v[v].mapped;
-        const size_t want_b = size_t(target) * g_kv_vmm_row_bytes[v];
+        const size_t want_b = kv_storage_rows(M.L[M.V[v].l], target) * g_kv_vmm_row_bytes[v];
         g_kv_vmm_k[v].resize(want_b);
         g_kv_vmm_v[v].resize(want_b);
         const size_t cur = g_kv_vmm_k[v].mapped + g_kv_vmm_v[v].mapped;
@@ -1780,7 +1829,9 @@ int main(int argc, char** argv) {
     if (batch_width < 1 || batch_width > 32) die("IK2_BATCH must be between 1 and 32");
     const bool batch_draft = batch_width > 1 && !draft_path.empty();
     if (batch_draft && batch_width > 8) die("batched --draft supports up to eight slots");
-    const int batch_rows = batch_width * (batch_draft ? kBlockMax : 1);
+    const int batch_draft_cap =
+        getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : ik2::draft::kDSparkBlock;
+    const int batch_rows = batch_width * (batch_draft ? batch_draft_cap : 1);
     if (batch_width > 1) {
         if (!serve || !serve_maya || (cache_slots != 1 && cache_slots != batch_width))
             die("IK2_BATCH requires --serve without a separate cache-slot count");
@@ -1806,10 +1857,18 @@ int main(int argc, char** argv) {
             if (end != park_env && park_value > 0) slot_park_mib = (size_t) park_value;
         }
     }
+    size_t slot_disk_mib = 0;
+    if (const char* value = getenv("IK2_SLOT_DISK_MIB"); value && *value) {
+        char* end = nullptr;
+        errno = 0;
+        const auto mib = std::strtoull(value, &end, 10);
+        if (errno || *end || *value == '-' || mib > (~size_t{0} >> 20)) die("invalid IK2_SLOT_DISK_MIB");
+        slot_disk_mib = size_t(mib);
+    }
+    if (slot_disk_mib && (cache_slots < 2 || batch_width != 1))
+        die("IK2_SLOT_DISK_MIB needs multiple cache slots and IK2_BATCH=1");
     if (slot_park_mib && cache_slots < 2) die("IK2_SLOT_PARK_MIB needs more than one cache slot");
-    if (slot_park_mib > 0 && batch_width > 1)
-        std::fprintf(stderr, "conversation slots: IK2_SLOT_PARK_MIB is ignored when IK2_BATCH > 1\n");
-    const bool slot_park_host = slot_park_mib > 0 && cache_slots > 1 && batch_width == 1;   // (the exchange path)
+    const bool slot_park_host = (slot_park_mib || slot_disk_mib) && cache_slots > 1 && batch_width == 1;   // (the exchange path)
     const int user_ctx = ctx;
     if (!slot_park_host) ctx /= cache_slots;
     std::vector<int> prompt;
@@ -1821,7 +1880,8 @@ int main(int argc, char** argv) {
     const double t_start = now();
     Shards S(model);
     const auto* arch = S.get("general.architecture");
-    if (arch && arch->s == "qwen4exp") {
+    // qwen35 is the same engine without hyper-connections, experts, PLE or sparse attention.
+    if (arch && (arch->s == "qwen4exp" || arch->s == "qwen35")) {
 #ifdef TINTERO_QWEN4_CUDA
         if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty())
             die("native Qwen4 requires a single CUDA stream and does not support layer dumps");
@@ -1843,7 +1903,6 @@ int main(int argc, char** argv) {
     if (live_lora_want && !serve) die("live LoRA requires --serve");
     if (live_lora_want && !serve_maya) die("live LoRA requires --serve (Maya/Tintero protocol)");
     if (live_lora && !lora_args.empty()) die("live LoRA requires a base model without startup --lora");
-    if (live_lora && batch_width > 1) die("live LoRA requires IK2_BATCH=1");
     if (live_lora && n_gpu != 1) die("live LoRA requires a single-GPU server");
     size_t lora_cache_budget = size_t(256) << 20;
     if (live_lora) {
@@ -2194,9 +2253,6 @@ int main(int argc, char** argv) {
     if (transcode_mode == ik2::coda::Mode::Invalid)
         die("IK2_TRANSCODE_CODA expects off, auto, nvfp4 or iq4");
 
-    // the dense weights & expert metadata
-    const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
-    M.L.resize(c.n_layer);
     // two layouts: llama.cpp PR #32187's (ref/inkling2.py's: the short convs folded, gate and up apart) and unsloth's
     // "GGUF_shard_rewrite" one that llama.cpp's master reads (names of its own, the convs' residual and scale outside
     // their weights, gate and up fused - gate's rows first - with one scale): the second's folded here as it loads
@@ -2214,6 +2270,10 @@ int main(int argc, char** argv) {
         auto it = m.find(old_name);
         return b + (rw && it != m.end() ? it->second : std::string(old_name));
     };
+
+    // the dense weights & expert metadata
+    const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
+    M.L.resize(c.n_layer);
     // a conv's weights [C'][4] with the residual (tap 3: the current token) and the output scale folded in
     auto conv_w = [&](const std::string& b, const char* n, size_t Cc, bool dynamic) -> float* {
         auto w = host_f32(S, nm(b, n), Cc * 4);
@@ -2323,14 +2383,13 @@ int main(int argc, char** argv) {
 #endif
     if (packed_cache(false) && c.D != 128)
         die("FP4 KV requires 128-wide heads");
-#ifdef STRATA_USE_HIP
     if (paged_kv && (!byte_cache(false) || c.D != 128)) die("IK2_PAGED_KV requires quantized global KV with 128-wide heads");
-#else
-    if (paged_kv) die("IK2_PAGED_KV requires the HIP backend");
-#endif
     const auto* out_w_ti = S.info("output.weight");
     if (!out_w_ti) die("no tensor output.weight");
     c.n_rows = (int) (out_w_ti->elements() / C);
+
+    bool use_head_bitplane = false;
+    bool use_head_bitplane_split = false;
 
     // Precompute drafter VRAM and dense/LoRA estimates used by both coda auto-fit and the pre-load memory check.
     size_t drafter_vram_est = 0;
@@ -2505,6 +2564,7 @@ int main(int argc, char** argv) {
         pin_in.cache_slots = cache_slots;
         pin_in.slot_park_host = slot_park_host;
         pin_in.slot_park_mib = slot_park_mib;
+        pin_in.slot_disk_mib = slot_disk_mib;
         pin_in.kv_format = kv_format_name();
         pin_in.kv_row_bytes_sliding = kv_row_bytes(KD, true);
         pin_in.kv_row_bytes_global = kv_row_bytes(KD, false);
@@ -2580,13 +2640,32 @@ int main(int argc, char** argv) {
         return pin_in;
     };
 
+    const bool dense_planar_q8 = [&] {
+        if ((c.C % 128) != 0 || ((c.H * c.D) % 128) != 0) return false;
+        auto is_q8 = [&](const std::string& name) {
+            const auto* ti = S.info(name);
+            return ti && static_cast<int>(ti->type) == k::kQ8_0;
+        };
+        if (!is_q8("output.weight")) return false;
+        for (int l = 0; l < c.n_layer; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            if (!is_q8(b + "attn_q.weight") || !is_q8(b + "attn_k.weight") || !is_q8(b + "attn_v.weight") ||
+                !is_q8(nm(b, "attn_r.weight")) || !is_q8(b + "attn_gate.weight") || !is_q8(b + "attn_output.weight"))
+                return false;
+        }
+        return true;
+    }();
+
     bool fits = false;
     bool transcode_active = false;
     std::vector<bool> layer_transcoded(c.n_layer, false);
     size_t host_total = raw_host_total;
+    const char* dense_env = getenv("IK2_DENSE");
+    const bool dense_env_set = dense_env && *dense_env;
     const bool dense_q8_requested = g_dense_q8;
     const auto configure_decode = [&] {
-        g_dense_q8 = dense_q8_requested || ((fits || gpu_served) && !getenv("IK2_DENSE"));
+        g_dense_q8 =
+            ik2::memplan::should_use_dense_q8(dense_q8_requested, dense_env_set, fits, gpu_served, dense_planar_q8);
         g_fast_want = (fits || gpu_served) && g_dense_q8 && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")));
         if (gpu_served && !g_fast_want) die("IK2_GPU_SERVED requires planar dense weights and fast decode");
         if (resident_only && !g_fast_want) die("resident-only loading: the model, KV cache and requested expert budget must fit on the GPU with planar dense weights");
@@ -2630,7 +2709,7 @@ int main(int argc, char** argv) {
         }
         for (int l = 0; l < c.n_layer; ++l) {
             const size_t cap = c.sliding[l]
-                                   ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock))
+                                   ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlockMax))
                                    : (size_t) (use_kv_slabs ? k::kKvSlabTokens
 #ifndef STRATA_USE_HIP
                                                             : (g_kv_vmm_enabled ? g_kv_vmm_floor : ctx)
@@ -2703,6 +2782,9 @@ int main(int argc, char** argv) {
                (transcode_mode == ik2::coda::Mode::Nvfp4 || transcode_mode == ik2::coda::Mode::Iq4Nl)) {
         apply_coda_metadata(true);
     }
+    if (n_gpu == 1 && g_pool) {
+        configure_decode();
+    }
 
     Pinned pin;
     bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want && !gpu_served;
@@ -2753,6 +2835,55 @@ int main(int argc, char** argv) {
                                             plan_max_lora_rank, transcode_active,
                                             transcode_active ? coda_plan.target_type : 0,
                                             transcode_active ? coda_plan.n_coda_layers : 0);
+
+#ifndef STRATA_USE_HIP
+            if (d == 0 && n_gpu == 1 && !dual() && g_fast_want && g_dense_q8 && (C % 256 == 0) &&
+                tintero::bitplane::is_supported_type((int) out_w_ti->type) &&
+                tintero::bitplane::HeadBitplane::supported()) {
+                int bp_mode = 2;  // 0 = off, 1 = on, 2 = auto
+                if (const char* v = getenv("IK2_HEAD_BITPLANE"); v && *v) {
+                    std::string s(v);
+                    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (s == "0" || s == "off" || s == "false" || s == "no") bp_mode = 0;
+                    else if (s == "1" || s == "on" || s == "true" || s == "yes") bp_mode = 1;
+                    else bp_mode = 2;
+                }
+                const bool want_proxy = getenv("IK2_HEAD_PROXY") && std::atoi(getenv("IK2_HEAD_PROXY")) != 0;
+                const bool can_split = ((int) out_w_ti->type == tintero::bitplane::kTypeQ8_0) &&
+                                       draft_path.empty() && batch_width == 1 && pin_in.suffix_window == 0 && !want_proxy;
+                const auto bp_est = tintero::bitplane::estimate_bitplane_bytes(
+                    (int) out_w_ti->type, (int) C, can_split ? c.n_rows : c.n_vocab, can_split);
+                if (bp_mode == 1) {
+                    use_head_bitplane = true;
+                    use_head_bitplane_split = can_split;
+                    pin_in.head_extra_vram_bytes = bp_est.net_extra;
+                } else if (bp_mode == 2 && !want_proxy) {
+                    if (can_split) {
+                        // Split-plane Q8_0 replaces planar Q8_0 with ~4.4 MiB net VRAM delta.
+                        auto probe = pin_in;
+                        probe.head_extra_vram_bytes = bp_est.net_extra;
+                        const auto probe_chk = ik2::memplan::check_memory_plan(probe, initial_dev_mem[d], host_ram_info, false);
+                        if (probe_chk.vram_ok) {
+                            use_head_bitplane = true;
+                            use_head_bitplane_split = true;
+                            pin_in.head_extra_vram_bytes = bp_est.net_extra;
+                        }
+                    } else if (fits) {
+                        // Attached mode needs an extra 4-bit plane (~250 MiB): auto-enable only with >= 512 MiB spare.
+                        auto probe = pin_in;
+                        probe.head_extra_vram_bytes = bp_est.net_extra;
+                        const auto probe_chk = ik2::memplan::check_memory_plan(probe, initial_dev_mem[d], host_ram_info, false);
+                        if (probe_chk.vram_ok &&
+                            probe_chk.estimate.vram_expert_cache_avail >=
+                                probe_chk.estimate.vram_expert_cache_min + (size_t(512) << 20)) {
+                            use_head_bitplane = true;
+                            use_head_bitplane_split = false;
+                            pin_in.head_extra_vram_bytes = bp_est.net_extra;
+                        }
+                    }
+                }
+            }
+#endif
             const auto chk = ik2::memplan::check_memory_plan(pin_in, initial_dev_mem[d], host_ram_info, d == 0);
             std::printf("%s\n", chk.summary.c_str());
             std::fflush(stdout);
@@ -2969,7 +3100,7 @@ int main(int argc, char** argv) {
         Ly.fp4_kv = packed_cache(Ly.sliding);
         Ly.paged_kv = paged_kv && !Ly.sliding;
         use_dev(Ly.dev);
-        Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : ctx;
+        Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlockMax)) : ctx;
         if (byte_cache(Ly.sliding)) {
             if (use_kv_slabs && !Ly.sliding) {
                 Vi.kv_slab_shift = k::kKvSlabShift;
@@ -2993,7 +3124,7 @@ int main(int argc, char** argv) {
 #ifndef STRATA_USE_HIP
             } else if (g_kv_vmm_enabled && !Ly.sliding) {
                 const size_t rb = kv_row_bytes(KD, false);
-                const size_t full_b = (size_t)Vi.kv_cap * rb;
+                const size_t full_b = kv_storage_rows(Ly, Vi.kv_cap) * rb;
                 const size_t init_b = (size_t)g_kv_vmm_floor * rb;
                 g_kv_vmm_row_bytes[v] = rb;
                 g_kv_vmm_k[v].reserve_vmm(full_b, kv_vmm_gran, 0);
@@ -3080,7 +3211,33 @@ int main(int argc, char** argv) {
         }
         lora_stack.clear();
     }
-    M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
+    if (use_head_bitplane && (!g_fast_want || !g_dense_q8)) {
+        use_head_bitplane = false;
+        use_head_bitplane_split = false;
+    }
+#ifndef STRATA_USE_HIP
+    if (use_head_bitplane && use_head_bitplane_split) {
+        const auto* ti = S.info("output.weight");
+        if (g_head_bitplane.init_q8_split_from_host_raw(S.data("output.weight"), (int) C, c.n_rows, c.n_vocab, g_s)) {
+            M.out_w = {};
+            M.out_w.type = (int) ti->type;
+            M.out_w.N = c.n_rows;
+            M.out_w.K = (int) C;
+            device_allocated += g_head_bitplane.total_bytes();
+            std::printf("LM-head bitplane: exact 2-stage Q8_0 split-plane (%.1f MiB total, +%.1f MiB net vs planar)\n",
+                        g_head_bitplane.total_bytes() / 1048576.0,
+                        g_head_bitplane.net_extra_bytes() / 1048576.0);
+            std::fflush(stdout);
+        } else {
+            use_head_bitplane = false;
+            use_head_bitplane_split = false;
+            M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
+        }
+    } else
+#endif
+    {
+        M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
+    }
     if (g_dense_q8) {   // (a layer's largest; the head's logits go a token at a time over its blocks)
         g_w16_n = (2 * HD + 2 * KD + (size_t) c.H * c.d_rel) * C;
         g_w16 = dalloc<uint16_t>(g_w16_n);
@@ -3332,13 +3489,13 @@ int main(int argc, char** argv) {
             }
             draft_head = nullptr;
         }
-        g_taps_ld = std::max({chunk, ik2::draft::kBlock, batch_rows});
+        g_taps_ld = std::max({chunk, ik2::draft::kBlockMax, batch_rows});
         g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * c.C);
         if (batch_width == 1) for (auto& Vi : M.V) {
             const size_t cc[4] = {KD, KD, C, C};
             for (int i = 0; i < 4; ++i) {
                 Vi.rec_old[i] = dalloc<float>(3 * cc[i]);
-                Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
+                Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlockMax * cc[i]);
             }
         }
         std::printf("drafter: %s, %.2f GiB of VRAM, %.1f s\n", draft_path.c_str(),
@@ -3364,8 +3521,16 @@ int main(int argc, char** argv) {
     } else
         suffix_window = 0;
 
+    tintero::PersistentPrefixes persistent;
+    if (serve) {
+        const std::string layout = std::string("inkling/") + kv_format_name() + "/" + std::to_string(chunk) +
+                                   "/" + std::to_string(paged_kv);
+        persistent.open(S.paths, layout, ctx, c.n_vocab,
+                        n_gpu == 1 && batch_width == 1 && !use_kv_slabs && !drafter &&
+                        !live_lora && lora_args.empty() && g_abl_r.empty());
+    }
     SlotStorage slot_storage;
-    if (batch_width == 1 && cache_slots > 1) {
+    if (batch_width == 1 && (cache_slots > 1 || persistent)) {
         for (const Visit& v : M.V) {
             const size_t page = M.L[v.l].paged_kv ? 16 : 1;
             const size_t row = kv_row_bytes(KD, M.L[v.l].sliding);
@@ -3377,7 +3542,7 @@ int main(int argc, char** argv) {
         if (drafter)
             for (const auto& span : ik2::draft::cache_spans(drafter))
                 slot_storage.add(span.ptr, span.rows, span.row_bytes);
-        slot_storage.allocate(cache_slots, slot_park_host ? slot_park_mib : 0);
+        if (cache_slots > 1) slot_storage.allocate(cache_slots, slot_park_host ? slot_park_mib : 0, slot_disk_mib);
     }
     // the work buffers and the expert cache, a set a GPU
     for (int d = 0; d < n_gpu; ++d) {
@@ -3414,9 +3579,9 @@ int main(int argc, char** argv) {
     W.rr = work_alloc<float>(Tm * c.H * c.d_rel), W.sink = work_alloc<float>(Tm * c.H);
     W.dyn =
         work_alloc<float>(2 * Tm * c.KV * 4); // (a full layer's dynamic taps: k's, and on the resident path v's beside)
-    W.lg_cap = std::max((size_t) 8 * c.H * (size_t) ctx + (size_t) 8 * c.H * 128 * 130, (size_t) 64 << 20);
+    W.lg_cap = std::max((size_t) kBlockMax * c.H * (size_t) ctx + (size_t) kBlockMax * c.H * 128 * 130, (size_t) 64 << 20);
     const bool flash_only = g_flash && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
-    if (flash_only && g_fast_want) W.lg_cap = std::max((size_t)64 << 20, (size_t)8 * c.H * 128 * 130);
+    if (flash_only && g_fast_want) W.lg_cap = std::max((size_t)64 << 20, (size_t)kBlockMax * c.H * 128 * 130);
 #ifdef STRATA_USE_HIP
     if (flash_only && g_fast_want) {
         const size_t flash = std::min<size_t>(Tm, Work::kRelbRows) * c.H * 130 * 16;
@@ -3435,7 +3600,7 @@ int main(int argc, char** argv) {
         const size_t rows = g_fast_want ? std::min<size_t>(Tm, Work::kRelbRows) : Work::kRelbRows;
         W.relb = work_alloc<float>(rows * c.H * W.relb_ext);
     }
-    if (byte_cache(false) && !(flash_only && g_fast_want)) {
+    if (ik2::memplan::needs_kv_f16_unpack_scratch(byte_cache(false), flash_only && W.relb != nullptr)) {
         W.kv_tmp_cap = std::min(ctx, 32768);
         W.kv_k16 = work_alloc<uint16_t>((size_t)W.kv_tmp_cap * KD);
         W.kv_v16 = work_alloc<uint16_t>((size_t)W.kv_tmp_cap * KD);
@@ -3445,7 +3610,7 @@ int main(int argc, char** argv) {
     W.rlog = work_alloc<float>(T_buf * c.E), W.route_d = work_alloc<int>(S_buf * 2);
     W.ex16 = work_alloc<uint16_t>(T_buf * C),
     W.w16 = work_alloc<uint16_t>((size_t)2 * c.F * C); // (one expert's tokens)
-    W.h16 = work_alloc<uint16_t>(std::max({size_t(64), T_buf, size_t(batch_rows * c.K)}) * c.F);
+    W.h16 = work_alloc<uint16_t>(std::max({(size_t) kBlockMax * c.K, size_t(64), T_buf, size_t(batch_rows * c.K)}) * c.F);
     W.gu32_bytes = 4 * std::max({Tm * C, // two FP16 limbs per input element
                   S8 * 2 * (size_t) c.F,
                   Tm * std::max<size_t>(2 * HD + 2 * KD + (size_t) c.H * c.d_rel + c.H,
@@ -3454,7 +3619,7 @@ int main(int argc, char** argv) {
     W.gu32 = work_alloc<float>(W.gu32_bytes / 4);
     W.qkv = W.gu32;
     W.lg16 = (uint16_t*) W.gu32;
-    W.y32 = work_alloc<float>(std::max({size_t(64), T_buf, size_t(batch_rows * c.K)}) * C);
+    W.y32 = work_alloc<float>(std::max({(size_t) kBlockMax * c.K, size_t(64), T_buf, size_t(batch_rows * c.K)}) * C);
     if (g_tp)
         W.tp_h = work_alloc<uint16_t>(std::max<size_t>(64, S_buf) *
                                       c.F); // (one expert's tokens; the token path's <= 64 rows)
@@ -3541,7 +3706,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_USE_HIP
     if (suffix_window >= 32) W.head_rows = std::min(64, suffix_window / 16 * 16);
 #endif
-    W.head_rows = std::max(W.head_rows, batch_rows);
+    W.head_rows = std::max({W.head_rows, kBlockMax, batch_rows});
     W.logits = dalloc<float>((size_t) W.head_rows * c.n_rows);
     if (c.n_pass > 1) {
         W.lp_pre = work_alloc<float>(Tm * C);
@@ -3579,6 +3744,20 @@ int main(int argc, char** argv) {
                             g_head_proxy.k_cand, g_head_proxy.bytes / 1048576.0);
                 std::fflush(stdout);
             }
+        }
+    }
+    if (d == 0 && use_head_bitplane && !use_head_bitplane_split && !g_head_bitplane.ready()) {
+        bool ok = false;
+        if (M.out_w.q8) {
+            ok = g_head_bitplane.init_q8_attached_planar(M.out_w.q8, M.out_w.q8d, (int) C, c.n_rows, c.n_vocab, g_s);
+        } else if (M.out_w.raw) {
+            ok = g_head_bitplane.init_attached_raw(M.out_w.type, M.out_w.raw, (int) C, c.n_rows, c.n_vocab, g_s);
+        }
+        if (ok) {
+            device_allocated += g_head_bitplane.total_bytes();
+            std::printf("LM-head bitplane: exact 2-stage attached (%.1f MiB)\n",
+                        g_head_bitplane.total_bytes() / 1048576.0);
+            std::fflush(stdout);
         }
     }
 #endif
@@ -3735,7 +3914,7 @@ int main(int argc, char** argv) {
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
-        bool all = !EC.pools.empty(), raw = blocks(M.out_w);
+        bool all = !EC.pools.empty(), raw = blocks(M.out_w) || g_head_bitplane.owns_q8_planes();
         for (const auto& P : EC.pools) all = all && P.n_active >= P.n_layers * c.E;
         for (const auto& Ly : M.L)
             raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
@@ -4281,11 +4460,6 @@ int main(int argc, char** argv) {
             S.by_name.clear();
             S.files.clear();
         }
-        if (batch_width > 1) {
-            serve_sequences(M, batch_width, ctx, chunk, image_token, eos_ids, drafter, draft_head);
-            pop_dump();
-            return 0;
-        }
         // --serve: requests on stdin, a line each - "GEN max_new temperature top_p seed stop,stop ids,ids,..." - and
         // the answer on stdout as "@TOK id" lines then "@END reason prompt_tokens cached_tokens prompt_s gen_s".  The
         // tokens whose state the model holds are kept: a request that starts with them runs only what follows.
@@ -4325,7 +4499,7 @@ int main(int argc, char** argv) {
         std::vector<Conversation> conversations(cache_slots);
         int active_slot = 0;
         uint64_t request_order = 0;
-        for (auto& convo : conversations) convo.snaps.resize(std::max(1, 8 / cache_slots));
+        if (batch_width == 1) for (auto& convo : conversations) convo.snaps.resize(std::max(1, 8 / cache_slots));
         for (auto& convo : conversations) for (auto& sn : convo.snaps) {
             sn.kv_k.resize(M.V.size());
             sn.kv_v.resize(M.V.size());
@@ -4463,12 +4637,13 @@ int main(int argc, char** argv) {
         };
         std::vector<LiveRegion> live_regions;
         size_t live_snap_conv_bytes = 0;
-        if (live_lora) {
+        if (live_lora && batch_width == 1) {
             for (const Visit& v : M.V) {
                 const size_t page = M.L[v.l].paged_kv ? 16 : 1;
                 const size_t row = kv_row_bytes(KD, M.L[v.l].sliding);
-                live_regions.push_back({v.kc8 ? v.kc8 : (uint8_t*) v.kc, (size_t) v.kv_cap, row, page});
-                live_regions.push_back({v.vc8 ? v.vc8 : (uint8_t*) v.vc, (size_t) v.kv_cap, row, page});
+                const size_t padded = (size_t(v.kv_cap) + page - 1) / page * page;
+                live_regions.push_back({v.kc8 ? v.kc8 : (uint8_t*) v.kc, padded, row, page});
+                live_regions.push_back({v.vc8 ? v.vc8 : (uint8_t*) v.vc, padded, row, page});
                 for (auto* h : {v.h_k, v.h_v}) live_regions.push_back({(uint8_t*) h, 1, 3 * KD * sizeof(float), 1});
                 for (auto* h : {v.h_attn, v.h_mlp}) live_regions.push_back({(uint8_t*) h, 1, 3 * C * sizeof(float), 1});
                 live_snap_conv_bytes += (2 * 3 * KD + 2 * 3 * C) * sizeof(float);
@@ -4667,7 +4842,7 @@ int main(int argc, char** argv) {
                     if (i == active_slot) reset(conversations[i]);
                     else {
                         clear_meta(conversations[i]);
-                        if (slot_storage.host_park && i < (int) slot_storage.valid.size()) slot_storage.valid[i] = 0;
+                        slot_storage.discard(i);
                     }
                 }
             }
@@ -4679,6 +4854,38 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ik2 LoRA %llu unloaded: %zu allocation bytes released, %zu -> %zu device bytes free\n",
                          static_cast<unsigned long long>(generation), released, before, after);
         };
+        auto lora_command = [&](const std::string& cmd, std::istringstream& in, auto busy) {
+            try {
+                if (!live_lora) throw std::invalid_argument("live LoRA is disabled");
+                std::string id, encoded, extra;
+                if (!(in >> id)) throw std::invalid_argument("missing LoRA generation");
+                const uint64_t generation = parse_generation(id);
+                if (!generation) throw std::invalid_argument("LoRA generation 0 is reserved");
+                if (cmd == "LORA_LOAD") {
+                    if (!(in >> encoded) || (in >> extra))
+                        throw std::invalid_argument("expected an encoded LoRA spec");
+                    load_live_lora(generation, ik2::decode_lora_spec_hex(encoded));
+                } else {
+                    if (in >> extra) throw std::invalid_argument("unexpected LoRA unload argument");
+                    if (busy(generation)) throw std::invalid_argument("LoRA generation is in use");
+                    unload_live_lora(generation);
+                }
+                std::printf("LORA_OK %zu\n", saved_prefix_bytes());
+            } catch (const std::exception& e) {
+                std::string msg(e.what());
+                std::replace(msg.begin(), msg.end(), '\n', ' ');
+                std::replace(msg.begin(), msg.end(), '\r', ' ');
+                std::printf("LORA_ERR %s\n", msg.c_str());
+            }
+            std::fflush(stdout);
+        };
+        if (batch_width > 1) {
+            serve_sequences(M, batch_width, ctx, chunk, image_token, eos_ids, drafter, draft_head,
+                            slot_park_mib, live_lora, lora_command, select_live_lora,
+                            [&](uint64_t id) { return id == 0 || live_loras.count(id); });
+            pop_dump();
+            return 0;
+        }
         auto archive_active_prefix = [&](Conversation& slot) {
             if (!live_lora || lora_cache_budget == 0 || slot.hist.empty()) return;
             const size_t len = slot.hist.size();
@@ -4816,9 +5023,9 @@ int main(int argc, char** argv) {
             const bool drafts = drafter && g_fast && g_block;   // (the request loop's spec_on)
             const bool adaptive_suffix = !getenv("IK2_SPEC_SUFFIX") || atoi(getenv("IK2_SPEC_SUFFIX"));   // (SpecCtl::suffix_on)
             const int lookup = suffix_window > 0 || (drafts && adaptive_suffix) ? 1 : 0;
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu live_lora=%d dflash=%d mtp=%d lookup=%d%s\n",
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu slot_disk_mib=%zu live_lora=%d dflash=%d mtp=%d lookup=%d%s\n",
                         kv_format_name(), ctx, n_gpu, cache_slots, has_ablate, has_ablate,
-                        slot_storage.host_park ? slot_park_mib : 0, live_lora ? 1 : 0, drafts && dflash ? 1 : 0,
+                        slot_park_host ? slot_park_mib : 0, slot_disk_mib, live_lora ? 1 : 0, drafts && dflash ? 1 : 0,
                         drafts && !dflash ? 1 : 0, lookup, g_expert_info.c_str());
             std::printf("READY %d stop\n", ctx);
         } else {
@@ -4861,12 +5068,13 @@ int main(int argc, char** argv) {
         // widest window, IK2_DRAFT_ADAPT=0 always that wide
         SpecCtl sctl;
         const bool spec_on = drafter && g_fast && g_block;
+        const int max_draft_width = drafter ? ik2::draft::max_block(drafter) : ik2::draft::kDSparkBlock;
 #ifdef STRATA_USE_HIP
-        const int def_wmax = kBlockMax;
+        const int def_wmax = std::min(ik2::draft::kDSparkBlock, max_draft_width);
 #else
-        const int def_wmax = 5;
+        const int def_wmax = std::min(5, max_draft_width);
 #endif
-        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
+        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, max_draft_width) : def_wmax;
         if (gpu_served && spec_on)
             sctl.wmax = ik2::plan_served_block(served.max_block_tokens, batch_width, sctl.wmax).clamped_wmax;
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
@@ -4886,28 +5094,7 @@ int main(int argc, char** argv) {
                 break;
             }
             if (serve_maya && (cmd == "LORA_LOAD" || cmd == "LORA_UNLOAD")) {
-                try {
-                    if (!live_lora) throw std::invalid_argument("live LoRA is disabled");
-                    std::string id, encoded, extra;
-                    if (!(in >> id)) throw std::invalid_argument("missing LoRA generation");
-                    const uint64_t generation = parse_generation(id);
-                    if (!generation) throw std::invalid_argument("LoRA generation 0 is reserved");
-                    if (cmd == "LORA_LOAD") {
-                        if (!(in >> encoded) || (in >> extra))
-                            throw std::invalid_argument("expected an encoded LoRA spec");
-                        load_live_lora(generation, ik2::decode_lora_spec_hex(encoded));
-                    } else {
-                        if (in >> extra) throw std::invalid_argument("unexpected LoRA unload argument");
-                        unload_live_lora(generation);
-                    }
-                    std::printf("LORA_OK %zu\n", saved_prefix_bytes());
-                } catch (const std::exception& e) {
-                    std::string msg(e.what());
-                    std::replace(msg.begin(), msg.end(), '\n', ' ');
-                    std::replace(msg.begin(), msg.end(), '\r', ' ');
-                    std::printf("LORA_ERR %s\n", msg.c_str());
-                }
-                std::fflush(stdout);
+                lora_command(cmd, in, [](uint64_t) { return false; });
                 continue;
             }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
@@ -5022,6 +5209,8 @@ int main(int argc, char** argv) {
             size_t L = 0, best_reusable = 0;
             int selected = active_slot, restore = -1;
             for (int i = 0; i < cache_slots; ++i) {
+                if (slot_storage.packed && i != active_slot && !slot_storage.kept(i) && !conversations[i].hist.empty())
+                    clear_meta(conversations[i]);
                 const auto& candidate = conversations[i];
                 const bool live = (i == active_slot || slot_storage.kept(i)) &&
                                   candidate.ablate == req_ablate &&
@@ -5047,15 +5236,12 @@ int main(int argc, char** argv) {
             }
             if (selected != active_slot) {
                 const int previous = active_slot;
-                if (!slot_storage.kept(selected)) {
-                    // The pinned budget ran out, so nothing was kept for this slot: start it over instead of
-                    // feeding the engine rows that are not there.
+                const size_t incoming = slot_storage.kept(selected) ? conversations[selected].hist.size() : 0;
+                if (!slot_storage.exchange(previous, selected, conversations[previous].hist.size(), incoming)) {
                     clear_meta(conversations[selected]);
                     L = 0;
                     restore = -1;
                 }
-                slot_storage.exchange(previous, selected, conversations[previous].hist.size(),
-                                      conversations[selected].hist.size());
                 if (!slot_storage.kept(previous)) clear_meta(conversations[previous]);
                 active_slot = selected;
             }
@@ -5119,6 +5305,23 @@ int main(int argc, char** argv) {
                 }
             }
             slot.ablate = req_ablate;
+            const bool persist_text = persistent && emb_path.empty() && !req_ablate;
+            bool loaded = false;
+            if (persist_text && L < ids.size()) {
+                auto hit = persistent.load(ids, L, [&](size_t n, size_t boundary) {
+                    return boundary ? size_t(0) : packed_bytes(slot_storage.regions, n);
+                });
+                if (hit.length) {
+                    clear_meta(slot);
+                    L = hit.length;
+                    ensure_kv_slabs(M, (int)L);
+                    unpack_rows(slot_storage.regions, L, hit.data, SlotStorage::upload, SlotStorage::sync);
+                    hist.assign(ids.begin(), ids.begin() + L);
+                    hist_sig.assign(L, 0);
+                    last = std::move(hit.logits);
+                    loaded = true;
+                }
+            }
             const int cached = (int) L;
             if (live_lora && lora_cache_budget > 0) {
                 std::fprintf(stderr, "ik2 live prefix: %d reused, %zu/%zu archived bytes\n",
@@ -5193,9 +5396,14 @@ int main(int argc, char** argv) {
                 busy = false;
                 continue;
             }
-            if (L < ids.size()) {
+            if (L < ids.size() || loaded) {
                 hist = ids;
                 hist_sig = sig;
+                if (persist_text && L < ids.size()) {
+                    persistent.save(ids, 0, last, packed_bytes(slot_storage.regions, ids.size()), [&] {
+                        return pack_rows(slot_storage.regions, ids.size(), SlotStorage::download, SlotStorage::sync);
+                    });
+                }
                 // Branching invalidates newer snapshots. Reuse an empty slot before evicting a shared prefix.
                 for (size_t i = 0; i < snaps.size(); ++i) {
                     const int s_idx = (snap_next + (int)i) % (int)snaps.size();
@@ -5385,18 +5593,19 @@ int main(int argc, char** argv) {
             if (suffix_stats.forwards)
                 std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals\n",
                              suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
-            if (spec_on && env_enabled("IK2_STATS"))
-                std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..8: %.1f %.1f %.1f %.1f %.1f %.1f %.1f), plain %.1f ms\n",
+            if (spec_on && env_enabled("IK2_STATS")) {
+                const int wtop = std::min(sctl.wmax, kBlockMax);
+                std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..%d:",
                              (unsigned long long) sctl.steps, (unsigned long long) sctl.accepted,
                              (unsigned long long) sctl.drafted,
                              sctl.steps ? 1.0 + (double) sctl.accepted / sctl.steps : 0.0,
                              (unsigned long long) sctl.plain,
                              (unsigned long long) sctl.suf_steps, (unsigned long long) sctl.suf_skip,
                              (unsigned long long) sctl.suf_accepted, (unsigned long long) sctl.suf_drafted,
-                             sctl.c[std::min(sctl.wmax, kBlockMax)] * 1e3,
-                             sctl.c[2] * 1e3, sctl.c[3] * 1e3, sctl.c[4] * 1e3, sctl.c[5] * 1e3,
-                             sctl.c[6] * 1e3, sctl.c[7] * 1e3, sctl.c[8] * 1e3,
-                             sctl.c_plain * 1e3);
+                             sctl.c[wtop] * 1e3, wtop);
+                for (int b = 2; b <= wtop; ++b) std::fprintf(stderr, " %.1f", sctl.c[b] * 1e3);
+                std::fprintf(stderr, "), plain %.1f ms\n", sctl.c_plain * 1e3);
+            }
             const double decode_end = now();
             if (spec_metrics_on)
                 tintero::write_spec_metrics(stderr, "ik2", "serve", n_out,
@@ -5523,7 +5732,8 @@ int main(int argc, char** argv) {
     const int verify_check = getenv("IK2_VERIFY_CHECK") ? std::atoi(getenv("IK2_VERIFY_CHECK")) : 0;
     const int block_check = getenv("IK2_BLOCK_CHECK") ? std::atoi(getenv("IK2_BLOCK_CHECK")) : 0;
     double t_draft = 0, t_verify = 0;
-    std::vector<int> acc_hist(ik2::draft::kBlock, 0);
+    const int max_draft_width = drafter ? ik2::draft::max_block(drafter) : ik2::draft::kDSparkBlock;
+    std::vector<int> acc_hist(max_draft_width, 0);
     // IK2_FORCE=FILE (comma-separated ids): the tokens fed are these instead of the model's own picks, and how often
     // its pick agrees with the next one is counted - two builds then run the same tokens (a fair speed comparison)
     // and the agreement measures their numerics on real text
@@ -5606,14 +5816,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals\n",
                      suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
     SpecCtl ctl;
-    if (drafter && g_fast && g_block) {
+    if (drafter && g_fast && g_block && !block_check && !verify_check && !env_enabled("IK2_MARGIN")) {
         // (the resident path: the controller picks plain tokens or a window; greedy, as the CLI's generation is)
 #ifdef STRATA_USE_HIP
-        const int def_wmax = kBlockMax;
+        const int def_wmax = std::min(ik2::draft::kDSparkBlock, max_draft_width);
 #else
-        const int def_wmax = 5;
+        const int def_wmax = std::min(5, max_draft_width);
 #endif
-        ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : def_wmax;
+        ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, max_draft_width) : def_wmax;
         if (gpu_served)
             ctl.wmax = ik2::plan_served_block(served.max_block_tokens, batch_width, ctl.wmax).clamped_wmax;
         ctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
@@ -5658,38 +5868,39 @@ int main(int argc, char** argv) {
             P += (int) next.size();
             anchor = next.back();
         }
-        if (env_enabled("IK2_STATS"))
-            std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..8: %.1f %.1f %.1f %.1f %.1f %.1f %.1f), plain %.1f ms\n",
+        if (env_enabled("IK2_STATS")) {
+            const int wtop = std::min(ctl.wmax, kBlockMax);
+            std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..%d:",
                          (unsigned long long) ctl.steps, (unsigned long long) ctl.accepted,
                          (unsigned long long) ctl.drafted,
                          ctl.steps ? 1.0 + (double) ctl.accepted / ctl.steps : 0.0,
                          (unsigned long long) ctl.plain,
                          (unsigned long long) ctl.suf_steps, (unsigned long long) ctl.suf_skip,
                          (unsigned long long) ctl.suf_accepted, (unsigned long long) ctl.suf_drafted,
-                         ctl.c[std::min(ctl.wmax, kBlockMax)] * 1e3,
-                         ctl.c[2] * 1e3, ctl.c[3] * 1e3, ctl.c[4] * 1e3, ctl.c[5] * 1e3,
-                         ctl.c[6] * 1e3, ctl.c[7] * 1e3, ctl.c[8] * 1e3,
-                         ctl.c_plain * 1e3);
+                         ctl.c[wtop] * 1e3, wtop);
+            for (int b = 2; b <= wtop; ++b) std::fprintf(stderr, " %.1f", ctl.c[b] * 1e3);
+            std::fprintf(stderr, "), plain %.1f ms\n", ctl.c_plain * 1e3);
+        }
         for (size_t j = 0; j < out.size(); ++j) std::printf("%d%s", out[j], j + 1 < out.size() ? "," : "\n");
     } else if (drafter) {
-        // draft 7 after the anchor, verify the 8 in one call, keep the agreeing prefix and the target's next token
+        // draft up to width - 1 tokens after the anchor, verify the window in one call, keep the agreeing prefix and the target's next token
         float *raw = dalloc<float>(c.C), *anchor_h = dalloc<float>(c.C);
         auto argmax_row = [&](const float* r) { return (int) (std::max_element(r, r + c.n_vocab) - r); };
         int anchor = first_best, P = (int) prompt.size();
         out.push_back(anchor);
-        // IK2_DRAFT_WIDTH: the tokens a step verifies, the anchor and width - 1 drafts (2 .. 8)
-        const int width = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, ik2::draft::kBlock)
-                                                    : ik2::draft::kBlock;
+        // IK2_DRAFT_WIDTH: the tokens a step verifies, the anchor and width - 1 drafts (2 .. 16 DFlash2, 2 .. 8 DSpark)
+        const int width = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, max_draft_width)
+                                                    : std::min(ik2::draft::kDSparkBlock, max_draft_width);
         const bool margin_check = env_enabled("IK2_MARGIN");
         while ((int) out.size() < gen && P < ctx) {
             const int B = std::min(width, ctx - P);
             ensure_kv_slabs(M, P + B);
             const double t0 = now();
             embed_row(M, anchor, raw, anchor_h);
-            int dr[ik2::draft::kBlock - 1];
+            int dr[ik2::draft::kBlockMax - 1];
             if (B > 1) ik2::draft::propose(drafter, anchor, anchor_h, P, draft_head, c.n_rows, c.n_vocab, dr, B - 1);
             const double t1 = now();
-            int tk[ik2::draft::kBlock];
+            int tk[ik2::draft::kBlockMax];
             tk[0] = anchor;
             for (int j = 1; j < B; ++j) tk[j] = dr[j - 1];
             g_rec = true;
@@ -5757,7 +5968,7 @@ int main(int argc, char** argv) {
                 forward(M, tk, B, P, true, OutMode::kLogits, std::string(), logits, nullptr, t_exp);
             }
             g_rec = false;
-            int g[ik2::draft::kBlock];
+            int g[ik2::draft::kBlockMax];
             if (need_logits) {
                 for (int j = 0; j < B; ++j) g[j] = argmax_row(logits.data() + (size_t) j * c.n_vocab);
             } else {
@@ -5809,19 +6020,21 @@ int main(int argc, char** argv) {
                                     {"adaptive_suffix", &lookup_metrics}, {"suffix", &suffix_metrics}});
     }
     if (drafter && (ctl.steps || ctl.plain)) {
+        const int wtop = std::min(ctl.wmax, kBlockMax);
         std::printf("speculative: %llu windows (%llu drafts, %llu accepted: %.2f tokens a window; accepted drafts:",
                     (unsigned long long) ctl.steps, (unsigned long long) ctl.drafted, (unsigned long long) ctl.accepted,
                     ctl.steps ? 1.0 + (double) ctl.accepted / ctl.steps : 0.0);
-        for (int j = 0; j < kBlockMax; ++j) std::printf(" %llu", (unsigned long long) ctl.hist[j]);
-        std::printf("), %llu plain tokens; a window %.1f ms (widths 2 .. 6:", (unsigned long long) ctl.plain,
-                    ctl.c[std::min(ctl.wmax, kBlockMax)] * 1e3);
-        for (int b = 2; b <= 6; ++b) std::printf(" %.1f", ctl.c[b] * 1e3);
+        for (int j = 0; j < wtop; ++j) std::printf(" %llu", (unsigned long long) ctl.hist[j]);
+        std::printf("), %llu plain tokens; a window %.1f ms (widths 2 .. %d:", (unsigned long long) ctl.plain,
+                    ctl.c[wtop] * 1e3, wtop);
+        for (int b = 2; b <= wtop; ++b) std::printf(" %.1f", ctl.c[b] * 1e3);
         std::printf("), a plain token %.1f ms\n", ctl.c_plain * 1e3);
     }
     if (drafter && n_steps) {
         std::printf("speculative: %d steps, %.2f tokens a step (accepted drafts: ", n_steps,
                     (double) (out.size() - 1) / n_steps);
-        for (int j = 0; j < ik2::draft::kBlock; ++j) std::printf("%d%s", acc_hist[j], j + 1 < ik2::draft::kBlock ? " " : "");
+        for (int j = 0; j < max_draft_width; ++j)
+            std::printf("%d%s", acc_hist[j], j + 1 < max_draft_width ? " " : "");
         std::printf("); drafting %.1f ms a step, verifying %.1f ms\n", t_draft * 1e3 / n_steps, t_verify * 1e3 / n_steps);
     }
     if (g_pool)

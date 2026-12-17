@@ -537,7 +537,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_buck
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, Cb, cudaMemcpyDeviceToDevice, g_s));
 #ifndef STRATA_USE_HIP
-        if (g_head_proxy.ready() &&
+        if (out_mode == OutMode::kArgmax && g_head_bitplane.ready()) {
+            g_head_bitplane.argmax_f32(W.xq, 1, W.argmax_d, nullptr, g_s);
+            CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
+        } else if (g_head_proxy.ready() &&
             (out_mode == OutMode::kArgmax || (out_mode == OutMode::kCand && g_head_proxy.k_cand <= kCandCap))) {
             g_head_proxy.shortlist_candidates(W.xq, g_s);
             k::mv_candidates(M.out_w.type, M.out_w.raw, M.out_w.q8, M.out_w.q8d, C, W.xq,
@@ -644,7 +647,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
 }
 
 
-// ---- the block path: the T tokens (2 .. 8) of a speculative step's verify window through the resident path in one
+// ---- the block path: the T tokens (2 .. 16) of a speculative step's verify window through the resident path in one
 // go - fast_token_launches for several tokens: every position read from the device, the experts grouped on the
 // device (an expert's blocks read once for the tokens that picked it), the attention a key's rows read once for the
 // window's queries, the convs' histories and inputs kept for a rollback - and its launches replayed as one CUDA graph
@@ -1071,8 +1074,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             k::rdna3_indexed_experts(rtop, rw, expert_tab, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], S, c.K,
                                      buf.blob, buf.tok, buf.inv, buf.sg, buf.su, buf.wt, W.gidx, Ly.ty[0], Ly.eb[0],
                                      Ly.eb[0] + Ly.eb[1], W.xq, W.h16, W.y32, c.gate_cap, c.up_cap, g_s);
-        } else if (!Ly.lora.experts() && buf.n && buf.row &&
-                   ((!rows && S <= 64) || (rows && S <= k::kGroupRouteSlots))) {
+        } else if (!Ly.lora.experts() && buf.n && buf.row && S <= k::kGroupRouteSlots) {
             k::group_route(rtop, rw, S, c.K, expert_tab, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
                            buf.tok, buf.row, buf.sg, buf.su, buf.wt, buf.inv, g_s);
             // Each distinct expert needs one pick, and each additional chunk needs eight.
@@ -1206,6 +1208,13 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, TCb, cudaMemcpyDeviceToDevice, g_s));
+#ifndef STRATA_USE_HIP
+        if (out_mode == OutMode::kArgmax && g_head_bitplane.ready()) {
+            g_head_bitplane.argmax_f32(W.xq, T, W.argmax_d, nullptr, g_s);
+            CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, (size_t) T * 4, cudaMemcpyDeviceToHost, g_s));
+            return;
+        }
+#endif
         if (rows && !rows->native_fp4) sequence_product(M.out_w, W.xq, T, W.logits, c.n_rows);
         else tile_rows(M.out_w, 0, c.n_rows, W.x16, T, W.logits, c.n_rows);
         if (out_mode == OutMode::kArgmax || rows) {
@@ -1238,7 +1247,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
                 std::vector<int>* argmax_out) {
     g_last_block_captured = false;
     const Config& c = M.c;
-    if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. 8 tokens");
+    if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. " + std::to_string(kBlockMax) + " tokens");
     if (gpu_served && (T > served.max_block_tokens || !served.block_ready()))
         die("fast_block: verify window exceeds GPU-served VRAM staging capacity");
     if (!g_blk.ready) block_init(M);

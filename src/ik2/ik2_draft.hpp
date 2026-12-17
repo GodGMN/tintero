@@ -25,7 +25,9 @@ namespace ik2::draft {
 
 struct Drafter;
 
-constexpr int kBlock = 8;
+constexpr int kDSparkBlock = 8;
+constexpr int kDFlash2BlockMax = 16;
+constexpr int kBlockMax = kDFlash2BlockMax;
 
 /// Load a DSpark or Mini DFlash2 checkpoint. A directory resolves to its model.safetensors.
 /// C is the target width and ctx is the cache capacity in positions.
@@ -46,15 +48,16 @@ void commit_windows(Drafter* d, const float* taps, int ld, const std::vector<Con
 /// f_rnn from tap row `row`.
 void set_f_rnn(Drafter* d, const float* taps, int ld, int row);
 // A draw per proposed position, indexed by request in a mixed batch.
-struct Draws { double temperature, uniform[kBlock - 1]; };
+struct Draws { double temperature, uniform[kBlockMax - 1]; };
 constexpr int kCandidates = 16;
 struct DraftMass { int ids[kCandidates]; double probabilities[kCandidates]; };
 bool probabilistic(const Drafter* d);
 bool is_dflash2(const Drafter* d);
-/// Drafts 7 tokens (out, host) after the anchor at position P; anchor_h: its embedding, normed (device [C] F32).
+int max_block(const Drafter* d);
+/// Drafts up to max_block(d) - 1 tokens (out, host) after the anchor at position P; anchor_h: its embedding, normed (device [C] F32).
 /// lm_f16: the target's output head; n_vocab: the real rows (the argmax's range).
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
-             int* out, int proposals = kBlock - 1, const Draws* draws = nullptr, DraftMass* mass = nullptr,
+             int* out, int proposals = kDSparkBlock - 1, const Draws* draws = nullptr, DraftMass* mass = nullptr,
              float* conf = nullptr);
 /// Each token window starts with an anchor. Fill the remaining entries in place.
 /// For probabilistic DFlash2, draws has one entry per request. Mass, if requested,

@@ -1840,10 +1840,13 @@ class RequestSettings(unittest.TestCase):
             "inkling2-mini": (ChatTemplate(ROOT / "tools/ik2/chat_template.jinja"),
                               {"temperature": 1.0, "top_p": 1.0},
                               "Thinking effort level: 0.9", "Thinking effort level: 0.2"),
-            "qwen4": (ChatTemplate(source="effort={{ reasoning_effort }}", tokenizer_pre="qwen4"),
+            "qwen4": (ChatTemplate(source="effort={{ reasoning_effort | default('auto') if enable_thinking else 'none' }}",
+                                   tokenizer_pre="qwen4"),
                       {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
                        "presence_penalty": 0.0, "repetition_penalty": 1.0}, "effort=high", "effort=low"),
         }
+        # The B50 benchmarks use greedy decoding. Only the resident presets disable thinking.
+        b50_effort = {"sycl-b50.json": "auto", "sycl-b50-resident.json": "none", "sycl-b50-32k.json": "none"}
         for family, (template, expected, high, low) in profiles.items():
             presets = sorted((ROOT / "docs" / family).glob("*.json"))
             self.assertTrue(presets, family)
@@ -1853,11 +1856,17 @@ class RequestSettings(unittest.TestCase):
                     with unittest.mock.patch.multiple(self.svc, template=template, default_effort=cfg["reasoning_effort"],
                                                       sampling_defaults=sampling_defaults_from_config(cfg)):
                         self.assertEqual(self.chat()[0], 200)
-                        self.assertIn(high, self.engine.tok.decode(self.engine.last_prompt))
-                        repro = preset.name == "ik2-mini-gfx1201-dflash2-repro.json"
-                        defaults = dict(expected, temperature=0.0) if repro else expected
+                        if preset.name in b50_effort:
+                            effort = "effort=" + b50_effort[preset.name]
+                            defaults = {"temperature": 0.0}
+                            self.assertEqual(cfg["sampling"], defaults)
+                        else:
+                            effort = high
+                            repro = preset.name == "ik2-mini-gfx1201-dflash2-repro.json"
+                            defaults = dict(expected, temperature=0.0) if repro else expected
+                        self.assertIn(effort, self.engine.tok.decode(self.engine.last_prompt))
                         self.assertEqual({k: self.engine.last_sampling.get(k) for k in defaults}, defaults)
-                        override = 1.0 if repro else 0.0
+                        override = 1.0 if defaults["temperature"] == 0.0 else 0.0
                         self.assertEqual(self.chat(temperature=override, reasoning_effort="low")[0], 200)
                         self.assertEqual(self.engine.last_sampling["temperature"], override)
                         self.assertIn(low, self.engine.tok.decode(self.engine.last_prompt))
