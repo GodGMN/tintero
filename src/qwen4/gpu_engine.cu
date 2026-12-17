@@ -88,7 +88,11 @@ enum class KvMode : int {
     F16 = 0,
     Q8 = 1,
     Q4 = 2,
+    K8V4 = 3,
 };
+
+__host__ __device__ constexpr KvMode kv_k_mode(KvMode m) { return (m == KvMode::K8V4) ? KvMode::Q8 : m; }
+__host__ __device__ constexpr KvMode kv_v_mode(KvMode m) { return (m == KvMode::K8V4) ? KvMode::Q4 : m; }
 
 static inline void cpu_spin_pause() {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -5265,6 +5269,59 @@ __global__ void attn_k_store_chunk_q4_kernel(float* __restrict__ k, const float*
     }
 }
 
+// Hybrid K8V4 KV store: K in symmetric Q8_0 (272 B/head) to preserve exact attention scores,
+// V in asymmetric Q4_0 (160 B/head) for 20.6% smaller KV cache and half V memory bandwidth.
+__global__ void attn_k_store_chunk_k8v4_kernel(float* __restrict__ k, const float* __restrict__ v,
+                                               const float* __restrict__ k_norm, const float* __restrict__ rope_freq,
+                                               int8_t* __restrict__ k_cache, uint8_t* __restrict__ v_cache,
+                                               __half* __restrict__ k_scales, __half2* __restrict__ v_scales,
+                                               int kv_heads, int head_dim, int pairs,
+                                               const int* positions, const int* __restrict__ d_pos, float eps) {
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    if (h >= kv_heads) return;
+    const int pos = *d_pos + m;
+    const int lane = threadIdx.x;
+    const size_t kv_stride = size_t(kv_heads) * head_dim;
+    float* kh = k + size_t(m) * kv_stride + size_t(h) * head_dim;
+    const float* vh = v + size_t(m) * kv_stride + size_t(h) * head_dim;
+    apply_norm_rope_warp(kh, k_norm, rope_freq, head_dim, pairs, pos, positions, eps, lane);
+    __syncwarp();
+    const size_t k_dst_off = size_t(pos) * kv_stride + size_t(h) * head_dim;
+    const size_t q4_stride = size_t(kv_heads) * (head_dim >> 1);
+    const size_t v_dst_off = size_t(pos) * q4_stride + size_t(h) * (head_dim >> 1);
+    const int n_groups = head_dim >> 5;
+    const size_t sc_off = size_t(pos) * size_t(kv_heads) * n_groups + size_t(h) * n_groups;
+    for (int g = 0; g < n_groups; ++g) {
+        const int i = (g << 5) + lane;
+        const float kv = kh[i];
+        float kamax = fabsf(kv);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) kamax = fmaxf(kamax, __shfl_xor_sync(0xffffffff, kamax, off));
+        const float ksc = kamax * (1.0f / 127.0f);
+        const float kinv = (kamax > 0.0f) ? (127.0f / kamax) : 0.0f;
+        k_cache[k_dst_off + i] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(kv * kinv))));
+        if (lane == 0) k_scales[sc_off + g] = __float2half_rn(ksc);
+
+        const float vv = vh[i];
+        float vmin = vv, vmax = vv;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            vmin = fminf(vmin, __shfl_xor_sync(0xffffffff, vmin, off));
+            vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffff, vmax, off));
+        }
+        const float vspan = vmax - vmin;
+        const float vsc = vspan * (1.0f / 15.0f);
+        const float vinv = (vspan > 0.0f) ? (15.0f / vspan) : 0.0f;
+        const uint32_t vq = static_cast<uint32_t>(max(0, min(15, __float2int_rn((vv - vmin) * vinv))));
+        const uint32_t vq_odd = __shfl_xor_sync(0xffffffff, vq, 1);
+        if ((lane & 1) == 0) {
+            v_cache[v_dst_off + (g << 4) + (lane >> 1)] = static_cast<uint8_t>(vq | (vq_odd << 4));
+        }
+        if (lane == 0) v_scales[sc_off + g] = __floats2half2_rn(vsc, vmin);
+    }
+}
+
 __global__ void attn_q_norm_rope_chunk_kernel(float* __restrict__ qg, const float* __restrict__ q_norm,
                                               const float* __restrict__ rope_freq,
                                               int heads, int head_dim, int pairs,
@@ -5822,8 +5879,12 @@ __global__ void gqa_attention_decode_kernel(const float* __restrict__ qg,
     const float* q_ptr = qg + size_t(h) * 2 * head_dim;
     const float* g_ptr = q_ptr + head_dim;
     const int kv_h = h / (heads / kv_heads);
-    const size_t kv_stride = (KV == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
-    const size_t kv_head_off = (KV == KvMode::Q4) ? (size_t(kv_h) * (head_dim >> 1)) : (size_t(kv_h) * head_dim);
+    constexpr KvMode KM = kv_k_mode(KV);
+    constexpr KvMode VM = kv_v_mode(KV);
+    const size_t k_stride = (KM == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
+    const size_t k_head_off = (KM == KvMode::Q4) ? (size_t(kv_h) * (head_dim >> 1)) : (size_t(kv_h) * head_dim);
+    const size_t v_stride = (VM == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
+    const size_t v_head_off = (VM == KvMode::Q4) ? (size_t(kv_h) * (head_dim >> 1)) : (size_t(kv_h) * head_dim);
     const int n_groups = head_dim >> 5;
     const size_t sc_stride = size_t(kv_heads) * n_groups;
     const size_t sc_head_off = size_t(kv_h) * n_groups;
@@ -5840,7 +5901,8 @@ __global__ void gqa_attention_decode_kernel(const float* __restrict__ qg,
 
     for (int j = warp; j < visible; j += nwarps) {
         const int pos = use_sel ? selected_pos[j] : j;
-        const size_t base = size_t(pos) * kv_stride + kv_head_off;
+        const size_t k_base = size_t(pos) * k_stride + k_head_off;
+        const size_t v_base = size_t(pos) * v_stride + v_head_off;
         const size_t sc_base = size_t(pos) * sc_stride + sc_head_off;
 
         float dot = 0.0f;
@@ -5849,18 +5911,18 @@ __global__ void gqa_attention_decode_kernel(const float* __restrict__ qg,
             if (e < elems_per_lane) {
                 const int i = (e << 5) + lane;
                 float kval;
-                if constexpr (KV == KvMode::Q8) {
-                    const int8_t* kp = static_cast<const int8_t*>(k_cache_v) + base;
+                if constexpr (KM == KvMode::Q8) {
+                    const int8_t* kp = static_cast<const int8_t*>(k_cache_v) + k_base;
                     const __half* ks = static_cast<const __half*>(k_scales_v);
                     kval = float(kp[i]) * __half2float(ks[sc_base + e]);
-                } else if constexpr (KV == KvMode::Q4) {
-                    const uint8_t* kp = static_cast<const uint8_t*>(k_cache_v) + base;
+                } else if constexpr (KM == KvMode::Q4) {
+                    const uint8_t* kp = static_cast<const uint8_t*>(k_cache_v) + k_base;
                     const __half2 sm = static_cast<const __half2*>(k_scales_v)[sc_base + e];
                     const uint8_t byte = kp[i >> 1];
                     const int q = (i & 1) ? (byte >> 4) : (byte & 15);
                     kval = fmaf(float(q), __low2float(sm), __high2float(sm));
                 } else {
-                    const __half* kp = static_cast<const __half*>(k_cache_v) + base;
+                    const __half* kp = static_cast<const __half*>(k_cache_v) + k_base;
                     kval = __half2float(kp[i]);
                 }
                 dot = fmaf(sq[i], kval, dot);
@@ -5878,18 +5940,18 @@ __global__ void gqa_attention_decode_kernel(const float* __restrict__ qg,
             if (e < elems_per_lane) {
                 const int i = (e << 5) + lane;
                 float vval;
-                if constexpr (KV == KvMode::Q8) {
-                    const int8_t* vp = static_cast<const int8_t*>(v_cache_v) + base;
+                if constexpr (VM == KvMode::Q8) {
+                    const int8_t* vp = static_cast<const int8_t*>(v_cache_v) + v_base;
                     const __half* vs = static_cast<const __half*>(v_scales_v);
                     vval = float(vp[i]) * __half2float(vs[sc_base + e]);
-                } else if constexpr (KV == KvMode::Q4) {
-                    const uint8_t* vp = static_cast<const uint8_t*>(v_cache_v) + base;
+                } else if constexpr (VM == KvMode::Q4) {
+                    const uint8_t* vp = static_cast<const uint8_t*>(v_cache_v) + v_base;
                     const __half2 sm = static_cast<const __half2*>(v_scales_v)[sc_base + e];
                     const uint8_t byte = vp[i >> 1];
                     const int q = (i & 1) ? (byte >> 4) : (byte & 15);
                     vval = fmaf(float(q), __low2float(sm), __high2float(sm));
                 } else {
-                    const __half* vp = static_cast<const __half*>(v_cache_v) + base;
+                    const __half* vp = static_cast<const __half*>(v_cache_v) + v_base;
                     vval = __half2float(vp[i]);
                 }
                 acc[e] = acc[e] * alpha + p * vval;
@@ -5950,8 +6012,12 @@ __global__ void gqa_attention_dense_chunk_kernel(const float* __restrict__ qg,
     const float* q_ptr = qg + size_t(m) * qg_stride + size_t(h) * 2 * head_dim;
     const float* g_ptr = q_ptr + head_dim;
     const int kv_h = h / (heads / kv_heads);
-    const size_t kv_stride = (KV == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
-    const size_t kv_head_off = (KV == KvMode::Q4) ? (size_t(kv_h) * (head_dim >> 1)) : (size_t(kv_h) * head_dim);
+    constexpr KvMode KM = kv_k_mode(KV);
+    constexpr KvMode VM = kv_v_mode(KV);
+    const size_t k_stride = (KM == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
+    const size_t k_head_off = (KM == KvMode::Q4) ? (size_t(kv_h) * (head_dim >> 1)) : (size_t(kv_h) * head_dim);
+    const size_t v_stride = (VM == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
+    const size_t v_head_off = (VM == KvMode::Q4) ? (size_t(kv_h) * (head_dim >> 1)) : (size_t(kv_h) * head_dim);
     const int n_groups = head_dim >> 5;
     const size_t sc_stride = size_t(kv_heads) * n_groups;
     const size_t sc_head_off = size_t(kv_h) * n_groups;
@@ -5967,7 +6033,8 @@ __global__ void gqa_attention_dense_chunk_kernel(const float* __restrict__ qg,
     const int elems_per_lane = head_dim >> 5;
 
     for (int pos = warp; pos < visible; pos += nwarps) {
-        const size_t base = size_t(pos) * kv_stride + kv_head_off;
+        const size_t k_base = size_t(pos) * k_stride + k_head_off;
+        const size_t v_base = size_t(pos) * v_stride + v_head_off;
         const size_t sc_base = size_t(pos) * sc_stride + sc_head_off;
 
         float dot = 0.0f;
@@ -5976,18 +6043,18 @@ __global__ void gqa_attention_dense_chunk_kernel(const float* __restrict__ qg,
             if (e < elems_per_lane) {
                 const int i = (e << 5) + lane;
                 float kval;
-                if constexpr (KV == KvMode::Q8) {
-                    const int8_t* kp = static_cast<const int8_t*>(k_cache_v) + base;
+                if constexpr (KM == KvMode::Q8) {
+                    const int8_t* kp = static_cast<const int8_t*>(k_cache_v) + k_base;
                     const __half* ks = static_cast<const __half*>(k_scales_v);
                     kval = float(kp[i]) * __half2float(ks[sc_base + e]);
-                } else if constexpr (KV == KvMode::Q4) {
-                    const uint8_t* kp = static_cast<const uint8_t*>(k_cache_v) + base;
+                } else if constexpr (KM == KvMode::Q4) {
+                    const uint8_t* kp = static_cast<const uint8_t*>(k_cache_v) + k_base;
                     const __half2 sm = static_cast<const __half2*>(k_scales_v)[sc_base + e];
                     const uint8_t byte = kp[i >> 1];
                     const int q = (i & 1) ? (byte >> 4) : (byte & 15);
                     kval = fmaf(float(q), __low2float(sm), __high2float(sm));
                 } else {
-                    const __half* kp = static_cast<const __half*>(k_cache_v) + base;
+                    const __half* kp = static_cast<const __half*>(k_cache_v) + k_base;
                     kval = __half2float(kp[i]);
                 }
                 dot = fmaf(sq[i], kval, dot);
@@ -6005,18 +6072,18 @@ __global__ void gqa_attention_dense_chunk_kernel(const float* __restrict__ qg,
             if (e < elems_per_lane) {
                 const int i = (e << 5) + lane;
                 float vval;
-                if constexpr (KV == KvMode::Q8) {
-                    const int8_t* vp = static_cast<const int8_t*>(v_cache_v) + base;
+                if constexpr (VM == KvMode::Q8) {
+                    const int8_t* vp = static_cast<const int8_t*>(v_cache_v) + v_base;
                     const __half* vs = static_cast<const __half*>(v_scales_v);
                     vval = float(vp[i]) * __half2float(vs[sc_base + e]);
-                } else if constexpr (KV == KvMode::Q4) {
-                    const uint8_t* vp = static_cast<const uint8_t*>(v_cache_v) + base;
+                } else if constexpr (VM == KvMode::Q4) {
+                    const uint8_t* vp = static_cast<const uint8_t*>(v_cache_v) + v_base;
                     const __half2 sm = static_cast<const __half2*>(v_scales_v)[sc_base + e];
                     const uint8_t byte = vp[i >> 1];
                     const int q = (i & 1) ? (byte >> 4) : (byte & 15);
                     vval = fmaf(float(q), __low2float(sm), __high2float(sm));
                 } else {
-                    const __half* vp = static_cast<const __half*>(v_cache_v) + base;
+                    const __half* vp = static_cast<const __half*>(v_cache_v) + v_base;
                     vval = __half2float(vp[i]);
                 }
                 acc[e] = acc[e] * alpha + p * vval;
@@ -10180,8 +10247,9 @@ __global__ void attn_mma_scores_kernel(const __half* __restrict__ qg, const void
     const int* sel = use_selected[m] ? selected + size_t(m) * selected_stride : nullptr;
     const int group = threadIdx.x >> 2, tig = threadIdx.x & 3;
     const int per_kv = heads / kv_heads;
-    const size_t kv_stride = (KV == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
-    const size_t kv_head_off = (KV == KvMode::Q4) ? (size_t(kv_head) * (head_dim >> 1)) : (size_t(kv_head) * head_dim);
+    constexpr KvMode KM = kv_k_mode(KV);
+    const size_t kv_stride = (KM == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
+    const size_t kv_head_off = (KM == KvMode::Q4) ? (size_t(kv_head) * (head_dim >> 1)) : (size_t(kv_head) * head_dim);
     const int n_groups = head_dim >> 5;
     const size_t sc_stride = size_t(kv_heads) * n_groups;
     // Columns past the heads of this KV head stay zero.
@@ -10198,7 +10266,7 @@ __global__ void attn_mma_scores_kernel(const __half* __restrict__ qg, const void
             pos[half] = j < count ? (sel ? sel[j] : j) : -1;
         }
         float c[4] = {};
-        if constexpr (KV == KvMode::Q8) {
+        if constexpr (KM == KvMode::Q8) {
             const int8_t* k0 = pos[0] >= 0 ? static_cast<const int8_t*>(k_cache_v) + size_t(pos[0]) * kv_stride + kv_head_off : nullptr;
             const int8_t* k1 = pos[1] >= 0 ? static_cast<const int8_t*>(k_cache_v) + size_t(pos[1]) * kv_stride + kv_head_off : nullptr;
             const __half* ks = static_cast<const __half*>(k_scales_v);
@@ -10217,7 +10285,7 @@ __global__ void attn_mma_scores_kernel(const __half* __restrict__ qg, const void
                     ik2::k::mma16816(c, a, load_half_pair(q ? q + col : nullptr), load_half_pair(q ? q + col + 8 : nullptr));
                 }
             }
-        } else if constexpr (KV == KvMode::Q4) {
+        } else if constexpr (KM == KvMode::Q4) {
             const uint8_t* k0 = pos[0] >= 0 ? static_cast<const uint8_t*>(k_cache_v) + size_t(pos[0]) * kv_stride + kv_head_off : nullptr;
             const uint8_t* k1 = pos[1] >= 0 ? static_cast<const uint8_t*>(k_cache_v) + size_t(pos[1]) * kv_stride + kv_head_off : nullptr;
             const __half2* ks = static_cast<const __half2*>(k_scales_v);
@@ -10317,8 +10385,9 @@ __global__ void attn_mma_values_kernel(const __half* __restrict__ probs, const v
     const int* sel = use_selected[m] ? selected + size_t(m) * selected_stride : nullptr;
     const int group = threadIdx.x >> 2, tig = threadIdx.x & 3;
     const int per_kv = heads / kv_heads;
-    const size_t kv_stride = (KV == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
-    const size_t kv_head_off = (KV == KvMode::Q4) ? (size_t(kv_head) * (head_dim >> 1)) : (size_t(kv_head) * head_dim);
+    constexpr KvMode VM = kv_v_mode(KV);
+    const size_t kv_stride = (VM == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
+    const size_t kv_head_off = (VM == KvMode::Q4) ? (size_t(kv_head) * (head_dim >> 1)) : (size_t(kv_head) * head_dim);
     const int n_groups = head_dim >> 5;
     const size_t sc_stride = size_t(kv_heads) * n_groups;
     const __half* p = group < per_kv ? probs + (size_t(m) * heads + kv_head * per_kv + group) * cap : nullptr;
@@ -10337,13 +10406,13 @@ __global__ void attn_mma_values_kernel(const __half* __restrict__ probs, const v
                     const int j = j0 + 2 * tig + part * 8 + n;
                     if (j >= count) continue;
                     const size_t pos = size_t(sel ? sel[j] : j);
-                    if constexpr (KV == KvMode::Q8) {
+                    if constexpr (VM == KvMode::Q8) {
                         const int8_t* row = static_cast<const int8_t*>(v_cache_v) + pos * kv_stride + kv_head_off + dim;
                         const __half* vs = static_cast<const __half*>(v_scales_v);
                         const float s = __half2float(vs[pos * sc_stride + size_t(kv_head) * n_groups + g_idx]);
                         v[n][0] = __float2half_rn(float(row[0]) * s);
                         v[n][1] = __float2half_rn(float(row[8]) * s);
-                    } else if constexpr (KV == KvMode::Q4) {
+                    } else if constexpr (VM == KvMode::Q4) {
                         const uint8_t* row = static_cast<const uint8_t*>(v_cache_v) + pos * kv_stride + kv_head_off;
                         const __half2 sm = static_cast<const __half2*>(v_scales_v)[pos * sc_stride + size_t(kv_head) * n_groups + g_idx];
                         const float s = __low2float(sm), mn = __high2float(sm);
@@ -10420,9 +10489,13 @@ __global__ void attn_splitkv_decode_kernel(const float* __restrict__ qg,
         return;
     }
 
+    constexpr KvMode KM = kv_k_mode(KV);
+    constexpr KvMode VM = kv_v_mode(KV);
     const int* sel = use_selected[m] ? (selected + size_t(m) * selected_stride) : nullptr;
-    const size_t kv_stride = (KV == KvMode::Q4) ? (size_t(kv_heads) * 128) : (size_t(kv_heads) * 256);
-    const size_t kv_head_off = (KV == KvMode::Q4) ? (size_t(kv_head) * 128) : (size_t(kv_head) * 256);
+    const size_t k_stride = (KM == KvMode::Q4) ? (size_t(kv_heads) * 128) : (size_t(kv_heads) * 256);
+    const size_t k_head_off = (KM == KvMode::Q4) ? (size_t(kv_head) * 128) : (size_t(kv_head) * 256);
+    const size_t v_stride = (VM == KvMode::Q4) ? (size_t(kv_heads) * 128) : (size_t(kv_heads) * 256);
+    const size_t v_head_off = (VM == KvMode::Q4) ? (size_t(kv_head) * 128) : (size_t(kv_head) * 256);
     const size_t sc_stride = size_t(kv_heads) * 8;
     const size_t sc_head_off = size_t(kv_head) * 8;
     const float scale = rsqrtf(256.0f);
@@ -10452,21 +10525,16 @@ __global__ void attn_splitkv_decode_kernel(const float* __restrict__ qg,
         const int jw = j0 + warp;
         if (jw < j_end) {
             const size_t pos = size_t(sel ? sel[jw] : jw);
-            const size_t kv_off = pos * kv_stride + kv_head_off;
-            if constexpr (KV == KvMode::Q8) {
-                const int8_t* kp = static_cast<const int8_t*>(k_cache_v) + kv_off;
-                const int8_t* vp = static_cast<const int8_t*>(v_cache_v) + kv_off;
+            const size_t k_off = pos * k_stride + k_head_off;
+            const size_t v_off = pos * v_stride + v_head_off;
+            const size_t sc_off = pos * sc_stride + sc_head_off;
+            if constexpr (KM == KvMode::Q8) {
+                const int8_t* kp = static_cast<const int8_t*>(k_cache_v) + k_off;
                 const __half* k_scales = static_cast<const __half*>(k_scales_v);
-                const __half* v_scales = static_cast<const __half*>(v_scales_v);
-                const size_t sc_off = pos * sc_stride + sc_head_off;
                 const uint32_t kr0 = reinterpret_cast<const uint32_t*>(kp)[lane];
                 const uint32_t kr1 = reinterpret_cast<const uint32_t*>(kp + 128)[lane];
-                const uint32_t vr0 = reinterpret_cast<const uint32_t*>(vp)[lane];
-                const uint32_t vr1 = reinterpret_cast<const uint32_t*>(vp + 128)[lane];
                 const float ks0 = __half2float(k_scales[sc_off + g0]);
                 const float ks1 = __half2float(k_scales[sc_off + g1]);
-                const float vs0 = __half2float(v_scales[sc_off + g0]);
-                const float vs1 = __half2float(v_scales[sc_off + g1]);
                 s_k[warp][lane] = make_float4(
                     float(static_cast<int8_t>(kr0)) * ks0,
                     float(static_cast<int8_t>(kr0 >> 8)) * ks0,
@@ -10477,34 +10545,15 @@ __global__ void attn_splitkv_decode_kernel(const float* __restrict__ qg,
                     float(static_cast<int8_t>(kr1 >> 8)) * ks1,
                     float(static_cast<int8_t>(kr1 >> 16)) * ks1,
                     float(static_cast<int8_t>(kr1 >> 24)) * ks1);
-                s_v[warp][lane] = make_float4(
-                    float(static_cast<int8_t>(vr0)) * vs0,
-                    float(static_cast<int8_t>(vr0 >> 8)) * vs0,
-                    float(static_cast<int8_t>(vr0 >> 16)) * vs0,
-                    float(static_cast<int8_t>(vr0 >> 24)) * vs0);
-                s_v[warp][32 + lane] = make_float4(
-                    float(static_cast<int8_t>(vr1)) * vs1,
-                    float(static_cast<int8_t>(vr1 >> 8)) * vs1,
-                    float(static_cast<int8_t>(vr1 >> 16)) * vs1,
-                    float(static_cast<int8_t>(vr1 >> 24)) * vs1);
-            } else if constexpr (KV == KvMode::Q4) {
-                const uint8_t* kp = static_cast<const uint8_t*>(k_cache_v) + kv_off;
-                const uint8_t* vp = static_cast<const uint8_t*>(v_cache_v) + kv_off;
+            } else if constexpr (KM == KvMode::Q4) {
+                const uint8_t* kp = static_cast<const uint8_t*>(k_cache_v) + k_off;
                 const __half2* k_scales = static_cast<const __half2*>(k_scales_v);
-                const __half2* v_scales = static_cast<const __half2*>(v_scales_v);
-                const size_t sc_off = pos * sc_stride + sc_head_off;
                 const uint16_t kr0 = reinterpret_cast<const uint16_t*>(kp)[lane];
                 const uint16_t kr1 = reinterpret_cast<const uint16_t*>(kp + 64)[lane];
-                const uint16_t vr0 = reinterpret_cast<const uint16_t*>(vp)[lane];
-                const uint16_t vr1 = reinterpret_cast<const uint16_t*>(vp + 64)[lane];
                 const __half2 ksm0 = k_scales[sc_off + g0];
                 const __half2 ksm1 = k_scales[sc_off + g1];
-                const __half2 vsm0 = v_scales[sc_off + g0];
-                const __half2 vsm1 = v_scales[sc_off + g1];
                 const float ks0 = __low2float(ksm0), km0 = __high2float(ksm0);
                 const float ks1 = __low2float(ksm1), km1 = __high2float(ksm1);
-                const float vs0 = __low2float(vsm0), vm0 = __high2float(vsm0);
-                const float vs1 = __low2float(vsm1), vm1 = __high2float(vsm1);
                 s_k[warp][lane] = make_float4(
                     fmaf(float(kr0 & 15), ks0, km0),
                     fmaf(float((kr0 >> 4) & 15), ks0, km0),
@@ -10515,6 +10564,43 @@ __global__ void attn_splitkv_decode_kernel(const float* __restrict__ qg,
                     fmaf(float((kr1 >> 4) & 15), ks1, km1),
                     fmaf(float((kr1 >> 8) & 15), ks1, km1),
                     fmaf(float(kr1 >> 12), ks1, km1));
+            } else {
+                const __half* kp = static_cast<const __half*>(k_cache_v) + k_off;
+                const uint2 kr0 = reinterpret_cast<const uint2*>(kp)[lane];
+                const uint2 kr1 = reinterpret_cast<const uint2*>(kp + 128)[lane];
+                const float2 kf0a = __half22float2(*reinterpret_cast<const __half2*>(&kr0.x));
+                const float2 kf0b = __half22float2(*reinterpret_cast<const __half2*>(&kr0.y));
+                const float2 kf1a = __half22float2(*reinterpret_cast<const __half2*>(&kr1.x));
+                const float2 kf1b = __half22float2(*reinterpret_cast<const __half2*>(&kr1.y));
+                s_k[warp][lane] = make_float4(kf0a.x, kf0a.y, kf0b.x, kf0b.y);
+                s_k[warp][32 + lane] = make_float4(kf1a.x, kf1a.y, kf1b.x, kf1b.y);
+            }
+            if constexpr (VM == KvMode::Q8) {
+                const int8_t* vp = static_cast<const int8_t*>(v_cache_v) + v_off;
+                const __half* v_scales = static_cast<const __half*>(v_scales_v);
+                const uint32_t vr0 = reinterpret_cast<const uint32_t*>(vp)[lane];
+                const uint32_t vr1 = reinterpret_cast<const uint32_t*>(vp + 128)[lane];
+                const float vs0 = __half2float(v_scales[sc_off + g0]);
+                const float vs1 = __half2float(v_scales[sc_off + g1]);
+                s_v[warp][lane] = make_float4(
+                    float(static_cast<int8_t>(vr0)) * vs0,
+                    float(static_cast<int8_t>(vr0 >> 8)) * vs0,
+                    float(static_cast<int8_t>(vr0 >> 16)) * vs0,
+                    float(static_cast<int8_t>(vr0 >> 24)) * vs0);
+                s_v[warp][32 + lane] = make_float4(
+                    float(static_cast<int8_t>(vr1)) * vs1,
+                    float(static_cast<int8_t>(vr1 >> 8)) * vs1,
+                    float(static_cast<int8_t>(vr1 >> 16)) * vs1,
+                    float(static_cast<int8_t>(vr1 >> 24)) * vs1);
+            } else if constexpr (VM == KvMode::Q4) {
+                const uint8_t* vp = static_cast<const uint8_t*>(v_cache_v) + v_off;
+                const __half2* v_scales = static_cast<const __half2*>(v_scales_v);
+                const uint16_t vr0 = reinterpret_cast<const uint16_t*>(vp)[lane];
+                const uint16_t vr1 = reinterpret_cast<const uint16_t*>(vp + 64)[lane];
+                const __half2 vsm0 = v_scales[sc_off + g0];
+                const __half2 vsm1 = v_scales[sc_off + g1];
+                const float vs0 = __low2float(vsm0), vm0 = __high2float(vsm0);
+                const float vs1 = __low2float(vsm1), vm1 = __high2float(vsm1);
                 s_v[warp][lane] = make_float4(
                     fmaf(float(vr0 & 15), vs0, vm0),
                     fmaf(float((vr0 >> 4) & 15), vs0, vm0),
@@ -10526,22 +10612,13 @@ __global__ void attn_splitkv_decode_kernel(const float* __restrict__ qg,
                     fmaf(float((vr1 >> 8) & 15), vs1, vm1),
                     fmaf(float(vr1 >> 12), vs1, vm1));
             } else {
-                const __half* kp = static_cast<const __half*>(k_cache_v) + kv_off;
-                const __half* vp = static_cast<const __half*>(v_cache_v) + kv_off;
-                const uint2 kr0 = reinterpret_cast<const uint2*>(kp)[lane];
-                const uint2 kr1 = reinterpret_cast<const uint2*>(kp + 128)[lane];
+                const __half* vp = static_cast<const __half*>(v_cache_v) + v_off;
                 const uint2 vr0 = reinterpret_cast<const uint2*>(vp)[lane];
                 const uint2 vr1 = reinterpret_cast<const uint2*>(vp + 128)[lane];
-                const float2 kf0a = __half22float2(*reinterpret_cast<const __half2*>(&kr0.x));
-                const float2 kf0b = __half22float2(*reinterpret_cast<const __half2*>(&kr0.y));
-                const float2 kf1a = __half22float2(*reinterpret_cast<const __half2*>(&kr1.x));
-                const float2 kf1b = __half22float2(*reinterpret_cast<const __half2*>(&kr1.y));
                 const float2 vf0a = __half22float2(*reinterpret_cast<const __half2*>(&vr0.x));
                 const float2 vf0b = __half22float2(*reinterpret_cast<const __half2*>(&vr0.y));
                 const float2 vf1a = __half22float2(*reinterpret_cast<const __half2*>(&vr1.x));
                 const float2 vf1b = __half22float2(*reinterpret_cast<const __half2*>(&vr1.y));
-                s_k[warp][lane] = make_float4(kf0a.x, kf0a.y, kf0b.x, kf0b.y);
-                s_k[warp][32 + lane] = make_float4(kf1a.x, kf1a.y, kf1b.x, kf1b.y);
                 s_v[warp][lane] = make_float4(vf0a.x, vf0a.y, vf0b.x, vf0b.y);
                 s_v[warp][32 + lane] = make_float4(vf1a.x, vf1a.y, vf1b.x, vf1b.y);
             }
@@ -10700,6 +10777,26 @@ __device__ __forceinline__ void stage_q8_tile(__half* dst, const void* cache, co
     *reinterpret_cast<uint4*>(dst) = make_uint4(
         scale_q8_pair<0x4140>(x, d), scale_q8_pair<0x4342>(x, d),
         scale_q8_pair<0x4140>(y, d), scale_q8_pair<0x4342>(y, d));
+}
+
+__device__ __forceinline__ void stage_q4_tile(__half* dst, const void* cache, const void* scales,
+                                              const int* sel, int j, int count, int kv_heads, int v) {
+    const bool valid = j < count;
+    const size_t row = size_t(valid ? (sel ? sel[j] : j) : 0) * kv_heads;
+    const uint32_t raw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(cache) + row * 128 + v * 4);
+    const __half2 sm = static_cast<const __half2*>(scales)[row * 8 + (v >> 2)];
+    const float s = valid ? __low2float(sm) : 0.0f;
+    const float mn = valid ? __high2float(sm) : 0.0f;
+    __half out_h[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t byte = (raw >> (i * 8)) & 0xFFu;
+        out_h[2 * i] = __float2half_rn(fmaf(float(byte & 15u), s, mn));
+        out_h[2 * i + 1] = __float2half_rn(fmaf(float(byte >> 4), s, mn));
+    }
+    uint4 packed;
+    memcpy(&packed, out_h, sizeof(packed));
+    *reinterpret_cast<uint4*>(dst) = packed;
 }
 #endif
 
@@ -10893,7 +10990,9 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
                                       const int* __restrict__ selected, const int* __restrict__ visible,
                                       const int* __restrict__ use_selected, float* __restrict__ out,
                                       int heads, int kv_heads, int dim, int selected_stride) {
-    static_assert(!WarpTiles || KV == KvMode::Q8);
+    static_assert(!WarpTiles || KV == KvMode::Q8 || KV == KvMode::K8V4);
+    constexpr KvMode KM = kv_k_mode(KV);
+    constexpr KvMode VM = kv_v_mode(KV);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool local = WarpTiles;
 #else
@@ -10905,7 +11004,8 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
     const int count = visible[m];
     const int* sel = use_selected[m] ? selected + size_t(m) * selected_stride : nullptr;
     const int per_kv = heads / kv_heads;
-    const size_t kv_stride = (KV == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
+    const size_t k_stride = (KM == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
+    const size_t v_stride = (VM == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
     const int n_groups = head_dim >> 5;
     const size_t sc_stride = size_t(kv_heads) * n_groups;
     const float scale = rsqrtf(float(head_dim));
@@ -10967,24 +11067,24 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
         }
     }
 
-    const void* k_base = (KV == KvMode::Q8)
+    const void* k_base = (KM == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const int8_t*>(k_cache_v) + size_t(kv_head) * head_dim)
-        : (KV == KvMode::Q4)
+        : (KM == KvMode::Q4)
             ? static_cast<const void*>(static_cast<const uint8_t*>(k_cache_v) + size_t(kv_head) * (head_dim >> 1))
             : static_cast<const void*>(static_cast<const __half*>(k_cache_v) + size_t(kv_head) * head_dim);
-    const void* v_base = (KV == KvMode::Q8)
+    const void* v_base = (VM == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const int8_t*>(v_cache_v) + size_t(kv_head) * head_dim)
-        : (KV == KvMode::Q4)
+        : (VM == KvMode::Q4)
             ? static_cast<const void*>(static_cast<const uint8_t*>(v_cache_v) + size_t(kv_head) * (head_dim >> 1))
             : static_cast<const void*>(static_cast<const __half*>(v_cache_v) + size_t(kv_head) * head_dim);
-    const void* ks_base = (KV == KvMode::Q8)
+    const void* ks_base = (KM == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const __half*>(k_scales_v) + size_t(kv_head) * n_groups)
-        : (KV == KvMode::Q4)
+        : (KM == KvMode::Q4)
             ? static_cast<const void*>(static_cast<const __half2*>(k_scales_v) + size_t(kv_head) * n_groups)
             : nullptr;
-    const void* vs_base = (KV == KvMode::Q8)
+    const void* vs_base = (VM == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const __half*>(v_scales_v) + size_t(kv_head) * n_groups)
-        : (KV == KvMode::Q4)
+        : (VM == KvMode::Q4)
             ? static_cast<const void*>(static_cast<const __half2*>(v_scales_v) + size_t(kv_head) * n_groups)
             : nullptr;
 
@@ -11030,7 +11130,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
                 const int v = idx - r * vecs;
                 const int pos_j = s_pos[r];
                 if (pos_j >= 0) {
-                    stage_kv_vec8<KV>(&s_kv[r][v * 8], k_base, ks_base, size_t(pos_j), kv_stride, sc_stride, v);
+                    stage_kv_vec8<KM>(&s_kv[r][v * 8], k_base, ks_base, size_t(pos_j), k_stride, sc_stride, v);
                 } else {
                     *reinterpret_cast<uint4*>(&s_kv[r][v * 8]) = make_uint4(0, 0, 0, 0);
                 }
@@ -11082,8 +11182,13 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int r = 4 * i + (lane >> 3), v = lane & 7;
-                stage_q8_tile(tile + r * 72 + 8 * v, v_base, vs_base, sel,
-                              j0 + r, count, kv_heads, warp * 8 + v);
+                if constexpr (VM == KvMode::Q4) {
+                    stage_q4_tile(tile + r * 72 + 8 * v, v_base, vs_base, sel,
+                                  j0 + r, count, kv_heads, warp * 8 + v);
+                } else {
+                    stage_q8_tile(tile + r * 72 + 8 * v, v_base, vs_base, sel,
+                                  j0 + r, count, kv_heads, warp * 8 + v);
+                }
             }
         }
 #endif
@@ -11128,7 +11233,7 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
                 const int v = idx - r * vecs;
                 const int pos_j = s_pos[r];
                 if (pos_j >= 0) {
-                    stage_kv_vec8<KV>(&s_kv[r][v * 8], v_base, vs_base, size_t(pos_j), kv_stride, sc_stride, v);
+                    stage_kv_vec8<VM>(&s_kv[r][v * 8], v_base, vs_base, size_t(pos_j), v_stride, sc_stride, v);
                 } else {
                     *reinterpret_cast<uint4*>(&s_kv[r][v * 8]) = make_uint4(0, 0, 0, 0);
                 }
@@ -11146,8 +11251,13 @@ __global__ void attn_flash_mma_kernel(const __half* __restrict__ qg_half, const 
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const int r = 4 * i + (lane >> 3), v = lane & 7;
-                        stage_q8_tile(tile + r * 72 + 8 * v, v_base, vs_base, sel,
-                                      j0 + 16 + r, count, kv_heads, warp * 8 + v);
+                        if constexpr (VM == KvMode::Q4) {
+                            stage_q4_tile(tile + r * 72 + 8 * v, v_base, vs_base, sel,
+                                          j0 + 16 + r, count, kv_heads, warp * 8 + v);
+                        } else {
+                            stage_q8_tile(tile + r * 72 + 8 * v, v_base, vs_base, sel,
+                                          j0 + 16 + r, count, kv_heads, warp * 8 + v);
+                        }
                     }
                     __syncwarp();
                 }
@@ -11228,11 +11338,14 @@ __global__ void QWEN4_FLASH_BOUNDS attn_flash_dense_mma_kernel(const __half* __r
                                             const void* __restrict__ k_scales_v, const void* __restrict__ v_scales_v,
                                             const int* __restrict__ visible, float* __restrict__ out,
                                             int M, int heads, int kv_heads, int dim) {
+    constexpr KvMode KM = kv_k_mode(KV);
+    constexpr KvMode VM = kv_v_mode(KV);
     const int head_dim = dim;
     const int m0 = blockIdx.x * 4;
     const int kv_head = blockIdx.y;
     const int per_kv = heads / kv_heads;
-    const size_t kv_stride = (KV == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
+    const size_t k_stride = (KM == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
+    const size_t v_stride = (VM == KvMode::Q4) ? (size_t(kv_heads) * (head_dim >> 1)) : (size_t(kv_heads) * head_dim);
     const int n_groups = head_dim >> 5;
     const size_t sc_stride = size_t(kv_heads) * n_groups;
     const float scale = rsqrtf(float(head_dim));
@@ -11283,24 +11396,24 @@ __global__ void QWEN4_FLASH_BOUNDS attn_flash_dense_mma_kernel(const __half* __r
 #else
     const int dt_end = n_dtiles;
 #endif
-    const void* k_base = (KV == KvMode::Q8)
+    const void* k_base = (KM == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const int8_t*>(k_cache_v) + size_t(kv_head) * head_dim)
-        : (KV == KvMode::Q4)
+        : (KM == KvMode::Q4)
             ? static_cast<const void*>(static_cast<const uint8_t*>(k_cache_v) + size_t(kv_head) * (head_dim >> 1))
             : static_cast<const void*>(static_cast<const __half*>(k_cache_v) + size_t(kv_head) * head_dim);
-    const void* v_base = (KV == KvMode::Q8)
+    const void* v_base = (VM == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const int8_t*>(v_cache_v) + size_t(kv_head) * head_dim)
-        : (KV == KvMode::Q4)
+        : (VM == KvMode::Q4)
             ? static_cast<const void*>(static_cast<const uint8_t*>(v_cache_v) + size_t(kv_head) * (head_dim >> 1))
             : static_cast<const void*>(static_cast<const __half*>(v_cache_v) + size_t(kv_head) * head_dim);
-    const void* ks_base = (KV == KvMode::Q8)
+    const void* ks_base = (KM == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const __half*>(k_scales_v) + size_t(kv_head) * n_groups)
-        : (KV == KvMode::Q4)
+        : (KM == KvMode::Q4)
             ? static_cast<const void*>(static_cast<const __half2*>(k_scales_v) + size_t(kv_head) * n_groups)
             : nullptr;
-    const void* vs_base = (KV == KvMode::Q8)
+    const void* vs_base = (VM == KvMode::Q8)
         ? static_cast<const void*>(static_cast<const __half*>(v_scales_v) + size_t(kv_head) * n_groups)
-        : (KV == KvMode::Q4)
+        : (VM == KvMode::Q4)
             ? static_cast<const void*>(static_cast<const __half2*>(v_scales_v) + size_t(kv_head) * n_groups)
             : nullptr;
 
@@ -11311,7 +11424,7 @@ __global__ void QWEN4_FLASH_BOUNDS attn_flash_dense_mma_kernel(const __half* __r
             const int v = idx - r * vecs;
             const int j = j0 + r;
             if (j < max_count) {
-                stage_kv_vec8<KV>(&s_kv[r][v * 8], k_base, ks_base, size_t(j), kv_stride, sc_stride, v);
+                stage_kv_vec8<KM>(&s_kv[r][v * 8], k_base, ks_base, size_t(j), k_stride, sc_stride, v);
             } else {
                 *reinterpret_cast<uint4*>(&s_kv[r][v * 8]) = make_uint4(0, 0, 0, 0);
             }
@@ -11397,7 +11510,7 @@ __global__ void QWEN4_FLASH_BOUNDS attn_flash_dense_mma_kernel(const __half* __r
             const int v = idx - r * vecs;
             const int j = j0 + r;
             if (j < max_count) {
-                stage_kv_vec8<KV>(&s_kv[r][v * 8], v_base, vs_base, size_t(j), kv_stride, sc_stride, v);
+                stage_kv_vec8<VM>(&s_kv[r][v * 8], v_base, vs_base, size_t(j), v_stride, sc_stride, v);
             } else {
                 *reinterpret_cast<uint4*>(&s_kv[r][v * 8]) = make_uint4(0, 0, 0, 0);
             }
@@ -12742,34 +12855,42 @@ struct GpuModel::Impl {
     template <typename Fn>
     void dispatch_kv(Fn&& fn) const {
         switch (kv_mode) {
-            case KvMode::F16: fn(std::integral_constant<KvMode, KvMode::F16>{}); break;
-            case KvMode::Q8:  fn(std::integral_constant<KvMode, KvMode::Q8>{});  break;
-            case KvMode::Q4:  fn(std::integral_constant<KvMode, KvMode::Q4>{});  break;
+            case KvMode::F16:  fn(std::integral_constant<KvMode, KvMode::F16>{});  break;
+            case KvMode::Q8:   fn(std::integral_constant<KvMode, KvMode::Q8>{});   break;
+            case KvMode::Q4:   fn(std::integral_constant<KvMode, KvMode::Q4>{});   break;
+            case KvMode::K8V4: fn(std::integral_constant<KvMode, KvMode::K8V4>{}); break;
         }
     }
 
     static const char* kv_mode_name(KvMode m) {
         switch (m) {
-            case KvMode::Q8: return "Q8_0";
-            case KvMode::Q4: return "Q4_0";
-            default:         return "FP16";
+            case KvMode::Q8:   return "Q8_0";
+            case KvMode::Q4:   return "Q4_0";
+            case KvMode::K8V4: return "K8V4";
+            default:           return "FP16";
         }
     }
 
-    size_t kv_data_bytes_per_layer(int ctx) const {
-        if (kv_mode == KvMode::Q4) return size_t(ctx) * attn_kv_heads * (attn_head_dim / 2);
-        if (kv_mode == KvMode::Q8) return size_t(ctx) * attn_kv_heads * attn_head_dim;
+    size_t kv_half_data_bytes_per_layer(KvMode m, int ctx) const {
+        if (m == KvMode::Q4) return size_t(ctx) * attn_kv_heads * (attn_head_dim / 2);
+        if (m == KvMode::Q8) return size_t(ctx) * attn_kv_heads * attn_head_dim;
         return size_t(ctx) * attn_kv_heads * attn_head_dim * sizeof(__half);
     }
 
-    size_t kv_scale_bytes_per_layer(int ctx) const {
-        if (kv_mode == KvMode::Q4) return size_t(ctx) * attn_kv_heads * (attn_head_dim / 32) * sizeof(__half2);
-        if (kv_mode == KvMode::Q8) return size_t(ctx) * attn_kv_heads * (attn_head_dim / 32) * sizeof(__half);
+    size_t kv_half_scale_bytes_per_layer(KvMode m, int ctx) const {
+        if (m == KvMode::Q4) return size_t(ctx) * attn_kv_heads * (attn_head_dim / 32) * sizeof(__half2);
+        if (m == KvMode::Q8) return size_t(ctx) * attn_kv_heads * (attn_head_dim / 32) * sizeof(__half);
         return 0;
     }
 
+    size_t kv_k_data_bytes_per_layer(int ctx) const { return kv_half_data_bytes_per_layer(kv_k_mode(kv_mode), ctx); }
+    size_t kv_v_data_bytes_per_layer(int ctx) const { return kv_half_data_bytes_per_layer(kv_v_mode(kv_mode), ctx); }
+    size_t kv_k_scale_bytes_per_layer(int ctx) const { return kv_half_scale_bytes_per_layer(kv_k_mode(kv_mode), ctx); }
+    size_t kv_v_scale_bytes_per_layer(int ctx) const { return kv_half_scale_bytes_per_layer(kv_v_mode(kv_mode), ctx); }
+
     size_t kv_total_bytes_per_layer(int ctx) const {
-        return 2 * kv_data_bytes_per_layer(ctx) + 2 * kv_scale_bytes_per_layer(ctx);
+        return kv_k_data_bytes_per_layer(ctx) + kv_v_data_bytes_per_layer(ctx) +
+               kv_k_scale_bytes_per_layer(ctx) + kv_v_scale_bytes_per_layer(ctx);
     }
 
     void tick(Stage stage) {
@@ -13078,13 +13199,16 @@ struct GpuModel::Impl {
             prefill_window = (prefill_window / prefill_chunk) * prefill_chunk;
         }
 
-        // KV quantization mode: default FP16 (strictly lossless); Q8_0 and Q4_0 are opt-in.
+        // KV quantization mode: default FP16 (strictly lossless); Q8_0, K8V4 and Q4_0 are opt-in.
         if (attn_head_dim % 32 == 0) {
             if (const char* kv_env = std::getenv("TINTERO_QWEN4_KV")) {
                 std::string_view sv(kv_env);
-                if (sv == "q4" || sv == "Q4" || sv == "q4_0" || sv == "Q4_0") kv_mode = KvMode::Q4;
+                if (sv == "k8v4" || sv == "K8V4") kv_mode = KvMode::K8V4;
+                else if (sv == "q4" || sv == "Q4" || sv == "q4_0" || sv == "Q4_0") kv_mode = KvMode::Q4;
                 else if (sv == "q8" || sv == "Q8" || sv == "q8_0" || sv == "Q8_0") kv_mode = KvMode::Q8;
                 else kv_mode = KvMode::F16;
+            } else if (env_flag("TINTERO_QWEN4_KV_K8V4")) {
+                kv_mode = KvMode::K8V4;
             } else if (env_flag("TINTERO_QWEN4_KV_Q4")) {
                 kv_mode = KvMode::Q4;
             } else if (env_flag("TINTERO_QWEN4_KV_Q8")) {
@@ -13416,16 +13540,18 @@ struct GpuModel::Impl {
                 all_gpu = all_gpu && L.attn_q.on_gpu && L.attn_k.on_gpu && L.attn_v.on_gpu && L.attn_o.on_gpu;
                 L.d_q_norm = w.device_f32(p + "attn_q_norm.weight");
                 L.d_k_norm = w.device_f32(p + "attn_k_norm.weight");
-                const size_t max_kv_b = kv_data_bytes_per_layer(max_ctx);
-                const size_t init_kv_b = kv_data_bytes_per_layer(kv_mapped_ctx);
-                const size_t max_sc_b = kv_scale_bytes_per_layer(max_ctx);
-                const size_t init_sc_b = kv_scale_bytes_per_layer(kv_mapped_ctx);
-                init_elastic_kv_buf(L.d_k_cache, max_kv_b, init_kv_b);
-                init_elastic_kv_buf(L.d_v_cache, max_kv_b, init_kv_b);
-                if (max_sc_b > 0) {
-                    init_elastic_kv_buf(L.d_k_scales, max_sc_b, init_sc_b);
-                    init_elastic_kv_buf(L.d_v_scales, max_sc_b, init_sc_b);
-                }
+                const size_t max_k_b = kv_k_data_bytes_per_layer(max_ctx);
+                const size_t init_k_b = kv_k_data_bytes_per_layer(kv_mapped_ctx);
+                const size_t max_v_b = kv_v_data_bytes_per_layer(max_ctx);
+                const size_t init_v_b = kv_v_data_bytes_per_layer(kv_mapped_ctx);
+                const size_t max_ks_b = kv_k_scale_bytes_per_layer(max_ctx);
+                const size_t init_ks_b = kv_k_scale_bytes_per_layer(kv_mapped_ctx);
+                const size_t max_vs_b = kv_v_scale_bytes_per_layer(max_ctx);
+                const size_t init_vs_b = kv_v_scale_bytes_per_layer(kv_mapped_ctx);
+                init_elastic_kv_buf(L.d_k_cache, max_k_b, init_k_b);
+                init_elastic_kv_buf(L.d_v_cache, max_v_b, init_v_b);
+                if (max_ks_b > 0) init_elastic_kv_buf(L.d_k_scales, max_ks_b, init_ks_b);
+                if (max_vs_b > 0) init_elastic_kv_buf(L.d_v_scales, max_vs_b, init_vs_b);
                 L.pool_size = (i < static_cast<int>(compress_ratios.size())) ? static_cast<int>(compress_ratios[i]) : 0;
                 if (L.pool_size > 0) {
                     const int budget = static_cast<int>(w.integer(w.key("attention.indexer.top_k")));
@@ -14580,25 +14706,32 @@ struct GpuModel::Impl {
                 shrink_activation_scratch(decode_scratch_rows());
             }
         }
-        grow_vram_pools();
-        if (zero_copy_slabs_ready) {
-            // With lazy loading, zero-copy decode reads missed experts from host RAM and
-            // adapt_vram_cache_after_round fills the free rows with the experts it misses.
-            if (!env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) fill_free_vram_rows_from_host();
+        if (!retain) {
+            grow_vram_pools();
+            if (zero_copy_slabs_ready) {
+                // With lazy loading, zero-copy decode reads missed experts from host RAM and
+                // adapt_vram_cache_after_round fills the free rows with the experts it misses.
+                if (!env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) fill_free_vram_rows_from_host();
+                sync_d_row_of_full();
+            } else if (!host_store.all_in_ram || !env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) {
+                warm_vram_cache_for_decode(/*allow_replace_cold=*/true);
+            }
+        } else if (zero_copy_slabs_ready) {
             sync_d_row_of_full();
-        } else if (!host_store.all_in_ram || !env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) {
-            warm_vram_cache_for_decode(/*allow_replace_cold=*/true);
         }
     }
 
     size_t kv_short_bytes(int target_ctx) const {
-        const size_t kv_b = kv_data_bytes_per_layer(target_ctx);
-        const size_t sc_b = kv_scale_bytes_per_layer(target_ctx);
+        const size_t k_b = kv_k_data_bytes_per_layer(target_ctx);
+        const size_t v_b = kv_v_data_bytes_per_layer(target_ctx);
+        const size_t ks_b = kv_k_scale_bytes_per_layer(target_ctx);
+        const size_t vs_b = kv_v_scale_bytes_per_layer(target_ctx);
         size_t need = 0;
         for (const GpuLayer& L : layers) {
             if (L.is_recurrent) continue;
-            need += L.d_k_cache.short_of(kv_b) + L.d_v_cache.short_of(kv_b);
-            if (sc_b > 0) need += L.d_k_scales.short_of(sc_b) + L.d_v_scales.short_of(sc_b);
+            need += L.d_k_cache.short_of(k_b) + L.d_v_cache.short_of(v_b);
+            if (ks_b > 0) need += L.d_k_scales.short_of(ks_b);
+            if (vs_b > 0) need += L.d_v_scales.short_of(vs_b);
             if (L.pool_size > 0) {
                 const int pools = (target_ctx + L.pool_size - 1) / L.pool_size;
                 need += L.d_pooled_keys.short_of(size_t(pools) * L.index_dim * sizeof(__half));
@@ -14608,12 +14741,15 @@ struct GpuModel::Impl {
     }
 
     bool map_kv_for_ctx(int target_ctx) {
-        const size_t kv_b = kv_data_bytes_per_layer(target_ctx);
-        const size_t sc_b = kv_scale_bytes_per_layer(target_ctx);
+        const size_t k_b = kv_k_data_bytes_per_layer(target_ctx);
+        const size_t v_b = kv_v_data_bytes_per_layer(target_ctx);
+        const size_t ks_b = kv_k_scale_bytes_per_layer(target_ctx);
+        const size_t vs_b = kv_v_scale_bytes_per_layer(target_ctx);
         for (GpuLayer& L : layers) {
             if (L.is_recurrent) continue;
-            if (!L.d_k_cache.ensure_mapped(kv_b) || !L.d_v_cache.ensure_mapped(kv_b)) return false;
-            if (sc_b > 0 && (!L.d_k_scales.ensure_mapped(sc_b) || !L.d_v_scales.ensure_mapped(sc_b))) return false;
+            if (!L.d_k_cache.ensure_mapped(k_b) || !L.d_v_cache.ensure_mapped(v_b)) return false;
+            if (ks_b > 0 && !L.d_k_scales.ensure_mapped(ks_b)) return false;
+            if (vs_b > 0 && !L.d_v_scales.ensure_mapped(vs_b)) return false;
             if (L.pool_size > 0) {
                 const int pools = (target_ctx + L.pool_size - 1) / L.pool_size;
                 if (!L.d_pooled_keys.ensure_mapped(size_t(pools) * L.index_dim * sizeof(__half))) return false;
@@ -14670,16 +14806,16 @@ struct GpuModel::Impl {
         }
         if (min_ctx >= kv_mapped_ctx) return;
         check_cuda(cudaStreamSynchronize(stream), "sync before elastic KV shrink");
-        const size_t kv_b = kv_data_bytes_per_layer(min_ctx);
-        const size_t sc_b = kv_scale_bytes_per_layer(min_ctx);
+        const size_t k_b = kv_k_data_bytes_per_layer(min_ctx);
+        const size_t v_b = kv_v_data_bytes_per_layer(min_ctx);
+        const size_t ks_b = kv_k_scale_bytes_per_layer(min_ctx);
+        const size_t vs_b = kv_v_scale_bytes_per_layer(min_ctx);
         for (GpuLayer& L : layers) {
             if (L.is_recurrent) continue;
-            L.d_k_cache.resize(kv_b);
-            L.d_v_cache.resize(kv_b);
-            if (sc_b > 0) {
-                L.d_k_scales.resize(sc_b);
-                L.d_v_scales.resize(sc_b);
-            }
+            L.d_k_cache.resize(k_b);
+            L.d_v_cache.resize(v_b);
+            if (ks_b > 0) L.d_k_scales.resize(ks_b);
+            if (vs_b > 0) L.d_v_scales.resize(vs_b);
             if (L.pool_size > 0) {
                 const int pools = (min_ctx + L.pool_size - 1) / L.pool_size;
                 L.d_pooled_keys.resize(size_t(pools) * L.index_dim * sizeof(__half));
@@ -14946,12 +15082,14 @@ struct GpuModel::Impl {
     void visit_prefix_kv(int length, Visit visit) const {
         for (const GpuLayer& L : layers) {
             if (L.is_recurrent) continue;
-            const size_t rows = kv_data_bytes_per_layer(length);
-            const size_t scales = kv_scale_bytes_per_layer(length);
-            visit(L.d_k_cache.ptr, rows);
-            visit(L.d_v_cache.ptr, rows);
-            visit(L.d_k_scales.ptr, scales);
-            visit(L.d_v_scales.ptr, scales);
+            const size_t k_rows = kv_k_data_bytes_per_layer(length);
+            const size_t v_rows = kv_v_data_bytes_per_layer(length);
+            const size_t k_scales = kv_k_scale_bytes_per_layer(length);
+            const size_t v_scales = kv_v_scale_bytes_per_layer(length);
+            visit(L.d_k_cache.ptr, k_rows);
+            visit(L.d_v_cache.ptr, v_rows);
+            visit(L.d_k_scales.ptr, k_scales);
+            visit(L.d_v_scales.ptr, v_scales);
             if (L.pool_size > 0) {
                 const size_t pools = size_t(length / L.pool_size);
                 visit(L.d_pooled_keys.ptr, pools * L.index_dim * sizeof(__half));
@@ -15179,14 +15317,16 @@ struct GpuModel::Impl {
 
     template <class Visit>
     void prefix_kv(int position, Visit visit) {
-        const size_t rows = kv_data_bytes_per_layer(position);
-        const size_t scales = kv_scale_bytes_per_layer(position);
+        const size_t k_rows = kv_k_data_bytes_per_layer(position);
+        const size_t v_rows = kv_v_data_bytes_per_layer(position);
+        const size_t k_scales = kv_k_scale_bytes_per_layer(position);
+        const size_t v_scales = kv_v_scale_bytes_per_layer(position);
         for (auto& layer : layers) {
             if (layer.is_recurrent) continue;
-            visit(layer.d_k_cache.ptr, rows);
-            visit(layer.d_v_cache.ptr, rows);
-            visit(layer.d_k_scales.ptr, scales);
-            visit(layer.d_v_scales.ptr, scales);
+            visit(layer.d_k_cache.ptr, k_rows);
+            visit(layer.d_v_cache.ptr, v_rows);
+            visit(layer.d_k_scales.ptr, k_scales);
+            visit(layer.d_v_scales.ptr, v_scales);
             if (layer.pool_size > 0) {
                 const size_t pools = position / layer.pool_size;
                 visit(layer.d_pooled_keys.ptr, pools * layer.index_dim * sizeof(__half));
@@ -16707,7 +16847,7 @@ struct GpuModel::Impl {
                         d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
                         d_attn_in.as<float>(), attn_heads, attn_kv_heads, attn_head_dim, selected_stride);
                 };
-                if constexpr (KV == KvMode::Q8) {
+                if constexpr (KV == KvMode::Q8 || KV == KvMode::K8V4) {
                     if (is_sm89_plus() && attn_head_dim == 256) return launch_flash(std::true_type{});
                 }
                 return launch_flash(std::false_type{});
@@ -16738,7 +16878,13 @@ struct GpuModel::Impl {
 
     // Store keys and values for positions d_pos through d_pos + M - 1.
     void store_kv(GpuLayer& L, int M, float* k, const float* v) {
-        if (kv_mode == KvMode::Q4) {
+        if (kv_mode == KvMode::K8V4) {
+            attn_k_store_chunk_k8v4_kernel<<<dim3(attn_kv_heads, M), 32, 0, stream>>>(
+                k, v, L.d_k_norm, d_rope_freq.as<float>(),
+                L.d_k_cache.as<int8_t>(), L.d_v_cache.as<uint8_t>(),
+                L.d_k_scales.as<__half>(), L.d_v_scales.as<__half2>(),
+                attn_kv_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
+        } else if (kv_mode == KvMode::Q4) {
             attn_k_store_chunk_q4_kernel<<<dim3(attn_kv_heads, M), 32, 0, stream>>>(
                 k, v, L.d_k_norm, d_rope_freq.as<float>(),
                 L.d_k_cache.as<uint8_t>(), L.d_v_cache.as<uint8_t>(),

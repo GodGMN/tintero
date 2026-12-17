@@ -46,10 +46,12 @@ except OSError:
     MAYA_VERSION = None
 
 SAFE_RUNTIME_ENV_KEYS = frozenset({
-    "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_ELASTIC_KV",
+    "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_KV_K8V4",
+    "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_ELASTIC_KV",
     "TINTERO_QWEN4_VRAM_RESERVE_MIB",
     "TINTERO_QWEN4_BUFFERED_EXPERTS",
     "TINTERO_QWEN4_PREFIX", "TINTERO_QWEN4_PREFIX_TRIM", "TINTERO_QWEN4_PREFIX_FORK",
+    "TINTERO_QWEN4_PREFIX_TURN",
     "TINTERO_QWEN4_APPEND_END",
     "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
     "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_PREFILL_WINDOW",
@@ -1684,6 +1686,9 @@ def collect_engine_config(
     kv_mode = (
         (diagnostics or {}).get("kv_cache_mode")
         or (str(eng["kv"]) if eng.get("kv") else None)
+        or (str(env_knobs["TINTERO_QWEN4_KV"]) if env_knobs.get("TINTERO_QWEN4_KV") else None)
+        or ("k8v4" if _flag_bool(env_knobs.get("TINTERO_QWEN4_KV_K8V4")) is True else None)
+        or ("q4_0" if _flag_bool(env_knobs.get("TINTERO_QWEN4_KV_Q4")) is True else None)
         or ("q8_0" if _flag_bool(env_knobs.get("TINTERO_QWEN4_KV_Q8")) is True else None)
         or (env_knobs.get("IK2_KV") if env_knobs.get("IK2_KV") else None)
     )
