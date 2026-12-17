@@ -547,16 +547,29 @@ __device__ __forceinline__ void eval_block_q8_bcast(const uint8_t* blk, const in
             const int4* xp = reinterpret_cast<const int4*>(xq + size_t(m) * K + k_base + g_off);
             const int4 a = __ldg(xp);
             const int4 b4 = __ldg(xp + 1);
-            int32_t s = __dp4a(tw[0], a.x, 0);
-            s = __dp4a(tw[1], a.y, s);
-            s = __dp4a(tw[2], a.z, s);
-            s = __dp4a(tw[3], a.w, s);
-            s = __dp4a(tw[4], b4.x, s);
-            s = __dp4a(tw[5], b4.y, s);
-            s = __dp4a(tw[6], b4.z, s);
-            s = __dp4a(tw[7], b4.w, s);
-            bsum[m] = fmaf(__low2float(__ldg(xds + size_t(m) * k_ds + ds_base + ds_idx)),
-                           static_cast<float>(s), bsum[m]);
+            if constexpr (NT == 1) {
+                int32_t s0 = __dp4a(tw[0], a.x, 0);
+                int32_t s1 = __dp4a(tw[4], b4.x, 0);
+                s0 = __dp4a(tw[1], a.y, s0);
+                s1 = __dp4a(tw[5], b4.y, s1);
+                s0 = __dp4a(tw[2], a.z, s0);
+                s1 = __dp4a(tw[6], b4.z, s1);
+                s0 = __dp4a(tw[3], a.w, s0);
+                s1 = __dp4a(tw[7], b4.w, s1);
+                bsum[m] = fmaf(__low2float(__ldg(xds + size_t(m) * k_ds + ds_base + ds_idx)),
+                               static_cast<float>(s0 + s1), bsum[m]);
+            } else {
+                int32_t s = __dp4a(tw[0], a.x, 0);
+                s = __dp4a(tw[1], a.y, s);
+                s = __dp4a(tw[2], a.z, s);
+                s = __dp4a(tw[3], a.w, s);
+                s = __dp4a(tw[4], b4.x, s);
+                s = __dp4a(tw[5], b4.y, s);
+                s = __dp4a(tw[6], b4.z, s);
+                s = __dp4a(tw[7], b4.w, s);
+                bsum[m] = fmaf(__low2float(__ldg(xds + size_t(m) * k_ds + ds_base + ds_idx)),
+                               static_cast<float>(s), bsum[m]);
+            }
         }
     };
 
@@ -612,6 +625,99 @@ __device__ __forceinline__ void eval_block_q8_bcast(const uint8_t* blk, const in
         #pragma unroll
         for (int i = 0; i < 4; ++i) tw[4 + i] = trits_u4_to_i8x4(swar_step_trits(loh, hih));
         dot_group32(tw, 224, 7);
+    }
+
+    #pragma unroll
+    for (int m = 0; m < NT; ++m) acc[m] = fmaf(d, bsum[m], acc[m]);
+}
+
+// Register-lean variant for NT = 5..8 single-pass decode/verify on large N:
+// splits qs[0..31] into two 4-word halves (lo[4], hi[4], tw[4], one int4 load at a time),
+// halving live unpack registers so 5..8 columns read weights once from DRAM without spilling.
+template <int NT>
+__device__ __forceinline__ void eval_block_q8_bcast_half16(const uint8_t* blk, const int8_t* __restrict__ xq,
+                                                           const __half2* __restrict__ xds, int K, int k_ds, int b,
+                                                           float acc[NT]) {
+    const float d = ld_half_align2(blk + 52);
+    const int k_base = b << 8;
+    const int ds_base = b << 3;
+
+    float bsum[NT];
+    #pragma unroll
+    for (int m = 0; m < NT; ++m) bsum[m] = 0.0f;
+
+    auto dot_half16 = [&](const int32_t tw[4], int g_off, int ds_idx) {
+        #pragma unroll
+        for (int m = 0; m < NT; ++m) {
+            const int4 a = __ldg(reinterpret_cast<const int4*>(xq + size_t(m) * K + k_base + g_off));
+            int32_t s = __dp4a(tw[0], a.x, 0);
+            s = __dp4a(tw[1], a.y, s);
+            s = __dp4a(tw[2], a.z, s);
+            s = __dp4a(tw[3], a.w, s);
+            bsum[m] = fmaf(__low2float(__ldg(xds + size_t(m) * k_ds + ds_base + ds_idx)),
+                           static_cast<float>(s), bsum[m]);
+        }
+    };
+
+    // Half A of groups 0..4: qs[0..15]
+    {
+        uint32_t lo[4], hi[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t q = ld_u32_align2(blk + 4 * i);
+            lo[i] = q & 0x00FF00FFu;
+            hi[i] = (q >> 8) & 0x00FF00FFu;
+        }
+        #pragma unroll
+        for (int n = 0; n < 5; ++n) {
+            int32_t tw[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) tw[i] = trits_u4_to_i8x4(swar_step_trits(lo[i], hi[i]));
+            dot_half16(tw, n * 32, n);
+        }
+    }
+    // Half B of groups 0..4: qs[16..31]
+    {
+        uint32_t lo[4], hi[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t q = ld_u32_align2(blk + 16 + 4 * i);
+            lo[i] = q & 0x00FF00FFu;
+            hi[i] = (q >> 8) & 0x00FF00FFu;
+        }
+        #pragma unroll
+        for (int n = 0; n < 5; ++n) {
+            int32_t tw[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) tw[i] = trits_u4_to_i8x4(swar_step_trits(lo[i], hi[i]));
+            dot_half16(tw, n * 32 + 16, n);
+        }
+    }
+    // Groups 5, 6, 7 (first half): qs[32..47]
+    {
+        uint32_t lo[4], hi[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t q = ld_u32_align2(blk + 32 + 4 * i);
+            lo[i] = q & 0x00FF00FFu;
+            hi[i] = (q >> 8) & 0x00FF00FFu;
+        }
+        #pragma unroll
+        for (int n = 0; n < 5; ++n) {
+            int32_t tw[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) tw[i] = trits_u4_to_i8x4(swar_step_trits(lo[i], hi[i]));
+            dot_half16(tw, 160 + n * 16, 5 + (n >> 1));
+        }
+    }
+    // Group 7 (second half): qh[0..3]
+    {
+        const uint32_t qh = ld_u32_align2(blk + 48);
+        uint32_t loh = qh & 0x00FF00FFu, hih = (qh >> 8) & 0x00FF00FFu;
+        int32_t tw[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) tw[i] = trits_u4_to_i8x4(swar_step_trits(loh, hih));
+        dot_half16(tw, 240, 7);
     }
 
     #pragma unroll
@@ -862,7 +968,11 @@ __global__ void __launch_bounds__(128) gemv_tq1_0_q8_1_bcast32_kernel(const uint
         const int b = b0 + warp;
         if (b < nb && lane_live) {
             const uint8_t* blk = reinterpret_cast<const uint8_t*>(s_w[lane]) + warp * kBlockBytes;
-            detail::eval_block_q8_bcast<NT>(blk, xq, xds, K, k_ds, b, acc);
+            if constexpr (NT <= 4) {
+                detail::eval_block_q8_bcast<NT>(blk, xq, xds, K, k_ds, b, acc);
+            } else {
+                detail::eval_block_q8_bcast_half16<NT>(blk, xq, xds, K, k_ds, b, acc);
+            }
         }
         __syncthreads();
     }
@@ -1017,7 +1127,10 @@ inline void launch_gemv_q8_1(const uint8_t* w, size_t rb, const int8_t* xq, cons
     const bool use_splitk = (N <= 1024 && K >= 1024);
     const int split_warps = (K >= 4096 || N <= 256) ? 8 : 4;
     const int k_ds = K >> 5;
-    const int step = use_splitk ? 8 : 4;
+    // Large-N matrices (e.g. gate/up 17408x5120) have plenty of CTAs to hide latency with single-pass NT=5..8;
+    // medium-N matrices (e.g. down 5120x17408) keep step=4 to sustain higher SM occupancy.
+    const bool bcast_wide = (!use_splitk && N >= 8192);
+    const int step = (use_splitk || bcast_wide) ? 8 : 4;
 
     for (int off = 0; off < M; off += step) {
         const int cnt = (M - off > step) ? step : (M - off);
@@ -1027,6 +1140,11 @@ inline void launch_gemv_q8_1(const uint8_t* w, size_t rb, const int8_t* xq, cons
         if (use_splitk) {
             detail::dispatch_nt_1_8(cnt, [&](auto nt_tag) {
                 gemv_tq1_0_q8_1_splitk_kernel<decltype(nt_tag)::value><<<N, dim3(32, split_warps), 0, stream>>>(
+                    w, rb, xq_chunk, xds_chunk, y_chunk, K, N);
+            });
+        } else if (bcast_wide) {
+            detail::dispatch_nt_1_8(cnt, [&](auto nt_tag) {
+                gemv_tq1_0_q8_1_bcast32_kernel<decltype(nt_tag)::value><<<(N + 31) / 32, dim3(32, 4), 0, stream>>>(
                     w, rb, xq_chunk, xds_chunk, y_chunk, K, N);
             });
         } else {
