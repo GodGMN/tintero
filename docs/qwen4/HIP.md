@@ -9,7 +9,7 @@ The native Qwen4 engine builds for RDNA 2 (`gfx1030`–`gfx1036`), RDNA 3 and 3.
 | Tensor-core products (`mma.sync` m16n8k16 FP16 and m16n8k32 INT8) in the MoE prompt tiles, the INT8 Q4_K experts, GatedDeltaNet chunks and prompt attention | PTX instructions | [Native INT8 WMMA](../../src/qwen4/iq_wmma.cuh) for IQ expert tiles on `gfx1201`; native wave32 FP16 WMMA on `gfx1100` for FP16 routed-expert prompt tiles and `S = K @ Q^T` in flash attention; [general emulation](../../src/qwen4/mma_emulation.cuh) elsewhere via DPP and `ds_bpermute` with `v_dot2_f32_f16` or `v_dot4_i32_iu8` (`v_dot4_i32_i8` on RDNA 2). |
 | `__dp4a` INT8 decode kernels | native | `v_dot4_i32_iu8` on RDNA 3/3.5/4, `v_dot4_i32_i8` on RDNA 2 (existing shim) |
 | bfloat16 conversions | `cuda_bf16.h` | `hip_bf16.h` |
-| Top-20 and head-proxy block sorts | CUB | hipCUB |
+| Top-20 and head-proxy block sorts | CUB | Wave32 merges for full-vocabulary Top-20 on gfx1201 up to 262,144 tokens, hipCUB otherwise |
 | LM-head shortlist screen (`proxy_gemv_dp4a_kernel`, the MTP draft head and the opt-in 2-bit decode proxy) | `__dp4a` over the packed 1-bit/2-bit proxy, one int8 quantization of the activation per block | same kernel: the shim maps `__dp4a` to `v_dot4_i32_iu8`, and hipcc reports `gfx1100` as 11.0, so the sm_75 gate that guards the kernel body selects it. The startup line prints `dp4a screen` or `smem screen`. |
 | Elastic KV and expert pools | CUDA driver VMM (`cuMem*`) | `hipMem*` with the same calls |
 | Dense GEMMs | cuBLAS, TF32 allowed | On `gfx1100`, large aligned FP16 prompt projections use native WMMA with FP32 accumulation and output. BF16, small shapes, verify/decode, and unsupported devices keep hipBLAS. |
@@ -3386,6 +3386,1330 @@ for either binary. The short and 4K MTP results changed direction
 between rounds. Only the 32K case improved in both rounds with MTP
 (+0.50% and +0.67%). The measured gains depend on the input and
 cache state.
+
+### Ubuntu migration and QSA ordering on gfx1201
+
+The same pre-upgrade executable (SHA-256 prefix `1bc8cfed4c22`) ran
+on the Ryzen 9 9900X and R9700 before and after the migration. These
+are means of requests two and three in each resident process, with
+zero process storage reads during those decode intervals. The first
+request for each input is excluded even when it did no physical I/O.
+The first 26.04.1 column combines two rounds. All rates are in tokens/s.
+The December 17 retest used kernel 7.0.0-48, ROCm 10.0 and HIP 7.15. Each row
+uses the same input IDs and 256 timed decode steps.
+
+| Input | MTP | Ubuntu 24.04 | Ubuntu 26.04.1 | 26.04.1 retest | Retest after rebuild |
+| --- | :---: | ---: | ---: | ---: | ---: |
+| Prose 4K | Off | 118.69 | 115.88 | 113.58 | 113.34 |
+| Code 32K | Off | 117.65 | 114.69 | 112.45 | 112.38 |
+| Prose 4K | On | 180.67 | 175.34 | 173.39 | 171.47 |
+| Code 32K | On | 233.56 | 228.13 | 224.66 | 222.94 |
+
+The decode retest used the old executable with MTP on then off, followed by the rebuild in reverse mode order.
+The rebuild did not recover the difference. Warm prefill on the
+same old executable was much closer between 24.04 and the retest.
+At 4K it went from 6,482 to 6,468 tokens/s without MTP and from
+6,491 to 6,468 with MTP. At 32K it went from 5,658 to 5,660 and
+from 5,657 to 5,644 respectively. The archived results and retest
+also differ within Ubuntu 26.04.1. They cannot isolate the effect of
+the OS, driver, runtime or background load. Boot logs show a kernel
+change from 7.0.0-44 to 7.0.0-48. Both reported amdgpu DRM 3.64.0
+and SMU firmware 104.79.0 for the R9700.
+
+For the same binary and 4K MTP input, each `rocprofv3 --kernel-trace`
+capture had 80,753 decode dispatches over 128 steps. The median
+positive gap between kernels rose from 3.12 and 3.16 µs on 24.04 to
+3.52 µs in both archived 26.04.1 traces and the retest. Summing
+only gaps below 10 µs gave 253.50 and 256.09 ms before the upgrade,
+284.40 and 284.02 ms after it and 285.37 ms in the retest.
+Summed kernel times were 601.65 and 629.11 ms, 606.83 and 606.31 ms,
+then 606.54 ms. The short gaps consistently grew. Profiling itself
+adds overhead and gaps can include untraced copies or host work.
+These times cannot be subtracted from unprofiled request latency.
+
+To inspect a single CLI capture with `--ctx 8192 --gen 129`, IQ
+prefill and top-20 sampling, run
+`python3 tools/qwen4_rocprof.py path/to/dec_kernel_trace.csv`.
+The [analyzer](../../tools/qwen4_rocprof.py) starts at the first
+embedding kernel and assigns the first top-20 gather and result
+copy after the last tiled IQ gate/up to prefill. It counts gaps
+between covered intervals and sums individual kernel durations.
+Use [the resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
+with `--decode-latency` for unprofiled first and repeat rates.
+
+In the retest, 4K prefill spent 144–146 ms in Tensile kernels,
+98 ms in tiled IQ gate/up and 89 ms in Flash Attention. Doubling
+`TINTERO_QWEN4_PREFILL_CHUNK` from 1,024 to 2,048 reduced the second
+32K prompt time from 5.740 to 5.324 s without MTP and from 5.770
+to 5.384 s with MTP in a separate logits check. It changed the
+third greedy output ID at 4K from 202023 to 174992 in both modes.
+Maximum absolute differences across 248,320 prompt logits were
+3.161 at 4K and 2.732 at 32K. Keep 1,024 for comparable results.
+
+#### Separating dispatch gaps from profiling overhead
+
+On December 17 we matched the two pairs of archived 4K MTP traces
+from Ubuntu 24.04 and 26.04.1 by decode position. Both neighbours
+must have identical names and grid and workgroup shapes across runs.
+Within each trace the neighbours must share a device, queue and stream,
+with a positive uncovered gap below 10 µs. The correlation IDs are
+compared **within** a trace, since their values can change between runs.
+
+| Trace pair | Correlation ID | Matched gaps | Median paired change | Sum of changes |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Same | 70,192 | +400 ns | +26.870 ms |
+| 1 | Different | 10,065 | +400 ns | +4.003 ms |
+| 2 | Same | 70,179 | +360 ns | +24.107 ms |
+| 2 | Different | 9,995 | +360 ns | +3.861 ms |
+
+This excludes 495 and 578 transitions respectively. About 86–87%
+of the additional time occurred within a single correlation ID.
+The increase extends beyond the boundaries between host calls.
+An ID alone does not establish which work took place in the gap.
+
+Two archived microbenchmarks also slowed down **without rocprofv3**.
+We reran their original executables with HIP event timing on the
+same machine. These timings include execution and dispatch.
+
+* The 256-thread expert bucket graph repeated one kernel 200 times.
+  The median across 15 routing cases was 3.024 µs per launch before
+  migration and 3.418 and 3.374 µs in two reruns after IQ projections.
+  During 32 consecutive processes the first measured 3.407 µs and
+  the final 22 ranged from 3.271 to 3.322 µs. The original clock and
+  temperature history is unavailable.
+* Eager IQ gate/up and down projections used 32 launches per interval.
+  All 396 configurations were slower in both reruns. Median paired
+  increases were 0.955 and 0.942 µs per launch (3.70% and 3.72%
+  median relative change). The old timings spanned 16.3–57.8 µs.
+  A constant dispatch penalty alone does not describe this spread.
+
+The [HIP probe](../../tools/qwen4_hip_dispatch.hip) reads the device
+wall clock in block zero. It alternates eager and graph submission,
+with eight warm-ups and 16 measured rounds of 256 launches per case.
+The interval between samples includes the end of one kernel and the
+start of the next, including the timestamp store and any remaining
+blocks. It differs from the kernel boundaries reported by rocprofv3.
+
+```sh
+python3 tools/qwen4_rocprof.py --compare-gaps before.csv after.csv
+hipcc -O3 --offload-arch=gfx1201 tools/qwen4_hip_dispatch.hip -o dispatch
+./dispatch > plain.csv
+rocprofv3 --kernel-trace -f csv -d trace -o probe -- "$PWD/dispatch" > traced.csv
+```
+
+With 128 blocks and 64 dependent integer iterations, two passes in
+reverse order gave the following medians in µs. The interval is the
+median of per-round medians. Period is the median of per-round mean
+start-to-start times, so long pauses affect it more.
+
+| Submission | Tracing | Body | Interval | Period |
+| --- | --- | ---: | ---: | ---: |
+| Eager | Off | 1.40 | 2.36 | 3.76 |
+| Eager | On | 1.40 | 4.04 | 5.46 |
+| Graph | Off | 0.96 | 2.36 | 3.30 |
+| Graph | On | 0.96 | 4.04 | 6.78 |
+
+Tracing inflated the interval by 1.68 µs here. This probe was run
+only on 26.04.1. Its overhead cannot be used as a correction factor
+for the archived model traces.
+
+Finally we kept the ROCm 10 math libraries and ran the same
+pre-upgrade Qwen4 executable in six resident processes in mirrored
+order. We alternated the default stack, HIP and HSA from the installed
+7.14 tree, and HSA alone from that tree, then reversed the order.
+The medians over four warm 4K MTP requests per configuration were
+172.40, 172.31 and 172.24 tokens/s respectively. All 18 measured
+requests including first runs produced the same 257 IDs and accepted
+142 of 233 drafts. Loading the entire 7.14 tree in separate CLI checks
+changed output ID three and acceptance (71/117 versus 68/116), so
+those speeds were discarded. No runtime override was retained.
+
+Both boot logs show a translated IOMMU domain and the same upstream
+PCIe limit (32 GT/s ×8). These checks narrow the search without
+isolating a driver or kernel regression. The next test controls for power and kernel version.
+
+#### Power limits and kernel crossover on the R9700
+
+The power limit changed between the historical runs. The 15-second
+Prometheus samples of `node_hwmon_power_cap_watt` for PCI 03:00.0
+record the configured cap separately from average board power.
+All times below are CET. The dates refer to December 2026.
+
+| Window | Workload | Cap |
+| --- | --- | ---: |
+| Dec 16, 14:25–14:55 | Earlier 9900X comparison, different binary | 300 W |
+| Dec 16, 16:38–16:49 | Ubuntu 24.04, archived IQ benchmarks and traces | 250 W |
+| Dec 16, 17:31–17:40 | Ubuntu 26.04.1, first archived runs and traces | 300 W |
+| Dec 17, 09:59–10:28 | Ubuntu 26.04.1 retest and QSA evaluation | 250 W |
+
+The two December 16 trace sets therefore mix power limits. The
+December 17 retest and the Ubuntu 24.04 measurements used the same
+250 W cap. Compare those rows when estimating migration effects.
+
+On 7.0.0-48, two consecutive warm 4K MTP requests at 250 W averaged
+172.98 decode tokens/s. The next two at 300 W averaged 175.64 (+1.54%).
+The corresponding prefill rates were 6,323 and 6,750 tokens/s. This
+was a one-way check. Junction temperature reached 113 °C in the
+300 W series, above the 110 °C critical reading reported by hwmon.
+We stopped the higher-power experiment, restored 250 W and excluded
+the interrupted request. There is no reverse-order or MTP-off
+300 W comparison. The first 26.04.1 results can partly reflect the
+higher cap. It cannot explain the slowdown at equal power.
+
+We then booted 7.0.0-48, 7.0.0-44 and 7.0.0-48 in that order on
+Ubuntu 26.04.1, measuring the first leg on the already running OS.
+All legs used the same pre-upgrade executable, HIP 7.15, FP16 KV,
+512 MiB PLE, no prefix reuse and the same 65,536-position context.
+We sampled the cap, board power, junction temperature and clocks
+every 100 ms. The installed DKMS build for -44 failed to load
+(`amddrm_buddy` reported a `module_layout` mismatch). For that boot
+only, we built the same AMDGPU sources against the installed -44
+headers in a temporary DKMS tree and loaded the modules directly.
+Both kernels reported AMDGPU 7.1.3.31500000 and module source ID
+`5A3A0FDD1FB9C594289DBDD`. The installed -44 modules were left
+unchanged. This is a comparison of the two Ubuntu 26.04.1 kernel
+packages, not a reconstruction of the older 24.04 installation.
+
+For each mode we warmed up with 65 output IDs on prose, then ran
+one untimed 257-ID request on each input. Two timed rounds followed,
+each with two 4K requests and one 32K request. Rates below are
+medians in tokens/s, with 256 decode steps following prompt sampling.
+The first -48 run includes a 106.52 tokens/s 4K request without MTP
+with a 71.06 ms inter-token gap and no physical reads during decode.
+We retained it in the sample.
+
+| Phase | Input | MTP | -48 initial | -44 | -48 final |
+| --- | --- | :---: | ---: | ---: | ---: |
+| Prefill | 4K | On | 6,345 | 6,391 | 6,402 |
+| Prefill | 32K | On | 5,643 | 5,665 | 5,671 |
+| Prefill | 4K | Off | 6,407 | 6,396 | 6,410 |
+| Prefill | 32K | Off | 5,674 | 5,676 | 5,685 |
+| Decode | 4K | On | 171.93 | 172.48 | 173.20 |
+| Decode | 32K | On | 223.67 | 224.25 | 225.02 |
+| Decode | 4K | Off | 113.50 | 113.41 | 113.54 |
+| Decode | 32K | Off | 112.55 | 112.42 | 112.58 |
+
+Compared with the mean of the two -48 medians, -44 differed by
+at most 0.14% in decode and 0.28% in prefill. All 36 timed requests
+matched their mode-specific output IDs and draft counts and recorded
+zero process storage reads in decode. Junction temperature peaked at
+100, 101 and 101 °C in the three 250 W runs.
+
+Each 4K MTP trace had 80,753 decode dispatches and produced the same
+129 IDs with 68 of 116 drafts accepted. Short gaps below 10 µs summed
+to 286.704, 286.738 and 285.539 ms. For same-correlation neighbours
+the median paired gap delta was 0 ns from the first -48 to -44 and
+−1 ns from -44 to the final -48. Relative to the first archived
+Ubuntu 24.04 trace at 250 W the deltas were +400, +400 and +399 ns.
+Neither the power mismatch nor switching these two kernel builds
+accounts for the historical gap. The comparison does not isolate
+the earlier kernel build, firmware, compiler or system libraries.
+
+#### Driver, firmware and energy policy at 250 W
+
+The December 16 pre-upgrade boot and the final December 17 boot
+reported the same R9700 VBIOS (`113-R9700AT-F50`, build 00166725),
+32 GiB BAR, upstream PCIe bottleneck (32 GT/s ×8), BACO runtime PM,
+SMU 104.79.0, DMUB 0x0A000C00, VCN encoder 1.13 and decoder 9
+revision 1. CPU microcode was 0x0b404038 on both. The original DKMS
+build logs show GCC 13.3 and 15.2 respectively. Only the kernel paths
+and release differ among the 445 sorted configure checks. Matching
+module source IDs do not imply identical machine code. The system
+libdrm changed from 2.4.125 to 2.4.134. Neither libdrm nor libdrm_amdgpu
+appeared in the engine's memory map when sampled during decode.
+
+Ubuntu updated `linux-firmware-amd-graphics`. The AMD DKMS firmware
+package remained at its September 3 version and passed `dpkg -V`.
+The running GPU's debugfs versions for ME, MEC, PFP and SMU match
+`updates/amdgpu` (0xc08, 0xd66, 0xc6c, 0x684f00). The corresponding
+distribution files report 0xb9a, 0xcda, 0xbea and 0x684c00. We have
+no pre-upgrade debugfs dump to verify which ME, MEC and PFP versions
+were loaded then. Historical telemetry under load shows 1258 MHz
+memory, 1280 MHz SoC and 2016 MHz fabric in both runs. Repeated
+samples 10 seconds apart cannot resolve individual decode phases.
+
+After power-profiles-daemon changed from 0.21 to 0.30 we tested
+two settings independently on 26.04.1 with the archived executable.
+For each MTP mode, two warm-ups preceded six blocks of two 4K requests
+each. The order was default, GPU, CPU, CPU, GPU, default. The default
+was automatic GPU management and CPU EPP `balance_performance`.
+The GPU test used manual mode with profile 5 (COMPUTE). The CPU test
+set EPP to `performance` on all 24 policies with automatic GPU management.
+
+| Policy | Mean decode with MTP (tok/s) | Mean decode without MTP (tok/s) |
+| --- | ---: | ---: |
+| Default | 173.26 | 113.64 |
+| GPU COMPUTE | 173.23 | 113.63 |
+| CPU performance | 173.45 | 113.63 |
+
+All 24 timed requests matched mode-specific IDs and draft counts
+with zero physical reads during decode. Median sampled board power
+during decode was 249–250 W across cells. Peak junction temperature
+was 100 °C. Both policy effects were within the spread between default
+blocks. The original settings were restored.
+
+#### Ordering selected pools during decode
+
+At 4K the largest decode kernel families were quantized GEMV without
+MTP (332.43 ms) and grouped IQ gate/up with MTP (61.45 ms). QSA
+finalization was smaller but spent 41.83 ms without MTP on a single
+workgroup per launch. The [gfx1201 path](../../src/qwen4/gpu_engine.cu)
+now also uses the verification kernels for a single query, with
+zero row strides. Their parallel scans replace serial radix scans.
+
+For up to 16,384 complete pools the [finalizer](../../src/qwen4/qsa_topk.cuh)
+marks the distinct winners in a 2 KiB shared bitmap. Each thread
+owns 64 consecutive indices. An exclusive scan of population counts
+gives each thread its output offset. Enumerating low bits first
+restores ascending order. The cutoff, smaller-index tie rule and
+partial tail are unchanged. Larger pool counts retain bitonic sorting.
+The [QSA test](../../tests/qwen4_qsa_topk_test.cu) exercises zero strides
+and 16,383, 16,384 and 16,385 pools with 37, 512 and 2,048 winners.
+
+The following 4K traces use the Ubuntu 26.04.1 rebuild of `01594f53`
+and a matching release build with the QSA changes. The intermediate
+experiment added only bitmap ordering to both finalizers. Times
+are milliseconds of GPU work for 128 steps, one capture per cell.
+
+| MTP | Dispatches | Finalize baseline | Bitmap only | Bitmap + parallel scans | All kernels baseline | All kernels updated |
+| :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | 109,045 | 41.79 | 34.21 | 7.87 | 911.49 | 867.93 |
+| On | 80,753 | 11.45 | 6.88 | 4.69 | 606.07 | 599.17 |
+
+All 129 IDs per trace matched within each mode. MTP accepted 68 of
+116 drafts. Separate 4K and 32K runs with `TINTERO_QWEN4_DUMP_LOGITS`
+matched all 248,320 FP32 prompt logits byte for byte per input and
+mode. The Qwen4 CTest suite passed 21 tests and skipped the two
+RDNA3 WMMA parity tests on gfx1201. The engine also passed HIP
+syntax checks for gfx1200 and gfx1151.
+
+The resident A/B used the same two release builds without profiling
+or logits dumps. With MTP the order was updated, baseline, baseline,
+updated. Without MTP it was baseline, updated, updated, baseline.
+Each process warmed up on 4K prose with 65 output tokens, then
+generated 257 tokens three times per input. The table gives means
+for the four repeats per build, input and mode. All rates are in
+tokens/s. The last column compares decode.
+
+| Input | MTP | Prefill baseline | Prefill updated | Decode baseline | Decode updated | Change |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| Python 57 | Off | 385 | 383 | 120.62 | 121.10 | +0.40% |
+| Prose 4K | Off | 6,464 | 6,461 | 113.40 | 116.88 | +3.07% |
+| Code 32K | Off | 5,651 | 5,656 | 112.32 | 116.06 | +3.32% |
+| Python 57 | On | 382 | 381 | 236.90 | 236.94 | +0.02% |
+| Prose 4K | On | 6,395 | 6,385 | 171.54 | 172.90 | +0.79% |
+| Code 32K | On | 5,600 | 5,600 | 223.23 | 224.97 | +0.78% |
+
+All 9,252 output IDs across 36 paired requests matched within each
+mode, including first requests. Draft counts and acceptance matched
+and no prefix was reused. No repeat recorded physical reads during
+decode. The 4K and 32K gains held in both orders. Short MTP changed
+direction between rounds. Prefill changed by less than 0.2% on the
+two longer inputs. The updated MTP rates still trail the December 16
+medians in the previous section, which used a different binary and
+included first requests.
+
+#### Remaining decode difference at 250 W
+
+On December 17 we compared the archived executable A (`1bc8cfed4c22`)
+directly with the QSA rebuild B (`82341f0ad4af`) on 7.0.0-48.
+The order was A then B with MTP, B then A without MTP. The reference
+is A on December 16 before migration, also at 250 W. Each cell averages
+requests two and three after a separate 65-ID warm-up and a first
+request per input. The changes compare each build to the 24.04 rate.
+This measures the remaining difference including rebuild effects.
+Use the matched release builds above to isolate the QSA change.
+
+| Input | MTP | 24.04 A (tok/s) | 26.04.1 A | Change A | 26.04.1 B | Change B |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| Python 57 | On | 249.35 | 239.67 | −3.88% | 238.13 | −4.50% |
+| Prose 4K | On | 180.67 | 173.35 | −4.05% | 173.74 | −3.84% |
+| Code 32K | On | 233.55 | 224.96 | −3.68% | 226.13 | −3.18% |
+| Python 57 | Off | 125.72 | 120.91 | −3.83% | 120.90 | −3.83% |
+| Prose 4K | Off | 118.69 | 113.35 | −4.50% | 116.82 | −1.57% |
+| Code 32K | Off | 117.65 | 112.39 | −4.47% | 115.97 | −1.42% |
+
+All 36 full-length requests matched the archived IDs and draft
+counts within mode. None of the 24 timed repeats read from storage
+during decode. Warm prefill on A fell 0.21–0.67% at 4K and 32K.
+On B the corresponding losses were 0.06–1.25%. At 4K, 256 decode
+steps on A cost about 60 ms extra with MTP and 102 ms without it.
+On B the excess fell to 57 and 34 ms respectively.
+
+In the final -48 4K MTP trace, the two most frequent same-correlation
+transitions below 10 µs were HC RMSNorm to Q8 down and Q8 down to
+fused HC up. Each occurred 4,800 times over 128 steps, summing to
+16.91 and 16.99 ms respectively. These are total traced intervals
+including profiler overhead. A fusion experiment should check
+unprofiled latency and parity before claiming any of this time
+as recoverable.
+
+### Fusing expert reduction into the HC mixer on gfx1201
+
+On December 17 we tried two ways of removing a launch during MTP
+verification. Both ran on the R9700 at 250 W under Ubuntu 26.04.1,
+kernel 7.0.0-48, ROCm 10 and HIP 7.15.
+
+**RMSNorm and the down projection.** Each projection row needs all
+four normalized streams. A cooperative HIP kernel normalized the
+input, synchronized the grid and assigned 260 projection rows to
+resident blocks in strides of the grid size. Occupancy allowed at most
+256 blocks. We tried 64, 96, 128, 130, 160, 192, 224 and 256 blocks.
+Residuals, normalized values, Q8 bytes, scales, low-rank activations
+and scatter weights matched the separate kernels bit for bit at
+each size. The cooperative kernel was slower at every size.
+
+| Verification rows | Fastest cooperative grid | Separate (µs) | Cooperative (µs) |
+| ---: | ---: | ---: | ---: |
+| 2 | 224 | 8.78 | 16.60 |
+| 3 | 130 | 9.78 | 16.92 |
+| 4 | 96 | 10.14 | 17.26 |
+
+These are HIP event times per operation using the fastest fused grid
+for each row count and its paired control. Each graph contained 32
+operations and ran 16 times per measurement in ABBA order. We left
+the projections separate.
+
+**Eight-expert sum and RMSNorm.** For a 2–4 token verification graph,
+the next attention mixer can read the [expert slots](../../src/qwen4/moe_down.cuh)
+directly. Each of four residual streams repeats the eight FMAs in
+routing order followed by the shared expert FMA. This avoids an
+intermediate write and a separate launch. No inter-block barrier
+is needed. Layers before PLE, the last layer and ablation keep the
+materialized sum. Prefill and single-token decode keep their existing
+paths. Set `TINTERO_QWEN4_RDNA4_HC_SUM=0` to disable this fusion.
+It also requires the gfx1201 mixer and grouped MoE paths.
+
+The prototype used a single binary with the switch off (A) or on (B).
+We ran ABBA then BAAB, each in separate resident processes, with the
+same IQ3_XXS weights, FP16 KV, 512 MiB PLE and prefix reuse disabled.
+After a 65-ID warm-up each process generated 257 IDs three times per
+input. These are means of the eight warm repeats per setting, excluding
+the first request per input and process. No timed decode read from
+storage. All 18,504 output IDs and draft counts matched across 72 full
+requests. Peak sampled junction temperature was 101 °C.
+
+| Input | Prefill A | Prefill B | Decode A | Decode B | Decode change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python 57 | 383.43 | 383.48 | 237.82 | 239.23 | +0.60% |
+| Prose 4K | 6,417.69 | 6,412.11 | 173.49 | 174.42 | +0.53% |
+| Code 32K | 5,617.83 | 5,615.59 | 225.52 | 226.82 | +0.57% |
+
+All rates are in tokens/s. Decode improved in both orders on average
+for each input. Individual runs overlapped. A low-priority build ran
+during the middle of BAAB, so differences below 1% warrant a separate
+check without concurrent compilation.
+
+The final implementation passes the slot pointers as the input to
+the existing normalization kernel. In the 4K MTP `rocprofv3` runs,
+both settings returned the same 129 IDs and accepted 68 of 116 drafts.
+Over 128 steps, 2,280 of 2,400 standalone expert sums disappeared.
+Total decode dispatches fell from 80,753 to 78,473. Uncovered gaps
+below 10 µs fell from 285.96 to 277.74 ms. Combined execution time
+for expert sums and HC RMSNorm fell from 14.08 to 12.63 ms, including
+the repeated sums in the fused version. These are profiled times.
+
+For each of 2, 3 and 4 verification rows, an isolated comparison with
+32 shuffled routing orders matched the FP32 residual and normalized
+output, Q8 bytes and paired half scales and sums bit for bit. The
+[MoE test](../../tests/qwen4_moe_down_test.cu) checks the vectorized
+slot reader against a scalar reference. To check the actual model,
+we disabled top-20 selection and temporarily recorded the full rows
+returned by MTP verification in a separate protocol build. Across
+33 generated IDs per input, the three prompt logit hashes matched,
+as did all 29,301,760 FP32 verification logits (118 rows of 248,320).
+The 36 verification calls included 10 pairs, 6 triples and 20 groups
+of four. The dump code was excluded from the timing binary.
+
+A separate unprofiled ABBA on the final release build (`69c738806d18`)
+used 4K prose with MTP and no concurrent build. We discarded the
+65-ID warm-up and first 257-ID request in each process, then averaged
+four repeats per process. The process means were 173.24, 174.37,
+174.38 and 173.28 tokens/s. Decode rose from 173.26 to 174.38
+(+0.64%, about 9.5 ms saved over 256 steps). Prefill was 6,396
+and 6,397 tokens/s. Separate default runs matched the archived
+output IDs and draft counts at all three lengths both with and
+without MTP. Only the MTP verification path uses the new fusion.
+The synthetic `--decode-reductions` check also passed with the HC
+switch toggled at generation lengths 3, 4, 5 and 24 in both
+verification math modes.
+
+### Fusing shared-expert SwiGLU and Q8_1 packing on gfx1201
+
+The shared expert used to store its SwiGLU result in FP32, then read
+it back to pack the input for the Q8_0 down projection. During
+non-batched verification with 2–4 rows of width 512, the
+[fused kernel](../../src/qwen4/gpu_engine.cu) now computes
+`(gate * sigmoid(gate)) * up` in registers. Each wave packs 32
+values using the same rounding, scale and scaled integer sum as
+the standalone quantizer. The projection still uses the original
+multi-row GEMV. This requires the gfx1201 decode projection path.
+Set `TINTERO_QWEN4_RDNA4_SWIGLU_Q8=0` to restore separate launches.
+Single-row decode, exact verification, LoRA on the down projection,
+the existing QFUSE path and non-Q8_0 down weights retain their
+previous behavior.
+
+On December 17, two 4K MTP `rocprofv3` traces on the R9700 at
+250 W returned identical 129 IDs and accepted 68 of 116 drafts.
+Of 2,437 adjacent SwiGLU and packing pairs, 2,400 fed Q8_0 and 37
+fed Q4_K. The latter stayed separate. Both traces contained 7,591
+prefill dispatches.
+
+| 128 decode steps | Separate | Fused |
+| --- | ---: | ---: |
+| Decode dispatches | 78,473 | 76,073 |
+| Eligible activation and packing kernels | 4,800 | 2,400 |
+| Execution time of those kernels | 5.44 ms | 3.39 ms |
+| Gaps inside those pairs | 8.63 ms | 0 ms |
+| All uncovered gaps below 10 µs | 278.58 ms | 269.61 ms |
+
+The pair gaps are part of the trace, so adding them to the overall
+gap reduction would double count time. We measured throughput without
+the profiler or logits dumps.
+
+**Parity.** A standalone HIP comparison against the pre-change kernels
+matched the packed bytes and both half values bit for bit in 128
+cases per row count, including zero and random inputs. The synthetic
+GGUF checks generation lengths 3, 4, 5 and 24 in both verification
+math modes.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build-hip/tintero --swiglu-q8
+```
+
+In a separate protocol build with top-20 selection disabled, we
+generated 33 IDs per input at 57, 4,096 and 32,768 prompt tokens.
+Both settings matched the previous HC build's prompt logit hashes,
+IDs, draft counts and all 29,301,760 FP32 verification logits byte
+for byte, including rejected proposals. The 118 rows came from
+10 calls with two rows, 6 with three and 20 with four.
+
+**Resident A/B.** The same release binary (`37d67d2687c2`) ran with
+the switch off, on, on and off on Ubuntu 26.04.1, kernel 7.0.0-48,
+ROCm 10 and HIP 7.15. We used the 35B A3B IQ3_XXS model with MTP,
+FP16 KV, 512 MiB PLE, a 65,536-position context and no prefix reuse.
+Each process warmed up with 65 IDs on prose, then generated 257 IDs
+three times per input. The table gives mean tokens/s over four warm
+repeats per setting, excluding the first request per input in each
+process. All 9,252 IDs across 36 requests matched the previous HC
+build, including the first requests. Draft counts matched and no
+warm decode recorded physical reads.
+
+| Input | Prefill off | Prefill on | Decode off | Decode on | Decode change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python 57 | 384.26 | 382.73 | 239.57 | 240.86 | +0.54% |
+| Prose 4K | 6,420.74 | 6,404.26 | 174.68 | 175.66 | +0.56% |
+| Code 32K | 5,620.90 | 5,612.06 | 226.89 | 228.40 | +0.67% |
+
+Both fused process means exceeded both controls on each input.
+Prefill varied by up to 0.40% on the unchanged prompt path.
+A separate run without MTP matched the prior build's output IDs
+on all three inputs. Its warm rates were 120.78, 116.74 and 115.78
+tokens/s respectively. These are control measurements only.
+
+A second 4K run reversed the order to on, off, off, on. With four
+warm repeats per process the means were 175.52, 174.33, 174.34 and
+175.74 tokens/s. Decode rose from 174.34 to 175.63 (+0.74%, saving
+10.82 ms per 256 steps). Prefill was 6,382 and 6,399 tokens/s.
+All 20 full requests matched the reference IDs and draft counts.
+The cap stayed at 250 W throughout both runs. Peak sampled junction
+temperature was 101 °C in the first run and 100 °C in the second.
+
+### Fusing short recurrent verification on gfx1201
+
+The December 17 R9700 trace after shared SwiGLU packing showed 1,800
+recurrent layer calls over 128 decode steps with MTP on 4K prose.
+Each called separate kernels for convolution with SiLU, Q/K L2
+normalization and saving the inputs needed to replay an accepted
+prefix. Each also packed the gated output for a quantized projection
+in a separate launch.
+
+* The [four-tap verification kernel](../../src/qwen4/recurrent.cuh)
+  assigns one Wave32 to each 128-channel head. The wave reads the
+  device position on every graph replay and keeps the inputs for
+  two to four rows in registers. It updates the physical ring with
+  unfiltered values, normalizes Q and K in the original lane order
+  and saves the ring, QKV and beta/alpha for every proper prefix.
+  The last row updates the live state only.
+* The output path uses the existing Q8_1 packing in the recurrent
+  RMSNorm and gate kernel when the following projection supports
+  the packed input. It retains the FP32 result and skips packing
+  for exact-row verification.
+
+The [recurrent test](../../tests/qwen4_recurrent_test.cu) checks
+2, 3 and 4 tokens at each of four ring positions with separate and
+merged rows. It compares QKV, the adjacent gate, live ring, saved
+prefixes and guard rows bit for bit. All 24 combinations passed.
+The synthetic `--recurrent-decode` test passed all nine cases for
+16, 32 and 48 value heads, including rejection and subsequent
+verification in both arithmetic modes.
+
+Both paths require `TINTERO_QWEN4_RDNA4_RECURRENT_DECODE` and apply
+to non-batched verification of 2–4 rows with 128-channel heads.
+Set `TINTERO_QWEN4_RDNA4_VERIFY_CONV=0` to disable the convolution
+fusion and `TINTERO_QWEN4_RDNA4_RECURRENT_Q8=0` to disable automatic
+output packing. Explicit `TINTERO_QWEN4_OPT_QFUSE` overrides still
+take precedence for packing.
+
+**Model parity.** We recorded full MTP logits in a separate protocol
+build with top-20 selection disabled. For each optimization alone
+and for both together, all 118 verification rows (29,301,760 FP32
+values) matched the previous SwiGLU build byte for byte. The prompt
+logit hashes, 33 generated IDs per input and draft counts matched at
+57, 4,096 and 32,768 prompt tokens.
+
+**Trace comparison.** Four 4K `rocprofv3` runs each returned the
+same 129 IDs, accepted 68 of 116 drafts and used 7,591 prefill
+dispatches. Times below are in ms over the 128 decode steps.
+The convolution column includes normalization and saving the prefix.
+Output includes RMSNorm, the gate and packing. Gaps count uncovered
+intervals below 10 µs across the entire decode trace.
+
+| Enabled | Decode dispatches | Convolution | Output | Short gaps |
+| --- | ---: | ---: | ---: | ---: |
+| Neither | 76,073 | 11.69 | 5.26 | 269.55 |
+| Convolution | 72,473 | 5.31 | 5.28 | 257.03 |
+| Output Q8 | 74,273 | 11.67 | 3.44 | 262.96 |
+| Both | 70,673 | 5.25 | 3.47 | 250.44 |
+
+**Unprofiled A/B.** The same release binary (`875b76a3b32d`) ran
+on Ubuntu 26.04.1, kernel 7.0.0-48, ROCm 10 and HIP 7.15 with the
+250 W cap. We used the 35B A3B IQ3_XXS model, MTP, FP16 KV,
+512 MiB PLE, 65,536 positions and no prefix reuse. The order was
+neither, both, both, neither. Each process generated 65 warm-up IDs
+on prose and 257 IDs three times per input. The table gives mean
+tokens/s for requests two and three per input, four samples per
+setting. No timed decode recorded physical reads. All 9,252 IDs
+and draft counts across 36 full requests matched the SwiGLU build.
+
+| Input | Prefill neither | Prefill both | Decode neither | Decode both | Decode change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python 57 | 384.00 | 382.57 | 241.28 | 245.88 | +1.91% |
+| Prose 4K | 6,414.76 | 6,385.28 | 175.97 | 179.53 | +2.02% |
+| Code 32K | 5,605.60 | 5,599.24 | 228.44 | 233.02 | +2.00% |
+
+Each optimized process beat both controls on every input. The
+unchanged prefill path varied by up to 0.46%. Relative to the
+December 16 Ubuntu 24.04 results at the same cap, the remaining
+decode differences were about −1.39%, −0.63% and −0.23%. This
+historical comparison includes the intervening engine changes.
+The reduced dispatch count compensates for longer intervals without
+establishing why the intervals increased.
+
+**Isolating each change at 4K.** We ran both, output only,
+convolution only, neither and then the reverse order. Each process
+warmed up on 65 IDs and one 257-ID request before three timed
+repeats. With six repeats per configuration, decode measured
+175.76 tokens/s with neither, 178.52 with convolution alone (+1.57%),
+177.16 with output packing alone (+0.80%) and 179.52 with both
+(+2.14%, saving 30.46 ms per 256 steps). The combined benefit is
+smaller than the sum of the individual gains. All 32 full requests
+matched the reference IDs and draft counts.
+
+Without MTP, the unchanged single-row path matched the reference
+IDs at all three lengths and measured 120.83, 116.75 and 115.78
+tokens/s. The cap read 250 W in all 3,929 samples across both
+sessions. Peak sampled junction temperature was 101 °C.
+
+### Shared expert gate and up during gfx1201 verification
+
+The [engine](../../src/qwen4/gpu_engine.cu) reuses the four-wave
+`shexp_fused_gate_up_swiglu_q8_multi_kernel` for 2–4 verification
+rows. It reads the packed hidden state once for both projections,
+keeps their reduction order and writes FP32 SwiGLU. A separate
+kernel packs this result once for the regular Q8_0 down projection.
+This removes one launch per shared expert call.
+
+The automatic path requires 2048 hidden channels, 512 intermediate
+channels and GPU Q8_0 weights without LoRA on all three projections.
+It inherits the alignment checks and excludes batches and exact-row
+math. Set `TINTERO_QWEN4_RDNA4_SHARED_GATE_UP=0` to restore separate
+projections with fused SwiGLU packing. Disabling
+`TINTERO_QWEN4_RDNA4_SWIGLU_Q8` also disables the new automatic path.
+Explicit dense QFUSE settings retain precedence.
+
+**Isolated HIP graphs.** We rotated four graph variants over 48 sets
+of random Q8_0 weights. Each cell gives the median µs per complete
+shared expert through down, measured with HIP events over 28 replays
+after four warm-ups. All three alternatives matched all 884,736 FP32
+output values bit for bit across row counts.
+
+| Rows | Separate | Fused, pack once | Fused, pack per down block | Fused, pack once without gate/up padding |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 17.511 | 14.905 | 15.594 | 22.078 |
+| 3 | 18.126 | 15.240 | 18.091 | 22.242 |
+| 4 | 18.637 | 15.751 | 20.943 | 22.415 |
+
+Keep the four extra blocks on the fused projection (516 blocks
+of four waves). The 512-block grid regressed at every row count.
+Repeating packing in shared memory also lost to packing once.
+
+**Parity.** The [synthetic test](../../tools/qwen4_gpu_parity.py)
+with `--swiglu-q8` alternates Q8_0 and mixed gate/up layers. Both
+switches passed lengths 3, 4, 5 and 24 in both arithmetic modes.
+On the 35B IQ3_XXS model, a separate build recorded 118 verification
+rows with top-20 selection disabled. All 29,301,760 FP32 logits
+matched byte for byte with the switch off, on and in the preceding
+recurrent build. Prompt hashes, generated IDs and draft counts
+matched for 57, 4,096 and 32,768 input tokens.
+
+**4K trace.** Both `rocprofv3` runs generated the same 129 IDs,
+accepted 68 of 116 drafts and used 7,591 prefill dispatches. Across
+128 decode steps we checked the kernel sequence for each of 2,400
+shared expert calls. Times in ms include gate through down. Internal
+gaps run from each kernel's end to the next start within the call.
+
+| Gate/up | All decode dispatches | Expert kernels | Internal gaps | Expert total |
+| --- | ---: | ---: | ---: | ---: |
+| Separate | 70,673 | 28.01 | 25.68 | 53.69 |
+| Fused | 68,273 | 25.24 | 17.14 | 42.38 |
+
+Removing one of three gaps per call accounted for most of the
+savings. Time in gaps fell by 8.54 of the 11.31 ms saved, while
+the median gap went from 3.52 to 3.56 µs and the 95th percentile
+held at 3.72 µs. Across the entire decode, uncovered intervals below
+10 µs fell from 250.44 to 242.36 ms. These two gap measurements
+overlap and use different boundaries.
+
+**Unprofiled A/B.** The December 17 release build (`f8c30967a47c`)
+ran on Ubuntu 26.04.1, kernel 7.0.0-48, ROCm 10 and HIP 7.15 with
+the 250 W cap. We used MTP, FP16 KV, 512 MiB PLE, 65,536 positions
+and no prefix reuse. Order was off, on, on, off. After a 65-ID
+warm-up, each process generated 257 IDs three times per input.
+Rates in tokens/s average requests two and three per input, four
+samples per setting. All 9,252 IDs and draft counts matched the
+previous build. Timed decode recorded no physical reads.
+
+| Input | Prefill off | Prefill on | Decode off | Decode on | Decode change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python 57 | 383.90 | 382.20 | 246.41 | 248.06 | +0.67% |
+| Prose 4K | 6,408.34 | 6,388.63 | 179.85 | 181.12 | +0.71% |
+| Code 32K | 5,609.19 | 5,601.85 | 233.14 | 234.93 | +0.77% |
+
+Both fused processes beat both controls on decode for every input.
+Prefill used the same path and measured 0.13–0.45% lower. Relative
+to the December 16 Ubuntu 24.04 reference at 250 W, decode is now
+−0.52%, +0.25% and +0.59% respectively. These small historical
+differences include all intervening changes and run-to-run variation.
+
+**Reverse order at 4K.** We repeated on, off, off, on with a 65-ID
+warm-up and five 257-ID requests per process. Using the last four
+requests per process, decode rose from 179.63 to 181.13 tokens/s
+(+0.84%, 11.83 ms saved per 256 steps). Prefill changed by +0.01%.
+All 20 full requests matched the reference IDs and draft counts.
+
+Without MTP, the unchanged single-row path matched the previous
+build and measured 120.82, 116.77 and 115.91 tokens/s at the three
+input lengths. The power cap read 250 W in all 3,131 samples across
+the three sessions. Peak sampled junction temperature was 101 °C.
+
+### Computing the shared expert's scalar gate with the FP32 router
+
+The 35B model has a 256 × 2048 FP32 router and a separate 1 × 2048
+gate that controls the shared expert's contribution. Both read the
+same hidden state. This scalar gate is distinct from the 512-row
+gate used in SwiGLU above.
+
+On gfx1201 the [engine](../../src/qwen4/gpu_engine.cu) launches
+260 blocks of eight waves for the router to avoid the 2,048-wave
+grid. The existing `gemv_quant_multi_aux_kernel` uses block 256
+for the scalar gate and returns early in blocks 257–259. For one
+token the original split-K dot product already calls
+`dot_quant_rows` with one row. Both implementations add the eight
+wave partials in order. With 2–4 verification rows the same block
+computes a separate scalar for each row.
+
+The automatic path requires resident FP32 weights of these shapes
+without LoRA, RDNA4 decode projections and non-batched execution.
+It excludes prefill, exact-row verification and multi-row verification
+without tensor cores. Set `TINTERO_QWEN4_RDNA4_ROUTER_AUX=0` to
+disable this automatic choice. Explicit dense QFUSE overrides still
+apply.
+
+**Tests.** Run `tools/qwen4_gpu_parity.py <engine> --router-aux`
+with about 4.1 GiB of temporary disk space. The 256-expert fixture
+passed both single-token requests and verification at lengths 3, 4,
+5 and 24 in both arithmetic modes. The Qwen4 CTest suite passed
+21 tests and skipped the two WMMA parity tests.
+
+**Model parity.** A separate protocol build recorded the full FP32
+vectors with top-20 selection disabled. For each of the 57-token
+Python, 4K prose and 32K code prompts we generated 33 IDs. Without
+MTP all 96 decode rows (23,838,720 finite values) matched byte for
+byte between separate and fused projections.
+With MTP all 118 verification rows (29,301,760 finite values) also
+matched the previous shared gate/up build. Prompt hashes, generated
+IDs and draft counts matched between settings in both modes.
+
+**Router trace.** We profiled the release binary (`498b93ed5fac`)
+with `rocprofv3 --kernel-trace` on 4K prose, generating 129 IDs.
+The times below in ms cover 128 decode steps. The span starts at
+the router projection and ends after the scalar projection or, when
+fused, after expert selection. Gaps count only intervals within
+that span. Launch counts cover the entire decode.
+
+| MTP | Projections | Launches | Projection time | Selection | Gaps | Span |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Off | Separate | 109,045 | 40.53 | 15.49 | 36.10 | 92.11 |
+| Off | Fused | 103,925 | 33.44 | 15.73 | 17.93 | 67.09 |
+| On | Separate | 68,273 | 21.68 | 7.91 | 17.95 | 47.54 |
+| On | Fused | 65,773 | 17.69 | 7.96 | 9.08 | 34.73 |
+
+Without MTP this saves 40 launches per step. Internal gap count
+fell from 10,240 to 5,120 and median duration from 3.52 to 3.48 µs.
+Across the full decode, uncovered intervals below 10 µs fell from
+385.84 to 367.13 ms. Both runs matched the preceding build's IDs
+and 7,515 prefill launches.
+
+With MTP the trace showed 100 fused calls for one row, 1,120 for
+two, 320 for three and 960 for four. Another 37 multi-row calls
+kept separate projections. Both traces returned the same IDs and
+accepted 68 of 116 drafts with 7,591 prefill launches. The median
+internal gap stayed at 3.52 µs. Total uncovered intervals below
+10 µs fell from 242.22 to 233.67 ms across decode.
+
+**Unprofiled A/B.** On December 17 we ran the same executable on
+Ubuntu 26.04.1, kernel 7.0.0-48, ROCm 10 and HIP 7.15 at 250 W.
+We used the 35B A3B IQ3_XXS model with FP16 KV, 512 MiB PLE,
+65,536 positions and prefix reuse disabled. We ran separate, fused,
+fused, separate without MTP first and repeated the sequence with
+MTP. Each process warmed up with 65 IDs and generated 257 IDs
+three times per input. The rates in tokens/s average requests two
+and three, four samples per setting.
+
+| MTP | Input | Prefill separate | Prefill fused | Decode separate | Decode fused | Decode change |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Off | Python 57 | 385.55 | 383.59 | 121.20 | 122.47 | +1.05% |
+| Off | Prose 4K | 6,458.92 | 6,436.35 | 116.88 | 118.29 | +1.21% |
+| Off | Code 32K | 5,647.43 | 5,644.12 | 116.12 | 117.16 | +0.90% |
+| On | Python 57 | 383.17 | 383.31 | 248.27 | 250.25 | +0.80% |
+| On | Prose 4K | 6,389.80 | 6,381.46 | 181.17 | 182.69 | +0.84% |
+| On | Code 32K | 5,595.45 | 5,594.73 | 234.86 | 236.76 | +0.81% |
+
+Both fused processes beat both separate processes on decode for
+each input and mode. All 18,504 IDs and draft counts across 72 full
+requests matched the preceding build. No timed decode recorded
+physical reads. Prefill used the same path and varied by −0.51%
+to +0.04%. All 4,424 samples from the reference profile and full
+benchmark session reported a 250 W cap. Peak sampled junction
+temperature was 102 °C.
+
+Relative to the December 16 Ubuntu 24.04 results at 250 W, decode
+without MTP measured −2.59%, −0.33% and −0.41% at 57, 4K and 32K.
+With MTP the differences were +0.36%, +1.12% and +1.38%. This
+historical comparison includes engine changes and measurement
+variation. Only the within-build A/B isolates the router change.
+
+### Q6_K output projection on the R9700 at 250 W
+
+The 35B IQ3_XXS output matrix has 248,320 rows of eight 210-byte
+Q6_K blocks. Each full projection reads 417,177,600 bytes of
+weights, whether it produces one logit vector or verifies several
+tokens together. The single-token path keeps FP32 activations.
+Verification packs activations into Q8_1 and reuses the weights
+across the input rows.
+
+Use the [trace analyzer](../../tools/qwen4_rocprof.py) on a
+`rocprofv3 --kernel-trace` CSV from the IQ benchmark:
+
+```sh
+python3 tools/qwen4_rocprof.py --q6-head dec_kernel_trace.csv
+```
+
+This selects fixed-width 2048 Q6_K kernels with 248,320 waves
+after the prompt result copy. It excludes the smaller recurrent
+projections. Effective GB/s divides the size of one matrix by
+mean duration per launch. It does not measure physical VRAM traffic.
+
+**Isolated tests.** We rotated variants on a full-size random
+matrix, timing batches with HIP events. Each GEMV variant matched the
+baseline output byte for byte. For one token we discarded 12
+rounds and took the median of 48 batches of six launches. For
+2–4 tokens we discarded 12 rounds and used 24 batches of four.
+All times are µs per projection.
+
+| Input rows | Blocks unrolled | 2 waves/block | 4 waves/block | 8 waves/block |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 | 702.37 | 701.30 | 693.35 |
+| 1 | 4 | 676.70 | 677.06 | 677.33 |
+| 1 | 8 | 681.97 | 679.52 | 678.45 |
+| 2 | 2 | 683.17 | 682.66 | 682.57 |
+| 3 | 2 | 690.59 | 690.66 | 690.37 |
+| 4 | 2 | 697.53 | 699.22 | 700.78 |
+
+Staging pairs of blocks in shared memory took 694.44 µs for one
+output row per wave and 712.22 µs for two. A streaming read of the
+same weights with a checksum took 667.46 µs, within 1.5% of the
+current single-token kernel. This comparison applies to the isolated
+test. The full model uses a different mix of kernels and clock rates.
+
+**Model experiment.** On December 17 an isolated release build
+(`0945e02c85a7`) compared the current launch geometry with two
+waves per block at one, three and four input rows. The two-row
+path kept four waves as a control. Only the fixed-width vocabulary
+projection changed. The unroll factors stayed at four for FP32 and
+two for Q8_1. We used the same Ubuntu 26.04.1, kernel 7.0.0-48,
+ROCm 10, HIP 7.15, FP16 KV and 512 MiB PLE settings as above.
+
+The 4K traces without MTP returned identical 129 IDs and used
+103,925 decode launches. Across 128 output projections the time
+went from 85.106 to 85.048 ms, a saving of 0.45 µs per step.
+The preceding executable measured 85.075 ms.
+
+With MTP, both traces returned the same 129 IDs, accepted 68 of
+116 drafts and used 65,773 decode launches. Total head time went
+from 40.665 to 40.649 ms. The unchanged two-row control accounted
+for 7.81 µs of the 16.13 µs difference.
+
+| Input rows | Calls | Current µs/call | Experimental µs/call |
+| ---: | ---: | ---: | ---: |
+| 1 | 128 | 664.89 | 664.44 |
+| 2 | 28 | 671.70 | 671.42 |
+| 3 | 8 | 678.63 | 678.31 |
+| 4 | 24 | 684.51 | 684.27 |
+
+With top-20 selection disabled, we recorded 33 generated IDs per
+input at 57, 4,096 and 32,768 prompt tokens. The prompt hashes, IDs
+and draft counts matched. All 23,838,720 FP32 logits from 96 decode
+rows and 29,301,760 from 118 MTP verification rows matched both
+the control and the previous router build byte for byte.
+
+**Unprofiled 4K prose.** We ran control, experimental, experimental,
+control in each mode. Each process generated 65 warm-up IDs and
+five 257-ID requests. We averaged the last four requests per
+process (eight per setting). All 40 full requests matched the router
+build's IDs and draft counts. Timed decode recorded no physical reads.
+
+| MTP | Current tok/s | Experimental tok/s | Change |
+| :---: | ---: | ---: | ---: |
+| Off | 118.636 | 118.551 | −0.071% |
+| On | 183.141 | 183.148 | +0.004% |
+
+Keep the current geometry. The differences were smaller than the
+variation between control processes. The experimental switch stays
+outside the engine. All 2,360 power cap samples across the isolated
+and model runs read 250 W. Peak sampled junction temperature was
+100 °C.
+
+### Exact Wave32 Top-20 on gfx1201
+
+The [selector](../../src/qwen4/top20.cuh) keeps the original 64-bit
+ranking keys. Higher scores win, equal scores prefer the smaller ID,
+and both signs of zero have the same rank. Invalid scores rank first
+so the host can detect a non-finite value anywhere in the row.
+The final gather reads the original FP32 score, including its sign bit.
+
+* Eight waves process a 1,024-logit tile. Each wave sorts four
+  32-key lists with shuffle instructions. Reversing the second list
+  before a pairwise maximum retains the larger half of a bitonic
+  sequence. Five shuffle steps restore descending order. Discarded
+  keys cannot enter the first 20.
+* The waves merge their lists in shared memory and write 20 keys
+  per tile. The 248,320-token vocabulary produces 243 lists per row.
+* A block merges up to 16 lists. The first merge leaves 16 lists
+  and the last writes scores and IDs directly, saving one dispatch.
+  At most 16 input tiles need only the final merge.
+
+Set `TINTERO_QWEN4_RDNA4_TOP20=0` to restore hipCUB. Larger
+vocabularies, other architectures and the head-proxy candidate sort
+retain their original paths. The change does not alter eligibility
+for compact sampling or the scratch allocation.
+
+**Isolated selection.** On the R9700 at 250 W we rotated the
+baseline and four first-stage block sizes on random FP32 logits.
+The table gives median µs per selection over 40 timed batches of
+40 calls after ten warm-up batches, using HIP events. Every variant
+returned identical IDs and score bits. These repeated calls run
+under different clock and cache conditions than the model traces.
+
+| Rows | hipCUB | 4 waves | 8 waves | 16 waves | 32 waves |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 124.13 | 18.00 | 17.94 | 18.19 | 20.21 |
+| 2 | 140.29 | 23.77 | 23.44 | 24.04 | 28.50 |
+| 3 | 225.11 | 28.37 | 27.41 | 29.12 | 36.10 |
+| 4 | 242.46 | 32.95 | 32.70 | 34.68 | 45.04 |
+
+**Parity.** The [GPU test](../../tests/qwen4_top20_test.cu)
+compares both paths for 12 vocabulary sizes from 1 to 262,145,
+including partial tiles, signed zeros, ties, NaN and both infinities.
+The [resident test](../../tools/qwen4_gpu_parity.py) with
+`--resident-top20` checks greedy, penalized and seeded requests with
+and without MTP. Both tests passed on gfx1201. The Qwen4 CTest suite
+passed 21 tests and skipped two WMMA parity tests.
+
+For the 35B IQ3_XXS model, a separate protocol build recorded
+every compact candidate list before sampling. We generated 33 IDs
+on each of the 57-token Python, 4K prose and 32K code prompts.
+The 96 single-token rows and 118 MTP verification rows included
+all positions in a verification call, even when a draft was rejected.
+All 4,280 ordered (ID, FP32 score) pairs matched hipCUB byte for
+byte. An independent stable descending CPU sort of the previous
+router build's 53,140,480 full logits returned the same IDs and
+score bits. Prompt logit hashes, generated IDs and draft counts
+also matched across the two settings.
+
+**4K traces.** The December 17 release build (`33054a5984eb`) ran
+on Ubuntu 26.04.1, kernel 7.0.0-48, ROCm 10 and HIP 7.15 with the
+250 W cap. Times in ms sum the Top-20 stages over 128 decode steps
+in `rocprofv3`. The span includes gaps from the first tile kernel
+through the final gather. Dispatch counts cover the full decode.
+
+| MTP | Selector | Calls | All dispatches | First stage | Later kernels | Internal gaps | Span |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | hipCUB | 128 | 103,925 | 4.932 | 2.801 | 1.898 | 9.631 |
+| Off | Wave32 | 128 | 103,797 | 1.054 | 0.617 | 0.935 | 2.605 |
+| On | hipCUB | 60 | 65,773 | 4.861 | 1.338 | 0.833 | 7.031 |
+| On | Wave32 | 60 | 65,713 | 1.129 | 0.285 | 0.439 | 1.854 |
+
+Both A/B pairs produced the same 129 IDs within each mode. Both
+MTP runs accepted 68 of 116 drafts. Prompt sampling also saved
+one launch in each mode.
+
+**Unprofiled A/B.** We used FP16 KV, 512 MiB PLE, 65,536 positions
+and no prefix reuse. Order was hipCUB, Wave32, Wave32, hipCUB for
+each mode. Each process generated 65 warm-up IDs, then 257 IDs
+three times per input. Rates in tokens/s average requests two and
+three, four samples per setting.
+
+| MTP | Input | Prefill hipCUB | Prefill Wave32 | Decode hipCUB | Decode Wave32 | Decode change |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Off | Python 57 | 383.91 | 384.63 | 122.66 | 123.05 | +0.32% |
+| Off | Prose 4K | 6,454.64 | 6,428.68 | 118.33 | 118.53 | +0.17% |
+| Off | Code 32K | 5,645.93 | 5,637.29 | 117.11 | 117.83 | +0.62% |
+| On | Python 57 | 381.81 | 383.03 | 250.73 | 252.11 | +0.55% |
+| On | Prose 4K | 6,389.00 | 6,382.05 | 182.83 | 183.85 | +0.56% |
+| On | Code 32K | 5,591.85 | 5,590.16 | 236.77 | 238.44 | +0.70% |
+
+With MTP both Wave32 processes beat both controls at each input
+length. Without MTP this held only for 32K. In particular the 4K
+control means differed by 0.57 tokens/s, more than the 0.20 tokens/s
+mean gain. All 18,504 IDs and draft counts across 72 full requests
+matched the router build. Timed decode recorded no physical reads.
+
+**Reverse order at 4K.** We repeated Wave32, hipCUB, hipCUB,
+Wave32 in each mode. Each process generated 65 warm-up IDs and
+five 257-ID requests. The last four requests per process gave
+eight timed samples per setting. Without MTP, decode went from
+118.21 to 118.65 tokens/s (+0.37%). With MTP it went from 182.76
+to 184.12 (+0.75%). Both Wave32 processes beat both controls in
+each mode. All 40 full requests matched the reference IDs and
+draft counts. All 5,710 power cap samples across the isolated
+test and both model sessions read 250 W. The highest sampled
+junction temperature was 101 °C.
+
+### Wave32 Split-KV reduction on gfx1201
+
+The [reduction](../../src/qwen4/splitkv.cuh) combines the partial
+attention outputs for one 256-channel query head. In the 35B
+configuration single-token decode uses 48 splits and normal MTP
+verification uses 24. The preceding kernel still partitions the
+visible positions in exactly the same way.
+
+* One Wave32 loads the per-split maxima and softmax sums, taking
+  a second split in the first 16 lanes for the 48-split case.
+  Shuffles reduce the maximum and each lane computes its own
+  exponential. Every lane accumulates the denominator in the
+  original split order using FP32 fused multiply-adds.
+* The wave publishes normalized weights in shared memory. When
+  all weights are nonzero, the 256 threads can issue independent
+  loads for the whole head before consuming them in split order.
+  Otherwise they skip zero weights. Empty splits leave the partial
+  vector unwritten. A nonempty split can also have zero weight
+  after exponential underflow.
+* Both paths use the same gate and optional Q8_1 packing. Other
+  split counts and architectures use the serial weight calculation.
+  Set `TINTERO_QWEN4_RDNA4_SPLITKV=0` to restore it on gfx1201.
+
+**Isolated timings.** The R9700 ran at a 250 W cap. We rotated
+three variants over 16 heads and measured 24 batches of 100 calls
+with HIP events after three warm-up batches. The table gives median
+µs per call. The middle variant always checked weights before
+loading partial vectors. The last used the unrolled path whenever
+every normalized weight was nonzero.
+
+| Splits | Rows | Active splits | Serial | Wave32 checked | Wave32 adaptive |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 48 | 1 | 48 | 16.72 | 12.25 | 4.98 |
+| 24 | 2 | 24 | 10.28 | 7.94 | 4.23 |
+| 24 | 3 | 24 | 10.31 | 7.92 | 4.67 |
+| 24 | 4 | 24 | 10.30 | 7.94 | 5.05 |
+| 48 | 1 | 11 | 9.42 | 6.92 | 6.96 |
+| 24 | 4 | 5 | 6.34 | 5.33 | 5.30 |
+| 48 | 1 | 0 | 7.15 | 5.46 | 5.68 |
+
+The [GPU test](../../tests/qwen4_splitkv_test.cu) compares FP32
+outputs, Q8_1 bytes and packed scales and sums bit for bit. All 16
+combinations of split count, 1–4 input rows and packing passed.
+Cases include tied maxima and NaN-filled partial vectors for empty
+or underflowed splits. Qwen4 CTest passed 22 tests and skipped two
+WMMA tests.
+
+**Model parity.** A separate protocol build captured full logits
+with Top-20 disabled for 33 generated IDs on each of the 57-token
+Python, 4K prose and 32K code prompts. All 96 single-token rows
+(23,838,720 FP32 values) and 118 MTP verification rows (29,301,760
+values) matched byte for byte with the optimization off and on
+and against the archived router build. Prompt hashes, generated
+IDs and draft counts matched between the two settings.
+
+**Trace comparison.** On December 17 we profiled release build
+`5910cd0b1fea` on Ubuntu 26.04.1, kernel 7.0.0-48, ROCm 10 and HIP
+7.15 with `rocprofv3 --kernel-trace`. We used the 35B A3B IQ3_XXS
+model with FP16 KV, 512 MiB PLE and no prefix reuse. The 4K prose
+and 32K code captures used 8,192 and 65,536 positions respectively.
+Times in ms sum the reduction kernels over 128 decode steps.
+
+| MTP | Input | Reductions | Serial | Wave32 | Saved |
+| :---: | --- | ---: | ---: | ---: | ---: |
+| Off | 4K | 1,280 | 24.20 | 4.99 | 19.21 |
+| Off | 32K | 1,280 | 24.25 | 4.98 | 19.27 |
+| On | 4K | 737 | 8.57 | 3.13 | 5.43 |
+| On | 32K | 534 | 6.44 | 2.44 | 3.99 |
+
+Each A/B pair returned the same 129 IDs and had identical dispatch
+counts. MTP accepted 68 of 116 drafts at 4K and 86 of 104 at 32K.
+Gaps between the partial attention and reduction kernels changed by
+less than 0.005 ms in aggregate per trace. The gain comes from the
+reduction itself. The preceding Top-20 binary measured 23.43 ms
+without MTP at 4K, slightly faster than the recompiled serial control.
+
+**Unprofiled A/B.** We ran serial, Wave32, Wave32, serial in each
+mode with 65,536 positions. Each process generated 65 warm-up IDs
+followed by three 257-ID requests per input. The table gives mean
+tokens/s on requests two and three, four samples per setting.
+
+| MTP | Input | Prefill serial | Prefill Wave32 | Decode serial | Decode Wave32 | Decode change |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Off | Python 57 | 384.45 | 383.14 | 123.34 | 125.21 | +1.52% |
+| Off | Prose 4K | 6,443.20 | 6,432.53 | 118.77 | 120.69 | +1.62% |
+| Off | Code 32K | 5,641.52 | 5,639.71 | 118.02 | 119.90 | +1.60% |
+| On | Python 57 | 382.20 | 382.42 | 252.82 | 254.07 | +0.49% |
+| On | Prose 4K | 6,391.25 | 6,382.21 | 184.32 | 185.37 | +0.56% |
+| On | Code 32K | 5,591.23 | 5,589.25 | 238.62 | 240.18 | +0.65% |
+
+Both Wave32 processes beat both controls on decode for every input
+and mode. Prefill varied between −0.34% and +0.06%. All 18,504 IDs
+and draft counts from 72 full requests matched the preceding Top-20
+build. Timed decode recorded no physical reads.
+
+Relative to the December 16 Ubuntu 24.04 results at the same cap,
+decode without MTP measured −0.41%, +1.69% and +1.91% at 57, 4K
+and 32K. With MTP the differences were +1.89%, +2.60% and +2.84%.
+This historical comparison includes all intervening changes and
+variation between runs.
+
+**Direct 4K comparison.** To check the recompiled control, we ran
+the new default, the archived Top-20 executable (`33054a5984eb`)
+twice and the new default again. Each process generated 65 warm-up
+IDs and five 257-ID requests. Averaging the last four requests per
+process, decode rose from 118.67 to 120.85 tokens/s without MTP
+(+1.83%) and from 184.13 to 185.57 with MTP (+0.79%). All 40 full
+requests matched the reference IDs and draft counts. No timed
+decode recorded physical reads. The cap read 250 W in all 6,096
+samples across the isolated test and both model sessions. Peak
+sampled junction temperature was 101 °C.
+
+### FP16 Split-KV attention on gfx1201
+
+The [partial attention kernel](../../src/qwen4/splitkv.cuh) runs
+before the Wave32 reduction above. The specialization applies to
+FP16 KV, 16 query heads, two KV heads, 256 channels and one to
+four rows. Other configurations retain the generic kernel.
+Set `TINTERO_QWEN4_RDNA4_SPLITKV_DECODE=0` to disable this change
+independently of the reduction.
+
+Each of eight waves stages one position for all eight query heads
+sharing a KV head. Keeping K and V in their original FP16 format
+halves the shared memory per eight-position tile to 8 KiB. Each
+wave converts its inputs to FP32 when reading the tile. The score,
+softmax and value accumulators stay in FP32.
+
+* One or two rows alternate between two tiles. The barrier after
+  filling the next tile also protects reads of the previous tile,
+  saving one barrier per iteration. Full tiles have a separate
+  unrolled path. At one row rocprofv3 reported 16 KiB LDS for both
+  kernels, 64 to 96 VGPRs and zero scratch.
+* Three or four rows use one tile and retain both barriers. The
+  second buffer gave mixed results across working sets. For example,
+  four rows took 34.26 µs with one buffer and 38.45 µs with two in
+  an earlier isolated run. The larger test below slightly favored
+  two buffers. We kept the lower LDS footprint for these rows.
+
+**Isolated checks.** HIP events measured the median of 21 batches
+of 32 launches after nine warm-up batches, rotating all three
+variants. Groups of four positions were selected across 32K KV
+entries. The first row had 2,051 positions and each following row
+had one fewer. Times are µs per launch at a 250 W cap.
+
+| Rows | Splits | Generic | One FP16 tile | Two FP16 tiles |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 48 | 17.66 | 15.80 | **13.44** |
+| 2 | 24 | 30.99 | 26.94 | **22.37** |
+| 3 | 24 | 42.55 | **32.73** | 31.83 |
+| 4 | 24 | 50.95 | **37.81** | 37.64 |
+
+An early version contracted the softmax sum rescaling and first
+probability addition into an FMA. This changed some low bits of
+the sum. A register constraint now preserves the intermediate
+FP32 rounding. Both variants matched the generic partial maxima,
+sums and vectors byte for byte in all nine cases, including empty
+splits, indexed tails, dense input and 48-split verification.
+
+**Full model.** Ubuntu 26.04.1, kernel 7.0.0-48, ROCm 10.0,
+R9700 at 250 W, 35B A3B IQ3_XXS, FP16 KV, 512 MiB PLE and
+prefix reuse off. The A/B used the same executable (`5a28db98c810`)
+with only the producer switch changed. Both used Wave32 reduction.
+For logit dumps we disabled Top-20 and instrumented the serving
+protocol. With 33 greedy IDs per input (57, 4K and 32K), prompt
+hashes, IDs and draft counts matched. The entire FP32 output
+matched byte for byte both across the switch and against the
+archived dumps. This covered 96 decode rows (23,838,720 logits)
+and 118 MTP rows (29,301,760 logits across 10 two-row, 6 three-row
+and 20 four-row calls).
+
+**rocprofv3.** Times in ms sum the partial attention kernels and
+the gaps from each kernel's end to the following reduction over
+128 decode steps. The 4K trace used an 8K context and the 32K
+trace used 64K. Both sides produced the same 129 IDs and dispatch
+counts. MTP accepted 68/116 and 86/104 proposals respectively.
+
+| MTP | Input | Calls | Generic | FP16 tiles | Time saved | Gap before | Gap after |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | 4K | 1,280 | 19.49 | 15.26 | 21.70% | 4.621 | 4.626 |
+| Off | 32K | 1,280 | 19.66 | 15.19 | 22.73% | 4.651 | 4.632 |
+| On | 4K | 737 | 22.77 | 17.17 | 24.59% | 2.681 | 2.688 |
+| On | 32K | 534 | 18.75 | 14.33 | 23.55% | 1.968 | 1.959 |
+
+The reduction itself changed by at most 0.031 ms per trace.
+All four row counts improved. At 4K with MTP, two rows went
+from 26.48 to 18.99 µs per call and four from 40.68 to 31.25 µs.
+The single-tile kernel used 8 KiB LDS, 56 VGPRs and zero scratch.
+
+**Unprofiled A/B.** The 64K-context runs used the normal Top-20
+path. Each mode ran generic, specialized, specialized, generic in
+fresh processes. After 65 warm-up IDs, each input generated three
+257-ID requests. Means below use the last two requests per input
+and process, four samples per setting, in tokens/s.
+
+| MTP | Input | Prefill generic | Prefill FP16 tiles | Decode generic | Decode FP16 tiles | Decode change |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Off | Python 57 | 383.63 | 383.27 | 125.42 | 125.21 | −0.17% |
+| Off | Prose 4K | 6,459.83 | 6,441.81 | 120.81 | 121.19 | +0.32% |
+| Off | Code 32K | 5,653.46 | 5,648.80 | 119.94 | 120.42 | +0.40% |
+| On | Python 57 | 383.00 | 382.65 | 254.35 | 254.20 | −0.06% |
+| On | Prose 4K | 6,405.90 | 6,391.90 | 185.33 | 186.76 | +0.77% |
+| On | Code 32K | 5,606.37 | 5,604.21 | 240.14 | 242.07 | +0.80% |
+
+Both specialized processes beat both controls at 4K and 32K.
+At 57 tokens the specialized results fell between the two controls
+in both modes. The first and last controls without MTP averaged
+125.69 and 125.15 tokens/s at sampled mean clocks of 3,008 and
+2,973 MHz. There is no clear short-context gain. Prefill changed
+by −0.28% to −0.04%. All 18,504 generated IDs and draft counts
+across 72 full requests matched the preceding build. Timed decode
+recorded no physical reads.
+
+**Direct 4K check.** Reversing the order, we ran the new default,
+the archived Wave32 reduction binary (`5910cd0b1fea`) twice and
+the new default again. Each process generated 65 warm-up IDs and
+five 257-ID requests. Over the last four requests per process,
+decode rose from 120.92 to 121.63 tokens/s without MTP (+0.59%)
+and from 185.58 to 186.99 with MTP (+0.76%). All 40 full requests
+matched the reference IDs and draft counts. No timed decode
+recorded physical reads.
+
+**Regression tests.** `qwen4_splitkv_test` checks both tile layouts
+and split counts against exact host sums with position-independent
+keys, mixed dense and indexed rows, and sentinels in empty splits.
+`python3 tools/qwen4_gpu_parity.py build/tintero --splitkv-decode`
+uses 6, 193 and 453 prompt tokens, a 400-token selection budget
+and four-token prefill chunks to exercise Split-KV during prompt
+evaluation as well as generation. It checks prompt logits, IDs and
+draft traces with MTP off, normal verification and exact verification.
+
+The initial synthetic run with default prefill chunks intermittently
+gave different prompt logits at 193 and 453 tokens, even comparing
+two generic processes with the specialization disabled. The largest
+observed absolute difference in that control was 0.01904. This
+separate prefill issue is investigated below. The four-token test
+retains byte equality and passed twice in all three modes. The
+35B comparisons used normal prefill. The final GPU suite passed
+22 tests and skipped two WMMA tests. All 7,386 hardware samples
+across the investigation reported a 250 W cap. The peak sampled
+junction temperature was 101 °C.
+
+### Prefill reproducibility and QSA costs on gfx1201
+
+**Synthetic reproducer.** On the same R9700 at 250 W, each fresh
+process ran the 6, 193 and 453 token prompts twice with MTP and
+the Split-KV specialization off. The repeats agreed within each
+process. The longer inputs varied across processes even with Flash
+Attention off. At 193 tokens all keys fit the 400-token budget, so
+the difference can occur before any sparse selection is needed.
+
+Six rocprofv3 captures of the same executable showed different
+FP32 GEMM kernels. Each process used one tile for all 64 affected
+calls. The first changed dispatch preceded the first recurrent
+convolution. The columns below are SHA-256 prefixes of FP32 prompt
+logits. A tile change did not always change the output.
+
+| GEMM tile | Processes | 193 tokens | 453 tokens |
+| --- | ---: | --- | --- |
+| MT64x64x32 | 3 | `2f5ec8c` | `993db0e` |
+| MT64x64x16 | 1 | `2f5ec8c` | `993db0e` |
+| MT16x8x64 | 2 | `c4ef478` | `6f0adf5` |
+
+With `ROCBLAS_USE_HIPBLASLT=0`, eight fresh processes returned
+byte-identical arrays across all six requests. The [Split-KV parity
+test](../../tools/qwen4_gpu_parity.py) now runs both the original
+four-token chunks and a 512-token chunk limit. Only the latter
+fixture sets this variable. Two complete runs passed with MTP off,
+normal MTP and exact verification at both chunk sizes. This isolates
+the library-dependent variation for the test. It does not explain
+why the library selected different tiles across launches.
+
+**35B cross-check.** The four 35B traces did not contain the
+synthetic fixture's FP32 GEMM family. With the normal backend, the
+57, 4K and 32K prompt hashes, 33 greedy IDs per request, draft
+counts and all 53,140,480 FP32 decode and verification logits
+matched the archived Split-KV run exactly. Across four warm samples
+per length and mode from the two preceding optimized processes,
+prefill throughput had a sample coefficient of variation of 0.016%
+to 0.067% at 4K and 32K, versus 0.18% to 0.44% at 57 tokens.
+
+Do not apply the synthetic workaround to the service. In a separate
+diagnostic A/B with full logit dumps, disabling hipBLASLt changed
+the 4K and 32K prompt hashes in both modes. Without MTP the IDs
+still matched. With MTP the 4K draft counts changed and the 32K
+output diverged at ID five. Single 32K prefill times went from
+5.70 to 17.14 seconds without MTP and from 5.81 to 17.56 seconds
+with MTP. These are diagnostic samples, not steady-state rates.
+All 1,963 cap readings in this follow-up were 250 W. Peak sampled
+junction temperature was 103 °C.
+
+**QSA breakdown.** Run `python3 tools/qwen4_rocprof.py --qsa
+dec_kernel_trace.csv` on a 35B CLI trace from `rocprofv3 --kernel-trace
+-f csv`. The table reuses the four optimized traces above. Times
+are summed kernel durations in ms, excluding generic index projections
+that cannot be identified by name. We include the same-stream Tensile
+GEMM feeding each ReLU sum and explicitly named conditional GEMVs.
+Decode covers 128 steps. Top-k includes pivot, filter and finalization.
+Gaps cover the three boundaries from scoring through finalization
+and are separate from kernel time. Other streams can overlap them.
+
+| MTP | Input | Prefill QSA | Decode QSA | Of which scoring | Of which top-k | Internal gaps |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 4K | 3.68 | 32.15 | 4.52 | 14.49 | 13.89 |
+| Off | 32K | 106.26 | 37.37 | 9.43 | 14.79 | 13.95 |
+| On | 4K | 3.73 | 21.97 | 3.80 | 8.78 | 8.04 |
+| On | 32K | 106.64 | 23.41 | 9.35 | 6.83 | 5.89 |
+
+At 32K without MTP the pool dot products, top-k selection and
+ReLU head sum cost 37.08, 31.16 and 30.86 ms in prefill. The
+separate Flash Attention kernel took 929.77 ms. For decode, the
+next candidate is reducing dispatches in the score and selection
+chain while preserving tie ordering. The measured gaps are not a
+prediction of achievable savings.
 
 ## Test kit
 
