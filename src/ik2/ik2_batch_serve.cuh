@@ -141,9 +141,11 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             }
         }
     };
+    const int max_draft_width = drafter ? ik2::draft::max_block(drafter) : 1;
     const int draft_width = drafter ? std::clamp(getenv("IK2_DRAFT_WIDTH") ? atoi(getenv("IK2_DRAFT_WIDTH")) : 7,
-                                                  2, kBlockMax) : 1;
-    const int max_rows = width * draft_width;
+                                                  2, max_draft_width) : 1;
+    const int solo_wmax = drafter ? (getenv("IK2_DRAFT_WIDTH") ? draft_width : std::min(SpecCtl().wmax, max_draft_width)) : 1;
+    const int max_rows = std::max(width * draft_width, solo_wmax);
     k::ConvRec* rollback = nullptr;
     if (drafter) {
         const int channels[] = {KD, KD, c.C, c.C};
@@ -182,6 +184,8 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
 #endif
     rows.device_slots = dalloc<int>(max_rows);
     std::vector<int> tokens(max_rows);
+    std::vector<ik2::draft::DraftMass> mass(max_rows);
+    std::vector<ik2::draft::Draws> draws(width);
     struct VerifyGraph {
         FastGraph graph;
         std::vector<int> slots, buckets;
@@ -206,7 +210,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     std::deque<std::unique_ptr<BatchRequest>> waiting;
     std::vector<SpecCtl> solo_ctl(width);
     for (auto& ctl : solo_ctl) {
-        if (getenv("IK2_DRAFT_WIDTH")) ctl.wmax = draft_width;
+        ctl.wmax = solo_wmax;
         ctl.adapt = !getenv("IK2_DRAFT_ADAPT") || atoi(getenv("IK2_DRAFT_ADAPT"));
     }
     const bool stats = env_enabled("IK2_STATS");
@@ -459,7 +463,6 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         M.V = base;
         const int T = rows.slots.size();
         const size_t rb = (size_t)c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
-        ik2::draft::DraftMass mass[kBlockMax * (kBlockMax-1)];
         const bool sample = B > 1 && stochastic && ik2::draft::probabilistic(drafter);
         const bool measure_window = spec_metrics_on && B > 1;
         const double draft_start = measure_window ? now() : 0.0;
@@ -469,7 +472,6 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 k::decode_host(M.embd_type, M.embd + size_t(tokens[i * B]) * rb, c.C, W.emb_h + i * c.C);
             CU(cudaMemcpyAsync(W.tmp, W.emb_h, size_t(count) * c.C * sizeof(float), cudaMemcpyHostToDevice, g_s));
             k::rms(W.tmp, M.embd_norm, count, c.C, c.eps, W.xq, g_s);
-            ik2::draft::Draws draws[kBlockMax];
             if (sample) for (int i = 0; i < count; ++i) {
                 auto& request = *slots[active[i]];
                 if (request.sampling.temp <= 0) draws[i] = {};
@@ -482,7 +484,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 }
             }
             ik2::draft::propose_batch(drafter, count, active.data(), positions.data(), W.xq,
-                                      draft_head, c.n_rows, c.n_vocab, B, tokens.data(), sample ? draws : nullptr, sample ? mass : nullptr);
+                                      draft_head, c.n_rows, c.n_vocab, B, tokens.data(), sample ? draws.data() : nullptr, sample ? mass.data() : nullptr);
         }
         const double verify_start = measure_window ? now() : 0.0;
         for (int t = 0; t < T; ++t)

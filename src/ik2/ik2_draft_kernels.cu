@@ -31,13 +31,13 @@ __global__ void rope_neox_kernel(float* x, int heads, const int* pos, float thet
 }
 
 // a block a (head, query): the logits a key a warp, softmax, the values
-// the drafter's attention, flash-decoding style: a block a (head, key chunk) for all the block's queries (nq <= 8) -
+// the drafter's attention, flash-decoding style: a block a (head, key chunk) for all the block's queries (nq <= 16) -
 // a key's K and V rows read once for them - its unnormalised output and (max, sum) a query, then merged.  Keys: the
 // context [k_lo, k_hi) (rows of a ring of cap: (k_lo + j) % cap) and the block's own nq (kb, vb).
-constexpr int kDraftQ = 8;
+constexpr int kDraftQMax = 16;
 __device__ __forceinline__ float ld_f(const float* p) { return *p; }
 __device__ __forceinline__ float ld_f(const uint16_t* p) { return h2f(*p); }
-template <class KVT, bool row_window>
+template <class KVT, bool row_window, int MaxQ>
 __global__ void draft_attn_online_part_kernel(const float* __restrict__ q, const KVT* __restrict__ kc,
                                               const KVT* __restrict__ vc, const int* __restrict__ d_P, int k_lo_arg,
                                               int k_hi_arg, int window, const float* __restrict__ kb,
@@ -48,15 +48,15 @@ __global__ void draft_attn_online_part_kernel(const float* __restrict__ q, const
         const size_t cache = slots ? size_t(slots[i]) * cap * Hkv * 128 : 0;
         kc += cache;
         vc += cache;
-        q += i * nq * H * 128;
-        kb += i * nq * Hkv * 128;
-        vb += i * nq * Hkv * 128;
+        q += (size_t) i * nq * H * 128;
+        kb += (size_t) i * nq * Hkv * 128;
+        vb += (size_t) i * nq * Hkv * 128;
         d_P += i * nq;
-        const int partial = i * gridDim.y * H * kDraftQ;
+        const size_t partial = (size_t) i * gridDim.y * H * MaxQ;
         part_o += partial * 128;
         part_ml += partial;
     }
-    __shared__ float qs[kDraftQ][128];
+    __shared__ float qs[MaxQ][128];
     __shared__ float wm[4];
     __shared__ float wl[4];
     __shared__ float wo[4][128];
@@ -69,9 +69,9 @@ __global__ void draft_attn_online_part_kernel(const float* __restrict__ q, const
     const int j0 = min(nk, sp * per), j1 = min(nk, j0 + per), n = j1 - j0;
     for (int qi = 0; qi < nq; ++qi) qs[qi][tid] = q[((size_t) qi * H + h) * 128 + tid];
     __syncthreads();
-    float mx[kDraftQ], sm[kDraftQ], o0[kDraftQ], o1[kDraftQ], o2[kDraftQ], o3[kDraftQ];
+    float mx[MaxQ], sm[MaxQ], o0[MaxQ], o1[MaxQ], o2[MaxQ], o3[MaxQ];
 #pragma unroll
-    for (int qi = 0; qi < kDraftQ; ++qi) {
+    for (int qi = 0; qi < MaxQ; ++qi) {
         mx[qi] = -INFINITY;
         sm[qi] = 0.0f;
         o0[qi] = 0.0f; o1[qi] = 0.0f; o2[qi] = 0.0f; o3[qi] = 0.0f;
@@ -93,7 +93,7 @@ __global__ void draft_attn_online_part_kernel(const float* __restrict__ q, const
             v0 = vr[lane]; v1 = vr[lane + 32]; v2 = vr[lane + 64]; v3 = vr[lane + 96];
         }
 #pragma unroll
-        for (int qi = 0; qi < kDraftQ; ++qi) {
+        for (int qi = 0; qi < MaxQ; ++qi) {
             if (qi >= nq) break;
             if (row_window && j < nc && k_lo + j < k_hi + qi - window) continue;
             float a = qs[qi][lane] * k0 + qs[qi][lane + 32] * k1 + qs[qi][lane + 64] * k2 + qs[qi][lane + 96] * k3;
@@ -124,27 +124,28 @@ __global__ void draft_attn_online_part_kernel(const float* __restrict__ q, const
         const float c2 = wm[2] == -INFINITY ? 0.0f : expf(wm[2] - bm);
         const float c3 = wm[3] == -INFINITY ? 0.0f : expf(wm[3] - bm);
         if (tid == 0)
-            part_ml[((size_t) sp * H + h) * kDraftQ + qi] =
+            part_ml[((size_t) sp * H + h) * MaxQ + qi] =
                 make_float2(bm, wl[0] * c0 + wl[1] * c1 + wl[2] * c2 + wl[3] * c3);
-        part_o[(((size_t) sp * H + h) * kDraftQ + qi) * 128 + tid] =
+        part_o[(((size_t) sp * H + h) * MaxQ + qi) * 128 + tid] =
             wo[0][tid] * c0 + wo[1][tid] * c1 + wo[2][tid] * c2 + wo[3][tid] * c3;
         __syncthreads();
     }
 }
+template <int MaxQ>
 __global__ void draft_attn_merge_kernel(const float* part_o, const float2* part_ml, int S, int H, float* out) {
-    const int partial = blockIdx.z * S * H * kDraftQ;
+    const size_t partial = (size_t) blockIdx.z * S * H * MaxQ;
     part_o += partial * 128;
     part_ml += partial;
-    out += blockIdx.z * gridDim.y * H * 128;
+    out += (size_t) blockIdx.z * gridDim.y * H * 128;
     const int h = blockIdx.x, qi = blockIdx.y, tid = threadIdx.x;
     float m = -INFINITY;
-    for (int sp = 0; sp < S; ++sp) m = fmaxf(m, part_ml[((size_t) sp * H + h) * kDraftQ + qi].x);
+    for (int sp = 0; sp < S; ++sp) m = fmaxf(m, part_ml[((size_t) sp * H + h) * MaxQ + qi].x);
     float den = 0.0f, acc = 0.0f;
     for (int sp = 0; sp < S; ++sp) {
-        const float2 ml = part_ml[((size_t) sp * H + h) * kDraftQ + qi];
+        const float2 ml = part_ml[((size_t) sp * H + h) * MaxQ + qi];
         const float c = ml.x == -INFINITY ? 0.0f : expf(ml.x - m);
         den += ml.y * c;
-        acc += part_o[(((size_t) sp * H + h) * kDraftQ + qi) * 128 + tid] * c;
+        acc += part_o[(((size_t) sp * H + h) * MaxQ + qi) * 128 + tid] * c;
     }
     out[((size_t) qi * H + h) * 128 + tid] = acc / den;
 }
@@ -192,21 +193,34 @@ void rope_neox(float* x, int rows, int heads, const int* pos, float theta, cudaS
     rope_neox_kernel<<<dim3(rows, heads), 64, 0, s>>>(x, heads, pos, theta);
     check("rope_neox");
 }
+template <class KVT, bool row_window, int MaxQ>
+static void draft_attn_online_launch(const float* q, const KVT* kc, const KVT* vc, const int* d_P, int k_lo, int k_hi,
+                                     int window, const float* kb, const float* vb, int nq, int H, int Hkv, float scale,
+                                     int S, float* scratch, float* out, cudaStream_t s, int eff_cap, int active,
+                                     const int* slots) {
+    float* part_o = scratch;
+    float2* part_ml = (float2*) (part_o + (size_t) active * S * H * MaxQ * 128);
+    draft_attn_online_part_kernel<KVT, row_window, MaxQ><<<dim3((unsigned) H, (unsigned) S, active), 128, 0, s>>>(
+        q, kc, vc, d_P, k_lo, k_hi, window, kb, vb, nq, H, Hkv, scale, part_o, part_ml, eff_cap, slots);
+    check("draft_attn_online (chunks)");
+    draft_attn_merge_kernel<MaxQ><<<dim3((unsigned) H, (unsigned) nq, active), 128, 0, s>>>(part_o, part_ml, S, H, out);
+    check("draft_attn_online (merge)");
+}
 template <class KVT, bool row_window = false>
 static void draft_attn_online_impl(const float* q, const KVT* kc, const KVT* vc, const int* d_P, int k_lo, int k_hi,
                                    int window, const float* kb, const float* vb, int nq, int H, int Hkv, float scale,
                                    int S, float* scratch, float* out, cudaStream_t s, int cap, int active = 1, const int* slots = nullptr) {
-    if (nq > kDraftQ) {
-        std::fprintf(stderr, "ik2::k::draft_attn: %d queries (at most %d)\n", nq, kDraftQ);
+    if (nq < 1 || nq > kDraftQMax) {
+        std::fprintf(stderr, "ik2::k::draft_attn: %d queries (at most %d)\n", nq, kDraftQMax);
         std::abort();
     }
-    float* part_o = scratch;
-    float2* part_ml = (float2*) (part_o + (size_t) active * S * H * kDraftQ * 128);
-    draft_attn_online_part_kernel<KVT, row_window><<<dim3((unsigned) H, (unsigned) S, active), 128, 0, s>>>(
-        q, kc, vc, d_P, k_lo, k_hi, window, kb, vb, nq, H, Hkv, scale, part_o, part_ml, cap > 0 ? cap : (1 << 30), slots);
-    check("draft_attn_online (chunks)");
-    draft_attn_merge_kernel<<<dim3((unsigned) H, (unsigned) nq, active), 128, 0, s>>>(part_o, part_ml, S, H, out);
-    check("draft_attn_online (merge)");
+    const int eff_cap = cap > 0 ? cap : (1 << 30);
+    if (nq <= 8)
+        draft_attn_online_launch<KVT, row_window, 8>(q, kc, vc, d_P, k_lo, k_hi, window, kb, vb, nq, H, Hkv, scale, S,
+                                                     scratch, out, s, eff_cap, active, slots);
+    else
+        draft_attn_online_launch<KVT, row_window, kDraftQMax>(q, kc, vc, d_P, k_lo, k_hi, window, kb, vb, nq, H, Hkv,
+                                                              scale, S, scratch, out, s, eff_cap, active, slots);
 }
 void draft_attn(const float* q, const float* kc, const float* vc, int k_lo, int k_hi, const float* kb, const float* vb,
                 int nq, int H, int Hkv, float scale, float* scratch, float* out, cudaStream_t s, int cap) {
