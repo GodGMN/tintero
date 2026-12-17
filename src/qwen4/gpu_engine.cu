@@ -12904,7 +12904,7 @@ struct GpuModel::Impl {
 #endif
     bool down_q8_opt = env_flag("TINTERO_QWEN4_DOWN_Q8");
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
-    bool doorbell_zc_bypass_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL_ZC_BYPASS");
+    bool doorbell_zc_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_ZC_BYPASS");
     int doorbell_zc_admit_freq = []() {
         const char* v = std::getenv("TINTERO_QWEN4_DOORBELL_ZC_ADMIT");
         return (v && *v) ? std::clamp(std::atoi(v), 1, 16) : 2;
