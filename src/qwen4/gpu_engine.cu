@@ -9258,6 +9258,193 @@ __global__ void moe_tile_register_kernel(const uint8_t* __restrict__ weights, co
 #endif
 }
 
+// Register-decoded 128-row x 64-token Q4_K x Q8_1 INT8 Tensor-Core MoE kernel (sm_80+).
+// Mirrors moe_tile_register_kernel: stages one 256-column activation tile in SMEM
+// (2 syncs/256 cols instead of 8), decodes Q4_K nibbles directly into MMA registers
+// (zero weight SMEM, 4x fewer activation reloads on GateUp), and splits popular experts
+// across blockIdx.y with tile_splits(kRegisterTokens).
+template <bool GateUp>
+__global__ void moe_tile_register_q4k_kernel(const uint8_t* __restrict__ weights, const uint8_t* __restrict__ up_exps,
+                                             size_t row_bytes, size_t expert_bytes, const int8_t* __restrict__ xq,
+                                             const __half2* __restrict__ xds, const int* __restrict__ exp_offsets,
+                                             const int* __restrict__ bucket_tok,
+                                             std::conditional_t<GateUp, __half, float>* __restrict__ out, int K, int N,
+                                             const int* __restrict__ slot_of, int exp_begin, int slot_base) {
+#if QWEN4_DEVICE_SM80
+    constexpr int projections = GateUp ? 2 : 1;
+    const int expert = exp_begin + blockIdx.z;
+    const int start = exp_offsets[expert];
+    const int out_start = start - slot_base;
+    const int count = exp_offsets[expert + 1] - start;
+    if (int(blockIdx.y) * kRegisterTokens >= count) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int group = lane >> 2, tig = lane & 3;
+    const int row = blockIdx.x * kRegisterRows + warp * 16 + group;
+    const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
+    const int slot = tid >> 4;
+    const int segment = tid & 15;
+    __shared__ __align__(16) int8_t sx[kRegisterTokens][256 + 16];
+    __shared__ __half2 s_ds[8][kRegisterTokens + 4];
+
+    for (int t0 = blockIdx.y * kRegisterTokens; t0 < count; t0 += gridDim.y * kRegisterTokens) {
+        const int tokens = min(kRegisterTokens, count - t0);
+        const int groups = (tokens + 7) >> 3;
+        float acc[projections][8][4] = {};
+        for (int k = 0; k < K; k += 256) {
+            #pragma unroll
+            for (int r = slot; r < kRegisterTokens; r += 16) {
+                int tok = 0;
+                if (r < tokens) tok = GateUp ? bucket_tok[start + t0 + r] : out_start + t0 + r;
+                const size_t off = size_t(tok) * K + k;
+                *reinterpret_cast<uint4*>(&sx[r][segment * 16]) =
+                    *reinterpret_cast<const uint4*>(xq + off + segment * 16);
+                if (segment < 8) s_ds[segment][r] = xds[(off >> 5) + segment];
+            }
+            __syncthreads();
+
+            // Each lane (group, tig) decodes the two 32-weight sub-scales for s64 == tig
+            // (sub-blocks 2*tig and 2*tig + 1) of its two rows (z = 0, 1) and shares them
+            // across the 4-lane group via __shfl_sync inside the s64 loop.
+            const uint8_t* blks[projections][2];
+            float d_even[projections][2], m_even[projections][2];
+            float d_odd[projections][2], m_odd[projections][2];
+            const int g0 = 2 * tig;
+            const int g1 = g0 + 1;
+            #pragma unroll
+            for (int z = 0; z < 2; ++z) {
+                const size_t offset = base + size_t(row + 8 * z) * row_bytes + size_t(k >> 8) * 144;
+                #pragma unroll
+                for (int u = 0; u < projections; ++u) {
+                    const uint8_t* blk = (u ? up_exps : weights) + offset;
+                    blks[u][z] = blk;
+                    uint4 hdr_u4;
+                    memcpy(&hdr_u4, blk, sizeof(hdr_u4));
+                    const uint8_t* hdr = reinterpret_cast<const uint8_t*>(&hdr_u4);
+                    const float d = load_half_u8(hdr);
+                    const float dmin = load_half_u8(hdr + 2);
+                    const uint8_t* sc = hdr + 4;
+                    int s0, mn0, s1, mn1;
+                    if (g0 < 4) {
+                        s0 = sc[g0] & 63;
+                        mn0 = sc[g0 + 4] & 63;
+                        s1 = sc[g1] & 63;
+                        mn1 = sc[g1 + 4] & 63;
+                    } else {
+                        s0 = (sc[g0 + 4] & 15) | ((sc[g0 - 4] >> 6) << 4);
+                        mn0 = (sc[g0 + 4] >> 4) | ((sc[g0] >> 6) << 4);
+                        s1 = (sc[g1 + 4] & 15) | ((sc[g1 - 4] >> 6) << 4);
+                        mn1 = (sc[g1 + 4] >> 4) | ((sc[g1] >> 6) << 4);
+                    }
+                    d_even[u][z] = d * float(s0);
+                    m_even[u][z] = dmin * float(mn0);
+                    d_odd[u][z] = d * float(s1);
+                    m_odd[u][z] = dmin * float(mn1);
+                }
+            }
+
+            #pragma unroll 2
+            for (int s64 = 0; s64 < 4; ++s64) {
+                const int src_lane = (group << 2) | s64;
+                uint32_t p0[projections][2], p1[projections][2];
+                float dl[projections][2], ml[projections][2];
+                float dh[projections][2], mh[projections][2];
+                #pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    #pragma unroll
+                    for (int u = 0; u < projections; ++u) {
+                        dl[u][z] = __shfl_sync(0xffffffffu, d_even[u][z], src_lane);
+                        ml[u][z] = __shfl_sync(0xffffffffu, m_even[u][z], src_lane);
+                        dh[u][z] = __shfl_sync(0xffffffffu, d_odd[u][z], src_lane);
+                        mh[u][z] = __shfl_sync(0xffffffffu, m_odd[u][z], src_lane);
+                        const uint8_t* qs = blks[u][z] + 16 + s64 * 32;
+                        memcpy(&p0[u][z], qs + 4 * tig, 4);
+                        memcpy(&p1[u][z], qs + 16 + 4 * tig, 4);
+                    }
+                }
+
+                // sub_lo = 2 * s64 (low nibbles, columns s64*64 + 0..31)
+                {
+                    const int sub = 2 * s64;
+                    const int col = sub * 32;
+                    uint32_t a[projections][4];
+                    #pragma unroll
+                    for (int u = 0; u < projections; ++u) {
+                        a[u][0] = p0[u][0] & 0x0F0F0F0Fu;
+                        a[u][1] = p0[u][1] & 0x0F0F0F0Fu;
+                        a[u][2] = p1[u][0] & 0x0F0F0F0Fu;
+                        a[u][3] = p1[u][1] & 0x0F0F0F0Fu;
+                    }
+                    #pragma unroll
+                    for (int g = 0; g < 8; ++g) {
+                        if (g >= groups) break;
+                        const uint32_t b0 = shared_u32_i8(&sx[g * 8 + group][col + 4 * tig]);
+                        const uint32_t b1 = shared_u32_i8(&sx[g * 8 + group][col + 16 + 4 * tig]);
+                        const float2 ds0 = __half22float2(s_ds[sub][g * 8 + 2 * tig]);
+                        const float2 ds1 = __half22float2(s_ds[sub][g * 8 + 2 * tig + 1]);
+                        #pragma unroll
+                        for (int u = 0; u < projections; ++u) {
+                            int32_t id[4] = {};
+                            ik2::k::mma16832_s8(id, a[u], b0, b1);
+                            acc[u][g][0] = fmaf(dl[u][0] * ds0.x, float(id[0]), fmaf(-ml[u][0], ds0.y, acc[u][g][0]));
+                            acc[u][g][1] = fmaf(dl[u][0] * ds1.x, float(id[1]), fmaf(-ml[u][0], ds1.y, acc[u][g][1]));
+                            acc[u][g][2] = fmaf(dl[u][1] * ds0.x, float(id[2]), fmaf(-ml[u][1], ds0.y, acc[u][g][2]));
+                            acc[u][g][3] = fmaf(dl[u][1] * ds1.x, float(id[3]), fmaf(-ml[u][1], ds1.y, acc[u][g][3]));
+                        }
+                    }
+                }
+                // sub_hi = 2 * s64 + 1 (high nibbles, columns s64*64 + 32..63)
+                {
+                    const int sub = 2 * s64 + 1;
+                    const int col = sub * 32;
+                    uint32_t a[projections][4];
+                    #pragma unroll
+                    for (int u = 0; u < projections; ++u) {
+                        a[u][0] = (p0[u][0] >> 4) & 0x0F0F0F0Fu;
+                        a[u][1] = (p0[u][1] >> 4) & 0x0F0F0F0Fu;
+                        a[u][2] = (p1[u][0] >> 4) & 0x0F0F0F0Fu;
+                        a[u][3] = (p1[u][1] >> 4) & 0x0F0F0F0Fu;
+                    }
+                    #pragma unroll
+                    for (int g = 0; g < 8; ++g) {
+                        if (g >= groups) break;
+                        const uint32_t b0 = shared_u32_i8(&sx[g * 8 + group][col + 4 * tig]);
+                        const uint32_t b1 = shared_u32_i8(&sx[g * 8 + group][col + 16 + 4 * tig]);
+                        const float2 ds0 = __half22float2(s_ds[sub][g * 8 + 2 * tig]);
+                        const float2 ds1 = __half22float2(s_ds[sub][g * 8 + 2 * tig + 1]);
+                        #pragma unroll
+                        for (int u = 0; u < projections; ++u) {
+                            int32_t id[4] = {};
+                            ik2::k::mma16832_s8(id, a[u], b0, b1);
+                            acc[u][g][0] = fmaf(dh[u][0] * ds0.x, float(id[0]), fmaf(-mh[u][0], ds0.y, acc[u][g][0]));
+                            acc[u][g][1] = fmaf(dh[u][0] * ds1.x, float(id[1]), fmaf(-mh[u][0], ds1.y, acc[u][g][1]));
+                            acc[u][g][2] = fmaf(dh[u][1] * ds0.x, float(id[2]), fmaf(-mh[u][1], ds0.y, acc[u][g][2]));
+                            acc[u][g][3] = fmaf(dh[u][1] * ds1.x, float(id[3]), fmaf(-mh[u][1], ds1.y, acc[u][g][3]));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            if (g >= groups) break;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = t0 + 8 * g + 2 * tig + (i & 1);
+                const int rr = row + 8 * (i >> 1);
+                if (idx >= count) continue;
+                const float v = acc[0][g][i];
+                const size_t dst = size_t(out_start + idx) * N + rr;
+                if constexpr (GateUp)
+                    out[dst] = __float2half_rn(v * d_sigmoid(v) * acc[1][g][i]);
+                else
+                    out[dst] = v;
+            }
+        }
+    }
+#endif
+}
+
 #if QWEN4_DEVICE_RDNA2_SDOT4
 // One wave multiplies a 32-row x 32-token tile of a staged 64-column slice with v_dot4_i32_i8. Lane
 // (r, t) = (lane & 7, lane >> 3) owns rows r + 8i and tokens t + 4j: with the 80-byte LDS rows,
@@ -21338,11 +21525,19 @@ struct GpuModel::Impl {
                                               d_win_bucket_tok.as<int>(), slots_of, e0, slot_base, nullptr, nullptr);
                 } else if (gate_i8) {
                     if (gate.type == QUANT_Q4_K) {
-                        moe_tile_gate_up_q4k_q8_kernel<<<dim3((ff_dim + kQ8TileRows - 1) / kQ8TileRows, ne), q8_block, 0, stream>>>(
-                            gate.data, up_data, gate.row_bytes, gate.expert_bytes,
-                            d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
-                            width, ff_dim, slots_of, e0, slot_base);
+                        if (is_sm89_plus() && (ff_dim % kRegisterRows == 0)) {
+                            moe_tile_register_q4k_kernel<true><<<dim3(ff_dim / kRegisterRows, tile_splits(kRegisterTokens), ne), q8_block, 0, stream>>>(
+                                gate.data, up_data, gate.row_bytes, gate.expert_bytes,
+                                d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
+                                d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
+                                width, ff_dim, slots_of, e0, slot_base);
+                        } else {
+                            moe_tile_gate_up_q4k_q8_kernel<<<dim3((ff_dim + kQ8TileRows - 1) / kQ8TileRows, ne), q8_block, 0, stream>>>(
+                                gate.data, up_data, gate.row_bytes, gate.expert_bytes,
+                                d_win_hidden_q8.as<int8_t>(), d_win_hidden_ds.as<__half2>(),
+                                d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
+                                width, ff_dim, slots_of, e0, slot_base);
+                        }
                     } else {
                         dispatch_quant(gate.type, [&](auto tag) {
                             using Q = decltype(tag);
@@ -21382,10 +21577,18 @@ struct GpuModel::Impl {
                     quantize_to_q8_1_kernel<__half><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
                         d_moe_mid_half.as<__half>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
                     if (down.type == QUANT_Q4_K) {
-                        moe_tile_down_q4k_q8_kernel<<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, ne), q8_block, 0, stream>>>(
-                            down.data, down.row_bytes, down.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(), ff_dim, width, slots_of, e0, slot_base);
+                        if (is_sm89_plus() && (width % kRegisterRows == 0)) {
+                            moe_tile_register_q4k_kernel<false><<<dim3(width / kRegisterRows, tile_splits(kRegisterTokens), ne), q8_block, 0, stream>>>(
+                                down.data, nullptr, down.row_bytes, down.expert_bytes,
+                                d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                d_exp_offsets.as<int>(), nullptr, d_moe_slot_out.as<float>(),
+                                ff_dim, width, slots_of, e0, slot_base);
+                        } else {
+                            moe_tile_down_q4k_q8_kernel<<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, ne), q8_block, 0, stream>>>(
+                                down.data, down.row_bytes, down.expert_bytes,
+                                d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(), ff_dim, width, slots_of, e0, slot_base);
+                        }
                     } else {
                         dispatch_quant(down.type, [&](auto tag) {
                             using Q = decltype(tag);
