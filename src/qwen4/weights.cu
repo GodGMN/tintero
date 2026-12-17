@@ -84,6 +84,88 @@ bool is_routed_expert_tensor(const std::string& name) {
     return name.find("_exps.weight") != std::string::npos;
 }
 
+uint16_t float_to_fp16_bits(float f) {
+    const __half h = __float2half_rn(f);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+}
+
+void quantize_f32_to_q8_0(const float* src, int rows, int width, std::vector<uint8_t>& out) {
+    const int nb = width / 32;
+    const size_t rb = size_t(nb) * 34;
+    out.resize(size_t(rows) * rb);
+    for (int r = 0; r < rows; ++r) {
+        const float* x = src + size_t(r) * width;
+        uint8_t* dst = out.data() + size_t(r) * rb;
+        for (int b = 0; b < nb; ++b) {
+            const float* xb = x + size_t(b) * 32;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(xb[j]));
+            const float d = amax / 127.0f;
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            uint8_t* blk = dst + size_t(b) * 34;
+            const uint16_t db = float_to_fp16_bits(d);
+            std::memcpy(blk, &db, 2);
+            for (int j = 0; j < 32; ++j) {
+                const int q = std::clamp(static_cast<int>(std::nearbyint(xb[j] * id)), -127, 127);
+                blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(q));
+            }
+        }
+    }
+}
+
+void quantize_f32_to_iq4_nl(const float* src, int rows, int width, std::vector<uint8_t>& out) {
+    static constexpr int8_t kIQ4NL[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10,
+           1,   13,  25,  38,  53,  69,  89, 113
+    };
+    const int nb = width / 32;
+    const size_t rb = size_t(nb) * 18;
+    out.resize(size_t(rows) * rb);
+    auto nearest_idx = [&](float scaled) -> uint8_t {
+        int best = 0;
+        float best_err = std::fabs(scaled - float(kIQ4NL[0]));
+        for (int k = 1; k < 16; ++k) {
+            const float err = std::fabs(scaled - float(kIQ4NL[k]));
+            if (err < best_err) { best_err = err; best = k; }
+        }
+        return static_cast<uint8_t>(best);
+    };
+    for (int r = 0; r < rows; ++r) {
+        const float* x = src + size_t(r) * width;
+        uint8_t* dst = out.data() + size_t(r) * rb;
+        for (int b = 0; b < nb; ++b) {
+            const float* xb = x + size_t(b) * 32;
+            float max_neg = 0.0f, max_pos = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                if (xb[j] < 0.0f) max_neg = std::max(max_neg, -xb[j]);
+                else max_pos = std::max(max_pos, xb[j]);
+            }
+            const float d = std::max(max_neg / 127.0f, max_pos / 113.0f);
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            uint8_t* blk = dst + size_t(b) * 18;
+            const uint16_t db = float_to_fp16_bits(d);
+            std::memcpy(blk, &db, 2);
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t lo = nearest_idx(xb[j] * id);
+                const uint8_t hi = nearest_idx(xb[j + 16] * id);
+                blk[2 + j] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+        }
+    }
+}
+
+bool env_flag_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+
+bool env_flag_def_on(const char* name) {
+    const char* v = std::getenv(name);
+    return !v || !*v || std::strcmp(v, "0") != 0;
+}
+
 } // namespace
 
 struct Weights::Impl {
@@ -351,6 +433,34 @@ struct Weights::Impl {
         check(static_cast<cudaError_t>(failed.load()), "upload Qwen4 tensors to GPU");
     }
 
+    struct GpuOverride {
+        uint32_t type = 0;
+        size_t row_bytes = 0;
+        size_t total_bytes = 0;
+    };
+
+    bool try_upload_quantized_tensor(const std::string& name, Tensor& t, uint32_t dst_type, size_t& budget) {
+        if (t.gpu_data != nullptr) return true;
+        if (t.width == 0 || (t.width % 32) != 0 || t.shape2 != 1) return false;
+        const size_t new_rb = size_t(t.width / 32) * (dst_type == QUANT_Q8_0 ? 34u : 18u);
+        const size_t new_bytes = size_t(t.shape1) * new_rb;
+        if (new_bytes >= t.total_bytes || new_bytes > budget) return false;
+        Vec f32(size_t(t.rows) * t.width);
+        unpack_rows(t, 0, t.rows, f32);
+        std::vector<uint8_t> qbytes;
+        if (dst_type == QUANT_Q8_0) quantize_f32_to_q8_0(f32.data(), int(t.shape1), int(t.width), qbytes);
+        else quantize_f32_to_iq4_nl(f32.data(), int(t.shape1), int(t.width), qbytes);
+        auto buf = std::make_unique<DeviceBuffer>();
+        buf->reserve(new_bytes);
+        check(cudaMemcpy(buf->data, qbytes.data(), new_bytes, cudaMemcpyHostToDevice), "upload quantized dense tensor");
+        t.gpu_data = static_cast<const uint8_t*>(buf->data);
+        gpu_bytes += new_bytes;
+        budget -= new_bytes;
+        gpu_buffers.push_back(std::move(buf));
+        gpu_overrides[name] = {dst_type, new_rb, new_bytes};
+        return true;
+    }
+
     bool try_upload_tensor(Tensor& t, size_t& budget) {
         if (t.gpu_data != nullptr) return true;
         if (t.total_bytes > budget) return false;
@@ -505,8 +615,34 @@ struct Weights::Impl {
             if (ta.file_idx != tb.file_idx) return ta.file_idx < tb.file_idx;
             return ta.file_offset < tb.file_offset;
         });
+        const bool quant_kv_q8 = !env_flag_on("TINTERO_QWEN4_KEEP_BF16_KV_PROJ");
+        const bool compact_mtp = experts_will_cache && env_flag_def_on("TINTERO_QWEN4_COMPACT_MTP");
+        int n_kv_q8 = 0, n_mtp_iq4 = 0;
+        size_t quant_saved_bytes = 0;
         for (const auto& name : dense_names) {
-            try_upload_tensor(get_mut(name), budget);
+            Tensor& t = get_mut(name);
+            const bool is_kv_bf16 = quant_kv_q8 && t.info->type == QUANT_BF16 && t.shape2 == 1 && (t.width % 32 == 0) &&
+                (name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"));
+            const int blk = parse_block_index(name);
+            const bool is_mtp_dense = compact_mtp && t.shape2 == 1 && t.shape1 >= 64 && t.width >= 256 && (t.width % 32 == 0) &&
+                (t.info->type == QUANT_BF16 || t.info->type == QUANT_F16 || t.info->type == QUANT_Q8_0) &&
+                ((blk >= trunk_blocks && name.find(".hc_") == std::string::npos && !name.ends_with(".ffn_gate_inp.weight")) ||
+                 name.rfind("nextn.eh_proj.weight", 0) == 0 || name.rfind("mtp.eh_proj.weight", 0) == 0);
+            if (is_mtp_dense && try_upload_quantized_tensor(name, t, QUANT_IQ4_NL, budget)) {
+                ++n_mtp_iq4;
+                quant_saved_bytes += t.total_bytes - gpu_overrides[name].total_bytes;
+                continue;
+            }
+            if (is_kv_bf16 && try_upload_quantized_tensor(name, t, QUANT_Q8_0, budget)) {
+                ++n_kv_q8;
+                quant_saved_bytes += t.total_bytes - gpu_overrides[name].total_bytes;
+                continue;
+            }
+            try_upload_tensor(t, budget);
+        }
+        if (n_kv_q8 > 0 || n_mtp_iq4 > 0) {
+            std::fprintf(stderr, "tintero: Qwen4 load-time quant: %d attn_kv BF16->Q8_0, %d MTP dense->IQ4_NL (saved %.1f MiB VRAM)\n",
+                         n_kv_q8, n_mtp_iq4, double(quant_saved_bytes) / double(1 << 20));
         }
 
         // Priority 2: the routed experts, when all of them fit. Otherwise they stay in the file
@@ -597,6 +733,7 @@ struct Weights::Impl {
     std::map<uint64_t, Adapter> live_loras;
     const Adapter* active_lora = &startup_lora;
     std::vector<std::unique_ptr<DeviceBuffer>> gpu_buffers;
+    std::unordered_map<std::string, GpuOverride> gpu_overrides;
     std::unordered_map<std::string, std::unique_ptr<DeviceBuffer>> f32_cache;
     std::unordered_map<const strata::TensorInfo*, std::unique_ptr<DeviceBuffer>> dense_buffers;
     DeviceBuffer staging, input, output;
@@ -705,9 +842,15 @@ Vec Weights::mul(const std::string& name, const Vec& input, int expert) {
     auto* dx = static_cast<float*>(impl_->input.data);
     auto* dy = static_cast<float*>(impl_->output.data);
     check(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "copy matvec input");
-    dispatch(t.info->type, [&](auto format) {
+    uint32_t mul_type = t.info->type;
+    size_t mul_rb = t.row_bytes;
+    if (const auto ov = impl_->gpu_overrides.find(name); ov != impl_->gpu_overrides.end() && t.gpu_data != nullptr) {
+        mul_type = ov->second.type;
+        mul_rb = ov->second.row_bytes;
+    }
+    dispatch(mul_type, [&](auto format) {
         matvec<decltype(format)::value><<<(rows + 3) / 4, dim3(32, 4)>>>(
-            device, t.row_bytes, dx, dy, t.width, static_cast<int>(rows));
+            device, mul_rb, dx, dy, t.width, static_cast<int>(rows));
     });
     check(cudaGetLastError(), "launch matvec");
     check(cudaMemcpy(result.data(), dy, rows * sizeof(float), cudaMemcpyDeviceToHost), "read matvec output");
@@ -740,6 +883,12 @@ TensorView Weights::view(const std::string& name) const {
     tv.row_bytes = t.row_bytes;
     tv.expert_bytes = static_cast<size_t>(t.shape1) * t.row_bytes;
     tv.total_bytes = t.total_bytes;
+    if (const auto ov = impl_->gpu_overrides.find(name); ov != impl_->gpu_overrides.end() && t.gpu_data != nullptr) {
+        tv.type = ov->second.type;
+        tv.row_bytes = ov->second.row_bytes;
+        tv.expert_bytes = static_cast<size_t>(t.shape1) * ov->second.row_bytes;
+        tv.total_bytes = ov->second.total_bytes;
+    }
     tv.file_idx = t.file_idx;
     tv.file_offset = t.file_offset;
     tv.on_gpu = (t.gpu_data != nullptr);
