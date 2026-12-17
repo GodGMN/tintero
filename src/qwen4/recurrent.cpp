@@ -27,7 +27,7 @@ size_t product(size_t a, size_t b) {
 }
 
 size_t ssm_size(const Weights& weights, const std::string& field) {
-    const auto value = weights.integer("qwen4exp.ssm." + field);
+    const auto value = weights.integer(weights.key("ssm." + field));
     if (value <= 0) {
         throw std::runtime_error("invalid Qwen4 SSM " + field);
     }
@@ -97,12 +97,12 @@ void l2_normalize(float* x, size_t size, float eps) {
 #ifdef TINTERO_SYCL
 Vec recurrent_batch(Weights& weights, int layer, const Vec& input, RecurrentState& state, size_t n) {
     // The initial single step has already checked the model dimensions.
-    if (!state.device_memory || ssm_size(weights, "state_size") != 128 ||
-        ssm_size(weights, "conv_kernel") != 4) return {};
+    if (!state.device_memory || weights.arch().silu_recurrent_gate ||
+        ssm_size(weights, "state_size") != 128 || ssm_size(weights, "conv_kernel") != 4) return {};
     Vec output;
     if (!weights.recurrent_block("blk." + std::to_string(layer) + ".", input,
                                  ssm_size(weights, "group_count"), ssm_size(weights, "time_step_rank"),
-                                 weights.number("qwen4exp.attention.layer_norm_rms_epsilon"),
+                                 weights.number(weights.key("attention.layer_norm_rms_epsilon")),
                                  state.device_memory, output, n)) return {};
     return output;
 }
@@ -120,10 +120,10 @@ Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentSta
         throw std::runtime_error("invalid Qwen4 recurrent head dimensions");
     }
     const size_t channels = 2 * key_width + value_width;
-    const float eps = weights.number("qwen4exp.attention.layer_norm_rms_epsilon");
+    const float eps = weights.number(weights.key("attention.layer_norm_rms_epsilon"));
 #ifdef TINTERO_SYCL
     Vec projected;
-    if (dim == 128 && ssm_size(weights, "conv_kernel") == 4 &&
+    if (!weights.arch().silu_recurrent_gate && dim == 128 && ssm_size(weights, "conv_kernel") == 4 &&
         weights.recurrent_block(prefix, mixed_hidden, key_heads, value_heads, eps,
                                 state.device_memory, projected))
         return projected;
@@ -147,6 +147,7 @@ Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentSta
 
     const size_t state_size = product(value_width, dim);
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(dim));
+    const bool silu_gate = weights.arch().silu_recurrent_gate;
     Vec output(value_width), decays(value_heads), updates(value_heads);
     for (size_t head = 0; head < value_heads; ++head) {
         decays[head] = std::exp(a[head] * softplus(alpha[head] + dt[head]));
@@ -192,7 +193,8 @@ Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentSta
         }
         const float inv_rms = 1.0f / std::sqrt(squares / static_cast<float>(dim) + eps);
         for (size_t j = 0; j < dim; ++j) {
-            output[offset + j] *= inv_rms * norm[j] * sigmoid(z[offset + j]);
+            const float gate = z[offset + j];
+            output[offset + j] *= inv_rms * norm[j] * sigmoid(gate) * (silu_gate ? gate : 1.0f);
         }
     }
     return weights.mul(prefix + "ssm_out.weight", output);

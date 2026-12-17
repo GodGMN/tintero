@@ -1,4 +1,8 @@
 // Shared GGUF metadata and row accessors. Included after Weights::Impl.
+const Arch& Weights::arch() const {
+    return impl_->arch;
+}
+
 bool Weights::has(const std::string& name) const {
     return impl_->tensors.count(name) != 0 || impl_->files[0]->get(name) != nullptr;
 }
@@ -30,7 +34,7 @@ std::vector<int64_t> Weights::integers(const std::string& key) const {
     }
     std::vector<int64_t> out;
     out.reserve(array->items.size());
-    const bool bool_flags = array->elem == strata::MetaType::BOOL && key == "qwen4exp.attention.recurrent_layers";
+    const bool bool_flags = array->elem == strata::MetaType::BOOL && key == impl_->arch.key("attention.recurrent_layers");
     for (const auto& item : array->items) out.push_back(bool_flags ? int64_t(item.u != 0) : as_integer(item, key));
     return out;
 }

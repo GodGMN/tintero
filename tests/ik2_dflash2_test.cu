@@ -61,28 +61,34 @@ static void weights_test() {
 }
 
 static void conv_test() {
-    constexpr int rows = 8, w = df::width;
-    std::vector<float> x(rows * w), dynamic(rows * df::dyn_width);
+    constexpr int w = df::width;
     std::vector<uint16_t> base(4 * w);
-    for (int r = 0; r < rows; ++r) {
-        for (int c = 0; c < w; ++c) x[r*w+c] = (r + c % 3) % 7;
-        for (int j = 0; j < df::dyn_width; ++j) dynamic[r*df::dyn_width+j] = (r + j) % 5;
-    }
     for (int j = 0; j < 4; ++j)
         std::fill_n(base.begin() + j*w, w, uint16_t(0x3f80 + j * 128)); // 1, 2, 4, 8
-    auto dx = upload(x), dy = upload(x), dd = upload(dynamic);
     auto db = upload(base);
-    for (int side = 0; side < 2; ++side) {
-        df::conv<<<dim3(w / 256, rows), 256>>>(dx, dd, db, side, dy);
-        auto y = read(dy, x.size());
-        for (int r = 0; r < rows; ++r) for (int c = 0; c < w; ++c) {
-            int j = r * df::dyn_width + side * 2 * df::groups + c / 16;
-            float want = ((1 << (2 * side)) + dynamic[j]) * x[r*w+c];
-            if (r) want += ((2 << (2 * side)) + dynamic[j+df::groups]) * x[(r-1)*w+c];
-            check(y[r*w+c] == want, "two-tap convolution differs");
+    for (int block : {8, 12, 16}) {
+        for (int active : {1, 2}) {
+            const int rows = active * block;
+            std::vector<float> x(rows * w), dynamic(rows * df::dyn_width);
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < w; ++c) x[r*w+c] = (r + c % 3) % 7;
+                for (int j = 0; j < df::dyn_width; ++j) dynamic[r*df::dyn_width+j] = (r + j) % 5;
+            }
+            auto dx = upload(x), dy = upload(x), dd = upload(dynamic);
+            for (int side = 0; side < 2; ++side) {
+                df::conv<<<dim3(w / 256, rows), 256>>>(dx, dd, db, side, block, dy);
+                auto y = read(dy, x.size());
+                for (int r = 0; r < rows; ++r) for (int c = 0; c < w; ++c) {
+                    int j = r * df::dyn_width + side * 2 * df::groups + c / 16;
+                    float want = ((1 << (2 * side)) + dynamic[j]) * x[r*w+c];
+                    if (r % block) want += ((2 << (2 * side)) + dynamic[j+df::groups]) * x[(r-1)*w+c];
+                    check(y[r*w+c] == want, "two-tap convolution differs");
+                }
+            }
+            gpu(cudaFree(dx)); gpu(cudaFree(dy)); gpu(cudaFree(dd));
         }
     }
-    gpu(cudaFree(dx)); gpu(cudaFree(dy)); gpu(cudaFree(dd)); gpu(cudaFree(db));
+    gpu(cudaFree(db));
 }
 
 static void rejection_test() {
@@ -186,6 +192,51 @@ static void selector_test() {
     gpu(cudaStreamDestroy(stream));
     gpu(cudaFree(logits)); gpu(cudaFree(parts)); gpu(cudaFree(ids));
     gpu(cudaFree(dp)); gpu(cudaFree(ds)); gpu(cudaFree(dh)); gpu(cudaFree(tokens));
+
+    // Also verify a full 16-token window (15 proposals) for greedy and probabilistic walk.
+    {
+        constexpr int wide_rows = ik2::draft::kDFlash2BlockMax - 1;
+        std::vector<float> wbase(wide_rows * stride, -2.f);
+        for (int r = 0; r < wide_rows; ++r) {
+            auto first = wbase.begin() + r * stride;
+            for (int i = 0; i < 32; ++i) first[(7919 * i + r) % df::vocab] = 4.f;
+            first[11] = 100.f;
+            first[12] = 35.f;
+        }
+        auto wlogits = upload(wbase);
+        auto wparts = upload(std::vector<int>(wide_rows * df::parts * df::top));
+        auto wids = upload(std::vector<int>(wide_rows * df::top));
+        df::radix_parts<<<dim3(df::parts, wide_rows), 256>>>(wlogits, stride, wparts);
+        df::merge_parts<<<wide_rows, 128>>>(wlogits, stride, wparts, wids);
+        auto wselected = read(wids, wide_rows * df::top);
+        std::vector<uint16_t> wpred(13 * df::rank), wsucc((*std::max_element(wselected.begin(), wselected.end()) + 1) * df::rank);
+        std::vector<float> whidden(wide_rows * df::rank, 1.f);
+        wpred[0] = 0x3f80;              // anchor 0 -> 11
+        wpred[11 * df::rank] = 0x4000;  // 11 -> 12
+        wpred[12 * df::rank] = 0x3f80;  // 12 -> 11
+        wsucc[11 * df::rank] = 0xc220;  // -40 * pred
+        auto wdp = upload(wpred), wds = upload(wsucc);
+        auto wdh = upload(whidden);
+        auto wtokens = upload(std::vector<int>(wide_rows + 1, 0));
+        df::walk<<<1, 512>>>(wlogits, stride, wids, wdh, wdp, wds, wide_rows, wtokens);
+        std::vector<int> want_greedy(wide_rows + 1);
+        want_greedy[0] = 0;
+        for (int r = 0; r < wide_rows; ++r) want_greedy[r + 1] = (r % 2 == 0) ? 11 : 12;
+        check(read(wtokens, wide_rows + 1) == want_greedy, "15-proposal greedy selector walk differs");
+        Draws wdraws{};
+        wdraws.temperature = 1.0;
+        for (int r = 0; r < wide_rows; ++r) wdraws.uniform[r] = (r % 2 == 0) ? 0.999 : 0.0;
+        auto* wdd = upload(std::vector<Draws>{wdraws});
+        auto* wdm = upload(std::vector<DraftMass>(wide_rows));
+        gpu(cudaMemset(wtokens, 0, (wide_rows + 1) * sizeof(int)));
+        df::walk<true><<<1, 512>>>(wlogits, stride, wids, wdh, wdp, wds, wide_rows, wtokens, wdd, wdm);
+        auto wpath = read(wtokens, wide_rows + 1);
+        check(wpath[0] == 0 && wpath[1] == 12 && wpath[2] == 11 && wpath[wide_rows] == 12,
+              "15-proposal probabilistic selector walk differs");
+        gpu(cudaFree(wdd)); gpu(cudaFree(wdm));
+        gpu(cudaFree(wlogits)); gpu(cudaFree(wparts)); gpu(cudaFree(wids));
+        gpu(cudaFree(wdp)); gpu(cudaFree(wds)); gpu(cudaFree(wdh)); gpu(cudaFree(wtokens));
+    }
 }
 
 template<int Bits>
@@ -293,7 +344,7 @@ static void projection_test() {
 
 static void proposals_test(const char* checkpoint) {
     using namespace ik2::draft;
-    constexpr int slots = 8, C = df::width, ld = slots * kBlock;
+    constexpr int slots = 8, C = df::width, ld = slots * kDFlash2BlockMax;
     cudaStream_t stream;
     cublasHandle_t blas;
     gpu(cudaStreamCreate(&stream));
@@ -311,6 +362,7 @@ static void proposals_test(const char* checkpoint) {
     auto* taps = upload(data);
     for (auto* d : {batch, reference}) {
         check(dflash2_mask(d) != nullptr, "expected a DFlash2 checkpoint");
+        check(max_block(d) == kDFlash2BlockMax, "expected DFlash2 max block 16");
         gpu(cudaMemcpy(dflash2_mask(d), data.data(), C * sizeof(float), cudaMemcpyHostToDevice));
         set_head_q8(d, head, scales);
     }
@@ -319,19 +371,21 @@ static void proposals_test(const char* checkpoint) {
         std::vector<ContextWindow> writes;
         std::vector<int> ids, positions, anchors, expected;
     };
-    std::vector<Step> steps(15);
+    const int windows[] = {2, 5, 8, 9, 12, 16, 15, 7, 16, 12, 8, 14, 16, 11, 16};
+    std::vector<Step> steps(std::size(windows));
     int lengths[slots]{};
     std::vector<int> order{3, 7, 1, 5, 0, 2, 6, 4};
     for (int n = 0; n < int(steps.size()); ++n) {
         auto& step = steps[n];
-        const int active = 2 + n % 7;
-        step.window = 2 + (n * 3) % 7;
+        const int active = (n == 5 || n == 8) ? slots : (2 + n % 7);
+        step.window = windows[n];
         std::rotate(order.begin(), order.begin() + 1, order.end());
         step.ids.assign(order.begin(), order.begin() + active);
         for (int i = 0; i < active; ++i) {
-            const int slot = order[i], count = 1 + (i + n) % kBlock;
+            const int slot = order[i];
+            const int count = (n == 5) ? kDFlash2BlockMax : (1 + (i + n) % kDFlash2BlockMax);
             if (n == 8 && i == 0) lengths[slot] = 0;
-            step.writes.push_back({slot, i * kBlock, count, lengths[slot]});
+            step.writes.push_back({slot, i * kDFlash2BlockMax, count, lengths[slot]});
             step.positions.push_back(lengths[slot] += count);
             step.anchors.push_back(rng() % df::vocab);
         }
@@ -377,7 +431,7 @@ static void proposals_test(const char* checkpoint) {
     set_head_q8(long_ctx, head, scales);
     const auto spans = cache_spans(long_ctx);
     std::vector<std::vector<float>> expected;
-    std::vector<int> full(kBlock-1), skipped(kBlock-1);
+    std::vector<int> full(kDFlash2BlockMax - 1), skipped(kDFlash2BlockMax - 1);
     for (int pass = 0; pass < 2; ++pass) {
         for (auto span : spans) gpu(cudaMemsetAsync(span.ptr, 0, span.rows*span.row_bytes, stream));
         for (int pos = 0; pos < 4096;) {
@@ -389,7 +443,7 @@ static void proposals_test(const char* checkpoint) {
             pos += n;
         }
         propose(long_ctx, 17, taps, 4096, nullptr, df::vocab, df::vocab,
-                pass ? skipped.data() : full.data());
+                pass ? skipped.data() : full.data(), kDFlash2BlockMax - 1);
         for (size_t i = 0; i < spans.size(); ++i) {
             auto span = spans[i];
             auto kv = read(static_cast<float*>(span.ptr), span.rows*span.row_bytes/sizeof(float));

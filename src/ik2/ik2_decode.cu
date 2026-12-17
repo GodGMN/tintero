@@ -647,7 +647,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
 }
 
 
-// ---- the block path: the T tokens (2 .. 8) of a speculative step's verify window through the resident path in one
+// ---- the block path: the T tokens (2 .. 16) of a speculative step's verify window through the resident path in one
 // go - fast_token_launches for several tokens: every position read from the device, the experts grouped on the
 // device (an expert's blocks read once for the tokens that picked it), the attention a key's rows read once for the
 // window's queries, the convs' histories and inputs kept for a rollback - and its launches replayed as one CUDA graph
@@ -1074,8 +1074,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, BlockBufs& 
             k::rdna3_indexed_experts(rtop, rw, expert_tab, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], S, c.K,
                                      buf.blob, buf.tok, buf.inv, buf.sg, buf.su, buf.wt, W.gidx, Ly.ty[0], Ly.eb[0],
                                      Ly.eb[0] + Ly.eb[1], W.xq, W.h16, W.y32, c.gate_cap, c.up_cap, g_s);
-        } else if (!Ly.lora.experts() && buf.n && buf.row &&
-                   ((!rows && S <= 64) || (rows && S <= k::kGroupRouteSlots))) {
+        } else if (!Ly.lora.experts() && buf.n && buf.row && S <= k::kGroupRouteSlots) {
             k::group_route(rtop, rw, S, c.K, expert_tab, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], buf.blob, buf.n,
                            buf.tok, buf.row, buf.sg, buf.su, buf.wt, buf.inv, g_s);
             // Each distinct expert needs one pick, and each additional chunk needs eight.
@@ -1248,7 +1247,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
                 std::vector<int>* argmax_out) {
     g_last_block_captured = false;
     const Config& c = M.c;
-    if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. 8 tokens");
+    if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. " + std::to_string(kBlockMax) + " tokens");
     if (gpu_served && (T > served.max_block_tokens || !served.block_ready()))
         die("fast_block: verify window exceeds GPU-served VRAM staging capacity");
     if (!g_blk.ready) block_init(M);

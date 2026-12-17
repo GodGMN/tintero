@@ -20,6 +20,7 @@ namespace qwen4 {
 using tintero::intel::DeviceBuffer;
 
 struct Weights::Impl {
+    Arch arch;
     std::vector<std::unique_ptr<strata::GgufFile>> files;
     std::unordered_map<std::string, Tensor> tensors;
     std::optional<sycl::queue> queue;
@@ -51,6 +52,15 @@ struct Weights::Impl {
         files.push_back(std::make_unique<strata::GgufFile>(path));
         if (metadata("general.architecture").s != "qwen4exp")
             throw std::runtime_error("Expected a qwen4exp GGUF");
+        arch.name = "qwen4exp";
+        const auto listed = [&](const char* field) {
+            const auto* value = files[0]->get(arch.key(field));
+            return value && value->type == strata::MetaType::ARRAY && value->count > 0;
+        };
+        arch.hyper_connections = files[0]->get(arch.key("hyper_connection.count")) != nullptr;
+        arch.moe = files[0]->get(arch.key("expert_count")) != nullptr;
+        arch.ple = listed("ple.layers");
+        arch.qsa = listed("attention.compress_ratios");
         if (files[0]->get("split.count")) {
             const auto count = as_integer(metadata("split.count"), "split.count");
             if (count < 1 || count > 99999) throw std::runtime_error("Invalid GGUF shard count");

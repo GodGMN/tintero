@@ -17,24 +17,24 @@ void require(bool valid, const char* message) {
     }
 }
 
-size_t count(Weights& w, const char* key) {
-    const auto value = w.integer(key);
+size_t count(Weights& w, const char* field) {
+    const auto value = w.integer(w.key(field));
     require(value > 0, "expected positive GGUF dimension");
     return static_cast<size_t>(value);
 }
 
 PleState load_ple(Weights& w, const std::string& prefix, size_t hidden_size) {
     PleState s;
-    s.width = count(w, "qwen4exp.embedding_length");
-    s.streams = count(w, "qwen4exp.hyper_connection.count");
+    s.width = count(w, "embedding_length");
+    s.streams = count(w, "hyper_connection.count");
     require(hidden_size % s.width == 0 && hidden_size / s.width == s.streams,
             "hidden size does not match hyper-connection streams");
-    s.kernel = count(w, "qwen4exp.ple.conv_kernel");
-    s.heads_per_ngram = count(w, "qwen4exp.ple.heads_per_ngram");
-    const auto ngram = count(w, "qwen4exp.ple.ngram_size");
-    s.multipliers = w.integers("qwen4exp.ple.layer_multipliers");
-    s.offsets = w.integers("qwen4exp.ple.head_offsets");
-    s.vocab_sizes = w.integers("qwen4exp.ple.head_vocab_sizes");
+    s.kernel = count(w, "ple.conv_kernel");
+    s.heads_per_ngram = count(w, "ple.heads_per_ngram");
+    const auto ngram = count(w, "ple.ngram_size");
+    s.multipliers = w.integers(w.key("ple.layer_multipliers"));
+    s.offsets = w.integers(w.key("ple.head_offsets"));
+    s.vocab_sizes = w.integers(w.key("ple.head_vocab_sizes"));
     require(ngram >= 2 && ngram == s.multipliers.size(), "invalid hash multipliers");
     require(s.offsets.size() == s.vocab_sizes.size() &&
             s.offsets.size() % s.heads_per_ngram == 0 &&
@@ -48,8 +48,8 @@ PleState load_ple(Weights& w, const std::string& prefix, size_t hidden_size) {
         require(s.offsets[h] >= 0 && s.vocab_sizes[h] > 0 &&
                 s.offsets[h] <= dims[1] - s.vocab_sizes[h], "hash head exceeds embedding table");
     }
-    s.eos = w.integer("qwen4exp.ple.eos_token_id");
-    s.epsilon = w.number("qwen4exp.attention.layer_norm_rms_epsilon");
+    s.eos = w.integer(w.key("ple.eos_token_id"));
+    s.epsilon = w.number(w.key("attention.layer_norm_rms_epsilon"));
     if (w.has("per_layer_token_embd.scale")) {
         const auto scale = w.tensor("per_layer_token_embd.scale");
         require(scale.size() == 1, "invalid embedding scale");

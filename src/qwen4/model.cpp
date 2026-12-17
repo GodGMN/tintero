@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -43,12 +45,15 @@ struct Mix {
 
 // Each stream has its own RMS normalization and gamma. The low-rank projection
 // produces one gate per channel and, for block mixers, a residual weight per stream.
+// A model without hyper-connections has one stream and no projection: the sublayer
+// reads the normalized residual and its output is added back whole.
 struct Mixer {
     Vec gamma;
     std::string down;
     std::string up;
     std::string inject;
-    bool merged;
+    bool merged = false;
+    bool plain = false;
     int width;
     int streams;
     int rank;
@@ -72,6 +77,13 @@ struct Mixer {
         }
         expect_matrix(weights, down, channels, int64_t(rank) + (merged ? streams : 0));
         expect_matrix(weights, up, rank, channels);
+    }
+
+    Mixer(Weights& weights, const std::string& norm, int width, float epsilon)
+        : gamma(weights.tensor(norm)), plain(true), width(width), streams(1), rank(0), epsilon(epsilon) {
+        if (gamma.size() != static_cast<size_t>(width)) {
+            throw std::runtime_error("unexpected norm width for " + norm);
+        }
     }
 
     void normalize(const Vec& residual, float* normalized) const {
@@ -116,6 +128,7 @@ struct Mixer {
     Mix read(Weights& weights, const Vec& residual) const {
         Vec normalized(residual.size());
         normalize(residual, normalized.data());
+        if (plain) return {std::move(normalized), Vec{1.0f}};
 #ifdef TINTERO_SYCL
         Mix result;
         if (merged && weights.mix_streams(down, up, normalized, width, 1, result.hidden)) {
@@ -192,15 +205,20 @@ struct Model::Impl {
     std::string output;
     std::vector<Layer> layers;
 
+    static Mixer head_mixer(Weights& w, int width, int streams) {
+        const float epsilon = w.number(w.key("attention.layer_norm_rms_epsilon"));
+        if (!w.arch().hyper_connections) return Mixer(w, "output_norm.weight", width, epsilon);
+        return Mixer(w, "output_hc", false, width, streams,
+                     positive_integer(w, w.key("hyper_connection.low_rank")), epsilon);
+    }
+
     explicit Impl(Weights& w)
         : weights(w),
-          width(positive_integer(w, "qwen4exp.embedding_length")),
-          streams(positive_integer(w, "qwen4exp.hyper_connection.count")),
-          context_length(positive_integer(w, "qwen4exp.context_length")),
+          width(positive_integer(w, w.key("embedding_length"))),
+          streams(w.arch().hyper_connections ? positive_integer(w, w.key("hyper_connection.count")) : 1),
+          context_length(positive_integer(w, w.key("context_length"))),
           vocab(0),
-          head(w, "output_hc", false, width, streams,
-               positive_integer(w, "qwen4exp.hyper_connection.low_rank"),
-               w.number("qwen4exp.attention.layer_norm_rms_epsilon")),
+          head(head_mixer(w, width, streams)),
           output(w.has("output.weight") ? "output.weight" : "token_embd.weight") {
         const auto embedding = w.dims("token_embd.weight");
         if (embedding.size() != 2 || embedding[0] != width || embedding[1] <= 0
@@ -210,9 +228,9 @@ struct Model::Impl {
         vocab = static_cast<int>(embedding[1]);
         expect_matrix(w, output, width, vocab);
 
-        int n = positive_integer(w, "qwen4exp.block_count");
-        if (w.has("qwen4exp.nextn_predict_layers")) {
-            auto drafts = w.integer("qwen4exp.nextn_predict_layers");
+        int n = positive_integer(w, w.key("block_count"));
+        if (w.has(w.key("nextn_predict_layers"))) {
+            auto drafts = w.integer(w.key("nextn_predict_layers"));
             if (drafts < 0 || drafts >= n) {
                 throw std::runtime_error("invalid number of auxiliary prediction layers");
             }
@@ -220,21 +238,21 @@ struct Model::Impl {
         }
 
         std::vector<int64_t> recurrent_layers;
-        if (w.has("qwen4exp.attention.recurrent_layers")) {
-            recurrent_layers = w.integers("qwen4exp.attention.recurrent_layers");
+        if (w.has(w.key("attention.recurrent_layers"))) {
+            recurrent_layers = w.integers(w.key("attention.recurrent_layers"));
             if (recurrent_layers.size() < static_cast<size_t>(n)) {
                 throw std::runtime_error("missing Qwen4 layer attention types");
             }
         } else {
-            const int interval = w.has("qwen4exp.full_attention_interval")
-                ? positive_integer(w, "qwen4exp.full_attention_interval") : 4;
+            const int interval = w.has(w.key("full_attention_interval"))
+                ? positive_integer(w, w.key("full_attention_interval")) : 4;
             for (int i = 0; i < n; ++i) {
                 recurrent_layers.push_back((i + 1) % interval != 0);
             }
         }
         std::vector<int64_t> ple_layers;
-        if (w.has("qwen4exp.ple.layers")) {
-            ple_layers = w.integers("qwen4exp.ple.layers");
+        if (w.arch().ple) {
+            ple_layers = w.integers(w.key("ple.layers"));
             if (ple_layers.size() > 1 || (!ple_layers.empty() && (ple_layers[0] < 0 || ple_layers[0] >= n))) {
                 throw std::runtime_error("unsupported Qwen4 PLE layer configuration");
             }
@@ -242,14 +260,29 @@ struct Model::Impl {
 
         layers.reserve(n);
         for (int i = 0; i < n; ++i) {
-            const std::string prefix = "blk." + std::to_string(i) + ".hc_";
+            const std::string block = "blk." + std::to_string(i) + ".";
+            const bool hc = w.arch().hyper_connections;
             layers.push_back({
-                Mixer(w, prefix + "attn", true, width, streams, head.rank, head.epsilon),
-                Mixer(w, prefix + "ffn", true, width, streams, head.rank, head.epsilon),
+                hc ? Mixer(w, block + "hc_attn", true, width, streams, head.rank, head.epsilon)
+                   : Mixer(w, block + "attn_norm.weight", width, head.epsilon),
+                hc ? Mixer(w, block + "hc_ffn", true, width, streams, head.rank, head.epsilon)
+                   : Mixer(w, block + "post_attention_norm.weight", width, head.epsilon),
                 recurrent_layers[i] != 0, !ple_layers.empty() && ple_layers[0] == i,
                 {}, {}, {}
             });
         }
+    }
+
+    // TINTERO_QWEN4_DUMP_DIR: the reference leaves there the states of its last token, one
+    // <name>.f32 per state, for tools/loyal_parity.py to compare against another implementation.
+    const char* dump_dir = std::getenv("TINTERO_QWEN4_DUMP_DIR");
+
+    void dump(const std::string& name, const Vec& state) const {
+        if (!dump_dir || !*dump_dir) return;
+        std::ofstream out(std::string(dump_dir) + "/" + name + ".f32", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(state.data()),
+                  static_cast<std::streamsize>(state.size() * sizeof(float)));
+        if (!out) throw std::runtime_error("cannot write " + name + " to TINTERO_QWEN4_DUMP_DIR");
     }
 
     Vec embed_token(int token) {
@@ -260,6 +293,7 @@ struct Model::Impl {
             throw std::runtime_error("Qwen4 sequence exceeds model context length");
         }
         const Vec embed = weights.row("token_embd.weight", token);
+        dump("embd", embed);
         Vec residual(static_cast<size_t>(streams) * width);
         for (int stream = 0; stream < streams; ++stream) {
             std::copy(embed.begin(), embed.end(), residual.data() + static_cast<size_t>(stream) * width);
@@ -282,10 +316,15 @@ struct Model::Impl {
             combine(residual, attention_output, mixer);
 
             const Mix ffn = layer.ffn_mixer.read(weights, residual);
-            combine(residual, moe(weights, i, ffn.hidden), ffn);
+            combine(residual, weights.arch().moe ? moe(weights, i, ffn.hidden)
+                                                 : swiglu_ffn(weights, i, ffn.hidden), ffn);
+            if (streams == 1) dump("blk." + std::to_string(i) + ".out", residual);
         }
         ++position;
-        return read_head ? head.read(weights, residual).hidden : Vec{};
+        if (!read_head) return {};
+        const Vec normalized = head.read(weights, residual).hidden;
+        dump("final_norm", normalized);
+        return normalized;
     }
 };
 

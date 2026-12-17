@@ -95,6 +95,8 @@ def pack_kv(key: str, vtype: int, val) -> bytes:
                 out += struct.pack("<i", item)
             elif elem_type == GGUF_TYPE_UINT64:
                 out += struct.pack("<Q", item)
+            elif elem_type == GGUF_TYPE_STRING:
+                out += pack_str(item)
             else:
                 raise ValueError(elem_type)
     else:
@@ -856,6 +858,25 @@ def test_invalid_cache_limit(engine, model):
             print(f"[FAIL] invalid expert cache limit {value!r}", result.stderr)
             return False
     print("[PASS] invalid expert cache limits rejected before READY")
+    return True
+
+
+def test_ple_vram_cache_fallback(engine, model, tmp):
+    """An explicit row-cache policy disables automatic PLE reads on every GPU."""
+    key = "TINTERO_QWEN4_PLE_VRAM_CACHE_MIB"
+    reference = None
+    for budget, notices in (("0", 0), ("512", 1)):
+        settings = {"TINTERO_QWEN4_PLE_ROW_CACHE": "0", key: budget}
+        ids, logits, _, log = run_engine(engine, model, [1, 5, 17], 4, "gpu", tmp / "ple.bin", settings)
+        result = ids, logits.tobytes()
+        if len(ids) != 4 or not logits.size or log.count(f"{key} ignored") != notices:
+            print("[FAIL] PLE VRAM cache fallback", log)
+            return False
+        if reference is not None and result != reference:
+            print("[FAIL] ignored PLE VRAM cache request changed logits or tokens")
+            return False
+        reference = result
+    print("[PASS] ignored PLE VRAM cache request preserves logits and tokens")
     return True
 
 
@@ -2547,6 +2568,7 @@ def main():
         dflash = build_mini_dflash2(tmp)
         dflash16 = build_mini_dflash2(tmp, block_size=16, filename="mini_qwen4_dflash2_16.gguf")
         all_ok = test_invalid_cache_limit(engine, single)
+        all_ok &= test_ple_vram_cache_fallback(engine, single, tmp)
         with tempfile.TemporaryDirectory() as vd:
             all_ok &= test_draft_vocab(engine, Path(vd))
         with tempfile.TemporaryDirectory() as vd:

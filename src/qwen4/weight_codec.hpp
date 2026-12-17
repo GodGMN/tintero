@@ -2,6 +2,9 @@
 
 // Scalar GGUF decoding shared by the reference engine and device projections.
 #include "iq_lowbit.cuh"
+#ifndef TINTERO_SYCL
+#include "ternary.cuh"
+#endif
 #include "../ik2/ik2_iq_tables.h"
 #include <stdexcept>
 
@@ -96,6 +99,10 @@ Q4_UNPACK float unpack(const uint8_t* row, int i) {
         return d * static_cast<float>(ls - 32) * static_cast<float>(kvalues_iq4nl[j < 16 ? (q & 15) : (q >> 4)]);
     } else if constexpr (iq_lowbit::is_type(type)) {
         return iq_lowbit::value<type>(row + size_t(i / 256) * iq_lowbit::block_bytes(type), i % 256);
+#ifndef TINTERO_SYCL
+    } else if constexpr (type == QUANT_TQ1_0) {
+        return tq1_0::value(row + size_t(i / 256) * tq1_0::kBlockBytes, i % 256);
+#endif
     } else if constexpr (type == QUANT_IQ3_XXS) {
         const auto* block = row + size_t(i / 256) * 98;
         const int loc = i % 256;
@@ -190,6 +197,9 @@ template <typename F> void dispatch(uint32_t type, F&& f) {
         case QUANT_IQ3_XXS: return f(Format<QUANT_IQ3_XXS>{});
         case QUANT_IQ4_NL: return f(Format<QUANT_IQ4_NL>{});
         case QUANT_IQ4_XS: return f(Format<QUANT_IQ4_XS>{});
+#ifndef TINTERO_SYCL
+        case QUANT_TQ1_0: return f(Format<QUANT_TQ1_0>{});
+#endif
         default: throw std::runtime_error("Qwen4: unsupported GGUF weight type " + std::to_string(type));
     }
 }
