@@ -7627,6 +7627,128 @@ __global__ void moe_gate_up_grouped_miss_q4k_q8_kernel(const uint8_t* __restrict
     }
 }
 
+template <Quant Q, int MAX_NT, bool IsQ4K>
+__device__ __forceinline__ void moe_grouped_gate_up_to_q8_exec(
+    const uint8_t* __restrict__ gate_exp, size_t g_rb,
+    const uint8_t* __restrict__ up_exp, size_t u_rb,
+    const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
+    const int* __restrict__ slots_ptr, int n_slots,
+    int8_t* __restrict__ mid_q, __half2* __restrict__ mid_ds,
+    int row_blk, int K, int ff_dim, int k_used) {
+    __shared__ float s_mid[4][32];
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int row0 = row_blk << 5;
+    const int ff_blks = ff_dim >> 5;
+    for (int off = 0; off < n_slots; ) {
+        const int rem = n_slots - off;
+        int cnt = 1;
+        int sids[4] = {0, 0, 0, 0};
+        if constexpr (MAX_NT >= 4) {
+            if (rem >= 4) cnt = 4;
+            else if (rem == 3) cnt = 3;
+            else if (rem == 2) cnt = 2;
+        } else if constexpr (MAX_NT >= 2) {
+            if (rem >= 2) cnt = 2;
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (k < cnt) sids[k] = slots_ptr[off + k];
+        }
+        const int tids[4] = {sids[0] / k_used, sids[1] / k_used, sids[2] / k_used, sids[3] / k_used};
+
+        #pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int r_local = (sub << 3) + warp;
+            const int row = row0 + r_local;
+            const uint8_t* g_row = gate_exp + size_t(row) * g_rb;
+            const uint8_t* u_row = up_exp + size_t(row) * u_rb;
+            auto run_dot = [&](auto nt_tag) {
+                constexpr int NT = decltype(nt_tag)::value;
+                float g[NT], u[NT];
+                if constexpr (IsQ4K) {
+                    dot_q4k_q8_1_gate_up_rows<NT>(g_row, u_row, hidden_q, hidden_ds, tids, K, lane, g, u);
+                } else {
+                    dot_iq_q8_1_gate_up_rows<Q, NT>(g_row, u_row, hidden_q, hidden_ds, tids, K, lane, g, u);
+                }
+                if (lane == 0) {
+                    #pragma unroll
+                    for (int k = 0; k < NT; ++k) s_mid[k][r_local] = (g[k] * d_sigmoid(g[k])) * u[k];
+                }
+            };
+            if constexpr (MAX_NT >= 4) {
+                if (cnt == 4) run_dot(std::integral_constant<int, 4>{});
+                else if (cnt == 3) run_dot(std::integral_constant<int, 3>{});
+                else if (cnt == 2) run_dot(std::integral_constant<int, 2>{});
+                else run_dot(std::integral_constant<int, 1>{});
+            } else if constexpr (MAX_NT >= 2) {
+                if (cnt == 2) run_dot(std::integral_constant<int, 2>{});
+                else run_dot(std::integral_constant<int, 1>{});
+            } else {
+                run_dot(std::integral_constant<int, 1>{});
+            }
+        }
+        __syncthreads();
+        if (warp < cnt) {
+            const float v = s_mid[warp][lane];
+            float amax = fabsf(v);
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+            const float d = amax * (1.0f / 127.0f);
+            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int q = __float2int_rn(v * id);
+            const size_t sidx = size_t(sids[warp]);
+            mid_q[sidx * ff_dim + row0 + lane] = static_cast<int8_t>(q);
+            int qsum = q;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffff, qsum, o);
+            if (lane == 0) mid_ds[sidx * ff_blks + row_blk] = __floats2half2_rn(d, d * float(qsum));
+        }
+        off += cnt;
+        if (off < n_slots) __syncthreads();
+    }
+}
+
+template <Quant Q, int MAX_NT, bool IsQ4K>
+__global__ void moe_gate_up_grouped_hit_to_q8_kernel(const uint8_t* __restrict__ gate_exps, size_t g_rb, size_t g_eb,
+                                                     const uint8_t* __restrict__ up_exps, size_t u_rb, size_t u_eb,
+                                                     const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
+                                                     const MoeLayerPlan* __restrict__ plan,
+                                                     int8_t* __restrict__ mid_q, __half2* __restrict__ mid_ds,
+                                                     int K, int ff_dim, int k_used) {
+    const int u = blockIdx.y;
+    if (u >= plan->n_unique_hits) return;
+    const int row_blk = blockIdx.x;
+    if (row_blk >= (ff_dim >> 5)) return;
+    const size_t slot_row = size_t(plan->u_hit_row[u]);
+    moe_grouped_gate_up_to_q8_exec<Q, MAX_NT, IsQ4K>(
+        gate_exps + slot_row * g_eb, g_rb, up_exps + slot_row * u_eb, u_rb,
+        hidden_q, hidden_ds, plan->u_hit_slots + u * kMaxVerifyTokens, plan->u_hit_count[u],
+        mid_q, mid_ds, row_blk, K, ff_dim, k_used);
+}
+
+template <Quant Q, int MAX_NT, bool IsQ4K>
+__global__ void moe_gate_up_grouped_miss_to_q8_kernel(const uint8_t* __restrict__ gate_exps, size_t g_rb, size_t g_eb,
+                                                      const uint8_t* __restrict__ up_exps, size_t u_rb, size_t u_eb,
+                                                      const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
+                                                      const MoeLayerPlan* __restrict__ plan,
+                                                      int8_t* __restrict__ mid_q, __half2* __restrict__ mid_ds,
+                                                      int K, int ff_dim, int k_used) {
+    const int n_u = plan->n_unique_misses;
+    if (n_u == 0) return;
+    const int n_row_blks = ff_dim >> 5;
+    const int total_blks = n_u * n_row_blks;
+    for (int blk_task = blockIdx.x; blk_task < total_blks; blk_task += gridDim.x) {
+        const int u = blk_task / n_row_blks;
+        const int row_blk = blk_task - u * n_row_blks;
+        const size_t slot_row = size_t(plan->u_miss_row[u]);
+        moe_grouped_gate_up_to_q8_exec<Q, MAX_NT, IsQ4K>(
+            gate_exps + slot_row * g_eb, g_rb, up_exps + slot_row * u_eb, u_rb,
+            hidden_q, hidden_ds, plan->u_miss_slots + u * kMaxVerifyTokens, plan->u_miss_count[u],
+            mid_q, mid_ds, row_blk, K, ff_dim, k_used);
+    }
+}
+
 template <Quant Q, int MAX_NT>
 __global__ void moe_down_parts_grouped_hit_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_bytes, size_t exp_bytes,
                                                         const int8_t* __restrict__ mid_q, const __half2* __restrict__ mid_ds,
@@ -12620,7 +12742,8 @@ struct GpuModel::Impl {
     bool down_q8_opt = env_flag("TINTERO_QWEN4_DOWN_Q8");
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
     bool doorbell_spin_sync = env_flag_default_on("TINTERO_QWEN4_DOORBELL_SPIN");
-    bool doorbell_down_q8_opt = env_flag("TINTERO_QWEN4_DOORBELL_DOWN_Q8");
+    bool doorbell_down_q8_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL_DOWN_Q8");
+    bool fused_swiglu_q8_opt = env_flag_default_on("TINTERO_QWEN4_FUSED_SWIGLU_Q8");
     bool doorbell_cpu_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL_CPU") && host_preload_opt && qwen4::cpu::available();
     bool doorbell_cpu_ready = false;
     float doorbell_pcie_frac = std::clamp(parse_env_float("TINTERO_QWEN4_DOORBELL_PCIE_FRAC", 0.55f), 0.0f, 1.0f);
@@ -17846,7 +17969,44 @@ struct GpuModel::Impl {
         auto launch_grouped_hit = [&](int slots) {
             if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
             auto run_for = [&](auto max_nt_tag) {
-                if (iq_dp4a_gate_up) {
+                const bool down_iq_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
+                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
+                                        is_iq_dp4a_type(L.down_exps.type);
+                const bool down_q4k_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
+                                         allow_moe_q8 && (ff_dim % 256 == 0) &&
+                                         L.down_exps.type == QUANT_Q4_K;
+                const bool fuse_mid_q8 = fused_swiglu_q8_opt && (down_iq_q8 || down_q4k_q8) &&
+                                         (iq_dp4a_gate_up || q4k_dp4a_gate_up) && (ff_dim % 32 == 0);
+                if (down_iq_q8 || down_q4k_q8) {
+                    if (!doorbell_active_pass) {
+                        d_moe_mid_q8.alloc(size_t(kMaxVerifyTokens) * k_used * ff_dim * sizeof(int8_t));
+                        d_moe_mid_ds.alloc(size_t(kMaxVerifyTokens) * k_used * (ff_dim >> 5) * sizeof(__half2));
+                    }
+                }
+                if (fuse_mid_q8 && iq_dp4a_gate_up) {
+                    dispatch_quant(gate_tv.type, [&](auto tag) {
+                        using Q = decltype(tag);
+                        if constexpr (is_iq_dp4a_type(Q::value)) {
+                            moe_gate_up_grouped_hit_to_q8_kernel<Q::value, decltype(max_nt_tag)::value, false>
+                                <<<dim3(ff_dim >> 5, slots), dim3(32, 8), 0, stream>>>(
+                                    gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                                    up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                                    d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                                    d_moe_plan.as<MoeLayerPlan>(),
+                                    d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                    width, ff_dim, k_used);
+                        }
+                    });
+                } else if (fuse_mid_q8 && q4k_dp4a_gate_up) {
+                    moe_gate_up_grouped_hit_to_q8_kernel<QUANT_Q4_K, decltype(max_nt_tag)::value, true>
+                        <<<dim3(ff_dim >> 5, slots), dim3(32, 8), 0, stream>>>(
+                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                            up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                            d_moe_plan.as<MoeLayerPlan>(),
+                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                            width, ff_dim, k_used);
+                } else if (iq_dp4a_gate_up) {
                     dispatch_quant(gate_tv.type, [&](auto tag) {
                         using Q = decltype(tag);
                         if constexpr (is_iq_dp4a_type(Q::value)) {
@@ -17883,20 +18043,12 @@ struct GpuModel::Impl {
                                 width, ff_dim, k_used, share_gate_up_input);
                     });
                 }
-                const bool down_iq_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
-                                        is_iq_dp4a_type(L.down_exps.type);
-                const bool down_q4k_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                         allow_moe_q8 && (ff_dim % 256 == 0) &&
-                                         L.down_exps.type == QUANT_Q4_K;
                 if (down_iq_q8 || down_q4k_q8) {
-                    const int m_blks = slots * (ff_dim >> 5);
-                    if (!doorbell_active_pass) {
-                        d_moe_mid_q8.alloc(size_t(kMaxVerifyTokens) * k_used * ff_dim * sizeof(int8_t));
-                        d_moe_mid_ds.alloc(size_t(kMaxVerifyTokens) * k_used * (ff_dim >> 5) * sizeof(__half2));
+                    if (!fuse_mid_q8) {
+                        const int m_blks = slots * (ff_dim >> 5);
+                        quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
+                            d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
                     }
-                    quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
-                        d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
                     if (down_iq_q8) {
                         dispatch_quant(L.down_exps.type, [&](auto tag) {
                             using Q = decltype(tag);
@@ -17932,7 +18084,44 @@ struct GpuModel::Impl {
         auto launch_grouped_miss = [&]() {
             if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
             auto run_for = [&](auto max_nt_tag) {
-                if (iq_dp4a_gate_up) {
+                const bool down_iq_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
+                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
+                                        is_iq_dp4a_type(L.down_exps.type);
+                const bool down_q4k_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
+                                         allow_moe_q8 && (ff_dim % 256 == 0) &&
+                                         L.down_exps.type == QUANT_Q4_K;
+                const bool fuse_mid_q8 = fused_swiglu_q8_opt && (down_iq_q8 || down_q4k_q8) &&
+                                         (iq_dp4a_gate_up || q4k_dp4a_gate_up) && (ff_dim % 32 == 0);
+                if (down_iq_q8 || down_q4k_q8) {
+                    if (!doorbell_active_pass) {
+                        d_moe_mid_q8.alloc(size_t(kMaxVerifyTokens) * k_used * ff_dim * sizeof(int8_t));
+                        d_moe_mid_ds.alloc(size_t(kMaxVerifyTokens) * k_used * (ff_dim >> 5) * sizeof(__half2));
+                    }
+                }
+                if (fuse_mid_q8 && iq_dp4a_gate_up) {
+                    dispatch_quant(gate_tv.type, [&](auto tag) {
+                        using Q = decltype(tag);
+                        if constexpr (is_iq_dp4a_type(Q::value)) {
+                            moe_gate_up_grouped_miss_to_q8_kernel<Q::value, decltype(max_nt_tag)::value, false>
+                                <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
+                                    gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                                    up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                                    d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                                    d_moe_plan.as<MoeLayerPlan>(),
+                                    d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                    width, ff_dim, k_used);
+                        }
+                    });
+                } else if (fuse_mid_q8 && q4k_dp4a_gate_up) {
+                    moe_gate_up_grouped_miss_to_q8_kernel<QUANT_Q4_K, decltype(max_nt_tag)::value, true>
+                        <<<kMissGridBlocks, dim3(32, 8), 0, stream>>>(
+                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                            up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                            d_moe_plan.as<MoeLayerPlan>(),
+                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                            width, ff_dim, k_used);
+                } else if (iq_dp4a_gate_up) {
                     dispatch_quant(gate_tv.type, [&](auto tag) {
                         using Q = decltype(tag);
                         if constexpr (is_iq_dp4a_type(Q::value)) {
@@ -17969,20 +18158,12 @@ struct GpuModel::Impl {
                                 width, ff_dim, k_used, share_gate_up_input);
                     });
                 }
-                const bool down_iq_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
-                                        is_iq_dp4a_type(L.down_exps.type);
-                const bool down_q4k_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                         allow_moe_q8 && (ff_dim % 256 == 0) &&
-                                         L.down_exps.type == QUANT_Q4_K;
                 if (down_iq_q8 || down_q4k_q8) {
-                    const int m_blks = (k_used * M) * (ff_dim >> 5);
-                    if (!doorbell_active_pass) {
-                        d_moe_mid_q8.alloc(size_t(kMaxVerifyTokens) * k_used * ff_dim * sizeof(int8_t));
-                        d_moe_mid_ds.alloc(size_t(kMaxVerifyTokens) * k_used * (ff_dim >> 5) * sizeof(__half2));
+                    if (!fuse_mid_q8) {
+                        const int m_blks = (k_used * M) * (ff_dim >> 5);
+                        quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
+                            d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
                     }
-                    quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
-                        d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
                     if (down_iq_q8) {
                         dispatch_quant(L.down_exps.type, [&](auto tag) {
                             using Q = decltype(tag);
