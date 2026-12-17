@@ -12986,6 +12986,7 @@ struct GpuModel::Impl {
     bool rdna4_shared_gate_up = false;
     bool rdna4_router_aux = false;
     bool rdna4_top20 = false;
+    bool rdna4_qsa_single = false;
     bool rdna4_splitkv = false;
     bool rdna4_splitkv_decode = false;
     bool rdna4_decode_reductions = false;
@@ -13282,6 +13283,7 @@ struct GpuModel::Impl {
             rdna4_splitkv_decode = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_SPLITKV_DECODE");
             rdna4_splitkv = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_SPLITKV");
             rdna4_top20 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_TOP20");
+            rdna4_qsa_single = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_QSA_SINGLE");
             rdna4_router_aux = rdna4_decode_projections && env_flag_default_on("TINTERO_QWEN4_RDNA4_ROUTER_AUX");
             rdna4_decode_reductions = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS");
             rdna4_k_gemv = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_K_GEMV");
@@ -17269,7 +17271,7 @@ struct GpuModel::Impl {
                 // A single query uses row zero of the verification layout.
                 // Reuse its parallel radix scans on gfx1201. No row stride
                 // is needed because the launch has exactly one query.
-                if (gfx1201) {
+                if (rdna4_qsa_single) {
                     qsa_topk_find_pivot_multi_kernel<<<1, 256, 0, stream>>>(
                         d_qsa_hist.as<uint32_t>(), d_qsa_pivot.as<uint32_t>(),
                         d_pos.as<int>(), L.pool_size, L.top_pools,
@@ -22180,8 +22182,11 @@ struct GpuModel::Impl {
 
             run_mixer_read(L.ffn_mixer, M);
             // PLE, ablation and the final residual need materialized output.
+            // Only the hyper-connection norm in run_mixer_read reads the slots;
+            // its plain and rotated paths would see a stale d_block_out.
             sum_slots = false;
-            const bool direct = fuse && i + 1 < n_layers && !layers[i + 1].has_ple;
+            const bool direct = fuse && i + 1 < n_layers && !layers[i + 1].has_ple &&
+                                !layers[i + 1].attn_mixer.plain;
             run_moe(L, M, true, false, false, direct ? &sum_slots : nullptr);
             run_combine(L.id, M);
         }
