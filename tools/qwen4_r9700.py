@@ -104,6 +104,7 @@ def measure_decode(engine, short, prose, document=None, *, latency=False):
     for name, ids in cases:
         reference = None
         speeds = []
+        prefill = []
         for run in range(1, 4):
             tokens, timing = generate(engine, ids, DECODE_TOKENS + 1, latency=latency)
             if len(tokens) != DECODE_TOKENS + 1 or timing["decode_ms"] <= 0:
@@ -117,10 +118,15 @@ def measure_decode(engine, short, prose, document=None, *, latency=False):
             print(f"{name} ({len(ids)} input tokens), run {run}, decode {speeds[-1]:.3f} tok/s, "
                   f"drafts accepted/offered {accepted}/{offered}", flush=True)
             if latency:
+                if timing["prompt_ms"] <= 0:
+                    raise RuntimeError(f"Invalid prefill time for {name}, run {run}")
+                prefill.append(len(ids) * 1000 / timing["prompt_ms"])
                 reads = timing["decode_read_bytes"]
                 volume = "n/a" if reads is None else f"{reads / 2**20:.2f} MiB"
                 print(f"  Maximum token gap {timing['max_gap_ms']:.3f} ms, process reads {volume}")
         if latency:
+            print(f"{name} prefill first {prefill[0]:.3f} tok/s, "
+                  f"repeat mean {statistics.mean(prefill[1:]):.3f} tok/s")
             repeat = statistics.mean(speeds[1:])
             print(f"{name} first {speeds[0]:.3f} tok/s, repeat mean {repeat:.3f} tok/s, "
                   f"first vs repeats {100 * (speeds[0] / repeat - 1):+.2f}%")

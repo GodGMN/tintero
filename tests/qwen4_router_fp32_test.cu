@@ -99,7 +99,7 @@ static void test_routing(int tokens, bool tied = false) {
     for (int i = pairs; i < pairs + guard; ++i)
         require(got[i] == -1 && std::isnan(weights[i]), "write past final token");
 
-    qwen4::moe_bucket8_kernel<<<1, 1024>>>(ids, w, tokens, off, tok, bucket_w, pos, experts, count);
+    qwen4::launch_moe_bucket8(ids, w, tokens, off, tok, bucket_w, pos, experts, count, nullptr);
     check(hipGetLastError());
     require(download(off, 257) == offsets, "expert offsets");
     require(download(count, 1)[0] == int(active.size()), "active count");
@@ -203,7 +203,9 @@ int main() {
     for (int n : {1, 2, 3, 4, 5, 8, 16, 17, 18, 19, 20, 127, 128, 129, 511, 512, 1023, 1024, 1025, 2047, 2048})
         test_routing(n);
     test_routing(1, true);
+    test_routing(4, true);
     test_routing(16, true);
+    test_routing(17, true);
     test_routing(2048, true);
     std::puts("gfx1201 router projections, top-eight selection and expert buckets passed");
     return 0;

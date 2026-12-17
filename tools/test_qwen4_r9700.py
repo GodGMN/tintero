@@ -15,8 +15,8 @@ class DecodeBenchmark(unittest.TestCase):
     def generate(self, ids, limit, sampling, cancel):
         self.calls.append((len(ids), limit))
         self.assertEqual(sampling["temperature"], 0)
-        self.engine.last = dict(reused=0, prompt_tokens=len(ids), generated=limit,
-                                prompt_ms=5000, decode_ms=2000, drafts_accepted=4, drafts_offered=7)
+        self.engine.last = {"reused": 0, "prompt_tokens": len(ids), "generated": limit,
+                            "prompt_ms": 5000, "decode_ms": 2000, "drafts_accepted": 4, "drafts_offered": 7}
         return list(range(limit))
 
     def test_only_times_tokens_after_the_first(self):
@@ -28,7 +28,7 @@ class DecodeBenchmark(unittest.TestCase):
 
     def test_rejects_changed_output_or_speculation(self):
         for field in ("token", "drafts_accepted", "drafts_offered"):
-            def changed(*args):
+            def changed(*args, field=field):
                 tokens = self.generate(*args)
                 if len(self.calls) == 3:
                     if field == "token":
@@ -39,12 +39,23 @@ class DecodeBenchmark(unittest.TestCase):
 
             self.calls.clear()
             self.engine.generate.side_effect = changed
-            with self.subTest(field=field), contextlib.redirect_stdout(io.StringIO()):
-                with self.assertRaisesRegex(RuntimeError, "changed for python, run 2"):
-                    measure_decode(self.engine, [1], [2])
+            with (self.subTest(field=field), contextlib.redirect_stdout(io.StringIO()),
+                  self.assertRaisesRegex(RuntimeError, "changed for python, run 2")):
+                measure_decode(self.engine, [1], [2])
+
+    def test_latency_rejects_zero_prompt_time(self):
+        def missing_time(*args):
+            tokens = self.generate(*args)
+            self.engine.last["prompt_ms"] = 0
+            return tokens
+
+        self.engine.generate.side_effect = missing_time
+        with (contextlib.redirect_stdout(io.StringIO()),
+              self.assertRaisesRegex(RuntimeError, "Invalid prefill time for python, run 1")):
+            measure_decode(self.engine, [1], [2], latency=True)
 
     def test_latency_uses_only_delivered_tokens(self):
-        self.engine.last = dict(reused=0, prompt_tokens=1, generated=3)
+        self.engine.last = {"reused": 0, "prompt_tokens": 1, "generated": 3}
         self.engine.generate.side_effect = lambda *args: iter([None, 42, 0, None, 1])
         with patch("tools.qwen4_r9700.time.monotonic_ns", side_effect=[1000000000, 1003000000, 1011000000]), \
                 patch("tools.qwen4_r9700.storage_read_bytes", side_effect=[4096, 16384]):
@@ -59,6 +70,7 @@ class DecodeBenchmark(unittest.TestCase):
             tokens = self.generate(*args)
             if len(self.calls) in (2, 5):
                 self.engine.last["decode_ms"] = 4000
+                self.engine.last["prompt_ms"] = 10000
             return tokens
 
         self.engine.generate.side_effect = slower_first
@@ -67,3 +79,4 @@ class DecodeBenchmark(unittest.TestCase):
             measure_decode(self.engine, [1], [2], latency=True)
         self.assertEqual(output.getvalue().count("first vs repeats -50.00%"), 2)
         self.assertEqual(output.getvalue().count("process reads n/a"), 6)
+        self.assertIn("prose prefill first 0.100 tok/s, repeat mean 0.200 tok/s", output.getvalue())

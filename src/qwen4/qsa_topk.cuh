@@ -22,6 +22,41 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
 }
 
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+// The selected pool IDs are distinct. A bit per pool and an exclusive
+// scan of word populations recover ascending order without a sorting network.
+// A block has eight Wave32s. Each thread owns two consecutive words.
+__device__ __forceinline__ void order_pools_gfx1201(int* ids, int count) {
+    __shared__ uint32_t bits[512];
+    __shared__ int totals[8];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    bits[tid] = bits[tid + 256] = 0;
+    __syncthreads();
+    for (int i = tid; i < count; i += 256) {
+        const int p = ids[i];
+        atomicOr(&bits[p >> 5], 1u << (p & 31));
+    }
+    __syncthreads();
+    uint32_t lo = bits[2 * tid], hi = bits[2 * tid + 1];
+    const int n = __popc(lo) + __popc(hi);
+    int sum = n;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, sum, off);
+        if (lane >= off) sum += up;
+    }
+    if (lane == 31) totals[wave] = sum;
+    __syncthreads();
+    int dst = sum - n;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w)
+        if (w < wave) dst += totals[w];
+    for (; lo; lo &= lo - 1) ids[dst++] = 64 * tid + __ffs(lo) - 1;
+    for (; hi; hi &= hi - 1) ids[dst++] = 64 * tid + 32 + __ffs(hi) - 1;
+    __syncthreads();
+}
+#endif
+
 // Parallel 256-thread reverse prefix scan over a 256-bin histogram (highest bin index first).
 // Finds the unique winning bin and remaining count inside that bin; writes results to s_win_bin/s_win_rem.
 __device__ __forceinline__ void block_rev_scan_256(const uint32_t* s_hist, int rem_in,
@@ -489,7 +524,7 @@ __global__ void qsa_topk_filter_multi_kernel(const float* __restrict__ scores,
     }
 }
 
-// Multi-token Step 3: parallel radix pivot resolution + fast intra-warp bitonic sort + expansion (grid = M, block = 256).
+// Multi-token Step 3: parallel radix pivot resolution + ascending pool order + expansion (grid = M, block = 256).
 __global__ void qsa_topk_finalize_multi_kernel(const uint32_t* __restrict__ d_pivot,
                                                const int* __restrict__ d_gt_idx,
                                                const int* __restrict__ d_eq_idx,
@@ -619,64 +654,71 @@ __global__ void qsa_topk_finalize_multi_kernel(const uint32_t* __restrict__ d_pi
         }
     }
 
-    int n_pow2 = 1;
-    while (n_pow2 < top_pools) n_pow2 <<= 1;
-    for (int i = top_pools + tid; i < n_pow2; i += 256) s_out[i] = 0x7fffffff;
-    __syncthreads();
-
-    if (n_pow2 <= 256) {
-        int val = (tid < n_pow2) ? s_out[tid] : 0x7fffffff;
-        for (int k = 2; k <= 32 && k <= n_pow2; k <<= 1) {
-            for (int j = k >> 1; j > 0; j >>= 1) {
-                const int other = __shfl_xor_sync(0xffffffffu, val, j);
-                const bool want_min = (((tid & k) == 0) == ((tid & j) == 0));
-                val = want_min ? min(val, other) : max(val, other);
-            }
-        }
-        if (tid < n_pow2) s_out[tid] = val;
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+    if (pools <= 16384) {
+        qsa_detail::order_pools_gfx1201(s_out, top_pools);
+    } else
+#endif
+    {
+        int n_pow2 = 1;
+        while (n_pow2 < top_pools) n_pow2 <<= 1;
+        for (int i = top_pools + tid; i < n_pow2; i += 256) s_out[i] = 0x7fffffff;
         __syncthreads();
-        for (int k = 64; k <= n_pow2; k <<= 1) {
-            for (int j = k >> 1; j >= 32; j >>= 1) {
-                if (tid < n_pow2) {
-                    const int ixj = tid ^ j;
-                    if (ixj > tid) {
-                        const int a = s_out[tid];
-                        const int b = s_out[ixj];
-                        const bool asc = ((tid & k) == 0);
-                        if ((asc && a > b) || (!asc && a < b)) {
-                            s_out[tid] = b;
-                            s_out[ixj] = a;
-                        }
-                    }
+
+        if (n_pow2 <= 256) {
+            int val = (tid < n_pow2) ? s_out[tid] : 0x7fffffff;
+            for (int k = 2; k <= 32 && k <= n_pow2; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    const int other = __shfl_xor_sync(0xffffffffu, val, j);
+                    const bool want_min = (((tid & k) == 0) == ((tid & j) == 0));
+                    val = want_min ? min(val, other) : max(val, other);
                 }
-                __syncthreads();
-            }
-            val = (tid < n_pow2) ? s_out[tid] : 0x7fffffff;
-            #pragma unroll
-            for (int j = 16; j > 0; j >>= 1) {
-                const int other = __shfl_xor_sync(0xffffffffu, val, j);
-                const bool want_min = (((tid & k) == 0) == ((tid & j) == 0));
-                val = want_min ? min(val, other) : max(val, other);
             }
             if (tid < n_pow2) s_out[tid] = val;
             __syncthreads();
-        }
-    } else {
-        for (int k = 2; k <= n_pow2; k <<= 1) {
-            for (int j = k >> 1; j > 0; j >>= 1) {
-                for (int i = tid; i < n_pow2; i += 256) {
-                    const int ixj = i ^ j;
-                    if (ixj > i) {
-                        const int a = s_out[i];
-                        const int b = s_out[ixj];
-                        const bool asc = ((i & k) == 0);
-                        if ((asc && a > b) || (!asc && a < b)) {
-                            s_out[i] = b;
-                            s_out[ixj] = a;
+            for (int k = 64; k <= n_pow2; k <<= 1) {
+                for (int j = k >> 1; j >= 32; j >>= 1) {
+                    if (tid < n_pow2) {
+                        const int ixj = tid ^ j;
+                        if (ixj > tid) {
+                            const int a = s_out[tid];
+                            const int b = s_out[ixj];
+                            const bool asc = ((tid & k) == 0);
+                            if ((asc && a > b) || (!asc && a < b)) {
+                                s_out[tid] = b;
+                                s_out[ixj] = a;
+                            }
                         }
                     }
+                    __syncthreads();
                 }
+                val = (tid < n_pow2) ? s_out[tid] : 0x7fffffff;
+                #pragma unroll
+                for (int j = 16; j > 0; j >>= 1) {
+                    const int other = __shfl_xor_sync(0xffffffffu, val, j);
+                    const bool want_min = (((tid & k) == 0) == ((tid & j) == 0));
+                    val = want_min ? min(val, other) : max(val, other);
+                }
+                if (tid < n_pow2) s_out[tid] = val;
                 __syncthreads();
+            }
+        } else {
+            for (int k = 2; k <= n_pow2; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    for (int i = tid; i < n_pow2; i += 256) {
+                        const int ixj = i ^ j;
+                        if (ixj > i) {
+                            const int a = s_out[i];
+                            const int b = s_out[ixj];
+                            const bool asc = ((i & k) == 0);
+                            if ((asc && a > b) || (!asc && a < b)) {
+                                s_out[i] = b;
+                                s_out[ixj] = a;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
             }
         }
     }

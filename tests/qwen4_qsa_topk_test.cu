@@ -89,16 +89,17 @@ static int test_selector_from_scores(const char* label,
         d_scores, d_pos, 0, pool_size, top_pools,
         d_sel_ref, d_vis_ref, d_use_ref, score_stride, selected_stride);
 
-    // Multi-token histogram selector
+    // Single-query decode uses the same kernels with zero row strides.
+    const int row = M > 1 ? 1 : 0;
     qsa_topk_find_pivot_multi_kernel<<<M, 256>>>(
         d_hist, d_pivot, d_pos, pool_size, top_pools, d_vis_got, d_use_got);
     const int fgrid = std::clamp((max_pools + 255) / 256, 1, 48);
     qsa_topk_filter_multi_kernel<<<dim3(fgrid, M), 256>>>(
         d_scores, d_pivot, d_gt_idx, d_eq_idx, d_eq_key,
-        d_pos, pool_size, top_pools, score_stride, gt_stride, eq_stride);
+        d_pos, pool_size, top_pools, row * score_stride, row * gt_stride, row * eq_stride);
     qsa_topk_finalize_multi_kernel<<<M, 256>>>(
         d_pivot, d_gt_idx, d_eq_idx, d_eq_key,
-        d_pos, pool_size, top_pools, gt_stride, eq_stride, selected_stride,
+        d_pos, pool_size, top_pools, row * gt_stride, row * eq_stride, row * selected_stride,
         d_sel_got, d_vis_got, d_use_got);
     check(cudaDeviceSynchronize());
 
@@ -486,7 +487,7 @@ int main() {
         }
     }
 
-    // 3e. Large top_pools = 300 (exercises n_pow2 = 512 > 256 bitonic fallback branch).
+    // 3e. Large non-power-of-two selection.
     {
         const int M = 2, pool_size = 16, top_pools = 300, pos = 16384;
         const int stride = (pos + M) / pool_size;
@@ -497,6 +498,20 @@ int main() {
         if (int rc = test_selector_from_scores("large_top_pools_300", M, pos, pool_size, top_pools, scores, stride)) {
             return rc;
         }
+    }
+
+    // Cross the gfx1201 bitmap limit in a single launch. Include the
+    // last bit of the last word as well as many ties near the cutoff.
+    for (int top_pools : {37, 512, 2048}) {
+        constexpr int M = 3, pos = 16382, stride = pos + M;
+        std::vector<float> scores(size_t(M) * stride);
+        for (int m = 0; m < M; ++m)
+            for (int p = 0; p < stride; ++p)
+                scores[size_t(m) * stride + p] = p == 16383 ? 100.f : float((p * 73) % 97);
+        if (int rc = test_selector_from_scores("single_query", 1, 16383, 1, top_pools, scores, stride))
+            return rc;
+        if (int rc = test_selector_from_scores("bitmap_boundary", M, pos, 1, top_pools, scores, stride))
+            return rc;
     }
 
     std::puts("qsa_topk multi-token crossing, tie-breaking, mantissa-collision and 100K parity tests passed");

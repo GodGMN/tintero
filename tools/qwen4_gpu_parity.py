@@ -317,7 +317,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
                      n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256, k_used: int = 4,
-                     ssm_val_heads: int = 4, rank: int = 64, ctx_len: int = 512):
+                     ssm_val_heads: int = 4, rank: int = 64, ctx_len: int = 512, sh_ff_dim: int = 256):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -350,9 +350,6 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     ple_multipliers = [1000003, 2000003, 3000017]
     ple_offsets = [h * ple_vocab_per_head for h in range(ple_n_heads)]
     ple_vocab_sizes = [ple_vocab_per_head] * ple_n_heads
-
-    # MoE
-    sh_ff_dim = 256
 
     kvs = [
         ("general.architecture", GGUF_TYPE_STRING, "qwen4exp"),
@@ -2202,6 +2199,41 @@ def test_k_gemv_verify(engine: Path, tmp: Path):
     return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_K_GEMV", "Q5_K/Q6_K")
 
 
+def test_splitkv_decode(engine: Path, tmp: Path):
+    """Cover empty splits, tile tails and indexed attention with more than 8 keys per split."""
+    model, _, draft = build_mini_qwen4(tmp, attn_heads=16, idx_top_k=400)
+    switch = "TINTERO_QWEN4_RDNA4_SPLITKV_DECODE"
+    env = {"TINTERO_QWEN4_KV": "f16", "TINTERO_QWEN4_PREFIX": "0",
+           "TINTERO_QWEN4_MTP_MIN_P": "0", "TINTERO_QWEN4_MTP_STEPS": "3",
+           "TINTERO_QWEN4_SUFFIX_DRAFT": "0", "TINTERO_QWEN4_DRAFT_TRACE": "1"}
+    lengths = (6, 193, 453)
+    lines = ["GEN 12 temperature=0 " + ",".join(str((i * 7 + 3) % 120) for i in range(n))
+             for n in lengths]
+    ok = True
+    # Four-token chunks exercise Split-KV in the prompt itself. For longer chunks
+    # keep the fixture's FP32 projections on rocBLAS to avoid process-dependent
+    # hipBLASLt tile choices. Never change the backend of the real model.
+    for chunk in ("4", "512"):
+        settings = {**env, "TINTERO_QWEN4_PREFILL_CHUNK": chunk}
+        if chunk == "512":
+            settings["ROCBLAS_USE_HIPBLASLT"] = "0"
+        for mtp, exact in (("0", "0"), ("1", "0"), ("1", "1")):
+            settings.update(TINTERO_QWEN4_MTP=mtp, TINTERO_QWEN4_VERIFY_DECODE_MATH=exact)
+            head = draft if mtp == "1" else None
+            _, ref = serve_requests(engine, model, lines, tmp, {**settings, switch: "0"}, head)
+            _, got = serve_requests(engine, model, lines, tmp, {**settings, switch: "1"}, head)
+            for n, a, b in zip(lengths, ref, got):
+                if a != b:
+                    print(f"  prompt={n}, differing fields: {[k for k in a if a[k] != b[k]]}")
+            passed = ref == got and len(got) == len(lines) and all(
+                not r["error"] and len(r["logits"]) == 128 * 4 and
+                (len(r["ids"]) == 12 or r["ids"][-1:] == [127]) and
+                (mtp == "0" or r["drafts"]) for r in got)
+            print(f"[{'PASS' if passed else 'FAIL'}] Split-KV decode, chunk={chunk}, MTP={mtp}, decode math={exact}")
+            ok &= passed
+    return ok
+
+
 def test_decode_projections(engine: Path, tmp: Path):
     """Exercise Q5_K/Q6_K and separate IQ3_S gate/up with and without MTP."""
     def projections(tensors):
@@ -2211,6 +2243,36 @@ def test_decode_projections(engine: Path, tmp: Path):
                                       ff_dim=512, n_experts=12, k_used=8, transform_tensors=projections)
     return compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS",
                                       "decode projections")
+
+
+def test_swiglu_q8(engine: Path, tmp: Path):
+    """Exercise the shared expert's 512-column Q8_0 down projection and exact fallback."""
+    def shared_projections(tensors):
+        rng = np.random.default_rng(413)
+        result = []
+        for name, shape, typ, data in tensors:
+            # Keep mixed gate/up types in odd layers to exercise the two-GEMV fallback.
+            if name.endswith("ffn_down_shexp.weight") or (
+                    name.startswith(("blk.0.", "blk.2.")) and
+                    name.endswith(("ffn_gate_shexp.weight", "ffn_up_shexp.weight"))):
+                typ = GGML_Q8_0
+                data = make_quant_bytes(rng, shape, typ, 0.04)
+            result.append((name, shape, typ, data))
+        return result
+
+    model, _, draft = build_mini_qwen4(tmp, width=2048, sh_ff_dim=512, n_experts=8,
+                                       transform_tensors=shared_projections)
+    ok = compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_SWIGLU_Q8",
+                                    "shared SwiGLU Q8")
+    return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_SHARED_GATE_UP",
+                                      "shared gate/up") and ok
+
+
+def test_router_aux(engine: Path, tmp: Path):
+    """Exercise the padded 256-row FP32 router and the shared expert's scalar gate."""
+    model, _, draft = build_mini_qwen4(tmp, width=2048, n_experts=256, k_used=8)
+    return compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_ROUTER_AUX",
+                                      "router and shared gate")
 
 
 def test_decode_reductions(engine: Path, tmp: Path):
@@ -2227,8 +2289,11 @@ def test_decode_reductions(engine: Path, tmp: Path):
 
     model, _, draft = build_mini_qwen4(tmp, width=2048, rank=256, ff_dim=512, n_experts=12, k_used=8,
                                       transform_tensors=reductions)
-    return compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS",
-                                      "decode reductions")
+    ok = compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS",
+                                    "decode reductions")
+    # The four layers exercise both a PLE boundary and direct mixer reads.
+    return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_HC_SUM",
+                                      "HC expert sum") and ok
 
 
 def compare_decode_projections(engine, tmp, model, draft, switch, label):
@@ -2290,14 +2355,17 @@ def test_resident_top20(engine: Path, tmp: Path):
     for mtp in ("0", "1"):
         env["TINTERO_QWEN4_MTP"] = mtp
         head = draft if mtp == "1" else None
-        env.update(TINTERO_QWEN4_RDNA4_PINNED_TOP20="0", TINTERO_QWEN4_VERIFY_LATENCY_MS="0")
+        env.update(TINTERO_QWEN4_RDNA4_PINNED_TOP20="0", TINTERO_QWEN4_VERIFY_LATENCY_MS="0",
+                   TINTERO_QWEN4_RDNA4_TOP20="0")
         _, ref = serve_requests(engine, model, lines, tmp, env, head)
+        env["TINTERO_QWEN4_RDNA4_TOP20"] = "1"
+        _, wave = serve_requests(engine, model, lines, tmp, env, head)
         quiet = "Qwen4 verify pos=" not in (tmp / "serve.err").read_text()
         env.update(TINTERO_QWEN4_RDNA4_PINNED_TOP20="1", TINTERO_QWEN4_VERIFY_LATENCY_MS="0.001")
         _, got = serve_requests(engine, model, lines, tmp, env, head)
         log = (tmp / "serve.err").read_text()
         traces = re.findall(r"Qwen4 verify pos=\d+ rows=(\d+) compact=(\d) .*?gpu_ms=([\d.]+)", log)
-        passed = quiet and ref == got and len(got) == len(lines) and all(
+        passed = quiet and ref == wave == got and len(got) == len(lines) and all(
             not r["error"] and len(r["logits"]) == 128 * 4 and
             (len(r["ids"]) == int(line.split()[1]) or r["ids"][-1:] == [127])
             for line, r in zip(lines, got))
@@ -2487,6 +2555,8 @@ def main():
                             help="compare grouped IQ projections at two to four verification tokens on gfx1201")
     references.add_argument("--k-gemv-verify", action="store_true",
                             help="compare Q5_K and Q6_K projections at two to four verification tokens on gfx1201")
+    references.add_argument("--splitkv-decode", action="store_true",
+                            help="compare FP16 Split-KV attention with and without MTP on gfx1201")
     references.add_argument("--resident-top20", action="store_true",
                             help="compare pinned and pageable results and check verify timing on gfx1201")
     references.add_argument("--recurrent-decode", action="store_true",
@@ -2495,6 +2565,10 @@ def main():
                             help="compare Q5_K, Q6_K and IQ expert projections with and without MTP on gfx1201")
     references.add_argument("--decode-reductions", action="store_true",
                             help="compare HC mixing and IQ expert reduction with and without MTP on gfx1201")
+    references.add_argument("--router-aux", action="store_true",
+                            help="compare FP32 router and shared gate with and without MTP on gfx1201")
+    references.add_argument("--swiglu-q8", action="store_true",
+                            help="compare shared-expert gate/up fusion and SwiGLU Q8 packing on gfx1201")
     references.add_argument("--resident-graph-reuse", action="store_true",
                             help="check graph reuse across increasing QSA prompt lengths on gfx1201")
     references.add_argument("--flash-reference", type=Path,
@@ -2530,6 +2604,8 @@ def main():
             sys.exit(0 if test_grouped_verify(engine, tmp) else 1)
         if args.k_gemv_verify:
             sys.exit(0 if test_k_gemv_verify(engine, tmp) else 1)
+        if args.splitkv_decode:
+            sys.exit(0 if test_splitkv_decode(engine, tmp) else 1)
         if args.resident_top20:
             sys.exit(0 if test_resident_top20(engine, tmp) else 1)
         if args.recurrent_decode:
@@ -2538,6 +2614,10 @@ def main():
             sys.exit(0 if test_decode_projections(engine, tmp) else 1)
         if args.decode_reductions:
             sys.exit(0 if test_decode_reductions(engine, tmp) else 1)
+        if args.router_aux:
+            sys.exit(0 if test_router_aux(engine, tmp) else 1)
+        if args.swiglu_q8:
+            sys.exit(0 if test_swiglu_q8(engine, tmp) else 1)
         if args.resident_graph_reuse:
             sys.exit(0 if test_resident_graph_reuse(engine, tmp) else 1)
         if args.flash_reference:
