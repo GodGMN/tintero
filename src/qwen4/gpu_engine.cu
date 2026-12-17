@@ -19161,7 +19161,7 @@ struct GpuModel::Impl {
                uint64_t(cache.seen_freq[key]) * 512ULL +
                uint64_t(cache.decode_total_freq[key]) * 16ULL +
                uint64_t(cache.profile_hot[key]) +
-               std::min<uint64_t>(cache.prefill_freq[key], 512ULL);
+               std::min<uint64_t>(cache.prefill_freq[key] >> 3, 256ULL);
     }
 
     std::string resolve_expert_profile_path() const {
@@ -19340,7 +19340,7 @@ struct GpuModel::Impl {
                                "seed free vram row");
                     const uint16_t init_sc = cache.seen_freq[key] > 0
                         ? static_cast<uint16_t>(std::clamp<int>(int(cache.seen_freq[key]) * 64, 64, 256))
-                        : uint16_t(64);
+                        : (cache.selective_admit ? uint16_t(64) : uint16_t(16));
                     if (!cache.usage.empty()) {
                         const float su = qwen4::seeded_resident_usage(rank, seed_budget, cache.admit_params.seed_lo, cache.admit_params.seed_hi);
                         if (cache.usage[key] < su) cache.usage[key] = su;
@@ -19403,7 +19403,7 @@ struct GpuModel::Impl {
                     cache.row_of[old_owner] = -1;
                     const uint16_t init_sc = cache.seen_freq[key] > 0
                         ? static_cast<uint16_t>(std::clamp<int>(int(cache.seen_freq[key]) * 64, 64, 256))
-                        : uint16_t(64);
+                        : (cache.selective_admit ? uint16_t(64) : uint16_t(16));
                     if (!cache.usage.empty()) {
                         const float su = qwen4::seeded_resident_usage(rank, seed_budget, cache.admit_params.seed_lo, cache.admit_params.seed_hi);
                         if (cache.usage[key] < su) cache.usage[key] = su;
@@ -19819,15 +19819,24 @@ struct GpuModel::Impl {
         raw_groups.reserve(by_sb.size());
         for (const auto& kv : by_sb) raw_groups.push_back({kv.first, kv.second});
 
-        // Under elastic VMM, keep >= 1.15 GiB of shrinkable headroom (or 30% on tiny budgets)
-        // so chunk=1024 prefill scratch never OOMs when mixed-quant models have many size classes.
+        // Under elastic VMM, keep >= 1.60 GiB of shrinkable headroom (or 45% on tiny budgets)
+        // so chunk=1024 prefill scratch + 32K elastic KV never OOM under tight desktop VRAM.
         const size_t floor_cap = elastic_enabled
-            ? ((bytes > (size_t(1600) << 20)) ? std::min(bytes - (size_t(1152) << 20), (bytes * 55) / 100) : (bytes * 70) / 100)
+            ? ((bytes > (size_t(2200) << 20)) ? std::min(bytes - (size_t(1600) << 20), (bytes * 50) / 100) : (bytes * 55) / 100)
             : bytes;
+
+        // When all offloaded layers fit in a single flat global pool with <= 8% row-stride padding
+        // (e.g. Q4_K_S at ~6.2%), prefer 1 unified pool for global 40-layer eviction and a 4x smaller
+        // unshrinkable prefill floor (256 rows instead of 4 * 256).
+        const int unified_env = env_tristate("TINTERO_QWEN4_UNIFIED_POOL");
+        const double unified_overhead = (total_offload_bytes > 0)
+            ? (double(size_t(n_offloaded) * size_t(n_experts) * max_sb) / double(total_offload_bytes) - 1.0)
+            : 1.0;
+        const bool force_unified = (unified_env == 1) || (unified_env < 0 && unified_overhead <= 0.08);
 
         std::vector<SizeGroup> chosen_groups;
         const int C = static_cast<int>(raw_groups.size());
-        const int max_k = std::min(C, 4);
+        const int max_k = force_unified ? 1 : std::min(C, 4);
         for (int K = max_k; K >= 2; --K) {
             constexpr size_t kInf = std::numeric_limits<size_t>::max() / 4;
             std::vector<std::vector<size_t>> dp(K + 1, std::vector<size_t>(C + 1, kInf));
