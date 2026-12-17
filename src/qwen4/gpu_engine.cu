@@ -24232,8 +24232,13 @@ struct GpuModel::Impl {
                     cparams.conditional.type = cudaGraphCondTypeWhile;
                     cparams.conditional.size = 1;
                     cudaGraphNode_t while_node = nullptr;
+#if CUDART_VERSION >= 13000
+                    check_cuda(cudaGraphAddNode(&while_node, parent, &init_node, nullptr, 1, &cparams),
+                               "add MTP cond while node");
+#else
                     check_cuda(cudaGraphAddNode(&while_node, parent, &init_node, 1, &cparams),
                                "add MTP cond while node");
+#endif
                     cudaGraph_t while_body = cparams.conditional.phGraph_out[0];
 
                     // Capture single-token MTP step + conditional update into body_graph.
