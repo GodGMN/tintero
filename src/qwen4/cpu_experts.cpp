@@ -5,6 +5,7 @@
 
 #include <immintrin.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <atomic>
@@ -133,7 +134,7 @@ inline __m256i load_iq3xxs_mag_sgn(const uint8_t* blk, int ib32, BlockHead h, fl
     uint32_t s32 = 0;
     for (int l = 0; l < 4; ++l) {
         const uint32_t s7 = (aux >> (7 * l)) & 127u;
-        const uint32_t s8 = s7 | (static_cast<uint32_t>(__builtin_parity(s7)) << 7);
+        const uint32_t s8 = s7 | (static_cast<uint32_t>(std::popcount(s7) & 1) << 7);
         s32 |= s8 << (8 * l);
     }
     sgn = expand_sign_bits32(s32);
@@ -542,7 +543,7 @@ void dequant_row_scalar(uint32_t type, const uint8_t* row, int K, float* dst) {
                 const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
                 for (int l = 0; l < 4; ++l) {
                     const uint32_t s7 = (aux >> (7 * l)) & 127u;
-                    const uint32_t signs = s7 | (static_cast<uint32_t>(__builtin_parity(s7)) << 7);
+                    const uint32_t signs = s7 | (static_cast<uint32_t>(std::popcount(s7) & 1) << 7);
                     const uint32_t g0 = kIQ3XXSGrid[blk[2 + 8 * ib + 2 * l]];
                     const uint32_t g1 = kIQ3XXSGrid[blk[2 + 8 * ib + 2 * l + 1]];
                     for (int j = 0; j < 8; ++j) {
