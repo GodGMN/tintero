@@ -4,8 +4,12 @@
 #include "moe.hpp"
 #include "ple.hpp"
 #include "recurrent.hpp"
+#ifdef TINTERO_SYCL
+#include "sycl/prompt_parallel.hpp"
+#endif
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -82,8 +86,7 @@ struct Mixer {
         }
     }
 
-    Mix read(Weights& weights, const Vec& residual) const {
-        Vec normalized(residual.size());
+    void normalize(const Vec& residual, float* normalized) const {
         for (int stream = 0; stream < streams; ++stream) {
             const size_t base = static_cast<size_t>(stream) * width;
             float squares = 0;
@@ -96,9 +99,44 @@ struct Mixer {
                 normalized[base + i] = residual[base + i] * scale * gamma[base + i];
             }
         }
+    }
 
+#ifdef TINTERO_SYCL
+    std::vector<Mix> read_batch(Weights& weights, const std::vector<Vec>& residuals,
+                                Vec& input, Vec& packed) const {
+        std::vector<Mix> mixes(residuals.size());
+        const size_t channels = size_t(width) * streams;
+        input.resize(channels * residuals.size());
+        tintero::intel::for_prompt_tokens(residuals.size(), [&](size_t t) {
+            normalize(residuals[t], input.data() + t * channels);
+        });
+        if (merged && weights.mix_streams(down, up, input, width, residuals.size(), packed)) {
+            auto it = packed.begin();
+            for (auto& mix : mixes) {
+                mix.hidden.assign(it, it + width);
+                it += width;
+                mix.inject.assign(it, it + streams);
+                it += streams;
+            }
+        } else {
+            for (size_t t = 0; t < residuals.size(); ++t) mixes[t] = read(weights, residuals[t]);
+        }
+        return mixes;
+    }
+#endif
+
+    Mix read(Weights& weights, const Vec& residual) const {
+        Vec normalized(residual.size());
+        normalize(residual, normalized.data());
         if (plain) return {std::move(normalized), Vec{1.0f}};
-
+#ifdef TINTERO_SYCL
+        Mix result;
+        if (merged && weights.mix_streams(down, up, normalized, width, 1, result.hidden)) {
+            result.inject.assign(result.hidden.begin() + width, result.hidden.end());
+            result.hidden.resize(width);
+            return result;
+        }
+#endif
         const float mean = 1.0f / streams;
         Vec low = weights.mul(down, normalized);
         Vec scatter;
@@ -131,7 +169,8 @@ struct Mixer {
     }
 };
 
-void combine(Vec& residual, const Vec& output, const Mix& mix) {
+template<class Output>
+void combine(Vec& residual, const Output& output, const Mix& mix) {
     if (output.size() != mix.hidden.size()) {
         throw std::runtime_error("unexpected Qwen4 block output width");
     }
@@ -246,7 +285,7 @@ struct Model::Impl {
         if (!out) throw std::runtime_error("cannot write " + name + " to TINTERO_QWEN4_DUMP_DIR");
     }
 
-    Vec step(int token, bool logits) {
+    Vec embed_token(int token) {
         if (token < 0 || token >= vocab) {
             throw std::runtime_error("Qwen4 token ID outside vocabulary");
         }
@@ -260,6 +299,11 @@ struct Model::Impl {
             std::copy(embed.begin(), embed.end(), residual.data() + static_cast<size_t>(stream) * width);
         }
 
+        return residual;
+    }
+
+    Vec advance(int token, bool read_head) {
+        Vec residual = embed_token(token);
         for (int i = 0; i < static_cast<int>(layers.size()); ++i) {
             Layer& layer = layers[i];
             if (layer.has_ple) {
@@ -277,10 +321,10 @@ struct Model::Impl {
             if (streams == 1) dump("blk." + std::to_string(i) + ".out", residual);
         }
         ++position;
-        if (!logits) return {};
+        if (!read_head) return {};
         const Vec normalized = head.read(weights, residual).hidden;
         dump("final_norm", normalized);
-        return weights.mul(output, normalized);
+        return normalized;
     }
 };
 
@@ -294,6 +338,67 @@ void Model::reset() {
         layer.ple_state = {};
     }
 }
-Vec Model::step(int token, bool logits) { return impl_->step(token, logits); }
+Vec Model::step(int token, bool logits) {
+    auto hidden = impl_->advance(token, logits);
+    return logits ? impl_->weights.mul(impl_->output, hidden) : Vec{};
+}
+#ifdef TINTERO_SYCL
+size_t Model::prefill(std::span<const int> tokens) {
+    if (tokens.empty()) return 0;
+    // Use smaller kernels at the tail without padding KV or recurrent state.
+    const size_t n = std::bit_floor(std::min(tokens.size(), Weights::prompt_batch));
+    auto& m = *impl_;
+    // Warm the cache and initialize layer state with a normal token first.
+    if (!m.position || !Weights::is_prompt_batch(n) || !m.weights.can_batch()) {
+        m.advance(tokens.front(), false);
+        return 1;
+    }
+    if (size_t(m.context_length - m.position) < n)
+        throw std::runtime_error("Qwen4 sequence exceeds model context length");
+    // Reuse the two mixer buffers across all layers of this prompt chunk.
+    Vec normalized, packed;
+    std::vector<Vec> residuals(n);
+    for (size_t t = 0; t < n; ++t) residuals[t] = m.embed_token(tokens[t]);
+    // Cross-token dependencies are local to one layer. Keep each layer's
+    // causal operations in token order, sharing its dense weights across n.
+    for (int i = 0; i < static_cast<int>(m.layers.size()); ++i) {
+        auto& layer = m.layers[i];
+        if (layer.has_ple && !ple_batch(m.weights, i, residuals, tokens.first(n), m.position, layer.ple_state)) {
+            for (size_t t = 0; t < n; ++t)
+                residuals[t] = ple(m.weights, i, residuals[t], tokens[t], m.position + t, layer.ple_state);
+        }
+        auto mixes = layer.attention_mixer.read_batch(m.weights, residuals, normalized, packed);
+        auto apply = [&](const std::vector<Mix>& batch, auto project, auto single) {
+            Vec input;
+            input.reserve(n * m.width);
+            for (const auto& mix : batch) input.insert(input.end(), mix.hidden.begin(), mix.hidden.end());
+            Vec outputs = project(input);
+            for (size_t t = 0; t < n; ++t) {
+                if (outputs.empty()) {
+                    combine(residuals[t], single(batch[t].hidden, t), batch[t]);
+                } else {
+                    combine(residuals[t], std::span(outputs).subspan(t * m.width, m.width), batch[t]);
+                }
+            }
+        };
+        apply(mixes, [&](const Vec& x) {
+            return layer.is_recurrent ? recurrent_batch(m.weights, i, x, layer.recurrence, n)
+                                      : attention_batch(m.weights, i, x, m.position, layer.kv, n);
+        }, [&](const Vec& x, size_t t) {
+            return layer.is_recurrent ? recurrent(m.weights, i, x, layer.recurrence)
+                                      : attention(m.weights, i, x, m.position + t, layer.kv);
+        });
+        apply(layer.ffn_mixer.read_batch(m.weights, residuals, normalized, packed),
+              [&](const Vec& x) { return moe_batch(m.weights, i, x, n); },
+              [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
+    }
+    m.position += n;
+    return n;
+}
+
+int Model::greedy_step(int token) {
+    return impl_->weights.greedy(impl_->output, impl_->advance(token, true));
+}
+#endif
 
 } // namespace qwen4

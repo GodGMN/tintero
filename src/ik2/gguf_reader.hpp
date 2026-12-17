@@ -75,6 +75,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "IQ2_S";
     case 23:
         return "IQ4_XS";
+    case 29:
+        return "IQ1_M";
     case 30:
         return "BF16";
     case 34:

@@ -61,6 +61,27 @@ void add_scaled(Vec& sum, const Vec& output, float scale) {
 
 } // namespace
 
+#ifdef TINTERO_SYCL
+Vec moe_batch(Weights& weights, int layer, const Vec& hidden, size_t n) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
+    const auto count = weights.integer(weights.key("expert_used_count"));
+    Vec logits, scales, output;
+    if (count > 8 || !weights.mul_batch(prefix + "gate_inp.weight", hidden, logits)) return {};
+    std::vector<int> ids;
+    const size_t experts = logits.size() / n;
+    for (size_t t = 0; t < n; ++t) {
+        auto first = logits.begin() + t * experts;
+        for (auto e : route(Vec(first, first + experts), count)) {
+            ids.push_back(e.id);
+            scales.push_back(e.weight);
+        }
+    }
+    if (weights.expert_batch(prefix, hidden, ids, scales, output, n) != Weights::ExpertBatch::complete)
+        return {};
+    return output;
+}
+#endif
+
 Vec moe(Weights& weights, int layer, const Vec& hidden) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
     const Vec logits = weights.mul(prefix + "gate_inp.weight", hidden);
@@ -68,6 +89,17 @@ Vec moe(Weights& weights, int layer, const Vec& hidden) {
     Vec output(hidden.size(), 0.0f);
     const std::string fused_name = prefix + "gate_up_exps.weight";
     const bool fused = weights.has(fused_name);
+#ifdef TINTERO_SYCL
+    std::vector<int> ids;
+    Vec scales;
+    for (const auto& e : experts) {
+        ids.push_back(e.id);
+        scales.push_back(e.weight);
+    }
+    const auto batch = weights.expert_batch(prefix, hidden, ids, scales, output);
+    if (batch == Weights::ExpertBatch::complete) return output;
+    if (batch == Weights::ExpertBatch::none)
+#endif
     for (const Expert& e : experts) {
         Vec gate, up;
         if (fused) {

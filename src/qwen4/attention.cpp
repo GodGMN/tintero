@@ -1,6 +1,14 @@
 #include "attention.hpp"
 
+#ifdef TINTERO_SYCL
+#include "sycl/pool_scores.hpp"
+#include "sycl/prompt_parallel.hpp"
+#include <array>
+#include <bit>
+#include <sycl/sycl.hpp>
+#else
 #include <cuda_fp16.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -13,11 +21,19 @@ namespace qwen4 {
 namespace {
 
 uint16_t pack_half(float value) {
+#ifdef TINTERO_SYCL
+    return std::bit_cast<uint16_t>(sycl::half(value));
+#else
     return static_cast<__half_raw>(__float2half_rn(value)).x;
+#endif
 }
 
 float unpack_half(uint16_t bits) {
+#ifdef TINTERO_SYCL
+    return static_cast<float>(std::bit_cast<sycl::half>(bits));
+#else
     return __half2float(__half(__half_raw{bits}));
+#endif
 }
 
 void append_half(std::vector<uint16_t>& dest, const Vec& src) {
@@ -117,45 +133,73 @@ float dot_cached(const float* query, const uint16_t* key, size_t dim) {
     return result;
 }
 
-// Empty means every causal key is visible.
-std::vector<int> select_positions(Weights& weights, const std::string& prefix, const Vec& hidden,
-                                  int position, AttentionState& state) {
-    if (!state.pool_size) return {};
+void append_pool(int position, AttentionState& state, const float* keys) {
     const size_t dim = state.index_k_norm.size();
-    const Vec raw = weights.mul(prefix + "indexer.k_proj.weight", hidden);
-    expect_size(raw, dim, prefix + "indexer.k_proj");
-    for (size_t i = 0; i < dim; ++i) state.pool_sum[i] += unpack_half(pack_half(raw[i]));
+    for (size_t i = 0; i < dim; ++i) state.pool_sum[i] += unpack_half(pack_half(keys[i]));
 
     const int length = position + 1;
     const int pools = length / state.pool_size;
     if (length % state.pool_size == 0) {
         for (auto& x : state.pool_sum) x /= state.pool_size;
         normalize_rotate(state.pool_sum.data(), state.index_k_norm, state, length - state.pool_size);
-        append_half(state.pooled_keys, state.pool_sum);
+#ifdef TINTERO_SYCL
+        if (state.device) {
+            constexpr size_t tile = tintero::intel::pool_tile;
+            const size_t pool = pools - 1;
+            const size_t required = (pool / tile + 1) * tile * dim;
+            if (state.tiled_keys.size() < required) state.tiled_keys.resize(required);
+            auto* keys = state.tiled_keys.data() + pool / tile * tile * dim;
+            for (size_t i = 0; i < dim; ++i)
+                keys[i * tile + pool % tile] = unpack_half(pack_half(state.pool_sum[i]));
+        } else
+#endif
+        {
+            append_half(state.pooled_keys, state.pool_sum);
+        }
         std::fill(state.pool_sum.begin(), state.pool_sum.end(), 0.0f);
     }
-    if (pools <= state.top_pools) return {};
+}
 
-    Vec query = weights.mul(prefix + "indexer.q_proj.weight", hidden);
-    expect_size(query, dim * state.index_heads, prefix + "indexer.q_proj");
+// Only complete pools at this query's own position participate in ranking.
+// Later queries in a prompt chunk may already have appended more keys.
+std::vector<int> rank_positions(int position, const AttentionState& state, float* query) {
+    const size_t dim = state.index_k_norm.size();
+    const int length = position + 1;
+    const int pools = length / state.pool_size;
     for (int h = 0; h < state.index_heads; ++h) {
-        normalize_rotate(query.data() + h * dim, state.index_q_norm, state, position);
+        normalize_rotate(query + h * dim, state.index_q_norm, state, position);
     }
     // The common 1/sqrt(index_dim) multiplier preserves the order of the scores.
     Vec scores(pools, 0.0f);
-    for (int pool = 0; pool < pools; ++pool) {
-        const auto* key = state.pooled_keys.data() + pool * dim;
-        for (int h = 0; h < state.index_heads; ++h) {
-            scores[pool] += std::max(0.0f, dot_cached(query.data() + h * dim, key, dim));
+#ifdef TINTERO_SYCL
+    if (state.device) {
+        tintero::intel::score_pools(state.tiled_keys.data(), query, scores.data(),
+                                     scores.size(), dim, state.index_heads);
+    } else
+#endif
+    {
+        for (int pool = 0; pool < pools; ++pool) {
+            const auto* key = state.pooled_keys.data() + pool * dim;
+            for (int h = 0; h < state.index_heads; ++h) {
+                scores[pool] += std::max(0.0f, dot_cached(query + h * dim, key, dim));
+            }
         }
     }
-    std::vector<int> ranked(pools);
-    std::iota(ranked.begin(), ranked.end(), 0);
-    std::nth_element(ranked.begin(), ranked.begin() + state.top_pools, ranked.end(), [&](int a, int b) {
-        return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
-    });
-    ranked.resize(state.top_pools);
-    std::sort(ranked.begin(), ranked.end());
+    std::vector<int> ranked;
+#ifdef TINTERO_SYCL
+    if (state.device) {
+        ranked = tintero::intel::top_pools(scores, state.top_pools);
+    } else
+#endif
+    {
+        ranked.resize(pools);
+        std::iota(ranked.begin(), ranked.end(), 0);
+        std::nth_element(ranked.begin(), ranked.begin() + state.top_pools, ranked.end(), [&](int a, int b) {
+            return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+        });
+        ranked.resize(state.top_pools);
+        std::sort(ranked.begin(), ranked.end());
+    }
     std::vector<int> positions;
     positions.reserve(size_t(state.pool_size) * state.top_pools + length % state.pool_size);
     for (int pool : ranked) {
@@ -165,7 +209,62 @@ std::vector<int> select_positions(Weights& weights, const std::string& prefix, c
     return positions;
 }
 
+#ifndef TINTERO_SYCL
+// Empty means every causal key is visible.
+std::vector<int> select_positions(Weights& weights, const std::string& prefix, const Vec& hidden,
+                                  int position, AttentionState& state) {
+    if (!state.pool_size) return {};
+    const size_t dim = state.index_k_norm.size();
+    const Vec keys = weights.mul(prefix + "indexer.k_proj.weight", hidden);
+    expect_size(keys, dim, prefix + "indexer.k_proj");
+    append_pool(position, state, keys.data());
+    if ((position + 1) / state.pool_size <= state.top_pools) return {};
+    Vec query = weights.mul(prefix + "indexer.q_proj.weight", hidden);
+    expect_size(query, dim * state.index_heads, prefix + "indexer.q_proj");
+    return rank_positions(position, state, query.data());
+}
+#endif
+
 } // namespace
+
+#ifdef TINTERO_SYCL
+Vec attention_batch(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state, size_t n) {
+    if (!state.device) return {};
+    if (position != state.positions || position > std::numeric_limits<int>::max() - int(n))
+        throw std::runtime_error("Qwen4: nonsequential attention batch");
+    const std::string prefix = "blk." + std::to_string(layer) + ".";
+    std::vector<std::vector<int>> selections(n);
+    Vec keys, queries;
+    const size_t dim = state.index_k_norm.size();
+    if (state.pool_size) {
+        if (!weights.mul_batch(prefix + "indexer.k_proj.weight", hidden, keys)) return {};
+        expect_size(keys, n * dim, prefix + "indexer.k_proj");
+        if ((position + int(n)) / state.pool_size > state.top_pools) {
+            if (!weights.mul_batch(prefix + "indexer.q_proj.weight", hidden, queries)) return {};
+            expect_size(queries, n * dim * state.index_heads, prefix + "indexer.q_proj");
+        }
+    }
+    auto prepare_selections = [&] {
+        if (!state.pool_size) return;
+        // Update the partial pool in sequence, then freeze the key storage
+        // while each query writes its own selection and rotates its own heads.
+        for (size_t t = 0; t < n; ++t)
+            append_pool(position + int(t), state, keys.data() + t * dim);
+        if (!queries.empty()) {
+            tintero::intel::for_prompt_tokens(n, [&](size_t t) {
+                const int pos = position + int(t);
+                if ((pos + 1) / state.pool_size > state.top_pools)
+                    selections[t] = rank_positions(pos, state, queries.data() + t * dim * state.index_heads);
+            });
+        }
+    };
+    Vec output;
+    if (!weights.attention_block(prefix, hidden, selections, state, output, prepare_selections))
+        throw std::runtime_error("Qwen4: lost device attention state");
+    state.positions += n;
+    return output;
+}
+#endif
 
 Vec attention(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state) {
     if (position != state.positions || position == std::numeric_limits<int>::max()) {
@@ -175,6 +274,34 @@ Vec attention(Weights& weights, int layer, const Vec& hidden, int position, Atte
     if (position == 0) configure(weights, prefix, layer, state);
     const size_t d = state.head_dim;
     const size_t kv_stride = d * state.kv_heads;
+#ifdef TINTERO_SYCL
+    Vec idx_keys, idx_query;
+    if (state.pool_size) {
+        const size_t dim = state.index_k_norm.size();
+        idx_keys = weights.mul(prefix + "indexer.k_proj.weight", hidden);
+        expect_size(idx_keys, dim, prefix + "indexer.k_proj");
+        if ((position + 1) / state.pool_size > state.top_pools) {
+            idx_query = weights.mul(prefix + "indexer.q_proj.weight", hidden);
+            expect_size(idx_query, dim * state.index_heads, prefix + "indexer.q_proj");
+        }
+    }
+    std::vector<int> selected;
+    // Update the pool and rank after attention_block() initializes state.device
+    // on position 0, so pool 0 uses tiled_keys even when pool_size == 1.
+    auto prepare_selections = [&] {
+        if (!state.pool_size) return;
+        append_pool(position, state, idx_keys.data());
+        if (!idx_query.empty()) selected = rank_positions(position, state, idx_query.data());
+    };
+    Vec projected;
+    if (weights.attention_block(prefix, hidden, {&selected, 1}, state, projected, prepare_selections)) {
+        ++state.positions;
+        return projected;
+    }
+    prepare_selections();
+#else
+    const auto selected = select_positions(weights, prefix, hidden, position, state);
+#endif
     Vec qg = weights.mul(prefix + "attn_q.weight", hidden);
     Vec k = weights.mul(prefix + "attn_k.weight", hidden);
     const Vec v = weights.mul(prefix + "attn_v.weight", hidden);
@@ -182,7 +309,6 @@ Vec attention(Weights& weights, int layer, const Vec& hidden, int position, Atte
     expect_size(k, kv_stride, prefix + "attn_k");
     expect_size(v, kv_stride, prefix + "attn_v");
 
-    const auto selected = select_positions(weights, prefix, hidden, position, state);
     for (int h = 0; h < state.kv_heads; ++h) normalize_rotate(k.data() + h*d, state.k_norm, state, position);
     append_half(state.keys, k);
     append_half(state.values, v);
