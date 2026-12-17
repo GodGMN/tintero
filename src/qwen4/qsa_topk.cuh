@@ -132,23 +132,24 @@ __device__ __forceinline__ void block_fwd_scan_256(const uint32_t* s_hist, int r
     __syncthreads();
 }
 
-// 4-head ReLU dot-product reduction across a 32-lane warp in 8 shuffles (vs 20 for 4x warp_reduce_sum).
-// Returns total = sum_{h=0..3} max(0, sum_{lane=0..31} d_h) in lane 0.
+// Bit-exact 4-head ReLU dot-product reduction across a 32-lane warp in 9 shuffles (vs 20 for 4x warp_reduce_sum).
+// Preserves the exact IEEE-754 reduction tree (xor 16 -> 8 -> 4 -> 2 -> 1) and ((h0 + h1) + h2) + h3 order in lane 0.
 __device__ __forceinline__ float warp_reduce_4heads_relu(float d0, float d1, float d2, float d3, int lane) {
-    const float s01 = (lane & 1) ? d0 : d1;
-    const float v01 = ((lane & 1) ? d1 : d0) + __shfl_xor_sync(0xffffffff, s01, 1);
-    const float s23 = (lane & 1) ? d2 : d3;
-    const float v23 = ((lane & 1) ? d3 : d2) + __shfl_xor_sync(0xffffffff, s23, 1);
-    const float s_sw = (lane & 2) ? v01 : v23;
-    float v = ((lane & 2) ? v23 : v01) + __shfl_xor_sync(0xffffffff, s_sw, 2);
-    // Now (lane & 3) == h holds the partial sum of head h across its 4-lane group.
+    const float s01 = (lane & 16) ? d0 : d1;
+    const float v01 = ((lane & 16) ? d1 : d0) + __shfl_xor_sync(0xffffffff, s01, 16);
+    const float s23 = (lane & 16) ? d2 : d3;
+    const float v23 = ((lane & 16) ? d3 : d2) + __shfl_xor_sync(0xffffffff, s23, 16);
+    const float s_sw = (lane & 8) ? v01 : v23;
+    float v = ((lane & 8) ? v23 : v01) + __shfl_xor_sync(0xffffffff, s_sw, 8);
+    // Lanes 0..7=h0, 8..15=h2, 16..23=h1, 24..31=h3 (exact after xor 16 -> xor 8).
     v += __shfl_xor_sync(0xffffffff, v, 4);
-    v += __shfl_xor_sync(0xffffffff, v, 8);
-    v += __shfl_xor_sync(0xffffffff, v, 16);
-    v = fmaxf(v, 0.0f);
-    v += __shfl_xor_sync(0xffffffff, v, 1);
     v += __shfl_xor_sync(0xffffffff, v, 2);
-    return v;
+    v += __shfl_xor_sync(0xffffffff, v, 1);
+    v = fmaxf(v, 0.0f);
+    const float h1 = __shfl_sync(0xffffffff, v, 16);
+    const float h2 = __shfl_sync(0xffffffff, v, 8);
+    const float h3 = __shfl_sync(0xffffffff, v, 24);
+    return ((v + h1) + h2) + h3;
 }
 
 } // namespace qsa_detail
@@ -934,25 +935,6 @@ __device__ __forceinline__ void select_pools_gfx1201(const float* scores, int po
         gt_before += total & 0xffffu;
         eq_before += total >> 16;
     }
-}
-
-// 4-head ReLU dot-product reduction across a 32-lane warp in 8 shuffles (vs 20 for 4x warp_reduce_sum).
-// Returns total = sum_{h=0..3} max(0, sum_{lane=0..31} d_h) in lane 0.
-__device__ __forceinline__ float warp_reduce_4heads_relu(float d0, float d1, float d2, float d3, int lane) {
-    const float s01 = (lane & 1) ? d0 : d1;
-    const float v01 = ((lane & 1) ? d1 : d0) + __shfl_xor_sync(0xffffffff, s01, 1);
-    const float s23 = (lane & 1) ? d2 : d3;
-    const float v23 = ((lane & 1) ? d3 : d2) + __shfl_xor_sync(0xffffffff, s23, 1);
-    const float s_sw = (lane & 2) ? v01 : v23;
-    float v = ((lane & 2) ? v23 : v01) + __shfl_xor_sync(0xffffffff, s_sw, 2);
-    // Now (lane & 3) == h holds the partial sum of head h across its 4-lane group.
-    v += __shfl_xor_sync(0xffffffff, v, 4);
-    v += __shfl_xor_sync(0xffffffff, v, 8);
-    v += __shfl_xor_sync(0xffffffff, v, 16);
-    v = fmaxf(v, 0.0f);
-    v += __shfl_xor_sync(0xffffffff, v, 1);
-    v += __shfl_xor_sync(0xffffffff, v, 2);
-    return v;
 }
 
 } // namespace qsa_detail

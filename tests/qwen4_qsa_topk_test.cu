@@ -226,6 +226,12 @@ static int test_end_to_end_sequence(const char* label,
         if (M == 2) {
             qsa_score_pools_multi2_hist_kernel<<<std::clamp(pools_hi / 32, 1, 96), dim3(32, 8)>>>(
                 d_iq, d_pk, d_sc_got, d_pos, pool_size, top_pools, index_heads, dim, score_stride, d_hist);
+        } else if (M == 3 && dim == 128 && index_heads == 4) {
+            qsa_score_pools_multi_reg_hist_kernel<3><<<std::clamp(pools_hi / 32, 1, 96), dim3(32, 8)>>>(
+                d_iq, d_pk, d_sc_got, d_pos, pool_size, top_pools, score_stride, d_hist);
+        } else if (M == 4 && dim == 128 && index_heads == 4) {
+            qsa_score_pools_multi_reg_hist_kernel<4><<<std::clamp(pools_hi / 32, 1, 96), dim3(32, 8)>>>(
+                d_iq, d_pk, d_sc_got, d_pos, pool_size, top_pools, score_stride, d_hist);
         } else {
             qsa_score_pools_chunk_hist_kernel<<<dim3(std::clamp(pools_hi / 64, 1, 48), M), dim3(32, 4)>>>(
                 d_iq, d_pk, d_sc_got, d_pos, pool_size, top_pools, index_heads, dim, score_stride, d_hist);
