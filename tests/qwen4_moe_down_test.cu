@@ -37,6 +37,12 @@ static __global__ void reference(const float* slots, const int* positions, const
     out[idx] = fmaf(shared[idx], gate, sum);
 }
 
+static __global__ void mixer_sum(qwen4::HcSlots source, float4* out) {
+    const int m = blockIdx.x;
+    for (int col = threadIdx.x; col < width / 4; col += 256)
+        out[m * (width / 4) + col] = source.load(m, col);
+}
+
 template<int Columns>
 static void compare(const float* slots, const int* positions, const float* weights, const float* shared,
                     const float* logits, const std::vector<float>& expected) {
@@ -87,6 +93,18 @@ static void check_tokens(int tokens) {
     compare<2048>(slots, positions, weights, shared, logits, expected);
     compare<1024>(slots, positions, weights, shared, logits, expected);
     compare<512>(slots, positions, weights, shared, logits, expected);
+    if (tokens <= 4) {
+        std::vector<float> got(expected.size());
+        check(hipMemset(ref, 0, got.size() * sizeof(float)));
+        const qwen4::HcSlots source{slots, positions, weights, shared, logits};
+        mixer_sum<<<tokens, 256>>>(source, reinterpret_cast<float4*>(ref));
+        check(hipGetLastError());
+        check(hipMemcpy(got.data(), ref, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+        if (std::memcmp(got.data(), expected.data(), got.size() * sizeof(float))) {
+            std::fprintf(stderr, "HC mixer sum mismatch for %d tokens\n", tokens);
+            std::exit(1);
+        }
+    }
     for (float* p : {slots, weights, shared, logits, ref}) check(hipFree(p));
     check(hipFree(positions));
 }

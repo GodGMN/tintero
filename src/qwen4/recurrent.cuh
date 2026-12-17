@@ -44,6 +44,74 @@ static __global__ void recurrent_conv4_decode_kernel(float* __restrict__ qkv,
     for (int j = 0; j < 4; ++j) qkv[base + lane + j * 32] = v[j];
 }
 
+// A wave owns one head across all verification rows. Read the original
+// inputs before overwriting QKV and keep each prefix's physical ring
+// layout for rollback. The optional gate after each QKV row is untouched.
+template<int Rows>
+static __global__ void recurrent_verify_conv4_kernel(
+        float* __restrict__ qkv, size_t stride, float* __restrict__ state,
+        const float* __restrict__ weights, int channels, const int* __restrict__ pos,
+        int qk_channels, float eps, float* __restrict__ snapshots,
+        float* __restrict__ saved_qkv, const float* beta, const float* alpha,
+        size_t ba_stride, int heads, float* __restrict__ saved_ba) {
+    static_assert(Rows >= 2 && Rows <= 4);
+    const int base = blockIdx.x * 128;
+    const int lane = threadIdx.x;
+    const int slot = *pos & 3;
+    float v[Rows][4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = base + lane + j * 32;
+        float4 w;
+        __builtin_memcpy(&w, weights + c * 4, sizeof(w));
+        float x[Rows + 3];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i)
+            x[i] = state[((slot + 1 + i) & 3) * channels + c];
+        #pragma unroll
+        for (int m = 0; m < Rows; ++m) {
+            x[m + 3] = qkv[m * stride + c];
+            float y = fmaf(x[m], w.x, 0.0f);
+            y = fmaf(x[m + 1], w.y, y);
+            y = fmaf(x[m + 2], w.z, y);
+            y = fmaf(x[m + 3], w.w, y);
+            v[m][j] = y * (1.0f / (1.0f + expf(-y)));
+            state[((slot + m) & 3) * channels + c] = x[m + 3];
+            if (m + 1 < Rows) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const int ring = (slot + m + 1 + t) & 3;
+                    snapshots[(m * 4 + ring) * channels + c] = x[m + t];
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+        if (base < qk_channels) {
+            float sq = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) sq = fmaf(v[m][j], v[m][j], sq);
+            #pragma unroll
+            for (int d = 16; d; d >>= 1) sq += __shfl_down(sq, d);
+            const float scale = rsqrtf(__shfl(sq, 0) + eps);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) v[m][j] *= scale;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = base + lane + j * 32;
+            qkv[m * stride + c] = v[m][j];
+            if (m + 1 < Rows) saved_qkv[m * channels + c] = v[m][j];
+        }
+        const int h = blockIdx.x * 32 + lane;
+        if (m + 1 < Rows && h < heads) {
+            saved_ba[2 * m * heads + h] = beta[m * ba_stride + h];
+            saved_ba[(2 * m + 1) * heads + h] = alpha[m * ba_stride + h];
+        }
+    }
+}
+
 // One Wave32 handles four consecutive tokens of one 128-channel head.
 // Only the first tile reads the ring. Later tiles reuse the previous
 // three input rows, so the state update still runs after all readers.
