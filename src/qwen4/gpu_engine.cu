@@ -12905,8 +12905,14 @@ struct GpuModel::Impl {
     bool down_q8_opt = env_flag("TINTERO_QWEN4_DOWN_Q8");
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
     bool doorbell_zc_bypass_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL_ZC_BYPASS");
-    int doorbell_zc_admit_freq = std::clamp(parse_env_int("TINTERO_QWEN4_DOORBELL_ZC_ADMIT", 2), 1, 16);
-    int doorbell_zc_max_promote = std::clamp(parse_env_int("TINTERO_QWEN4_DOORBELL_ZC_MAX_PROMOTE", 4), 0, 64);
+    int doorbell_zc_admit_freq = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_DOORBELL_ZC_ADMIT");
+        return (v && *v) ? std::clamp(std::atoi(v), 1, 16) : 2;
+    }();
+    int doorbell_zc_max_promote = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_DOORBELL_ZC_MAX_PROMOTE");
+        return (v && *v) ? std::clamp(std::atoi(v), 0, 64) : 4;
+    }();
     bool doorbell_spin_sync = env_flag_default_on("TINTERO_QWEN4_DOORBELL_SPIN");
     bool doorbell_down_q8_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL_DOWN_Q8");
     bool fused_swiglu_q8_opt = env_flag("TINTERO_QWEN4_FUSED_SWIGLU_Q8");
