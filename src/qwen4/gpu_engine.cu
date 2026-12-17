@@ -14280,9 +14280,17 @@ struct GpuModel::Impl {
             const int db_cpu_env = env_tristate("TINTERO_QWEN4_DOORBELL_CPU");
             const double vram_cov = double(cache.total_rows) /
                                     double(std::max<size_t>(1, cache.offload_to_layer.size() * size_t(n_experts)));
-            // Auto-enable hybrid CPU+PCIe doorbell misses under low/mid VRAM coverage (<50%, e.g. Q4_K_S on 12 GB)
-            // where miss volume is high; above 50% (e.g. IQ3 at ~98% hit), pure PCIe avoids per-layer hidden D2H overhead.
-            const bool want_db_cpu = (db_cpu_env == 1) || (db_cpu_env < 0 && vram_cov < 0.50);
+            // Auto-enable hybrid CPU+PCIe doorbell misses only under low/mid VRAM coverage (<50%)
+            // and wide K-quants (Q4_K/Q5_K/Q6_K); compact table-lookup IQ quants (e.g. IQ3_XXS)
+            // stream faster over PCIe Gen4 than CPU dequant even under tight desktop VRAM.
+            int k_quant_layers = 0;
+            for (int lid : cache.offload_to_layer) {
+                const uint32_t gt = layers[lid].gate_exps.type;
+                if (gt == QUANT_Q4_K || gt == QUANT_Q5_K || gt == QUANT_Q6_K) ++k_quant_layers;
+            }
+            const bool fast_cpu_quants = !cache.offload_to_layer.empty() &&
+                                         (k_quant_layers * 2 >= static_cast<int>(cache.offload_to_layer.size()));
+            const bool want_db_cpu = (db_cpu_env == 1) || (db_cpu_env < 0 && vram_cov < 0.50 && fast_cpu_quants);
             if (h_doorbell && doorbell_cpu_opt && want_db_cpu && host_store.active && host_store.all_in_ram &&
                 (width % 256) == 0 && (ff_dim % 256) == 0) {
                 void *hh = nullptr, *hp_p = nullptr, *hs = nullptr;
