@@ -12541,6 +12541,46 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
 // Per-layer descriptor & GPU model implementation
 // ---------------------------------------------------------------------------
 
+struct MtpChainState {
+    int step;
+    int max_steps;
+    int cur_pos;
+    int cur_tok;
+    float min_p;
+    int out_count;
+    int out_ids[kMaxVerifyTokens];
+};
+
+#if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+__global__ void mtp_chain_init_kernel(MtpChainState* __restrict__ state,
+                                      int* __restrict__ d_pos,
+                                      int* __restrict__ d_tokens,
+                                      cudaGraphConditionalHandle cond) {
+    *d_pos = state->cur_pos;
+    *d_tokens = state->cur_tok;
+    cudaGraphSetConditional(cond, (state->step < state->max_steps) ? 1u : 0u);
+}
+
+__global__ void mtp_chain_step_kernel(const int* __restrict__ d_pick_id,
+                                      const float* __restrict__ d_pick_prob,
+                                      MtpChainState* __restrict__ state,
+                                      int* __restrict__ d_pos,
+                                      int* __restrict__ d_tokens,
+                                      cudaGraphConditionalHandle cond,
+                                      int vocab) {
+    const int id = *d_pick_id;
+    const float prob = *d_pick_prob;
+    const bool ok = (id >= 0 && id < vocab && (state->min_p <= 0.0f || prob >= state->min_p));
+    if (ok && state->out_count < kMaxVerifyTokens) {
+        state->out_ids[state->out_count++] = id;
+        *d_tokens = id;
+        *d_pos = ++state->cur_pos;
+        ++state->step;
+    }
+    cudaGraphSetConditional(cond, (ok && state->step < state->max_steps) ? 1u : 0u);
+}
+#endif
+
 struct GpuMixer {
     const float* d_gamma = nullptr;
     TensorView down;
@@ -12680,6 +12720,8 @@ struct GpuModel::Impl {
     // A captured graph embeds the number of proxy rows to score.
     int draft_vocab_limit = 0;
     cudaGraphExec_t mtp_graph_exec[2][kGemvMaxTokens + 1] = {};
+    cudaGraphExec_t mtp_cond_graph_exec[2] = {};
+    uint64_t mtp_cond_graph_gen[2] = {};
     uint64_t mtp_warm_gen[kGemvMaxTokens + 1] = {};
     struct DraftPick {
         int id;
@@ -12732,6 +12774,7 @@ struct GpuModel::Impl {
     bool use_doorbell_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL") && !cpu_miss_opt;
     bool use_verify_graph_opt = env_flag_default_on("TINTERO_QWEN4_VERIFY_GRAPH");
     bool use_mtp_graph_opt = env_flag_default_on("TINTERO_QWEN4_MTP_GRAPH");
+    bool use_mtp_cond_graph_opt = env_flag_default_on("TINTERO_QWEN4_MTP_COND_GRAPH");
 #if defined(_WIN32) && !defined(STRATA_USE_HIP)
     // On Windows CUDA the doorbell verify path is off under WDDM, so reading missed experts
     // straight from mapped host RAM is the faster default there.
@@ -12850,6 +12893,9 @@ struct GpuModel::Impl {
     RankedLogit* h_ranked_pinned = nullptr;
     int* h_draft_id_pinned = nullptr;
     DraftPick* h_draft_pick_pinned = nullptr;
+    MtpChainState* h_mtp_chain_state = nullptr;
+    void* h_mtp_embd_reg_base = nullptr;
+    const uint8_t* d_mtp_embd_mapped = nullptr;
     HostDoorbell* h_doorbell = nullptr;
     HostDoorbell* d_doorbell = nullptr;
     uint32_t doorbell_seq = 0;
@@ -12911,7 +12957,7 @@ struct GpuModel::Impl {
     GpuBuf d_mtp_h;           // residual rows the next MTP pass reads, one a token
     GpuBuf d_mtp_chain_h;     // chained MTP residual for multi-step drafting (steps j >= 1)
     GpuBuf d_mtp_pool_sum_save; // saved MTP block pool_sum before chained draft steps
-    GpuBuf d_mtp_cat, d_draft_id, d_draft_pick;
+    GpuBuf d_mtp_cat, d_draft_id, d_draft_pick, d_mtp_chain_state;
     std::vector<int> mtp_backlog;   // verified tokens the MTP block has not read yet
     // State snapshots after each token 0..M-2 of a verified block (mtp_steps slots for MTP, df_max_n for DFlash2).
     GpuBuf d_ple_prev_first;
@@ -14213,6 +14259,10 @@ struct GpuModel::Impl {
                 h_draft_pick_pinned = nullptr;
                 cudaGetLastError();
             }
+            if (cudaMallocHost(&h_mtp_chain_state, sizeof(MtpChainState)) != cudaSuccess) {
+                h_mtp_chain_state = nullptr;
+                cudaGetLastError();
+            }
             void* hp = nullptr;
             if (h_round_all_experts && cudaHostAlloc(&hp, sizeof(HostDoorbell), cudaHostAllocMapped) == cudaSuccess) {
                 void* dp = nullptr;
@@ -14355,6 +14405,28 @@ struct GpuModel::Impl {
             if (!compact_mtp) d_mtp_cat.alloc(rows * 2 * ch * sizeof(float));
             d_draft_id.alloc(sizeof(int));
             d_draft_pick.alloc(sizeof(DraftPick));
+            d_mtp_chain_state.alloc(sizeof(MtpChainState));
+#if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            if (use_mtp_cond_graph_opt && !mtp_token_embd.on_gpu && mtp_token_embd.host != nullptr &&
+                mtp_token_embd.total_bytes > 0) {
+                const uintptr_t p0 = reinterpret_cast<uintptr_t>(mtp_token_embd.host);
+                const uintptr_t base = p0 & ~uintptr_t(4095);
+                const size_t reg_len = ((p0 + mtp_token_embd.total_bytes + 4095u) & ~uintptr_t(4095)) - base;
+                void* reg_ptr = reinterpret_cast<void*>(base);
+                if (cudaHostRegister(reg_ptr, reg_len, cudaHostRegisterMapped | cudaHostRegisterReadOnly) == cudaSuccess) {
+                    void* dev_base = nullptr;
+                    if (cudaHostGetDevicePointer(&dev_base, reg_ptr, 0) == cudaSuccess) {
+                        h_mtp_embd_reg_base = reg_ptr;
+                        d_mtp_embd_mapped = static_cast<const uint8_t*>(dev_base) + (p0 - base);
+                    } else {
+                        cudaHostUnregister(reg_ptr);
+                        cudaGetLastError();
+                    }
+                } else {
+                    cudaGetLastError();
+                }
+            }
+#endif
             if (layers[n_layers].pool_size > 0) {
                 d_mtp_pool_sum_save.alloc(layers[n_layers].d_pool_sum.bytes);
             }
@@ -15240,6 +15312,10 @@ struct GpuModel::Impl {
                 if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
             }
         }
+        for (int i = 0; i < 2; ++i) {
+            if (mtp_cond_graph_exec[i]) cudaGraphExecDestroy(std::exchange(mtp_cond_graph_exec[i], nullptr));
+            mtp_cond_graph_gen[i] = 0;
+        }
         for (auto& g : mtp_warm_gen) g = 0;
     }
 
@@ -15272,6 +15348,12 @@ struct GpuModel::Impl {
         if (h_ranked_pinned) cudaFreeHost(h_ranked_pinned);
         if (h_draft_id_pinned) cudaFreeHost(h_draft_id_pinned);
         if (h_draft_pick_pinned) cudaFreeHost(h_draft_pick_pinned);
+        if (h_mtp_chain_state) cudaFreeHost(h_mtp_chain_state);
+        if (h_mtp_embd_reg_base) {
+            cudaHostUnregister(h_mtp_embd_reg_base);
+            h_mtp_embd_reg_base = nullptr;
+            d_mtp_embd_mapped = nullptr;
+        }
         if (h_doorbell) cudaFreeHost(h_doorbell);
         if (h_db_hidden) cudaFreeHost(h_db_hidden);
         if (h_db_cpu_parts) cudaFreeHost(h_db_cpu_parts);
@@ -24099,26 +24181,159 @@ struct GpuModel::Impl {
                            "save MTP pool_sum before chain");
             }
             const int ch = streams * width;
-            int prev = first.id;
-            for (int j = 1; j < count && pos + j < max_ctx; ++j) {
-                if (hint) {
-                    hints.tail.push_back(prev);
-                    ple_draft_hints += hints.issue(ple_prefetch, ple_pages, ple_table.row_bytes, ple_device, ple_rows);
+            bool ran_cond_graph = false;
+#if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            const uint8_t* mtp_embd_dev = mtp_token_embd.on_gpu ? mtp_token_embd.data : d_mtp_embd_mapped;
+            const bool mtp_is_resident = (L_mtp.slot_of() == nullptr);
+            const bool can_cond = use_mtp_cond_graph_opt && use_mtp_graph_opt && mtp_is_resident &&
+                                  (mtp_embd_dev != nullptr) && (h_mtp_chain_state != nullptr) &&
+                                  (d_mtp_chain_state.ptr != nullptr) &&
+                                  (mtp_warm_gen[1] == GpuBuf::generation + 1) &&
+                                  active_draft_proxy && active_draft_proxy->ready() && mtp_output.on_gpu &&
+                                  !hint && image_prompt.images.empty() && !ablate && !active_lora_generation &&
+                                  sequences.size() <= 1 && !per_tensor_moe() &&
+                                  (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
+            if (can_cond) {
+                const int lim_idx = (limit > 0) ? 1 : 0;
+                const uint64_t want_gen = GpuBuf::generation + 1;
+                if (!mtp_cond_graph_exec[lim_idx] || mtp_cond_graph_gen[lim_idx] != want_gen) {
+                    if (mtp_cond_graph_exec[lim_idx]) {
+                        cudaGraphExecDestroy(std::exchange(mtp_cond_graph_exec[lim_idx], nullptr));
+                    }
+                    cudaGraph_t parent = nullptr;
+                    cudaGraph_t body_graph = nullptr;
+                    check_cuda(cudaGraphCreate(&parent, 0), "create MTP cond parent graph");
+                    cudaGraphConditionalHandle cond_handle{};
+                    check_cuda(cudaGraphConditionalHandleCreate(&cond_handle, parent, 0, cudaGraphCondAssignDefault),
+                               "create MTP cond handle");
+
+                    MtpChainState* st_dev = d_mtp_chain_state.as<MtpChainState>();
+                    int* pos_dev = d_pos.as<int>();
+                    int* tok_dev = d_tokens.as<int>();
+                    void* init_args[4] = {&st_dev, &pos_dev, &tok_dev, &cond_handle};
+                    cudaKernelNodeParams init_kp{};
+                    init_kp.func = reinterpret_cast<void*>(mtp_chain_init_kernel);
+                    init_kp.gridDim = dim3(1);
+                    init_kp.blockDim = dim3(1);
+                    init_kp.kernelParams = init_args;
+                    cudaGraphNode_t init_node = nullptr;
+                    check_cuda(cudaGraphAddKernelNode(&init_node, parent, nullptr, 0, &init_kp),
+                               "add MTP cond init node");
+
+                    cudaGraphNodeParams cparams{};
+                    cparams.type = cudaGraphNodeTypeConditional;
+                    cparams.conditional.handle = cond_handle;
+                    cparams.conditional.type = cudaGraphCondTypeWhile;
+                    cparams.conditional.size = 1;
+                    cudaGraphNode_t while_node = nullptr;
+                    check_cuda(cudaGraphAddNode(&while_node, parent, &init_node, 1, &cparams),
+                               "add MTP cond while node");
+                    cudaGraph_t while_body = cparams.conditional.phGraph_out[0];
+
+                    // Capture single-token MTP step + conditional update into body_graph.
+                    check_cuda(cudaStreamSynchronize(stream), "sync before MTP cond body capture");
+                    combine_pending = false;
+                    invalidate_hidden_cache();
+                    check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+                               "begin MTP cond body capture");
+                    check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_mtp_chain_h.ptr,
+                                               size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
+                               "cond load MTP chain residual");
+                    dispatch_quant(mtp_token_embd.type, [&](auto tag) {
+                        embed_broadcast_kernel<decltype(tag)::value><<<1, 256, 0, stream>>>(
+                            mtp_embd_dev, mtp_token_embd.row_bytes, d_tokens.as<int>(),
+                            d_residual.as<float>(), width, streams, 1);
+                    });
+                    mtp_input_kernel<<<dim3(streams, 1), 256, 0, stream>>>(
+                        d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm,
+                        d_mtp_cat.as<float>(), width, streams, eps);
+                    launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>(), d_residual.as<float>(), streams,
+                                  d_dequant_ws, d_dense_stage, stream, tile_ws(streams), cc_major,
+                                  &d_small_q8, &d_small_ds, false, false, false, {}, false, allow_adapter_q8());
+                    const bool was_verifying = verifying;
+                    verifying = false;
+                    run_mixer_read(L_mtp.attn_mixer, 1);
+                    run_attention(L_mtp, 1, 0, true);
+                    run_combine(L_mtp.id, 1);
+                    run_mixer_read(L_mtp.ffn_mixer, 1);
+                    run_moe(L_mtp, 1, true);
+                    run_combine(L_mtp.id, 1);
+                    flush_combine(1);
+                    verifying = was_verifying;
+                    check_cuda(cudaMemcpyAsync(d_mtp_chain_h.ptr, d_residual.ptr,
+                                               size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
+                               "cond save MTP chain residual");
+                    run_mixer_read(mtp_head, 1);
+                    active_draft_proxy->shortlist_candidates(d_hidden.as<float>(), stream, limit);
+                    dispatch_quant(mtp_output.type, [&](auto tag) {
+                        head_exact_candidates_kernel<decltype(tag)::value><<<(active_draft_proxy->k_cand + 3) / 4, dim3(32, 4), 0, stream>>>(
+                            mtp_output.data, mtp_output.row_bytes, d_hidden.as<float>(), active_draft_proxy->d_cand_ids,
+                            active_draft_proxy->d_aux, active_draft_proxy->k_cand, mtp_output.width, active_draft_proxy->d_cand_scores);
+                    });
+                    DraftPick* dp = d_draft_pick.as<DraftPick>();
+                    active_draft_proxy->argmax_candidates(&dp->id, stream, &dp->prob);
+                    mtp_chain_step_kernel<<<1, 1, 0, stream>>>(
+                        &dp->id, &dp->prob, st_dev, pos_dev, tok_dev, cond_handle, vocab);
+                    check_cuda(cudaStreamEndCapture(stream, &body_graph), "end MTP cond body capture");
+
+                    cudaGraphNode_t child_node = nullptr;
+                    check_cuda(cudaGraphAddChildGraphNode(&child_node, while_body, nullptr, 0, body_graph),
+                               "attach MTP cond body graph");
+                    cudaGraphNode_t d2h_node = nullptr;
+                    check_cuda(cudaGraphAddMemcpyNode1D(&d2h_node, parent, &while_node, 1,
+                                                        h_mtp_chain_state, d_mtp_chain_state.ptr,
+                                                        sizeof(MtpChainState), cudaMemcpyDeviceToHost),
+                               "add MTP cond D2H node");
+                    check_cuda(cudaGraphInstantiate(&mtp_cond_graph_exec[lim_idx], parent, 0),
+                               "instantiate MTP cond graph");
+                    cudaGraphDestroy(body_graph);
+                    cudaGraphDestroy(parent);
+                    mtp_cond_graph_gen[lim_idx] = want_gen;
                 }
-                check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_mtp_chain_h.ptr,
-                                           size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
-                           "load MTP chain residual");
-                const bool more = (j + 1 < count && pos + j + 1 < max_ctx);
-                const DraftPick nxt = run_mtp_pick(&prev, 1, pos + j, MtpPass::Draft, more, limit);
-                if (nxt.id < 0 || nxt.id >= vocab) break;
-                if (mtp_min_p > 0.0f && nxt.prob < mtp_min_p) break;
-                drafts.push_back(nxt.id);
-                prev = nxt.id;
+                h_mtp_chain_state->step = 1;
+                h_mtp_chain_state->max_steps = std::min(count, max_ctx - pos);
+                h_mtp_chain_state->cur_pos = pos + 1;
+                h_mtp_chain_state->cur_tok = first.id;
+                h_mtp_chain_state->min_p = mtp_min_p;
+                h_mtp_chain_state->out_count = 0;
+                check_cuda(cudaMemcpyAsync(d_mtp_chain_state.ptr, h_mtp_chain_state, sizeof(MtpChainState),
+                                           cudaMemcpyHostToDevice, stream), "upload MTP chain state");
+                d_pos_dirty = true;
+                check_cuda(cudaGraphLaunch(mtp_cond_graph_exec[lim_idx], stream), "launch MTP cond graph");
+                if (L_mtp.pool_size > 0 && d_mtp_pool_sum_save.ptr) {
+                    check_cuda(cudaMemcpyAsync(L_mtp.d_pool_sum.ptr, d_mtp_pool_sum_save.ptr,
+                                               L_mtp.d_pool_sum.bytes, cudaMemcpyDeviceToDevice, stream),
+                               "restore MTP pool_sum after cond chain");
+                }
+                check_cuda(cudaStreamSynchronize(stream), "sync MTP cond graph");
+                for (int i = 0; i < h_mtp_chain_state->out_count; ++i) {
+                    drafts.push_back(h_mtp_chain_state->out_ids[i]);
+                }
+                ran_cond_graph = true;
             }
-            if (L_mtp.pool_size > 0 && d_mtp_pool_sum_save.ptr) {
-                check_cuda(cudaMemcpyAsync(L_mtp.d_pool_sum.ptr, d_mtp_pool_sum_save.ptr,
-                                           L_mtp.d_pool_sum.bytes, cudaMemcpyDeviceToDevice, stream),
-                           "restore MTP pool_sum after chain");
+#endif
+            if (!ran_cond_graph) {
+                int prev = first.id;
+                for (int j = 1; j < count && pos + j < max_ctx; ++j) {
+                    if (hint) {
+                        hints.tail.push_back(prev);
+                        ple_draft_hints += hints.issue(ple_prefetch, ple_pages, ple_table.row_bytes, ple_device, ple_rows);
+                    }
+                    check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_mtp_chain_h.ptr,
+                                               size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
+                               "load MTP chain residual");
+                    const bool more = (j + 1 < count && pos + j + 1 < max_ctx);
+                    const DraftPick nxt = run_mtp_pick(&prev, 1, pos + j, MtpPass::Draft, more, limit);
+                    if (nxt.id < 0 || nxt.id >= vocab) break;
+                    if (mtp_min_p > 0.0f && nxt.prob < mtp_min_p) break;
+                    drafts.push_back(nxt.id);
+                    prev = nxt.id;
+                }
+                if (L_mtp.pool_size > 0 && d_mtp_pool_sum_save.ptr) {
+                    check_cuda(cudaMemcpyAsync(L_mtp.d_pool_sum.ptr, d_mtp_pool_sum_save.ptr,
+                                               L_mtp.d_pool_sum.bytes, cudaMemcpyDeviceToDevice, stream),
+                               "restore MTP pool_sum after chain");
+                }
             }
         }
         tick(kDraft);
