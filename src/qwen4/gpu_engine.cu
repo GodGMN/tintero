@@ -12786,11 +12786,11 @@ struct GpuModel::Impl {
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
     bool doorbell_spin_sync = env_flag_default_on("TINTERO_QWEN4_DOORBELL_SPIN");
     bool doorbell_down_q8_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL_DOWN_Q8");
-    bool fused_swiglu_q8_opt = env_flag_default_on("TINTERO_QWEN4_FUSED_SWIGLU_Q8");
+    bool fused_swiglu_q8_opt = env_flag("TINTERO_QWEN4_FUSED_SWIGLU_Q8");
     bool doorbell_cpu_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL_CPU") && host_preload_opt && qwen4::cpu::available();
     bool doorbell_cpu_ready = false;
     float doorbell_pcie_frac = std::clamp(parse_env_float("TINTERO_QWEN4_DOORBELL_PCIE_FRAC", 0.55f), 0.0f, 1.0f);
-    bool doorbell_pcie_auto = env_flag_default_on("TINTERO_QWEN4_PCIE_AUTO") &&
+    bool doorbell_pcie_auto = env_flag("TINTERO_QWEN4_PCIE_AUTO") &&
                               (std::getenv("TINTERO_QWEN4_DOORBELL_PCIE_FRAC") == nullptr ||
                                std::getenv("TINTERO_QWEN4_DOORBELL_PCIE_FRAC")[0] == '\0');
     int doorbell_pcie_auto_samples = 0;
@@ -18819,7 +18819,7 @@ struct GpuModel::Impl {
         std::vector<uint32_t> profile_hot;  // persisted hot-expert prior loaded from disk
         std::string profile_path;
         bool prefill_lfu = env_flag_default_on("TINTERO_QWEN4_PREFILL_LFU");
-        bool selective_admit = env_flag_default_on("TINTERO_QWEN4_SELECTIVE_ADMIT");
+        bool selective_admit = env_flag("TINTERO_QWEN4_SELECTIVE_ADMIT");
         qwen4::SelectiveAdmitParams admit_params{};
         long usage_rounds = 0;
         bool doorbell_verify_round = false;
@@ -20272,7 +20272,9 @@ struct GpuModel::Impl {
                         const int r = P.bypass_rows + static_cast<int>(idx);
                         const int lid = cache.offload_to_layer[selected[idx].ol];
                         const int key = lid * n_experts + selected[idx].e;
-                        const uint16_t init_sc = (selected[idx].hot > 0) ? uint16_t(64) : uint16_t(0);
+                        const uint16_t init_sc = (selected[idx].hot > 0)
+                            ? (cache.selective_admit ? uint16_t(64) : uint16_t(1))
+                            : uint16_t(0);
                         if (selected[idx].hot > 0 && !cache.usage.empty()) {
                             const float su = qwen4::seeded_resident_usage(idx, selected.size(), cache.admit_params.seed_lo, cache.admit_params.seed_hi);
                             if (cache.usage[key] < su) cache.usage[key] = su;

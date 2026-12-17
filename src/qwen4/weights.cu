@@ -161,11 +161,6 @@ bool env_flag_on(const char* name) {
     return v && *v && std::strcmp(v, "0") != 0;
 }
 
-bool env_flag_def_on(const char* name) {
-    const char* v = std::getenv(name);
-    return !v || !*v || std::strcmp(v, "0") != 0;
-}
-
 } // namespace
 
 struct Weights::Impl {
@@ -615,8 +610,8 @@ struct Weights::Impl {
             if (ta.file_idx != tb.file_idx) return ta.file_idx < tb.file_idx;
             return ta.file_offset < tb.file_offset;
         });
-        const bool quant_kv_q8 = !env_flag_on("TINTERO_QWEN4_KEEP_BF16_KV_PROJ");
-        const bool compact_mtp = experts_will_cache && env_flag_def_on("TINTERO_QWEN4_COMPACT_MTP");
+        const bool quant_kv_q8 = experts_will_cache && !env_flag_on("TINTERO_QWEN4_KEEP_BF16_KV_PROJ");
+        const bool compact_mtp = experts_will_cache && env_flag_on("TINTERO_QWEN4_COMPACT_MTP");
         int n_kv_q8 = 0, n_mtp_iq4 = 0;
         size_t quant_saved_bytes = 0;
         for (const auto& name : dense_names) {
