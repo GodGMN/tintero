@@ -221,6 +221,8 @@ struct Session {
         std::vector<uint8_t> tail;
         size_t tail_at = 0;
         std::vector<int> tokens;
+        std::vector<int> turn_reply;
+        bool turn_live = false;
         size_t boundary = 0;
         Vec logits;
         std::vector<std::array<int, 3>> positions;
@@ -431,6 +433,9 @@ struct Session {
         const bool tiled = gpu_model && stream && rid.empty() && !live_lora && images.empty() &&
             !systems.budget && !gpu_model->has_dflash() && env_flag("TINTERO_QWEN4_APPEND_END") &&
             !env_flag("TINTERO_QWEN4_PREFIX_FORK") && chunk_sz >= 64 && chunk_sz % 4 == 0;
+        const bool turn_resume = cache && gpu_model && rid.empty() && !live_lora && !archive &&
+            images.empty() && !gpu_model->has_dflash() && !env_flag("TINTERO_QWEN4_SERIAL_VERIFY") &&
+            env_flag_default_on("TINTERO_QWEN4_PREFIX_TURN");
         const size_t tile = tiled ? std::min<size_t>(128, chunk_sz / 4) : chunk_sz;
         const size_t tail_start = tiled ? total / chunk_sz * chunk_sz : total;
         const size_t tail_at = tail_start + (total - tail_start) / tile * tile;
@@ -473,30 +478,51 @@ struct Session {
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
+        size_t saved_boundary = 0;
         if (cache && shared == total && prefix.tokens.size() == total) {
             if (archive && resident_prefix != variant) gpu_model->import_prefix(prefix.snapshot);
             reused = gpu_model->restore_prefix(Point::PromptEnd);
             logits = prefix.logits;
+            prefix.turn_reply.clear();
+            prefix.turn_live = false;
         } else {
             const bool extension = shared && shared == prefix.tokens.size() && total > shared;
             const bool same_tail = tiled && extension && prefix.images.empty() && shared >= tail_start;
-            const bool from_end = can_resume_prompt_end(shared, prefix.tokens.size(), total, chunk_sz,
-                                                       same_tail ? tile : chunk_sz);
-            const bool from_tail = same_tail && !from_end && prefix.tail_at > tail_start &&
+            size_t shared_turn = 0;
+            if (turn_resume && prefix.turn_live && !prefix.turn_reply.empty() &&
+                prefix.images.empty() && extension) {
+                shared_turn = shared;
+                const size_t max_r = std::min(prefix.turn_reply.size(), total - shared);
+                while (shared_turn - shared < max_r &&
+                       req.prompt[shared_turn] == prefix.turn_reply[shared_turn - shared]) {
+                    ++shared_turn;
+                }
+            }
+            const bool from_turn = turn_resume && prefix.turn_live && !prefix.turn_reply.empty() &&
+                shared_turn == prefix.tokens.size() + prefix.turn_reply.size() &&
+                total > shared_turn && gpu_model->position() == static_cast<int>(shared_turn);
+            const bool from_end = !from_turn && (
+                can_resume_prompt_end(shared, prefix.tokens.size(), total, chunk_sz,
+                                      same_tail ? tile : chunk_sz) ||
+                (turn_resume && extension && prefix.images.empty()));
+            const bool from_tail = same_tail && !from_turn && !from_end && prefix.tail_at > tail_start &&
                 prefix.tail_at <= shared && !prefix.tail.empty();
-            const bool from_boundary = !from_end && prefix.boundary && shared >= prefix.boundary &&
+            const bool from_boundary = !from_turn && !from_end && prefix.boundary && shared >= prefix.boundary &&
                 total > prefix.boundary;
+            const size_t prev_boundary = prefix.boundary;
             if (tiled && extension) prior_boundary = prefix.boundary;
             // A window needs the same live KV rows as the two device checkpoints.
             // Keep earlier windows only while their entire prefix remains shared.
             if (window_limit && prefix.images.empty()) {
                 windows = std::move(prefix.windows);
-                windows.erase(windows.upper_bound(std::min(shared, total - 1)), windows.end());
+                const size_t keep_shared = from_turn ? shared_turn : shared;
+                windows.erase(windows.upper_bound(std::min(keep_shared, total - 1)), windows.end());
             }
-            const bool from_window = !from_end && !windows.empty() &&
+            const bool from_window = !from_turn && !from_end && !windows.empty() &&
                                      (!from_boundary || windows.rbegin()->first > prefix.boundary);
-            const size_t resident = from_window ? windows.rbegin()->first :
-                                    (from_end ? prefix.tokens.size() : (from_boundary ? prefix.boundary : 0));
+            const size_t resident = from_turn ? shared_turn :
+                                    (from_window ? windows.rbegin()->first :
+                                    (from_end ? prefix.tokens.size() : (from_boundary ? prefix.boundary : 0)));
             const bool from_system = system_hit && system_key.position > resident;
             // Reading on overwrites KV rows and both saved states. Forget the old prompt first,
             // so a request that fails or is cancelled part-way leaves nothing to restore.
@@ -513,7 +539,8 @@ struct Session {
                 std::fprintf(stderr, "qwen4 system prefix: restored=%zu bytes=%zu load_ms=%.3f\n",
                              reused, system_hit->data.size(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-            } else if (from_end) reused = gpu_model->restore_prefix(Point::PromptEnd);
+            } else if (from_turn) reused = gpu_model->resume_live_turn(static_cast<int>(shared_turn));
+            else if (from_end) reused = gpu_model->restore_prefix(Point::PromptEnd);
             else if (from_tail) reused = gpu_model->restore_window_state(static_cast<int>(saved_tail), tail);
             else if (from_window) {
                 const auto& [position, data] = *windows.rbegin();
@@ -523,8 +550,10 @@ struct Session {
                 if (!rid.empty()) gpu_model->forget_prefix();
                 reset_model();
             }
+            const bool keep_device_boundary = !from_system && (same_tail || from_turn || from_end);
+            if (keep_device_boundary) saved_boundary = prev_boundary;
             if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
-                gpu_model->replace_prefix(static_cast<int>(total), same_tail);
+                gpu_model->replace_prefix(static_cast<int>(total), keep_device_boundary);
         }
         const bool has_images = !images.empty();
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
@@ -537,7 +566,7 @@ struct Session {
         if (gpu_model) {
             const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
             const auto span = [&](size_t off) {
-                if (off < tail_start) return std::min(tail_start - off, step_w);
+                if (off < tail_start) return next_aligned_span(off, tail_start, chunk_sz, step_w);
                 return std::min(total - off, tile);
             };
             const size_t system_bytes = !system_hit && system_key.position > reused
@@ -575,7 +604,10 @@ struct Session {
                 if (!keep.empty() && std::binary_search(keep.begin(), keep.end(), off) && !windows.count(off)) {
                     windows.emplace(off, gpu_model->save_window_state(static_cast<int>(off)));
                 }
-                if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
+                if (cache && off && off == boundary) {
+                    gpu_model->save_prefix(Point::ChunkBoundary);
+                    saved_boundary = boundary;
+                }
                 if (cache && off == tail_at && off > tail_start && (off != reused || tail.empty()))
                     tail = gpu_model->save_window_state(static_cast<int>(off));
                 const size_t n = span(off);
@@ -587,6 +619,7 @@ struct Session {
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
                                                   is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates, system_at,
                                                   static_cast<int>(total - off - n));
+                if (ckpt_at > 0) saved_boundary = boundary;
                 read = off + n;
                 if (branch && !stop && branch > off && branch <= read) {
                     if (branch == read) windows.emplace(branch, gpu_model->save_window_state(static_cast<int>(branch)));
@@ -622,11 +655,11 @@ struct Session {
                 prefix_lora_generation = req.lora_generation;
                 prefix.positions = std::move(positions);
                 prefix.images = std::move(images);
-                prefix.boundary = boundary;
+                prefix.boundary = saved_boundary;
                 prefix.logits = logits;
                 if (persist_text) {
-                    persistent->save(prefix.tokens, boundary, logits, gpu_model->snapshot_bytes(int(boundary)), [&] {
-                        return gpu_model->snapshot_prefix(int(boundary)).data;
+                    persistent->save(prefix.tokens, saved_boundary, logits, gpu_model->snapshot_bytes(int(saved_boundary)), [&] {
+                        return gpu_model->snapshot_prefix(int(saved_boundary)).data;
                     });
                 }
                 std::fprintf(stderr, "qwen4 prefix: %zu tokens, %zu reused, %zu images, %zu device bytes\n", total, reused,
@@ -802,6 +835,9 @@ struct Session {
             if (serial_verify || (fast_verify && static_cast<int>(out.size()) + 1 == limit)) {
                 // A one-row tail would switch to single-token math. prepare() reserves
                 // room for the last output, so the discarded padding row always fits.
+                if (turn_resume && !serial_verify && gpu_model->has_draft() && !dflash_drafting) {
+                    gpu_model->advance_mtp(id);
+                }
                 const int rows[2] = {id, 0};
                 const auto t_v0 = spec_metrics_on ? Clock::now() : Clock::time_point{};
                 if (rid.empty()) verify_rows = gpu_model->verify(rows, 2, compact, greedy_only);
@@ -1085,9 +1121,20 @@ struct Session {
             id = next;
         }
         if (stop) reason = "cancel";
-        else if (staged_system) {
-            systems.publish(std::move(*staged_system));
-            std::fprintf(stderr, "qwen4 system prefix: %zu/%zu host bytes\n", systems.bytes(), systems.budget);
+        else {
+            if (turn_resume && !out.empty() && !prefix.tokens.empty()) {
+                const int live_pos = gpu_model->prepare_live_turn();
+                if (live_pos > static_cast<int>(req.prompt.size()) &&
+                    live_pos <= static_cast<int>(req.prompt.size() + out.size())) {
+                    const size_t fed = static_cast<size_t>(live_pos) - req.prompt.size();
+                    prefix.turn_reply.assign(out.begin(), out.begin() + fed);
+                    prefix.turn_live = true;
+                }
+            }
+            if (staged_system) {
+                systems.publish(std::move(*staged_system));
+                std::fprintf(stderr, "qwen4 system prefix: %zu/%zu host bytes\n", systems.bytes(), systems.budget);
+            }
         }
         if (use_suffix && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
             std::fprintf(stderr,

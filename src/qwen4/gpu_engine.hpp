@@ -87,6 +87,11 @@ public:
     enum class PrefixPoint { PromptEnd, ChunkBoundary };
     size_t save_prefix(PrefixPoint point);
     int restore_prefix(PrefixPoint point);
+    // Flush any deferred combine/MTP backlog at turn end so the live GPU state
+    // can be resumed directly by the next turn without a full checkpoint copy.
+    int prepare_live_turn();
+    int resume_live_turn(int position);
+    void advance_mtp(int token);
     // Host checkpoints contain only the recurrent state. KV stays in the active sequence.
     std::vector<uint8_t> save_window_state(int position);
     std::vector<uint8_t> download_prompt_state(int position, PrefixPoint point = PrefixPoint::PromptEnd);

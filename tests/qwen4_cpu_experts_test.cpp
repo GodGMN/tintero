@@ -17,7 +17,7 @@ int main() {
     }
     constexpr int k = 256;
     std::mt19937 rng(154);
-    for (uint32_t type : {12u, 13u, 14u, 23u}) {
+    for (uint32_t type : {12u, 13u, 14u, 18u, 21u, 23u}) {
         if (!supported(type)) throw std::runtime_error("missing expert quantization");
         const size_t rb = row_bytes(type, k);
         std::vector<uint8_t> weights(rb * k);
@@ -46,7 +46,7 @@ int main() {
             job.token[0] = i;
             run_layer(layer, &job, 1, hidden.data(), kMaxTokens, expected.data() + i * k, 1);
         }
-        for (int n : {1, 2, kMaxTokens}) {
+        for (int n : {1, 2, 3, 4, kMaxTokens}) {
             job.nt = n;
             for (int t = 0; t < n; ++t) {
                 job.token[t] = t;

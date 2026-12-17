@@ -14,6 +14,14 @@ int main() {
     static_assert(!can_resume_prompt_end(128, 129, 131, 1024, 128));
     static_assert(!can_resume_prompt_end(128, 128, 128, 1024, 128));
     static_assert(!can_resume_prompt_end(0, 0, 10, 1024, 128));
+    using qwen4::next_aligned_span;
+    static_assert(next_aligned_span(13001, 13033, 1024, 8192) == 32);
+    static_assert(next_aligned_span(13288, 13320, 1024, 8192) == 24);
+    static_assert(next_aligned_span(13312, 13320, 1024, 8192) == 8);
+    static_assert(next_aligned_span(13001, 18001, 1024, 8192) == 311);
+    static_assert(next_aligned_span(13312, 18001, 1024, 8192) == 4689);
+    static_assert(next_aligned_span(13312, 25000, 1024, 8192) == 8192);
+    static_assert(next_aligned_span(13001, 13312, 1024, 8192) == 311);
     using qwen4::prefix_window_plan;
     using Rows = std::vector<size_t>;
     using qwen4::prefix_edit_point;
