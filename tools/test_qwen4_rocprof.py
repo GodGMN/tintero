@@ -1,9 +1,17 @@
 import unittest
 
-from tools.qwen4_rocprof import compare_gaps, decode_transitions, q6_head_times, qsa_times, split_trace, summarize
+from tools.qwen4_rocprof import compare_gaps, decode_transitions, flash_times, q6_head_times, qsa_times, split_trace, summarize
 
 
 class KernelTrace(unittest.TestCase):
+    def test_flash_separates_modes_and_resources(self):
+        rows = [dict(Kernel_Name=f"void qwen4::attn_flash_rdna4_kernel<{mode}>()", VGPR_Count="80",
+                     LDS_Block_Size=str(lds), Scratch_Size="0", Start_Timestamp="10", End_Timestamp="15")
+                for mode, lds in [("true", 7168), ("false", 7168), ("false", 6144), ("false", 6144)]]
+        rows.append({"Kernel_Name": "qsa_topk_select_kernel"})
+        self.assertEqual(flash_times(rows), {("dense", 80, 7168, 0): [5], ("selected", 80, 7168, 0): [5],
+                                             ("selected", 80, 6144, 0): [5, 5]})
+
     def test_qsa_tracks_pool_gemm_on_its_own_stream(self):
         names = ["setup", "embed_broadcast", "moe_tile_gate_up_iq_q8_kernel", "Cijk_pool",
                  "Cijk_unrelated", "qwen4::(anonymous namespace)::qsa_relu_sum_heads_kernel()",

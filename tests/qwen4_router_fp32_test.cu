@@ -99,8 +99,29 @@ static void test_routing(int tokens, bool tied = false) {
     for (int i = pairs; i < pairs + guard; ++i)
         require(got[i] == -1 && std::isnan(weights[i]), "write past final token");
 
-    qwen4::launch_moe_bucket8(ids, w, tokens, off, tok, bucket_w, pos, experts, count, nullptr);
+    int4* jobs = nullptr;
+    const int capacity = 256 + pairs / 64;
+    if (tokens >= 160) {
+        check(hipMalloc(&jobs, (capacity + 1) * sizeof(int4)));
+        check(hipMemset(jobs, 0xff, (capacity + 1) * sizeof(int4)));
+    }
+    qwen4::launch_moe_bucket8(ids, w, tokens, off, tok, bucket_w, pos, experts, count, nullptr, jobs);
     check(hipGetLastError());
+    if (jobs) {
+        const auto plan = download(jobs, capacity + 1);
+        int next = 0;
+        for (int e = 0; e < 256; ++e) {
+            for (int start = offsets[e]; start < offsets[e + 1]; start += 64) {
+                require(next < capacity, "tile count");
+                const int4 job = plan[next++];
+                require(job.x == e && job.y == start && job.z == std::min(64, offsets[e + 1] - start),
+                        "expert tile");
+            }
+        }
+        while (next < capacity) require(plan[next++].z == 0, "unused tile");
+        require(plan[capacity].x == -1, "write past tile grid");
+        check(hipFree(jobs));
+    }
     require(download(off, 257) == offsets, "expert offsets");
     require(download(count, 1)[0] == int(active.size()), "active count");
     require(download(experts, int(active.size())) == active, "active list");
@@ -200,7 +221,7 @@ int main() {
     check(hipFree(dy));
     check(hipFree(dw));
     check(hipFree(dx));
-    for (int n : {1, 2, 3, 4, 5, 8, 16, 17, 18, 19, 20, 127, 128, 129, 511, 512, 1023, 1024, 1025, 2047, 2048})
+    for (int n : {1, 2, 3, 4, 5, 8, 16, 17, 18, 19, 20, 127, 128, 129, 159, 160, 161, 511, 512, 1023, 1024, 1025, 2047, 2048})
         test_routing(n);
     test_routing(1, true);
     test_routing(4, true);

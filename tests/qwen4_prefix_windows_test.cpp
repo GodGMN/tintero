@@ -15,6 +15,30 @@ int main() {
     static_assert(!can_resume_prompt_end(128, 128, 128, 1024, 128));
     static_assert(!can_resume_prompt_end(0, 0, 10, 1024, 128));
     using qwen4::next_aligned_span;
+    using qwen4::next_prefix_span;
+    static_assert(next_prefix_span(0, 4096, 3072, 2048) == 2048);
+    static_assert(next_prefix_span(2048, 4096, 3072, 2048) == 1024);
+    static_assert(next_prefix_span(3072, 4096, 3072, 2048) == 1024);
+    static_assert(next_prefix_span(3072, 8192, 7168, 2048) == 1024);
+    static_assert(next_prefix_span(4096, 8192, 7168, 2048) == 2048);
+    static_assert(next_prefix_span(4096, 5123, 5120, 2048) == 1024);
+    static_assert(next_prefix_span(5120, 5123, 5120, 2048) == 3);
+    static_assert(next_prefix_span(0, 1024, 0, 2048) == 1024);
+    // Every possible restored boundary must reach the checkpoint exactly,
+    // even if the previous prompt stopped halfway through a compute block.
+    for (size_t total = 1; total <= 16384; ++total) {
+        const size_t checkpoint = (total - 1) / 1024 * 1024;
+        for (size_t start = 0; start < total; start += 1024) {
+            for (size_t off = start; off < total;) {
+                const size_t rows = next_prefix_span(off, total, checkpoint, 2048);
+                if (!rows || rows > 2048 || off + rows > total ||
+                    (off < checkpoint && off + rows > checkpoint) ||
+                    (rows == 2048 && off % 2048) || (off + rows < total && rows % 1024))
+                    throw std::runtime_error("invalid adaptive prefill span");
+                off += rows;
+            }
+        }
+    }
     static_assert(next_aligned_span(13001, 13033, 1024, 8192) == 32);
     static_assert(next_aligned_span(13288, 13320, 1024, 8192) == 24);
     static_assert(next_aligned_span(13312, 13320, 1024, 8192) == 8);

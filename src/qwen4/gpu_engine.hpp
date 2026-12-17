@@ -156,6 +156,7 @@ public:
     int max_context() const;
     int position() const;
     int prefill_chunk_size() const;
+    bool split_prompt_gemm() const;
     int prefill_window_size() const;
 
 private:

@@ -48,6 +48,18 @@ def summarize(events):
     return times, gaps
 
 
+def flash_times(rows):
+    """Group gfx1201 prompt scans by selection mode and allocated resources."""
+    groups = defaultdict(list)
+    for row in rows:
+        match = re.search(r"\battn_flash_rdna4_kernel<(true|false)>", row["Kernel_Name"])
+        if match:
+            mode = "dense" if match[1] == "true" else "selected"
+            resources = tuple(int(row[k]) for k in ("VGPR_Count", "LDS_Block_Size", "Scratch_Size"))
+            groups[(mode,) + resources].append(int(row["End_Timestamp"]) - int(row["Start_Timestamp"]))
+    return groups
+
+
 def qsa_times(rows):
     """Named QSA kernels, pool dot GEMMs and internal gaps of complete top-k chains (ns)."""
     events = sorted((int(r["Start_Timestamp"]), int(r["End_Timestamp"]), r["Kernel_Name"],
@@ -149,11 +161,25 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--compare-gaps", action="store_true",
                       help="Pair short decode gaps at matching positions in two traces (after minus before)")
+    mode.add_argument("--flash", action="store_true",
+                      help="Report dense and selected gfx1201 Flash Attention launches and resources")
     mode.add_argument("--qsa", action="store_true",
                       help="Time QSA kernels and pool dot GEMMs, excluding unnamed index projections")
     mode.add_argument("--q6-head", action="store_true",
                       help="Report fixed-width Q6_K vocabulary GEMV during 35B decode on gfx1201")
     args = parser.parse_args()
+    if args.flash:
+        for path in args.traces:
+            with path.open(newline="") as stream:
+                groups = flash_times(csv.DictReader(stream))
+            if not groups:
+                parser.error(f"{path} has no gfx1201 Flash Attention launches")
+            print(f"{path}  {sum(map(sum, groups.values())) / 1e6:.3f} ms summed")
+            for (mode, vgpr, lds, scratch), times in sorted(groups.items()):
+                print(f"  {mode}  {len(times)} calls  {sum(times)/1e6:.3f} ms total  "
+                      f"{statistics.median(times)/1e6:.4f} ms median  "
+                      f"{vgpr} VGPR  {lds} B LDS  {scratch} B scratch")
+        return
     if args.qsa:
         for path in args.traces:
             print(path)

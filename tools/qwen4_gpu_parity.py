@@ -2468,6 +2468,11 @@ def iq_tile_models(tmp: Path):
             model, split, _ = build_mini_qwen4(tmp, transform_tensors=lambda ts: routed(ts, q4_down=True))
             yield "iq-q4-down", model, split, (161,), 3
 
+    # The gfx1201 tile plan requires eight routes across 256 experts.
+    # Check its lower bound and tails with both resident and remapped slots.
+    model, split, _ = build_mini_qwen4(tmp, transform_tensors=iq_experts, n_experts=256, k_used=8)
+    yield "iq-planned", model, split, (160, 161, 257), 24
+
     # Top-4 routing with four experts sends every token to the IQ1_M gate/up
     # tiles. Cross both the 16-token fast path and the 64-token tile boundary.
     # A 1 MiB cache holds only 12 of the 16 experts in this smaller fixture.
