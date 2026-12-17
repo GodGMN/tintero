@@ -12621,9 +12621,13 @@ struct GpuModel::Impl {
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
     bool doorbell_spin_sync = env_flag_default_on("TINTERO_QWEN4_DOORBELL_SPIN");
     bool doorbell_down_q8_opt = env_flag("TINTERO_QWEN4_DOORBELL_DOWN_Q8");
-    bool doorbell_cpu_opt = env_flag("TINTERO_QWEN4_DOORBELL_CPU") && host_preload_opt && qwen4::cpu::available();
+    bool doorbell_cpu_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL_CPU") && host_preload_opt && qwen4::cpu::available();
     bool doorbell_cpu_ready = false;
     float doorbell_pcie_frac = std::clamp(parse_env_float("TINTERO_QWEN4_DOORBELL_PCIE_FRAC", 0.55f), 0.0f, 1.0f);
+    bool doorbell_pcie_auto = env_flag_default_on("TINTERO_QWEN4_PCIE_AUTO") &&
+                              (std::getenv("TINTERO_QWEN4_DOORBELL_PCIE_FRAC") == nullptr ||
+                               std::getenv("TINTERO_QWEN4_DOORBELL_PCIE_FRAC")[0] == '\0');
+    int doorbell_pcie_auto_samples = 0;
     int doorbell_cpu_admit = []() {
         const char* v = std::getenv("TINTERO_QWEN4_DOORBELL_CPU_ADMIT");
         return (v && *v) ? std::max(0, std::atoi(v)) : 0;
@@ -21191,6 +21195,8 @@ struct GpuModel::Impl {
             slot.n_updates = nu;
             for (int i = 0; i < nu; ++i) slot.updates[i] = cache.row_updates[i];
             // Overlap CPU AVX2 miss evaluation with in-flight PCIe H2D weight DMA on copy_stream!
+            const auto t_overlap0 = std::chrono::steady_clock::now();
+            double cpu_run_us = 0.0;
             if (!cpu_jobs.empty()) {
                 if (doorbell_spin_sync && route_d2h_ev) {
                     while (true) {
@@ -21205,6 +21211,7 @@ struct GpuModel::Impl {
                 const auto t0 = std::chrono::steady_clock::now();
                 qwen4::cpu::run_layer(cpu_layer_desc(L), cpu_jobs.data(), static_cast<int>(cpu_jobs.size()),
                                       h_db_hidden, M_cur, h_db_cpu_parts, cpu_miss_threads);
+                cpu_run_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                 check_cuda(cudaMemcpyAsync(d_db_cpu_parts.ptr, h_db_cpu_parts, size_t(db_cpu_rows) * width * sizeof(float),
                                            cudaMemcpyHostToDevice, copy_stream), "upload doorbell cpu parts");
                 check_cuda(cudaMemcpyAsync(d_db_cpu_slots.ptr, h_db_cpu_slots, size_t(db_cpu_rows) * sizeof(int),
@@ -21212,7 +21219,7 @@ struct GpuModel::Impl {
                 cpu_stat_experts += long(cpu_jobs.size());
                 cpu_stat_rows += db_cpu_rows;
                 ++cpu_stat_calls;
-                cpu_stat_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                cpu_stat_ms += cpu_run_us * 1e-3;
             }
             slot.n_cpu_slots = db_cpu_rows;
             if (!cache.missed.empty() || db_cpu_rows > 0) {
@@ -21226,6 +21233,19 @@ struct GpuModel::Impl {
                     }
                 } else {
                     check_cuda(cudaStreamSynchronize(copy_stream), "sync doorbell miss upload");
+                }
+                if (doorbell_pcie_auto && !cpu_jobs.empty() && !cache.missed.empty()) {
+                    const double total_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_overlap0).count();
+                    const double wait_us = std::max(0.0, total_us - cpu_run_us);
+                    if (wait_us > cpu_run_us * 0.25 + 15.0) {
+                        doorbell_pcie_frac = std::max(0.25f, doorbell_pcie_frac - 0.03f);
+                    } else if (wait_us < 25.0 && cpu_run_us > 120.0) {
+                        doorbell_pcie_frac = std::min(0.85f, doorbell_pcie_frac + 0.03f);
+                    }
+                    if (++doorbell_pcie_auto_samples >= 48) {
+                        doorbell_pcie_auto = false;
+                        std::fprintf(stderr, "tintero: Qwen4 doorbell PcieAuto converged: pcie_frac=%.2f\n", doorbell_pcie_frac);
+                    }
                 }
             }
             std::atomic_ref(slot.host_done).store(round_seq, std::memory_order_release);
