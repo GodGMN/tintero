@@ -611,7 +611,7 @@ struct Weights::Impl {
             return ta.file_offset < tb.file_offset;
         });
         const bool quant_kv_q8 = experts_will_cache && !env_flag_on("TINTERO_QWEN4_KEEP_BF16_KV_PROJ");
-        const bool compact_mtp = experts_will_cache && env_flag_on("TINTERO_QWEN4_COMPACT_MTP");
+        const bool compact_mtp = experts_will_cache && env_flag_on("TINTERO_QWEN4_QUANT_MTP_IQ4");
         int n_kv_q8 = 0, n_mtp_iq4 = 0;
         size_t quant_saved_bytes = 0;
         for (const auto& name : dense_names) {
