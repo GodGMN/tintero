@@ -1,0 +1,15 @@
+{
+  "backend": "sycl",
+  "exe": "build-intel/tintero-qwen4-sycl",
+  "args": [
+    "--model",
+    "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    "--max-context",
+    "2048",
+    "--cache-mib",
+    "8192"
+  ],
+  "tokenizer_from_model": true,
+  "model_name": "qwen4",
+  "sampling": { "temperature": 0.0 }
+}

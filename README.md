@@ -12,6 +12,7 @@ Chat in your browser or connect your coding assistant. Tintero runs [Qwen4-35B-A
 | NVIDIA RTX 30/40/50 series · 12–16 GB VRAM | **Qwen4** or Inkling with 32 GB of system RAM |
 | NVIDIA RTX 30/40/50 series · 24 GB+ VRAM | **Qwen4** or Inkling with 16 GB of system RAM |
 | AMD Radeon | [Qwen4 from source](docs/qwen4/HIP.md) (experimental) or [Inkling](docs/INSTALLER.md) on the RX 7900 XTX and AI PRO R9700 |
+| Intel Arc Pro B50 · 16 GB VRAM | [Qwen4 text generation from source](docs/INTEL.md) on Linux with SYCL and Level Zero (experimental) |
 | Mac with Apple Silicon | [Inkling for macOS](docs/METAL.md), tested on an M5 with 24 GB of unified memory |
 
 ## Quick start

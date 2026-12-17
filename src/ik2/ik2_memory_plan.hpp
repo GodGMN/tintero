@@ -4,6 +4,7 @@
 // Pure C++20 (no CUDA/HIP headers) so it can be unit-tested on CPU-only hosts and MSVC.
 
 #include "ik2_host_store.hpp"
+#include "ik2_loop_q8.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +36,8 @@ struct LayerMemorySpec {
     int visits = 1;
     bool is_core = false;
     size_t raw_slot_bytes = 0;  // gate + up + down for one expert
+    int expert_type = 0;        // optional ggml type (8=Q8_0, 20=IQ4_NL, 40=NVFP4)
+    bool transcoded = false;    // true when Q8_0 coda layer is transcoded to 4-bit at load
 };
 
 struct MemoryPlanInputs {
@@ -72,6 +75,7 @@ struct MemoryPlanInputs {
     size_t dense_vram_bytes = 0;
     size_t lora_vram_bytes = 0;
     size_t drafter_vram_bytes = 0;
+    size_t head_extra_vram_bytes = 0;
     size_t embd_bytes = 0;
 
     // Runtime & KV configuration
@@ -83,6 +87,7 @@ struct MemoryPlanInputs {
     int cache_slots = 1;
     bool slot_park_host = false;
     size_t slot_park_mib = 0;
+    size_t slot_disk_mib = 0;
     std::string kv_format = "f16";
     size_t kv_row_bytes_sliding = 0;
     size_t kv_row_bytes_global = 0;
@@ -96,6 +101,7 @@ struct MemoryPlanInputs {
 
     // Execution plan flags
     bool dense_q8 = false;
+    bool gate_q8 = false;
     bool fast_want = false;
     bool flash_only = false;
     bool use_relb = true;
@@ -125,6 +131,9 @@ struct MemoryPlanInputs {
     int head_rows = 1;
     bool batch_group_moe = false;
     size_t cand_scratch_ints = 0;
+    bool transcode_coda = false;
+    int transcode_coda_target = 0;
+    int transcode_coda_layers = 0;
 
     // Explicit budgets / overrides
     size_t vram_limit = std::numeric_limits<size_t>::max();
@@ -148,6 +157,9 @@ struct MemoryPlanEstimate {
     size_t vram_headroom = 0;          // safety margin
     size_t vram_required = 0;          // total minimum VRAM needed (full --ctx)
     size_t vram_expert_cache_avail = 0;  // VRAM left for hot experts beyond fixed requirements
+    size_t total_expert_bytes = 0;     // total aligned expert bytes on this GPU
+    size_t max_expert_slot_bytes = 0;  // largest aligned expert slot on this GPU
+    bool uniform_expert_slots = false; // true when all layers on this GPU share one slot_bytes
 
     // Host RAM breakdown (evaluated once on GPU 0 / host)
     size_t ram_pinned_experts = 0;
@@ -206,6 +218,66 @@ inline bool needs_kv_f16_unpack_scratch(bool byte_cache_global, bool flash_only)
     return byte_cache_global && !flash_only;
 }
 
+inline size_t expert_slot_bytes_for_type(int ggml_type, int C, int F) {
+    const size_t elems = static_cast<size_t>(std::max(0, C)) * static_cast<size_t>(std::max(0, F));
+    if (ggml_type == 40) return 3 * (elems / 64) * 36;  // NVFP4: 36 B / 64 vals
+    if (ggml_type == 20) return 3 * (elems / 32) * 18;  // IQ4_NL: 18 B / 32 vals
+    if (ggml_type == 8) return 3 * (elems / 32) * 34;   // Q8_0: 34 B / 32 vals
+    return 0;
+}
+
+inline bool has_q8_coda(const MemoryPlanInputs& in) {
+    const int n = static_cast<int>(in.layers.size());
+    if (n < 2) return false;
+    int start = n;
+    while (start > 0 && in.layers[start - 1].expert_type == 8) --start;
+    if (start == 0 || start == n) return false;
+    for (int l = 0; l < start; ++l) {
+        if (in.layers[l].expert_type == 40 || in.layers[l].expert_type == 20) return true;
+    }
+    return false;
+}
+
+// Mutates `in` to reflect load-time transcoding of trailing Q8_0 coda layers to `target_type` (40=NVFP4, 20=IQ4_NL).
+// Returns total expert bytes saved across the transcoded coda layers.
+inline size_t apply_coda_transcode(MemoryPlanInputs& in, int target_type) {
+    const int n = static_cast<int>(in.layers.size());
+    if (n <= 0 || (target_type != 40 && target_type != 20)) return 0;
+    const size_t new_slot = expert_slot_bytes_for_type(target_type, in.C, in.F);
+    if (new_slot == 0) return 0;
+    int start = n;
+    while (start > 0 && in.layers[start - 1].expert_type == 8) --start;
+    const int n_coda = n - start;
+    if (n_coda <= 0) return 0;
+    const size_t E = static_cast<size_t>(std::max(0, in.E));
+    size_t savings = 0;
+    for (int l = start; l < n; ++l) {
+        auto& ly = in.layers[l];
+        if (ly.raw_slot_bytes > new_slot) savings += E * (ly.raw_slot_bytes - new_slot);
+        ly.raw_slot_bytes = new_slot;
+        ly.expert_type = target_type;
+        ly.transcoded = true;
+        if (target_type == 40 && (in.dual_ep || in.dual_tp || ly.dev == in.gpu_index)) {
+            in.dense_vram_bytes += 3 * E * sizeof(float);
+        }
+    }
+    in.transcode_coda = true;
+    in.transcode_coda_target = target_type;
+    in.transcode_coda_layers = n_coda;
+    return savings;
+}
+
+// Total VRAM bytes for looped-core message gate controllers (lp_down, lp_forget, lp_gain) across n_core_layers.
+// When gate_q8 is true, only Q8_ROW weights are stored (no F32 or BF16 copies).
+inline size_t loop_controller_vram_bytes(int n_core_layers, int rank, int C, bool gate_q8, bool gate_bf16) {
+    if (n_core_layers <= 0 || rank <= 0 || C <= 0) return 0;
+    const size_t per_layer = gate_q8
+                                 ? ik2::loop_q8::layer_q8_bytes(rank, C)
+                                 : (ik2::loop_q8::layer_f32_bytes(rank, C) +
+                                    (gate_bf16 ? ik2::loop_q8::layer_bf16_bytes(rank, C) : 0));
+    return static_cast<size_t>(n_core_layers) * per_layer;
+}
+
 inline size_t compute_vram_headroom(const MemoryPlanInputs& in, size_t total_vram_bytes) {
     if (in.has_vram_margin_override) return in.vram_margin_override;
     const size_t card = std::min(total_vram_bytes, in.vram_limit);
@@ -236,8 +308,8 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     const size_t n_rows = static_cast<size_t>(std::max(0, in.n_rows));
     const bool dual = in.dual_ep || in.dual_tp;
 
-    // 1. Resident dense weights, output head, LoRA, drafter on this GPU.
-    est.vram_dense = in.dense_vram_bytes + in.lora_vram_bytes + in.drafter_vram_bytes;
+    // 1. Resident dense weights, output head (including bit-plane delta), LoRA, drafter on this GPU.
+    est.vram_dense = in.dense_vram_bytes + in.lora_vram_bytes + in.drafter_vram_bytes + in.head_extra_vram_bytes;
 
     // 2. KV cache & conv histories on this GPU.
     constexpr int kDraftBlock = 8;
@@ -280,7 +352,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
 
     // 3. Work buffers on this GPU (mirrors ik2_main.cu Work allocations).
-    constexpr int kBlockMax = 8;
+    constexpr int kBlockMax = 16;
     constexpr int kRelbRows = 512;
     constexpr int kGroupMax = 8;
     constexpr int kGroupRouteSlots = 512;
@@ -302,8 +374,8 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     work_v += (Tm * static_cast<size_t>(in.H) * static_cast<size_t>(in.d_rel) + Tm * static_cast<size_t>(in.H) +
                2 * Tm * static_cast<size_t>(in.KV) * 4) * sizeof(float);        // rr, sink, dyn
 
-    size_t lg_cap = std::max(size_t(8) * static_cast<size_t>(in.H) * static_cast<size_t>(in.ctx) +
-                                 size_t(8) * static_cast<size_t>(in.H) * 128 * 130,
+    size_t lg_cap = std::max(size_t(kBlockMax) * static_cast<size_t>(in.H) * static_cast<size_t>(in.ctx) +
+                                 size_t(kBlockMax) * static_cast<size_t>(in.H) * 128 * 130,
                              size_t(64) << 20);
     if (in.flash_only && in.fast_want) {
         if (in.is_hip) {
@@ -313,7 +385,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
             const size_t exp_lg = (S8 * std::max(C, F) * sizeof(uint16_t) + sizeof(float) - 1) / sizeof(float);
             lg_cap = std::max({flash, short_attn, exp_lg});
         } else {
-            lg_cap = std::max(size_t(64) << 20, size_t(8) * static_cast<size_t>(in.H) * 128 * 130);
+            lg_cap = std::max(size_t(64) << 20, size_t(kBlockMax) * static_cast<size_t>(in.H) * 128 * 130);
         }
     }
     work_v += lg_cap * sizeof(float);                                           // lg
@@ -331,7 +403,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
     if (in.sparse_decode) work_v += static_cast<size_t>(in.KV) * kSparsePages * sizeof(int);
     work_v += T_buf * sizeof(int) + T_buf * E * sizeof(float) + S_buf * 2 * sizeof(int);  // pos, rlog, route_d
-    const size_t max_rows_h = std::max({size_t(64), T_buf, static_cast<size_t>(in.batch_rows) * K});
+    const size_t max_rows_h = std::max({size_t(kBlockMax) * K, size_t(64), T_buf, static_cast<size_t>(in.batch_rows) * K});
     work_v += (T_buf * C + 2 * F * C + max_rows_h * F) * sizeof(uint16_t);      // ex16, w16, h16
     const size_t gu32_bytes = 4 * std::max({
         Tm * C,
@@ -368,7 +440,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
     work_v += (2 + 2 * size_t(kCandCap)) * sizeof(int);                         // cand_d
     work_v += in.cand_scratch_ints * sizeof(int);                               // cand_part
-    const size_t eff_head_rows = static_cast<size_t>(std::max(in.head_rows, in.batch_rows));
+    const size_t eff_head_rows = static_cast<size_t>(std::max({in.head_rows, kBlockMax, in.batch_rows}));
     work_v += eff_head_rows * n_rows * sizeof(float);                           // logits
     if (in.n_pass > 1) {
         const size_t n_core = static_cast<size_t>(std::max(0, in.core1 - in.core0));
@@ -380,7 +452,11 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
         work_v += 3 * Tm * C * sizeof(float);                                   // lp_in
         work_v += 3 * Tm * (2 * static_cast<size_t>(in.rank) + 2) * sizeof(float);      // lp_g
         work_v += 3 * Tm * static_cast<size_t>(in.rank) * sizeof(float);        // lp_a
-        work_v += 2 * Tm * C * sizeof(float);                                   // lp_f
+        if (in.gate_q8) {
+            work_v += 2 * static_cast<size_t>(in.rank) * C * sizeof(float);     // lp_f (reusable dequantized D scratch)
+        } else {
+            work_v += 2 * Tm * C * sizeof(float);                               // lp_f
+        }
     }
     if (in.suffix_window >= 8 && in.gpu_index == 0) {
         const size_t sw = static_cast<size_t>(in.suffix_window);
@@ -398,6 +474,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
 
     // 4. Minimum expert cache VRAM on this GPU.
     size_t max_sb_gpu = 0;
+    size_t min_sb_gpu = std::numeric_limits<size_t>::max();
     size_t total_exp_gpu = 0;
     size_t total_exp_all_aligned = 0;
     size_t total_exp_all_raw = 0;
@@ -415,12 +492,16 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
         ++layers_on_gpu;
         const size_t slot_gpu = in.dual_tp ? align_up((ly.raw_slot_bytes + 1) / 2, 256) : sb_full;
         max_sb_gpu = std::max(max_sb_gpu, slot_gpu);
+        min_sb_gpu = std::min(min_sb_gpu, slot_gpu);
         total_exp_gpu += E * slot_gpu;
     }
     if (in.dual_ep) {
         const double share = (in.gpu_index == 1) ? in.ep_share : (1.0 - in.ep_share);
         total_exp_gpu = static_cast<size_t>(std::ceil(static_cast<double>(total_exp_gpu) * std::clamp(share, 0.0, 1.0)));
     }
+    est.total_expert_bytes = total_exp_gpu;
+    est.max_expert_slot_bytes = max_sb_gpu;
+    est.uniform_expert_slots = (layers_on_gpu > 0 && min_sb_gpu == max_sb_gpu);
 
     if (in.resident_only || in.fits_all_experts) {
         est.vram_expert_cache_min = total_exp_gpu;
@@ -495,8 +576,16 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     }
 
     if (in.slot_park_host && in.batch_width == 1 && in.cache_slots > 1) {
-        // SlotStorage::allocate immediately pins slab(0) (one conversation cache).
-        est.ram_slot_park = kv_full_single + conv_hist_single;
+        const size_t full = kv_full_single + conv_hist_single;
+        if (in.slot_disk_mib) {
+            // Packed slots stage the incoming and outgoing payloads during a swap.
+            const size_t ram = in.slot_park_mib << 20;
+            const size_t transfer = std::min(full, std::max(ram, in.slot_disk_mib << 20));
+            est.ram_slot_park = 2 * transfer + std::min(ram, size_t(in.cache_slots - 2) * full);
+        } else {
+            // Pinned-only mode immediately allocates the first full slab.
+            est.ram_slot_park = full;
+        }
     }
     if (in.serve_mode && in.fits_all_experts && in.host_mmap && !in.managed_experts) {
         est.ram_embd_owned = in.embd_bytes;
@@ -506,6 +595,18 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     est.ram_required =
         est.ram_pinned_experts + est.ram_pinned_work + est.ram_slot_park + est.ram_embd_owned + est.ram_margin;
     return est;
+}
+
+inline bool can_fit_resident(const MemoryPlanInputs& base, const DeviceMemoryInfo& dev) {
+    MemoryPlanInputs probe = base;
+    probe.fits_all_experts = true;
+    probe.gpu_served = false;
+    probe.use_host_store = false;
+    probe.host_mmap = true;
+    probe.dense_q8 = true;
+    probe.fast_want = true;
+    const MemoryPlanEstimate est = estimate_memory_plan(probe, dev);
+    return est.vram_required <= dev.free_bytes && est.vram_expert_cache_min <= probe.cache_limit;
 }
 
 inline MemoryCheckResult check_memory_plan(const MemoryPlanInputs& in, const DeviceMemoryInfo& dev,
@@ -542,8 +643,11 @@ inline MemoryCheckResult check_memory_plan(const MemoryPlanInputs& in, const Dev
            << " [dense " << format_gib(e.vram_dense)
            << ", kv(" << in.kv_format << " ctx=" << report_ctx << ") " << format_gib(std::max(e.vram_kv_initial, e.vram_kv_full))
            << ", work " << format_gib(e.vram_work)
-           << ", experts>=" << format_gib(e.vram_expert_cache_min)
-           << ", margin " << format_gib(e.vram_headroom) << "] / "
+           << ", experts>=" << format_gib(e.vram_expert_cache_min);
+        if (in.transcode_coda) {
+            os << " (coda 4-bit: " << in.transcode_coda_layers << "L)";
+        }
+        os << ", margin " << format_gib(e.vram_headroom) << "] / "
            << format_gib(dev.free_bytes) << " free";
         if (dev.clamped_nvml) os << " (NVML)";
         else if (dev.clamped_dxgi) os << " (DXGI)";
@@ -611,8 +715,14 @@ inline MemoryCheckResult check_memory_plan(const MemoryPlanInputs& in, const Dev
             if (in.chunk > 512 && e.vram_work >= (size_t(256) << 20)) {
                 err << "\n    - Reduce --chunk (currently " << in.chunk << ") to shrink work buffers.";
             }
+            if (in.n_pass > 1 && !in.gate_q8) {
+                err << "\n    - Set IK2_GATE_Q8=1 to quantize looped-core controllers to Q8_ROW and save VRAM.";
+            }
             if (in.resident_only) {
                 err << "\n    - Unset IK2_RESIDENT_ONLY to allow streaming experts from RAM/disk.";
+            }
+            if (!in.transcode_coda && has_q8_coda(in)) {
+                err << "\n    - Set IK2_TRANSCODE_CODA=auto to transcode Q8_0 coda layers to 4-bit (~1.9 GiB VRAM saved).";
             }
         }
         if (!res.cache_limit_ok) {

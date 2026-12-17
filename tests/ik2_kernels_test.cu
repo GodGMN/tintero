@@ -11,6 +11,8 @@
 //     real model's seams cover them.)
 #include "../src/ik2/ik2_iq_tables.h"
 #include "../src/ik2/ik2_kernels.cuh"
+#include "../src/ik2/ik2_loop_q8.hpp"
+#include "../src/ik2/ik2_served_policy.hpp"
 
 #include <cuda_fp16.h>
 
@@ -20,6 +22,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace ik2::k {
@@ -965,7 +969,124 @@ void test_rdna3_loop_gate() {
     expect("three in-place BF16 loop gates vs FP64", host(dx, expected.size()), expected, 2e-5, 2e-6);
     release({dx, dm, scratch, dw});
 }
+#endif
 
+void test_loop_gate_q8() {
+    using namespace ik2::loop_q8;
+    std::mt19937 gen(202607);
+    std::normal_distribution<float> dist_act(0.0f, 1.0f);
+    std::normal_distribution<float> dist_d(0.0f, 0.015f);
+    std::normal_distribution<float> dist_fg(0.0f, 0.03f);
+
+    // 1. GPU f32_to_q8_row and q8_row_to_f32 parity against host Q8_ROW helpers (including odd sizes).
+    for (const auto [rows, cols] : {std::pair{64, 4608}, std::pair{2304, 64}, std::pair{7, 13}}) {
+        std::vector<float> src((size_t) rows * cols);
+        for (float& v : src) v = dist_fg(gen);
+        for (int c = 0; c < cols; ++c) src[c] = 0.0f;                 // row 0: all zeros
+        if (rows > 1) for (int c = 0; c < cols; ++c) src[cols + c] = -2.5f;  // row 1: constant
+        if (rows > 2) src[2 * cols] = 50.0f;                          // row 2: outlier
+
+        const auto h_q8 = quantize_f32_to_q8_row(src, rows, cols);
+        std::vector<float> h_deq(src.size());
+        dequantize_q8_row_to_f32(h_q8.data(), rows, cols, h_deq.data());
+        std::vector<double> h_deq_d(h_deq.begin(), h_deq.end());
+
+        float* d_src = dev(src);
+        uint8_t* d_q8 = dev_n<uint8_t>(h_q8.size());
+        float* d_deq = dev_n<float>(src.size());
+        k::f32_to_q8_row(d_src, rows, cols, d_q8, 0);
+        const auto g_q8 = host(d_q8, h_q8.size());
+        expect_true("f32_to_q8_row matches host bytes", g_q8 == h_q8);
+        k::q8_row_to_f32(d_q8, rows, cols, d_deq, 0);
+        expect("q8_row_to_f32 matches host", host(d_deq, src.size()), h_deq_d, 1e-6, 1e-6);
+        release({d_src, d_deq});
+        release({d_q8});
+    }
+
+    // 2. Small-M (T=1, T=4, T=8) and tiled (T=11) Q8_ROW loop_gates vs CPU Q8 reference (exact Inkling-2-Mini C=2304, R=64).
+    for (const auto [T, n_gates, C, R] : {std::tuple{1, 3, 2304, 64}, std::tuple{4, 3, 2304, 64},
+                                          std::tuple{8, 1, 2304, 64}, std::tuple{11, 1, 2304, 64},
+                                          std::tuple{3, 2, 17, 13}}) {
+        const float eps = 1e-6f;
+        const size_t TC = (size_t) T * C;
+        std::vector<float> x(n_gates * TC), m(n_gates * TC);
+        for (float& v : x) v = dist_act(gen);
+        for (float& v : m) v = dist_act(gen);
+        float *dx = dev(x), *dm = dev(m);
+        float* dsc = dev_n<float>((size_t) n_gates * T * (2 * R + 2));
+        std::vector<uint8_t*> d_blobs;
+        k::LoopGate gt[3]{};
+        std::vector<double> want(n_gates * TC);
+        for (int j = 0; j < n_gates; ++j) {
+            std::vector<float> D((size_t) R * 2 * C), F((size_t) C * R), G((size_t) C * R);
+            for (float& v : D) v = dist_d(gen);
+            for (float& v : F) v = dist_fg(gen);
+            for (float& v : G) v = dist_fg(gen);
+            const auto Dq = quantize_f32_to_q8_row(D, R, 2 * C);
+            const auto Fq = quantize_f32_to_q8_row(F, C, R);
+            const auto Gq = quantize_f32_to_q8_row(G, C, R);
+            std::vector<float> y_cpu(TC);
+            loop_gate_q8_cpu(x.data() + j * TC, m.data() + j * TC, Dq.data(), Fq.data(), Gq.data(), T, C, R, eps,
+                             y_cpu.data(), false);
+            for (size_t i = 0; i < TC; ++i) want[j * TC + i] = y_cpu[i];
+            uint8_t *dD = dev(Dq), *dF = dev(Fq), *dG = dev(Gq);
+            d_blobs.push_back(dD);
+            d_blobs.push_back(dF);
+            d_blobs.push_back(dG);
+            // Exercise in-place y == x aliasing on every call.
+            gt[j] = {dx + j * TC, dm + j * TC, nullptr, nullptr, nullptr, dx + j * TC, {}, {dD, dF, dG}};
+        }
+        k::loop_gates(gt, n_gates, T, C, R, eps, dsc, 0);
+        expect("loop_gates Q8_ROW in-place vs CPU Q8 reference", host(dx, want.size()), want, 2e-4, 2e-4);
+        release({dx, dm, dsc});
+        for (uint8_t* p : d_blobs) release({p});
+    }
+
+    // 3. Prefill fused 2-limb DP4A apply+blend kernel (R=64 Inkling-2-Mini and R=80 > 64 non-aligned C).
+    for (const auto [T, C, R] : {std::tuple{32, 2304, 64}, std::tuple{17, 131, 80}}) {
+        const size_t TC = (size_t) T * C;
+        std::vector<float> x(TC), m(TC), g((size_t) T * R), F((size_t) C * R), G((size_t) C * R);
+        for (float& v : x) v = dist_act(gen);
+        for (float& v : m) v = dist_act(gen);
+        for (float& v : g) v = dist_act(gen);
+        for (float& v : F) v = dist_fg(gen);
+        for (float& v : G) v = dist_fg(gen);
+        const auto Fq = quantize_f32_to_q8_row(F, C, R);
+        const auto Gq = quantize_f32_to_q8_row(G, C, R);
+        std::vector<double> want(TC);
+        const float* f_sc = scales_ptr(Fq.data());
+        const int8_t* f_w = weights_ptr(Fq.data(), C);
+        const float* g_sc = scales_ptr(Gq.data());
+        const int8_t* g_w = weights_ptr(Gq.data(), C);
+        const size_t stride = row_stride(R);
+        std::vector<int8_t> ghi(R), glo(R);
+        for (int t = 0; t < T; ++t) {
+            float gs = 0.0f;
+            quantize_two_limb_i8(g.data() + (size_t) t * R, R, ghi.data(), glo.data(), gs);
+            for (int c = 0; c < C; ++c) {
+                int32_t afh = 0, afl = 0, agh = 0, agl = 0;
+                for (int r = 0; r < R; ++r) {
+                    afh += (int32_t) f_w[(size_t) c * stride + r] * ghi[r];
+                    afl += (int32_t) f_w[(size_t) c * stride + r] * glo[r];
+                    agh += (int32_t) g_w[(size_t) c * stride + r] * ghi[r];
+                    agl += (int32_t) g_w[(size_t) c * stride + r] * glo[r];
+                }
+                const double fv = ((double) afh + (double) afl / 254.0) * (double) (f_sc[c] * gs);
+                const double gv = ((double) agh + (double) agl / 254.0) * (double) (g_sc[c] * gs);
+                const size_t idx = (size_t) t * C + c;
+                want[idx] = (1.0 - std::tanh(fv)) * x[idx] + std::tanh(gv) * m[idx];
+            }
+        }
+        float *dx = dev(x), *dm = dev(m), *dg = dev(g);
+        uint8_t *dF = dev(Fq), *dG = dev(Gq);
+        k::loop_gate_apply_q8_dp4a(dx, dm, dg, dF, dG, T, C, R, dx, 0);
+        expect("loop_gate_apply_q8_dp4a in-place vs CPU 2-limb reference", host(dx, want.size()), want, 1e-4, 1e-4);
+        release({dx, dm, dg});
+        release({dF, dG});
+    }
+}
+
+#ifdef STRATA_USE_HIP
 void test_iq4nl_gate_cancellation() {
     constexpr int C = 512, F = 2;
     constexpr size_t row_bytes = C / 32 * 18, gate_bytes = F * row_bytes;
@@ -1720,17 +1841,13 @@ float e4m3fn_to_f32_host(uint8_t q);
 // 1 to 8 heads a K / V head, linear and ring caches, a window, the bias within and past its extent, the sink, a
 // first token, a context shorter than a step, splits with and without keys; the FP8 cache with every finite byte
 // (the subnormals among them).
-#ifdef STRATA_USE_HIP
 constexpr int attention_formats[] = {0, 1, 2, 3, 4}; // Half, E4M3 rows/pages, E2M1 rows/pages.
-#else
-constexpr int attention_formats[] = {0, 1, 3};
-#endif
 
 k::Fp8KvLayout test_fp8_layout(int format, int ring) {
+    if (format == 2 || format == 4) return k::Fp8KvLayout::global_pages(format == 4);
     if (format == 3) return k::Fp8KvLayout::global_fp4();
 #ifdef STRATA_USE_HIP
     if (format == 5) return k::Fp8KvLayout::fp4_ring(ring);
-    if (format == 2 || format == 4) return k::Fp8KvLayout::global_pages(format == 4);
 #endif
     return ring;
 }
@@ -2102,12 +2219,14 @@ void test_sparse_decode() {
                 CU(cudaFree(dgate)); CU(cudaFree(out)); CU(cudaFree(scratch)); CU(cudaFree(out16));
             }
 
-            // Block sparse decode (attn_block_fp8 with sparse_pages) across NT=1, 2, 3 and page-boundary crossings.
+            // Block sparse decode (attn_block_fp8 with sparse_pages) across NT=1, 2, 3, multi-tile (T=12, 16) and page-boundary crossings.
             struct BlockCase { int pos0, T; const char* tag; };
             const BlockCase block_cases[] = {
                 {32768, 2, "T=2 (NT=1)"},
                 {32830, 5, "T=5 page-crossing (NT=2)"},
                 {32828, 8, "T=8 page-crossing (NT=3)"},
+                {32824, 12, "T=12 page-crossing (multi-tile)"},
+                {32820, 16, "T=16 page-crossing (multi-tile)"},
             };
             for (const auto& bc : block_cases) {
                 const int T = bc.T, pos0 = bc.pos0;
@@ -2457,10 +2576,11 @@ void test_attn_flash() {
         {3, 0, 1 << 30, 23, 0, 7, "verify attention from 0, empty splits", true},
         {1, 33, 1 << 30, 23, 0, 3, "verify one column tile", true},
         {2, 95, 1 << 30, 23, 0, 3, "verify two column tiles", true},
-#ifdef STRATA_USE_HIP
         {8, 127, 64, 35, 0, 3, "verify attention with an unaligned window", true},
         {8, 127, 64, 35, 80, 3, "verify attention ring, three column tiles", true},
-#endif
+        {12, 127, 64, 35, 0, 3, "verify attention 12 tokens", true},
+        {16, 127, 64, 35, 0, 3, "verify attention 16 tokens", true},
+        {16, 127, 64, 35, 80, 3, "verify attention 16 tokens ring", true},
     };
 #ifdef STRATA_USE_HIP
     for (int t = 4; t <= 7; ++t)
@@ -4478,6 +4598,68 @@ void test_draft_attn_online() {
     CU(cudaGraphDestroy(graph));
     CU(cudaStreamDestroy(stream));
     release({dk16, dv16});
+
+    // Verify DFlash2 online attention for 12 and 16 queries (single and batched active=2).
+    for (int nq_wide : {12, 16}) {
+        constexpr int active = 2;
+        const int nk_w = nc + nq_wide;
+        auto qw = fvec((size_t) active * nq_wide * H * D, 1.5f);
+        auto kcw = fvec((size_t) active * cap * Hkv * D, 1.0f);
+        auto vcw = fvec((size_t) active * cap * Hkv * D, 1.0f);
+        auto kbw = fvec((size_t) active * nq_wide * Hkv * D, 1.0f);
+        auto vbw = fvec((size_t) active * nq_wide * Hkv * D, 1.0f);
+        std::vector<int> pos_w(active * nq_wide);
+        const int p_slot[active] = {P, P - 7};
+        for (int a = 0; a < active; ++a)
+            for (int qi = 0; qi < nq_wide; ++qi) pos_w[a * nq_wide + qi] = p_slot[a] + qi;
+        std::vector<int> slot_ids = {1, 0};
+        auto *dqw = dev(qw), *dkcw = dev(kcw), *dvcw = dev(vcw), *dkbw = dev(kbw), *dvbw = dev(vbw);
+        auto *dpw = dev(pos_w), *dslots = dev(slot_ids);
+        auto *scrw = dev_n<float>((size_t) active * 8 * H * 16 * 130);
+        auto *outw = dev_n<float>((size_t) active * nq_wide * H * D);
+        std::vector<double> want_w((size_t) active * nq_wide * H * D, 0.0);
+        for (int a = 0; a < active; ++a) {
+            const int ps = p_slot[a], sl = slot_ids[a];
+            const int klo = std::max(0, ps - window), ncs = ps - klo, nks = ncs + nq_wide;
+            for (int h = 0; h < H; ++h) {
+                const int g = h / (H / Hkv);
+                for (int qi = 0; qi < nq_wide; ++qi) {
+                    std::vector<double> sc(nks, -INFINITY);
+                    double mx = -INFINITY;
+                    for (int j = 0; j < nks; ++j) {
+                        if (j < ncs && klo + j < ps + qi - window) continue;
+                        const float* kr = j < ncs
+                            ? kcw.data() + ((size_t) sl * cap + (klo + j) % cap) * Hkv * D + (size_t) g * D
+                            : kbw.data() + ((size_t) a * nq_wide + (j - ncs)) * Hkv * D + (size_t) g * D;
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d)
+                            dot += (double) qw[((size_t) (a * nq_wide + qi) * H + h) * D + d] * kr[d];
+                        sc[j] = dot * scale;
+                        mx = std::max(mx, sc[j]);
+                    }
+                    double den = 0.0;
+                    for (int j = 0; j < nks; ++j) if (sc[j] > -INFINITY) { sc[j] = std::exp(sc[j] - mx); den += sc[j]; }
+                    for (int d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (int j = 0; j < nks; ++j) {
+                            if (sc[j] == -INFINITY) continue;
+                            const float* vr = j < ncs
+                                ? vcw.data() + ((size_t) sl * cap + (klo + j) % cap) * Hkv * D + (size_t) g * D
+                                : vbw.data() + ((size_t) a * nq_wide + (j - ncs)) * Hkv * D + (size_t) g * D;
+                            acc += sc[j] * vr[d];
+                        }
+                        want_w[((size_t) (a * nq_wide + qi) * H + h) * D + d] = acc / den;
+                    }
+                }
+            }
+        }
+        k::dflash2_attn(dqw, dkcw, dvcw, dpw, window, dkbw, dvbw, nq_wide, H, Hkv, scale, 8, scrw, outw, 0, cap, active, dslots);
+        expect(nq_wide == 12 ? "dflash2_attn nq=12 active=2" : "dflash2_attn nq=16 active=2",
+               host(outw, want_w.size()), want_w, 1e-4, 2e-5);
+        (void) nk_w;
+        release({dqw, dkcw, dvcw, dkbw, dvbw, scrw, outw});
+        release({dpw, dslots});
+    }
     // Also verify vectorized multi-token mv_f16_rows (T=5, K=256)
     constexpr int N = 35, K = 256, T = 5;
     std::vector<uint16_t> W(N * K);
@@ -5273,8 +5455,8 @@ int main(int argc, char** argv) {
     test_attn_res(1, 2304);
     test_attn_probs();
     test_route(384);
-#ifdef STRATA_USE_HIP
     test_fp4_kv_write(true);
+#ifdef STRATA_USE_HIP
     test_route(128);
     test_project_route();
 #endif
@@ -5304,6 +5486,7 @@ int main(int argc, char** argv) {
     test_argmax();
     test_attn_f16();
     test_round2_fused();
+    test_loop_gate_q8();
     test_fp8_kv();
     test_fp4_kv_write();
     test_round6();
@@ -5330,8 +5513,8 @@ int main(int argc, char** argv) {
     test_q8_sequence_widths();
     test_q8_verify_widths();
 #endif
-#ifdef STRATA_USE_HIP
     test_sequence_attention(257, 8, false, false, true);
+#ifdef STRATA_USE_HIP
     test_sequence_attention(238, 8, false, true, false, true);
 #endif
     test_sequence_attention(256, 1, false);

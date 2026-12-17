@@ -16,6 +16,7 @@ import os
 import platform
 import random
 import re
+import signal
 import socket
 import statistics
 import subprocess
@@ -45,7 +46,8 @@ except OSError:
     MAYA_VERSION = None
 
 SAFE_RUNTIME_ENV_KEYS = frozenset({
-    "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_ELASTIC_KV",
+    "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_ELASTIC_KV",
+    "TINTERO_QWEN4_VRAM_RESERVE_MIB",
     "TINTERO_QWEN4_BUFFERED_EXPERTS",
     "TINTERO_QWEN4_PREFIX", "TINTERO_QWEN4_PREFIX_TRIM", "TINTERO_QWEN4_PREFIX_FORK",
     "TINTERO_QWEN4_APPEND_END",
@@ -2698,8 +2700,27 @@ def _wait_server_ready(client: TinteroClient, proc: subprocess.Popen, timeout_s:
 
 
 def _stop_managed_server(proc: subprocess.Popen) -> None:
+    stdin = getattr(proc, "stdin", None)
+    if stdin is not None:
+        try:
+            stdin.close()
+        except OSError:
+            pass
     if proc.poll() is not None:
         return
+    if stdin is not None:
+        try:
+            proc.wait(timeout=30)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if sys.platform == "win32" and hasattr(signal, "CTRL_BREAK_EVENT"):
+        try:
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+            proc.wait(timeout=30)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
     try:
         proc.terminate()
         proc.wait(timeout=30)
@@ -2709,6 +2730,28 @@ def _stop_managed_server(proc: subprocess.Popen) -> None:
             proc.wait(timeout=10)
         except (OSError, subprocess.SubprocessError):
             pass
+
+
+def _cleanup_temp_dir(
+    temp_dir: tempfile.TemporaryDirectory,
+    log: Any = None,
+    *,
+    retries: int = 5,
+    delay_s: float = 0.2,
+) -> None:
+    """Clean up a temporary directory without discarding a completed report on Windows file-lock errors."""
+    last_exc: OSError | None = None
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        try:
+            temp_dir.cleanup()
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(delay_s)
+    if log is not None and last_exc is not None:
+        log(f"[doctor] warning: could not remove temporary directory ({last_exc}); continuing to save report.")
 
 
 # ------------------------------------------------------------------------------------------------ orchestrator
@@ -2798,6 +2841,7 @@ def run_doctor(
                 "--config", str(managed_cfg_path),
                 "--host", "127.0.0.1",
                 "--port", str(port),
+                "--parent-pipe",
             ]
             if model_path:
                 cmd.extend(["--model", str(model_path)])
@@ -2805,10 +2849,16 @@ def run_doctor(
                 cmd.extend(["--api-key", api_key])
             env = {**os.environ, "MAYA_SERVER_LOG": "0"}
             log(f"[doctor] starting temporary local Tintero server on 127.0.0.1:{port} ...")
-            managed_proc = subprocess.Popen(
-                cmd, cwd=str(root), env=env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(root),
+                "env": env,
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if sys.platform == "win32" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+                popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            managed_proc = subprocess.Popen(cmd, **popen_kwargs)
             effective_url = f"http://127.0.0.1:{port}"
             client = TinteroClient(effective_url, api_key=api_key, timeout=request_timeout)
             _wait_server_ready(client, managed_proc, timeout_s=startup_timeout)
@@ -2985,7 +3035,7 @@ def run_doctor(
         if managed_proc is not None:
             _stop_managed_server(managed_proc)
         if temp_dir is not None:
-            temp_dir.cleanup()
+            _cleanup_temp_dir(temp_dir, log=log)
         if own_nvml:
             reader._stop()
 

@@ -151,6 +151,21 @@ bool write_synthetic_gguf(const fs::path& path, int n_layers, size_t layer_bytes
 }
 
 int test_memory_plan_scenarios() {
+    {
+        auto in = make_inkling2_mini_inputs();
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        const auto single = estimate_memory_plan(in, dev);
+        in.cache_slots = 3;
+        in.slot_park_host = true;
+        in.slot_park_mib = 16;
+        in.slot_disk_mib = 64;
+        const auto packed = estimate_memory_plan(in, dev);
+        if (packed.vram_kv_full != single.vram_kv_full || packed.ram_slot_park != (144u << 20)) {
+            std::fprintf(stderr, "expected one device cache, two 64 MiB transfers and 16 MiB retained\n");
+            return 1;
+        }
+    }
+
     // 1a. Healthy RTX 4070 12 GB (Windows) with cuda-12gb-tiered.json (GPU-served, 32K FP4-global).
     {
         auto in = make_inkling2_mini_inputs();
@@ -385,32 +400,93 @@ int test_memory_plan_scenarios() {
         }
     }
 
+    // 1l. Bit-plane LM head VRAM accounting: split-plane (~4.4 MiB net) fits comfortably on 12 GB,
+    // while attached mode (+253 MiB) increases vram_dense and vram_required by the exact delta.
+    {
+        auto base = make_inkling2_mini_inputs();
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, true, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(20) << 30};
+        const auto res_base = check_memory_plan(base, dev, ram);
+
+        auto split = base;
+        split.head_extra_vram_bytes = size_t(4560000);  // ~4.35 MiB net delta for split-plane Q8_0
+        const auto res_split = check_memory_plan(split, dev, ram);
+        if (!res_split.ok || res_split.estimate.vram_dense != res_base.estimate.vram_dense + split.head_extra_vram_bytes ||
+            res_split.vram_required != res_base.vram_required + split.head_extra_vram_bytes) {
+            std::fprintf(stderr, "1l expected split-plane bitplane delta to fit on 4070 and match exact vram_dense\n");
+            return 12;
+        }
+
+        auto attached = base;
+        attached.head_extra_vram_bytes = size_t(253) << 20;
+        const auto res_att = check_memory_plan(attached, dev, ram);
+        if (res_att.vram_required != res_base.vram_required + attached.head_extra_vram_bytes) {
+            std::fprintf(stderr, "1l expected attached bitplane delta in vram_required\n");
+            return 13;
+        }
+    }
+
+    // 2d. 16 GB CUDA card with coda transcode (L0..19 4-bit + L20..23 Q8_0 -> 4-bit): 12.81 GiB uniform fits resident.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.is_windows = false;
+        in.H = 24;
+        in.rank = 64;
+        in.dense_vram_bytes = size_t(1380) << 20;
+        in.chunk = 512;
+        in.fits_all_experts = true;
+        in.gpu_served = false;
+        in.host_mmap = true;
+        in.use_fast_load = true;
+        const size_t sb4 = expert_slot_bytes_for_type(20, in.C, in.F);
+        const size_t sb8 = expert_slot_bytes_for_type(8, in.C, in.F);
+        for (int l = 0; l < in.n_layer; ++l) {
+            in.layers[l].expert_type = l < 20 ? 20 : 8;
+            in.layers[l].raw_slot_bytes = l < 20 ? sb4 : sb8;
+        }
+        DeviceMemoryInfo dev16{size_t(15900) << 20, size_t(16384) << 20, false, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(16) << 30};
+        if (can_fit_resident(in, dev16)) {
+            std::fprintf(stderr, "2d raw 14.71 GiB experts should not fit resident on 16 GB\n");
+            return 14;
+        }
+        apply_coda_transcode(in, 20);
+        const auto res = check_memory_plan(in, dev16, ram);
+        if (!res.ok || !res.estimate.uniform_expert_slots ||
+            res.estimate.total_expert_bytes != 13759414272ULL ||
+            res.estimate.max_expert_slot_bytes != 4478976ULL) {
+            std::fprintf(stderr, "2d expected 16 GB resident with coda transcode to pass, got ok=%d err:\n%s\n",
+                         (int)res.ok, res.error.c_str());
+            return 15;
+        }
+    }
+
     // 3a. Default dense Q8 policy in partial-cache / 16 GB / 3-tier fallback.
     {
         // Fallback (!fits && !gpu_served) with planar Q8 weights and no IK2_DENSE override -> Q8 stays on.
         if (!should_use_dense_q8(false, false, false, false, true)) {
             std::fprintf(stderr, "3a expected fallback with planar Q8 weights to enable dense Q8 by default\n");
-            return 14;
+            return 30;
         }
         // Explicit IK2_DENSE=f16 override disables dense Q8 even when planar Q8 is supported.
         if (should_use_dense_q8(false, true, false, false, true)) {
             std::fprintf(stderr, "3a expected explicit IK2_DENSE=f16 override to disable dense Q8\n");
-            return 15;
+            return 31;
         }
         // Fallback without planar Q8 support stays FP16 unless IK2_DENSE=q8 was requested.
         if (should_use_dense_q8(false, false, false, false, false)) {
             std::fprintf(stderr, "3a expected non-planar fallback without IK2_DENSE to stay FP16\n");
-            return 16;
+            return 32;
         }
         if (!should_use_dense_q8(true, true, false, false, false)) {
             std::fprintf(stderr, "3a expected explicit IK2_DENSE=q8 to enable dense Q8\n");
-            return 17;
+            return 33;
         }
         // Resident (fits) or GPU-served keeps dense blocks enabled by default when IK2_DENSE is unset.
         if (!should_use_dense_q8(false, false, true, false, false) ||
             !should_use_dense_q8(false, false, false, true, false)) {
             std::fprintf(stderr, "3a expected fits/gpu_served without IK2_DENSE to keep dense Q8 enabled\n");
-            return 18;
+            return 34;
         }
     }
 
@@ -419,15 +495,15 @@ int test_memory_plan_scenarios() {
     {
         if (needs_kv_f16_unpack_scratch(true, true)) {
             std::fprintf(stderr, "3b expected flash_only to skip kv_k16/kv_v16 unpack scratch\n");
-            return 19;
+            return 35;
         }
         if (!needs_kv_f16_unpack_scratch(true, false)) {
             std::fprintf(stderr, "3b expected non-flash byte KV to allocate kv_k16/kv_v16 unpack scratch\n");
-            return 20;
+            return 36;
         }
         if (needs_kv_f16_unpack_scratch(false, false) || needs_kv_f16_unpack_scratch(false, true)) {
             std::fprintf(stderr, "3b expected FP16 KV to never allocate kv_k16/kv_v16 unpack scratch\n");
-            return 21;
+            return 37;
         }
 
         auto flash_fallback = make_inkling2_mini_inputs();
@@ -452,17 +528,17 @@ int test_memory_plan_scenarios() {
         constexpr size_t kExpectedKvScratchBytes = size_t(2) * 32768 * (8 * 128) * sizeof(uint16_t);  // 128 MiB
         if (!est_flash.ok || !est_non_flash.ok) {
             std::fprintf(stderr, "3b expected 16 GB 3-tier fallback plans to pass\n");
-            return 22;
+            return 38;
         }
         if (est_non_flash.estimate.vram_work - est_flash.estimate.vram_work != kExpectedKvScratchBytes) {
             std::fprintf(stderr, "3b expected exact 128 MiB work savings with flash_only, got %zu bytes\n",
                          est_non_flash.estimate.vram_work - est_flash.estimate.vram_work);
-            return 23;
+            return 39;
         }
         if (est_flash.estimate.vram_expert_cache_avail - est_non_flash.estimate.vram_expert_cache_avail !=
             kExpectedKvScratchBytes) {
             std::fprintf(stderr, "3b expected 128 MiB extra expert cache headroom with flash_only\n");
-            return 24;
+            return 40;
         }
 
         // Compare combined dense Q8 + flash_only fallback against FP16 dense + non-flash KV scratch.
@@ -478,7 +554,7 @@ int test_memory_plan_scenarios() {
                 expected_total_saving) {
             std::fprintf(stderr, "3b expected combined dense Q8 + kv scratch savings of %zu bytes\n",
                          expected_total_saving);
-            return 25;
+            return 41;
         }
     }
 

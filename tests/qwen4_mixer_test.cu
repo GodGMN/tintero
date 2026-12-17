@@ -74,6 +74,78 @@ static void compare(const char* label, T* actual, const float* reference, int co
     }
 }
 
+// Read each Q8_0 value separately, using a single wave even for down.
+// Each split-K partial contributes to lane zero in the original order.
+static __device__ float reference_dot(const uint8_t* row, const float* x, int splits) {
+    const int lane = threadIdx.x;
+    float total = 0.0f;
+    for (int split = 0; split < splits; ++split) {
+        float partial = 0.0f;
+        for (int group = split; group < (splits == 8 ? 32 : 1); group += splits) {
+            const int b = group * 8 + lane / 4;
+            const uint8_t* block = row + b * 34;
+            const float scale = __half2float(__ushort_as_half(block[0] | (block[1] << 8)));
+            float sum = 0.0f;
+            for (int j = 0; j < 8; ++j) {
+                const int k = (lane % 4) * 8 + j;
+                sum = fmaf(float(int8_t(block[2 + k])), x[b * 32 + k], sum);
+            }
+            partial = fmaf(scale, sum, partial);
+        }
+        for (int d = 16; d; d >>= 1) partial += __shfl_down(partial, d);
+        total += partial;
+    }
+    return total;
+}
+
+static __global__ void reference_decode(const uint8_t* w, const float* norm, float* low, float* hidden) {
+    const int row = blockIdx.x;
+    if (!hidden) {
+        const float v = reference_dot(w + row * 8704, norm, 8) * 0.25f;
+        if (threadIdx.x == 0) low[row] = (row < 256 ? v : 2.0f) * (1.0f / (1.0f + expf(-v)));
+        return;
+    }
+    float sum = 0.0f;
+    for (int st = 0; st < 4; ++st) {
+        const int i = st * 2048 + row;
+        const float v = reference_dot(w + i * 272, low, 1);
+        sum = fmaf(norm[i], 1.0f / (1.0f + expf(-v)), sum);
+    }
+    if (threadIdx.x == 0) hidden[row] = sum * 0.25f;
+}
+
+static void test_decode() {
+    std::mt19937 rng(624);
+    std::vector<uint8_t> weights(260 * 8704);
+    std::vector<float> x(8192);
+    for (float& v : x) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    for (size_t i = 0; i < weights.size(); i += 34) {
+        weights[i] = rng();
+        weights[i + 1] = i % 7 ? 0x14 : 0;
+        for (int j = 2; j < 34; ++j) weights[i + j] = rng();
+    }
+    auto* w = upload(weights);
+    auto* norm = upload(x);
+    for (int rows : {256, 260}) {
+        // Include untouched slots for padded blocks in both comparisons.
+        std::vector<float> initial(260 + 2048 + 16, -123.0f);
+        auto* ref = upload(initial);
+        auto* got = upload(initial);
+        reference_decode<<<rows, 32>>>(w, norm, ref, nullptr);
+        qwen4::mixer_down_q8_decode_kernel<<<260, dim3(32, 8)>>>(w, 8704, norm, got, got + 256, rows);
+        check(hipGetLastError());
+        compare("decode low and scatter", got, ref, initial.size());
+        reference_decode<<<2048, 32>>>(w, norm, ref, ref + 260);
+        qwen4::mixer_up_q8_decode_kernel<<<516, dim3(32, 4)>>>(w, 272, got, norm, got + 260);
+        check(hipGetLastError());
+        compare("decode hidden", got, ref, initial.size());
+        check(hipFree(ref));
+        check(hipFree(got));
+    }
+    check(hipFree(norm));
+    check(hipFree(w));
+}
+
 static void test_mixer(int tokens) {
     const int rows = tokens * 4, count = rows * 2048;
     constexpr float eps = 1e-6f;
@@ -123,6 +195,7 @@ int main() {
     check(hipGetDeviceProperties(&prop, 0));
     if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
 
+    test_decode();
     // Exercise all four remainders and both ends of the tiled range.
     for (int tokens : {252, 255, 256, 257, 508, 511, 512, 513, 514, 515, 516, 1024, 1025, 1028})
         test_mixer(tokens);

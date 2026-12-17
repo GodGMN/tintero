@@ -52,6 +52,22 @@ struct IqWmmaActivation {
     }
 };
 
+// A half-wave owns one 32-row block of a token, two rows per lane.
+// Round through FP16 exactly as the separate SwiGLU store and Q8 pass do.
+// Only the IQ down projection can use this output. It ignores the Q8 sum.
+__device__ __forceinline__ void store_iq_mid_q8(int8_t* q, __half2* ds, float lo, float hi) {
+    const int lane = threadIdx.x & 15;
+    const float x = __half2float(__float2half_rn(lo));
+    const float y = __half2float(__float2half_rn(hi));
+    float amax = fmaxf(fabsf(x), fabsf(y));
+    #pragma unroll
+    for (int d = 8; d; d >>= 1) amax = fmaxf(amax, __shfl_xor(amax, d, 16));
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    q[lane] = static_cast<int8_t>(__float2int_rn(x * inv));
+    q[lane + 16] = static_cast<int8_t>(__float2int_rn(y * inv));
+    if (lane == 0) *ds = __floats2half2_rn(amax * (1.0f / 127.0f), 0.0f);
+}
+
 // A wave covers 32 output rows and 16 or 32 tokens. Put activations on the left so
 // the 16 lanes of a half-wave write consecutive output rows for each token.
 // Both halves read the same 16 input rows, each taking eight of the 16 K bytes.

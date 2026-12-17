@@ -1,6 +1,7 @@
 #include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
 #include "block_projection.hpp"
+#include "hadamard.cuh"
 #include "cache_decay.hpp"
 #include "cpu_experts.hpp"
 #include "dense_rdna3_wmma.cuh"
@@ -11,20 +12,27 @@
 #include "prefill_defaults.hpp"
 #include "prefill_fp16.cuh"
 #include "head_proxy.cuh"
+#include "../head_bitplane.cuh"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
 #include "mixer.cuh"
 #include "moe_down.cuh"
+#include "moe_route.cuh"
 #include "ple_file_rows.hpp"
+#include "ple_prefill.cuh"
 #include "qsa_topk.cuh"
 #include "recurrent.cuh"
 #include "router_fp32.cuh"
+#include "ternary.cuh"
 #include "top20.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #include "../ik2/ik2_cuda_mma.cuh"
 #include "device_arch.cuh"
@@ -69,11 +77,30 @@ constexpr int kDefaultPrefillWindow = 8192;
 constexpr int kGemvMaxTokens = 8;
 constexpr int kMaxMtpSteps = kGemvMaxTokens - 1;
 
+// Split M > kGemvMaxTokens into balanced <= kGemvMaxTokens groups so exact-row GEMV/mixer/shexp
+// kernels stay within their register-resident unroll ceiling without extra 1-row tails for 9..16.
+static inline int exact_rows_group(int M) {
+    if (M <= kGemvMaxTokens) return M;
+    return (M <= 2 * kGemvMaxTokens) ? (M + 1) / 2 : kGemvMaxTokens;
+}
+
 enum class KvMode : int {
     F16 = 0,
     Q8 = 1,
     Q4 = 2,
 };
+
+static inline void cpu_spin_pause() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
 
 bool env_flag(const char* name) {
     const char* v = std::getenv(name);
@@ -564,7 +591,9 @@ private:
 struct GpuBuf {
     void* ptr = nullptr;
     size_t bytes = 0;
-    // Counts freed buffers. A CUDA graph captured before a free may hold the freed address.
+    // A graph captured before a free may hold the freed address. Only scratch
+    // that is never referenced during capture may grow without invalidation.
+    enum class GraphUse { Possible, Never };
     static inline uint64_t generation = 0;
 
     GpuBuf() = default;
@@ -578,7 +607,7 @@ struct GpuBuf {
     }
     ~GpuBuf() { free(); }
 
-    void free() {
+    void free(GraphUse use = GraphUse::Possible) {
         if (ptr) {
 #if defined(__HIP_PLATFORM_AMD__)
             // hipFree is documented to synchronize the device, but kernels still in flight on a
@@ -588,13 +617,13 @@ struct GpuBuf {
             cudaFree(ptr);
             ptr = nullptr;
             bytes = 0;
-            ++generation;
+            if (use == GraphUse::Possible) ++generation;
         }
     }
-    void alloc(size_t n) {
+    void alloc(size_t n, GraphUse use = GraphUse::Possible) {
         if (n == 0) return;
         if (n <= bytes) return;
-        free();
+        free(use);
         const auto status = cudaMalloc(&ptr, n);
         if (status == cudaErrorMemoryAllocation) throw GpuAllocationFailure(n);
         check_cuda(status, "cudaMalloc");
@@ -676,6 +705,11 @@ __global__ void project_block_kernel(float* __restrict__ output, const float* __
 
 __device__ __forceinline__ float d_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
+}
+
+// The gate on a GatedDeltaNet layer's output (Arch::silu_recurrent_gate).
+__device__ __forceinline__ float d_recurrent_gate(float x, bool silu) {
+    return silu ? x * d_sigmoid(x) : d_sigmoid(x);
 }
 
 __device__ __forceinline__ float d_softplus(float x) {
@@ -860,9 +894,22 @@ __device__ __forceinline__ float packed_dot4(uint32_t w, float4 x, float acc = 0
     return fmaf(float(int8_t(w >> 24)), x.w, acc);
 }
 
+// Keep the compiler's normal unrolling for other callers, in particular
+// the two-block IQ down projection. A forced unroll count of one slows
+// that path down during MTP verification.
+template <int BlocksPerStep, class F>
+__device__ __forceinline__ void for_quant_blocks(int start, int count, int stride, F visit) {
+    if constexpr (BlocksPerStep == 1) {
+        for (int b = start; b < count; b += stride) visit(b);
+    } else {
+        #pragma unroll BlocksPerStep
+        for (int b = start; b < count; b += stride) visit(b);
+    }
+}
+
 // The dot products of one weight row with NT activation vectors, reading the row once.
 // The lane-0 results are complete. Formats without a multi-vector loop read the row NT times.
-template <Quant Q, int NT>
+template <Quant Q, int NT, int BlocksPerStep = 1>
 __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, const float* const* __restrict__ xs,
                                                int K, int lane, int start_b, int stride_b, float out[NT]) {
     float sum[NT];
@@ -1017,7 +1064,7 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
         const int nb = K >> 8;
         const int half = lane >> 4, sub = (lane >> 3) & 1, at = (lane & 7) * 4;
         const int first = 4 * half + sub, second = first + 2;
-        for (int b = start_b; b < nb; b += stride_b) {
+        for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * 210;
             const uint16_t* lo = reinterpret_cast<const uint16_t*>(blk + 64 * half + 32 * sub + at);
             const uint16_t* hi = reinterpret_cast<const uint16_t*>(blk + 128 + 32 * half + at);
@@ -1044,10 +1091,10 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
             const float d = load_half_u8(blk + 208);
             #pragma unroll
             for (int t = 0; t < NT; ++t) sum[t] = fmaf(d, fmaf(s_first, acc_first[t], s_second * acc_second[t]), sum[t]);
-        }
+        });
     } else if constexpr (Q == QUANT_Q5_K) {
         const int nb = K >> 8;
-        for (int b = start_b; b < nb; b += stride_b) {
+        for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * 176;
             const float d = load_half_u8(blk);
             const float dmin = load_half_u8(blk + 2);
@@ -1091,13 +1138,13 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
                 sum[t] = fmaf(w6, xb[192], sum[t]);
                 sum[t] = fmaf(w7, xb[224], sum[t]);
             }
-        }
+        });
     } else if constexpr (iq_lowbit::is_type(Q)) {
         // Each lane decodes one 8-weight group per superblock (one grid lookup for IQ2_*/IQ1_M, two for IQ3_S)
         // and reuses the decoded weights across all NT activation vectors.
         const int nb = K >> 8;
         const int lane_off = lane << 3;
-        for (int b = start_b; b < nb; b += stride_b) {
+        for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * iq_lowbit::block_bytes(Q);
             float db, w[8];
             iq_lowbit::decode8<Q>(blk, lane, db, w);
@@ -1110,12 +1157,12 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
                 const float d1 = fmaf(w[7], x1.w, fmaf(w[6], x1.z, fmaf(w[5], x1.y, fmaf(w[4], x1.x, d0))));
                 sum[t] = fmaf(db, d1, sum[t]);
             }
-        }
+        });
     } else if constexpr (Q == QUANT_IQ3_XXS) {
         const int nb = K >> 8;
         const int ib32 = lane >> 2, l = lane & 3;
         const int lane_off = lane << 3;
-        for (int b = start_b; b < nb; b += stride_b) {
+        for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * 98;
             const float d = iq_lowbit::ld_half_aligned2(blk);
             const uint16_t* a16 = reinterpret_cast<const uint16_t*>(blk + 66 + 4 * ib32);
@@ -1137,7 +1184,7 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
                 const float d1 = fmaf(w[7], x1.w, fmaf(w[6], x1.z, fmaf(w[5], x1.y, fmaf(w[4], x1.x, d0))));
                 sum[t] = fmaf(db, d1, sum[t]);
             }
-        }
+        });
     } else if constexpr (Q == QUANT_IQ4_XS) {
         const int nb = K >> 8;
         const int ib = lane >> 2;
@@ -1174,19 +1221,19 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
 
 // One row with one vector. With start_b and stride_b, the warps of a block share the row:
 // warp w of n passes (w, n). The lane-0 result is complete.
-template <Quant Q>
+template <Quant Q, int BlocksPerStep = 1>
 __device__ __forceinline__ float dot_quant_row_strided(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                        int K, int lane, int start_b, int stride_b) {
     const float* xs[1] = {x};
     float out[1];
-    dot_quant_rows<Q, 1>(row, xs, K, lane, start_b, stride_b, out);
+    dot_quant_rows<Q, 1, BlocksPerStep>(row, xs, K, lane, start_b, stride_b, out);
     return out[0];
 }
 
-template <Quant Q>
+template <Quant Q, int BlocksPerStep = 1>
 __device__ __forceinline__ float dot_quant_row_warp(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                     int K, int lane) {
-    return dot_quant_row_strided<Q>(row, x, K, lane, 0, 1);
+    return dot_quant_row_strided<Q, BlocksPerStep>(row, x, K, lane, 0, 1);
 }
 
 // A routed row uses the original expert ID for LoRA and the cache row for a base tensor.
@@ -1234,6 +1281,7 @@ __global__ void gemv_quant_multi_kernel(const uint8_t* __restrict__ w, size_t ro
                                         const float* __restrict__ x, float* __restrict__ y,
                                         int K, int N, int M) {
     const int row = blockIdx.x;
+    if (row >= N) return;
     const float* xs[NT];
     #pragma unroll
     for (int t = 0; t < NT; ++t) xs[t] = x + size_t(min(t, M - 1)) * K;
@@ -1931,7 +1979,7 @@ __device__ __forceinline__ void dot_q4k_q8_1_rows(const uint8_t* __restrict__ ro
 }
 
 // Fast Q5_K x Q8_1 __dp4a multi-token dot product (K % 256 == 0, 4-byte aligned row).
-template <int NT>
+template <int NT, int Width>
 __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ row,
                                                   const int8_t* __restrict__ xq_base,
                                                   const __half2* __restrict__ xds_base,
@@ -1948,6 +1996,10 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
     const int bit_lo = 2 * pair;
     const int bit_hi = bit_lo + 1;
 
+#if defined(__gfx1201__)
+    // Overlap loads from two consecutive blocks without reordering the FMAs.
+    #pragma clang loop unroll_count(Width ? 2 : 1)
+#endif
     for (int b = 0; b < nb; ++b) {
         const uint8_t* blk = row + size_t(b) * 176;
         const uint32_t qh = *reinterpret_cast<const uint32_t*>(blk + 16 + at);
@@ -1996,7 +2048,7 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
 }
 
 // Fast Q6_K x Q8_1 __dp4a multi-token dot product (K % 256 == 0, 2-byte aligned row).
-template <int NT>
+template <int NT, int Width>
 __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ row,
                                                   const int8_t* __restrict__ xq_base,
                                                   const __half2* __restrict__ xds_base,
@@ -2013,6 +2065,10 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
     const int first = 4 * half + sub;
     const int second = first + 2;
 
+#if defined(__gfx1201__)
+    // Overlap loads from two consecutive blocks without reordering the FMAs.
+    #pragma clang loop unroll_count(Width ? 2 : 1)
+#endif
     for (int b = 0; b < nb; ++b) {
         const uint8_t* blk = row + size_t(b) * 210;
         const uint16_t* lo16 = reinterpret_cast<const uint16_t*>(blk + 64 * half + 32 * sub + at);
@@ -2051,13 +2107,14 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
     for (int t = 0; t < NT; ++t) out[t] = warp_reduce_sum(sum[t]);
 }
 
-template <Quant Q>
+template <Quant Q, int Width = 0>
 __global__ void gemv_quant_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                   const float* __restrict__ x, float* __restrict__ y,
                                   int K, int N) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
-    const float sum = dot_quant_row_warp<Q>(w + size_t(row) * row_bytes, x, K, threadIdx.x);
+    constexpr int step = Width == 4096 ? 2 : Width == 2048 ? 4 : 1;
+    const float sum = dot_quant_row_warp<Q, step>(w + size_t(row) * row_bytes, x, Width ? Width : K, threadIdx.x);
     if (threadIdx.x == 0) y[row] = sum;
 }
 
@@ -3387,8 +3444,9 @@ __global__ void hc_combine_kernel(float* __restrict__ residual, const float* __r
 template <Quant Q, int NT>
 __global__ void hc_down_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const float* __restrict__ x,
                                float* __restrict__ low, float* __restrict__ scatter,
-                               int K, int M, int rank, int streams) {
+                               int K, int M, int rank, int streams, int rows) {
     const int row = blockIdx.x;
+    if (row >= rows) return;
     const float* xs[NT];
     #pragma unroll
     for (int t = 0; t < NT; ++t) xs[t] = x + size_t(min(t, M - 1)) * K;
@@ -3825,6 +3883,15 @@ __global__ void ple_gather_kernel(const uint8_t* __restrict__ table, size_t row_
     }
 }
 
+// The preceding gather has finished using all old cache entries on this stream.
+__global__ void ple_store_rows_kernel(uint8_t* table, size_t row_bytes, size_t slots,
+                                      const int32_t* destinations) {
+    const int32_t dst = destinations[blockIdx.x];
+    if (dst < 0) return;
+    for (size_t j = threadIdx.x; j < row_bytes; j += blockDim.x)
+        table[size_t(dst) * row_bytes + j] = table[(slots + blockIdx.x) * row_bytes + j];
+}
+
 __global__ void ple_hash_chunk_parallel_kernel(const int* __restrict__ tokens, int M,
                                                const int64_t* __restrict__ ple_prev,
                                                const int64_t* __restrict__ mults,
@@ -3858,124 +3925,6 @@ __global__ void ple_advance_prev_kernel(const int* __restrict__ tokens, int M,
         const int src = M - 1 - k;
         ple_prev[k] = (src >= 0) ? static_cast<int64_t>(tokens[src]) : old_prev[k - M];
     }
-}
-
-__global__ void ple_gate_norm_chunk_kernel(const float* __restrict__ residual,
-                                           const float* __restrict__ key,
-                                           const float* __restrict__ value,
-                                           const float* __restrict__ norm_key,
-                                           const float* __restrict__ norm_query,
-                                           const float* __restrict__ norm_conv,
-                                           float* __restrict__ out_norm,
-                                           float* __restrict__ out_gates,
-                                           int width, int streams, float eps) {
-    const int st = blockIdx.x;
-    const int m = blockIdx.y;
-    const size_t ch = size_t(streams) * width;
-    const int start = st * width;
-    const float* res_m = residual + size_t(m) * ch + start;
-    const float* key_m = key + size_t(m) * ch + start;
-    const float* val_m = value + size_t(m) * width;
-    float* norm_m = out_norm + size_t(m) * ch + start;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int nwarps = blockDim.x >> 5;
-
-    __shared__ float smem_k[8], smem_q[8], smem_dot[8], smem_v[8];
-    __shared__ float s_kn, s_qn, s_gate, s_vn;
-
-    float ksq = 0.0f, qsq = 0.0f;
-    for (int i = tid; i < width; i += blockDim.x) {
-        float kv = key_m[i], qv = res_m[i];
-        ksq = fmaf(kv, kv, ksq);
-        qsq = fmaf(qv, qv, qsq);
-    }
-    ksq = warp_reduce_sum(ksq);
-    qsq = warp_reduce_sum(qsq);
-    if (lane == 0) { smem_k[warp] = ksq; smem_q[warp] = qsq; }
-    __syncthreads();
-    if (tid == 0) {
-        float tk = 0.0f, tq = 0.0f;
-        for (int w = 0; w < nwarps; ++w) { tk += smem_k[w]; tq += smem_q[w]; }
-        s_kn = rsqrtf(tk / float(width) + eps);
-        s_qn = rsqrtf(tq / float(width) + eps);
-    }
-    __syncthreads();
-
-    float dot = 0.0f;
-    const float kn = s_kn, qn = s_qn;
-    for (int i = tid; i < width; i += blockDim.x) {
-        dot = fmaf(key_m[i] * kn * norm_key[start + i], res_m[i] * qn * norm_query[start + i], dot);
-    }
-    dot = warp_reduce_sum(dot);
-    if (lane == 0) smem_dot[warp] = dot;
-    __syncthreads();
-    if (tid == 0) {
-        float td = 0.0f;
-        for (int w = 0; w < nwarps; ++w) td += smem_dot[w];
-        td *= rsqrtf(float(width));
-        float sr = (td == 0.0f) ? 0.0f : copysignf(sqrtf(fmaxf(fabsf(td), 1e-6f)), td);
-        s_gate = d_sigmoid(sr);
-        out_gates[size_t(m) * streams + st] = s_gate;
-    }
-    __syncthreads();
-
-    const float gate = s_gate;
-    float vsq = 0.0f;
-    for (int i = tid; i < width; i += blockDim.x) {
-        float gv = val_m[i] * gate;
-        vsq = fmaf(gv, gv, vsq);
-    }
-    vsq = warp_reduce_sum(vsq);
-    if (lane == 0) smem_v[warp] = vsq;
-    __syncthreads();
-    if (tid == 0) {
-        float tv = 0.0f;
-        for (int w = 0; w < nwarps; ++w) tv += smem_v[w];
-        s_vn = rsqrtf(tv / float(width) + eps);
-    }
-    __syncthreads();
-
-    const float vn = s_vn;
-    for (int i = tid; i < width; i += blockDim.x) {
-        norm_m[i] = (val_m[i] * gate) * vn * norm_conv[start + i];
-    }
-}
-
-__global__ void ple_conv_add_chunk_kernel(float* __restrict__ residual,
-                                          const float* __restrict__ value,
-                                          const float* __restrict__ norm_buf,
-                                          const float* __restrict__ gates,
-                                          const float* __restrict__ conv_w,
-                                          const float* __restrict__ hist_buf,
-                                          int width, int streams, int kernel_sz, int dilation,
-                                          int hist_cap, const int* __restrict__ d_pos, int M) {
-    const int ch = streams * width;
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= size_t(M) * ch) return;
-    const int m = static_cast<int>(idx / ch);
-    const int gidx = static_cast<int>(idx - size_t(m) * ch);
-    const int st = gidx / width;
-    const int i = gidx - st * width;
-    const int start_pos = *d_pos;
-    const int pos = start_pos + m;
-    float cval = 0.0f;
-    for (int k = 0; k < kernel_sz; ++k) {
-        const int back = (kernel_sz - 1 - k) * dilation;
-        if (back <= pos) {
-            float h;
-            if (m >= back) {
-                h = norm_buf[size_t(m - back) * ch + gidx];
-            } else {
-                const int slot = (pos - back) % hist_cap;
-                h = hist_buf[size_t(slot) * ch + gidx];
-            }
-            cval = fmaf(conv_w[gidx * kernel_sz + k], h, cval);
-        }
-    }
-    const float gv = value[size_t(m) * width + i] * gates[size_t(m) * streams + st];
-    residual[idx] += gv + cval * d_sigmoid(cval);
 }
 
 __global__ void ple_commit_hist_kernel(const float* __restrict__ norm_buf, float* __restrict__ hist_buf,
@@ -4211,7 +4160,8 @@ __global__ void recurrent_deltanet_decode_kernel(const float* __restrict__ qkv,
                                                  const float* __restrict__ ssm_norm,
                                                  float* __restrict__ state_mem,
                                                  float* __restrict__ output,
-                                                 int dim, int key_heads, int value_heads, float eps) {
+                                                 int dim, int key_heads, int value_heads, float eps,
+                                                 bool silu_gate) {
     const int head = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -4301,7 +4251,7 @@ __global__ void recurrent_deltanet_decode_kernel(const float* __restrict__ qkv,
     const float inv_rms = s_inv_rms;
     float* out_h = output + head * dim;
     for (int j = tid; j < dim; j += blockDim.x) {
-        out_h[j] = sout[j] * inv_rms * ssm_norm[j] * d_sigmoid(z_g[j]);
+        out_h[j] = sout[j] * inv_rms * ssm_norm[j] * d_recurrent_gate(z_g[j], silu_gate);
     }
 }
 
@@ -5105,7 +5055,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __
 __global__ void recurrent_rmsnorm_gate_chunk_kernel(float* __restrict__ out,
                                                     const float* __restrict__ z_base, size_t z_stride,
                                                     const float* __restrict__ ssm_norm,
-                                                    int dim, int value_heads, float eps,
+                                                    int dim, int value_heads, float eps, bool silu_gate,
                                                     int8_t* __restrict__ q_out = nullptr,
                                                     __half2* __restrict__ ds_out = nullptr) {
     const int head = blockIdx.x;
@@ -5138,7 +5088,7 @@ __global__ void recurrent_rmsnorm_gate_chunk_kernel(float* __restrict__ out,
     __syncthreads();
     const float inv = s_inv;
     if (q_out && ds_out && dim == 128 && blockDim.x == 128) {
-        const float val = oh[tid] * inv * ssm_norm[tid] * d_sigmoid(zh[tid]);
+        const float val = oh[tid] * inv * ssm_norm[tid] * d_recurrent_gate(zh[tid], silu_gate);
         oh[tid] = val;
         float amax = fabsf(val);
         #pragma unroll
@@ -5154,7 +5104,7 @@ __global__ void recurrent_rmsnorm_gate_chunk_kernel(float* __restrict__ out,
         return;
     }
     for (int j = tid; j < dim; j += blockDim.x) {
-        oh[j] = oh[j] * inv * ssm_norm[j] * d_sigmoid(zh[j]);
+        oh[j] = oh[j] * inv * ssm_norm[j] * d_recurrent_gate(zh[j], silu_gate);
     }
 }
 
@@ -6216,25 +6166,32 @@ __global__ void moe_fused_gate_up_swiglu_kernel(const uint8_t* __restrict__ gate
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
-template <Quant Q>
+template <Quant Q, bool Decode2048 = false>
 __global__ void moe_sep_gate_up_swiglu_kernel(const uint8_t* __restrict__ gate_exps, size_t g_row_bytes, size_t g_exp_bytes,
                                               const uint8_t* __restrict__ up_exps, size_t u_row_bytes, size_t u_exp_bytes,
                                               const float* __restrict__ hidden,
                                               const int* __restrict__ exp_ids,
                                               float* __restrict__ moe_mid,
-                                              int K, int ff_dim, int k_used,
-        const int* __restrict__ slot_of) {
+                                              int width, int hidden_dim, int routes,
+                                              const int* __restrict__ slot_of) {
+    const int K = Decode2048 ? 2048 : width;
+    const int ff_dim = Decode2048 ? 512 : hidden_dim;
+    const int k_used = Decode2048 ? 8 : routes;
+    constexpr int step = Decode2048 ? 8 : 1;
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     const int slot = blockIdx.y;
     if (row >= ff_dim) return;
     const int exp = exp_ids[slot];
     hidden += size_t(slot / k_used) * K;
-    const float g = dot_quant_row_warp<Q>(gate_exps + size_t(slot_of ? slot_of[exp] : exp) * g_exp_bytes + size_t(row) * g_row_bytes, hidden, K, threadIdx.x);
-    const float u = dot_quant_row_warp<Q>(up_exps + size_t(slot_of ? slot_of[exp] : exp) * u_exp_bytes + size_t(row) * u_row_bytes, hidden, K, threadIdx.x);
+    const size_t expert = slot_of ? slot_of[exp] : exp;
+    const auto* gate = gate_exps + expert * g_exp_bytes + size_t(row) * g_row_bytes;
+    const auto* up = up_exps + expert * u_exp_bytes + size_t(row) * u_row_bytes;
+    const float g = dot_quant_row_warp<Q, step>(gate, hidden, K, threadIdx.x);
+    const float u = dot_quant_row_warp<Q, step>(up, hidden, K, threadIdx.x);
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
-template <Quant Q>
+template <Quant Q, bool Decode2048 = false>
 __global__ void moe_down_reduce_kernel(const uint8_t* __restrict__ down_exps,
                                        size_t row_bytes, size_t expert_bytes,
                                        const float* __restrict__ moe_mid,
@@ -6243,8 +6200,12 @@ __global__ void moe_down_reduce_kernel(const uint8_t* __restrict__ down_exps,
                                        const float* __restrict__ shexp_out,
                                        const float* __restrict__ shexp_logit,
                                        float* __restrict__ out,
-                                       int ff_dim, int width, int k_used,
-        const int* __restrict__ slot_of) {
+                                       int hidden_dim, int columns, int routes,
+                                       const int* __restrict__ slot_of) {
+    // Two 256-weight blocks per expert, accumulated in routing order.
+    const int ff_dim = Decode2048 ? 512 : hidden_dim;
+    const int width = Decode2048 ? 2048 : columns;
+    const int k_used = Decode2048 ? 8 : routes;
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= width) return;
     const int m = blockIdx.y;   // token within the step
@@ -6926,6 +6887,13 @@ __host__ __device__ constexpr bool is_iq_dp4a_type(uint32_t q) {
     return iq_lowbit::is_type(q) || q == QUANT_IQ3_XXS || q == QUANT_IQ4_XS;
 }
 
+// Single-token and grouped verification specializations share the IQ2
+// and IQ3 formats in GSQ-RCO. IQ1_M and IQ4_XS keep the general path.
+constexpr bool rdna4_moe_iq(Quant q) {
+    return q == QUANT_IQ2_XXS || q == QUANT_IQ2_XS || q == QUANT_IQ2_S ||
+           q == QUANT_IQ3_XXS || q == QUANT_IQ3_S;
+}
+
 __host__ __device__ constexpr int iq_dp4a_block_bytes(uint32_t q) {
     return q == QUANT_IQ3_XXS ? 98 : q == QUANT_IQ4_XS ? 136 : iq_lowbit::block_bytes(q);
 }
@@ -7032,7 +7000,7 @@ __device__ __forceinline__ void ldcs_row_to_smem(const uint8_t* __restrict__ src
 }
 
 // Fused gate + up __dp4a dot product reading d_hidden_q8/d_hidden_ds ONCE for both gate and up across NT tokens.
-template <Quant Q, int NT>
+template <Quant Q, int NT, int BlocksPerStep = 1>
 __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restrict__ g_row,
                                                          const uint8_t* __restrict__ u_row,
                                                          const int8_t* __restrict__ xq_base,
@@ -7050,49 +7018,55 @@ __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restri
     const int lane_off = lane << 3;
     constexpr int bb = iq_dp4a_block_bytes(Q);
 
-    for (int b = 0; b < nb; ++b) {
-        const int x_off = (b << 8) + lane_off;
-        const int sb = (b << 3) + ib32;
-        int2 xv[NT];
-        float dx[NT];
-        int xsum[Q == QUANT_IQ1_M ? NT : 1];
+    // Only the fixed 2048-wide verification path groups four of its
+    // eight blocks. Preserve the FP32 accumulation order within each lane.
+    for (int first = 0; first < nb; first += BlocksPerStep) {
         #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            const size_t tidx = size_t(tok_ids[t]);
-            xv[t] = *reinterpret_cast<const int2*>(xq_base + tidx * K + x_off);
-            dx[t] = __low2float(xds_base[tidx * K_blks + sb]);
-            if constexpr (Q == QUANT_IQ1_M) {
-                int xs = __dp4a(0x01010101, xv[t].x, 0);
-                xsum[t] = __dp4a(0x01010101, xv[t].y, xs);
-            }
-        }
-        {
-            float db, delta;
-            int32_t w0, w1;
-            decode8_iq_i8<Q>(g_row + size_t(b) * bb, lane, db, w0, w1, delta);
+        for (int j = 0; j < BlocksPerStep; ++j) {
+            const int b = first + j;
+            const int x_off = (b << 8) + lane_off;
+            const int sb = (b << 3) + ib32;
+            int2 xv[NT];
+            float dx[NT];
+            int xsum[Q == QUANT_IQ1_M ? NT : 1];
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
-                int acc = __dp4a(w0, xv[t].x, 0);
-                acc = __dp4a(w1, xv[t].y, acc);
+                const size_t tidx = size_t(tok_ids[t]);
+                xv[t] = *reinterpret_cast<const int2*>(xq_base + tidx * K + x_off);
+                dx[t] = __low2float(xds_base[tidx * K_blks + sb]);
                 if constexpr (Q == QUANT_IQ1_M) {
-                    g_sum[t] = fmaf(db * dx[t], fmaf(delta, static_cast<float>(xsum[t]), static_cast<float>(acc)), g_sum[t]);
-                } else {
-                    g_sum[t] = fmaf(db * dx[t], static_cast<float>(acc), g_sum[t]);
+                    int xs = __dp4a(0x01010101, xv[t].x, 0);
+                    xsum[t] = __dp4a(0x01010101, xv[t].y, xs);
                 }
             }
-        }
-        {
-            float db, delta;
-            int32_t w0, w1;
-            decode8_iq_i8<Q>(u_row + size_t(b) * bb, lane, db, w0, w1, delta);
-            #pragma unroll
-            for (int t = 0; t < NT; ++t) {
-                int acc = __dp4a(w0, xv[t].x, 0);
-                acc = __dp4a(w1, xv[t].y, acc);
-                if constexpr (Q == QUANT_IQ1_M) {
-                    u_sum[t] = fmaf(db * dx[t], fmaf(delta, static_cast<float>(xsum[t]), static_cast<float>(acc)), u_sum[t]);
-                } else {
-                    u_sum[t] = fmaf(db * dx[t], static_cast<float>(acc), u_sum[t]);
+            {
+                float db, delta;
+                int32_t w0, w1;
+                decode8_iq_i8<Q>(g_row + size_t(b) * bb, lane, db, w0, w1, delta);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    int acc = __dp4a(w0, xv[t].x, 0);
+                    acc = __dp4a(w1, xv[t].y, acc);
+                    if constexpr (Q == QUANT_IQ1_M) {
+                        g_sum[t] = fmaf(db * dx[t], fmaf(delta, static_cast<float>(xsum[t]), static_cast<float>(acc)), g_sum[t]);
+                    } else {
+                        g_sum[t] = fmaf(db * dx[t], static_cast<float>(acc), g_sum[t]);
+                    }
+                }
+            }
+            {
+                float db, delta;
+                int32_t w0, w1;
+                decode8_iq_i8<Q>(u_row + size_t(b) * bb, lane, db, w0, w1, delta);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    int acc = __dp4a(w0, xv[t].x, 0);
+                    acc = __dp4a(w1, xv[t].y, acc);
+                    if constexpr (Q == QUANT_IQ1_M) {
+                        u_sum[t] = fmaf(db * dx[t], fmaf(delta, static_cast<float>(xsum[t]), static_cast<float>(acc)), u_sum[t]);
+                    } else {
+                        u_sum[t] = fmaf(db * dx[t], static_cast<float>(acc), u_sum[t]);
+                    }
                 }
             }
         }
@@ -7264,14 +7238,18 @@ __global__ void moe_gate_up_filtered_q4k_q8_kernel(const uint8_t* __restrict__ g
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g[0] * d_sigmoid(g[0])) * u[0];
 }
 
-template <Quant Q, int MAX_NT>
+template <Quant Q, int MAX_NT, bool Verify2048 = false>
 __global__ void moe_grouped_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, size_t g_rb, size_t g_eb,
                                                  const uint8_t* __restrict__ up_exps, size_t u_rb, size_t u_eb,
                                                  const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
                                                  const int* __restrict__ exp_offsets, const int* __restrict__ bucket_tok,
-                                                 float* __restrict__ moe_mid, int K, int ff_dim,
+                                                 float* __restrict__ moe_mid, int width, int hidden,
                                                  const int* __restrict__ slot_of,
                                                  const int* __restrict__ active_experts, const int* __restrict__ n_active) {
+    const int K = Verify2048 ? 2048 : width;
+    const int ff_dim = Verify2048 ? 512 : hidden;
+    // Keep larger token groups rolled to limit register pressure.
+    constexpr int step = Verify2048 ? 4 : 1;
     if (blockIdx.y >= *n_active) return;
     const int exp = active_experts[blockIdx.y];
     const int start = exp_offsets[exp];
@@ -7312,7 +7290,7 @@ __global__ void moe_grouped_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gat
         if (rem >= 2) {
             const int tids[2] = {bucket_tok[t], bucket_tok[t + 1]};
             float g[2], u[2];
-            dot_iq_q8_1_gate_up_rows<Q, 2>(g_row, u_row, hidden_q, hidden_ds, tids, K, lane, g, u);
+            dot_iq_q8_1_gate_up_rows<Q, 2, step>(g_row, u_row, hidden_q, hidden_ds, tids, K, lane, g, u);
             if (lane == 0) {
                 moe_mid[size_t(t + 0) * ff_dim + row] = (g[0] * d_sigmoid(g[0])) * u[0];
                 moe_mid[size_t(t + 1) * ff_dim + row] = (g[1] * d_sigmoid(g[1])) * u[1];
@@ -7321,7 +7299,7 @@ __global__ void moe_grouped_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gat
         } else {
             const int tids[1] = {bucket_tok[t]};
             float g[1], u[1];
-            dot_iq_q8_1_gate_up_rows<Q, 1>(g_row, u_row, hidden_q, hidden_ds, tids, K, lane, g, u);
+            dot_iq_q8_1_gate_up_rows<Q, 1, step>(g_row, u_row, hidden_q, hidden_ds, tids, K, lane, g, u);
             if (lane == 0) moe_mid[size_t(t) * ff_dim + row] = (g[0] * d_sigmoid(g[0])) * u[0];
             t += 1;
         }
@@ -8024,16 +8002,18 @@ __global__ void moe_grouped_sep_gate_up_kernel(const uint8_t* __restrict__ gate_
     }
 }
 
-template <Quant Q>
+template <Quant Q, bool Verify2048 = false>
 __global__ void moe_grouped_down_slot_kernel(const uint8_t* __restrict__ down_exps,
                                              size_t row_bytes, size_t expert_bytes,
                                              const float* __restrict__ moe_mid,
                                              const int* __restrict__ exp_offsets,
                                              float* __restrict__ slot_out,
-                                             int ff_dim, int width,
+                                             int hidden, int columns,
         const int* __restrict__ slot_of,
         const int* __restrict__ active_experts = nullptr,
         const int* __restrict__ n_active = nullptr) {
+    const int ff_dim = Verify2048 ? 512 : hidden;
+    const int width = Verify2048 ? 2048 : columns;
     int exp = blockIdx.y;
     if (active_experts) {
         if (blockIdx.y >= *n_active) return;
@@ -8042,11 +8022,25 @@ __global__ void moe_grouped_down_slot_kernel(const uint8_t* __restrict__ down_ex
     const int start = exp_offsets[exp];
     const int end = exp_offsets[exp + 1];
     if (start == end) return;
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int row = (blockIdx.x * blockDim.y + threadIdx.y) * (Verify2048 ? 2 : 1);
     if (row >= width) return;
     const int lane = threadIdx.x;
     const uint8_t* w_row = down_exps + size_t(slot_of ? slot_of[exp] : exp) * expert_bytes + size_t(row) * row_bytes;
 
+    if constexpr (Verify2048) {
+        // Two adjacent output rows share the same 512 FP32 activations.
+        // Each wave visits one slot at a time, keeping both IQ blocks
+        // per row in the same reduction order as the multi-slot dot.
+        for (int t = start; t < end; ++t) {
+            const float* x = moe_mid + size_t(t) * ff_dim;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float v = dot_quant_row_warp<Q>(w_row + i * row_bytes, x, ff_dim, lane);
+                if (lane == 0) slot_out[size_t(t) * width + row + i] = v;
+            }
+        }
+        return;
+    }
     for (int t = start; t < end; ) {
         const int rem = end - t;
         if (rem >= 4) {
@@ -9301,7 +9295,7 @@ __device__ __forceinline__ void iq_tile_barrier() {
 }
 
 // Gate and up may be stored in different IQ types (QG, QU); each half of the block stages its own.
-template <Quant QG, Quant QU = QG>
+template <Quant QG, Quant QU = QG, bool Quantize = false>
 __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
                                               size_t gate_row_bytes, size_t gate_expert_bytes,
                                               size_t up_row_bytes, size_t up_expert_bytes,
@@ -9310,7 +9304,8 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                                               __half* __restrict__ mid, int K, int ff_dim,
                                               const int* __restrict__ slot_of, int exp_begin = 0, int slot_base = 0,
                                               const int* __restrict__ active_experts = nullptr,
-                                              const int* __restrict__ n_active = nullptr, int tiled_experts = 0) {
+                                              const int* __restrict__ n_active = nullptr, int tiled_experts = 0,
+                                              int8_t* __restrict__ mid_q = nullptr, __half2* __restrict__ mid_ds = nullptr) {
 #if QWEN4_DEVICE_SM80
     int tile = blockIdx.y;
     int expert = exp_begin + blockIdx.z;
@@ -9406,6 +9401,9 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                 return decode_iq_group<QG>(blk, ib32, live_row);
             };
 #if QWEN4_DEVICE_RDNA4_WMMA
+            // Fetch four Q8 scales together, one per thread staging a token.
+            __half dx;
+            if constexpr (Quantize) dx = live_tok0 ? __low2half(xds0[(k0 >> 5) + tig]) : __float2half(0.0f);
             // Issue both sets of grid lookups before the first LDS barrier.
             const IqWeightGroup groups[2] = {decode(0), decode(1)};
 #endif
@@ -9418,7 +9416,13 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                 const int k = k0 + s64 * 64;
 #if QWEN4_DEVICE_RDNA4_WMMA
                 groups[s64].store(dst_w_row, dst_d_row, half_id);
-                stage_iq_wmma_activation(s_x, s_dsx, xq0, xds0, k);
+                if constexpr (Quantize) {
+                    const uint4 x = load_iq_wmma_values(xq0, k);
+                    __builtin_memcpy(&s_x[tok_row0][tig * 16], &x, sizeof(x));
+                    if ((tig >> 1) == s64) s_dsx[(tig & 1) * tile_tokens + tok_row0] = dx;
+                } else {
+                    stage_iq_wmma_activation(s_x, s_dsx, xq0, xds0, k);
+                }
 #else
                 const int tok_seg = (tid & 3) * 16;
                 decode(s64).store(dst_w_row, dst_d_row, half_id);
@@ -9539,6 +9543,21 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
             }
         }
 #elif QWEN4_DEVICE_RDNA4_WMMA
+        if constexpr (Quantize) {
+            // The IQ down path requires ff_dim divisible by 256, so every
+            // half-wave has 32 valid rows and takes the same token branch.
+            const int row = row0 + warp_m * 32;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = t0 + tok_base + cg.token(0, i);
+                if (idx >= count) break;
+                const float g0 = cg.acc[0][0][i], g1 = cg.acc[1][0][i];
+                const size_t dst = size_t(out_start + idx) * ff_dim + row;
+                store_iq_mid_q8(mid_q + dst, mid_ds + (dst >> 5),
+                                g0 * d_sigmoid(g0) * cu.acc[0][0][i], g1 * d_sigmoid(g1) * cu.acc[1][0][i]);
+            }
+            continue;
+        }
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const int row = row0 + warp_m * 32 + cg.row(r);
@@ -11517,22 +11536,53 @@ __global__ void add_sigmoid_scaled_kernel(float* __restrict__ acc, const float* 
     if (i < n) acc[i] = fmaf(src[i], d_sigmoid(logit_ptr[0]), acc[i]);
 }
 
-void launch_gemv(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, cudaStream_t s) {
+// On gfx1201 a grid of exactly 2,048 waves takes ~28 us even for small
+// decode projections. Add four empty workgroups only to row-guarded
+// kernels. Keep the split-K geometry and FP32 reduction order intact.
+struct DecodeGrid {
+    bool pad = false;
+    bool fixed_k = false;
+    bool single_k = false;
+
+    constexpr int blocks(int count, int warps) const {
+        return pad && count == 2048 / warps ? count + 4 : count;
+    }
+
+    constexpr int rows(int n, int warps) const {
+        return blocks((n + warps - 1) / warps, warps);
+    }
+};
+
+static_assert(DecodeGrid{true}.rows(2048, 4) == 516);
+static_assert(DecodeGrid{true}.blocks(256, 8) == 260);
+static_assert(DecodeGrid{true}.blocks(512, 8) == 512);
+static_assert(DecodeGrid{}.rows(2048, 4) == 512);
+
+void launch_gemv(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, cudaStream_t s, DecodeGrid grid) {
     const int N = tv.rows;
     const int K = tv.width;
     // Use split-K multi-warp per row for small-N projections to saturate all SMs!
     if (N <= 1024 && K >= 1024) {
         const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
         dispatch_quant(tv.type, [&](auto tag) {
-            gemv_quant_splitk_kernel<decltype(tag)::value><<<N, dim3(32, nwarps), 0, s>>>(
+            gemv_quant_splitk_kernel<decltype(tag)::value><<<grid.blocks(N, nwarps), dim3(32, nwarps), 0, s>>>(
                 w_ptr, tv.row_bytes, d_x, d_y, K, N);
         });
         return;
     }
     const int warps = (N >= 16384) ? 8 : 4;
-    const int blocks = (N + warps - 1) / warps;
+    const int blocks = grid.rows(N, warps);
     dispatch_quant(tv.type, [&](auto tag) {
-        gemv_quant_kernel<decltype(tag)::value><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
+        constexpr Quant q = decltype(tag)::value;
+#ifdef STRATA_USE_HIP
+        if constexpr (q == QUANT_Q5_K || q == QUANT_Q6_K) {
+            if (grid.single_k && K == 2048)
+                return gemv_quant_kernel<q, 2048><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
+            if (grid.single_k && K == 4096)
+                return gemv_quant_kernel<q, 4096><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
+        }
+#endif
+        gemv_quant_kernel<q><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
     });
 }
 
@@ -11570,71 +11620,90 @@ __global__ void gemv_iq4xs_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w,
 
 void launch_gemv_q4k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 const int8_t* d_xq, const __half2* d_xds,
-                                float* d_y, int M, cudaStream_t s) {
+                                float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int K = tv.width, N = tv.rows;
     with_exact_token_count_2_8(M, [&](auto nt) {
-        gemv_q4k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + 7) / 8, dim3(32, 8), 0, s>>>(
+        gemv_q4k_q8_1_multi_rows_kernel<decltype(nt)::value><<<grid.rows(N, 8), dim3(32, 8), 0, s>>>(
             w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
 
 void launch_gemv_iq4xs_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                   const int8_t* d_xq, const __half2* d_xds,
-                                  float* d_y, int M, cudaStream_t s) {
+                                  float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int K = tv.width, N = tv.rows;
     with_exact_token_count_2_8(M, [&](auto nt) {
-        gemv_iq4xs_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + 7) / 8, dim3(32, 8), 0, s>>>(
+        gemv_iq4xs_q8_1_multi_rows_kernel<decltype(nt)::value><<<grid.rows(N, 8), dim3(32, 8), 0, s>>>(
             w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
 
-template <int NT>
+template <int NT, int Width>
 __global__ void gemv_q5k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
     float out[NT];
-    dot_q5k_q8_1_rows<NT>(w + size_t(row) * row_bytes, xq, xds, K, threadIdx.x, out);
+    dot_q5k_q8_1_rows<NT, Width>(w + size_t(row) * row_bytes, xq, xds, Width ? Width : K, threadIdx.x, out);
     if (threadIdx.x == 0) {
         #pragma unroll
         for (int t = 0; t < NT; ++t) y[size_t(t) * N + row] = out[t];
     }
 }
 
-template <int NT>
+template <int NT, int Width>
 __global__ void gemv_q6k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
     float out[NT];
-    dot_q6k_q8_1_rows<NT>(w + size_t(row) * row_bytes, xq, xds, K, threadIdx.x, out);
+    dot_q6k_q8_1_rows<NT, Width>(w + size_t(row) * row_bytes, xq, xds, Width ? Width : K, threadIdx.x, out);
     if (threadIdx.x == 0) {
         #pragma unroll
         for (int t = 0; t < NT; ++t) y[size_t(t) * N + row] = out[t];
     }
 }
 
+template <Quant Q, typename F>
+void with_k_gemv_shape(int M, int K, DecodeGrid grid, F launch) {
+    with_exact_token_count_2_8(M, [&](auto nt) {
+#ifdef STRATA_USE_HIP
+        constexpr int tokens = decltype(nt)::value;
+        if constexpr (tokens <= 4) {
+            if (grid.fixed_k) {
+                if (K == 4096) return launch(nt, std::integral_constant<int, 4096>{});
+                // Q5_K at K=2048 is faster with the generic loop for two tokens.
+                if constexpr (Q == QUANT_Q6_K || tokens > 2) {
+                    if (K == 2048) return launch(nt, std::integral_constant<int, 2048>{});
+                }
+            }
+        }
+#endif
+        launch(nt, std::integral_constant<int, 0>{});
+    });
+}
+
 void launch_gemv_q5k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 const int8_t* d_xq, const __half2* d_xds,
-                                float* d_y, int M, cudaStream_t s) {
+                                float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int K = tv.width, N = tv.rows;
-    with_exact_token_count_2_8(M, [&](auto nt) {
+    with_k_gemv_shape<QUANT_Q5_K>(M, K, grid, [&](auto nt, auto width) {
         constexpr int rows = 4;
-        gemv_q5k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + rows - 1) / rows, dim3(32, rows), 0, s>>>(
-            w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
+        gemv_q5k_q8_1_multi_rows_kernel<decltype(nt)::value, decltype(width)::value>
+            <<<grid.rows(N, rows), dim3(32, rows), 0, s>>>(w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
 
 void launch_gemv_q6k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                 const int8_t* d_xq, const __half2* d_xds,
-                                float* d_y, int M, cudaStream_t s) {
+                                float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int K = tv.width, N = tv.rows;
-    with_exact_token_count_2_8(M, [&](auto nt) {
+    with_k_gemv_shape<QUANT_Q6_K>(M, K, grid, [&](auto nt, auto width) {
         constexpr int rows = 4;
-        gemv_q6k_q8_1_multi_rows_kernel<decltype(nt)::value><<<(N + rows - 1) / rows, dim3(32, rows), 0, s>>>(
-            w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
+        gemv_q6k_q8_1_multi_rows_kernel<decltype(nt)::value, decltype(width)::value>
+            <<<grid.rows(N, rows), dim3(32, rows), 0, s>>>(w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
     });
 }
 
@@ -11794,7 +11863,7 @@ bool launch_verify_k_rows(const TensorView& tv, const float* x, float* y, int M,
 }
 #endif
 
-void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, int M, cudaStream_t s) {
+void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int N = tv.rows;
     const int K = tv.width;
     dispatch_quant(tv.type, [&](auto tag) {
@@ -11803,9 +11872,9 @@ void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d
             constexpr int NT = decltype(nt)::value;
             if (N <= 1024 && K >= 1024) {
                 const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
-                gemv_quant_multi_kernel<Q, NT><<<N, dim3(32, nwarps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
+                gemv_quant_multi_kernel<Q, NT><<<grid.blocks(N, nwarps), dim3(32, nwarps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
             } else {
-                gemv_quant_multi_rows_kernel<Q, NT><<<(N + 3) / 4, dim3(32, 4), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
+                gemv_quant_multi_rows_kernel<Q, NT><<<grid.rows(N, 4), dim3(32, 4), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
             }
         });
     });
@@ -11813,7 +11882,7 @@ void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d
 
 void launch_gemv_q8_0_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                  const int8_t* d_xq, const __half2* d_xds,
-                                 float* d_y, int M, cudaStream_t s, bool sm89 = false) {
+                                 float* d_y, int M, cudaStream_t s, bool sm89, DecodeGrid grid) {
     const int K = tv.width;
     const int N = tv.rows;
     const bool use_splitk = (N <= 512 && K >= 1024);
@@ -11828,10 +11897,10 @@ void launch_gemv_q8_0_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
             return;
         }
         if (use_splitk) {
-            gemv_q8_0_q8_1_multi_splitk_kernel<NT><<<N, dim3(32, warps), 0, s>>>(
+            gemv_q8_0_q8_1_multi_splitk_kernel<NT><<<grid.blocks(N, warps), dim3(32, warps), 0, s>>>(
                 w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
         } else {
-            gemv_q8_0_q8_1_multi_rows_kernel<NT><<<(N + 3) / 4, dim3(32, 4), 0, s>>>(
+            gemv_q8_0_q8_1_multi_rows_kernel<NT><<<grid.rows(N, 4), dim3(32, 4), 0, s>>>(
                 w_ptr, tv.row_bytes, d_xq, d_xds, d_y, K, N);
         }
     });
@@ -11887,7 +11956,8 @@ void launch_dequant_f16(const TensorView& tv, const uint8_t* src, __half* dst, c
 void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x, float* d_y,
                    int M, GpuBuf& dequant_ws, GpuBuf& stage_ws, cudaStream_t s, GpuBuf* half_ws = nullptr,
                    int cc_major = 0, GpuBuf* small_q8 = nullptr, GpuBuf* small_ds = nullptr, bool sm89 = false,
-                   bool half_out = false, bool rdna4_prompt = false, bool wmma_prefill = false) {
+                   bool half_out = false, bool rdna4_prompt = false, DecodeGrid grid = {},
+                   bool wmma_prefill = false, bool allow_activation_q8 = true) {
     const uint8_t* w_ptr = tv.data;
     if (!tv.on_gpu) {
         stage_ws.alloc(tv.total_bytes);
@@ -11895,13 +11965,13 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
         w_ptr = stage_ws.as<uint8_t>();
     }
     if (M == 1) {
-        launch_gemv(tv, w_ptr, d_x, d_y, s);
+        launch_gemv(tv, w_ptr, d_x, d_y, s, grid);
         return;
     }
     const int K = tv.width;
     const int N = tv.rows;
     if (M <= kGemvMaxTokens) {
-        const bool allow_k_q8 = dense_k_q8_enabled(K);
+        const bool allow_k_q8 = allow_activation_q8 && dense_k_q8_enabled(K);
         if (half_ws && cc_major >= 8 && (K % 256 == 0) && small_q8 && small_ds &&
             (tv.type == QUANT_Q8_0 ||
              (allow_k_q8 &&
@@ -11915,15 +11985,15 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
             quantize_to_q8_1_kernel<float><<<(n_blks + 3) / 4, dim3(32, 4), 0, s>>>(
                 d_x, small_q8->as<int8_t>(), small_ds->as<__half2>(), n_blks);
             if (tv.type == QUANT_Q8_0) {
-                launch_gemv_q8_0_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, sm89);
+                launch_gemv_q8_0_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, sm89, grid);
             } else if (tv.type == QUANT_Q4_K) {
-                launch_gemv_q4k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s);
+                launch_gemv_q4k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, grid);
             } else if (tv.type == QUANT_Q5_K) {
-                launch_gemv_q5k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s);
+                launch_gemv_q5k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, grid);
             } else if (tv.type == QUANT_Q6_K) {
-                launch_gemv_q6k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s);
+                launch_gemv_q6k_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, grid);
             } else {
-                launch_gemv_iq4xs_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s);
+                launch_gemv_iq4xs_q8_1_multi(tv, w_ptr, small_q8->as<int8_t>(), small_ds->as<__half2>(), d_y, M, s, grid);
             }
             return;
         }
@@ -11933,10 +12003,10 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
             with_token_count(M, [&](auto nt) {
                 constexpr int NT = decltype(nt)::value;
                 if (use_splitk) {
-                    gemv_q5_k_f32_multi_splitk_kernel<NT><<<N, dim3(32, warps), 0, s>>>(
+                    gemv_q5_k_f32_multi_splitk_kernel<NT><<<grid.blocks(N, warps), dim3(32, warps), 0, s>>>(
                         w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
                 } else {
-                    gemv_q5_k_f32_multi_rows_kernel<NT><<<(N + 3) / 4, dim3(32, 4), 0, s>>>(
+                    gemv_q5_k_f32_multi_rows_kernel<NT><<<grid.rows(N, 4), dim3(32, 4), 0, s>>>(
                         w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
                 }
             });
@@ -11946,7 +12016,7 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
             ((reinterpret_cast<uintptr_t>(w_ptr) & 3) == 0) && ((tv.row_bytes & 3) == 0)) {
             with_token_count(M, [&](auto nt) {
                 constexpr int NT = decltype(nt)::value;
-                gemv_q6_k_f32_coalesced_rows_kernel<NT, 1><<<(N + 3) / 4, dim3(32, 4), 0, s>>>(
+                gemv_q6_k_f32_coalesced_rows_kernel<NT, 1><<<grid.rows(N, 4), dim3(32, 4), 0, s>>>(
                     w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
             });
             return;
@@ -11956,10 +12026,10 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
             with_token_count(M, [&](auto nt) {
                 constexpr int NT = decltype(nt)::value;
                 if (use_splitk) {
-                    gemv_quant_multi_kernel<Q::value, NT><<<N, dim3(32, warps), 0, s>>>(
+                    gemv_quant_multi_kernel<Q::value, NT><<<grid.blocks(N, warps), dim3(32, warps), 0, s>>>(
                         w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
                 } else {
-                    gemv_quant_multi_rows_kernel<Q::value, NT><<<(N + 3) / 4, dim3(32, 4), 0, s>>>(
+                    gemv_quant_multi_rows_kernel<Q::value, NT><<<grid.rows(N, 4), dim3(32, 4), 0, s>>>(
                         w_ptr, tv.row_bytes, d_x, d_y, K, N, M);
                 }
             });
@@ -12060,6 +12130,21 @@ struct GpuMixer {
     int streams = 0;
     int rank = 0;
     float eps = 0.0f;
+    // One stream read through a weighted RMSNorm and nothing else (a model without hyper-connections).
+    bool plain = false;
+    // Plain mixers only. The weights that read this mixer are stored folded with a Hadamard
+    // rotation: the mixer hands them the rotated activation. `keep_plain` also keeps the
+    // unrotated one in d_norm, for the weights of the same sublayer that are not folded.
+    const HadamardInput* rotate = nullptr;
+    bool keep_plain = false;
+
+    void init_plain(Weights& w, const std::string& norm, int width_, float eps_) {
+        plain = true;
+        width = width_;
+        streams = 1;
+        eps = eps_;
+        d_gamma = w.device_f32(norm);
+    }
 
     void init(Weights& w, const std::string& prefix, bool block, int width_, int streams_, int rank_, float eps_) {
         width = width_;
@@ -12085,6 +12170,11 @@ struct GpuLayer {
 
     bool qkv_merged = false;
     bool ba_merged = false;
+    // Folded weights (prism.hadamard) and the transform of their input. attn_mixer and ffn_mixer
+    // rotate what the first projections of each sublayer read: attn_qkv and attn_gate or attn_q,
+    // attn_k and attn_v, then ffn_gate and ffn_up. These two are the inputs made inside the sublayer.
+    const HadamardInput* rotate_out = nullptr;    // input of ssm_out or attn_output
+    const HadamardInput* rotate_down = nullptr;   // input of ffn_down
     TensorView attn_qkv_gate, attn_qkv, attn_gate;
     TensorView ssm_beta_alpha, ssm_beta, ssm_alpha;
     TensorView ssm_out;
@@ -12128,6 +12218,8 @@ struct GpuLayer {
     TensorView gate_inp;
     bool moe_fused = false;
     TensorView gate_up_exps, gate_exps, up_exps, down_exps;
+    // The SwiGLU every token goes through: the shared expert of a MoE block, or the whole
+    // feed-forward of a block without experts (which has no gate_inp_shexp).
     TensorView gate_shexp, up_shexp, gate_inp_shexp, down_shexp;
 
     // With an expert cache, points into flat d_row_of + id * n_experts. Null when resident.
@@ -12158,11 +12250,11 @@ struct GpuModel::Impl {
     uint64_t dma_fence_seq = 0;
 
     // Capture lazily for each projection mode so stock graphs contain only stock kernels.
-    cudaGraphExec_t decode_graph[2] = {};
-    cudaGraphExec_t verify_graph[2][kMaxVerifyTokens + 1] = {};
-    cudaGraphExec_t doorbell_verify_graph[2][kMaxVerifyTokens + 1] = {};
-    cudaGraphExec_t slab_decode_graph[2] = {};
-    cudaGraphExec_t slab_verify_graph[2][kMaxVerifyTokens + 1] = {};
+    cudaGraphExec_t decode_graph[2][2] = {};
+    cudaGraphExec_t verify_graph[2][2][kMaxVerifyTokens + 1] = {};
+    cudaGraphExec_t doorbell_verify_graph[3][kMaxVerifyTokens + 1] = {};
+    cudaGraphExec_t slab_decode_graph[3] = {};
+    cudaGraphExec_t slab_verify_graph[3][kMaxVerifyTokens + 1] = {};
     // A captured graph embeds the number of proxy rows to score.
     int draft_vocab_limit = 0;
     cudaGraphExec_t mtp_graph_exec[2][kGemvMaxTokens + 1] = {};
@@ -12173,6 +12265,8 @@ struct GpuModel::Impl {
     };
     bool can_use_graph = false;
     bool can_use_verify_graph = false;
+    float verify_latency_ms = 0;
+    cudaEvent_t verify_begin_ev = nullptr, verify_end_ev = nullptr;
     bool can_use_cached_verify_graph = false;
     bool can_use_slab_verify_graph = false;
     bool share_gate_up_input = env_flag("TINTERO_QWEN4_DUAL_GATE");
@@ -12216,7 +12310,13 @@ struct GpuModel::Impl {
     bool use_doorbell_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL") && !cpu_miss_opt;
     bool use_verify_graph_opt = env_flag_default_on("TINTERO_QWEN4_VERIFY_GRAPH");
     bool use_mtp_graph_opt = env_flag_default_on("TINTERO_QWEN4_MTP_GRAPH");
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    // On Windows CUDA the doorbell verify path is off under WDDM, so reading missed experts
+    // straight from mapped host RAM is the faster default there.
+    bool zero_copy_opt = env_flag_default_on("TINTERO_QWEN4_ZERO_COPY") && !cpu_miss_opt;
+#else
     bool zero_copy_opt = env_flag("TINTERO_QWEN4_ZERO_COPY") && !cpu_miss_opt;
+#endif
     bool down_q8_opt = env_flag("TINTERO_QWEN4_DOWN_Q8");
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
     bool doorbell_spin_sync = env_flag("TINTERO_QWEN4_DOORBELL_SPIN");
@@ -12293,6 +12393,7 @@ struct GpuModel::Impl {
     static constexpr int kMaxSlabUpdates = 256;
     cudaEvent_t adapt_done_ev = nullptr;
     bool adapt_copy_pending = false;
+    bool slab_ptrs_dirty = false;
     int adapt_round = 0;
     long adapt_swaps_total = 0;
     int adapt_every = []() {
@@ -12346,6 +12447,8 @@ struct GpuModel::Impl {
 
     int device_id = 0;
     int width = 0;
+    Arch arch;
+    HadamardGpu hadamard;
     int streams = 0;
     int rank = 0;
     int vocab = 0;
@@ -12434,7 +12537,17 @@ struct GpuModel::Impl {
     ik2::tier::DirectFile ple_file;
     ik2::tier::IoPool ple_io;
     PleRowCache ple_rows;
+    PleDeviceRows ple_device;
+    GpuBuf d_ple_rows;
+    std::vector<int64_t> ple_misses;
+    bool ple_stats = env_flag("TINTERO_QWEN4_PLE_STATS");
+    uint64_t ple_device_hits = 0, ple_ahead_skipped = 0;
     PleReadStats demand_stats, ahead_stats;
+    PlePageHints ple_pages;
+    bool ple_hint_drafts = false;
+    uint64_t ple_draft_hints = 0;
+    uint64_t ple_extra_hints = 0;
+    double ple_wait_ms = 0;
     PlePrefetchHash ple_prefetch;
     bool ple_read_ahead = false;
     bool ple_auto_window = false;
@@ -12466,6 +12579,10 @@ struct GpuModel::Impl {
     // LM-head shortlist proxies (opt-in 2-bit/4096 for target decode; default 1-bit/2048 lossless for MTP draft)
     HeadProxy decode_proxy;
     HeadProxy draft_proxy;
+    tintero::bitplane::HeadBitplane head_bitplane;
+    GpuBuf d_bp_tokens, d_bp_scores;
+    int* h_bp_tokens = nullptr;
+    float* h_bp_scores = nullptr;
     DraftVocab draft_vocab;
     static constexpr int kFifoSlice = 128;
     GpuBuf d_fifo_tmp;
@@ -12474,6 +12591,8 @@ struct GpuModel::Impl {
 
     // Elastic CUDA VMM state for on-demand KV growth + dynamic expert pool resize
     bool elastic_enabled = false;
+    bool windows_wddm = false;
+    bool explicit_vram_reserve = false;
     size_t vmm_gran = size_t(2) << 20;
     size_t vram_headroom = size_t(640) << 20;
     int kv_mapped_ctx = 0;
@@ -12538,7 +12657,17 @@ struct GpuModel::Impl {
     bool rdna4_fp16 = false;
     bool rdna4_mixer = false;
     bool rdna4_recurrent = false;
+    bool rdna4_recurrent_decode = false;
     bool rdna4_moe_down = false;
+    bool rdna4_moe_route = false;
+    bool rdna4_decode = false;
+    bool reuse_attention_scratch = false;
+    int qsa_prompt_end = 0;
+    bool rdna4_k_gemv = false;
+    bool rdna4_decode_projections = false;
+    bool rdna4_decode_reductions = false;
+    bool rdna4_grouped_moe = false;
+    bool rdna4_moe_gate_q8 = false;
     // RDNA 2 (gfx1030..gfx1036), from the device's gcnArchName; always false on CUDA.
     bool is_rdna2() const { return rdna2; }
     // Whether the IQ INT8 expert tiles (IQ2_XXS/XS/S, IQ3_S/XXS, IQ4_XS) run on this backend. They quantize the
@@ -12590,6 +12719,12 @@ struct GpuModel::Impl {
     enum Stage { kPle, kMixer, kRecurrent, kAttention, kCombine, kMoe, kExpertUpload, kHead, kDraft, kStages };
     bool profile = env_flag("TINTERO_QWEN4_PROFILE");
     bool reading_prompt = false;
+
+    DecodeGrid decode_grid() const {
+        return {rdna4_decode && (!reading_prompt || verifying), rdna4_k_gemv && verifying,
+                rdna4_decode_projections && rdna4_k_gemv && !reading_prompt};
+    }
+
     int prefill_chunk = kDefaultPrefillChunk;
     int prefill_window = kDefaultPrefillWindow;
     // Tensor cores serve a prefill chunk and the attention of a decode step, with activations
@@ -12668,7 +12803,17 @@ struct GpuModel::Impl {
                 cache.upload_bytes[0] + cache.upload_bytes[1], cache.disk_bytes[0] + cache.disk_bytes[1]};
     }
 
-    void report_profile() const {
+    void report_ple_stats() const {
+        if (ple_stats && ple_hint_drafts)
+            std::fprintf(stderr, "qwen4 PLE MTP: %llu page hints\n", static_cast<unsigned long long>(ple_draft_hints));
+        if (ple_stats && ple_pages.depth)
+            std::fprintf(stderr, "qwen4 PLE I/O: %llu second-window hints, %.2f ms waiting for read-ahead\n",
+                         static_cast<unsigned long long>(ple_extra_hints), ple_wait_ms);
+        if (ple_device.size() && (ple_stats || profile)) {
+            std::fprintf(stderr, "qwen4 PLE VRAM: %llu demand hits, %llu read-ahead rows skipped\n",
+                         static_cast<unsigned long long>(ple_device_hits),
+                         static_cast<unsigned long long>(ple_ahead_skipped));
+        }
         if (demand_stats.rows || ahead_stats.rows) {
             for (const auto* stats : {&demand_stats, &ahead_stats}) {
                 std::fprintf(stderr, "qwen4 PLE %s: %llu rows, %llu cache hits, %llu grouped file reads\n",
@@ -12677,6 +12822,10 @@ struct GpuModel::Impl {
                              static_cast<unsigned long long>(stats->reads));
             }
         }
+    }
+
+    void report_profile() const {
+        report_ple_stats();
         if (cache.total_rows && cache.hits + cache.misses) {
             std::fprintf(stderr, "qwen4 expert cache: %ld hits, %ld misses (%.1f%% hit), %ld decode hits, %ld decode misses (%.1f%% decode hit, %ld bypass)\n",
                          cache.hits, cache.misses,
@@ -12744,10 +12893,10 @@ struct GpuModel::Impl {
     }
 
     Impl(Weights& w, int requested_ctx, bool enable_mtp) : weights(w) {
-        width = static_cast<int>(w.integer("qwen4exp.embedding_length"));
-        n_layers = static_cast<int>(w.integer("qwen4exp.block_count"));
-        if (w.has("qwen4exp.nextn_predict_layers")) {
-            n_layers -= static_cast<int>(w.integer("qwen4exp.nextn_predict_layers"));
+        width = static_cast<int>(w.integer(w.key("embedding_length")));
+        n_layers = static_cast<int>(w.integer(w.key("block_count")));
+        if (w.has(w.key("nextn_predict_layers"))) {
+            n_layers -= static_cast<int>(w.integer(w.key("nextn_predict_layers")));
         }
         if (const char* path = std::getenv("QWEN4_ABLATE_VEC"); path && *path) {
             if (const char* site = std::getenv("QWEN4_ABLATE_SITE"); site && *site && std::string_view(site) != "block")
@@ -12790,9 +12939,18 @@ struct GpuModel::Impl {
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
             rdna4_recurrent = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
+            rdna4_decode = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE");
+            rdna4_recurrent_decode = rdna4_decode && rdna4_recurrent &&
+                                     env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT_DECODE");
+            rdna4_decode_projections = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS");
+            rdna4_decode_reductions = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS");
+            rdna4_k_gemv = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_K_GEMV");
+            rdna4_grouped_moe = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_GROUPED_MOE");
+            rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
             rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
 #ifndef QWEN4_NO_RDNA4_WMMA
             rdna4_moe_down = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_DOWN");
+            rdna4_moe_gate_q8 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_GATE_Q8");
 #endif
         }
 #endif
@@ -12818,38 +12976,45 @@ struct GpuModel::Impl {
         // ten mantissa bits and runs them on tensor cores.
         if (tensor_cores) check_cublas(cublasSetMathMode(cublas, CUBLAS_TF32_TENSOR_OP_MATH), "set cublas math mode");
 
-        streams = static_cast<int>(w.integer("qwen4exp.hyper_connection.count"));
-        rank = static_cast<int>(w.integer("qwen4exp.hyper_connection.low_rank"));
-        eps = w.number("qwen4exp.attention.layer_norm_rms_epsilon");
-        const int trained_ctx = static_cast<int>(w.integer("qwen4exp.context_length"));
+        arch = w.arch();
+        streams = arch.hyper_connections ? static_cast<int>(w.integer(w.key("hyper_connection.count"))) : 1;
+        rank = arch.hyper_connections ? static_cast<int>(w.integer(w.key("hyper_connection.low_rank"))) : 0;
+        eps = w.number(w.key("attention.layer_norm_rms_epsilon"));
+        const int trained_ctx = static_cast<int>(w.integer(w.key("context_length")));
         max_ctx = (requested_ctx > 0) ? std::min(requested_ctx, trained_ctx) : std::min(8192, trained_ctx);
 
         const auto emb_dims = w.dims("token_embd.weight");
         vocab = static_cast<int>(emb_dims.at(1));
 
-        attn_heads = static_cast<int>(w.integer("qwen4exp.attention.head_count"));
-        attn_kv_heads = static_cast<int>(w.integer("qwen4exp.attention.head_count_kv"));
-        attn_head_dim = static_cast<int>(w.integer("qwen4exp.attention.key_length"));
-        const int rope_dim = static_cast<int>(w.integer("qwen4exp.rope.dimension_count"));
+        attn_heads = static_cast<int>(w.integer(w.key("attention.head_count")));
+        attn_kv_heads = static_cast<int>(w.integer(w.key("attention.head_count_kv")));
+        attn_head_dim = static_cast<int>(w.integer(w.key("attention.key_length")));
+        const int rope_dim = static_cast<int>(w.integer(w.key("rope.dimension_count")));
         rope_pairs = rope_dim / 2;
-        const float rope_base = w.number("qwen4exp.rope.freq_base");
+        const float rope_base = w.number(w.key("rope.freq_base"));
 
-        ssm_dim = static_cast<int>(w.integer("qwen4exp.ssm.state_size"));
-        ssm_key_heads = static_cast<int>(w.integer("qwen4exp.ssm.group_count"));
-        ssm_val_heads = static_cast<int>(w.integer("qwen4exp.ssm.time_step_rank"));
-        ssm_taps = static_cast<int>(w.integer("qwen4exp.ssm.conv_kernel"));
+        ssm_dim = static_cast<int>(w.integer(w.key("ssm.state_size")));
+        ssm_key_heads = static_cast<int>(w.integer(w.key("ssm.group_count")));
+        ssm_val_heads = static_cast<int>(w.integer(w.key("ssm.time_step_rank")));
+        ssm_taps = static_cast<int>(w.integer(w.key("ssm.conv_kernel")));
 
-        n_experts = static_cast<int>(w.integer("qwen4exp.expert_count"));
-        k_used = static_cast<int>(w.integer("qwen4exp.expert_used_count"));
-        ff_dim = static_cast<int>(w.integer("qwen4exp.expert_feed_forward_length"));
-        sh_ff_dim = w.has("qwen4exp.expert_shared_feed_forward_length")
-            ? static_cast<int>(w.integer("qwen4exp.expert_shared_feed_forward_length")) : ff_dim;
+        if (arch.moe) {
+            n_experts = static_cast<int>(w.integer(w.key("expert_count")));
+            k_used = static_cast<int>(w.integer(w.key("expert_used_count")));
+            ff_dim = static_cast<int>(w.integer(w.key("expert_feed_forward_length")));
+            sh_ff_dim = w.has(w.key("expert_shared_feed_forward_length"))
+                ? static_cast<int>(w.integer(w.key("expert_shared_feed_forward_length"))) : ff_dim;
+        } else {
+            // No routed experts: every routing buffer is empty and the feed-forward is the always-on SwiGLU.
+            n_experts = k_used = ff_dim = 0;
+            sh_ff_dim = static_cast<int>(w.integer(w.key("feed_forward_length")));
+        }
 
         std::vector<int64_t> recurrent_flags;
-        if (w.has("qwen4exp.attention.recurrent_layers")) {
-            recurrent_flags = w.integers("qwen4exp.attention.recurrent_layers");
+        if (w.has(w.key("attention.recurrent_layers"))) {
+            recurrent_flags = w.integers(w.key("attention.recurrent_layers"));
         } else {
-            const int iv = w.has("qwen4exp.full_attention_interval") ? int(w.integer("qwen4exp.full_attention_interval")) : 4;
+            const int iv = w.has(w.key("full_attention_interval")) ? int(w.integer(w.key("full_attention_interval"))) : 4;
             for (int i = 0; i < n_layers; ++i) recurrent_flags.push_back((i + 1) % iv != 0);
         }
         int n_attn = 0, n_rec = 0;
@@ -12893,7 +13058,12 @@ struct GpuModel::Impl {
 #else
         const bool desktop_35b = width == 2048 && n_layers == 40 && n_experts == 256;
 #endif
-        const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b);
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        int tcc_driver = 0;
+        cudaDeviceGetAttribute(&tcc_driver, cudaDevAttrTccDriver, device_id);
+        windows_wddm = (tcc_driver == 0);
+#endif
+        const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b, windows_wddm);
         prefill_chunk = defaults.chunk;
         prefill_window = defaults.window;
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK"))
@@ -12927,6 +13097,26 @@ struct GpuModel::Impl {
 
         // HeadProxy configuration (decode proxy opt-in; MTP 1-bit draft proxy default ON & 100% lossless).
         const bool want_decode_proxy = env_flag("TINTERO_QWEN4_HEAD_PROXY") && (width % 32 == 0) && width <= 4096;
+        // Exact 2-stage bit-plane LM head (CUDA sm_80+, Q8_0 / Q6_K / Q4_K / Q5_K): QWEN4_HEAD_BITPLANE=auto|1|0
+        int head_bitplane_mode = 2;  // 0 = off, 1 = on, 2 = auto
+        {
+            const char* bp_env = std::getenv("QWEN4_HEAD_BITPLANE");
+            if (!bp_env || !*bp_env) bp_env = std::getenv("TINTERO_QWEN4_HEAD_BITPLANE");
+            if (bp_env && *bp_env) {
+                std::string s(bp_env);
+                for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (s == "0" || s == "off" || s == "false" || s == "no") head_bitplane_mode = 0;
+                else if (s == "1" || s == "on" || s == "true" || s == "yes") head_bitplane_mode = 1;
+                else head_bitplane_mode = 2;
+            }
+        }
+        const TensorView pre_out_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
+        const bool bitplane_eligible =
+            tintero::bitplane::HeadBitplane::supported() && (width % 256 == 0) &&
+            tintero::bitplane::is_supported_type(static_cast<int>(pre_out_w.type));
+        const size_t bitplane_est_bytes = bitplane_eligible
+            ? tintero::bitplane::estimate_bitplane_bytes(static_cast<int>(pre_out_w.type), width, vocab, false).total
+            : 0u;
         int decode_proxy_bits = 2;
         if (const char* v = std::getenv("TINTERO_QWEN4_HEAD_PROXY_BITS")) {
             decode_proxy_bits = (std::atoi(v) == 1) ? 1 : 2;
@@ -12992,6 +13182,7 @@ struct GpuModel::Impl {
         vram_headroom = size_t(defaults.reserve_mib) << 20;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_VRAM_RESERVE_MIB", parsed)) {
             vram_headroom = parsed;
+            explicit_vram_reserve = true;
         }
         const size_t df_snap_extra = std::max(size_t(128) << 20, size_t(std::max(1, df_max_n)) * (size_t(12) << 20));
         const size_t spec_snap_bytes = has_dflash
@@ -12999,6 +13190,7 @@ struct GpuModel::Impl {
             : (has_mtp ? (rec_bytes + size_t(mtp_snap_slots) * (size_t(6) << 20) + (size_t(4) << 20)) : 0);
         size_t proxy_reserve = 0;
         if (want_decode_proxy) proxy_reserve += HeadProxy::estimate_bytes(decode_proxy_bits, width, vocab, decode_proxy_k);
+        if (head_bitplane_mode == 1 && bitplane_eligible) proxy_reserve += bitplane_est_bytes;
         if (draft_size) {
             proxy_reserve += HeadProxy::estimate_bytes(1, width, draft_capacity, draft_proxy_k)
                            + size_t(draft_capacity + 1) * sizeof(int) + fifo_scratch;
@@ -13024,14 +13216,18 @@ struct GpuModel::Impl {
         const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes +
                                lora_scratch_bytes(std::max(prefill_chunk, kMaxVerifyTokens));
 
-        const int req_batch = batch_env && *batch_env ? std::clamp(std::atoi(batch_env), 1, kMaxVerifyTokens) : 1;
+        const int req_batch = batch_env && *batch_env ? std::clamp(std::atoi(batch_env), 1, GpuModel::kMaxActiveSlots) : 1;
         const size_t est_checkpoint_bytes = 2 * rec_bytes + (size_t(32) << 20);
         const size_t est_slot_bytes = kv_max_bytes + rec_bytes + est_checkpoint_bytes +
             (has_dflash ? (rec_bytes + df_snap_extra)
                         : (has_mtp ? (rec_bytes + size_t(mtp_snap_slots) * (size_t(6) << 20) + (size_t(48) << 20)) : 0));
+        const int est_per_slot_m = has_dflash ? (df_max_n + 1) : (has_mtp ? (mtp_snap_slots + 1) : 1);
+        const int est_max_batch_m = (req_batch > 1) ? std::max(kMaxVerifyTokens, req_batch * est_per_slot_m) : kMaxVerifyTokens;
+        const size_t est_batch_work = (req_batch > 1)
+            ? (size_t(est_max_batch_m) * (size_t(512) << 10) + ((has_mtp || has_dflash) ? (size_t(32) << 20) : 0))
+            : 0;
         const size_t batch_slot_reserve = (req_batch > 1)
-            ? (size_t(req_batch - 1) * est_slot_bytes + est_checkpoint_bytes +
-               ((has_mtp || has_dflash) ? (size_t(32) << 20) : 0))
+            ? (size_t(req_batch - 1) * est_slot_bytes + est_checkpoint_bytes + est_batch_work)
             : 0;
         const size_t live_lora_reserve = env_flag("TINTERO_QWEN4_LIVE_LORA") ? (size_t(256) << 20) : 0;
         const size_t elastic_kv_extra = elastic_enabled ? (kv_max_bytes - std::min(kv_max_bytes, kv_init_bytes)) : 0;
@@ -13043,7 +13239,30 @@ struct GpuModel::Impl {
 
         token_embd = w.view("token_embd.weight");
         output_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
-        head_mixer.init(w, "output_hc", false, width, streams, rank, eps);
+        if (arch.hyper_connections) head_mixer.init(w, "output_hc", false, width, streams, rank, eps);
+        else head_mixer.init_plain(w, "output_norm.weight", width, eps);
+
+        // Folded weights that read the same activation share one rotation of it, so they must agree.
+        size_t rotations_bound = 0;
+        if (!w.hadamard().empty()) hadamard = HadamardGpu(w.hadamard());
+        const auto rotation = [&](std::initializer_list<std::string> names) -> const HadamardInput* {
+            const HadamardInput* first = nullptr;
+            size_t found = 0;
+            for (const std::string& name : names) {
+                const HadamardInput* t = hadamard.find(name);
+                if (!t) continue;
+                if (found++ == 0) first = t;
+                else if (t->width != first->width || t->signs != first->signs || t->sign_words != first->sign_words ||
+                         t->permuted() != first->permuted())
+                    throw std::runtime_error("Qwen4 GPU: prism.hadamard transforms differ between weights with one input: " + name);
+            }
+            if (found && found != names.size())
+                throw std::runtime_error("Qwen4 GPU: prism.hadamard folds only some of the weights that read one input: " +
+                                         *names.begin());
+            rotations_bound += found;
+            return first;
+        };
+        head_mixer.rotate = rotation({w.has("output.weight") ? "output.weight" : "token_embd.weight"});
 
         std::vector<float> h_rope(rope_pairs);
         const float step = std::pow(rope_base, -2.0f / float(rope_dim));
@@ -13052,20 +13271,20 @@ struct GpuModel::Impl {
         check_cuda(cudaMemcpy(d_rope_freq.ptr, h_rope.data(), h_rope.size() * sizeof(float), cudaMemcpyHostToDevice), "upload rope freq");
 
         std::vector<int64_t> ple_layers;
-        if (w.has("qwen4exp.ple.layers")) ple_layers = w.integers("qwen4exp.ple.layers");
+        if (arch.ple) ple_layers = w.integers(w.key("ple.layers"));
         std::vector<int64_t> compress_ratios;
-        if (w.has("qwen4exp.attention.compress_ratios")) compress_ratios = w.integers("qwen4exp.attention.compress_ratios");
+        if (arch.qsa) compress_ratios = w.integers(w.key("attention.compress_ratios"));
 
         if (!ple_layers.empty()) {
             has_any_ple = true;
             ple_table = w.view("per_layer_token_embd.weight");
             if (w.has("per_layer_token_embd.scale")) ple_table_scale = w.tensor("per_layer_token_embd.scale").at(0);
-            ple_kernel = static_cast<int>(w.integer("qwen4exp.ple.conv_kernel"));
-            ple_heads_per_ngram = static_cast<int>(w.integer("qwen4exp.ple.heads_per_ngram"));
-            const auto mults = w.integers("qwen4exp.ple.layer_multipliers");
-            const auto offsets = w.integers("qwen4exp.ple.head_offsets");
-            const auto vocabs = w.integers("qwen4exp.ple.head_vocab_sizes");
-            ple_eos = w.integer("qwen4exp.ple.eos_token_id");
+            ple_kernel = static_cast<int>(w.integer(w.key("ple.conv_kernel")));
+            ple_heads_per_ngram = static_cast<int>(w.integer(w.key("ple.heads_per_ngram")));
+            const auto mults = w.integers(w.key("ple.layer_multipliers"));
+            const auto offsets = w.integers(w.key("ple.head_offsets"));
+            const auto vocabs = w.integers(w.key("ple.head_vocab_sizes"));
+            ple_eos = w.integer(w.key("ple.eos_token_id"));
             ple_n_heads = static_cast<int>(offsets.size());
             ple_head_dim = width / ple_n_heads;
             ple_dilation = static_cast<int>(mults.size());
@@ -13083,7 +13302,7 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_ple_vocabs.ptr, vocabs.data(), vocabs.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "upload ple vocabs");
         }
 
-        bool all_gpu = output_w.on_gpu && head_mixer.down.on_gpu && head_mixer.up.on_gpu;
+        bool all_gpu = output_w.on_gpu && (head_mixer.plain || (head_mixer.down.on_gpu && head_mixer.up.on_gpu));
         bool experts_gpu = true;   // Expert tensors, which the expert cache may hold instead.
 
         if (has_mtp) {
@@ -13124,12 +13343,27 @@ struct GpuModel::Impl {
             L.is_recurrent = (recurrent_flags[i] != 0);
             L.has_ple = (!ple_layers.empty() && ple_layers[0] == i);
             const std::string p = "blk." + std::to_string(i) + ".";
-            L.attn_mixer.init(w, p + "hc_attn", true, width, streams, rank, eps);
-            L.ffn_mixer.init(w, p + "hc_ffn", true, width, streams, rank, eps);
-            all_gpu = all_gpu && L.attn_mixer.down.on_gpu && L.attn_mixer.up.on_gpu
-                              && L.ffn_mixer.down.on_gpu && L.ffn_mixer.up.on_gpu;
-            if (!L.attn_mixer.merged) all_gpu = all_gpu && L.attn_mixer.inject.on_gpu;
-            if (!L.ffn_mixer.merged) all_gpu = all_gpu && L.ffn_mixer.inject.on_gpu;
+            if (arch.hyper_connections) {
+                L.attn_mixer.init(w, p + "hc_attn", true, width, streams, rank, eps);
+                L.ffn_mixer.init(w, p + "hc_ffn", true, width, streams, rank, eps);
+                all_gpu = all_gpu && L.attn_mixer.down.on_gpu && L.attn_mixer.up.on_gpu
+                                  && L.ffn_mixer.down.on_gpu && L.ffn_mixer.up.on_gpu;
+                if (!L.attn_mixer.merged) all_gpu = all_gpu && L.attn_mixer.inject.on_gpu;
+                if (!L.ffn_mixer.merged) all_gpu = all_gpu && L.ffn_mixer.inject.on_gpu;
+            } else {
+                L.attn_mixer.init_plain(w, p + "attn_norm.weight", width, eps);
+                L.ffn_mixer.init_plain(w, p + "post_attention_norm.weight", width, eps);
+                if (L.is_recurrent) {
+                    L.attn_mixer.rotate = rotation({p + "attn_qkv.weight", p + "attn_gate.weight"});
+                    L.attn_mixer.keep_plain = L.attn_mixer.rotate != nullptr;   // ssm_beta and ssm_alpha
+                    L.rotate_out = rotation({p + "ssm_out.weight"});
+                } else {
+                    L.attn_mixer.rotate = rotation({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"});
+                    L.rotate_out = rotation({p + "attn_output.weight"});
+                }
+                L.ffn_mixer.rotate = rotation({p + "ffn_gate.weight", p + "ffn_up.weight"});
+                L.rotate_down = rotation({p + "ffn_down.weight"});
+            }
 
             if (L.has_ple) {
                 L.ple_key = w.view(p + "ple_key.weight");
@@ -13190,10 +13424,10 @@ struct GpuModel::Impl {
                 }
                 L.pool_size = (i < static_cast<int>(compress_ratios.size())) ? static_cast<int>(compress_ratios[i]) : 0;
                 if (L.pool_size > 0) {
-                    const int budget = static_cast<int>(w.integer("qwen4exp.attention.indexer.top_k"));
+                    const int budget = static_cast<int>(w.integer(w.key("attention.indexer.top_k")));
                     L.top_pools = budget / L.pool_size;
-                    L.index_heads = static_cast<int>(w.integer("qwen4exp.attention.indexer.head_count"));
-                    L.index_dim = static_cast<int>(w.integer("qwen4exp.attention.indexer.key_length"));
+                    L.index_heads = static_cast<int>(w.integer(w.key("attention.indexer.head_count")));
+                    L.index_dim = static_cast<int>(w.integer(w.key("attention.indexer.key_length")));
                     L.idx_k_proj = w.view(p + "indexer.k_proj.weight");
                     L.idx_q_proj = w.view(p + "indexer.q_proj.weight");
                     all_gpu = all_gpu && L.idx_k_proj.on_gpu && L.idx_q_proj.on_gpu;
@@ -13212,6 +13446,15 @@ struct GpuModel::Impl {
                 }
             }
 
+            if (!arch.moe) {
+                L.gate_shexp = w.view(p + "ffn_gate.weight");
+                L.up_shexp = w.view(p + "ffn_up.weight");
+                L.down_shexp = w.view(p + "ffn_down.weight");
+                if (L.gate_shexp.rows != sh_ff_dim || L.up_shexp.rows != sh_ff_dim || L.down_shexp.width != sh_ff_dim)
+                    throw std::runtime_error("Qwen4 GPU: unexpected feed-forward width in " + p);
+                all_gpu = all_gpu && L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.down_shexp.on_gpu;
+                continue;
+            }
             L.gate_inp = w.view(p + "ffn_gate_inp.weight");
             L.moe_fused = w.has(p + "ffn_gate_up_exps.weight");
             if (L.moe_fused) {
@@ -13232,6 +13475,9 @@ struct GpuModel::Impl {
                               && L.gate_shexp.on_gpu && L.up_shexp.on_gpu
                               && L.gate_inp_shexp.on_gpu && L.down_shexp.on_gpu;
         }
+
+        if (rotations_bound != w.hadamard().size())
+            throw std::runtime_error("Qwen4 GPU: prism.hadamard folds a weight this engine reads unrotated");
 
         if (has_mtp) {
             mtp_eh_proj = w.view(mtp_prefix + "nextn.eh_proj.weight");
@@ -13342,6 +13588,28 @@ struct GpuModel::Impl {
         if (want_decode_proxy && output_w.on_gpu) {
             build_proxy_for(decode_proxy, output_w, decode_proxy_bits, decode_proxy_k, "decode");
         }
+#ifndef STRATA_USE_HIP
+        if (bitplane_eligible && output_w.on_gpu && head_bitplane_mode != 0) {
+            bool build_bp = (head_bitplane_mode == 1);
+            if (head_bitplane_mode == 2 && !want_decode_proxy && experts_gpu) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    build_bp = (free_b >= bitplane_est_bytes + vram_headroom + (size_t(512) << 20));
+                }
+            }
+            if (build_bp && head_bitplane.init_attached_raw(static_cast<int>(output_w.type), output_w.data,
+                                                            width, output_w.rows, vocab, stream)) {
+                d_bp_tokens.alloc(size_t(kMaxVerifyTokens) * sizeof(int));
+                d_bp_scores.alloc(size_t(kMaxVerifyTokens) * sizeof(float));
+                check_cuda(cudaHostAlloc(&h_bp_tokens, size_t(kMaxVerifyTokens) * sizeof(int), cudaHostAllocPortable),
+                           "alloc bitplane tokens host");
+                check_cuda(cudaHostAlloc(&h_bp_scores, size_t(kMaxVerifyTokens) * sizeof(float), cudaHostAllocPortable),
+                           "alloc bitplane scores host");
+                std::fprintf(stderr, "tintero: Qwen4 LM-head bitplane: exact 2-stage attached (%.1f MiB)\n",
+                             double(head_bitplane.total_bytes()) / double(size_t(1) << 20));
+            }
+        }
+#endif
         if (draft_size && (!mtp_output.on_gpu || mtp_output.rows != vocab))
             throw std::runtime_error("Qwen4 draft vocabulary needs a resident MTP output with matching rows");
         if (want_draft_proxy && mtp_output.on_gpu) {
@@ -13419,17 +13687,30 @@ struct GpuModel::Impl {
                 }
             }
         }
-        if (cache.total_rows > 0 && static_cast<int>(layers.size()) <= kMaxDoorbellLayers && k_used <= kMaxTopExperts) {
+        const bool cached_plan = cache.total_rows > 0 && static_cast<int>(layers.size()) <= kMaxDoorbellLayers &&
+                                 k_used <= kMaxTopExperts;
+        const bool resident_graph = rdna4_decode && can_use_graph && !cache.total_rows;
+        reuse_attention_scratch = resident_graph && env_flag_default_on("TINTERO_QWEN4_RDNA4_REUSE_ATTN");
+        if (resident_graph && can_use_verify_graph) {
+            verify_latency_ms = parse_env_float("TINTERO_QWEN4_VERIFY_LATENCY_MS", 0);
+            if (verify_latency_ms > 0) {
+                check_cuda(cudaEventCreate(&verify_begin_ev), "create verify begin event");
+                check_cuda(cudaEventCreate(&verify_end_ev), "create verify end event");
+            }
+        }
+        if (cached_plan || (resident_graph && env_flag_default_on("TINTERO_QWEN4_RDNA4_PINNED_TOP20"))) {
+            if (cudaMallocHost(&h_ranked_pinned, size_t(kMaxVerifyTokens) * shortlist * sizeof(RankedLogit)) != cudaSuccess) {
+                h_ranked_pinned = nullptr;
+                (void)cudaGetLastError();
+            }
+        }
+        if (cached_plan) {
             d_moe_plan.alloc(sizeof(MoeLayerPlan));
             d_round_seq.alloc(sizeof(uint32_t));
             const size_t round_exp_bytes = layers.size() * kMaxMoePlanSlots * sizeof(int);
             d_round_all_experts.alloc(round_exp_bytes);
             if (cudaMallocHost(&h_round_all_experts, round_exp_bytes) != cudaSuccess) {
                 h_round_all_experts = nullptr;
-                cudaGetLastError();
-            }
-            if (cudaMallocHost(&h_ranked_pinned, size_t(kMaxVerifyTokens) * shortlist * sizeof(RankedLogit)) != cudaSuccess) {
-                h_ranked_pinned = nullptr;
                 cudaGetLastError();
             }
             if (cudaMallocHost(&h_draft_id_pinned, sizeof(int)) != cudaSuccess) {
@@ -13455,6 +13736,25 @@ struct GpuModel::Impl {
                 cudaGetLastError();
             }
         }
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        // Under WDDM, work queued behind a spinning kernel can hold back copies on other
+        // streams, so the host's miss upload never completes while the doorbell kernel
+        // waits for it. Automatic mode requires a confirmed TCC device.
+        const char* forced = std::getenv("TINTERO_QWEN4_DOORBELL");
+        if (use_doorbell_opt && !(forced && std::string_view(forced) == "1")) {
+            int tcc = 0;
+            const auto status = cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_id);
+            if (status != cudaSuccess) {
+                std::fprintf(stderr, "tintero: Qwen4 doorbell verify off: TCC query failed (%s)\n",
+                             cudaGetErrorString(status));
+                cudaGetLastError();
+                use_doorbell_opt = false;
+            } else if (!tcc) {
+                use_doorbell_opt = false;
+                std::fprintf(stderr, "tintero: Qwen4 doorbell verify off under WDDM (set TINTERO_QWEN4_DOORBELL=1 to force)\n");
+            }
+        }
+#endif
         // Doorbell verify supports both full-RAM and cooperative partial-RAM tiers with D2H demotes and DMA fences.
         can_use_cached_verify_graph = all_gpu && split_hit_overlap &&
                                       (cache.total_rows > 0) && use_doorbell_opt && use_verify_graph_opt &&
@@ -13505,6 +13805,7 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_iota.ptr, iota.data(), size_t(kMaxVerifyTokens) * sizeof(int), cudaMemcpyHostToDevice), "init d_iota");
             iota_cap = kMaxVerifyTokens;
         }
+        init_ple_device_rows(elastic_kv_extra, prefix_bytes, req_batch, live_lora_reserve != 0);
         layer_lora_gen.assign(layers.size(), 0);
         reset();
     }
@@ -13855,6 +14156,12 @@ struct GpuModel::Impl {
         d_down_out.alloc(size_t(M) * (rank + streams) * sizeof(float));
         d_low.alloc(size_t(M) * rank * sizeof(float));
         d_scatter.alloc(size_t(M) * streams * sizeof(float));
+        if (!arch.hyper_connections) {
+            // No mixer writes the per-stream residual weights: the block output is added whole.
+            const std::vector<float> ones(size_t(M), 1.0f);
+            check_cuda(cudaMemcpy(d_scatter.ptr, ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice),
+                       "fill residual weights");
+        }
         d_gate.alloc(size_t(M) * ch * sizeof(float));
         d_hidden.alloc(size_t(M) * width * sizeof(float));
         d_block_out.alloc(size_t(M) * width * sizeof(float));
@@ -14045,6 +14352,7 @@ struct GpuModel::Impl {
     }
 
     void enter_prefill_mode(int W, int M) {
+        wait_adapt_pending();
         if (M <= kMaxVerifyTokens) return;
         const size_t need_win = (W > prefill_chunk && window_supported())
             ? (size_t(W) * size_t(streams) * size_t(width) * sizeof(float) + draft_window_bytes(W) + (size_t(384) << 20)) : 0;
@@ -14056,7 +14364,7 @@ struct GpuModel::Impl {
         if (elastic_enabled && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
+                const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                 if (free_b < need_extra + min_free) {
                     shrink_vram_pools((need_extra + min_free) - free_b);
                 }
@@ -14070,16 +14378,65 @@ struct GpuModel::Impl {
         in_prefill_mode = true;
     }
 
-    int decode_scratch_rows() const {
-        if (sequences.size() > 1 && (has_mtp || has_dflash)) {
+    size_t activation_scratch_row_bytes() const {
+        const int ch = streams * width;
+        const int ssm_ch = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
+        const int ssm_vw = ssm_val_heads * ssm_dim;
+        size_t row = 0;
+        if (has_mtp && compact_mtp) row += size_t(3) * ch * sizeof(float);
+        row += sizeof(int);
+        row += size_t(3) * ch * sizeof(float);
+        row += size_t(rank + streams + rank + streams) * sizeof(float);
+        row += size_t(2) * width * sizeof(float);
+        row += size_t(2 * ssm_ch + 3 * ssm_vw + 4 * ssm_val_heads) * sizeof(float);
+        row += size_t(3 * attn_heads * attn_head_dim + 2 * attn_kv_heads * attn_head_dim + max_idx_k_cap + max_idx_q_cap) * sizeof(float);
+        if (has_any_ple) row += size_t(ple_n_heads) * sizeof(int64_t) + size_t(2 * width + ch) * sizeof(float);
+        row += size_t(n_experts) * sizeof(float);
+        row += size_t(k_used) * (3 * sizeof(int) + 2 * sizeof(float) + size_t(ff_dim) * sizeof(float));
+        row += (lora_low_cols() + lora_moe_cols()) * sizeof(float);
+        row += size_t(2 * sh_ff_dim + 1 + width) * sizeof(float);
+        return row;
+    }
+
+    int max_batch_rows_for_slots(int slots) const {
+        if (slots <= 1) return kMaxVerifyTokens;
+        if (has_mtp || has_dflash) {
             const int per_slot = has_dflash ? (df_max_n + 1) : std::max(verify_snap_slots + 1, mtp_steps + 1);
-            return std::max(kMaxVerifyTokens, static_cast<int>(sequences.size()) * per_slot);
+            return std::max(kMaxVerifyTokens, slots * per_slot);
         }
-        return kMaxVerifyTokens;
+        return std::max(kMaxVerifyTokens, slots);
+    }
+
+    size_t batch_workspace_bytes(int slots) const {
+        if (slots <= 1) return 0;
+        const int max_M = max_batch_rows_for_slots(slots);
+        const size_t act_extra = (max_M > alloc_scratch_M)
+            ? size_t(max_M - alloc_scratch_M) * activation_scratch_row_bytes()
+            : 0;
+        const size_t batch_stage = size_t(max_M) * (
+            size_t(streams) * width * sizeof(float) +
+            size_t(width) * sizeof(float) +
+            size_t(streams) * sizeof(float) +
+            size_t(2) * sizeof(int) + 2);
+        const size_t moe_slot_out = size_t(max_M) * k_used * width * sizeof(float);
+        const size_t q8_extra = (max_M > kMaxVerifyTokens)
+            ? size_t(max_M - kMaxVerifyTokens) * (
+                  (width % 32 == 0 ? size_t(width) + size_t(width >> 5) * sizeof(__half2) : 0) +
+                  (ff_dim % 32 == 0 ? size_t(k_used) * (size_t(ff_dim) + size_t(ff_dim >> 5) * sizeof(__half2)) : 0))
+            : 0;
+        const size_t spec_margin = (has_mtp || has_dflash) ? (size_t(32) << 20) : 0;
+        return act_extra + batch_stage + moe_slot_out + q8_extra + spec_margin;
+    }
+
+    int decode_scratch_rows() const {
+        return max_batch_rows_for_slots(static_cast<int>(sequences.size()));
     }
 
     void enter_decode_mode() {
-        if (!in_prefill_mode) return;
+        if (!in_prefill_mode) {
+            if (zero_copy_slabs_ready && slab_ptrs_dirty) sync_d_row_of_full();
+            return;
+        }
         in_prefill_mode = false;
         if (!elastic_enabled || cache.total_rows == 0) {
             if (!win_offs_records.empty()) {
@@ -14101,7 +14458,9 @@ struct GpuModel::Impl {
         }
         grow_vram_pools();
         if (zero_copy_slabs_ready) {
-            fill_free_vram_rows_from_host();
+            // With lazy loading, zero-copy decode reads missed experts from host RAM and
+            // adapt_vram_cache_after_round fills the free rows with the experts it misses.
+            if (!env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) fill_free_vram_rows_from_host();
             sync_d_row_of_full();
         } else if (!host_store.all_in_ram || !env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) {
             warm_vram_cache_for_decode(/*allow_replace_cold=*/true);
@@ -14149,7 +14508,7 @@ struct GpuModel::Impl {
         if (need > 0 && cache.total_rows > 0) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
+                const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                 if (free_b < need + min_free) {
                     shrink_vram_pools((need + min_free) - free_b);
                 }
@@ -14209,16 +14568,20 @@ struct GpuModel::Impl {
     }
 
     void destroy_graphs() {
-        for (int mode = 0; mode < 2; ++mode) {
-            if (decode_graph[mode]) cudaGraphExecDestroy(std::exchange(decode_graph[mode], nullptr));
+        for (int ab = 0; ab < 2; ++ab) {
+            for (int bp = 0; bp < 2; ++bp) {
+                if (decode_graph[ab][bp]) cudaGraphExecDestroy(std::exchange(decode_graph[ab][bp], nullptr));
+                for (auto& exec : verify_graph[ab][bp]) {
+                    if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+                }
+            }
+        }
+        for (int mode = 0; mode < 3; ++mode) {
             if (slab_decode_graph[mode]) cudaGraphExecDestroy(std::exchange(slab_decode_graph[mode], nullptr));
             for (auto& exec : doorbell_verify_graph[mode]) {
                 if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
             }
             for (auto& exec : slab_verify_graph[mode]) {
-                if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
-            }
-            for (auto& exec : verify_graph[mode]) {
                 if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
             }
         }
@@ -14241,7 +14604,11 @@ struct GpuModel::Impl {
         ple_file.close();
         if (h_ple_idx) cudaFreeHost(h_ple_idx);
         if (h_ple_emb) cudaFreeHost(h_ple_emb);
+        if (h_bp_tokens) cudaFreeHost(h_bp_tokens);
+        if (h_bp_scores) cudaFreeHost(h_bp_scores);
         if (emb_stage_done) cudaEventDestroy(emb_stage_done);
+        if (verify_begin_ev) (void)cudaEventDestroy(verify_begin_ev);
+        if (verify_end_ev) (void)cudaEventDestroy(verify_end_ev);
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_route_ids) cudaFreeHost(h_route_ids);
         if (h_cpu_hidden) cudaFreeHost(h_cpu_hidden);
@@ -14360,12 +14727,11 @@ struct GpuModel::Impl {
     int configure_slots(int requested) {
         multi_session = true;
         if (requested <= 1) return 1;
-        requested = std::min(requested, kMaxVerifyTokens);
+        requested = std::min(requested, GpuModel::kMaxActiveSlots);
         size_t device_free = 0, total = 0;
         check_cuda(cudaMemGetInfo(&device_free, &total), "batch VRAM budget");
         const size_t checkpoint_bytes = 2 * prefix_state_bytes();
-        const size_t spec_extra_reserve = (has_mtp || has_dflash) ? (size_t(32) << 20) : 0;
-        const size_t reserve = vram_headroom + kv_short_bytes(max_ctx) + checkpoint_bytes + spec_extra_reserve;
+        const size_t base_reserve = vram_headroom + kv_short_bytes(max_ctx) + checkpoint_bytes;
         size_t sequence_bytes = d_ple_prev.bytes + d_ple_prev_first.bytes + checkpoint_bytes;
         if (has_mtp) sequence_bytes += d_mtp_h.bytes + d_verify_residual.bytes;
         if (has_dflash) {
@@ -14382,15 +14748,22 @@ struct GpuModel::Impl {
             });
         }
         const size_t budget = device_free + shrinkable_pool_bytes();
-        const size_t spare = budget > reserve ? budget - reserve : 0;
-        const int admitted = 1 + static_cast<int>(std::min<size_t>(requested - 1, spare / sequence_bytes));
+        const size_t spare = budget > base_reserve ? budget - base_reserve : 0;
+        int admitted = 1;
+        for (int n = requested; n >= 2; --n) {
+            const size_t need = size_t(n - 1) * sequence_bytes + batch_workspace_bytes(n);
+            if (need <= spare) {
+                admitted = n;
+                break;
+            }
+        }
         if (admitted < requested) {
             std::fprintf(stderr,
-                         "qwen4: VRAM admits %d of %d active contexts (%zu MiB per additional slot, %zu MiB available)\n",
-                         admitted, requested, sequence_bytes >> 20, spare >> 20);
+                         "qwen4: VRAM admits %d of %d active contexts (%zu MiB per additional slot, %zu MiB batch scratch, %zu MiB available)\n",
+                         admitted, requested, sequence_bytes >> 20, batch_workspace_bytes(requested) >> 20, spare >> 20);
         }
         if (admitted == 1) return 1;
-        const size_t required = size_t(admitted - 1) * sequence_bytes + reserve;
+        const size_t required = size_t(admitted - 1) * sequence_bytes + batch_workspace_bytes(admitted) + base_reserve;
         if (required > device_free) shrink_vram_pools(required - device_free);
         sequences.reserve(admitted);
         sequences.emplace_back();
@@ -14828,7 +15201,49 @@ struct GpuModel::Impl {
                M > kGemvMaxTokens && M <= kMaxVerifyTokens;
     }
 
+    // K-quant activation rounding before adding a LoRA delta can change expert routing.
+    // Use the single-token precision for those projections during prefill and verification.
+    bool allow_adapter_q8() const {
+        // A live binding with zero scale has no factors and must match the base model.
+        const bool live = active_lora_binding && (active_lora_binding->dense_rank || active_lora_binding->expert_rank);
+        return !dense_lora_rank && !expert_lora_rank && !live && !layers_lora_mixed;
+    }
+
+    bool use_dense_q8(int k) const { return allow_adapter_q8() && dense_k_q8_enabled(k); }
+
+    // TQ1_0 has kernels of its own (ternary.cuh) in place of the per-format templates of this file:
+    // a GEMV whose rows do not depend on how many are computed together, and tiles for a prompt chunk.
+    void ternary_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
+        const uint8_t* w = tv.data;
+        if (!tv.on_gpu) {
+            d_dense_stage.alloc(tv.total_bytes);
+            check_cuda(cudaMemcpyAsync(d_dense_stage.ptr, tv.host, tv.total_bytes, cudaMemcpyHostToDevice, stream),
+                       "stage ternary tensor");
+            w = d_dense_stage.as<uint8_t>();
+        }
+        if (M <= kGemvMaxTokens || exact_rows || !tensor_cores) {
+            // Eight-bit activations turn the row sums into integer dot products, which is what
+            // lets a decode step keep up with the memory it reads.
+            if (tensor_cores && !exact_rows && use_dense_q8(tv.width) &&
+                size_t(M) * tv.width <= d_small_q8.bytes) {
+                tq1_0::launch_quantize_q8_1(d_x, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), tv.width, M, stream);
+                tq1_0::launch_gemv_q8_1(w, tv.row_bytes, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), d_y,
+                                        tv.width, tv.rows, M, stream);
+                return;
+            }
+            tq1_0::launch_gemv(w, tv.row_bytes, d_x, d_y, tv.width, tv.rows, M, stream);
+            return;
+        }
+        d_linear_half.alloc(size_t(M) * tv.width * sizeof(__half));
+        tq1_0::launch_prefill_f32(w, tv.row_bytes, d_x, d_linear_half.as<__half>(), d_y, tv.width, tv.rows, M,
+                                  nullptr, 0, stream);
+    }
+
     void dense_base_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
+        if (tv.type == QUANT_TQ1_0) {
+            ternary_linear(tv, d_x, d_y, M);
+            return;
+        }
         if (wide_verify(M) && tv.on_gpu) {
             // Keep both groups on multi-row GEMV even for nine rows (4 + 5).
             const int first = M / 2;
@@ -14836,7 +15251,7 @@ struct GpuModel::Impl {
                 const int rows = off ? M - first : first;
                 launch_linear(cublas, tv, d_x + off * tv.width, d_y + off * tv.rows, rows,
                               d_dequant_ws, d_dense_stage, stream, tile_ws(rows), cc_major,
-                              &d_small_q8, &d_small_ds, is_sm89_plus());
+                              &d_small_q8, &d_small_ds, is_sm89_plus(), false, false, decode_grid(), false, allow_adapter_q8());
             }
             return;
         }
@@ -14862,12 +15277,31 @@ struct GpuModel::Impl {
             }
         }
 #endif
-        const bool allow_k_q8 = dense_k_q8_enabled(tv.width);
-        if (exact_rows && M >= 2 && M <= kGemvMaxTokens && tv.on_gpu) {
+        const bool allow_k_q8 = use_dense_q8(tv.width);
+        if (exact_rows && M >= 2 && tv.on_gpu) {
+            if (M <= kGemvMaxTokens) {
 #ifndef STRATA_USE_HIP
-            if (verifying && is_sm89_plus() && launch_verify_k_rows(tv, d_x, d_y, M, stream)) return;
+                if (verifying && is_sm89_plus() && launch_verify_k_rows(tv, d_x, d_y, M, stream)) return;
 #endif
-            launch_gemv_rows(tv, tv.data, d_x, d_y, M, stream);
+                launch_gemv_rows(tv, tv.data, d_x, d_y, M, stream, decode_grid());
+                return;
+            }
+            const int group = exact_rows_group(M);
+            for (int off = 0; off < M; off += group) {
+                const int cnt = std::min(group, M - off);
+                const float* x_chunk = d_x + size_t(off) * tv.width;
+                float* y_chunk = d_y + size_t(off) * tv.rows;
+                if (cnt == 1) launch_gemv(tv, tv.data, x_chunk, y_chunk, stream, decode_grid());
+                else launch_gemv_rows(tv, tv.data, x_chunk, y_chunk, cnt, stream, decode_grid());
+            }
+            return;
+        }
+        if (exact_rows && M > 1 && !tv.on_gpu) {
+            for (int row = 0; row < M; ++row) {
+                launch_linear(cublas, tv, d_x + size_t(row) * tv.width, d_y + size_t(row) * tv.rows, 1,
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(1), cc_major,
+                              &d_small_q8, &d_small_ds, is_sm89_plus());
+            }
             return;
         }
         if (tensor_cores && cc_major >= 8 && M >= 2 && M <= kGemvMaxTokens && tv.on_gpu &&
@@ -14880,15 +15314,15 @@ struct GpuModel::Impl {
                (tv.type == QUANT_IQ4_XS && ((reinterpret_cast<uintptr_t>(tv.data) & 1) == 0)))))) {
             ensure_hidden_q8(M);
             if (tv.type == QUANT_Q8_0) {
-                launch_gemv_q8_0_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, is_sm89_plus());
+                launch_gemv_q8_0_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, is_sm89_plus(), decode_grid());
             } else if (tv.type == QUANT_Q4_K) {
-                launch_gemv_q4k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream);
+                launch_gemv_q4k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, decode_grid());
             } else if (tv.type == QUANT_Q5_K) {
-                launch_gemv_q5k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream);
+                launch_gemv_q5k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, decode_grid());
             } else if (tv.type == QUANT_Q6_K) {
-                launch_gemv_q6k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream);
+                launch_gemv_q6k_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, decode_grid());
             } else {
-                launch_gemv_iq4xs_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream);
+                launch_gemv_iq4xs_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, M, stream, decode_grid());
             }
             return;
         }
@@ -14939,8 +15373,8 @@ struct GpuModel::Impl {
         // the dense tile reachable from both prefill plans.
         launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major,
                       &d_small_q8, &d_small_ds, is_sm89_plus(), half_gemm_out,
-                      rdna4_fp16 && reading_prompt,
-                      in_prefill_mode && !verifying && tensor_cores && dense_wmma_enabled());
+                      rdna4_fp16 && reading_prompt, decode_grid(),
+                      in_prefill_mode && !verifying && tensor_cores && dense_wmma_enabled(), allow_adapter_q8());
     }
 
     // run_combine leaves the residual update to the next mixer, which reads the residual anyway.
@@ -14954,8 +15388,22 @@ struct GpuModel::Impl {
 
     void run_mixer_read(const GpuMixer& mx, int M) {
         invalidate_hidden_cache();
+        if (mx.plain && mx.rotate) {
+            flush_combine(M);
+            hadamard_rmsnorm(*mx.rotate, d_residual.as<float>(), mx.d_gamma, eps, d_hidden.as<float>(),
+                             mx.keep_plain ? d_norm.as<float>() : nullptr, M, stream);
+            return;
+        }
+        if (mx.plain) {
+            // residual += block_out (the scatter of a single stream is one), then the weighted RMSNorm.
+            hc_rmsnorm_kernel<<<dim3(1, M), 256, 0, stream>>>(
+                d_residual.as<float>(), mx.d_gamma, d_hidden.as<float>(), width, 1, eps,
+                combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(), 0);
+            combine_pending = false;
+            return;
+        }
         const int down_rows = mx.down.rows;
-        const bool can_compact_chunk = tensor_cores && M > 2 * kTileTokens && mx.down.on_gpu && mx.up.on_gpu &&
+        const bool can_compact_chunk = !exact_rows && tensor_cores && M > 2 * kTileTokens && mx.down.on_gpu && mx.up.on_gpu &&
             (mx.merged || !mx.has_inject) && (width & 3) == 0 &&
             mx.down.type != QUANT_F32 && mx.up.type != QUANT_F32;
         if (can_compact_chunk) {
@@ -15057,7 +15505,12 @@ struct GpuModel::Impl {
         const bool fast_q8_small = !exact_rows && tensor_cores && cc_major >= 8 && M >= 2 && M <= kGemvMaxTokens &&
                                    mx.down.on_gpu && mx.up.on_gpu && (mx.merged || !mx.has_inject || down_rows == rank);
         const bool down_is_q8 = fast_q8_small && mx.down.type == QUANT_Q8_0 && (mx.down.width % 256 == 0);
-        const bool fuse_norm_q8 = dense_opt_qfuse(is_sm89_plus()) && down_is_q8 && (width == 2048) && (mx.down.width == streams * width);
+        const bool decode_mixer = rdna4_decode_reductions && rdna4_mixer && (!reading_prompt || verifying) &&
+                                  width == 2048 && streams == 4 && rank == 256;
+        const bool verify_q8 = decode_mixer && verifying && !verify_from_batch && M >= 2 && M <= 4 &&
+                               down_is_q8 && mx.up.type == QUANT_Q8_0 && mx.up.width == 256;
+        const bool fuse_norm_q8 = dense_opt_qfuse(is_sm89_plus() || verify_q8) && down_is_q8 &&
+                                  width == 2048 && mx.down.width == streams * width;
         if (fuse_norm_q8) {
             const int d_blks = M * (mx.down.width >> 5);
             d_small_q8.alloc(size_t(M) * mx.down.width * sizeof(int8_t));
@@ -15070,6 +15523,17 @@ struct GpuModel::Impl {
             fuse_norm_q8 ? d_small_ds.as<__half2>() : nullptr);
         combine_pending = false;
         if (M <= kGemvMaxTokens && mx.down.on_gpu && mx.up.on_gpu && (mx.merged || !mx.has_inject || down_rows == rank)) {
+            // Pad the 256-row head projection to avoid the 2,048-wave grid on gfx1201.
+            const int down_blocks = decode_mixer ? decode_grid().blocks(down_rows, 8) : down_rows;
+#ifdef STRATA_USE_HIP
+            const bool single_q8 = decode_mixer && M == 1 && mx.down.type == QUANT_Q8_0 && mx.down.width == 8192 &&
+                                   mx.up.type == QUANT_Q8_0 && mx.up.width == 256 &&
+                                   (down_rows == rank || down_rows == rank + streams);
+            if (single_q8) {
+                mixer_down_q8_decode_kernel<<<down_blocks, dim3(32, 8), 0, stream>>>(
+                    mx.down.data, mx.down.row_bytes, d_norm.as<float>(), d_low.as<float>(), d_scatter.as<float>(), down_rows);
+            } else
+#endif
             if (down_is_q8) {
                 if (!fuse_norm_q8) {
                     const int d_blks = M * (mx.down.width >> 5);
@@ -15086,20 +15550,28 @@ struct GpuModel::Impl {
             } else {
                 dispatch_quant(mx.down.type, [&](auto tag) {
                     with_token_count(M, [&](auto nt) {
-                        hc_down_kernel<decltype(tag)::value, decltype(nt)::value><<<down_rows, dim3(32, 8), 0, stream>>>(
+                        hc_down_kernel<decltype(tag)::value, decltype(nt)::value><<<down_blocks, dim3(32, 8), 0, stream>>>(
                             mx.down.data, mx.down.row_bytes, d_norm.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
-                            mx.down.width, M, rank, streams);
+                            mx.down.width, M, rank, streams, down_rows);
                     });
                 });
             }
             if (mx.has_inject && !mx.merged) {
                 launch_linear(cublas, mx.inject, d_norm.as<float>(), d_scatter.as<float>(), M,
-                              d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds);
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds,
+                              false, false, false, {}, false, allow_adapter_q8());
                 hc_scatter_act_kernel<<<(M * streams + 255) / 256, 256, 0, stream>>>(d_scatter.as<float>(), streams, M);
             }
+#ifdef STRATA_USE_HIP
+            if (single_q8) {
+                mixer_up_q8_decode_kernel<<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
+                    mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>());
+                return;
+            }
+#endif
             if (!exact_rows && tensor_cores && cc_major >= 8 && M >= 2 && mx.up.type == QUANT_Q8_0 && (mx.up.width % 256 == 0)) {
-                const bool can_smem_up = dense_opt_qfuse(is_sm89_plus()) && mx.up.width == 256;
-                const bool fuse_hc_hidden = dense_opt_hc_fused_h(is_sm89_plus());
+                const bool can_smem_up = dense_opt_qfuse(is_sm89_plus() || verify_q8) && mx.up.width == 256;
+                const bool fuse_hc_hidden = dense_opt_hc_fused_h(is_sm89_plus() || verify_q8);
                 if (can_smem_up && fuse_hc_hidden && (width % 32 == 0)) {
                     const int h_blks = M * (width >> 5);
                     d_hidden_q8.alloc(size_t(M) * width * sizeof(int8_t));
@@ -15112,7 +15584,7 @@ struct GpuModel::Impl {
                     hidden_q8_rows = M;
                 } else if (can_smem_up) {
                     with_exact_token_count_2_8(M, [&](auto nt) {
-                        hc_up_reduce_q8_smem_kernel<decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
+                        hc_up_reduce_q8_smem_kernel<decltype(nt)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                             mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(),
                             width, streams);
                     });
@@ -15123,23 +15595,54 @@ struct GpuModel::Impl {
                     quantize_to_q8_1_kernel<float><<<(u_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
                         d_low.as<float>(), d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), u_blks);
                     with_exact_token_count_2_8(M, [&](auto nt) {
-                        hc_up_reduce_q8_kernel<decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
+                        hc_up_reduce_q8_kernel<decltype(nt)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                             mx.up.data, mx.up.row_bytes, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
                             d_norm.as<float>(), d_hidden.as<float>(), mx.up.width, width, streams);
                     });
                 }
             } else if (!exact_rows && M >= 2 && mx.up.type == QUANT_BF16 && mx.up.width == 256) {
                 with_exact_token_count_2_8(M, [&](auto nt) {
-                    hc_up_reduce_bf16_256_kernel<decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
+                    hc_up_reduce_bf16_256_kernel<decltype(nt)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                         mx.up.data, mx.up.row_bytes, d_low.as<float>(),
                         d_norm.as<float>(), d_hidden.as<float>(), width, streams);
                 });
             } else {
                 dispatch_quant(mx.up.type, [&](auto tag) {
                     with_token_count(M, [&](auto nt) {
-                        hc_up_reduce_kernel<decltype(tag)::value, decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
+                        hc_up_reduce_kernel<decltype(tag)::value, decltype(nt)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                             mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(),
                             mx.up.width, width, streams, M);
+                    });
+                });
+            }
+            return;
+        }
+        if (exact_rows && M > kGemvMaxTokens && mx.down.on_gpu && mx.up.on_gpu &&
+            (mx.merged || !mx.has_inject || down_rows == rank)) {
+            const int group = exact_rows_group(M);
+            const size_t ch = size_t(streams) * width;
+            for (int off = 0; off < M; off += group) {
+                const int cnt = std::min(group, M - off);
+                const float* norm_chunk = d_norm.as<float>() + size_t(off) * ch;
+                float* low_chunk = d_low.as<float>() + size_t(off) * rank;
+                float* scatter_chunk = d_scatter.as<float>() + size_t(off) * streams;
+                float* hidden_chunk = d_hidden.as<float>() + size_t(off) * width;
+                dispatch_quant(mx.down.type, [&](auto tag) {
+                    with_token_count(cnt, [&](auto nt) {
+                        hc_down_kernel<decltype(tag)::value, decltype(nt)::value><<<down_rows, dim3(32, 8), 0, stream>>>(
+                            mx.down.data, mx.down.row_bytes, norm_chunk, low_chunk, scatter_chunk,
+                            mx.down.width, cnt, rank, streams, down_rows);
+                    });
+                });
+                if (mx.has_inject && !mx.merged) {
+                    dense_linear(mx.inject, norm_chunk, scatter_chunk, cnt);
+                    hc_scatter_act_kernel<<<(cnt * streams + 255) / 256, 256, 0, stream>>>(scatter_chunk, streams, cnt);
+                }
+                dispatch_quant(mx.up.type, [&](auto tag) {
+                    with_token_count(cnt, [&](auto nt) {
+                        hc_up_reduce_kernel<decltype(tag)::value, decltype(nt)::value><<<(width + 3) / 4, dim3(32, 4), 0, stream>>>(
+                            mx.up.data, mx.up.row_bytes, low_chunk, norm_chunk, hidden_chunk,
+                            mx.up.width, width, streams, cnt);
                     });
                 });
             }
@@ -15265,13 +15768,114 @@ struct GpuModel::Impl {
         return false;
     }
 
+    void init_ple_device_rows(size_t kv_growth, size_t prefix_bytes, int batch, bool live_lora) {
+        size_t limit = 0;
+        if (!parse_env_mib("TINTERO_QWEN4_PLE_VRAM_CACHE_MIB", limit) || !limit) return;
+        auto ignored = [](const char* reason) {
+            std::fprintf(stderr, "tintero: TINTERO_QWEN4_PLE_VRAM_CACHE_MIB ignored (%s)\n", reason);
+        };
+        if (!has_any_ple) return ignored("model has no PLE");
+        if (!gfx1201) return ignored("requires gfx1201");
+        if (batch != 1 || live_lora) return ignored("requires one sequence and no live LoRA");
+        if (!ple_auto_window || !ple_rows.enabled()) return ignored("requires automatic buffered PLE reads");
+        // Only formats with a matching packed gather and host unpack path.
+        if (ple_table.type != QUANT_Q8_0 && ple_table.type != QUANT_IQ4_NL &&
+            ple_table.type != QUANT_Q5_0) return ignored("unsupported PLE format");
+        const size_t stride = ple_table.row_bytes;
+        if (ple_table.width != ple_head_dim || ple_head_dim < 32 || ple_head_dim % 32 ||
+            stride + 8 > size_t(ple_head_dim) * sizeof(float)) return ignored("unsupported PLE row layout");
+        size_t free = 0, total = 0;
+        check_cuda(cudaMemGetInfo(&free, &total), "query PLE cache headroom");
+        size_t available = 0;
+        query_cgroup_memory_limit(&available);
+        available = std::min(available, ik2::tier::query_host_ram().avail);
+        const size_t chunk = size_t(std::max(prefill_chunk, kMaxVerifyTokens)) * ple_n_heads;
+        const size_t keep = kv_growth + prefix_bytes + vram_headroom;
+        const size_t slots = PleDeviceRows::capacity(limit, free, keep, available, stride, ple_table.rows, chunk);
+        if (!slots) return ignored("no slots fit the cache budget and memory limits");
+        try {
+            PleDeviceRows index;
+            index.init(slots);
+            ple_misses.reserve(chunk);
+            d_ple_rows.alloc(slots * stride + chunk * (stride + sizeof(int32_t)) + 3);
+            ple_device = std::move(index);
+        } catch (const GpuAllocationFailure&) {
+            (void)cudaGetLastError();
+        } catch (const std::bad_alloc&) {
+            // Optional host index. Keep the existing buffered reader.
+        }
+        if (!ple_device.size()) {
+            std::fprintf(stderr, "tintero: Qwen4 PLE VRAM cache allocation failed, keeping buffered host reader\n");
+            return;
+        }
+        std::fprintf(stderr, "tintero: Qwen4 PLE VRAM cache %.2f MiB, %zu packed slots\n",
+                     double(d_ple_rows.bytes) / (1 << 20), ple_device.size());
+#if defined(__linux__)
+        const long page = ::sysconf(_SC_PAGESIZE);
+        const size_t depth = size_t(std::clamp(parse_env_float("TINTERO_QWEN4_PLE_IO_DEPTH", 64), 0.f, 256.f));
+        if (ple_device.size() && page > 0 && depth) {
+            ple_hint_drafts = has_mtp && ple_read_ahead && env_flag_default_on("TINTERO_QWEN4_PLE_MTP_HINTS");
+            ple_pages = {ple_table.file_offset, size_t(page), depth, [this](int64_t row, size_t size) {
+                ple_file.will_need(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size);
+            }};
+            std::fprintf(stderr, "tintero: Qwen4 PLE page read-ahead depth %zu\n", depth);
+        }
+#endif
+    }
+
     template<class Consume>
     void read_ple_file(const int64_t* ids, size_t count, PleReadStats& stats, Consume consume) {
         read_ple_rows(ids, count, ple_table.row_bytes, ple_rows,
             [&](int n, auto&& fn) { ple_io.parallel_for(n, fn); },
             [&](int64_t row, size_t size, uint8_t* dst) {
-                ple_file.pread_exact(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size, dst);
-            }, consume, profile ? &stats : nullptr);
+                ple_file.pread_exact(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size, dst,
+                                     !ple_pages.depth);
+            }, consume, (profile || ple_stats) ? &stats : nullptr, ple_pages.depth ? &ple_pages : nullptr);
+    }
+
+    void gather_ple_table(const uint8_t* table, int M) {
+        dispatch_quant(ple_table.type, [&](auto tag) {
+            ple_gather_kernel<decltype(tag)::value><<<dim3(ple_n_heads, M), 128, 0, stream>>>(
+                table, ple_table.row_bytes, d_ple_indices.as<int64_t>(),
+                d_ple_emb.as<float>(), ple_head_dim, ple_n_heads, width, ple_table_scale);
+        });
+    }
+
+    void gather_cached_ple(int M, size_t count) {
+        const size_t slots = ple_device.size(), stride = ple_table.row_bytes;
+        ple_device.lookup(h_ple_idx, count, ple_misses);
+        const size_t n = ple_misses.size();
+        ple_device_hits += count - n;
+        // Reuse the pinned FP32 output buffer. The preceding index download
+        // synchronized this stream, so both host buffers are free to reuse.
+        auto* packed = reinterpret_cast<uint8_t*>(h_ple_emb);
+        auto* table = d_ple_rows.as<uint8_t>();
+        auto* tail = table + slots * stride;
+        const size_t offset = (n * stride + 3) & ~size_t(3);
+        if (n) {
+            read_ple_file(ple_misses.data(), n, demand_stats, [&](size_t i, const uint8_t* src) {
+                std::memcpy(packed + i * stride, src, stride);
+            });
+        }
+        check_cuda(cudaMemcpyAsync(d_ple_indices.ptr, h_ple_idx, count * sizeof(int64_t),
+                                   cudaMemcpyHostToDevice, stream), "upload PLE slots");
+        try {
+            if (n) {
+                ple_device.admit(ple_misses, reinterpret_cast<int32_t*>(packed + offset));
+                check_cuda(cudaMemcpyAsync(tail, packed, offset + n * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, stream), "upload packed PLE misses");
+            }
+            gather_ple_table(table, M);
+            if (n) {
+                ple_store_rows_kernel<<<n, 128, 0, stream>>>(table, stride, slots,
+                    reinterpret_cast<const int32_t*>(tail + offset));
+                check_cuda(cudaGetLastError(), "cache packed PLE rows");
+            }
+        } catch (...) {
+            ple_device.init(0);
+            d_ple_rows.free();
+            throw;
+        }
     }
 
     void run_ple(GpuLayer& L, int M, PleReadAhead* ahead = nullptr) {
@@ -15300,21 +15904,24 @@ struct GpuModel::Impl {
         }
 
         if (d_ple_table) {
-            dispatch_quant(ple_table.type, [&](auto tag) {
-                ple_gather_kernel<decltype(tag)::value><<<dim3(ple_n_heads, M), 128, 0, stream>>>(
-                    d_ple_table, ple_table.row_bytes, d_ple_indices.as<int64_t>(),
-                    d_ple_emb.as<float>(), ple_head_dim, ple_n_heads, width, ple_table_scale);
-            });
+            gather_ple_table(d_ple_table, M);
         } else {
             const size_t n_rows = size_t(M) * ple_n_heads;
             const size_t n_floats = size_t(M) * width;
+            // A previous cached gather may still be uploading from these pinned buffers.
+            if (n_rows > h_ple_idx_cap || n_floats > h_ple_emb_cap)
+                check_cuda(cudaStreamSynchronize(stream), "sync before growing PLE host buffers");
             if (n_rows > h_ple_idx_cap) {
                 if (h_ple_idx) cudaFreeHost(h_ple_idx);
+                h_ple_idx = nullptr;
+                h_ple_idx_cap = 0;
                 check_cuda(cudaMallocHost(&h_ple_idx, n_rows * sizeof(int64_t)), "alloc h_ple_idx");
                 h_ple_idx_cap = n_rows;
             }
             if (n_floats > h_ple_emb_cap) {
                 if (h_ple_emb) cudaFreeHost(h_ple_emb);
+                h_ple_emb = nullptr;
+                h_ple_emb_cap = 0;
                 check_cuda(cudaMallocHost(&h_ple_emb, n_floats * sizeof(float)), "alloc h_ple_emb");
                 h_ple_emb_cap = n_floats;
             }
@@ -15328,6 +15935,8 @@ struct GpuModel::Impl {
             };
             if (ple_file.is_open()) {
                 if (ahead) ahead->wait();
+                if (ple_device.size() && n_rows <= size_t(std::max(prefill_chunk, kMaxVerifyTokens)) * ple_n_heads)
+                    return gather_cached_ple(M, n_rows);
                 read_ple_file(h_ple_idx, n_rows, demand_stats, unpack);
             } else {
                 // Touch mmap-backed pages in file order as in the file path.
@@ -15351,15 +15960,10 @@ struct GpuModel::Impl {
         if (M > kMaxVerifyTokens) {
             d_ple_norm_buf.alloc(size_t(M) * ch * sizeof(float));
             d_ple_gates.alloc(size_t(M) * streams * sizeof(float));
-            ple_gate_norm_chunk_kernel<<<dim3(streams, M), 256, 0, stream>>>(
-                d_residual.as<float>(), d_ple_key.as<float>(), d_ple_val.as<float>(),
-                L.d_ple_norm_key, L.d_ple_norm_query, L.d_ple_norm_conv,
-                d_ple_norm_buf.as<float>(), d_ple_gates.as<float>(), width, streams, eps);
-            const size_t tot = size_t(M) * ch;
-            ple_conv_add_chunk_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
-                d_residual.as<float>(), d_ple_val.as<float>(), d_ple_norm_buf.as<float>(),
-                d_ple_gates.as<float>(), L.d_ple_conv, L.d_ple_hist.as<float>(),
-                width, streams, ple_kernel, ple_dilation, ple_hist_cap, d_pos.as<int>(), M);
+            launch_ple_prefill(d_residual.as<float>(), d_ple_key.as<float>(), d_ple_val.as<float>(),
+                               L.d_ple_norm_key, L.d_ple_norm_query, L.d_ple_norm_conv, d_ple_norm_buf.as<float>(),
+                               d_ple_gates.as<float>(), L.d_ple_conv, L.d_ple_hist.as<float>(), width, streams,
+                               ple_kernel, ple_dilation, ple_hist_cap, d_pos.as<int>(), M, eps, gfx1201, stream);
             const size_t hist_n = size_t(std::min(M, ple_hist_cap)) * ch;
             ple_commit_hist_kernel<<<(hist_n + 255) / 256, 256, 0, stream>>>(
                 d_ple_norm_buf.as<float>(), L.d_ple_hist.as<float>(), ch, ple_hist_cap, d_pos.as<int>(), M);
@@ -15382,6 +15986,15 @@ struct GpuModel::Impl {
         }
     }
 
+    // Both kernels stride by gridDim.y * 8 rows. Four blocks per head
+    // reuse the per-block decay and update factors across four rows per
+    // wave, without changing the order of the FP32 reductions or replay.
+    int deltanet_row_blocks(int tokens) const {
+        if (rdna4_recurrent_decode && ssm_dim == 128 && tokens <= kMaxVerifyTokens &&
+            (ssm_val_heads == 16 || ssm_val_heads == 32 || ssm_val_heads == 48)) return 4;
+        return (ssm_dim + 7) / 8;
+    }
+
     // One token's convolution, normalisation and DeltaNet update, for the selected sequence. Row `r` of the
     // projection buffers holds the token; its output goes to row `r` of d_ssm_in.
     void recurrent_decode_row(GpuLayer& L, int r) {
@@ -15394,14 +16007,22 @@ struct GpuModel::Impl {
                                      : d_beta.as<float>() + size_t(r) * ssm_val_heads;
         const float* a = L.ba_merged ? (b + ssm_val_heads) : d_alpha.as<float>() + size_t(r) * ssm_val_heads;
 
-        recurrent_conv_silu_decode_kernel<<<(ssm_ch + 255) / 256, 256, 0, stream>>>(
-            qkv, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, d_pos.as<int>());
-        recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, 1), 32, 0, stream>>>(
-            qkv, ssm_ch, ssm_dim, ssm_key_heads, eps);
+#ifdef STRATA_USE_HIP
+        if (rdna4_recurrent_decode && ssm_dim == 128 && ssm_taps == 4) {
+            recurrent_conv4_decode_kernel<<<ssm_ch / 128, 32, 0, stream>>>(
+                qkv, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, d_pos.as<int>(), 2 * ssm_key_heads * ssm_dim, eps);
+        } else
+#endif
+        {
+            recurrent_conv_silu_decode_kernel<<<(ssm_ch + 255) / 256, 256, 0, stream>>>(
+                qkv, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, d_pos.as<int>());
+            recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, 1), 32, 0, stream>>>(
+                qkv, ssm_ch, ssm_dim, ssm_key_heads, eps);
+        }
         recurrent_deltanet_decode_kernel<<<ssm_val_heads, 256, 0, stream>>>(
             qkv, z, b, a, L.d_ssm_dt, L.d_ssm_a, L.d_ssm_norm,
             L.d_ssm_state.as<float>(), d_ssm_in.as<float>() + size_t(r) * ssm_vw,
-            ssm_dim, ssm_key_heads, ssm_val_heads, eps);
+            ssm_dim, ssm_key_heads, ssm_val_heads, eps, arch.silu_recurrent_gate);
     }
 
     void run_recurrent(GpuLayer& L, int M, int start_pos_host) {
@@ -15415,10 +16036,10 @@ struct GpuModel::Impl {
             dense_linear(L.attn_gate, d_hidden.as<float>(), d_z.as<float>(), M);
         }
         if (L.ba_merged) {
-            dense_linear(L.ssm_beta_alpha, d_hidden.as<float>(), d_ba.as<float>(), M);
+            dense_linear(L.ssm_beta_alpha, plain_hidden(L), d_ba.as<float>(), M);
         } else {
-            dense_linear(L.ssm_beta, d_hidden.as<float>(), d_beta.as<float>(), M);
-            dense_linear(L.ssm_alpha, d_hidden.as<float>(), d_alpha.as<float>(), M);
+            dense_linear(L.ssm_beta, plain_hidden(L), d_beta.as<float>(), M);
+            dense_linear(L.ssm_alpha, plain_hidden(L), d_alpha.as<float>(), M);
         }
 
         if (M == 1) {
@@ -15496,7 +16117,7 @@ struct GpuModel::Impl {
                         L.d_ssm_verify_qkv.as<float>(), L.d_ssm_verify_ba.as<float>(),
                         ssm_ch, ssm_val_heads, M - 1);
                 }
-                recurrent_deltanet_chunk_kernel<<<dim3(ssm_val_heads, (ssm_dim + 7) / 8), 256, 0, stream>>>(
+                recurrent_deltanet_chunk_kernel<<<dim3(ssm_val_heads, deltanet_row_blocks(M)), 256, 0, stream>>>(
                     qkv_base, qkv_stride, b_base, b_stride, a_base, a_stride,
                     L.d_ssm_dt, L.d_ssm_a, L.d_ssm_state.as<float>(), d_ssm_in.as<float>(),
                     ssm_dim, ssm_key_heads, ssm_val_heads, M,
@@ -15505,12 +16126,12 @@ struct GpuModel::Impl {
             const bool ssm_out_dp4a = L.ssm_out.on_gpu && (L.ssm_out.width == ssm_val_heads * ssm_dim) &&
                                       (L.ssm_out.width % 256 == 0) &&
                                       (L.ssm_out.type == QUANT_Q8_0 ||
-                                       (dense_k_q8_enabled(L.ssm_out.width) &&
+                                       (use_dense_q8(L.ssm_out.width) &&
                                         ((L.ssm_out.type == QUANT_Q4_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 3) == 0)) ||
                                          (L.ssm_out.type == QUANT_Q5_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 3) == 0)) ||
                                          (L.ssm_out.type == QUANT_Q6_K && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)) ||
                                          (L.ssm_out.type == QUANT_IQ4_XS && ((reinterpret_cast<uintptr_t>(L.ssm_out.data) & 1) == 0)))));
-            const bool fuse_ssm_out_q8 = !exact_rows && dense_opt_qfuse(is_sm89_plus()) && tensor_cores && cc_major >= 8 &&
+            const bool fuse_ssm_out_q8 = !L.rotate_out && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && tensor_cores && cc_major >= 8 &&
                                          M >= 2 && M <= kGemvMaxTokens && ssm_dim == 128 && ssm_out_dp4a;
             if (fuse_ssm_out_q8) {
                 const int s_blks = M * (L.ssm_out.width >> 5);
@@ -15518,38 +16139,60 @@ struct GpuModel::Impl {
                 d_small_ds.alloc(size_t(s_blks) * sizeof(__half2));
             }
             recurrent_rmsnorm_gate_chunk_kernel<<<dim3(ssm_val_heads, M), 128, 0, stream>>>(
-                d_ssm_in.as<float>(), z_base, z_stride, L.d_ssm_norm, ssm_dim, ssm_val_heads, eps,
+                d_ssm_in.as<float>(), z_base, z_stride, L.d_ssm_norm, ssm_dim, ssm_val_heads, eps, arch.silu_recurrent_gate,
                 fuse_ssm_out_q8 ? d_small_q8.as<int8_t>() : nullptr,
                 fuse_ssm_out_q8 ? d_small_ds.as<__half2>() : nullptr);
             if (fuse_ssm_out_q8) {
                 if (L.ssm_out.type == QUANT_Q8_0) {
                     launch_gemv_q8_0_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                                d_block_out.as<float>(), M, stream, is_sm89_plus());
+                                                d_block_out.as<float>(), M, stream, is_sm89_plus(), decode_grid());
                 } else if (L.ssm_out.type == QUANT_Q4_K) {
                     launch_gemv_q4k_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                               d_block_out.as<float>(), M, stream);
+                                               d_block_out.as<float>(), M, stream, decode_grid());
                 } else if (L.ssm_out.type == QUANT_Q5_K) {
                     launch_gemv_q5k_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                               d_block_out.as<float>(), M, stream);
+                                               d_block_out.as<float>(), M, stream, decode_grid());
                 } else if (L.ssm_out.type == QUANT_Q6_K) {
                     launch_gemv_q6k_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                               d_block_out.as<float>(), M, stream);
+                                               d_block_out.as<float>(), M, stream, decode_grid());
                 } else {
                     launch_gemv_iq4xs_q8_1_multi(L.ssm_out, L.ssm_out.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                                 d_block_out.as<float>(), M, stream);
+                                                 d_block_out.as<float>(), M, stream, decode_grid());
                 }
                 add_lora(L.ssm_out, d_ssm_in.as<float>(), d_block_out.as<float>(), L.ssm_out.rows, M);
                 return;
             }
         }
-        dense_linear(L.ssm_out, d_ssm_in.as<float>(), d_block_out.as<float>(), M);
+        dense_linear(L.ssm_out, ssm_out_input(L, M), d_block_out.as<float>(), M);
+    }
+
+    // What ssm_beta and ssm_alpha read: the normalized residual, never rotated.
+    const float* plain_hidden(const GpuLayer& L) const {
+        return L.attn_mixer.keep_plain ? d_norm.as<float>() : d_hidden.as<float>();
+    }
+
+    // The input of ssm_out, rotated for a folded weight. The rotation may reorder the value
+    // heads, so it goes to d_z: the output gate it held is already inside d_ssm_in.
+    const float* ssm_out_input(const GpuLayer& L, int M) {
+        if (!L.rotate_out) return d_ssm_in.as<float>();
+        hadamard_apply(*L.rotate_out, d_ssm_in.as<float>(), d_z.as<float>(), M, stream);
+        return d_z.as<float>();
+    }
+
+    const float* attn_output_input(const GpuLayer& L, int M) {
+        if (L.rotate_out) hadamard_apply(*L.rotate_out, d_attn_in.as<float>(), d_attn_in.as<float>(), M, stream);
+        return d_attn_in.as<float>();
     }
 
     // The tensor-core attention kernels need sparse selection, which bounds the visible keys,
     // and at most eight query heads for each KV head.
-    bool attention_mma_fits(const GpuLayer& L) const {
-        return tensor_cores && L.pool_size > 0 && attn_heads % attn_kv_heads == 0 &&
+    bool attention_mma_shape_fits() const {
+        return tensor_cores && attn_heads % attn_kv_heads == 0 &&
                attn_heads <= 8 * attn_kv_heads && attn_head_dim % 16 == 0;
+    }
+
+    bool attention_mma_fits(const GpuLayer& L) const {
+        return L.pool_size > 0 && attention_mma_shape_fits();
     }
 
     bool attention_splitkv_fits() const {
@@ -15565,10 +16208,10 @@ struct GpuModel::Impl {
         auto launch_hidden_proj_on_qs = [&](const TensorView& tv, float* d_y) {
             if (tensor_cores && cc_major >= 8 && tv.type == QUANT_Q8_0 && (tv.width % 256 == 0)) {
                 launch_gemv_q8_0_q8_1_multi(tv, tv.data, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                                            d_y, M, qs, is_sm89_plus());
+                                            d_y, M, qs, is_sm89_plus(), decode_grid());
             } else {
                 launch_linear(cublas, tv, d_hidden.as<float>(), d_y, M, d_dequant_ws, d_dense_stage,
-                              qs, nullptr, cc_major, nullptr, nullptr, is_sm89_plus());
+                              qs, nullptr, cc_major, nullptr, nullptr, is_sm89_plus(), false, false, decode_grid());
             }
         };
         if (run_idx_k) {
@@ -15596,7 +16239,7 @@ struct GpuModel::Impl {
                     const int cnt = std::min(kGemvMaxTokens, M - off);
                     dispatch_quant(L.idx_q_proj.type, [&](auto tag) {
                         with_token_count(cnt, [&](auto nt) {
-                            gemv_quant_multi_qsa_cond_kernel<decltype(tag)::value, decltype(nt)::value><<<N, dim3(32, nwarps), 0, qs>>>(
+                            gemv_quant_multi_qsa_cond_kernel<decltype(tag)::value, decltype(nt)::value><<<decode_grid().blocks(N, nwarps), dim3(32, nwarps), 0, qs>>>(
                                 L.idx_q_proj.data, L.idx_q_proj.row_bytes,
                                 d_hidden.as<float>() + size_t(off) * K,
                                 d_idx_q.as<float>() + size_t(off) * N,
@@ -15720,21 +16363,22 @@ struct GpuModel::Impl {
     // of the chunk are already computed. Returns false when the layer needs the FP32 kernels.
     bool run_attention_mma(GpuLayer& L, int M, int start_pos_host, bool graph_mode = false,
                            bool* attn_in_q8_out = nullptr, bool qsa_on_side_stream = false) {
-        if (M < 2 || !attention_mma_fits(L)) return false;
+        if (M < 2 || !attention_mma_shape_fits()) return false;
+        // A layer without sparse selection sees every key: the selection buffers stay empty.
+        const bool every_key = L.pool_size <= 0;
         const int selected_stride = (L.top_pools + 1) * L.pool_size;
         const int cap = (selected_stride + 15) & ~15;
         const size_t rows = size_t(M) * attn_heads;
         const bool use_flash = !graph_mode && (M > 16) && (attn_head_dim <= 256) && (attn_head_dim % 16 == 0) &&
                                !env_flag("TINTERO_QWEN4_NO_FLASH_ATTN");
         const bool use_splitkv = !use_flash && attention_splitkv_fits();
+        // The score and value tiles are sized by the selection, which bounds the visible keys.
+        if (every_key && !use_flash && !use_splitkv) return false;
 
         GpuBuf& sel_buf = graph_mode ? d_verify2_selected : d_chunk_selected;
         GpuBuf& vis_buf = graph_mode ? d_verify2_visible : d_chunk_visible;
         GpuBuf& usesel_buf = graph_mode ? d_verify2_use_selected : d_chunk_use_selected;
         GpuBuf& pscores_buf = graph_mode ? d_verify2_pool_scores : d_chunk_pool_scores;
-        GpuBuf& partm_buf = graph_mode ? d_verify2_part_m : d_chunk_part_m;
-        GpuBuf& partl_buf = graph_mode ? d_verify2_part_l : d_chunk_part_l;
-        GpuBuf& parto_buf = graph_mode ? d_verify2_part_o : d_chunk_part_o;
 
         if (!graph_mode) {
             sel_buf.alloc(size_t(M) * selected_stride * sizeof(int));
@@ -15749,7 +16393,11 @@ struct GpuModel::Impl {
             }
         }
 
-        if (qsa_on_side_stream) {
+        if (every_key) {
+            qsa_topk_select_kernel<<<M, 256, 0, stream>>>(
+                nullptr, d_pos.as<int>(), 0, 0, 0,
+                sel_buf.as<int>(), vis_buf.as<int>(), usesel_buf.as<int>(), 0, 0);
+        } else if (qsa_on_side_stream) {
             check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait qsa_join_ev");
         } else if (M <= kMaxVerifyTokens) {
             if (!graph_mode) {
@@ -15770,10 +16418,24 @@ struct GpuModel::Impl {
                 launch_float_to_half(d_idx_q.as<float>(), d_linear_half.as<__half>(), iq_count, stream);
                 // Strip QSA pool dots + top-k selection together using exact stride=pools so
                 // 128K-1M ctx prefill never spikes VRAM (caps raw dots at ~32 MiB and scores at ~8 MiB).
+                constexpr size_t raw_budget = size_t(32) << 20;
                 const size_t per_query_raw = std::max<size_t>(1, size_t(L.index_heads) * pools * sizeof(float));
-                const int m_strip = std::clamp<int>(static_cast<int>((size_t(32) << 20) / per_query_raw), 16, std::min(M, 256));
-                d_qsa_raw_dots.alloc(size_t(m_strip) * L.index_heads * pools * sizeof(float));
-                pscores_buf.alloc(size_t(m_strip) * pools * sizeof(float));
+                const int m_strip = std::clamp<int>(static_cast<int>(raw_budget / per_query_raw), 16, std::min(M, 256));
+                // Graphs have at most kMaxVerifyTokens rows and use d_verify2_pool_scores.
+                // Neither the raw dots nor the eager scores can appear in them.
+                // Reserve for the remaining full chunks, keeping the actual GEMM stride.
+                size_t cells = size_t(m_strip) * pools;
+                auto use = GpuBuf::GraphUse::Possible;
+                if (reuse_attention_scratch && !graph_mode) {
+                    use = GpuBuf::GraphUse::Never;
+                    if (reading_prompt && M == prefill_chunk && L.index_heads > 0 && qsa_prompt_end > start_pos_host + M) {
+                        const int end = qsa_prompt_end - (qsa_prompt_end - start_pos_host) % M;
+                        const size_t limit = raw_budget / (L.index_heads * sizeof(float));
+                        cells = std::max(cells, std::min(limit, size_t(std::min(M, 256)) * (end / L.pool_size)));
+                    }
+                }
+                d_qsa_raw_dots.alloc(cells * L.index_heads * sizeof(float), use);
+                pscores_buf.alloc(cells * sizeof(float), use);
                 const float alpha = 1.0f, beta = 0.0f;
                 for (int m0 = 0; m0 < M; m0 += m_strip) {
                     const int mb = std::min(m_strip, M - m0);
@@ -15806,7 +16468,13 @@ struct GpuModel::Impl {
                 ? std::clamp(96 / (2 * attn_kv_heads), 1, kAttnSplitKVMax)
                 : std::clamp(96 / (M * attn_kv_heads), 1, kAttnSplitKVMax);
             const size_t slots = rows * size_t(n_splits);
-            if (!graph_mode) {
+            // Eager MTP and verification run serially on the same stream. The
+            // verification workspace already fits every split at these widths.
+            const bool fixed = graph_mode || (reuse_attention_scratch && can_use_verify_graph && M <= kMaxVerifyTokens);
+            GpuBuf& partm_buf = fixed ? d_verify2_part_m : d_chunk_part_m;
+            GpuBuf& partl_buf = fixed ? d_verify2_part_l : d_chunk_part_l;
+            GpuBuf& parto_buf = fixed ? d_verify2_part_o : d_chunk_part_o;
+            if (!fixed) {
                 partm_buf.alloc(slots * sizeof(float));
                 partl_buf.alloc(slots * sizeof(float));
                 parto_buf.alloc(slots * attn_head_dim * sizeof(float));
@@ -15838,7 +16506,7 @@ struct GpuModel::Impl {
             return true;
         }
 
-        const int pools = (start_pos_host + M) / L.pool_size;
+        const int pools = every_key ? 0 : (start_pos_host + M) / L.pool_size;
         const size_t qg_count = rows * 2 * attn_head_dim;
         launch_float_to_half(d_qg.as<float>(), d_qg_half.as<__half>(), qg_count, stream);
         dispatch_kv([&](auto kv_tag) {
@@ -15949,7 +16617,7 @@ struct GpuModel::Impl {
                 const int K = L.idx_q_proj.width;
                 const int nwarps = (K >= 4096 || N <= 256) ? 8 : 4;
                 dispatch_quant(L.idx_q_proj.type, [&](auto tag) {
-                    gemv_quant_qsa_cond_kernel<decltype(tag)::value><<<N, dim3(32, nwarps), 0, stream>>>(
+                    gemv_quant_qsa_cond_kernel<decltype(tag)::value><<<decode_grid().blocks(N, nwarps), dim3(32, nwarps), 0, stream>>>(
                         L.idx_q_proj.data, L.idx_q_proj.row_bytes, hidden, d_idx_q.as<float>(),
                         K, N, d_pos.as<int>(), L.pool_size, L.top_pools);
                 });
@@ -16082,7 +16750,8 @@ struct GpuModel::Impl {
         bool attn_in_q8_ready = false;
         if (M == 1) {
             attention_decode_row(L, 0, start_pos_host, graph_mode);
-        } else if (run_attention_mma(L, M, start_pos_host, graph_mode, &attn_in_q8_ready, use_qsa_stream)) {
+        } else if (run_attention_mma(L, M, start_pos_host, graph_mode, L.rotate_out ? nullptr : &attn_in_q8_ready,
+                                     use_qsa_stream)) {
         } else {
             const bool any_sparse = (L.pool_size > 0) && ((start_pos_host + M) / L.pool_size > L.top_pools);
             if (!any_sparse) {
@@ -16137,10 +16806,10 @@ struct GpuModel::Impl {
         }
         if (attn_in_q8_ready) {
             launch_gemv_q8_0_q8_1_multi(L.attn_o, L.attn_o.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
-                                        d_block_out.as<float>(), M, stream, is_sm89_plus());
+                                        d_block_out.as<float>(), M, stream, is_sm89_plus(), decode_grid());
             add_lora(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), L.attn_o.rows, M);
         } else {
-            dense_linear(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), M);
+            dense_linear(L.attn_o, attn_output_input(L, M), d_block_out.as<float>(), M);
         }
     }
 
@@ -16177,7 +16846,161 @@ struct GpuModel::Impl {
             d_block_out.as<float>(), width, k_used, M);
     }
 
+    bool use_wave_router(int M) const {
+        if (!rdna4_moe_route || n_experts != 256 || k_used != 8) return false;
+        if (reading_prompt && !verifying) return M > kMaxVerifyTokens;
+        return rdna4_decode && M > 0 && M <= kMaxVerifyTokens;
+    }
+
+    void route_experts(int M, int* ids, float* weights) {
+#ifdef STRATA_USE_HIP
+        if (use_wave_router(M)) {
+            moe_route8_kernel<<<(M + 3) / 4, 128, 0, stream>>>(d_router_logits.as<float>(), ids, weights, M);
+            return;
+        }
+#endif
+        moe_route_topk_batch_kernel<<<M, 256, 0, stream>>>(d_router_logits.as<float>(), n_experts, k_used, ids, weights);
+    }
+
+    void bucket_experts(int M, const int* ids, const float* weights, int* tokens, float* bucket_w, int* positions) {
+        int* offsets = d_exp_offsets.as<int>();
+        int* active = d_active_experts.as<int>();
+        int* n_active = d_n_active.as<int>();
+#ifdef STRATA_USE_HIP
+        // Layer-major windows can contain more assignments than one block can hold.
+        if (use_wave_router(M) && M <= 2048) {
+            moe_bucket8_kernel<<<1, 1024, 0, stream>>>(
+                ids, weights, M, offsets, tokens, bucket_w, positions, active, n_active);
+            return;
+        }
+#endif
+        moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
+            ids, weights, M, k_used, n_experts, offsets, tokens, bucket_w, positions, active, n_active);
+    }
+
+    // Keep the serial projection arithmetic for routing and the shared expert.
+    void project_rows(const TensorView& tv, const float* x, float* y, int M, bool batch_decode, bool batch_verify) {
+        if (batch_decode && (!live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed)) {
+            for (int row = 0; row < M; ++row)
+                dense_linear(tv, x + size_t(row) * tv.width, y + size_t(row) * tv.rows, 1);
+        } else if (batch_decode) {
+            const bool saved = exact_rows;
+            exact_rows = true;
+            dense_linear(tv, x, y, M);
+            exact_rows = saved;
+        } else if (batch_verify && M > kGemvMaxTokens) {
+            for (int off = 0; off < M; off += kGemvMaxTokens) {
+                const int cnt = std::min(kGemvMaxTokens, M - off);
+                dense_linear(tv, x + size_t(off) * tv.width, y + size_t(off) * tv.rows, cnt);
+            }
+        } else {
+            dense_linear(tv, x, y, M);
+        }
+    }
+
+    // The SwiGLU of L.gate_shexp, L.up_shexp and L.down_shexp over d_hidden, written to `out`.
+    void run_swiglu_ffn(GpuLayer& L, int M, bool batch_decode, bool batch_verify, float* out) {
+        // A folded down projection reads the rotated product. The fused gate/up kernels leave the
+        // product in d_shexp_g, which is then rotated in place.
+        bool rotate_product = L.rotate_down != nullptr;
+        if ((M == 1 || batch_decode || exact_rows) && !L.gate_shexp.lora && !L.up_shexp.lora &&
+            L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type &&
+            L.gate_shexp.type != QUANT_TQ1_0) {
+            const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
+            dispatch_quant(L.gate_shexp.type, [&](auto tag) {
+                if (M == 1) {
+                    shexp_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
+                        L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
+                        d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim);
+                    return;
+                }
+                const int group = exact_rows_group(M);
+                for (int off = 0; off < M; off += group) {
+                    const int cnt = std::min(group, M - off);
+                    const float* x_chunk = d_hidden.as<float>() + size_t(off) * width;
+                    float* y_chunk = d_shexp_g.as<float>() + size_t(off) * sh_ff_dim;
+                    if (cnt == 1) {
+                        shexp_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
+                            L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
+                            x_chunk, y_chunk, width, sh_ff_dim);
+                    } else {
+                        with_token_count(cnt, [&](auto nt) {
+                            shexp_fused_gate_up_swiglu_rows_kernel<decltype(tag)::value, decltype(nt)::value>
+                                <<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
+                                    L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
+                                    x_chunk, y_chunk, width, sh_ff_dim, cnt);
+                        });
+                    }
+                }
+            });
+        } else if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
+                   !L.gate_shexp.lora && !L.up_shexp.lora &&
+                   L.gate_shexp.on_gpu && L.up_shexp.on_gpu &&
+                   L.gate_shexp.type == QUANT_Q8_0 && L.up_shexp.type == QUANT_Q8_0 &&
+                   L.gate_shexp.width == width && L.up_shexp.width == width && (width % 256 == 0) &&
+                   ((reinterpret_cast<uintptr_t>(L.gate_shexp.data) & 3) == 0) &&
+                   ((reinterpret_cast<uintptr_t>(L.up_shexp.data) & 3) == 0)) {
+            ensure_hidden_q8(M);
+            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
+            for (int off = 0; off < M; off += group) {
+                const int cnt = std::min(group, M - off);
+                if (cnt >= 2) {
+                    with_exact_token_count_2_8(cnt, [&](auto nt) {
+                        shexp_fused_gate_up_swiglu_q8_multi_kernel<decltype(nt)::value><<<sh_ff_dim, dim3(32, 4), 0, stream>>>(
+                            L.gate_shexp.data, L.gate_shexp.row_bytes,
+                            L.up_shexp.data, L.up_shexp.row_bytes,
+                            d_hidden_q8.as<int8_t>() + size_t(off) * width,
+                            d_hidden_ds.as<__half2>() + size_t(off) * (width >> 5),
+                            d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
+                    });
+                } else {
+                    const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
+                    shexp_fused_gate_up_swiglu_kernel<QUANT_Q8_0><<<decode_grid().blocks(sh_ff_dim, nwarps), dim3(32, nwarps), 0, stream>>>(
+                        L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
+                        d_hidden.as<float>() + size_t(off) * width, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
+                }
+            }
+        } else {
+            project_rows(L.gate_shexp, d_hidden.as<float>(), d_shexp_g.as<float>(), M, batch_decode, batch_verify);
+            project_rows(L.up_shexp, d_hidden.as<float>(), d_shexp_u.as<float>(), M, batch_decode, batch_verify);
+            const int n_sh = M * sh_ff_dim;
+            if (rotate_product) {
+                hadamard_swiglu(*L.rotate_down, d_shexp_g.as<float>(), d_shexp_u.as<float>(), d_shexp_g.as<float>(), M, stream);
+                rotate_product = false;
+            } else {
+                swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
+            }
+        }
+        if (rotate_product)
+            hadamard_apply(*L.rotate_down, d_shexp_g.as<float>(), d_shexp_g.as<float>(), M, stream);
+        if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
+            !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
+            L.down_shexp.width == 512) {
+            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
+            for (int off = 0; off < M; off += group) {
+                const int cnt = std::min(group, M - off);
+                if (cnt >= 2) {
+                    with_exact_token_count_2_8(cnt, [&](auto nt) {
+                        shexp_down_q8_smem_multi_kernel<decltype(nt)::value><<<(L.down_shexp.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
+                            L.down_shexp.data, L.down_shexp.row_bytes,
+                            d_shexp_g.as<float>() + size_t(off) * sh_ff_dim,
+                            out + size_t(off) * width, L.down_shexp.rows);
+                    });
+                } else {
+                    dense_linear(L.down_shexp, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim,
+                                 out + size_t(off) * width, 1);
+                }
+            }
+        } else {
+            project_rows(L.down_shexp, d_shexp_g.as<float>(), out, M, batch_decode, batch_verify);
+        }
+    }
+
     void run_moe(GpuLayer& L, int M, bool graph_mode = false, bool batch_decode = false, bool batch_verify = false) {
+        if (!arch.moe) {
+            run_swiglu_ffn(L, M, batch_decode, batch_verify, d_block_out.as<float>());
+            return;
+        }
         const bool cached = (cache.total_rows > 0 && L.slot_of() != nullptr);
         // While a cache-mode graph is captured the host is out of the loop: see moe_graph_rows_kernel.
         const bool graph_rows = cached && capturing_cache_graph;
@@ -16190,7 +17013,7 @@ struct GpuModel::Impl {
         const bool per_tensor_experts = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora ||
                                         mixed_types;
         const bool cold_prune = use_cache && !graph_mode && cold_prune_for_layer(L.id, M);
-        const bool use_slab = zero_copy_slabs_ready && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
+        const bool use_slab = zero_copy_slabs_ready && !slab_ptrs_dirty && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
                               (M <= kMaxVerifyTokens) && (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts) &&
                               (L.id < kMaxDoorbellLayers) &&
                               (L.moe_fused || L.gate_exps.type == L.up_exps.type);
@@ -16212,26 +17035,7 @@ struct GpuModel::Impl {
                                          (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts);
         const bool cpu_miss_layer = cpu_miss_opt && !reading_prompt && use_overlap && use_cache && !cold_prune && !graph_rows && cpu_miss_layer_ok(L);
         auto project = [&](const TensorView& tv, const float* x, float* y) {
-            // Keep the serial projection arithmetic for routing and the shared expert.
-            if (batch_decode && (!live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed)) {
-                for (int row = 0; row < M; ++row)
-                    dense_linear(tv, x + row * tv.width, y + row * tv.rows, 1);
-            } else if (batch_decode && M <= kGemvMaxTokens) {
-                const bool saved = exact_rows;
-                exact_rows = true;
-                dense_linear(tv, x, y, M);
-                exact_rows = saved;
-            } else if (batch_decode) {
-                for (int row = 0; row < M; ++row)
-                    dense_linear(tv, x + row * tv.width, y + row * tv.rows, 1);
-            } else if (batch_verify && M > kGemvMaxTokens) {
-                for (int off = 0; off < M; off += kGemvMaxTokens) {
-                    const int cnt = std::min(kGemvMaxTokens, M - off);
-                    dense_linear(tv, x + size_t(off) * tv.width, y + size_t(off) * tv.rows, cnt);
-                }
-            } else {
-                dense_linear(tv, x, y, M);
-            }
+            project_rows(tv, x, y, M, batch_decode, batch_verify);
         };
         const bool fuse_router_shexp = !batch_decode && !batch_verify && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && M <= kGemvMaxTokens &&
                                        L.gate_inp.on_gpu && L.gate_inp_shexp.on_gpu &&
@@ -16255,8 +17059,7 @@ struct GpuModel::Impl {
         } else {
             project(L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>());
         }
-        moe_route_topk_batch_kernel<<<M, 256, 0, stream>>>(
-            d_router_logits.as<float>(), n_experts, k_used, d_exp_ids.as<int>(), d_exp_w.as<float>());
+        route_experts(M, d_exp_ids.as<int>(), d_exp_w.as<float>());
 
         const size_t count = size_t(M) * k_used;
         if (graph_rows) {
@@ -16322,77 +17125,7 @@ struct GpuModel::Impl {
         if (!fuse_router_shexp) {
             project(L.gate_inp_shexp, d_hidden.as<float>(), d_shexp_logit.as<float>());
         }
-        if ((M == 1 || batch_decode || exact_rows) && !L.gate_shexp.lora && !L.up_shexp.lora &&
-            L.gate_shexp.on_gpu && L.up_shexp.on_gpu && L.gate_shexp.type == L.up_shexp.type) {
-            const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
-            dispatch_quant(L.gate_shexp.type, [&](auto tag) {
-                if (M == 1) {
-                    shexp_fused_gate_up_swiglu_kernel<decltype(tag)::value><<<sh_ff_dim, dim3(32, nwarps), 0, stream>>>(
-                        L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
-                        d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim);
-                    return;
-                }
-                with_token_count(M, [&](auto nt) {
-                    shexp_fused_gate_up_swiglu_rows_kernel<decltype(tag)::value, decltype(nt)::value>
-                        <<<sh_ff_dim, dim3(32, nwarps), 0, stream>>>(
-                            L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
-                            d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim, M);
-                });
-            });
-        } else if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
-                   !L.gate_shexp.lora && !L.up_shexp.lora &&
-                   L.gate_shexp.on_gpu && L.up_shexp.on_gpu &&
-                   L.gate_shexp.type == QUANT_Q8_0 && L.up_shexp.type == QUANT_Q8_0 &&
-                   L.gate_shexp.width == width && L.up_shexp.width == width && (width % 256 == 0) &&
-                   ((reinterpret_cast<uintptr_t>(L.gate_shexp.data) & 3) == 0) &&
-                   ((reinterpret_cast<uintptr_t>(L.up_shexp.data) & 3) == 0)) {
-            ensure_hidden_q8(M);
-            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
-            for (int off = 0; off < M; off += group) {
-                const int cnt = std::min(group, M - off);
-                if (cnt >= 2) {
-                    with_exact_token_count_2_8(cnt, [&](auto nt) {
-                        shexp_fused_gate_up_swiglu_q8_multi_kernel<decltype(nt)::value><<<sh_ff_dim, dim3(32, 4), 0, stream>>>(
-                            L.gate_shexp.data, L.gate_shexp.row_bytes,
-                            L.up_shexp.data, L.up_shexp.row_bytes,
-                            d_hidden_q8.as<int8_t>() + size_t(off) * width,
-                            d_hidden_ds.as<__half2>() + size_t(off) * (width >> 5),
-                            d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
-                    });
-                } else {
-                    const int nwarps = (width >= 4096 || sh_ff_dim <= 256) ? 8 : 4;
-                    shexp_fused_gate_up_swiglu_kernel<QUANT_Q8_0><<<sh_ff_dim, dim3(32, nwarps), 0, stream>>>(
-                        L.gate_shexp.data, L.gate_shexp.row_bytes, L.up_shexp.data, L.up_shexp.row_bytes,
-                        d_hidden.as<float>() + size_t(off) * width, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim, width, sh_ff_dim);
-                }
-            }
-        } else {
-            project(L.gate_shexp, d_hidden.as<float>(), d_shexp_g.as<float>());
-            project(L.up_shexp, d_hidden.as<float>(), d_shexp_u.as<float>());
-            const int n_sh = M * sh_ff_dim;
-            swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
-        }
-        if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
-            !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
-            L.down_shexp.width == 512) {
-            const int group = wide_verify(M) ? (M + 1) / 2 : kGemvMaxTokens;
-            for (int off = 0; off < M; off += group) {
-                const int cnt = std::min(group, M - off);
-                if (cnt >= 2) {
-                    with_exact_token_count_2_8(cnt, [&](auto nt) {
-                        shexp_down_q8_smem_multi_kernel<decltype(nt)::value><<<(L.down_shexp.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
-                            L.down_shexp.data, L.down_shexp.row_bytes,
-                            d_shexp_g.as<float>() + size_t(off) * sh_ff_dim,
-                            d_shexp_out.as<float>() + size_t(off) * width, L.down_shexp.rows);
-                    });
-                } else {
-                    dense_linear(L.down_shexp, d_shexp_g.as<float>() + size_t(off) * sh_ff_dim,
-                                 d_shexp_out.as<float>() + size_t(off) * width, 1);
-                }
-            }
-        } else {
-            project(L.down_shexp, d_shexp_g.as<float>(), d_shexp_out.as<float>());
-        }
+        run_swiglu_ffn(L, M, batch_decode, batch_verify, d_shexp_out.as<float>());
 
         const TensorView& gate_tv = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up_tv = L.moe_fused ? L.gate_up_exps : L.up_exps;
@@ -16404,10 +17137,10 @@ struct GpuModel::Impl {
         const bool iq_dp4a_gate_up = !batch_decode && M >= 2 && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                      (width % 256 == 0) && gate_tv.type == up_tv.type &&
                                      (iq_lowbit::is_type(gate_tv.type) ||
-                                      (is_iq_dp4a_type(gate_tv.type) && dense_k_q8_enabled(width)));
+                                      (is_iq_dp4a_type(gate_tv.type) && use_dense_q8(width)));
         const bool q4k_dp4a_gate_up = !batch_decode && (M >= 2) && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                       (width % 256 == 0) && gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
-                                      (L.down_exps.type == QUANT_Q4_K || dense_k_q8_enabled(width));
+                                      (L.down_exps.type == QUANT_Q4_K || use_dense_q8(width));
 
         auto launch_grouped_hit = [&](int slots) {
             if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
@@ -16634,15 +17367,13 @@ struct GpuModel::Impl {
 
         if (use_slab) {
             const int slots = k_used * M;
-            const bool q4k_dp4a_gu = !batch_decode && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
-                                     (width % 256 == 0) && gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K;
             const bool down_iq_dp4a = down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
                                       allow_moe_q8 && (ff_dim % 256 == 0) &&
                                       is_iq_dp4a_type(L.down_exps.type);
             const bool down_q4k_dp4a = down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
                                        L.down_exps.type == QUANT_Q4_K;
-            if (iq_dp4a_gate_up || q4k_dp4a_gu) ensure_hidden_q8(M);
+            if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
 
             auto run_slab = [&](auto max_nt_tag) {
                 if (iq_dp4a_gate_up) {
@@ -16656,7 +17387,7 @@ struct GpuModel::Impl {
                                     d_moe_plan.as<MoeLayerPlan>(), d_moe_mid.as<float>(), width, ff_dim, k_used);
                         }
                     });
-                } else if (q4k_dp4a_gu) {
+                } else if (q4k_dp4a_gate_up) {
                     moe_gate_up_slab_q4k_q8_kernel<decltype(max_nt_tag)::value>
                         <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                             L.slab_up_off, gate_tv.row_bytes, up_tv.row_bytes,
@@ -16794,7 +17525,7 @@ struct GpuModel::Impl {
         if (use_cache) {
             tick(kMoe);
             cache_routed_experts(L, M, cold_prune, (M == 1 && !graph_mode) ? &used_bypass_bank : nullptr,
-                                 (M == 1 && !graph_mode) ? &bypass_clears : nullptr);
+                                 (M == 1 && !graph_mode) ? &bypass_clears : nullptr, batch_decode);
             tick(kExpertUpload);
         }
 
@@ -16809,26 +17540,46 @@ struct GpuModel::Impl {
                 });
             } else {
                 dispatch_quant(L.gate_exps.type, [&](auto tag) {
-                    moe_sep_gate_up_swiglu_kernel<decltype(tag)::value><<<dim3((ff_dim + 3) / 4, k_used), dim3(32, 4), 0, stream>>>(
-                        L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
-                        L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
-                        d_hidden.as<float>(), d_exp_ids.as<int>(), d_moe_mid.as<float>(), width, ff_dim, k_used, slots_of);
+                    constexpr Quant q = decltype(tag)::value;
+                    auto launch = [&](auto fixed) {
+                        moe_sep_gate_up_swiglu_kernel<q, decltype(fixed)::value>
+                            <<<dim3((ff_dim + 3) / 4, k_used), dim3(32, 4), 0, stream>>>(
+                                L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
+                                L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_exp_ids.as<int>(), d_moe_mid.as<float>(), width, ff_dim, k_used, slots_of);
+                    };
+#ifdef STRATA_USE_HIP
+                    if constexpr (rdna4_moe_iq(q)) {
+                        if (rdna4_decode_projections && !reading_prompt && width == 2048 && ff_dim == 512 && k_used == 8)
+                            return launch(std::true_type{});
+                    }
+#endif
+                    launch(std::false_type{});
                 });
             }
             dispatch_quant(L.down_exps.type, [&](auto tag) {
-                moe_down_reduce_kernel<decltype(tag)::value><<<dim3((width + 3) / 4, 1), dim3(32, 4), 0, stream>>>(
-                    L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                    d_moe_mid.as<float>(), d_exp_ids.as<int>(), d_exp_w.as<float>(),
-                    d_shexp_out.as<float>(), d_shexp_logit.as<float>(), d_block_out.as<float>(),
-                    ff_dim, width, k_used, slots_of);
+                constexpr Quant q = decltype(tag)::value;
+                auto launch = [&](auto fixed) {
+                    moe_down_reduce_kernel<q, decltype(fixed)::value>
+                        <<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
+                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                            d_moe_mid.as<float>(), d_exp_ids.as<int>(), d_exp_w.as<float>(), d_shexp_out.as<float>(),
+                            d_shexp_logit.as<float>(), d_block_out.as<float>(), ff_dim, width, k_used, slots_of);
+                };
+#ifdef STRATA_USE_HIP
+                if constexpr (rdna4_moe_iq(q)) {
+                    if (rdna4_decode_reductions && rdna4_moe_down && !reading_prompt &&
+                        width == 2048 && ff_dim == 512 && k_used == 8)
+                        return launch(std::true_type{});
+                }
+#endif
+                launch(std::false_type{});
             });
         } else {
             // Compact Bucketed Grouped MoE: bucket tokens by expert on GPU, compact active experts,
             // and dispatch to Tensor-Core tiles once M reaches the measured crossover threshold.
-            moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
-                d_exp_ids.as<int>(), d_exp_w.as<float>(), M, k_used, n_experts,
-                d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_bucket_w.as<float>(), d_bucket_pos.as<int>(),
-                d_active_experts.as<int>(), d_n_active.as<int>());
+            bucket_experts(M, d_exp_ids.as<int>(), d_exp_w.as<float>(), d_bucket_tok.as<int>(),
+                           d_bucket_w.as<float>(), d_bucket_pos.as<int>());
             if (!batch_decode && !batch_verify && run_moe_mma(L, M, slots_of)) {
                 if (use_cache) {
                     check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
@@ -16847,9 +17598,13 @@ struct GpuModel::Impl {
             }
             const size_t pairs = size_t(M) * k_used;
             GpuBuf& slot_buf = graph_mode ? d_verify2_moe_slot_out : d_moe_slot_out;
-            if (!graph_mode) slot_buf.alloc(pairs * width * sizeof(float));
+            if (!graph_mode) with_expert_reclaim([&] { slot_buf.alloc(pairs * width * sizeof(float)); });
 
             const int max_active = std::min(n_experts, M * k_used);
+#ifdef STRATA_USE_HIP
+            const bool verify2048 = rdna4_grouped_moe && verifying && !batch_verify && !batch_decode &&
+                                    M >= 2 && M <= 4 && width == 2048 && ff_dim == 512 && k_used == 8;
+#endif
             const bool use_q4k_dp4a = !batch_decode && !batch_verify && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                       gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
                                       L.down_exps.type == QUANT_Q4_K &&
@@ -16898,21 +17653,25 @@ struct GpuModel::Impl {
                     dispatch_quant(gate_tv.type, [&](auto tag) {
                         using Q = decltype(tag);
                         if constexpr (is_iq_dp4a_type(Q::value)) {
-                            if (M == 2) {
-                                moe_grouped_gate_up_iq_q8_kernel<Q::value, 2><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                                    gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                                    up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
-                                    d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                                    d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
-                                    width, ff_dim, slots_of, d_active_experts.as<int>(), d_n_active.as<int>());
-                            } else {
-                                moe_grouped_gate_up_iq_q8_kernel<Q::value, 4><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                                    gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                                    up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
-                                    d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                                    d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
-                                    width, ff_dim, slots_of, d_active_experts.as<int>(), d_n_active.as<int>());
-                            }
+                            auto launch = [&](auto nt, auto fixed) {
+                                moe_grouped_gate_up_iq_q8_kernel<Q::value, decltype(nt)::value, decltype(fixed)::value>
+                                    <<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
+                                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                                        up_exps_data, up_tv.row_bytes, up_tv.expert_bytes,
+                                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
+                                        width, ff_dim, slots_of, d_active_experts.as<int>(), d_n_active.as<int>());
+                            };
+                            auto select = [&](auto nt) {
+#ifdef STRATA_USE_HIP
+                                if constexpr (rdna4_moe_iq(Q::value)) {
+                                    if (verify2048) return launch(nt, std::true_type{});
+                                }
+#endif
+                                launch(nt, std::false_type{});
+                            };
+                            if (M == 2) select(std::integral_constant<int, 2>{});
+                            else select(std::integral_constant<int, 4>{});
                         }
                     });
                 } else if (q4k_dp4a_gate_up) {
@@ -16951,16 +17710,36 @@ struct GpuModel::Impl {
                     });
                 }
                 dispatch_quant(L.down_exps.type, [&](auto tag) {
-                    moe_grouped_down_slot_kernel<decltype(tag)::value><<<dim3((width + 3) / 4, max_active), dim3(32, 4), 0, stream>>>(
-                        L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                        d_moe_mid.as<float>(), d_exp_offsets.as<int>(), slot_buf.as<float>(),
-                        ff_dim, width, slots_of, d_active_experts.as<int>(), d_n_active.as<int>());
+                    using Q = decltype(tag);
+                    auto launch = [&](auto fixed) {
+                        constexpr int rows = decltype(fixed)::value ? 8 : 4;
+                        const dim3 grid((width + rows - 1) / rows, max_active);
+                        moe_grouped_down_slot_kernel<Q::value, decltype(fixed)::value><<<grid, dim3(32, 4), 0, stream>>>(
+                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                            d_moe_mid.as<float>(), d_exp_offsets.as<int>(), slot_buf.as<float>(),
+                            ff_dim, width, slots_of, d_active_experts.as<int>(), d_n_active.as<int>());
+                    };
+#ifdef STRATA_USE_HIP
+                    if constexpr (rdna4_moe_iq(Q::value)) {
+                        if (verify2048) return launch(std::true_type{});
+                    }
+#endif
+                    launch(std::false_type{});
                 });
             }
-            const int total = ((width & 3) == 0) ? (M * (width >> 2)) : (M * width);
-            moe_sum_slots_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-                slot_buf.as<float>(), d_bucket_pos.as<int>(), d_exp_w.as<float>(), d_shexp_out.as<float>(),
-                d_shexp_logit.as<float>(), d_block_out.as<float>(), width, k_used, M);
+#ifdef STRATA_USE_HIP
+            if (verify2048) {
+                moe_sum8_kernel<2048><<<M * 8, 128, 0, stream>>>(
+                    slot_buf.as<float>(), d_bucket_pos.as<int>(), d_exp_w.as<float>(), d_shexp_out.as<float>(),
+                    d_shexp_logit.as<float>(), d_block_out.as<float>());
+            } else
+#endif
+            {
+                const int total = ((width & 3) == 0) ? (M * (width >> 2)) : (M * width);
+                moe_sum_slots_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+                    slot_buf.as<float>(), d_bucket_pos.as<int>(), d_exp_w.as<float>(), d_shexp_out.as<float>(),
+                    d_shexp_logit.as<float>(), d_block_out.as<float>(), width, k_used, M);
+            }
         }
         if (use_cache) {
             if (bypass_clears.count > 0) {
@@ -17120,6 +17899,10 @@ struct GpuModel::Impl {
 
     void sync_d_row_of_full() {
         sync_adapt_host();
+        if (prefetch_upload_pending) {
+            check_cuda(cudaEventSynchronize(upload_done_ev), "sync prefetch upload_done before full d_row_of");
+            prefetch_upload_pending = false;
+        }
         if (!d_row_of.ptr || cache.row_of.empty()) return;
         check_cuda(cudaMemcpy(d_row_of.ptr, cache.row_of.data(),
                               cache.row_of.size() * sizeof(int), cudaMemcpyHostToDevice),
@@ -17144,6 +17927,7 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_slab_ptrs.ptr, h_slab_ptrs.data(),
                                   n * sizeof(const uint8_t*), cudaMemcpyHostToDevice),
                        "sync full d_slab_ptrs");
+            slab_ptrs_dirty = false;
         }
     }
 
@@ -17461,14 +18245,19 @@ struct GpuModel::Impl {
                 ++cache.decode_misses;
                 ++cache.decode_bypasses;
                 if (cache.seen_freq[key] < 255) ++cache.seen_freq[key];
-                if (cache.seen_freq[key] >= adapt_min_freq) {
+                const int cpi = cache.layer_pool[l];
+                const bool has_free = cpi >= 0 && cache.pools[cpi].free_rows > 0;
+                // A free row costs no eviction, so it takes an expert on its first miss.
+                if (cache.seen_freq[key] >= adapt_min_freq || has_free) {
                     cands.push_back({key, cache.seen_freq[key]});
                 }
             }
         }
 
         ++adapt_round;
-        if (adapt_max_swaps <= 0 || (adapt_round % adapt_every) != 0 || cands.empty() || !h_slab_updates) return;
+        bool any_free = false;
+        for (const auto& P : cache.pools) any_free |= P.free_rows > 0;
+        if (adapt_max_swaps <= 0 || (!any_free && (adapt_round % adapt_every) != 0) || cands.empty() || !h_slab_updates) return;
 
         std::sort(cands.begin(), cands.end(), [](const AdaptCand& a, const AdaptCand& b) {
             return a.freq > b.freq;
@@ -17477,7 +18266,7 @@ struct GpuModel::Impl {
         int n_upd = 0;
         int swaps = 0;
         for (const auto& c : cands) {
-            if (swaps >= adapt_max_swaps || n_upd + 2 > kMaxSlabUpdates) break;
+            if (n_upd + 2 > kMaxSlabUpdates) break;
             const int key = c.key;
             if (cache.row_of[key] >= 0) continue;
             const int lid = key / n_experts;
@@ -17491,6 +18280,10 @@ struct GpuModel::Impl {
 
             const uint16_t cand_score = static_cast<uint16_t>(std::min<int>(512, int(c.freq) * 64));
             int best_r = -1;
+            // Filling free rows runs every round; evictions keep the swap cap, the frequency
+            // threshold and the TINTERO_QWEN4_ADAPT_EVERY cadence.
+            if (P.free_rows <= 0 && (swaps >= adapt_max_swaps || c.freq < adapt_min_freq ||
+                                     (adapt_round % adapt_every) != 0)) continue;
             if (P.free_rows > 0) {
                 for (int r = P.bypass_rows; r < P.rows; ++r) {
                     if (P.owner[r] < 0) { best_r = r; break; }
@@ -17536,7 +18329,7 @@ struct GpuModel::Impl {
             P.stamp[best_r] = cache.call;
             cache.row_of[key] = best_r;
             h_slab_updates[n_upd++] = {key, best_r, dst};
-            ++swaps;
+            if (old_owner >= 0) ++swaps;
             ++adapt_swaps_total;
         }
         if (n_upd > 0) {
@@ -17707,7 +18500,7 @@ struct GpuModel::Impl {
         if (!elastic_enabled || cache.pools.empty()) return;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
-        const size_t keep_free = std::min(vram_headroom, size_t(512) << 20);
+        const size_t keep_free = elastic_pool_keep_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
         if (free_b <= keep_free) return;
         size_t spare = free_b - keep_free;
         size_t pool_bytes = 0;
@@ -18039,11 +18832,12 @@ struct GpuModel::Impl {
                     return static_cast<uint8_t*>(p);
                 }
                 if (want_map) cudaGetLastError();
-                if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) {
-                    cudaGetLastError();
-                    return nullptr;
-                }
-                return static_cast<uint8_t*>(p);
+                const auto status = cudaHostAlloc(&p, n, cudaHostAllocDefault);
+                if (status == cudaSuccess) return static_cast<uint8_t*>(p);
+                std::fprintf(stderr, "tintero: Qwen4 pinned expert allocation failed (%.2f MiB): %s\n",
+                             double(n) / double(size_t(1) << 20), cudaGetErrorString(status));
+                cudaGetLastError();
+                return nullptr;
             };
             auto free_pinned = [](uint8_t* p) {
                 if (p) cudaFreeHost(p);
@@ -18075,6 +18869,10 @@ struct GpuModel::Impl {
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "tintero: host pinned expert store unavailable (%s), falling back to mmap staging\n", e.what());
+                for (auto& ev : cache.stage_ev) {
+                    if (ev) cudaEventDestroy(ev);
+                    ev = nullptr;
+                }
                 host_store.release();
             }
         }
@@ -18558,10 +19356,10 @@ struct GpuModel::Impl {
     }
 
     // Open one cache call for a layer and stamp the routed experts that are already in VRAM.
-    void stamp_routed_hits(GpuLayer& L, int M, const int* route_ids) {
+    void stamp_routed_hits(GpuLayer& L, int M, const int* route_ids, bool force_decode = false) {
         const size_t count = size_t(M) * k_used;
         // Keep the existing size-based eviction policy independent of prompt/decode accounting.
-        const bool is_decode = (M <= kMaxVerifyTokens);
+        const bool is_decode = force_decode || (M <= kMaxVerifyTokens);
         VramPool& P = cache.pools[cache.layer_pool[L.id]];
         if (L.id == cache.first_offloaded) {
             cache.tokens[!reading_prompt] += M;
@@ -18739,16 +19537,17 @@ struct GpuModel::Impl {
     // Returns true if any missed experts were uploaded (requiring the miss pass on `stream`).
     bool cache_routed_experts(GpuLayer& L, int M, bool cold_prune,
                               int* used_bypass_bank_out = nullptr,
-                              BypassClears* bypass_clears_out = nullptr) {
+                              BypassClears* bypass_clears_out = nullptr,
+                              bool force_decode = false) {
         const size_t count = size_t(M) * k_used;
-        const bool is_decode = (M <= kMaxVerifyTokens);
+        const bool is_decode = force_decode || (M <= kMaxVerifyTokens);
         const int pi = cache.layer_pool[L.id];
         VramPool& P = cache.pools[pi];
 
         // Wait ONLY for the tiny route_ids (and route_w if pruning) D2H copy.
         check_cuda(cudaEventSynchronize(route_d2h_ev), "sync route_d2h");
 
-        stamp_routed_hits(L, M, h_route_ids);
+        stamp_routed_hits(L, M, h_route_ids, force_decode);
         cpu_jobs.clear();
         cpu_job_expert.clear();
         cpu_rows = 0;
@@ -19063,6 +19862,7 @@ struct GpuModel::Impl {
                                            cudaMemcpyHostToDevice, copy_stream), "upload pruned expert weights");
             }
             if (!cache.row_updates.empty()) {
+                if (zero_copy_slabs_ready) slab_ptrs_dirty = true;
                 const size_t nu = cache.row_updates.size();
                 if (cache.coop_tier && nu <= 16) {
                     InlineRowUpdates u;
@@ -19347,11 +20147,7 @@ struct GpuModel::Impl {
                         const auto st = cudaEventQuery(upload_done_ev);
                         if (st == cudaSuccess) break;
                         if (st != cudaErrorNotReady) check_cuda(st, "spin doorbell upload_done");
-#if defined(__x86_64__) && !defined(_MSC_VER)
-                        asm volatile("pause" ::: "memory");
-#else
-                        std::this_thread::yield();
-#endif
+                        cpu_spin_pause();
                     }
                 } else {
                     check_cuda(cudaStreamSynchronize(copy_stream), "sync doorbell miss upload");
@@ -19387,6 +20183,12 @@ struct GpuModel::Impl {
     }
 
     void run_doorbell_loop_range(uint32_t round_seq, int count_slots, int start_layer, int end_layer) {
+        // Flush queued work before polling mapped host flags. On Windows WDDM,
+        // cudaGraphLaunch buffers in user space until a stream query/sync kicks the GPU.
+        {
+            const auto status = cudaStreamQuery(stream);
+            if (status != cudaErrorNotReady) check_cuda(status, "flush doorbell stream");
+        }
         bool serviced[kMaxDoorbellLayers] = {};
         unsigned polls = 0;
         int scan_from = start_layer;
@@ -19413,11 +20215,7 @@ struct GpuModel::Impl {
                 const auto status = cudaStreamQuery(stream);
                 if (status != cudaErrorNotReady) check_cuda(status, "wait for routed experts");
             }
-#if defined(__x86_64__) && !defined(_MSC_VER)
-            asm volatile("pause" ::: "memory");
-#else
-            std::this_thread::yield();
-#endif
+            cpu_spin_pause();
         }
         moe_done_recorded = false;
     }
@@ -19481,7 +20279,7 @@ struct GpuModel::Impl {
                is_iq_mixed_tile_type(L.gate_exps.type) && is_iq_mixed_tile_type(L.up_exps.type) &&
                !L.gate_exps.lora && !L.up_exps.lora && !L.down_exps.lora &&
                !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0) &&
-               dense_k_q8_enabled(width);
+               use_dense_q8(width);
     }
 
     void launch_mixed_gate_up_tile(const GpuLayer& L, dim3 grid, const int8_t* hidden_q, const __half2* hidden_ds,
@@ -19522,12 +20320,12 @@ struct GpuModel::Impl {
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
         const bool iq_i8 = iq_i8_tiles_ported() || env_flag("TINTERO_QWEN4_IQ_I8");
         const bool gate_i8 = allow_i8 &&
-            (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(gate.type)))));
+            (q4k_pair_i8 || (use_dense_q8(width) && (gate.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(gate.type)))));
         // On short IQ3_XXS chunks, rounding post-SwiGLU outliers to Q8 can
         // change routing in later layers. Keep tensor cores but use FP16 for down.
         const bool short_iq3 = M < 32 && down.type == QUANT_IQ3_XXS;
         const bool down_i8 = allow_i8 && !short_iq3 &&
-                             (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) &&
+                             (q4k_pair_i8 || (use_dense_q8(ff_dim) &&
                                               (down.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(down.type)))));
         int down_cols = width;
 #ifdef STRATA_USE_HIP
@@ -19538,7 +20336,14 @@ struct GpuModel::Impl {
         d_moe_slot_out.alloc(pairs * down_cols * sizeof(float));
         // The grouped __dp4a gate+up kernel reads both projections in one type.
         const bool grouped_gate_i8 = gate_i8 && !mixed && (M < moe_mma_gate_min_m(gate.type));
-        if (!grouped_gate_i8 || !down_i8) {
+        const bool fuse_mid_q8 = rdna4_moe_gate_q8 && reading_prompt && !verifying && M >= 160 &&
+                                 gate_i8 && !grouped_gate_i8 && !mixed && is_iq_mma_i8_type(gate.type) &&
+                                 down_i8 && is_iq_mma_i8_type(down.type);
+        if (down_i8) {
+            d_moe_mid_q8.alloc(pairs * ff_dim * sizeof(int8_t));
+            d_moe_mid_ds.alloc(pairs * (ff_dim >> 5) * sizeof(__half2));
+        }
+        if (!fuse_mid_q8 && (!grouped_gate_i8 || !down_i8)) {
             d_moe_mid_half.alloc(pairs * ff_dim * sizeof(__half));
         }
         const dim3 q8_block(256);
@@ -19597,7 +20402,19 @@ struct GpuModel::Impl {
                 dispatch_quant(gate.type, [&](auto tag) {
                     using Q = decltype(tag);
                     if constexpr (is_iq_mma_i8_type(Q::value)) {
-                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<iq_grid((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows), q8_block, 0, stream>>>(
+                        const dim3 grid = iq_grid((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows);
+#if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+                        if (fuse_mid_q8) {
+                            moe_tile_gate_up_iq_q8_kernel<Q::value, Q::value, true><<<grid, q8_block, 0, stream>>>(
+                                gate.data, up_data, gate.row_bytes, gate.expert_bytes, up.row_bytes, up.expert_bytes,
+                                d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                                d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), nullptr,
+                                width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts,
+                                d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>());
+                            return;
+                        }
+#endif
+                        moe_tile_gate_up_iq_q8_kernel<Q::value><<<grid, q8_block, 0, stream>>>(
                             gate.data, up_data, gate.row_bytes, gate.expert_bytes, up.row_bytes, up.expert_bytes,
                             d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
@@ -19622,12 +20439,10 @@ struct GpuModel::Impl {
 
         if (down_i8) {
             const int m_blks = static_cast<int>(pairs) * (ff_dim >> 5);
-            d_moe_mid_q8.alloc(pairs * ff_dim * sizeof(int8_t));
-            d_moe_mid_ds.alloc(size_t(m_blks) * sizeof(__half2));
             if (grouped_gate_i8) {
                 quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
                     d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
-            } else {
+            } else if (!fuse_mid_q8) {
                 quantize_to_q8_1_kernel<__half><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
                     d_moe_mid_half.as<__half>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
             }
@@ -19711,6 +20526,7 @@ struct GpuModel::Impl {
             prefetch_upload_pending = false;
         }
         if (!cache.row_updates.empty()) {
+            if (zero_copy_slabs_ready) slab_ptrs_dirty = true;
             const size_t nu = cache.row_updates.size();
             const size_t cap_need = std::max(nu, size_t(2) * size_t(n_experts));
             if (cap_need > row_updates_capacity) {
@@ -19770,7 +20586,7 @@ struct GpuModel::Impl {
     WindowLayerPrefetch begin_prefetch_layer_experts_for_window(GpuLayer& L, int W) {
         WindowLayerPrefetch pf;
         if (cache.total_rows == 0 || !L.slot_of() || !host_store.active ||
-            zero_copy_slabs_ready || env_flag("TINTERO_QWEN4_NO_PREFILL_PREFETCH")) {
+            env_flag("TINTERO_QWEN4_NO_PREFILL_PREFETCH")) {
             return pf;
         }
         const int pi = cache.layer_pool[L.id];
@@ -20075,9 +20891,9 @@ struct GpuModel::Impl {
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
         const bool iq_i8 = iq_i8_tiles_ported() || env_flag("TINTERO_QWEN4_IQ_I8");
         const bool gate_i8 = allow_i8 &&
-            (q4k_pair_i8 || (dense_k_q8_enabled(width) && (gate.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(gate.type)))));
+            (q4k_pair_i8 || (use_dense_q8(width) && (gate.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(gate.type)))));
         const bool down_i8 = allow_i8 &&
-            (q4k_pair_i8 || (dense_k_q8_enabled(ff_dim) && (down.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(down.type)))));
+            (q4k_pair_i8 || (use_dense_q8(ff_dim) && (down.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(down.type)))));
 
         // Preserve the single-chunk grouped dp4a gate on resumed and cold
         // prefill. Combining these rows would select MMA only on the cold path.
@@ -20131,10 +20947,8 @@ struct GpuModel::Impl {
                 }
 
                 dense_linear(L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>(), cnt);
-                moe_route_topk_batch_kernel<<<cnt, 256, 0, stream>>>(
-                    d_router_logits.as<float>(), n_experts, k_used,
-                    d_win_exp_ids.as<int>() + size_t(sub) * k_used,
-                    d_win_exp_w.as<float>() + size_t(sub) * k_used);
+                route_experts(cnt, d_win_exp_ids.as<int>() + size_t(sub) * k_used,
+                              d_win_exp_w.as<float>() + size_t(sub) * k_used);
 
                 dense_linear(L.gate_inp_shexp, d_hidden.as<float>(), d_win_shexp_logit.as<float>() + sub, cnt);
                 dense_linear(L.gate_shexp, d_hidden.as<float>(), d_shexp_g.as<float>(), cnt);
@@ -20146,10 +20960,8 @@ struct GpuModel::Impl {
             }
         }
 
-        moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
-            d_win_exp_ids.as<int>(), d_win_exp_w.as<float>(), BM, k_used, n_experts,
-            d_exp_offsets.as<int>(), d_win_bucket_tok.as<int>(), d_win_bucket_w.as<float>(),
-            d_win_bucket_pos.as<int>(), d_active_experts.as<int>(), d_n_active.as<int>());
+        bucket_experts(BM, d_win_exp_ids.as<int>(), d_win_exp_w.as<float>(), d_win_bucket_tok.as<int>(),
+                       d_win_bucket_w.as<float>(), d_win_bucket_pos.as<int>());
 
         const int slice_step = [&]() {
             const char* v = std::getenv("TINTERO_QWEN4_WIN_MOE_SLICE");
@@ -20457,7 +21269,7 @@ struct GpuModel::Impl {
     }
 
     // Pure GPU forward sequence for M=1 decode (capturable into a single CUDA Graph!)
-    void launch_decode_body_gpu() {
+    void launch_decode_body_gpu(bool use_bitplane = false) {
         begin_cache_graph_body();
         launch_embed_broadcast(token_embd, d_tokens.as<int>(), d_residual.as<float>(), 1);
         for (int i = 0; i < n_layers; ++i) {
@@ -20477,12 +21289,21 @@ struct GpuModel::Impl {
             run_combine(L.id, 1);
         }
         run_mixer_read(head_mixer, 1);
-        launch_gemv(output_w, output_w.data, d_hidden.as<float>(), d_logits.as<float>(), stream);
+#ifndef STRATA_USE_HIP
+        if (use_bitplane) {
+            head_bitplane.argmax_f32(d_hidden.as<float>(), 1, d_bp_tokens.as<int>(), d_bp_scores.as<float>(), stream);
+        } else
+#else
+        (void)use_bitplane;
+#endif
+        {
+            launch_gemv(output_w, output_w.data, d_hidden.as<float>(), d_logits.as<float>(), stream, decode_grid());
+        }
         inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.as<int>());
     }
 
     // Pure GPU forward sequence for M=2..kMaxVerifyTokens verification (capturable into a single CUDA Graph!)
-    void launch_verify_body_gpu(int M) {
+    void launch_verify_body_gpu(int M, bool use_bitplane = false) {
         const int ch = streams * width;
         begin_cache_graph_body();
         combine_pending = false;
@@ -20514,12 +21335,21 @@ struct GpuModel::Impl {
                                        cudaMemcpyDeviceToDevice, stream), "keep residual rows");
         }
         run_mixer_read(head_mixer, M);
-        dense_linear(output_w, d_hidden.as<float>(), d_logits.as<float>(), M);
+#ifndef STRATA_USE_HIP
+        if (use_bitplane) {
+            head_bitplane.argmax_f32(d_hidden.as<float>(), M, d_bp_tokens.as<int>(), d_bp_scores.as<float>(), stream);
+        } else
+#else
+        (void)use_bitplane;
+#endif
+        {
+            dense_linear(output_w, d_hidden.as<float>(), d_logits.as<float>(), M);
+        }
     }
 
     GpuBuf top_keys[2], ranked;
 
-    void unpack_ranked_top20(const std::vector<RankedLogit>& host, int rows, CandidateRows* compact) const {
+    void unpack_ranked_top20(const RankedLogit* host, int rows, CandidateRows* compact) const {
         compact->assign(rows, {});
         for (int row = 0; row < rows; ++row) {
             if (host[size_t(row) * shortlist].id < 0) continue;
@@ -20540,14 +21370,24 @@ struct GpuModel::Impl {
             check_cuda(cudaStreamSynchronize(stream), "sync logits");
             return full;
         }
-        const size_t scratch = top20_scratch_bytes(rows, vocab);
+        // Cached graphs own their pinned destination. Resident reads finish on
+        // this stream before returning, so the next round can reuse the buffer.
+        RankedLogit* host = !cache.total_rows && rows <= kMaxVerifyTokens ? h_ranked_pinned : nullptr;
+        // Growing a GpuBuf invalidates every captured graph. Reserve the
+        // verification width on the first compact read, including prefill.
+        const int capacity = host && can_use_verify_graph ? std::max(rows, verify_snap_slots + 1) : rows;
+        std::vector<RankedLogit> fallback;
+        if (!host) {
+            fallback.resize(size_t(rows) * shortlist);
+            host = fallback.data();
+        }
+        const size_t scratch = top20_scratch_bytes(capacity, vocab);
         top_keys[0].alloc(scratch);
         top_keys[1].alloc(scratch);
-        std::vector<RankedLogit> host(size_t(rows) * shortlist);
-        ranked.alloc(host.size() * sizeof(RankedLogit));
+        ranked.alloc(size_t(capacity) * shortlist * sizeof(RankedLogit));
         select_top20(logits, rows, vocab, top_keys[0].as<uint64_t>(),
                      top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
-        check_cuda(cudaMemcpyAsync(host.data(), ranked.ptr, host.size() * sizeof(RankedLogit),
+        check_cuda(cudaMemcpyAsync(host, ranked.ptr, size_t(rows) * shortlist * sizeof(RankedLogit),
                                    cudaMemcpyDeviceToHost, stream), "copy top20");
         check_cuda(cudaStreamSynchronize(stream), "sync top20");
         unpack_ranked_top20(host, rows, compact);
@@ -20592,6 +21432,43 @@ struct GpuModel::Impl {
         return changed ? uploaded : -1;
     }
 
+    bool can_use_bitplane_greedy(CandidateRows* compact, bool greedy) const {
+#ifndef STRATA_USE_HIP
+        return greedy && compact != nullptr && head_bitplane.ready() && output_w.on_gpu &&
+               h_bp_tokens != nullptr && h_bp_scores != nullptr;
+#else
+        (void)compact; (void)greedy;
+        return false;
+#endif
+    }
+
+    void unpack_bitplane_greedy(int rows, CandidateRows* compact) const {
+        compact->assign(rows, {});
+        for (int r = 0; r < rows; ++r) {
+            if (std::isfinite(h_bp_scores[r])) {
+                (*compact)[r].emplace_back(h_bp_scores[r], h_bp_tokens[r]);
+            }
+        }
+    }
+
+    void read_bitplane_greedy(int rows, CandidateRows* compact) {
+        check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, size_t(rows) * sizeof(int),
+                                   cudaMemcpyDeviceToHost, stream), "copy bitplane tokens");
+        check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, size_t(rows) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream), "copy bitplane scores");
+        check_cuda(cudaStreamSynchronize(stream), "sync bitplane greedy");
+        unpack_bitplane_greedy(rows, compact);
+    }
+
+    void run_head_bitplane_greedy(const float* d_x, int rows, CandidateRows* compact) {
+#ifndef STRATA_USE_HIP
+        head_bitplane.argmax_f32(d_x, rows, d_bp_tokens.as<int>(), d_bp_scores.as<float>(), stream);
+        read_bitplane_greedy(rows, compact);
+#else
+        (void)d_x; (void)rows; (void)compact;
+#endif
+    }
+
     // Opt-in 2-bit/1-bit shortlist + exact rescore for single-row target decode top-20.
     void run_head_proxy_top20(const HeadProxy& proxy, const TensorView& tv, const float* d_x, CandidateRows* compact) {
         proxy.shortlist_candidates(d_x, stream);
@@ -20608,7 +21485,7 @@ struct GpuModel::Impl {
         check_cuda(cudaMemcpyAsync(host.data(), ranked.ptr, host.size() * sizeof(RankedLogit),
                                    cudaMemcpyDeviceToHost, stream), "copy proxy top20");
         check_cuda(cudaStreamSynchronize(stream), "sync proxy top20");
-        unpack_ranked_top20(host, 1, compact);
+        unpack_ranked_top20(host.data(), 1, compact);
     }
 
     // 1-bit/2-bit shortlist + exact rescore argmax (and optional top-1 softmax prob) for MTP speculative draft head.
@@ -20657,7 +21534,7 @@ struct GpuModel::Impl {
             }
             if (!live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed) {
                 bind_layer_lora(L, first_eff, b);
-                ensure_lora_scratch(b, total_M);
+                with_expert_reclaim([&] { ensure_lora_scratch(b, total_M); });
                 if (first_eff != active_lora_generation) layers_lora_mixed = true;
             }
             copy(d_residual.ptr, batch_residual.ptr, size_t(total_M) * stride);
@@ -20701,9 +21578,11 @@ struct GpuModel::Impl {
                 g_M += m_r;
             }
             bind_layer_lora(L, g, b);
-            ensure_lora_scratch(b, g_M);
+            with_expert_reclaim([&] {
+                ensure_lora_scratch(b, g_M);
+                if (group_any_ablate) batch_group_ablate.alloc(size_t(g_M) * sizeof(uint8_t));
+            });
             if (group_any_ablate) {
-                batch_group_ablate.alloc(size_t(g_M) * sizeof(uint8_t));
                 check_cuda(cudaMemcpyAsync(batch_group_ablate.ptr, group_ablate.data(), size_t(g_M) * sizeof(uint8_t),
                                            cudaMemcpyHostToDevice, stream), "upload batch group ablation mask");
             }
@@ -20731,15 +21610,16 @@ struct GpuModel::Impl {
             select_slot(row.slot);
             if (any_live_lora || row.lora_generation != 0) select_lora(row.lora_generation);
             *row.logits = (can_use_graph || can_use_slab_verify_graph) && image_prompt.images.empty()
-                ? step_decode(row.token, row.candidates)
-                : run_chunk(&row.token, 1, true, row.candidates);
+                ? step_decode(row.token, row.candidates, row.greedy)
+                : run_chunk(&row.token, 1, true, row.candidates, false, nullptr, row.greedy);
             return;
         }
         enter_decode_mode();
-        std::array<int, kMaxVerifyTokens> tokens{}, positions{}, row_offs{}, row_cnts{};
-        std::array<uint64_t, kMaxVerifyTokens> row_gens{};
-        std::array<LoraBinding*, kMaxVerifyTokens> slot_bindings{};
-        std::array<uint8_t, kMaxVerifyTokens> row_ablate{};
+        with_expert_reclaim([&] { alloc_activation_scratch(count); });
+        std::vector<int> tokens(count), positions(count), row_offs(count), row_cnts(count);
+        std::vector<uint64_t> row_gens(count);
+        std::vector<LoraBinding*> slot_bindings(count, nullptr);
+        std::vector<uint8_t> row_ablate(count, 0);
         bool any_ablate = false;
         for (int r = 0; r < count; ++r) {
             select_slot(rows[r].slot);
@@ -20758,23 +21638,25 @@ struct GpuModel::Impl {
         const size_t hidden_stride = size_t(width) * sizeof(float);
         const size_t scatter_stride = size_t(streams) * sizeof(float);
         const size_t stride = size_t(streams) * hidden_stride;
-        batch_residual.alloc(count * stride);
-        batch_hidden.alloc(count * hidden_stride);
-        batch_scatter.alloc(count * scatter_stride);
-        batch_tokens.alloc(count * sizeof(int));
+        with_expert_reclaim([&] {
+            batch_residual.alloc(size_t(count) * stride);
+            batch_hidden.alloc(size_t(count) * hidden_stride);
+            batch_scatter.alloc(size_t(count) * scatter_stride);
+            batch_tokens.alloc(size_t(count) * sizeof(int));
+            batch_positions.alloc(size_t(count) * sizeof(int));
+            if (any_ablate) batch_ablate.alloc(size_t(count) * sizeof(uint8_t));
+        });
         auto copy = [&](void* dst, const void* src, size_t bytes) {
             check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream), "copy batch row");
         };
-        check_cuda(cudaMemcpyAsync(batch_tokens.ptr, tokens.data(), count * sizeof(int),
+        check_cuda(cudaMemcpyAsync(batch_tokens.ptr, tokens.data(), size_t(count) * sizeof(int),
                                    cudaMemcpyHostToDevice, stream), "upload batch tokens");
         if (any_ablate) {
-            batch_ablate.alloc(count * sizeof(uint8_t));
-            check_cuda(cudaMemcpyAsync(batch_ablate.ptr, row_ablate.data(), count * sizeof(uint8_t),
+            check_cuda(cudaMemcpyAsync(batch_ablate.ptr, row_ablate.data(), size_t(count) * sizeof(uint8_t),
                                        cudaMemcpyHostToDevice, stream), "upload batch ablation mask");
         }
         static const bool batch_rows = env_flag_default_on("TINTERO_QWEN4_BATCH_ROWS");
-        batch_positions.alloc(count * sizeof(int));
-        check_cuda(cudaMemcpyAsync(batch_positions.ptr, positions.data(), count * sizeof(int),
+        check_cuda(cudaMemcpyAsync(batch_positions.ptr, positions.data(), size_t(count) * sizeof(int),
                                    cudaMemcpyHostToDevice, stream), "upload batch positions");
         auto select_row = [&](int r) {
             select_slot(rows[r].slot);
@@ -20800,7 +21682,8 @@ struct GpuModel::Impl {
         bool lora_rows = any_live_lora;
         for (int r = 0; r < count; ++r) lora_rows = lora_rows || row_gens[r] != 0;
         // Live LoRA binds adapters per row, so those batches keep the row-by-row dense path.
-        const bool rows_path = batch_rows && !lora_rows && count <= kGemvMaxTokens;
+        // Without live LoRA, dense projections and mixers chunk exact_rows in <= kGemvMaxTokens groups.
+        const bool rows_path = batch_rows && !lora_rows;
         if (!rows_path) {
             for (int i = 0; i < n_layers; ++i) {
                 GpuLayer& L = layers[i];
@@ -20860,16 +21743,16 @@ struct GpuModel::Impl {
                     dense_linear(L.attn_gate, d_hidden.as<float>(), d_z.as<float>(), count);
                 }
                 if (L.ba_merged) {
-                    dense_linear(L.ssm_beta_alpha, d_hidden.as<float>(), d_ba.as<float>(), count);
+                    dense_linear(L.ssm_beta_alpha, plain_hidden(L), d_ba.as<float>(), count);
                 } else {
-                    dense_linear(L.ssm_beta, d_hidden.as<float>(), d_beta.as<float>(), count);
-                    dense_linear(L.ssm_alpha, d_hidden.as<float>(), d_alpha.as<float>(), count);
+                    dense_linear(L.ssm_beta, plain_hidden(L), d_beta.as<float>(), count);
+                    dense_linear(L.ssm_alpha, plain_hidden(L), d_alpha.as<float>(), count);
                 }
                 for (int r = 0; r < count; ++r) {
                     select_row(r);
                     recurrent_decode_row(L, r);
                 }
-                dense_linear(L.ssm_out, d_ssm_in.as<float>(), d_block_out.as<float>(), count);
+                dense_linear(L.ssm_out, ssm_out_input(L, count), d_block_out.as<float>(), count);
             } else {
                 dense_linear(L.attn_q, d_hidden.as<float>(), d_qg.as<float>(), count);
                 dense_linear(L.attn_k, d_hidden.as<float>(), d_k.as<float>(), count);
@@ -20881,7 +21764,7 @@ struct GpuModel::Impl {
                                     d_qg.as<float>() + r * qg_row);
                     attention_decode_row(L, r, positions[r], false);
                 }
-                dense_linear(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), count);
+                dense_linear(L.attn_o, attn_output_input(L, count), d_block_out.as<float>(), count);
             }
             const uint8_t* ablate_mask = any_ablate ? batch_ablate.as<uint8_t>() : nullptr;
             run_combine_masked(L.id, count, ablate_mask);
@@ -20893,21 +21776,57 @@ struct GpuModel::Impl {
         }
         copy(batch_residual.ptr, d_residual.ptr, count * stride);
         }
-        bool head_rows = rows_path && output_w.on_gpu;
-        for (int r = 0; r < count && head_rows; ++r)
-            head_rows = !(rows[r].candidates && decode_proxy.ready());
-        if (head_rows) {
-            // d_residual still holds every row: one read of the output matrix for all of them.
+        bool all_bp_greedy = (count <= kMaxVerifyTokens) && head_bitplane.ready() && output_w.on_gpu &&
+                             h_bp_tokens != nullptr && h_bp_scores != nullptr;
+        for (int r = 0; r < count && all_bp_greedy; ++r) {
+            all_bp_greedy = can_use_bitplane_greedy(rows[r].candidates, rows[r].greedy);
+        }
+        if (all_bp_greedy) {
             exact_rows = true;
             run_mixer_read(head_mixer, count);
-            dense_linear(output_w, d_hidden.as<float>(), d_logits.as<float>(), count);
             exact_rows = false;
+#ifndef STRATA_USE_HIP
+            head_bitplane.argmax_f32(d_hidden.as<float>(), count, d_bp_tokens.as<int>(), d_bp_scores.as<float>(), stream);
+#endif
+            check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, size_t(count) * sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream), "copy batch bitplane tokens");
+            check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, size_t(count) * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream), "copy batch bitplane scores");
+            check_cuda(cudaStreamSynchronize(stream), "sync batch bitplane greedy");
             for (int r = 0; r < count; ++r) {
                 select_slot(rows[r].slot);
-                *rows[r].logits = read_logits(1, rows[r].candidates, r);
+                rows[r].candidates->assign(1, {});
+                if (std::isfinite(h_bp_scores[r])) {
+                    (*rows[r].candidates)[0].emplace_back(h_bp_scores[r], h_bp_tokens[r]);
+                }
+                rows[r].logits->clear();
                 ++pos;
                 d_pos_dirty = true;
             }
+            if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
+                std::fprintf(stderr, "qwen4 decode: gpu_batch_width=%d\n", count);
+            return;
+        }
+        bool head_rows = rows_path && output_w.on_gpu;
+        for (int r = 0; r < count && head_rows; ++r)
+            head_rows = !(rows[r].candidates && (decode_proxy.ready() || can_use_bitplane_greedy(rows[r].candidates, rows[r].greedy)));
+        if (head_rows) {
+            // d_residual still holds every row: run head_mixer once and output_w in chunks
+            // that fit inside d_logits (kMaxVerifyTokens rows), reading output_w ceil(count/8) times.
+            exact_rows = true;
+            run_mixer_read(head_mixer, count);
+            for (int off = 0; off < count; off += kMaxVerifyTokens) {
+                const int chunk = std::min(kMaxVerifyTokens, count - off);
+                dense_linear(output_w, d_hidden.as<float>() + size_t(off) * width, d_logits.as<float>(), chunk);
+                for (int j = 0; j < chunk; ++j) {
+                    const int r = off + j;
+                    select_slot(rows[r].slot);
+                    *rows[r].logits = read_logits(1, rows[r].candidates, j);
+                    ++pos;
+                    d_pos_dirty = true;
+                }
+            }
+            exact_rows = false;
             if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
                 std::fprintf(stderr, "qwen4 decode: gpu_batch_width=%d\n", count);
             return;
@@ -20916,7 +21835,10 @@ struct GpuModel::Impl {
             select_slot(rows[r].slot);
             copy(d_residual.ptr, batch_residual.as<uint8_t>() + r * stride, stride);
             run_mixer_read(head_mixer, 1);
-            if (rows[r].candidates && decode_proxy.ready() && output_w.on_gpu) {
+            if (can_use_bitplane_greedy(rows[r].candidates, rows[r].greedy)) {
+                run_head_bitplane_greedy(d_hidden.as<float>(), 1, rows[r].candidates);
+                rows[r].logits->clear();
+            } else if (rows[r].candidates && decode_proxy.ready() && output_w.on_gpu) {
                 run_head_proxy_top20(decode_proxy, output_w, d_hidden.as<float>(), rows[r].candidates);
                 rows[r].logits->clear();
             } else {
@@ -20953,7 +21875,7 @@ struct GpuModel::Impl {
             const auto& row = rows.front();
             select_slot(row.slot);
             if (any_live_lora || row.lora_generation != 0) select_lora(row.lora_generation);
-            *row.logits = verify(row.tokens, row.count, row.candidates);
+            *row.logits = verify(row.tokens, row.count, row.candidates, row.greedy);
             return;
         }
         enter_decode_mode();
@@ -20994,21 +21916,23 @@ struct GpuModel::Impl {
             verify_from_batch = true;
             total_M += m_r;
         }
-        alloc_activation_scratch(total_M);
         const size_t hidden_stride = size_t(width) * sizeof(float);
         const size_t scatter_stride = size_t(streams) * sizeof(float);
         const size_t stride = size_t(streams) * hidden_stride;
-        batch_residual.alloc(size_t(total_M) * stride);
-        batch_hidden.alloc(size_t(total_M) * hidden_stride);
-        batch_scatter.alloc(size_t(total_M) * scatter_stride);
-        batch_tokens.alloc(size_t(total_M) * sizeof(int));
+        with_expert_reclaim([&] {
+            alloc_activation_scratch(total_M);
+            batch_residual.alloc(size_t(total_M) * stride);
+            batch_hidden.alloc(size_t(total_M) * hidden_stride);
+            batch_scatter.alloc(size_t(total_M) * scatter_stride);
+            batch_tokens.alloc(size_t(total_M) * sizeof(int));
+            if (any_ablate) batch_ablate.alloc(size_t(total_M) * sizeof(uint8_t));
+        });
         auto copy = [&](void* dst, const void* src, size_t bytes) {
             check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream), "copy batch verify row");
         };
         check_cuda(cudaMemcpyAsync(batch_tokens.ptr, flat_tokens.data(), size_t(total_M) * sizeof(int),
                                    cudaMemcpyHostToDevice, stream), "upload batch verify tokens");
         if (any_ablate) {
-            batch_ablate.alloc(size_t(total_M) * sizeof(uint8_t));
             check_cuda(cudaMemcpyAsync(batch_ablate.ptr, flat_ablate.data(), size_t(total_M) * sizeof(uint8_t),
                                        cudaMemcpyHostToDevice, stream), "upload batch verify ablation mask");
         }
@@ -21072,7 +21996,10 @@ struct GpuModel::Impl {
                 copy(d_verify_residual.ptr, d_residual.ptr, size_t(m_r) * stride);
             }
             run_mixer_read(head_mixer, m_r);
-            if (m_r == 1 && rows[r].candidates && decode_proxy.ready() && output_w.on_gpu) {
+            if (can_use_bitplane_greedy(rows[r].candidates, rows[r].greedy) && m_r <= kMaxVerifyTokens) {
+                run_head_bitplane_greedy(d_hidden.as<float>(), m_r, rows[r].candidates);
+                rows[r].logits->clear();
+            } else if (m_r == 1 && rows[r].candidates && decode_proxy.ready() && output_w.on_gpu) {
                 run_head_proxy_top20(decode_proxy, output_w, d_hidden.as<float>(), rows[r].candidates);
                 rows[r].logits->clear();
             } else {
@@ -21087,7 +22014,7 @@ struct GpuModel::Impl {
     }
 
     template <class Body>
-    void launch_graph(cudaGraphExec_t& exec, Body body, bool doorbell = false) {
+    void launch_graph(cudaGraphExec_t& exec, Body body, bool doorbell = false, cudaEvent_t begin = nullptr) {
         const int* cur_img_pos = image_positions();
         if (graph_generation != GpuBuf::generation ||
             (doorbell && doorbell_generation != GpuBuf::generation) ||
@@ -21117,21 +22044,24 @@ struct GpuModel::Impl {
                 graph_image_positions_ptr = cur_img_pos;
             }
         }
+        if (begin) check_cuda(cudaEventRecord(begin, stream), "record verify begin");
         check_cuda(cudaGraphLaunch(exec, stream), "launch Qwen4 graph");
     }
 
-    Vec step_decode(int token, CandidateRows* compact = nullptr) {
+    Vec step_decode(int token, CandidateRows* compact = nullptr, bool greedy = false) {
         if (pos >= max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         if (token < 0 || token >= vocab) throw std::runtime_error("Qwen4 GPU: token ID outside vocabulary");
         enter_decode_mode();
         ensure_kv_capacity(pos + 1);
 
+        const bool use_bp = can_use_bitplane_greedy(compact, greedy);
+        const bool use_proxy = !use_bp && (compact && decode_proxy.ready() && output_w.on_gpu);
         const bool can_slab_decode = can_use_slab_verify_graph && image_prompt.images.empty() && !ablate &&
                                      !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
                                      (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) &&
-                                     !(compact && decode_proxy.ready() && output_w.on_gpu);
+                                     !use_proxy;
         if (can_slab_decode) {
-            const bool inline_top20 = (compact != nullptr) && (h_ranked_pinned != nullptr);
+            const bool inline_top20 = !use_bp && (compact != nullptr) && (h_ranked_pinned != nullptr);
             if (inline_top20) {
                 const size_t scratch = top20_scratch_bytes(kMaxVerifyTokens, vocab);
                 top_keys[0].alloc(scratch);
@@ -21150,9 +22080,14 @@ struct GpuModel::Impl {
                 const size_t round_exp_bytes = size_t(n_layers) * kMaxMoePlanSlots * sizeof(int);
                 auto emit_slab_decode = [&]() {
                     slab_active_pass = true;
-                    launch_decode_body_gpu();
+                    launch_decode_body_gpu(use_bp);
                     slab_active_pass = false;
-                    if (inline_top20) {
+                    if (use_bp) {
+                        check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, sizeof(int),
+                                                   cudaMemcpyDeviceToHost, stream), "copy slab bitplane token");
+                        check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, sizeof(float),
+                                                   cudaMemcpyDeviceToHost, stream), "copy slab bitplane score");
+                    } else if (inline_top20) {
                         select_top20(d_logits.as<float>(), 1, vocab, top_keys[0].as<uint64_t>(),
                                      top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
                         check_cuda(cudaMemcpyAsync(h_ranked_pinned, ranked.ptr, size_t(shortlist) * sizeof(RankedLogit),
@@ -21161,10 +22096,15 @@ struct GpuModel::Impl {
                     check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
                                                cudaMemcpyDeviceToHost, stream), "copy slab decode routed experts");
                 };
-                launch_graph(slab_decode_graph[inline_top20], emit_slab_decode, true);
+                const int slab_mode = use_bp ? 2 : (inline_top20 ? 1 : 0);
+                launch_graph(slab_decode_graph[slab_mode], emit_slab_decode, true);
                 check_cuda(cudaStreamSynchronize(stream), "sync slab decode graph");
                 adapt_vram_cache_after_round(1);
                 ++pos;
+                if (use_bp) {
+                    unpack_bitplane_greedy(1, compact);
+                    return {};
+                }
                 if (inline_top20) {
                     compact->assign(1, {});
                     if (h_ranked_pinned[0].id >= 0) {
@@ -21186,21 +22126,24 @@ struct GpuModel::Impl {
         }
         check_cuda(cudaMemcpyAsync(d_tokens.ptr, &token, sizeof(int), cudaMemcpyHostToDevice, stream), "upload token");
 
-        if (!can_slab_decode && can_use_graph && !(compact && decode_proxy.ready() && output_w.on_gpu) && graph_step_ready(1)) {
+        if (!can_slab_decode && can_use_graph && !use_proxy && graph_step_ready(1)) {
             stage_token_embd(token_embd, &token, 1);
             prepare_graph_step(1);
-            launch_graph(decode_graph[ablate], [&] { launch_decode_body_gpu(); });
+            launch_graph(decode_graph[ablate][use_bp ? 1 : 0], [&] { launch_decode_body_gpu(use_bp); });
             fetch_graph_status();
-            Vec logits = read_logits(1, compact);
+            Vec logits;
+            if (use_bp) read_bitplane_greedy(1, compact);
+            else logits = read_logits(1, compact);
             if (graph_step_kept(1)) {
                 ++pos;
                 return logits;
             }
         }
-        return run_chunk(&token, 1, true, compact);
+        return run_chunk(&token, 1, true, compact, false, nullptr, greedy);
     }
 
-    Vec run_chunk(const int* tokens, int M, bool need_logits, CandidateRows* compact = nullptr, bool skip_mtp = false, PleReadAhead* ahead = nullptr) {
+    Vec run_chunk(const int* tokens, int M, bool need_logits, CandidateRows* compact = nullptr, bool skip_mtp = false,
+                  PleReadAhead* ahead = nullptr, bool greedy = false) {
         if (M <= 0) return {};
         if (pos + M > max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         for (int m = 0; m < M; ++m) {
@@ -21295,7 +22238,9 @@ struct GpuModel::Impl {
                                            size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "select last residual");
             }
             run_mixer_read(head_mixer, rows);
-            if (rows == 1 && compact && decode_proxy.ready() && output_w.on_gpu) {
+            if (rows <= kMaxVerifyTokens && can_use_bitplane_greedy(compact, greedy)) {
+                run_head_bitplane_greedy(d_hidden.as<float>(), rows, compact);
+            } else if (rows == 1 && compact && decode_proxy.ready() && output_w.on_gpu) {
                 run_head_proxy_top20(decode_proxy, output_w, d_hidden.as<float>(), compact);
             } else {
                 dense_linear(output_w, d_hidden.as<float>(), d_logits.as<float>(), rows);
@@ -21304,7 +22249,7 @@ struct GpuModel::Impl {
             tick(kHead);
         }
 
-        if (M <= kMaxVerifyTokens && zero_copy_slabs_ready && h_round_all_experts &&
+        if (M <= kMaxVerifyTokens && zero_copy_slabs_ready && !slab_ptrs_dirty && h_round_all_experts &&
             (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) && !per_tensor_moe()) {
             const size_t round_exp_bytes = size_t(n_layers) * kMaxMoePlanSlots * sizeof(int);
             check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
@@ -21548,12 +22493,14 @@ struct GpuModel::Impl {
                     d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
                 if (M * streams <= kGemvMaxTokens || M > kGemvMaxTokens) {
                     launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>(), d_residual.as<float>(), M * streams,
-                                  d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds);
+                                  d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds,
+                                  false, false, false, {}, false, allow_adapter_q8());
                 } else {
                     for (int m = 0; m < M; ++m) {
                         launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>() + size_t(m) * 2 * ch,
                                       d_residual.as<float>() + size_t(m) * ch, streams,
-                                      d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds);
+                                      d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds,
+                                      false, false, false, {}, false, allow_adapter_q8());
                     }
                 }
                 GpuLayer& L = layers[n_layers];
@@ -21622,12 +22569,14 @@ struct GpuModel::Impl {
             d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
         if (M * streams <= kGemvMaxTokens || M > kGemvMaxTokens) {
             launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>(), d_residual.as<float>(), M * streams,
-                          d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds);
+                          d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds,
+                          false, false, false, {}, false, allow_adapter_q8());
         } else {
             for (int m = 0; m < M; ++m) {
                 launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>() + size_t(m) * 2 * ch,
                               d_residual.as<float>() + size_t(m) * ch, streams,
-                              d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds);
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds,
+                              false, false, false, {}, false, allow_adapter_q8());
             }
         }
 
@@ -21683,7 +22632,8 @@ struct GpuModel::Impl {
     // Propose up to `count` (1..kMaxMtpSteps) speculative tokens after `token`, chaining the
     // MTP block's own residual for steps j >= 1 (gated by mtp_min_p) and restoring its pool_sum
     // afterwards so the next real backlog pass overwrites speculative positions cleanly.
-    std::vector<int> draft_multi(int token, int count, int limit = 0, bool state_only = false) {
+    std::vector<int> draft_multi(int token, int count, int limit = 0, bool state_only = false,
+                                 const std::vector<int>* output = nullptr) {
         count = std::clamp(count, 1, kMaxMtpSteps);
         enter_decode_mode();
         ensure_kv_capacity(std::min(max_ctx, pos + count + 1));
@@ -21700,6 +22650,14 @@ struct GpuModel::Impl {
         const bool will_chain = (count > 1 && pos + 1 < max_ctx);
         std::vector<int> drafts;
         drafts.reserve(count);
+        // Start SSD reads for each known input while the MTP head predicts
+        // the next token. Verification still gathers the GPU's exact row IDs.
+        PleDraftHints hints;
+        const bool hint = ple_hint_drafts && output && !output->empty() && output->back() == token;
+        if (hint) {
+            hints.begin(*output, ple_prefetch.mults.size());
+            ple_draft_hints += hints.issue(ple_prefetch, ple_pages, ple_table.row_bytes, ple_device, ple_rows);
+        }
         if (state_only && suffix_state_only && count == 1 && !verify_decode_math && !exact_rows &&
             is_sm89_plus() && width == 2048 && image_prompt.images.empty() && !ablate &&
             !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
@@ -21721,6 +22679,10 @@ struct GpuModel::Impl {
             const int ch = streams * width;
             int prev = first.id;
             for (int j = 1; j < count && pos + j < max_ctx; ++j) {
+                if (hint) {
+                    hints.tail.push_back(prev);
+                    ple_draft_hints += hints.issue(ple_prefetch, ple_pages, ple_table.row_bytes, ple_device, ple_rows);
+                }
                 check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_mtp_chain_h.ptr,
                                            size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
                            "load MTP chain residual");
@@ -21748,7 +22710,9 @@ struct GpuModel::Impl {
     }
 
     // Read `count` tokens (1..kMaxVerifyTokens) and return the logits after each. keep() must follow.
-    Vec verify(const int* tokens, int count, CandidateRows* compact = nullptr) {
+    Vec verify(const int* tokens, int count, CandidateRows* compact = nullptr, bool greedy = false) {
+        using Clock = std::chrono::steady_clock;
+        const auto start = verify_begin_ev ? Clock::now() : Clock::time_point{};
         if (count < 1 || count > kMaxVerifyTokens) throw std::invalid_argument("Qwen4 GPU: invalid verified token count");
         if (pos + count > max_ctx) throw std::runtime_error("Qwen4 GPU: sequence exceeds allocated context length");
         for (int m = 0; m < count; ++m) {
@@ -21769,6 +22733,7 @@ struct GpuModel::Impl {
         verify_start = pos;
         verify_count = count;
         verify_tokens.assign(tokens, tokens + count);
+        const bool use_bp = can_use_bitplane_greedy(compact, greedy);
         const bool has_snaps = (count - 1 <= verify_snap_slots);
         const bool can_slab_verify = (count >= 2) && can_use_slab_verify_graph && has_snaps &&
                                      !range_has_images(pos, count) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
@@ -21779,7 +22744,7 @@ struct GpuModel::Impl {
                                          !per_tensor_moe() &&
                                          (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         if (can_slab_verify) {
-            const bool inline_top20 = (compact != nullptr) && (h_ranked_pinned != nullptr);
+            const bool inline_top20 = !use_bp && (compact != nullptr) && (h_ranked_pinned != nullptr);
             if (inline_top20) {
                 const size_t scratch = top20_scratch_bytes(kMaxVerifyTokens, vocab);
                 top_keys[0].alloc(scratch);
@@ -21795,9 +22760,14 @@ struct GpuModel::Impl {
                 if (ple_on_host) gather_ple(count);
                 auto emit_slab_body = [&]() {
                     slab_active_pass = true;
-                    launch_verify_body_gpu(count);
+                    launch_verify_body_gpu(count, use_bp);
                     slab_active_pass = false;
-                    if (inline_top20) {
+                    if (use_bp) {
+                        check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, size_t(count) * sizeof(int),
+                                                   cudaMemcpyDeviceToHost, stream), "copy slab verify bitplane tokens");
+                        check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, size_t(count) * sizeof(float),
+                                                   cudaMemcpyDeviceToHost, stream), "copy slab verify bitplane scores");
+                    } else if (inline_top20) {
                         select_top20(d_logits.as<float>(), count, vocab, top_keys[0].as<uint64_t>(),
                                      top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
                         check_cuda(cudaMemcpyAsync(h_ranked_pinned, ranked.ptr, size_t(count) * shortlist * sizeof(RankedLogit),
@@ -21806,12 +22776,17 @@ struct GpuModel::Impl {
                     check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
                                                cudaMemcpyDeviceToHost, stream), "copy slab round routed experts");
                 };
-                launch_graph(slab_verify_graph[inline_top20][count], emit_slab_body, true);
+                const int slab_mode = use_bp ? 2 : (inline_top20 ? 1 : 0);
+                launch_graph(slab_verify_graph[slab_mode][count], emit_slab_body, true);
                 check_cuda(cudaStreamSynchronize(stream), "sync slab verify graph");
                 adapt_vram_cache_after_round(count);
                 pos += count;
                 d_pos_dirty = true;
                 verifying = false;
+                if (use_bp) {
+                    unpack_bitplane_greedy(count, compact);
+                    return {};
+                }
                 if (inline_top20) {
                     compact->assign(count, {});
                     for (int row = 0; row < count; ++row) {
@@ -21832,9 +22807,30 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(count) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify tokens");
             stage_token_embd(token_embd, tokens, count);
             prepare_graph_step(count);
-            launch_graph(verify_graph[ablate][count], [&] { launch_verify_body_gpu(count); });
+            const auto prepared = verify_begin_ev ? Clock::now() : Clock::time_point{};
+            const long captures = graph_captures;
+            launch_graph(verify_graph[ablate][use_bp ? 1 : 0][count], [&] { launch_verify_body_gpu(count, use_bp); }, false, verify_begin_ev);
+            if (verify_end_ev) check_cuda(cudaEventRecord(verify_end_ev, stream), "record verify end");
+            const auto submitted = verify_begin_ev ? Clock::now() : Clock::time_point{};
             fetch_graph_status();
-            Vec logits = read_logits(count, compact);
+            Vec logits;
+            if (use_bp) read_bitplane_greedy(count, compact);
+            else logits = read_logits(count, compact);
+            if (verify_begin_ev) {
+                // read_logits/read_bitplane_greedy already synchronized the stream. GPU replay overlaps
+                // the host's wait for the results and is not an extra wall phase.
+                const auto done = Clock::now();
+                auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+                if (ms(done - start) >= verify_latency_ms) {
+                    float gpu_ms = 0;
+                    check_cuda(cudaEventElapsedTime(&gpu_ms, verify_begin_ev, verify_end_ev), "time verify graph");
+                    std::fprintf(stderr, "tintero: Qwen4 verify pos=%d rows=%d compact=%d captures=%ld "
+                                 "total_ms=%.3f prepare_ms=%.3f submit_ms=%.3f result_ms=%.3f gpu_ms=%.3f\n",
+                                 pos, count, int(compact != nullptr), graph_captures - captures,
+                                 ms(done - start), ms(prepared - start), ms(submitted - prepared),
+                                 ms(done - submitted), gpu_ms);
+                }
+            }
             if (graph_step_kept(count)) {
                 pos += count;
                 d_pos_dirty = true;
@@ -21843,7 +22839,7 @@ struct GpuModel::Impl {
             }
         }
         if (can_doorbell_verify) {
-            const bool inline_top20 = (compact != nullptr) && (h_ranked_pinned != nullptr);
+            const bool inline_top20 = !use_bp && (compact != nullptr) && (h_ranked_pinned != nullptr);
             if (inline_top20) {
                 const size_t scratch = top20_scratch_bytes(kMaxVerifyTokens, vocab);
                 top_keys[0].alloc(scratch);
@@ -21862,9 +22858,14 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(d_round_seq.ptr, &round_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "upload round_seq");
                 auto emit_doorbell_body = [&]() {
                     doorbell_active_pass = true;
-                    launch_verify_body_gpu(count);
+                    launch_verify_body_gpu(count, use_bp);
                     doorbell_active_pass = false;
-                    if (inline_top20) {
+                    if (use_bp) {
+                        check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, size_t(count) * sizeof(int),
+                                                   cudaMemcpyDeviceToHost, stream), "copy doorbell verify bitplane tokens");
+                        check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, size_t(count) * sizeof(float),
+                                                   cudaMemcpyDeviceToHost, stream), "copy doorbell verify bitplane scores");
+                    } else if (inline_top20) {
                         select_top20(d_logits.as<float>(), count, vocab, top_keys[0].as<uint64_t>(),
                                      top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
                         check_cuda(cudaMemcpyAsync(h_ranked_pinned, ranked.ptr, size_t(count) * shortlist * sizeof(RankedLogit),
@@ -21874,11 +22875,16 @@ struct GpuModel::Impl {
                                                cudaMemcpyDeviceToHost, stream), "copy round routed experts");
                     doorbell_finish_kernel<<<1, 1, 0, stream>>>(d_doorbell, d_round_seq.as<uint32_t>());
                 };
-                launch_graph(doorbell_verify_graph[inline_top20][count], emit_doorbell_body, true);
+                const int db_mode = use_bp ? 2 : (inline_top20 ? 1 : 0);
+                launch_graph(doorbell_verify_graph[db_mode][count], emit_doorbell_body, true);
                 run_doorbell_loop(round_seq, count * k_used);
                 pos += count;
                 d_pos_dirty = true;
                 verifying = false;
+                if (use_bp) {
+                    unpack_bitplane_greedy(count, compact);
+                    return {};
+                }
                 if (inline_top20) {
                     compact->assign(count, {});
                     for (int row = 0; row < count; ++row) {
@@ -21898,7 +22904,7 @@ struct GpuModel::Impl {
             d_verify_pre.alloc(prefix_state_bytes());
             copy_prefix(d_verify_pre, true);
         }
-        Vec logits = run_chunk(tokens, count, true, compact);
+        Vec logits = run_chunk(tokens, count, true, compact, false, nullptr, greedy);
         verifying = false;
         return logits;
     }
@@ -21913,7 +22919,7 @@ struct GpuModel::Impl {
                 const int ssm_ch_rb = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
                 for (GpuLayer& L : layers) {
                     if (L.is_recurrent) {
-                        recurrent_deltanet_rollback_kernel<<<dim3(ssm_val_heads, (ssm_dim + 7) / 8), 256, 0, stream>>>(
+                        recurrent_deltanet_rollback_kernel<<<dim3(ssm_val_heads, deltanet_row_blocks(kept)), 256, 0, stream>>>(
                             L.d_ssm_verify_qkv.as<float>(), ssm_ch_rb,
                             L.d_ssm_verify_ba.as<float>(),
                             L.d_ssm_dt, L.d_ssm_a,
@@ -21986,7 +22992,7 @@ struct GpuModel::Impl {
                 size_t free_b = 0, total_b = 0;
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                     const size_t row_bytes_f = size_t(streams) * size_t(width) * sizeof(float);
-                    const size_t min_free = std::min(vram_headroom / 2, size_t(256) << 20);
+                    const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                     const size_t need_act = (alloc_scratch_M < prefill_chunk)
                         ? size_t(prefill_chunk) * ((size_t(380) << 10) + (has_mtp && compact_mtp ? 3 * row_bytes_f : 0)) : 0;
                     const size_t need_other = need_act + size_t(prefill_chunk) * (size_t(520) << 10)
@@ -22017,6 +23023,7 @@ struct GpuModel::Impl {
             explicit PromptScope(bool& flag) : active(flag) { active = true; }
             ~PromptScope() { active = false; }
         } prompt_scope(reading_prompt);
+        qsa_prompt_end = static_cast<int>(std::min<int64_t>(max_ctx, int64_t(pos) + W + following));
         PleReadAhead ahead;
         PleReadAhead* reader = nullptr;
         if (W > kMaxVerifyTokens && prefill_chunk > kMaxVerifyTokens && ple_read_ahead && ple_rows.enabled() && !verifying) {
@@ -22024,12 +23031,28 @@ struct GpuModel::Impl {
             ahead.chunk = prefill_chunk;
             if (following > 0 && (ple_auto_window || env_flag("TINTERO_QWEN4_PLE_NEXT_WINDOW")))
                 ahead.following = std::min(W, following);
-            ahead.read = [this, tokens](int begin, int end) {
+            ahead.read = [this, tokens, W, following, &ahead](int begin, int end) {
                 while (begin < end) {
                     const int next = begin + std::min(prefill_chunk, end - begin);
-                    const auto ids = ple_prefetch.rows(tokens, begin, next);
+                    auto ids = ple_prefetch.rows(tokens, begin, next);
+                    if (ple_device.size()) {
+                        const auto last = std::remove_if(ids.begin(), ids.end(),
+                            [&](int64_t row) { return ple_device.find(row) >= 0; });
+                        ple_ahead_skipped += ids.end() - last;
+                        ids.erase(last, ids.end());
+                    }
                     read_ple_file(ids.data(), ids.size(), ahead_stats, [](size_t, const uint8_t*) {});
                     begin = next;
+                }
+                // Only the automatic single-chunk path can read two windows
+                // ahead. The prompt owner signals completion before joining.
+                if (ple_pages.depth && end == 2 * W && following > W &&
+                    !ahead.stop_extra.load(std::memory_order_relaxed)) {
+                    auto ids = ple_prefetch.rows(tokens, end, end + std::min(W, following - W));
+                    ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int64_t row) {
+                        return ple_device.find(row) >= 0 || ple_rows.find(row);
+                    }), ids.end());
+                    ple_extra_hints += ple_pages.warm(ids, ple_table.row_bytes, ahead.stop_extra);
                 }
             };
             // The previous window already requested this range. On the first
@@ -22048,6 +23071,11 @@ struct GpuModel::Impl {
                 const int chunk = std::min(prefill_chunk, W - off);
                 const bool is_last = (off + chunk == W);
                 out = run_chunk(tokens + off, chunk, need_logits && is_last, is_last ? compact : nullptr, false, reader);
+            }
+            if (ple_stats && ple_pages.depth && ahead.pending.valid()) {
+                const auto start = std::chrono::steady_clock::now();
+                ahead.wait();
+                ple_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             }
             return out;
         }
@@ -22313,8 +23341,7 @@ struct GpuModel::Impl {
         for (int off = 0; off < total; off += step_w) {
             const int w = std::min(step_w, total - off);
             const bool is_last = (off + w == total);
-            out = run_window(tokens.data() + off, w, need_logits && is_last, -1, nullptr, -1,
-                             std::min(step_w, total - off - w));
+            out = run_window(tokens.data() + off, w, need_logits && is_last, -1, nullptr, -1, total - off - w);
         }
         return out;
     }
@@ -22352,9 +23379,9 @@ void GpuModel::unload_lora(uint64_t generation) { impl_->unload_lora(generation)
 bool GpuModel::supports_images() const {
     const auto& m = *impl_;
     return m.width == 2048 && m.rope_pairs == 32 &&
-           m.weights.has("qwen4exp.rope.dimension_sections") &&
-           m.weights.integers("qwen4exp.rope.dimension_sections") == std::vector<int64_t>{11, 11, 10, 0} &&
-           m.weights.has("qwen4exp.ple.image_token_id") && m.weights.integer("qwen4exp.ple.image_token_id") == 248056;
+           m.weights.has(m.weights.key("rope.dimension_sections")) &&
+           m.weights.integers(m.weights.key("rope.dimension_sections")) == std::vector<int64_t>{11, 11, 10, 0} &&
+           m.weights.has(m.weights.key("ple.image_token_id")) && m.weights.integer(m.weights.key("ple.image_token_id")) == 248056;
 }
 void GpuModel::set_image_prompt(VisionPrompt prompt) {
     auto& m = *impl_;
@@ -22380,11 +23407,11 @@ void GpuModel::set_image_prompt(VisionPrompt prompt) {
     check_cuda(cudaMemcpyAsync(m.d_image_positions.ptr, positions.data(), bytes,
                                cudaMemcpyHostToDevice, m.stream), "upload rotary positions");
 }
-Vec GpuModel::step(int token, bool logits, CandidateRows* compact) {
+Vec GpuModel::step(int token, bool logits, CandidateRows* compact, bool greedy) {
     if (logits && impl_->can_use_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
-        return impl_->step_decode(token, compact);
+        return impl_->step_decode(token, compact, greedy);
     }
-    return impl_->run_chunk(&token, 1, logits, compact);
+    return impl_->run_chunk(&token, 1, logits, compact, false, nullptr, greedy);
 }
 Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int checkpoint_at,
                             CandidateRows* compact, int system_at, int following) {
@@ -22408,9 +23435,10 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
         const int boundary = local_point(checkpoint_at, PrefixPoint::ChunkBoundary);
         const int system = local_point(system_at, PrefixPoint::PromptEnd);
         out = impl_->run_window(tokens + off, w, logits && is_last, boundary, is_last ? compact : nullptr, system,
-                                 is_last ? following : std::min(step_w, count - off - w));
+                                 is_last ? following : count - off - w);
         off += w;
     }
+    if (!following && impl_->ple_stats) impl_->report_ple_stats();
     return out;
 }
 Vec GpuModel::prefill(const std::vector<int>& tokens, bool logits) { return impl_->prefill(tokens, logits); }
@@ -22425,13 +23453,16 @@ int GpuModel::draft(int token) { return impl_->draft(token); }
 const DraftVocab& GpuModel::draft_vocab() const { return impl_->draft_vocab; }
 int GpuModel::sync_draft_fifo(DraftFifo& fifo) { return impl_->sync_draft_fifo(fifo); }
 int GpuModel::draft_vocab_limit() const { return impl_->draft_vocab_limit; }
-std::vector<int> GpuModel::draft_multi(int token, int count, bool limit_vocab, bool state_only) {
-    return impl_->draft_multi(token, count, limit_vocab ? impl_->draft_vocab_limit : 0, state_only);
+std::vector<int> GpuModel::draft_multi(int token, int count, bool limit_vocab, bool state_only,
+                                       const std::vector<int>* output) {
+    return impl_->draft_multi(token, count, limit_vocab ? impl_->draft_vocab_limit : 0, state_only, output);
 }
 DraftBatch GpuModel::draft_block(int token, int max_draft, double temperature, const double* uniforms) {
     return impl_->draft_block(token, max_draft, temperature, uniforms);
 }
-Vec GpuModel::verify(const int* tokens, int count, CandidateRows* compact) { return impl_->verify(tokens, count, compact); }
+Vec GpuModel::verify(const int* tokens, int count, CandidateRows* compact, bool greedy) {
+    return impl_->verify(tokens, count, compact, greedy);
+}
 void GpuModel::keep(int kept) { impl_->keep(kept); }
 GpuModel::ExpertResidency GpuModel::expert_residency() const { return impl_->expert_residency(); }
 GpuModel::ExpertCounters GpuModel::expert_counters() const { return impl_->expert_counters(); }

@@ -52,4 +52,24 @@ int main() {
     b.deterministic = false;
     b.took_plain(.001);
     check(b.c_plain != a.c_plain, "legacy timing feedback disabled");
+
+    // Verify 16-token window policy support and monotonic cost priors.
+    static_assert(ik2::engine::kBlockMax == 16);
+    for (int t = 2; t <= ik2::engine::kBlockMax; ++t)
+        check(SpecCtl::shape_prior(t) > SpecCtl::shape_prior(t - 1), "shape_prior must increase");
+    SpecCtl wide;
+    wide.deterministic = true;
+    wide.wmax = ik2::engine::kBlockMax;
+    float high15[15];
+    float drop8[15];
+    for (int i = 0; i < 15; ++i) {
+        high15[i] = 0.99f;
+        drop8[i] = i < 7 ? 0.99f : 0.05f;
+    }
+    check(wide.choose_window(high15, 15, 16) > 8, "high-confidence 15-draft window should exceed 8");
+    check(wide.choose_window(drop8, 15, 16) <= 8, "low-confidence tail should trim window to <= 8");
+    wide.took_spec(16, 15, .02, high15);
+    check(wide.hist[15] == 1 && wide.accepted == 15 && wide.drafted == 15, "16-token stats accounting failed");
+    wide.adapt = false;
+    check(wide.choose(16) == 16, "fixed width 16 override failed");
 }

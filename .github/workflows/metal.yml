@@ -9,8 +9,11 @@ on:
       - 'src/ik2/*metal*'
       - 'src/ik2/*protocol*'
       - 'tests/*metal*'
+      - tools/qwen4_metal_testkit.py
+      - tools/qwen4_gpu_parity.py
       - docs/METAL.md
       - docs/inkling2-mini/metal-apple-silicon.json
+      - 'docs/qwen4/metal-*.json'
       - tintero.py
       - tintero.sh
       - maya.py
@@ -46,3 +49,17 @@ jobs:
         shell: bash
         run: |
           ./build-metal/tintero --help | grep "^usage: tintero --serve --model"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exercise Qwen4 prefill and decode
+        run: |
+          python3 tests/qwen4_metal_testkit_test.py
+          python3 -m pip install numpy
+          if swift -e 'import Metal; import Darwin; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)'; then
+            python3 tests/qwen4_metal_smoke.py build-metal/tintero
+          else
+            echo "No Metal device on runner. Testing libllama on CPU."
+            cmake --build build-metal --target qwen4_cpu_smoke --parallel 3
+            python3 tests/qwen4_metal_smoke.py build-metal/qwen4_cpu_smoke
+          fi

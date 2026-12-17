@@ -1,0 +1,123 @@
+#pragma once
+
+#ifdef STRATA_USE_HIP
+#include <hip/hip_runtime.h>
+
+namespace qwen4 {
+
+// One Wave32 selects eight of 256 experts. Contiguous IDs within each
+// lane let the first matching lane break ties by the lowest expert ID.
+static __global__ void moe_route8_kernel(const float* __restrict__ logits, int* __restrict__ ids,
+                                         float* __restrict__ weights, int tokens) {
+    const int m = blockIdx.x * 4 + threadIdx.x / 32;
+    if (m >= tokens) return;
+    const int lane = threadIdx.x % 32;
+    const int base = lane * 8;
+    unsigned keys[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float x = logits[m * 256 + base + i];
+        // Ordered FP32 bits put even -infinity above the retired key 0.
+        // Signed zeros must tie, just as in the comparison-based router.
+        const unsigned bits = x == 0.0f ? 0u : __float_as_uint(x);
+        keys[i] = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+    }
+    float high = 0.0f, sum = 0.0f, numerator = 0.0f;
+    int selected = 0;
+    #pragma unroll 1
+    for (int k = 0; k < 8; ++k) {
+        unsigned best = keys[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) best = max(best, keys[i]);
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) best = max(best, __shfl_xor(best, d));
+
+        int id = 256;
+        #pragma unroll
+        for (int i = 7; i >= 0; --i) if (keys[i] == best) id = base + i;
+        const int winner = __ffs(static_cast<unsigned>(__ballot(id != 256))) - 1;
+        id = __shfl(id, winner);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) if (base + i == id) keys[i] = 0;
+
+        // Accumulate in rank order to match the serial FP32 softmax.
+        const float x = __uint_as_float(best & 0x80000000u ? best ^ 0x80000000u : ~best);
+        if (k == 0) high = x;
+        const float value = expf(x - high);
+        sum += value;
+        if (lane == k) {
+            numerator = value;
+            selected = id;
+        }
+    }
+    if (lane < 8) {
+        ids[m * 8 + lane] = selected;
+        weights[m * 8 + lane] = numerator / sum;
+    }
+}
+
+// One block handles at most 2,048 tokens. Retain the slot returned by
+// the histogram atomic so the scatter needs no second atomic cursor.
+static __global__ void moe_bucket8_kernel(
+        const int* __restrict__ ids, const float* __restrict__ weights, int tokens,
+        int* __restrict__ offsets, int* __restrict__ bucket_tok, float* __restrict__ bucket_w,
+        int* __restrict__ bucket_pos, int* __restrict__ active, int* __restrict__ n_active) {
+    __shared__ int counts[256], prefix[256];
+    const int tid = threadIdx.x;
+    if (tid < 256) counts[tid] = 0;
+    __syncthreads();
+    int slots[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = tid + j * 1024;
+        if (i < tokens * 8) {
+            const int e = ids[i];
+            slots[j] = (atomicAdd(counts + e, 1) << 8) | e;
+        }
+    }
+    __syncthreads();
+
+    // The first wave scans pairs (active experts, assignments) in ID
+    // order. At most 16,384 assignments fit in the low 16 bits.
+    if (tid < 32) {
+        int sizes[8], local = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int count = counts[tid * 8 + i];
+            sizes[i] = count + ((count > 0) << 16);
+            local += sizes[i];
+        }
+        int total = local;
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int prev = __shfl_up(total, d);
+            if (tid >= d) total += prev;
+        }
+        int start = total - local;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = tid * 8 + i;
+            offsets[e] = prefix[e] = start & 0xffff;
+            if (sizes[i]) active[start >> 16] = e;
+            start += sizes[i];
+        }
+        if (tid == 31) {
+            offsets[256] = tokens * 8;
+            *n_active = total >> 16;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = tid + j * 1024;
+        if (i < tokens * 8) {
+            const int dst = prefix[slots[j] & 255] + (slots[j] >> 8);
+            bucket_tok[dst] = i / 8;
+            bucket_w[dst] = weights[i];
+            bucket_pos[i] = dst;
+        }
+    }
+}
+
+} // namespace qwen4
+#endif
