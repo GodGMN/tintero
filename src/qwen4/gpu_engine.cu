@@ -18475,6 +18475,7 @@ struct GpuModel::Impl {
         size_t row_bytes = 0;
         int n_layers = 0;
         int rows = 0;
+        int target_rows = 0;
         int hand = 0;
         int prefill_hand = 0;
         int far_layer = -1;          // layer the farthest-use scan below was started for
@@ -18759,13 +18760,40 @@ struct GpuModel::Impl {
         if (!in) return;
         uint32_t hdr[4] = {};
         if (!in.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) return;
-        if (hdr[0] != 0x54494550u || hdr[1] != 1u ||
-            hdr[2] != static_cast<uint32_t>(layers.size()) ||
-            hdr[3] != static_cast<uint32_t>(n_experts)) return;
-        std::vector<uint32_t> counts(layers.size() * n_experts, 0);
-        if (!in.read(reinterpret_cast<char*>(counts.data()),
-                     static_cast<std::streamsize>(counts.size() * sizeof(uint32_t)))) return;
-        cache.profile_hot = std::move(counts);
+        const uint32_t n_total = static_cast<uint32_t>(layers.size());
+        const uint32_t n_trunk = static_cast<uint32_t>(n_layers);
+        if (hdr[0] == 0x54494550u && hdr[1] == 1u &&
+            (hdr[2] == n_total || hdr[2] == n_trunk) &&
+            hdr[3] == static_cast<uint32_t>(n_experts)) {
+            std::vector<uint32_t> counts(size_t(n_total) * n_experts, 0);
+            if (!in.read(reinterpret_cast<char*>(counts.data()),
+                         static_cast<std::streamsize>(size_t(hdr[2]) * n_experts * sizeof(uint32_t)))) return;
+            cache.profile_hot = std::move(counts);
+            return;
+        }
+        // Also accept ranked STRP ("STRP" = 0x50525453) expert profiles:
+        // [magic:4][ver:4][n_layers:4][n_experts:4][n_pairs:4][n_ranked:4] followed by n_ranked (u16 layer, u16 expert) pairs.
+        if (hdr[0] == 0x50525453u && hdr[1] == 1u &&
+            (hdr[2] == n_total || hdr[2] == n_trunk) &&
+            hdr[3] == static_cast<uint32_t>(n_experts)) {
+            uint32_t hdr2[2] = {};
+            if (!in.read(reinterpret_cast<char*>(hdr2), sizeof(hdr2))) return;
+            const uint32_t n_ranked = std::min<uint32_t>(hdr2[1], hdr[2] * hdr[3]);
+            if (n_ranked == 0) return;
+            std::vector<uint16_t> pairs(size_t(n_ranked) * 2);
+            if (!in.read(reinterpret_cast<char*>(pairs.data()),
+                         static_cast<std::streamsize>(pairs.size() * sizeof(uint16_t)))) return;
+            std::vector<uint32_t> counts(size_t(n_total) * n_experts, 0);
+            for (uint32_t i = 0; i < n_ranked; ++i) {
+                const uint32_t l = pairs[size_t(i) * 2 + 0];
+                const uint32_t e = pairs[size_t(i) * 2 + 1];
+                if (l < n_total && e < static_cast<uint32_t>(n_experts)) {
+                    const size_t idx = size_t(l) * n_experts + e;
+                    if (counts[idx] == 0) counts[idx] = n_ranked - i;
+                }
+            }
+            cache.profile_hot = std::move(counts);
+        }
     }
 
     void save_expert_profile() const {
@@ -19258,7 +19286,8 @@ struct GpuModel::Impl {
                 if (P.rows >= max_rows || P.pool.mapped >= P.pool.reserved) continue;
                 if (spare < P.pool.chunk) continue;
                 if (pool_bytes + P.pool.chunk > cache.cap_bytes) continue;   // honour TINTERO_QWEN4_EXPERT_CACHE_MIB
-                const double ratio = double(std::max(0, P.rows - P.bypass_rows)) / double(std::max(1, P.n_layers));
+                const double denom = (P.target_rows > 0) ? double(P.target_rows) : double(std::max(1, P.n_layers));
+                const double ratio = double(std::max(0, P.rows - P.bypass_rows)) / denom;
                 if (ratio < best_ratio) {
                     best_ratio = ratio;
                     best = &P;
@@ -19297,6 +19326,7 @@ struct GpuModel::Impl {
         cache.prefill_freq.assign(layers.size() * n_experts, 0);
         cache.decode_total_freq.assign(layers.size() * n_experts, 0);
         cache.profile_hot.assign(layers.size() * n_experts, 0);
+        load_expert_profile();
 
         std::map<size_t, std::vector<int>> by_sb;
         size_t max_sb = 0;
@@ -19319,6 +19349,9 @@ struct GpuModel::Impl {
             if (!L.down_exps.on_gpu) { cache.first_offloaded = L.id; break; }
         }
         if (size_t cap = 0; parse_env_mib("TINTERO_QWEN4_EXPERT_CACHE_MIB", cap) && cap > 0) cache.cap_bytes = cap;
+        if (size_t vcap = 0; parse_env_mib("TINTERO_QWEN4_VRAM_CAP_MIB", vcap) && vcap > 0) {
+            cache.cap_bytes = std::min(cache.cap_bytes, bytes);
+        }
 
         // Coalesce distinct layer size classes into <= 4 pools via exact DP minimizing padded bytes,
         // keeping the minimum floor (n_experts per pool) small enough to shrink cleanly for prefill.
@@ -19389,42 +19422,113 @@ struct GpuModel::Impl {
                 cache.pools[pi].n_layers = static_cast<int>(chosen_groups[pi].layers.size());
                 for (int lid : chosen_groups[pi].layers) cache.layer_pool[lid] = static_cast<int>(pi);
             }
-            // Start each pool at n_experts, then distribute remaining budget proportionally to layer count.
+            // Start each pool at n_experts (prefill floor), then distribute remaining budget.
+            // With TINTERO_QWEN4_POOL_WEIGHT (default ON), weight extra slots by hits-per-byte
+            // (greedy profile_hot / row_bytes when a non-uniform profile is present, else Zipf
+            // marginal 1 / row_bytes so smaller quant classes pack more resident experts per MiB).
             size_t rem = bytes - min_split_bytes;
             for (auto& P : cache.pools) P.rows = n_experts;
-            auto extra_bytes = [&](double extra_per_layer) {
-                size_t u = 0;
-                for (const auto& P : cache.pools) {
-                    const int max_extra = P.n_layers * n_experts - P.rows;
-                    const int add = std::clamp(static_cast<int>(std::floor(P.n_layers * extra_per_layer)), 0, max_extra);
-                    u += size_t(add) * P.row_bytes;
+            const bool pool_weight = env_flag_default_on("TINTERO_QWEN4_POOL_WEIGHT");
+            bool non_uniform_profile = false;
+            if (pool_weight && !cache.profile_hot.empty()) {
+                uint32_t pmin = std::numeric_limits<uint32_t>::max(), pmax = 0;
+                for (const GpuLayer& L : layers) {
+                    if (L.down_exps.on_gpu) continue;
+                    for (int e = 0; e < n_experts; ++e) {
+                        const uint32_t v = cache.profile_hot[size_t(L.id) * n_experts + e];
+                        if (v < pmin) pmin = v;
+                        if (v > pmax) pmax = v;
+                    }
                 }
-                return u;
-            };
-            double lo = 0.0, hi = double(n_experts);
-            for (int it = 0; it < 50; ++it) {
-                const double mid = 0.5 * (lo + hi);
-                if (extra_bytes(mid) <= rem) lo = mid; else hi = mid;
+                non_uniform_profile = (pmax > 0 && pmax > pmin);
             }
-            size_t used = 0;
-            for (auto& P : cache.pools) {
-                const int max_extra = P.n_layers * n_experts - P.rows;
-                const int add = std::clamp(static_cast<int>(std::floor(P.n_layers * lo)), 0, max_extra);
-                P.rows += add;
-                used += size_t(add) * P.row_bytes;
-            }
-            rem -= used;
-            bool grew = true;
-            while (grew) {
-                grew = false;
-                for (auto& P : cache.pools) {
-                    if (P.rows < P.n_layers * n_experts && P.row_bytes <= rem) {
-                        ++P.rows;
-                        rem -= P.row_bytes;
-                        grew = true;
+            if (pool_weight && non_uniform_profile) {
+                std::vector<std::vector<uint32_t>> pool_hots(cache.pools.size());
+                for (size_t pi = 0; pi < cache.pools.size(); ++pi) {
+                    pool_hots[pi].reserve(size_t(cache.pools[pi].n_layers) * n_experts);
+                }
+                for (const GpuLayer& L : layers) {
+                    if (L.down_exps.on_gpu) continue;
+                    const int pi = cache.layer_pool[L.id];
+                    if (pi < 0) continue;
+                    for (int e = 0; e < n_experts; ++e) {
+                        pool_hots[pi].push_back(cache.profile_hot[size_t(L.id) * n_experts + e]);
+                    }
+                }
+                std::vector<size_t> cursor(cache.pools.size(), size_t(n_experts));
+                for (size_t pi = 0; pi < cache.pools.size(); ++pi) {
+                    std::sort(pool_hots[pi].begin(), pool_hots[pi].end(), std::greater<uint32_t>());
+                }
+                for (;;) {
+                    int best_pi = -1;
+                    double best_val = -1.0;
+                    for (size_t pi = 0; pi < cache.pools.size(); ++pi) {
+                        auto& P = cache.pools[pi];
+                        if (P.rows >= P.n_layers * n_experts || P.row_bytes > rem) continue;
+                        const size_t idx = cursor[pi];
+                        const double h = (idx < pool_hots[pi].size()) ? double(pool_hots[pi][idx]) : 0.0;
+                        // Marginal value per byte; add tiny tie-breaker preferring smaller row_bytes.
+                        const double val = (h + 1e-3) / double(P.row_bytes);
+                        if (val > best_val) {
+                            best_val = val;
+                            best_pi = static_cast<int>(pi);
+                        }
+                    }
+                    if (best_pi < 0) break;
+                    ++cache.pools[best_pi].rows;
+                    ++cursor[best_pi];
+                    rem -= cache.pools[best_pi].row_bytes;
+                }
+            } else {
+                // Weight each pool's extra slots per layer by 1 / row_bytes (Zipf alpha~1 optimum)
+                // when pool_weight is on, else uniform 1.0 across pools.
+                double min_rb = double(cache.pools[0].row_bytes);
+                for (const auto& P : cache.pools) min_rb = std::min(min_rb, double(P.row_bytes));
+                std::vector<double> w(cache.pools.size(), 1.0);
+                if (pool_weight) {
+                    for (size_t pi = 0; pi < cache.pools.size(); ++pi) {
+                        // Gentle 1 / row_bytes^0.85 weighting: packs more experts into smaller quant pools
+                        // without starving larger high-precision layers.
+                        w[pi] = std::pow(min_rb / double(cache.pools[pi].row_bytes), 0.85);
+                    }
+                }
+                auto extra_bytes = [&](double scale) {
+                    size_t u = 0;
+                    for (size_t pi = 0; pi < cache.pools.size(); ++pi) {
+                        const auto& P = cache.pools[pi];
+                        const int max_extra = P.n_layers * n_experts - P.rows;
+                        const int add = std::clamp(static_cast<int>(std::floor(P.n_layers * scale * w[pi])), 0, max_extra);
+                        u += size_t(add) * P.row_bytes;
+                    }
+                    return u;
+                };
+                double lo = 0.0, hi = double(n_experts) * 4.0;
+                for (int it = 0; it < 50; ++it) {
+                    const double mid = 0.5 * (lo + hi);
+                    if (extra_bytes(mid) <= rem) lo = mid; else hi = mid;
+                }
+                size_t used = 0;
+                for (size_t pi = 0; pi < cache.pools.size(); ++pi) {
+                    auto& P = cache.pools[pi];
+                    const int max_extra = P.n_layers * n_experts - P.rows;
+                    const int add = std::clamp(static_cast<int>(std::floor(P.n_layers * lo * w[pi])), 0, max_extra);
+                    P.rows += add;
+                    used += size_t(add) * P.row_bytes;
+                }
+                rem -= used;
+                bool grew = true;
+                while (grew) {
+                    grew = false;
+                    for (auto& P : cache.pools) {
+                        if (P.rows < P.n_layers * n_experts && P.row_bytes <= rem) {
+                            ++P.rows;
+                            rem -= P.row_bytes;
+                            grew = true;
+                        }
                     }
                 }
             }
+            for (auto& P : cache.pools) P.target_rows = P.rows;
         } else {
             cache.pools.resize(1);
             cache.pools[0].row_bytes = max_sb;
@@ -19458,8 +19562,16 @@ struct GpuModel::Impl {
             } else {
                 P.pool.alloc_static(init_pool_bytes);
             }
-            const int want_bpb = (doorbell_bypass_opt && P.rows >= n_experts + 32) ? std::max(k_used, 16) : k_used;
-            P.bypass_per_bank = (!cache.no_bypass && k_used <= 16 && P.rows >= n_experts + 2 * want_bpb) ? want_bpb : 0;
+            // Under doorbell mode, miss batches execute synchronously per layer, so 8 bypass rows
+            // (bypass_per_bank=4) suffice for cold bypasses while reclaiming 32+ resident slots across pools.
+            int default_bpb = (doorbell_bypass_opt && P.rows >= n_experts + 32)
+                ? std::max(k_used, 16)
+                : (use_doorbell_opt ? std::max(2, k_used / 2) : k_used);
+            if (const char* bpb_env = std::getenv("TINTERO_QWEN4_BYPASS_PER_BANK"); bpb_env && *bpb_env) {
+                default_bpb = std::clamp(std::atoi(bpb_env), 0, 16);
+            }
+            const int want_bpb = default_bpb;
+            P.bypass_per_bank = (!cache.no_bypass && want_bpb > 0 && k_used <= 16 && P.rows >= n_experts + 2 * want_bpb) ? want_bpb : 0;
             P.bypass_rows = 2 * P.bypass_per_bank;
             P.free_rows = P.rows - P.bypass_rows;
             P.hand = P.bypass_rows;
@@ -19630,12 +19742,6 @@ struct GpuModel::Impl {
                 check_cuda(cudaMallocHost(&cache.staging[i], ExpertCache::kStagingRows * max_sb), "allocate expert staging");
                 check_cuda(cudaEventCreateWithFlags(&cache.stage_ev[i], cudaEventDisableTiming), "create stage_ev");
             }
-        }
-
-        // Load persisted hot-expert profile before RAM/VRAM preloading so partial host stores
-        // prioritize hot experts in sequential startup reads and seed VRAM immediately.
-        if (host_store.active) {
-            load_expert_profile();
         }
 
         // Preload pinned RAM (all offloaded experts when they fit, or a disjoint VRAM U RAM layout

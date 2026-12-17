@@ -387,6 +387,14 @@ struct Weights::Impl {
         if (gpu_prepared) return;
         size_t free_mem = 0, total_mem = 0;
         check(cudaMemGetInfo(&free_mem, &total_mem), "query available GPU memory");
+        if (const char* vcap = std::getenv("TINTERO_QWEN4_VRAM_CAP_MIB"); vcap && *vcap) {
+            char* end = nullptr;
+            const double cap_bytes = std::strtod(vcap, &end) * double(1 << 20);
+            if (end != vcap && *end == '\0' && std::isfinite(cap_bytes) && cap_bytes > 0 &&
+                cap_bytes < static_cast<double>(std::numeric_limits<size_t>::max())) {
+                free_mem = std::min<size_t>(free_mem, static_cast<size_t>(cap_bytes));
+            }
+        }
         size_t budget = free_mem > reserve_bytes ? (free_mem - reserve_bytes) : 0;
 
         const size_t initial_budget = budget;
