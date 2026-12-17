@@ -39,6 +39,8 @@ static __global__ void moe_sum8_kernel(const float* __restrict__ slots, const in
 
 // During graph verification the next mixer can consume the eight routed
 // slots directly. Each residual stream repeats the sum in routing order.
+// Shapes are fixed: width 2048 (512 float4) and k = 8, as checked by
+// verify2048 in run_moe, the only caller that defers the sum.
 struct HcSlots {
     const float* slots;
     const int* positions;

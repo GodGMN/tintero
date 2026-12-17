@@ -3656,6 +3656,7 @@ finalization was smaller but spent 41.83 ms without MTP on a single
 workgroup per launch. The [gfx1201 path](../../src/qwen4/gpu_engine.cu)
 now also uses the verification kernels for a single query, with
 zero row strides. Their parallel scans replace serial radix scans.
+Set `TINTERO_QWEN4_RDNA4_QSA_SINGLE=0` to restore the serial scans.
 
 For up to 16,384 complete pools the [finalizer](../../src/qwen4/qsa_topk.cuh)
 marks the distinct winners in a 2 KiB shared bitmap. Each thread
