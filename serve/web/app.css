@@ -251,6 +251,9 @@ dialog.dialog p { margin: 0 0 18px; font-size: 15px; }
 .now .bar { margin-bottom: 8px; flex: none; }
 .now .kv { font-size: 13.5px; }
 .now .kv dt, .now .kv dd { padding: 6px 0; }
+.now .big.words { overflow-wrap: anywhere; }
+.now.model .kv { font-size: 13px; }
+.now.model .kv dt, .now.model .kv dd { padding: 4px 0; }
 .totals-strip {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 22px; margin: -2px 0 10px; padding: 8px 12px;
   border-radius: 8px; background: var(--sunken); font-size: 13px; color: var(--ink-muted);
@@ -272,10 +275,10 @@ dialog.dialog p { margin: 0 0 18px; font-size: 15px; }
 .tile .detail { display: block; min-height: 1.4em; font-size: 12px; color: var(--ink-muted); }
 .tile .detail:empty { visibility: hidden; }
 
-.experts .big-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
-.experts .big { font: 700 38px/1 var(--serif); color: var(--cobalt); font-variant-numeric: tabular-nums; }
-.experts .big.words { font-size: 26px; }
-.experts .big-label { font-size: 13px; color: var(--ink-muted); }
+:is(.experts, .now) .big-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+:is(.experts, .now) .big { font: 700 38px/1 var(--serif); color: var(--cobalt); font-variant-numeric: tabular-nums; }
+:is(.experts, .now) .big.words { font-size: 26px; }
+:is(.experts, .now) .big-label { font-size: 13px; color: var(--ink-muted); }
 .experts .stack { display: flex; height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; }
 .experts .stack i { display: block; height: 100%; }
 .experts .stack .vram { background: var(--cobalt); }

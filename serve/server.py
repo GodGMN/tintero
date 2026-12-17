@@ -19,6 +19,7 @@ import argparse
 import collections
 import contextlib
 import dataclasses
+import glob
 import base64
 import bisect
 import hashlib
@@ -2186,6 +2187,24 @@ def trained_context(model_path: Path) -> int | None:
     return context if isinstance(context, int) and context > 0 else None
 
 
+GGUF_QUANT = re.compile(r"(?:^|[-_.])((?:I?Q|TQ)\d(?:_[A-Z0-9]+)*|MXFP4|NVFP4|BF16|F16|F32)$", re.I)
+
+
+def model_weights(model_path: Path) -> dict:
+    """/metrics' engine `weights`, for the Monitor's Model card: the GGUF's name without its shard number, the
+    quantization that name ends with (None when it names none) and the size of every shard (None when not found)."""
+    name = re.sub(r"-\d{5}-of-\d{5}$", "", model_path.stem)
+    quant = GGUF_QUANT.search(name)
+    shards = [model_path] if name == model_path.stem else sorted(model_path.parent.glob(f"{glob.escape(name)}-*-of-*.gguf"))
+    size = 0
+    for shard in shards:
+        try:
+            size += shard.stat().st_size
+        except OSError:
+            pass
+    return {"name": name, "quant": quant.group(1).upper() if quant else None, "bytes": size or None}
+
+
 def gpu_list(cfg: dict) -> list[int]:
     """The config's "gpu": one card (2), or several for a layer split ([0, 2] or "0,2"), numbered as nvidia-smi
     numbers them; [] when it names none."""
@@ -2735,6 +2754,7 @@ class Service:
         self.runtime_config: dict | None = None          # allowlisted safe config summary for GET /metrics
         self._config_lock = threading.Lock()             # serialize context and thinking budget writes
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
+        self.weights = None                              # the model file: name, quantization, size (model_weights)
         self.reload = None                               # a context change: {state, from, to, started, error}
         # "idle_unload_s" / --idle-unload: after this long without a request the engine ends, giving back its GPU
         # memory and its pinned RAM, and the next request starts it again (0: never).
@@ -3328,7 +3348,8 @@ class Service:
                   "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {}),
                   "tintero_version": MAYA_VERSION, "maya_version": MAYA_VERSION,   # (maya_version: the older name)
-                  "trained_context": self.trained_context}
+                  "trained_context": self.trained_context,
+                  **({"weights": self.weights} if self.weights else {})}
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine)
         totals["expert_hit_rate"] = round(totals["expert_hits"] / totals["expert_lookups"], 4) \
@@ -6777,6 +6798,7 @@ def main(argv=None) -> int:
     args = cfg.get("args") or []
     if a.engine == "tintero" and "--model" in args[:-1]:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
+        svc.weights = model_weights(gguf)
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(gguf)), daemon=True).start()
     if hub is not None:
         import atexit
