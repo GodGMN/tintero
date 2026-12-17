@@ -23,6 +23,13 @@ constexpr PrefillDefaults prefill_defaults(std::size_t free_mib, std::size_t tot
     return {total_mib >= 60 * 1024 ? 2048 : 1024, 8192, reserve_mib};
 }
 
+// Full 2048-token windows can share MoE work. Keep an incomplete final
+// window on the original 1024 + remainder schedule, including small tails.
+constexpr int prefill_window_rows(int window, int remaining, bool split_prompt_gemm) {
+    if (split_prompt_gemm && window == 2048 && remaining > 1024 && remaining < 2048) return 1024;
+    return remaining < window ? remaining : window;
+}
+
 constexpr std::size_t elastic_kv_min_free_bytes(std::size_t headroom_bytes,
                                                 bool windows_wddm,
                                                 bool explicit_reserve) {

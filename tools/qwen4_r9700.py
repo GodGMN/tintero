@@ -6,6 +6,7 @@ import hashlib
 import os
 import statistics
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -95,12 +96,14 @@ def measure_document(engine, source, lengths, block, chat):
                   f"process reads {reads}, output SHA256 {digest}", flush=True)
 
 
-def measure_decode(engine, short, prose, document=None, *, latency=False):
+def measure_decode(engine, short, prose, document=None, *, document_120k=None, latency=False):
     """Measure resident decode after the prompt's first output token."""
     generate(engine, prose, 65)
     cases = [("python", short), ("prose", prose)]
     if document is not None:
         cases.append(("document", document))
+    if document_120k is not None:
+        cases.append(("document-120k", document_120k))
     for name, ids in cases:
         reference = None
         speeds = []
@@ -134,6 +137,36 @@ def measure_decode(engine, short, prose, document=None, *, latency=False):
         print(f"{name} median {statistics.median(speeds):.3f} tok/s, output SHA256 {digest}", flush=True)
 
 
+def check_chunk_parity(args, context, env, prompts):
+    """Compare every prompt logit, greedy IDs and draft counts across resident runs."""
+    reference = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = Path(tmp) / "prompt.bin"
+        for chunk in (1024, 2048):
+            settings = dict(env, TINTERO_QWEN4_PREFILL_CHUNK=str(chunk), TINTERO_QWEN4_TOP20="0",
+                            TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM=str(int(chunk == 2048)),
+                            TINTERO_QWEN4_DUMP_LOGITS=str(dump))
+            engine = StrataEngine(args.engine, ["--model", str(args.model), "--max-context", str(context)],
+                                  log=args.log, env=settings)
+            try:
+                for ids in prompts:
+                    dump.unlink(missing_ok=True)
+                    tokens, timing = generate(engine, ids, 33)
+                    logits = dump.read_bytes()
+                    if len(logits) != 248320 * 4 or len(tokens) != 33:
+                        raise RuntimeError(f"Incomplete IQ3_XXS output at {len(ids)} tokens")
+                    result = logits, tokens, timing["drafts_accepted"], timing["drafts_offered"]
+                    if chunk == 1024:
+                        reference[len(ids)] = result
+                        continue
+                    for field, a, b in zip(("logits", "IDs", "accepted", "offered"), reference[len(ids)], result):
+                        if a != b:
+                            raise RuntimeError(f"Different {field} at {len(ids)} tokens")
+                    print(f"{len(ids)} tokens matched, prompt SHA256 {hashlib.sha256(logits).hexdigest()}", flush=True)
+            finally:
+                engine.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="First shard of the IQ3_XXS GGUF")
@@ -145,9 +178,15 @@ def main():
                        help="Time 256 greedy decode steps at short and 4K inputs, plus 32K with --document")
     suite.add_argument("--decode-latency", action="store_true",
                        help="Run the decode suite with first vs repeat speeds, token gaps and Linux process reads")
+    suite.add_argument("--chunk-parity", action="store_true",
+                       help="Compare 1024 and split 2048 prefill on the R9700 with full FP32 prompt logits")
     parser.add_argument("--document", type=Path, help="Benchmark excerpts of this UTF-8 file and their repeats")
+    parser.add_argument("--include-120k", action="store_true",
+                        help="Also decode after 122880 input tokens from --document in a 128K context")
     args = parser.parse_args()
-    decode = args.decode or args.decode_latency
+    decode = args.decode or args.decode_latency or args.chunk_parity
+    if args.include_120k and not (decode and args.document):
+        parser.error("--include-120k requires --document and a decode or chunk parity test")
     tokenizer, template = gguf_frontend(args.model)
 
     def chat_ids(text):
@@ -156,13 +195,13 @@ def main():
 
     repeated = "La luz del sol se refleja en las gotas de lluvia. "
     if decode:
-        context = 65536
+        context = 131072 if args.include_120k else 65536
         short = chat_ids("Escribe un módulo de Python completo de 150 líneas para procesar ficheros CSV grandes. "
                          "Incluye pruebas unitarias y ejemplos. Empieza con el código.")
         prose = chat_ids("Escribe en español una guía detallada de 900 palabras sobre la formación del arcoíris "
                          "y la óptica, con ejemplos y experimentos sencillos.")
         prose = tokenizer.encode(repeated * 600)[:4096 - len(prose)] + prose
-        required = 32768 - len(short)
+        required = (122880 if args.include_120k else 32768) - len(short)
     else:
         context = LONG_CONTEXT if args.long else 8192
         chat = chat_ids("Explica en español cómo se forma un arcoíris en unas 60 palabras.")
@@ -176,6 +215,14 @@ def main():
         if len(source) < required:
             parser.error(f"--document needs at least {required} tokens, got {len(source)}")
     env = dict(os.environ, TINTERO_QWEN4_KV="f16", TINTERO_QWEN4_PREFIX="0")
+    if args.chunk_parity:
+        prompts = [prose[-n:] for n in (1025, 2047, 2048, 2049, 3073, 4095, 4096)]
+        if args.document:
+            prompts.append(source[:32768 - len(short)] + short)
+            if args.include_120k:
+                prompts.append(source[:required] + short)
+        check_chunk_parity(args, context, env, prompts)
+        return
     if args.document and not decode:
         env["TINTERO_QWEN4_PLE_STATS"] = "1"
     start = time.monotonic()
@@ -186,7 +233,8 @@ def main():
         if engine.info.get("engine") != "qwen4-native" or engine.info.get("gpus") != 1:
             raise RuntimeError("Expected the single-GPU native Qwen4 engine")
         if decode:
-            measure_decode(engine, short, prose, source[:required] + short if args.document else None,
+            measure_decode(engine, short, prose, source[:32768 - len(short)] + short if args.document else None,
+                           document_120k=source[:required] + short if args.include_120k else None,
                            latency=args.decode_latency)
             return
         if args.document:

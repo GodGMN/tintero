@@ -1,9 +1,10 @@
 import contextlib
 import io
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tools.qwen4_r9700 import generate, measure_decode
+from tools.qwen4_r9700 import check_chunk_parity, generate, measure_decode
 
 
 class DecodeBenchmark(unittest.TestCase):
@@ -25,6 +26,29 @@ class DecodeBenchmark(unittest.TestCase):
         self.assertEqual(self.calls, [(4096, 65)] + [(n, 257) for n in (1, 4096, 32768) for _ in range(3)])
         self.assertEqual(output.getvalue().count("median 128.000 tok/s"), 3)
         self.assertEqual(output.getvalue().count("drafts accepted/offered 4/7"), 9)
+
+    def test_additional_document_keeps_32k_case(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            measure_decode(self.engine, [1], [2] * 4096, [3] * 32768, document_120k=[3] * 122880)
+        self.assertEqual(self.calls[-6:], [(32768, 257)] * 3 + [(122880, 257)] * 3)
+
+    def test_chunk_parity_detects_one_bit_even_with_matching_ids(self):
+        def start(*args, env, **kwargs):
+            def generate_with_dump(*args):
+                row = bytearray(248320 * 4)
+                row[-1] = int(env["TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM"])
+                Path(env["TINTERO_QWEN4_DUMP_LOGITS"]).write_bytes(row)
+                return self.generate(*args)
+
+            self.engine.generate.side_effect = generate_with_dump
+            return self.engine
+
+        with patch("tools.qwen4_r9700.StrataEngine", side_effect=start) as engine:
+            with self.assertRaisesRegex(RuntimeError, "Different logits at 2048 tokens"):
+                check_chunk_parity(Mock(), 8192, {}, [[1] * 2048])
+        self.assertEqual([call.kwargs["env"]["TINTERO_QWEN4_PREFILL_CHUNK"] for call in engine.call_args_list],
+                         ["1024", "2048"])
+        self.assertEqual(self.engine.close.call_count, 2)
 
     def test_rejects_changed_output_or_speculation(self):
         for field in ("token", "drafts_accepted", "drafts_offered"):

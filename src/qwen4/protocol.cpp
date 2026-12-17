@@ -1622,8 +1622,11 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         tintero::PersistentPrefixes persistent;
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos};
         if (serve && gpu_model) {
-            const std::string layout = "qwen4/" + std::to_string(gpu_model->prefill_chunk_size()) + "/" +
+            std::string layout = "qwen4/" + std::to_string(gpu_model->prefill_chunk_size()) + "/" +
                                        std::to_string(gpu_model->has_draft());
+            // Separate checkpoints from the ordinary 2048-token reduction order.
+            if (gpu_model->prefill_chunk_size() == 2048 && env_flag("TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM"))
+                layout += "/split1024";
             persistent.open(weights.shard_paths(), layout, context, weights.dims("token_embd.weight").at(1),
                             env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
                             !gpu_model->supports_ablate() && !gpu_model->has_dflash());

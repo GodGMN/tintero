@@ -2738,10 +2738,26 @@ __global__ void half_to_float_scaled_vec4_kernel(const __half* __restrict__ src,
     reinterpret_cast<float4*>(dst)[idx] = make_float4(f0.x * scale, f0.y * scale, f1.x * scale, f1.y * scale);
 }
 
+// Keep the 1,024-row BLAS shapes for projections whose accumulation
+// changes at 2,048 tokens. Convert inputs once and reuse both weights
+// and leading dimensions. Each output row belongs to just one GEMM.
+static void gemm_16_f32_rows(cublasHandle_t handle, int rows, int tokens, int k,
+                              const void* weights, int lda, const void* input, int ldb,
+                              float* output, cudaDataType type, bool split, const char* what) {
+    const float alpha = 1.0f, beta = 0.0f;
+    const int step = split && tokens == 2048 ? 1024 : tokens;
+    for (int i = 0; i < tokens; i += step) {
+        const auto* x = static_cast<const uint8_t*>(input) + size_t(i) * ldb * 2;
+        check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, step, k, &alpha,
+                                  weights, type, lda, x, type, ldb, &beta, output + size_t(i) * rows,
+                                  CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), what);
+    }
+}
+
 // C (m x n, FP32, ldc = m) = op(A) * B for the FP16 operands of the cuBLAS products below, with FP32 accumulation.
 // half_out (m * n FP16, not aliasing A or B) selects the FP16-output route; nullptr keeps the FP32 output.
 static void gemm_f16_f32(cublasHandle_t cublas, int m, int n, int k, const void* A, int lda, const void* B, int ldb,
-                         float* C, __half* half_out, cudaStream_t s, const char* what) {
+                         float* C, __half* half_out, cudaStream_t s, const char* what, bool split = false) {
     const float beta = 0.0f;
     if (half_out) {
         const float alpha = 1.0f / kHalfGemmScale;
@@ -2758,10 +2774,9 @@ static void gemm_f16_f32(cublasHandle_t cublas, int m, int n, int k, const void*
         }
         return;
     }
-    const float alpha = 1.0f;
-    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, A, CUDA_R_16F, lda,
-                              B, CUDA_R_16F, ldb, &beta, C, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
-                              CUBLAS_GEMM_DEFAULT_TENSOR_OP), what);
+    // Both the output projection and the attention query/gate change at N=2048.
+    gemm_16_f32_rows(cublas, m, n, k, A, lda, B, ldb, C, CUDA_R_16F,
+                     split && ((k == 4096 && m == 2048) || (k == 2048 && m == 8192)), what);
 }
 
 template <Quant Q>
@@ -9584,7 +9599,7 @@ __device__ __forceinline__ void iq_tile_barrier() {
 }
 
 // Gate and up may be stored in different IQ types (QG, QU); each half of the block stages its own.
-template <Quant QG, Quant QU = QG, bool Quantize = false>
+template <Quant QG, Quant QU = QG, bool Quantize = false, bool Planned = false>
 __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
                                               size_t gate_row_bytes, size_t gate_expert_bytes,
                                               size_t up_row_bytes, size_t up_expert_bytes,
@@ -9594,20 +9609,30 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
                                               const int* __restrict__ slot_of, int exp_begin = 0, int slot_base = 0,
                                               const int* __restrict__ active_experts = nullptr,
                                               const int* __restrict__ n_active = nullptr, int tiled_experts = 0,
-                                              int8_t* __restrict__ mid_q = nullptr, __half2* __restrict__ mid_ds = nullptr) {
+                                              int8_t* __restrict__ mid_q = nullptr, __half2* __restrict__ mid_ds = nullptr,
+                                              const int4* jobs = nullptr) {
 #if QWEN4_DEVICE_SM80
-    int tile = blockIdx.y;
-    int expert = exp_begin + blockIdx.z;
+    int tile = blockIdx.y, expert = exp_begin + blockIdx.z, start, count;
+    if constexpr (Planned) {
+        // The plan already includes the tile offset in the first slot.
+        const int4 job = jobs[tile];
+        if (!job.z) return;
+        expert = job.x;
+        start = job.y;
+        count = job.z;
+        tile = 0;
+    } else {
 #if QWEN4_DEVICE_RDNA4_WMMA
-    if (tiled_experts) expert = iq_tile_expert(exp_offsets, tiled_experts, tile);
+        if (tiled_experts) expert = iq_tile_expert(exp_offsets, tiled_experts, tile);
 #endif
-    if (active_experts) {
-        if (blockIdx.z >= *n_active) return;
-        expert = active_experts[blockIdx.z];
+        if (active_experts) {
+            if (blockIdx.z >= *n_active) return;
+            expert = active_experts[blockIdx.z];
+        }
+        start = exp_offsets[expert];
+        count = exp_offsets[expert + 1] - start;
     }
-    const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
-    const int count = exp_offsets[expert + 1] - start;
     constexpr int tile_tokens = QWEN4_DEVICE_RDNA4_WMMA ? kIqTokens : kQ8TileTokens;
     if (tile * tile_tokens >= count) return;
     const int row0 = blockIdx.x * kQ8IqGateRows;
@@ -9879,7 +9904,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
 #endif
 }
 
-template <Quant Q>
+template <Quant Q, bool Planned = false>
 #if QWEN4_DEVICE_RDNA4_WMMA
 // Limit live registers for down without constraining the two gate/up accumulators.
 __global__ void __launch_bounds__(256, 12)
@@ -9892,20 +9917,30 @@ moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_byt
                                            int ff_dim, int width, const int* __restrict__ slot_of,
                                            int exp_begin = 0, int slot_base = 0,
                                            const int* __restrict__ active_experts = nullptr,
-                                           const int* __restrict__ n_active = nullptr, int tiled_experts = 0) {
+                                           const int* __restrict__ n_active = nullptr, int tiled_experts = 0,
+                                           const int4* jobs = nullptr) {
 #if QWEN4_DEVICE_SM80
-    int tile = blockIdx.y;
-    int expert = exp_begin + blockIdx.z;
+    int tile = blockIdx.y, expert = exp_begin + blockIdx.z, start, count;
+    if constexpr (Planned) {
+        // The plan already includes the tile offset in the first slot.
+        const int4 job = jobs[tile];
+        if (!job.z) return;
+        expert = job.x;
+        start = job.y;
+        count = job.z;
+        tile = 0;
+    } else {
 #if QWEN4_DEVICE_RDNA4_WMMA
-    if (tiled_experts) expert = iq_tile_expert(exp_offsets, tiled_experts, tile);
+        if (tiled_experts) expert = iq_tile_expert(exp_offsets, tiled_experts, tile);
 #endif
-    if (active_experts) {
-        if (blockIdx.z >= *n_active) return;
-        expert = active_experts[blockIdx.z];
+        if (active_experts) {
+            if (blockIdx.z >= *n_active) return;
+            expert = active_experts[blockIdx.z];
+        }
+        start = exp_offsets[expert];
+        count = exp_offsets[expert + 1] - start;
     }
-    const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
-    const int count = exp_offsets[expert + 1] - start;
     if (tile * kQ8DownTokens >= count) return;
     const int row0 = blockIdx.x * kQ8DownRows;
     const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
@@ -9994,7 +10029,10 @@ moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_byt
 #elif QWEN4_DEVICE_RDNA4_WMMA
                 if (warp_groups > 0) {
                     const int r = warp_m * 32;
-                    c.add<kTwoHalf, kCompact>(s_wd + r, s_dd + r, s_x + tok_base, s_dsx + tok_base);
+                    // IQ3_S benefits from skipping the second WMMA fragment
+                    // on short tails. Other formats can spill with that branch.
+                    c.add<kTwoHalf, kCompact>(s_wd + r, s_dd + r, s_x + tok_base, s_dsx + tok_base,
+                                               Planned && Q == QUANT_IQ3_S ? warp_tokens : 32);
                 }
 #else
                 if (warp_groups > 0) {
@@ -12221,7 +12259,7 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
                    int M, GpuBuf& dequant_ws, GpuBuf& stage_ws, cudaStream_t s, GpuBuf* half_ws = nullptr,
                    int cc_major = 0, GpuBuf* small_q8 = nullptr, GpuBuf* small_ds = nullptr, bool sm89 = false,
                    bool half_out = false, bool rdna4_prompt = false, DecodeGrid grid = {},
-                   bool wmma_prefill = false, bool allow_activation_q8 = true) {
+                   bool wmma_prefill = false, bool allow_activation_q8 = true, bool split_prompt = false) {
     const uint8_t* w_ptr = tv.data;
     if (!tv.on_gpu) {
         stage_ws.alloc(tv.total_bytes);
@@ -12331,10 +12369,8 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
         if (tv.type == QUANT_BF16 && cc_major >= 8) {
             half_ws->alloc(x_count * sizeof(__nv_bfloat16));
             launch_float_to_bf16(d_x, half_ws->as<__nv_bfloat16>(), x_count, s);
-            check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                                      w_ptr, CUDA_R_16BF, K, half_ws->ptr, CUDA_R_16BF, K,
-                                      &beta, d_y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                         "cublasGemmEx bf16 linear");
+            gemm_16_f32_rows(cublas, N, M, K, w_ptr, K, half_ws->ptr, K, d_y, CUDA_R_16BF,
+                             split_prompt, "cublasGemmEx bf16 linear");
             return;
         }
         const void* d_wh = w_ptr;
@@ -12360,7 +12396,7 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
         }
         gemm_f16_f32(cublas, N, M, K, d_wh, K, half_ws->ptr, K, d_y,
                      half_out ? reinterpret_cast<__half*>(half_ws->as<uint8_t>() + x_bytes) : nullptr, s,
-                     "cublasGemmEx fp16 linear");
+                     "cublasGemmEx fp16 linear", split_prompt);
         return;
     }
     const float* d_wf = nullptr;
@@ -12918,7 +12954,7 @@ struct GpuModel::Impl {
     int dense_lora_rank = 0, expert_lora_rank = 0;
     // Some layer stores ffn_gate_exps and ffn_up_exps in different quant types; see run_moe.
     bool mixed_gate_up_layers = false;
-    GpuBuf d_exp_offsets, d_bucket_tok, d_bucket_w, d_bucket_pos;
+    GpuBuf d_iq_jobs, d_exp_offsets, d_bucket_tok, d_bucket_w, d_bucket_pos;
     GpuBuf d_active_experts, d_n_active;
     GpuBuf d_hidden_half, d_moe_mid_half, d_moe_slot_out;
     GpuBuf d_hidden_q8, d_hidden_ds, d_moe_mid_q8, d_moe_mid_ds;
@@ -13012,6 +13048,7 @@ struct GpuModel::Impl {
                 rdna4_decode_projections && rdna4_k_gemv && !reading_prompt};
     }
 
+    bool split_prompt_gemm = false;
     int prefill_chunk = kDefaultPrefillChunk;
     int prefill_window = kDefaultPrefillWindow;
     // Tensor cores serve a prefill chunk and the attention of a decode step, with activations
@@ -13372,6 +13409,9 @@ struct GpuModel::Impl {
         prefill_window = defaults.window;
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_CHUNK"))
             prefill_chunk = std::clamp(std::atoi(v), 1, kMaxPrefillChunk);
+        split_prompt_gemm = gfx1201 && prefill_chunk == 2048 && width == 2048 && n_layers == 40 &&
+                            n_experts == 256 && k_used == 8 && tensor_cores && !half_gemm_out &&
+                            env_flag("TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM");
         if (const char* v = std::getenv("TINTERO_QWEN4_PREFILL_WINDOW"))
             prefill_window = std::clamp(std::atoi(v), 0, kMaxPrefillWindow);
         if (prefill_window > prefill_chunk) {
@@ -14264,6 +14304,10 @@ struct GpuModel::Impl {
         d_pool_scores.alloc(size_t(pool_scores_cap) * sizeof(float));
         d_selected_pos.alloc(size_t(max_sel_pos) * sizeof(int));
         d_exp_offsets.alloc(size_t(n_experts + 1) * sizeof(int));
+#if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+        // At most one partial tile per expert plus 2,048 x 8 / 64 full tiles.
+        if (gfx1201 && n_experts == 256 && k_used == 8) d_iq_jobs.alloc(512 * sizeof(int4));
+#endif
         d_logits.alloc(size_t(kMaxVerifyTokens) * vocab * sizeof(float));
 
         if (cache.total_rows > 0) {
@@ -15784,7 +15828,12 @@ struct GpuModel::Impl {
             (reinterpret_cast<uintptr_t>(tv.data) & 15) == 0) {
             static const bool enabled = env_flag_default_on("TINTERO_QWEN4_RDNA4_ROUTER");
             if (enabled) {
-                launch_router_fp32(reinterpret_cast<const float*>(tv.data), d_x, d_y, tv.rows, M, stream);
+                // The router rotates its first K coordinate by local token.
+                // Restart the rotation at the same boundary as the GEMMs.
+                const int step = split_prompt_gemm && M == 2048 ? 1024 : M;
+                for (int i = 0; i < M; i += step)
+                    launch_router_fp32(reinterpret_cast<const float*>(tv.data), d_x + i * tv.width,
+                                       d_y + i * tv.rows, tv.rows, step, stream);
                 return;
             }
         }
@@ -15842,17 +15891,14 @@ struct GpuModel::Impl {
             (d_x == d_hidden.as<float>() || (use_win_f16_cache && tv.type != QUANT_BF16 && tv.type != QUANT_F16))) {
             const int K = tv.width, N = tv.rows;
             const size_t x_count = size_t(M) * K;
-            const float alpha = 1.0f, beta = 0.0f;
             if (tv.type == QUANT_BF16 && cc_major >= 8 && d_x == d_hidden.as<float>()) {
                 if (hidden_bf16_rows < M) {
                     d_hidden_bf16.alloc(x_count * sizeof(__nv_bfloat16));
                     launch_float_to_bf16(d_x, d_hidden_bf16.as<__nv_bfloat16>(), x_count, stream);
                     hidden_bf16_rows = M;
                 }
-                check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                                          tv.data, CUDA_R_16BF, K, d_hidden_bf16.ptr, CUDA_R_16BF, K,
-                                          &beta, d_y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                             "cublasGemmEx cached bf16 linear");
+                gemm_16_f32_rows(cublas, N, M, K, tv.data, K, d_hidden_bf16.ptr, K, d_y, CUDA_R_16BF,
+                                 split_prompt_gemm && reading_prompt, "cublasGemmEx cached bf16 linear");
                 return;
             }
             const void* d_wh = get_f16_weight(tv);
@@ -15877,7 +15923,7 @@ struct GpuModel::Impl {
                 return;
             }
             gemm_f16_f32(cublas, N, M, K, d_wh, K, d_xh, K, d_y, gemm_half_out(size_t(M) * N), stream,
-                         "cublasGemmEx cached fp16 linear");
+                         "cublasGemmEx cached fp16 linear", split_prompt_gemm && reading_prompt);
             return;
         }
         // The same products as the cached path above (which a prefill window takes for more inputs), so the
@@ -15886,7 +15932,8 @@ struct GpuModel::Impl {
         launch_linear(cublas, tv, d_x, d_y, M, d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major,
                       &d_small_q8, &d_small_ds, is_sm89_plus(), half_gemm_out,
                       rdna4_fp16 && reading_prompt, decode_grid(),
-                      in_prefill_mode && !verifying && tensor_cores && dense_wmma_enabled(), allow_adapter_q8());
+                      in_prefill_mode && !verifying && tensor_cores && dense_wmma_enabled(), allow_adapter_q8(),
+                      split_prompt_gemm && reading_prompt);
     }
 
     // run_combine leaves the residual update to the next mixer, which reads the residual anyway.
@@ -15950,11 +15997,8 @@ struct GpuModel::Impl {
                 // Same FP16 operands, FP32 accumulation and output stride as the hipBLAS call below.
                 if (!(in_prefill_mode && !verifying && dense_wmma_enabled() &&
                       qwen4::dense_wmma::launch_gemm(d_wh, d_norm.ptr, d_down_out.as<float>(), M, down_rows, ch, stream))) {
-                    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, down_rows, M, ch, &alpha,
-                                              d_wh, CUDA_R_16F, ch, d_norm.ptr, CUDA_R_16F, ch,
-                                              &beta, d_down_out.ptr, CUDA_R_32F, down_rows, CUBLAS_COMPUTE_32F,
-                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                                 "cublasGemmEx fp16 hc_down");
+                    gemm_16_f32_rows(cublas, down_rows, M, ch, d_wh, ch, d_norm.ptr, ch, d_down_out.as<float>(),
+                                     CUDA_R_16F, split_prompt_gemm && reading_prompt, "cublasGemmEx fp16 hc_down");
                 }
             }
 
@@ -17466,14 +17510,15 @@ struct GpuModel::Impl {
         moe_route_topk_batch_kernel<<<M, 256, 0, stream>>>(d_router_logits.as<float>(), n_experts, k_used, ids, weights);
     }
 
-    void bucket_experts(int M, const int* ids, const float* weights, int* tokens, float* bucket_w, int* positions) {
+    void bucket_experts(int M, const int* ids, const float* weights, int* tokens, float* bucket_w, int* positions,
+                        int4* jobs = nullptr) {
         int* offsets = d_exp_offsets.as<int>();
         int* active = d_active_experts.as<int>();
         int* n_active = d_n_active.as<int>();
 #ifdef STRATA_USE_HIP
         // Layer-major windows can contain more assignments than one block can hold.
         if (use_wave_router(M) && M <= 2048) {
-            launch_moe_bucket8(ids, weights, M, offsets, tokens, bucket_w, positions, active, n_active, stream);
+            launch_moe_bucket8(ids, weights, M, offsets, tokens, bucket_w, positions, active, n_active, stream, jobs);
             return;
         }
 #endif
@@ -18219,9 +18264,14 @@ struct GpuModel::Impl {
         } else {
             // Compact Bucketed Grouped MoE: bucket tokens by expert on GPU, compact active experts,
             // and dispatch to Tensor-Core tiles once M reaches the measured crossover threshold.
+            int4* jobs = nullptr;
+#if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+            if (gfx1201 && reading_prompt && !verifying && M >= 160 && M <= 2048 && use_wave_router(M))
+                jobs = d_iq_jobs.as<int4>();
+#endif
             bucket_experts(M, d_exp_ids.as<int>(), d_exp_w.as<float>(), d_bucket_tok.as<int>(),
-                           d_bucket_w.as<float>(), d_bucket_pos.as<int>());
-            if (!batch_decode && !batch_verify && run_moe_mma(L, M, slots_of)) {
+                           d_bucket_w.as<float>(), d_bucket_pos.as<int>(), jobs);
+            if (!batch_decode && !batch_verify && run_moe_mma(L, M, slots_of, jobs)) {
                 if (use_cache) {
                     check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
                     moe_done_recorded = true;
@@ -21069,7 +21119,7 @@ struct GpuModel::Impl {
     }
 
     // INT8/FP16 tensor-core MoE path for intermediate and prefill chunks. Returns false when the layer needs the GEMV kernels.
-    bool run_moe_mma(GpuLayer& L, int M, const int* slots_of) {
+    bool run_moe_mma(GpuLayer& L, int M, const int* slots_of, const int4* jobs) {
         const TensorView& gate = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up = L.moe_fused ? L.gate_up_exps : L.up_exps;
         const TensorView& down = L.down_exps;
@@ -21176,12 +21226,16 @@ struct GpuModel::Impl {
                         const dim3 grid = iq_grid((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows);
 #if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
                         if (fuse_mid_q8) {
-                            moe_tile_gate_up_iq_q8_kernel<Q::value, Q::value, true><<<grid, q8_block, 0, stream>>>(
-                                gate.data, up_data, gate.row_bytes, gate.expert_bytes, up.row_bytes, up.expert_bytes,
-                                d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                                d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), nullptr,
-                                width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts,
-                                d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>());
+                            auto launch = [&](auto planned) {
+                                moe_tile_gate_up_iq_q8_kernel<Q::value, Q::value, true, decltype(planned)::value><<<grid, q8_block, 0, stream>>>(
+                                    gate.data, up_data, gate.row_bytes, gate.expert_bytes, up.row_bytes, up.expert_bytes,
+                                    d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                                    d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), nullptr,
+                                    width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts,
+                                    d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), jobs);
+                            };
+                            if (jobs) launch(std::true_type{});
+                            else launch(std::false_type{});
                             return;
                         }
 #endif
@@ -21238,11 +21292,18 @@ struct GpuModel::Impl {
                         const dim3 grid = iq_grid((down_cols + kQ8DownRows - 1) / kQ8DownRows);
                         for (int col = 0; col < width; col += down_cols) {
                             // Only the slot buffer is compact. Keep the full stride between experts.
-                            moe_tile_down_iq_q8_kernel<Q::value><<<grid, q8_block, 0, stream>>>(
-                                down.data + size_t(col) * down.row_bytes, down.row_bytes, down.expert_bytes,
-                                d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                                d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(),
-                                ff_dim, down_cols, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts);
+                            auto launch = [&](auto planned) {
+                                moe_tile_down_iq_q8_kernel<Q::value, decltype(planned)::value><<<grid, q8_block, 0, stream>>>(
+                                    down.data + size_t(col) * down.row_bytes, down.row_bytes, down.expert_bytes,
+                                    d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                                    d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(),
+                                    ff_dim, down_cols, slots_of, 0, 0, act_ptr, n_act_ptr, tiled_experts, jobs);
+                            };
+#if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+                            if (jobs) launch(std::true_type{});
+                            else
+#endif
+                                launch(std::false_type{});
 #ifdef STRATA_USE_HIP
                             if (sum8) {
                                 const auto sum = down_cols == 512 ? moe_sum8_kernel<512> :
@@ -24200,10 +24261,11 @@ struct GpuModel::Impl {
         const int total = static_cast<int>(tokens.size());
         const int step_w = effective_prefill_window();
         Vec out;
-        for (int off = 0; off < total; off += step_w) {
-            const int w = std::min(step_w, total - off);
+        for (int off = 0; off < total;) {
+            const int w = prefill_window_rows(step_w, total - off, split_prompt_gemm);
             const bool is_last = (off + w == total);
             out = run_window(tokens.data() + off, w, need_logits && is_last, -1, nullptr, -1, total - off - w);
+            off += w;
         }
         return out;
     }
@@ -24289,7 +24351,7 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
     const int step_w = impl_->effective_prefill_window();
     Vec out;
     for (int off = 0; off < count;) {
-        int w = std::min(step_w, count - off);
+        int w = prefill_window_rows(step_w, count - off, impl_->split_prompt_gemm);
         // Finish the draft KV ring before saving an intermediate prefix.
         if (impl_->has_dflash && step_w > impl_->prefill_chunk && checkpoint_at > off &&
             checkpoint_at < off + w && checkpoint_at % impl_->prefill_chunk == 0)

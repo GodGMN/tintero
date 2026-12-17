@@ -58,12 +58,14 @@ static __global__ void moe_route8_kernel(const float* __restrict__ logits, int* 
 
 // One block handles at most 2,048 tokens. Retain the slot returned by
 // the histogram atomic so the scatter needs no second atomic cursor.
-template<int Steps>
+template<int Steps, bool Plan = false>
 static __global__ void moe_bucket8_kernel(
         const int* __restrict__ ids, const float* __restrict__ weights, int tokens,
         int* __restrict__ offsets, int* __restrict__ bucket_tok, float* __restrict__ bucket_w,
-        int* __restrict__ bucket_pos, int* __restrict__ active, int* __restrict__ n_active) {
+        int* __restrict__ bucket_pos, int* __restrict__ active, int* __restrict__ n_active,
+        int4* __restrict__ jobs = nullptr) {
     __shared__ int counts[256], prefix[256];
+    __shared__ int job_start[257];
     const int tid = threadIdx.x;
     if (tid < 256) counts[tid] = 0;
     __syncthreads();
@@ -81,33 +83,53 @@ static __global__ void moe_bucket8_kernel(
     // The first wave scans pairs (active experts, assignments) in ID
     // order. At most 16,384 assignments fit in the low 16 bits.
     if (tid < 32) {
-        int sizes[8], local = 0;
+        int sizes[8], local = 0, tiles = 0;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int count = counts[tid * 8 + i];
             sizes[i] = count + ((count > 0) << 16);
             local += sizes[i];
+            if constexpr (Plan) tiles += (count + 63) / 64;
         }
-        int total = local;
+        int total = local, jobs_total = tiles;
         #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
             const int prev = __shfl_up(total, d);
             if (tid >= d) total += prev;
+            if constexpr (Plan) {
+                const int prev_jobs = __shfl_up(jobs_total, d);
+                if (tid >= d) jobs_total += prev_jobs;
+            }
         }
-        int start = total - local;
+        int start = total - local, first = jobs_total - tiles;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int e = tid * 8 + i;
             offsets[e] = prefix[e] = start & 0xffff;
             if (sizes[i]) active[start >> 16] = e;
             start += sizes[i];
+            if constexpr (Plan) {
+                job_start[e] = first;
+                first += ((sizes[i] & 0xffff) + 63) / 64;
+            }
         }
         if (tid == 31) {
             offsets[256] = tokens * 8;
             *n_active = total >> 16;
+            if constexpr (Plan) job_start[256] = jobs_total;
         }
     }
     __syncthreads();
+    if constexpr (Plan) {
+        // One descriptor per nonempty 64-token tile for both IQ projections.
+        // Zero the unused grid suffix so later layers can reuse the buffer.
+        if (tid < 256) {
+            for (int j = 0; j < counts[tid]; j += 64)
+                jobs[job_start[tid] + j / 64] = make_int4(tid, prefix[tid] + j, min(64, counts[tid] - j), 0);
+        }
+        const int unused = job_start[256] + tid;
+        if (unused < 256 + tokens / 8) jobs[unused] = make_int4(0, 0, 0, 0);
+    }
     #pragma unroll
     for (int j = 0; j < Steps; ++j) {
         const int i = tid + j * blockDim.x;
@@ -124,10 +146,13 @@ static __global__ void moe_bucket8_kernel(
 // to clear all expert counters in parallel.
 inline void launch_moe_bucket8(const int* ids, const float* weights, int tokens,
                                int* offsets, int* bucket_tok, float* bucket_w, int* bucket_pos,
-                               int* active, int* n_active, hipStream_t stream) {
+                               int* active, int* n_active, hipStream_t stream, int4* jobs = nullptr) {
     if (tokens <= 16) {
         moe_bucket8_kernel<1><<<1, 256, 0, stream>>>(
             ids, weights, tokens, offsets, bucket_tok, bucket_w, bucket_pos, active, n_active);
+    } else if (jobs) {
+        moe_bucket8_kernel<16, true><<<1, 1024, 0, stream>>>(
+            ids, weights, tokens, offsets, bucket_tok, bucket_w, bucket_pos, active, n_active, jobs);
     } else {
         moe_bucket8_kernel<16><<<1, 1024, 0, stream>>>(
             ids, weights, tokens, offsets, bucket_tok, bucket_w, bucket_pos, active, n_active);

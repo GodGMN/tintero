@@ -3,6 +3,16 @@
 using qwen4::elastic_kv_min_free_bytes;
 using qwen4::elastic_pool_keep_free_bytes;
 using qwen4::prefill_defaults;
+using qwen4::prefill_window_rows;
+
+static_assert(prefill_window_rows(2048, 2049, true) == 2048);
+static_assert(prefill_window_rows(2048, 2048, true) == 2048);
+static_assert(prefill_window_rows(2048, 2047, true) == 1024);
+static_assert(prefill_window_rows(2048, 1025, true) == 1024);
+static_assert(prefill_window_rows(2048, 1024, true) == 1024);
+static_assert(prefill_window_rows(2048, 1, true) == 1);
+static_assert(prefill_window_rows(2048, 2047, false) == 2047);
+static_assert(prefill_window_rows(8192, 2047, true) == 2047);
 
 static_assert(prefill_defaults(4719, 12282, true).chunk == 256);
 static_assert(prefill_defaults(4799, 12282, true).reserve_mib == 640);

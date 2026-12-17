@@ -4711,6 +4711,391 @@ next candidate is reducing dispatches in the score and selection
 chain while preserving tie ordering. The measured gaps are not a
 prediction of achievable savings.
 
+### Flash Attention at 4K, 32K and 120K on gfx1201
+
+The 17 December 2026 run used the R9700 at 250 W, Ryzen 9 9900X,
+ROCm 10.0, IQ3_XXS 35B A3B, FP16 KV, a 512 MiB PLE cache and the
+default hipBLASLt policy. A was the integrated `247d80ac` reference
+(`bench/pr.FXLs/build/tintero`). B was a private Release build from
+the same revision. Logs, CSV files, microbenchmarks and both versions
+of the scan are under `bench/flash.4iNc` on inference-motor.
+
+**Dispatch and reuse.** In `run_attention_mma`, the FP16 gfx1201
+specialization requires 256-wide heads and the non-graph Flash path
+(M > 16). The dense template applies while all pools fit the budget.
+The selected template can also handle contiguous rows at the transition.
+Preserve its two independent 128-element sums even for those rows.
+One 128-thread workgroup handles a query and a KV head. A quad shares K
+through DPP permutations across eight query heads. Each lane reuses
+two V columns across those same heads. Sharing between queries would
+also require accounting for different selected pools and causal tails.
+
+**Experiment.** B changed the Q row stride from 296 to 260 halves,
+removed padding from the 32-entry score and probability rows and used
+a uniform fast path for each complete 16-value group. Partial groups
+kept checked loads and zero fill. The barrier after PV was removed.
+The next score barrier already separates reads of probabilities and
+alpha from their next writes. Disassembly of the selected kernel showed
+four versus three static barrier signals including setup. The compiler
+still emitted 384 static FP16 dot-pair instructions in both binaries.
+
+Single 32K rocprofv3 kernel traces without MTP, in ms, using the
+document prompt and two output tokens. Each workgroup had four Wave32
+waves. Both scans used 80 VGPRs and zero scratch. Allocated LDS per
+workgroup fell from 7,168 to 6,144 bytes.
+
+| Kernel | Launches | A total | B total | A median | B median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Dense | 20 | 28.697 | 29.167 | 1.4365 | 1.4446 |
+| Selected | 300 | 891.494 | 890.140 | 2.9623 | 2.9645 |
+
+Total Flash time moved from 920.191 to 919.307 ms. Identified QSA
+took 105.423 and 106.552 ms separately. Use
+`python3 tools/qwen4_rocprof.py --flash *kernel_trace.csv` for the
+scan breakdown and `--qsa` for the selection chain.
+
+**Resident runs.** Each mode ran A/B/B/A in fresh processes without
+profiling or prefix reuse. Each process warmed up on 4K prose with
+65 output tokens, then ran 4K twice, 32K twice and 120K once. The
+document cases used the same code corpus prefix with a Python task
+at the end. Context capacity was 131,072. Medians in tokens/s exclude
+warm-up and use 256 decode steps after the first token. The 120K
+medians have only two samples per binary and mode. For the same input
+sizes with the standard three repeats, use `tools/qwen4_r9700.py`
+with `--decode-latency --document corpus.txt --include-120k`.
+
+| Input | MTP | Prefill A | Prefill B | Change | Decode A | Decode B |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 6,483.17 | 6,470.49 | −0.20% | 121.34 | 121.10 |
+| 32,768 | Off | 5,664.35 | 5,669.72 | +0.09% | 120.23 | 120.20 |
+| 122,880 | Off | 5,349.29 | 5,367.45 | +0.34% | 115.20 | 116.97 |
+| 4,096 | On | 6,398.20 | 6,437.41 | +0.61% | 186.53 | 186.66 |
+| 32,768 | On | 5,602.27 | 5,628.88 | +0.48% | 241.72 | 241.48 |
+| 122,880 | On | 5,306.42 | 5,327.66 | +0.40% | 200.35 | 205.31 |
+
+The first 120K A runs gave 113.47 and 195.50 decode tokens/s.
+The second A runs recovered most of the apparent difference. The
+modified scan does not run in single-token decode or graph verification.
+All 40 timed requests agreed on IDs and draft counts within each
+input and mode.
+
+**Decision.** Keep A. The changes in prefill were below 0.7% and
+inconsistent across modes. The selected median barely changed.
+A separate HIP event sweep with 1,024 queries, two KV heads and eight
+query heads per KV head exposed a downside on randomly selected pools.
+At a starting offset of 131,072, the complete-group fast path with the
+original padding and one fewer barrier took 3.774 versus 3.380 ms.
+Removing only the barrier took 3.422 ms. Relaxing the waves-per-EU
+target to 12 with the fast path caused spills (260 bytes of scratch
+for selected) and took 14.339 ms. Removing Q padding entirely also
+hurt, taking 6.300 versus 3.048 ms at offset 32,768 in another sweep.
+These inputs use sorted random pools of four, unlike the real document.
+
+In a final alternating sweep, HIP's occupancy API estimated 9 active
+blocks per multiprocessor for A and 11 for B on the isolated kernels.
+This is a residency limit, not measured wave utilization. B took
+1.996 versus 2.035 ms dense and 3.844 versus 3.438 ms selected at
+offset 131,072. Forcing the two head sums to advance together after
+each dot pair improved dense time to 1.924 ms but took 3.688 ms at
+that long offset. Keep the existing scheduler freedom. All sweeps used
+median HIP event times over four batches of 17 launches per variant.
+
+**Parity.** Separate instrumented processes with top-20 sampling
+disabled compared all 248,320 FP32 prompt logits at each length and
+mode by SHA-256. For 33 output tokens per request, byte comparisons
+matched 95,354,880 bytes of decode rows without MTP and 116,213,760
+bytes of verification rows with MTP across the three lengths. These
+checks cover the first 32 steps after sampling the prompt. The longer
+timings checked IDs and draft counts only. All 52 flash-reference
+comparisons passed. Qwen4 CTest passed 25 targets and skipped three.
+The NumPy Hadamard test passed separately in the server virtual
+environment. Two WMMA tests remained skipped. All 7,269 power-cap
+samples across the session read 250 W.
+
+### Adaptive IQ expert tiles on gfx1201
+
+The 35B IQ3_XXS model uses several expert formats. IQ3_S accounted
+for 1,920 of the 2,560 tiled IQ down launches in a 32K prompt. The
+existing gate/up kernel already skips WMMA for waves without tokens.
+In the down kernel, each active wave computed two 16-token fragments
+even when the second was empty.
+
+**Routing measurements.** A separate instrumented build of `247d80ac`
+copied the 257 expert offsets after bucketing. These synchronized
+runs were excluded from timing. All 6,240 layer/chunk histograms
+matched with MTP on and off. The table counts only nonempty tiles.
+The last column counts redundant 16-token fragments in down, before
+restricting the optimization to IQ3_S.
+
+| Input | Layer/chunks | Mean active experts | Mean tiles | ≤16 tokens | ≤32 tokens | Redundant fragments |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 160 | 77.75 | 183.5 | 25.6% | 32.8% | 9.2% |
+| 32,768 | 1,280 | 199.24 | 269.7 | 43.2% | 57.7% | 18.4% |
+| 122,880 | 4,800 | 204.24 | 274.3 | 43.8% | 59.1% | 18.8% |
+
+**Implementation.** With the Wave32 router, 256 experts, eight routes
+and 160–2,048 prompt tokens, the bucket kernel scans the number of
+64-token tiles per expert alongside the assignment counts. It writes
+the expert ID, first slot and valid count for each tile in expert
+order. Unused grid entries have count zero. The buffer takes at most
+8 KiB. Fused IQ gate/up and tiled IQ down reuse these entries instead
+of searching the offsets in each workgroup. The grid shape, bucket
+order used for reduction and 1,024-token prompt chunk stay unchanged.
+For IQ3_S down, waves with 1–16 valid tokens skip the second WMMA
+fragment. Both projections keep their original K accumulation order.
+Decode and verification retain their existing paths.
+
+**Rejected variants.** Isolated tests replayed counts from six
+1,024-token chunks with synthetic operands and alternating order.
+All variants matched the reference on 234 gate/up and 240 down
+layer cases. Summing per-case medians of seven HIP event intervals,
+skipping gate/up LDS activation stores for unused groups cost 0.27%.
+Precomputing the tile list saved 2.17% in gate/up before charging for
+list construction. Splitting up to 32 tokens across two sets of
+waves in down cost 4.03%. Skipping empty second fragments across all
+formats cost 0.42% overall. IQ3_XXS alone regressed 13.69% with
+84 bytes of scratch. With the tile list, IQ3_S down improved 3.38%
+when skipping empty fragments versus 1.23% with the list alone.
+
+**Integrated profile.** Two rocprofv3 kernel traces at 32K without
+MTP used the same document. Times are summed milliseconds. The
+bucket row includes the cost of constructing the list in B.
+
+| Kernel | Launches | A | B |
+| --- | ---: | ---: | ---: |
+| Expert bucketing | 1,280 | 10.310 | 10.469 |
+| Tiled IQ gate/up | 1,248 | 1,043.923 | 1,021.927 |
+| Tiled IQ down | 2,560 | 554.396 | 531.548 |
+| Total | 5,088 | 1,608.629 | 1,563.944 |
+
+IQ3_S down used 120 VGPRs per lane versus 88. Its median fell
+from 216.18 to 205.60 µs. Bucketing used 56 versus 40 VGPRs.
+All the above kernels reported zero scratch in both traces.
+
+**Resident measurements.** On 17 December 2026 the Ryzen 9 9900X
+and R9700 at 250 W ran the same IQ3_XXS model, FP16 KV, 512 MiB PLE
+cache and default hipBLASLt policy as in the Flash Attention comparison.
+No prefix reuse or profiler. A was `247d80ac` in `bench/pr.FXLs`.
+B was the adaptive build. Each mode used two processes per binary,
+in A/B/B/A order. After a 4K warm-up each process ran two 4K prose
+requests, two 32K code requests and one 120K code request in a 128K
+context. Medians in tokens/s exclude warm-up. Decode covers 256
+steps after the prompt token. The first A process ran while a CPU
+build was finishing.
+
+| Input | MTP | Prefill A | Prefill B | Change | Decode A | Decode B |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 6,485.00 | 6,484.38 | −0.01% | 121.51 | 120.96 |
+| 32,768 | Off | 5,676.30 | 5,688.09 | +0.21% | 120.41 | 120.03 |
+| 122,880 | Off | 5,359.19 | 5,381.81 | +0.42% | 116.95 | 116.90 |
+| 4,096 | On | 6,400.30 | 6,448.17 | +0.75% | 186.23 | 186.50 |
+| 32,768 | On | 5,603.98 | 5,645.01 | +0.73% | 241.42 | 241.16 |
+| 122,880 | On | 5,307.49 | 5,342.46 | +0.66% | 205.19 | 205.06 |
+
+The first A process without MTP was faster than the second on the
+shorter inputs. A separate B/A/A/B repeat without MTP warmed each
+process on 32K instead of 4K and kept the same timed requests.
+Keep the series separate because both order and warm-up changed.
+
+| Input | Prefill A | Prefill B | Change | Decode A | Decode B |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 6,383.09 | 6,454.38 | +1.12% | 120.81 | 121.28 |
+| 32,768 | 5,660.33 | 5,717.31 | +1.01% | 120.05 | 120.43 |
+| 122,880 | 5,353.88 | 5,395.81 | +0.78% | 116.87 | 116.94 |
+
+Keep the adaptive prefill path. Both long inputs improved in each
+series. The 4K effect depends on run conditions. Each 120K median
+uses just two samples. Decode differences changed sign across runs.
+The measurements do not establish a decode gain.
+
+**Validation.** All 60 timed requests matched on 257 greedy IDs and
+accepted/offered draft counts within each input and mode. Separate
+instrumented runs with top-20 disabled matched SHA-256 hashes of all
+248,320 FP32 prompt logits at each length and mode. Byte comparisons
+of the next 32 steps per request matched 95,354,880 bytes of decode
+rows without MTP and 116,213,760 bytes of verification rows with MTP.
+
+The router test checks the plan against CPU offsets including ties,
+unused entries and the allocation boundary. All 82 `--iq-reference`
+comparisons passed, including six new 256-expert cases at 160, 161
+and 257 tokens with resident and cached weights. Qwen4 CTest passed
+25 targets and skipped three. NumPy Hadamard passed separately,
+leaving two WMMA skips. HIP syntax checks passed for gfx1030,
+gfx1100, gfx1151, gfx1200, gfx1201 and gfx1201 without RDNA4 WMMA.
+All 11,265 cap readings were 250 W. The raw traces, routing counts
+and logs are in `bench/adapt.3owm` on inference-motor.
+
+### R9700 — 2,048-token prefill and the first differing float
+
+On 17 December 2026 the adaptive MoE build above was the **1,024**
+reference. The **plain 2,048** variant changed only
+`TINTERO_QWEN4_PREFILL_CHUNK`. Both ran the IQ3_XXS 35B model,
+FP16 KV, 512 MiB PLE, hipBLASLt enabled, no prefix reuse, 128K
+capacity and a 250 W cap. Keep these results separate from the
+earlier comparison with `247d80ac`.
+
+**Where the outputs diverge.** On the 4K prose prompt without MTP,
+probes compared two 1,024-row slices of the first 2,048 tokens.
+All tensor indices below start at zero. Embedding, residual and
+normalized FP16 mixer inputs matched. Two different questions
+identify two different first differences, both in layer 0.
+
+| Order | Projection | Token | Column | FP32 at 1,024 | FP32 at plain 2,048 |
+| --- | --- | ---: | ---: | --- | --- |
+| First operation | `run_mixer_read` → `hc_down` | 1,024 | 0 | −5.389607 (`c0ac77a9`) | −5.3896227 (`c0ac77ca`) |
+| Earliest token | `run_recurrent` → `ssm_beta_alpha` | 0 | 32 | 1.2461168 (`3f9f80c1`) | 1.2461178 (`3f9f80ca`) |
+
+The first 1,024 rows of `hc_down` matched. In the second half
+259,925 of 266,240 FP32 elements differed, with maximum absolute
+difference 0.00061035156. After the activation and FP16 conversion
+the first difference was at (1,025, 30). For the merged beta/alpha
+projection the first alpha changed by nine ULPs. In the first half
+56,039 of 65,536 values differed, maximum 0.000009536743. The QKV
+projection and convolution matched in this half. The first changed
+scan output was at (10, 3328).
+
+An interposed `hipblasGemmEx` ran both shapes on **the same device
+operands**, comparing one 2,048-column product with two 1,024-column
+products. This reproduced the changes in FP16 260×8192 and 2048×4096
+and BF16 64×2048, 128×2048, 2048×2048 and 8192×2048 (outputs × K).
+At 32K rocprofv3 showed the merged beta/alpha kernel switching
+from MT32x32x256 to MT64x64x32. The mixer kept MT64x64x32 but
+doubled grid X from 10,240 to 20,480. A matching kernel name alone
+does not establish the same summation order.
+
+Splitting the products alone still changed final logits. The next
+difference in layer 0 appeared at (1,024, 0) in the FP32 router
+(`c09efeae` vs `c09efead`). The router and the shared gate rotate
+their starting K coordinate by 64-token groups within each launch.
+Restarting both at 1,024 restored the original accumulation order.
+These differences precede the first Flash Attention layer.
+
+Plain 2,048 changed all six prompt hashes. Counting generated IDs
+from one, the first differences were ID 3 at 4K (202023 → 174992)
+and ID 13 at 32K (41489 → 19133) in both modes. At 120K, ID 6
+changed without MTP (48441 → 12309). With MTP all 33 IDs in the
+diagnostic run agreed despite different FP32 logits.
+
+In the timed 257-ID run the first different ID with MTP at 120K
+was number 39. The plain variant is unsuitable for an exact comparison
+of decode speed because it generated a different continuation.
+
+| Input | MTP | Prefill 1,024 | Plain 2,048 | Change | Decode 1,024 | Plain 2,048 |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 6,511.31 | 6,637.70 | +1.94% | 120.94 | 120.83 |
+| 32,768 | Off | 5,697.90 | 6,129.17 | +7.57% | 120.20 | 119.91 |
+| 122,880 | Off | 5,389.46 | 5,806.85 | +7.74% | 116.88 | 116.07 |
+| 4,096 | On | 6,432.69 | 6,571.40 | +2.16% | 186.16 | 186.12 |
+| 32,768 | On | 5,637.44 | 6,077.70 | +7.81% | 241.35 | 243.89 |
+| 122,880 | On | 5,338.29 | 5,754.60 | +7.80% | 205.14 | 213.68 |
+
+**Selective split.** The first selective implementation missed a
+second 8192×2048 product. The PLE projection used BF16 while the
+attention query/gate used FP16 operands. Grouping by dimensions and
+output type hid the latter. In a separate same-input check the FP16
+product differed in 8,114,682 elements starting at (1,024, 0). After
+including this projection, a full 2,048-token block kept the original
+1,024-token BLAS shapes for BF16 linear projections, FP16 mixer
+down, 2048×4096 output and 8192×2048 query/gate. The two FP32 router
+calls per projection also use 1,024 tokens. The MoE tiles, attention,
+conversions and other projections still process the larger block.
+
+The opt-in requires gfx1201, 40 layers, width 2048, 8 of 256 experts,
+tensor cores and FP32 GEMM output. A final resident window of
+1,025–2,047 tokens runs as 1,024 plus the remainder. The persistent
+prefix layout has a separate suffix for split 2,048. The default
+chunk size and the existing plain 2,048 override are unchanged.
+To enable the experiment, set both variables in the benchmark process.
+
+```sh
+export TINTERO_QWEN4_PREFILL_CHUNK=2048
+export TINTERO_QWEN4_RDNA4_SPLIT_PROMPT_GEMM=1
+```
+
+**Kernel costs.** Each column is one 32K rocprofv3 trace without
+MTP. Times are summed milliseconds. The IQ gate/up and down pair
+saved 293.314 ms with the selective split. Flash Attention changed by
+2.627 ms. The mixer norm and WY preparation were slower at 2,048.
+
+| Prefill | 1,024 | Plain 2,048 | Split 2,048 |
+| --- | ---: | ---: | ---: |
+| Kernel launches | 62,032 | 35,380 | 39,882 |
+| Tensile | 1,204.147 | 1,113.722 | 1,192.230 |
+| IQ gate/up | 1,023.252 | 820.206 | 817.167 |
+| IQ down | 532.236 | 445.814 | 445.007 |
+| Flash Attention | 940.938 | 945.673 | 943.565 |
+| FP16 mixer RMS norm | 274.216 | 317.015 | 317.560 |
+| WY preparation | 193.465 | 223.861 | 224.173 |
+| FP32 router | 148.830 | 143.061 | 147.508 |
+| All kernels | 5,555.428 | 5,184.037 | 5,271.791 |
+
+**Parity.** All 248,320 FP32 logits of the last prompt row matched
+by SHA-256 at 4K, 32K and 120K with MTP off and on. A diagnostic
+binary with top-20 disabled also matched all full FP32 decode and
+verification rows for the next 32 steps byte for byte (95,354,880
+bytes off, 116,213,760 on). Nine more inputs of 1,025, 2,047, 2,048,
+2,049, 3,072, 3,073, 4,095, 4,113 and 6,143 tokens passed the same
+prompt and eight-step checks in both modes (71,516,160 and 80,455,680
+bytes respectively). These checks cover 24 prompt pairs. They do
+not establish equality of every internal state or other models,
+offloaded windows, persistent prefix reuse or other BLAS versions.
+
+For a repeatable comparison with a release binary, run this inside
+the GPU lock with the benchmark environment. The helper sets both
+chunk sizes in separate processes and checks full prompt logits,
+33 greedy IDs and draft counts. Comparing full decode rows additionally
+requires the instrumented binary.
+
+```sh
+for mtp in 0 1; do
+    TINTERO_QWEN4_MTP=$mtp TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 \
+        python3 tools/qwen4_r9700.py --engine "$engine" --model "$model" \
+        --chunk-parity --document "$corpus" --include-120k
+done
+```
+
+**Resident performance.** The two timing tables use separate interleaved
+series, without profiling or dumps. Each variant ran twice per mode
+in separate processes. The order within a mode was A/B/B/A or
+B/A/A/B. Each process warmed on 4K then measured two 4K, two 32K
+and one 120K request. Values are median tokens/s. Decode covers 256
+steps after the prompt token. Some plain-series requests overlapped
+a CPU build. Both sides of the split series use the same release
+binary with no concurrent build.
+
+| Input | MTP | Prefill 1,024 | Split 2,048 | Change | Decode 1,024 | Split 2,048 |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 6,498.03 | 6,547.78 | +0.77% | 120.86 | 120.99 |
+| 32,768 | Off | 5,695.75 | 6,047.99 | +6.18% | 120.01 | 120.11 |
+| 122,880 | Off | 5,390.22 | 5,734.58 | +6.39% | 116.88 | 116.93 |
+| 4,096 | On | 6,435.44 | 6,483.38 | +0.75% | 186.14 | 186.04 |
+| 32,768 | On | 5,640.16 | 5,992.85 | +6.25% | 241.22 | 241.16 |
+| 122,880 | On | 5,341.92 | 5,683.50 | +6.39% | 205.23 | 205.30 |
+
+All 40 timed requests in this series matched the reference on 257
+greedy IDs and accepted/offered draft counts. Both orders improved
+long prefill, with paired gains of 5.92–6.47%. Each 120K median
+uses two samples. At 120K with MTP this saves about 1.38 seconds
+per prompt. Decode medians moved by at most 0.11%. One 32K MTP
+sample at 232.92 tokens/s brought the first pair down by 1.64%,
+but the reverse pair gained 0.05%. Keep the split as an opt-in
+for this resident configuration. The evidence supports a long
+prefill improvement and no reproducible decode change.
+
+**Checks and artifacts.** Qwen4 CTest passed 25 targets and skipped
+three. Hadamard passed separately with the NumPy environment, leaving
+two WMMA skips. The first run lacked the draft vocabulary in the
+isolated build tree. Restoring the test data fixed that failure.
+HIP syntax passed for gfx1030, gfx1100, gfx1151, gfx1200, gfx1201
+and the gfx1201 fallback without RDNA4 WMMA. The release helper
+passed all seven prose lengths in both modes. All 15,074 cap samples
+were 250 W. The server directory `bench/chunk.n5NF` contains the
+probes, BLAS replay, logs, traces and raw comparisons. File stems
+`Bsplitdump` identify the incomplete selective implementation,
+`Bextradump` the corrected one and `[AB]split[12][01]` the final
+release timings. The reference binaries and service profile were
+left in place.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
