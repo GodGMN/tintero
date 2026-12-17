@@ -12,6 +12,7 @@
 #include "../src/ik2/ik2_iq_tables.h"
 #include "../src/ik2/ik2_kernels.cuh"
 #include "../src/ik2/ik2_loop_q8.hpp"
+#include "../src/ik2/ik2_served_policy.hpp"
 
 #include <cuda_fp16.h>
 
