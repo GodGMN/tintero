@@ -12433,7 +12433,7 @@ struct GpuModel::Impl {
 #endif
     bool down_q8_opt = env_flag("TINTERO_QWEN4_DOWN_Q8");
     bool doorbell_bypass_opt = env_flag("TINTERO_QWEN4_DOORBELL_BYPASS");
-    bool doorbell_spin_sync = env_flag("TINTERO_QWEN4_DOORBELL_SPIN");
+    bool doorbell_spin_sync = env_flag_default_on("TINTERO_QWEN4_DOORBELL_SPIN");
     bool doorbell_down_q8_opt = env_flag("TINTERO_QWEN4_DOORBELL_DOWN_Q8");
     bool hot_seed_opt = env_flag_default_on("TINTERO_QWEN4_HOT_SEED");
     int doorbell_admit_freq = []() {
@@ -13885,10 +13885,10 @@ struct GpuModel::Impl {
             }
         }
 #endif
-        // Doorbell verify supports both full-RAM and cooperative partial-RAM tiers with D2H demotes and DMA fences.
+        // Doorbell verify/decode supports both full-RAM and cooperative partial-RAM tiers with D2H demotes and DMA fences.
         can_use_cached_verify_graph = all_gpu && split_hit_overlap &&
                                       (cache.total_rows > 0) && use_doorbell_opt && use_verify_graph_opt &&
-                                      (h_doorbell != nullptr) && (has_mtp || has_dflash) &&
+                                      (h_doorbell != nullptr) &&
                                       !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH") &&
                                       tensor_cores && attention_splitkv_fits();
         can_use_slab_verify_graph = all_gpu && zero_copy_slabs_ready && (cache.total_rows > 0) &&
@@ -14022,7 +14022,7 @@ struct GpuModel::Impl {
         d_step_part_m.alloc(size_t(attn_heads) * kAttnSplitKVMax * sizeof(float));
         d_step_part_l.alloc(size_t(attn_heads) * kAttnSplitKVMax * sizeof(float));
         d_step_part_o.alloc(size_t(attn_heads) * kAttnSplitKVMax * attn_head_dim * sizeof(float));
-        if (can_use_verify_graph || can_use_cached_verify_graph || can_use_slab_verify_graph) {
+        if ((has_mtp || has_dflash) && (can_use_verify_graph || can_use_cached_verify_graph || can_use_slab_verify_graph)) {
             const int v_max = kMaxVerifyTokens;
             verify2_score_stride = max_qsa_pools + 2;
             const int v2_sel_stride = std::max(16, step_cap);
@@ -21598,6 +21598,8 @@ struct GpuModel::Impl {
     // Pure GPU forward sequence for M=1 decode (capturable into a single CUDA Graph!)
     void launch_decode_body_gpu(bool use_bitplane = false) {
         begin_cache_graph_body();
+        combine_pending = false;
+        invalidate_hidden_cache();
         launch_embed_broadcast(token_embd, d_tokens.as<int>(), d_residual.as<float>(), 1);
         for (int i = 0; i < n_layers; ++i) {
             GpuLayer& L = layers[i];
@@ -21615,6 +21617,7 @@ struct GpuModel::Impl {
             run_moe(L, 1);
             run_combine(L.id, 1);
         }
+        flush_combine(1);
         run_mixer_read(head_mixer, 1);
 #ifndef STRATA_USE_HIP
         if (use_bitplane) {
@@ -22387,6 +22390,10 @@ struct GpuModel::Impl {
                                      !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
                                      (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) &&
                                      !use_proxy;
+        const bool can_doorbell_decode = !can_slab_decode && can_use_cached_verify_graph && image_prompt.images.empty() && !ablate &&
+                                         !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
+                                         (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) &&
+                                         !use_proxy;
         if (can_slab_decode) {
             const bool inline_top20 = !use_bp && (compact != nullptr) && (h_ranked_pinned != nullptr);
             if (inline_top20) {
@@ -22447,13 +22454,76 @@ struct GpuModel::Impl {
             }
         }
 
+        if (can_doorbell_decode) {
+            const bool inline_top20 = !use_bp && (compact != nullptr) && (h_ranked_pinned != nullptr);
+            if (inline_top20) {
+                const size_t scratch = top20_scratch_bytes(kMaxVerifyTokens, vocab);
+                top_keys[0].alloc(scratch);
+                top_keys[1].alloc(scratch);
+                ranked.alloc(size_t(kMaxVerifyTokens) * shortlist * sizeof(RankedLogit));
+            }
+            if (host_step_generation[1] == GpuBuf::generation + 1) {
+                ++doorbell_seq;
+                if (doorbell_seq == 0 || doorbell_seq == kDoorbellError) doorbell_seq = 1;
+                const uint32_t round_seq = doorbell_seq;
+                const size_t round_exp_bytes = size_t(n_layers) * kMaxMoePlanSlots * sizeof(int);
+                if (d_pos_dirty) {
+                    check_cuda(cudaMemcpyAsync(d_pos.ptr, &pos, sizeof(int), cudaMemcpyHostToDevice, stream), "sync d_pos");
+                    d_pos_dirty = false;
+                }
+                check_cuda(cudaMemcpyAsync(d_tokens.ptr, &token, sizeof(int), cudaMemcpyHostToDevice, stream), "upload token");
+                stage_token_embd(token_embd, &token, 1);
+                if (ple_on_host) gather_ple(1);
+                check_cuda(cudaMemcpyAsync(d_round_seq.ptr, &round_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "upload round_seq");
+                auto emit_doorbell_decode = [&]() {
+                    doorbell_active_pass = true;
+                    launch_decode_body_gpu(use_bp);
+                    doorbell_active_pass = false;
+                    if (use_bp) {
+                        check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, sizeof(int),
+                                                   cudaMemcpyDeviceToHost, stream), "copy doorbell decode bitplane token");
+                        check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, sizeof(float),
+                                                   cudaMemcpyDeviceToHost, stream), "copy doorbell decode bitplane score");
+                    } else if (inline_top20) {
+                        select_top20(d_logits.as<float>(), 1, vocab, top_keys[0].as<uint64_t>(),
+                                     top_keys[1].as<uint64_t>(), ranked.as<RankedLogit>(), stream);
+                        check_cuda(cudaMemcpyAsync(h_ranked_pinned, ranked.ptr, size_t(shortlist) * sizeof(RankedLogit),
+                                                   cudaMemcpyDeviceToHost, stream), "copy doorbell decode top20");
+                    }
+                    check_cuda(cudaMemcpyAsync(h_round_all_experts, d_round_all_experts.ptr, round_exp_bytes,
+                                               cudaMemcpyDeviceToHost, stream), "copy doorbell decode routed experts");
+                    doorbell_finish_kernel<<<1, 1, 0, stream>>>(d_doorbell, d_round_seq.as<uint32_t>());
+                };
+                const int db_mode = use_bp ? 2 : (inline_top20 ? 1 : 0);
+                launch_graph(doorbell_verify_graph[db_mode][1], emit_doorbell_decode, true);
+                run_doorbell_loop(round_seq, k_used);
+                ++pos;
+                if (use_bp) {
+                    unpack_bitplane_greedy(1, compact);
+                    return {};
+                }
+                if (inline_top20) {
+                    compact->assign(1, {});
+                    if (h_ranked_pinned[0].id >= 0) {
+                        for (int j = 0; j < std::min(vocab, shortlist); ++j) {
+                            const auto entry = h_ranked_pinned[j];
+                            if (entry.id < 0) break;
+                            (*compact)[0].emplace_back(entry.score, entry.id);
+                        }
+                    }
+                    return {};
+                }
+                return read_logits(1, compact);
+            }
+        }
+
         if (d_pos_dirty) {
             check_cuda(cudaMemcpyAsync(d_pos.ptr, &pos, sizeof(int), cudaMemcpyHostToDevice, stream), "sync d_pos");
             d_pos_dirty = false;
         }
         check_cuda(cudaMemcpyAsync(d_tokens.ptr, &token, sizeof(int), cudaMemcpyHostToDevice, stream), "upload token");
 
-        if (!can_slab_decode && can_use_graph && !use_proxy && graph_step_ready(1)) {
+        if (!can_slab_decode && !can_doorbell_decode && can_use_graph && !use_proxy && graph_step_ready(1)) {
             stage_token_embd(token_embd, &token, 1);
             prepare_graph_step(1);
             launch_graph(decode_graph[ablate][use_bp ? 1 : 0], [&] { launch_decode_body_gpu(use_bp); });
@@ -23738,7 +23808,8 @@ void GpuModel::set_image_prompt(VisionPrompt prompt) {
                                cudaMemcpyHostToDevice, m.stream), "upload rotary positions");
 }
 Vec GpuModel::step(int token, bool logits, CandidateRows* compact, bool greedy) {
-    if (logits && impl_->can_use_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
+    const bool can_step_graph = impl_->can_use_graph || impl_->can_use_cached_verify_graph || impl_->can_use_slab_verify_graph;
+    if (logits && can_step_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
         return impl_->step_decode(token, compact, greedy);
     }
     return impl_->run_chunk(&token, 1, logits, compact, false, nullptr, greedy);
@@ -23746,7 +23817,8 @@ Vec GpuModel::step(int token, bool logits, CandidateRows* compact, bool greedy) 
 Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int checkpoint_at,
                             CandidateRows* compact, int system_at, int following) {
     if (count <= 0) return {};
-    if (count == 1 && logits && impl_->can_use_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
+    const bool can_step_graph = impl_->can_use_graph || impl_->can_use_cached_verify_graph || impl_->can_use_slab_verify_graph;
+    if (count == 1 && logits && can_step_graph && !impl_->has_mtp && !impl_->has_dflash && impl_->image_prompt.images.empty()) {
         return impl_->step_decode(tokens[0], compact);
     }
     const int step_w = impl_->effective_prefill_window();
