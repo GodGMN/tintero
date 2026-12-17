@@ -14277,7 +14277,13 @@ struct GpuModel::Impl {
             } else {
                 cudaGetLastError();
             }
-            if (h_doorbell && doorbell_cpu_opt && host_store.active && host_store.all_in_ram &&
+            const int db_cpu_env = env_tristate("TINTERO_QWEN4_DOORBELL_CPU");
+            const double vram_cov = double(cache.total_rows) /
+                                    double(std::max<size_t>(1, cache.offload_to_layer.size() * size_t(n_experts)));
+            // Auto-enable hybrid CPU+PCIe doorbell misses under low/mid VRAM coverage (<50%, e.g. Q4_K_S on 12 GB)
+            // where miss volume is high; above 50% (e.g. IQ3 at ~98% hit), pure PCIe avoids per-layer hidden D2H overhead.
+            const bool want_db_cpu = (db_cpu_env == 1) || (db_cpu_env < 0 && vram_cov < 0.50);
+            if (h_doorbell && doorbell_cpu_opt && want_db_cpu && host_store.active && host_store.all_in_ram &&
                 (width % 256) == 0 && (ff_dim % 256) == 0) {
                 void *hh = nullptr, *hp_p = nullptr, *hs = nullptr;
                 const size_t hid_bytes = size_t(kMaxVerifyTokens) * width * sizeof(float);
