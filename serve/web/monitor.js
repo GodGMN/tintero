@@ -49,6 +49,10 @@ function expertsCard() {
 export function mount(root) {
   el.memnote = h("div", {class: "memnote", hidden: true});
   el.nowTitle = h("div", {class: "now-title"}, "–");
+  // in idle the card describes the loaded model; while a request runs (or the model is not ready) it says the state
+  el.modelHead = h("div", {class: "card-head"}, h("h2", null, "Model"), el.modelSize = h("span", {class: "aside"}));
+  el.modelRow = h("div", {class: "big-row"}, el.modelQuant = h("div", {class: "big"}),
+    el.modelName = h("div", {class: "big-label"}));
   el.nowBar = bar("cobalt");
   el.nowLines = h("dl", {class: "kv now-lines"});
   el.hwName = h("div", {class: "hw-name"});
@@ -62,7 +66,7 @@ export function mount(root) {
   root.append(el.memnote, h("div", {class: "mon-grid"},
     figure("decode", "Decode", "tokens/s"),
     figure("prefill", "Prefill", "tokens/s"),
-    h("div", {class: "card now"}, el.nowTitle, el.nowBar, el.nowLines),
+    el.now = h("div", {class: "card now"}, el.modelHead, el.modelRow, el.nowTitle, el.nowBar, el.nowLines),
     expertsCard(),
     card("hardware", "Hardware", h("span", {class: "aside"}, "last minute"), el.hwName,
       h("div", {class: "tiles"}, tile("vram", "VRAM"), tile("gpu", "GPU", 100), tile("temp", "GPU temperature", 95),
@@ -131,9 +135,14 @@ export function update() {
     h("div", null, h("b", null, reusedPct === null ? "–" : `${reusedPct.toFixed(0)}%`), h("span", null, "reused")));
 
   // --- now
+  const idle = state === "idle";
+  el.modelHead.hidden = el.modelRow.hidden = !idle;
+  el.nowTitle.hidden = idle;
+  el.now.classList.toggle("model", idle);
   setText(el.nowTitle, stateLabel(state));
   const lines = [];
   const line = (k, v) => lines.push(h("dt", null, k), h("dd", null, v));
+  if (idle) model(m.engine || {}, (m.requests || [])[0], line);
   if (state === "reading" && live.prompt_total) {
     el.nowBar.hidden = false; el.nowBar.set(live.prompt_read / live.prompt_total);
   } else if (state === "generating" && live.max_tokens) {
@@ -224,9 +233,25 @@ export function update() {
 function drafting(m) {
   let offered = 0, kept = 0;
   for (const r of m.requests || []) { offered += r.drafts_offered || 0; kept += r.drafts_accepted || 0; }
-  const modes = (m.engine && m.engine.speculation) || [];
-  const label = modes.length ? `drafts kept · ${modes.join(" + ")}` : "drafts kept";
-  return h("div", null, h("b", null, offered ? `${Math.round((100 * kept) / offered)}%` : "–"), h("span", null, label));
+  return h("div", null, h("b", null, offered ? `${Math.round((100 * kept) / offered)}%` : "–"), h("span", null, "drafts kept"));
+}
+
+// the idle card: the model file's quantization and name, its context, its drafters and the last request
+function model(e, last, line) {
+  const w = e.weights || {};
+  const name = w.name || e.model || "–";
+  setText(el.modelQuant, w.quant || name);
+  el.modelQuant.classList.toggle("words", !w.quant);
+  setText(el.modelName, w.quant ? name.replace(new RegExp(`[-_.]${w.quant}$`, "i"), "") : "");
+  setText(el.modelSize, w.bytes ? `${gib(w.bytes)} GB` : "");
+  if (e.max_context) line("Context", `${int(e.max_context)} tokens`);
+  const modes = e.speculation || [];
+  line("Drafter", modes.length ? modes.join(" + ") : "off");
+  if (e.images) line("Input", S.health?.videos ? "text, images, video" : "text and images");
+  if (last) {
+    line("Last request", `${tokens(last.output_tokens)} tokens · ${secs(last.duration_s)}`);
+    line("Idle for", since(last.time + (last.duration_s || 0)));
+  }
 }
 
 function reading(t, value, detail, series, max) {
