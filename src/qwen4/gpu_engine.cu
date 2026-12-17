@@ -16738,20 +16738,36 @@ struct GpuModel::Impl {
         const int ssm_ch = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
         const int ssm_vw = ssm_val_heads * ssm_dim;
 
+        const bool gdn_side_ba = !exact_rows && dense_opt_qsa_stream(is_sm89_plus()) &&
+                                 qsa_stream != nullptr && qsa_fork_ev != nullptr && qsa_join_ev != nullptr &&
+                                 M >= 1 && M <= kGemvMaxTokens && L.ba_merged &&
+                                 L.ssm_beta_alpha.on_gpu && !L.ssm_beta_alpha.lora &&
+                                 (L.qkv_merged ? L.attn_qkv_gate.on_gpu : (L.attn_qkv.on_gpu && L.attn_gate.on_gpu));
+        if (gdn_side_ba) {
+            check_cuda(cudaEventRecord(qsa_fork_ev, stream), "record gdn ba fork");
+            check_cuda(cudaStreamWaitEvent(qsa_stream, qsa_fork_ev, 0), "wait gdn ba fork");
+            launch_linear(cublas, L.ssm_beta_alpha, plain_hidden(L), d_ba.as<float>(), M,
+                          d_dequant_ws, d_dense_stage, qsa_stream, nullptr, cc_major,
+                          nullptr, nullptr, is_sm89_plus(), false, false, decode_grid());
+            check_cuda(cudaEventRecord(qsa_join_ev, qsa_stream), "record gdn ba join");
+        }
         if (L.qkv_merged) {
             dense_linear(L.attn_qkv_gate, d_hidden.as<float>(), d_qkv_gate.as<float>(), M);
         } else {
             dense_linear(L.attn_qkv, d_hidden.as<float>(), d_qkv.as<float>(), M);
             dense_linear(L.attn_gate, d_hidden.as<float>(), d_z.as<float>(), M);
         }
-        if (L.ba_merged) {
-            dense_linear(L.ssm_beta_alpha, plain_hidden(L), d_ba.as<float>(), M);
-        } else {
-            dense_linear(L.ssm_beta, plain_hidden(L), d_beta.as<float>(), M);
-            dense_linear(L.ssm_alpha, plain_hidden(L), d_alpha.as<float>(), M);
+        if (!gdn_side_ba) {
+            if (L.ba_merged) {
+                dense_linear(L.ssm_beta_alpha, plain_hidden(L), d_ba.as<float>(), M);
+            } else {
+                dense_linear(L.ssm_beta, plain_hidden(L), d_beta.as<float>(), M);
+                dense_linear(L.ssm_alpha, plain_hidden(L), d_alpha.as<float>(), M);
+            }
         }
 
         if (M == 1) {
+            if (gdn_side_ba) check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait gdn ba join");
             recurrent_decode_row(L, 0);
         } else {
             float* qkv_base = L.qkv_merged ? d_qkv_gate.as<float>() : d_qkv.as<float>();
@@ -16808,6 +16824,7 @@ struct GpuModel::Impl {
                 recurrent_l2_norm_chunk_kernel<<<dim3(2 * ssm_key_heads, M), 32, 0, stream>>>(
                     qkv_base, qkv_stride, ssm_dim, ssm_key_heads, eps);
             }
+            if (gdn_side_ba) check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait gdn ba join");
             const bool skip_wy = no_wy_override >= 0 ? no_wy_override != 0 : (prefer_chunked_recurrent && M >= 128);
             if (tensor_cores && ssm_dim == 128 && M >= 32 && !verifying && !skip_wy) {
                 const int n_chunks = (M + 31) / 32;
@@ -17025,10 +17042,22 @@ struct GpuModel::Impl {
                 d_idx_q.as<float>(), L.d_idx_q_norm, d_rope_freq.as<float>(),
                 L.index_heads, L.index_dim, rope_pairs, image_positions(), d_pos.as<int>(), 0, L.pool_size, L.top_pools, eps);
             if (use_hist_topk) {
+                const bool qsa_rows_opt = !exact_rows && (L.index_dim == 128 && L.index_heads == 4) &&
+                                          env_flag_default_on("TINTERO_QWEN4_QSA_ROWS");
                 if (M == 2) {
                     qsa_score_pools_multi2_hist_kernel<<<96, dim3(32, 8), 0, qs>>>(
                         d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), pscores_buf.as<float>(),
                         d_pos.as<int>(), L.pool_size, L.top_pools, L.index_heads, L.index_dim,
+                        verify2_score_stride, d_qsa_hist.as<uint32_t>());
+                } else if (qsa_rows_opt && M == 3) {
+                    qsa_score_pools_multi_reg_hist_kernel<3><<<96, dim3(32, 8), 0, qs>>>(
+                        d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), pscores_buf.as<float>(),
+                        d_pos.as<int>(), L.pool_size, L.top_pools,
+                        verify2_score_stride, d_qsa_hist.as<uint32_t>());
+                } else if (qsa_rows_opt && M == 4) {
+                    qsa_score_pools_multi_reg_hist_kernel<4><<<96, dim3(32, 8), 0, qs>>>(
+                        d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), pscores_buf.as<float>(),
+                        d_pos.as<int>(), L.pool_size, L.top_pools,
                         verify2_score_stride, d_qsa_hist.as<uint32_t>());
                 } else {
                     qsa_score_pools_chunk_hist_kernel<<<dim3(48, M), dim3(32, 4), 0, qs>>>(
@@ -17071,11 +17100,23 @@ struct GpuModel::Impl {
                     d_idx_q.as<float>(), L.d_idx_q_norm, d_rope_freq.as<float>(),
                     L.index_heads, L.index_dim, rope_pairs, image_positions(), d_pos.as<int>(), 0, L.pool_size, L.top_pools, eps);
                 if (use_hist_topk && pools <= qsa_eq_stride) {
+                    const bool qsa_rows_opt = !exact_rows && (L.index_dim == 128 && L.index_heads == 4) &&
+                                              env_flag_default_on("TINTERO_QWEN4_QSA_ROWS");
+                    const int sgrid = std::clamp(pools / 32, 1, 96);
                     if (M == 2) {
-                        const int sgrid = std::clamp(pools / 32, 1, 96);
                         qsa_score_pools_multi2_hist_kernel<<<sgrid, dim3(32, 8), 0, qs>>>(
                             d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), pscores_buf.as<float>(),
                             d_pos.as<int>(), L.pool_size, L.top_pools, L.index_heads, L.index_dim,
+                            pools, d_qsa_hist.as<uint32_t>());
+                    } else if (qsa_rows_opt && M == 3) {
+                        qsa_score_pools_multi_reg_hist_kernel<3><<<sgrid, dim3(32, 8), 0, qs>>>(
+                            d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), pscores_buf.as<float>(),
+                            d_pos.as<int>(), L.pool_size, L.top_pools,
+                            pools, d_qsa_hist.as<uint32_t>());
+                    } else if (qsa_rows_opt && M == 4) {
+                        qsa_score_pools_multi_reg_hist_kernel<4><<<sgrid, dim3(32, 8), 0, qs>>>(
+                            d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), pscores_buf.as<float>(),
+                            d_pos.as<int>(), L.pool_size, L.top_pools,
                             pools, d_qsa_hist.as<uint32_t>());
                     } else {
                         qsa_score_pools_chunk_hist_kernel<<<dim3(std::clamp(pools / 64, 1, 48), M), dim3(32, 4), 0, qs>>>(
