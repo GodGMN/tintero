@@ -939,6 +939,10 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_DENSE_Q8", "TINTERO_QWEN4_EXPERT_CACHE_MIB",
                  "TINTERO_QWEN4_CPU_REF", "TINTERO_QWEN4_NO_GRAPH", "QWEN4_ABLATE_VEC"):
         env.pop(name, None)
+    # A turn resumed from live state reuses more tokens than the saved checkpoints and rounds
+    # differently from a cold prefill. The callers count reused tokens and compare logits
+    # exactly, so they check the checkpoints alone unless they ask for live turns.
+    env.setdefault("TINTERO_QWEN4_PREFIX_TURN", "0")
     env.update(settings or {})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump)
     cmd = [str(engine), "--model", str(model), "--max-context", "512", "--serve"]
