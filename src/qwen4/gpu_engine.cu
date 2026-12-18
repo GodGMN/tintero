@@ -4494,7 +4494,7 @@ __device__ __forceinline__ uint32_t wy_pack_h2(__half a, __half b) {
 // Chunkwise WY Tensor-Core GatedDeltaNet (BT=32, dim=128):
 // Pass 1 (100% parallel across all sub-chunks & heads): computes exact FP32 T = (I + L)^{-1},
 // WY factors W, U, causal intra-chunk matrix M_causal, and decay-scaled Qs, Ks.
-template<bool WavePrep>
+template<bool WavePrep, bool Full = false>
 __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, size_t qkv_stride,
                                          const float* __restrict__ beta_base, size_t ba_stride,
                                          const float* __restrict__ alpha_base, size_t alpha_stride,
@@ -4505,13 +4505,14 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
                                          int key_heads, int value_heads, int M, int n_chunks) {
     constexpr int BT = 32;
     constexpr int D = 128;
-    const int c = blockIdx.x;
+    static_assert(!Full || WavePrep);
+    const int c = Full ? blockIdx.z * gridDim.x + blockIdx.x : blockIdx.x;
     const int head = blockIdx.y;
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
 
     const int m0 = c * BT;
-    const int len = min(BT, M - m0);
+    const int len = Full ? BT : min(BT, M - m0);
     const int kh = head % key_heads;
     const int key_width = key_heads * D;
     const float a_h = ssm_a[head];
@@ -4582,6 +4583,11 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
         const int r0 = r_base + group;
         const __half (*lhs)[136] = is_qk ? s_qv : s_k;
         float acc[4][4] = {};
+#ifdef STRATA_USE_HIP
+        if constexpr (Full) {
+            wy_gram_rdna4(acc, lhs, s_k, r0, tig);
+        } else
+#endif
         for (int k = 0; k < D; k += 16) {
             const uint32_t a[4] = {
                 wy_pair(&lhs[r0][k + 2 * tig]),
@@ -4665,6 +4671,12 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     }
     __syncthreads();
 
+#ifdef STRATA_USE_HIP
+    if constexpr (Full) {
+        wy_transform_rdna4(s_Th, s_k, s_qv, wy_W + hc_off, wy_U + hc_off);
+        return;
+    }
+#endif
     // Compute W = T @ B_k and U = T @ B_v (32 x 32 x 128) via mma16816.
     const int warp_r = warp >> 1;
     const int warp_c = warp & 1;
@@ -16397,8 +16409,9 @@ struct GpuModel::Impl {
         if (batch != 1 || live_lora) return ignored("requires one sequence and no live LoRA");
         if (!ple_auto_window || !ple_rows.enabled()) return ignored("requires automatic buffered PLE reads");
         // Only formats with a matching packed gather and host unpack path.
+        const bool cache_bf16 = ple_table.type == QUANT_BF16 && env_flag("TINTERO_QWEN4_RDNA4_PLE_BF16");
         if (ple_table.type != QUANT_Q8_0 && ple_table.type != QUANT_IQ4_NL &&
-            ple_table.type != QUANT_Q5_0) return ignored("unsupported PLE format");
+            ple_table.type != QUANT_Q5_0 && !cache_bf16) return ignored("unsupported PLE format");
         const size_t stride = ple_table.row_bytes;
         if (ple_table.width != ple_head_dim || ple_head_dim < 32 || ple_head_dim % 32 ||
             stride + 8 > size_t(ple_head_dim) * sizeof(float)) return ignored("unsupported PLE row layout");
@@ -16729,8 +16742,13 @@ struct GpuModel::Impl {
                 d_wy_M.alloc(m_elems * sizeof(__half));
                 d_wy_g_end.alloc(size_t(ssm_val_heads) * n_chunks * sizeof(float));
 #ifdef STRATA_USE_HIP
-                const auto prep = wave_prep ? recurrent_wy_prep_kernel<true> : recurrent_wy_prep_kernel<false>;
-                prep<<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
+                // Visit two adjacent 32-token tiles across heads before moving on.
+                // Keep the masked path for any incomplete pair.
+                const bool full = wave_prep && M % 64 == 0;
+                const dim3 grid = full ? dim3(2, ssm_val_heads, n_chunks / 2) : dim3(n_chunks, ssm_val_heads);
+                const auto prep = full ? recurrent_wy_prep_kernel<true, true> :
+                                  wave_prep ? recurrent_wy_prep_kernel<true> : recurrent_wy_prep_kernel<false>;
+                prep<<<grid, 128, 0, stream>>>(
 #else
                 recurrent_wy_prep_kernel<false><<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
 #endif

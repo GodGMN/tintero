@@ -5446,6 +5446,220 @@ Keep this path opt-in pending more workloads and repetitions.
 The traces, raw measurements and validation hashes are in
 `bench/mixer.zbiA` on inference-motor.
 
+### R9700 BF16 n-gram table with IQ3_XXS
+
+The existing host reader can unpack BF16 PLE rows. To try the packed
+device cache with those rows, set both
+`TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512` and
+`TINTERO_QWEN4_RDNA4_PLE_BF16=1`. The latter flag only admits a BF16
+table to the existing gfx1201 cache. It neither chooses the GGUF nor
+converts Q8_0 weights. With the flag unset BF16 still uses the host
+reader. At this budget a 256-byte BF16 row gives 2,063,868 cache slots
+versus 3,913,848 with 136-byte Q8_0 rows, including space for a cold
+chunk and the scatter map.
+
+On 18 December 2026 we used the same first IQ3_XXS shard with two
+different second shards from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/tree/38e9fe264223145a2c0b52e77d569da0a1161e9f/ngram).
+Separate directories paired the original weights with the Q8_0
+and BF16 tables. Each has 160,003,584 rows of 128 values. The BF16
+file was 40,960,917,696 bytes with SHA-256
+`7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49`.
+
+**Cache validation.** The BF16 host path at `cce8485b` and the BF16
+device cache matched bit for bit in 48 pairs. With top-20 disabled,
+we compared SHA-256 of all 248,320 FP32 logits of the last prompt row
+and all 1,709 subsequent decode or verification rows. Generated IDs,
+draft counts and prefix reuse matched, including 40 nonzero hits.
+We used the six operations from the adaptive prefill test, 33 output
+IDs, four lengths and both MTP modes. Switching between Q8_0 and
+BF16 changes the actual embeddings and the logits.
+
+**Performance.** The release build ran the two tables with the same
+512 MiB cache budget, FP16 KV, hipBLASLt, automatic adaptive prefill,
+the default mixer, 260,096 positions and a 250 W cap. No profiler
+or logits dumps. With Q8_0 as A and BF16 as B the order was A/B/B/A
+without MTP and B/A/A/B with three-step MTP, interleaved. Each fresh
+process warmed up on 4K, then ran 4K prose and 32K, 120K and 250K
+code prompts with prefix reuse. Both formats received the same
+input IDs, including a fixed follow-up. Generated IDs and draft
+counts repeated within each format and mode.
+
+Cells show Q8_0 / BF16. Prefill divides input length by median
+initial prompt time. Decode measures 256 steps on the repeated
+prompt. Rates are tokens/s. There are two samples per format and
+mode, four for edits including undo. The final column counts from
+one within the 257 generated IDs. Different continuations and MTP
+acceptance make decode comparisons workload dependent.
+
+| Tokens | MTP | Initial ms | Prefill | Change | Decode | Edit ms | First different ID |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 630.5 / 630.1 | 6496.85 / 6500.33 | +0.05% | 118.44 / 119.52 | 174.8 / 174.2 | 3 |
+| 4,096 | On | 637.5 / 636.2 | 6425.48 / 6438.70 | +0.21% | 183.58 / 183.91 | 175.1 / 176.1 | 3 |
+| 32,768 | Off | 5436.0 / 5440.0 | 6027.97 / 6023.55 | -0.07% | 119.16 / 119.30 | 187.2 / 186.3 | 51 |
+| 32,768 | On | 5489.8 / 5495.5 | 5968.93 / 5962.75 | -0.10% | 239.81 / 238.70 | 188.2 / 188.9 | 152 |
+| 122,880 | Off | 21497.8 / 21459.9 | 5715.93 / 5726.04 | +0.18% | 115.46 / 115.20 | 207.6 / 207.4 | 6 |
+| 122,880 | On | 21661.6 / 21667.5 | 5672.72 / 5671.16 | -0.03% | 204.01 / 201.69 | 209.5 / 209.0 | 17 |
+| 256,000 | Off | 49448.9 / 49421.1 | 5177.06 / 5179.98 | +0.06% | 112.24 / 112.62 | 251.8 / 252.1 | 6 |
+| 256,000 | On | 49860.7 / 49867.0 | 5134.31 / 5133.65 | -0.01% | 186.02 / 183.46 | 253.2 / 252.8 | 6 |
+
+**Quality checks.** Each format saw the same synthetic Spanish
+inputs with reasoning disabled. On 192 balanced four-choice questions
+without MTP, the highest FP32 logit among the four answer letters
+was correct 111 times with Q8_0 and 112 with BF16. Seven answers were
+correct only with Q8_0 and eight only with BF16. With MTP, both
+recovered all 16 requested keys across four prompts up to 256,000
+tokens. In 100 free responses, exact JSON scored 2/100 for both.
+Allowing Markdown fences gave 24/100 and 22/100. The 64-token cap
+truncated 54 and 58 responses. Repeating the 96 short tasks with
+the opening bracket supplied and up to 192 more tokens gave 31/96
+and 29/96 exact matches. These repeated task templates do not
+establish an accuracy advantage for either table.
+
+**File reads.** Two other 32K excerpts used three-step MTP and no
+prefix reuse. After warming up with 4K prose, each process read its
+excerpt twice. No OS page cache flush. Each series has one sample per
+excerpt. Entries are first / repeated prompt time in ms and storage
+reads charged to the process during each request in MiB.
+
+| Excerpt | Table and device cache | Prompt ms | Reads MiB |
+| --- | --- | ---: | ---: |
+| 1 | Q8_0, 512 MiB | 5550 / 5469 | 258.61 / 0.00 |
+| 1 | BF16, 512 MiB | 5516 / 5473 | 199.40 / 0.00 |
+| 1 | BF16, off | 5495 / 5510 | 1.17 / 0.11 |
+| 2 | BF16, off | 5697 / 5532 | 434.44 / 2.75 |
+| 2 | BF16, 512 MiB | 5484 / 5482 | 0.27 / 0.00 |
+| 2 | Q8_0, 512 MiB | 5678 / 5481 | 528.02 / 0.00 |
+
+The second BF16 process on each excerpt benefited from the first
+process's reads. These samples do not measure cold-start performance.
+Repeated BF16 prefill with the device cache saved 37 and 50 ms
+against the host reader on the same inputs. Keep the existing Q8_0
+setup. The BF16 cache remains experimental. Logs and scripts are in
+`bench/ngram.c5Zi` on inference-motor.
+
+### R9700 full-tile WY preparation
+
+On gfx1201 the Wave32 prompt path specializes the first WY pass
+when the row count is a multiple of 64. Each workgroup still owns
+one 32-token tile of one value head. The grid now visits two tiles
+per head before moving to the next pair across the sequence. Storage
+stays head-major. A compile-time length of 32 removes the tail checks.
+An odd tile count or a partial last tile keeps the masked kernel for
+the whole launch. The triangular solve, scan, decode, verification
+and other devices keep the previous implementation.
+
+The two Gram products and the W and U transforms read FP16 fragments
+from LDS and use the scan's `wy_dot16`. Each K16 partial starts from
+zero and accumulates pairs in order 0, 4, 1, 5, 2, 6, 3, 7 before the
+FP32 add. Each lane computes eight rows by four columns of W and U.
+Keeping the two K16 iterations separate prevents register spills.
+
+**Isolated checks.** Synthetic inputs used 16 key heads, 32 value
+heads and a width of 128. All six outputs (W, U, Qs, Ks, causal M
+and final decay) matched the previous kernel bit for bit at 26
+lengths from 32 to 2,048, including partial tiles. Median HIP event
+times per launch across 12 batches in randomized order follow.
+
+| Tokens | Previous µs | Full tiles µs |
+| ---: | ---: | ---: |
+| 64 | 24.11 | 13.99 |
+| 128 | 28.41 | 18.08 |
+| 256 | 54.73 | 32.26 |
+| 512 | 109.59 | 57.74 |
+| 1,024 | 203.16 | 117.38 |
+| 1,536 | 334.90 | 201.59 |
+| 1,984 | 475.24 | 252.54 |
+| 2,048 | 494.01 | 261.22 |
+
+**Discarded variants.** Separate sweeps compared the following
+variants within each run. At 2,048 tokens, grouping four tiles per
+head took 355 µs. Pairing value heads that share a key head raised
+that to 402 µs. With complete tiles and direct products, groups of
+1, 2, 4 and 8 took 285, 277, 292 and 309 µs. Explicit alignment hints
+and a wave shuffle for the decay prefix did not improve the result.
+The first integrated candidate unrolled both K16 iterations. It used
+192 VGPRs and 72 scratch bytes per lane, with actual scratch loads
+and stores in the generated code. In a separate sweep, keeping the
+loop reduced 297 to 263 µs. Processing four rows per lane at a time
+tied at 2,048 and was slower at 1,024 (121 vs 118 µs).
+
+**Profile.** One rocprofv3 kernel trace per binary at 32,768 tokens
+without MTP, excluding warmup, decode and the prefix edit. Both
+dispatched 42,219 kernels, including 450 preparations of 2,048 rows
+and 60 of 1,024. The new specialization uses 160 VGPRs per thread
+versus 144. Both use 24 KiB LDS per workgroup and zero scratch.
+
+| Metric | Previous | Full tiles |
+| --- | ---: | ---: |
+| Mean preparation per 2,048 rows, µs | 463.440 | 272.855 |
+| Mean preparation per 1,024 rows, µs | 199.859 | 129.187 |
+| All WY preparation, ms | 220.539 | 130.536 |
+| WY scan, ms | 222.517 | 223.085 |
+| Mixer FP16 RMSNorm, ms | 315.063 | 315.227 |
+| Flash attention, ms | 930.069 | 932.850 |
+| Tiled IQ MoE gate/up and down, ms | 1,266.595 | 1,271.493 |
+| Sum of all prefill kernels, ms | 5,253.670 | 5,174.641 |
+
+Preparation saved 90.003 ms (40.8%). Its previous share of summed
+kernel time was 4.2%. Use the unprofiled measurements below for the
+effect on total throughput.
+
+The HIP recurrent test compares the FP32 Gram product and both
+FP16 transforms bitwise against scalar GPU references. On gfx1201
+25 Qwen4 CTest cases passed and three skipped. The NumPy Hadamard
+test passed separately in the Python environment. The two native
+WMMA parity tests were unavailable. HIP syntax checks passed for
+gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201 with the native WMMA
+define omitted on gfx1201.
+
+**Model validation.** With top-20 disabled, SHA-256 matched for
+all 248,320 FP32 logits of the last prompt row in 80 pairs and
+all 1,975 subsequent decode or verification rows. Greedy IDs, draft
+offer and acceptance counts and prefix reuse counts matched. The
+reference hashes came from `defaults.6Xs5` through 120K and
+`mixer.zbiA/Cref{0,1}.jsonl` at 250K. Both MTP modes used 16 growing
+boundary cases (nine IDs each) and six operations at each of four
+lengths (33 IDs each). Editing near the end of a 256,000-token
+prompt reused 254,976 tokens.
+
+**Timing.** On 18 December 2026 the R9700 at 250 W ran IQ3_XXS with
+Q8_0 n-grams, prefix reuse, 512 MiB PLE, FP16 KV, hipBLASLt and
+260,096 positions. Both binaries chose the default 2,048-token
+prefill with 1,024-row split GEMMs. The control was the pre-WY
+build in `ngram.c5Zi/replay` (local `cce8485b` plus the inactive
+BF16 cache option). The candidate in `wy.0gL3/pass2` had the same
+settings. Neither used the experimental split mixer.
+
+Each MTP mode ran A/B/B/A in fresh processes interleaved with
+the other mode. Each process warmed on 4,096 tokens with a different
+first token to prevent prefix reuse.
+No profiler or logit dumps. Prefill uses the input length divided
+by mean time with zero reused tokens. Decode averages rates for
+256 steps on an exact repeat. Edit is the median prompt time for
+four edits and undos, each recomputing 1,024 tokens.
+
+| Tokens | MTP | Prefill tok/s A → B | Change | Decode tok/s A → B | Edit ms A → B |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | off | 6,491.65 → 6,617.35 | +1.94% | 118.50 → 120.65 | 174.32 → 172.13 |
+| 4,096 | on | 6,449.94 → 6,534.72 | +1.31% | 184.31 → 186.17 | 175.09 → 173.87 |
+| 32,768 | off | 6,027.50 → 6,125.85 | +1.63% | 118.63 → 119.91 | 186.35 → 184.64 |
+| 32,768 | on | 5,971.52 → 6,065.05 | +1.57% | 237.63 → 241.46 | 188.79 → 186.37 |
+| 122,880 | off | 5,729.13 → 5,816.90 | +1.53% | 115.01 → 117.01 | 207.19 → 204.36 |
+| 122,880 | on | 5,674.80 → 5,761.98 | +1.54% | 202.30 → 205.52 | 209.62 → 207.10 |
+| 256,000 | off | 5,182.00 → 5,251.40 | +1.34% | 111.65 → 113.83 | 251.49 → 248.84 |
+| 256,000 | on | 5,136.47 → 5,207.75 | +1.39% | 184.23 → 187.41 | 252.46 → 250.02 |
+
+Prefill improved in all 16 paired comparisons. At 256,000 tokens
+the mean savings were 653 ms without MTP and 682 ms with MTP.
+Edit medians fell by 1.23–2.83 ms. The apparent decode gain depends
+on the slower first control run. Comparing B2 with A2 gives only
++0.01% to +0.29%. WY preparation runs during prefill, so these
+measurements do not establish a decode improvement. Both passes
+per binary matched IDs, draft counts and reuse for all 192 timed
+requests, including append and next-turn operations. Logs, the
+isolated builds, `stages.py`, `validate.py`, `perf2.py` and
+`report.json` are in `bench/wy.0gL3` on inference-motor.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.
