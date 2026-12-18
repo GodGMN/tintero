@@ -14412,16 +14412,28 @@ struct GpuModel::Impl {
             const int db_cpu_env = env_tristate("TINTERO_QWEN4_DOORBELL_CPU");
             const double vram_cov = double(cache.total_rows) /
                                     double(std::max<size_t>(1, cache.offload_to_layer.size() * size_t(n_experts)));
-            // Auto-enable hybrid CPU+PCIe doorbell misses only under low/mid VRAM coverage (<50%)
-            // and wide K-quants (Q4_K/Q5_K/Q6_K); compact table-lookup IQ quants (e.g. IQ3_XXS)
-            // stream faster over PCIe Gen4 than CPU dequant even under tight desktop VRAM.
-            int k_quant_layers = 0;
+            // Auto-enable hybrid CPU+PCIe doorbell misses under low/mid VRAM coverage (<50%)
+            // for wide K-quant / IQ4 mixes (e.g. GSQ-RCO-Q4_K_S, UD-Q4_K_XL, UD-IQ4_XS) where
+            // large experts (>1.35 MiB) benefit from parallel CPU compute; compact IQ1/IQ2/IQ3
+            // table-lookup quants (e.g. IQ3_XXS) stream faster over PCIe Gen4 than CPU dequant.
+            int fast_cpu_layers = 0;
+            double slab_bytes_sum = 0.0;
             for (int lid : cache.offload_to_layer) {
                 const uint32_t gt = layers[lid].gate_exps.type;
-                if (gt == QUANT_Q4_K || gt == QUANT_Q5_K || gt == QUANT_Q6_K) ++k_quant_layers;
+                const uint32_t dt = layers[lid].down_exps.type;
+                auto is_fast_cpu = [](uint32_t q) {
+                    return q == QUANT_Q4_K || q == QUANT_Q5_K || q == QUANT_Q6_K ||
+                           q == QUANT_Q3_K || q == QUANT_Q2_K || q == QUANT_IQ4_XS ||
+                           q == QUANT_IQ4_NL || q == QUANT_Q5_0 || q == QUANT_Q8_0;
+                };
+                if (is_fast_cpu(gt) && is_fast_cpu(dt)) ++fast_cpu_layers;
+                slab_bytes_sum += double(layers[lid].slab_dn_off + layers[lid].down_exps.expert_bytes);
             }
+            const double avg_slab_bytes = cache.offload_to_layer.empty()
+                ? 0.0 : slab_bytes_sum / double(cache.offload_to_layer.size());
             const bool fast_cpu_quants = !cache.offload_to_layer.empty() &&
-                                         (k_quant_layers * 2 >= static_cast<int>(cache.offload_to_layer.size()));
+                                         (fast_cpu_layers * 2 >= static_cast<int>(cache.offload_to_layer.size())) &&
+                                         avg_slab_bytes >= 1350.0 * 1024.0;
             const bool want_db_cpu = (db_cpu_env == 1) || (db_cpu_env < 0 && vram_cov < 0.50 && fast_cpu_quants);
             if (h_doorbell && doorbell_cpu_opt && want_db_cpu && host_store.active && host_store.all_in_ram &&
                 (width % 256) == 0 && (ff_dim % 256) == 0) {
