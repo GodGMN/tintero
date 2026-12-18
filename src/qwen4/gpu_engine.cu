@@ -915,7 +915,7 @@ __device__ __forceinline__ void for_quant_blocks(int start, int count, int strid
 
 // The dot products of one weight row with NT activation vectors, reading the row once.
 // The lane-0 results are complete. Formats without a multi-vector loop read the row NT times.
-template <Quant Q, int NT, int BlocksPerStep = 1>
+template <Quant Q, int NT, int BlocksPerStep = 1, bool Permute = false>
 __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, const float* const* __restrict__ xs,
                                                int K, int lane, int start_b, int stride_b, float out[NT]) {
     float sum[NT];
@@ -1153,7 +1153,7 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
         for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * iq_lowbit::block_bytes(Q);
             float db, w[8];
-            iq_lowbit::decode8<Q>(blk, lane, db, w);
+            iq_lowbit::decode8<Q, Permute>(blk, lane, db, w);
             const int x_off = (b << 8) + lane_off;
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
@@ -1179,8 +1179,8 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
             const uint32_t g0 = __ldg(kIQ3XXSGrid + (qp & 0xFFu));
             const uint32_t g1 = __ldg(kIQ3XXSGrid + (qp >> 8));
             float w[8];
-            iq_lowbit::unpack_u8x4_signed_f32(g0, signs, w);
-            iq_lowbit::unpack_u8x4_signed_f32(g1, signs >> 4, w + 4);
+            iq_lowbit::unpack_u8x4_signed_f32<Permute>(g0, signs, w);
+            iq_lowbit::unpack_u8x4_signed_f32<Permute>(g1, signs >> 4, w + 4);
             const int x_off = (b << 8) + lane_off;
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
@@ -1227,19 +1227,19 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
 
 // One row with one vector. With start_b and stride_b, the warps of a block share the row:
 // warp w of n passes (w, n). The lane-0 result is complete.
-template <Quant Q, int BlocksPerStep = 1>
+template <Quant Q, int BlocksPerStep = 1, bool Permute = false>
 __device__ __forceinline__ float dot_quant_row_strided(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                        int K, int lane, int start_b, int stride_b) {
     const float* xs[1] = {x};
     float out[1];
-    dot_quant_rows<Q, 1, BlocksPerStep>(row, xs, K, lane, start_b, stride_b, out);
+    dot_quant_rows<Q, 1, BlocksPerStep, Permute>(row, xs, K, lane, start_b, stride_b, out);
     return out[0];
 }
 
-template <Quant Q, int BlocksPerStep = 1>
+template <Quant Q, int BlocksPerStep = 1, bool Permute = false>
 __device__ __forceinline__ float dot_quant_row_warp(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                     int K, int lane) {
-    return dot_quant_row_strided<Q, BlocksPerStep>(row, x, K, lane, 0, 1);
+    return dot_quant_row_strided<Q, BlocksPerStep, Permute>(row, x, K, lane, 0, 1);
 }
 
 // A routed row uses the original expert ID for LoRA and the cache row for a base tensor.
@@ -6292,8 +6292,8 @@ __global__ void moe_sep_gate_up_swiglu_kernel(const uint8_t* __restrict__ gate_e
     const size_t expert = slot_of ? slot_of[exp] : exp;
     const auto* gate = gate_exps + expert * g_exp_bytes + size_t(row) * g_row_bytes;
     const auto* up = up_exps + expert * u_exp_bytes + size_t(row) * u_row_bytes;
-    const float g = dot_quant_row_warp<Q, step>(gate, hidden, K, threadIdx.x);
-    const float u = dot_quant_row_warp<Q, step>(up, hidden, K, threadIdx.x);
+    const float g = dot_quant_row_warp<Q, step, Decode2048>(gate, hidden, K, threadIdx.x);
+    const float u = dot_quant_row_warp<Q, step, Decode2048>(up, hidden, K, threadIdx.x);
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
@@ -6322,7 +6322,7 @@ __global__ void moe_down_reduce_kernel(const uint8_t* __restrict__ down_exps,
     for (int slot = 0; slot < k_used; ++slot) {
         const int exp = exp_ids[slot];
         const uint8_t* w_row = down_exps + size_t(slot_of ? slot_of[exp] : exp) * expert_bytes + size_t(row) * row_bytes;
-        const float v = dot_quant_row_warp<Q>(w_row, moe_mid + size_t(slot) * ff_dim, ff_dim, threadIdx.x);
+        const float v = dot_quant_row_warp<Q, 1, Decode2048>(w_row, moe_mid + size_t(slot) * ff_dim, ff_dim, threadIdx.x);
         if (threadIdx.x == 0) acc = fmaf(v, exp_weights[slot], acc);
     }
     if (threadIdx.x == 0) {
@@ -7006,11 +7006,11 @@ __host__ __device__ constexpr int iq_dp4a_block_bytes(uint32_t q) {
 
 using iq_lowbit::pack_iq4nl_4;
 
-template <Quant Q>
+template <Quant Q, bool Permute = false>
 __device__ __forceinline__ void decode8_iq_i8(const uint8_t* __restrict__ blk, int g8,
                                               float& db, int32_t& w0, int32_t& w1, float& delta) {
     if constexpr (iq_lowbit::is_type(Q)) {
-        iq_lowbit::decode8_i8<Q>(blk, g8, db, w0, w1, delta);
+        iq_lowbit::decode8_i8<Q, Permute>(blk, g8, db, w0, w1, delta);
     } else if constexpr (Q == QUANT_IQ4_XS) {
         const int ib32 = g8 >> 2, l = g8 & 3;
         const float d = iq_lowbit::ld_half_aligned2(blk);
@@ -7035,8 +7035,8 @@ __device__ __forceinline__ void decode8_iq_i8(const uint8_t* __restrict__ blk, i
         db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
         const uint32_t signs = iq_signs8_dev((aux >> (7 * l)) & 127u);
         const uint32_t qp = iq_lowbit::ld_u16_aligned2(blk + 2 + 2 * g8);
-        w0 = iq_lowbit::sign_u8x4_i8(__ldg(kIQ3XXSGrid + (qp & 0xFFu)), signs);
-        w1 = iq_lowbit::sign_u8x4_i8(__ldg(kIQ3XXSGrid + (qp >> 8)), signs >> 4);
+        w0 = iq_lowbit::sign_u8x4_i8<Permute>(__ldg(kIQ3XXSGrid + (qp & 0xFFu)), signs);
+        w1 = iq_lowbit::sign_u8x4_i8<Permute>(__ldg(kIQ3XXSGrid + (qp >> 8)), signs >> 4);
         delta = 0.0f;
     }
 }
@@ -7125,7 +7125,9 @@ __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restri
     constexpr int bb = iq_dp4a_block_bytes(Q);
 
     // Only the fixed 2048-wide verification path groups four of its
-    // eight blocks. Preserve the FP32 accumulation order within each lane.
+    // eight blocks. Use byte permutations on those short expert groups
+    // and preserve the FP32 accumulation order within each lane.
+    constexpr bool permute = BlocksPerStep == 4;
     for (int first = 0; first < nb; first += BlocksPerStep) {
         #pragma unroll
         for (int j = 0; j < BlocksPerStep; ++j) {
@@ -7148,7 +7150,7 @@ __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restri
             {
                 float db, delta;
                 int32_t w0, w1;
-                decode8_iq_i8<Q>(g_row + size_t(b) * bb, lane, db, w0, w1, delta);
+                decode8_iq_i8<Q, permute>(g_row + size_t(b) * bb, lane, db, w0, w1, delta);
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     int acc = __dp4a(w0, xv[t].x, 0);
@@ -7163,7 +7165,7 @@ __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restri
             {
                 float db, delta;
                 int32_t w0, w1;
-                decode8_iq_i8<Q>(u_row + size_t(b) * bb, lane, db, w0, w1, delta);
+                decode8_iq_i8<Q, permute>(u_row + size_t(b) * bb, lane, db, w0, w1, delta);
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     int acc = __dp4a(w0, xv[t].x, 0);

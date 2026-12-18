@@ -5931,6 +5931,115 @@ Use `final3.py` and `micro3.py` for the isolated comparison,
 for the follow-up. The `chosen` directory holds the discarded
 output-array build.
 
+### R9700 byte permutations for expert GEMV during decode
+
+The baseline is `56db4d32` with joint IQ3_S prefill decoding. For
+the five IQ2 and IQ3 expert formats on gfx1201, each lane decodes
+eight weights at a time during GEMV. The new path reuses the
+`v_perm_b32` sign selection from the 32-weight prefill decoder.
+It changes how the two packed words get their signs and preserves
+the order of FP32 accumulation and wave reductions.
+
+* The 2,048-wide single-token path uses the permutation on both
+  separate gate/up and fused down/reduction, with FP32 activations.
+* Grouped verification uses it for the one- and two-slot Q8_1
+  gate/up loops that process four weight blocks per iteration.
+  Three- and four-slot loops keep their existing sign arithmetic.
+* Prefill tiles, generic GEMV callers and other architectures keep
+  their previous algorithms. Disabling native RDNA4 WMMA also
+  disables the specialized byte permutation.
+
+**Screening.** The first candidate also applied the permutation to
+the grouped FP32 down projection. Two 128-step greedy repeats at
+4K were isolated in each rocprofv3 kernel trace after warm-up.
+Without MTP, the five specialized IQ gate/up and down projections
+took 288.680 → 271.618 ms in total. With MTP, grouped IQ gate/up
+fell from 120.576 to 119.402 ms. Grouped down went from 84.513 to
+84.724 ms. IQ3_S alone accounted for 64.602 → 64.682 ms of that
+down time. The final candidate leaves grouped down unchanged.
+
+The first candidate's unprofiled screening run used A/B/B/A without
+MTP and B/A/A/B with MTP, four 256-step repeats per process and
+context. Averaging process medians gave +0.61% at 4K and +0.68% at
+32K without MTP, and +0.12% and +0.16% with MTP. These numbers
+only guided the selection of the next experiment.
+
+**Final profile.** Repeating the traces in reverse build order
+gave the following totals in ms for the five specialized IQ
+formats. A is the baseline and B the final candidate.
+
+| MTP | Projection | A ms | B ms | Change |
+| :---: | :--- | ---: | ---: | ---: |
+| off | gate/up | 188.663 | 174.678 | −7.41% |
+| off | down | 100.745 | 96.923 | −3.79% |
+| on | grouped gate/up | 120.731 | 119.334 | −1.16% |
+| on | grouped down | 84.538 | 84.565 | +0.03% |
+
+Without MTP all five formats were faster on each projection. For
+IQ3_S alone, single-token gate/up went from 96.242 to 87.086 ms
+and down from 76.471 to 73.685 ms. The gate/up kernels for IQ3_S
+and IQ2_S increased VGPR use from 104 to 112 and 96 to 104,
+respectively. In the two-token grouped gate/up kernel IQ3_S fell
+from 104 to 96 VGPRs and IQ3_XXS rose from 96 to 104. No measured
+specialization used scratch. Disassembly of IQ3_S showed 32 static
+`v_perm_b32` instructions for single-token gate/up, four for down
+and 48 in each grouped gate/up kernel. Grouped down had none.
+Summed GPU kernel times went from 1,684.353 to 1,667.372 ms
+without MTP and 1,146.929 to 1,144.936 ms with MTP.
+
+**Validation.** The sign test covered all 256 sign bytes against
+127 varying packed words. Every byte position visits all 127
+nonzero magnitudes. The 8,192 IQ3_S code/sign combinations also
+matched the eight-weight reference. All 25 executed Qwen4 CTests
+passed. NumPy Hadamard passed separately and two WMMA parity tests
+were skipped. HIP syntax checks passed for gfx1030, gfx1100,
+gfx1151, gfx1200 and gfx1201 with native RDNA4 WMMA disabled on
+the last target.
+
+The same 80 diagnostic pairs as the joint decoder experiment
+matched the saved baseline, covering both MTP modes, 16 boundary
+prompts per mode and the six prefix operations at each context.
+SHA-256 digests of the full FP32 prompt logits and 1,975 decode
+and verification rows matched bit for bit. Generated IDs, counts
+of offered and accepted drafts and reused tokens also matched.
+
+**Unprofiled A/B.** The 250 W R9700 ran the same IQ3_XXS model,
+Q8_0 n-grams, FP16 KV, 512 MiB PLE, hipBLASLt, automatic prefill
+sizing and prefix reuse at 260,096 positions. Each mode ran
+A/B/B/A in fresh processes interleaved with the other mode.
+After a separate warm-up, each context used an initial prompt
+and five full-cache repeats of 256 decode steps. The first repeat
+warmed up decode. Rates below average the two process medians
+of the other four repeats. Prefill divides length by mean initial
+prompt time. Edit uses the median of four edit and undo timings
+with 1,024 tokens to recompute.
+
+| Tokens | MTP | Decode tok/s A → B | Change | Prefill tok/s A → B | Edit ms A → B |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | off | 121.26 → 122.27 | +0.830% | 6,665.57 → 6,664.57 | 171.70 → 171.87 |
+| 4,096 | on | 187.04 → 187.31 | +0.148% | 6,589.92 → 6,592.62 | 173.59 → 173.32 |
+| 32,768 | off | 120.42 → 121.39 | +0.807% | 6,179.32 → 6,180.36 | 183.52 → 183.88 |
+| 32,768 | on | 242.50 → 242.89 | +0.162% | 6,119.83 → 6,117.73 | 186.33 → 186.21 |
+| 122,880 | off | 117.21 → 118.45 | +1.059% | 5,873.68 → 5,873.54 | 204.02 → 203.67 |
+| 122,880 | on | 206.21 → 206.48 | +0.133% | 5,821.97 → 5,820.33 | 206.41 → 206.37 |
+| 256,000 | off | 114.40 → 115.26 | +0.747% | 5,298.72 → 5,300.10 | 248.02 → 248.00 |
+| 256,000 | on | 188.16 → 188.40 | +0.130% | 5,256.24 → 5,256.49 | 249.40 → 249.26 |
+
+All 16 paired decode comparisons favored B. Individual pair
+differences ranged from +0.735% to +1.074% without MTP and
++0.046% to +0.263% with MTP. The gain during verification is
+small relative to run-to-run variation. Prefill changes ranged
+from −0.034% to +0.041% and edit medians moved by less than
+0.4 ms. All 320 requests after the separate process warm-up
+matched on prompt hashes, generated IDs, draft counts and reuse
+within each mode and case. The power cap stayed at 250 W.
+
+Artifacts are under `bench/perm.SFy3` on inference-motor. The
+first candidate is in `candidate/build` and the final one in
+`final/build`. Use `profstat.py R F` for the final traces,
+`validate23.py` for the FP32 comparisons and `ftiming23.py`,
+`freport.py` and `report.json` for the unprofiled measurements.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

@@ -284,6 +284,18 @@ bool check(const char* name, Ref ref_row, std::mt19937& rng) {
 }
 
 #if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+__global__ void check_iq_signs_kernel(unsigned* errors) {
+#if QWEN4_DEVICE_RDNA4_WMMA
+    // Cover every nonzero magnitude in every byte, including unequal
+    // neighbors, and all sign bytes (the upper nibble must be ignored).
+    uint32_t grid = 0;
+    for (unsigned j = 0; j < 4; ++j)
+        grid |= (1u + (blockIdx.x + 31u * j) % 127u) << (8 * j);
+    if (sign_u8x4_i8<true>(grid, threadIdx.x) != sign_u8x4_i8(grid, threadIdx.x))
+        atomicAdd(errors, 1u);
+#endif
+}
+
 __global__ void check_iq3_groups_kernel(const uint8_t* blocks, unsigned* errors) {
 #if QWEN4_DEVICE_RDNA4_WMMA
     const uint8_t* blk = blocks + blockIdx.x * block_bytes(QUANT_IQ3_S);
@@ -324,13 +336,15 @@ bool check_iq3_groups() {
     CHECK(cudaMemcpy(blocks, data.data(), data.size(), cudaMemcpyHostToDevice));
     CHECK(cudaMalloc(&errors, sizeof(unsigned)));
     CHECK(cudaMemset(errors, 0, sizeof(unsigned)));
+    check_iq_signs_kernel<<<127, 256>>>(errors);
+    CHECK(cudaGetLastError());
     check_iq3_groups_kernel<<<nb, 8>>>(blocks, errors);
     CHECK(cudaGetLastError());
     unsigned bad;
     CHECK(cudaMemcpy(&bad, errors, sizeof(bad), cudaMemcpyDeviceToHost));
     CHECK(cudaFree(errors));
     CHECK(cudaFree(blocks));
-    std::printf("[%s] IQ3_S decode32 vs decode8, %u mismatches\n", bad ? "FAIL" : "PASS", bad);
+    std::printf("[%s] IQ signs and IQ3_S decode32 vs decode8, %u mismatches\n", bad ? "FAIL" : "PASS", bad);
     return bad == 0;
 }
 #endif
