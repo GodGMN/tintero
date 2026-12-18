@@ -268,6 +268,12 @@ Devices without 32-wide subgroups use work-group reductions throughout.
 
 ## Development without an Intel GPU
 
+The [Intel SYCL workflow](../.github/workflows/intel.yml) builds both SYCL
+executables with oneAPI DPC++ 2026.2 on Ubuntu 24.04. It runs the projection,
+GGUF and Qwen4 tests on an OpenCL CPU using generated fixtures. It needs no
+model download or GPU credentials. Level Zero execution, XMX attention and
+the standalone matrix checks still require a compatible Intel GPU.
+
 With a SYCL CPU runtime visible in `sycl-ls`, configure a separate build
 with `-DTINTERO_SYCL_TEST_CPU=ON` in addition to the SYCL flags above.
 This adds `--cpu` to CTest commands. Both executables also accept `--cpu`
