@@ -129,6 +129,14 @@ class QuotedCalls(unittest.TestCase):
             self.assertEqual(calls(ev), [], pieces)
             self.assertEqual(content(ev), text, pieces)
 
+    def test_after_an_odd_backtick_in_prose(self):
+        # Prose about Markdown can leave an odd number of backticks before a real call.
+        for text in ("A one-backtick fence (`) is not valid, so I'll require 3: " + GLM,
+                     "A lone ` on the line before opens nothing.\n" + GLM):
+            for pieces in (None, 1, 3):
+                got = calls(run(text, pieces))
+                self.assertEqual([c.name for c in got], ["get_weather"], (text[:20], pieces))
+
     def test_after_a_closed_fence_and_mid_sentence(self):
         text = "Example:\n```\n<tool_call>x</tool_call>\n```\nNow for real. " + GLM
         for pieces in (None, 1):

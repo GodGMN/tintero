@@ -1185,7 +1185,9 @@ class OutputParser:
                 # whole outputs agree; one at the top level, mid-sentence too, is a call as before.
                 snap = (self.fence, self.line, self.ticks)
                 self._track(self.buf[:i])
-                in_code = self._in_code()
+                # inline code only when the open backtick is right before the tag (`<tool_call>...`): a stray or odd
+                # backtick earlier in the paragraph (prose about fences, a lone `) must not turn a real call into text
+                in_code = bool(self.fence) or (self._in_code() and self.line.rstrip().endswith("`"))
                 self.fence, self.line, self.ticks = snap
                 if in_code:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
