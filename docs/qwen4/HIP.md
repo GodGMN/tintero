@@ -6040,6 +6040,140 @@ first candidate is in `candidate/build` and the final one in
 `validate23.py` for the FP32 comparisons and `ftiming23.py`,
 `freport.py` and `report.json` for the unprofiled measurements.
 
+### R9700 Q5_K and Q6_K GEMV during MTP verification
+
+The control is `c1e949c7`. The two multi-row projections accounted
+for 208.429 ms of 1,145.649 ms of GPU kernel time in a 4K MTP trace.
+The Q6_K vocabulary projection alone took 81.325 ms. Earlier tests
+of this projection found little headroom over streaming the weights.
+This experiment focused on the internal projections.
+
+**Kernel changes on gfx1201.**
+
+* At width 4,096 for two to four tokens, and width 2,048 for four
+  tokens, Q5_K uses integer masks to select scales and minima from
+  the two header layouts. This removes the divergent paths for the
+  two halves of the wave. At width 4,096 with two tokens the static
+  instruction count fell from 333 to 291. With four tokens it fell
+  from 399 to 355.
+* At width 2,048 with three tokens, Q5_K broadcasts the row index
+  from the first lane. Each Wave32 computes one row. The two-token
+  case at this width keeps the generic loop.
+* At width 4,096 with two or three tokens, Q6_K copies four adjacent
+  Q8_1 scale/sum pairs together and selects the two low halves it
+  needs. The 16-byte copy uses the original alignment. For two
+  tokens, eight 32-bit loads became four 128-bit loads in the
+  unrolled body. Four tokens and the vocabulary head keep the
+  previous loads.
+
+The existing `TINTERO_QWEN4_RDNA4_K_GEMV` switch gates these fixed
+widths. Accumulation order, reductions and launch geometry are
+unchanged. Of 2,150 device functions in the two GPU engine objects,
+only five Q5_K and two Q6_K multi-row GEMV bodies differed.
+
+**Isolated sweep.** The harness extracts the two dot products and
+kernels from the engine and compares the FP32 outputs and guard
+regions byte for byte. It rotates through 24 synthetic matrices
+per batch for the internal projections. For the 417 MB vocabulary
+matrix it uses four launches per batch on one matrix. HIP events
+measure the median of 19 batches after five warm-ups, shuffling
+the variants before each batch. The table shows µs per launch
+for the final code on the changed shapes.
+
+| Format | Width | Rows | 2 tokens A → B | 3 tokens A → B | 4 tokens A → B |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Q5_K | 4,096 | 2,048 | 14.740 → 13.365 | 15.966 → 14.720 | 17.476 → 15.778 |
+| Q5_K | 2,048 | 8,192 | unchanged | 26.803 → 25.945 | 28.273 → 27.481 |
+| Q5_K | 2,048 | 12,288 | unchanged | 36.023 → 34.780 | 39.248 → 38.631 |
+| Q6_K | 4,096 | 2,048 | 16.462 → 15.925 | 16.115 → 15.992 | unchanged |
+
+**Discarded variants.** Changing the number of waves per block or
+the unroll factor alone gave inconsistent results. Unrolling eight
+blocks on the four-token Q5_K projection with 8,192 rows increased
+time from 28.053 to 31.175 µs. A shift-based header selector saved
+less than the mask at width 4,096. Rewriting the Q5_K minimum
+correction as a conditional result gave little benefit. Combining
+Q6_K weight scale loads, simplifying the packed subtraction and
+broadcasting every row index failed to improve all token counts.
+Grouping the Q8_1 scale loads at width 2,048 had no repeatable
+benefit on the vocabulary head.
+
+**Full model.** Separate rocprofv3 traces captured two 128-step
+repeats after warming up a 4,096-token prompt. Both MTP traces
+had 131,360 launches. Times below are summed GPU durations in ms.
+
+| Projection | Control | Candidate | Change |
+| :--- | ---: | ---: | ---: |
+| Q5_K width 2,048 | 64.833 | 64.488 | −0.53% |
+| Q5_K width 4,096 | 40.788 | 39.155 | −4.00% |
+| Q6_K width 4,096 | 21.482 | 21.337 | −0.68% |
+| Q6_K vocabulary | 81.325 | 81.305 | −0.02% |
+| Combined | 208.429 | 206.285 | −1.03% |
+
+Three-token Q5_K at width 2,048 went from 64 to 56 VGPRs.
+Two- and three-token Q6_K at width 4,096 went from 56 to 64 and
+64 to 72 VGPRs respectively. All measured GEMV shapes used zero
+scratch and zero LDS. Total MTP GPU time was 1,139.131 ms in the
+candidate. The non-MTP traces ran none of the changed kernels.
+
+**Correctness.** All eight `--k-gemv-verify` comparisons passed,
+including the single-token arithmetic control. All 25 executed
+Qwen4 CTests passed. NumPy Hadamard passed separately and two WMMA
+parity tests were skipped. HIP syntax checks covered gfx1030,
+gfx1100, gfx1151, gfx1200 and gfx1201 with native WMMA disabled
+on the last target.
+
+The diagnostic builds matched on all 80 pairs against saved
+`c1e949c7` results. Each MTP mode covered 16 boundary prompts and
+six operations per context (seed, repeat, edit, undo, append and
+next turn). SHA-256 digests of the full FP32 prompt logits and all
+1,975 decode and verification rows matched. Generated IDs, counts
+of offered and accepted drafts and reused tokens also matched.
+
+**Unprofiled A/B.** The R9700 ran at 250 W with hipBLASLt, the
+IQ3_XXS checkpoint, Q8_0 n-grams, FP16 KV, 512 MiB PLE, automatic
+prefill sizing, prefix reuse and 260,096 positions. Fresh processes
+ran A/B/B/A per mode interleaved with the other mode. Each context
+had five full-cache repeats of 256 decode steps after the initial
+prompt. The first repeat warmed up decode. Rates average the two
+process medians of the remaining four repeats. Prefill divides
+length by mean initial prompt time. Edit uses the median of four
+edit and undo times with 1,024 tokens to recompute.
+
+| Tokens | MTP | Decode tok/s A → B | Change | Prefill tok/s A → B | Edit ms A → B |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | off | 122.15 → 122.17 | +0.015% | 6,670.86 → 6,647.70 | 171.66 → 171.63 |
+| 4,096 | on | 187.22 → 187.61 | +0.211% | 6,582.78 → 6,591.51 | 173.61 → 173.53 |
+| 32,768 | off | 121.35 → 121.35 | -0.003% | 6,175.34 → 6,173.41 | 184.07 → 184.12 |
+| 32,768 | on | 242.76 → 243.47 | +0.293% | 6,113.04 → 6,115.47 | 186.51 → 186.28 |
+| 122,880 | off | 118.41 → 118.37 | -0.035% | 5,869.68 → 5,869.43 | 204.24 → 204.55 |
+| 122,880 | on | 206.45 → 207.01 | +0.271% | 5,818.20 → 5,816.06 | 206.78 → 206.80 |
+| 256,000 | off | 115.26 → 115.23 | -0.028% | 5,296.83 → 5,296.84 | 248.04 → 247.52 |
+| 256,000 | on | 188.36 → 188.70 | +0.183% | 5,252.37 → 5,252.56 | 249.36 → 248.99 |
+
+All eight MTP decode pairs favored B, with individual gains from
++0.159% to +0.332%. Without MTP, mean decode rates changed by
+less than 0.04% at every length. Edit medians moved by less than
+0.6 ms. All 320 requests after the separate process warm-up
+matched on prompt hashes, generated IDs, draft counts and prefix
+reuse within each mode and case. The power cap stayed at 250 W.
+
+**4K follow-up.** The initial non-MTP prefill result was 0.347%
+slower. A separate B/A/A/B sweep measured ten initial prompts per
+process, alternating with prompts that changed the first token.
+All 40 measured prompts reused zero tokens and matched IDs and
+draft counts. With 20 samples per build, median time was
+613.238 → 613.202 ms and mean time was 613.305 → 613.706 ms.
+The process medians favored opposite builds in the two pairs.
+The initial slowdown did not reproduce consistently.
+
+Binaries, traces and raw data are in `bench/gemvk.CY3X` on
+inference-motor. The candidate is in `final/build`. The isolated
+sweeps used `gen.py`, `gen2.py`, `gen3.py` and `actual.py`.
+Use `stats.py CprofR1 CprofF1` for the MTP traces, `validate23.py`
+for FP32 parity, `ftiming23.py` and `report.json` for the main
+comparison and `short.py` for the follow-up.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

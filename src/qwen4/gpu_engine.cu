@@ -2018,8 +2018,19 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
         const uint4 header = make_uint4(words[0], words[1], words[2], words[3]);
         const uint32_t shift = (pair & 1) * 16;
         const unsigned a = header.y >> shift, c = header.z >> shift, e = header.w >> shift;
-        const unsigned ss = pair < 2 ? a & 0x3f3f : (e & 0xf0f) | ((a >> 2) & 0x3030);
-        const unsigned mm = pair < 2 ? c & 0x3f3f : ((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030);
+        unsigned ss, mm;
+#if defined(__gfx1201__)
+        if constexpr (Width == 4096 || (Width == 2048 && NT == 4)) {
+            // Select the header layout without splitting Wave32 into two execution masks.
+            const unsigned mask = -unsigned(pair >= 2);
+            ss = (~mask & a & 0x3f3f) | (mask & ((e & 0xf0f) | ((a >> 2) & 0x3030)));
+            mm = (~mask & c & 0x3f3f) | (mask & (((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030)));
+        } else
+#endif
+        {
+            ss = pair < 2 ? a & 0x3f3f : (e & 0xf0f) | ((a >> 2) & 0x3030);
+            mm = pair < 2 ? c & 0x3f3f : ((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030);
+        }
         const int s_lo = ss & 63, s_hi = ss >> 8, m_lo = mm & 63, m_hi = mm >> 8;
         const float d = __half2float(__ushort_as_half(header.x));
         const float dmin = __half2float(__ushort_as_half(header.x >> 16));
@@ -2103,8 +2114,20 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
             const __half2* xds_t = xds_base + size_t(t) * K_blks;
             const int x1 = *reinterpret_cast<const int*>(xq_t + off1);
             const int x2 = *reinterpret_cast<const int*>(xq_t + off2);
-            const float dx1 = __low2float(xds_t[sb1]);
-            const float dx2 = __low2float(xds_t[sb2]);
+            float dx1, dx2;
+#if defined(__gfx1201__)
+            if constexpr (Width == 4096 && NT <= 3) {
+                // Both subgroups use the same four Q8_1 scale/sum pairs.
+                uint4 vals;
+                __builtin_memcpy(&vals, xds_t + sb1 - sub, sizeof(vals));
+                dx1 = __half2float(__ushort_as_half(sub ? vals.y : vals.x));
+                dx2 = __half2float(__ushort_as_half(sub ? vals.w : vals.z));
+            } else
+#endif
+            {
+                dx1 = __low2float(xds_t[sb1]);
+                dx2 = __low2float(xds_t[sb2]);
+            }
             sum[t] = fmaf(ds1 * dx1, static_cast<float>(__dp4a(q1, x1, 0)), sum[t]);
             sum[t] = fmaf(ds2 * dx2, static_cast<float>(__dp4a(q2, x2, 0)), sum[t]);
         }
@@ -11966,7 +11989,10 @@ template <int NT, int Width>
 __global__ void gemv_q5k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+#if defined(__gfx1201__)
+    if constexpr (Width == 2048 && NT == 3) row = __builtin_amdgcn_readfirstlane(row);
+#endif
     if (row >= N) return;
     float out[NT];
     dot_q5k_q8_1_rows<NT, Width>(w + size_t(row) * row_bytes, xq, xds, Width ? Width : K, threadIdx.x, out);
