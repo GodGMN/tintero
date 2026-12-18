@@ -12,6 +12,13 @@
 #include <chrono>
 #include <thread>
 #include <vector>
+#include <cstdlib>
+#if defined(__linux__)
+#include <fstream>
+#include <pthread.h>
+#include <sched.h>
+#include <set>
+#endif
 
 namespace qwen4::cpu {
 namespace {
@@ -437,8 +444,52 @@ void matvec_rows_t(const uint8_t* w, size_t rb, int K, int r0, int r1,
 // about 0.3 ms of GPU work in between: threads that sleep in that gap (an OpenMP team with the default
 // wait policy) cost more to wake than the experts cost to compute. Workers here spin for `spin_us`
 // after the last call and only then block.
+// Return one logical CPU id per distinct physical core (sorted ascending).
+static std::vector<int> physical_core_cpus() {
+    std::vector<int> out;
+#if defined(__linux__)
+    const int ncpu = static_cast<int>(std::thread::hardware_concurrency());
+    std::set<std::pair<int, int>> seen;
+    for (int cpu = 0; cpu < ncpu; ++cpu) {
+        int pkg = 0, core = cpu;
+        std::ifstream fpkg("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
+        std::ifstream fcore("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
+        if (fpkg >> pkg && fcore >> core) {
+            if (seen.insert({pkg, core}).second) out.push_back(cpu);
+        }
+    }
+    if (out.empty()) {
+        for (int cpu = 0; cpu < ncpu; ++cpu) out.push_back(cpu);
+    }
+#endif
+    return out;
+}
+
+static void pin_current_thread(int cpu_id) {
+#if defined(__linux__)
+    if (cpu_id < 0) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu_id, &set);
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#else
+    (void)cpu_id;
+#endif
+}
+
+static bool cpu_pin_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_CPU_PIN");
+        if (!v || !*v) return false;
+        return std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 class SpinPool {
 public:
+    SpinPool() : phys_cpus_(physical_core_cpus()) {}
+
     ~SpinPool() {
         stop_.store(true);
         wake_.fetch_add(1);
@@ -447,9 +498,20 @@ public:
     }
 
     void resize(int threads) {
+        const int base = (size_t(threads) < phys_cpus_.size()) ? 1 : 0;
+        if (cpu_pin_enabled() && !caller_pinned_ && size_t(base) < phys_cpus_.size()) {
+            pin_current_thread(phys_cpus_[base]);
+            caller_pinned_ = true;
+        }
         const int want = std::max(0, threads - 1);   // the caller works too
         if (static_cast<int>(workers_.size()) >= want) return;
-        for (int i = static_cast<int>(workers_.size()); i < want; ++i) workers_.emplace_back([this] { loop(); });
+        for (int i = static_cast<int>(workers_.size()); i < want; ++i) {
+            const int pin_cpu = (cpu_pin_enabled() && size_t(base + i + 1) < phys_cpus_.size()) ? phys_cpus_[base + i + 1] : -1;
+            workers_.emplace_back([this, pin_cpu] {
+                if (pin_cpu >= 0) pin_current_thread(pin_cpu);
+                loop();
+            });
+        }
     }
 
     void set_spin_us(int us) { spin_us_.store(us, std::memory_order_relaxed); }
@@ -508,6 +570,8 @@ private:
         }
     }
 
+    std::vector<int> phys_cpus_;
+    bool caller_pinned_ = false;
     std::vector<std::thread> workers_;
     std::atomic<uint64_t> ticket_{0};
     std::atomic<int> finished_{0};
@@ -526,6 +590,7 @@ struct alignas(32) Q8Block {
     float s0;
     float s1;
     float s8[4];
+    int32_t qsum;
 };
 
 inline void quantize_q8_1(const float* x, int K, Q8Block* out) {
@@ -563,7 +628,15 @@ inline void quantize_q8_1(const float* x, int K, Q8Block* out) {
         const __m128i b23 = _mm_packs_epi16(
             _mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extracti128_si256(i2, 1)),
             _mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extracti128_si256(i3, 1)));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(out[i].q), _mm256_set_m128i(b23, b01));
+        const __m256i qvec = _mm256_set_m128i(b23, b01);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(out[i].q), qvec);
+        // Horizontal sum of 32 signed int8 quants for unsigned-shifted LUT dot products (IQ4_XS).
+        const __m256i p16 = _mm256_maddubs_epi16(_mm256_set1_epi8(1), qvec);
+        const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+        const __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
+        const __m128i s64 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
+        const __m128i s32 = _mm_add_epi32(s64, _mm_shuffle_epi32(s64, _MM_SHUFFLE(1, 0, 3, 2)));
+        out[i].qsum = _mm_cvtsi128_si32(s32);
     }
 }
 
@@ -618,6 +691,41 @@ void matvec_rows_q8_t(const uint8_t* w, size_t rb, int K, int r0, int r1,
                         acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds0 * qb0.d), _mm256_cvtepi32_ps(p0), acc[t]);
                         acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds1 * qb1.d), _mm256_cvtepi32_ps(p1), acc[t]);
                         off[t] = std::fmaf(dm1, qb1.s, std::fmaf(dm0, qb0.s, off[t]));
+                    }
+                }
+            } else if constexpr (TYPE == T_IQ4_XS) {
+                // Shifted unsigned LUT: kIQ4NL[i] + 128 in [1..241].
+                // sum((qu - 128) * qx) = dot32_u8_s8(qu, qx) - 128 * qsum(qx).
+                alignas(32) static const uint8_t kIQ4NLU8[32] = {
+                    1, 24, 45, 63, 79, 93, 106, 118, 129, 141, 153, 166, 181, 197, 217, 241,
+                    1, 24, 45, 63, 79, 93, 106, 118, 129, 141, 153, 166, 181, 197, 217, 241
+                };
+                const __m256i lut = _mm256_load_si256(reinterpret_cast<const __m256i*>(kIQ4NLU8));
+                const uint32_t sh = uint32_t(blk[2]) | (uint32_t(blk[3]) << 8);
+                for (int pair = 0; pair < 4; ++pair) {
+                    const int ib0 = 2 * pair, ib1 = ib0 + 1;
+                    const uint8_t sb = blk[4 + pair];
+                    const int ls0 = (sb & 15) | (int((sh >> (2 * ib0)) & 3u) << 4);
+                    const int ls1 = (sb >> 4) | (int((sh >> (2 * ib1)) & 3u) << 4);
+                    const float dl0 = h.d * static_cast<float>(ls0 - 32);
+                    const float dl1 = h.d * static_cast<float>(ls1 - 32);
+                    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 8 + 32 * pair));
+                    const __m256i lo_both = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw, mask4));
+                    const __m256i hi_both = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask4));
+                    const __m256i q0 = _mm256_permute2x128_si256(lo_both, hi_both, 0x20);
+                    const __m256i q1 = _mm256_permute2x128_si256(lo_both, hi_both, 0x31);
+                    const int qbi0 = b * 8 + ib0;
+                    for (int t = 0; t < nt; ++t) {
+                        const Q8Block& qb0 = xq[t][qbi0];
+                        const Q8Block& qb1 = xq[t][qbi0 + 1];
+                        const __m256i p0 = dot32_u8_s8(q0, _mm256_load_si256(reinterpret_cast<const __m256i*>(qb0.q)));
+                        const __m256i p1 = dot32_u8_s8(q1, _mm256_load_si256(reinterpret_cast<const __m256i*>(qb1.q)));
+                        const float s0 = dl0 * qb0.d;
+                        const float s1 = dl1 * qb1.d;
+                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(s0), _mm256_cvtepi32_ps(p0), acc[t]);
+                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(s1), _mm256_cvtepi32_ps(p1), acc[t]);
+                        off[t] = std::fmaf(128.0f * s1, static_cast<float>(qb1.qsum),
+                                           std::fmaf(128.0f * s0, static_cast<float>(qb0.qsum), off[t]));
                     }
                 }
             } else if constexpr (TYPE == T_IQ3_XXS || TYPE == T_IQ3_S || TYPE == T_IQ2_XXS) {
@@ -960,13 +1068,8 @@ void run_layer(const LayerDesc& d, const ExpertJob* jobs, int n_jobs, const floa
     const int W = d.width, F = d.ff;
     // The scheduler thread is the only caller, so these scratch buffers can be static.
     static std::vector<Q8Block> xq, mq;
-    static std::vector<float> g, u, mid;
     xq.resize(size_t(M) * (W / 32));
     for (int m = 0; m < M; ++m) quantize_q8_1(hidden + size_t(m) * W, W, xq.data() + size_t(m) * (W / 32));
-    const size_t per_job = size_t(kMaxTokens) * F;
-    g.resize(size_t(n_jobs) * per_job);
-    u.resize(size_t(n_jobs) * per_job);
-    mid.resize(size_t(n_jobs) * per_job);
     mq.resize(size_t(n_jobs) * kMaxTokens * (F / 32));
 
     if (threads <= 0) {
@@ -980,38 +1083,52 @@ void run_layer(const LayerDesc& d, const ExpertJob* jobs, int n_jobs, const floa
     P.set_spin_us(spin_us);
     P.resize(threads);
 
-    // Balance task granularity across physical workers so nj=1..3 avoids partial last waves.
-    const int gate_chunks = (n_jobs == 1) ? std::max(1, (threads + 1) / 2) : std::max(1, (F + 127) / 128);
+    // Phase A: fuse gate + up + SwiGLU + Q8_1 quantization per 32-row-aligned chunk so
+    // g/u/mid stay in L1 cache and SwiGLU runs in parallel across all workers.
+    const int n_fblocks = F / 32;
+    const int want_gate_chunks = std::max(1, (threads * 2 + n_jobs - 1) / n_jobs);
+    const int gate_chunks = std::clamp(want_gate_chunks, 1, n_fblocks);
     const int down_chunks = (n_jobs == 1) ? std::max(1, threads) : std::max(1, (W + 341) / 342);
 
-    // Phase A: gate and up rows of every missed expert.
-    P.run(n_jobs * gate_chunks * 2, [&](int task) {
-        const int j = task / (gate_chunks * 2);
-        const int rem = task % (gate_chunks * 2);
-        const bool is_up = rem >= gate_chunks;
-        const int c = is_up ? rem - gate_chunks : rem;
+    P.run(n_jobs * gate_chunks, [&](int task) {
+        const int j = task / gate_chunks;
+        const int c = task % gate_chunks;
         const ExpertJob& job = jobs[j];
+        const int b0 = (c * n_fblocks) / gate_chunks;
+        const int b1 = ((c + 1) * n_fblocks) / gate_chunks;
+        const int r0 = b0 * 32, r1 = b1 * 32;
+        const int nr = r1 - r0;
         const Q8Block* xs[kMaxTokens];
-        float* ys[kMaxTokens];
-        float* base = (is_up ? u.data() : g.data()) + size_t(j) * per_job;
+        // Small stack scratch when chunk <= 512 rows (always true for Qwen4 F=512); heap fallback otherwise.
+        float g_buf[kMaxTokens * 512];
+        float u_buf[kMaxTokens * 512];
+        std::vector<float> g_heap, u_heap;
+        float* g_base = g_buf;
+        float* u_base = u_buf;
+        if (nr > 512) {
+            g_heap.resize(size_t(job.nt) * nr);
+            u_heap.resize(size_t(job.nt) * nr);
+            g_base = g_heap.data();
+            u_base = u_heap.data();
+        }
+        float* ys_g[kMaxTokens];
+        float* ys_u[kMaxTokens];
         for (int t = 0; t < job.nt; ++t) {
             xs[t] = xq.data() + size_t(job.token[t]) * (W / 32);
-            ys[t] = base + size_t(t) * F;
+            ys_g[t] = g_base + size_t(t) * nr - r0;
+            ys_u[t] = u_base + size_t(t) * nr - r0;
         }
-        const int r0 = (c * F) / gate_chunks, r1 = ((c + 1) * F) / gate_chunks;
-        if (is_up) matvec_rows_q8(d.up_type, job.up, d.up_rb, W, r0, r1, xs, job.nt, ys);
-        else matvec_rows_q8(d.gate_type, job.gate, d.gate_rb, W, r0, r1, xs, job.nt, ys);
+        matvec_rows_q8(d.gate_type, job.gate, d.gate_rb, W, r0, r1, xs, job.nt, ys_g);
+        matvec_rows_q8(d.up_type, job.up, d.up_rb, W, r0, r1, xs, job.nt, ys_u);
+        for (int t = 0; t < job.nt; ++t) {
+            float* gp = g_base + size_t(t) * nr;
+            const float* up = u_base + size_t(t) * nr;
+            for (int i = 0; i < nr; ++i) {
+                gp[i] = (gp[i] * (1.0f / (1.0f + std::exp(-gp[i])))) * up[i];
+            }
+            quantize_q8_1(gp, nr, mq.data() + (size_t(j) * kMaxTokens + t) * (F / 32) + b0);
+        }
     });
-    // SwiGLU, as the GPU kernels: (g * sigmoid(g)) * u, then quantize mid to Q8_1 for down.
-    for (int j = 0; j < n_jobs; ++j) {
-        for (int t = 0; t < jobs[j].nt; ++t) {
-            const float* gp = g.data() + size_t(j) * per_job + size_t(t) * F;
-            const float* up = u.data() + size_t(j) * per_job + size_t(t) * F;
-            float* mp = mid.data() + size_t(j) * per_job + size_t(t) * F;
-            for (int i = 0; i < F; ++i) mp[i] = (gp[i] * (1.0f / (1.0f + std::exp(-gp[i])))) * up[i];
-            quantize_q8_1(mp, F, mq.data() + (size_t(j) * kMaxTokens + t) * (F / 32));
-        }
-    }
     // Phase B: down rows, written straight into each routed slot's down_parts row.
     P.run(n_jobs * down_chunks, [&](int task) {
         const int j = task / down_chunks;
