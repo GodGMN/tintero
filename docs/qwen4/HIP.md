@@ -5660,6 +5660,157 @@ requests, including append and next-turn operations. Logs, the
 isolated builds, `stages.py`, `validate.py`, `perf2.py` and
 `report.json` are in `bench/wy.0gL3` on inference-motor.
 
+### R9700 FP16 mixer RMSNorm at 2,048 tokens
+
+At 2,048 tokens the gfx1201 FP16 prompt mixer assigns one 256-thread
+workgroup to the four streams of a token. The workgroups visit tokens
+in reverse index order. Low block indices now read the last block
+outputs, and high indices write the first normalized rows used by the
+split down projection. Correctness is independent of execution order.
+Each workgroup reads the block output once and shares it across the
+four streams. The scatter FMA, per-stream FP32 reduction tree, single
+barrier and FP32 rounding before narrowing are unchanged. The new
+dispatch requires no extra buffers, launches or block size overrides.
+All other lengths keep their previous dispatch, including 1,024-token
+prefix edits. Decode and verification are unchanged.
+
+**Screening.** Each isolated call followed a device copy restoring
+the residual, block output and scatter weights. The full mixer used
+Q8_0 conversions, two 1,024-row down GEMMs, activation, one up GEMM
+and reduction. Median HIP event times cover 12 batches of eight calls
+in randomized order after two warmup batches.
+
+An experimental XOR swap of the two halves indexed outside the
+grid at 1,536 tokens. Discarded the variant and interrupted sweeps,
+including retries with incorrect GEMM tail sizing and multi-token
+indexing in the standalone harness. The corrected sweep compared
+11 variants at 512, 1,024, 1,536 and 2,048 tokens. Every FP32 residual
+and FP16 normalized element matched bitwise at each size.
+
+At 2,048 tokens the first candidate reversed the stream order, used
+ordinary loads for the residual and non-temporal stores for its update.
+In isolation it reduced RMSNorm from 272.98 to 231.44 µs and the full
+mixer from 730.75 to 613.65 µs. On the resident model at 32K without
+MTP, rocprofv3 showed RMSNorm **increasing** from 315.16 to 334.54 ms
+while the complete mixer intervals fell from 926.01 to 894.99 ms.
+The synthetic setup does not reproduce the preceding model kernels.
+We dropped the store change and screened alternatives directly on
+the model.
+
+**Order and grouping.** The model sweep used a separate experimental
+binary at 32K without MTP. Each of 15 alternatives and a control ran
+once under rocprofv3. The four-stream reverse order had the lowest
+RMSNorm time. The slightly lower mixer intervals with one and two
+streams have not been confirmed in an unprofiled comparison. The
+isolated columns come from a separate run of the final kernels.
+
+| Streams and order | Isolated norm µs | Isolated mixer µs | Model norm ms | Model mixer ms |
+| --- | ---: | ---: | ---: | ---: |
+| One, forward | 273.00 | 729.90 | 315.44 | 936.25 |
+| Four, forward | 267.45 | 736.82 | — | — |
+| One, reverse | 240.33 | 658.93 | 312.41 | 884.78 |
+| Two, reverse | — | — | 310.55 | 886.30 |
+| Four, reverse | 234.90 | 667.36 | 305.72 | 889.27 |
+
+With four streams in reverse order, non-temporal residual stores
+raised model RMSNorm to 332.11 ms. Switching to ordinary loads as
+well raised it to 337.86 ms. The two-stream variant with local fences,
+wave permutations and non-temporal stores took 335.24 ms. Retain the
+existing non-temporal loads and ordinary stores. Cache hit rates were
+not measured.
+
+**Final profile.** Separate rocprofv3 captures of the control and
+the selected build at 32,768 tokens without MTP. Both traces had
+42,219 prefill dispatches. The 1,170 full mixer calls each used
+2,048 tokens. Another 156 calls kept the 1,024-token schedule.
+The new full-block kernel uses 88 VGPRs per thread versus 24.
+Both report 512 bytes LDS and zero scratch per workgroup in the
+trace. Mean full-block normalization fell from 254.68 to 246.14 µs.
+
+| Stage, ms | 5ef28a6f | Four streams in reverse order |
+| --- | ---: | ---: |
+| RMSNorm | 315.146 | 305.179 |
+| Down weight conversion | 15.807 | 17.390 |
+| Down GEMMs | 249.400 | 236.598 |
+| Activation | 9.239 | 9.332 |
+| Up weight conversion | 13.042 | 13.207 |
+| Up GEMM | 118.470 | 118.788 |
+| Reduction | 167.969 | 143.655 |
+| Mixer kernels | 889.072 | 844.150 |
+| Mixer intervals including dispatch gaps | 928.539 | 883.713 |
+| All prefill kernels | 5,181.242 | 5,148.894 |
+
+RMSNorm saved 9.97 ms (3.16%). The largest change was in the final
+reduction, which rereads the normalized streams. The two down GEMMs
+also changed in opposite directions. The mean first call dropped
+from 119.68 to 92.20 µs and the second rose from 81.72 to 98.11 µs.
+The full mixer intervals saved 44.83 ms (4.83%).
+
+**Parity.** The HIP mixer test now includes 1,536, 2,047 and 2,048
+tokens. It checks residuals, normalized streams, hidden rows and
+the FP16 cache bit for bit. On gfx1201, 25 Qwen4 CTest cases passed
+and three skipped. NumPy Hadamard passed separately. The two native
+WMMA tests were unavailable. The engine passed HIP syntax checks on
+gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201, with native WMMA
+omitted on gfx1201.
+
+The diagnostic build matched the WY reference hashes from
+`wy.0gL3/Cboundary{0,1}` and `wy.0gL3/Cfinal{0,1}` in 80 pairs.
+This covers all 248,320 FP32 logits of the last row of each prompt
+and 1,975 subsequent decode or verification rows with top-20 disabled.
+Greedy IDs, draft offer and acceptance counts and prefix reuse also
+matched. The boundary cases used nine output IDs. At each of four
+lengths with MTP off and on, the initial prompt, exact repeat, late
+edit, undo, append and next turn used 33 IDs per request.
+
+**Timing.** The control was the WY build in `wy.0gL3/pass2` at
+`5ef28a6f`. The candidate in `rms.paVV/chosen` changed only
+`mixer.cuh` in the engine. Both ran on the R9700 at 250 W with
+IQ3_XXS, Q8_0 n-grams, FP16 KV, 512 MiB PLE, hipBLASLt, automatic
+prefill sizing, prefix reuse and 260,096 positions. Each MTP mode
+ran A/B/B/A in fresh processes interleaved with the other mode.
+There was no profiler or logit dump. The first request warmed the
+engine using a different first token. Prefill divides input length
+by mean initial prompt time. Decode averages rates for 256 steps
+on the repeat. Edit uses the median of four edit and undo times
+after reusing all but the last 1,024 tokens.
+
+| Tokens | MTP | Prefill tok/s A → B | Change | Decode tok/s A → B | Edit ms A → B |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | off | 6,623.51 → 6,634.72 | +0.17% | 119.06 → 120.67 | 171.62 → 172.17 |
+| 4,096 | on | 6,543.19 → 6,565.44 | +0.34% | 184.42 → 186.25 | 173.77 → 173.98 |
+| 32,768 | off | 6,127.71 → 6,165.00 | +0.61% | 118.62 → 119.92 | 184.11 → 183.96 |
+| 32,768 | on | 6,065.30 → 6,109.15 | +0.72% | 239.15 → 241.67 | 187.21 → 186.91 |
+| 122,880 | off | 5,817.13 → 5,855.59 | +0.66% | 115.11 → 117.01 | 204.22 → 205.41 |
+| 122,880 | on | 5,762.09 → 5,802.92 | +0.71% | 202.30 → 205.50 | 207.39 → 206.89 |
+| 256,000 | off | 5,252.64 → 5,284.93 | +0.61% | 112.74 → 113.86 | 248.91 → 248.72 |
+| 256,000 | on | 5,206.88 → 5,240.77 | +0.65% | 184.77 → 187.28 | 249.88 → 249.97 |
+
+All 12 pairs from 32K through 250K favored the candidate. At
+256,000 tokens it saved 298 ms without MTP and 318 ms with MTP.
+The first control process in each mode had slower decode. In the
+reverse pairs, decode changes ranged from −0.19% to +0.20%.
+Edit medians changed by −0.50 to +1.18 ms with no consistent
+direction. Neither decode nor prefix edits show a reliable gain.
+All 192 timed requests matched on prompt hashes, generated IDs,
+draft counts and prefix reuse within each case and mode.
+
+**4K follow-up.** The first pair without MTP was 0.10% slower and
+the reverse pair was 0.44% faster. A second A/B/B/A sweep measured
+ten initial prompts per process, alternating with another 4K prompt
+whose first token differed. All 80 measured requests reused zero
+tokens and matched the reference IDs and draft counts. With 20
+samples per binary and mode, median times fell from 617.462 to
+616.006 ms without MTP (+0.24% throughput) and from 625.116 to
+622.811 ms with MTP (+0.37%). Without MTP the first pair of process
+medians still differed by only 0.104 ms in favor of the control.
+The 4K effect is small compared with the timing variation.
+
+Scripts, traces, raw results and binaries are in `bench/rms.paVV`
+on inference-motor. The final comparison used `chosen/build`,
+`trace2.py`, `validate2.py`, `timing2.py`, `report.json` and
+`short4k.py`. The `replay` and `search` builds are experimental.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

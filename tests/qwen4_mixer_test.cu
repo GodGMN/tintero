@@ -197,7 +197,8 @@ int main() {
 
     test_decode();
     // Exercise all four remainders and both ends of the tiled range.
-    for (int tokens : {252, 255, 256, 257, 508, 511, 512, 513, 514, 515, 516, 1024, 1025, 1028})
+    for (int tokens : {252, 255, 256, 257, 508, 511, 512, 513, 514, 515, 516, 1024, 1025, 1028,
+                       1536, 2047, 2048})
         test_mixer(tokens);
     std::puts("gfx1201 mixer matches the FP32 and FP16 references");
     return 0;
