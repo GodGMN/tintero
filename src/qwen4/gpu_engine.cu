@@ -19011,7 +19011,8 @@ struct GpuModel::Impl {
         std::vector<uint32_t> profile_hot;  // persisted hot-expert prior loaded from disk
         std::string profile_path;
         bool prefill_lfu = env_flag_default_on("TINTERO_QWEN4_PREFILL_LFU");
-        bool selective_admit = env_flag("TINTERO_QWEN4_SELECTIVE_ADMIT");
+        int selective_admit_env = env_tristate("TINTERO_QWEN4_SELECTIVE_ADMIT");
+        bool selective_admit = (selective_admit_env == 1);
         qwen4::SelectiveAdmitParams admit_params{};
         long usage_rounds = 0;
         bool doorbell_verify_round = false;
@@ -20185,11 +20186,26 @@ struct GpuModel::Impl {
             } else {
                 P.pool.alloc_static(init_pool_bytes);
             }
-            // Under doorbell mode, miss batches execute synchronously per layer, so 8 bypass rows
-            // (bypass_per_bank=4) suffice for cold bypasses while reclaiming 32+ resident slots across pools.
+            cache.total_rows += P.rows;
+            total_vram_bytes += P.pool.mapped;
+        }
+        {
+            const double cov = double(cache.total_rows) / double(std::max(1, n_offloaded * n_experts));
+            cache.selective_admit = (cache.selective_admit_env == 1) ||
+                                    (cache.selective_admit_env < 0 && use_doorbell_opt && cov < 0.65);
+            cache.admit_params = qwen4::default_selective_admit(cov);
+            cache.admit_params.decay = std::clamp(parse_env_float("TINTERO_QWEN4_USAGE_DECAY", cache.admit_params.decay), 0.50f, 0.995f);
+            cache.admit_params.fetch_min = std::max(0.0f, parse_env_float("TINTERO_QWEN4_FETCH_MIN", cache.admit_params.fetch_min));
+            cache.admit_params.fetch_margin = std::max(0.0f, parse_env_float("TINTERO_QWEN4_FETCH_MARGIN", cache.admit_params.fetch_margin));
+        }
+        for (auto& P : cache.pools) {
+            // Under doorbell mode, miss batches execute synchronously per layer; reserve enough
+            // DMA bypass staging rows so cold speculative misses skip VRAM eviction cleanly.
             int default_bpb = (doorbell_bypass_opt && P.rows >= n_experts + 32)
                 ? std::max(k_used, 16)
-                : (use_doorbell_opt ? std::max(2, k_used / 2) : k_used);
+                : (cache.selective_admit
+                    ? ((cache.pools.size() == 1 && P.rows >= n_experts + 32) ? 8 : (P.rows >= n_experts + 24 ? 6 : 4))
+                    : (use_doorbell_opt ? std::max(2, k_used / 2) : k_used));
             if (const char* bpb_env = std::getenv("TINTERO_QWEN4_BYPASS_PER_BANK"); bpb_env && *bpb_env) {
                 default_bpb = std::clamp(std::atoi(bpb_env), 0, 16);
             }
@@ -20209,15 +20225,6 @@ struct GpuModel::Impl {
             P.score.assign(P.rows, 0);
             P.stamp.assign(P.rows, 0);
             std::memset(P.score_buckets, 0, sizeof(P.score_buckets));
-            cache.total_rows += P.rows;
-            total_vram_bytes += P.pool.mapped;
-        }
-        {
-            const double cov = double(cache.total_rows) / double(std::max(1, n_offloaded * n_experts));
-            cache.admit_params = qwen4::default_selective_admit(cov);
-            cache.admit_params.decay = std::clamp(parse_env_float("TINTERO_QWEN4_USAGE_DECAY", cache.admit_params.decay), 0.50f, 0.995f);
-            cache.admit_params.fetch_min = std::max(0.0f, parse_env_float("TINTERO_QWEN4_FETCH_MIN", cache.admit_params.fetch_min));
-            cache.admit_params.fetch_margin = std::max(0.0f, parse_env_float("TINTERO_QWEN4_FETCH_MARGIN", cache.admit_params.fetch_margin));
         }
 
         // Single flat GPU lookup table d_row_of[n_blocks * n_experts] initialized to -1.
@@ -20628,11 +20635,12 @@ struct GpuModel::Impl {
             }
         }
 
-        std::fprintf(stderr, "tintero: Qwen4 expert cache: %d of %d experts, %.2f GiB (%zu size %s, overlap=%s)\n",
+        std::fprintf(stderr, "tintero: Qwen4 expert cache: %d of %d experts, %.2f GiB (%zu size %s, overlap=%s, selective_admit=%s)\n",
                      cache.total_rows, n_offloaded * n_experts,
                      double(total_vram_bytes) / double(size_t(1) << 30),
                      cache.pools.size(), cache.pools.size() == 1 ? "class" : "classes",
-                     split_hit_overlap ? "on" : "off");
+                     split_hit_overlap ? "on" : "off",
+                     cache.selective_admit ? "on" : "off");
         if (host_store.active) {
             const int total_exp = n_offloaded * n_experts;
             const char* tier_mode = host_store.all_in_ram
@@ -20656,6 +20664,50 @@ struct GpuModel::Impl {
                     out_victim_usage = 0.0f;
                     return r;
                 }
+            }
+        }
+        static const bool sample_u = env_flag("TINTERO_QWEN4_SAMPLE_VICTIMS");
+        if (sample_u && host_store.all_in_ram && P.free_rows == 0 && nrows > 64) {
+            int s_best_r = -1;
+            bool s_best_cold = false;
+            float s_best_u = std::numeric_limits<float>::infinity();
+            uint32_t s_best_pf = std::numeric_limits<uint32_t>::max();
+            uint32_t s_best_stamp = std::numeric_limits<uint32_t>::max();
+            const int stride = (nrows > 128) ? 37 : 1;
+            int idx = P.hand - base;
+            if (idx < 0 || idx >= nrows) idx = 0;
+            P.hand = base + ((idx + 1) % nrows);
+            for (int k = 0; k < 64; ++k) {
+                const int r = base + idx;
+                idx += stride;
+                if (idx >= nrows) idx -= nrows;
+                if (P.stamp[r] == cur_call) continue;
+                const int owner = P.owner[r];
+                if (owner < 0) {
+                    out_victim_usage = 0.0f;
+                    return r;
+                }
+                const bool cold = (P.score[r] == 0);
+                const float u = cold ? 0.0f : cache.usage[owner];
+                const uint32_t pf = cold ? cache.prefill_freq[owner] : 0u;
+                const uint32_t st = P.stamp[r];
+                bool better = (s_best_r < 0);
+                if (!better) {
+                    if (cold != s_best_cold) better = cold;
+                    else if (cold) better = (pf != s_best_pf) ? (pf < s_best_pf) : (st < s_best_stamp);
+                    else better = (u != s_best_u) ? (u < s_best_u) : (st < s_best_stamp);
+                }
+                if (better) {
+                    s_best_r = r;
+                    s_best_cold = cold;
+                    s_best_u = u;
+                    s_best_pf = pf;
+                    s_best_stamp = st;
+                }
+            }
+            if (s_best_r >= 0) {
+                out_victim_usage = s_best_cold ? 0.0f : s_best_u;
+                return s_best_r;
             }
         }
         const bool prefer_ram_backed = cache.coop_tier && host_store.active && !host_store.all_in_ram;
