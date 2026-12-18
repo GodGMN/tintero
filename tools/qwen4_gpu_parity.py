@@ -1047,7 +1047,9 @@ def test_prefix(engine, model, tmp, chunk, label, settings=None, draft=None):
         ("repeat", edited[:c + 4], c + 4, None),
     ]
     lines = [request_line(prompt, image) for _, prompt, _, image in steps]
-    env = dict(settings or {}, TINTERO_QWEN4_PREFILL_CHUNK=str(c))
+    # A turn resumed from live state reuses more tokens and rounds differently from a cold prefill.
+    # The reuse counts and the exact logits below are those of the saved checkpoints alone.
+    env = dict({"TINTERO_QWEN4_PREFIX_TURN": "0"}, **(settings or {}), TINTERO_QWEN4_PREFILL_CHUNK=str(c))
     _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
     _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
     return compare_prefix(f"{label}, chunks of {c}", [(name, reuse, image is not None) for name, _, reuse, image in steps],
