@@ -140,6 +140,35 @@ __device__ __forceinline__ int32_t sign_u8x4_i8(uint32_t g, uint32_t s4) {
     return static_cast<int32_t>((g ^ (m * 0xFFu)) + m);
 }
 
+#if QWEN4_DEVICE_RDNA4_WMMA
+struct Iq3SGroup {
+    int32_t w[8];
+    float scale;
+};
+
+// One lane stages 32 IQ3_S weights for the WMMA tile. The 110-byte
+// blocks guarantee only two-byte alignment for the grid indices.
+__device__ __forceinline__ Iq3SGroup decode32_iq3_s(const uint8_t* blk, int ib32) {
+    Iq3SGroup g{};
+    const uint32_t sc = (blk[106 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 15u;
+    g.scale = ld_half_aligned2(blk) * float(1u + 2u * sc);
+    const uint32_t qh = blk[66 + ib32];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t pair = ld_u16_aligned2(blk + 2 + 8 * ib32 + (j & ~1));
+        const uint32_t idx = ((pair >> (8 * (j & 1))) & 255u) | ((qh << (8 - j)) & 256u);
+        const uint32_t signs = blk[74 + 4 * ib32 + j / 2] >> (4 * (j & 1));
+        const uint32_t v = __ldg(d_iq3s_grid + idx);
+        // All grid bytes are nonzero, so subtracting from 4 packed
+        // copies of 256 negates each byte independently (modulo 2^32).
+        // Spread the four sign bits into bit 2 of selectors 0,1,2,3.
+        const uint32_t sel = (((signs & 15u) * 0x00810204u) & 0x04040404u) | 0x03020100u;
+        g.w[j] = __builtin_amdgcn_perm(0x01010100u - v, v, sel);
+    }
+    return g;
+}
+#endif
+
 // Unpack 4 non-zero unsigned grid bytes (in [1..127]) with 4 sign bits into 4 signed floats.
 __device__ __forceinline__ void unpack_u8x4_signed_f32(uint32_t g, uint32_t s4, float w[4]) {
     const int32_t sg = sign_u8x4_i8(g, s4);

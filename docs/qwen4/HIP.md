@@ -5811,6 +5811,126 @@ on inference-motor. The final comparison used `chosen/build`,
 `trace2.py`, `validate2.py`, `timing2.py`, `report.json` and
 `short4k.py`. The `replay` and `search` builds are experimental.
 
+### R9700 joint IQ3_S group decoding during MoE prefill
+
+The GSQ-RCO IQ3_XXS checkpoint mixes formats. Its IQ3_S expert
+weights account for 36 gate/up and 30 down tensors. Each live lane
+of the tiled WMMA path already owns 32 weights. In `3ba497e3` the
+compiler unrolls four eight-weight decoders and coalesces their
+index and sign loads. Explicitly grouping the reads alone gave
+little benefit.
+
+The gfx1201 specialization computes the group's scale once, uses
+the eight high index bits from one byte and keeps the two-byte
+alignment guaranteed by the 110-byte blocks. Each grid lookup
+returns four nonzero magnitudes. Subtraction from `0x01010100`
+gives the four bytewise negatives modulo 2³². A single
+`v_perm_b32` selects positive or negative bytes using four sign
+bits. Returning the packed weights and scale by value lets the
+compiler schedule this work without an output pointer. Both
+16-weight halves receive the same scale. The input format, LDS
+layout, inactive lanes, accumulation order and token generation
+kernels are unchanged.
+
+**Isolated kernels.** Six routing histograms from one IQ3_S layer
+were replayed with synthetic weights, activations and shuffled
+token indices. The 2,048-token cases combine consecutive 1,024-token
+histograms. HIP events measured 15 batches of three launches after
+three warm-up batches, shuffling variant order each time. The table
+sums the six per-case medians in µs. Every byte of the gate/up Q8
+output and scale pairs and the independent FP32 down output matched.
+
+| Tokens | Projection | Baseline µs | Joint µs | Time change |
+| ---: | :--- | ---: | ---: | ---: |
+| 1,024 | gate/up | 4,435.4 | 4,282.5 | −3.45% |
+| 1,024 | down | 2,221.2 | 2,184.0 | −1.68% |
+| 2,048 | gate/up | 8,217.4 | 7,800.7 | −5.07% |
+| 2,048 | down | 4,077.3 | 3,989.8 | −2.15% |
+
+**Discarded variants.** At 2,048 tokens, grouping the reads with
+the old sign arithmetic changed gate/up by +0.88% and down by
+−0.12% in elapsed time. Wide copies increased down time by 16.73%
+and introduced scratch. A 32 KiB signed grid indexed by code and
+sign nibble cost 17.78% more on gate/up and 31.98% more on down
+with paired index loads. Passing the output array by reference
+with the byte permutation saved 3.04% on gate/up but cost 0.15%
+on down. Its 32K model trace saved 7.53 ms on IQ3_S gate/up and
+lost 7.15 ms on IQ3_S down. Only the by-value variant proceeded
+to the full timing sweep.
+
+**32K profile.** One rocprofv3 trace per build without MTP captured
+42,219 prefill kernels each. IQ3_S gate/up took 368.819 → 357.576 ms
+(306 launches) and down took 332.375 → 326.689 ms (1,920 launches).
+Together they saved 16.929 ms, about 0.33% of baseline GPU kernel
+time. Both builds used 128 VGPRs for gate/up, 120 for down, 16 KiB
+LDS per block and zero scratch. Total kernel time went from
+5,124.296 to 5,129.916 ms, including 932.139 → 945.049 ms in
+Flash Attention. Comparing all 2,150 device function bodies in the
+two `gpu_engine.cu` objects found just 11 differences, all IQ3_S
+MoE tile specializations. Both Flash Attention bodies were identical.
+Use the unprofiled comparison below for end-to-end effects.
+
+**Validation.** The GPU unit test compared all 512 grid entries
+under all 16 sign nibbles against the eight-weight decoder across
+128 consecutive blocks. It also checked the FP32 scale bits. All
+25 executed Qwen4 CTests passed. The NumPy Hadamard test passed
+separately and two WMMA parity tests were skipped. HIP syntax checks
+passed for gfx1030, gfx1100, gfx1151, gfx1200 and gfx1201 with
+native RDNA4 WMMA disabled on the last target.
+
+The diagnostic builds compared 80 pairs against saved `3ba497e3`
+results. Each MTP mode covered 16 boundary prompts (1,023 through
+13,312 tokens) and six requests at each of four lengths (initial,
+repeat, edit, undo, append and next turn). SHA-256 digests of the
+full FP32 prompt rows and all 1,975 decode/verification rows matched.
+Generated IDs, draft counts offered and accepted, and reused token
+counts also matched.
+
+**Unprofiled A/B.** A was `3ba497e3` and B used the joint decoder.
+Both ran the same IQ3_XXS checkpoint with Q8_0 n-grams, FP16 KV,
+512 MiB PLE, hipBLASLt enabled, 260,096 positions, prefix reuse
+and automatic prefill sizing at 250 W. The process order was A−,
+A+, B−, B+, B+, B−, A+, A− where + denotes MTP. Each process
+warmed up with a different first token. Prefill divides prompt
+length by mean initial prompt time. Decode averages rates for
+256 steps on the full repeat. Edit is the median of four edit
+and undo times after reusing all but the last 1,024 tokens.
+
+| Tokens | MTP | Prefill tok/s A → B | Change | Decode tok/s A → B | Edit ms A → B |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 4,096 | off | 6,644.25 → 6,661.37 | +0.258% | 118.79 → 120.53 | 171.86 → 171.14 |
+| 4,096 | on | 6,569.09 → 6,579.34 | +0.156% | 184.18 → 186.07 | 173.94 → 173.22 |
+| 32,768 | off | 6,168.70 → 6,186.43 | +0.287% | 118.72 → 119.88 | 184.36 → 183.72 |
+| 32,768 | on | 6,112.17 → 6,128.86 | +0.273% | 238.17 → 241.42 | 186.97 → 186.24 |
+| 122,880 | off | 5,856.86 → 5,873.07 | +0.277% | 115.11 → 117.01 | 204.41 → 203.99 |
+| 122,880 | on | 5,807.24 → 5,820.33 | +0.225% | 202.48 → 205.38 | 206.42 → 207.02 |
+| 256,000 | off | 5,286.54 → 5,291.55 | +0.095% | 112.75 → 113.89 | 248.78 → 248.47 |
+| 256,000 | on | 5,243.12 → 5,254.42 | +0.215% | 186.05 → 187.42 | 250.19 → 249.21 |
+
+The candidate won 15 of 16 paired prefill comparisons. It saved
+14.6–15.2 ms at 32K and 47.6–57.9 ms at 120K. All 192 measured
+requests matched the prompt hashes, generated IDs, draft counts and
+prefix reuse across builds. The first A process in each mode had
+slower decode. Reversing the order gave −0.15% to +0.08% in decode.
+Edit medians moved by less than 1 ms. Neither result establishes a
+repeatable benefit for token generation or prefix editing.
+
+**250K follow-up without MTP.** The initial pairs were −0.059%
+and +0.249%. A separate B/A/A/B sweep went straight from warm-up
+to the same 256,000-token prompt. Both additional pairs favored B
+(+0.550% and +0.248%). Mean prompt time in the follow-up fell
+from 48,349.104 to 48,157.102 ms. Across all four pairs the
+throughput difference was +0.246%. The effect is small enough
+that a single run can give the opposite sign.
+
+The isolated builds and data are in `bench/iq32.8MtW` on
+inference-motor. The final candidate is in `candidate/build`.
+Use `final3.py` and `micro3.py` for the isolated comparison,
+`stages3.py` for the traces, `validate23.py` for diagnostic parity,
+`timing23.py` and `report.json` for the main sweep and `confirm.py`
+for the follow-up. The `chosen` directory holds the discarded
+output-array build.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

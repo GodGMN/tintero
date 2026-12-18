@@ -9175,6 +9175,14 @@ template <Quant Q>
 __device__ __forceinline__ IqWeightGroup decode_iq_group(const uint8_t* blk, int ib32, bool live) {
     IqWeightGroup g{};
     if (!live) return g;
+#if QWEN4_DEVICE_RDNA4_WMMA
+    if constexpr (Q == QUANT_IQ3_S) {
+        const auto group = iq_lowbit::decode32_iq3_s(blk, ib32);
+        __builtin_memcpy(g.w, group.w, sizeof(g.w));
+        g.d[0] = g.d[1] = group.scale;
+        return g;
+    }
+#endif
     #pragma unroll
     for (int l = 0; l < 4; ++l) {
         float db, delta;
