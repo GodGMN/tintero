@@ -5362,6 +5362,90 @@ MTP modes, including the fixed-checkpoint cache miss. All 2,351
 cap readings during automatic selection and disk tests were 250 W.
 The validation artifacts are in `bench/defaults.6Xs5` on inference-motor.
 
+### R9700 split FP16 mixer experiment
+
+On the resident gfx1201 IQ3_XXS model, set
+`TINTERO_QWEN4_RDNA4_SPLIT_MIXER=1` to try two complete 1,024-row
+mixers within a full 2,048-token prompt block. Leave the chunk,
+split GEMM and adaptive prefix settings unset. The default stays
+off. This experiment requires the split prompt path, FP16 mixer
+and activation, a pending residual update and enough FP16 hidden
+cache for the whole block. Decode, verification and the two final
+1,024-token blocks keep their existing paths.
+
+The first half completes both projections and the reduction before
+the second starts. The halves reuse temporary buffers on one stream.
+Residuals, block outputs, scatter weights and both hidden outputs
+advance by the row offset. Only the complete result is marked as
+cached. The two FP16 reduction inputs total 32 MiB per half versus
+64 MiB in a full block. We did not measure cache hit rates.
+
+**Profile.** One rocprofv3 kernel trace per binary at 32K without MTP.
+Times sum all mixers beginning with the specialized FP16 RMSNorm,
+including the two final 1,024-token blocks. The last row extends each
+interval to the start of the next kernel after the reduction.
+
+| Stage, ms | Published | Split mixer |
+| --- | ---: | ---: |
+| RMSNorm | 314.955 | 301.881 |
+| Down weight conversion | 16.044 | 28.799 |
+| Down GEMM | 247.438 | 219.347 |
+| Activation | 9.241 | 11.711 |
+| Up weight conversion | 13.273 | 20.772 |
+| Up GEMM | 118.474 | 128.989 |
+| Reduction | 169.608 | 89.181 |
+| Sum of kernels | 889.033 | 800.680 |
+| Including dispatch gaps | 928.513 | 866.938 |
+
+The reduction saved 80.4 ms. Six extra launches per full mixer
+increased total prompt dispatches from 42,219 to 49,239. The
+additional conversions and the slower up GEMM absorbed some of the
+gain. The complete mixer intervals saved 61.6 ms under profiling.
+
+**Validation.** With top-20 disabled, SHA-256 matched on the full
+248,320 FP32 logits of the last prompt row and on all 1,975 subsequent
+decode or verification rows across 80 prompt pairs. Greedy IDs, draft
+counts and reused token counts also matched. The six operations from
+the adaptive prefill test used 33 output IDs at four lengths with MTP
+off and on. Another 32 pairs used the 16 growing boundary cases with
+nine IDs per request. The reference hashes up to 120K and the boundary
+cases came from `defaults.6Xs5`. The 250K reference ran fresh with
+260,096 positions. A late edit at 256,000 reused 254,976 tokens.
+
+**Timing.** On 18 December 2026 the Ryzen 9 9900X and R9700 at 250 W
+ran the published `defaults.6Xs5/replay/build/tintero` (A) and the
+isolated candidate (B) with hipBLASLt, FP16 KV, 512 MiB PLE, prefix
+reuse, 260,096 positions and automatic block selection. No profiler
+or logits dumps. Each mode used A/B/B/A in fresh processes, with and
+without three-step MTP interleaved. Each process warmed on unrelated
+4K input, then ran 4K prose and 32K, 120K and 250K code prompts.
+Each initial rate divides the prompt length by the median prompt
+time. Repeat decode covers 256 steps after the first token. Edits
+include undo. Each cell has two observations per variant, four for
+edits. Times are milliseconds and rates are tokens/s.
+
+| Tokens | MTP | Initial A / B | Prefill A / B | Gain | Decode A / B | Edit A / B |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | Off | 631.7 / 625.6 | 6484.27 / 6547.39 | +0.97% | 118.45 / 120.67 | 174.9 / 174.4 |
+| 4,096 | On | 635.8 / 630.3 | 6442.33 / 6498.96 | +0.88% | 184.36 / 185.88 | 175.1 / 175.2 |
+| 32,768 | Off | 5441.1 / 5384.4 | 6022.33 / 6085.72 | +1.05% | 119.13 / 119.83 | 187.5 / 186.5 |
+| 32,768 | On | 5485.6 / 5438.3 | 5973.41 / 6025.44 | +0.87% | 239.94 / 241.18 | 188.8 / 187.8 |
+| 122,880 | Off | 21511.2 / 21241.3 | 5712.37 / 5784.95 | +1.27% | 115.48 / 116.99 | 207.5 / 207.8 |
+| 122,880 | On | 21658.9 / 21452.7 | 5673.42 / 5727.96 | +0.96% | 204.10 / 205.50 | 209.2 / 209.6 |
+| 256,000 | Off | 49456.8 / 48969.7 | 5176.23 / 5227.72 | +0.99% | 112.19 / 113.82 | 252.0 / 252.0 |
+| 256,000 | On | 49850.6 / 49416.0 | 5135.35 / 5180.51 | +0.88% | 185.99 / 187.27 | 252.0 / 252.6 |
+
+All 16 paired initial prefills favored B. At 250K the median savings
+were 487 ms without MTP and 435 ms with MTP. All 192 measured
+requests matched on input IDs, generated IDs, draft counts and
+prefix reuse within each case and mode. The first A process in each
+mode had slower decode. In the reverse pair the decode rates were
+within 0.1% at all four lengths, so these results do not establish
+a decode gain. Median edit latency changed by at most 1.1 ms.
+Keep this path opt-in pending more workloads and repetitions.
+The traces, raw measurements and validation hashes are in
+`bench/mixer.zbiA` on inference-motor.
+
 ## Test kit
 
 `tools/qwen4_hip_testkit.sh` runs every step, keeps going after a failure, and packs the logs into one `.tar.gz`. The parity step needs `numpy`.

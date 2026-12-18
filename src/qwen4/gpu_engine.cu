@@ -12970,6 +12970,7 @@ struct GpuModel::Impl {
     bool gfx1201 = false;
     bool rdna4_fp16 = false;
     bool rdna4_mixer = false;
+    bool split_mixer = false;
     bool rdna4_hc_sum = false;
     bool rdna4_recurrent = false;
     bool rdna4_recurrent_decode = false;
@@ -13290,6 +13291,7 @@ struct GpuModel::Impl {
             rdna4_grouped_moe = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_GROUPED_MOE");
             rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
             rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
+            split_mixer = rdna4_mixer && env_flag("TINTERO_QWEN4_RDNA4_SPLIT_MIXER");
             rdna4_hc_sum = rdna4_mixer && env_flag_default_on("TINTERO_QWEN4_RDNA4_HC_SUM");
 #ifndef QWEN4_NO_RDNA4_WMMA
             rdna4_moe_down = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_DOWN");
@@ -15987,6 +15989,40 @@ struct GpuModel::Impl {
 #ifdef STRATA_USE_HIP
             const bool mixer_fp16 = rdna4_mixer && reading_prompt && width == 2048 && streams == 4 &&
                                     norm_16_mode == 1 && gate_16_mode == 1;
+            // Finish both projections and the reduction while each half's
+            // norm and gate are still hot. Scratch is reused on the same stream.
+            if (split_mixer && split_prompt_gemm && M == 2048 && mixer_fp16 && rdna4_fp16 &&
+                combine_pending && !verifying && d_hidden_f16.bytes >= size_t(M) * width * sizeof(__half)) {
+                constexpr int rows = 1024;
+                const int ch = streams * width;
+                const float alpha = 1.0f, beta = 0.0f;
+                d_linear_half.alloc(size_t(rows) * rank * sizeof(__half));
+                for (int first = 0; first < M; first += rows) {
+                    float* scatter = d_scatter.as<float>() + first * streams;
+                    launch_mixer_rmsnorm_fp16(
+                        d_residual.as<float4>() + first * ch / 4, reinterpret_cast<const float4*>(mx.d_gamma),
+                        d_norm.as<__half>(), eps, d_block_out.as<float4>() + first * width / 4, scatter, rows, stream);
+                    const void* down = get_f16_weight(mx.down);
+                    if (!(in_prefill_mode && dense_wmma_enabled() &&
+                          qwen4::dense_wmma::launch_gemm(down, d_norm.ptr, d_down_out.as<float>(), rows, down_rows, ch, stream))) {
+                        gemm_16_f32_rows(cublas, down_rows, rows, ch, down, ch, d_norm.ptr, ch, d_down_out.as<float>(),
+                                         CUDA_R_16F, false, "cublasGemmEx fp16 hc_down");
+                    }
+                    hc_low_act_kernel<<<(rows * down_rows + 255) / 256, 256, 0, stream>>>(
+                        d_down_out.as<float>(), d_linear_half.as<__half>(), scatter, rank, streams, down_rows, mx.merged, rows);
+                    const void* up = get_f16_weight(mx.up);
+                    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, ch, rows, rank, &alpha,
+                                              up, CUDA_R_16F, rank, d_linear_half.ptr, CUDA_R_16F, rank,
+                                              &beta, d_gate.ptr, CUDA_R_16F, ch, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP), "cublasGemmEx fp16 hc_up");
+                    mixer_reduce_fp16_kernel<<<rows * 16, 64, 0, stream>>>(
+                        d_norm.as<__half>(), d_gate.as<__half>(), d_hidden.as<float>() + first * width,
+                        d_hidden_f16.as<__half>() + first * width);
+                }
+                combine_pending = false;
+                hidden_f16_rows = M;
+                return;
+            }
             if (mixer_fp16 && combine_pending) {
                 launch_mixer_rmsnorm_fp16(
                     d_residual.as<float4>(), reinterpret_cast<const float4*>(mx.d_gamma), d_norm.as<__half>(),
