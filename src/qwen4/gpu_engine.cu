@@ -15217,7 +15217,7 @@ struct GpuModel::Impl {
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                 const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                 if (free_b < need_extra + min_free) {
-                    shrink_vram_pools((need_extra + min_free) - free_b);
+                    shrink_vram_pools((need_extra + min_free) - free_b, /*record_borrowed=*/true);
                 }
             }
         }
@@ -15332,13 +15332,22 @@ struct GpuModel::Impl {
         }
         if (!retain) {
             grow_vram_pools();
+            const bool lazy_refill = env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL");
             if (zero_copy_slabs_ready) {
                 // With lazy loading, zero-copy decode reads missed experts from host RAM and
                 // adapt_vram_cache_after_round fills the free rows with the experts it misses.
-                if (!env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) fill_free_vram_rows_from_host();
+                if (!lazy_refill) {
+                    restore_prefill_borrowed_rows();
+                    fill_free_vram_rows_from_host();
+                } else {
+                    cache.prefill_borrowed.clear();
+                }
                 sync_d_row_of_full();
-            } else if (!host_store.all_in_ram || !env_flag("TINTERO_QWEN4_LAZY_AFTER_PREFILL")) {
+            } else if (!host_store.all_in_ram || !lazy_refill) {
+                restore_prefill_borrowed_rows();
                 warm_vram_cache_for_decode(/*allow_replace_cold=*/true);
+            } else {
+                cache.prefill_borrowed.clear();
             }
         } else if (zero_copy_slabs_ready) {
             sync_d_row_of_full();
@@ -18971,10 +18980,19 @@ struct GpuModel::Impl {
         std::vector<int> owner;      // row -> layer * n_experts + expert, or -1
         std::vector<uint16_t> score; // decayed decode frequency [0..512]; 0 = prefill/cold
         std::vector<uint32_t> stamp; // call that last required the row
+        std::vector<float> row_usage; // flat L1-resident EMA usage per row (-1 = empty, 0 = cold prefill)
         uint32_t score_buckets[8] = {}; // occupied resident row counts per decode threshold bucket
+    };
+    struct BorrowedRow {
+        int pool;
+        int key;
+        uint16_t score;
+        uint32_t stamp;
+        float usage;
     };
     struct ExpertCache {
         std::vector<VramPool> pools;
+        std::vector<BorrowedRow> prefill_borrowed;
         std::vector<int> layer_pool;       // layer id -> index in pools, or -1 if resident
         std::vector<int> offload_layer;    // layer id -> dense index [0..n_offloaded) for HostExpertStore
         std::vector<int> offload_to_layer; // dense index [0..n_offloaded) -> layer id
@@ -19187,6 +19205,7 @@ struct GpuModel::Impl {
                     P.owner[r] = key;
                     P.score[r] = 1;
                     P.stamp[r] = 0;
+                    P.row_usage[r] = !cache.usage.empty() ? cache.usage[key] : 0.0f;
                     ++P.score_buckets[score_bucket(1)];
                     --P.free_rows;
                     cache.row_of[key] = r;
@@ -19396,7 +19415,8 @@ struct GpuModel::Impl {
                     }
                     P.owner[r] = key;
                     P.score[r] = init_sc;
-                    P.stamp[r] = cache.call;
+                    P.stamp[r] = (request_start > 0) ? (request_start - 1) : 0;
+                    P.row_usage[r] = (init_sc == 0 || cache.usage.empty()) ? 0.0f : cache.usage[key];
                     ++P.score_buckets[score_bucket(init_sc)];
                     --P.free_rows;
                     cache.row_of[key] = r;
@@ -19459,7 +19479,8 @@ struct GpuModel::Impl {
                     }
                     set_occupied_score(P, cr.row, init_sc);
                     P.owner[cr.row] = key;
-                    P.stamp[cr.row] = cache.call;
+                    P.stamp[cr.row] = (request_start > 0) ? (request_start - 1) : 0;
+                    P.row_usage[cr.row] = (init_sc == 0 || cache.usage.empty()) ? 0.0f : cache.usage[key];
                     cache.row_of[key] = cr.row;
                     total_copied += nbytes;
                     ++total_seeded;
@@ -19711,7 +19732,64 @@ struct GpuModel::Impl {
         }
     }
 
-    void shrink_vram_pools(size_t need_bytes) {
+    // Restore exact residents borrowed from VRAM pools by enter_prefill_mode() so
+    // long prefills (4K/16K/32K) do not erase recently-learned decode working sets.
+    void restore_prefill_borrowed_rows() {
+        if (cache.prefill_borrowed.empty()) return;
+        if (!host_store.active || cache.pools.empty()) {
+            cache.prefill_borrowed.clear();
+            return;
+        }
+        auto& br = cache.prefill_borrowed;
+        std::sort(br.begin(), br.end(), [&](const BorrowedRow& a, const BorrowedRow& b) {
+            const bool ha = a.score > 0, hb = b.score > 0;
+            if (ha != hb) return ha;
+            if (a.usage != b.usage) return a.usage > b.usage;
+            if (a.score != b.score) return a.score > b.score;
+            return a.stamp > b.stamp;
+        });
+        int restored = 0;
+        std::vector<int> next_scan(cache.pools.size(), 0);
+        for (size_t pi = 0; pi < cache.pools.size(); ++pi) next_scan[pi] = cache.pools[pi].bypass_rows;
+        for (const auto& item : br) {
+            if (item.pool < 0 || item.pool >= static_cast<int>(cache.pools.size())) continue;
+            if (item.key < 0 || item.key >= static_cast<int>(cache.row_of.size())) continue;
+            if (cache.row_of[item.key] >= 0) continue;
+            VramPool& P = cache.pools[item.pool];
+            if (P.free_rows <= 0) continue;
+            const int lid = item.key / n_experts;
+            const int e = item.key % n_experts;
+            const int ol = cache.offload_layer[lid];
+            if (ol < 0) continue;
+            const int hslot = host_store.loc[size_t(ol) * n_experts + e];
+            if (hslot < 0) continue;
+            int r = next_scan[item.pool];
+            while (r < P.rows && P.owner[r] >= 0) ++r;
+            if (r >= P.rows) continue;
+            next_scan[item.pool] = r + 1;
+            const auto& HP = host_store.pools[host_store.layer_pool[ol]];
+            const size_t nbytes = host_store.disk[size_t(ol) * n_experts + e].slot_bytes();
+            const uint8_t* src = HP.slot_ptr(hslot);
+            uint8_t* dst = P.pool.as<uint8_t>() + size_t(r) * P.row_bytes;
+            check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, copy_stream),
+                       "restore borrowed prefill vram row");
+            P.owner[r] = item.key;
+            P.score[r] = item.score;
+            P.stamp[r] = item.stamp;
+            P.row_usage[r] = (item.score == 0 || cache.usage.empty()) ? 0.0f : cache.usage[item.key];
+            ++P.score_buckets[score_bucket(item.score)];
+            --P.free_rows;
+            cache.row_of[item.key] = r;
+            ++restored;
+        }
+        br.clear();
+        if (restored > 0) {
+            check_cuda(cudaStreamSynchronize(copy_stream), "sync restored borrowed rows");
+            sync_d_row_of_full();
+        }
+    }
+
+    void shrink_vram_pools(size_t need_bytes, bool record_borrowed = false) {
         if (!elastic_enabled || cache.pools.empty() || need_bytes == 0) return;
         check_cuda(cudaStreamSynchronize(copy_stream), "sync copy_stream before pool shrink");
         check_cuda(cudaStreamSynchronize(stream), "sync stream before pool shrink");
@@ -19726,7 +19804,8 @@ struct GpuModel::Impl {
 
         size_t freed = 0;
         bool any_changed = false;
-        for (auto& P : cache.pools) {
+        for (size_t pi = 0; pi < cache.pools.size(); ++pi) {
+            VramPool& P = cache.pools[pi];
             if (!P.pool.vmm || freed >= need_bytes) continue;
             const int min_rows = n_experts + P.bypass_rows;
             const size_t min_b = P.pool.rounded_size(size_t(min_rows) * P.row_bytes);
@@ -19820,6 +19899,16 @@ struct GpuModel::Impl {
                     }
                 }
 
+                if (record_borrowed && !dropped_rows.empty()) {
+                    for (int r : dropped_rows) {
+                        const int key = P.owner[r];
+                        if (key >= 0) {
+                            const float u = (!cache.usage.empty()) ? cache.usage[key] : 0.0f;
+                            cache.prefill_borrowed.push_back({static_cast<int>(pi), key, P.score[r], P.stamp[r], u});
+                        }
+                    }
+                }
+
                 for (const auto& mv : moves) {
                     const int key = P.owner[mv.src];
                     if (P.owner[mv.dst] >= 0) cache.row_of[P.owner[mv.dst]] = -1;
@@ -19830,10 +19919,12 @@ struct GpuModel::Impl {
                     P.owner[mv.dst] = key;
                     P.score[mv.dst] = P.score[mv.src];
                     P.stamp[mv.dst] = P.stamp[mv.src];
+                    P.row_usage[mv.dst] = P.row_usage[mv.src];
                     cache.row_of[key] = mv.dst;
                     P.owner[mv.src] = -1;
                     P.score[mv.src] = 0;
                     P.stamp[mv.src] = 0;
+                    P.row_usage[mv.src] = -1.0f;
                 }
                 for (int r = new_rows; r < P.rows; ++r) {
                     if (P.owner[r] >= 0) {
@@ -19841,6 +19932,7 @@ struct GpuModel::Impl {
                         P.owner[r] = -1;
                         P.score[r] = 0;
                         P.stamp[r] = 0;
+                        P.row_usage[r] = -1.0f;
                     }
                 }
                 check_cuda(cudaStreamSynchronize(stream), "sync after pool compaction");
@@ -19857,6 +19949,7 @@ struct GpuModel::Impl {
             P.owner.resize(P.rows, -1);
             P.score.resize(P.rows, 0);
             P.stamp.resize(P.rows, 0);
+            P.row_usage.resize(P.rows, -1.0f);
             const int res_rows = std::max(1, P.rows - P.bypass_rows);
             P.free_rows = 0;
             for (int r = P.bypass_rows; r < P.rows; ++r) {
@@ -19917,6 +20010,7 @@ struct GpuModel::Impl {
                 P.owner.resize(new_rows, -1);
                 P.score.resize(new_rows, 0);
                 P.stamp.resize(new_rows, 0);
+                P.row_usage.resize(new_rows, -1.0f);
                 P.rows = new_rows;
                 any_changed = true;
             }
@@ -20189,13 +20283,10 @@ struct GpuModel::Impl {
         }
         {
             const double cov = double(cache.total_rows) / double(std::max(1, n_offloaded * n_experts));
-            const int db_cpu_env = env_tristate("TINTERO_QWEN4_DOORBELL_CPU");
-            const bool auto_db_cpu = use_doorbell_opt && doorbell_cpu_opt && (width % 256) == 0 && (ff_dim % 256) == 0 &&
-                                     ((db_cpu_env == 1) || (db_cpu_env < 0 && cov < 0.50 && has_fast_cpu_quants()));
-            // When hybrid CPU+PCIe doorbell is active, cold misses already run on CPU without
-            // evicting VRAM; only auto-enable EMA selective admission when hybrid CPU is off.
+            // Under low VRAM coverage (<35%, e.g. Q4_K_S on 12 GB), smooth EMA selective
+            // admission prevents transient PCIe misses from thrashing hot residents.
             cache.selective_admit = (cache.selective_admit_env == 1) ||
-                                    (cache.selective_admit_env < 0 && use_doorbell_opt && !auto_db_cpu && cov < 0.35);
+                                    (cache.selective_admit_env < 0 && use_doorbell_opt && cov < 0.35);
             cache.admit_params = qwen4::default_selective_admit(cov);
             if (cache.selective_admit_env < 0 && cov < 0.35) {
                 cache.admit_params.decay = 0.92f;
@@ -20212,7 +20303,7 @@ struct GpuModel::Impl {
             int default_bpb = (doorbell_bypass_opt && P.rows >= n_experts + 32)
                 ? std::max(k_used, 16)
                 : (cache.selective_admit
-                    ? ((cache.pools.size() == 1 && P.rows >= n_experts + 32) ? 8 : (P.rows >= n_experts + 24 ? 6 : 4))
+                    ? ((cache.pools.size() == 1 && P.rows >= n_experts + 32) ? 6 : (P.rows >= n_experts + 24 ? 6 : 4))
                     : (use_doorbell_opt ? std::max(2, k_used / 2) : k_used));
             if (const char* bpb_env = std::getenv("TINTERO_QWEN4_BYPASS_PER_BANK"); bpb_env && *bpb_env) {
                 default_bpb = std::clamp(std::atoi(bpb_env), 0, 16);
@@ -20232,6 +20323,7 @@ struct GpuModel::Impl {
             P.owner.assign(P.rows, -1);
             P.score.assign(P.rows, 0);
             P.stamp.assign(P.rows, 0);
+            P.row_usage.assign(P.rows, -1.0f);
             std::memset(P.score_buckets, 0, sizeof(P.score_buckets));
         }
 
@@ -20608,6 +20700,7 @@ struct GpuModel::Impl {
                         P.owner[r] = key;
                         P.score[r] = init_sc;
                         P.stamp[r] = 0;
+                        P.row_usage[r] = (init_sc == 0 || cache.usage.empty()) ? 0.0f : cache.usage[key];
                         ++P.score_buckets[score_bucket(init_sc)];
                         --P.free_rows;
                         cache.row_of[key] = r;
@@ -20670,6 +20763,41 @@ struct GpuModel::Impl {
         const int nrows = P.rows - base;
         if (max_k <= 0 || nrows <= 0) return 0;
         const bool prefer_ram_backed = cache.coop_tier && host_store.active && !host_store.all_in_ram;
+        const int cap = std::min(max_k, 32);
+        // Fast L1-resident scan over contiguous P.row_usage[base..rows) when all experts are in RAM:
+        // avoids 2,900+ random gathers into cache.usage[P.owner[r]] per layer (~1.5 us vs ~20 us).
+        if (!prefer_ram_backed && static_cast<int>(P.row_usage.size()) >= P.rows) {
+            const float* __restrict__ ru = P.row_usage.data();
+            const uint32_t* __restrict__ stp = P.stamp.data();
+            float best_u[32];
+            uint32_t best_st[32];
+            int best_r[32];
+            int cnt = 0;
+            float worst_u = std::numeric_limits<float>::infinity();
+            for (int r = base; r < P.rows; ++r) {
+                const float u = ru[r];
+                if (u < 0.0f || u > worst_u) continue;
+                const uint32_t st = stp[r];
+                if (st == cur_call) continue;
+                if (cnt == cap && u == worst_u && st >= best_st[cnt - 1]) continue;
+                int pos = (cnt < cap) ? cnt++ : (cnt - 1);
+                while (pos > 0 && (u < best_u[pos - 1] || (u == best_u[pos - 1] && st < best_st[pos - 1]))) {
+                    best_u[pos] = best_u[pos - 1];
+                    best_st[pos] = best_st[pos - 1];
+                    best_r[pos] = best_r[pos - 1];
+                    --pos;
+                }
+                best_u[pos] = u;
+                best_st[pos] = st;
+                best_r[pos] = r;
+                if (cnt == cap) worst_u = best_u[cnt - 1];
+            }
+            for (int i = 0; i < cnt; ++i) {
+                out_rows[i] = best_r[i];
+                out_usage[i] = best_u[i];
+            }
+            return cnt;
+        }
         auto is_ram_backed = [&](int owner) -> bool {
             const int ol = cache.offload_layer[owner / n_experts];
             return ol >= 0 && host_store.has_in_ram(ol, owner % n_experts);
@@ -20689,7 +20817,6 @@ struct GpuModel::Impl {
             return (a.u != b.u) ? (a.u < b.u) : (a.st < b.st);
         };
         Cand best[32];
-        const int cap = std::min(max_k, 32);
         int cnt = 0;
         for (int step = 0; step < nrows; ++step) {
             const int r = base + step;
@@ -21044,6 +21171,11 @@ struct GpuModel::Impl {
                 cache.admit_params.decay_every > 0 && (cache.usage_rounds % cache.admit_params.decay_every) == 0) {
                 const float dec = cache.admit_params.decay;
                 for (float& u : cache.usage) u *= dec;
+                for (auto& pool : cache.pools) {
+                    for (float& ru : pool.row_usage) {
+                        if (ru > 0.0f) ru *= dec;
+                    }
+                }
             }
             if ((cache.decode_calls % cache.decay_interval) == 0) {
                 for (auto& pool : cache.pools) {
@@ -21070,6 +21202,7 @@ struct GpuModel::Impl {
             if (row >= 0) {
                 if (is_decode && !reading_prompt && !cache.usage.empty()) {
                     cache.usage[key] += 1.0f;
+                    if (row < static_cast<int>(P.row_usage.size())) P.row_usage[row] = cache.usage[key];
                 }
                 if (P.stamp[row] != cache.call) {
                     ++cache.hits;
@@ -21882,6 +22015,9 @@ struct GpuModel::Impl {
                     P.owner[row] = key;
                     cache.row_of[key] = row;
                     P.stamp[row] = cache.call;
+                    if (row < static_cast<int>(P.row_usage.size())) {
+                        P.row_usage[row] = (new_score == 0 || cache.usage.empty()) ? 0.0f : cache.usage[key];
+                    }
                     cache.row_updates.push_back(make_int2(key, row));
                 }
                 slot.miss_rows[j] = row;
@@ -25149,6 +25285,13 @@ struct GpuModel::Impl {
                         const int e = row[s];
                         if (e >= 0 && e < n_experts) {
                             u_layer[e] = std::max(0.0f, u_layer[e] - 1.0f);
+                            const int r = cache.row_of[size_t(l) * n_experts + e];
+                            if (r >= 0) {
+                                VramPool& VP = cache.pools[cache.layer_pool[l]];
+                                if (r < static_cast<int>(VP.row_usage.size()) && VP.score[r] > 0) {
+                                    VP.row_usage[r] = u_layer[e];
+                                }
+                            }
                         }
                     }
                 }
