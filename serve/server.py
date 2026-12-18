@@ -16,6 +16,7 @@ stdin/stdout; `MockEngine` is a scripted stand-in that makes every API path test
 from __future__ import annotations
 
 import argparse
+import array
 import collections
 import contextlib
 import dataclasses
@@ -3941,13 +3942,17 @@ class Service:
 
     def _note_written(self, ids, produced, emb) -> None:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
-        for _as_written: Qwen3.x templates, text prompts, answers that ended at a stop token.  The last 4 kept."""
+        for _as_written: Qwen3.x templates, text prompts, answers that ended at a stop token.  One per conversation (a
+        remembered answer this one goes on from is at its start, so it goes), the last 12 kept - as many as the engine
+        parks: with 4 answers, a few turns of another conversation (Pi and Hermes taking turns) left a parked one
+        tokenized again, the engine's parked copy no longer matched and the whole conversation was read again."""
         if not getattr(self.template, "qwen", False) or emb or not produced or produced[-1] not in self.stop_ids or \
                 not hasattr(self.tok, "token_bytes"):
             return
-        seq = list(ids) + list(produced)
-        kept = [w for w in (getattr(self, "_written", None) or []) if w != seq]
-        self._written = [seq] + kept[:3]
+        seq = array.array("i", ids)
+        seq.extend(produced)
+        kept = [w for w in (getattr(self, "_written", None) or []) if len(w) > len(seq) or seq[:len(w)] != w]
+        self._written = [seq] + kept[:11]
 
     def _as_written(self, new: list[int]) -> list[int]:
         """THE HISTORY IN THE MODEL'S OWN TOKENS.  A model does not always write the ids its tokenizer would give its
@@ -3963,9 +3968,13 @@ class Service:
             return new
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
+        flat = array.array("i", new)
         for seq in getattr(self, "_written", None) or []:
             m = min(len(new), len(seq))
             k = 0
+            while k < m and seq[k:k + 4096] == flat[k:k + 4096]:   # (whole blocks compared in C, then id by id)
+                k += 4096
+            k = min(k, m)
             while k < m and new[k] == seq[k]:
                 k += 1
             if k == len(seq):
@@ -3973,6 +3982,10 @@ class Service:
             # (k can be in an OLDER answer, one no longer kept on its own: seq still has the ids it was written in,
             #  new has them tokenized again; so the text is compared from there, not only from the last answer on)
             tb = self.tok.token_bytes
+            # (another conversation's answer: its text leaves this one's at once - skip it before joining all of it)
+            head_s, head_n = b"".join(tb(t) for t in seq[k:k + 32]), b"".join(tb(t) for t in new[k:k + 32])
+            if head_s[:len(head_n)] != head_n[:len(head_s)]:
+                continue
             want = b"".join(tb(t) for t in seq[k:])
             got, j = 0, k
             while j < len(new) and got < len(want):
@@ -3983,7 +3996,7 @@ class Service:
             sp = self._special_ids()
             if [t for t in seq[k:] if t in sp] != [t for t in new[k:j] if t in sp]:
                 continue
-            return seq + new[j:]
+            return seq.tolist() + new[j:]
         return new
 
     def _loop_guard_on(self, sampling) -> bool:

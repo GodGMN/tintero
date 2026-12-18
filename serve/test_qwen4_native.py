@@ -334,6 +334,29 @@ class HistoryInTheModelsIds(unittest.TestCase):
             self.svc._note_written([6] * n, [self.PLAIN, self.END], False)
         self.assertEqual(self.svc._as_written(history), [self.ASK, self.PLAIN, *self.SPLIT, self.END, self.ASK])
 
+    def test_a_conversation_back_after_others(self):
+        """Two clients taking turns: a conversation the engine parked comes back after several answers of others (each
+        a conversation of its own, several turns long) and still starts with the ids the engine holds."""
+        history = [self.ASK, self.PLAIN, self.ANSWER, self.END, self.ASK]
+        held = [self.ASK, self.PLAIN, *self.SPLIT, self.END]
+        self.svc._note_written([self.ASK], held[1:], False)
+        for n in range(2, 7):                                          # 5 other conversations, 4 turns each
+            other = [6] * n
+            for _ in range(4):
+                ids = self.svc._as_written(other + [self.ASK])
+                self.svc._note_written(ids, [self.PLAIN, self.END], False)
+                other = ids + [self.PLAIN, self.END]
+        self.assertEqual(len(self.svc._written), 6)                    # (one each: a turn replaces the one before)
+        self.assertEqual(self.svc._as_written(history), held + [self.ASK])
+
+    def test_the_oldest_conversation_goes_after_twelve(self):
+        self.svc._note_written([self.ASK], [self.PLAIN, *self.SPLIT, self.END], False)
+        for n in range(2, 14):
+            self.svc._note_written([6] * n, [self.PLAIN, self.END], False)
+        self.assertEqual(len(self.svc._written), 12)
+        history = [self.ASK, self.PLAIN, self.ANSWER, self.END, self.ASK]
+        self.assertEqual(self.svc._as_written(list(history)), history)
+
     def test_changed_text_is_left_as_rendered(self):
         self.svc._note_written([self.ASK], [self.PLAIN, *self.SPLIT, self.END], False)
         for new in ([6, self.PLAIN, self.ANSWER, self.END, self.ASK],          # (another question)
