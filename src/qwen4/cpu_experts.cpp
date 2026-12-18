@@ -971,8 +971,10 @@ void run_layer(const LayerDesc& d, const ExpertJob* jobs, int n_jobs, const floa
 
     if (threads <= 0) {
         const int hw = static_cast<int>(std::thread::hardware_concurrency());
-        // Physical cores avoid SMT contention on AVX2 FMA/load units (e.g. 6 threads on 6C/12T).
-        threads = std::clamp(hw >= 8 ? (hw / 2) : hw, 1, 16);
+        // Physical cores minus 1 (when >= 4) avoids SMT contention and leaves one core
+        // free for the GPU doorbell / OS thread so SpinPool barriers do not stall on desktop.
+        const int phys = (hw >= 8) ? (hw / 2) : hw;
+        threads = std::clamp(phys >= 4 ? (phys - 1) : phys, 1, 16);
     }
     SpinPool& P = pool();
     P.set_spin_us(spin_us);

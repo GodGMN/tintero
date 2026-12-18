@@ -14417,9 +14417,9 @@ struct GpuModel::Impl {
             const double vram_cov = double(cache.total_rows) /
                                     double(std::max<size_t>(1, cache.offload_to_layer.size() * size_t(n_experts)));
             // Auto-enable hybrid CPU+PCIe doorbell misses under low/mid VRAM coverage (<50%)
-            // for wide K-quant / IQ4 mixes (e.g. GSQ-RCO-Q4_K_S, UD-Q4_K_XL, UD-IQ4_XS) where
-            // large experts (>1.35 MiB) benefit from parallel CPU compute; compact IQ1/IQ2/IQ3
-            // table-lookup quants (e.g. IQ3_XXS) stream faster over PCIe Gen4 than CPU dequant.
+            // for wide K-quant / IQ4 mixes ONLY when PCIe H2D bandwidth is constrained (< 18 GB/s,
+            // e.g. PCIe Gen3 / cloud L4 @ 12.4 GB/s). On fast PCIe Gen4 (>= 18 GB/s, e.g. RTX 4070
+            // @ 25.8 GB/s), pure copy_stream DMA beats CPU AVX2 + D2H overhead by 20-30%.
             int fast_cpu_layers = 0;
             double slab_bytes_sum = 0.0;
             for (int lid : cache.offload_to_layer) {
@@ -14438,7 +14438,38 @@ struct GpuModel::Impl {
             const bool fast_cpu_quants = !cache.offload_to_layer.empty() &&
                                          (fast_cpu_layers * 2 >= static_cast<int>(cache.offload_to_layer.size())) &&
                                          avg_slab_bytes >= 1350.0 * 1024.0;
-            const bool want_db_cpu = (db_cpu_env == 1) || (db_cpu_env < 0 && vram_cov < 0.50 && fast_cpu_quants);
+            double pcie_h2d_gbs = 0.0;
+            bool slow_pcie_link = false;
+            if (db_cpu_env < 0 && vram_cov < 0.50 && fast_cpu_quants &&
+                host_store.active && host_store.all_in_ram && !host_store.pools.empty() &&
+                !host_store.pools[0].chunks.empty() && host_store.pools[0].chunks[0] != nullptr) {
+                const size_t chunk_bytes = size_t(host_store.pools[0].chunk_slots) * host_store.pools[0].slot_bytes;
+                const size_t probe_bytes = std::min<size_t>(size_t(16) << 20, chunk_bytes);
+                if (probe_bytes >= (size_t(4) << 20)) {
+                    GpuBuf probe_dev;
+                    if (cudaMalloc(&probe_dev.ptr, probe_bytes) == cudaSuccess) {
+                        probe_dev.bytes = probe_bytes;
+                        const uint8_t* hsrc = host_store.pools[0].chunks[0];
+                        cudaMemcpyAsync(probe_dev.ptr, hsrc, probe_bytes, cudaMemcpyHostToDevice, copy_stream);
+                        cudaStreamSynchronize(copy_stream);
+                        const auto tp0 = std::chrono::steady_clock::now();
+                        for (int it = 0; it < 3; ++it) {
+                            cudaMemcpyAsync(probe_dev.ptr, hsrc, probe_bytes, cudaMemcpyHostToDevice, copy_stream);
+                        }
+                        cudaStreamSynchronize(copy_stream);
+                        const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+                        if (dt_s > 1e-6) pcie_h2d_gbs = (3.0 * double(probe_bytes)) / (dt_s * 1e9);
+                        slow_pcie_link = (pcie_h2d_gbs > 0.0 && pcie_h2d_gbs < 18.0);
+                    } else {
+                        cudaGetLastError();
+                    }
+                }
+            }
+            const bool want_db_cpu = (db_cpu_env == 1) || (db_cpu_env < 0 && vram_cov < 0.50 && fast_cpu_quants && slow_pcie_link);
+            if (pcie_h2d_gbs > 0.0) {
+                std::fprintf(stderr, "tintero: Qwen4 PCIe H2D probe: %.1f GB/s -> auto doorbell_cpu=%s\n",
+                             pcie_h2d_gbs, want_db_cpu ? "on" : "off");
+            }
             if (h_doorbell && doorbell_cpu_opt && want_db_cpu && host_store.active && host_store.all_in_ram &&
                 (width % 256) == 0 && (ff_dim % 256) == 0) {
                 void *hh = nullptr, *hp_p = nullptr, *hs = nullptr;
@@ -18988,7 +19019,7 @@ struct GpuModel::Impl {
         std::vector<uint32_t> prefill_freq; // cumulative prefill routing count for scan-resistant LFU eviction
         std::vector<uint32_t> prompt_prefill_freq; // current-prompt prefill routing count for post-prefill domain warm
         long prompt_prefill_tokens = 0;
-        bool post_prefill_warm_opt = env_flag_default_on("TINTERO_QWEN4_POST_PREFILL_WARM");
+        bool post_prefill_warm_opt = env_flag("TINTERO_QWEN4_POST_PREFILL_WARM");
         int post_prefill_warm_min_tokens = []() {
             const char* v = std::getenv("TINTERO_QWEN4_POST_PREFILL_WARM_MIN");
             return (v && *v) ? std::clamp(std::atoi(v), 256, 65536) : 2048;
@@ -20194,8 +20225,13 @@ struct GpuModel::Impl {
         {
             const double cov = double(cache.total_rows) / double(std::max(1, n_offloaded * n_experts));
             cache.selective_admit = (cache.selective_admit_env == 1) ||
-                                    (cache.selective_admit_env < 0 && use_doorbell_opt && cov < 0.65);
+                                    (cache.selective_admit_env < 0 && use_doorbell_opt && cov < 0.35);
             cache.admit_params = qwen4::default_selective_admit(cov);
+            if (cache.selective_admit_env < 0 && cov < 0.35) {
+                cache.admit_params.decay = 0.92f;
+                cache.admit_params.fetch_min = 1.0f;
+                cache.admit_params.fetch_margin = 0.50f;
+            }
             cache.admit_params.decay = std::clamp(parse_env_float("TINTERO_QWEN4_USAGE_DECAY", cache.admit_params.decay), 0.50f, 0.995f);
             cache.admit_params.fetch_min = std::max(0.0f, parse_env_float("TINTERO_QWEN4_FETCH_MIN", cache.admit_params.fetch_min));
             cache.admit_params.fetch_margin = std::max(0.0f, parse_env_float("TINTERO_QWEN4_FETCH_MARGIN", cache.admit_params.fetch_margin));
