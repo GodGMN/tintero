@@ -1446,7 +1446,8 @@ def test_mtp_window(engine, model, tmp, chunk, draft, settings=None, check_lazy=
 def test_vision_prefix(engine, model, tmp, drafts=()):
     """On the real model: a request with images continues from a checkpoint while its token IDs,
     rotary coordinates and image rows agree with the saved prompt, and reads on from a cold
-    model where they stop agreeing."""
+    model where they stop agreeing. A turn that adds or drops the only picture keeps the text
+    before it, with or without an embedded MTP head."""
     start, end, pad, width = 248053, 248054, 248056, 2048
     rng = np.random.default_rng(7)
 
@@ -1481,6 +1482,11 @@ def test_vision_prefix(engine, model, tmp, drafts=()):
         ("new ending after the picture", short[:28] + text[30:34], 16, first),
         ("same rows as a 6x2 grid", short, 16, wide),
         ("another picture in the same place", short, 0, second),
+        # A turn may add the first picture or drop the last one. With an MTP head too, the text
+        # before the picture continues from the end of the prompt or from its saved chunk.
+        ("text before a picture", text[:32], 0, None),
+        ("a picture after the text", text[:32] + [start] + [pad] * 12 + [end], 32, first),
+        ("text after the picture", text[:40], 32, None),
     ]
     lines = [request_line(prompt, image) for _, prompt, _, image in steps]
     env = {"TINTERO_QWEN4_PREFILL_CHUNK": "16"}
