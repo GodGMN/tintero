@@ -12,6 +12,7 @@ constexpr int kMaxTopExperts = 16;
 constexpr int kMaxMoePlanSlots = kMaxVerifyTokens * kMaxTopExperts;
 constexpr int kMaxDoorbellLayers = 64;
 constexpr uint32_t kDoorbellError = 0xFFFFFFFFu;
+constexpr int kDoorbellMissZeroCopy = -2;
 constexpr int kMissGridBlocks = 116;
 
 constexpr int doorbell_threads(int slots) {
@@ -28,6 +29,7 @@ struct MoeLayerPlan {
     int u_hit_count[kMaxMoePlanSlots];
     int u_hit_slots[kMaxMoePlanSlots * kMaxVerifyTokens];
     int u_miss_row[kMaxMoePlanSlots];
+    const uint8_t* u_miss_slab[kMaxMoePlanSlots];
     int u_miss_count[kMaxMoePlanSlots];
     int u_miss_slots[kMaxMoePlanSlots * kMaxVerifyTokens];
     const uint8_t* u_slab[kMaxMoePlanSlots];
@@ -45,6 +47,7 @@ struct alignas(64) DoorbellLayerSlot {
     int n_cpu_slots;
     int miss_experts[kMaxMoePlanSlots];
     int miss_rows[kMaxMoePlanSlots];
+    const uint8_t* miss_slabs[kMaxMoePlanSlots];
     int all_experts[kMaxMoePlanSlots];
     int2 updates[kMaxMoePlanSlots * 2];
 };
@@ -157,8 +160,11 @@ __global__ void moe_wait_miss_doorbell_kernel(int* __restrict__ d_row_of,
         int out_g = 0;
         for (int i = 0; i < nm; ++i) {
             const int r = *reinterpret_cast<const volatile int*>(&db_layer->miss_rows[i]);
-            if (r >= 0) {
+            if (r >= 0 || r == kDoorbellMissZeroCopy) {
                 plan->u_miss_row[out_g] = r;
+                plan->u_miss_slab[out_g] = (r == kDoorbellMissZeroCopy)
+                    ? *reinterpret_cast<const uint8_t* const volatile*>(&db_layer->miss_slabs[i])
+                    : nullptr;
                 if (out_g != i) {
                     const int cnt = plan->u_miss_count[i];
                     plan->u_miss_count[out_g] = cnt;
@@ -175,7 +181,8 @@ __global__ void moe_wait_miss_doorbell_kernel(int* __restrict__ d_row_of,
 }
 
 // Scatter host-evaluated missed expert rows into d_moe_down_parts inside the doorbell graph.
-// Reads plan->n_cpu_slots from VRAM/L2 (zero PCIe reads from GPU blocks!).
+// Reads plan->n_cpu_slots from VRAM/L2 and streams host-mapped cpu_parts/cpu_slots via
+// cache-bypassing loads (__ldcv / volatile) so zero-copy host outputs stay coherent across layers.
 __global__ void moe_scatter_doorbell_cpu_kernel(const MoeLayerPlan* __restrict__ plan,
                                                 const float* __restrict__ db_cpu_parts,
                                                 const int* __restrict__ db_cpu_slots,
@@ -183,12 +190,17 @@ __global__ void moe_scatter_doorbell_cpu_kernel(const MoeLayerPlan* __restrict__
                                                 int width) {
     const int n_cpu = plan->n_cpu_slots;
     if (int(blockIdx.y) >= n_cpu) return;
-    const int slot = db_cpu_slots[blockIdx.y];
+    const int slot = *reinterpret_cast<const volatile int*>(db_cpu_slots + blockIdx.y);
     const int w4 = width >> 2;
     const int col4 = blockIdx.x * blockDim.x + threadIdx.x;
     if (col4 >= w4) return;
-    reinterpret_cast<float4*>(down_parts + size_t(slot) * width)[col4] =
-        reinterpret_cast<const float4*>(db_cpu_parts + size_t(blockIdx.y) * width)[col4];
+    const float4* src = reinterpret_cast<const float4*>(db_cpu_parts + size_t(blockIdx.y) * width) + col4;
+#if defined(__CUDACC__) && !defined(__HIP_PLATFORM_AMD__)
+    const float4 v = __ldcv(src);
+#else
+    const float4 v = *src;
+#endif
+    reinterpret_cast<float4*>(down_parts + size_t(slot) * width)[col4] = v;
 }
 
 } // namespace qwen4

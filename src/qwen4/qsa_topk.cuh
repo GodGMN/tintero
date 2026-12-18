@@ -132,6 +132,26 @@ __device__ __forceinline__ void block_fwd_scan_256(const uint32_t* s_hist, int r
     __syncthreads();
 }
 
+// Bit-exact 4-head ReLU dot-product reduction across a 32-lane warp in 9 shuffles (vs 20 for 4x warp_reduce_sum).
+// Preserves the exact IEEE-754 reduction tree (xor 16 -> 8 -> 4 -> 2 -> 1) and ((h0 + h1) + h2) + h3 order in lane 0.
+__device__ __forceinline__ float warp_reduce_4heads_relu(float d0, float d1, float d2, float d3, int lane) {
+    const float s01 = (lane & 16) ? d0 : d1;
+    const float v01 = ((lane & 16) ? d1 : d0) + __shfl_xor_sync(0xffffffff, s01, 16);
+    const float s23 = (lane & 16) ? d2 : d3;
+    const float v23 = ((lane & 16) ? d3 : d2) + __shfl_xor_sync(0xffffffff, s23, 16);
+    const float s_sw = (lane & 8) ? v01 : v23;
+    float v = ((lane & 8) ? v23 : v01) + __shfl_xor_sync(0xffffffff, s_sw, 8);
+    // Lanes 0..7=h0, 8..15=h2, 16..23=h1, 24..31=h3 (exact after xor 16 -> xor 8).
+    v += __shfl_xor_sync(0xffffffff, v, 4);
+    v += __shfl_xor_sync(0xffffffff, v, 2);
+    v += __shfl_xor_sync(0xffffffff, v, 1);
+    v = fmaxf(v, 0.0f);
+    const float h1 = __shfl_sync(0xffffffff, v, 16);
+    const float h2 = __shfl_sync(0xffffffff, v, 8);
+    const float h3 = __shfl_sync(0xffffffff, v, 24);
+    return ((v + h1) + h2) + h3;
+}
+
 } // namespace qsa_detail
 
 __global__ void qsa_score_pools_chunk_kernel(const float* __restrict__ iq, const __half* __restrict__ pooled_keys,
@@ -240,12 +260,8 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
                 float d1 = fmaf(q0_1.w, f1.y, fmaf(q0_1.z, f1.x, fmaf(q0_1.y, f0.y, q0_1.x * f0.x)));
                 float d2 = fmaf(q0_2.w, f1.y, fmaf(q0_2.z, f1.x, fmaf(q0_2.y, f0.y, q0_2.x * f0.x)));
                 float d3 = fmaf(q0_3.w, f1.y, fmaf(q0_3.z, f1.x, fmaf(q0_3.y, f0.y, q0_3.x * f0.x)));
-                d0 = qsa_detail::warp_reduce_sum(d0);
-                d1 = qsa_detail::warp_reduce_sum(d1);
-                d2 = qsa_detail::warp_reduce_sum(d2);
-                d3 = qsa_detail::warp_reduce_sum(d3);
+                const float tot0 = qsa_detail::warp_reduce_4heads_relu(d0, d1, d2, d3, lane);
                 if (lane == 0) {
-                    const float tot0 = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
                     sc0[p] = tot0;
                     const uint32_t bin = qsa_detail::float_to_ordered_u32(tot0) >> 20;
                     atomicAdd(&s_hist[0][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
@@ -256,12 +272,8 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
                 float d1 = fmaf(q1_1.w, f1.y, fmaf(q1_1.z, f1.x, fmaf(q1_1.y, f0.y, q1_1.x * f0.x)));
                 float d2 = fmaf(q1_2.w, f1.y, fmaf(q1_2.z, f1.x, fmaf(q1_2.y, f0.y, q1_2.x * f0.x)));
                 float d3 = fmaf(q1_3.w, f1.y, fmaf(q1_3.z, f1.x, fmaf(q1_3.y, f0.y, q1_3.x * f0.x)));
-                d0 = qsa_detail::warp_reduce_sum(d0);
-                d1 = qsa_detail::warp_reduce_sum(d1);
-                d2 = qsa_detail::warp_reduce_sum(d2);
-                d3 = qsa_detail::warp_reduce_sum(d3);
+                const float tot1 = qsa_detail::warp_reduce_4heads_relu(d0, d1, d2, d3, lane);
                 if (lane == 0) {
-                    const float tot1 = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
                     sc1[p] = tot1;
                     const uint32_t bin = qsa_detail::float_to_ordered_u32(tot1) >> 20;
                     atomicAdd(&s_hist[1][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
@@ -324,6 +336,94 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
                 const uint32_t hi = v >> 16;
                 if (lo) atomicAdd(&d_hist[4096 + 2 * b], lo);
                 if (hi) atomicAdd(&d_hist[4096 + 2 * b + 1], hi);
+            }
+        }
+    }
+}
+
+// Register-resident multi-query QSA pool scorer + 12-bit packed histogram for NQ in {3, 4}
+// with dim == 128, index_heads == 4. Reads pooled_keys ONCE across all NQ tokens (NQ-fold BW cut)
+// and uses 8-shuffle 4-head warp reduction.
+template <int NQ>
+__global__ void qsa_score_pools_multi_reg_hist_kernel(const float* __restrict__ iq,
+                                                      const __half* __restrict__ pooled_keys,
+                                                      float* __restrict__ scores,
+                                                      const int* __restrict__ d_pos,
+                                                      int pool_size, int top_pools,
+                                                      int score_stride,
+                                                      uint32_t* __restrict__ d_hist) {
+    static_assert(NQ >= 2 && NQ <= 4);
+    const int pos0 = *d_pos;
+    int pools[NQ];
+    bool act[NQ];
+    bool any = false;
+    #pragma unroll
+    for (int m = 0; m < NQ; ++m) {
+        pools[m] = (pos0 + m + 1) / pool_size;
+        act[m] = (pools[m] > top_pools);
+        any = any || act[m];
+    }
+    if (!any) return;
+    const int max_pools = pools[NQ - 1];
+    const int lane = threadIdx.x;
+    const int tid = threadIdx.y * blockDim.x + lane;
+    const int nthreads = blockDim.x * blockDim.y;
+    const int warp_id = blockIdx.x * blockDim.y + threadIdx.y;
+    const int total_warps = gridDim.x * blockDim.y;
+
+    __shared__ uint32_t s_hist[NQ][2048];
+    #pragma unroll
+    for (int m = 0; m < NQ; ++m) {
+        if (act[m]) {
+            for (int b = tid; b < 2048; b += nthreads) s_hist[m][b] = 0u;
+        }
+    }
+    __syncthreads();
+
+    float4 q0[NQ], q1[NQ], q2[NQ], q3[NQ];
+    #pragma unroll
+    for (int m = 0; m < NQ; ++m) {
+        const float* iqm = iq + size_t(m) * 512;
+        q0[m] = reinterpret_cast<const float4*>(iqm)[lane];
+        q1[m] = reinterpret_cast<const float4*>(iqm + 128)[lane];
+        q2[m] = reinterpret_cast<const float4*>(iqm + 256)[lane];
+        q3[m] = reinterpret_cast<const float4*>(iqm + 384)[lane];
+    }
+
+    for (int p = warp_id; p < max_pools; p += total_warps) {
+        const uint2 raw = reinterpret_cast<const uint2*>(pooled_keys + size_t(p) * 128)[lane];
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        #pragma unroll
+        for (int m = 0; m < NQ; ++m) {
+            if (act[m] && p < pools[m]) {
+                const float d0 = fmaf(q0[m].w, f1.y, fmaf(q0[m].z, f1.x, fmaf(q0[m].y, f0.y, q0[m].x * f0.x)));
+                const float d1 = fmaf(q1[m].w, f1.y, fmaf(q1[m].z, f1.x, fmaf(q1[m].y, f0.y, q1[m].x * f0.x)));
+                const float d2 = fmaf(q2[m].w, f1.y, fmaf(q2[m].z, f1.x, fmaf(q2[m].y, f0.y, q2[m].x * f0.x)));
+                const float d3 = fmaf(q3[m].w, f1.y, fmaf(q3[m].z, f1.x, fmaf(q3[m].y, f0.y, q3[m].x * f0.x)));
+                const float tot = qsa_detail::warp_reduce_4heads_relu(d0, d1, d2, d3, lane);
+                if (lane == 0) {
+                    scores[size_t(m) * score_stride + p] = tot;
+                    const uint32_t bin = qsa_detail::float_to_ordered_u32(tot) >> 20;
+                    atomicAdd(&s_hist[m][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    #pragma unroll
+    for (int m = 0; m < NQ; ++m) {
+        if (act[m]) {
+            uint32_t* dh = d_hist + size_t(m) * 4096;
+            for (int b = tid; b < 2048; b += nthreads) {
+                const uint32_t v = s_hist[m][b];
+                if (v) {
+                    const uint32_t lo = v & 0xffffu;
+                    const uint32_t hi = v >> 16;
+                    if (lo) atomicAdd(&dh[2 * b], lo);
+                    if (hi) atomicAdd(&dh[2 * b + 1], hi);
+                }
             }
         }
     }
