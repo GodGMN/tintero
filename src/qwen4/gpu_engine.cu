@@ -12982,6 +12982,10 @@ struct GpuModel::Impl {
                 const uint32_t c = static_cast<uint32_t>(std::max(0, offs[e + 1] - offs[e]));
                 const uint32_t cur = cache.prefill_freq[base_key + e];
                 cache.prefill_freq[base_key + e] = (cur + c < 0xFFFFFFu) ? (cur + c) : 0xFFFFFFu;
+                if (!cache.prompt_prefill_freq.empty()) {
+                    const uint32_t pcur = cache.prompt_prefill_freq[base_key + e];
+                    cache.prompt_prefill_freq[base_key + e] = (pcur + c < 0xFFFFFFu) ? (pcur + c) : 0xFFFFFFu;
+                }
             }
         }
         win_offs_records.clear();
@@ -15308,6 +15312,11 @@ struct GpuModel::Impl {
                 check_cuda(cudaStreamSynchronize(stream), "sync win_offs");
                 flush_win_offs_to_prefill_freq();
             }
+            if (cache.total_rows > 0 && !zero_copy_slabs_ready &&
+                cache.prompt_prefill_tokens >= cache.post_prefill_warm_min_tokens) {
+                warm_vram_cache_for_decode(/*allow_replace_cold=*/true);
+            }
+            cache.clear_prompt_prefill();
             if (zero_copy_slabs_ready) sync_d_row_of_full();
             return;
         }
@@ -15339,6 +15348,7 @@ struct GpuModel::Impl {
         } else if (zero_copy_slabs_ready) {
             sync_d_row_of_full();
         }
+        cache.clear_prompt_prefill();
     }
 
     size_t kv_short_bytes(int target_ctx) const {
@@ -16025,6 +16035,7 @@ struct GpuModel::Impl {
             in_prefill_mode = false;
         }
         request_start = cache.call;
+        cache.clear_prompt_prefill();
         image_prompt = {};
         combine_pending = false;
         mtp_backlog.clear();
@@ -18975,6 +18986,27 @@ struct GpuModel::Impl {
         std::vector<uint8_t> seen_freq;    // decayed decode sighting counter for VRAM admission filter
         std::vector<float> usage;          // smooth EMA decode routing usage for selective VRAM admission
         std::vector<uint32_t> prefill_freq; // cumulative prefill routing count for scan-resistant LFU eviction
+        std::vector<uint32_t> prompt_prefill_freq; // current-prompt prefill routing count for post-prefill domain warm
+        long prompt_prefill_tokens = 0;
+        bool post_prefill_warm_opt = env_flag_default_on("TINTERO_QWEN4_POST_PREFILL_WARM");
+        int post_prefill_warm_min_tokens = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_POST_PREFILL_WARM_MIN");
+            return (v && *v) ? std::clamp(std::atoi(v), 256, 65536) : 2048;
+        }();
+        int post_prefill_warm_pct = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_POST_PREFILL_WARM_PCT");
+            return (v && *v) ? std::clamp(std::atoi(v), 5, 80) : 40;
+        }();
+        int post_prefill_warm_max_swaps = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_POST_PREFILL_WARM_MAX");
+            return (v && *v) ? std::clamp(std::atoi(v), 64, 8192) : 2048;
+        }();
+        void clear_prompt_prefill() {
+            if (prompt_prefill_tokens > 0 && !prompt_prefill_freq.empty()) {
+                std::fill(prompt_prefill_freq.begin(), prompt_prefill_freq.end(), 0u);
+            }
+            prompt_prefill_tokens = 0;
+        }
         std::vector<uint32_t> decode_total_freq; // uncapped lifetime decode routing count for hot-expert profile
         std::vector<uint32_t> profile_hot;  // persisted hot-expert prior loaded from disk
         std::string profile_path;
@@ -19436,6 +19468,112 @@ struct GpuModel::Impl {
                 }
             }
         }
+        // Phase C: after a long prefill (>= 2048 tokens), bulk-swap stale residents out for the
+        // current prompt's hottest routed experts over copy_stream DMA so decode starts in-domain
+        // on token #1 instead of thrashing against an unrelated previous request's residents.
+        if (allow_replace_cold && cache.post_prefill_warm_opt && host_store.all_in_ram &&
+            cache.prompt_prefill_tokens >= cache.post_prefill_warm_min_tokens &&
+            !cache.prompt_prefill_freq.empty()) {
+            std::vector<uint32_t> max_pf(layers.size(), 1u);
+            for (int lid = 0; lid < static_cast<int>(layers.size()); ++lid) {
+                if (cache.offload_layer[lid] < 0) continue;
+                uint32_t mp = 1u;
+                const int base = lid * n_experts;
+                for (int e = 0; e < n_experts; ++e) {
+                    if (cache.prompt_prefill_freq[base + e] > mp) mp = cache.prompt_prefill_freq[base + e];
+                }
+                max_pf[lid] = mp;
+            }
+            // Gently decay stale cross-request EMA usage and prime prompt-active experts so
+            // selective admission immediately favors the new long-context domain.
+            if (!cache.usage.empty()) {
+                for (int lid = 0; lid < static_cast<int>(layers.size()); ++lid) {
+                    if (cache.offload_layer[lid] < 0) continue;
+                    const int base = lid * n_experts;
+                    const float inv_max = 1.0f / float(max_pf[lid]);
+                    for (int e = 0; e < n_experts; ++e) {
+                        const int k = base + e;
+                        const uint32_t pf = cache.prompt_prefill_freq[k];
+                        if (pf == 0) {
+                            cache.usage[k] = std::min(cache.usage[k] * 0.25f, 1.5f);
+                        } else {
+                            const float target_u = 0.5f + 2.0f * (float(pf) * inv_max);
+                            cache.usage[k] = std::max(cache.usage[k] * 0.5f, target_u);
+                        }
+                    }
+                }
+            }
+            int remaining_swaps = cache.post_prefill_warm_max_swaps;
+            for (size_t pi = 0; pi < cache.pools.size() && remaining_swaps > 0; ++pi) {
+                VramPool& P = cache.pools[pi];
+                const int nrows = P.rows - P.bypass_rows;
+                if (nrows <= 0) continue;
+                struct PfCand { int key; uint32_t pf; uint64_t hot; };
+                struct PfRes  { int row; uint32_t pf; uint64_t hot; };
+                std::vector<PfCand> pcands;
+                std::vector<PfRes> pres;
+                pcands.reserve(size_t(P.n_layers) * 64);
+                pres.reserve(nrows);
+                for (int lid = 0; lid < static_cast<int>(layers.size()); ++lid) {
+                    if (cache.layer_pool[lid] != static_cast<int>(pi)) continue;
+                    const int ol = cache.offload_layer[lid];
+                    if (ol < 0) continue;
+                    for (int e = 0; e < n_experts; ++e) {
+                        const int key = lid * n_experts + e;
+                        if (cache.row_of[key] >= 0) continue;
+                        if (host_store.loc[size_t(ol) * n_experts + e] < 0) continue;
+                        const uint32_t pf = cache.prompt_prefill_freq[key];
+                        if (pf >= 4) pcands.push_back({key, pf, expert_hotness(key)});
+                    }
+                }
+                for (int r = P.bypass_rows; r < P.rows; ++r) {
+                    const int owner = P.owner[r];
+                    if (owner < 0) continue;
+                    const uint32_t pf = cache.prompt_prefill_freq[owner];
+                    if (pf == 0 && P.score[r] > 1) {
+                        set_occupied_score(P, r, static_cast<uint16_t>(P.score[r] >> 1));
+                    }
+                    pres.push_back({r, pf, expert_hotness(owner)});
+                }
+                if (pcands.empty() || pres.empty()) continue;
+                std::sort(pcands.begin(), pcands.end(), [](const PfCand& a, const PfCand& b) {
+                    if (a.pf != b.pf) return a.pf > b.pf;
+                    return a.hot > b.hot;
+                });
+                std::sort(pres.begin(), pres.end(), [](const PfRes& a, const PfRes& b) {
+                    if (a.pf != b.pf) return a.pf < b.pf;
+                    return a.hot < b.hot;
+                });
+                const int pool_cap = std::max(1, (nrows * cache.post_prefill_warm_pct) / 100);
+                const int limit = std::min({pool_cap, remaining_swaps, static_cast<int>(pcands.size()), static_cast<int>(pres.size())});
+                for (int i = 0; i < limit; ++i) {
+                    if (pcands[i].pf < pres[i].pf * 2u + 4u) break;
+                    const int key = pcands[i].key;
+                    const int row = pres[i].row;
+                    const int lid = key / n_experts;
+                    const int e = key % n_experts;
+                    const int ol = cache.offload_layer[lid];
+                    const int hslot = host_store.loc[size_t(ol) * n_experts + e];
+                    const auto& HP = host_store.pools[host_store.layer_pool[ol]];
+                    const size_t nbytes = host_store.disk[size_t(ol) * n_experts + e].slot_bytes();
+                    const uint8_t* src = HP.slot_ptr(hslot);
+                    uint8_t* dst = P.pool.as<uint8_t>() + size_t(row) * P.row_bytes;
+                    check_cuda(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, copy_stream),
+                               "post-prefill domain warm swap");
+                    const int old_owner = P.owner[row];
+                    cache.row_of[old_owner] = -1;
+                    const uint16_t init_sc = static_cast<uint16_t>(std::clamp<uint32_t>(
+                        64u + (192u * pcands[i].pf) / max_pf[lid], 64u, 256u));
+                    set_occupied_score(P, row, init_sc);
+                    P.owner[row] = key;
+                    P.stamp[row] = cache.call;
+                    cache.row_of[key] = row;
+                    total_copied += nbytes;
+                    ++total_seeded;
+                    --remaining_swaps;
+                }
+            }
+        }
         if (total_seeded > 0) {
             check_cuda(cudaStreamSynchronize(copy_stream), "sync hot vram seed");
             sync_d_row_of_full();
@@ -19798,6 +19936,8 @@ struct GpuModel::Impl {
         cache.seen_freq.assign(layers.size() * n_experts, 0);
         cache.usage.assign(layers.size() * n_experts, 0.0f);
         cache.prefill_freq.assign(layers.size() * n_experts, 0);
+        cache.prompt_prefill_freq.assign(layers.size() * n_experts, 0);
+        cache.prompt_prefill_tokens = 0;
         cache.decode_total_freq.assign(layers.size() * n_experts, 0);
         cache.profile_hot.assign(layers.size() * n_experts, 0);
         load_expert_profile();
@@ -20810,6 +20950,7 @@ struct GpuModel::Impl {
             const int expert = route_ids[i];
             const int key = L.id * n_experts + expert;
             if (!is_decode && cache.prefill_lfu && cache.prefill_freq[key] < 0xFFFFFFu) ++cache.prefill_freq[key];
+            if (!is_decode && !cache.prompt_prefill_freq.empty() && cache.prompt_prefill_freq[key] < 0xFFFFFFu) ++cache.prompt_prefill_freq[key];
             const int row = cache.row_of[key];
             if (row >= 0) {
                 if (is_decode && !reading_prompt && !cache.usage.empty()) {
@@ -22624,6 +22765,10 @@ struct GpuModel::Impl {
                     const uint32_t c = static_cast<uint32_t>(std::max(0, h_offs[e + 1] - h_offs[e]));
                     const uint32_t cur = cache.prefill_freq[base_key + e];
                     cache.prefill_freq[base_key + e] = (cur + c < 0xFFFFFFu) ? (cur + c) : 0xFFFFFFu;
+                    if (!cache.prompt_prefill_freq.empty()) {
+                        const uint32_t pcur = cache.prompt_prefill_freq[base_key + e];
+                        cache.prompt_prefill_freq[base_key + e] = (pcur + c < 0xFFFFFFu) ? (pcur + c) : 0xFFFFFFu;
+                    }
                 }
             }
         }
@@ -24919,6 +25064,7 @@ struct GpuModel::Impl {
             ~PromptScope() { active = false; }
         } prompt_scope(reading_prompt);
         qsa_prompt_end = static_cast<int>(std::min<int64_t>(max_ctx, int64_t(pos) + W + following));
+        if (W > 0) cache.prompt_prefill_tokens += W;
         PleReadAhead ahead;
         PleReadAhead* reader = nullptr;
         if (W > kMaxVerifyTokens && prefill_chunk > kMaxVerifyTokens && ple_read_ahead && ple_rows.enabled() && !verifying) {
