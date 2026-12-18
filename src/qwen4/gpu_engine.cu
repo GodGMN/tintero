@@ -19300,6 +19300,8 @@ struct GpuModel::Impl {
                 }
             }
             cache.profile_hot = std::move(counts);
+            // Never overwrite a foreign STRP profile file with Tintero's TIEP format.
+            cache.profile_path.clear();
         }
     }
 
@@ -25080,7 +25082,7 @@ struct GpuModel::Impl {
     int effective_prefill_window() const {
         if (cache.total_rows > 0 && window_supported() && prefill_window > prefill_chunk) {
             int w = prefill_window;
-            if (elastic_enabled && w > kDefaultPrefillWindow) {
+            if (elastic_enabled && w > prefill_chunk) {
                 size_t free_b = 0, total_b = 0;
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                     const size_t row_bytes_f = size_t(streams) * size_t(width) * sizeof(float);
@@ -25090,11 +25092,11 @@ struct GpuModel::Impl {
                     const size_t need_other = need_act + size_t(prefill_chunk) * (size_t(520) << 10)
                         + (size_t(256) << 20) + min_free;
                     const size_t budget = free_b + d_win_res.bytes + shrinkable_pool_bytes();
-                    while (w > kDefaultPrefillWindow) {
+                    while (w > prefill_chunk) {
                         const size_t need_win = size_t(w) * row_bytes_f + draft_window_bytes(w);
                         const size_t need_kv = kv_short_bytes(std::min(max_ctx, pos + w));
                         if (budget >= need_other + need_win + need_kv) break;
-                        w = std::max(kDefaultPrefillWindow, w - prefill_chunk * 4);
+                        w = std::max(prefill_chunk, w / 2);
                     }
                 }
             }
