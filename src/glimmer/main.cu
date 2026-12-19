@@ -340,16 +340,21 @@ struct Engine {
         if (!outputs) return;
         rms<<<outputs, 256, 0, stream>>>(x.p + (n - outputs) * width, model.get(model.layout.norm), norm.p, epsilon);
         linear(target, target.layout.output, norm.p, logits.p, outputs);
-        if (!proposing)
-            softcap<<<(outputs * vocab + 255) / 256, 256, 0, stream>>>(logits.p, target.layout.scale, target.layout.cap,
-                                                                       outputs * vocab);
-
         using namespace qwen4;
         constexpr int tiles = (vocab + top_tile - 1) / top_tile;
         if (proposing) {
             select_top20(logits.p, outputs, vocab, keys.p, reduced.p, top.p, nullptr);
         } else {
-            best_token<true><<<dim3(tiles, outputs), 256, 0, stream>>>(logits.p, keys.p, winners.p);
+            // Only the first prediction can be exported as a full logit dump.
+            // Verification can cap each logit directly in the first reduction.
+            if (rdna4 && outputs > 1) {
+                best_token<true, true><<<dim3(tiles, outputs), 256, 0, stream>>>(
+                    logits.p, keys.p, winners.p, target.layout.scale, target.layout.cap);
+            } else {
+                softcap<<<(outputs * vocab + 255) / 256, 256, 0, stream>>>(
+                    logits.p, target.layout.scale, target.layout.cap, outputs * vocab);
+                best_token<true><<<dim3(tiles, outputs), 256, 0, stream>>>(logits.p, keys.p, winners.p);
+            }
             best_token<false><<<dim3(1, outputs), 256, 0, stream>>>(nullptr, keys.p, winners.p);
         }
         check(cudaGetLastError());

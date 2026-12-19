@@ -240,6 +240,19 @@ void test_winners() {
     check(cudaDeviceSynchronize());
     if (winners.p[0] != 23 || winners.p[1] != vocab - 1 || winners.p[2] != -1)
         throw std::runtime_error("incorrect target tie, tail or invalid logit");
+
+    // Compare every tile, including a tie created by saturating two
+    // different logits and a non-finite value in the final partial tile.
+    Managed<uint64_t> fused(3 * tiles);
+    logits.p[23] = 10000.f;
+    logits.p[vocab - 2] = 20000.f;
+    constexpr float scale = 0.125f, cap = 30.f;
+    best_token<true, true><<<dim3(tiles, 3), 256>>>(logits.p, fused.p, winners.p, scale, cap);
+    softcap<<<(3 * vocab + 255) / 256, 256>>>(logits.p, scale, cap, 3 * vocab);
+    best_token<true><<<dim3(tiles, 3), 256>>>(logits.p, keys.p, winners.p);
+    check(cudaDeviceSynchronize());
+    if (memcmp(keys.p, fused.p, 3 * tiles * sizeof(uint64_t)))
+        throw std::runtime_error("fused logit cap changed tile ranking");
 }
 
 void test_window() {

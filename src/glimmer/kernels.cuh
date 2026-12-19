@@ -195,9 +195,13 @@ __global__ void swiglu(float* x, const float* up) {
     x[i] = swiglu_value(x[i], up[i]);
 }
 
+__device__ __forceinline__ float capped_logit(float value, float scale, float cap) {
+    return cap * tanhf(value * (scale / cap));
+}
+
 __global__ void softcap(float* logits, float scale, float cap, int size) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < size) logits[i] = cap * tanhf(logits[i] * (scale / cap));
+    if (i < size) logits[i] = capped_logit(logits[i], scale, cap);
 }
 
 // Two output rows share each activation. Preserve the FP32 reduction order
@@ -230,7 +234,8 @@ __global__ void project_bf16(const __nv_bfloat16* __restrict__ w, const float* _
 
 // Target verification only consumes the top token. Keep the same tie and
 // invalid-value ordering as the draft's shortlist.
-template <bool first> __global__ void best_token(const float* logits, uint64_t* keys, int* out) {
+template <bool first, bool cap_logits = false>
+__global__ void best_token(const float* logits, uint64_t* keys, int* out, float scale = 1.f, float cap = 1.f) {
     constexpr int tiles = (vocab + qwen4::top_tile - 1) / qwen4::top_tile;
     static_assert(tiles <= 256);
     using Max = cub::BlockReduce<uint64_t, 256>;
@@ -241,7 +246,9 @@ template <bool first> __global__ void best_token(const float* logits, uint64_t* 
         for (int j = threadIdx.x; j < qwen4::top_tile; j += 256) {
             int id = blockIdx.x * qwen4::top_tile + j;
             if (id < vocab) {
-                uint64_t k = qwen4::rank_logit(logits[t * vocab + id], id);
+                float value = logits[t * vocab + id];
+                if constexpr (cap_logits) value = capped_logit(value, scale, cap);
+                uint64_t k = qwen4::rank_logit(value, id);
                 if (k > best) best = k;
             }
         }
