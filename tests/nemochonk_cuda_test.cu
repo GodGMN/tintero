@@ -202,12 +202,20 @@ void grouped_projection_test(const nemo::Projections& mv, nemo::Weight q6, const
 // Shared Q6_K / Q8_0 inputs, including a partial tile and a six-block Q6_K
 // row. Compare every output bit with a fresh quantization for each projection.
 void shared_input_test(int cols) {
-    constexpr int rows = 32, batch = 17;
+    constexpr int rows = 32, batch = 33;
     const size_t q6_bytes = size_t(rows)*cols/256*210, q8_bytes = size_t(rows)*cols/32*34;
     Buffer<uint8_t> data(q6_bytes + q8_bytes);
     Buffer<float> x(cols*batch), ref(rows*batch*2), result(rows*batch*2);
-    Buffer<int8_t> q(cols*batch);
-    Buffer<half> scales(cols*batch/32);
+    const size_t capacity = size_t(cols)*(batch + (batch+15)/16*16);
+    Buffer<int8_t> q(capacity);
+    Buffer<half> scales(capacity/32);
+#ifdef STRATA_USE_HIP
+    int device = 0;
+    cudaDeviceProp props{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&props, device));
+    const bool wmma = std::string(props.gcnArchName).starts_with("gfx1201");
+#endif
     std::mt19937 rng(71);
     for (size_t j = 0; j < q6_bytes + q8_bytes; ++j) data.data[j] = rng();
     for (size_t j = 208; j < q6_bytes; j += 210)
@@ -218,7 +226,7 @@ void shared_input_test(int cols) {
     nemo::Weight q6{data.data, 14, cols, rows, 1, q6_bytes};
     nemo::Weight q8{data.data + q6_bytes, 8, cols, rows, 1, q8_bytes};
     nemo::Projections mv{q.data, scales.data};
-    for (int n : {1, 7, 8, 9, 16, batch}) {
+    for (int n : {1, 7, 8, 9, 15, 16, 17, 32, batch}) {
 #ifdef STRATA_USE_HIP
         mv.gfx1201 = false;
 #endif
@@ -233,6 +241,26 @@ void shared_input_test(int cols) {
         check(cudaDeviceSynchronize());
         if (std::memcmp(ref.data, result.data, 2*n*rows*sizeof(float)))
             throw std::runtime_error("shared input projection differs");
+#ifdef STRATA_USE_HIP
+        if (wmma && n >= 8) {
+            // Exact fit for the original and transposed views. The intervening
+            // Q8_0 uses the original view and the second Q6_K reuses the tile.
+            mv.q_capacity = size_t(cols)*(n + (n+15)/16*16);
+            auto tiled = mv.prepare(x.data, cols, n);
+            check(cudaMemset(result.data, 0xff, 2*n*rows*sizeof(float)));
+            tiled(q6, result.data);
+            tiled(q8, result.data + n*rows);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(ref.data, result.data, 2*n*rows*sizeof(float)))
+                throw std::runtime_error("WMMA mixed projection differs");
+            check(cudaMemset(result.data, 0xff, n*rows*sizeof(float)));
+            tiled(q6, result.data);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(ref.data, result.data, n*rows*sizeof(float)))
+                throw std::runtime_error("WMMA shared projection differs");
+            mv.q_capacity = 0;
+        }
+#endif
         if (n == 1) {
             // Tile 8 with a single live token exercises the generic Q6_K path.
             nemo::project<14,8><<<dim3(rows/4,1),dim3(32,4)>>>(

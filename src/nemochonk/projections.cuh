@@ -256,6 +256,101 @@ __global__ void route_logits(const float* x, const float* w, float* result) {
 }
 
 #ifdef STRATA_USE_HIP
+// Transpose each group of 16 tokens into the native gfx1201 WMMA layout.
+// Each half-wave supplies eight consecutive K bytes per token. Keep scales
+// contiguous across tokens, repeating the last valid token for tail lanes.
+__global__ void pack_q6_input(const int8_t* q, const half* scales, int8_t* packed, half* ds,
+                              int cols, int tokens) {
+    const int first = blockIdx.y*16, t = threadIdx.y;
+    const int k = (blockIdx.x*32 + threadIdx.x)*8;
+    const int i = min(first+t, tokens-1)*cols + k;
+    const int j = first*(cols/8) + (k/16)*32 + (threadIdx.x%2)*16 + t;
+    reinterpret_cast<uint2*>(packed)[j] = reinterpret_cast<const uint2*>(q)[i/8];
+    if (threadIdx.x%4 == 0) ds[first*(cols/32) + (k/32)*16 + t] = scales[i/32];
+}
+
+#if defined(__gfx1201__)
+using Q6Bytes = int __attribute__((ext_vector_type(2)));
+using Q6Dots = int __attribute__((ext_vector_type(8)));
+
+// One unmasked K16 product would round differently when scaled. Isolate
+// the four original dot4s and keep a separate FP32 accumulator for each.
+__device__ __forceinline__ void q6_wmma_step(Q6Bytes x, Q6Bytes w, float d, const half* scales,
+                                              float (&sum)[4][8]) {
+    float factors[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) factors[t] = d * __half2float(scales[t]);
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const Q6Bytes masked = threadIdx.x/16 == r/2
+            ? Q6Bytes{r%2 ? 0 : w[0], r%2 ? w[1] : 0} : Q6Bytes{};
+        const Q6Dots dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            true, x, true, masked, Q6Dots{}, false);
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) sum[r][t] += factors[t] * dots[t];
+    }
+}
+#endif
+
+// Eight waves cover 16 rows by 16 tokens. Wave v owns the partial sums
+// of lanes 4*v through 4*v+3 in project_q6_tile.
+__global__ void project_q6_wmma(const uint8_t* __restrict__ w, int cols, int rows, int stride,
+                                const int8_t* __restrict__ x, const half* __restrict__ scales,
+                                float* __restrict__ y, int tokens) {
+#if defined(__gfx1201__)
+    const int lane = threadIdx.x, wave = threadIdx.y, half_wave = lane/16;
+    const int first = blockIdx.y*16, row = blockIdx.x*16 + lane%16;
+    const int k = q6_offset(4*wave);
+    const uint8_t* p = w + size_t(row)*stride;
+    float sum[4][8] = {};
+    #pragma unroll 1
+    for (int b = 0; b < cols; b += 256, p += 210) {
+        Q6Bytes a, c;
+        float da, dc;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            uint32_t lo, hi;
+            const int src = wave*4 + half_wave*2 + j;
+            unpack_q6(p, src, q6_offset(src), lo, hi, da, dc);
+            a[j] = lo;
+            c[j] = hi;
+        }
+        const int i = first*cols + (b+k)*16 + lane*8;
+        Q6Bytes x0, x1;
+        __builtin_memcpy(&x0, x+i, 8);
+        __builtin_memcpy(&x1, x+i+64*16, 8);
+        const half* ds = scales + first*(cols/32) + ((b+k)/32)*16 + half_wave*8;
+        q6_wmma_step(x0, a, da, ds, sum);
+        q6_wmma_step(x1, c, dc, ds+32, sum);
+    }
+
+    // Transpose from waves owning K slices to waves owning tokens.
+    // Reproduce sum_warp's XOR tree at distances 16, 8, 4, 2 and 1.
+    __shared__ float part[8][4][8][32];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) part[wave][r][t][lane] = sum[r][t];
+    }
+    __syncthreads();
+    float dot[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float z[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) z[j] = part[j][r][wave][lane];
+        #pragma unroll
+        for (int delta = 4; delta; delta >>= 1) {
+            #pragma unroll
+            for (int j = 0; j < delta; ++j) z[j] += z[j+delta];
+        }
+        dot[r] = z[0];
+    }
+    const int token = first + half_wave*8 + wave;
+    if (token < tokens) y[token*rows + row] = (dot[0]+dot[2]) + (dot[1]+dot[3]);
+#endif
+}
+
 // Reuse each activation across adjacent rows and each Q6_K block across
 // eight tokens. Keep the two dot products per lane in GGUF block order.
 __global__ void project_q6_tile(const uint8_t* __restrict__ w, int cols, int rows, int stride,
@@ -298,6 +393,7 @@ struct Projections {
     cudaStream_t stream = nullptr;
 #ifdef STRATA_USE_HIP
     bool gfx1201 = false;
+    size_t q_capacity = 0;  // q elements, with one scale per 32 elements
 
     // The device schedule contains at most one tile per route, with at
     // most Tile-1 padding slots per expert. Avoid a host read of its size.
@@ -343,14 +439,15 @@ struct Projections {
     auto prepare(const float* x, int cols, int tokens) const {
         const int n = tokens * cols;
         quantize<<<n / 256, 256, 0, stream>>>(x, q, scales, n);
-        return [this, cols, tokens](const Weight& w, float* y) {
+        return [this, cols, tokens, packed = false](const Weight& w, float* y) mutable {
             if (w.cols != cols) throw std::invalid_argument("mismatched shared projection width");
-            apply(w, y, tokens, nullptr, 1);
+            apply(w, y, tokens, nullptr, 1, &packed);
         };
     }
 
     // The caller has already filled q and scales on this stream.
-    void apply(Weight w, float* y, int tokens, const uint8_t* const* routes, int fanout) const {
+    void apply(Weight w, float* y, int tokens, const uint8_t* const* routes, int fanout,
+               bool* packed = nullptr) const {
         auto launch = [&]<int Type, int Tile>() {
             project<Type, Tile><<<dim3((w.rows + 3) / 4, (tokens + Tile - 1) / Tile), dim3(32, 4), 0, stream>>>(
                 w.data, w.cols, w.rows, w.stride / w.rows, q, scales, y, tokens, routes, fanout);
@@ -363,6 +460,20 @@ struct Projections {
         case 14:
 #ifdef STRATA_USE_HIP
             if (gfx1201 && tokens >= 8 && w.rows % 16 == 0 && !routes && fanout == 1) {
+                // Keep the original layout for mixed Q8/Q6 projections.
+                // The MoE workspace has room for a padded second view.
+                const int tiles = (tokens+15)/16;
+                const size_t n = size_t(tokens)*w.cols;
+                if (n + size_t(tiles)*16*w.cols <= q_capacity) {
+                    if (!packed || !*packed) {
+                        pack_q6_input<<<dim3(w.cols/256,tiles),dim3(32,16),0,stream>>>(
+                            q, scales, q+n, scales+n/32, w.cols, tokens);
+                        if (packed) *packed = true;
+                    }
+                    project_q6_wmma<<<dim3(w.rows/16,tiles),dim3(32,8),0,stream>>>(
+                        w.data, w.cols, w.rows, w.stride/w.rows, q+n, scales+n/32, y, tokens);
+                    break;
+                }
                 project_q6_tile<<<dim3(w.rows/16, (tokens+7)/8), dim3(32,4), 0, stream>>>(
                     w.data, w.cols, w.rows, w.stride/w.rows, q, scales, y, tokens);
                 break;

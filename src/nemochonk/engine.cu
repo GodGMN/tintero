@@ -87,6 +87,9 @@ struct Workspace {
         pointers = a.take<const uint8_t*>(batch*selected*2);
         mv.q = a.take<int8_t>(batch*hidden*selected);
         mv.scales = a.take<half>(batch*hidden*selected/32);
+#ifdef STRATA_USE_HIP
+        mv.q_capacity = batch*hidden*selected;
+#endif
         return a.off;
     }
 };
