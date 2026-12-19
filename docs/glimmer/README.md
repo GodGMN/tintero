@@ -297,6 +297,32 @@ On the long synthetic cases, feedback reduced proposals by 17% and raised accept
 
 With all 131,072 tokens of the repeated code prompt processed and both WMMA attention paths enabled, feedback adjusted the verification cost on 16 of 28 rounds. Both modes accepted 163 tokens and produced the same 192 IDs. Proposals fell from 406 to 377 and acceptance rose from 40.15% to 43.24%. Decode measured 134.16 tokens/s in the earlier context-only run and 136.94 with feedback. To repeat this comparison, use the full-prompt command above with `TINTERO_GLIMMER_FEEDBACK=0` and `1`, keeping `TINTERO_GLIMMER_ADAPTIVE=1` in both runs.
 
+### R9700 verification cost
+
+On gfx1201 the engine shares local KV loads across pairs of adjacent query heads in small batches. It explicitly preserves the FP32 rounding of the single-head accumulator. Global WMMA attention stages key fragments before transposing values when verifying a tree. The target caps logits during the first ranking reduction for multi-token verification, and the draft selects its top 20 candidates with the Wave32 kernels.
+
+ROCprofiler measured 324.5 → 88.5 µs for draft shortlist selection across 50 draft calls. For 19 full verification batches of 16 rows, the target logit cap and first ranking reduction together took 54.0 → 30.0 µs. These are per-call kernel times. The measurements below use unprofiled wall time and include the draft, tree construction, verification and KV updates. Time per round is total decode time divided by total verification rounds.
+
+The comparison used `06ac0ddd` and `a51af6ea`, width 15, feedback enabled, global WMMA enabled and HIP graphs off. Both runs generated 192 tokens on each of the four code prompts and 96 tokens per longer input. The full prompts also enabled local WMMA. The synthetic rows used a zero-filled KV prefix followed by 128 input tokens. All 1,344 output IDs, accepted and offered counts matched. Initial logits for the four code and three synthetic cases matched byte for byte.
+
+| Input | Rounds | ms/round | Decode tokens/s |
+| --- | ---: | ---: | ---: |
+| Four code prompts | 175 | 35.91 → 35.39 | 121.57 → 123.35 |
+| 2,048 full | 14 | 42.39 → 40.99 | 160.07 → 165.55 |
+| 8,192 full | 14 | 43.27 → 41.83 | 156.83 → 162.21 |
+| 16,384 full | 16 | 42.72 → 41.37 | 139.00 → 143.53 |
+| 65,536 synthetic | 28 | 46.50 → 45.28 | 72.96 → 74.92 |
+| 250,000 synthetic | 27 | 48.42 → 47.61 | 72.67 → 73.90 |
+| 1,048,352 synthetic | 33 | 72.60 → 69.25 | 39.65 → 41.57 |
+
+Each row is a single comparison. Small differences can vary with GPU clocks. To repeat the full-prompt cases on each revision, run the following command.
+
+```sh
+TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 TINTERO_GLIMMER_FEEDBACK=1 \
+    python3 tools/glimmer_context.py "models/$model" --exe build-hip/tintero-glimmer \
+    --draft "models/$draft" --width 15 --tokens 96 --lengths 2048 8192 16384
+```
+
 ## Compare with llama.cpp
 
 Use a separate [llama.cpp checkout](https://github.com/ggml-org/llama.cpp/tree/e922afc6eaafefa3aafe1ef5a806643171b46841) at the revision below. Tintero uses it only for comparison. Run the commands in the same shell as the download commands.
