@@ -199,6 +199,24 @@ With both WMMA attention options enabled, DFlash width 15 and 96 output tokens, 
 
 In separate ROCprofiler traces of the 159-token Python prompt with 128 output tokens, mean RMSNorm time dropped from 17.43 to 3.13 microseconds without a draft and from 17.74 to 3.67 with width 15. Mean attention time fell from 12.70 to 6.78 and from 28.67 to 23.21 microseconds respectively. The traces include initialization and prompt processing.
 
+### R9700 Q4_K decode projections
+
+The single-token kernel uses non-temporal loads for the packed Q4_K header and weights. With DFlash, the 8- and 16-token kernels stage four weight vectors per lane for target QKV plus gate, attention output and vocabulary projections. FFN projections keep their lower-register schedule. The staged kernels used 151 and 140 VGPRs per thread respectively on this build, compared with 74 and 77 for the standard kernels reported by `--resources`. Neither schedule spilled registers.
+
+For the 8- and 16-token paths, each wave now packs four Q8_1 groups. Each group uses eight lanes and preserves the same quantized bytes and rounded scales as the original 32-lane reduction. The 16 × 4,096 attention output now needs 128 blocks, superseding the temporary 513-block launch used to avoid a slow 512-block dispatch.
+
+The same four code prompts at context 8,192 with global WMMA only and graphs off gave the following aggregate decode rates. All 2,304 token IDs, proposal counts and first-prediction logits matched the previous revision.
+
+| Mode | `4ab9d961` (tokens/s) | `b7433d25` (tokens/s) | Change |
+| --- | ---: | ---: | ---: |
+| Target only | 36.59 | 37.07 | +1.3% |
+| DFlash width 7 | 102.56 | 104.37 | +1.8% |
+| DFlash width 15 | 116.98 | 120.82 | +3.3% |
+
+In the same 159-token ROCprofiler case at width 15, mean packing time for the attention output fell from 12.61 to 2.17 microseconds. The target QKV and gate projection fell from 64.66 to 59.28 microseconds and the vocabulary projection from 1,359.89 to 1,260.59. The projection comparison uses the intermediate `611abfb6` trace, before weight staging.
+
+With both WMMA attention options, width 15 and 96 output tokens, the full 2,048, 8,192 and 16,384-token prompts reached 152.53, 158.14 and 139.70 decode tokens/s respectively. These single runs gained 2.4% in aggregate against `4ab9d961`, with all 288 output IDs unchanged.
+
 ## Reproduce the measurements
 
 ```sh
