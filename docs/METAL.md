@@ -156,3 +156,35 @@ python tests/ik2_metal_smoke.py models/Inkling-2-Mini-UD-Q3_K_XL.gguf
 
 Add `--check-window` to compare a cached continuation with a cold replay
 after the local cache wraps. This check uses a 2,048-token context.
+
+## Optional Metal kernel experiments
+
+These patches target a separate llama.cpp v1.1.0 checkout. The normal
+build leaves both off. Apply them once before compiling the embedded
+shaders. Run the numerical checks before using either setting.
+
+```sh
+git -C third_party/llama.cpp apply --check ../../patches/llama-metal-{inkling,nvfp4}.patch
+git -C third_party/llama.cpp apply ../../patches/llama-metal-{inkling,nvfp4}.patch
+cmake --build build-metal --target tintero ik2-metal-fusion-test ik2-metal-quant-test --parallel
+python tests/ik2_metal_kernels.py build-metal
+```
+
+The [fusion patch](../patches/llama-metal-inkling.patch) enables FP32
+add followed by scale and sigmoid followed by multiply when
+`TINTERO_METAL_FUSE=1`. The inputs must be contiguous and have the same
+shape. The flag applies to eligible graphs throughout the process.
+
+The [NVFP4 patch](../patches/llama-metal-nvfp4.patch) enables wider
+tiles with `TINTERO_NVFP4=1` for batches of two to four tokens with
+128 experts, eight routes per token and 2,304 output rows. Each SIMD
+group computes six rows for width 1,152 or four for width 2,304.
+Single-token decode keeps the original kernel. Unset the variables to
+return to stock dispatch. Wall-clock gains depend on the workload.
+
+The test checks pipeline names and compares output bytes against stock
+Metal using the same inputs. It varies shared experts across tokens
+(0, 4 and 8), rotates their ranks and times warmed dispatches. Each
+line gives input width, token count, tuning flag and median microseconds
+per operation over nine groups of five dispatches. Compare the medians
+for each flag within the same shape and overlap group.
