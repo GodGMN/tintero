@@ -152,6 +152,24 @@ Rates are in tokens/s. All 288 generated IDs at the three shorter lengths matche
 
 With global WMMA alone, the four code cases at context 8,192 and width 15 matched all 768 IDs. Across `984474c6`, `d84cdfc0` and `b3630dba`, mean time through the first prediction fell from 182.76 to 163.84 to 157.61 ms. Aggregate decode rose from 102.60 to 104.83 to 106.59 tokens/s.
 
+### R9700 Q4_K and WMMA prefill
+
+At `281f3235`, gfx1201 unpacks four Q4_K scales and minima in parallel. Each wave reuses its weights across four groups of 16 prompt tokens. The packer places the four activation fragments for each K group together, and each lane transfers four partial sums per LDS access. The GGUF layout and FP32 accumulation order stay unchanged.
+
+The same full-prompt command and settings as above gave the following rates in tokens/s. Each length was measured once. All 480 generated IDs matched `b3630dba`.
+
+| Input tokens | Prefill before | Prefill after | Gain | Decode before | Decode after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 1043.30 | 1184.55 | +13.54% | 132.35 | 131.63 |
+| 8,192 | 1031.16 | 1178.27 | +14.27% | 137.17 | 136.26 |
+| 16,384 | 1006.38 | 1150.79 | +14.35% | 121.03 | 120.62 |
+| 32,768 | 961.49 | 1096.14 | +14.00% | 126.49 | 125.94 |
+| 250,000 | 658.21 | 722.04 | +9.70% | 106.41 | 105.95 |
+
+Processing 250,000 tokens through the first prediction took 346.24 s, down from 379.82 s. On the four code cases with global WMMA alone, mean prompt time fell from 157.61 to 142.43 ms. Decode measured 106.17 tokens/s versus 106.59 before. All 768 generated IDs matched.
+
+At `b6145c3b`, a final chunk of 33–63 or 97–127 tokens also uses 64-token tiles because both tile widths require the same padding. With default attention and the target alone, median time through the first prediction over three runs fell from 59.67 to 56.49 ms for 48 tokens and from 116.22 to 105.16 ms for 127 tokens versus `281f3235`. First-token logits matched exactly at 11 lengths around the tile boundaries. The full-prompt lengths above keep the same dispatch.
+
 ## Reproduce the measurements
 
 ```sh
