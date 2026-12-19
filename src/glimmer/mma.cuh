@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels.cuh"
 #include "../ik2/ik2_cuda_mma.cuh"
 #include "../q4k.cuh"
 // HIP targets without the native path use the Wave32 MMA emulation.
@@ -54,7 +55,8 @@ __global__ void pack_weights(const uint32_t* src, PackedTile* dst, int blocks) {
 template <int N> using Scale = std::conditional_t<(N > 16), float2, half2>;
 
 // Only the live columns of each MMA result are consumed.
-template <int N> __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups, int n) {
+template <int N>
+__global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups, int n, const float* up = nullptr) {
     const int g = blockIdx.x * blockDim.y + threadIdx.y;
     if (g >= groups * n) return;
     const int t = g / groups, j = g % groups;
@@ -73,7 +75,14 @@ template <int N> __global__ void pack_input(const float* src, int8_t* q, Scale<N
     const int i = lane % 4 + lane / 8 * 4 + (lane / 4 % 2) * 16;
     auto* scales = ds;
 #endif
-    tintero::q4k::store_q8_1_value(src[g * 32 + i], dst, q, scales);
+    const int index = g * 32 + i;
+    float value = src[index];
+#ifdef GLIMMER_RDNA4_WMMA
+    if constexpr (N == 32) {
+        if (up) value = swiglu_value(value, up[index]);
+    }
+#endif
+    tintero::q4k::store_q8_1_value(value, dst, q, scales);
 }
 
 // Each packed tile is read once, so keep it out of the cache where the

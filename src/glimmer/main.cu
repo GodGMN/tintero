@@ -168,7 +168,8 @@ struct Engine {
     const bool graphs = enabled("TINTERO_GLIMMER_GRAPHS");
 #endif
 
-    void project(const Model& model, const float* input, int n, std::initializer_list<Product> products) {
+    void project(const Model& model, const float* input, int n, std::initializer_list<Product> products,
+                 const float* swiglu_up = nullptr) {
         if (products.size() == 0 || products.size() > 4) throw std::logic_error("invalid projection group");
         const int cols = products.begin()->m.cols;
         const int blocks = n * cols / 32;
@@ -187,7 +188,8 @@ struct Engine {
                     factors = packed_scales.p;
                 else
                     factors = scales.p;
-                pack_input<N><<<(blocks + 3) / 4, dim3(32, 4), 0, stream>>>(input, quant.p, factors, cols / 32, n);
+                pack_input<N><<<(blocks + 3) / 4, dim3(32, 4), 0, stream>>>(input, quant.p, factors, cols / 32, n,
+                                                                             swiglu_up);
                 projection<N><<<tiles * chunks, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, chunks);
             };
             if (n == 1)
@@ -300,8 +302,13 @@ struct Engine {
             post(l.post_attn, l.attn_base);
             input = pre(l.ffn_norm, l.ffn_conv, l.ffn_base);
             project(model, input, n, {{l.gate, act.p}, {l.up, up.p}});
-            swiglu<<<n * ffn / 256, 256, 0, stream>>>(act.p, up.p);
-            linear(model, l.down, act.p, tmp.p, n);
+            if (rdna4 && tensor_cores && n > batch) {
+                // Consume gate and up directly while packing the down projection.
+                project(model, act.p, n, {{l.down, tmp.p}}, up.p);
+            } else {
+                swiglu<<<n * ffn / 256, 256, 0, stream>>>(act.p, up.p);
+                linear(model, l.down, act.p, tmp.p, n);
+            }
             post(l.post_ffn, l.ffn_base);
         }
         check(cudaGetLastError());

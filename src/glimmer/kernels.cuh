@@ -136,9 +136,13 @@ __global__ void attend(const float* q, const half* cache, const float* gate, flo
     for (int j = 0; j < 4; ++j) y[start + j] = out[j] / total / (gate ? 1.f + __expf(-gate[start + j]) : 1.f);
 }
 
+__device__ __forceinline__ float swiglu_value(float x, float up) {
+    return x / (1.f + __expf(-x)) * up;
+}
+
 __global__ void swiglu(float* x, const float* up) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    x[i] = x[i] / (1.f + __expf(-x[i])) * up[i];
+    x[i] = swiglu_value(x[i], up[i]);
 }
 
 __global__ void softcap(float* logits, float scale, float cap, int size) {
