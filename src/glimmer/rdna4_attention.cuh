@@ -7,7 +7,7 @@ namespace glimmer {
 // Partition the history so even one decode token can occupy the GPU.
 constexpr int max_splits = 256;
 constexpr int partial_stride = head + 2;
-template <bool Local>
+template <bool Local, bool StageKeys = false>
 __global__ void attention_tiles(const float* q, const half* cache, float* partial, int pos, int capacity,
                                 const Paths* paths, const int* position) {
 #ifdef __gfx1201__
@@ -39,6 +39,13 @@ __global__ void attention_tiles(const float* q, const half* cache, float* partia
         };
         const half* key = cache + slot(p + lane) * kv + side * 8;
         const half* value = key + capacity * kv;
+        // Small verification batches have fewer waves to hide memory latency.
+        // Issue the K loads alongside V before the transpose in LDS.
+        H keys[8];
+        if constexpr (StageKeys) {
+#pragma unroll
+            for (int d = 0; d < 8; ++d) __builtin_memcpy(&keys[d], key + d * 16, sizeof(H));
+        }
         // Issue the next V loads before waiting to reuse the transpose buffer.
         // Only the LDS writes must wait for the previous iteration's reads.
         H v[8];
@@ -52,7 +59,10 @@ __global__ void attention_tiles(const float* q, const half* cache, float* partia
 #pragma unroll
         for (int d = 0; d < 8; ++d) {
             H a;
-            __builtin_memcpy(&a, key + d * 16, sizeof(a));
+            if constexpr (StageKeys)
+                a = keys[d];
+            else
+                __builtin_memcpy(&a, key + d * 16, sizeof(a));
             scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, query[d], scores);
         }
         float next = maximum;

@@ -307,11 +307,12 @@ struct Engine {
             // independent of the total context and the global graph buckets.
             const int splits = l.local ? (local_flash && !proposing && n > batch ? 16 : 0) : global_splits(pos, n);
             if (partial && splits) {
-                auto launch = [&]<bool Local>() {
-                    attention_tiles<Local><<<dim3(2, n, splits), 32, 0, stream>>>(
+                auto launch = [&]<bool Local, bool StageKeys = false>() {
+                    attention_tiles<Local, StageKeys><<<dim3(2, n, splits), 32, 0, stream>>>(
                         q.p, model.cache.p + l.cache, partial->p, pos, l.capacity, tree, position);
                 };
                 if (l.local) launch.operator()<true>();
+                else if (tree) launch.operator()<false, true>();
                 else launch.operator()<false>();
                 merge_tiles<<<32 * n, head, 0, stream>>>(partial->p, gate.p, attention.p, splits);
             } else if (rdna4 && l.local && n > 1 && n <= batch) {

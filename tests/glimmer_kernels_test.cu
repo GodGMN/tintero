@@ -406,6 +406,14 @@ template <bool Local> void test_attention_tiles(int splits, int pos) {
         for (int i = 0; i < n * queries; ++i)
             if (!(std::abs(expected.p[i] - actual.p[i]) < 0.002f))
                 throw std::runtime_error("RDNA4 attention differs from reference at " + std::to_string(i));
+        if (tree) {
+            attention_tiles<false, true><<<dim3(2, n, splits), 32>>>(q.p, cache.p, partial.p, 0, capacity, tree,
+                                                                    position.p);
+            merge_tiles<<<32 * n, head>>>(partial.p, gate.p, expected.p, splits);
+            check(cudaDeviceSynchronize());
+            if (memcmp(expected.p, actual.p, n * queries * sizeof(float)))
+                throw std::runtime_error("staging keys changed tree attention");
+        }
     }
 }
 #endif
