@@ -54,6 +54,47 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
 }
 
 #ifdef STRATA_USE_HIP
+void fusion_test() {
+    constexpr int n = nemo::width;
+    Buffer<float3> streams(n);
+    Buffer<float> gains(2*n), selectors(6), ref(2*n), result(2*n);
+    Buffer<int8_t> q(2*n), fused(2*n);
+    Buffer<half> scales(2*n/32), fused_scales(2*n/32);
+    std::mt19937 rng(193);
+    auto sample = [&] { return (int(rng()%2049)-1024)/317.f; };
+    for (int i = 0; i < n; ++i) streams.data[i] = make_float3(sample(), sample(), sample());
+    for (int i = 0; i < 2*n; ++i) gains.data[i] = i < 32 ? 0.f : sample();
+    for (int i = 0; i < 6; ++i) selectors.data[i] = sample();
+    for (int i = 0; i < 2; ++i)
+        nemo::read_streams<<<1,256>>>(streams.data, selectors.data+3*i, gains.data+n*i, ref.data+n*i);
+    nemo::read_decode<<<2,256>>>(streams.data, selectors.data, gains.data, result.data,
+                                 selectors.data+3, gains.data+n, result.data+n);
+    check(cudaDeviceSynchronize());
+    if (std::memcmp(ref.data, result.data, 2*n*sizeof(float)))
+        throw std::runtime_error("fused stream reads differ");
+    nemo::relu_squared<<<2*n/256,256>>>(ref.data);
+    nemo::quantize<<<2*n/256,256>>>(ref.data, q.data, scales.data, 2*n);
+    nemo::relu_quantize<<<2*n/256,256>>>(result.data, fused.data, fused_scales.data);
+    check(cudaDeviceSynchronize());
+    if (std::memcmp(q.data, fused.data, 2*n) ||
+        std::memcmp(scales.data, fused_scales.data, 2*n/32*sizeof(half)))
+        throw std::runtime_error("fused activation quantization differs");
+
+    // Make every lane sensitive to which of the first two squares is
+    // rounded before the FMA. Random inputs can hide this in the block sum.
+    for (int i = 0; i < n; ++i) {
+        const float x = i < 256 ? 1.f/37 : i < 512 ? 8.f/41 : 0.f;
+        streams.data[i] = make_float3(x, 0.f, 0.f);
+    }
+    selectors.data[0] = 1.f;
+    std::fill_n(gains.data, n, 1.f);
+    nemo::read_streams<<<1,256>>>(streams.data, selectors.data, gains.data, ref.data);
+    nemo::read_decode<<<1,256>>>(streams.data, selectors.data, gains.data, result.data, nullptr, nullptr, nullptr);
+    check(cudaDeviceSynchronize());
+    if (std::memcmp(ref.data, result.data, n*sizeof(float)))
+        throw std::runtime_error("stream reduction order differs");
+}
+
 // Split the reference projection into four matrices with different row counts.
 // The prepared single-token input is still live in mv.
 void grouped_projection_test(const nemo::Projections& mv, nemo::Weight q6, const float* ref, float* result) {
@@ -190,6 +231,17 @@ void split_kv_test() {
     Buffer<float> query(channels), dots(16*nemo::index_limit), ref(channels), result(channels);
     Buffer<half> kv(context*640), values(nemo::index_limit*256);
     Buffer<int> ids(nemo::index_limit);
+    Buffer<int> position(1);
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    nemo::split_kv_decode(query.data, kv.data, ids.data, nemo::index_limit, dots.data, values.data,
+                          result.data, stream, position.data);
+    check(cudaStreamEndCapture(stream, &graph));
+    check(cudaGraphInstantiate(&exec, graph, 0));
+    check(cudaGraphDestroy(graph));
     std::mt19937 rng(29);
     for (int i = 0; i < context*640; ++i)
         kv.data[i] = __float2half((int(rng()%2049)-1024)/333.f);
@@ -205,7 +257,17 @@ void split_kv_test() {
         check(cudaDeviceSynchronize());
         if (std::memcmp(ref.data, result.data, channels*sizeof(float)))
             throw std::runtime_error("split KV attention differs at " + std::to_string(n));
+        if (n <= nemo::index_limit) {
+            *position.data = n-1;
+            std::fill_n(result.data, channels, 0.f);
+            check(cudaGraphLaunch(exec, nullptr));
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(ref.data, result.data, channels*sizeof(float)))
+                throw std::runtime_error("replayed attention differs at " + std::to_string(n));
+        }
     }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaStreamDestroy(stream));
 }
 #endif
 
@@ -298,6 +360,7 @@ int main() {
     for (int cols : {768, 1536, 3072, 4096, 12288}) shared_input_test(cols);
     index_test();
 #ifdef STRATA_USE_HIP
+    fusion_test();
     cached_index_test();
     split_kv_test();
 #endif

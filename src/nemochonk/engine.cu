@@ -3,6 +3,7 @@
 #include "kernels.cuh"
 
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 
 namespace nemo {
@@ -141,13 +142,68 @@ void upload(void* dst, const void* src, size_t n) {
     check(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice));
 }
 
-void read(const float3* streams, Weight selector, Weight gain, float* dst, int n) {
-    read_streams<<<n,256>>>(streams, selector.f32(), gain.f32(), dst);
+void read(const float3* streams, Weight selector, Weight gain, float* dst, int n,
+          cudaStream_t stream = nullptr) {
+    read_streams<<<n,256, 0, stream>>>(streams, selector.f32(), gain.f32(), dst);
 }
 
-void write(float3* streams, const Residual& r, float* x, float* add, int n) {
-    write_streams<<<n*width/256,256>>>(streams, reinterpret_cast<const half*>(r.mix.data), r.write.f32(), x, add);
+void write(float3* streams, const Residual& r, float* x, float* add, int n, cudaStream_t stream) {
+    write_streams<<<n*width/256,256, 0, stream>>>(streams, reinterpret_cast<const half*>(r.mix.data), r.write.f32(), x, add);
 }
+
+#ifdef STRATA_USE_HIP
+// Capture on a private stream, then replay on the engine's default stream
+// between the embedding upload and the vocabulary projection.
+struct DecodeGraphs {
+    cudaGraphExec_t exec[3]{};
+    cudaStream_t stream = nullptr;
+    bool enabled = false;
+
+    ~DecodeGraphs() {
+        for (auto graph : exec) if (graph) (void)cudaGraphExecDestroy(graph);
+        if (stream) (void)cudaStreamDestroy(stream);
+    }
+
+    template<class F> bool replay(int visible, cudaStream_t& launch_stream, F capture) {
+        if (!enabled || visible < 32 || visible > 4096) return false;
+        const int slot = visible <= 256 ? 0 : visible <= index_limit ? 1 : 2;
+        constexpr int limits[] = {256, index_limit, 4096};
+        auto& executable = exec[slot];
+        if (!executable) {
+            cudaGraph_t graph = nullptr;
+            auto status = stream ? cudaSuccess : cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+            if (status == cudaSuccess)
+                status = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+            if (status == cudaSuccess) {
+                launch_stream = stream;
+                try {
+                    capture(limits[slot]);
+                } catch (...) {
+                    launch_stream = nullptr;
+                    (void)cudaStreamEndCapture(stream, &graph);
+                    if (graph) (void)cudaGraphDestroy(graph);
+                    throw;
+                }
+                launch_stream = nullptr;
+                status = cudaStreamEndCapture(stream, &graph);
+            }
+            if (status == cudaSuccess) status = cudaGraphInstantiate(&executable, graph, 0);
+            if (graph) (void)cudaGraphDestroy(graph);
+            if (status != cudaSuccess) {
+                std::fprintf(stderr, "NemoChonk: disabling HIP graphs: %s\n", cudaGetErrorString(status));
+                (void)cudaGetLastError();
+                enabled = false;
+                return false;
+            }
+            std::fprintf(stderr, "NemoChonk: captured HIP graph up to %d positions\n", limits[slot]);
+        }
+        // Never retry after submission. Replaying a partial update would
+        // advance the recurrent state twice.
+        check(cudaGraphLaunch(executable, nullptr));
+        return true;
+    }
+};
+#endif
 
 } // namespace
 
@@ -160,12 +216,16 @@ struct Engine::Impl {
     std::array<State, layers> states;
     std::vector<uint8_t> embeddings;
     bool resident = false;
+    int resident_lookups = 0;
     Transfers copy;
     size_t slot_bytes = 0;
     int host_rows = experts;
     std::vector<int> rows;
     std::vector<const uint8_t*> pointers;
     Traffic stats;
+#ifdef STRATA_USE_HIP
+    DecodeGraphs graphs;
+#endif
 
     Impl(const std::string& path, int ctx, Limits limits) : file(path), model(file), context(ctx), batch(limits.batch) {
         if (ctx <= 0 || ctx > model.max_context || batch < 1 || batch > 512)
@@ -213,6 +273,11 @@ struct Engine::Impl {
         if (capacity < selected) throw std::runtime_error("insufficient VRAM for NemoChonk expert cache");
         slot_bytes = capacity*model.expert_set_bytes;
         resident = capacity == experts;
+#ifdef STRATA_USE_HIP
+        const char* setting = std::getenv("NEMO_HIP_GRAPHS");
+        graphs.enabled = resident && w.mv.gfx1201 && (!setting || std::strcmp(setting, "0") != 0);
+        if (graphs.enabled) embeddings.resize(embeddings.size() + sizeof(int));
+#endif
         if (!resident) copy.init(batch*selected);
         slots.allocate(slot_bytes);
         scratch.allocate(std::max(0, max_unique-capacity)*max_pair);
@@ -235,6 +300,7 @@ struct Engine::Impl {
                 s.host = Cache(host_rows);
                 s.slots = current;
                 if (resident) {
+                    resident_lookups += selected;
                     // Keep the GGUF layout in the existing slot allocation.
                     for (const Weight* tensor : {&b.up_exps, &b.down_exps}) {
                         loader.load(current, *tensor);
@@ -257,47 +323,47 @@ struct Engine::Impl {
     }
 
     void gdp(const Layer& b, State& s, int n) {
-        convolution<<<channels/256,256>>>(s.history, b.conv.f32(), w.q, w.k, w.v, w.mixed, n);
-        l2_queries_keys<<<dim3(heads*4,n),128>>>(w.mixed);
-        recurrent<<<dim3(heads,16), dim3(32,4)>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
+        convolution<<<channels/256,256, 0, w.mv.stream>>>(s.history, b.conv.f32(), w.q, w.k, w.v, w.mixed, n);
+        l2_queries_keys<<<dim3(heads*4,n),128, 0, w.mv.stream>>>(w.mixed);
+        recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
                                                   b.decay.f32(), w.gate, w.out, n);
-        norm_heads<<<n*heads,64>>>(w.out, b.norm.f32());
+        norm_heads<<<n*heads,64, 0, w.mv.stream>>>(w.out, b.norm.f32());
     }
 
-    void mqa(const Layer& b, State& s, int n) {
-        layer_norm<<<n,128>>>(w.mixed, b.k_norm.f32(), b.k_bias.f32(), 128);
-        store_kv<<<n,256>>>(s.kv, w.k, w.v, w.mixed, pos);
-        if (pos+n > index_limit) {
-            layer_norm<<<n,256>>>(w.x, b.q_norm.f32(), b.q_bias.f32(), width);
+    void mqa(const Layer& b, State& s, int n, int visible, const int* position) {
+        layer_norm<<<n,128, 0, w.mv.stream>>>(w.mixed, b.k_norm.f32(), b.k_bias.f32(), 128);
+        store_kv<<<n,256, 0, w.mv.stream>>>(s.kv, w.k, w.v, w.mixed, pos, position);
+        if (visible > index_limit) {
+            layer_norm<<<n,256, 0, w.mv.stream>>>(w.x, b.q_norm.f32(), b.q_bias.f32(), width);
             // Layer normalization changed x, so index_q needs fresh scales.
             w.mv(b.index_q, w.x, w.mixed, n);
-            index_scores<<<dim3((pos+n+7)/8,n),dim3(32,8)>>>(w.mixed, w.alpha, s.kv, w.scores, pos, context);
+            index_scores<<<dim3((visible+7)/8,n),dim3(32,8), 0, w.mv.stream>>>(w.mixed, w.alpha, s.kv, w.scores, pos, context, position);
 #ifdef STRATA_USE_HIP
-            if (w.mv.gfx1201) select_keys(w.scores, w.indices, pos, context, n);
+            if (w.mv.gfx1201) select_keys(w.scores, w.indices, pos, context, n, w.mv.stream, position);
             else
 #endif
-                index_keys<<<n,256>>>(w.scores, w.indices, pos, context);
+                index_keys<<<n,256, 0, w.mv.stream>>>(w.scores, w.indices, pos, context);
         }
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201 && n == 1 && pos+1 >= 32) {
+        if (w.mv.gfx1201 && n == 1 && visible >= 32) {
             // Neither the expert expansion nor the final logits are live here.
             static_assert(hidden * selected >= 16 * index_limit);
             static_assert(vocab * sizeof(float) >= index_limit * 256 * sizeof(half));
-            split_kv_decode(w.q, s.kv, w.indices, pos+1, w.up, reinterpret_cast<half*>(w.logits), w.out);
+            split_kv_decode(w.q, s.kv, w.indices, visible, w.up, reinterpret_cast<half*>(w.logits), w.out,
+                            w.mv.stream, visible <= index_limit ? position : nullptr);
             return;
         }
 #endif
-        attention<<<dim3(16,n),256>>>(w.q, s.kv, w.indices, pos, w.out);
+        attention<<<dim3(16,n),256, 0, w.mv.stream>>>(w.q, s.kv, w.indices, pos, w.out);
     }
 
     void route(const Layer& b, const State& s, int n) {
-        route_logits<<<dim3(experts/4,n),dim3(32,4)>>>(w.routed, b.router.f32(), w.scores);
-        choose<<<n,experts>>>(w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights);
+        route_logits<<<dim3(experts/4,n),dim3(32,4), 0, w.mv.stream>>>(w.routed, b.router.f32(), w.scores);
+        choose<<<n,experts, 0, w.mv.stream>>>(w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights);
         if (resident) {
             const int count = n*selected;
-            resident_routes<<<(count+127)/128,128>>>(w.ids, w.pointers, s.slots, b.up_exps.stride,
+            resident_routes<<<(count+127)/128,128, 0, w.mv.stream>>>(w.ids, w.pointers, s.slots, b.up_exps.stride,
                                                       b.down_exps.stride, count);
-            stats.lookups += count;
             return;
         }
         check(cudaMemcpyAsync(copy.ids, w.ids, n*selected*sizeof(int), cudaMemcpyDeviceToHost));
@@ -346,14 +412,27 @@ struct Engine::Impl {
         upload(w.pointers, pointers.data(), 2*count*sizeof(const uint8_t*));
     }
 
+    void down(const Weight& weight, float* input, float* output, int tokens,
+              const uint8_t* const* routes = nullptr) {
+        const int blocks = tokens*weight.cols/256;
+#ifdef STRATA_USE_HIP
+        if (w.mv.gfx1201) {
+            relu_quantize<<<blocks,256,0,w.mv.stream>>>(input, w.mv.q, w.mv.scales);
+            w.mv.apply(weight, output, tokens, routes, 1);
+            return;
+        }
+#endif
+        relu_squared<<<blocks,256,0,w.mv.stream>>>(input);
+        w.mv(weight, input, output, tokens, routes);
+    }
+
     void moe(const Layer& b, State& s, int n) {
         w.mv(b.compress, w.routed, w.x, n);
         if (!resident) stage(b, s, n);
         int count = n*selected;
         w.mv(b.up_exps, w.x, w.up, count, w.pointers, selected);
-        relu_squared<<<count*hidden/256,256>>>(w.up);
-        w.mv(b.down_exps, w.up, w.down, count, w.pointers+count);
-        combine<<<n,256>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
+        down(b.down_exps, w.up, w.down, count, w.pointers+count);
+        combine<<<n,256, 0, w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
         w.mv(b.expand, w.x, w.extra, n);
     }
 
@@ -362,16 +441,45 @@ struct Engine::Impl {
         const size_t stride = model.input.stride / vocab;
         for (int t = 0; t < n; ++t)
             std::memcpy(embeddings.data() + t*stride, model.input.data + tokens[t]*stride, stride);
-        upload(w.embeddings, embeddings.data(), n*stride);
-        embed<<<n,256>>>(w.embeddings, w.streams);
+        size_t bytes = n*stride;
+#ifdef STRATA_USE_HIP
+        // A single Q8_0 row leaves 64 bytes of alignment padding even when
+        // batch == 1. Send the live position with the row in the same copy.
+        if (graphs.enabled && n == 1) {
+            std::memcpy(embeddings.data()+stride, &pos, sizeof(pos));
+            bytes += sizeof(pos);
+        }
+#endif
+        upload(w.embeddings, embeddings.data(), bytes);
+        stats.lookups += resident_lookups * n;
+#ifdef STRATA_USE_HIP
+        auto capture = [&](int bound) {
+            compute(1, bound, reinterpret_cast<const int*>(w.embeddings+stride));
+        };
+        if (n != 1 || !graphs.replay(pos+1, w.mv.stream, capture))
+#endif
+            compute(n, pos+n, nullptr);
+        pos += n;
+    }
+
+    // During capture visible bounds the grid. Kernels read the actual
+    // zero-based position from the upload, including after prefix restore.
+    void compute(int n, int visible, const int* position) {
+        embed<<<n,256, 0, w.mv.stream>>>(w.embeddings, w.streams);
         for (int l = 0; l < layers; ++l) {
             const Layer& b = model.block[l];
             State& s = states[l];
-            read(w.streams, b.attn.read, b.attn.norm, w.x, n);
-            if (b.routed()) {
-                read(w.streams, b.read, b.pre_norm, w.routed, n);
-                route(b, s, n);
+#ifdef STRATA_USE_HIP
+            if (w.mv.gfx1201 && n == 1) {
+                read_decode<<<b.routed() ? 2 : 1,256,0,w.mv.stream>>>(w.streams, b.attn.read.f32(),
+                    b.attn.norm.f32(), w.x, b.read.f32(), b.pre_norm.f32(), w.routed);
+            } else
+#endif
+            {
+                read(w.streams, b.attn.read, b.attn.norm, w.x, n, w.mv.stream);
+                if (b.routed()) read(w.streams, b.read, b.pre_norm, w.routed, n, w.mv.stream);
             }
+            if (b.routed()) route(b, s, n);
             auto input = w.mv.prepare(w.x, width, n);
 #ifdef STRATA_USE_HIP
             if (!w.mv.grouped_decode(b, n, w.q, w.k, w.v, w.gate))
@@ -388,21 +496,25 @@ struct Engine::Impl {
                 gdp(b, s, n);
             } else {
                 input(b.index_k, w.mixed);
-                if (pos+n > index_limit) input(b.index_proj, w.alpha);
-                mqa(b, s, n);
+                if (visible > index_limit) input(b.index_proj, w.alpha);
+                mqa(b, s, n, visible, position);
             }
             w.mv(b.out, w.out, w.x, n);
-            write(w.streams, b.attn, w.x, nullptr, n);
+            write(w.streams, b.attn, w.x, nullptr, n, w.mv.stream);
             if (!b.ffn.read.data) continue;
-            read(w.streams, b.ffn.read, b.ffn.norm, w.x, n);
+#ifdef STRATA_USE_HIP
+            if (w.mv.gfx1201 && n == 1)
+                read_decode<<<1,256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
+                                                     w.x, nullptr, nullptr, nullptr);
+            else
+#endif
+                read(w.streams, b.ffn.read, b.ffn.norm, w.x, n, w.mv.stream);
             w.mv(b.up, w.x, w.ff, n);
-            relu_squared<<<b.up.rows*n/256,256>>>(w.ff);
-            w.mv(b.down, w.ff, w.out, n);
+            down(b.down, w.ff, w.out, n);
             if (b.routed()) moe(b, s, n);
-            write(w.streams, b.ffn, w.out, b.routed() ? w.extra : nullptr, n);
+            write(w.streams, b.ffn, w.out, b.routed() ? w.extra : nullptr, n, w.mv.stream);
         }
         check(cudaGetLastError());
-        pos += n;
     }
 
     std::vector<float> forward(std::span<const int> tokens, bool logits) {

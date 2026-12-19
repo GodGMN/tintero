@@ -40,6 +40,37 @@ __global__ void read_streams(const float3* streams, const float* read, const flo
     for (int j = threadIdx.x; j < width; j += blockDim.x) dst[base + j] *= r * gain[j];
 }
 
+#ifdef STRATA_USE_HIP
+// Decode one or both normalized reads of the same stream state. Each block
+// retains its 12 values per lane across the original 256-thread reduction.
+__global__ void read_decode(const float3* streams, const float* read, const float* gain, float* dst,
+                            const float* read2, const float* gain2, float* dst2) {
+    if (blockIdx.x) {
+        read = read2;
+        gain = gain2;
+        dst = dst2;
+    }
+    constexpr int items = width/256;
+    float values[items], ss = 0;
+    #pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const float3 v = streams[threadIdx.x + 256*i];
+        // Match the gfx1201 read_streams contraction. Unrolling alone can
+        // make the compiler round the x product first in some iterations.
+        const float f = fmaf(v.z, read[2], fmaf(v.x, read[0], v.y * read[1]));
+        values[i] = f;
+        // Keep the first square rounded before adding the second.
+        ss = fmaf(f, f, ss);
+    }
+    const float r = rsqrtf(sum_block(ss) / width + 1e-5f);
+    #pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const int j = threadIdx.x + 256*i;
+        dst[j] = values[i] * (r * gain[j]);
+    }
+}
+#endif
+
 __global__ void write_streams(float3* streams, const half* mix, const float* write, const float* x,
                               const float* add) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -53,10 +84,21 @@ __global__ void write_streams(float3* streams, const half* mix, const float* wri
     streams[j] = make_float3(y[0], y[1], y[2]);
 }
 
+__device__ __forceinline__ float activation(float value) {
+    const float f = 16.0f * tanhf(fmaxf(value, 0.0f) / 16.0f);
+    return f * f;
+}
+
+#ifdef STRATA_USE_HIP
+__global__ void relu_quantize(const float* values, int8_t* q, half* scales) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    quantize_value(activation(values[i]), q, scales, i);
+}
+#endif
+
 __global__ void relu_squared(float* values) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    float f = 16.0f * tanhf(fmaxf(values[i], 0.0f) / 16.0f);
-    values[i] = f * f;
+    values[i] = activation(values[i]);
 }
 
 __global__ void choose(const float* logits, const float* bias, float scale, int* ids, float* weights) {
@@ -199,7 +241,9 @@ __global__ void layer_norm(float* x, const float* w, const float* b, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) x[i] = (x[i] - mean) * r * w[i] + b[i];
 }
 
-__global__ void store_kv(half* kv, const float* k, const float* v, const float* index, int pos) {
+__global__ void store_kv(half* kv, const float* k, const float* v, const float* index, int pos,
+                         const int* position = nullptr) {
+    if (position) pos = *position;
     int t = blockIdx.x, j = threadIdx.x;
     half* dst = kv + (pos + t) * 640;
     dst[j] = __float2half(k[256*t+j]);
@@ -208,7 +252,8 @@ __global__ void store_kv(half* kv, const float* k, const float* v, const float* 
 }
 
 __global__ void index_scores(const float* q, const float* weights, const half* kv,
-                             float* scores, int pos, int stride) {
+                             float* scores, int pos, int stride, const int* position = nullptr) {
+    if (position) pos = *position;
     const int t = blockIdx.y, p = blockIdx.x * 8 + threadIdx.y;
     if (p > pos+t) return;
     float sum = 0;
@@ -294,7 +339,9 @@ __device__ int exclusive_count(int count) {
 // Each thread keeps a consecutive slice of the ordered keys in registers
 // through all 32 radix decisions. Two scans preserve ties and position order.
 template<int Items>
-__global__ void index_keys_cached(const float* scores, int* output, int pos, int stride) {
+__global__ void index_keys_cached(const float* scores, int* output, int pos, int stride,
+                                  const int* position = nullptr) {
+    if (position) pos = *position;
     const int n = pos + blockIdx.x + 1;
     if (n <= index_limit) return;
     const int base = threadIdx.x * Items;
@@ -335,15 +382,16 @@ __global__ void index_keys_cached(const float* scores, int* output, int pos, int
         if (mask & (1u << i)) output[dst++] = base+i;
 }
 
-inline void select_keys(const float* scores, int* output, int pos, int stride, int tokens) {
+inline void select_keys(const float* scores, int* output, int pos, int stride, int tokens,
+                        cudaStream_t stream = nullptr, const int* position = nullptr) {
     const int n = pos + tokens;
     // More waves shorten a single query. In prefill many queries run in parallel.
     if (tokens == 1 && n <= 8192) {
-        index_keys_cached<8><<<tokens, n <= 4096 ? 512 : 1024>>>(scores, output, pos, stride);
+        index_keys_cached<8><<<tokens, n <= 4096 ? 512 : 1024, 0, stream>>>(scores, output, pos, stride, position);
     } else if (n <= 16384) {
-        index_keys_cached<16><<<tokens, n <= 4096 ? 256 : n <= 8192 ? 512 : 1024>>>(scores, output, pos, stride);
+        index_keys_cached<16><<<tokens, n <= 4096 ? 256 : n <= 8192 ? 512 : 1024, 0, stream>>>(scores, output, pos, stride, position);
     } else {
-        index_keys<<<tokens,256>>>(scores, output, pos, stride);
+        index_keys<<<tokens,256, 0, stream>>>(scores, output, pos, stride);
     }
 }
 #endif
@@ -386,7 +434,8 @@ __global__ void attention(const float* q, const half* kv, const int* indices, in
 // partial outputs. All 16 heads share the same K/V and sparse selection.
 __global__ void split_kv(const float* __restrict__ q, const half* __restrict__ kv,
                          const int* indices, int count, float* __restrict__ dots,
-                         half* __restrict__ values) {
+                         half* __restrict__ values, const int* position) {
+    if (position) count = *position + 1;
     const int h = blockIdx.y, k = blockIdx.x * 8 + threadIdx.y, lane = threadIdx.x;
     if (k >= count) return;
     const half* row = kv + (indices ? indices[k] : k) * 640;
@@ -404,7 +453,8 @@ __global__ void split_kv(const float* __restrict__ q, const half* __restrict__ k
 }
 
 __global__ void split_kv_merge(const float* __restrict__ dots, const half* __restrict__ values,
-                               int count, float* out) {
+                               int count, float* out, const int* position) {
+    if (position) count = *position + 1;
     __shared__ float scores[index_limit], peaks[8];
     const int h = blockIdx.x, j = threadIdx.x;
     float peak = -INFINITY;
@@ -439,11 +489,12 @@ __global__ void split_kv_merge(const float* __restrict__ dots, const half* __res
 }
 
 inline void split_kv_decode(const float* q, const half* kv, const int* indices, int visible,
-                            float* dots, half* values, float* out) {
+                            float* dots, half* values, float* out,
+                            cudaStream_t stream = nullptr, const int* position = nullptr) {
     const int count = std::min(visible, index_limit);
-    split_kv<<<dim3((count+7)/8,16),dim3(32,8)>>>(
-        q, kv, visible > index_limit ? indices : nullptr, count, dots, values);
-    split_kv_merge<<<16,256>>>(dots, values, count, out);
+    split_kv<<<dim3((count+7)/8,16),dim3(32,8), 0, stream>>>(
+        q, kv, visible > index_limit ? indices : nullptr, count, dots, values, position);
+    split_kv_merge<<<16,256, 0, stream>>>(dots, values, count, out, position);
 }
 #endif
 

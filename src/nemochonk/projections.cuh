@@ -20,12 +20,15 @@ __device__ __forceinline__ float max_warp(float x) {
     return x;
 }
 
-__global__ void quantize(const float* x, int8_t* q, half* scales, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float f = x[i], a = max_warp(fabsf(f));
+__device__ __forceinline__ void quantize_value(float f, int8_t* q, half* scales, int i) {
+    const float a = max_warp(fabsf(f));
     q[i] = a == 0 ? 0 : __float2int_rn(f * (127.0f / a));
     if (!(i & 31)) scales[i / 32] = __float2half(a / 127);
+}
+
+__global__ void quantize(const float* x, int8_t* q, half* scales, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) quantize_value(x[i], q, scales, i);
 }
 
 __device__ __forceinline__ uint32_t load4(const uint8_t* p) {
@@ -236,6 +239,7 @@ __global__ void project_q6_tile(const uint8_t* __restrict__ w, int cols, int row
 struct Projections {
     int8_t* q;
     half* scales;
+    cudaStream_t stream = nullptr;
 #ifdef STRATA_USE_HIP
     bool gfx1201 = false;
 
@@ -245,7 +249,7 @@ struct Projections {
         if (!gfx1201 || tokens != 1 || b.q.type != 14 || b.k.type != 14 || b.v.type != 14 ||
             (b.recurrent() && b.gate.type != 14)) return false;
         const int rows = b.q.rows + b.k.rows + b.v.rows + b.gate.rows;
-        project_q6_group<<<rows/4, dim3(32,4)>>>(q, scales, Q6Target{b.q.data, query, b.q.rows},
+        project_q6_group<<<rows/4, dim3(32,4), 0, stream>>>(q, scales, Q6Target{b.q.data, query, b.q.rows},
             Q6Target{b.k.data, key, b.k.rows}, Q6Target{b.v.data, value, b.v.rows},
             Q6Target{b.gate.data, gate, b.gate.rows});
         return true;
@@ -255,7 +259,7 @@ struct Projections {
     void operator()(Weight w, const float* x, float* y, int tokens,
                     const uint8_t* const* routes = nullptr, int fanout = 1) const {
         int n = tokens / fanout * w.cols;
-        quantize<<<n / 256, 256>>>(x, q, scales, n);
+        quantize<<<n / 256, 256, 0, stream>>>(x, q, scales, n);
         apply(w, y, tokens, routes, fanout);
     }
 
@@ -263,17 +267,17 @@ struct Projections {
     // Quantization depends on the activation, not on the weight format.
     auto prepare(const float* x, int cols, int tokens) const {
         const int n = tokens * cols;
-        quantize<<<n / 256, 256>>>(x, q, scales, n);
+        quantize<<<n / 256, 256, 0, stream>>>(x, q, scales, n);
         return [this, cols, tokens](const Weight& w, float* y) {
             if (w.cols != cols) throw std::invalid_argument("mismatched shared projection width");
             apply(w, y, tokens, nullptr, 1);
         };
     }
 
-private:
+    // The caller has already filled q and scales on this stream.
     void apply(Weight w, float* y, int tokens, const uint8_t* const* routes, int fanout) const {
         auto launch = [&]<int Type, int Tile>() {
-            project<Type, Tile><<<dim3((w.rows + 3) / 4, (tokens + Tile - 1) / Tile), dim3(32, 4)>>>(
+            project<Type, Tile><<<dim3((w.rows + 3) / 4, (tokens + Tile - 1) / Tile), dim3(32, 4), 0, stream>>>(
                 w.data, w.cols, w.rows, w.stride / w.rows, q, scales, y, tokens, routes, fanout);
         };
         switch (w.type) {
@@ -284,7 +288,7 @@ private:
         case 14:
 #ifdef STRATA_USE_HIP
             if (gfx1201 && tokens >= 8 && w.rows % 16 == 0 && !routes && fanout == 1) {
-                project_q6_tile<<<dim3(w.rows/16, (tokens+7)/8), dim3(32,4)>>>(
+                project_q6_tile<<<dim3(w.rows/16, (tokens+7)/8), dim3(32,4), 0, stream>>>(
                     w.data, w.cols, w.rows, w.stride/w.rows, q, scales, y, tokens);
                 break;
             }
