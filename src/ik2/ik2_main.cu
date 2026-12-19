@@ -33,7 +33,7 @@
 #ifdef TINTERO_QWEN4_CUDA
 #include "../qwen4/protocol.hpp"
 #endif
-#ifdef TINTERO_NEMOCHONK_CUDA
+#ifdef TINTERO_NEMOCHONK
 #include "../nemochonk/protocol.hpp"
 #endif
 
@@ -1885,14 +1885,14 @@ int main(int argc, char** argv) {
     Shards S(model);
     const auto* arch = S.get("general.architecture");
     if (arch && arch->s == "nemochonk") {
-#ifdef TINTERO_NEMOCHONK_CUDA
+#ifdef TINTERO_NEMOCHONK
         if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty() ||
             !draft_path.empty() || !lora_args.empty())
-            die("NemoChonk requires one CUDA stream and a text model without draft or LoRA");
+            die("NemoChonk requires one GPU slot and a text model without draft or LoRA");
         return nemo::run(model, toks, gen, explicit_ctx ? ctx : 4096, serve, eos_ids,
                          {vram_limit, cache_limit, ram_limit, explicit_chunk ? std::min(chunk, 512) : 128});
 #else
-        die("native NemoChonk requires a CUDA build");
+        die("native NemoChonk requires a CUDA or HIP build");
 #endif
     }
     // qwen35 is the same engine without hyper-connections, experts, PLE or sparse attention.

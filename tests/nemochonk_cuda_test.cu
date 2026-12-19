@@ -12,7 +12,7 @@ void check(cudaError_t result) {
 template<class T> struct Buffer {
     T* data;
     explicit Buffer(size_t size) { check(cudaMallocManaged(&data, size*sizeof(T))); }
-    ~Buffer() { cudaFree(data); }
+    ~Buffer() { (void)cudaFree(data); }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
 };
@@ -148,5 +148,5 @@ int main() {
     index_test();
     route_test();
     recurrent_test();
-    std::cout << "NemoChonk CUDA tests passed\n";
+    std::cout << "NemoChonk GPU tests passed\n";
 }

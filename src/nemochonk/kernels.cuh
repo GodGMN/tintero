@@ -1,7 +1,7 @@
 #pragma once
 
 #include "projections.cuh"
-#include <math_constants.h>
+#include <cmath>
 
 namespace nemo {
 
@@ -69,20 +69,20 @@ __global__ void choose(const float* logits, const float* bias, float scale, int*
         float s = max_warp(scores[i]);
         if (!(i & 31)) best[i / 32] = s;
         __syncthreads();
-        s = max_warp((i & 31) < 16 ? best[i & 31] : -CUDART_INF_F);
+        s = max_warp((i & 31) < 16 ? best[i & 31] : -INFINITY);
         const int id = __syncthreads_count(scores[i] == s);
         if (id == 1) {
             if (scores[i] == s) {
                 ids[t * selected + k] = i;
                 wg[k] = prob;
-                scores[i] = -CUDART_INF_F;
+                scores[i] = -INFINITY;
             }
         } else if (i == 0) {
             for (int j = 0; j < experts; ++j) {
                 if (scores[j] == s) {
                     ids[t * selected + k] = j;
                     wg[k] = sigmoid(logits[t * experts + j]);
-                    scores[j] = -CUDART_INF_F;
+                    scores[j] = -INFINITY;
                     break;
                 }
             }
@@ -269,7 +269,7 @@ __global__ void attention(const float* q, const half* kv, const int* indices, in
     const int n = pos + t + 1, limit = min(n, index_limit);
     const int* list = indices + t * index_limit;
     q += (t*16+h)*256;
-    float peak = -CUDART_INF_F;
+    float peak = -INFINITY;
     for (int k = j / 32; k < limit; k += 8) {
         int row = n > index_limit ? list[k] : k;
         float dot = 0;
@@ -280,7 +280,7 @@ __global__ void attention(const float* q, const half* kv, const int* indices, in
     }
     if (!(j & 31)) peaks[j/32] = peak;
     __syncthreads();
-    peak = max_warp((j & 31) < 8 ? peaks[j & 31] : -CUDART_INF_F);
+    peak = max_warp((j & 31) < 8 ? peaks[j & 31] : -INFINITY);
     float total = 0;
     for (int k = j; k < limit; k += 256) {
         scores[k] = expf(scores[k] - peak);

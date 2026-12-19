@@ -1,4 +1,4 @@
-# NemoChonk Nano on CUDA
+# NemoChonk Nano on CUDA and HIP
 
 [L4 checks and benchmark results](RESULTS.md)
 
@@ -10,6 +10,41 @@ Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. 
 | [IQ2_XXS](iq2-xxs.json) | [AtomicChat, IQ2_XXS](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/resolve/bba6846a4e3ac82f21905d03d70607fab2810fda/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf) | 28,946,523,744 | `732e39afe86a93aadc70bb652716581f37943d619f45cb8ce36b851aeb47bd2d` |
 
 Start with DMix. IQ2_XXS saves about 1.63 GiB on disk and reduces the size of the routed experts when other applications need RAM. Put one GGUF in `models/` or supply its path with `--model`.
+
+### Radeon AI PRO R9700 (HIP)
+
+Use ROCm with hipBLAS and select the dedicated GPU before running the tests or the server. On a multi-GPU host, set `ROCR_VISIBLE_DEVICES` to the R9700 UUID from `rocminfo`. Set `GGUF` to the DMix-Q2_K file above.
+
+```sh
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_HIP=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_PREFIX_PATH=/opt/rocm -DTINTERO_BUILD_TESTS=ON
+cmake --build build-hip --target tintero nemochonk_cache_test nemochonk_hip_test
+ctest --test-dir build-hip -R nemochonk --output-on-failure
+python3 -m serve.server --engine tintero --config docs/nemochonk/dmix-hip.json --model "$GGUF"
+```
+
+The HIP build uses the same Wave32 reductions and packed signed dot products through Tintero's HIP compatibility headers. For the benchmark below add `--exe build-hip/tintero` to the Tintero command.
+
+#### R9700 validation
+
+Tested on 2026-12-19 with ROCm 10.0, HIP 7.15, a 32 GB R9700, Ryzen 9 9900X, 32 GB DDR5 and local NVMe. The DMix-Q2_K SHA-256 matched the table above. At 4,096 context and 512-token chunks the engine allocated 25,008 MiB of expert cache for 512 experts per routed layer. This is capacity, with weights uploaded on demand.
+
+```sh
+NEMO_GGUF="$GGUF" python3 -m unittest serve.test_nemochonk
+python3 tools/nemochonk/bench.py tintero "$GGUF" --exe build-hip/tintero --chunk 512 --rounds 2 > hip.jsonl
+python3 tools/nemochonk/summarize.py hip.jsonl
+```
+
+Run the benchmark with the server stopped. Each round aggregates 988 prompt and 347 decoded tokens over four cases, excluding warm-up and the first generated token per answer from decode. Both rounds used the same process.
+
+| Round | Prompt (tok/s) | Decode (tok/s) | Wall (s) |
+| --- | ---: | ---: | ---: |
+| First pass after short warm-up | 23.74 | 31.18 | 52.76 |
+| Repeated prompts | 276.76 | 53.46 | 10.17 |
+
+Generated token IDs matched across rounds. The repeated cases had 100% expert cache hits. Expect different throughput on new prompts. Arithmetic, JSON and record retrieval returned the expected answers. The benchmark capped the code case at 192 tokens. The separate HTTP smoke test finished it in 197 tokens and passed all eight checks, including tool calls and streaming. Both CTests and all five Python tests passed. These checks cover DMix-Q2_K on HIP and do not measure quality loss against full precision.
+
+### NVIDIA (CUDA)
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
