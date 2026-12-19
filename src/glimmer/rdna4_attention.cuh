@@ -19,6 +19,9 @@ __global__ void global_tiles(const float* q, const half* cache, float* partial, 
     const int base = (token * 32 + h) * head;
     constexpr int kv = 2 * head;
     cache += blockIdx.x * head;
+    // Load contiguous V fragments alongside K. One wave transposes each
+    // tile in LDS, with padding to avoid aliasing consecutive rows.
+    __shared__ H transposed[16][17];
     H query[8];
     F sum[8] = {};
 #pragma unroll
@@ -31,6 +34,12 @@ __global__ void global_tiles(const float* q, const half* cache, float* partial, 
             return paths && j >= pos ? pos + paths->slot[token][j - pos] : j;
         };
         const half* key = cache + slot(p + lane) * kv + side * 8;
+        const half* value = key + capacity * kv;
+        __syncwarp();
+#pragma unroll
+        for (int d = 0; d < 8; ++d)
+            __builtin_memcpy(&transposed[lane][d * 2 + side], value + d * 16, sizeof(H));
+        __syncwarp();
         F scores{};
 #pragma unroll
         for (int d = 0; d < 8; ++d) {
@@ -61,7 +70,7 @@ __global__ void global_tiles(const float* q, const half* cache, float* partial, 
             H values;
 #pragma unroll
             for (int i = 0; i < 8; ++i)
-                values[i] = __half2float(cache[(capacity + slot(p + side * 8 + i)) * kv + d * 16 + lane]);
+                values[i] = transposed[side * 8 + i][d * 2 + lane / 8][lane % 8];
             sum[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(values, weights, sum[d] * decay);
         }
     }
