@@ -210,6 +210,53 @@ The rocprofv3 trace recorded three captures and 76 graph replays. In dense decod
 
 For the 2,713-token prompt the fusions reduced GPU dispatches per step from 1,140 to 1,052. Combining activation and quantization saved 60 and grouping stream reads saved 28. After capture, host submission takes one graph launch and three direct kernel launches per step. The summed duration of normalized stream reads fell from 0.693 to 0.307 ms per step. The Q6_K shapes and counts matched the previous trace.
 
+## Grouped MoE prefill
+
+On 2026-12-20 we compared `302a2502` against `e7693694` on the R9700 with DMix-Q2_K, a 4,096-token context and 512-token chunks. Both builds used resident experts, greedy sampling and HIP graphs. For the [paired comparison](#reproduce-the-comparison), add `--check-prefix` to the second optimized run. We reversed the order of the binaries in the second pair. Rates exclude startup and profiling.
+
+### Execution
+
+For each routed layer, a single HIP workgroup bins the original (token, rank) slots by expert. The up and down projections share the schedule in the attention index workspace. The GPU computes the tile count and skips excess workgroups, avoiding a host synchronization. Each wave computes four rows, sharing weights across routes and inputs across rows. The up projection reads one input per token and the down projection reads one per route. Both write to the original slots, so the final weighted sum follows the same top-ten order regardless of the order of atomic reservations.
+
+| Tokens in this chunk | Routes per tile |
+| ---: | ---: |
+| 1–31 | Original projection |
+| 32–64 | 2 |
+| 65–256 | 4 |
+| 257–512 | 8 |
+
+These thresholds trade weight reuse against padding on short chunks. Single-token decode, on-demand staging and devices other than gfx1201 keep the original dispatch path.
+
+### Uninstrumented throughput and parity
+
+The standard suite aggregates arithmetic, JSON, code and retrieval per round. Each rate is the median of four rounds. The 4,032-token case is a single probe per build.
+
+| Prompt tokens | Previous prefill tok/s | Grouped prefill tok/s | Prefill gain | Previous decode tok/s | Grouped decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard suite | 353.57 | 632.32 | +78.8% | 82.23 | 82.45 |
+| 42 | 307.12 | 464.66 | +51.3% | 82.31 | 82.53 |
+| 870 | 360.92 | 664.85 | +84.2% | 81.06 | 80.91 |
+| 2,713 | 352.74 | 642.85 | +82.2% | 77.07 | 76.97 |
+| 4,032 | 348.56 | 634.41 | +82.0% | 76.78 | 76.91 |
+
+The median prompt time at 2,713 tokens fell from 7.69 to 4.22 seconds. The change in standard decode throughput was +0.26%. In 27 paired requests, all 1,836 generated IDs, input IDs and stop reasons matched. This includes the 2,046 through 2,049 token probes. Timed runs had zero prefix reuse and zero expert uploads. A separate replay restored the 2,713-token prefix and reproduced all 22 output IDs and the same expert counts.
+
+We repeated the [forced continuation comparison](../../tools/nemochonk/logits.cpp) with prefixes of 42, 2,713 and 2,046 tokens and eight forced tokens each. The optimized engine produced 7,077,888 finite FP32 logits byte-identical to the saved reference. Both the default 128-token chunks and a second build of the helper with `Limits{.batch=512}` produced the same bytes.
+
+The HIP test checks that each route appears once, including skewed routing and partially filled tiles. It compares all three tile sizes against the original up and down projections bit for bit with synthetic Q2_K, IQ2_XXS, IQ2_XS and IQ3_XXS weights. Full-model tests used DMix-Q2_K. Both CTests, five Python tests and eight HTTP smoke checks passed on the R9700. The gfx1100 build received a syntax check only. CUDA was untested.
+
+### GPU profile
+
+The table compares the previous HIP graph trace with the new rocprofv3 trace. Expert time includes the routed up and down projections, plus scheduling on the grouped path. The last column isolates the scheduling cost for the **whole prompt**.
+
+| Prompt tokens | Previous ms/token | Grouped ms/token | Scheduling ms/prompt |
+| ---: | ---: | ---: | ---: |
+| 42 | 1.528 | 0.659 | 0.072 |
+| 870 | 1.600 | 0.342 | 0.371 |
+| 2,713 | 1.619 | 0.346 | 1.142 |
+
+The trace contains 28 scheduling launches and 56 expert projections per grouped chunk. The 22-token warm-up and all decode steps have zero scheduling launches. At 2,713 tokens, Q6_K accounts for 53.0% of summed prefill kernel time. The largest individual Q6_K shape is 3,072 × 9,216 at 14.7%. The trace used the original control outputs for token verification. All throughput figures above come from the separate paired runs.
+
 ## Reproduce the kernel profile
 
 Use the [HIP build instructions](README.md), select the dedicated GPU using its UUID and stop other workloads on that device. Put rocprofv3 on PATH. Use a fresh output directory for each capture.
