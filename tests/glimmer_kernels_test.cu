@@ -138,6 +138,18 @@ void test_tree() {
         throw std::runtime_error("incorrect context cost");
     Tree narrow, chain;
     const float cost = verification_cost(1048575);
+    VerificationFeedback history;
+    if (history.cost(1048575) != cost) throw std::runtime_error("non-neutral initial feedback");
+    history.observe(0, 15);
+    const float first = history.cost(1048575);
+    history.observe(4, 8);
+    if (first <= cost || history.cost(1048575) <= first || history.cost(131071) != 0)
+        throw std::runtime_error("incorrect verification feedback after unused alternatives");
+    for (int i = 0; i < 100; ++i) history.observe(0, 15);
+    if (history.cost(1048575) > 2.5f * cost)
+        throw std::runtime_error("unbounded verification feedback");
+    history.observe(4, 7);
+    if (history.cost(1048575) != cost) throw std::runtime_error("failed to restore verification budget");
     if (narrow.build(lattice, 42, 8, 1, cost) != 3)
         throw std::runtime_error("adaptive verification retained unlikely siblings");
     for (int i = 1; i < batch; ++i) lattice.scores[i][0][0] = 50;

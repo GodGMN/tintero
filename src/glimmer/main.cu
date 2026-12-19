@@ -147,6 +147,7 @@ struct Engine {
     const bool local_flash = enabled("TINTERO_GLIMMER_LOCAL_FLASH");
     const bool global_flash = enabled("TINTERO_GLIMMER_FLASH");
     const bool adaptive = enabled("TINTERO_GLIMMER_ADAPTIVE");
+    const bool feedback = enabled("TINTERO_GLIMMER_FEEDBACK");
 
     // Round up to stable launch shapes for graph replay. For a fixed context
     // allow up to 4096 tiles for short prompts with a partial final chunk.
@@ -517,6 +518,12 @@ struct Engine {
         }
         const auto ready = Clock::now();
         int offered = 0, accepted = 0;
+        VerificationFeedback history;
+#ifdef STRATA_USE_HIP
+        const bool use_feedback = feedback && rdna4 && global_flash && partial;
+#else
+        constexpr bool use_feedback = false;
+#endif
         auto done = [&] {
             return int(tokens.size()) >= limit || (!benchmark && (tokens.back() == eos || tokens.back() == eot));
         };
@@ -544,6 +551,7 @@ struct Engine {
 #ifdef STRATA_USE_HIP
                 if (adaptive && rdna4 && global_flash && partial) cost = verification_cost(pos);
 #endif
+                if (use_feedback) cost = history.cost(pos);
                 n = tree.build(scores, block[0], n, remaining - 1, cost);
                 check(cudaMemcpy(ids.p, tree.ids, n * sizeof(int), cudaMemcpyHostToDevice));
                 check(cudaMemcpy(paths.p, &tree.paths, sizeof(Paths), cudaMemcpyHostToDevice));
@@ -564,6 +572,7 @@ struct Engine {
                 node = next;
             }
             if (draft && !done()) {
+                if (use_feedback) history.observe(node, n - 1);
                 if (node != committed - 1)
                     commit_path<<<layers + taps * width / 256, 256>>>(paths.p, node, pos, map, target.cache.p,
                                                                       features.p);

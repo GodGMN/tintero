@@ -38,6 +38,22 @@ inline float verification_cost(int pos) {
     return std::min(1.f / 16, 0.01f + float(pos) / (16 * 1048576));
 }
 
+// Nodes are offered in decreasing path probability. A match in the
+// second half is evidence that cheaper, narrower rounds could lose it.
+struct VerificationFeedback {
+    float penalty = 0;
+
+    void observe(int last_match, int offered) {
+        if (offered == 0) return;
+        if (2 * last_match > offered)
+            penalty = 0;
+        else
+            penalty += 0.5f * (1.5f - penalty);
+    }
+
+    float cost(int pos) const { return verification_cost(pos) * (1.f + penalty); }
+};
+
 struct Tree {
     Paths paths;
     int parent[batch] = {};
