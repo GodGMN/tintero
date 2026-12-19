@@ -100,6 +100,20 @@ The extended runs processed every input token with WMMA attention, DFlash-2 widt
 
 For the synthetic sweep, the final 128 input tokens at position 1,048,512 ran at 10.2 tokens/s with standard attention and 121.2 with WMMA. Decode over the 63 subsequent steps measured 3.0 and 22.5 tokens/s respectively. The 1M allocation with DFlash and WMMA used about 30.3 GiB of VRAM on this machine.
 
+### R9700 prefill comparison
+
+The following full-input runs compare `8577ae0c` with `43842b7f`. All used global WMMA, DFlash-2 width 15, context 1,048,576, HIP graphs off and 96 output tokens. Rates include the first prediction. Each length was measured once with the repeated code prompt. To reproduce, use the full-prompt command above with `--lengths 2048 8192 16384 32768`. For the last column, also set `TINTERO_GLIMMER_LOCAL_FLASH=1` and add 250000 to the lengths.
+
+| Input tokens | Earlier prefill (tokens/s) | Optimized prefill (tokens/s) | With local WMMA (tokens/s) |
+| ---: | ---: | ---: | ---: |
+| 2,048 | 687.42 | 744.20 | 881.38 |
+| 8,192 | 596.36 | 644.19 | 868.14 |
+| 16,384 | 572.16 | 618.90 | 849.04 |
+| 32,768 | 542.40 | 589.09 | 806.25 |
+| 250,000 | 368.48 | unmeasured | 531.94 |
+
+Without local WMMA all 384 output tokens matched the earlier engine. With local WMMA the 32,768 and 250,000 runs matched, while the three shorter runs diverged. The 250,000-token input took 469.97 s with local WMMA, down from 678.46 s. These results measure throughput on repeated input. Answer quality requires separate evaluation.
+
 ## Reproduce the measurements
 
 ```sh
