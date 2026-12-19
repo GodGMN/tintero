@@ -66,7 +66,7 @@ void test_projection(int cols) {
         throw std::runtime_error("single and batched projections differ");
 
     // Two token chunks and a pair of matrices, including a partial final chunk.
-    auto check_group = [&]<int N>() {
+    auto check_group = [&]<int N, bool StageWeights = (N >= 32)>() {
         constexpr int n = 2 * N - (N == 8 ? 3 : 9);
         Managed<float> input2(2 * N * cols), out2(2 * N * rows), second(2 * N * rows);
         Managed<int8_t> quant2(2 * N * cols);
@@ -79,17 +79,21 @@ void test_projection(int cols) {
         jobs.count = 2;
         jobs.parts[0] = {packed.p, out2.p, rows};
         jobs.parts[1] = {packed.p + blocks, second.p, rows / 2};
-        projection<N><<<6, dim3(32, 4)>>>(jobs, quant2.p, ds2.p, cols, 2);
+        projection<N, StageWeights><<<6, dim3(32, 4)>>>(jobs, quant2.p, ds2.p, cols, 2);
         check(cudaDeviceSynchronize());
         for (int i = 0; i < n; ++i) {
             const auto* ref_row = expected.data() + ((i + i / batch) % batch) * rows;
             if (!std::equal(ref_row, ref_row + rows, out2.p + i * rows) ||
                 !std::equal(ref_row + rows / 2, ref_row + rows, second.p + i * rows / 2))
-                throw std::runtime_error("grouped prefill mismatch");
+                throw std::runtime_error("grouped projection mismatch");
         }
     };
     check_group.operator()<8>();
     check_group.operator()<16>();
+#ifdef STRATA_USE_HIP
+    check_group.operator()<8, true>();
+    check_group.operator()<16, true>();
+#endif
     check_group.operator()<32>();
     check_group.operator()<64>();
 }

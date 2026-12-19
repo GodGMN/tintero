@@ -154,7 +154,7 @@ struct Projections {
 // Every tile size uses the same four K splits and FP32 sum order so
 // verification agrees with greedy decoding. Consecutive CTAs reuse the
 // same weights across prompt chunks. Wider tiles need more registers.
-template <int N>
+template <int N, bool StageWeights = (N >= 32)>
 __global__ __launch_bounds__(128, (N > 32   ? 3
                                    : N > 16 ? 4
                                             : 8)) void projection(const __grid_constant__ Projections jobs,
@@ -202,7 +202,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
         const auto& tile = w[tile_id * blocks + b];
         const uint4 header = N == 1 ? stream(&tile.header[row]) : tile.header[row];
         uint4 weights[4];
-        if constexpr (N >= 32) {
+        if constexpr (StageWeights) {
 #pragma unroll
             for (int p = 0; p < 4; ++p) weights[p] = tile.weights[p][lane];
         }
@@ -265,7 +265,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
             // live fragments without synchronizing waves.
             if constexpr (N >= 32) __builtin_amdgcn_sched_barrier(0);
             uint4 words;
-            if constexpr (N >= 32)
+            if constexpr (StageWeights)
                 words = weights[P];
             else if constexpr (N == 1)
                 words = stream(&tile.weights[P][lane]);
