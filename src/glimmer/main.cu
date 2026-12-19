@@ -146,6 +146,7 @@ struct Engine {
 
     const bool local_flash = enabled("TINTERO_GLIMMER_LOCAL_FLASH");
     const bool global_flash = enabled("TINTERO_GLIMMER_FLASH");
+    const bool adaptive = enabled("TINTERO_GLIMMER_ADAPTIVE");
 
     // Round up to stable launch shapes for graph replay. For a fixed context
     // allow up to 4096 tiles for short prompts with a partial final chunk.
@@ -539,7 +540,11 @@ struct Engine {
                     block[0], lattice.p);
                 Transitions scores;
                 check(cudaMemcpy(&scores, lattice.p, sizeof(scores), cudaMemcpyDeviceToHost));
-                n = tree.build(scores, block[0], n, remaining - 1);
+                float cost = 0;
+#ifdef STRATA_USE_HIP
+                if (adaptive && rdna4 && global_flash && partial) cost = verification_cost(pos);
+#endif
+                n = tree.build(scores, block[0], n, remaining - 1, cost);
                 check(cudaMemcpy(ids.p, tree.ids, n * sizeof(int), cudaMemcpyHostToDevice));
                 check(cudaMemcpy(paths.p, &tree.paths, sizeof(Paths), cudaMemcpyHostToDevice));
             }

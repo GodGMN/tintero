@@ -132,6 +132,17 @@ void test_tree() {
     for (int i = 1; i < size; ++i)
         if (tail.child(0, i - 1, size) != i || tail.paths.depth[i] != 1)
             throw std::runtime_error("proposal exceeded the output limit");
+    if (verification_cost(131071) != 0 || verification_cost(131072) <= 0 ||
+        verification_cost(262144) <= verification_cost(131072) ||
+        verification_cost(1048575) != 1.f / 16)
+        throw std::runtime_error("incorrect context cost");
+    Tree narrow, chain;
+    const float cost = verification_cost(1048575);
+    if (narrow.build(lattice, 42, 8, 1, cost) != 3)
+        throw std::runtime_error("adaptive verification retained unlikely siblings");
+    for (int i = 1; i < batch; ++i) lattice.scores[i][0][0] = 50;
+    if (chain.build(lattice, 42, batch, batch - 1, cost) != batch || chain.paths.depth[batch - 1] != batch - 1)
+        throw std::runtime_error("adaptive verification shortened a confident chain");
 
     constexpr int capacity = window + batch, kv = 256, pos = capacity - 2;
     Managed<Paths> paths(1);

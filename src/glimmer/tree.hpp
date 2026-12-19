@@ -29,6 +29,15 @@ inline int verification_size(int proposals, int remaining, int available) {
     return std::min({proposals + 1, budget, available});
 }
 
+// Approximate the extra cost of verifying one more position relative to
+// the fixed work per round on the R9700. The 128K threshold avoids
+// shortening inexpensive rounds and keeps the global WMMA split count
+// identical across verification widths. The estimate is capped at 6.25%.
+inline float verification_cost(int pos) {
+    if (pos < 131072) return 0.f;
+    return std::min(1.f / 16, 0.01f + float(pos) / (16 * 1048576));
+}
+
 struct Tree {
     Paths paths;
     int parent[batch] = {};
@@ -42,7 +51,7 @@ struct Tree {
 
     // Expand the most probable unfinished path, normalizing each conditional
     // distribution independently. The target decides every committed token.
-    int build(const Transitions& lattice, int anchor, int n, int max_depth = batch - 1) {
+    int build(const Transitions& lattice, int anchor, int n, int max_depth = batch - 1, float cost = 0.f) {
         // Slightly flatten draft probabilities to explore alternatives earlier.
         constexpr float temperature = 1.3f;
         struct Edge {
@@ -53,6 +62,7 @@ struct Tree {
         std::priority_queue<Edge> queue;
         ids[0] = anchor;
         Edge current{0, 0, 0};
+        float expected = 1.f; // The target always supplies one token.
         for (int i = 1; i < n; ++i) {
             const int node = i - 1;
             const int next = paths.depth[node] + 1;
@@ -72,6 +82,13 @@ struct Tree {
             // Only pay for extra tail alternatives with at least 1% path
             // probability. The queue is ordered, so all later paths are weaker.
             if (i > max_depth && current.score < std::log(0.01f)) return i;
+            if (cost > 0) {
+                // A node contributes its path probability to expected tokens.
+                // Stop when adding it would lower expected tokens per unit time.
+                const float probability = std::exp(current.score);
+                if (i > 1 && probability * (1.f + i * cost) < expected * cost) return i;
+                expected += probability;
+            }
             queue.pop();
             const int p = parent[i] = current.parent;
             const int d = paths.depth[i] = paths.depth[p] + 1;
