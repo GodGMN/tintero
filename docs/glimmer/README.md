@@ -201,7 +201,7 @@ In separate ROCprofiler traces of the 159-token Python prompt with 128 output to
 
 ### R9700 Q4_K decode projections
 
-The single-token kernel uses non-temporal loads for the packed Q4_K header and weights. With DFlash, the 8- and 16-token kernels stage four weight vectors per lane for target QKV plus gate, attention output and vocabulary projections. FFN projections keep their lower-register schedule. The staged kernels used 151 and 140 VGPRs per thread respectively on this build, compared with 74 and 77 for the standard kernels reported by `--resources`. Neither schedule spilled registers.
+At `b7433d25`, the single-token kernel used non-temporal loads for the packed Q4_K header and weights. With DFlash, the 8- and 16-token kernels staged four weight vectors per lane for target QKV plus gate, attention output and vocabulary projections. FFN projections kept their lower-register schedule. The staged kernels used 151 and 140 VGPRs per thread respectively on this build, compared with 74 and 77 for the standard kernels reported by `--resources`. Neither schedule spilled registers.
 
 For the 8- and 16-token paths, each wave now packs four Q8_1 groups. Each group uses eight lanes and preserves the same quantized bytes and rounded scales as the original 32-lane reduction. The 16 × 4,096 attention output now needs 128 blocks, superseding the temporary 513-block launch used to avoid a slow 512-block dispatch.
 
@@ -322,6 +322,29 @@ TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 TINTERO_GLIMMER_FEEDBACK=1
     python3 tools/glimmer_context.py "models/$model" --exe build-hip/tintero-glimmer \
     --draft "models/$draft" --width 15 --tokens 96 --lengths 2048 8192 16384
 ```
+
+### R9700 Q4_K projections during DFlash verification
+
+On gfx1201, a batch of 2 to 16 tokens fits in one projection tile. The attention kernels use non-temporal reads for the packed header and weights and skip the tile division. In the FFN, the 8-row kernel streams gate and up, while the 16-row kernel streams down. The 16-row draft feature projection also streams its weights. The vocabulary kernel keeps ordinary reads and loads the high nibble's activations at use. Single-token decode and tiles of 32 and 64 keep their previous schedules.
+
+ROCprofiler measured these median kernel times in microseconds on the same R9700 at `69411c2e` and `46f13097`. The trace covered 51 rounds across two short prompts and three synthetic prefixes. The two FFN projections traded time at each width. Summed over the trace, all 8- and 16-row projection kernels took 1,437.72 → 1,422.03 ms (−1.09%). The vocabulary kernel used 152 → 72 VGPRs at 8 rows and 144 → 80 at 16, with no scratch allocation.
+
+| Projection | 8 rows (µs) | 16 rows (µs) |
+| --- | ---: | ---: |
+| Target QKV and gate | 57.16 → 54.32 | 59.08 → 55.68 |
+| Attention output | 27.68 → 27.48 | 29.56 → 29.04 |
+| FFN gate and up | 243.60 → 237.40 | 248.20 → 250.60 |
+| FFN down | 121.88 → 125.36 | 123.32 → 120.32 |
+| Vocabulary | 1,232.88 → 1,218.48 | 1,260.44 → 1,239.72 |
+
+The unprofiled comparison used the four code prompts from `--bench`, 192 tokens each, context 8,192, global WMMA, adaptive verification and feedback. Local WMMA and HIP graphs were off. Each process warmed up on the Python prompt, then ran the four prompts twice. The second pair of processes reversed the revision order. Both pairs improved at both widths. All 6,144 measured output IDs and the accepted and offered counts matched. Initial logits matched byte for byte.
+
+| Maximum proposals | Rounds | ms/round | Decode tokens/s | Throughput change |
+| ---: | ---: | ---: | ---: | ---: |
+| 7 | 836 | 34.18 → 33.71 | 106.95 → 108.43 | +1.39% |
+| 15 | 700 | 35.44 → 35.14 | 123.20 → 124.24 | +0.85% |
+
+Five additional width-15 cases generated 96 tokens each. With local WMMA also enabled, full prompts of 2,048 and 8,192 tokens measured 163.94 → 164.73 decode tokens/s in aggregate. With HIP graphs enabled and local WMMA off, zero-filled KV prefixes of 65,536, 250,000 and 1,048,352 positions followed by 128 input tokens measured 58.92 → 59.19 tokens/s in aggregate. All 480 IDs and proposal counts matched. Each case ran once, so these smaller differences may reflect clock variation.
 
 ## Compare with llama.cpp
 
