@@ -94,6 +94,8 @@ START-TINTERO.bat --config docs\inkling2-mini\cuda-24gb-fp4.json --port 8085
 
 The launcher starts the API with the specified config. It resolves the preset's `build/tintero` to `build/tintero.exe` on Windows. For a different build or model location, set the `exe`, `args` and `tokenizer` paths in your copy of the preset.
 
+**Images on Windows:** the release archive includes the image encoder, `build-vision\bin\tintero-vision.exe`, built for the CPU. The `ik2-mini.json` and `ik2-mini-long.json` configs use it as they are, through the same `build-vision/bin/tintero-vision` path. Put `mmproj-BF16.gguf` from `unsloth/Inkling-2-Mini-GGUF` in `models\` next to the text GGUF (or set `vision.mmproj` in your copy of the config) and start the config with `START-TINTERO.bat`. `ik2-mini-gpu-vision.json` needs a CUDA build of the encoder, which the archive does not include. For Qwen4, see [still images on Windows](qwen4/README.md#images-on-windows).
+
 ## Configs
 
 All 4 are in [`docs/inkling2-mini/`](inkling2-mini/).
