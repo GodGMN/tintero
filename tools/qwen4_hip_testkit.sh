@@ -131,6 +131,7 @@ if "$python" -c 'import numpy' 2>/dev/null; then
     if ! run 2-gpu-parity 3600 "$python" "$root/tools/qwen4_gpu_parity.py" "$engine"; then
         TINTERO_QWEN4_MOE_FP16=1 run 2-gpu-parity-moe-fp16 3600 "$python" "$root/tools/qwen4_gpu_parity.py" "$engine"
         TINTERO_QWEN4_NO_WY=1 run 2-gpu-parity-no-wy 3600 "$python" "$root/tools/qwen4_gpu_parity.py" "$engine"
+        TINTERO_QWEN4_DENSE_WMMA=0 run 2-gpu-parity-no-dense-wmma 3600 "$python" "$root/tools/qwen4_gpu_parity.py" "$engine"
     fi
 else
     note "== 2-gpu-parity: SKIP, $python has no numpy (python3 -m venv .venv && .venv/bin/pip install numpy; PYTHON=.venv/bin/python)"
@@ -151,6 +152,7 @@ else
             TINTERO_QWEN4_ELASTIC=0 run 3-native-check-no-elastic 1800 check --case code
             TINTERO_QWEN4_MOE_FP16=1 run 3-native-check-moe-fp16 1800 check --case code
             TINTERO_QWEN4_NO_WY=1 run 3-native-check-no-wy 1800 check --case code
+            TINTERO_QWEN4_DENSE_WMMA=0 run 3-native-check-no-dense-wmma 1800 check --case code
             TINTERO_QWEN4_FP32=1 run 3-native-check-fp32 1800 check --case code
         fi
     else

@@ -16,10 +16,10 @@ overrides and measurements with and without MTP.
 | `__dp4a` INT8 decode kernels | native | `v_dot4_i32_iu8` on RDNA 3/3.5/4, `v_dot4_i32_i8` on RDNA 2 (existing shim) |
 | bfloat16 conversions | `cuda_bf16.h` | `hip_bf16.h` |
 | Top-20 and head-proxy block sorts | CUB | Wave32 merges for full-vocabulary Top-20 on gfx1201 up to 262,144 tokens, hipCUB otherwise |
-| LM-head shortlist screen (`proxy_gemv_dp4a_kernel`, the MTP draft head and the opt-in 2-bit decode proxy) | `__dp4a` over the packed 1-bit/2-bit proxy, one int8 quantization of the activation per block | same kernel: the shim maps `__dp4a` to `v_dot4_i32_iu8`, and hipcc reports `gfx1100` as 11.0, so the sm_75 gate that guards the kernel body selects it. The startup line prints `dp4a screen` or `smem screen`. |
-| Elastic KV and expert pools | CUDA driver VMM (`cuMem*`) | `hipMem*` with the same calls |
+| LM-head shortlist screen (`proxy_gemv_dp4a_kernel`, the MTP draft head and the opt-in 2-bit decode proxy) | `__dp4a` over the packed 1-bit/2-bit proxy, one int8 quantization of the activation per block | same kernel: the shim maps `__dp4a` to `v_dot4_i32_iu8` (RDNA 3/3.5/4) or `v_dot4_i32_i8` (RDNA 2), and `HeadProxy::init` enables it for `gfx103*`, `gfx11*` and `gfx12*`. The startup line prints `dp4a screen` or `smem screen`. |
+| Elastic KV and expert pools | CUDA driver VMM (`cuMem*`) | `hipMem*` with the same calls on Linux ROCm; Windows HIP defaults to fixed allocations (`TINTERO_QWEN4_ELASTIC=0`) unless overridden. |
 | Dense GEMMs | cuBLAS, TF32 allowed | On `gfx1100`, large aligned FP16 prompt projections use native WMMA with FP32 accumulation and output. BF16, small shapes, verify/decode, and unsupported devices keep hipBLAS. |
-| Low-bit IQ expert tiles (IQ2_XXS/XS/S, IQ3_S/XXS, IQ4_XS) | Signed INT8 tensor-core products | Kept on the FP16 expert tiles by default (`QWEN4_IQ_I8_TILES_PORTED = 0`, using native wave32 WMMA FP16 on `gfx1100`), because emulated `mma16832_s8` measured 2.1× slower on `gfx1100`. Set `TINTERO_QWEN4_IQ_I8=1` to run the emulated INT8 tiles. See [RDNA 3 INT8 tiles](#rdna-3-int8-tiles). |
+| Low-bit IQ expert tiles (IQ2_XXS/XS/S, IQ3_S/XXS, IQ4_XS) | Signed INT8 tensor-core products | RDNA 2 (`gfx103x`, `v_dot4_i32_i8`) and `gfx1201` (native INT8 WMMA) run INT8 tiles by default (`iq_i8_tiles_ported()`). RDNA 3/3.5 (`gfx11xx`) and `gfx1200` default to the FP16 expert tiles (native wave32 WMMA FP16 on `gfx1100`), because emulated `mma16832_s8` measured 2.1× slower on `gfx1100`. Set `TINTERO_QWEN4_IQ_I8=1` to run the INT8 tiles on every target. See [RDNA 3 INT8 tiles](#rdna-3-int8-tiles). |
 | Decode and verify graphs | CUDA graphs | HIP graphs (stream capture). Measured on `gfx1100`: disabling them costs 3.2 % of non-speculative decode and 8 % of MTP decode, so capture works and pays. |
 
 To run the emulated products on NVIDIA, build with `-DCMAKE_CUDA_FLAGS=-DQWEN4_EMULATE_MMA`. The parity script passes with that build on the DGX Spark, so the kernels and the emulation agree. The synthetic model never has Q4_K gate and down experts together, so the INT8 prompt tiles (`mma16832_s8`) only run on the real GGUF; their emulation is checked exactly against the PTX instruction by `qwen4_mma_emulation_test`. What only an AMD GPU can test is the DPP lane exchange, hipCUB, `hipMem*`, HIP graphs and hipBLAS.
@@ -53,9 +53,9 @@ To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and se
 
 ## RX 7900 XT verification
 
-These measurements use the default FP16 IQ expert tiles on HIP (`QWEN4_IQ_I8_TILES_PORTED = 0`)
-and predate the latest `main` merge. On RDNA 3 the automatic 2,048-token prefill chunk requires
-60 GiB. Set `TINTERO_QWEN4_PREFILL_CHUNK=2048` to opt in on 20–24 GiB RDNA 3 cards.
+These measurements use the default FP16 IQ expert tiles on RDNA 3 (`iq_i8_tiles_ported() == false`)
+and predate the latest `main` merge. The automatic 2,048-token prefill chunk stays gated at
+60 GiB (matching `main`); set `TINTERO_QWEN4_PREFILL_CHUNK=2048` to opt in on 20–24 GiB RDNA 3 cards.
 
 - `qwen4_iq_lowbit_test`: GPU decode matched ggml for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S and IQ1_M; `qwen4_qsa_topk_test` also passed.
 - Two split synthetic models, covering the newer low-bit formats and IQ3_XXS/IQ4_XS, matched the CPU reference on all eight greedy tokens in both FP32 and Q8 KV runs. The FP32 max logit delta was below 0.0007 in each case.
@@ -70,8 +70,8 @@ and predate the latest `main` merge. On RDNA 3 the automatic 2,048-token prefill
 
 ## <a name="rdna-3-int8-tiles"></a>RDNA 3 INT8 tiles
 
-By default, HIP keeps the low-bit IQ gate/up and down tiles on the FP16 tile
-path (`QWEN4_IQ_I8_TILES_PORTED = 0`, which runs native wave32 WMMA FP16 on
+By default, RDNA 3/3.5 (`gfx11xx`) keeps the low-bit IQ gate/up and down tiles on the FP16 tile
+path (`iq_i8_tiles_ported()` is false outside RDNA 2 and `gfx1201`, running native wave32 WMMA FP16 on
 `gfx1100`). Enabling the emulated signed INT8 products (`mma16832_s8` via
 `v_dot4_i32_iu8`) measured 2.1× slower on an RX 7900 XT (2,651 → 1,245 prefill
 tok/s at 8,192 tokens and 2,595 → 1,228 at 32,672, identical greedy IDs). Set
@@ -5383,7 +5383,7 @@ Without `--model` the kit stops after step 2. `--quick` runs only KV `f16` at 4,
 
 ### Memory on a 24 GB card with 16 GB of RAM
 
-Estimates, not yet measured: the Q4_K_M weights the engine keeps on the GPU take about 19.9 GiB (16.9 GiB routed experts, 3.0 GiB dense layers, output and embeddings); the per-layer token embedding table (10.7 GiB) stays on disk and is read on demand; FP16 KV takes about 20 KiB a token; the engine leaves 1.1 GiB free (`TINTERO_QWEN4_VRAM_RESERVE_MIB`). The MTP head adds about 1.9 GB, so with it some experts may not fit and the engine switches to its expert cache, which reads the rest from RAM or disk. Keep the GGUF on an NVMe drive, close the desktop session's heavy GPU users, and check the engine's `Qwen4 KV cache` and expert cache lines on stderr.
+Estimates, not yet measured: the Q4_K_M weights the engine keeps on the GPU take about 19.9 GiB (16.9 GiB routed experts, 3.0 GiB dense layers, output and embeddings); the per-layer token embedding table (10.7 GiB) stays on disk and is read on demand; FP16 KV takes about 20 KiB a token; the engine leaves 640 MiB free by default (`TINTERO_QWEN4_VRAM_RESERVE_MIB`, or 832 MiB on constrained 35B runs between 4,800 and 6,400 MiB free). The MTP head adds about 1.9 GB, so with it some experts may not fit and the engine switches to its expert cache, which reads the rest from RAM or disk. Keep the GGUF on an NVMe drive, close the desktop session's heavy GPU users, and check the engine's `Qwen4 KV cache` and expert cache lines on stderr.
 
 ## If something breaks
 
@@ -5391,7 +5391,8 @@ Estimates, not yet measured: the Q4_K_M weights the engine keeps on the GPU take
 |---|---|
 | Crash or wrong tokens only with the decode graph (parity case "... graph", or `native-check-no-graph` passes) | `TINTERO_QWEN4_NO_GRAPH=1` |
 | Error in `hipMem*`, "VMM", or growing the KV cache | `TINTERO_QWEN4_ELASTIC=0` (fixed KV for the whole context; lower `--ctx`) |
-| Wrong tokens in long prompts, right with `TINTERO_QWEN4_MOE_FP16=1` | INT8 Q4_K expert kernels (emulated `mma16832_s8` or `__dp4a`). By default the low-bit IQ formats use the FP16 tiles on HIP (unless `TINTERO_QWEN4_IQ_I8=1` is set), so they are not affected. |
+| Wrong tokens in long prompts, right with `TINTERO_QWEN4_MOE_FP16=1` | INT8 expert kernels (Q4_K, or low-bit IQ on RDNA 2 / `gfx1201`, or with `TINTERO_QWEN4_IQ_I8=1`). RDNA 3/3.5 defaults to FP16 tiles for low-bit IQ formats. |
+| Wrong tokens in prompts > 128 tokens on `gfx1100`, right with `TINTERO_QWEN4_DENSE_WMMA=0` | RDNA 3 native FP16 dense WMMA projection tiles (`src/qwen4/dense_rdna3_wmma.cuh`). |
 | Wrong tokens, right with `TINTERO_QWEN4_NO_WY=1` | GatedDeltaNet chunk kernels |
 | Wrong tokens, right only with `TINTERO_QWEN4_FP32=1` | an emulated FP16 product or hipBLAS; FP32 avoids every emulated product |
 | Wrong top tokens with sampling | `TINTERO_QWEN4_TOP20=0` (hipCUB block sort) |
