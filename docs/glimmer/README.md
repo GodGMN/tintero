@@ -1,6 +1,6 @@
-# Muse Glimmer 1.5 30B on NVIDIA L4
+# Muse Glimmer 1.5 30B
 
-This experimental CUDA engine runs greedy text chat on one GPU. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. The model stays in VRAM and needs additional space for the KV cache and working buffers.
+This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. The model stays in VRAM and needs additional space for the KV cache and working buffers.
 
 The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, tools, images, video, sampling and concurrent decode are outside this first implementation.
 
@@ -31,6 +31,26 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"glimmer","messages":[{"role":"user","content":"Name the capital of France."}],"temperature":0,"max_tokens":512,"stream":true}'
 ```
+
+## AMD RDNA (HIP)
+
+The HIP build compiles for Wave32 RDNA targets, such as `gfx1100` on the RX 7900 XTX. It has not run on AMD hardware yet. The 17.57 GB of weights need a 24 GB card, which also leaves room for the KV cache at the default context.
+
+RDNA has no `mma.sync`. The packed projections use the Wave32 emulation from Qwen4 instead. It returns the same integer sums, so the HIP build follows the same reduction order as the CUDA build. Floating-point functions in the HIP runtime can differ from those in CUDA, so greedy sequences can differ from the L4 results. `TINTERO_GLIMMER_DP4A=1` selects the alternative Q4_K kernels on HIP as well.
+
+```sh
+export ROCM="${ROCM:-/opt/rocm}"
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=ON \
+  -DCMAKE_PREFIX_PATH="$ROCM" -DCMAKE_HIP_COMPILER="$ROCM/llvm/bin/clang++" \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100
+cmake --build build-hip --target tintero-glimmer glimmer_kernels_test -j4
+./build-hip/glimmer_kernels_test
+python3 tintero.py glimmer "models/$model" --exe build-hip/tintero-glimmer --prompt 'How much is 7 times 6?' --tokens 512
+python3 tintero.py glimmer "models/$model" --exe build-hip/tintero-glimmer --bench --draft "models/$draft" --width 15 --save hip-draft-15.json
+```
+
+The kernel test compares the emulated projections with the DP4A kernels and checks tree verification and KV compaction. To compare logits with llama.cpp, build the reference with `-DGGML_HIP=ON` and pass `--exe build-hip/tintero-glimmer` to `tools/glimmer_check.py`.
 
 The default reasoning effort is `low`. The chat template also understands `medium`, `high` and `xhigh`. Use `--effort` or the request's `reasoning_effort`. The server emits only text addressed to the user. Generation limits include all tokens, so a response can reach the limit before the answer begins.
 

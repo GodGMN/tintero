@@ -111,6 +111,7 @@ if(TINTERO_ENABLE_HIP)
     tests/qwen4_router_fp32_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
     tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu tests/qwen4_splitkv_test.cu
     tests/qwen4_hadamard_gpu_test.cu tests/qwen4_tq1_0_test.cu
+    src/glimmer/main.cu tests/glimmer_kernels_test.cu
     PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -176,6 +177,15 @@ if(TINTERO_ENABLE_HIP)
   # engine, not the vendor).
   target_sources(tintero PRIVATE ${qwen4_sources})
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
+  # Glimmer takes the shim and HIP runtime from ik2_kernels.
+  add_executable(tintero-glimmer EXCLUDE_FROM_ALL src/glimmer/main.cu)
+  target_link_libraries(tintero-glimmer PRIVATE ik2_kernels)
+  if(TINTERO_BUILD_TESTS)
+    add_executable(glimmer_kernels_test tests/glimmer_kernels_test.cu)
+    target_link_libraries(glimmer_kernels_test PRIVATE ik2_kernels)
+    add_test(NAME glimmer_kernels_test COMMAND glimmer_kernels_test)
+    set_tests_properties(glimmer_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 else()
   target_sources(tintero PRIVATE ${qwen4_sources})
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)

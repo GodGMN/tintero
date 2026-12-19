@@ -13,7 +13,7 @@ void check(cudaError_t result) {
 template <typename T> struct Managed {
     T* p;
     explicit Managed(size_t count) { check(cudaMallocManaged(&p, sizeof(T) * count)); }
-    ~Managed() { cudaFree(p); }
+    ~Managed() { (void)cudaFree(p); }
 };
 
 void test_projection(int cols) {
@@ -184,9 +184,11 @@ void test_window() {
 int main() try {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+#ifndef STRATA_USE_HIP
     cudaFuncAttributes attr{};
     check(cudaFuncGetAttributes(&attr, projection<8>));
     if (attr.ptxVersion < 80) return 77;
+#endif
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
     test_tree();
