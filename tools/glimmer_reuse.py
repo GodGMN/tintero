@@ -34,6 +34,8 @@ def main():
     parser.add_argument("--length", type=int, default=4231)
     parser.add_argument("--tokens", type=int, default=96)
     args = parser.parse_args()
+    if args.length < 256 or args.tokens < 1:
+        parser.error("use at least 256 prompt tokens and one output token")
     meta = GGUFFile(args.model).metadata
     tokenizer = Tokenizer.from_metadata(meta)
     text = GlimmerTemplate(meta, tokenizer).render([{"role": "user", "content": CASES["python"]}])
@@ -53,6 +55,24 @@ def main():
                 print(f"repeat n={len(ids)} reused={used} first_ms={ms:.2f}", flush=True)
                 if warm != cold or used != len(ids):
                     raise RuntimeError("repeated prompt mismatch")
+            # Force an unrelated request before each control so the next
+            # generation must read the entire prompt again.
+            def compare(name, prompt, minimum):
+                warm, used, ms = generate(engine, prompt, args.tokens)
+                print(f"{name} n={len(prompt)} reused={used} first_ms={ms:.2f}", flush=True)
+                generate(engine, [(prompt[0] + 1) % len(tokenizer.tokens)], 1)
+                control, baseline, _ = generate(engine, prompt, args.tokens)
+                if warm != control or used < minimum or baseline != 0:
+                    raise RuntimeError(f"{name} cache mismatch")
+
+            extended = ids + seed[:47]
+            compare("append", extended, len(ids) // 128 * 128)
+            changed = extended.copy()
+            changed[-1] = (changed[-1] + 1) % len(tokenizer.tokens)
+            compare("edit", changed, (len(changed) - 1) // 128 * 128)
+            compare("truncate", changed[:-1], (len(changed) - 2) // 128 * 128)
+            changed[0] = (changed[0] + 1) % len(tokenizer.tokens)
+            compare("unrelated", changed, 0)
         finally:
             print("QUIT", file=engine.stdin, flush=True)
         if engine.wait():

@@ -370,7 +370,18 @@ struct Engine {
     struct PromptCache {
         std::vector<int> ids;
         int first = -1;
+        int earliest = 0;
         std::unique_ptr<Buffer<half>> rings;
+
+        int match(const std::vector<int>& prompt, int chunk) const {
+            auto mismatch = std::mismatch(ids.begin(), ids.end(), prompt.begin(), prompt.end());
+            const int common = int(mismatch.first - ids.begin());
+            if (common == int(prompt.size()) && common == int(ids.size())) return common;
+            // Keep the same prefill shapes and absolute positions as a cold run.
+            // A shorter prompt needs its final block to produce a new prediction.
+            const int aligned = std::min(common, int(prompt.size()) - 1) / chunk * chunk;
+            return earliest <= std::max(0, aligned + 1 - window) ? aligned : 0;
+        }
 
         bool prepare(Model& target, Model* draft) {
             if (!rings) {
@@ -423,28 +434,36 @@ struct Engine {
         const auto begin = Clock::now();
         const bool cache = serving && !dump && !std::getenv("TINTERO_GLIMMER_NO_REUSE") &&
                            saved.prepare(target, draft.get());
-        const int reused = cache && saved.ids == prompt ? int(prompt.size()) : 0;
+        const int chunk = tensor_cores ? prefill : batch;
+        const int reused = cache ? saved.match(prompt, chunk) : 0;
+        const bool repeat = reused == int(prompt.size());
         if (reused) {
             saved.transfer(target, draft.get(), true);
-            check(cudaStreamSynchronize(nullptr));
-        } else saved.ids.clear();
+            if (repeat) check(cudaStreamSynchronize(nullptr));
+        }
+        // Once prefill writes new global KV, a cancelled request cannot
+        // safely restore the old checkpoint.
+        if (!repeat) saved.ids.clear();
         int pos = prefix + reused;
         const int end_prompt = prefix + int(prompt.size());
         while (pos < end_prompt) {
             if (stopped()) {
-                std::cout << "DONE 0 " << prompt.size() << " 0 0 cancel 0 0 0" << std::endl;
+                std::cout << "DONE 0 " << prompt.size() << " 0 0 cancel 0 0 " << reused << std::endl;
                 return;
             }
-            int n = std::min(tensor_cores ? prefill : batch, end_prompt - pos);
+            int n = std::min(chunk, end_prompt - pos);
             check(cudaMemcpy(ids.p, prompt.data() + (pos - prefix), n * sizeof(int), cudaMemcpyHostToDevice));
             const bool last = pos + n == end_prompt;
             run_target(pos, n, last, nullptr, !last);
             if (draft) inject(pos, n);
             pos += n;
         }
-        if (cache && !reused) saved.transfer(target, draft.get(), false);
-        auto tokens = reused ? std::vector<int>{saved.first} : predict(1);
-        if (cache && !reused) {
+        if (cache && !repeat) saved.transfer(target, draft.get(), false);
+        auto tokens = repeat ? std::vector<int>{saved.first} : predict(1);
+        if (cache && !repeat) {
+            // Shortening a prompt cannot recover slots already evicted by
+            // an earlier, longer prompt. Carry this bound across rewinds.
+            saved.earliest = std::max(reused ? saved.earliest : 0, end_prompt - (window + prefill));
             saved.ids = prompt;
             saved.first = tokens.front();
         }
