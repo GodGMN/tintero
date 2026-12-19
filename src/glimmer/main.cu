@@ -539,7 +539,7 @@ struct Engine {
                     block[0], lattice.p);
                 Transitions scores;
                 check(cudaMemcpy(&scores, lattice.p, sizeof(scores), cudaMemcpyDeviceToHost));
-                tree.build(scores, block[0], n, remaining - 1);
+                n = tree.build(scores, block[0], n, remaining - 1);
                 check(cudaMemcpy(ids.p, tree.ids, n * sizeof(int), cudaMemcpyHostToDevice));
                 check(cudaMemcpy(paths.p, &tree.paths, sizeof(Paths), cudaMemcpyHostToDevice));
             }

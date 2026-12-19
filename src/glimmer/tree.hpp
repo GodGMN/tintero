@@ -42,7 +42,7 @@ struct Tree {
 
     // Expand the most probable unfinished path, normalizing each conditional
     // distribution independently. The target decides every committed token.
-    void build(const Transitions& lattice, int anchor, int n, int max_depth = batch - 1) {
+    int build(const Transitions& lattice, int anchor, int n, int max_depth = batch - 1) {
         // Slightly flatten draft probabilities to explore alternatives earlier.
         constexpr float temperature = 1.3f;
         struct Edge {
@@ -69,6 +69,9 @@ struct Tree {
                 for (int j = 0; j < candidates; ++j) queue.push({base + (row[j] - max) / temperature, node, j});
             }
             current = queue.top();
+            // Only pay for extra tail alternatives with at least 1% path
+            // probability. The queue is ordered, so all later paths are weaker.
+            if (i > max_depth && current.score < std::log(0.01f)) return i;
             queue.pop();
             const int p = parent[i] = current.parent;
             const int d = paths.depth[i] = paths.depth[p] + 1;
@@ -76,6 +79,7 @@ struct Tree {
             std::copy_n(paths.slot[p], d, paths.slot[i]);
             paths.slot[i][d] = i;
         }
+        return n;
     }
 };
 

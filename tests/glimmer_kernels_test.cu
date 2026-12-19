@@ -124,12 +124,13 @@ void test_tree() {
     Transitions lattice{};
     for (int j = 0; j < candidates; ++j) {
         lattice.ids[1][j] = j;
-        lattice.scores[1][0][j] = -float(j);
+        lattice.scores[1][0][j] = -1.3f * j;
     }
     Tree tail;
-    tail.build(lattice, 42, 6, 1);
-    for (int i = 1; i < 6; ++i)
-        if (tail.child(0, i - 1, 6) != i || tail.paths.depth[i] != 1)
+    const int size = tail.build(lattice, 42, 8, 1);
+    if (size != 6) throw std::runtime_error("incorrect tail probability cutoff");
+    for (int i = 1; i < size; ++i)
+        if (tail.child(0, i - 1, size) != i || tail.paths.depth[i] != 1)
             throw std::runtime_error("proposal exceeded the output limit");
 
     constexpr int capacity = window + batch, kv = 256, pos = capacity - 2;
