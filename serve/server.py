@@ -4294,6 +4294,8 @@ class Service:
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         def new_parser(in_thinking=None):
+            if hasattr(self.template, "output_parser"):
+                return self.template.output_parser()
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
