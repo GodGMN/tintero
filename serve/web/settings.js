@@ -27,11 +27,11 @@ function copyBtn(get, label = "Copy") {
 function amount(label, unit, step, presets) {
   const input = h("input", {type: "number", step, "aria-label": label, inputmode: "numeric"});
   const box = h("div", {class: "amount"}, input, h("span", {class: "unit"}, unit));
-  const chips = h("div", {class: "chips"});
+  const chips = h("div", {class: "segmented", role: "group", "aria-label": `${label} presets`});
   box.input = input;
   box.chips = chips;
   box.presets = (list) => chips.replaceChildren(...list.map(([text, v]) => h("button", {type: "button",
-    class: "chip-btn", "aria-pressed": String(Number(input.value) === v),
+    "aria-pressed": String(Number(input.value) === v),
     onclick: () => { input.value = v; mark(); }}, text)));
   const mark = () => [...chips.children].forEach((c, i) => c.setAttribute("aria-pressed",
     String(Number(input.value) === box.values?.[i])));
@@ -95,8 +95,8 @@ export function mount(root) {
       card("This server", "all clients",
         el.facts,
         field("Context size", h("div", {class: "control"}, el.ctx, el.ctxBtn), el.ctxHelp, [el.ctx.chips, el.ctxStatus]),
-        el.budget),
-      card("Updates", null, el.update)),
+        el.budget,
+        field("Version", el.update))),
     h("div", {class: "col"},
       card("Chat defaults", "this browser",
         field("System prompt", el.system),
@@ -162,8 +162,7 @@ export function update() {
     }
     el.ctx.mark();
     const load = c.load_s ? `, which took ${Math.round(c.load_s)} s last time` : "";
-    const tested = c.tested && c.tested < c.max ? ` Tested up to ${ctx(c.tested)}.` : "";
-    setText(el.ctxHelp, `Applying reloads the model${load}.${tested}`);
+    setText(el.ctxHelp, `Applying reloads the model${load}.`);
   }
   el.budget.hidden = !(S.budget && S.budget.supported);
   for (const [k, i] of Object.entries(el.sampling || {})) {
