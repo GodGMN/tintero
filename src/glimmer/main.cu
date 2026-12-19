@@ -518,6 +518,7 @@ struct Engine {
         }
         const auto ready = Clock::now();
         int offered = 0, accepted = 0;
+        int exploration_rounds = 0, penalty_rounds = 0;
         VerificationFeedback history;
 #ifdef STRATA_USE_HIP
         const bool use_feedback = feedback && rdna4 && global_flash;
@@ -551,7 +552,12 @@ struct Engine {
                 check(cudaMemcpy(&scores, lattice.p, sizeof(scores), cudaMemcpyDeviceToHost));
                 // Without feedback the history stays neutral for the entire request.
                 const float cost = use_context ? history.cost(pos) : 0.f;
-                n = tree.build(scores, block[0], n, remaining - 1, cost, history.temperature(pos));
+                const float temperature = history.temperature(pos);
+                if (use_feedback && benchmark) {
+                    exploration_rounds += temperature > 1.3f;
+                    penalty_rounds += cost > verification_cost(pos);
+                }
+                n = tree.build(scores, block[0], n, remaining - 1, cost, temperature);
                 check(cudaMemcpy(ids.p, tree.ids, n * sizeof(int), cudaMemcpyHostToDevice));
                 check(cudaMemcpy(paths.p, &tree.paths, sizeof(Paths), cudaMemcpyHostToDevice));
             }
@@ -592,6 +598,9 @@ struct Engine {
         }
         std::cout << '{';
         if (prefix) std::cout << "\"zero_prefix\":" << prefix << ',';
+        if (use_feedback && draft && benchmark)
+            std::cout << "\"exploration_rounds\":" << exploration_rounds << ",\"penalty_rounds\":" << penalty_rounds
+                      << ',';
         std::cout << "\"tokens\":[";
         for (size_t j = 0; j < tokens.size(); ++j) std::cout << (j ? "," : "") << tokens[j];
         std::cout << "],\"prompt_ms\":" << prompt_ms << ",\"decode_ms\":" << decode_ms
