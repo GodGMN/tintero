@@ -882,6 +882,97 @@ def _inkling_object(pairs):
     return obj
 
 
+def _scan_ticks(open_ticks: int, s: str) -> int:
+    """Advance CommonMark inline code span state (0 = outside, n = open run of n backticks) across a line."""
+    i, n = 0, len(s)
+    while i < n:
+        if open_ticks == 0 and s[i] == "\\" and i + 1 < n and s[i + 1] in ("\\", "`"):
+            i += 2
+            continue
+        if s[i] != "`":
+            i += 1
+            continue
+        j = i + 1
+        while j < n and s[j] == "`":
+            j += 1
+        run = j - i
+        if open_ticks == 0:
+            open_ticks = run
+        elif open_ticks == run:
+            open_ticks = 0
+        i = j
+    return open_ticks
+
+
+def _has_tick_run(s: str, target: int, closed: bool) -> str:
+    """Whether `s` contains a backtick run of exact length `target`: 'yes', 'no', or 'wait' (if a trailing
+    run at the end of `s` could still grow when `closed` is False)."""
+    i, n = 0, len(s)
+    while i < n:
+        if s[i] != "`":
+            i += 1
+            continue
+        j = i + 1
+        while j < n and s[j] == "`":
+            j += 1
+        run = j - i
+        if j == n and not closed:
+            return "wait" if run <= target else "no"
+        if run == target:
+            return "yes"
+        i = j
+    return "no"
+
+
+def _tail_tick_decision(tail: str, target: int, final: bool) -> str:
+    """After `</tool_call>` while holding a tentative inline-code call, decide whether `tail` closes the
+    open `target`-backtick span ('quoted'), rules it out ('call'), or needs more input ('wait')."""
+    nl = tail.find("\n")
+    line0 = tail if nl < 0 else tail[:nl]
+    stop = len(line0)
+    for mark in (CALL_START, THINK_AGAIN):
+        m = line0.find(mark)
+        if m >= 0:
+            stop = min(stop, m)
+    hit = _has_tick_run(line0[:stop], target, final or nl >= 0 or stop < len(line0))
+    if hit == "yes":
+        return "quoted"
+    if hit == "wait":
+        return "wait"
+    if stop < len(line0):
+        return "call"
+    if nl < 0:
+        return "call" if final else "wait"
+    # After the first newline: only allow optional spaces/tabs before a closing backtick run (e.g.
+    # "`\n<tool_call>...</tool_call>\n`"). A blank line, prose, or a new inline span (`foo`) rules it out.
+    after = tail[nl + 1:]
+    k = 0
+    while k < len(after) and after[k] in (" ", "\t"):
+        k += 1
+    if k == len(after):
+        return "call" if final else "wait"
+    if after[k] != "`":
+        return "call"
+    # Allow runs of backticks separated only by spaces/tabs (e.g. "\n` ``" for target == 2) until a match.
+    p = k
+    while p < len(after):
+        if after[p] in (" ", "\t"):
+            p += 1
+            continue
+        if after[p] != "`":
+            return "call"
+        q = p + 1
+        while q < len(after) and after[q] == "`":
+            q += 1
+        run = q - p
+        if q == len(after) and not final:
+            return "wait"
+        if run == target:
+            return "quoted" if q == len(after) or not (after[q].isalnum() or after[q] == "_") else "call"
+        p = q
+    return "call" if final else "wait"
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -901,8 +992,12 @@ class OutputParser:
         self.stream_tools = stream_tools
         self.strict_tools, self.single_tool, self.finished = strict_tools, single_tool, False
         # the answer text that has gone out, followed to tell a call from a quoted one: the open code
-        # fence, the current line, and the backticks of the current paragraph
+        # fence (its opening delimiter run, e.g. "```" or "~~~"), the current line, and the open inline
+        # backtick run length (0 = outside inline code)
         self.fence, self.line, self.ticks = "", "", 0
+        # tentative hold when <tool_call> appears with an open inline backtick run (no fence): resolved as
+        # quoted inline code if a matching closing backtick run follows, else as a real tool call
+        self._maybe_prefix, self._maybe_ticks, self._maybe_end, self._maybe_in_args = "", 0, -1, False
         self.malformed: list[str] = []   # the bodies of calls that did not parse, for the server's log
         self._reset_scan()
 
@@ -914,26 +1009,37 @@ class OutputParser:
                 line, self.line = self.line + part, ""
                 s = line.lstrip()
                 if self.fence:
-                    if s.startswith(self.fence * 3):
+                    if s.startswith(self.fence) and not s.lstrip(self.fence[0]).strip():
                         self.fence = ""
-                elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
-                    self.fence = s[0]
+                elif s[:3] in ("```", "~~~"):
+                    ch = s[0]
+                    run = len(s) - len(s.lstrip(ch))
+                    if ch == "~" or "`" not in s[run:]:
+                        self.fence, self.ticks = ch * run, 0
+                    else:
+                        self.ticks = _scan_ticks(self.ticks, line)
                 elif not s:
                     self.ticks = 0
                 else:
-                    self.ticks += line.count("`")
+                    self.ticks = _scan_ticks(self.ticks, line)
             else:
                 self.line += part
         return text
 
+    def _open_ticks(self) -> int:
+        """Open inline backtick run length after the current line (0 if outside inline code or in a fence)."""
+        return 0 if self.fence else _scan_ticks(self.ticks, self.line)
+
     def _in_code(self) -> bool:
         """The answer so far leaves the next character inside a code fence or inline code."""
-        return bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1
+        return bool(self.fence) or self._open_ticks() > 0
 
     def in_code_after(self, text: str) -> bool:
         """Would `text` - the text held back from the stop-marker scan, which has not been fed yet - leave the next
         character inside code?  The scan runs before feed(), so _in_code() alone is the state before this piece.  Tracks
         it on a copy of the state and restores (the answer's own tracking sees the text only in feed)."""
+        if self.state == "maybe_call" and self._maybe_end >= 0:
+            return False
         snap = (self.fence, self.line, self.ticks)
         try:
             self._track(text)
@@ -944,7 +1050,7 @@ class OutputParser:
     @property
     def call_opened(self) -> bool:
         """A tool call is being read (its body): inside one, even quoted markers are the call's text."""
-        return self.state == "call"
+        return self.state == "call" or (self.state == "maybe_call" and self._maybe_end < 0)
 
     def _reset_scan(self):
         self.sp = 0                  # how much of self.buf (the call body) the scanner has consumed
@@ -1133,13 +1239,24 @@ class OutputParser:
             delta = self.rewriter.feed(delta)
         return self._feed(delta)
 
-    def _feed(self, delta: str) -> list[Event]:
+    def _emit_call_prefix(self, prefix: str, out: list[Event]) -> None:
+        if self.rewriter is not None:
+            p = prefix[:-2] if prefix.endswith("\n\n") else prefix
+            if p:
+                out.append(Event("content", self._track(p)))
+        elif prefix and prefix.strip():
+            out.append(Event("content", self._track(prefix.rstrip("\n"))))
+        # entering a real call ends any preceding line/inline-tick state (newlines stripped above must not
+        # leave a stale self.line ending in ` for a following consecutive call)
+        self.line, self.ticks = "", 0
+
+    def _feed(self, delta: str, *, final: bool = False) -> list[Event]:
         if self.finished:
             return []
         self.buf += delta
         out: list[Event] = []
         while True:
-            if self.state != "content" and THINK_AGAIN in self.buf:
+            if self.state in ("reasoning", "call") and THINK_AGAIN in self.buf:
                 self.buf = self.buf.replace(THINK_AGAIN, "")    # (already reasoning; in a call: not an opening)
             if self.state == "reasoning":
                 i = self.buf.find(THINK_END)
@@ -1185,25 +1302,65 @@ class OutputParser:
                 # whole outputs agree; one at the top level, mid-sentence too, is a call as before.
                 snap = (self.fence, self.line, self.ticks)
                 self._track(self.buf[:i])
-                # inline code only when the open backtick is right before the tag (`<tool_call>...`): a stray or odd
-                # backtick earlier in the paragraph (prose about fences, a lone `) must not turn a real call into text
-                in_code = bool(self.fence) or (self._in_code() and self.line.rstrip().endswith("`"))
+                in_fence, open_ticks = bool(self.fence), self._open_ticks()
                 self.fence, self.line, self.ticks = snap
-                if in_code:
+                if in_fence:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
                     continue
-                if self.rewriter is not None:
-                    prefix = self.buf[:i]
-                    if prefix.endswith("\n\n"):
-                        prefix = prefix[:-2]
-                    if prefix:
-                        out.append(Event("content", self._track(prefix)))
-                elif i and self.buf[:i].strip():
-                    out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                if open_ticks:
+                    # An unclosed inline backtick run precedes <tool_call>: in CommonMark it is only an inline
+                    # code span if a matching closing backtick run follows, otherwise it is a stray literal `
+                    # in prose (issue #215). Hold until the closing run is seen or ruled out.
+                    self._maybe_prefix = self.buf[:i]
+                    self._maybe_ticks = open_ticks
+                    self._maybe_end = -1
+                    self._maybe_in_args = False
+                    self.buf = self.buf[i + len(CALL_START):]
+                    self.state = "maybe_call"
+                    self._call_resume = 0
+                    continue
+                self._emit_call_prefix(self.buf[:i], out)
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
                 self._call_resume = 0
+            elif self.state == "maybe_call":
+                if self._maybe_end < 0:
+                    i = self.buf.find(CALL_END, self._call_resume)
+                    if i >= 0:
+                        self._maybe_end = i
+                    else:
+                        self._call_resume = max(0, len(self.buf) - len(CALL_END) + 1)
+                decision = "wait"
+                if not self._maybe_in_args:
+                    # Before any argument tag (<arg_key> / <parameter=>) or </tool_call>, a closing backtick
+                    # run means this was a quoted bare tag (e.g. `<tool_call>`) even if a real call follows.
+                    stops = [p for p in (self.buf.find(ARG_KEY), self.buf.find("<parameter="), self._maybe_end)
+                             if p >= 0]
+                    head = self.buf[:min(stops)] if stops else self.buf
+                    if _has_tick_run(head, self._maybe_ticks, final or bool(stops)) == "yes":
+                        decision = "quoted"
+                    elif stops:
+                        self._maybe_in_args = True
+                if decision == "wait":
+                    if self._maybe_end < 0:
+                        if final:
+                            decision = "quoted" if _has_tick_run(self.buf, self._maybe_ticks, True) == "yes" else "call"
+                    else:
+                        tail = self.buf[self._maybe_end + len(CALL_END):]
+                        decision = _tail_tick_decision(tail, self._maybe_ticks, final)
+                if decision == "wait":
+                    return out
+                prefix = self._maybe_prefix
+                self._maybe_prefix, self._maybe_ticks, self._maybe_end, self._maybe_in_args = "", 0, -1, False
+                if decision == "quoted":
+                    out.append(Event("content", self._track(prefix + CALL_START)))
+                    self.state = "content"
+                    continue
+                self._emit_call_prefix(prefix, out)
+                self.state = "call"
+                self._call_resume = 0
+                continue
             else:
                 # the body accumulates in buf until the call closes, so searching from 0 every
                 # delta is O(body) per token.  In call state buf only grows, and a failed search over
@@ -1266,6 +1423,10 @@ class OutputParser:
         out = self._feed(self.rewriter.finish()) if self.rewriter is not None else []
         if self.finished:
             return out
+        if self.state == "maybe_call":
+            out += self._feed("", final=True)
+            if self.finished:
+                return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
             out += self._scan()                 # the output ended inside a call that was already announced
             if not self.strict_tools:

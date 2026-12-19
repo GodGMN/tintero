@@ -123,19 +123,87 @@ class QuotedCalls(unittest.TestCase):
                 self.assertTrue(content(ev).endswith("That's all."), (fence, pieces))
 
     def test_in_inline_code(self):
-        text = "Write `<tool_call>bash<arg_key>command</arg_key><arg_value>rm -rf build</arg_value></tool_call>` to run it."
-        for pieces in (None, 1, 3):
+        rm = "<tool_call>bash<arg_key>command</arg_key><arg_value>rm -rf build</arg_value></tool_call>"
+        for text in (
+            f"Write `{rm}` to run it.",
+            f"Write ` {rm} ` to run it.",
+            f"Write `prefix {rm}` to run it.",
+            f"In Qwen: `</think>{rm}`",
+            f"Example: `s = '{rm}'`",
+            f"Write `\n{rm}\n` here.",
+            f"Write ``{rm}`` to run it.",
+            f"Write `` `{rm}` `` to quote it.",
+            f"Write ```{rm}``` here.",
+        ):
+            for pieces in (None, 1, 3):
+                ev = run(text, pieces)
+                self.assertEqual(calls(ev), [], (text[:25], pieces))
+                self.assertEqual(content(ev), text, (text[:25], pieces))
+
+    def test_in_a_four_backtick_fence_with_inner_fence(self):
+        text = f"````markdown\n```\n{GLM}\n```\n````\nDone."
+        for pieces in (None, 1, 4):
             ev = run(text, pieces)
             self.assertEqual(calls(ev), [], pieces)
             self.assertEqual(content(ev), text, pieces)
 
+    def test_quoted_bare_tag_before_real_call(self):
+        for text in (
+            f"Use `<tool_call>` to start.\n{GLM}",
+            f"Use ``<tool_call>`` to start.\n{GLM}",
+            f"Match `<tool_call>` with `</tool_call>`.\n{GLM}",
+        ):
+            for pieces in (None, 1, 3):
+                ev = run(text, pieces)
+                self.assertEqual([c.name for c in calls(ev)], ["get_weather"], (text[:25], pieces))
+
     def test_after_an_odd_backtick_in_prose(self):
-        # Prose about Markdown can leave an odd number of backticks before a real call.
-        for text in ("A one-backtick fence (`) is not valid, so I'll require 3: " + GLM,
-                     "A lone ` on the line before opens nothing.\n" + GLM):
+        # Prose about Markdown (unmatched backticks, closed multi-backtick spans, or an odd backtick followed
+        # by closed inline code) must not turn a real call into text.
+        for text in (
+            "A one-backtick fence (`) is not valid, so I'll require 3: " + GLM,
+            "A lone ` on the line before opens nothing.\n" + GLM,
+            "A single (`) fails. Editing `a.ts` " + GLM,
+            "A single (`) fails. Editing `a.ts`" + GLM,
+            "Avoid a lone ` " + GLM,
+            "A lone `` ` `` " + GLM,
+            "Use ```` ``` ```` " + GLM,
+            "A literal \\` backtick " + GLM,
+            "A lone ` on line 1.\n" + GLM + "\nChecking `foo.py`.",
+            "A lone ` on line 1.\n" + GLM + "\n`a.ts` is fine.",
+        ):
             for pieces in (None, 1, 3):
                 got = calls(run(text, pieces))
-                self.assertEqual([c.name for c in got], ["get_weather"], (text[:20], pieces))
+                self.assertEqual([c.name for c in got], ["get_weather"], (text[:30], pieces))
+
+    def test_call_with_backticks_in_args_after_odd_backtick(self):
+        for text in (
+            "A lone ` here.\n<tool_call>bash<arg_key>command</arg_key><arg_value>echo `hi`</arg_value></tool_call>",
+            "A lone ` here.\n<tool_call>\n<function=bash>\n<parameter=command>\necho `hi`\n</parameter>\n</function>\n</tool_call>",
+        ):
+            for pieces in (None, 1, 3):
+                got = calls(run(text, pieces))
+                self.assertEqual([(c.name, c.arguments) for c in got], [("bash", {"command": "echo `hi`"})], pieces)
+
+    def test_two_calls_after_line_ending_in_backtick(self):
+        for text in (
+            f"A lone `\n{GLM}\n{GLM}",
+            f"A lone `\n\n{GLM}\n{GLM}",
+            f"A lone ` here.\nEditing `a.ts`\n{GLM}\n{GLM}",
+            f"A lone `` ` ``\n{GLM}\n{GLM}",
+            f"A lone ` here: {GLM}{GLM}",
+        ):
+            for pieces in (None, 1, 3):
+                got = calls(run(text, pieces))
+                self.assertEqual([c.name for c in got], ["get_weather", "get_weather"], (text[:30], pieces))
+
+    def test_in_code_after_matches_commonmark_spans(self):
+        p = OutputParser(thinking=False)
+        p.feed("Use `` ` `` and ```` ``` ```` and \\` in prose. ")
+        self.assertFalse(p.in_code_after("done."))
+        p = OutputParser(thinking=False)
+        p.feed("Write ``")
+        self.assertTrue(p.in_code_after(""))
 
     def test_after_a_closed_fence_and_mid_sentence(self):
         text = "Example:\n```\n<tool_call>x</tool_call>\n```\nNow for real. " + GLM
