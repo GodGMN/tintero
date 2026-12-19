@@ -28,16 +28,42 @@ __global__ void rms(const float* x, const float* w, float* y, float eps, const f
     __shared__ float factor;
     const int start = blockIdx.x * width;
     float sum = 0;
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+    // Two groups of 13 independent loads keep the 26-term sum in lane order.
+#pragma unroll 13
+#endif
     for (int j = threadIdx.x; j < width; j += 256) sum += x[start + j] * x[start + j];
     sum = Sum(storage).Sum(sum);
     if (!threadIdx.x) factor = rsqrtf(sum / width + eps);
     __syncthreads();
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+    // Both x and residual can alias y. Stage each lane's columns before
+    // storing so in-place updates don't serialize the next column's loads.
+    static_assert(width % 256 == 0);
+    constexpr int cols = width / 256;
+    float values[cols], weights[cols], skip[cols];
+#pragma unroll
+    for (int i = 0; i < cols; ++i) {
+        const int j = threadIdx.x + i * 256;
+        values[i] = x[start + j];
+        weights[i] = w ? w[j] : 1.f;
+        skip[i] = residual ? residual[start + j] : 0.f;
+    }
+#pragma unroll
+    for (int i = 0; i < cols; ++i) {
+        // Keep the original rounding between the scale and the residual add.
+#pragma clang fp contract(off)
+        y[start + threadIdx.x + i * 256] = values[i] * factor * weights[i] + skip[i];
+    }
+#else
     for (int j = threadIdx.x; j < width; j += 256)
         y[start + j] = x[start + j] * factor * (w ? w[j] : 1.f) + (residual ? residual[start + j] : 0.f);
+#endif
 }
 
 __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool draft, half* cache, int capacity,
-                          const float* v, const Paths* paths = nullptr) {
+                          const float* v, const Paths* paths = nullptr, const int* position = nullptr) {
+    if (position) pos = *position;
     const int t = blockIdx.y, j = threadIdx.x;
     const int a = draft ? j : 2 * j, b = draft ? j + head / 2 : 2 * j + 1;
     const int stride = gridDim.x * head;
@@ -72,7 +98,8 @@ __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool dr
 
 // Each warp accumulates one eighth of the sequence with its own online softmax.
 __global__ void attend(const float* q, const half* cache, const float* gate, float* y, int pos, int capacity, int kv,
-                       bool local, bool draft, const Paths* paths = nullptr) {
+                       bool local, bool draft, const Paths* paths = nullptr, const int* position = nullptr) {
+    if (position) pos = *position;
     constexpr int warps = 8;
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int start = (blockIdx.y * queries + blockIdx.x * head) + 4 * lane;
@@ -86,9 +113,7 @@ __global__ void attend(const float* q, const half* cache, const float* gate, flo
     struct alignas(8) Vector {
         half v[4];
     };
-#pragma unroll 4
-    for (int p = begin + warp; p < end; p += warps) {
-        const int slot = paths && p >= pos ? pos + paths->slot[blockIdx.y][p - pos] : p;
+    auto consume = [&](int slot) {
         const int offset = slot - base;
         const half* k = cache + (offset < capacity ? offset : offset - capacity) * kv + col;
         const auto key = *reinterpret_cast<const Vector*>(k);
@@ -104,7 +129,21 @@ __global__ void attend(const float* q, const half* cache, const float* gate, flo
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[j] = decay * acc[j] + weight * __half2float(value.v[j]);
         maximum = next;
+    };
+    int p = begin + warp;
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+    // History is contiguous in logical order. Keep tree lookups out of
+    // these loads so a wave can fetch four KV pairs concurrently.
+    const int history_end = paths ? pos : end;
+    for (; p + 3 * warps < history_end; p += 4 * warps) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) consume(p + j * warps);
     }
+#else
+#pragma unroll 4
+#endif
+    for (; p < end; p += warps)
+        consume(paths && p >= pos ? pos + paths->slot[blockIdx.y][p - pos] : p);
     __shared__ float parts[warps][head + 2];
     if (!lane) {
         parts[warp][head] = maximum;
@@ -124,9 +163,13 @@ __global__ void attend(const float* q, const half* cache, const float* gate, flo
     for (int j = 0; j < 4; ++j) y[start + j] = out[j] / total / (gate ? 1.f + __expf(-gate[start + j]) : 1.f);
 }
 
+__device__ __forceinline__ float swiglu_value(float x, float up) {
+    return x / (1.f + __expf(-x)) * up;
+}
+
 __global__ void swiglu(float* x, const float* up) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    x[i] = x[i] / (1.f + __expf(-x[i])) * up[i];
+    x[i] = swiglu_value(x[i], up[i]);
 }
 
 __global__ void softcap(float* logits, float scale, float cap, int size) {

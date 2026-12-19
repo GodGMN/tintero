@@ -1,8 +1,10 @@
 #include "../src/glimmer/kernels.cuh"
 #include "../src/glimmer/mma.cuh"
+#include "../src/glimmer/rdna4_attention.cuh"
 
 #include <iostream>
 #include <random>
+#include <string_view>
 
 using namespace glimmer;
 
@@ -64,8 +66,8 @@ void test_projection(int cols) {
         throw std::runtime_error("single and batched projections differ");
 
     // Two token chunks and a pair of matrices, including a partial final chunk.
-    auto check_group = [&]<int N>() {
-        constexpr int n = 2 * N - 9;
+    auto check_group = [&]<int N, bool StageWeights = (N >= 32)>() {
+        constexpr int n = 2 * N - (N == 8 ? 3 : 9);
         Managed<float> input2(2 * N * cols), out2(2 * N * rows), second(2 * N * rows);
         Managed<int8_t> quant2(2 * N * cols);
         Managed<Scale<N>> ds2(2 * N * cols / 32);
@@ -77,16 +79,21 @@ void test_projection(int cols) {
         jobs.count = 2;
         jobs.parts[0] = {packed.p, out2.p, rows};
         jobs.parts[1] = {packed.p + blocks, second.p, rows / 2};
-        projection<N><<<6, dim3(32, 4)>>>(jobs, quant2.p, ds2.p, cols, 2);
+        projection<N, StageWeights><<<6, dim3(32, 4)>>>(jobs, quant2.p, ds2.p, cols, 2);
         check(cudaDeviceSynchronize());
         for (int i = 0; i < n; ++i) {
             const auto* ref_row = expected.data() + ((i + i / batch) % batch) * rows;
             if (!std::equal(ref_row, ref_row + rows, out2.p + i * rows) ||
                 !std::equal(ref_row + rows / 2, ref_row + rows, second.p + i * rows / 2))
-                throw std::runtime_error("grouped prefill mismatch");
+                throw std::runtime_error("grouped projection mismatch");
         }
     };
+    check_group.operator()<8>();
     check_group.operator()<16>();
+#ifdef STRATA_USE_HIP
+    check_group.operator()<8, true>();
+    check_group.operator()<16, true>();
+#endif
     check_group.operator()<32>();
     check_group.operator()<64>();
 }
@@ -181,7 +188,117 @@ void test_window() {
         if (output.p[j] != 0.5f) throw std::runtime_error("local attention saw stale speculative tokens");
 }
 
-int main() try {
+#ifdef STRATA_USE_HIP
+void test_rms_residual() {
+    int device;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
+    Managed<float> x(width), w(width), scaled(width), residual(width);
+    std::mt19937 gen(344);
+    for (int j = 0; j < width; ++j) {
+        x.p[j] = (int(gen() % 2001) - 1000) * 0.001f;
+        w.p[j] = (int(gen() % 2001) - 1000) * 0.003f;
+        residual.p[j] = x.p[j];
+    }
+    rms<<<1, 256>>>(x.p, w.p, scaled.p, 1e-8f);
+    rms<<<1, 256>>>(x.p, w.p, residual.p, 1e-8f, residual.p);
+    check(cudaDeviceSynchronize());
+    for (int j = 0; j < width; ++j) {
+        if (residual.p[j] != scaled.p[j] + x.p[j])
+            throw std::runtime_error("RMSNorm changed rounding before the residual add");
+    }
+}
+
+template <int N> void test_swiglu_pack() {
+    int device;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
+    constexpr int n = N > 16 ? 37 : N == 1 ? 1 : N - 1, cols = 256, padded = 64 * cols;
+    Managed<float> gate(n * cols), up(n * cols);
+    Managed<int8_t> fused(padded), separate(padded);
+    Managed<Scale<N>> ds(padded / 32), ref(padded / 32);
+    std::mt19937 gen(344);
+    for (int i = 0; i < n * cols; ++i) {
+        gate.p[i] = (int(gen() % 2001) - 1000) * 0.01f;
+        up.p[i] = (int(gen() % 2001) - 1000) * 0.002f;
+    }
+    for (auto* q : {fused.p, separate.p}) check(cudaMemset(q, 0, padded));
+    for (auto* d : {ds.p, ref.p}) check(cudaMemset(d, 0, padded / 32 * sizeof(Scale<N>)));
+    // Cover a zero group and a partial final block in the vectorized path.
+    std::fill_n(gate.p, 32, 0.f);
+    if constexpr (N == 8 || N == 16)
+        pack_input<N, true><<<(n * cols + 511) / 512, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n, up.p);
+    else
+        pack_input<N><<<n * cols / 128, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n, up.p);
+    swiglu<<<n * cols / 256, 256>>>(gate.p, up.p);
+    pack_input<N><<<n * cols / 128, dim3(32, 4)>>>(gate.p, separate.p, ref.p, cols / 32, n);
+    check(cudaDeviceSynchronize());
+    if (memcmp(fused.p, separate.p, padded) || memcmp(ds.p, ref.p, padded / 32 * sizeof(Scale<N>)))
+        throw std::runtime_error("fused SwiGLU changed Q8_1 packing");
+    if constexpr (N == 8 || N == 16) {
+        check(cudaMemset(fused.p, 0, padded));
+        check(cudaMemset(ds.p, 0, padded / 32 * sizeof(Scale<N>)));
+        pack_input<N, true><<<(n * cols + 511) / 512, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n);
+        check(cudaDeviceSynchronize());
+        if (memcmp(fused.p, separate.p, padded) || memcmp(ds.p, ref.p, padded / 32 * sizeof(Scale<N>)))
+            throw std::runtime_error("vectorized Q8_1 packing mismatch");
+    }
+}
+
+template <bool Local> void test_attention_tiles(int splits, int pos) {
+    int device;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
+    constexpr int n = Local ? 37 : 7, kv = 256;
+    const int capacity = Local ? window + prefill : pos + n;
+    Managed<half> cache(2 * capacity * kv);
+    Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
+    Managed<float> partial(n * 32 * splits * partial_stride);
+    Managed<Paths> paths(1);
+    Managed<int> position(1);
+    *position.p = pos;
+    *paths.p = {};
+    std::mt19937 gen(344);
+    auto value = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+    for (int i = 0; i < 2 * capacity * kv; ++i) cache.p[i] = half(value());
+    for (int i = 0; i < n * queries; ++i) {
+        q.p[i] = value();
+        gate.p[i] = value();
+    }
+    for (int t = 1; t < std::min(n, batch); ++t) {
+        paths.p->depth[t] = 1;
+        paths.p->slot[t][1] = t;
+    }
+    for (const Paths* tree : {static_cast<Paths*>(nullptr), paths.p}) {
+        if (Local && tree) continue;
+        attend<<<dim3(32, n), dim3(32, 8)>>>(q.p, cache.p, gate.p, expected.p, pos, capacity, kv, Local, false, tree);
+        attention_tiles<Local><<<dim3(2, n, splits), 32>>>(q.p, cache.p, partial.p, 0, capacity, tree, position.p);
+        merge_tiles<<<32 * n, head>>>(partial.p, gate.p, actual.p, splits);
+        check(cudaDeviceSynchronize());
+        for (int i = 0; i < n * queries; ++i)
+            if (!(std::abs(expected.p[i] - actual.p[i]) < 0.002f))
+                throw std::runtime_error("RDNA4 attention differs from reference at " + std::to_string(i));
+    }
+}
+#endif
+
+// Query the same 32 x 4 block used by Engine::project. The occupancy API
+// gives a residency limit, independent of how much work a launch supplies.
+template <int N> void projection_resources() {
+    cudaFuncAttributes attr{};
+    int blocks = 0;
+    check(cudaFuncGetAttributes(&attr, projection<N>));
+    check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, projection<N>, 32 * 4, 0));
+    std::cout << N << ',' << attr.numRegs << ',' << attr.sharedSizeBytes << ',' << blocks << '\n';
+}
+
+int main(int argc, char** argv) try {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
 #ifndef STRATA_USE_HIP
@@ -189,8 +306,30 @@ int main() try {
     check(cudaFuncGetAttributes(&attr, projection<8>));
     if (attr.ptxVersion < 80) return 77;
 #endif
+    if (argc == 2 && std::string_view(argv[1]) == "--resources") {
+        std::cout << "tile_tokens,registers_per_thread,shared_bytes_per_block,max_blocks_per_multiprocessor\n";
+        projection_resources<1>();
+        projection_resources<8>();
+        projection_resources<16>();
+        projection_resources<32>();
+        projection_resources<64>();
+        return 0;
+    }
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
+#ifdef STRATA_USE_HIP
+    test_rms_residual();
+    test_swiglu_pack<1>();
+    test_swiglu_pack<8>();
+    test_swiglu_pack<16>();
+    test_swiglu_pack<32>();
+    test_swiglu_pack<64>();
+    // Cover partially filled tiles, empty splits and every merge width.
+    for (int splits = 16; splits <= max_splits; splits *= 2)
+        test_attention_tiles<false>(splits, 1031);
+    test_attention_tiles<false>(max_splits, max_splits * 16 + 7);
+    test_attention_tiles<true>(16, 3 * (window + prefill) - 13);
+#endif
     test_tree();
     test_winners();
     std::cout << "Glimmer projections, branch selection, KV compaction and local attention passed\n";
