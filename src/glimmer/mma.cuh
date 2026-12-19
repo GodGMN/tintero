@@ -196,6 +196,11 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     for (int b = warp; b < blocks; b += 4) {
         const auto& tile = w[tile_id * blocks + b];
         const uint4 header = tile.header[row];
+        uint4 weights[4];
+        if constexpr (N == 64) {
+#pragma unroll
+            for (int p = 0; p < 4; ++p) weights[p] = tile.weights[p][lane];
+        }
         // Unpack all eight Q4_K scales and minima four bytes at a time.
         // The high two bits of each low-group byte belong to groups 4..7.
         const uint32_t scales_lo = header.y & 0x3f3f3f3f;
@@ -218,7 +223,16 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                                          __half2float(__ushort_as_half(header.x >> 16)) * minimum);
 #pragma unroll
             for (int g = 0; g < groups; ++g) {
-                const auto& input = frags[g].x;
+                Bytes input[2];
+                if constexpr (N == 64 && J % 2) {
+                    // Delay the high nibble's activation loads until the low
+                    // nibble has released its WMMA input registers.
+                    const int idx = (8 * b + J) * N + g * stride;
+                    const auto* src = reinterpret_cast<const Bytes*>(x) + (idx + row) * 4 + half_wave * 2;
+                    __builtin_memcpy(input, src, sizeof(input));
+                } else {
+                    __builtin_memcpy(input, frags[g].x, sizeof(input));
+                }
                 const auto& ds_tile = frags[g].ds;
                 Sums dot{};
                 if constexpr (N == 1) {
@@ -243,11 +257,10 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
             }
         };
         auto pair = [&]<int P>() {
-            // Stage both Q8_1 fragments before either nibble is consumed.
-            // Bound the compiler's load scheduling to one pair at a time
-            // for wide prefill tiles. No wave synchronization is needed.
+            // Stage both sets of Q8_1 scales. The compiler barriers limit
+            // live fragments without synchronizing waves.
             if constexpr (N >= 32) __builtin_amdgcn_sched_barrier(0);
-            const uint4 words = tile.weights[P][lane];
+            const uint4 words = N == 64 ? weights[P] : tile.weights[P][lane];
             Fragment frags[2][groups];
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
@@ -257,13 +270,14 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                     const int group = 8 * b + P * 2 + j;
                     const int idx = group * N + g * stride;
                     const auto* input = reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
-                    __builtin_memcpy(frag.x, input, sizeof(frag.x));
+                    if (N != 64 || j == 0) __builtin_memcpy(frag.x, input, sizeof(frag.x));
                     const int first = stride == 16 ? half_wave * 8 : 0;
                     __builtin_memcpy(frag.ds, scales + idx + first, sizeof(frag.ds));
                 }
             }
             if constexpr (N >= 32) __builtin_amdgcn_sched_barrier(0);
             add.template operator()<2 * P>(words, frags[0]);
+            if constexpr (N == 64) __builtin_amdgcn_sched_barrier(0);
             add.template operator()<2 * P + 1>(words, frags[1]);
         };
         pair.template operator()<0>();
