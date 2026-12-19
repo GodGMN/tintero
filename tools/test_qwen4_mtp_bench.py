@@ -133,6 +133,8 @@ class CodingComparison(unittest.TestCase):
             self.assertEqual(s["samples"], 2)
             self.assertEqual(s["pooled_tok_s"], [400, 2000 / 3, 500])
             self.assertTrue(s["faster_decode_than_both"])
+            self.assertAlmostEqual(s["control_drift_pct"], 25)
+            self.assertAlmostEqual(s["decode_vs_faster_control_pct"], 100 / 3)
 
     def test_pooled_throughput_weights_time_and_excludes_first_tokens(self):
         rows = [("rust", 0, dict(generated=3, decode_ms=5, tok_s=400, reused=0)),
@@ -154,6 +156,11 @@ class CodingComparison(unittest.TestCase):
         self.assertEqual(self.compare("--min-p", "0.8", times=(5, 4, 3)), 0)
         self.assertEqual([e["TINTERO_QWEN4_MTP_MIN_P"] for e in self.launches[1:]], ["0.75", "0.8", "0.75"])
         self.assertFalse(self.summaries[0]["faster_decode_than_both"])
+
+    def test_falling_controls_use_the_first_as_the_faster_baseline(self):
+        self.assertEqual(self.compare("--steps", "4", times=(3, 4, 5)), 0)
+        self.assertAlmostEqual(self.summaries[0]["control_drift_pct"], -40)
+        self.assertAlmostEqual(self.summaries[0]["decode_vs_faster_control_pct"], -25)
 
     def test_invalid_comparisons_have_no_summary(self):
         for change in (("T 5", "T 6"), ("length", "stop"), ("0 15 16", "1 15 16"), ("4 3 length", "4 0 length")):
@@ -310,6 +317,7 @@ class WorkspaceChecks(unittest.TestCase):
         answer = '{"MAX_RETRIES": 731, "PAGE_LIMIT": 482, "FLUSH_MS": 147}'
         self.assertTrue(bench.workspace_correct("</think>" + answer + "<|im_end|>", expected))
         for text in (answer, answer + "</think>Done", "</think>" + answer.replace("147", "963"),
+                     "</think>" + answer.replace("147", '963, "FLUSH_MS": 147'),
                      "</think>" + answer.replace("147", "147.0")):
             self.assertFalse(bench.workspace_correct(text, expected))
 

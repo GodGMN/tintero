@@ -451,10 +451,10 @@ def rust_workspace(model, length, *, revisit=False):
 def workspace_correct(text, expected):
     answer = text.partition("</think>")[2].removesuffix("<|im_end|>").strip()
     try:
-        actual = json.loads(answer)
+        actual = json.loads(answer, object_pairs_hook=list)
     except ValueError:
         return False
-    return actual == expected and list(actual) == list(expected) and all(type(v) is int for v in actual.values())
+    return actual == list(expected.items()) and all(type(v) is int for _, v in actual)
 
 
 def edit_prompt(model, length, *, prefix=EDIT_SOURCE[:80], edits=SINGLE_EDIT):
@@ -520,6 +520,8 @@ def report_comparison(runs, code_names):
             rates.append(1000 * sum(row["generated"] - 1 for row in arm) / sum(row["decode_ms"] for row in arm))
             medians.append(statistics.median(row["tok_s"] for row in arm))
         summary = dict(prompt=name, repeat=rep, samples=len(samples), pooled_tok_s=rates, median_tok_s=medians,
+                       control_drift_pct=100 * (rates[2] / rates[0] - 1),
+                       decode_vs_faster_control_pct=100 * (rates[1] / max(rates[0], rates[2]) - 1),
                        faster_decode_than_both=rates[1] > max(rates[0], rates[2]))
         if "edit_file_ms" in samples[0][0]:
             times = [row["edit_file_ms"] for row in samples[0]]

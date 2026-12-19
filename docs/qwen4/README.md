@@ -370,6 +370,8 @@ The benchmark reads [the coding preset](native-iq3-xxs-code.json) and uses four 
 
 Each JSONL row identifies its `arm`. Check `experts_vram`, `experts_ram` and `experts_disk` for changes in initial placement. The engine reports decode expert `hits` and `lookups`, plus `upload_mib` and `disk_mib` for the whole request. Look for `CODING_AB` in stderr for the three rates in run order. Each repeat gets its own summary. Pooled throughput divides total decode steps by total decode time. The median gives each request equal weight. Both include thinking. Compare `edit_file_ms` separately for edits.
 
+`control_drift_pct` gives the percentage change in pooled throughput from the first control to the last. `decode_vs_faster_control_pct` compares the candidate with the faster control. A large swing between controls warrants a rerun under steadier conditions.
+
 A mismatch in IDs or finish reason against serial, a missing edit, a wrong workspace answer or different prefix reuse across the three timed runs invalidates the comparison. A valid slower result still exits successfully. Repeat with independent seeds before treating a small lead over both controls as a gain. Check quality with held-out perplexity and KL divergence separately.
 
 For long tool turns, replace `--code-suite` with `--agent-tokens 32768 --length 1024`. For retrieval, use `--workspace-tokens 65536` and then `--workspace-tokens 130048` in separate runs with `--context 131072 --length 1024`. This checks the three changing constants at 10%, 50% and 90% depth. Inspect `reused` to distinguish a fresh read from a resumed turn.
