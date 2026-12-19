@@ -267,6 +267,36 @@ With nine synthetic KV prefixes from 65,536 to 1,048,352 positions and 96 output
 
 With all 131,072 input tokens processed (a repeated code prompt), both WMMA attention paths enabled and graphs off, both modes accepted 163 proposals in 28 rounds and generated the same 192 IDs. Adaptive verification reduced proposals from 419 to 406 (38.90% → 40.15% acceptance). Decode measured 132.89 → 134.16 tokens/s. This small difference comes from one run per setting.
 
+### Feedback from accepted DFlash proposals
+
+On gfx1201 with a draft and `TINTERO_GLIMMER_FLASH=1`, set `TINTERO_GLIMMER_FEEDBACK=1` to try an experimental policy that learns from each verification round. This includes the context policy above. Leave feedback off and use `TINTERO_GLIMMER_ADAPTIVE=1` for context-only verification. Both switches default to off.
+
+The engine starts each generation with neutral feedback, including after a KV cache hit. The target stays greedy. The draft uses two signals.
+
+- Below position 131,072, the engine tracks the accepted fraction of each round's proposals. The moving average starts at 20% and gives the latest round a weight of 1/8. Below 20%, the next tree uses a draft temperature of 1.6 to explore more alternatives. It returns to 1.3 when acceptance recovers.
+- From position 131,072, the draft uses 1.3. The engine tracks the last accepted node in probability order. When all matches fall in the first half of the proposed nodes, or none match, the cost multiplier moves halfway toward 2.5. Accepting a node in the second half immediately resets the multiplier to 1 for the next round. The existing probability cutoff uses this adjusted cost. The width and KV limits still apply.
+
+Native benchmark JSON with feedback enabled includes `exploration_rounds` (higher draft temperature) and `penalty_rounds` (higher verification cost). A higher cost can leave the verification width unchanged on a confident path.
+
+```sh
+for feedback in 0 1; do
+    TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_ADAPTIVE=1 TINTERO_GLIMMER_FEEDBACK=$feedback \
+        python3 tools/glimmer_context.py "models/$model" --exe build-hip/tintero-glimmer \
+        --draft "models/$draft" --width 15 --tokens 96 --tail --lengths 65536 250000 1048352
+done
+```
+
+The following R9700 measurements compare context-only verification at `d1ef8475` with feedback, width 15, global WMMA enabled and graphs off. Each setting ran once. All 7,648 output IDs matched. The short prompts included code, prose, math and structured output. Seven synthetic prefixes used 96 output tokens each and ten used 160 each.
+
+| Workload | Accepted / offered | Rounds | Decode tokens/s |
+| --- | ---: | ---: | ---: |
+| 28 short prompts × 192 tokens | 3,979 / 19,942 → 3,985 / 19,841 | 1,369 → 1,363 | 108.68 → 109.42 |
+| 17 synthetic prefixes from 131,072 to 1,048,352 | 1,621 / 5,225 → 1,588 / 4,336 | 634 → 667 | 57.20 → 57.39 |
+
+On the long synthetic cases, feedback reduced proposals by 17% and raised acceptance from 31.02% to 36.62%. Extra rounds consumed most of the time saved. The ten additional long cases alone measured 55.95 → 55.86 tokens/s, including a 5.4% slowdown at 900,000 positions. The twelve additional short prompts took 594 rounds in both modes. These results do not establish a consistent throughput gain.
+
+With all 131,072 tokens of the repeated code prompt processed and both WMMA attention paths enabled, feedback adjusted the verification cost on 16 of 28 rounds. Both modes accepted 163 tokens and produced the same 192 IDs. Proposals fell from 406 to 377 and acceptance rose from 40.15% to 43.24%. Decode measured 134.16 tokens/s in the earlier context-only run and 136.94 with feedback. To repeat this comparison, use the full-prompt command above with `TINTERO_GLIMMER_FEEDBACK=0` and `1`, keeping `TINTERO_GLIMMER_ADAPTIVE=1` in both runs.
+
 ## Compare with llama.cpp
 
 Use a separate [llama.cpp checkout](https://github.com/ggml-org/llama.cpp/tree/e922afc6eaafefa3aafe1ef5a806643171b46841) at the revision below. Tintero uses it only for comparison. Run the commands in the same shell as the download commands.
