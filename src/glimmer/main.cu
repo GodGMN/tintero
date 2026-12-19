@@ -376,7 +376,7 @@ struct Engine {
         int match(const std::vector<int>& prompt, int chunk) const {
             auto mismatch = std::mismatch(ids.begin(), ids.end(), prompt.begin(), prompt.end());
             const int common = int(mismatch.first - ids.begin());
-            if (common == int(prompt.size()) && common == int(ids.size())) return common;
+            if (first >= 0 && common == int(prompt.size()) && common == int(ids.size())) return common;
             // Keep the same prefill shapes and absolute positions as a cold run.
             // A shorter prompt needs its final block to produce a new prediction.
             const int aligned = std::min(common, int(prompt.size()) - 1) / chunk * chunk;
@@ -441,13 +441,21 @@ struct Engine {
             saved.transfer(target, draft.get(), true);
             if (repeat) check(cudaStreamSynchronize(nullptr));
         }
-        // Once prefill writes new global KV, a cancelled request cannot
-        // safely restore the old checkpoint.
-        if (!repeat) saved.ids.clear();
+        auto checkpoint = [&](int length) {
+            saved.transfer(target, draft.get(), false);
+            // Shortening a prompt cannot recover slots already evicted by
+            // an earlier, longer prompt. Carry this bound across rewinds.
+            saved.earliest = std::max(reused ? saved.earliest : 0, length - (window + prefill));
+            saved.ids.assign(prompt.begin(), prompt.begin() + length);
+            saved.first = -1;
+        };
         int pos = prefix + reused;
         const int end_prompt = prefix + int(prompt.size());
         while (pos < end_prompt) {
             if (stopped()) {
+                // All earlier chunks are complete on the default stream.
+                // Save them before the next request can overwrite global KV.
+                if (cache && pos > reused) checkpoint(pos);
                 std::cout << "DONE 0 " << prompt.size() << " 0 0 cancel 0 0 " << reused << std::endl;
                 return;
             }
@@ -458,15 +466,9 @@ struct Engine {
             if (draft) inject(pos, n);
             pos += n;
         }
-        if (cache && !repeat) saved.transfer(target, draft.get(), false);
+        if (cache && !repeat) checkpoint(pos);
         auto tokens = repeat ? std::vector<int>{saved.first} : predict(1);
-        if (cache && !repeat) {
-            // Shortening a prompt cannot recover slots already evicted by
-            // an earlier, longer prompt. Carry this bound across rewinds.
-            saved.earliest = std::max(reused ? saved.earliest : 0, end_prompt - (window + prefill));
-            saved.ids = prompt;
-            saved.first = tokens.front();
-        }
+        if (cache && !repeat) saved.first = tokens.front();
         if (serving) std::cout << "T " << tokens.front() << std::endl;
         if (dump) {
             std::vector<float> values(vocab);

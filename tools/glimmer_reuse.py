@@ -33,6 +33,8 @@ def main():
     parser.add_argument("--width", type=int, default=15)
     parser.add_argument("--length", type=int, default=4231)
     parser.add_argument("--tokens", type=int, default=96)
+    parser.add_argument("--cancel-after", type=float, help="interrupt initial prefill after this many seconds and resume")
+    parser.add_argument("--quick", action="store_true", help="skip additional cold controls for long prompts")
     args = parser.parse_args()
     if args.length < 256 or args.tokens < 1:
         parser.error("use at least 256 prompt tokens and one output token")
@@ -48,8 +50,18 @@ def main():
         if not engine.stdout.readline().startswith("READY "):
             raise RuntimeError("startup failed")
         try:
+            if args.cancel_after is not None:
+                print("GEN", args.tokens, ",".join(map(str, ids)), file=engine.stdin, flush=True)
+                time.sleep(args.cancel_after)
+                print("STOP", file=engine.stdin, flush=True)
+                line = engine.stdout.readline()
+                if not line.startswith("DONE 0 ") or " cancel " not in line:
+                    raise RuntimeError("expected prefill cancellation, adjust --cancel-after")
             cold, used, ms = generate(engine, ids, args.tokens)
-            print(f"cold n={len(ids)} reused={used} first_ms={ms:.2f}", flush=True)
+            if args.cancel_after is not None and not 0 < used < len(ids):
+                raise RuntimeError("interrupted prefill was not resumed")
+            label = "resume" if args.cancel_after is not None else "cold"
+            print(f"{label} n={len(ids)} reused={used} first_ms={ms:.2f}", flush=True)
             for _ in range(2):
                 warm, used, ms = generate(engine, ids, args.tokens)
                 print(f"repeat n={len(ids)} reused={used} first_ms={ms:.2f}", flush=True)
@@ -60,11 +72,20 @@ def main():
             def compare(name, prompt, minimum):
                 warm, used, ms = generate(engine, prompt, args.tokens)
                 print(f"{name} n={len(prompt)} reused={used} first_ms={ms:.2f}", flush=True)
+                if used < minimum or (name == "unrelated" and used):
+                    raise RuntimeError(f"{name} reused too few tokens")
+                if args.quick:
+                    return
                 generate(engine, [(prompt[0] + 1) % len(tokenizer.tokens)], 1)
                 control, baseline, _ = generate(engine, prompt, args.tokens)
-                if warm != control or used < minimum or baseline != 0:
+                if warm != control or baseline != 0:
                     raise RuntimeError(f"{name} cache mismatch")
 
+            if args.cancel_after is not None and not args.quick:
+                generate(engine, [(ids[0] + 1) % len(tokenizer.tokens)], 1)
+                control, baseline, _ = generate(engine, ids, args.tokens)
+                if cold != control or baseline:
+                    raise RuntimeError("resumed prompt mismatch")
             extended = ids + seed[:47]
             compare("append", extended, len(ids) // 128 * 128)
             changed = extended.copy()
@@ -72,7 +93,8 @@ def main():
             compare("edit", changed, (len(changed) - 1) // 128 * 128)
             compare("truncate", changed[:-1], (len(changed) - 2) // 128 * 128)
             changed[0] = (changed[0] + 1) % len(tokenizer.tokens)
-            compare("unrelated", changed, 0)
+            if not args.quick:
+                compare("unrelated", changed, 0)
         finally:
             print("QUIT", file=engine.stdin, flush=True)
         if engine.wait():
