@@ -9,7 +9,7 @@
 #include "../ik2/ik2_sampler.hpp"
 #include "../spec_metrics.hpp"
 #include "../prefix_store.hpp"
-#include "../persistent_prefix.hpp"
+#include "../prefix_archive.hpp"
 
 #include <algorithm>
 #include <array>
@@ -245,7 +245,7 @@ struct Session {
         }
     };
     Prefix prefix;
-    tintero::PersistentPrefixes* persistent = nullptr;
+    tintero::PrefixArchive* persistent = nullptr;
     SystemPrefixCache systems;
     bool live_lora = false;
     size_t lora_cache_budget = 0;
@@ -468,17 +468,15 @@ struct Session {
         if (shared && (prefix.system_key.position || system_key.position) &&
             (prefix.system_key != system_key || shared < system_key.tokens)) shared = 0;
         const bool persist_text = persistent && cache && !req.ablate && req.image_file.empty() && req.system_hint.empty();
+        const auto kv_pieces = [&](size_t n) { return gpu_model->kv_pieces(int(n)); };
+        // A saved start of this conversation, shorter than the prompt (the reading goes on from its
+        // chunk boundary, so no logits are needed). It ends where a chunk ended.
         if (persist_text && shared < total) {
-            auto hit = persistent->load(req.prompt, shared, [&](size_t n, size_t boundary) -> size_t {
-                if (boundary % chunk_sz || (n < total && n % chunk_sz && boundary <= shared)) return 0;
-                return gpu_model->checkpoint_bytes(int(n)) + (boundary ? gpu_model->checkpoint_bytes(0) : 0);
-            });
-            if (hit.length) {
-                gpu_model->import_prefix({std::move(hit.data), int(hit.length), int(hit.boundary)});
+            auto hit = persistent->load(req.prompt, shared, kv_pieces);
+            if (hit.length && hit.length % chunk_sz == 0) {
+                gpu_model->import_prefix({std::move(hit.data), int(hit.length), 0});
                 prefix = {};
                 prefix.tokens.assign(req.prompt.begin(), req.prompt.begin() + hit.length);
-                prefix.boundary = hit.boundary;
-                prefix.logits = std::move(hit.logits);
                 prefix_ablate = false;
                 prefix_lora_generation = 0;
                 shared = hit.length;
@@ -674,9 +672,13 @@ struct Session {
                 prefix.images = std::move(images);
                 prefix.boundary = saved_boundary;
                 prefix.logits = logits;
-                if (persist_text) {
-                    persistent->save(prefix.tokens, saved_boundary, logits, gpu_model->snapshot_bytes(int(saved_boundary)), [&] {
-                        return gpu_model->snapshot_prefix(int(saved_boundary)).data;
+                // On disk: the rows up to the chunk boundary and the state saved there.
+                if (persist_text && saved_boundary && saved_boundary % chunk_sz == 0) {
+                    persistent->save(prefix.tokens, saved_boundary, kv_pieces, [&](size_t from, size_t to, bool state) {
+                        tintero::PrefixArchive::Rows rows;
+                        if (state) rows.state = gpu_model->download_prompt_state(int(to), Point::ChunkBoundary);
+                        rows.rows = gpu_model->download_rows(int(from), int(to));
+                        return rows;
                     });
                 }
                 std::fprintf(stderr, "qwen4 prefix: %zu tokens, %zu reused, %zu images, %zu device bytes\n", total, reused,
@@ -1637,7 +1639,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         } else {
             gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp);
         }
-        tintero::PersistentPrefixes persistent;
+        tintero::PrefixArchive persistent;
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos};
         if (serve && gpu_model) {
             std::string layout = "qwen4/" + std::to_string(gpu_model->prefill_chunk_size()) + "/" +
@@ -1645,9 +1647,9 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
             // Older split snapshots may contain states continued from decode.
             if (gpu_model->split_prompt_gemm())
                 layout += prefix_turn_enabled(*gpu_model) ? "/split1024" : "/split1024-replay";
-            persistent.open(weights.shard_paths(), layout, context, weights.dims("token_embd.weight").at(1),
+            persistent.open(weights.shard_paths(), layout, context, gpu_model->checkpoint_bytes(0),
                             env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
-                            !gpu_model->supports_ablate() && !gpu_model->has_dflash());
+                            !gpu_model->has_dflash());   // (ablated requests are left out one by one)
             if (persistent) session.persistent = &persistent;
         }
         session.live_lora = live_lora;

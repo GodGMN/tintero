@@ -289,15 +289,15 @@ python3 tools/prefix_disk_bench.py --engine build/tintero --model /path/to/model
 
 ## Persistent text prefixes
 
-On Linux the native engine can save a completed text prompt, including its KV, recurrent state
-and final logits, before generating the reply. After restarting, load the same model and send the
-conversation history as usual. An exact match can use the saved logits. For an extended prompt,
-Inkling resumes at the saved length and Qwen4 can replay the last incomplete chunk. The client
-still manages the chat history. Model startup and processing new tokens still take time.
+The native engine can keep text prompts it has read on disk, so a restarted engine (a new start, a
+crash, a stop for being stuck) goes on from there instead of reading them again. After restarting,
+load the same model and send the conversation history as usual. The client still manages the chat
+history. Model startup and processing new tokens still take time.
 
 This feature is off by default. Create a dedicated local directory owned by the account running
-the engine, for example with `install -d -m 700 "$HOME/.local/share/tintero/prefixes"`.
-Set both variables in the engine environment. Use the absolute path visible to the engine in
+the engine, for example with `install -d -m 700 "$HOME/.local/share/tintero/prefixes"`, or on Windows
+a folder in your user profile such as `%LOCALAPPDATA%\tintero\prefixes` (other accounts cannot read it
+there). Set the variables in the engine environment. Use the absolute path visible to the engine in
 a JSON run config. The example allows up to 8 GiB.
 
 ```sh
@@ -305,22 +305,43 @@ export TINTERO_PREFIX_PERSIST_DIR="$HOME/.local/share/tintero/prefixes"
 export TINTERO_PREFIX_PERSIST_MIB=8192
 ```
 
-- Inkling requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-backed KV and no drafter.
-  Select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed.
-- Qwen4 requires `TINTERO_QWEN4_PREFIX=1`. DFlash and requests with system-prefix hints are excluded.
-- Image requests, LoRA and block projection configurations skip persistence. A single slot works.
-  The persistent budget is independent of temporary slot parking. Enabling both can write the same
-  context twice. Allow RAM for one additional packed snapshot and disk bandwidth for each new prompt.
-- Files contain **unencrypted token IDs, logits and model state**. Use a separate directory per trusted
-  user and engine. One process holds the directory lock. A busy or unsafe directory disables persistence.
-  To clear the cache, stop the engine and remove the dedicated directory. Unsetting the variables
-  stops future use and leaves existing files on disk.
-- At most 64 snapshots share the budget. The engine evicts older entries and removes files unused for
-  seven days on the next cache operation. It publishes writes atomically and waits for the background
-  writer on normal shutdown. An interrupted write can lose the newest prompt.
-- Matching requires the same executable and GGUF shard identities (local file metadata), context size,
-  compatible engine settings and matching token IDs. Changing builds or moving weights can invalidate
-  entries. A missing, incompatible or damaged snapshot falls back to prompt processing.
+**Qwen4** (Linux and Windows) keeps one file per conversation. The first prompt of at least
+`TINTERO_PREFIX_PERSIST_STEP` tokens (default 16384) writes its KV rows up to the last chunk boundary
+and the recurrent state there. A later turn appends only its new rows and the state at their end, once
+it adds at least that many tokens, so disk writes grow with what is read rather than with the length of
+the conversation. After a restart the engine loads the longest saved start of a prompt (at most one step
+short of it) and reads on from there. Before appending, the engine compares its own rows of the file's last
+matching segment with the file, so a file only grows on rows the engine actually holds: tokens read again
+(with other bytes) go on from the last segment before them, or start a new file. A change near the end of
+a conversation cuts its file back; a prompt that leaves a file well before its end (another conversation
+with the same start, a rewritten history) gets a file of its own. An older file whose tokens all start a
+newer one goes once the newer one is on disk. A conversation larger than the whole budget is not saved.
+
+- Requires `TINTERO_QWEN4_PREFIX=1`. DFlash and LoRA engines are excluded, and so are ablated requests,
+  image requests and requests with system-prefix hints.
+- Saving copies the new rows from the GPU once the prompt is read, before the reply, in segments of at
+  most 4096 tokens (about 50 MB for Qwen4 35B): host memory holds at most two of them, and the reply waits
+  for all but the last write. Loading needs host memory for the whole prefix.
+
+**Inkling** (Linux) saves each completed text prompt, including its KV, recurrent state and final logits,
+before generating the reply. An exact match can use the saved logits; for an extended prompt it resumes
+at the saved length. It requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-backed KV and no drafter
+(select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed). Allow RAM for one additional packed
+snapshot and disk bandwidth for each new prompt.
+
+For both:
+
+- The persistent budget is independent of temporary slot parking. A single slot works.
+- Files contain **unencrypted token IDs and model state**. Use a separate directory per trusted user and
+  engine. One process holds the directory lock. A busy or unsafe directory disables persistence. To
+  clear the cache, stop the engine and remove the dedicated directory. Unsetting the variables stops
+  future use and leaves existing files on disk.
+- At most 64 files share the budget. The engine evicts the least recently used and removes files unused
+  for seven days. A write interrupted by a stopped engine loses at most its last segment (Qwen4) or the
+  newest prompt (Inkling).
+- Matching requires the same executable and GGUF files (path, size and modification time), context size,
+  compatible engine settings and matching token IDs. Changing builds or moving weights invalidates the
+  entries. A missing, incompatible or damaged entry falls back to prompt processing.
 
 To test with synthetic prompts, add `--restart` to the benchmark. It uses a private temporary directory,
 starts a new engine for each request and checks greedy output for the original prompt and a four-token
