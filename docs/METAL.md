@@ -137,7 +137,7 @@ copy of the Metal preset if you want to use that GGUF.
 
 Metal serves one text generation at a time, with an FP16 KV cache. It can reuse
 the live cache when the next prompt extends the cached tokens. Vision, token
-log probabilities and biases, quantized KV, speculation, continuous batching,
+log probabilities and biases, quantized KV, continuous batching,
 expert tiering, and runtime abliteration are unavailable on Metal.
 
 Local attention layers cache their sliding window plus space for a batch.
@@ -145,6 +145,74 @@ Global attention layers keep the full context. With the default 8,192-token
 context and 128-token chunks, Inkling-2-Mini allocates 200 MiB of local KV
 buffers and 256 MiB of global KV buffers. These figures exclude model
 weights, recurrent state and compute buffers.
+
+## Learned drafting for new content
+
+Build from source and use the experimental [DSpark preset](inkling2-mini/metal-apple-silicon-dspark.json)
+with the same Inkling-2-Mini target. Download the matching 504 MB draft file.
+Older conversions with a different vocabulary size are incompatible.
+
+```sh
+hf download unsloth/Inkling-2-Mini-GGUF dspark-Inkling-2-Mini-Q8_0.gguf --revision 8078d149286eec7193795413b9e0643da6d11fa1 --local-dir models
+echo '3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0  models/dspark-Inkling-2-Mini-Q8_0.gguf' | shasum -a 256 -c -
+./tintero.sh --config docs/inkling2-mini/metal-apple-silicon-dspark.json --host 127.0.0.1 --port 8085
+```
+
+With greedy decoding, DSpark uses features from four Inkling layers to predict
+new tokens. The engine trims the draft at the first token whose share of the
+top ten candidates' probability mass falls below 65% when backend logits are
+available. Inkling checks the remaining guesses in a batch and decides every
+output token. A mismatch discards the suffix from both caches. Batch rounding
+can still change close decisions.
+
+The preset disables reasoning and sets temperature to zero. A positive
+temperature skips proposals but still pays for draft features. Use the regular
+preset for sampling. Speed depends on how often guesses match and can regress
+on prose. Set `--draft-max` from 1 to 7 (default 3), leaving at least two slots
+free in the chunk and context. Use either `--dspark FILE` or `--lookup N`.
+
+## Adaptive drafting
+
+The [adaptive preset](inkling2-mini/metal-apple-silicon-adaptive.json) adds
+`--adaptive` to DSpark. Every six draft calls it counts accepted tokens,
+including zero for a fully trimmed draft. Fewer than six accepted tokens
+triggers a pause of 12 ordinary decode steps. Repeated misses increase the
+pause to 24 and then 48 steps. A productive window resets it to 12. Each
+request starts fresh. The draft cache still receives target features while
+paused. The policy estimates savings from acceptance, without measuring GPU time.
+
+Run these checks with the Python environment activated. The benchmark warms
+each process and records prompt length, prefill and decode times, token IDs,
+and draft counts. A difference from ordinary greedy decoding returns a nonzero
+exit status after all modes finish.
+
+```sh
+cmake --build build-metal --target ik2-draft-policy-test
+build-metal/ik2-draft-policy-test
+python tools/ik2_metal_bench.py --out logs/metal-sweep --tokens 97 --holdout
+```
+
+## Prompt lookup for code edits
+
+When most of the response repeats the input, use the optional
+[lookup preset](inkling2-mini/metal-apple-silicon-lookup.json). It uses the
+same weights with greedy decoding and reasoning disabled.
+
+```sh
+./tintero.sh --config docs/inkling2-mini/metal-apple-silicon-lookup.json --host 127.0.0.1 --port 8085
+```
+
+With `--lookup 47`, a four-token match in the prompt proposes up to 47
+following tokens. Inkling checks the proposals in one batch. At the first
+disagreement the engine drops the remaining proposals and restores the
+attention and recurrent state. Only model-selected tokens reach the client.
+Different batch sizes can still change floating-point rounding.
+
+Lookup is off by default. Use 1 to 64 proposals and leave at least two slots
+free in both the chunk and context. Positive temperature skips proposals. The engine
+still reserves recurrent snapshots at startup, about 172 MiB extra at 47.
+Use the regular preset for original writing, where few proposals match.
+The response timings include `draft_n` and `draft_n_accepted`.
 
 ## Smoke check
 
@@ -156,3 +224,5 @@ python tests/ik2_metal_smoke.py models/Inkling-2-Mini-UD-Q3_K_XL.gguf
 
 Add `--check-window` to compare a cached continuation with a cold replay
 after the local cache wraps. This check uses a 2,048-token context.
+Use `--check-lookup` to test prompt lookup, stops and sampled requests.
+Use `--dspark models/dspark-Inkling-2-Mini-Q8_0.gguf` to compare learned drafting with undrafted top-k 1 generation and test early stops.

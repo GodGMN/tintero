@@ -1,10 +1,12 @@
 // Inkling-2-Mini and Qwen4 on Apple Silicon, using libllama's graph and Metal kernels.
 // Keep the token protocol used by serve/server.py's StrataEngine.
 #include "ik2_metal_dispatch.h"
+#include "ik2_draft_policy.h"
 
 #include <ggml-metal.h>
 #include <gguf.h>
 #include <llama-cpp.h>
+#include <speculative.h>
 
 #include <algorithm>
 #include <atomic>
@@ -26,7 +28,7 @@
 namespace {
 
 constexpr const char* usage =
-    "usage: tintero --serve --model FIRST.gguf [--max-context 8192] [--chunk 128] [--threads N] [--cpu-moe]";
+    "usage: tintero --serve --model FIRST.gguf [--max-context 8192] [--chunk 128] [--threads N] [--cpu-moe] [--lookup N | --dspark GGUF [--draft-max N] [--adaptive]]";
 
 std::atomic_bool backend_error{false};
 
@@ -36,6 +38,10 @@ struct Options {
     int chunk = 128;
     int threads = 0;
     bool cpu_moe = false;
+    int lookup = 0;
+    std::string dspark;
+    int draft_max = 0;
+    bool adaptive = false;
 };
 
 template <typename Int = int>
@@ -65,18 +71,37 @@ Options parse_options(int argc, char** argv) {
             options.cpu_moe = true;
             continue;
         }
+        if (flag == "--adaptive") {
+            options.adaptive = true;
+            continue;
+        }
         if (flag == "--serve") {
             serve = true;
             continue;
         }
-        if (flag != "--model" && flag != "--max-context" && flag != "--ctx" && flag != "--chunk" && flag != "--threads")
+        if (flag != "--model" && flag != "--max-context" && flag != "--ctx" && flag != "--chunk" && flag != "--threads" &&
+            flag != "--lookup" && flag != "--dspark" && flag != "--draft-max")
             throw std::runtime_error("unsupported Metal option: " + std::string(flag));
         if (++i == argc) throw std::runtime_error("missing value for " + std::string(flag));
         if (flag == "--model") options.model = argv[i];
         else if (flag == "--max-context" || flag == "--ctx") options.context = integer(argv[i], flag, 1);
         else if (flag == "--chunk") options.chunk = integer(argv[i], flag, 1);
+        else if (flag == "--lookup") options.lookup = integer(argv[i], flag);
+        else if (flag == "--dspark") options.dspark = argv[i];
+        else if (flag == "--draft-max") options.draft_max = integer(argv[i], flag, 1);
         else if (flag == "--threads") options.threads = integer(argv[i], flag, 1);
     }
+    if (options.adaptive && options.dspark.empty())
+        throw std::runtime_error("--adaptive requires --dspark");
+    if (options.draft_max && options.dspark.empty())
+        throw std::runtime_error("--draft-max requires --dspark");
+    if (!options.draft_max) options.draft_max = 3;
+    if (!options.dspark.empty() && (options.lookup || options.draft_max > 7 ||
+            options.draft_max + 1 >= std::min(options.chunk, options.context)))
+        throw std::runtime_error("--dspark requires lookup off and 1-7 draft tokens with two slots to spare");
+    // llama.cpp requires n_ubatch > n_keep_tail, which includes the seed token.
+    if (options.lookup > 64 || (options.lookup && options.lookup + 1 >= std::min(options.chunk, options.context)))
+        throw std::runtime_error("--lookup must be at most 64 and leave two slots in both chunk and context");
     if (!serve || options.model.empty()) throw std::runtime_error(usage);
     return options;
 }
@@ -190,7 +215,7 @@ bool needs_qwen4_pre_override(const std::string& path) {
 
 class Engine {
 public:
-    explicit Engine(const Options& options) {
+    explicit Engine(const Options& options) : adaptive_(options.adaptive) {
         auto model_params = llama_model_default_params();
 #ifdef TINTERO_TEST_LLAMA_CPU
         model_params.n_gpu_layers = 0;
@@ -227,6 +252,8 @@ public:
         qwen4_ = std::string_view(arch) == "qwen4exp";
         if (!qwen4_ && std::string_view(arch) != "inkling2_loop" && std::string_view(arch) != "inkling2")
             throw std::runtime_error("expected an Inkling-2 or Qwen4 GGUF");
+        if (qwen4_ && (options.lookup || !options.dspark.empty()))
+            throw std::runtime_error("Metal drafting requires Inkling-2");
         if (options.cpu_moe && !qwen4_) throw std::runtime_error("--cpu-moe requires Qwen4");
         vocab_ = llama_model_get_vocab(model_.get());
         vocab_size_ = llama_vocab_n_tokens(vocab_);
@@ -234,17 +261,50 @@ public:
         auto ctx_params = llama_context_default_params();
         ctx_params.n_ctx = options.context;
         ctx_params.n_batch = ctx_params.n_ubatch = std::min(options.chunk, options.context);
-        // Keep only the sliding window plus batch space for local attention layers.
+        // Size local attention caches to their window plus a batch. Global layers keep the full context.
         ctx_params.swa_full = false;
+        ctx_params.n_rs_seq = options.dspark.empty() ? options.lookup : options.draft_max;
         if (options.threads) ctx_params.n_threads = ctx_params.n_threads_batch = options.threads;
         // Inkling attention adds a learned relative-position bias to the scores.
         ctx_params.flash_attn_type = qwen4_ ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
         ctx_.reset(llama_init_from_model(model_.get(), ctx_params));
         if (!ctx_) throw std::runtime_error("could not create a Metal inference context; try a smaller --max-context");
+        draft_limit_ = llama_n_rs_seq(ctx_.get());
+        if (draft_limit_ != int(ctx_params.n_rs_seq)) throw std::runtime_error("Metal drafting requires recurrent rollback support");
         memory_ = llama_get_memory(ctx_.get());
         context_ = int(std::min(uint32_t(options.context), llama_n_ctx_seq(ctx_.get())));
         chunk_ = std::min(ctx_params.n_batch, llama_n_batch(ctx_.get()));
-        batch_.reset(llama_batch_ext_init(ctx_.get()));
+        batch_ = common_batch(ctx_.get());
+        if (!options.dspark.empty()) {
+            draft_model_.reset(llama_model_load_from_file(options.dspark.c_str(), model_params));
+            if (!draft_model_ || llama_model_dflash_variant(draft_model_.get()) != LLAMA_DFLASH_VARIANT_DSPARK ||
+                llama_model_n_embd(draft_model_.get()) != llama_model_n_embd(model_.get()) ||
+                llama_vocab_n_tokens(llama_model_get_vocab(draft_model_.get())) != vocab_size_)
+                throw std::runtime_error("expected an Inkling-2 DSpark GGUF");
+            // The confidence heuristic reads rows 1..N after an unsampled anchor.
+            char anchor[16]{};
+            llama_model_meta_val_str(draft_model_.get(), "dflash.sample_from_anchor", anchor, sizeof(anchor));
+            constexpr int32_t layers[] = {5, 23, 41, 48};
+            if (std::string_view(anchor) != "false" ||
+                llama_model_target_layer_ids_n(draft_model_.get()) != std::size(layers) ||
+                !std::equal(std::begin(layers), std::end(layers), llama_model_target_layer_ids(draft_model_.get())))
+                throw std::runtime_error("incompatible Inkling-2-Mini DSpark feature layout");
+            auto params = llama_context_default_params();
+            params.ctx_other = ctx_.get();
+            params.n_ctx = context_;
+            params.n_batch = params.n_ubatch = chunk_;
+            params.n_outputs_max = params.n_outputs_max_per_seq = options.draft_max + 1;
+            draft_ctx_.reset(llama_init_from_model(draft_model_.get(), params));
+            if (!draft_ctx_) throw std::runtime_error("could not initialize DSpark context");
+            common_params_speculative config;
+            config.types = {COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK};
+            config.draft.ctx_tgt = ctx_.get();
+            config.draft.ctx_dft = draft_ctx_.get();
+            config.draft.n_max = options.draft_max;
+            config.draft.mparams.path = options.dspark;
+            spec_.reset(common_speculative_init(config, 1));
+            if (!spec_) throw std::runtime_error("could not initialize DSpark drafter");
+        }
         history_.reserve(context_);
     }
 
@@ -275,26 +335,68 @@ public:
 private:
     void clear_history() {
         llama_memory_clear(memory_, false);
+        if (draft_ctx_) llama_memory_clear(llama_get_memory(draft_ctx_.get()), false);
         history_.clear();
     }
 
-    bool evaluate(std::span<const llama_token> tokens) {
-        llama_batch_ext_clear(batch_.get());
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            const llama_pos pos = llama_pos(history_.size() + i);
-            const auto idx = llama_batch_ext_add_token(batch_.get(), 0, tokens[i]);
-            if (idx < 0 || !llama_batch_ext_set_pos(batch_.get(), idx, &pos) ||
-                !llama_batch_ext_set_output_logits(batch_.get(), idx, i + 1 == tokens.size()))
-                throw std::runtime_error("could not prepare a batch for Metal");
-        }
+    bool evaluate(std::span<const llama_token> tokens, bool verify = false) {
+        batch_.clear();
+        for (size_t i = 0; i < tokens.size(); ++i)
+            batch_.add(tokens[i], llama_pos(history_.size() + i), 0, verify || i + 1 == tokens.size());
         const auto status = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
         llama_synchronize(ctx_.get());
-        if (status != 0 || backend_error.load()) {
+        if (status != 0 || !common_speculative_process(spec_.get(), batch_) || backend_error.load()) {
             std::fprintf(stderr, "tintero Metal: inference failed (libllama status %d)\n", status);
             return false;
         }
         history_.insert(history_.end(), tokens.begin(), tokens.end());
         return true;
+    }
+
+    // Match the last three inputs plus the new token. Search only the prompt:
+    // repeated fragments in newly generated code often have different continuations.
+    void propose(std::span<const llama_token> prompt, std::vector<llama_token>& batch, int limit) const {
+        constexpr size_t prefix = 3;
+        if (limit <= 0 || prompt.size() < prefix + 2) return;
+        const auto suffix = history_.end() - prefix;
+        for (size_t end = prompt.size() - 1; end > prefix; --end) {
+            if (prompt[end - 1] != batch.front() ||
+                !std::equal(suffix, history_.end(), prompt.begin() + (end - 1 - prefix))) continue;
+            const auto draft = prompt.subspan(end, std::min<size_t>(limit, prompt.size() - end));
+            batch.insert(batch.end(), draft.begin(), draft.end());
+            return;
+        }
+    }
+
+    void predict(std::vector<llama_token>& batch, int limit) {
+        // llama.cpp builds the full noise block even for a shorter output limit.
+        if (history_.size() + draft_limit_ + 1 > size_t(context_)) return;
+        llama_tokens draft;
+        const auto pos = llama_pos(history_.size());
+        common_speculative_get_draft_params(spec_.get(), 0) = {
+            .drafting = true, .n_max = limit, .pos0 = pos, .id_last = batch.front(),
+            .prompt = &history_, .result = &draft,
+        };
+        common_speculative_draft(spec_.get());
+        // Remove the noise block before injecting the verified target features.
+        if (!llama_memory_seq_rm(llama_get_memory(draft_ctx_.get()), 0, pos, -1)) {
+            clear_history();
+            throw std::runtime_error("DSpark could not discard draft state");
+        }
+        // Inkling's DSpark has no confidence head. Use the top-10 logits from
+        // the backend sampler, skipping row zero (the anchor), to trim uncertain tails.
+        for (size_t i = 0; i < draft.size(); ++i) {
+            const auto row = int(i + 1);
+            const auto count = llama_get_sampled_logits_count_ith(draft_ctx_.get(), row);
+            if (count > 1) {
+                const float* logits = llama_get_sampled_logits_ith(draft_ctx_.get(), row);
+                const float best = *std::max_element(logits, logits + count);
+                float sum = 0;
+                for (uint32_t j = 0; j < count; ++j) sum += std::exp(logits[j] - best);
+                if (1.0f / sum < 0.65f) break;
+            }
+            batch.push_back(draft[i]);
+        }
     }
 
     void generate(const Request& request, const std::atomic_bool& stop) {
@@ -318,11 +420,17 @@ private:
         const auto prefill_ms = elapsed_ms(prefill_start);
         const auto decode_start = Clock::now();
         const char* finish = "length";
-        int generated = 0;
+        int generated = 0, accepted = 0, offered = 0;
+        int pending = 0, row = -1;
+        DraftPolicy policy;
         if (healthy && request.max_new && !stop.load()) {
+            if (spec_) common_speculative_begin(spec_.get(), 0, history_);
             auto sampler = make_sampler(request, vocab_size_);
+            std::vector<llama_token> batch;
+            batch.reserve(draft_limit_ + 1);
+            int cooldown = 0;
             while (generated < request.max_new && !stop.load()) {
-                const auto token = llama_sampler_sample(sampler.get(), ctx_.get(), -1);
+                const auto token = llama_sampler_sample(sampler.get(), ctx_.get(), row);
                 ++generated;
                 std::printf("T %d\n", token);
                 std::fflush(stdout);
@@ -332,25 +440,71 @@ private:
                     break;
                 }
                 if (generated == request.max_new || stop.load()) break;
-                healthy = evaluate(std::span(&token, 1));
+                if (pending) {
+                    const auto pos = history_.size() - pending;
+                    if (token == history_[pos]) {
+                        ++accepted;
+                        --pending;
+                        ++row;
+                        if (!pending && spec_) {
+                            common_speculative_accept(spec_.get(), 0, row);
+                            if (adaptive_) policy.observe(row);
+                        }
+                        continue;
+                    }
+                    // Roll back the unverified suffix, including the recurrent convolution state.
+                    if (!llama_memory_seq_rm(memory_, 0, llama_pos(pos), -1) ||
+                        (draft_ctx_ && !llama_memory_seq_rm(llama_get_memory(draft_ctx_.get()), 0, llama_pos(pos), -1))) {
+                        clear_history();
+                        throw std::runtime_error("Metal draft rollback failed");
+                    }
+                    history_.resize(pos);
+                    if (spec_) {
+                        common_speculative_accept(spec_.get(), 0, row);
+                        if (adaptive_) policy.observe(row);
+                    } else if (row < 2) cooldown = 8;
+                    pending = 0;
+                }
+                batch.assign(1, token);
+                if (cooldown > 0) --cooldown;
+                else if (draft_limit_ && request.temperature == 0) {
+                    const int limit = std::min(draft_limit_, request.max_new - generated - 1);
+                    if (!spec_) propose(prompt, batch, limit);
+                    else if (limit > 0 && (!adaptive_ || !policy.skip())) {
+                        predict(batch, limit);
+                        if (adaptive_ && batch.size() == 1) policy.observe(0);
+                    }
+                }
+                pending = int(batch.size()) - 1;
+                offered += pending;
+                row = pending ? 0 : -1;
+                healthy = evaluate(batch, pending > 0);
                 if (!healthy) break;
             }
         }
+        // A stop or cancellation may leave unverified tokens and stale logits.
+        if (pending || (draft_limit_ && stop.load())) clear_history();
+        if (adaptive_ && policy.skipped())
+            std::fprintf(stderr, "DSpark skipped %d draft calls in this request\n", policy.skipped());
         if (!healthy)
             std::puts("END a GPU's state is unknown after this request (Metal inference failed) - the engine ends (exit 3)");
-        std::printf("DONE %d %zu %.3f %.3f %s 0 0 %zu\n", generated, prompt.size(), prefill_ms,
-                    elapsed_ms(decode_start), !healthy || stop.load() ? "cancel" : finish, reused);
+        std::printf("DONE %d %zu %.3f %.3f %s %d %d %zu\n", generated, prompt.size(), prefill_ms,
+                    elapsed_ms(decode_start), !healthy || stop.load() ? "cancel" : finish, accepted, offered, reused);
         std::fflush(stdout);
         if (!healthy) std::_Exit(3);  // the server starts a fresh GPU context on the next request
     }
 
     bool qwen4_ = false;
+    bool adaptive_;
     llama_model_ptr model_;
     llama_context_ptr ctx_;
-    llama_batch_ext_ptr batch_;
+    common_batch batch_;
+    llama_model_ptr draft_model_;
+    llama_context_ptr draft_ctx_;
+    common_speculative_ptr spec_;
     llama_memory_t memory_ = nullptr;
     const llama_vocab* vocab_ = nullptr;
-    int context_ = 0, chunk_ = 0, vocab_size_ = 0;
+    int context_ = 0, chunk_ = 0, vocab_size_ = 0, draft_limit_ = 0;
     std::vector<llama_token> history_;
 };
 
