@@ -132,6 +132,20 @@ The following full-input runs compare `8577ae0c` with `43842b7f`. All used globa
 
 Without local WMMA all 384 output tokens matched the earlier engine. With local WMMA the 32,768 and 250,000 runs matched, while the three shorter runs diverged. The 250,000-token input took 469.97 s with local WMMA, down from 678.46 s. These results measure throughput on repeated input. Answer quality requires separate evaluation.
 
+### R9700 projection and attention follow-up
+
+A 4,096-token ROCprofiler run at `984474c6` attributed 82.82% of GPU kernel time to the 32-token projection. The gfx1201 path now loads contiguous Q8_1 scales together. The optional WMMA attention kernels also align each partial output vector and overlap reads when merging splits.
+
+These are single warmed runs using the full-prompt command above with `--lengths 2048 8192 16384`, both WMMA attention options, DFlash-2 width 15, 96 output tokens and HIP graphs off. The baseline already includes the earlier prefill and cache optimizations.
+
+| Input tokens | Prefill at `984474c6` (tokens/s) | Prefill at `d84cdfc0` (tokens/s) |
+| ---: | ---: | ---: |
+| 2,048 | 890.60 | 1,003.44 |
+| 8,192 | 872.82 | 991.21 |
+| 16,384 | 853.08 | 968.67 |
+
+All 288 generated IDs matched. With global WMMA alone, the four code cases at context 8,192 and width 15 also matched all 768 IDs. Mean time through the first prediction fell from 182.76 to 163.84 ms and aggregate decode rose from 102.60 to 104.83 tokens/s. These comparisons keep attention settings fixed between builds.
+
 ## Reproduce the measurements
 
 ```sh
