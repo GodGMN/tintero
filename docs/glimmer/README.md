@@ -325,7 +325,7 @@ TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 TINTERO_GLIMMER_FEEDBACK=1
 
 ### R9700 Q4_K projections during DFlash verification
 
-On gfx1201, a batch of 2 to 16 tokens fits in one projection tile. The attention kernels use non-temporal reads for the packed header and weights and skip the tile division. In the FFN, the 8-row kernel streams gate and up, while the 16-row kernel streams down. The 16-row draft feature projection also streams its weights. The vocabulary kernel keeps ordinary reads and loads the high nibble's activations at use. Single-token decode and tiles of 32 and 64 keep their previous schedules.
+On gfx1201, a batch of 2 to 16 tokens fits in one projection tile. The attention kernels use non-temporal reads for the packed header and weights and skip the tile division. At `46f13097` the 8-row FFN kernel streamed gate and up, while the 16-row kernel streamed down. The 16-row draft feature projection also streams its weights. The vocabulary kernel keeps ordinary reads and loads the high nibble's activations at use. Single-token decode and tiles of 32 and 64 kept their previous schedules in this comparison.
 
 ROCprofiler measured these median kernel times in microseconds on the same R9700 at `69411c2e` and `46f13097`. The trace covered 51 rounds across two short prompts and three synthetic prefixes. The two FFN projections traded time at each width. Summed over the trace, all 8- and 16-row projection kernels took 1,437.72 → 1,422.03 ms (−1.09%). The vocabulary kernel used 152 → 72 VGPRs at 8 rows and 144 → 80 at 16, with no scratch allocation.
 
@@ -345,6 +345,30 @@ The unprofiled comparison used the four code prompts from `--bench`, 192 tokens 
 | 15 | 700 | 35.44 → 35.14 | 123.20 → 124.24 | +0.85% |
 
 Five additional width-15 cases generated 96 tokens each. With local WMMA also enabled, full prompts of 2,048 and 8,192 tokens measured 163.94 → 164.73 decode tokens/s in aggregate. With HIP graphs enabled and local WMMA off, zero-filled KV prefixes of 65,536, 250,000 and 1,048,352 positions followed by 128 input tokens measured 58.92 → 59.19 tokens/s in aggregate. All 480 IDs and proposal counts matched. Each case ran once, so these smaller differences may reflect clock variation.
+
+### Fused R9700 FFN verification
+
+At `73375f3b`, each gfx1201 block computes 32 gate and 32 up rows for a tile of 8 or 16 tokens. Sixteen waves share the four K splits through 16 KiB of LDS. After the barrier, each active wave reduces its token in the original FP32 order, applies SwiGLU and packs one Q8_1 group for down. This removes one kernel launch and avoids writing and reading two FP32 matrices per layer. At 16 tokens that saves 5,111,808 bytes of global memory traffic per layer. The packed input and output occupy separate regions of the existing scratch buffers.
+
+At `b3df1bd2`, both stages use non-temporal weight reads. The table shows median elapsed microseconds from the start of gate/up through the end of down, including dispatch gaps under ROCprofiler. Each revision ran the Python prompt for 112 output tokens at both proposal limits. The trace contained 1,300 FFN calls with 8-row tiles at width 7 and 1,088 calls with 16-row tiles at width 15.
+
+| Tile | Separate (`8aa525bd`) | Fused (`73375f3b`) | Fused with both weight reads streamed (`b3df1bd2`) |
+| --- | ---: | ---: | ---: |
+| 8 | 374.56 µs | 366.00 µs | 361.84 µs |
+| 16 | 383.68 µs | 371.12 µs | 374.60 µs |
+
+For end-to-end decode, run the four `--bench` prompts with 192 tokens each, context 8,192, global WMMA, adaptive verification and feedback enabled. Leave local WMMA and HIP graphs off. Each process warmed up on the Python prompt. The second pass reversed the revision order. Rates below use total decode tokens divided by total unprofiled decode time across both passes.
+
+| Maximum proposals | Rounds | Separate (tokens/s) | Fused (tokens/s) | Both streamed (tokens/s) | Total gain |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 | 418 | 108.47 | 108.98 | 109.74 | +1.18% |
+| 15 | 350 | 124.28 | 126.48 | 127.46 | +2.56% |
+
+Streaming both weight sets gave the highest decode throughput in both passes, even though the profiled 16-row FFN alone was faster with ordinary gate/up reads. All three builds agreed on 3,072 measured output IDs, accepted and offered counts, and byte-exact initial logits.
+
+At width 15, `8aa525bd` and `b3df1bd2` also matched all 480 IDs and proposal counts on five longer cases with 96 output tokens each. With both WMMA attention paths enabled, the full 2,048 and 8,192-token prompts measured 164.87 → 169.70 decode tokens/s in aggregate. With HIP graphs and global WMMA, the synthetic 65,536, 250,000 and 1,048,352-position prefixes measured 59.22 → 59.92 tokens/s in aggregate. Each case ran once. The synthetic cases processed 128 prompt tokens after a zero-filled KV history.
+
+At `a8d87704`, single-token decode uses the same fusion with DP4A and 2 KiB of LDS. Without a draft, the four code prompts at 96 tokens each measured 37.07 → 37.35 tokens/s against `b3df1bd2` and 37.75 → 38.00 with HIP graphs. Each configuration ran once after warmup. All 768 IDs matched. A separate DFlash check at widths 7 and 15 matched the original `8aa525bd` build on 1,536 IDs, proposal counts and initial logits.
 
 ## Compare with llama.cpp
 
