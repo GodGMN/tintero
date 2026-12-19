@@ -136,15 +136,21 @@ Without local WMMA all 384 output tokens matched the earlier engine. With local 
 
 A 4,096-token ROCprofiler run at `984474c6` attributed 82.82% of GPU kernel time to the 32-token projection. The gfx1201 path now loads contiguous Q8_1 scales together. The optional WMMA attention kernels also align each partial output vector and overlap reads when merging splits.
 
-These are single warmed runs using the full-prompt command above with `--lengths 2048 8192 16384`, both WMMA attention options, DFlash-2 width 15, 96 output tokens and HIP graphs off. The baseline already includes the earlier prefill and cache optimizations.
+At `b3630dba`, the projection stages the two activation fragments used by each weight pair. The engine fuses SwiGLU into the down projection's Q8_1 packing for gfx1201 WMMA batches above 16 tokens. Tiled attention loads V before the wave waits to reuse the transpose buffer.
 
-| Input tokens | Prefill at `984474c6` (tokens/s) | Prefill at `d84cdfc0` (tokens/s) |
-| ---: | ---: | ---: |
-| 2,048 | 890.60 | 1,003.44 |
-| 8,192 | 872.82 | 991.21 |
-| 16,384 | 853.08 | 968.67 |
+These are single warmed runs with both WMMA attention options, DFlash-2 width 15, 96 output tokens and HIP graphs off. To reproduce the latest column of prefill rates, set `TINTERO_GLIMMER_LOCAL_FLASH=1` alongside `TINTERO_GLIMMER_FLASH=1` and use the full-prompt command above with `--lengths 2048 8192 16384 32768 250000`.
 
-All 288 generated IDs matched. With global WMMA alone, the four code cases at context 8,192 and width 15 also matched all 768 IDs. Mean time through the first prediction fell from 182.76 to 163.84 ms and aggregate decode rose from 102.60 to 104.83 tokens/s. These comparisons keep attention settings fixed between builds.
+| Input tokens | Prefill at `984474c6` | Prefill at `d84cdfc0` | Prefill at `b3630dba` | Decode at `b3630dba` |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 890.60 | 1,003.44 | 1,043.30 | 132.35 |
+| 8,192 | 872.82 | 991.21 | 1,031.16 | 137.17 |
+| 16,384 | 853.08 | 968.67 | 1,006.38 | 121.03 |
+| 32,768 | — | — | 961.49 | 126.49 |
+| 250,000 | — | — | 658.21 | 106.41 |
+
+Rates are in tokens/s. All 288 generated IDs at the three shorter lengths matched across the three builds. For the two longer lengths the last available comparison is the local WMMA run at `43842b7f` above. All 480 IDs across the five lengths matched that build. The full 250,000-token input took 379.82 s, down from 469.97 s at `43842b7f`.
+
+With global WMMA alone, the four code cases at context 8,192 and width 15 matched all 768 IDs. Across `984474c6`, `d84cdfc0` and `b3630dba`, mean time through the first prediction fell from 182.76 to 163.84 to 157.61 ms. Aggregate decode rose from 102.60 to 104.83 to 106.59 tokens/s.
 
 ## Reproduce the measurements
 
