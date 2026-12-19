@@ -204,14 +204,18 @@ struct Engine {
                         // Streaming both large FFN projections back to back
                         // slows the next read. Stream gate/up at 8 tokens and
                         // down at 16, keeping the other projection cached.
+                        using Schedule = ProjectionSchedule;
                         const bool stream_pair = jobs.count == 2 && (N == 8 || jobs.parts[0].rows != ffn);
                         const bool stream_down = N == 16 && (cols == ffn || cols == taps * width);
                         if (cols == queries || jobs.count == 4)
-                            projection<N, true, true><<<tiles, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, 1);
+                            projection<N, Schedule::StreamStaged><<<tiles, dim3(32, 4), 0, stream>>>(
+                                jobs, quant.p, factors, cols, 1);
                         else if (jobs.count == 3 || stream_pair || stream_down)
-                            projection<N, false, true><<<tiles, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, 1);
+                            projection<N, Schedule::Stream><<<tiles, dim3(32, 4), 0, stream>>>(
+                                jobs, quant.p, factors, cols, 1);
                         else if (jobs.parts[0].rows == vocab)
-                            projection<N, true><<<tiles, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, 1);
+                            projection<N, Schedule::Vocabulary><<<tiles, dim3(32, 4), 0, stream>>>(
+                                jobs, quant.p, factors, cols, 1);
                         else
                             projection<N><<<tiles, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, 1);
                         return;

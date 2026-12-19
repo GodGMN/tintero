@@ -193,12 +193,14 @@ struct Projections {
     int count;
 };
 
+enum class ProjectionSchedule { Default, Stream, StreamStaged, Vocabulary };
+
 // Every tile size uses the same four K splits and FP32 sum order so
 // verification agrees with greedy decoding. Consecutive CTAs reuse the
 // same weights across prompt chunks. Wider tiles need more registers.
-// StreamTile is for a single token tile. The packed matrix is read once,
+// Streaming schedules use a single token tile. The packed matrix is read once,
 // so keep the cache available for quantized activations and their scales.
-template <int N, bool StageWeights = (N >= 32), bool StreamTile = false>
+template <int N, ProjectionSchedule Schedule = ProjectionSchedule::Default>
 __global__ __launch_bounds__(128, (N > 32   ? 3
                                    : N > 16 ? 4
                                             : 8)) void projection(const __grid_constant__ Projections jobs,
@@ -212,8 +214,9 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
 #else
     const int warp = threadIdx.y;
 #endif
-    const int chunk = StreamTile ? 0 : blockIdx.x % chunks;
-    int tile_id = StreamTile ? blockIdx.x : blockIdx.x / chunks;
+    constexpr bool stream_tile = Schedule == ProjectionSchedule::Stream || Schedule == ProjectionSchedule::StreamStaged;
+    const int chunk = stream_tile ? 0 : blockIdx.x % chunks;
+    int tile_id = stream_tile ? blockIdx.x : blockIdx.x / chunks;
     int part = 0;
     while (part + 1 < jobs.count && tile_id >= jobs.parts[part].rows / 16) {
         tile_id -= jobs.parts[part].rows / 16;
@@ -223,6 +226,9 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     float* out = output + chunk * N * rows;
     x += chunk * N * k;
 #ifdef GLIMMER_RDNA4_WMMA
+    constexpr bool stage_weights = N >= 32 || Schedule == ProjectionSchedule::StreamStaged;
+    // The wide vocabulary projection benefits from keeping fewer fragments live.
+    constexpr bool late_input = N >= 32 || Schedule == ProjectionSchedule::Vocabulary;
     const auto* scales = reinterpret_cast<const half2*>(ds) + chunk * N * (k / 32);
     // For N < 16 both half-waves participate, but only the first stores results.
     using Bytes = int __attribute__((ext_vector_type(2)));
@@ -244,12 +250,12 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     float sum[groups * count] = {};
     for (int b = warp; b < blocks; b += 4) {
         const auto& tile = w[tile_id * blocks + b];
-        const uint4 header = N == 1 || StreamTile ? stream(&tile.header[row]) : tile.header[row];
+        const uint4 header = N == 1 || stream_tile ? stream(&tile.header[row]) : tile.header[row];
         uint4 weights[4];
-        if constexpr (StageWeights) {
+        if constexpr (stage_weights) {
 #pragma unroll
             for (int p = 0; p < 4; ++p)
-                weights[p] = StreamTile ? stream(&tile.weights[p][lane]) : tile.weights[p][lane];
+                weights[p] = stream_tile ? stream(&tile.weights[p][lane]) : tile.weights[p][lane];
         }
         // Unpack all eight Q4_K scales and minima four bytes at a time.
         // The high two bits of each low-group byte belong to groups 4..7.
@@ -274,7 +280,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
 #pragma unroll
             for (int g = 0; g < groups; ++g) {
                 Bytes input[2];
-                if constexpr (N >= 32 && J % 2) {
+                if constexpr (late_input && J % 2) {
                     // Load the high nibble's activations at use. Only the
                     // 64-token tile needs a scheduling barrier between nibbles.
                     const int idx = (8 * b + J) * N + g * stride;
@@ -310,9 +316,9 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
             // live fragments without synchronizing waves.
             if constexpr (N >= 32) __builtin_amdgcn_sched_barrier(0);
             uint4 words;
-            if constexpr (StageWeights)
+            if constexpr (stage_weights)
                 words = weights[P];
-            else if constexpr (N == 1 || StreamTile)
+            else if constexpr (N == 1 || stream_tile)
                 words = stream(&tile.weights[P][lane]);
             else
                 words = tile.weights[P][lane];
@@ -324,7 +330,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                     auto& frag = frags[j][g];
                     const int group = 8 * b + P * 2 + j;
                     const int idx = group * N + g * stride;
-                    if (N < 32 || j == 0) __builtin_memcpy(frag.x, input_at(idx), sizeof(frag.x));
+                    if (!late_input || j == 0) __builtin_memcpy(frag.x, input_at(idx), sizeof(frag.x));
                     const int first = stride == 16 ? half_wave * 8 : 0;
                     __builtin_memcpy(frag.ds, scales + idx + first, sizeof(frag.ds));
                 }

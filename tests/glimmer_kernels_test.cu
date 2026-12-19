@@ -66,9 +66,11 @@ void test_projection(int cols) {
         throw std::runtime_error("single and batched projections differ");
 
     // Grouped matrices with a partial final chunk. Streaming uses one tile.
-    auto check_group = [&]<int N, bool StageWeights = (N >= 32), bool StreamTile = false>() {
-        constexpr int chunks = StreamTile ? 1 : 2;
-        constexpr int n = chunks * N - (N == 8 || StreamTile ? 3 : 9);
+    using Schedule = ProjectionSchedule;
+    auto check_group = [&]<int N, Schedule mode = Schedule::Default>() {
+        constexpr bool stream_tile = mode == Schedule::Stream || mode == Schedule::StreamStaged;
+        constexpr int chunks = stream_tile ? 1 : 2;
+        constexpr int n = chunks * N - (N == 8 || stream_tile ? 3 : 9);
         Managed<float> input2(2 * N * cols), out2(2 * N * rows), second(2 * N * rows);
         Managed<int8_t> quant2(2 * N * cols);
         Managed<Scale<N>> ds2(2 * N * cols / 32);
@@ -80,7 +82,7 @@ void test_projection(int cols) {
         jobs.count = 2;
         jobs.parts[0] = {packed.p, out2.p, rows};
         jobs.parts[1] = {packed.p + blocks, second.p, rows / 2};
-        projection<N, StageWeights, StreamTile><<<3 * chunks, dim3(32, 4)>>>(jobs, quant2.p, ds2.p, cols, chunks);
+        projection<N, mode><<<3 * chunks, dim3(32, 4)>>>(jobs, quant2.p, ds2.p, cols, chunks);
         check(cudaDeviceSynchronize());
         for (int i = 0; i < n; ++i) {
             const auto* ref_row = expected.data() + ((i + i / batch) % batch) * rows;
@@ -92,12 +94,12 @@ void test_projection(int cols) {
     check_group.operator()<8>();
     check_group.operator()<16>();
 #ifdef STRATA_USE_HIP
-    check_group.operator()<8, true>();
-    check_group.operator()<16, true>();
-    check_group.operator()<8, false, true>();
-    check_group.operator()<8, true, true>();
-    check_group.operator()<16, false, true>();
-    check_group.operator()<16, true, true>();
+    check_group.operator()<8, Schedule::Vocabulary>();
+    check_group.operator()<16, Schedule::Vocabulary>();
+    check_group.operator()<8, Schedule::Stream>();
+    check_group.operator()<8, Schedule::StreamStaged>();
+    check_group.operator()<16, Schedule::Stream>();
+    check_group.operator()<16, Schedule::StreamStaged>();
 #endif
     check_group.operator()<32>();
     check_group.operator()<64>();
