@@ -54,6 +54,76 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
 }
 
 #ifdef STRATA_USE_HIP
+template<int Tile>
+void schedule_test(int n) {
+    constexpr int experts = nemo::experts;
+    const int count = n*nemo::selected;
+    Buffer<int> ids(count), groups(1+count*Tile);
+    // Include a hot expert, singletons, empty bins and the last bin.
+    for (int i = 0; i < count; ++i)
+        ids.data[i] = i%nemo::selected ? i%experts : experts-1;
+    nemo::group_routes<Tile><<<1,experts>>>(ids.data, count, groups.data);
+    check(cudaDeviceSynchronize());
+    const int tiles = groups.data[0];
+    if (tiles <= 0 || tiles > std::min(count, (count + experts*(Tile-1))/Tile))
+        throw std::runtime_error("invalid expert tile count");
+    std::vector<bool> seen(count);
+    int total = 0;
+    for (int i = 0; i < tiles; ++i) {
+        const int* slots = groups.data + 1 + i*Tile;
+        for (int t = 0; t < Tile; ++t) {
+            const int slot = slots[t];
+            if (t && slot == -1) continue;
+            if (slot < 0 || slot >= count || seen[slot] || ids.data[slot] != ids.data[slots[0]])
+                throw std::runtime_error("invalid grouped expert route");
+            seen[slot] = true;
+            ++total;
+        }
+    }
+    if (total != count) throw std::runtime_error("missing grouped expert route");
+}
+
+template<int Cols>
+void grouped_projection_test(int type, int block) {
+    constexpr int rows = Cols == nemo::latent ? nemo::hidden : nemo::latent;
+    constexpr int fanout = Cols == nemo::latent ? nemo::selected : 1;
+    constexpr int count = 11*nemo::selected, inputs = count/fanout*Cols, bins = 13;
+    const size_t stride = rows*Cols/256*block;
+    Buffer<uint8_t> data(bins*stride);
+    Buffer<const uint8_t*> routes(count);
+    Buffer<int> ids(count), groups(1+count*8);
+    Buffer<int8_t> q(inputs);
+    Buffer<half> scales(inputs/32);
+    Buffer<float> ref(count*rows), out(count*rows);
+    std::mt19937 rng(392);
+    for (size_t j = 0; j < bins*stride; ++j) data.data[j] = rng();
+    for (size_t j = 0; j < bins*stride; j += block) {
+        auto* d = reinterpret_cast<half*>(data.data+j+(type == 10 ? 80 : 0));
+        d[0] = __float2half((1+rng()%1000)/31271.f);
+        if (type == 10) d[1] = __float2half(1.f/512);
+    }
+    for (int i = 0; i < inputs; ++i) q.data[i] = int(rng()%255)-127;
+    for (int i = 0; i < inputs/32; ++i) scales.data[i] = __float2half((1+rng()%100)/317.f);
+    for (int i = 0; i < count; ++i) {
+        ids.data[i] = i*7%bins;
+        routes.data[i] = data.data + ids.data[i]*stride;
+    }
+    nemo::Weight w{data.data, type, Cols, rows, bins, stride};
+    nemo::Projections mv{q.data, scales.data};
+    mv.apply(w, ref.data, count, routes.data, fanout);
+    auto compare = [&]<int Tile>() {
+        check(cudaMemset(out.data, 0xff, count*rows*sizeof(float)));
+        nemo::group_routes<Tile><<<1,nemo::experts>>>(ids.data, count, groups.data);
+        mv.project_routes<Tile, Cols>(type, out.data, count, routes.data, groups.data);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref.data, out.data, count*rows*sizeof(float)))
+            throw std::runtime_error("grouped expert projection differs");
+    };
+    compare.template operator()<2>();
+    compare.template operator()<4>();
+    compare.template operator()<8>();
+}
+
 void fusion_test() {
     constexpr int n = nemo::width;
     Buffer<float3> streams(n);
@@ -360,6 +430,13 @@ int main() {
     for (int cols : {768, 1536, 3072, 4096, 12288}) shared_input_test(cols);
     index_test();
 #ifdef STRATA_USE_HIP
+    schedule_test<2>(32);
+    schedule_test<4>(129);
+    schedule_test<8>(512);
+    for (auto [type, block] : {std::pair{10,84}, {16,66}, {17,74}, {18,98}}) {
+        grouped_projection_test<nemo::latent>(type, block);
+        grouped_projection_test<nemo::hidden>(type, block);
+    }
     fusion_test();
     cached_index_test();
     split_kv_test();

@@ -336,6 +336,28 @@ __device__ int exclusive_count(int count) {
     return offset + inclusive - count;
 }
 
+// Bin the original (token, top-k rank) slots into single-expert tiles.
+// The atomic order only assigns work to lanes. Projection results go back
+// to the original slots, preserving combine's summation order.
+template<int Tile>
+__global__ void group_routes(const int* ids, int count, int* groups) {
+    __shared__ int counts[experts], starts[experts];
+    const int e = threadIdx.x;
+    counts[e] = 0;
+    __syncthreads();
+    for (int i = e; i < count; i += experts) atomicAdd(&counts[ids[i]], 1);
+    __syncthreads();
+
+    const int tiles = (counts[e]+Tile-1)/Tile;
+    const int first = exclusive_count(tiles);
+    if (e == experts-1) groups[0] = first + tiles;
+    starts[e] = first*Tile;
+    for (int i = counts[e]; i < tiles*Tile; ++i) groups[1+first*Tile+i] = -1;
+    __syncthreads();
+    for (int i = e; i < count; i += experts)
+        groups[1 + atomicAdd(&starts[ids[i]], 1)] = i;
+}
+
 // Each thread keeps a consecutive slice of the ordered keys in registers
 // through all 32 radix decisions. Two scans preserve ties and position order.
 template<int Items>

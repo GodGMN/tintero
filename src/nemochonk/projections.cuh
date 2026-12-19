@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include "model.hpp"
@@ -107,6 +108,82 @@ __global__ void project_q6_group(const int8_t* x, const half* scales,
 }
 #endif
 
+template<int Type>
+constexpr int expert_block = Type == 10 ? 84 : Type == 16 ? 66 : Type == 17 ? 74 : 98;
+
+template<int Type>
+__device__ __forceinline__ void unpack_expert(const uint8_t* p, int lane, uint32_t& a, uint32_t& c,
+                                               float& da, float& minus) {
+    if constexpr (Type == 10) {
+        const auto* part = p + 16 + (lane >> 4) * 32 + (lane & 3) * 8;
+        const int shift = 2 * ((lane >> 2) & 3);
+        a = (load4(part) >> shift) & 0x03030303;
+        c = (load4(part + 4) >> shift) & 0x03030303;
+        const int sc = p[lane >> 1];
+        da = iq::ld_half_aligned2(p + 80) * (sc & 15);
+        minus = iq::ld_half_aligned2(p + 82) * (sc >> 4);
+    } else if constexpr (Type == 18) {
+        const uint32_t aux = load4(p + 66 + (lane >> 2) * 4);
+        const uint32_t signs = iq::signs8((aux >> ((lane & 3) * 7)) & 127);
+        a = iq::sign_u8x4_i8(grid3[p[2 + 2 * lane]], signs);
+        c = iq::sign_u8x4_i8(grid3[p[3 + 2 * lane]], signs >> 4);
+        da = iq::ld_half_aligned2(p) * (.5f + float(aux >> 28)) * .5f;
+    } else {
+        int32_t lo, hi;
+        float delta;
+        iq::decode8_i8<Type>(p, lane, da, lo, hi, delta);
+        a = lo;
+        c = hi;
+    }
+}
+
+#ifdef STRATA_USE_HIP
+// A wave shares four output rows across Tile routes to the same expert.
+// Reuse each unpacked weight across routes and each activation across rows.
+// Keep the original accumulator order within each (row, route).
+template<int Type, int Tile, int Cols>
+__global__ void project_expert(const int* groups, const uint8_t* const* routed,
+                               const int8_t* x, const half* scales, float* y) {
+    if (blockIdx.y >= groups[0]) return;
+    constexpr int rows = Cols == latent ? hidden : latent;
+    constexpr int fanout = Cols == latent ? selected : 1;
+    constexpr int stride = Cols/256 * expert_block<Type>;
+    const int lane = threadIdx.x, row = (blockIdx.x*4 + threadIdx.y)*4;
+    int slots[Tile];
+    #pragma unroll
+    for (int t = 0; t < Tile; ++t) slots[t] = groups[1 + blockIdx.y*Tile + t];
+    const uint8_t* p = routed[slots[0]] + row*stride;
+    float sum[4][Tile] = {};
+    #pragma unroll 1
+    for (int b = 0; b < Cols; b += 256, p += expert_block<Type>) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            uint32_t a, c;
+            float da, minus = 0;
+            unpack_expert<Type>(p + r*stride, lane, a, c, da, minus);
+            #pragma unroll
+            for (int t = 0; t < Tile; ++t) {
+                // Padded slots read a safe input and never store a result.
+                const int i = max(0, slots[t])/fanout * Cols + b + lane*8;
+                float value = da * dot4(c, x + i + 4, dot4(a, x + i));
+                if constexpr (Type == 10)
+                    value -= minus * dot4(0x01010101, x + i + 4, dot4(0x01010101, x + i));
+                sum[r][t] += __half2float(scales[i/32]) * value;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < Tile; ++t) {
+        if (slots[t] < 0) continue;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float v = sum_warp(sum[r][t]);
+            if (!lane) y[slots[t]*rows + row + r] = v;
+        }
+    }
+}
+#endif
+
 template<int Type, int Tile>
 __global__ void project(const uint8_t* w, int cols, int rows, size_t stride, const int8_t* x,
                         const half* scales, float* y, int tokens, const uint8_t* const* routed, int fanout) {
@@ -140,30 +217,9 @@ __global__ void project(const uint8_t* w, int cols, int rows, size_t stride, con
             c = load4(part + 6 + (lane & 3) * 8);
             da = dc = iq::ld_half_aligned2(part);
             p += 272;
-        } else if constexpr (Type == 10) {
-            const auto* part = p + 16 + (lane >> 4) * 32 + (lane & 3) * 8;
-            const int shift = 2 * ((lane >> 2) & 3);
-            a = (load4(part) >> shift) & 0x03030303;
-            c = (load4(part + 4) >> shift) & 0x03030303;
-            const int sc = p[lane >> 1];
-            da = dc = iq::ld_half_aligned2(p + 80) * (sc & 15);
-            minus = iq::ld_half_aligned2(p + 82) * (sc >> 4);
-            p += 84;
-        } else if constexpr (Type == 18) {
-            const uint32_t aux = load4(p + 66 + (lane >> 2) * 4);
-            const uint32_t signs = iq::signs8((aux >> ((lane & 3) * 7)) & 127);
-            a = iq::sign_u8x4_i8(grid3[p[2 + 2 * lane]], signs);
-            c = iq::sign_u8x4_i8(grid3[p[3 + 2 * lane]], signs >> 4);
-            da = dc = iq::ld_half_aligned2(p) * (.5f + float(aux >> 28)) * .5f;
-            p += 98;
         } else {
-            int32_t lo, hi;
-            float delta;
-            iq::decode8_i8<Type>(p, lane, da, lo, hi, delta);
-            a = lo;
-            c = hi;
-            dc = da;
-            p += Type == 16 ? 66 : 74;
+            unpack_expert<Type>(p, lane, a, c, da, minus);
+            p += expert_block<Type>;
         }
         #pragma unroll
         for (int t = 0; t < Tile; ++t) {
@@ -242,6 +298,25 @@ struct Projections {
     cudaStream_t stream = nullptr;
 #ifdef STRATA_USE_HIP
     bool gfx1201 = false;
+
+    // The device schedule contains at most one tile per route, with at
+    // most Tile-1 padding slots per expert. Avoid a host read of its size.
+    template<int Tile, int Cols>
+    void project_routes(int type, float* y, int count, const uint8_t* const* routes, const int* groups) const {
+        constexpr int rows = Cols == latent ? hidden : latent;
+        const int tiles = std::min(count, (count + experts*(Tile-1))/Tile);
+        auto launch = [&]<int Type>() {
+            project_expert<Type, Tile, Cols><<<dim3(rows/16, tiles), dim3(32,4), 0, stream>>>(
+                groups, routes, q, scales, y);
+        };
+        switch (type) {
+        case 10: launch.template operator()<10>(); break;
+        case 16: launch.template operator()<16>(); break;
+        case 17: launch.template operator()<17>(); break;
+        case 18: launch.template operator()<18>(); break;
+        default: throw std::invalid_argument("unsupported Nano expert");
+        }
+    }
 
     // Called after prepare(). Model validation fixes every input width at
     // 3072 and every output size here is a multiple of four.

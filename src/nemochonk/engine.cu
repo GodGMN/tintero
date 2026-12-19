@@ -426,12 +426,37 @@ struct Engine::Impl {
         w.mv(weight, input, output, tokens, routes);
     }
 
+#ifdef STRATA_USE_HIP
+    template<int Tile>
+    void grouped_moe(const Layer& b, int n) {
+        // Attention has finished with the index workspace. Share the
+        // schedule between up and down, including the original slot IDs.
+        static_assert(1 + selected*Tile <= index_limit);
+        const int count = n*selected;
+        group_routes<Tile><<<1,experts,0,w.mv.stream>>>(w.ids, count, w.indices);
+        quantize<<<n*latent/256,256,0,w.mv.stream>>>(w.x, w.mv.q, w.mv.scales, n*latent);
+        w.mv.project_routes<Tile, latent>(b.up_exps.type, w.up, count, w.pointers, w.indices);
+        relu_quantize<<<count*hidden/256,256,0,w.mv.stream>>>(w.up, w.mv.q, w.mv.scales);
+        w.mv.project_routes<Tile, hidden>(b.down_exps.type, w.down, count, w.pointers+count, w.indices);
+    }
+#endif
+
     void moe(const Layer& b, State& s, int n) {
         w.mv(b.compress, w.routed, w.x, n);
-        if (!resident) stage(b, s, n);
-        int count = n*selected;
-        w.mv(b.up_exps, w.x, w.up, count, w.pointers, selected);
-        down(b.down_exps, w.up, w.down, count, w.pointers+count);
+#ifdef STRATA_USE_HIP
+        if (w.mv.gfx1201 && resident && n >= 32) {
+            // Short chunks share fewer experts. Limit work on padded slots.
+            if (n <= 64) grouped_moe<2>(b, n);
+            else if (n <= 256) grouped_moe<4>(b, n);
+            else grouped_moe<8>(b, n);
+        } else
+#endif
+        {
+            if (!resident) stage(b, s, n);
+            const int count = n*selected;
+            w.mv(b.up_exps, w.x, w.up, count, w.pointers, selected);
+            down(b.down_exps, w.up, w.down, count, w.pointers+count);
+        }
         combine<<<n,256, 0, w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
         w.mv(b.expand, w.x, w.extra, n);
     }

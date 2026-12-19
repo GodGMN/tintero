@@ -30,10 +30,12 @@ def requests(directory):
 
 def group(name, rows):
     project = re.fullmatch(r"project<(\d+),\s*(\d+)>", name)
+    if name.startswith("project_expert<"):
+        project = re.fullmatch(r"project_expert<(\d+),\s*\d+,\s*\d+>", name)
+        rows *= 4  # Four adjacent output rows per wave.
     if not project:
         return name
-    # project launches one wave per output row. Only routed weights
-    # use the four low-bit formats accepted by model.cpp.
+    # Only routed weights use the four low-bit formats accepted by model.cpp.
     kind = {8: "Q8_0", 10: "Q2_K", 14: "Q6_K", 16: "IQ2_XXS",
             17: "IQ2_XS", 18: "IQ3_XXS"}[int(project[1])]
     if rows == 262144:
