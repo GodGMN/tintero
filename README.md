@@ -7,6 +7,8 @@
 
 Chat in your browser or connect your coding assistant. Tintero runs [Qwen4-35B-A3B](docs/qwen4/README.md) and [Inkling-2-Mini](docs/INKLING-SETUP.md) locally, one model at a time.
 
+CUDA builds from source also include experimental [Mistral 5 Nano support](docs/nemochonk/README.md) for DMix and IQ2_XXS GGUFs.
+
 | Your hardware | What to run |
 | --- | --- |
 | NVIDIA RTX 30/40/50 series · 12–16 GB VRAM | **Qwen4** or Inkling with 32 GB of system RAM |

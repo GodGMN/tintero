@@ -2788,7 +2788,9 @@ class Service:
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows
         self.think_budget = 0
-        end = _special_ids("</think>")
+        if getattr(template, "nemochonk", False):
+            self.stop_ids.update(_special_ids("</s>"))
+        end = _special_ids("[/THINK]" if getattr(template, "nemochonk", False) else "</think>")
         self.think_end_id = end[0] if end and not getattr(template, "inkling", False) else None
         self.inkling_marks = {}
         self.native_inkling_guard = False
@@ -3522,7 +3524,9 @@ class Service:
             )
         prefill = ""
         if force is not None and tools and not required_any:
-            if inkling:
+            if getattr(self.template, "nemochonk", False):
+                prefill = "[TOOL_CALLS]" + (force + "[ARGS]" if force else "")
+            elif inkling:
                 # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
                 # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
                 prefill = "<|message_model|>" + force + "<|content_invoke_tool_json|>"
@@ -4303,6 +4307,9 @@ class Service:
                 return self.template.output_parser()
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
+            if getattr(self.template, "nemochonk", False):
+                from serve.nemochonk import NemoParser
+                return NemoParser(tools=tools, stream_tools=True, strict_tools=responses, single_tool=single_tool)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True,
                                 inkling=getattr(self.template, "inkling", False),
