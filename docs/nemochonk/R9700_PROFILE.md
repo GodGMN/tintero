@@ -127,6 +127,51 @@ python3 "$bench" "$GGUF" --exe "$NEW" --out "$out/split2.jsonl"
 python3 "$bench" "$GGUF" --exe "$BASE" --out "$out/base2.jsonl" --reference "$out/split2.jsonl"
 ```
 
+## Q6_K projections and sparse index selection
+
+Revision `db7560f3` changes three paths on gfx1201. The original GGUF layout, quantization, accumulation order and GPU memory budget are unchanged.
+
+- During prefill a Wave32 group computes four adjacent rows for eight tokens. This reuses the activation across four weight rows. Unused slots in the last tile read the last valid token and skip the store. Small batches and row counts that cannot fill a workgroup use the generic kernel.
+- During decode a single dispatch computes Q, K, V and the recurrent gate when all participating weights are Q6_K. Each wave still processes one output row. Mixed formats keep the separate projections.
+- Above 2,048 visible positions, the selector loads consecutive ordered scores once per thread and reuses them for all 32 radix decisions. Two exclusive scans resolve ties by position and emit the selected rows in position order. Decode uses eight keys per thread up to 8,192 positions. Other batches up to 16,384 positions use sixteen. Longer contexts retain the original selector.
+
+### Comparison against Split-KV
+
+Use the [comparison commands above](#reproduce-the-comparison) with `3a87de0c` as the base and `db7560f3` as the new executable. Both include Split-KV. We used the same R9700, resident DMix-Q2_K, 4,096 context, 512-token chunks and greedy decoding. Rates are tokens per second. The suite, code (42), retrieval (870) and sparse retrieval (2,713) use medians of four rounds per variant, with the run order reversed for the second pair. The remaining rows are single probes.
+
+| Prompt tokens | Base prefill | New prefill | Change | Base decode | New decode | Change |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Standard suite | 278.08 | 350.37 | +26.0% | 72.94 | 75.47 | +3.5% |
+| 42 | 256.69 | 302.84 | +18.0% | 72.99 | 75.49 | +3.4% |
+| 870 | 280.91 | 357.98 | +27.4% | 72.15 | 74.67 | +3.5% |
+| 2,713 | 276.55 | 350.36 | +26.7% | 66.54 | 71.16 | +6.9% |
+| 2,046 | 281.02 | 355.51 | +26.5% | 67.28 | 71.38 | +6.1% |
+| 2,047 | 279.87 | 355.06 | +26.9% | 67.16 | 71.35 | +6.2% |
+| 2,048 | 278.81 | 354.62 | +27.2% | 67.08 | 71.30 | +6.3% |
+| 2,049 | 277.34 | 353.65 | +27.5% | 66.98 | 71.14 | +6.2% |
+| 4,032 | 272.55 | 346.17 | +27.0% | 65.74 | 71.00 | +8.0% |
+
+All 1,836 generated IDs, input IDs and stop reasons matched for 27 paired requests, including warm-ups and repeated cases. Each run reported zero prefix reuse and zero expert uploads.
+
+### Kernel timings and checks
+
+The rocprofv3 trace of the 2,713-token prompt matched the original control outputs. These are summed GPU durations in milliseconds per input token or decode step. Q6_K includes the vocabulary projection. We used the uninstrumented pairs above for throughput.
+
+| Work | Split-KV | With Q6_K and index changes |
+| --- | ---: | ---: |
+| Prefill Q6_K | 1.570 | 0.812 |
+| Decode Q6_K | 6.096 | 5.850 |
+| Decode index selection | 0.586 | 0.096 |
+| Decode index scoring | 0.048 | 0.051 |
+
+Grouping removes 112 dispatches per decode step, three per recurrent layer and two per attention layer. The sparse case went from 1,252 to 1,140 launches per step. The [summarizer](../../tools/nemochonk/summarize_hip.py) reports each group as one projection with the combined output row count. The prefill projection shapes and counts matched the previous trace.
+
+The [HIP tests](../../tests/nemochonk_cuda_test.cu) compare tiled projections bit for bit at five input widths with complete and partial tiles. They check both grouped layouts against a generic projection and exercise the mixed-format fallback. The selector is checked against the original on single queries and batches of five at nine lengths from 2,049 through 16,385, including ties, signed zeros and batches that cross the sparse threshold.
+
+We also linked [logits.cpp](../../tools/nemochonk/logits.cpp) to each build's NemoChonk engine and model objects. For the 42-, 2,713- and 2,046-token cases we supplied the prompt and the first eight baseline output IDs as a forced continuation. With 128-token chunks we compared all 262,144 FP32 logits after each prompt and after each forced token. All 27 vectors were finite and byte-identical across builds, including the transition into sparse attention.
+
+Both NemoChonk CTests, five Python tests with the GGUF tokenizer and eight HTTP smoke checks passed on the R9700. The gfx1100 path passed a syntax check only. CUDA was not tested.
+
 ## Reproduce the kernel profile
 
 Use the [HIP build instructions](README.md), select the dedicated GPU using its UUID and stop other workloads on that device. Put rocprofv3 on PATH. Use a fresh output directory for each capture.
