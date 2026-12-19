@@ -31,7 +31,13 @@ bool packed_path_supported() {
 
 template <class T> struct Buffer {
     T* p = nullptr;
-    explicit Buffer(size_t size) { check(cudaMalloc(&p, size * sizeof(T))); }
+    explicit Buffer(size_t size, bool optional = false) {
+        auto status = cudaMalloc(&p, size * sizeof(T));
+        if (optional && status == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            p = nullptr;
+        } else check(status);
+    }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
     ~Buffer() { (void)cudaFree(p); }
@@ -359,6 +365,40 @@ struct Engine {
         return tokens;
     }
 
+    // A single resident prompt. Decode appends to global KV, but overwrites
+    // the local rings (including DFlash), so keep just those rings on device.
+    struct PromptCache {
+        std::vector<int> ids;
+        int first = -1;
+        std::unique_ptr<Buffer<half>> rings;
+
+        bool prepare(Model& target, Model* draft) {
+            if (!rings) {
+                size_t count = 0;
+                for (auto* model : {&target, draft})
+                    if (model)
+                        for (const auto& layer : model->layout.blocks)
+                            if (layer.local) count += size_t(2) * layer.capacity * layer.k.rows;
+                rings = std::make_unique<Buffer<half>>(count, true);
+            }
+            return rings->p != nullptr;
+        }
+
+        void transfer(Model& target, Model* draft, bool restore) {
+            half* snapshot = rings->p;
+            for (auto* model : {&target, draft}) {
+                if (!model) continue;
+                for (const auto& layer : model->layout.blocks) {
+                    if (!layer.local) continue;
+                    half* live = model->cache.p + layer.cache;
+                    const size_t count = size_t(2) * layer.capacity * layer.k.rows;
+                    check(cudaMemcpyAsync(restore ? live : snapshot, restore ? snapshot : live,
+                                          count * sizeof(half), cudaMemcpyDeviceToDevice));
+                    snapshot += count;
+                }
+            }
+        }
+    } saved;
     bool serving = false;
     bool stopped() const {
 #ifndef _WIN32
@@ -381,7 +421,14 @@ struct Engine {
             check(cudaDeviceSynchronize());
         }
         const auto begin = Clock::now();
-        int pos = prefix;
+        const bool cache = serving && !dump && !std::getenv("TINTERO_GLIMMER_NO_REUSE") &&
+                           saved.prepare(target, draft.get());
+        const int reused = cache && saved.ids == prompt ? int(prompt.size()) : 0;
+        if (reused) {
+            saved.transfer(target, draft.get(), true);
+            check(cudaStreamSynchronize(nullptr));
+        } else saved.ids.clear();
+        int pos = prefix + reused;
         const int end_prompt = prefix + int(prompt.size());
         while (pos < end_prompt) {
             if (stopped()) {
@@ -395,7 +442,12 @@ struct Engine {
             if (draft) inject(pos, n);
             pos += n;
         }
-        auto tokens = predict(1);
+        if (cache && !reused) saved.transfer(target, draft.get(), false);
+        auto tokens = reused ? std::vector<int>{saved.first} : predict(1);
+        if (cache && !reused) {
+            saved.ids = prompt;
+            saved.first = tokens.front();
+        }
         if (serving) std::cout << "T " << tokens.front() << std::endl;
         if (dump) {
             std::vector<float> values(vocab);
@@ -459,7 +511,7 @@ struct Engine {
                       << (!done()                                        ? "cancel"
                           : tokens.back() == eos || tokens.back() == eot ? "stop"
                                                                          : "length")
-                      << ' ' << accepted << ' ' << offered << " 0" << std::endl;
+                      << ' ' << accepted << ' ' << offered << ' ' << reused << std::endl;
             return;
         }
         std::cout << '{';
