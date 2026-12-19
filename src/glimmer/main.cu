@@ -79,6 +79,7 @@ struct Model {
 struct Engine {
     Model target;
     bool tensor_cores = false;
+    bool rdna4 = false;
     std::unique_ptr<Model> draft;
     Buffer<int> ids{prefill}, winners{batch};
     Buffer<Transitions> lattice{1};
@@ -102,12 +103,13 @@ struct Engine {
         }
         tensor_cores = packed_path_supported() && !std::getenv("TINTERO_GLIMMER_DP4A");
 #ifdef STRATA_USE_HIP
-        if (context > 1024 && enabled("TINTERO_GLIMMER_FLASH")) {
+        if (tensor_cores || enabled("TINTERO_GLIMMER_FLASH")) {
             int device;
             cudaDeviceProp prop{};
             check(cudaGetDevice(&device));
             check(cudaGetDeviceProperties(&prop, device));
-            if (std::string(prop.gcnArchName).starts_with("gfx1201"))
+            rdna4 = std::string(prop.gcnArchName).starts_with("gfx1201");
+            if (rdna4 && context > 1024 && enabled("TINTERO_GLIMMER_FLASH"))
                 partial = std::make_unique<Buffer<float>>(prefill * 32 * std::max(32, splits_for(context, prefill)) *
                                                           partial_stride);
         }
@@ -185,7 +187,8 @@ struct Engine {
                 multiply.operator()<8>();
             else if (n <= 16)
                 multiply.operator()<16>();
-            else if (n <= 32)
+            // On gfx1201 a wave handles 32 tokens. Schedule the next tile independently.
+            else if (n <= 32 || rdna4)
                 multiply.operator()<32>();
             else
                 multiply.operator()<64>();
