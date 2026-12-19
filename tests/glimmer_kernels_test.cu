@@ -115,6 +115,49 @@ Tree branching_tree() {
     return tree;
 }
 
+void test_feedback() {
+    const float cost = verification_cost(1048575);
+    VerificationFeedback history;
+    if (history.cost(1048575) != cost) throw std::runtime_error("non-neutral initial feedback");
+    history.observe(0, 15, 0);
+    const float first = history.cost(1048575);
+    history.observe(4, 8, 1);
+    if (first <= cost || history.cost(1048575) <= first || history.cost(131071) != 0)
+        throw std::runtime_error("incorrect verification feedback after unused alternatives");
+    for (int i = 0; i < 100; ++i) history.observe(0, 15, 0);
+    if (history.cost(1048575) > 2.5f * cost)
+        throw std::runtime_error("unbounded verification feedback");
+    history.observe(4, 7, 1);
+    if (history.cost(1048575) != cost) throw std::runtime_error("failed to restore verification budget");
+    VerificationFeedback recent;
+    recent.observe(0, 0, 0);
+    recent.observe(3, 15, 3);
+    if (recent.temperature(100) != 1.3f) throw std::runtime_error("unexpected exploration at neutral acceptance");
+    recent.observe(0, 15, 0);
+    if (recent.temperature(131071) != 1.6f || recent.temperature(131072) != 1.3f)
+        throw std::runtime_error("incorrect exploration after rejection");
+    recent.observe(7, 7, 7);
+    if (recent.temperature(100) != 1.3f) throw std::runtime_error("exploration failed to recover");
+
+    // A likely first child with uniform continuations. At 1.3, a grandchild
+    // outranks the root's next alternative. At 1.6, the sibling wins.
+    Transitions scores{};
+    scores.scores[1][0][0] = 4;
+    auto verify = [&](const VerificationFeedback& state, int depth, int size) {
+        Tree short_tree, long_tree;
+        short_tree.build(scores, 42, 3, 2, 0, state.temperature(100));
+        if (short_tree.paths.depth[2] != depth || long_tree.build(scores, 42, 8, 7, state.cost(131072)) != size)
+            throw std::runtime_error("incorrect tree after acceptance feedback");
+    };
+    VerificationFeedback state;
+    verify(state, 2, 8);
+    state.observe(0, 7, 0);
+    verify(state, 1, 2);
+    state.observe(7, 7, 7);
+    verify(state, 2, 8);
+    verify(VerificationFeedback{}, 2, 8);
+}
+
 void test_tree() {
     if (verification_size(15, 1, 200) != 1 || verification_size(0, 7, 100) != 1 ||
         verification_size(15, 2, 100) != 6 || verification_size(15, 2, 3) != 3 ||
@@ -138,27 +181,6 @@ void test_tree() {
         throw std::runtime_error("incorrect context cost");
     Tree narrow, chain;
     const float cost = verification_cost(1048575);
-    VerificationFeedback history;
-    if (history.cost(1048575) != cost) throw std::runtime_error("non-neutral initial feedback");
-    history.observe(0, 15, 0);
-    const float first = history.cost(1048575);
-    history.observe(4, 8, 1);
-    if (first <= cost || history.cost(1048575) <= first || history.cost(131071) != 0)
-        throw std::runtime_error("incorrect verification feedback after unused alternatives");
-    for (int i = 0; i < 100; ++i) history.observe(0, 15, 0);
-    if (history.cost(1048575) > 2.5f * cost)
-        throw std::runtime_error("unbounded verification feedback");
-    history.observe(4, 7, 1);
-    if (history.cost(1048575) != cost) throw std::runtime_error("failed to restore verification budget");
-    VerificationFeedback recent;
-    recent.observe(0, 0, 0);
-    recent.observe(3, 15, 3);
-    if (recent.temperature(100) != 1.3f) throw std::runtime_error("unexpected exploration at neutral acceptance");
-    recent.observe(0, 15, 0);
-    if (recent.temperature(131071) != 1.6f || recent.temperature(131072) != 1.3f)
-        throw std::runtime_error("incorrect exploration after rejection");
-    recent.observe(7, 7, 7);
-    if (recent.temperature(100) != 1.3f) throw std::runtime_error("exploration failed to recover");
     if (narrow.build(lattice, 42, 8, 1, cost) != 3)
         throw std::runtime_error("adaptive verification retained unlikely siblings");
     for (int i = 1; i < batch; ++i) lattice.scores[i][0][0] = 50;
@@ -379,6 +401,7 @@ int main(int argc, char** argv) try {
     test_attention_tiles<false>(max_splits, max_splits * 16 + 7);
     test_attention_tiles<true>(16, 3 * (window + prefill) - 13);
 #endif
+    test_feedback();
     test_tree();
     test_winners();
     std::cout << "Glimmer projections, branch selection, KV compaction and local attention passed\n";
