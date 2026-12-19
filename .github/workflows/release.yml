@@ -1,5 +1,7 @@
 name: Release
 on:
+  schedule:
+    - cron: '17 2 * * *'
   push:
     tags: ['v*']
   workflow_dispatch:
@@ -12,7 +14,11 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: release-${{ github.event_name == 'schedule' && 'nightly' || github.run_id }}
+
 permissions:
+  actions: read
   contents: write
   packages: write
 
@@ -23,12 +29,37 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
+      skip: ${{ steps.check.outputs.skip }}
       ref: ${{ steps.release.outputs.ref }}
       tag: ${{ steps.release.outputs.tag }}
       publish: ${{ steps.release.outputs.publish }}
       metal: ${{ steps.backends.outputs.metal }}
       windows: ${{ steps.backends.outputs.windows }}
     steps:
+      - id: check
+        if: github.event_name == 'schedule'
+        name: Require a new revision with passing tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          if [[ $(gh api "$repo/commits/$GITHUB_REF_NAME" --jq .sha) != "$GITHUB_SHA" ]]; then
+            echo "Skipping an outdated scheduled run"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          previous=$(gh api "$repo/git/matching-refs/tags/nightly" --jq '.[] | select(.ref == "refs/tags/nightly") | .object.sha')
+          if [[ $previous == "$GITHUB_SHA" ]]; then
+            echo "Already published $GITHUB_SHA"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          result=$(gh api "$repo/actions/workflows/tests.yml/runs?event=push&branch=$GITHUB_REF_NAME&head_sha=$GITHUB_SHA&per_page=1" \
+            --jq '.workflow_runs[0].conclusion')
+          if [[ $result != success ]]; then
+            echo "Skipping $GITHUB_SHA because tests have not passed ($result)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
       - id: release
         env:
           TAG_INPUT: ${{ inputs.tag }}
@@ -37,7 +68,9 @@ jobs:
           tag=$TAG_INPUT
           if [[ -z $tag && $GITHUB_REF_TYPE == tag ]]; then tag=$GITHUB_REF_NAME; fi
           ref=$GITHUB_SHA
-          if [[ -n $tag ]]; then
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            tag="nightly-${GITHUB_SHA:0:12}"
+          elif [[ -n $tag ]]; then
             [[ $tag =~ ^v[A-Za-z0-9_.-]{1,115}$ ]] || exit 1
             if [[ -n $TAG_INPUT ]]; then ref="refs/tags/$tag"; fi
           elif [[ $PUBLISH == true ]]; then
@@ -66,7 +99,7 @@ jobs:
 
   metal:
     needs: prepare
-    if: needs.prepare.outputs.metal == 'true'
+    if: needs.prepare.outputs.skip != 'true' && needs.prepare.outputs.metal == 'true'
     uses: ./.github/workflows/metal-package.yml
     permissions:
       contents: read
@@ -76,7 +109,7 @@ jobs:
 
   windows:
     needs: prepare
-    if: needs.prepare.outputs.windows == 'true'
+    if: needs.prepare.outputs.skip != 'true' && needs.prepare.outputs.windows == 'true'
     uses: ./.github/workflows/windows-package.yml
     permissions:
       contents: read
@@ -86,6 +119,7 @@ jobs:
 
   build:
     needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -177,6 +211,17 @@ jobs:
             for digest in dist/"$flavor"-*.digest; do refs+=("$IMAGE@$(cat "$digest")"); done
             docker buildx imagetools create -t "$IMAGE:$TAG-$flavor" -t "$IMAGE:$flavor" "${refs[@]}"
           done
+      - uses: actions/checkout@v4
+        if: github.event_name == 'schedule'
+        with:
+          sparse-checkout: .github/scripts
+          path: source
+      - name: Update rolling nightly pre-release
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash source/.github/scripts/nightly.sh
       - uses: softprops/action-gh-release@v2
         if: needs.prepare.outputs.publish == 'true'
         with:
