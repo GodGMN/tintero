@@ -23,7 +23,7 @@ static T* upload(const std::vector<T>& data) {
     return p;
 }
 
-constexpr int width = 2048, tokens = 37, routes = tokens * 8;
+constexpr int width = 2048;
 
 // Scalar reference using the full slot matrix and the original FMA order.
 static __global__ void reference(const float* slots, const int* positions, const float* weights,
@@ -37,10 +37,18 @@ static __global__ void reference(const float* slots, const int* positions, const
     out[idx] = fmaf(shared[idx], gate, sum);
 }
 
+static __global__ void mixer_sum(qwen4::HcSlots source, float4* out) {
+    const int m = blockIdx.x;
+    for (int col = threadIdx.x; col < width / 4; col += 256)
+        out[m * (width / 4) + col] = source.load(m, col);
+}
+
 template<int Columns>
 static void compare(const float* slots, const int* positions, const float* weights, const float* shared,
                     const float* logits, const std::vector<float>& expected) {
     std::vector<float> got(expected.size(), -999.0f);
+    const int tokens = int(expected.size() / width);
+    const int routes = tokens * 8;
     float* out = upload(got);
     float* stripe;
     check(hipMalloc(&stripe, routes * Columns * sizeof(float)));
@@ -62,13 +70,8 @@ static void compare(const float* slots, const int* positions, const float* weigh
     check(hipFree(out));
 }
 
-int main() {
-    int devices = 0;
-    if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
-    hipDeviceProp_t prop{};
-    check(hipGetDeviceProperties(&prop, 0));
-    if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
-
+static void check_tokens(int tokens) {
+    const int routes = tokens * 8;
     std::mt19937 rng(349);
     std::vector<int> order(routes);
     std::iota(order.begin(), order.end(), 0);
@@ -90,8 +93,30 @@ int main() {
     compare<2048>(slots, positions, weights, shared, logits, expected);
     compare<1024>(slots, positions, weights, shared, logits, expected);
     compare<512>(slots, positions, weights, shared, logits, expected);
+    if (tokens <= 4) {
+        std::vector<float> got(expected.size());
+        check(hipMemset(ref, 0, got.size() * sizeof(float)));
+        const qwen4::HcSlots source{slots, positions, weights, shared, logits};
+        mixer_sum<<<tokens, 256>>>(source, reinterpret_cast<float4*>(ref));
+        check(hipGetLastError());
+        check(hipMemcpy(got.data(), ref, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+        if (std::memcmp(got.data(), expected.data(), got.size() * sizeof(float))) {
+            std::fprintf(stderr, "HC mixer sum mismatch for %d tokens\n", tokens);
+            std::exit(1);
+        }
+    }
     for (float* p : {slots, weights, shared, logits, ref}) check(hipFree(p));
     check(hipFree(positions));
+}
+
+int main() {
+    int devices = 0;
+    if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
+    hipDeviceProp_t prop{};
+    check(hipGetDeviceProperties(&prop, 0));
+    if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
+
+    for (int tokens : {2, 3, 4, 37}) check_tokens(tokens);
     std::puts("gfx1201 MoE stripes match the full eight-expert reduction");
     return 0;
 }

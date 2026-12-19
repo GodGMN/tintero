@@ -585,10 +585,22 @@ __global__ void proxy_fill_all_kernel(int* __restrict__ cand_ids, uint32_t* __re
     }
 }
 
+inline bool proxy_tail_prob_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_PROXY_TAIL_PROB");
+        return !v || !*v || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
 __global__ void proxy_argmax_candidates_kernel(const int* __restrict__ cand_ids,
                                                const float* __restrict__ cand_scores,
                                                const uint32_t* __restrict__ aux,
+                                               const uint32_t* __restrict__ hist,
+                                               const int* __restrict__ row_ids,
                                                int k_cap,
+                                               int proxy_cap,
+                                               int full_vocab,
                                                int* __restrict__ out_id,
                                                float* __restrict__ out_prob = nullptr) {
     const int n_cand = min(static_cast<int>(aux[kAuxOutCount]), k_cap);
@@ -620,6 +632,7 @@ __global__ void proxy_argmax_candidates_kernel(const int* __restrict__ cand_ids,
     }
     if (out_prob) {
         const float max_v = sv[0];
+        const int win_id = (si[0] == 0x7fffffff) ? 0 : si[0];
         float sum_exp = 0.0f;
         if (isfinite(max_v)) {
             for (int i = threadIdx.x; i < n_cand; i += blockDim.x) {
@@ -634,9 +647,51 @@ __global__ void proxy_argmax_candidates_kernel(const int* __restrict__ cand_ids,
             if (threadIdx.x < stride) sv[threadIdx.x] += sv[threadIdx.x + stride];
             __syncthreads();
         }
+        const float cand_sum = sv[0];
+        float tail_sum = 0.0f;
+        if (hist && full_vocab > n_cand && isfinite(max_v)) {
+            const float hi = ord_to_f32(aux[kAuxMaxOrd]);
+            const float raw_lo = ord_to_f32(aux[kAuxMinOrd]);
+            const float lo = fmaxf(raw_lo, hi - 64.0f);
+            const float span = hi - lo;
+            const int cut_bin = static_cast<int>(aux[kAuxCutBin]);
+            float t_exp = 0.0f;
+            int t_cnt = 0;
+            if (span > 0.0f && cut_bin > 0) {
+                const float bin_w = span / float(kHistBins - 1);
+                for (int b = threadIdx.x; b < cut_bin; b += blockDim.x) {
+                    const uint32_t c = hist[b];
+                    if (c > 0u) {
+                        const float v_b = lo + (float(b) + 0.5f) * bin_w;
+                        // Keep proxy tail strictly below max_v so 1-bit jitter cannot blow up expf.
+                        const float diff = fminf(v_b - max_v, -0.5f);
+                        t_exp += float(c) * __expf(diff);
+                        t_cnt += static_cast<int>(c);
+                    }
+                }
+            }
+            __syncthreads();
+            sv[threadIdx.x] = t_exp;
+            si[threadIdx.x] = t_cnt;
+            __syncthreads();
+            for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+                if (threadIdx.x < stride) {
+                    sv[threadIdx.x] += sv[threadIdx.x + stride];
+                    si[threadIdx.x] += si[threadIdx.x + stride];
+                }
+                __syncthreads();
+            }
+            if (threadIdx.x == 0 && si[0] > 0 && isfinite(sv[0])) {
+                const int live_v = live_rows(row_ids, proxy_cap);
+                const int eff_full = max(full_vocab, live_v);
+                const int rem_vocab = max(0, eff_full - n_cand);
+                tail_sum = sv[0] * (float(rem_vocab) / float(si[0]));
+            }
+        }
         if (threadIdx.x == 0) {
-            *out_id = (si[0] == 0x7fffffff) ? 0 : si[0];
-            *out_prob = (sv[0] > 0.0f && isfinite(sv[0])) ? (1.0f / sv[0]) : 0.0f;
+            const float denom = cand_sum + tail_sum;
+            *out_id = win_id;
+            *out_prob = (denom > 0.0f && isfinite(denom)) ? (1.0f / denom) : 0.0f;
         }
     } else if (threadIdx.x == 0) {
         *out_id = (si[0] == 0x7fffffff) ? 0 : si[0];
@@ -691,6 +746,7 @@ struct HeadProxy {
     int bits = 0;      // 1 or 2
     int width = 0;     // K (multiple of 32, <= 4096 for smem fast path)
     int vocab = 0;
+    int full_vocab = 0;
     int k_cand = 0;
     int sm_count = 0;
     bool use_dp4a = false;
@@ -739,7 +795,7 @@ struct HeadProxy {
         fr(d_row_ids);
         fr(d_cand_ids);
         fr(d_cand_scores);
-        bits = width = vocab = k_cand = 0;
+        bits = width = vocab = full_vocab = k_cand = 0;
         use_dp4a = false;
         bytes = 0;
     }
@@ -892,8 +948,10 @@ struct HeadProxy {
     }
 
     void argmax_candidates(int* d_out_id, cudaStream_t stream, float* d_out_prob = nullptr) const {
+        const uint32_t* tail_hist = head_proxy_detail::proxy_tail_prob_enabled() ? d_hist : nullptr;
+        const int eff_full = (full_vocab > vocab) ? full_vocab : vocab;
         head_proxy_detail::proxy_argmax_candidates_kernel<<<1, 256, 0, stream>>>(
-            d_cand_ids, d_cand_scores, d_aux, k_cand, d_out_id, d_out_prob);
+            d_cand_ids, d_cand_scores, d_aux, tail_hist, d_row_ids, k_cand, vocab, eff_full, d_out_id, d_out_prob);
     }
 
     void top20_candidates(uint64_t* keys, uint64_t* next, RankedLogit* out, cudaStream_t stream) const {

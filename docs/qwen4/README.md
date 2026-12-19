@@ -4,6 +4,8 @@
 
 Use the CUDA package from [Tintero v0.4.0](https://github.com/GodGMN/tintero/releases/tag/v0.4.0) or later. The presets load the tokenizer and chat template from your Qwen4 GGUF. Supply the model and any optional draft weights yourself. The prebuilt Qwen4 packages require CUDA. The HIP and Metal packages serve Inkling, and Qwen4's Turing support (including Tesla T4) requires a source build.
 
+For the split [ggml-org Q4_K_M model](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF), keep all three shards together and use the first file, `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`, wherever the launch examples use `Qwen4-35B-A3B-Q4_K_M.gguf`. Mount the whole model directory when using Docker.
+
 **Linux tarball.** Extract the CUDA tarball on Ubuntu 24.04 with the CUDA 13.1 runtime libraries and an NVIDIA driver. Run these commands from the extracted directory.
 
 ```sh
@@ -14,17 +16,18 @@ TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json TINTERO_HOST=127.0.0.1 TINTERO_PORT
   ./entrypoint.sh --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
-**Linux container.** Put the model in `models/` and set `TAG` to the release tag for the CUDA image.
+**Linux container.** Put all three [Q4_K_M shards](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) in `models/` for a 24 GB GPU. The engine finds the other shards next to the first one. For a 12 GB card, use the [IQ3_XXS preset and its two model files](#ista-gsq-rco-iq3_xxs-on-cuda) instead.
 
 ```sh
+TAG=v0.4.1
 docker run --rm --gpus all -p 127.0.0.1:8085:8080 \
   -v "$PWD/models:/opt/tintero/models:ro" \
   -e TINTERO_CONFIG=docs/qwen4/native-q4-k-m.json \
-  -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M.gguf \
+  -e TINTERO_MODEL=/opt/tintero/models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
   "ghcr.io/godgmn/tintero:${TAG}-cuda"
 ```
 
-**Windows ZIP.** The x86-64 archive bundles the CUDA 12.8 runtime DLLs for RTX 30/40/50. Use an NVIDIA driver compatible with CUDA 12.8. The Qwen4 text launcher is experimental on Windows. The GPU measurements in this guide are from Linux.
+**Windows ZIP.** The x86-64 archive bundles the CUDA 12.8 runtime DLLs for RTX 30/40/50. Use an NVIDIA driver compatible with CUDA 12.8. The Qwen4 text launcher is experimental on Windows. The GPU measurements in this guide are from Linux. Under the default WDDM driver, the engine turns off the doorbell verify path (`TINTERO_QWEN4_DOORBELL`), because a copy queued behind its spinning kernel can wait forever and hang MTP or DFlash2 decoding. Set `TINTERO_QWEN4_DOORBELL=1` to force it on. Windows builds also turn on zero-copy slabs by default (`TINTERO_QWEN4_ZERO_COPY`): when every offloaded expert fits in pinned host RAM, decode reads missed experts straight from it instead of uploading them first. Set `TINTERO_QWEN4_ZERO_COPY=0` to turn it off.
 
 ```powershell
 py -3 -m venv .venv
@@ -58,14 +61,16 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 3 + 5?"}],"max_tokens":1024}'
 ```
 
-To compare a coding continuation against the reference token IDs, stop the server and run the native CLI check.
+To compare all four greedy continuations with llama.cpp, stop the server and point the checker at the first [Q4_K_M shard](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11). Keep all three files in the same directory.
 
 ```sh
 python3 tools/qwen4_native_check.py --engine build/tintero \
-  --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf --case code
+  --model /path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf --check-hash
 ```
 
-The check compares all four prompts when you omit `--case`. Its default reference uses the llama.cpp model graph with FP32 activations and dequantized projections, matching the arithmetic of the native kernels. Use `--reference llama-cuda` to compare with the stock quantized CUDA path. In the raw arithmetic prompt those two references pick different fourth tokens.
+The check selects `sharded-cuda` for the split model. The original single-file GGUF (36,007,915,136 bytes) still defaults to `fp32` and also supports `--reference llama-cuda`. File sizes are always checked. `--check-hash` reads every file to verify its SHA-256. Add `--case code` to run only the coding prompt or `--check-model` to verify the files without running inference.
+
+The check measures exact token agreement. On an L4 with the three shards, the raw completion of `2 + 2 =` starts with ` 4` in Tintero and ` 5` in the llama.cpp reference. The checker reports this difference and exits with status 1. This prompt has no chat template.
 
 The engine runs the whole forward pass on the GPU. It reads the prompt in chunks of 1,024 tokens (2,048 on GPUs with at least 60 GiB of memory), with dense projections, Q4_K experts (`Q4_K × Q8_1` INT8 on Ampere and newer), GatedDeltaNet chunkwise WY updates and fused online-softmax attention on tensor cores. A decode step replays one CUDA graph when every weight is in GPU memory and no draft head is loaded.
 
@@ -129,7 +134,7 @@ The short 32-token continuations after warm 8K reads ran at 49.39 and 48.98 toke
 
 ### Expert loading after prefill
 
-The IQ3_XXS preset sets `TINTERO_QWEN4_LAZY_AFTER_PREFILL=1`. When the elastic cache grows after prefill and all offloaded experts fit in host RAM, the engine fills the newly available rows as the router requests them. This skips a synchronous copy before the second output token. Startup still loads the saved expert profile. Disk-backed tiers and zero-copy slabs retain their usual behavior. Set the option to `0` to restore eager loading.
+The IQ3_XXS preset sets `TINTERO_QWEN4_LAZY_AFTER_PREFILL=1`. When the elastic cache grows after prefill and all offloaded experts fit in host RAM, the engine fills the newly available rows as the router requests them. This skips a synchronous copy before the second output token. Startup still loads the saved expert profile. Disk-backed tiers retain their usual behavior. With zero-copy slabs (`TINTERO_QWEN4_ZERO_COPY`), decode reads missed experts straight from host RAM and copies each one into a free VRAM row after its first miss; once the rows are full, the usual adaptation decides what to replace. Set the option to `0` to restore eager loading.
 
 On an L4 with 10,600 MiB free, the gap between the first two tokens after an 8,192-token prompt fell from 363 to 224 ms. Throughput over the 128-token answer rose from 85.1 to 91.3 tokens/s. Beyond the first 32 tokens it was 118.3 versus 119.2 tokens/s. These are medians from two runs per setting in ABBA order with the same saved profile, greedy sampling and strict MTP verification. On short text and code prompts with 256-token answers, throughput changed by less than 1%. On-demand loading increased decode misses from 14.61 to 14.89 per token across the mixed workload.
 
@@ -172,6 +177,10 @@ For long prompts on slow storage, try `TINTERO_QWEN4_PLE_READ_AHEAD=1` with `TIN
 On gfx1201 the engine automatically caches packed PLE rows and reads one window ahead when it uses buffered file reads, the model layers and experts are resident on the GPU and the expert cache is inactive. A window then contains one chunk. The first gather reads on demand. Subsequent gathers use the rows requested by the preceding window, with a synchronous retry on a miss. The row data budget defaults to 32 MiB of host memory.
 
 Setting any of `TINTERO_QWEN4_PLE_READ_AHEAD`, `TINTERO_QWEN4_PLE_NEXT_WINDOW` or `TINTERO_QWEN4_PLE_ROW_CACHE` selects the manual settings. To restore synchronous reads without a row cache, set only `TINTERO_QWEN4_PLE_READ_AHEAD=0`. The [R9700 measurements](HIP.md#long-prompts-on-gfx1201) include repeated text and source code.
+
+On gfx1201, try `TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512` with the automatic policy to keep frequently reused rows on the card between requests. The value is a ceiling. At startup the engine reserves room for the full context, prefix checkpoints and GPU headroom, then uses at most half the remaining free VRAM. It also caps the host index at one sixteenth of the smaller of available RAM and cgroup headroom. The allocation stays fixed for the life of the model. The buffered RAM cache still serves misses and prefetches new rows. See the [document benchmark](HIP.md#hybrid-ple-cache-on-gfx1201) for the trade-offs.
+
+On Linux the hybrid cache also [groups reads by page](HIP.md#linux-page-read-ahead-for-ple-on-gfx1201) and asks the OS for missing ranges ahead of demand. If the next window is ready early, the reader uses the remaining time to request pages from one more window. Set `TINTERO_QWEN4_PLE_IO_DEPTH=0` to compare with the original single-window reader while keeping the VRAM cache.
 
 On an L4 with 10,600 MiB free, four synthetic 32,768-token prompts used 8,192-token windows and 1,024-token chunks. Each prompt replaced 512 tokens in each of the last three windows with new random IDs, causing about 98 MiB of reads on first use. With two distinct prompts per setting in BAAB order, median prefill fell from 20.76 to 12.74 seconds. Repeating each prompt with the opposite setting took about 11.78 seconds in both modes. Prompt logits and 32 generated IDs matched within every pair. The gain depends on storage latency and prompt contents. There is no overlap across windows for a single 8,192-token window.
 
@@ -571,19 +580,21 @@ A second L4 test compared that Q4_K and Q6_K baseline with the additional Q5_K a
 
 ## Concurrent requests and prefix slots
 
-Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step, each layer runs the attention or recurrence for each row and sends all rows through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.
+Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The scheduler shares the model weights and expert cache. Each sequence keeps its own attention, recurrent and PLE state. In a multi-row decode step without live LoRA, dense projections, mixers, shared experts and the output head process exact single-token rows in balanced groups of up to eight, while all active rows go through the MoE together. New requests enter between steps. A long prefill window can delay decode and cancellation until it finishes.
 
-The default is one active request. Request 1–8 active contexts, each up to `--max-context` including the reply. The engine may admit fewer based on free VRAM, reclaimable expert cache and its VRAM reserve. The first context keeps elastic KV growth when enabled. Admission reserves full KV for each additional active context, so a smaller `--max-context` can admit more clients. When the HTTP server is running, `/health` reports `active_slots` and `cache_slots`. Requests above the active count wait in the HTTP queue.
+The default is one active request. Request 1–32 active contexts (`TINTERO_QWEN4_BATCH`), each up to `--max-context` including the reply. Active admission is decoupled from the 16-token per-sequence verification window and automatically admits fewer slots when free VRAM, reclaimable expert cache, per-slot state, batch workspace scratch and VRAM headroom do not fit every requested context. The first context keeps elastic KV growth when enabled. Admission reserves full KV for each additional active context, so a smaller `--max-context` can admit more clients. When the HTTP server is running, `/health` reports `active_slots` and `cache_slots`. Requests above the active count wait in the HTTP queue.
 
-Concurrent batching works with embedded MTP, explicit `--draft` MTP or DFlash2 drafters, and live LoRA (`TINTERO_QWEN4_LIVE_LORA=1`). You can disable embedded MTP with `TINTERO_QWEN4_MTP=0`. A configured block projection currently uses one active slot.
+Concurrent batching works with embedded MTP, explicit `--draft` MTP or DFlash2 drafters, per-request block projection (`ablate`), and live LoRA (`TINTERO_QWEN4_LIVE_LORA=1`). You can disable embedded MTP with `TINTERO_QWEN4_MTP=0`.
 
-With `TINTERO_QWEN4_PREFIX=1`, each active slot can keep a reusable prompt. Set `TINTERO_QWEN4_CACHE_SLOTS` and `TINTERO_QWEN4_SLOT_PARK_MIB` to keep extra inactive prompts in RAM. The engine evicts the least recently used parked prompt to stay within the configured slot and payload limits. Restoring a prompt copies its KV and checkpoints back to the GPU. An alternating pair of conversations can reuse their prefixes even if only one fits actively. For example, to try the 131,072-token context preset on a memory-constrained card, launch the server with that context and these settings:
+With `TINTERO_QWEN4_PREFIX=1`, each active slot can keep a reusable prompt. Set `TINTERO_QWEN4_CACHE_SLOTS` (up to 64) and `TINTERO_QWEN4_SLOT_PARK_MIB` to keep extra inactive prompts in RAM. The engine evicts the least recently used parked prompt to stay within the configured slot and payload limits. Restoring a prompt copies its KV and checkpoints back to the GPU. An alternating pair of conversations can reuse their prefixes even if only one fits actively. For example, to try the 131,072-token context preset on a memory-constrained card, launch the server with that context and these settings:
 
 ```sh
 export TINTERO_QWEN4_BATCH=2 TINTERO_QWEN4_KV=q8 TINTERO_QWEN4_ELASTIC=1
 export TINTERO_QWEN4_PREFIX=1 TINTERO_QWEN4_CACHE_SLOTS=2 TINTERO_QWEN4_SLOT_PARK_MIB=6144
 export TINTERO_QWEN4_PREFILL_CHUNK=1024 TINTERO_QWEN4_PREFILL_WINDOW=32768
 ```
+
+For more conversations than fit in RAM, set `TINTERO_QWEN4_SLOT_DISK_MIB` and increase `TINTERO_QWEN4_CACHE_SLOTS`. The [disk parking guide](../SETTINGS.md#parking-inactive-conversations-on-disk) covers storage, temporary RAM and a three-conversation benchmark.
 
 With a fresh log directory, the native benchmark uses the GGUF's tokenizer, compares generated token IDs to serial with embedded MTP disabled, and reports admitted widths, overlapping streams, targeted cancellation, slot reuse, time to first token, throughput and sampled memory. Run this with the HTTP server stopped so that both processes do not compete for VRAM:
 
@@ -624,6 +635,12 @@ python3 tools/qwen4_system_prefix_check.py --engine build/tintero \
   --model /path/to/stock.gguf --logs /tmp/qwen4-system-check
 ```
 
+## Reusing repeated text without draft weights
+
+For a single text stream, set `TINTERO_QWEN4_MTP=0` and `TINTERO_QWEN4_SUFFIX_ONLY=1` and omit `--draft`. The engine looks for the last seven tokens in the prompt and previous output, proposes the continuation and verifies it with the target model. A miss uses ordinary decoding. This experiment is off by default. It can speed up repeated code and slow down unrelated text. Images and concurrent serving use ordinary decoding in this mode.
+
+Run `python3 tools/qwen4_suffix_check.py build/tintero /path/to/model.gguf` from the source tree to compare greedy tokens and speed with the option off and on. Each case warms up once before three measured runs.
+
 ## Drafting with the MTP head
 
 Download `mtp-Qwen4-35B-A3B-Q8_0.gguf` from the same repository and start the server with the MTP preset, or pass the file to the engine with `--draft`:
@@ -656,6 +673,10 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_PREFILL_CHUNK` | Prompt tokens per causal subchunk, from 1 to 2048 (default 1024; 2048 on GPUs with at least 60 GiB). |
 | `TINTERO_QWEN4_PLE_ROW_CACHE` | Set to 1 to cache packed rows of file-backed per-layer embeddings in host RAM during prefill and decode. Default 0 outside [automatic gfx1201 reads](#overlapping-ple-reads-across-prompt-windows). |
 | `TINTERO_QWEN4_PLE_ROW_CACHE_MIB` | Row data budget in MiB, default 32. The cache holds at most 131,072 rows and allocates its index separately. |
+| `TINTERO_QWEN4_PLE_VRAM_CACHE_MIB` | Maximum MiB for packed PLE rows and upload scratch in VRAM. Default 0. Requires automatic gfx1201 buffered reads, one sequence, no live LoRA, and Q8_0, Q5_0 or IQ4_NL rows. For a positive budget, the engine prints the allocated size or the reason for skipping the cache to stderr at startup. If allocation fails the engine keeps the host reader. |
+| `TINTERO_QWEN4_PLE_IO_DEPTH` | Linux hybrid cache only. Number of grouped reads to hint ahead in large batches, default 64, maximum 256. Set to 0 to disable the page-aware policy. |
+| `TINTERO_QWEN4_PLE_MTP_HINTS` | Linux hybrid cache with MTP and page read-ahead only. Set to 0 to disable advisory OS page hints for speculative draft tokens. Default 1. |
+| `TINTERO_QWEN4_PLE_STATS` | Set to 1 to print cumulative PLE counters after each protocol prefill and at exit. VRAM hits bypass the RAM counters. Grouped file reads include OS cache hits. With page read-ahead, the log also reports second-window hints and host wait time. |
 | `TINTERO_QWEN4_PLE_READ_AHEAD` | Set to 1 to read rows for one upcoming prompt chunk while the GPU processes the prompt. Enables the row cache. Default 0 outside [automatic gfx1201 reads](#overlapping-ple-reads-across-prompt-windows). |
 | `TINTERO_QWEN4_PLE_NEXT_WINDOW` | With file-backed PLE and read-ahead enabled, set to 1 to fetch up to one more prompt window after the last PLE gather in the current window. Default 0 outside [automatic gfx1201 reads](#overlapping-ple-reads-across-prompt-windows). This can hide random reads on slow storage. It adds cache work and can delay cancellation until the read finishes. A prompt that fits in one window has no following window to fetch. |
 | `TINTERO_QWEN4_DFLASH_PREFILL_WINDOW` | Enable layer-major prefill for text with a sliding-window DFlash2 drafter, elastic KV and offloaded experts. Defaults to 0. Uses the target prefill window below. |
@@ -675,9 +696,10 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_PLE_DIRECT` | Set to `1` to request direct reads of the mapped GGUF shard (default `0`). The startup log reports the selected reader. |
 | `TINTERO_QWEN4_VRAM_RESERVE_MIB` | Extra GPU memory headroom left free when sizing the VRAM expert cache (default 640 MiB). |
 | `TINTERO_QWEN4_ELASTIC` | Elastic CUDA VMM for KV caches and VRAM expert pools (auto on when VMM is supported and full KV exceeds 128 MiB; 0 disables, 1 forces on). |
-| `TINTERO_QWEN4_KV` | KV cache format: `f16` (default, lossless), `q8` (symmetric per-32 Q8_0), or `q4` (asymmetric per-32 Q4_0, 3.2x smaller than FP16 for 512K-1M context). `TINTERO_QWEN4_KV_Q8=1` and `TINTERO_QWEN4_KV_Q4=1` also work. |
+| `TINTERO_QWEN4_KV` | KV cache format: `f16` (default, lossless), `q8` (symmetric per-32 Q8_0), `k8v4` (hybrid Q8_0 keys + asymmetric Q4_0 values, ~21% less KV VRAM and half value bandwidth), or `q4` (asymmetric per-32 Q4_0, 3.2x smaller than FP16 for 512K-1M context). `TINTERO_QWEN4_KV_Q8=1`, `TINTERO_QWEN4_KV_K8V4=1`, and `TINTERO_QWEN4_KV_Q4=1` also work. |
 | `TINTERO_QWEN4_HIT_OVERLAP` | Overlap VRAM-resident decode expert compute with PCIe miss uploads (default 1; 0 disables). Bit-exact. |
-| `TINTERO_QWEN4_CPU_MISS` | Experimental, off by default. Set to 1 to run missed decode and verify experts on the CPU when their weights are already in pinned RAM. Disk misses still use the GPU upload path. Requires x86-64 CUDA with AVX2, FMA and F16C, host preload, hit overlap, separate gate and up tensors, and Q4_K, Q5_K, Q6_K or IQ4_XS blocks. Disables doorbell and cache graphs and zero-copy slabs. CPU computation uses FP32, so tokens can differ. The exit summary prints `qwen4 host experts` when the CPU handled any misses. |
+| `TINTERO_QWEN4_CPU_MISS` | Experimental, off by default. Set to 1 to run missed decode and verify experts on the CPU when their weights are already in pinned RAM. Disk misses still use the GPU upload path. Requires x86-64 CUDA with AVX2, FMA and F16C, host preload, hit overlap, separate gate and up tensors, and Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S or IQ4_XS blocks. Disables doorbell and cache graphs and zero-copy slabs. CPU computation uses Q8_1 INT8 AVX2, so tokens can differ slightly. The exit summary prints `qwen4 host experts` when the CPU handled any misses. |
+| `TINTERO_QWEN4_DOORBELL_CPU` | Set to 1 to overlap host AVX2 INT8 expert evaluation with PCIe DMA uploads inside the doorbell CUDA graph (default 0). Keeps CUDA graphs active while splitting multi-miss layers across PCIe (`TINTERO_QWEN4_DOORBELL_PCIE_FRAC`, default `0.55`) and the CPU pool. Supports Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S and IQ4_XS experts in pinned RAM. |
 | `TINTERO_QWEN4_CPU_MISS_PROMOTE` | Upload a CPU-eligible expert into VRAM after this many recent sightings (default 24, 0 disables promotion). `TINTERO_QWEN4_CPU_MISS_PROMOTE_MAX` caps promotions per layer call (default 1). |
 | `TINTERO_QWEN4_CPU_MISS_THREADS` | Host threads for `TINTERO_QWEN4_CPU_MISS` (defaults to the hardware thread count, capped at 16). Workers spin for up to 2 ms after each call. |
 | `TINTERO_QWEN4_CPU_MISS_CHECK` | Set to 1 to recompute each routed slot on the CPU and report differences from the rows used by the GPU. This diagnostic can read missing weights from disk. Disable it for timing runs. |
@@ -780,6 +802,8 @@ With Q4_K_M, the routed experts take 16.9 GiB and the rest of the model 3.0 GiB,
 Under elastic VMM the cache is an upper limit. KV grows on demand and shrinks the cache when it needs room. When the context limit is set with `--ctx` and its KV does not fit beside resident experts, the engine starts in cache mode by itself, so a long prompt does not run out of memory halfway.
 
 On CUDA, Qwen4 35B-A3B uses smaller prefill buffers when less than 6,400 MiB is free at engine initialization. The defaults become 256 tokens per chunk and 1,024 per window. This can slow down long prompts while preserving the configured context length. From 4,800 to 6,399 MiB free, the engine reserves 832 MiB. Below that range it keeps the usual 640 MiB to leave room for one layer of experts. Explicit environment settings take precedence.
+
+When that reserve does not leave room for the dense weights, one layer of experts and the scratch a long prompt borrows from the expert cache, the engine lowers it and logs the result as `Qwen4 low VRAM`. It first drops to 256 tokens per chunk and 1,024 per window, even if `TINTERO_QWEN4_PREFILL_CHUNK` or `TINTERO_QWEN4_PREFILL_WINDOW` ask for more. If that is still too much it also cuts the headroom to 256 MiB, except on Windows WDDM or when `TINTERO_QWEN4_VRAM_RESERVE_MIB` is set, and warns that a long prompt may run out of GPU memory. On a Tesla T4 with the IQ3_XXS preset and the rest of the card held by another process, the engine kept the configured buffers from about 4.5 GiB free, switched to the small ones below that, and loaded with the warning between 3.3 and 3.8 GiB. With less than about 3.3 GiB free it stops with the free memory it found, what it needed by part and which settings lower the need. Whenever experts go to the cache, the `Qwen4 VRAM budget` line on stderr shows the free memory at load, the reserve and the cache size.
 
 If a startup or prompt setup allocation fails, the engine can reclaim elastic expert memory and retry once. The cache keeps its minimum capacity. A request can still fail if the remaining buffers exceed available VRAM.
 

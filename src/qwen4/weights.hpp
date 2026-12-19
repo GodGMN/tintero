@@ -1,8 +1,15 @@
 #pragma once
 
+#include "arch.hpp"
+
 #include <cstddef>
+#ifdef TINTERO_SYCL
+#include <functional>
+#endif
+#include <span>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,8 +18,11 @@ namespace qwen4 {
 
 using Vec = std::vector<float>;
 struct LoraPair;
+struct SyclDeltaState;
+struct AttentionState;
+class HadamardPlan;
 
-// GGUF quant type IDs supported by native Qwen4 CUDA kernels.
+// GGUF quant type IDs used by the Qwen4 weight decoders.
 enum Quant : uint32_t {
     QUANT_F32     = 0,
     QUANT_F16     = 1,
@@ -32,6 +42,7 @@ enum Quant : uint32_t {
     QUANT_IQ4_XS  = 23,
     QUANT_IQ1_M   = 29,
     QUANT_BF16    = 30,
+    QUANT_TQ1_0   = 34,
 };
 
 struct TensorView {
@@ -51,16 +62,67 @@ struct TensorView {
 };
 
 // GGUF dimensions are returned in file order. Dimension zero varies fastest.
+// The card cannot hold the dense weights and one layer of routed experts beside the reserve.
+struct GpuBudgetError : std::runtime_error {
+    GpuBudgetError(size_t free_b, size_t total_b, size_t reserve_b, size_t dense_b, size_t layer_b, bool capped_)
+        : std::runtime_error("Qwen4 GPU: not enough GPU memory for the dense weights and one layer of experts"),
+          free_bytes(free_b), total_bytes(total_b), reserve_bytes(reserve_b), dense_bytes(dense_b),
+          layer_bytes(layer_b), capped(capped_) {}
+    size_t free_bytes;      // free VRAM at load, after TINTERO_QWEN4_VRAM_CAP_MIB
+    size_t total_bytes;
+    size_t reserve_bytes;   // smallest reserve candidate
+    size_t dense_bytes;
+    size_t layer_bytes;     // largest single layer of routed experts
+    bool capped;            // free_bytes comes from TINTERO_QWEN4_VRAM_CAP_MIB
+};
+
 class Weights {
 public:
+#ifdef TINTERO_SYCL
+    struct SyclOptions {
+        bool cpu = false;
+        bool scalar_reference = false;
+        bool preload_experts = false;
+        size_t cache_mib = 512;
+        bool xmx = false;
+    };
+    Weights(const std::string& path, SyclOptions options);
+    static constexpr size_t prompt_batch = 256;
+    static constexpr bool is_prompt_batch(size_t n) {
+        return n == 4 || n == 8 || n == 16 || n == 32 || n == 64 || n == 128 || n == prompt_batch;
+    }
+    bool can_batch() const;
+    int greedy(const std::string& name, const Vec& x);
+    bool attention_block(const std::string& prefix, const Vec& x,
+                         std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
+                         const std::function<void()>& prepare_selections = {});
+    bool recurrent_block(const std::string& prefix, const Vec& x,
+                         size_t key_heads, size_t heads, float eps,
+                         std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1);
+    bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
+                    size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
+    bool mix_streams(const std::string& down, const std::string& up,
+                     const Vec& x, size_t width, size_t batch, Vec& result);
+    bool mul_batch(const std::string& name, const Vec& x, Vec& result);
+    enum class ExpertBatch { none, routed, complete };
+    ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
+                             const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch = 1);
+#else
     // draft_path: the MTP head or DFlash2 drafter GGUF, or empty. An MTP head's block keeps its
     // name (blk.N after the main blocks) and its other tensors get the prefix "mtp.". A DFlash2
     // drafter's tensors all get the prefix "dflash.".
     explicit Weights(const std::string& path, const std::string& draft_path = "",
                      const std::vector<std::string>& lora_args = {});
+#endif
     ~Weights();
     Weights(const Weights&) = delete;
     Weights& operator=(const Weights&) = delete;
+
+    const Arch& arch() const;
+    // The weights stored folded with a Hadamard rotation and the transform each expects of its input.
+    const HadamardPlan& hadamard() const;
+    // The model's metadata key for a field: its architecture name, a dot and the field.
+    std::string key(const std::string& field) const { return arch().key(field); }
 
     bool has(const std::string& name) const;
     std::vector<int64_t> dims(const std::string& name) const;
@@ -79,13 +141,19 @@ public:
     // Host reference accessors (kept for CPU reference verification & metadata).
     Vec row(const std::string& name, int64_t index);
     Vec tensor(const std::string& name);
+    // W·x for the weight as trained: the input of a folded weight is transformed first.
     Vec mul(const std::string& name, const Vec& x, int expert = -1);
 
     // GPU-resident engine accessors.
     // Uploads model weights to VRAM in priority order, leaving at least `reserve_bytes` free.
     // `resident_extra`: memory that must stay free beside fully resident routed experts (the elastic KV growth up to
     // the context limit); when it does not fit, the experts go to the VRAM expert cache, which can give memory back.
-    void prepare_gpu(size_t reserve_bytes, size_t resident_extra = 0, bool skip_mtp = false);
+    // `reserve` holds one or more candidates, largest first, and `borrow` the room each one needs in the expert
+    // cache above a single layer of experts. The first candidate that leaves room for the dense weights and that
+    // cache is used, or the last one when none does. Returns its index. Throws GpuBudgetError when the experts
+    // need the cache and not even one layer of them fits.
+    int prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra = 0,
+                    bool skip_mtp = false);
     // Returns descriptor for a tensor (data is a GPU pointer when on_gpu is true).
     TensorView view(const std::string& name) const;
     // Uploads a small tensor unpacked to FP32 on GPU (cached by name).
@@ -100,6 +168,8 @@ public:
     int expert_lora_rank() const;
     // Nonzero when the routed experts did not fit: the GPU memory left for a cache of them.
     size_t expert_cache_bytes() const;
+    // True when no reserve candidate left the room a long prompt borrows from the expert cache.
+    bool reserve_tight() const;
     int gpu_expert_layers() const;
     int total_expert_layers() const;
     const std::vector<std::string>& shard_paths() const;

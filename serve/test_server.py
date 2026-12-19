@@ -232,7 +232,19 @@ class MaxTokens(unittest.TestCase):
                 self.assertEqual(b["error"]["code"], "context_length_exceeded")
                 self.assertEqual(b["error"]["type"], "invalid_request_error")
                 self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
+                self.assertIn(f"({CTX_SLACK} reserved,", b["error"]["message"])
                 self.assertIn(f"max tokens ({CTX})", b["error"]["message"])   # (the counts kept)
+
+    def test_budget_hitting_exact_context_explains_reserved_slack(self):
+        _, _, pt0, _ = self.call("openai", max_tokens=1)
+        max_new = CTX - pt0
+        room = CTX - CTX_SLACK - pt0
+        s, b, _, _ = self.call("openai", max_tokens=max_new)
+        self.assertEqual(s, 400, b)
+        msg = b["error"]["message"]
+        self.assertEqual(b["error"]["code"], "context_length_exceeded")
+        self.assertIn(f"({CTX_SLACK} reserved, {room} available)", msg)
+        self.assertIn(f"prompt ({pt0} tokens) + max tokens ({max_new}) exceeds the context", msg)
 
     def test_unset_budget_with_a_near_full_prompt(self):
         _, _, pt0, _ = self.call("openai", max_tokens=1)
@@ -1828,10 +1840,13 @@ class RequestSettings(unittest.TestCase):
             "inkling2-mini": (ChatTemplate(ROOT / "tools/ik2/chat_template.jinja"),
                               {"temperature": 1.0, "top_p": 1.0},
                               "Thinking effort level: 0.9", "Thinking effort level: 0.2"),
-            "qwen4": (ChatTemplate(source="effort={{ reasoning_effort }}", tokenizer_pre="qwen4"),
+            "qwen4": (ChatTemplate(source="effort={{ reasoning_effort | default('auto') if enable_thinking else 'none' }}",
+                                   tokenizer_pre="qwen4"),
                       {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
                        "presence_penalty": 0.0, "repetition_penalty": 1.0}, "effort=high", "effort=low"),
         }
+        # The B50 benchmarks use greedy decoding. Only the resident presets disable thinking.
+        b50_effort = {"sycl-b50.json": "auto", "sycl-b50-resident.json": "none", "sycl-b50-32k.json": "none"}
         for family, (template, expected, high, low) in profiles.items():
             presets = sorted((ROOT / "docs" / family).glob("*.json"))
             self.assertTrue(presets, family)
@@ -1841,14 +1856,34 @@ class RequestSettings(unittest.TestCase):
                     with unittest.mock.patch.multiple(self.svc, template=template, default_effort=cfg["reasoning_effort"],
                                                       sampling_defaults=sampling_defaults_from_config(cfg)):
                         self.assertEqual(self.chat()[0], 200)
-                        self.assertIn(high, self.engine.tok.decode(self.engine.last_prompt))
-                        repro = preset.name == "ik2-mini-gfx1201-dflash2-repro.json"
-                        defaults = dict(expected, temperature=0.0) if repro else expected
+                        if preset.name in b50_effort:
+                            effort = "effort=" + b50_effort[preset.name]
+                            defaults = {"temperature": 0.0}
+                            self.assertEqual(cfg["sampling"], defaults)
+                        else:
+                            effort = high
+                            repro = preset.name == "ik2-mini-gfx1201-dflash2-repro.json"
+                            defaults = dict(expected, temperature=0.0) if repro else expected
+                        self.assertIn(effort, self.engine.tok.decode(self.engine.last_prompt))
                         self.assertEqual({k: self.engine.last_sampling.get(k) for k in defaults}, defaults)
-                        override = 1.0 if repro else 0.0
+                        override = 1.0 if defaults["temperature"] == 0.0 else 0.0
                         self.assertEqual(self.chat(temperature=override, reasoning_effort="low")[0], 200)
                         self.assertEqual(self.engine.last_sampling["temperature"], override)
                         self.assertIn(low, self.engine.tok.decode(self.engine.last_prompt))
+
+    def test_inkling_cuda_presets_enable_decode_perf_flags(self):
+        presets = sorted((ROOT / "docs/inkling2-mini").glob("*.json"))
+        cuda_presets = [
+            p for p in presets
+            if json.loads(p.read_text(encoding="utf-8")).get("backend", "cuda") == "cuda"
+        ]
+        self.assertGreaterEqual(len(cuda_presets), 11)
+        for preset in cuda_presets:
+            with self.subTest(preset=preset.name):
+                env = json.loads(preset.read_text(encoding="utf-8")).get("env", {})
+                self.assertEqual(env.get("IK2_GATE_BF16"), "1")
+                self.assertEqual(env.get("IK2_GATE_TILE"), "64")
+                self.assertEqual(env.get("IK2_Q8_UNROLL"), "1")
 
     def test_top_k_and_min_p_off_win_over_the_run_config(self):
         """The page's Top-k / Min-p "off" (0, sent as such): the run config's applied while the page said off; and /health shows the config's min-p, so the page's slider starts at the model's own."""

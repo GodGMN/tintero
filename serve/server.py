@@ -19,6 +19,7 @@ import argparse
 import collections
 import contextlib
 import dataclasses
+import glob
 import base64
 import bisect
 import hashlib
@@ -217,6 +218,31 @@ class MockEngine:
                 t = LpToken(t)
                 t.lp = (0.0, [(int(t), 0.0)] if n_top > 0 else [])
             yield t
+
+
+class LoadableMockEngine(MockEngine):
+    """The mock engine with a lifecycle (`--engine mock` with --start-unloaded or --idle-unload): alive, close, restart.
+    A load takes TINTERO_MOCK_LOAD_S seconds (0); one that fails says so (TINTERO_MOCK_LOAD_FAIL=1)."""
+
+    def __init__(self, *a, start: bool = True, **k):
+        super().__init__(*a, **k)
+        self.running, self.ended, self.loads = start, not start, 0
+
+    def alive(self):
+        return self.running
+
+    def close(self):
+        self.running = False
+
+    def exit_code(self):
+        return None
+
+    def restart(self):
+        time.sleep(float(os.environ.get("MAYA_MOCK_LOAD_S", "0") or 0))
+        if os.environ.get("MAYA_MOCK_LOAD_FAIL", "") not in ("", "0"):
+            raise RuntimeError("the mock engine was told to fail its load (TINTERO_MOCK_LOAD_FAIL)")
+        self.loads += 1
+        self.running, self.ended = True, False
 
 
 class FairLock:
@@ -855,6 +881,20 @@ def narrate_start(done: threading.Event, heartbeat=20.0) -> None:
         print(f"[tintero] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
+class NoProcess:
+    """The process of an engine that has not started yet (start_unloaded): nothing to ask, wait for or end."""
+    pid = returncode = stdin = stdout = None
+
+    def poll(self):
+        return 0
+
+    def wait(self, timeout=None):
+        return None
+
+    def kill(self):
+        pass
+
+
 class StrataEngine:
     """The resident engine: `tintero --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -868,7 +908,8 @@ class StrataEngine:
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
-                 env: dict | None = None):
+                 env: dict | None = None, start: bool = True):
+        """start=False (start_unloaded): everything but the process; restart() starts it, as after an idle unload."""
         self.protocol_ready = False
         self._loaded_loras = set()
         self._lora_lock = threading.Lock()
@@ -879,13 +920,9 @@ class StrataEngine:
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--model")}
         self.model_path = paths.get("--native") or paths.get("--pack") or paths.get("--model", "pack/full")
         self.log_path = log
-        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
-        loading = threading.Event()                     # set once READY: the narrator below stops
-        if log:
-            threading.Thread(target=narrate_start, args=(loading,), daemon=True).start()
-        self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
-        self.max_context = 0
+        # a restart keeps the context it had until READY: the requests that come in meanwhile queue for the load,
+        # where a 0 sent them a 503 ("the model is starting") from their size check
+        self.max_context = self.__dict__.get("max_context", 0)
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_wrap = False            # ... and WRAP: a request still thinking closes it and answers (shutdown)
         self.multi = 0                   # READY ... multi=<n>: n conversations at once (requests tagged rid=<id>)
@@ -902,6 +939,16 @@ class StrataEngine:
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
+        if not start:
+            self.proc, self.ended, self.lines = NoProcess(), True, queue.Queue()
+            return
+        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
+        loading = threading.Event()                     # set once READY: the narrator below stops
+        if log:
+            threading.Thread(target=narrate_start, args=(loading,), daemon=True).start()
+        self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
+        ready_ctx = 0
         for line in self.proc.stdout:
             if line.startswith("NOTE "):
                 print("[tintero] " + line[5:].strip(), flush=True)
@@ -911,17 +958,18 @@ class StrataEngine:
                     self.info[k] = int(v) if v.lstrip("-").isdigit() else v
             if line.startswith("READY"):
                 f = line.split()
-                self.max_context = int(f[1])
+                ready_ctx = int(f[1])
                 self.can_stop = "stop" in f[2:]
                 self.can_wrap = "wrap" in f[2:]
                 self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
                 break
         loading.set()
-        if self.max_context <= 0:
+        if ready_ctx <= 0:
             # its output closed: it is gone, even before the OS says so (as _pump) - alive() is False at once, not
             # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
             self.ended = True
             raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
+        self.max_context = ready_ctx
         # (from midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
         if self.info.get("engine"):
@@ -1097,6 +1145,13 @@ class StrataEngine:
         except (OSError, subprocess.TimeoutExpired):
             pass
 
+    def abort_start(self):
+        """The server stops while restart() is still waiting for READY: end that half-started engine now (its start
+        then fails), so nothing is left holding the GPU."""
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            self.proc.kill()
+            self.proc.wait(timeout=20)
+
     def exit_code(self):
         try:
             return self.proc.wait(timeout=5)
@@ -1110,7 +1165,8 @@ class StrataEngine:
             self.proc.wait(timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             pass
-        wait_gpu_release(self.proc.pid)
+        if self.proc.pid is not None:                   # (not a NoProcess: start_unloaded's first load)
+            wait_gpu_release(self.proc.pid)
         self._lora_replies.put(None)
         with self._routes_lock:                         # requests still waiting on the dead one: it is gone
             for q in self._routes.values():
@@ -1663,7 +1719,9 @@ class Vision:
 
     """
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None, engine_model: Path | None = None):
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, engine_model: Path | None = None,
+                 start: bool = True):
+        """start=False (start_unloaded): the encoder process starts with the model (load), or with the first image."""
         args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]]
         if cfg.get("gpu"):
             args.append("--gpu")
@@ -1686,11 +1744,30 @@ class Vision:
         self.lock = threading.RLock()
         self.shutdown = threading.Event()
         self.cache: dict[str, tuple[Path, int | list[int]]] = {}
+        self.ready_line = ""
+        if not start:
+            return
         try:
             self._start()
         except BaseException:
             self._workdir.cleanup()
             raise
+
+    @property
+    def loaded(self) -> bool:
+        return self.proc is not None
+
+    def start_encoder(self):
+        """Start the encoder now (the model loads), unless it runs.  The embeddings already made stay cached."""
+        with self.lock:
+            if self.proc is None:
+                self._start()
+
+    def stop_encoder(self):
+        """End the encoder with the model (idle unload): its GPU memory and RAM come back.  An image encode holds the
+        whole FIFO, so none runs now; the next load or the next image starts it again."""
+        with self.lock:
+            self._stop(graceful=True)
 
     def _check_cancel(self, cancel):
         check_media_cancel(self.shutdown)
@@ -1999,6 +2076,105 @@ class Vision:
             self._stop(graceful=True)
 
 
+def engine_info_path(config_path: str | None) -> Path | None:
+    """Where start_unloaded keeps the engine's last READY / INFO for this run config: a state directory
+    ($XDG_STATE_HOME/tintero, ~/.local/state/tintero, %LOCALAPPDATA%\\tintero on Windows), one file per config."""
+    if not config_path:
+        return None
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        base = Path(os.environ["LOCALAPPDATA"]) / "tintero"
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "tintero"
+    tag = hashlib.sha256(str(Path(config_path).resolve()).encode("utf-8")).hexdigest()[:16]
+    return base / f"engine-info-{Path(config_path).stem}-{tag}.json"
+
+
+def engine_info_key(engine) -> dict | None:
+    """What an engine's INFO holds for: its command and its model file (path, size, mtime).  Another model, a rebuilt
+    pack or other arguments make a saved INFO stale."""
+    spawn = getattr(engine, "spawn", None)
+    if not spawn:
+        return None
+    exe, args, cwd, _, _ = spawn
+    model = Path(cwd or ".") / getattr(engine, "model_path", "")
+    try:
+        st = model.stat()
+    except OSError:
+        return None
+    return {"exe": str(exe), "args": [str(x) for x in args], "model": str(model.resolve()),
+            "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def read_engine_info(path: Path | None, key: dict | None) -> dict | None:
+    """The saved READY / INFO when it still matches `key`, else None (missing, unreadable or stale)."""
+    if path is None or key is None:
+        return None
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict) or saved.get("key") != key or not isinstance(saved.get("info"), dict):
+        return None
+    return saved
+
+
+def write_engine_info(path: Path | None, key: dict | None, engine) -> None:
+    """Save a loaded engine's READY / INFO for the next start_unloaded start.  A cache that cannot be written is
+    skipped: the next start shows empty fields until its first load."""
+    if path is None or key is None:
+        return
+    saved = {"key": key, "max_context": int(getattr(engine, "max_context", 0) or 0),
+             "multi": int(getattr(engine, "multi", 0) or 0), "info": dict(getattr(engine, "info", {}) or {})}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(saved, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"[tintero] could not save the engine's info in {path}: {e}", flush=True)
+
+
+def gguf_architecture(model_path: Path) -> str | None:
+    """Read general.architecture from a GGUF header, or None if unavailable."""
+    from gguf_reader import GGUFFile
+
+    try:
+        arch = GGUFFile(model_path).metadata.get("general.architecture")
+    except (OSError, ValueError, EOFError, KeyError, IndexError, struct.error):
+        return None
+    return arch if isinstance(arch, str) and arch else None
+
+
+def gguf_sampling_defaults(model_path: Path) -> tuple[dict, dict]:
+    """Read architecture-aware fallback sampling defaults from a GGUF header."""
+    from gguf_reader import GGUFFile
+
+    try:
+        md = GGUFFile(model_path).metadata
+    except (OSError, ValueError, EOFError, KeyError, IndexError, struct.error):
+        return {}, {}
+    if md.get("general.architecture") != "qwen35":
+        return {}, {}
+    out: dict[str, object] = {}
+    temp = md.get("general.sampling.temp")
+    if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp >= 0:
+        out["temperature"] = round(float(temp), 6)
+    top_p = md.get("general.sampling.top_p")
+    if isinstance(top_p, (int, float)) and not isinstance(top_p, bool) and 0 < top_p <= 1:
+        out["top_p"] = round(float(top_p), 6)
+    top_k = md.get("general.sampling.top_k")
+    if isinstance(top_k, int) and not isinstance(top_k, bool) and 0 <= top_k <= TOP_K_MAX:
+        out["top_k"] = top_k
+    out.setdefault("temperature", 1.0)
+    out.setdefault("top_p", 0.95)
+    out.setdefault("top_k", 20)
+    out["min_p"] = 0.0
+    out["presence_penalty"] = 0.0
+    out["repetition_penalty"] = 1.0
+    tool_out = {"presence_penalty": 1.5}
+    return out, tool_out
+
+
 def trained_context(model_path: Path) -> int | None:
     """Read the declared context length from the configured GGUF's header."""
     from gguf_reader import GGUFFile
@@ -2009,6 +2185,24 @@ def trained_context(model_path: Path) -> int | None:
         return None
     context = metadata.get(f"{metadata.get('general.architecture', '')}.context_length")
     return context if isinstance(context, int) and context > 0 else None
+
+
+GGUF_QUANT = re.compile(r"(?:^|[-_.])((?:I?Q|TQ)\d(?:_[A-Z0-9]+)*|MXFP4|NVFP4|BF16|F16|F32)$", re.I)
+
+
+def model_weights(model_path: Path) -> dict:
+    """/metrics' engine `weights`, for the Monitor's Model card: the GGUF's name without its shard number, the
+    quantization that name ends with (None when it names none) and the size of every shard (None when not found)."""
+    name = re.sub(r"-\d{5}-of-\d{5}$", "", model_path.stem)
+    quant = GGUF_QUANT.search(name)
+    shards = [model_path] if name == model_path.stem else sorted(model_path.parent.glob(f"{glob.escape(name)}-*-of-*.gguf"))
+    size = 0
+    for shard in shards:
+        try:
+            size += shard.stat().st_size
+        except OSError:
+            pass
+    return {"name": name, "quant": quant.group(1).upper() if quant else None, "bytes": size or None}
 
 
 def gpu_list(cfg: dict) -> list[int]:
@@ -2111,10 +2305,15 @@ def detect_ablation_target(cfg: dict) -> str | None:
                 if isinstance(blocks, int) and isinstance(nextn, int) and width == 2048 and blocks - nextn == 40:
                     return "qwen4"
                 return None
+            if arch == "qwen35":
+                return None
             if arch in ("inkling2_loop", "inkling2"):
                 return "ik2" if md.get(f"{arch}.embedding_length") == 2304 else None
             return None
     name = str(cfg.get("model_name") or "").lower()
+    model_arg = str(args[args.index("--model") + 1]).lower() if "--model" in args[:-1] else ""
+    if name.startswith("loyal") or "qwen35" in name or "loyal" in model_arg or "qwen35" in model_arg:
+        return None
     if cfg.get("tokenizer_from_model") is True or name.startswith("qwen4"):
         return "qwen4"
     tok = str(cfg.get("tokenizer") or "").replace("\\", "/")
@@ -2513,10 +2712,11 @@ class Service:
 
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
-                 fit_max_tokens: bool = False):
+                 fit_max_tokens: bool = False, tool_sampling_defaults: dict | None = None):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
+        self.tool_sampling_defaults = dict(tool_sampling_defaults or {})  # overrides applied when tools are present
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
@@ -2554,12 +2754,21 @@ class Service:
         self.runtime_config: dict | None = None          # allowlisted safe config summary for GET /metrics
         self._config_lock = threading.Lock()             # serialize context and thinking budget writes
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
+        self.weights = None                              # the model file: name, quantization, size (model_weights)
         self.reload = None                               # a context change: {state, from, to, started, error}
         # "idle_unload_s" / --idle-unload: after this long without a request the engine ends, giving back its GPU
         # memory and its pinned RAM, and the next request starts it again (0: never).
         self.idle_unload_s = 0.0
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
+        # "start_unloaded" / --start-unloaded: the server listens with the model not loaded, as after an idle unload,
+        # and the first request that needs the engine loads it
+        self.start_unloaded = False
+        self.loading = False                             # ensure_engine is starting the engine now
+        self.load_error = None                           # why the last load failed (/health), None after a good one
+        self.load_checks = []                            # (engine) -> None or why it cannot serve: run after a load
+        self.engine_info_path = None                     # start_unloaded's saved READY / INFO (write_engine_info)
+        self._loaded_once = False
         self.updater = Updater(MAYA_VERSION)             # About > Updates: is a newer release out
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
         # encodes to its TEXT pieces, whose ids occur inside ordinary answers -
@@ -2740,20 +2949,74 @@ class Service:
         with self._engine_start:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
-            if self.unloaded:
+            was_unloaded = self.unloaded
+            if self.unloaded and self.start_unloaded and not self._loaded_once:
+                print("[tintero] loading the model for the first request (a minute or so) ...", flush=True)
+            elif self.unloaded:
                 print("[tintero] loading the model again after an idle unload (a minute or so) ...", flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
                 print(f"[tintero] the engine had stopped (exit code {code}); starting it again "
                       "(a minute or two) ...", flush=True)
-            self.engine.restart()
-            self.unloaded = False
+            with self.status_lock:
+                self.loading, self.unloaded = True, False
+            t0 = time.time()
+            try:
+                # the encoder first, as at a start: the engine sizes its caches from the GPU memory left free
+                if isinstance(self.vision, Vision):
+                    self.vision.start_encoder()
+                self.engine.restart()
+                for check in self.load_checks:
+                    why = check(self.engine)
+                    if why:
+                        raise RuntimeError(why)
+            except Exception as e:
+                why = str(e) or type(e).__name__
+                print(f"[tintero] the model did not load: {why}", flush=True)
+                self._end_failed_load()
+                with self.status_lock:
+                    self.load_error, self.unloaded, self.loading = why, was_unloaded, False
+                raise EngineDied(f"the model did not load: {why}") from e
+            with self.status_lock:
+                self.load_error, self.loading = None, False
+            first, self._loaded_once = not self._loaded_once, True
+            if was_unloaded:
+                self.engine.load_s = round(time.time() - t0, 1)
+            if self.start_unloaded:
+                write_engine_info(self.engine_info_path, engine_info_key(self.engine), self.engine)
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
             # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
-            print("[tintero] the engine is running again", flush=True)
+            if first and self.start_unloaded:
+                print(f"[tintero] the model is loaded ({time.time() - t0:.0f} s, context "
+                      f"{self.engine.max_context} tokens)", flush=True)
+            else:
+                print("[tintero] the engine is running again", flush=True)
+
+    def loading_needed(self) -> bool:
+        """The engine is not running: the request that has its turn now waits for a load first."""
+        return hasattr(self.engine, "alive") and not self.engine.alive()
+
+    def _end_failed_load(self):
+        """A load that failed (or whose checks did not pass) leaves nothing behind on the GPU: the engine it started,
+        if it did, and the encoder."""
+        if hasattr(self.engine, "alive") and self.engine.alive() and hasattr(self.engine, "close"):
+            with contextlib.suppress(Exception):
+                self.engine.close()
+        if hasattr(self.engine, "abort_start"):
+            self.engine.abort_start()
+        self.engine.ended = True
+        if isinstance(self.vision, Vision):
+            with contextlib.suppress(Exception):
+                self.vision.stop_encoder()
+
+    def stop_loading(self):
+        """The server is stopping: a load still in progress ends now (the request waiting for it fails)."""
+        if self.loading and hasattr(self.engine, "abort_start"):
+            print("[tintero] stopping: the model was still loading - its engine is ended", flush=True)
+            self.engine.abort_start()
 
     def unload(self, idle_for: float | None = None) -> str:
         """End the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, a context
@@ -2778,6 +3041,8 @@ class Service:
             pid = getattr(getattr(self.engine, "proc", None), "pid", None)
             if pid is not None:
                 wait_gpu_release(pid)
+            if isinstance(self.vision, Vision):         # the encoder goes with the model
+                self.vision.stop_encoder()
             self.unloaded = True
             print(f"[tintero] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''} (GPU memory and the "
                   "RAM tier given back); the next request loads it again", flush=True)
@@ -2812,11 +3077,13 @@ class Service:
         with self.status_lock:
             return bool(self.reload) and self.reload.get("state") in ("waiting", "running")
 
-    def context_room(self, prompt_tokens: int) -> int:
-        """The Inkling engine accepts the final position. Strata reserves eight slots."""
+    def context_slack(self) -> int:
+        """The Inkling engine accepts the final position. Qwen4 reserves eight slots."""
         info = getattr(self.engine, "info", {}) or {}
-        slack = 0 if info.get("engine_kind") == "ik2" else CTX_SLACK
-        return self.engine.max_context - slack - prompt_tokens
+        return 0 if info.get("engine_kind") == "ik2" else CTX_SLACK
+
+    def context_room(self, prompt_tokens: int) -> int:
+        return self.engine.max_context - self.context_slack() - prompt_tokens
 
     def context_limits(self) -> dict:
         """The web app's Context size: the range it offers, a reload's state and how long the last load took."""
@@ -2857,14 +3124,23 @@ class Service:
         with self.fifo:                                  # the request in flight finishes first
             with self.status_lock:
                 self.reload["state"] = "running"
+            # Only VRAM-backed Inkling slots divide the requested context.
+            info = getattr(self.engine, "info", {}) or {}
+            parked = any(int(info.get(key) or 0) > 0 for key in ("slot_park_mib", "slot_disk_mib")) and int(getattr(self.engine, "multi", 0) or 0) <= 1
+            cache_slots = int(info.get("cache_slots", 1)) if info.get("engine_kind") == "ik2" and not parked else 1
+            if self.unloaded and hasattr(self.engine, "alive") and not self.engine.alive():
+                # the model is not loaded: nothing to restart - the next load starts with the new size
+                if hasattr(self.engine, "set_context"):
+                    self.engine.set_context(n * cache_slots)
+                self.engine.max_context = n
+                self._save_context(n * cache_slots)
+                print(f"[tintero] context set to {n} tokens: the model loads with it on the next request", flush=True)
+                with self.status_lock:
+                    self.reload.update(state="done", error=None, ended=time.time(), context=n)
+                return
             print(f"[tintero] reloading the model with a {n}-token context (was {old}) ...", flush=True)
             err = None
             t0 = time.time()
-            # Inkling reports per-conversation capacity in READY and takes the sum across caches in --max-context,
-            # except when pinned host slot parking keeps --max-context per slot.
-            info = getattr(self.engine, "info", {}) or {}
-            host_park = int(info.get("slot_park_mib", 0) or 0) > 0
-            cache_slots = int(info.get("cache_slots", 1)) if info.get("engine_kind") == "ik2" and not host_park else 1
             try:
                 self._restart_with(n, cache_slots)
                 self.engine.load_s = round(time.time() - t0, 1)
@@ -2971,6 +3247,8 @@ class Service:
                     continue
                 if not waiting or oldest < QUEUE_WEDGED_S or time.monotonic() - warned < QUEUE_WARN_S:
                     continue
+                if self.loading:                        # (they wait for the model to load: a long load is no wedge)
+                    continue
                 warned = time.monotonic()
                 with self.status_lock:
                     s = dict(self.status)
@@ -3049,7 +3327,7 @@ class Service:
         elif s.get("busy"):
             state = "generating"
         else:
-            state = "unloaded" if self.unloaded else "idle"
+            state = "unloaded" if self.unloaded else "loading" if self.loading else "idle"
         live = {"state": state, "queued": s.get("queued", 0), "active": active,  # (answering at once: --parallel)
                 "media_preparation": media,
                 "writing": writing,
@@ -3070,7 +3348,8 @@ class Service:
                   "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {}),
                   "tintero_version": MAYA_VERSION, "maya_version": MAYA_VERSION,   # (maya_version: the older name)
-                  "trained_context": self.trained_context}
+                  "trained_context": self.trained_context,
+                  **({"weights": self.weights} if self.weights else {})}
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine)
         totals["expert_hit_rate"] = round(totals["expert_hits"] / totals["expert_lookups"], 4) \
@@ -3312,16 +3591,20 @@ class Service:
     def _completion_budget(self, prompt_tokens, max_new):
         if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
             raise BadBody(503, "the model is starting; try again in a moment")
+        slack = self.context_slack()
         room = self.context_room(prompt_tokens)
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
-                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
+                slack_note = f" ({slack} reserved)" if slack else ""
+                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens{slack_note}; prompt "
                                       f"({prompt_tokens} tokens) leaves no room to answer in the context; requests are "
                                       "never truncated")
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
-                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
+                avail = max(0, room)
+                slack_note = f" ({slack} reserved, {avail} available)" if slack else f" ({avail} available)"
+                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens{slack_note}; prompt "
                                       f"({prompt_tokens} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
@@ -4004,12 +4287,15 @@ class Service:
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
         defaults = self.sampling_defaults                     # the run config's
-        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
+        tool_defaults = getattr(self, "tool_sampling_defaults", None) if tools else None
+        if defaults or tool_defaults:  # the request's own fields win (explicit 0 stays greedy / disables penalty)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**defaults, **req_values}
+            sampling = {**defaults, **(tool_defaults or {}), **req_values}
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         def new_parser(in_thinking=None):
+            if hasattr(self.template, "output_parser"):
+                return self.template.output_parser()
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
@@ -4084,9 +4370,10 @@ class Service:
         try:
             yield from self._queue_wait(hold, cancel)   # (keep-alives while queued; the turn taken there)
             with self._turn(hold, cancel):
-                with self.status_lock:
-                    self.status["queued"] -= 1
-                    queued = False
+                if not self.loading_needed():
+                    with self.status_lock:
+                        self.status["queued"] -= 1
+                        queued = False
                 waited = time.monotonic() - asked
                 if waited >= QUEUE_LOG_S:               # a long wait is worth a line: it is what a wedged FIFO looked like
                     print(f"[tintero] this request waited {waited:.0f} s for the engine "
@@ -4098,6 +4385,9 @@ class Service:
                     raise ValueError("the server is stopping: send the request again once the model is back")
                 self.ensure_engine()   # after an idle unload, if it died in an earlier request
                 with self.status_lock:
+                    if queued:                           # (it waited for the load as queued: /v1/status shows it)
+                        self.status["queued"] -= 1
+                        queued = False
                     self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                        started=time.time(), tool=None, tail="", max_tokens=max_new)
                     self.latest_request = stat
@@ -5302,7 +5592,7 @@ def make_handler(svc: Service):
                     rec["reasoning_effort"] = (effort_name if named else effort_level)(
                         svc.default_effort) or svc.default_effort
                 engine_info = getattr(svc.engine, "info", {})
-                slot_info = {key: engine_info[key] for key in ("cache_slots", "active_slots", "slot_park_mib")
+                slot_info = {key: engine_info[key] for key in ("cache_slots", "active_slots", "slot_park_mib", "slot_disk_mib")
                              if key in engine_info}
                 status = "reloading" if svc.reloading() else "ok"
                 engine_ready = getattr(svc.engine, "ready", getattr(svc.engine, "alive", None))
@@ -5316,6 +5606,9 @@ def make_handler(svc: Service):
                                  # videos: as /v1/models' input_modalities
                                  "videos": svc.supports_video(),
                                  "version": MAYA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
+                                 # start_unloaded: the server started without the model; load_error: why the last
+                                 # load failed (the next request tries again), None after a good one
+                                 "start_unloaded": bool(svc.start_unloaded), "load_error": svc.load_error,
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
@@ -5350,7 +5643,7 @@ def make_handler(svc: Service):
                 if self._authorized():
                     loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
                     model = {"id": svc.model, "object": "model",
-                             "status": {"value": "loaded" if loaded else "unloaded"},
+                             "status": {"value": "loaded" if loaded else "loading" if svc.loading else "unloaded"},
                              "meta": {"n_ctx": svc.engine.max_context},
                              # (the same capacity under the name generic OpenAI-compatible
                              # clients read on a model listing: pi-ai discovery, open-webui, llama.cpp's server clients, ... - n_ctx stays above;
@@ -5361,7 +5654,7 @@ def make_handler(svc: Service):
                                               ["text", "image", "video"] if svc.supports_video() else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
-                    models = [model] if loaded or svc.unloaded or svc.live_lora else []
+                    models = [model] if loaded or svc.unloaded or svc.loading or svc.live_lora else []
                     if svc.live_lora:
                         models.extend({**model, "id": name, "parent": svc.model}
                                       for name in svc.live_lora.names())
@@ -5542,7 +5835,7 @@ def make_handler(svc: Service):
             if model != svc.model:
                 self._json(404, {"error": {"message": "model not found"}})
                 return
-            if hasattr(svc.engine, "alive") and not svc.engine.alive() and not svc.unloaded:
+            if hasattr(svc.engine, "alive") and not svc.engine.alive() and not (svc.unloaded or svc.loading):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
             defaults = svc.sampling_defaults
@@ -5934,6 +6227,59 @@ def checked_config_effort(cfg: dict, template, maya: bool) -> dict:
     return cfg
 
 
+def _parse_sampling_block(block: dict | None, label: str = "sampling") -> dict:
+    out = {}
+    for key, value in (block or {}).items():
+        if value is None:
+            continue
+        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if key == "temperature":
+            if not number or value < 0:
+                raise SystemExit(f"[tintero] config {label}.temperature={value!r}: expected a number >= 0 (0 = greedy)")
+            out[key] = float(value)
+        elif key == "top_p":
+            if not number or not 0 < value <= 1:
+                raise SystemExit(f"[tintero] config {label}.top_p={value!r}: expected 0 < top_p <= 1")
+            out[key] = float(value)
+        elif key == "min_p":
+            if not number or not 0 <= value <= 1:
+                raise SystemExit(f"[tintero] config {label}.min_p={value!r}: expected 0 <= min_p <= 1")
+            out[key] = float(value)
+        elif key == "top_k":
+            if not number or value != int(value) or not 0 <= value <= TOP_K_MAX:
+                raise SystemExit(f"[tintero] config {label}.top_k={value!r}: expected an integer 0..{TOP_K_MAX} (0 = no cut)")
+            out[key] = int(value)
+        elif key == "presence_penalty":
+            if not number or value < 0:
+                raise SystemExit(f"[tintero] config {label}.presence_penalty={value!r}: expected a number >= 0")
+            out[key] = float(value)
+        elif key == "frequency_penalty":
+            if not number or value < 0:
+                raise SystemExit(f"[tintero] config {label}.frequency_penalty={value!r}: expected a number >= 0")
+            out[key] = float(value)
+        elif key == "repetition_penalty":
+            if not number or value <= 0:
+                raise SystemExit(f"[tintero] config {label}.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
+            out[key] = float(value)
+        elif key == "penalty_last_n":
+            if not number or value != int(value) or value < -1:
+                raise SystemExit(f"[tintero] config {label}.penalty_last_n={value!r}: expected an integer >= -1 (0 = no "
+                                 "penalties, -1 = the whole context)")
+            out[key] = int(value)
+        elif key == "seed":
+            if not number or value != int(value) or value <= 0:
+                raise SystemExit(f"[tintero] config {label}.seed={value!r}: expected a positive integer")
+            out[key] = int(value)
+        elif key == "ablate":
+            if not isinstance(value, bool):
+                raise SystemExit(f"[tintero] config {label}.ablate={value!r}: expected true or false (the refusal "
+                                 "ablation default for requests that leave it out, when the model has a direction)")
+            out[key] = value
+        else:
+            print(f"[tintero] config {label}.{key}={value!r}: unknown key, ignored", flush=True)
+    return out
+
+
 def sampling_defaults_from_config(cfg: dict, env: dict | None = None) -> dict:
     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
     a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
@@ -5941,61 +6287,18 @@ def sampling_defaults_from_config(cfg: dict, env: dict | None = None) -> dict:
     always win - an explicit temperature=0 still means greedy, a field set to null falls back to the default.
     A bad value refuses to start the server (a typo'd config should not quietly change sampling); unknown keys
     are named at startup and ignored."""
-    out = {}
-    for key, value in (cfg.get("sampling") or {}).items():
-        if value is None:
-            continue
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "temperature":
-            if not number or value < 0:
-                raise SystemExit(f"[tintero] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
-            out[key] = float(value)
-        elif key == "top_p":
-            if not number or not 0 < value <= 1:
-                raise SystemExit(f"[tintero] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
-            out[key] = float(value)
-        elif key == "min_p":
-            if not number or not 0 <= value <= 1:
-                raise SystemExit(f"[tintero] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
-            out[key] = float(value)
-        elif key == "top_k":
-            if not number or value != int(value) or not 0 <= value <= TOP_K_MAX:
-                raise SystemExit(f"[tintero] config sampling.top_k={value!r}: expected an integer 0..{TOP_K_MAX} (0 = no cut)")
-            out[key] = int(value)
-        elif key == "presence_penalty":
-            if not number or value < 0:
-                raise SystemExit(f"[tintero] config sampling.presence_penalty={value!r}: expected a number >= 0")
-            out[key] = float(value)
-        elif key == "frequency_penalty":
-            if not number or value < 0:
-                raise SystemExit(f"[tintero] config sampling.frequency_penalty={value!r}: expected a number >= 0")
-            out[key] = float(value)
-        elif key == "repetition_penalty":
-            if not number or value <= 0:
-                raise SystemExit(f"[tintero] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
-            out[key] = float(value)
-        elif key == "penalty_last_n":
-            if not number or value != int(value) or value < -1:
-                raise SystemExit(f"[tintero] config sampling.penalty_last_n={value!r}: expected an integer >= -1 (0 = no "
-                                 "penalties, -1 = the whole context)")
-            out[key] = int(value)
-        elif key == "seed":
-            if not number or value != int(value) or value <= 0:
-                raise SystemExit(f"[tintero] config sampling.seed={value!r}: expected a positive integer")
-            out[key] = int(value)
-        elif key == "ablate":
-            if not isinstance(value, bool):
-                raise SystemExit(f"[tintero] config sampling.ablate={value!r}: expected true or false (the refusal "
-                                 "ablation default for requests that leave it out, when the model has a direction)")
-            out[key] = value
-        else:
-            print(f"[tintero] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
+    out = _parse_sampling_block(cfg.get("sampling"), "sampling")
     ablate = cfg.get("ablate")
     if isinstance(ablate, dict) and isinstance(ablate.get("default"), bool):
         out.setdefault("ablate", ablate["default"])
     if env is not None and detect_ablation_target(cfg) == "ik2" and parse_ik2_ablate_mode(env.get("IK2_ABLATE_MODE")) == "on":
         out.setdefault("ablate", True)
     return out
+
+
+def tool_sampling_defaults_from_config(cfg: dict) -> dict:
+    """Optional `tool_sampling` overrides merged on top of `sampling` when a request includes tools."""
+    return _parse_sampling_block(cfg.get("tool_sampling"), "tool_sampling")
 
 
 def request_stop(stop: threading.Event, why: str) -> None:
@@ -6173,6 +6476,55 @@ def wrap_up(svc, engine):
             pass
 
 
+def vision_ready_check(vision, template) -> str | None:
+    """Why a started encoder cannot serve this model, or None."""
+    if getattr(template, "qwen4", False) and vision.ready_line.split() != ["READY", "2048"]:
+        return "the Qwen4 vision encoder must report READY 2048"
+    return None
+
+
+def engine_load_checks(vision, template, lora_directory) -> list:
+    """What a started engine must offer for this config, each a (engine) -> None or why not: at the start, or - with
+    start_unloaded - after each load (a failed one is that request's 503 and /health's load_error)."""
+    checks = []
+    if vision is not None:
+        checks.append(lambda engine: vision_ready_check(vision, template))
+    if vision is not None and getattr(template, "qwen4", False):
+        checks.append(lambda engine: None if engine.info.get("image_input") == "sve1" else
+                      "Qwen4 image input requires an image-capable native CUDA engine without MTP")
+    if lora_directory:
+        checks.append(lambda engine: None if engine.info.get("live_lora") == 1 else
+                      "lora_directory requires a native engine with live LoRA support")
+    return checks
+
+
+def unloaded_engine_facts(engine, info_path: Path | None, cfg: dict) -> None:
+    """An engine not started yet (start_unloaded) still answers /health, /metrics and the requests' size checks: its
+    READY / INFO from the last load of this config (write_engine_info), when that still matches; else the context from
+    --max-context in the config's args, else the GGUF's trained context.  Fields nothing says stay empty."""
+    saved = read_engine_info(info_path, engine_info_key(engine))
+    if saved:
+        engine.info = {**saved["info"], **{k: v for k, v in (engine.info or {}).items() if v is not None}}
+        engine.multi = int(saved.get("multi") or 0)
+        if int(saved.get("max_context") or 0) > 0:
+            engine.max_context = int(saved["max_context"])
+            return
+    if engine.max_context > 0:                          # (the mock engine knows its own)
+        return
+    args = [str(x) for x in cfg.get("args") or []]
+    if "--max-context" in args[:-1] and args[args.index("--max-context") + 1].isdigit():
+        engine.max_context = int(args[args.index("--max-context") + 1])
+        return
+    if "--model" in args[:-1]:
+        ctx = trained_context(Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1])
+        if ctx:
+            engine.max_context = int(ctx)
+            return
+    engine.max_context = CONTEXT_FALLBACK_MAX
+    print(f"[tintero] the model's context is unknown until it loads: {CONTEXT_FALLBACK_MAX} tokens meanwhile "
+          "(--max-context in the config's args sets it)", flush=True)
+
+
 def main(argv=None) -> int:
     maya_names.alias_env(os.environ)
     ap = argparse.ArgumentParser(
@@ -6197,6 +6549,10 @@ def main(argv=None) -> int:
                     help='unload the model after this many seconds without requests, so other programs can use the GPU '
                          'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
                          '0: never)')
+    ap.add_argument("--start-unloaded", action="store_true", default=None,
+                    help="start listening with the model not loaded: the first request that needs it loads it, as "
+                         "after an idle unload; health, metrics and the web app never load it (also "
+                         "\"start_unloaded\": true in the config; pair it with --idle-unload)")
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
                          "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
@@ -6216,6 +6572,8 @@ def main(argv=None) -> int:
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
     if a.port is None:
         a.port = cfg.get("port", DEFAULT_PORT)
+    start_unloaded = bool(a.start_unloaded) or cfg.get("start_unloaded") is True
+    idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
     if a.engine == "tintero" and cfg.get("backend") == "llama.cpp":
         ap.error("the llama.cpp backend was removed. Use docs/qwen4/native-q4-k-m.json for native Qwen4.")
     embedded = a.engine == "tintero" and cfg.get("tokenizer_from_model") is True
@@ -6297,12 +6655,20 @@ def main(argv=None) -> int:
             env["IK2_LIVE_LORA"] = "1"
             env["IK2_LORA_CACHE_MIB"] = str(cache_mib)
         sampling_defaults = sampling_defaults_from_config(cfg, env)
+        tool_sampling_defaults = tool_sampling_defaults_from_config(cfg)
+        arch_sampling, arch_tool_sampling = gguf_sampling_defaults(model_path) if embedded else ({}, {})
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
-            sampling_defaults = {"temperature": 1.0, "top_p": 1.0, **sampling_defaults}
+            base_sampling = arch_sampling or {"temperature": 1.0, "top_p": 1.0}
+            sampling_defaults = {**base_sampling, **sampling_defaults}
+        if "tool_sampling" not in cfg and arch_tool_sampling:
+            tool_sampling_defaults = {**arch_tool_sampling, **tool_sampling_defaults}
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[tintero] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                   flush=True)
+        if tool_sampling_defaults:
+            pretty = ", ".join(f"{k}={v}" for k, v in tool_sampling_defaults.items())
+            print(f"[tintero] tool-call sampling overrides: {pretty}", flush=True)
         vcfg = cfg.get("vision") or None
         vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
         venv = dict(env)
@@ -6326,13 +6692,14 @@ def main(argv=None) -> int:
             text_model = (Path(cfg.get("cwd") or ".") / text_args[text_args.index("--model") + 1]
                           if "--model" in text_args else None)
             try:
-                vision = Vision(vcfg, log=vlog, env=venv, engine_model=text_model)
+                vision = Vision(vcfg, log=vlog, env=venv, engine_model=text_model, start=not start_unloaded)
             except ValueError as exc:
                 ap.error(str(exc))
-            if template.qwen4 and vision.ready_line.split() != ["READY", "2048"]:
+            if not start_unloaded and (why := vision_ready_check(vision, template)):
                 vision.close()
-                ap.error("the Qwen4 vision encoder must report READY 2048")
-        print("loading the model (the first start takes a minute or two) ...", flush=True)
+                ap.error(why)
+        if not start_unloaded:
+            print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1:
             print(f"[tintero] visible GPUs {gpu_list(cfg)}", flush=True)
         t0 = time.time()
@@ -6343,25 +6710,34 @@ def main(argv=None) -> int:
                 path = path.with_suffix(".exe")
             if path.is_file():
                 exe = str(path.resolve())
-        engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
-        if vision and template.qwen4 and engine.info.get("image_input") != "sve1":
-            engine.close()
-            vision.close()
-            ap.error("Qwen4 image input requires an image-capable native CUDA engine without MTP")
-        if lora_directory and engine.info.get("live_lora") != 1:
-            engine.close()
-            if vision:
-                vision.close()
-            ap.error("lora_directory requires a native engine with live LoRA support")
-        engine.load_s = round(time.time() - t0, 1)
+        engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env,
+                              start=not start_unloaded)
+        load_checks = engine_load_checks(vision, template, lora_directory)
+        if not start_unloaded:
+            why = next((w for w in (check(engine) for check in load_checks) if w), None)
+            if why:
+                engine.close()
+                if vision:
+                    vision.close()
+                ap.error(why)
+            engine.load_s = round(time.time() - t0, 1)
     else:
-        engine, vision, sampling_defaults = MockEngine(tok, a.script or [
+        mock = LoadableMockEngine if start_unloaded or idle_unload_s else MockEngine
+        engine, vision, sampling_defaults, tool_sampling_defaults = mock(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],
-            tok_s=float(os.environ.get("MAYA_MOCK_TOK_S") or 0) or None), None, {}
+            tok_s=float(os.environ.get("MAYA_MOCK_TOK_S") or 0) or None,
+            **({"start": not start_unloaded} if mock is LoadableMockEngine else {})), None, {}, {}
+        load_checks = []
     svc = Service(engine, tok, template,
                   model_name=cfg.get("model_name", "inkling-2-mini" if a.engine == "tintero" else "mock"), vision=vision,
                   sampling_defaults=sampling_defaults,
-                  fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+                  fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True,
+                  tool_sampling_defaults=tool_sampling_defaults)
+    if start_unloaded:
+        svc.start_unloaded = svc.unloaded = True
+        svc.load_checks = load_checks
+        svc.engine_info_path = engine_info_path(a.config) if a.engine == "tintero" else None
+        unloaded_engine_facts(engine, svc.engine_info_path, cfg if a.engine == "tintero" else {})
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
         svc.fifo.set_capacity(engine.multi)
         print(f"[tintero] {engine.multi} conversations at once (--parallel)", flush=True)
@@ -6379,7 +6755,12 @@ def main(argv=None) -> int:
         svc.think_budget = int(cfg.get("thinking_budget") or 0)
     elif svc.think_end_id is not None:
         svc.think_budget = int(cfg.get("thinking_budget", 32768) or 0)
-    svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
+    svc.idle_unload_s = idle_unload_s
+    if start_unloaded:
+        print("[tintero] model not loaded at start (start_unloaded); the first request loads it", flush=True)
+        if not idle_unload_s:
+            print("[tintero] note: start_unloaded without idle_unload_s - once loaded, the model stays loaded "
+                  "(set \"idle_unload_s\" or --idle-unload to give the GPU back when idle)", flush=True)
     if svc.think_budget:
         print(f"[tintero] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
@@ -6412,11 +6793,14 @@ def main(argv=None) -> int:
         "thinking_budget": getattr(svc, "think_budget", 0),
         "fit_max_tokens": bool(svc.fit_max_tokens),
         "loop_guard": bool(svc.loop_guard),
+        "start_unloaded": bool(svc.start_unloaded),
+        "idle_unload_s": svc.idle_unload_s,
         "env": safe_runtime_env(env if a.engine == "tintero" else os.environ),
     }
     args = cfg.get("args") or []
     if a.engine == "tintero" and "--model" in args[:-1]:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
+        svc.weights = model_weights(gguf)
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(gguf)), daemon=True).start()
     if hub is not None:
         import atexit
@@ -6431,7 +6815,8 @@ def main(argv=None) -> int:
     a.port = httpd.server_port
     print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if vision else ''}"
-          f"{', API key required' if svc.api_key else ''})", flush=True)
+          f"{', API key required' if svc.api_key else ''}"
+          f"{', model loads on first request' if start_unloaded else ''})", flush=True)
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         # reachable from other devices - say at which address, and what can still block it
         ips = lan_addresses()
@@ -6463,6 +6848,7 @@ def main(argv=None) -> int:
     try:
         httpd.shutdown()
         svc.stopping = True
+        svc.stop_loading()
         wrap_up(svc, engine)
         if hasattr(engine, "close"):
             engine.close()

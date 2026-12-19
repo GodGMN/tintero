@@ -113,8 +113,15 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(json.loads(self.cfg.read_text())["args"], args)
 
     def test_inkling_context_reload_with_host_slot_park(self):
+        self.check_parked_context(slot_park_mib=8192)
+
+    def test_inkling_context_reload_with_disk_slot_park(self):
+        self.check_parked_context(slot_park_mib=0, slot_disk_mib=4096)
+        self.assertEqual(json.loads(self.req("GET", "/health")[2])["slot_disk_mib"], 4096)
+
+    def check_parked_context(self, **budgets):
         self.cfg.write_text(json.dumps({"exe": "tintero", "args": ["--max-context", "65536", "--cache-slots", "4"]}))
-        self.engine.info.update(engine_kind="ik2", cache_slots=4, slot_park_mib=8192)
+        self.engine.info.update(engine_kind="ik2", cache_slots=4, **budgets)
         self.engine.shutdown = lambda: None
         self.engine.restart = lambda: None
         seen = []
@@ -130,6 +137,26 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(seen, [49152])
         args = json.loads(self.cfg.read_text())["args"]
         self.assertEqual(args, ["--max-context", "49152", "--cache-slots", "4"])
+
+    def test_inkling_context_reload_with_batch_prefix_park(self):
+        self.cfg.write_text(json.dumps({"exe": "tintero", "args": ["--max-context", "65536", "--cache-slots", "4"]}))
+        self.engine.multi = 4
+        self.engine.info.update(engine_kind="ik2", cache_slots=4, slot_park_mib=512)
+        self.engine.shutdown = lambda: None
+        self.engine.restart = lambda: None
+        seen = []
+
+        def apply_per_slot(total):
+            seen.append(total)
+            self.engine.max_context = total // 4
+
+        self.engine.set_context = apply_per_slot
+        status, _, _ = self.req("POST", "/api/context", {"max_context": 16384})
+        self.assertEqual(status, 202)
+        self.assertEqual(self.wait_reload()["context"], 16384)
+        self.assertEqual(seen, [65536])
+        args = json.loads(self.cfg.read_text())["args"]
+        self.assertEqual(args, ["--max-context", "65536", "--cache-slots", "4"])
 
     def test_metrics_list_the_drafters_that_run(self):
         # the Monitor's Speculation: the drafters this engine runs with, per model engine; empty = drafting is off
@@ -156,6 +183,24 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(json.loads(b)["engine"]["speculation"], [])               # (the mock engine drafts nothing)
         self.engine.info.update(mtp=1)
         self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["engine"]["speculation"], ["MTP"])
+
+    def test_metrics_name_the_model_file(self):
+        # the Monitor's Model card: the GGUF's name without its shard number, its quantization and every shard's size
+        from serve.server import model_weights
+        d = Path(self.tmp.name)
+        for i, size in ((1, 300), (2, 200)):
+            (d / f"Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{i}-of-00002.gguf").write_bytes(b"x" * size)
+        self.assertEqual(model_weights(d / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"),
+                         {"name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS", "quant": "IQ3_XXS", "bytes": 500})
+        cases = [("Inkling-2-Mini-IQ4_NL.gguf", "IQ4_NL"), ("Qwen4-35B-A3B-Q4_K_M.gguf", "Q4_K_M"),
+                 ("model-bf16.gguf", "BF16"), ("m-Q8_0.gguf", "Q8_0"), ("pack.gguf", None)]
+        for name, quant in cases:
+            with self.subTest(name=name):
+                w = model_weights(d / "missing" / name)
+                self.assertEqual((w["quant"], w["bytes"]), (quant, None))
+        self.assertNotIn("weights", json.loads(self.req("GET", "/metrics")[2])["engine"])   # (no model file: no key)
+        self.svc.weights = model_weights(d / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
+        self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["engine"]["weights"]["quant"], "IQ3_XXS")
 
     def test_requests_carry_the_drafts_offered_and_kept(self):
         # the page's last-answer acceptance: the engine's DONE counts reach the request row, None when it reported none

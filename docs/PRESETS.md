@@ -12,6 +12,7 @@ Choose a JSON file from `docs/inkling2-mini/`. Each hardware preset uses Inkling
 | [Radeon AI PRO R9700](RDNA4.md) (`gfx1201`, experimental) | Fast single stream, WMMA | [`ik2-mini-gfx1201-fast.json`](inkling2-mini/ik2-mini-gfx1201-fast.json) | IQ4_NL | FP8 | 32,768 |
 | Strix Halo (`gfx1151`, experimental) | Long context on unified RAM | `strix-halo-gfx1151.json` | IQ4_NL | Paged FP4 | 524,288 |
 | RTX 4070 / 12 GB CUDA card, 32 GB system RAM | Single conversation (tiered VRAM / RAM / disk) | `cuda-12gb-tiered.json` | IQ4_NL | FP4 global | 32,768 |
+| RTX 4060 Ti / 4070 Ti Super / 5060 Ti / 5070 Ti / 5080 (16 GB CUDA) | Single conversation, all experts resident (coda 4-bit transcode) | `cuda-16gb-resident.json` | IQ4_NL | FP4 global | 32,768 |
 | RTX 3090, 4090 or 5090 with 24 GB+ | Long chat on one card | `cuda-24gb-fp4.json` | IQ4_NL | FP4 global | 262,144 |
 | A100 or H100 with 80 GB | Long chat with FP8 KV | `cuda-80gb.json` | IQ4_NL | FP8 | 393,216 |
 | DGX Spark GB10, 121 GiB | Single user | `dgx-spark-quality.json` | IQ4_NL | FP8 | 262,144 |
@@ -160,7 +161,7 @@ The single-user DGX Spark preset and both RX 7900 XTX coding presets use adaptiv
 hf download thinkingmachines/Inkling-2-Mini mtp.safetensors --local-dir models
 ```
 
-On CUDA, the default single-stream verification window has room for the current token and up to four guesses (`IK2_DRAFT_WIDTH=5`); single-stream HIP defaults to eight (`IK2_DRAFT_WIDTH=8`, also set explicitly in the RX 7900 XTX coding presets), and batched DFlash2 defaults to seven. Set `IK2_DRAFT_WIDTH` (2–8) to change the maximum window. For plain decoding, use a copy of the preset with `--draft` and its filename removed from `args`.
+On CUDA, the default single-stream verification window has room for the current token and up to four guesses (`IK2_DRAFT_WIDTH=5`); single-stream HIP defaults to eight (`IK2_DRAFT_WIDTH=8`, also set explicitly in the RX 7900 XTX coding presets), and batched DFlash2 defaults to seven. Set `IK2_DRAFT_WIDTH` (`2–16` with DFlash2, `2–8` with DSpark/MTP) to change the maximum window. For plain decoding, use a copy of the preset with `--draft` and its filename removed from `args`.
 
 For CUDA containers, mount both directories under `/opt/tintero`.
 
@@ -181,7 +182,7 @@ TINTERO_CONFIG=docs/inkling2-mini/cuda-24gb-fp4.json TINTERO_HOST=127.0.0.1 TINT
 
 ## Source-only presets
 
-Run these examples from a checkout containing the preset, with the Python environment and build tools listed in the [Quick start](../README.md#quick-start).
+Run these examples from a checkout containing the preset, with the Python environment and build tools listed in the [build instructions](INKLING-SETUP.md#build-from-source).
 
 ### DGX Spark DFlash2
 
@@ -199,6 +200,14 @@ python3 serve/server.py --engine tintero --config docs/inkling2-mini/dgx-spark-d
 ### 12 GB CUDA cards
 
 `docs/inkling2-mini/cuda-12gb-tiered.json` enables `IK2_KV=fp4-global` and `IK2_GPU_SERVED=1` with a 32,768-token context. On hosts with enough free RAM for the 14.7 GiB expert footprint (e.g. 32 GB RAM), cold experts stay pinned in host memory and hot VRAM slots warm from the saved expert profile. On tighter-RAM hosts (or when `--ram-gb N` / `IK2_RAM_GB=N` is set), the engine automatically falls back to the 3-tier VRAM / pinned RAM / Direct-I/O disk store. `IK2_GPU_SERVED` requires CUDA, so this preset does not run on HIP.
+
+Setting `IK2_TRANSCODE_CODA=auto` on top of this preset transcodes L20–23 from `Q8_0` to 4-bit on load, shrinking pinned host RAM from 14.71 GiB to 12.81 GiB, halving PCIe miss traffic on L20–23 (8.07 to 4.27 MiB per miss), and shrinking the shared miss arena to uniform 4.27 MiB slots.
+
+### 16 GB CUDA cards
+
+`docs/inkling2-mini/cuda-16gb-resident.json` sets `IK2_TRANSCODE_CODA=auto`, `IK2_KV=fp4-global`, `--max-context 32768`, and `--chunk 512`. Transcoding the four `Q8_0` coda layers (L20–23) on the GPU at load saves 1.90 GiB (14.71 to 12.81 GiB), fitting all 3,072 experts resident in 16 GB VRAM (RTX 4060 Ti 16 GB, 4070 Ti Super, 5060 Ti 16 GB, 5070 Ti, 5080) with the CUDA-graph resident decoder. It works with both `Inkling-2-Mini-IQ4_NL.gguf` (transcodes L20–23 to `IQ4_NL`) and `Inkling-2-Mini-UD-Q4_K_XL.gguf` (transcodes L20–23 to `NVFP4`). On 24 GB+ GPUs, `IK2_TRANSCODE_CODA=auto` leaves `Q8_0` untouched.
+
+All CUDA presets set `IK2_GATE_TILE=64`, `IK2_GATE_BF16=1` and `IK2_Q8_UNROLL=1` (matching `ik2-mini*.json`). On 12 GB cards with very little free VRAM, setting `IK2_GATE_BF16=0` frees the 54 MiB BF16 loop-gate copy (~12 hot IQ4_NL expert slots) at the cost of reading F32 loop-gate weights during decode.
 
 The preset was measured on [Windows 10 on an RTX 4070](#rtx-4070-12-gb-windows-10-cuda-131) and on [Linux on a Tesla T4 15 GB](#tesla-t4-15-gb-linux-cuda-130). It is also in the CUDA image and runs from a Linux source build (`TINTERO_CONFIG=docs/inkling2-mini/cuda-12gb-tiered.json`).
 

@@ -4,9 +4,15 @@
 #include "moe.hpp"
 #include "ple.hpp"
 #include "recurrent.hpp"
+#ifdef TINTERO_SYCL
+#include "sycl/prompt_parallel.hpp"
+#endif
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -39,12 +45,15 @@ struct Mix {
 
 // Each stream has its own RMS normalization and gamma. The low-rank projection
 // produces one gate per channel and, for block mixers, a residual weight per stream.
+// A model without hyper-connections has one stream and no projection: the sublayer
+// reads the normalized residual and its output is added back whole.
 struct Mixer {
     Vec gamma;
     std::string down;
     std::string up;
     std::string inject;
-    bool merged;
+    bool merged = false;
+    bool plain = false;
     int width;
     int streams;
     int rank;
@@ -70,8 +79,14 @@ struct Mixer {
         expect_matrix(weights, up, rank, channels);
     }
 
-    Mix read(Weights& weights, const Vec& residual) const {
-        Vec normalized(residual.size());
+    Mixer(Weights& weights, const std::string& norm, int width, float epsilon)
+        : gamma(weights.tensor(norm)), plain(true), width(width), streams(1), rank(0), epsilon(epsilon) {
+        if (gamma.size() != static_cast<size_t>(width)) {
+            throw std::runtime_error("unexpected norm width for " + norm);
+        }
+    }
+
+    void normalize(const Vec& residual, float* normalized) const {
         for (int stream = 0; stream < streams; ++stream) {
             const size_t base = static_cast<size_t>(stream) * width;
             float squares = 0;
@@ -84,7 +99,44 @@ struct Mixer {
                 normalized[base + i] = residual[base + i] * scale * gamma[base + i];
             }
         }
+    }
 
+#ifdef TINTERO_SYCL
+    std::vector<Mix> read_batch(Weights& weights, const std::vector<Vec>& residuals,
+                                Vec& input, Vec& packed) const {
+        std::vector<Mix> mixes(residuals.size());
+        const size_t channels = size_t(width) * streams;
+        input.resize(channels * residuals.size());
+        tintero::intel::for_prompt_tokens(residuals.size(), [&](size_t t) {
+            normalize(residuals[t], input.data() + t * channels);
+        });
+        if (merged && weights.mix_streams(down, up, input, width, residuals.size(), packed)) {
+            auto it = packed.begin();
+            for (auto& mix : mixes) {
+                mix.hidden.assign(it, it + width);
+                it += width;
+                mix.inject.assign(it, it + streams);
+                it += streams;
+            }
+        } else {
+            for (size_t t = 0; t < residuals.size(); ++t) mixes[t] = read(weights, residuals[t]);
+        }
+        return mixes;
+    }
+#endif
+
+    Mix read(Weights& weights, const Vec& residual) const {
+        Vec normalized(residual.size());
+        normalize(residual, normalized.data());
+        if (plain) return {std::move(normalized), Vec{1.0f}};
+#ifdef TINTERO_SYCL
+        Mix result;
+        if (merged && weights.mix_streams(down, up, normalized, width, 1, result.hidden)) {
+            result.inject.assign(result.hidden.begin() + width, result.hidden.end());
+            result.hidden.resize(width);
+            return result;
+        }
+#endif
         const float mean = 1.0f / streams;
         Vec low = weights.mul(down, normalized);
         Vec scatter;
@@ -117,7 +169,8 @@ struct Mixer {
     }
 };
 
-void combine(Vec& residual, const Vec& output, const Mix& mix) {
+template<class Output>
+void combine(Vec& residual, const Output& output, const Mix& mix) {
     if (output.size() != mix.hidden.size()) {
         throw std::runtime_error("unexpected Qwen4 block output width");
     }
@@ -152,15 +205,20 @@ struct Model::Impl {
     std::string output;
     std::vector<Layer> layers;
 
+    static Mixer head_mixer(Weights& w, int width, int streams) {
+        const float epsilon = w.number(w.key("attention.layer_norm_rms_epsilon"));
+        if (!w.arch().hyper_connections) return Mixer(w, "output_norm.weight", width, epsilon);
+        return Mixer(w, "output_hc", false, width, streams,
+                     positive_integer(w, w.key("hyper_connection.low_rank")), epsilon);
+    }
+
     explicit Impl(Weights& w)
         : weights(w),
-          width(positive_integer(w, "qwen4exp.embedding_length")),
-          streams(positive_integer(w, "qwen4exp.hyper_connection.count")),
-          context_length(positive_integer(w, "qwen4exp.context_length")),
+          width(positive_integer(w, w.key("embedding_length"))),
+          streams(w.arch().hyper_connections ? positive_integer(w, w.key("hyper_connection.count")) : 1),
+          context_length(positive_integer(w, w.key("context_length"))),
           vocab(0),
-          head(w, "output_hc", false, width, streams,
-               positive_integer(w, "qwen4exp.hyper_connection.low_rank"),
-               w.number("qwen4exp.attention.layer_norm_rms_epsilon")),
+          head(head_mixer(w, width, streams)),
           output(w.has("output.weight") ? "output.weight" : "token_embd.weight") {
         const auto embedding = w.dims("token_embd.weight");
         if (embedding.size() != 2 || embedding[0] != width || embedding[1] <= 0
@@ -170,9 +228,9 @@ struct Model::Impl {
         vocab = static_cast<int>(embedding[1]);
         expect_matrix(w, output, width, vocab);
 
-        int n = positive_integer(w, "qwen4exp.block_count");
-        if (w.has("qwen4exp.nextn_predict_layers")) {
-            auto drafts = w.integer("qwen4exp.nextn_predict_layers");
+        int n = positive_integer(w, w.key("block_count"));
+        if (w.has(w.key("nextn_predict_layers"))) {
+            auto drafts = w.integer(w.key("nextn_predict_layers"));
             if (drafts < 0 || drafts >= n) {
                 throw std::runtime_error("invalid number of auxiliary prediction layers");
             }
@@ -180,21 +238,21 @@ struct Model::Impl {
         }
 
         std::vector<int64_t> recurrent_layers;
-        if (w.has("qwen4exp.attention.recurrent_layers")) {
-            recurrent_layers = w.integers("qwen4exp.attention.recurrent_layers");
+        if (w.has(w.key("attention.recurrent_layers"))) {
+            recurrent_layers = w.integers(w.key("attention.recurrent_layers"));
             if (recurrent_layers.size() < static_cast<size_t>(n)) {
                 throw std::runtime_error("missing Qwen4 layer attention types");
             }
         } else {
-            const int interval = w.has("qwen4exp.full_attention_interval")
-                ? positive_integer(w, "qwen4exp.full_attention_interval") : 4;
+            const int interval = w.has(w.key("full_attention_interval"))
+                ? positive_integer(w, w.key("full_attention_interval")) : 4;
             for (int i = 0; i < n; ++i) {
                 recurrent_layers.push_back((i + 1) % interval != 0);
             }
         }
         std::vector<int64_t> ple_layers;
-        if (w.has("qwen4exp.ple.layers")) {
-            ple_layers = w.integers("qwen4exp.ple.layers");
+        if (w.arch().ple) {
+            ple_layers = w.integers(w.key("ple.layers"));
             if (ple_layers.size() > 1 || (!ple_layers.empty() && (ple_layers[0] < 0 || ple_layers[0] >= n))) {
                 throw std::runtime_error("unsupported Qwen4 PLE layer configuration");
             }
@@ -202,17 +260,32 @@ struct Model::Impl {
 
         layers.reserve(n);
         for (int i = 0; i < n; ++i) {
-            const std::string prefix = "blk." + std::to_string(i) + ".hc_";
+            const std::string block = "blk." + std::to_string(i) + ".";
+            const bool hc = w.arch().hyper_connections;
             layers.push_back({
-                Mixer(w, prefix + "attn", true, width, streams, head.rank, head.epsilon),
-                Mixer(w, prefix + "ffn", true, width, streams, head.rank, head.epsilon),
+                hc ? Mixer(w, block + "hc_attn", true, width, streams, head.rank, head.epsilon)
+                   : Mixer(w, block + "attn_norm.weight", width, head.epsilon),
+                hc ? Mixer(w, block + "hc_ffn", true, width, streams, head.rank, head.epsilon)
+                   : Mixer(w, block + "post_attention_norm.weight", width, head.epsilon),
                 recurrent_layers[i] != 0, !ple_layers.empty() && ple_layers[0] == i,
                 {}, {}, {}
             });
         }
     }
 
-    Vec step(int token, bool logits) {
+    // TINTERO_QWEN4_DUMP_DIR: the reference leaves there the states of its last token, one
+    // <name>.f32 per state, for tools/loyal_parity.py to compare against another implementation.
+    const char* dump_dir = std::getenv("TINTERO_QWEN4_DUMP_DIR");
+
+    void dump(const std::string& name, const Vec& state) const {
+        if (!dump_dir || !*dump_dir) return;
+        std::ofstream out(std::string(dump_dir) + "/" + name + ".f32", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(state.data()),
+                  static_cast<std::streamsize>(state.size() * sizeof(float)));
+        if (!out) throw std::runtime_error("cannot write " + name + " to TINTERO_QWEN4_DUMP_DIR");
+    }
+
+    Vec embed_token(int token) {
         if (token < 0 || token >= vocab) {
             throw std::runtime_error("Qwen4 token ID outside vocabulary");
         }
@@ -220,11 +293,17 @@ struct Model::Impl {
             throw std::runtime_error("Qwen4 sequence exceeds model context length");
         }
         const Vec embed = weights.row("token_embd.weight", token);
+        dump("embd", embed);
         Vec residual(static_cast<size_t>(streams) * width);
         for (int stream = 0; stream < streams; ++stream) {
             std::copy(embed.begin(), embed.end(), residual.data() + static_cast<size_t>(stream) * width);
         }
 
+        return residual;
+    }
+
+    Vec advance(int token, bool read_head) {
+        Vec residual = embed_token(token);
         for (int i = 0; i < static_cast<int>(layers.size()); ++i) {
             Layer& layer = layers[i];
             if (layer.has_ple) {
@@ -237,10 +316,15 @@ struct Model::Impl {
             combine(residual, attention_output, mixer);
 
             const Mix ffn = layer.ffn_mixer.read(weights, residual);
-            combine(residual, moe(weights, i, ffn.hidden), ffn);
+            combine(residual, weights.arch().moe ? moe(weights, i, ffn.hidden)
+                                                 : swiglu_ffn(weights, i, ffn.hidden), ffn);
+            if (streams == 1) dump("blk." + std::to_string(i) + ".out", residual);
         }
         ++position;
-        return logits ? weights.mul(output, head.read(weights, residual).hidden) : Vec{};
+        if (!read_head) return {};
+        const Vec normalized = head.read(weights, residual).hidden;
+        dump("final_norm", normalized);
+        return normalized;
     }
 };
 
@@ -254,6 +338,67 @@ void Model::reset() {
         layer.ple_state = {};
     }
 }
-Vec Model::step(int token, bool logits) { return impl_->step(token, logits); }
+Vec Model::step(int token, bool logits) {
+    auto hidden = impl_->advance(token, logits);
+    return logits ? impl_->weights.mul(impl_->output, hidden) : Vec{};
+}
+#ifdef TINTERO_SYCL
+size_t Model::prefill(std::span<const int> tokens) {
+    if (tokens.empty()) return 0;
+    // Use smaller kernels at the tail without padding KV or recurrent state.
+    const size_t n = std::bit_floor(std::min(tokens.size(), Weights::prompt_batch));
+    auto& m = *impl_;
+    // Warm the cache and initialize layer state with a normal token first.
+    if (!m.position || !Weights::is_prompt_batch(n) || !m.weights.can_batch()) {
+        m.advance(tokens.front(), false);
+        return 1;
+    }
+    if (size_t(m.context_length - m.position) < n)
+        throw std::runtime_error("Qwen4 sequence exceeds model context length");
+    // Reuse the two mixer buffers across all layers of this prompt chunk.
+    Vec normalized, packed;
+    std::vector<Vec> residuals(n);
+    for (size_t t = 0; t < n; ++t) residuals[t] = m.embed_token(tokens[t]);
+    // Cross-token dependencies are local to one layer. Keep each layer's
+    // causal operations in token order, sharing its dense weights across n.
+    for (int i = 0; i < static_cast<int>(m.layers.size()); ++i) {
+        auto& layer = m.layers[i];
+        if (layer.has_ple && !ple_batch(m.weights, i, residuals, tokens.first(n), m.position, layer.ple_state)) {
+            for (size_t t = 0; t < n; ++t)
+                residuals[t] = ple(m.weights, i, residuals[t], tokens[t], m.position + t, layer.ple_state);
+        }
+        auto mixes = layer.attention_mixer.read_batch(m.weights, residuals, normalized, packed);
+        auto apply = [&](const std::vector<Mix>& batch, auto project, auto single) {
+            Vec input;
+            input.reserve(n * m.width);
+            for (const auto& mix : batch) input.insert(input.end(), mix.hidden.begin(), mix.hidden.end());
+            Vec outputs = project(input);
+            for (size_t t = 0; t < n; ++t) {
+                if (outputs.empty()) {
+                    combine(residuals[t], single(batch[t].hidden, t), batch[t]);
+                } else {
+                    combine(residuals[t], std::span(outputs).subspan(t * m.width, m.width), batch[t]);
+                }
+            }
+        };
+        apply(mixes, [&](const Vec& x) {
+            return layer.is_recurrent ? recurrent_batch(m.weights, i, x, layer.recurrence, n)
+                                      : attention_batch(m.weights, i, x, m.position, layer.kv, n);
+        }, [&](const Vec& x, size_t t) {
+            return layer.is_recurrent ? recurrent(m.weights, i, x, layer.recurrence)
+                                      : attention(m.weights, i, x, m.position + t, layer.kv);
+        });
+        apply(layer.ffn_mixer.read_batch(m.weights, residuals, normalized, packed),
+              [&](const Vec& x) { return moe_batch(m.weights, i, x, n); },
+              [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
+    }
+    m.position += n;
+    return n;
+}
+
+int Model::greedy_step(int token) {
+    return impl_->weights.greedy(impl_->output, impl_->advance(token, true));
+}
+#endif
 
 } // namespace qwen4

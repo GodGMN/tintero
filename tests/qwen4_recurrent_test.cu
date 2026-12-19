@@ -60,6 +60,48 @@ static __global__ void reference_norm(float* out) {
     for (int i = threadIdx.x; i < 128; i += 32) row[i] *= scale;
 }
 
+template<int Rows>
+static void test_verify_conv(const std::vector<float>& input, const std::vector<float>& state,
+                             const std::vector<float>& expected, float* weights, int* pos, int slot) {
+    constexpr int heads = 3;
+    for (bool merged : {false, true}) {
+        const int pitch = merged ? stride : channels;
+        const int ba_stride = merged ? 2 * heads : heads;
+        std::vector<float> rows(Rows * pitch), ring = state;
+        std::vector<float> ba(2 * Rows * heads);
+        for (size_t i = 0; i < ba.size(); ++i) ba[i] = float(i) - 7.5f;
+        const int alpha = merged ? heads : Rows * heads;
+        for (int m = 0; m < Rows; ++m)
+            std::memcpy(rows.data() + m * pitch, input.data() + m * stride, pitch * sizeof(float));
+        std::vector<float> snaps(Rows * ring.size(), -123.0f), saved(Rows * channels, -123.0f);
+        std::vector<float> saved_ba(2 * Rows * heads, -123.0f);
+        float *x = upload(rows), *history = upload(ring), *values = upload(ba);
+        float *snap = upload(snaps), *qkv = upload(saved), *gates = upload(saved_ba);
+        qwen4::recurrent_verify_conv4_kernel<Rows><<<channels / 128, 32>>>(
+            x, pitch, history, weights, channels, pos, qk, eps, snap, qkv,
+            values, values + alpha, ba_stride, heads, gates);
+        check(hipGetLastError());
+        for (int m = 0; m < Rows; ++m) {
+            std::memcpy(ring.data() + ((slot + m) % 4) * channels,
+                        input.data() + m * stride, channels * sizeof(float));
+            std::memcpy(rows.data() + m * pitch, expected.data() + m * channels, channels * sizeof(float));
+            if (m + 1 == Rows) break; // Last snapshot row is a guard.
+            std::memcpy(snaps.data() + m * ring.size(), ring.data(), ring.size() * sizeof(float));
+            std::memcpy(saved.data() + m * channels, expected.data() + m * channels, channels * sizeof(float));
+            for (int h = 0; h < heads; ++h) {
+                saved_ba[2 * m * heads + h] = ba[m * ba_stride + h];
+                saved_ba[(2 * m + 1) * heads + h] = ba[alpha + m * ba_stride + h];
+            }
+        }
+        compare("verify QKV and gate", x, rows);
+        compare("verify ring", history, ring);
+        compare("rollback ring", snap, snaps);
+        compare("rollback QKV", qkv, saved);
+        compare("rollback beta/alpha", gates, saved_ba);
+        for (float* p : {x, history, values, snap, qkv, gates}) check(hipFree(p));
+    }
+}
+
 static void test_conv(std::mt19937& rng) {
     std::uniform_real_distribution<float> sample(-2, 2);
     std::vector<float> x(35 * stride), state(4 * channels), weights(4 * channels);
@@ -79,6 +121,26 @@ static void test_conv(std::mt19937& rng) {
         check(hipMemcpy(expected.data(), ref, expected.size() * sizeof(float), hipMemcpyDeviceToHost));
         compare("conv", out, expected);
         compare("state", ring, state);
+
+        // The in-place decode path must leave the adjacent gate untouched
+        // and store the original input, not the normalized output, in the ring.
+        std::vector<float> row(x.begin(), x.begin() + stride), history = state;
+        auto* token = upload(row);
+        auto* slots = upload(history);
+        auto* position = upload(std::vector<int>{pos + 8});
+        qwen4::recurrent_conv4_decode_kernel<<<channels / 128, 32>>>(
+            token, slots, w, channels, position, qk, eps);
+        check(hipGetLastError());
+        std::memcpy(history.data() + pos * channels, x.data(), channels * sizeof(float));
+        std::memcpy(row.data(), expected.data(), channels * sizeof(float));
+        compare("decode conv and gate", token, row);
+        compare("decode ring", slots, history);
+        test_verify_conv<2>(x, state, expected, w, position, pos);
+        test_verify_conv<3>(x, state, expected, w, position, pos);
+        test_verify_conv<4>(x, state, expected, w, position, pos);
+        check(hipFree(position));
+        check(hipFree(slots));
+        check(hipFree(token));
         check(hipFree(ref));
         check(hipFree(out));
     }

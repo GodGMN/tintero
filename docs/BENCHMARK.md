@@ -1,6 +1,6 @@
 # Reproduce a speed report
 
-Build the `tintero` target for CUDA or HIP using the [README instructions](../README.md#quick-start). Use the Inkling 2 Mini GGUF you want to measure. The benchmark launches the engine directly and needs Python 3 and a GPU build.
+Build the `tintero` target for CUDA or HIP using the [build instructions](INKLING-SETUP.md#build-from-source). Use the Inkling 2 Mini GGUF you want to measure. The benchmark launches the engine directly and needs Python 3 and a GPU build.
 
 Run this from the repository root. Substitute your engine path, GGUF, GPU, backend and quant. Use the revision the binary was built from. The command assumes the binary was built from the current checkout.
 

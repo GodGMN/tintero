@@ -1,0 +1,117 @@
+# Muse Glimmer 1.5 30B
+
+This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. The model stays in VRAM and needs additional space for the KV cache and working buffers.
+
+The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, tools, images, video, sampling and concurrent decode are outside this first implementation.
+
+## Build and run
+
+Use Linux with a CUDA development toolkit, CMake 3.24 or newer, a C++20 compiler and a Python environment with the [server dependencies](../../docker/requirements.txt). The L4 uses compute capability 8.9. Run the following from the repository root.
+
+```sh
+python3 -m pip install -r docker/requirements.txt
+cmake -S . -B build -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target tintero-glimmer glimmer_kernels_test -j4
+./build/glimmer_kernels_test
+
+base=https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa
+model=Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+draft=dflash-$model
+mkdir -p models
+curl -fL --retry 3 "$base/$model" -o "models/$model"
+curl -fL --retry 3 "$base/$draft" -o "models/$draft"
+python3 tintero.py glimmer "models/$model" --prompt 'How much is 7 times 6?' --tokens 512
+python3 tintero.py glimmer "models/$model" --serve --draft "models/$draft" --width 15
+```
+
+The server listens on loopback. Omit `--draft` to run the target alone. With DFlash-2, `--width` sets the number of proposed tokens per verification step (1 to 15, default 15). Set `--context` to change the 8,192-token limit, which includes the prompt and the answer. Set `--port` to change the listening port.
+
+```sh
+curl -sS http://127.0.0.1:8085/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"glimmer","messages":[{"role":"user","content":"Name the capital of France."}],"temperature":0,"max_tokens":512,"stream":true}'
+```
+
+## AMD RDNA (HIP)
+
+The HIP build compiles for Wave32 RDNA targets, such as `gfx1100` on the RX 7900 XTX. It has not run on AMD hardware yet. The 17.57 GB of weights need a 24 GB card, which also leaves room for the KV cache at the default context.
+
+RDNA has no `mma.sync`. The packed projections use the Wave32 emulation from Qwen4 instead. It returns the same integer sums, so the HIP build follows the same reduction order as the CUDA build. Floating-point functions in the HIP runtime can differ from those in CUDA, so greedy sequences can differ from the L4 results. `TINTERO_GLIMMER_DP4A=1` selects the alternative Q4_K kernels on HIP as well.
+
+```sh
+export ROCM="${ROCM:-/opt/rocm}"
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=ON \
+  -DCMAKE_PREFIX_PATH="$ROCM" -DCMAKE_HIP_COMPILER="$ROCM/llvm/bin/clang++" \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100
+cmake --build build-hip --target tintero-glimmer glimmer_kernels_test -j4
+./build-hip/glimmer_kernels_test
+python3 tintero.py glimmer "models/$model" --exe build-hip/tintero-glimmer --prompt 'How much is 7 times 6?' --tokens 512
+python3 tintero.py glimmer "models/$model" --exe build-hip/tintero-glimmer --bench --draft "models/$draft" --width 15 --save hip-draft-15.json
+```
+
+The kernel test compares the emulated projections with the DP4A kernels and checks tree verification and KV compaction. To compare logits with llama.cpp, build the reference with `-DGGML_HIP=ON` and pass `--exe build-hip/tintero-glimmer` to `tools/glimmer_check.py`.
+
+The default reasoning effort is `low`. The chat template also understands `medium`, `high` and `xhigh`. Use `--effort` or the request's `reasoning_effort`. The server emits only text addressed to the user. Generation limits include all tokens, so a response can reach the limit before the answer begins.
+
+## Reproduce the measurements
+
+```sh
+python3 tintero.py glimmer "models/$model" --bench --save plain.json
+for width in 7 15; do
+    python3 tintero.py glimmer "models/$model" --bench --draft "models/$draft" --width "$width" --save "draft-$width.json"
+done
+```
+
+Each process warms up on the Python prompt, then generates 192 tokens per case on four coding prompts with a fresh context. The benchmark ignores end tokens to keep lengths fixed. The output files include raw input and generated token IDs for comparison. Decode speed counts 191 tokens per case after the first token and divides their sum by total decode time. The prompt measurement includes the first prediction. The benchmark measures throughput. It does not execute the generated code.
+
+## How verification works
+
+The CUDA engine repacks the Q4_K weights once on the GPU. Each warp can then read a contiguous 16-row tile. The on-disk GGUF stays unchanged. Attention projections share a quantized input, as do the gate and up projections. Prompt processing handles up to 128 tokens per chunk. The tensor-core kernels use the same FP32 reduction order for every tile size. Set `TINTERO_GLIMMER_DP4A=1` to test the alternative Q4_K kernels shared with Qwen4.
+
+DFlash-2 reads the inputs to layers 2, 14, 26, 38 and 50. It scores the transitions between the top 16 candidates at successive positions. Tintero expands the highest-probability paths into a tree with up to 15 proposed tokens in total. The draft uses a temperature of 1.3 to give alternatives more weight. The target still picks the highest-scoring token at each step.
+
+Each proposal attends to the committed prefix, its ancestors and itself. The target verifies the tree in one pass. Tintero follows the target's predictions until the next token has no matching child, then compacts the accepted path in the KV cache and sends only those features to the draft. The reported accepted count excludes the target's extra token. The offered count includes all branches, so acceptance percentages alone do not measure throughput.
+
+Keys and values use FP16. The 39 local attention layers rotate positions and retain a 2,048-token window plus room for one prompt chunk. The 13 global layers use the full context without rotation.
+
+## Compare with llama.cpp
+
+Use a separate [llama.cpp checkout](https://github.com/ggml-org/llama.cpp/tree/e922afc6eaafefa3aafe1ef5a806643171b46841) at the revision below. Tintero uses it only for comparison. Run the commands in the same shell as the download commands.
+
+```sh
+ref=third_party/llama-glimmer
+git init "$ref"
+git -C "$ref" fetch --depth=1 https://github.com/ggml-org/llama.cpp.git e922afc6eaafefa3aafe1ef5a806643171b46841
+git -C "$ref" checkout --detach FETCH_HEAD
+cmake -S "$ref" -B "$ref/build" -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_UI=OFF
+cmake --build "$ref/build" --target llama-server -j4
+bin="$PWD/$ref/build/bin"
+c++ -std=c++17 -I"$ref/include" -I"$ref/ggml/include" tests/glimmer_logits.cpp -L"$bin" -Wl,-rpath,"$bin" -lllama -o build/glimmer-reference
+python3 tools/glimmer_check.py "models/$model" --reference build/glimmer-reference --draft "models/$draft" --long
+python3 tintero.py glimmer "models/$model" --bench --server "$bin/llama-server" --save reference.json
+for width in 7 15; do
+    python3 tintero.py glimmer "models/$model" --bench --server "$bin/llama-server" --draft "models/$draft" --width "$width" --save "reference-draft-$width.json"
+done
+```
+
+The parity check compares all 202,048 next-token logits. It reports the highest-scoring token, cosine similarity and largest absolute error for each input. It also checks 32 greedy tokens per input with and without speculation. The optional long case crosses the local attention window.
+
+## L4 results
+
+One NVIDIA L4 with 23,034 MiB, driver 580.82.07, CUDA 13.0.88 and an 8,192-token context. One warmed run per configuration after both builds finished. The two engines received identical prompt IDs (633 tokens total) and generated 768 tokens per run. Timings exclude loading the models. Total time is the sum of input processing and generation across all four cases.
+
+| Engine | Proposals | Prompt tokens/s | Decode tokens/s | Accepted / offered | Total seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tintero | 0 | 528.89 | 16.09 | — | 48.68 |
+| llama.cpp | 0 | 543.44 | 15.73 | — | 49.72 |
+| Tintero | 7 | 530.27 | 44.85 | 538 / 1,542 | 18.23 |
+| llama.cpp | 7 | 549.30 | 40.38 | 536 / 1,580 | 20.07 |
+| Tintero | 15 | 560.41 | 51.26 | 576 / 2,673 | 16.03 |
+| llama.cpp | 15 | 558.45 | 38.26 | 552 / 3,099 | 21.10 |
+
+Tintero verifies a tree, while llama.cpp verifies a linear sequence. The proposal count in both cases is an upper bound per step. The previous Tintero engine at `a0e894a5` measured 13.69 tokens/s alone and 19.62 with seven linear proposals in an earlier L4 session. All three current Tintero runs reproduced the original 768 greedy tokens exactly. Sequences can differ across engines.
+
+The separate logit comparison matched the highest-scoring token for all seven inputs. The lowest cosine similarity was 0.999603 and the largest absolute difference was 1.16066, both on the 2,226-token case. With and without speculation, Tintero also matched all 224 generated tokens in this check. These tests cover one local window wrap. They do not establish full-context accuracy or capacity.
+
+A second set of prompts in Go, C++, Java and JavaScript was held out during tuning. Each produced 128 tokens. With 15 proposals Tintero generated 57.66 tokens/s and matched all 512 of its greedy tokens. On the same inputs llama.cpp generated 40.96 tokens/s with seven proposals and 39.42 with 15. Workload and draft acceptance affect the results.

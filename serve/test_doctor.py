@@ -945,6 +945,74 @@ for line in sys.stdin:
             self.assertEqual(by_d[2048]["status"], "skipped")
             self.assertEqual(by_d[2048]["skip_reason"], "depth_exceeds_max_context")
 
+    def test_cleanup_temp_dir_retries_and_never_raises_on_file_lock(self):
+        class FlakyTempDir:
+            def __init__(self, fail_times):
+                self.fail_times = fail_times
+                self.calls = 0
+
+            def cleanup(self):
+                self.calls += 1
+                if self.calls <= self.fail_times:
+                    raise PermissionError(32, "The process cannot access the file because it is being used by another process")
+
+        logs = []
+        flaky = FlakyTempDir(fail_times=2)
+        D._cleanup_temp_dir(flaky, log=logs.append, retries=3, delay_s=0.0)
+        self.assertEqual(flaky.calls, 3)
+        self.assertEqual(logs, [])
+
+        locked = FlakyTempDir(fail_times=10)
+        D._cleanup_temp_dir(locked, log=logs.append, retries=3, delay_s=0.0)
+        self.assertEqual(locked.calls, 3)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("continuing to save report", logs[0])
+
+    def test_stop_managed_server_closes_parent_pipe_before_signaling(self):
+        events = []
+
+        class FakeStdin:
+            def close(self):
+                events.append("stdin.close")
+
+        class FakeProc:
+            def __init__(self, *, exit_on_pipe_close=True):
+                self.stdin = FakeStdin()
+                self.exit_on_pipe_close = exit_on_pipe_close
+                self.alive = True
+
+            def poll(self):
+                return None if self.alive else 0
+
+            def wait(self, timeout=None):
+                events.append(f"wait:{timeout}")
+                if self.exit_on_pipe_close and "stdin.close" in events:
+                    self.alive = False
+                    return 0
+                if not self.alive:
+                    return 0
+                raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+
+            def send_signal(self, sig):
+                events.append(f"signal:{sig}")
+
+            def terminate(self):
+                events.append("terminate")
+                self.alive = False
+
+            def kill(self):
+                events.append("kill")
+                self.alive = False
+
+        D._stop_managed_server(FakeProc(exit_on_pipe_close=True))
+        self.assertEqual(events, ["stdin.close", "wait:30"])
+
+        events.clear()
+        D._stop_managed_server(FakeProc(exit_on_pipe_close=False))
+        self.assertEqual(events[0], "stdin.close")
+        self.assertIn("terminate", events)
+        self.assertNotIn("kill", events)
+
 
 class DoctorCliAndPackagingTests(unittest.TestCase):
     def test_cli_launchers_preserve_server_help_and_dispatch_doctor(self):
