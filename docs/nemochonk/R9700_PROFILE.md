@@ -257,6 +257,45 @@ The table compares the previous HIP graph trace with the new rocprofv3 trace. Ex
 
 The trace contains 28 scheduling launches and 56 expert projections per grouped chunk. The 22-token warm-up and all decode steps have zero scheduling launches. At 2,713 tokens, Q6_K accounts for 53.0% of summed prefill kernel time. The largest individual Q6_K shape is 3,072 × 9,216 at 14.7%. The trace used the original control outputs for token verification. All throughput figures above come from the separate paired runs.
 
+## Q6_K prefill with WMMA
+
+On 2026-12-20 we compared `00eda14f` against `c1eca86a` with grouped MoE and HIP graphs enabled in both builds. We used the [paired comparison](#reproduce-the-comparison) on the R9700 with all DMix-Q2_K experts resident, 4,096 context, 512-token chunks and greedy decoding. We added `--check-prefix` to the second optimized run. The two pairs run in opposite order.
+
+### Preserving the reference arithmetic
+
+- On gfx1201 the dense Q6_K path uses 16-row by 16-token tiles for chunks of at least eight tokens when the row count is a multiple of 16 and the scratch space fits. The original tiling remains available for smaller workspaces. Single-token decode keeps its existing kernels.
+- `pack_q6_input` transposes the quantized input and its FP16 scales into unused space after the original arrays. Projections sharing that input reuse the transposed view. Q8_0 can still consume the original view. The last tile duplicates the last input for padding and skips its output stores. The weight layout and VRAM allocation are unchanged.
+- The previous kernel scaled each four-element integer product before accumulating it into FP32. Scaling a single 16-element dot would change rounding. Each WMMA instruction masks the weights outside one group of four. Eight waves accumulate the original 32 lane contributions in GGUF block order, then exchange partial sums through 32 KiB of shared memory. The reduction follows the original XOR distances 16, 8, 4, 2 and 1.
+- The gfx1201 object contains eight `v_wmma_i32_16x16x16_iu8` instructions in the kernel loop. The compiler metadata reports no register spills.
+
+### Throughput and parity
+
+The rates below exclude startup and profiling. They are medians over four rounds, except for the single 4,032-token probe. The standard suite aggregates arithmetic, JSON, code and retrieval per round.
+
+| Prompt tokens | Previous prefill tok/s | WMMA prefill tok/s | Prefill gain | Previous decode tok/s | WMMA build decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard suite | 630.13 | 885.30 | +40.5% | 82.34 | 82.49 |
+| 42 | 464.00 | 639.20 | +37.8% | 82.42 | 82.57 |
+| 870 | 662.41 | 936.88 | +41.4% | 81.19 | 81.12 |
+| 2,713 | 640.28 | 884.91 | +38.2% | 77.05 | 77.03 |
+| 4,032 | 633.95 | 871.39 | +37.5% | 77.11 | 77.13 |
+
+The 2,713-token median prefill latency fell from 4.24 to 3.07 seconds. The 27 paired requests had identical input IDs, all 1,836 generated IDs and matching stop reasons. Timed runs had zero prefix reuse and zero expert uploads. A separate replay restored all 2,713 prompt tokens and reproduced the same 22 output IDs and expert counts.
+
+The HIP test compares Q6_K outputs bit for bit with the generic projection at five input widths from 768 through 12,288. It covers tails, mixed Q6_K and Q8_0, reuse after a Q8_0 projection and the original tile fallback. The [full-vocabulary check](../../tools/nemochonk/logits.cpp) used the same three prefixes and eight forced continuation tokens per prefix as the grouped MoE comparison. All 7,077,888 FP32 logits were finite and byte-identical to the previous engine with both 128-token and 512-token chunks. Both CTests, five Python tests and eight HTTP smoke checks passed on the R9700. The gfx1100 path received a syntax check only. CUDA was untested.
+
+### GPU profile
+
+The two rocprofv3 traces have identical Q6_K shapes and projection counts. Dense projection times exclude the vocabulary head. The WMMA column includes the cost of transposing the quantized input. The final column isolates this cost for the entire prompt.
+
+| Prompt tokens | Previous ms/token | WMMA ms/token | Input packing ms/prompt |
+| ---: | ---: | ---: | ---: |
+| 42 | 1.028 | 0.450 | 0.480 |
+| 870 | 0.810 | 0.393 | 3.353 |
+| 2,713 | 0.814 | 0.396 | 12.875 |
+
+The trace recorded 3,120 WMMA projections and 2,000 input transposes across ten prefill chunks including warm-up. Neither kernel ran in decode. At 2,713 tokens, dense Q6_K including packing fell from 53.0% to 35.6% of summed prefill kernel time. The 3,072 × 9,216 projection alone took 291.6 ms over 192 calls, down from 612.5 ms. The trace used the original control outputs for parity checks only.
+
 ## Reproduce the kernel profile
 
 Use the [HIP build instructions](README.md), select the dedicated GPU using its UUID and stop other workloads on that device. Put rocprofv3 on PATH. Use a fresh output directory for each capture.

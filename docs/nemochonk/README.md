@@ -31,6 +31,8 @@ The HIP build uses the same Wave32 reductions and packed signed dot products thr
 
 On gfx1201 with all experts resident, [grouped MoE prefill](R9700_PROFILE.md#grouped-moe-prefill) starts automatically at 32 tokens per chunk. Shorter chunks and on-demand expert caches use the original projections.
 
+Dense [Q6_K prefill with WMMA](R9700_PROFILE.md#q6_k-prefill-with-wmma) activates automatically on gfx1201 for eligible chunks of at least eight tokens. It uses the existing quantization workspace and preserves the accumulation order of the four-element dots.
+
 With all experts resident on gfx1201, the engine automatically reuses [HIP graphs](R9700_PROFILE.md#hip-graphs-and-kernel-fusion) for single-token steps with 32 through 4,096 visible positions. The first step in each range includes graph creation. Set `NEMO_HIP_GRAPHS=0` before starting the process to run the same fused kernels with direct launches.
 
 Tested on 2026-12-19 with ROCm 10.0, HIP 7.15, a 32 GB R9700, Ryzen 9 9900X, 32 GB DDR5 and local NVMe. The DMix-Q2_K SHA-256 matched the table above. At 4,096 context and 512-token chunks the engine allocated 25,008 MiB of expert cache for 512 experts per routed layer. The engine preloads all 14,336 expert pairs before reporting READY when they fit.
