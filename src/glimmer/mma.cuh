@@ -187,6 +187,11 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                 for (int g = 0; g < groups; ++g) {
                     const int idx = (t + g * stride) * (k / 32) + (8 * b + J) * stride;
                     const auto* input = reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
+                    // Load the contiguous Q8_1 scales as a single fragment. Per-token
+                    // indexing can leave scalar global loads between the WMMA and FMAs.
+                    half2 ds_tile[count];
+                    const int first = stride == 16 ? half_wave * 8 : 0;
+                    __builtin_memcpy(ds_tile, scales + idx + first, sizeof(ds_tile));
                     Sums dot{};
                     if constexpr (N == 1) {
                         int d = __dp4a(w0[0], input[0][0], 0);
@@ -203,8 +208,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                     }
 #pragma unroll
                     for (int i = 0; i < count; ++i) {
-                        const int token = (half_wave * 8 + i) % stride;
-                        const float2 d = __half22float2(scales[idx + token]);
+                        const float2 d = __half22float2(ds_tile[i]);
                         float& acc = sum[g * count + i];
                         acc = fmaf(s.x * d.x, float(dot[i]), fmaf(-s.y, d.y, acc));
                     }
