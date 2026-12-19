@@ -910,7 +910,7 @@ __device__ __forceinline__ void for_quant_blocks(int start, int count, int strid
 
 // The dot products of one weight row with NT activation vectors, reading the row once.
 // The lane-0 results are complete. Formats without a multi-vector loop read the row NT times.
-template <Quant Q, int NT, int BlocksPerStep = 1>
+template <Quant Q, int NT, int BlocksPerStep = 1, bool Permute = false>
 __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, const float* const* __restrict__ xs,
                                                int K, int lane, int start_b, int stride_b, float out[NT]) {
     float sum[NT];
@@ -1148,7 +1148,7 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
         for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * iq_lowbit::block_bytes(Q);
             float db, w[8];
-            iq_lowbit::decode8<Q>(blk, lane, db, w);
+            iq_lowbit::decode8<Q, Permute>(blk, lane, db, w);
             const int x_off = (b << 8) + lane_off;
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
@@ -1174,8 +1174,8 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
             const uint32_t g0 = __ldg(kIQ3XXSGrid + (qp & 0xFFu));
             const uint32_t g1 = __ldg(kIQ3XXSGrid + (qp >> 8));
             float w[8];
-            iq_lowbit::unpack_u8x4_signed_f32(g0, signs, w);
-            iq_lowbit::unpack_u8x4_signed_f32(g1, signs >> 4, w + 4);
+            iq_lowbit::unpack_u8x4_signed_f32<Permute>(g0, signs, w);
+            iq_lowbit::unpack_u8x4_signed_f32<Permute>(g1, signs >> 4, w + 4);
             const int x_off = (b << 8) + lane_off;
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
@@ -1222,19 +1222,19 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
 
 // One row with one vector. With start_b and stride_b, the warps of a block share the row:
 // warp w of n passes (w, n). The lane-0 result is complete.
-template <Quant Q, int BlocksPerStep = 1>
+template <Quant Q, int BlocksPerStep = 1, bool Permute = false>
 __device__ __forceinline__ float dot_quant_row_strided(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                        int K, int lane, int start_b, int stride_b) {
     const float* xs[1] = {x};
     float out[1];
-    dot_quant_rows<Q, 1, BlocksPerStep>(row, xs, K, lane, start_b, stride_b, out);
+    dot_quant_rows<Q, 1, BlocksPerStep, Permute>(row, xs, K, lane, start_b, stride_b, out);
     return out[0];
 }
 
-template <Quant Q, int BlocksPerStep = 1>
+template <Quant Q, int BlocksPerStep = 1, bool Permute = false>
 __device__ __forceinline__ float dot_quant_row_warp(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                     int K, int lane) {
-    return dot_quant_row_strided<Q, BlocksPerStep>(row, x, K, lane, 0, 1);
+    return dot_quant_row_strided<Q, BlocksPerStep, Permute>(row, x, K, lane, 0, 1);
 }
 
 // A routed row uses the original expert ID for LoRA and the cache row for a base tensor.
@@ -1944,8 +1944,19 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
         const uint4 header = make_uint4(words[0], words[1], words[2], words[3]);
         const uint32_t shift = (pair & 1) * 16;
         const unsigned a = header.y >> shift, c = header.z >> shift, e = header.w >> shift;
-        const unsigned ss = pair < 2 ? a & 0x3f3f : (e & 0xf0f) | ((a >> 2) & 0x3030);
-        const unsigned mm = pair < 2 ? c & 0x3f3f : ((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030);
+        unsigned ss, mm;
+#if defined(__gfx1201__)
+        if constexpr (Width == 4096 || (Width == 2048 && NT == 4)) {
+            // Select the header layout without splitting Wave32 into two execution masks.
+            const unsigned mask = -unsigned(pair >= 2);
+            ss = (~mask & a & 0x3f3f) | (mask & ((e & 0xf0f) | ((a >> 2) & 0x3030)));
+            mm = (~mask & c & 0x3f3f) | (mask & (((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030)));
+        } else
+#endif
+        {
+            ss = pair < 2 ? a & 0x3f3f : (e & 0xf0f) | ((a >> 2) & 0x3030);
+            mm = pair < 2 ? c & 0x3f3f : ((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030);
+        }
         const int s_lo = ss & 63, s_hi = ss >> 8, m_lo = mm & 63, m_hi = mm >> 8;
         const float d = __half2float(__ushort_as_half(header.x));
         const float dmin = __half2float(__ushort_as_half(header.x >> 16));
@@ -2029,8 +2040,20 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
             const __half2* xds_t = xds_base + size_t(t) * K_blks;
             const int x1 = *reinterpret_cast<const int*>(xq_t + off1);
             const int x2 = *reinterpret_cast<const int*>(xq_t + off2);
-            const float dx1 = __low2float(xds_t[sb1]);
-            const float dx2 = __low2float(xds_t[sb2]);
+            float dx1, dx2;
+#if defined(__gfx1201__)
+            if constexpr (Width == 4096 && NT <= 3) {
+                // Both subgroups use the same four Q8_1 scale/sum pairs.
+                uint4 vals;
+                __builtin_memcpy(&vals, xds_t + sb1 - sub, sizeof(vals));
+                dx1 = __half2float(__ushort_as_half(sub ? vals.y : vals.x));
+                dx2 = __half2float(__ushort_as_half(sub ? vals.w : vals.z));
+            } else
+#endif
+            {
+                dx1 = __low2float(xds_t[sb1]);
+                dx2 = __low2float(xds_t[sb2]);
+            }
             sum[t] = fmaf(ds1 * dx1, static_cast<float>(__dp4a(q1, x1, 0)), sum[t]);
             sum[t] = fmaf(ds2 * dx2, static_cast<float>(__dp4a(q2, x2, 0)), sum[t]);
         }
@@ -4420,7 +4443,7 @@ __device__ __forceinline__ uint32_t wy_pack_h2(__half a, __half b) {
 // Chunkwise WY Tensor-Core GatedDeltaNet (BT=32, dim=128):
 // Pass 1 (100% parallel across all sub-chunks & heads): computes exact FP32 T = (I + L)^{-1},
 // WY factors W, U, causal intra-chunk matrix M_causal, and decay-scaled Qs, Ks.
-template<bool WavePrep>
+template<bool WavePrep, bool Full = false>
 __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, size_t qkv_stride,
                                          const float* __restrict__ beta_base, size_t ba_stride,
                                          const float* __restrict__ alpha_base, size_t alpha_stride,
@@ -4431,13 +4454,14 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
                                          int key_heads, int value_heads, int M, int n_chunks) {
     constexpr int BT = 32;
     constexpr int D = 128;
-    const int c = blockIdx.x;
+    static_assert(!Full || WavePrep);
+    const int c = Full ? blockIdx.z * gridDim.x + blockIdx.x : blockIdx.x;
     const int head = blockIdx.y;
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
 
     const int m0 = c * BT;
-    const int len = min(BT, M - m0);
+    const int len = Full ? BT : min(BT, M - m0);
     const int kh = head % key_heads;
     const int key_width = key_heads * D;
     const float a_h = ssm_a[head];
@@ -4508,6 +4532,11 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
         const int r0 = r_base + group;
         const __half (*lhs)[136] = is_qk ? s_qv : s_k;
         float acc[4][4] = {};
+#ifdef STRATA_USE_HIP
+        if constexpr (Full) {
+            wy_gram_rdna4(acc, lhs, s_k, r0, tig);
+        } else
+#endif
         for (int k = 0; k < D; k += 16) {
             const uint32_t a[4] = {
                 wy_pair(&lhs[r0][k + 2 * tig]),
@@ -4591,6 +4620,12 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     }
     __syncthreads();
 
+#ifdef STRATA_USE_HIP
+    if constexpr (Full) {
+        wy_transform_rdna4(s_Th, s_k, s_qv, wy_W + hc_off, wy_U + hc_off);
+        return;
+    }
+#endif
     // Compute W = T @ B_k and U = T @ B_v (32 x 32 x 128) via mma16816.
     const int warp_r = warp >> 1;
     const int warp_c = warp & 1;
@@ -6206,8 +6241,8 @@ __global__ void moe_sep_gate_up_swiglu_kernel(const uint8_t* __restrict__ gate_e
     const size_t expert = slot_of ? slot_of[exp] : exp;
     const auto* gate = gate_exps + expert * g_exp_bytes + size_t(row) * g_row_bytes;
     const auto* up = up_exps + expert * u_exp_bytes + size_t(row) * u_row_bytes;
-    const float g = dot_quant_row_warp<Q, step>(gate, hidden, K, threadIdx.x);
-    const float u = dot_quant_row_warp<Q, step>(up, hidden, K, threadIdx.x);
+    const float g = dot_quant_row_warp<Q, step, Decode2048>(gate, hidden, K, threadIdx.x);
+    const float u = dot_quant_row_warp<Q, step, Decode2048>(up, hidden, K, threadIdx.x);
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
@@ -6236,7 +6271,7 @@ __global__ void moe_down_reduce_kernel(const uint8_t* __restrict__ down_exps,
     for (int slot = 0; slot < k_used; ++slot) {
         const int exp = exp_ids[slot];
         const uint8_t* w_row = down_exps + size_t(slot_of ? slot_of[exp] : exp) * expert_bytes + size_t(row) * row_bytes;
-        const float v = dot_quant_row_warp<Q>(w_row, moe_mid + size_t(slot) * ff_dim, ff_dim, threadIdx.x);
+        const float v = dot_quant_row_warp<Q, 1, Decode2048>(w_row, moe_mid + size_t(slot) * ff_dim, ff_dim, threadIdx.x);
         if (threadIdx.x == 0) acc = fmaf(v, exp_weights[slot], acc);
     }
     if (threadIdx.x == 0) {
@@ -6980,11 +7015,11 @@ __host__ __device__ constexpr int iq_dp4a_block_bytes(uint32_t q) {
 
 using iq_lowbit::pack_iq4nl_4;
 
-template <Quant Q>
+template <Quant Q, bool Permute = false>
 __device__ __forceinline__ void decode8_iq_i8(const uint8_t* __restrict__ blk, int g8,
                                               float& db, int32_t& w0, int32_t& w1, float& delta) {
     if constexpr (iq_lowbit::is_type(Q)) {
-        iq_lowbit::decode8_i8<Q>(blk, g8, db, w0, w1, delta);
+        iq_lowbit::decode8_i8<Q, Permute>(blk, g8, db, w0, w1, delta);
     } else if constexpr (Q == QUANT_IQ4_XS) {
         const int ib32 = g8 >> 2, l = g8 & 3;
         const float d = iq_lowbit::ld_half_aligned2(blk);
@@ -7009,8 +7044,8 @@ __device__ __forceinline__ void decode8_iq_i8(const uint8_t* __restrict__ blk, i
         db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
         const uint32_t signs = iq_signs8_dev((aux >> (7 * l)) & 127u);
         const uint32_t qp = iq_lowbit::ld_u16_aligned2(blk + 2 + 2 * g8);
-        w0 = iq_lowbit::sign_u8x4_i8(__ldg(kIQ3XXSGrid + (qp & 0xFFu)), signs);
-        w1 = iq_lowbit::sign_u8x4_i8(__ldg(kIQ3XXSGrid + (qp >> 8)), signs >> 4);
+        w0 = iq_lowbit::sign_u8x4_i8<Permute>(__ldg(kIQ3XXSGrid + (qp & 0xFFu)), signs);
+        w1 = iq_lowbit::sign_u8x4_i8<Permute>(__ldg(kIQ3XXSGrid + (qp >> 8)), signs >> 4);
         delta = 0.0f;
     }
 }
@@ -7080,7 +7115,9 @@ __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restri
     constexpr int bb = iq_dp4a_block_bytes(Q);
 
     // Only the fixed 2048-wide verification path groups four of its
-    // eight blocks. Preserve the FP32 accumulation order within each lane.
+    // eight blocks. Use byte permutations on those short expert groups
+    // and preserve the FP32 accumulation order within each lane.
+    constexpr bool permute = BlocksPerStep == 4;
     for (int first = 0; first < nb; first += BlocksPerStep) {
         #pragma unroll
         for (int j = 0; j < BlocksPerStep; ++j) {
@@ -7103,7 +7140,7 @@ __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restri
             {
                 float db, delta;
                 int32_t w0, w1;
-                decode8_iq_i8<Q>(g_row + size_t(b) * bb, lane, db, w0, w1, delta);
+                decode8_iq_i8<Q, permute>(g_row + size_t(b) * bb, lane, db, w0, w1, delta);
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     int acc = __dp4a(w0, xv[t].x, 0);
@@ -7118,7 +7155,7 @@ __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restri
             {
                 float db, delta;
                 int32_t w0, w1;
-                decode8_iq_i8<Q>(u_row + size_t(b) * bb, lane, db, w0, w1, delta);
+                decode8_iq_i8<Q, permute>(u_row + size_t(b) * bb, lane, db, w0, w1, delta);
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     int acc = __dp4a(w0, xv[t].x, 0);
@@ -9302,6 +9339,14 @@ template <Quant Q>
 __device__ __forceinline__ IqWeightGroup decode_iq_group(const uint8_t* blk, int ib32, bool live) {
     IqWeightGroup g{};
     if (!live) return g;
+#if QWEN4_DEVICE_RDNA4_WMMA
+    if constexpr (Q == QUANT_IQ3_S) {
+        const auto group = iq_lowbit::decode32_iq3_s(blk, ib32);
+        __builtin_memcpy(g.w, group.w, sizeof(g.w));
+        g.d[0] = g.d[1] = group.scale;
+        return g;
+    }
+#endif
     #pragma unroll
     for (int l = 0; l < 4; ++l) {
         float db, delta;
@@ -12070,7 +12115,10 @@ template <int NT, int Width>
 __global__ void gemv_q5k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+#if defined(__gfx1201__)
+    if constexpr (Width == 2048 && NT == 3) row = __builtin_amdgcn_readfirstlane(row);
+#endif
     if (row >= N) return;
     float out[NT];
     dot_q5k_q8_1_rows<NT, Width>(w + size_t(row) * row_bytes, xq, xds, Width ? Width : K, threadIdx.x, out);
@@ -13206,6 +13254,7 @@ struct GpuModel::Impl {
     bool gfx1201 = false;
     bool rdna4_fp16 = false;
     bool rdna4_mixer = false;
+    bool split_mixer = false;
     bool rdna4_hc_sum = false;
     bool rdna4_recurrent = false;
     bool rdna4_recurrent_decode = false;
@@ -13533,6 +13582,7 @@ struct GpuModel::Impl {
             rdna4_grouped_moe = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_GROUPED_MOE");
             rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
             rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
+            split_mixer = rdna4_mixer && env_flag("TINTERO_QWEN4_RDNA4_SPLIT_MIXER");
             rdna4_hc_sum = rdna4_mixer && env_flag_default_on("TINTERO_QWEN4_RDNA4_HC_SUM");
 #ifndef QWEN4_NO_RDNA4_WMMA
             rdna4_moe_down = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_DOWN");
@@ -16396,6 +16446,40 @@ struct GpuModel::Impl {
 #ifdef STRATA_USE_HIP
             const bool mixer_fp16 = rdna4_mixer && reading_prompt && width == 2048 && streams == 4 &&
                                     norm_16_mode == 1 && gate_16_mode == 1;
+            // Finish both projections and the reduction while each half's
+            // norm and gate are still hot. Scratch is reused on the same stream.
+            if (split_mixer && split_prompt_gemm && M == 2048 && mixer_fp16 && rdna4_fp16 &&
+                combine_pending && !verifying && d_hidden_f16.bytes >= size_t(M) * width * sizeof(__half)) {
+                constexpr int rows = 1024;
+                const int ch = streams * width;
+                const float alpha = 1.0f, beta = 0.0f;
+                d_linear_half.alloc(size_t(rows) * rank * sizeof(__half));
+                for (int first = 0; first < M; first += rows) {
+                    float* scatter = d_scatter.as<float>() + first * streams;
+                    launch_mixer_rmsnorm_fp16(
+                        d_residual.as<float4>() + first * ch / 4, reinterpret_cast<const float4*>(mx.d_gamma),
+                        d_norm.as<__half>(), eps, d_block_out.as<float4>() + first * width / 4, scatter, rows, stream);
+                    const void* down = get_f16_weight(mx.down);
+                    if (!(in_prefill_mode && dense_wmma_enabled() &&
+                          qwen4::dense_wmma::launch_gemm(down, d_norm.ptr, d_down_out.as<float>(), rows, down_rows, ch, stream))) {
+                        gemm_16_f32_rows(cublas, down_rows, rows, ch, down, ch, d_norm.ptr, ch, d_down_out.as<float>(),
+                                         CUDA_R_16F, false, "cublasGemmEx fp16 hc_down");
+                    }
+                    hc_low_act_kernel<<<(rows * down_rows + 255) / 256, 256, 0, stream>>>(
+                        d_down_out.as<float>(), d_linear_half.as<__half>(), scatter, rank, streams, down_rows, mx.merged, rows);
+                    const void* up = get_f16_weight(mx.up);
+                    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, ch, rows, rank, &alpha,
+                                              up, CUDA_R_16F, rank, d_linear_half.ptr, CUDA_R_16F, rank,
+                                              &beta, d_gate.ptr, CUDA_R_16F, ch, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP), "cublasGemmEx fp16 hc_up");
+                    mixer_reduce_fp16_kernel<<<rows * 16, 64, 0, stream>>>(
+                        d_norm.as<__half>(), d_gate.as<__half>(), d_hidden.as<float>() + first * width,
+                        d_hidden_f16.as<__half>() + first * width);
+                }
+                combine_pending = false;
+                hidden_f16_rows = M;
+                return;
+            }
             if (mixer_fp16 && combine_pending) {
                 launch_mixer_rmsnorm_fp16(
                     d_residual.as<float4>(), reinterpret_cast<const float4*>(mx.d_gamma), d_norm.as<__half>(),
@@ -16770,8 +16854,9 @@ struct GpuModel::Impl {
         if (batch != 1 || live_lora) return ignored("requires one sequence and no live LoRA");
         if (!ple_auto_window || !ple_rows.enabled()) return ignored("requires automatic buffered PLE reads");
         // Only formats with a matching packed gather and host unpack path.
+        const bool cache_bf16 = ple_table.type == QUANT_BF16 && env_flag("TINTERO_QWEN4_RDNA4_PLE_BF16");
         if (ple_table.type != QUANT_Q8_0 && ple_table.type != QUANT_IQ4_NL &&
-            ple_table.type != QUANT_Q5_0) return ignored("unsupported PLE format");
+            ple_table.type != QUANT_Q5_0 && !cache_bf16) return ignored("unsupported PLE format");
         const size_t stride = ple_table.row_bytes;
         if (ple_table.width != ple_head_dim || ple_head_dim < 32 || ple_head_dim % 32 ||
             stride + 8 > size_t(ple_head_dim) * sizeof(float)) return ignored("unsupported PLE row layout");
@@ -17119,8 +17204,13 @@ struct GpuModel::Impl {
                 d_wy_M.alloc(m_elems * sizeof(__half));
                 d_wy_g_end.alloc(size_t(ssm_val_heads) * n_chunks * sizeof(float));
 #ifdef STRATA_USE_HIP
-                const auto prep = wave_prep ? recurrent_wy_prep_kernel<true> : recurrent_wy_prep_kernel<false>;
-                prep<<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
+                // Visit two adjacent 32-token tiles across heads before moving on.
+                // Keep the masked path for any incomplete pair.
+                const bool full = wave_prep && M % 64 == 0;
+                const dim3 grid = full ? dim3(2, ssm_val_heads, n_chunks / 2) : dim3(n_chunks, ssm_val_heads);
+                const auto prep = full ? recurrent_wy_prep_kernel<true, true> :
+                                  wave_prep ? recurrent_wy_prep_kernel<true> : recurrent_wy_prep_kernel<false>;
+                prep<<<grid, 128, 0, stream>>>(
 #else
                 recurrent_wy_prep_kernel<false><<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
 #endif
