@@ -140,16 +140,25 @@ void test_tree() {
     const float cost = verification_cost(1048575);
     VerificationFeedback history;
     if (history.cost(1048575) != cost) throw std::runtime_error("non-neutral initial feedback");
-    history.observe(0, 15);
+    history.observe(0, 15, 0);
     const float first = history.cost(1048575);
-    history.observe(4, 8);
+    history.observe(4, 8, 1);
     if (first <= cost || history.cost(1048575) <= first || history.cost(131071) != 0)
         throw std::runtime_error("incorrect verification feedback after unused alternatives");
-    for (int i = 0; i < 100; ++i) history.observe(0, 15);
+    for (int i = 0; i < 100; ++i) history.observe(0, 15, 0);
     if (history.cost(1048575) > 2.5f * cost)
         throw std::runtime_error("unbounded verification feedback");
-    history.observe(4, 7);
+    history.observe(4, 7, 1);
     if (history.cost(1048575) != cost) throw std::runtime_error("failed to restore verification budget");
+    VerificationFeedback recent;
+    recent.observe(0, 0, 0);
+    recent.observe(3, 15, 3);
+    if (recent.temperature(100) != 1.3f) throw std::runtime_error("unexpected exploration at neutral acceptance");
+    recent.observe(0, 15, 0);
+    if (recent.temperature(131071) != 1.6f || recent.temperature(131072) != 1.3f)
+        throw std::runtime_error("incorrect exploration after rejection");
+    recent.observe(7, 7, 7);
+    if (recent.temperature(100) != 1.3f) throw std::runtime_error("exploration failed to recover");
     if (narrow.build(lattice, 42, 8, 1, cost) != 3)
         throw std::runtime_error("adaptive verification retained unlikely siblings");
     for (int i = 1; i < batch; ++i) lattice.scores[i][0][0] = 50;

@@ -520,9 +520,11 @@ struct Engine {
         int offered = 0, accepted = 0;
         VerificationFeedback history;
 #ifdef STRATA_USE_HIP
-        const bool use_feedback = feedback && rdna4 && global_flash && partial;
+        const bool use_feedback = feedback && rdna4 && global_flash;
+        const bool use_context = (adaptive || feedback) && rdna4 && global_flash && partial;
 #else
         constexpr bool use_feedback = false;
+        constexpr bool use_context = false;
 #endif
         auto done = [&] {
             return int(tokens.size()) >= limit || (!benchmark && (tokens.back() == eos || tokens.back() == eot));
@@ -547,12 +549,9 @@ struct Engine {
                     block[0], lattice.p);
                 Transitions scores;
                 check(cudaMemcpy(&scores, lattice.p, sizeof(scores), cudaMemcpyDeviceToHost));
-                float cost = 0;
-#ifdef STRATA_USE_HIP
-                if (adaptive && rdna4 && global_flash && partial) cost = verification_cost(pos);
-#endif
-                if (use_feedback) cost = history.cost(pos);
-                n = tree.build(scores, block[0], n, remaining - 1, cost);
+                // Without feedback the history stays neutral for the entire request.
+                const float cost = use_context ? history.cost(pos) : 0.f;
+                n = tree.build(scores, block[0], n, remaining - 1, cost, history.temperature(pos));
                 check(cudaMemcpy(ids.p, tree.ids, n * sizeof(int), cudaMemcpyHostToDevice));
                 check(cudaMemcpy(paths.p, &tree.paths, sizeof(Paths), cudaMemcpyHostToDevice));
             }
@@ -572,7 +571,7 @@ struct Engine {
                 node = next;
             }
             if (draft && !done()) {
-                if (use_feedback) history.observe(node, n - 1);
+                if (use_feedback) history.observe(node, n - 1, committed - 1);
                 if (node != committed - 1)
                     commit_path<<<layers + taps * width / 256, 256>>>(paths.p, node, pos, map, target.cache.p,
                                                                       features.p);

@@ -42,9 +42,11 @@ inline float verification_cost(int pos) {
 // second half is evidence that cheaper, narrower rounds could lose it.
 struct VerificationFeedback {
     float penalty = 0;
+    float acceptance = 0.2f;
 
-    void observe(int last_match, int offered) {
+    void observe(int last_match, int offered, int accepted) {
         if (offered == 0) return;
+        acceptance += (float(accepted) / offered - acceptance) * 0.125f;
         if (2 * last_match > offered)
             penalty = 0;
         else
@@ -52,6 +54,12 @@ struct VerificationFeedback {
     }
 
     float cost(int pos) const { return verification_cost(pos) * (1.f + penalty); }
+
+    // At short contexts verification is cheap. Explore more alternatives
+    // when the moving average falls below three hits per full tree.
+    float temperature(int pos) const {
+        return verification_cost(pos) == 0 && acceptance < 0.2f ? 1.6f : 1.3f;
+    }
 };
 
 struct Tree {
@@ -67,9 +75,8 @@ struct Tree {
 
     // Expand the most probable unfinished path, normalizing each conditional
     // distribution independently. The target decides every committed token.
-    int build(const Transitions& lattice, int anchor, int n, int max_depth = batch - 1, float cost = 0.f) {
-        // Slightly flatten draft probabilities to explore alternatives earlier.
-        constexpr float temperature = 1.3f;
+    int build(const Transitions& lattice, int anchor, int n, int max_depth = batch - 1, float cost = 0.f,
+              float temperature = 1.3f) {
         struct Edge {
             float score;
             int parent, col;
