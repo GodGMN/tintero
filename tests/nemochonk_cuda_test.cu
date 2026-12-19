@@ -115,6 +115,31 @@ void index_test() {
     }
 }
 
+#ifdef STRATA_USE_HIP
+void split_kv_test() {
+    constexpr int context = 4096, channels = 16*256;
+    Buffer<float> query(channels), dots(16*nemo::index_limit), ref(channels), result(channels);
+    Buffer<half> kv(context*640), values(nemo::index_limit*256);
+    Buffer<int> ids(nemo::index_limit);
+    std::mt19937 rng(29);
+    for (int i = 0; i < context*640; ++i)
+        kv.data[i] = __float2half((int(rng()%2049)-1024)/333.f);
+    for (int n : {32, 33, 63, 64, 65, 127, 256, 511, 870, 1024, 2047, 2048, 2049, 2713, 4096}) {
+        for (int i = 0; i < channels; ++i)
+            query.data[i] = i < 256 ? 0.f : (int(rng()%2049)-1024)/500.f;
+        // The zero head exercises ties. Include the last visible row and
+        // leave holes in the selected rows above the sparse threshold.
+        for (int i = 0; i < nemo::index_limit; ++i)
+            ids.data[i] = n > nemo::index_limit ? (i+1)*n/nemo::index_limit-1 : 0;
+        nemo::attention<<<dim3(16,1),256>>>(query.data, kv.data, ids.data, n-1, ref.data);
+        nemo::split_kv_decode(query.data, kv.data, ids.data, n, dots.data, values.data, result.data);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref.data, result.data, channels*sizeof(float)))
+            throw std::runtime_error("split KV attention differs at " + std::to_string(n));
+    }
+}
+#endif
+
 void route_test() {
     Buffer<float> scores(nemo::experts), bias(nemo::experts), weights(nemo::selected);
     Buffer<int> ids(nemo::selected);
@@ -203,6 +228,9 @@ int main() {
     projection(18, 98, 0, {35.578857421875, -167.6884765625, 36.265625, 17.4365234375, -525.431640625, -226.208984375});
     for (int cols : {768, 1536, 3072, 4096, 12288}) shared_input_test(cols);
     index_test();
+#ifdef STRATA_USE_HIP
+    split_kv_test();
+#endif
     route_test();
     resident_test();
     recurrent_test();

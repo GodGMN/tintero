@@ -160,6 +160,9 @@ struct Engine::Impl {
     std::array<State, layers> states;
     std::vector<uint8_t> embeddings;
     bool resident = false;
+#ifdef STRATA_USE_HIP
+    bool use_split_kv = false;
+#endif
     Transfers copy;
     size_t slot_bytes = 0;
     int host_rows = experts;
@@ -170,6 +173,14 @@ struct Engine::Impl {
     Impl(const std::string& path, int ctx, Limits limits) : file(path), model(file), context(ctx), batch(limits.batch) {
         if (ctx <= 0 || ctx > model.max_context || batch < 1 || batch > 512)
             throw std::invalid_argument("invalid NemoChonk context or batch");
+#ifdef STRATA_USE_HIP
+        int device = 0;
+        cudaDeviceProp props{};
+        check(cudaGetDevice(&device));
+        check(cudaGetDeviceProperties(&props, device));
+        const std::string arch(props.gcnArchName);
+        use_split_kv = arch.substr(0, arch.find(':')) == "gfx1201";
+#endif
         batch = std::min(batch, ctx);
         embeddings.resize(batch * width/32 * 34);
         rows.resize(batch*selected);
@@ -266,6 +277,15 @@ struct Engine::Impl {
             index_scores<<<dim3((pos+n+7)/8,n),dim3(32,8)>>>(w.mixed, w.alpha, s.kv, w.scores, pos, context);
             index_keys<<<n,256>>>(w.scores, w.indices, pos, context);
         }
+#ifdef STRATA_USE_HIP
+        if (use_split_kv && n == 1 && pos+1 >= 32) {
+            // Neither the expert expansion nor the final logits are live here.
+            static_assert(hidden * selected >= 16 * index_limit);
+            static_assert(vocab * sizeof(float) >= index_limit * 256 * sizeof(half));
+            split_kv_decode(w.q, s.kv, w.indices, pos+1, w.up, reinterpret_cast<half*>(w.logits), w.out);
+            return;
+        }
+#endif
         attention<<<dim3(16,n),256>>>(w.q, s.kv, w.indices, pos, w.out);
     }
 

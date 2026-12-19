@@ -306,4 +306,71 @@ __global__ void attention(const float* q, const half* kv, const int* indices, in
     out[(t*16+h)*256+j] = f / total;
 }
 
+#ifdef STRATA_USE_HIP
+// Decode only. Each block handles eight KV positions for one query head.
+// Keep raw scores and values in position order instead of merging rounded
+// partial outputs. All 16 heads share the same K/V and sparse selection.
+__global__ void split_kv(const float* __restrict__ q, const half* __restrict__ kv,
+                         const int* indices, int count, float* __restrict__ dots,
+                         half* __restrict__ values) {
+    const int h = blockIdx.y, k = blockIdx.x * 8 + threadIdx.y, lane = threadIdx.x;
+    if (k >= count) return;
+    const half* row = kv + (indices ? indices[k] : k) * 640;
+    float dot = 0;
+    for (int i = lane; i < 256; i += 32) dot += q[h*256+i] * __half2float(row[i]);
+    dot = sum_warp(dot) * .0625f;
+    if (!lane) dots[h*index_limit+k] = dot;
+
+    // Heads 0..7 each pack 32 channels once. The merge reads eight
+    // consecutive positions per channel with one 16-byte load.
+    if (h < 8) {
+        const int j = h*32 + lane;
+        values[(k/8*256+j)*8+k%8] = row[256+j];
+    }
+}
+
+__global__ void split_kv_merge(const float* __restrict__ dots, const half* __restrict__ values,
+                               int count, float* out) {
+    __shared__ float scores[index_limit], peaks[8];
+    const int h = blockIdx.x, j = threadIdx.x;
+    float peak = -INFINITY;
+    for (int k = j; k < count; k += 256) {
+        scores[k] = dots[h*index_limit+k];
+        peak = fmaxf(peak, scores[k]);
+    }
+    peak = max_warp(peak);
+    if (!(j & 31)) peaks[j/32] = peak;
+    __syncthreads();
+    peak = max_warp((j & 31) < 8 ? peaks[j & 31] : -INFINITY);
+
+    // Match attention's 256-thread softmax tree and serial FP32 accumulation.
+    float total = 0;
+    for (int k = j; k < count; k += 256) {
+        scores[k] = expf(scores[k] - peak);
+        total += scores[k];
+    }
+    total = sum_block(total);
+    float f = 0;
+    int k = 0;
+    #pragma unroll 8
+    for (; k+8 <= count; k += 8) {
+        half tile[8];
+        __builtin_memcpy(tile, values + k*256 + j*8, sizeof(tile));
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) f += scores[k+i] * __half2float(tile[i]);
+    }
+    for (; k < count; ++k)
+        f += scores[k] * __half2float(values[(k/8*256+j)*8+k%8]);
+    out[h*256+j] = f / total;
+}
+
+inline void split_kv_decode(const float* q, const half* kv, const int* indices, int visible,
+                            float* dots, half* values, float* out) {
+    const int count = std::min(visible, index_limit);
+    split_kv<<<dim3((count+7)/8,16),dim3(32,8)>>>(
+        q, kv, visible > index_limit ? indices : nullptr, count, dots, values);
+    split_kv_merge<<<16,256>>>(dots, values, count, out);
+}
+#endif
+
 } // namespace nemo
