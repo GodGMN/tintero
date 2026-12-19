@@ -1186,14 +1186,15 @@ struct Session {
                                        {{dflash_drafting ? "dflash2" : suffix_only ? "suffix" : "mtp", &metrics}});
         if (stream) {
             // Fields 9-12: this request's expert-cache decode hits and lookups, and the MiB of experts it
-            // uploaded to VRAM and read from disk. With several slots the counters cover every slot's
-            // steps while this request ran.
+            // uploaded to VRAM and read from disk. Field 13: the rounds the doorbell stall guard released
+            // and repeated. With several slots the counters cover every slot's steps while this request ran.
             const auto experts1 = gpu_model ? gpu_model->expert_counters() : GpuModel::ExpertCounters{};
-            write_line("DONE", rid, "%zu %zu %.3f %.3f %s %d %d %zu %ld %ld %.1f %.1f", out.size(), req.prompt.size(),
+            write_line("DONE", rid, "%zu %zu %.3f %.3f %s %d %d %zu %ld %ld %.1f %.1f %ld", out.size(), req.prompt.size(),
                        prompt_ms, decode_ms, reason, accepted, drafted, reused,
                        experts1.decode_hits - experts0.decode_hits, experts1.decode_lookups - experts0.decode_lookups,
                        double(experts1.upload_bytes - experts0.upload_bytes) / double(1 << 20),
-                       double(experts1.disk_bytes - experts0.disk_bytes) / double(1 << 20));
+                       double(experts1.disk_bytes - experts0.disk_bytes) / double(1 << 20),
+                       experts1.doorbell_stalls - experts0.doorbell_stalls);
         } else {
             const double pp_tps = prompt_ms > 0 ? 1000.0 * req.prompt.size() / prompt_ms : 0.0;
             const double dec_steps = out.size() > 1 ? static_cast<double>(out.size() - 1) : 0.0;

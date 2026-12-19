@@ -2769,7 +2769,7 @@ class ExpertCacheMetrics(unittest.TestCase):
 
     ENGINE = r'''
 import sys
-dones = ["DONE 2 10 1.0 2.0 stop 3 4 0 90 100 12.5 2.0",     # an engine with the expert traffic fields
+dones = ["DONE 2 10 1.0 2.0 stop 3 4 0 90 100 12.5 2.0 2",   # an engine with the expert traffic fields and stalls
          "DONE 2 10 1.0 2.0 stop 0 0 0 45 50",               # hits and lookups only
          "DONE 2 10 1.0 2.0 stop 0 0 0"]                     # an older engine
 print("INFO engine=ik2 engine_kind=ik2 kv=fp8 dflash=1 mtp=0 lookup=0 experts_total=2048 experts_vram=600 "
@@ -2805,6 +2805,9 @@ for line in sys.stdin:
                          (3, 4, 7))
         self.assertEqual((self.eng.last["hits"], self.eng.last["lookups"]), (90, 100))
         self.assertEqual((self.eng.last["upload_mib"], self.eng.last["disk_mib"]), (12.5, 2.0))
+        self.assertNotIn("doorbell_stalls", self.eng.last)
+        self.eng._parse_done("DONE 2 10 1.0 2.0 stop 3 4 7 90 100 12.5 2.0 2")
+        self.assertEqual(self.eng.last["doorbell_stalls"], 2)
 
     def test_metrics(self):
         httpd = serve(self.svc, port=0)
@@ -2828,11 +2831,14 @@ for line in sys.stdin:
         self.assertEqual([r["hit_rate"] for r in rows], [None, 0.9, 0.9])
         self.assertEqual([r["expert_upload_mib"] for r in rows], [None, None, 12.5])
         self.assertEqual(rows[2]["drafts_accepted"], 3)
+        self.assertEqual([r["doorbell_stalls"] for r in rows], [None, None, 2])
+        self.assertEqual(m["totals"]["doorbell_stalls"], 2)
         for gone in ("tiers", "gpu_map", "storage", "savings"):
             self.assertNotIn(gone, m)
         with urllib.request.urlopen(base + "/metrics/prometheus", timeout=30) as r:
             text = r.read().decode()
         self.assertIn("maya:expert_cache_decode_lookups_total 150", text)
+        self.assertIn("tintero:doorbell_stalls_total 2", text)
 
     def test_no_experts_from_an_engine_that_says_nothing(self):
         from serve.server import expert_residency

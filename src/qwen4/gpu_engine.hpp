@@ -147,9 +147,11 @@ public:
     ExpertResidency expert_residency() const;
     // Running expert-cache totals since load. Callers take differences around a request.
     // Lookups count only the layers that go through the cache, so resident layers add nothing.
+    // doorbell_stalls counts the rounds the doorbell stall guard released and repeated.
     struct ExpertCounters {
         long decode_hits = 0, decode_lookups = 0;
         size_t upload_bytes = 0, disk_bytes = 0;
+        long doorbell_stalls = 0;
     };
     ExpertCounters expert_counters() const;
 
