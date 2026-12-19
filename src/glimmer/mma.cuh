@@ -187,6 +187,9 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     constexpr int groups = N / stride;
     static_assert(groups * stride == N);
     const int row = lane % 16, half_wave = lane / 16;
+    auto input_at = [&](int idx) {
+        return reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
+    };
     const int blocks = k / 256;
     // Let each lane transfer four adjacent token sums per LDS access
     // on prefill tiles. Each wave still reduces the four K splits in order.
@@ -197,7 +200,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
         const auto& tile = w[tile_id * blocks + b];
         const uint4 header = tile.header[row];
         uint4 weights[4];
-        if constexpr (N == 64) {
+        if constexpr (N >= 32) {
 #pragma unroll
             for (int p = 0; p < 4; ++p) weights[p] = tile.weights[p][lane];
         }
@@ -224,12 +227,11 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
 #pragma unroll
             for (int g = 0; g < groups; ++g) {
                 Bytes input[2];
-                if constexpr (N == 64 && J % 2) {
-                    // Delay the high nibble's activation loads until the low
-                    // nibble has released its WMMA input registers.
+                if constexpr (N >= 32 && J % 2) {
+                    // Load the high nibble's activations at use. Only the
+                    // 64-token tile needs a scheduling barrier between nibbles.
                     const int idx = (8 * b + J) * N + g * stride;
-                    const auto* src = reinterpret_cast<const Bytes*>(x) + (idx + row) * 4 + half_wave * 2;
-                    __builtin_memcpy(input, src, sizeof(input));
+                    __builtin_memcpy(input, input_at(idx), sizeof(input));
                 } else {
                     __builtin_memcpy(input, frags[g].x, sizeof(input));
                 }
@@ -260,7 +262,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
             // Stage both sets of Q8_1 scales. The compiler barriers limit
             // live fragments without synchronizing waves.
             if constexpr (N >= 32) __builtin_amdgcn_sched_barrier(0);
-            const uint4 words = N == 64 ? weights[P] : tile.weights[P][lane];
+            const uint4 words = N >= 32 ? weights[P] : tile.weights[P][lane];
             Fragment frags[2][groups];
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
@@ -269,8 +271,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                     auto& frag = frags[j][g];
                     const int group = 8 * b + P * 2 + j;
                     const int idx = group * N + g * stride;
-                    const auto* input = reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
-                    if (N != 64 || j == 0) __builtin_memcpy(frag.x, input, sizeof(frag.x));
+                    if (N < 32 || j == 0) __builtin_memcpy(frag.x, input_at(idx), sizeof(frag.x));
                     const int first = stride == 16 ? half_wave * 8 : 0;
                     __builtin_memcpy(frag.ds, scales + idx + first, sizeof(frag.ds));
                 }
