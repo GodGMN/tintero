@@ -32,8 +32,29 @@ __global__ void rms(const float* x, const float* w, float* y, float eps, const f
     sum = Sum(storage).Sum(sum);
     if (!threadIdx.x) factor = rsqrtf(sum / width + eps);
     __syncthreads();
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+    // Both x and residual can alias y. Stage each lane's columns before
+    // storing so in-place updates don't serialize the next column's loads.
+    static_assert(width % 256 == 0);
+    constexpr int cols = width / 256;
+    float values[cols], weights[cols], skip[cols];
+#pragma unroll
+    for (int i = 0; i < cols; ++i) {
+        const int j = threadIdx.x + i * 256;
+        values[i] = x[start + j];
+        weights[i] = w ? w[j] : 1.f;
+        skip[i] = residual ? residual[start + j] : 0.f;
+    }
+#pragma unroll
+    for (int i = 0; i < cols; ++i) {
+        // Keep the original rounding between the scale and the residual add.
+#pragma clang fp contract(off)
+        y[start + threadIdx.x + i * 256] = values[i] * factor * weights[i] + skip[i];
+    }
+#else
     for (int j = threadIdx.x; j < width; j += 256)
         y[start + j] = x[start + j] * factor * (w ? w[j] : 1.f) + (residual ? residual[start + j] : 0.f);
+#endif
 }
 
 __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool draft, half* cache, int capacity,

@@ -185,6 +185,28 @@ void test_window() {
 }
 
 #ifdef STRATA_USE_HIP
+void test_rms_residual() {
+    int device;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
+    Managed<float> x(width), w(width), scaled(width), residual(width);
+    std::mt19937 gen(344);
+    for (int j = 0; j < width; ++j) {
+        x.p[j] = (int(gen() % 2001) - 1000) * 0.001f;
+        w.p[j] = (int(gen() % 2001) - 1000) * 0.003f;
+        residual.p[j] = x.p[j];
+    }
+    rms<<<1, 256>>>(x.p, w.p, scaled.p, 1e-8f);
+    rms<<<1, 256>>>(x.p, w.p, residual.p, 1e-8f, residual.p);
+    check(cudaDeviceSynchronize());
+    for (int j = 0; j < width; ++j) {
+        if (residual.p[j] != scaled.p[j] + x.p[j])
+            throw std::runtime_error("RMSNorm changed rounding before the residual add");
+    }
+}
+
 template <int N> void test_swiglu_pack() {
     int device;
     cudaDeviceProp prop{};
@@ -279,6 +301,7 @@ int main(int argc, char** argv) try {
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
 #ifdef STRATA_USE_HIP
+    test_rms_residual();
     test_swiglu_pack<32>();
     test_swiglu_pack<64>();
     // Cover partially filled tiles, empty splits and every merge width.
