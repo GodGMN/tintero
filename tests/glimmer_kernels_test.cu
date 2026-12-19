@@ -228,12 +228,25 @@ template <int N> void test_swiglu_pack() {
     }
     for (auto* q : {fused.p, separate.p}) check(cudaMemset(q, 0, padded));
     for (auto* d : {ds.p, ref.p}) check(cudaMemset(d, 0, padded / 32 * sizeof(Scale<N>)));
-    pack_input<N><<<n * cols / 128, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n, up.p);
+    // Cover a zero group and a partial final block in the vectorized path.
+    std::fill_n(gate.p, 32, 0.f);
+    if constexpr (N == 8 || N == 16)
+        pack_input<N, true><<<(n * cols + 511) / 512, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n, up.p);
+    else
+        pack_input<N><<<n * cols / 128, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n, up.p);
     swiglu<<<n * cols / 256, 256>>>(gate.p, up.p);
     pack_input<N><<<n * cols / 128, dim3(32, 4)>>>(gate.p, separate.p, ref.p, cols / 32, n);
     check(cudaDeviceSynchronize());
     if (memcmp(fused.p, separate.p, padded) || memcmp(ds.p, ref.p, padded / 32 * sizeof(Scale<N>)))
         throw std::runtime_error("fused SwiGLU changed Q8_1 packing");
+    if constexpr (N == 8 || N == 16) {
+        check(cudaMemset(fused.p, 0, padded));
+        check(cudaMemset(ds.p, 0, padded / 32 * sizeof(Scale<N>)));
+        pack_input<N, true><<<(n * cols + 511) / 512, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n);
+        check(cudaDeviceSynchronize());
+        if (memcmp(fused.p, separate.p, padded) || memcmp(ds.p, ref.p, padded / 32 * sizeof(Scale<N>)))
+            throw std::runtime_error("vectorized Q8_1 packing mismatch");
+    }
 }
 
 template <bool Local> void test_attention_tiles(int splits, int pos) {

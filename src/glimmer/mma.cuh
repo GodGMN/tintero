@@ -54,10 +54,47 @@ __global__ void pack_weights(const uint32_t* src, PackedTile* dst, int blocks) {
 // conversion by expanding the rounded scales once when packing activations.
 template <int N> using Scale = std::conditional_t<(N > 16), float2, half2>;
 
+#ifdef GLIMMER_RDNA4_WMMA
+// Eight lanes quantize one Q8_1 group. XOR distances below eight keep
+// the four maxima and integer sums independent within a Wave32.
+__device__ __forceinline__ void pack_four(const float* src, const float* up, int index, int8_t* q, half2* ds, int dst) {
+    using Values = float __attribute__((ext_vector_type(4)));
+    using Bytes = int8_t __attribute__((ext_vector_type(4)));
+    Values v = *reinterpret_cast<const Values*>(src + index);
+    if (up) {
+        const Values u = *reinterpret_cast<const Values*>(up + index);
+        for (int i = 0; i < 4; ++i) v[i] = swiglu_value(v[i], u[i]);
+    }
+    float amax = 0;
+    for (int i = 0; i < 4; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    for (int d = 4; d; d >>= 1) amax = fmaxf(amax, __shfl_xor(amax, d));
+    const float inv = amax > 0 ? 127.f / amax : 0.f;
+    Bytes bytes;
+    int sum = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int value = __float2int_rn(v[i] * inv);
+        bytes[i] = value;
+        sum += value;
+    }
+    const int lane = threadIdx.x % 8;
+    reinterpret_cast<Bytes*>(q)[dst * 8 + lane] = bytes;
+    for (int d = 4; d; d >>= 1) sum += __shfl_xor(sum, d);
+    if (lane == 0) {
+        const float scale = amax * (1.f / 127.f);
+        ds[dst] = __floats2half2_rn(scale, scale * float(sum));
+    }
+}
+#endif
+
 // Only the live columns of each MMA result are consumed.
-template <int N>
+template <int N, bool Vectorize = false>
 __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups, int n, const float* up = nullptr) {
-    const int g = blockIdx.x * blockDim.y + threadIdx.y;
+    const int wave = blockIdx.x * blockDim.y + threadIdx.y;
+#ifdef GLIMMER_RDNA4_WMMA
+    const int g = Vectorize ? wave * 4 + threadIdx.x / 8 : wave;
+#else
+    const int g = wave;
+#endif
     if (g >= groups * n) return;
     const int t = g / groups, j = g % groups;
 #ifdef GLIMMER_RDNA4_WMMA
@@ -67,7 +104,12 @@ __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups
     // already rounds to half, so expanding after the load is lossless.
     auto* scales = reinterpret_cast<half2*>(ds);
     // Put the two K16 halves consumed by one lane next to each other.
-    const int i = (threadIdx.x & 7) + (threadIdx.x & 8) * 2 + (threadIdx.x >> 4) * 8;
+    const int col = Vectorize ? (threadIdx.x % 8) * 4 : threadIdx.x;
+    const int i = (col & 7) + (col & 8) * 2 + (col >> 4) * 8;
+    if constexpr (Vectorize) {
+        pack_four(src, up, g * 32 + i, q, scales, dst);
+        return;
+    }
 #else
     const int dst = (t / 8 * groups + j) * (N == 1 ? 1 : 8) + t % 8;
     // Pair the two words consumed by the same lane of mma.m16n8k32.

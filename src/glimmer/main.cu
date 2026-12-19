@@ -188,22 +188,24 @@ struct Engine {
                     factors = packed_scales.p;
                 else
                     factors = scales.p;
-                int pack_blocks = (blocks + 3) / 4;
-                // The 16 x 4096 attention output hits a slow 512-block dispatch
-                // on gfx1201. The extra block exits at pack_input's bounds check.
-                if (rdna4 && N == 16 && pack_blocks == 512) ++pack_blocks;
-                pack_input<N><<<pack_blocks, dim3(32, 4), 0, stream>>>(input, quant.p, factors, cols / 32, n, swiglu_up);
 #ifdef STRATA_USE_HIP
                 if constexpr (N == 8 || N == 16) {
-                    // Staging all four weight vectors helps attention and the
-                    // vocabulary head. FFN projections prefer fewer live VGPRs.
-                    if (rdna4 && (cols == queries || jobs.count == 4 || jobs.parts[0].rows == vocab)) {
-                        projection<N, true><<<tiles * chunks, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols,
-                                                                                       chunks);
+                    if (rdna4) {
+                        pack_input<N, true><<<(blocks + 15) / 16, dim3(32, 4), 0, stream>>>(
+                            input, quant.p, factors, cols / 32, n, swiglu_up);
+                        // Stage all four vectors for target attention and the
+                        // vocabulary head. FFN projections prefer fewer live VGPRs.
+                        if (cols == queries || jobs.count == 4 || jobs.parts[0].rows == vocab)
+                            projection<N, true><<<tiles * chunks, dim3(32, 4), 0, stream>>>(
+                                jobs, quant.p, factors, cols, chunks);
+                        else
+                            projection<N><<<tiles * chunks, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, chunks);
                         return;
                     }
                 }
 #endif
+                pack_input<N><<<(blocks + 3) / 4, dim3(32, 4), 0, stream>>>(input, quant.p, factors, cols / 32, n,
+                                                                             swiglu_up);
                 projection<N><<<tiles * chunks, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, chunks);
             };
             if (n == 1)
