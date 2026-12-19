@@ -61,10 +61,8 @@ __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups
     if (g >= groups * n) return;
     const int t = g / groups, j = g % groups;
 #ifdef GLIMMER_RDNA4_WMMA
-    // Interleave all four WMMA fragments for the same K group in a full
-    // prefill tile. Each wave then streams one contiguous activation tile.
-    constexpr int stride = N == 64 ? 64 : (N < 16 ? N : 16);
-    const int dst = (t / stride * groups + j) * stride + t % stride;
+    // Interleave all WMMA fragments for the same K group within a tile.
+    const int dst = (t / N * groups + j) * N + t % N;
     // Use only half of the float2 scratch space for wide tiles. Q8_1
     // already rounds to half, so expanding after the load is lossless.
     auto* scales = reinterpret_cast<half2*>(ds);
@@ -164,7 +162,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
 #ifdef GLIMMER_RDNA4_WMMA
     // The (32, 4) block assigns a whole wave to each K split. Keep its
     // index uniform so the compiler can use scalar registers for offsets.
-    const int warp = N == 64 ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y;
+    const int warp = N >= 32 ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y;
 #else
     const int warp = threadIdx.y;
 #endif
@@ -191,8 +189,8 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     const int row = lane % 16, half_wave = lane / 16;
     const int blocks = k / 256;
     // Let each lane transfer four adjacent token sums per LDS access
-    // on the wide tile. Each wave still reduces the four K splits in order.
-    constexpr int pack = N == 64 ? 4 : 1;
+    // on prefill tiles. Each wave still reduces the four K splits in order.
+    constexpr int pack = N >= 32 ? 4 : 1;
     __shared__ float partial[4][groups * count / pack][32][pack];
     float sum[groups * count] = {};
     for (int b = warp; b < blocks; b += 4) {
@@ -257,7 +255,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                 for (int g = 0; g < groups; ++g) {
                     auto& frag = frags[j][g];
                     const int group = 8 * b + P * 2 + j;
-                    const int idx = N == 64 ? group * N + g * stride : (g * (k / 32) + group) * stride;
+                    const int idx = group * N + g * stride;
                     const auto* input = reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
                     __builtin_memcpy(frag.x, input, sizeof(frag.x));
                     const int first = stride == 16 ? half_wave * 8 : 0;
