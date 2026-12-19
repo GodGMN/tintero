@@ -188,8 +188,11 @@ struct Engine {
                     factors = packed_scales.p;
                 else
                     factors = scales.p;
-                pack_input<N><<<(blocks + 3) / 4, dim3(32, 4), 0, stream>>>(input, quant.p, factors, cols / 32, n,
-                                                                             swiglu_up);
+                int pack_blocks = (blocks + 3) / 4;
+                // The 16 x 4096 attention output hits a slow 512-block dispatch
+                // on gfx1201. The extra block exits at pack_input's bounds check.
+                if (rdna4 && N == 16 && pack_blocks == 512) ++pack_blocks;
+                pack_input<N><<<pack_blocks, dim3(32, 4), 0, stream>>>(input, quant.p, factors, cols / 32, n, swiglu_up);
                 projection<N><<<tiles * chunks, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, chunks);
             };
             if (n == 1)
