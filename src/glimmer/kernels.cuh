@@ -88,8 +88,7 @@ __global__ void attend(const float* q, const half* cache, const float* gate, flo
     struct alignas(8) Vector {
         half v[4];
     };
-#pragma unroll 4
-    for (int p = begin + warp; p < end; p += warps) {
+    auto consume = [&](int p) {
         const int slot = paths && p >= pos ? pos + paths->slot[blockIdx.y][p - pos] : p;
         const int offset = slot - base;
         const half* k = cache + (offset < capacity ? offset : offset - capacity) * kv + col;
@@ -106,7 +105,18 @@ __global__ void attend(const float* q, const half* cache, const float* gate, flo
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[j] = decay * acc[j] + weight * __half2float(value.v[j]);
         maximum = next;
+    };
+    int p = begin + warp;
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+    // Keep multiple KV loads in flight without changing the order of the online softmax.
+    for (; p + 3 * warps < end; p += 4 * warps) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) consume(p + j * warps);
     }
+#else
+#pragma unroll 4
+#endif
+    for (; p < end; p += warps) consume(p);
     __shared__ float parts[warps][head + 2];
     if (!lane) {
         parts[warp][head] = maximum;
