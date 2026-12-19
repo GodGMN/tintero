@@ -1,5 +1,6 @@
 #include "../src/nemochonk/kernels.cuh"
 
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -49,6 +50,45 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
                 std::cerr << "type " << type << " at " << i << " got " << y.data[i] << " expected " << expected[i] << '\n';
                 throw std::runtime_error("incorrect quantized projection");
             }
+    }
+}
+
+// Shared Q6_K / Q8_0 inputs, including a partial tile and a six-block Q6_K
+// row. Compare every output bit with a fresh quantization for each projection.
+void shared_input_test(int cols) {
+    constexpr int rows = 12, batch = 9;
+    const size_t q6_bytes = size_t(rows)*cols/256*210, q8_bytes = size_t(rows)*cols/32*34;
+    Buffer<uint8_t> data(q6_bytes + q8_bytes);
+    Buffer<float> x(cols*batch), ref(rows*batch*2), result(rows*batch*2);
+    Buffer<int8_t> q(cols*batch);
+    Buffer<half> scales(cols*batch/32);
+    std::mt19937 rng(71);
+    for (size_t j = 0; j < q6_bytes + q8_bytes; ++j) data.data[j] = rng();
+    for (size_t j = 208; j < q6_bytes; j += 210)
+        *reinterpret_cast<half*>(data.data+j) = __float2half((rng()%127 + 1)/4096.f);
+    for (size_t j = q6_bytes; j < q6_bytes + q8_bytes; j += 34)
+        *reinterpret_cast<half*>(data.data+j) = __float2half((rng()%127 + 1)/4096.f);
+    for (int i = 0; i < cols*batch; ++i) x.data[i] = (int(rng()%2049) - 1024)/317.f;
+    nemo::Weight q6{data.data, 14, cols, rows, 1, q6_bytes};
+    nemo::Weight q8{data.data + q6_bytes, 8, cols, rows, 1, q8_bytes};
+    nemo::Projections mv{q.data, scales.data};
+    for (int n : {1, batch}) {
+        mv(q6, x.data, ref.data, n);
+        mv(q8, x.data, ref.data + n*rows, n);
+        auto input = mv.prepare(x.data, cols, n);
+        input(q6, result.data);
+        input(q8, result.data + n*rows);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref.data, result.data, 2*n*rows*sizeof(float)))
+            throw std::runtime_error("shared input projection differs");
+        if (n == 1) {
+            // Tile 8 with a single live token exercises the generic Q6_K path.
+            nemo::project<14,8><<<dim3(rows/4,1),dim3(32,4)>>>(
+                q6.data, cols, rows, q6_bytes/rows, q.data, scales.data, result.data, 1, nullptr, 1);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(ref.data, result.data, rows*sizeof(float)))
+                throw std::runtime_error("Q6_K decode differs from generic projection");
+        }
     }
 }
 
@@ -161,6 +201,7 @@ int main() {
     projection(16, 66, 0, {6.02301025390625, -59.4375, -36.9349365234375, 197.3260498046875, -97.747314453125, 253.58740234375});
     projection(17, 74, 0, {-43.90032958984375, -60.9559326171875, -166.312744140625, -75.7705078125, -188.8916015625, 395.894287109375});
     projection(18, 98, 0, {35.578857421875, -167.6884765625, 36.265625, 17.4365234375, -525.431640625, -226.208984375});
+    for (int cols : {768, 1536, 3072, 4096, 12288}) shared_input_test(cols);
     index_test();
     route_test();
     resident_test();

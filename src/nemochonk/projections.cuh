@@ -40,12 +40,55 @@ __device__ __forceinline__ int signed6(uint32_t q) {
     return ((q | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
 }
 
+__device__ __forceinline__ int q6_offset(int lane) {
+    return (lane >> 4) * 128 + ((lane >> 3) & 1) * 32 + 4 * (lane & 7);
+}
+
+__device__ __forceinline__ void unpack_q6(const uint8_t* p, int lane, int offset,
+                                           uint32_t& a, uint32_t& c, float& da, float& dc) {
+    const int h = lane >> 4, sub = (lane >> 3) & 1, off = 4 * (lane & 7);
+    const uint32_t lo = load4(p + 64 * h + 32 * sub + off);
+    const uint32_t hi = load4(p + 128 + 32 * h + off) >> (2 * sub);
+    a = signed6((lo & 0x0f0f0f0f) | ((hi & 0x03030303) << 4));
+    c = signed6(((lo >> 4) & 0x0f0f0f0f) | (hi & 0x30303030));
+    const float d = iq::ld_half_aligned2(p + 208);
+    da = d * int8_t(p[192 + offset / 16]);
+    dc = d * int8_t(p[196 + offset / 16]);
+}
+
+#if defined(__gfx1201__)
+// Overlap loads from four blocks without changing the order of the two
+// products per lane, the accumulation across blocks or the Wave32 reduction.
+__device__ __forceinline__ float q6_gemv(const uint8_t* p, int cols, const int8_t* x, const half* scales) {
+    const int lane = threadIdx.x, offset = q6_offset(lane);
+    float sum = 0;
+    #pragma unroll 4
+    for (int b = 0; b < cols; b += 256, p += 210) {
+        uint32_t a, c;
+        float da, dc;
+        unpack_q6(p, lane, offset, a, c, da, dc);
+        const int i = b + offset, j = i + 64;
+        sum += (da * __half2float(scales[i / 32])) * dot4(a, x + i);
+        sum += (dc * __half2float(scales[j / 32])) * dot4(c, x + j);
+    }
+    return sum_warp(sum);
+}
+#endif
+
 template<int Type, int Tile>
 __global__ void project(const uint8_t* w, int cols, int rows, size_t stride, const int8_t* x,
                         const half* scales, float* y, int tokens, const uint8_t* const* routed, int fanout) {
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= rows) return;
     const int lane = threadIdx.x;
+#if defined(__gfx1201__)
+    if constexpr (Type == 14 && Tile == 1) {
+        // Only a single, unrouted vector uses this specialization.
+        const float value = q6_gemv(w + row * stride, cols, x, scales);
+        if (!lane) y[row] = value;
+        return;
+    }
+#endif
     const int first = blockIdx.y * Tile;
     const uint8_t* p = (routed ? routed[first] : w) + row * stride;
     float sum[Tile] = {};
@@ -54,16 +97,10 @@ __global__ void project(const uint8_t* w, int cols, int rows, size_t stride, con
         float da, dc, minus = 0;
         int i = b + lane * 8, j = i + 4;
         if constexpr (Type == 14) {
-            const int h = lane >> 4, sub = (lane >> 3) & 1, off = 4 * (lane & 7);
-            const uint32_t lo = load4(p + 64 * h + 32 * sub + off);
-            const uint32_t hi = load4(p + 128 + 32 * h + off) >> (2 * sub);
-            a = signed6((lo & 0x0f0f0f0f) | ((hi & 0x03030303) << 4));
-            c = signed6(((lo >> 4) & 0x0f0f0f0f) | (hi & 0x30303030));
-            const float d = iq::ld_half_aligned2(p + 208);
-            i = b + h * 128 + sub * 32 + off;
+            const int offset = q6_offset(lane);
+            unpack_q6(p, lane, offset, a, c, da, dc);
+            i = b + offset;
             j = i + 64;
-            da = d * int8_t(p[192 + (i % 256) / 16]);
-            dc = d * int8_t(p[192 + (j % 256) / 16]);
             p += 210;
         } else if constexpr (Type == 8) {
             const auto* part = p + (lane >> 2) * 34;
