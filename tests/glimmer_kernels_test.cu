@@ -65,9 +65,12 @@ void test_projection(int cols) {
     if (!std::equal(actual.p, actual.p + batch * rows, expected.begin()))
         throw std::runtime_error("single and batched projections differ");
 
-    // Two token chunks and a pair of matrices, including a partial final chunk.
-    auto check_group = [&]<int N, bool StageWeights = (N >= 32)>() {
-        constexpr int n = 2 * N - (N == 8 ? 3 : 9);
+    // Grouped matrices with a partial final chunk. Streaming uses one tile.
+    using Schedule = ProjectionSchedule;
+    auto check_group = [&]<int N, Schedule mode = Schedule::Default>() {
+        constexpr bool stream_tile = mode == Schedule::Stream || mode == Schedule::StreamStaged;
+        constexpr int chunks = stream_tile ? 1 : 2;
+        constexpr int n = chunks * N - (N == 8 || stream_tile ? 3 : 9);
         Managed<float> input2(2 * N * cols), out2(2 * N * rows), second(2 * N * rows);
         Managed<int8_t> quant2(2 * N * cols);
         Managed<Scale<N>> ds2(2 * N * cols / 32);
@@ -79,7 +82,7 @@ void test_projection(int cols) {
         jobs.count = 2;
         jobs.parts[0] = {packed.p, out2.p, rows};
         jobs.parts[1] = {packed.p + blocks, second.p, rows / 2};
-        projection<N, StageWeights><<<6, dim3(32, 4)>>>(jobs, quant2.p, ds2.p, cols, 2);
+        projection<N, mode><<<3 * chunks, dim3(32, 4)>>>(jobs, quant2.p, ds2.p, cols, chunks);
         check(cudaDeviceSynchronize());
         for (int i = 0; i < n; ++i) {
             const auto* ref_row = expected.data() + ((i + i / batch) % batch) * rows;
@@ -91,8 +94,44 @@ void test_projection(int cols) {
     check_group.operator()<8>();
     check_group.operator()<16>();
 #ifdef STRATA_USE_HIP
-    check_group.operator()<8, true>();
-    check_group.operator()<16, true>();
+    int device;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (std::string(prop.gcnArchName).starts_with("gfx1201")) {
+        // Swap the two 16-row tiles for up so a gate/up mix-up is observable.
+        Managed<PackedTile> other(2 * blocks);
+        std::copy_n(packed.p + blocks, blocks, other.p);
+        std::copy_n(packed.p, blocks, other.p + blocks);
+        auto check_ffn = [&]<int N>(int n) {
+            Managed<float> up(N * rows);
+            Managed<int8_t> fused(N * rows), separate(N * rows);
+            Managed<half2> scales(N), reference(N);
+            check(cudaMemset(fused.p, 0, N * rows));
+            check(cudaMemset(separate.p, 0, N * rows));
+            check(cudaMemset(scales.p, 0, N * sizeof(half2)));
+            check(cudaMemset(reference.p, 0, N * sizeof(half2)));
+            pack_input<N, true><<<(n * cols + 511) / 512, dim3(32, 4)>>>(input.p, quant.p, ds.p, cols / 32, n);
+            gate_up_pack<N><<<1, dim3(32, 16)>>>(packed.p, other.p, quant.p, ds.p, cols, n, fused.p, scales.p);
+            jobs.count = 2;
+            jobs.parts[0] = {packed.p, actual.p, rows};
+            jobs.parts[1] = {other.p, up.p, rows};
+            projection<N><<<4, dim3(32, 4)>>>(jobs, quant.p, ds.p, cols, 1);
+            pack_input<N, true><<<1, dim3(32, 4)>>>(actual.p, separate.p, reference.p, 1, n, up.p);
+            check(cudaDeviceSynchronize());
+            if (memcmp(fused.p, separate.p, N * rows) || memcmp(scales.p, reference.p, N * sizeof(half2)))
+                throw std::runtime_error("fused gate/up changed down input");
+        };
+        check_ffn.operator()<1>(1);
+        for (int n : {2, 7, 8}) check_ffn.operator()<8>(n);
+        for (int n : {9, 15, 16}) check_ffn.operator()<16>(n);
+    }
+    check_group.operator()<8, Schedule::Vocabulary>();
+    check_group.operator()<16, Schedule::Vocabulary>();
+    check_group.operator()<8, Schedule::Stream>();
+    check_group.operator()<8, Schedule::StreamStaged>();
+    check_group.operator()<16, Schedule::Stream>();
+    check_group.operator()<16, Schedule::StreamStaged>();
 #endif
     check_group.operator()<32>();
     check_group.operator()<64>();
@@ -115,7 +154,78 @@ Tree branching_tree() {
     return tree;
 }
 
+void test_feedback() {
+    const float cost = verification_cost(1048575);
+    VerificationFeedback history;
+    if (history.cost(1048575) != cost) throw std::runtime_error("non-neutral initial feedback");
+    history.observe(0, 15, 0);
+    const float first = history.cost(1048575);
+    history.observe(4, 8, 1);
+    if (first <= cost || history.cost(1048575) <= first || history.cost(131071) != 0)
+        throw std::runtime_error("incorrect verification feedback after unused alternatives");
+    for (int i = 0; i < 100; ++i) history.observe(0, 15, 0);
+    if (history.cost(1048575) > 2.5f * cost)
+        throw std::runtime_error("unbounded verification feedback");
+    history.observe(4, 7, 1);
+    if (history.cost(1048575) != cost) throw std::runtime_error("failed to restore verification budget");
+    VerificationFeedback recent;
+    recent.observe(0, 0, 0);
+    recent.observe(3, 15, 3);
+    if (recent.temperature(100) != 1.3f) throw std::runtime_error("unexpected exploration at neutral acceptance");
+    recent.observe(0, 15, 0);
+    if (recent.temperature(131071) != 1.6f || recent.temperature(131072) != 1.3f)
+        throw std::runtime_error("incorrect exploration after rejection");
+    recent.observe(7, 7, 7);
+    if (recent.temperature(100) != 1.3f) throw std::runtime_error("exploration failed to recover");
+
+    // A likely first child with uniform continuations. At 1.3, a grandchild
+    // outranks the root's next alternative. At 1.6, the sibling wins.
+    Transitions scores{};
+    scores.scores[1][0][0] = 4;
+    auto verify = [&](const VerificationFeedback& state, int depth, int size) {
+        Tree short_tree, long_tree;
+        short_tree.build(scores, 42, 3, 2, 0, state.temperature(100));
+        if (short_tree.paths.depth[2] != depth || long_tree.build(scores, 42, 8, 7, state.cost(131072)) != size)
+            throw std::runtime_error("incorrect tree after acceptance feedback");
+    };
+    VerificationFeedback state;
+    verify(state, 2, 8);
+    state.observe(0, 7, 0);
+    verify(state, 1, 2);
+    state.observe(7, 7, 7);
+    verify(state, 2, 8);
+    verify(VerificationFeedback{}, 2, 8);
+}
+
 void test_tree() {
+    if (verification_size(15, 1, 200) != 1 || verification_size(0, 7, 100) != 1 ||
+        verification_size(15, 2, 100) != 6 || verification_size(15, 2, 3) != 3 ||
+        verification_size(7, 7, 100) != 8 || verification_size(15, 15, 100) != 15 ||
+        verification_size(15, 16, 17) != 16)
+        throw std::runtime_error("incorrect verification budget");
+    Transitions lattice{};
+    for (int j = 0; j < candidates; ++j) {
+        lattice.ids[1][j] = j;
+        lattice.scores[1][0][j] = -1.3f * j;
+    }
+    Tree tail;
+    const int size = tail.build(lattice, 42, 8, 1);
+    if (size != 6) throw std::runtime_error("incorrect tail probability cutoff");
+    for (int i = 1; i < size; ++i)
+        if (tail.child(0, i - 1, size) != i || tail.paths.depth[i] != 1)
+            throw std::runtime_error("proposal exceeded the output limit");
+    if (verification_cost(131071) != 0 || verification_cost(131072) <= 0 ||
+        verification_cost(262144) <= verification_cost(131072) ||
+        verification_cost(1048575) != 1.f / 16)
+        throw std::runtime_error("incorrect context cost");
+    Tree narrow, chain;
+    const float cost = verification_cost(1048575);
+    if (narrow.build(lattice, 42, 8, 1, cost) != 3)
+        throw std::runtime_error("adaptive verification retained unlikely siblings");
+    for (int i = 1; i < batch; ++i) lattice.scores[i][0][0] = 50;
+    if (chain.build(lattice, 42, batch, batch - 1, cost) != batch || chain.paths.depth[batch - 1] != batch - 1)
+        throw std::runtime_error("adaptive verification shortened a confident chain");
+
     constexpr int capacity = window + batch, kv = 256, pos = capacity - 2;
     Managed<Paths> paths(1);
     *paths.p = branching_tree().paths;
@@ -169,6 +279,19 @@ void test_winners() {
     check(cudaDeviceSynchronize());
     if (winners.p[0] != 23 || winners.p[1] != vocab - 1 || winners.p[2] != -1)
         throw std::runtime_error("incorrect target tie, tail or invalid logit");
+
+    // Compare every tile, including a tie created by saturating two
+    // different logits and a non-finite value in the final partial tile.
+    Managed<uint64_t> fused(3 * tiles);
+    logits.p[23] = 10000.f;
+    logits.p[vocab - 2] = 20000.f;
+    constexpr float scale = 0.125f, cap = 30.f;
+    best_token<true, true><<<dim3(tiles, 3), 256>>>(logits.p, fused.p, winners.p, scale, cap);
+    softcap<<<(3 * vocab + 255) / 256, 256>>>(logits.p, scale, cap, 3 * vocab);
+    best_token<true><<<dim3(tiles, 3), 256>>>(logits.p, keys.p, winners.p);
+    check(cudaDeviceSynchronize());
+    if (memcmp(keys.p, fused.p, 3 * tiles * sizeof(uint64_t)))
+        throw std::runtime_error("fused logit cap changed tile ranking");
 }
 
 void test_window() {
@@ -239,13 +362,51 @@ template <int N> void test_swiglu_pack() {
     check(cudaDeviceSynchronize());
     if (memcmp(fused.p, separate.p, padded) || memcmp(ds.p, ref.p, padded / 32 * sizeof(Scale<N>)))
         throw std::runtime_error("fused SwiGLU changed Q8_1 packing");
-    if constexpr (N == 8 || N == 16) {
+    if constexpr (N == 1 || N == 8 || N == 16) {
         check(cudaMemset(fused.p, 0, padded));
         check(cudaMemset(ds.p, 0, padded / 32 * sizeof(Scale<N>)));
         pack_input<N, true><<<(n * cols + 511) / 512, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n);
         check(cudaDeviceSynchronize());
         if (memcmp(fused.p, separate.p, padded) || memcmp(ds.p, ref.p, padded / 32 * sizeof(Scale<N>)))
             throw std::runtime_error("vectorized Q8_1 packing mismatch");
+    }
+}
+
+void test_paired_attention() {
+    int device;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
+    constexpr int n = batch, capacity = window + prefill;
+    Managed<half> cache(2 * capacity * 1024);
+    Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
+    Managed<Paths> paths(1);
+    *paths.p = {};
+    for (int i = 1; i < n; ++i) {
+        paths.p->depth[i] = 1;
+        paths.p->slot[i][1] = i;
+    }
+    std::mt19937 gen(344);
+    auto value = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+    for (int i = 0; i < 2 * capacity * 1024; ++i) cache.p[i] = half(value());
+    for (int i = 0; i < n * queries; ++i) {
+        q.p[i] = value();
+        gate.p[i] = value();
+    }
+    for (bool draft : {false, true}) {
+        for (int pos : {137, 3 * capacity - 7}) {
+            auto run = [&]<int Heads>(float* out) {
+                attend<Heads><<<dim3(32 / Heads, n), dim3(32, 8)>>>(
+                    q.p, cache.p, draft ? nullptr : gate.p, out, pos, capacity, draft ? 1024 : 256, true, draft,
+                    draft ? nullptr : paths.p);
+            };
+            run.template operator()<1>(expected.p);
+            run.template operator()<2>(actual.p);
+            check(cudaDeviceSynchronize());
+            if (memcmp(expected.p, actual.p, n * queries * sizeof(float)))
+                throw std::runtime_error("paired attention changed the FP32 output");
+        }
     }
 }
 
@@ -284,6 +445,14 @@ template <bool Local> void test_attention_tiles(int splits, int pos) {
         for (int i = 0; i < n * queries; ++i)
             if (!(std::abs(expected.p[i] - actual.p[i]) < 0.002f))
                 throw std::runtime_error("RDNA4 attention differs from reference at " + std::to_string(i));
+        if (tree) {
+            attention_tiles<false, true><<<dim3(2, n, splits), 32>>>(q.p, cache.p, partial.p, 0, capacity, tree,
+                                                                    position.p);
+            merge_tiles<<<32 * n, head>>>(partial.p, gate.p, expected.p, splits);
+            check(cudaDeviceSynchronize());
+            if (memcmp(expected.p, actual.p, n * queries * sizeof(float)))
+                throw std::runtime_error("staging keys changed tree attention");
+        }
     }
 }
 #endif
@@ -324,12 +493,14 @@ int main(int argc, char** argv) try {
     test_swiglu_pack<16>();
     test_swiglu_pack<32>();
     test_swiglu_pack<64>();
+    test_paired_attention();
     // Cover partially filled tiles, empty splits and every merge width.
     for (int splits = 16; splits <= max_splits; splits *= 2)
         test_attention_tiles<false>(splits, 1031);
     test_attention_tiles<false>(max_splits, max_splits * 16 + 7);
     test_attention_tiles<true>(16, 3 * (window + prefill) - 13);
 #endif
+    test_feedback();
     test_tree();
     test_winners();
     std::cout << "Glimmer projections, branch selection, KV compaction and local attention passed\n";

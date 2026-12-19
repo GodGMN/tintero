@@ -97,17 +97,21 @@ __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool dr
 }
 
 // Each warp accumulates one eighth of the sequence with its own online softmax.
+// Adjacent query heads within a KV group can share each key and value load.
+template <int Heads = 1>
 __global__ void attend(const float* q, const half* cache, const float* gate, float* y, int pos, int capacity, int kv,
                        bool local, bool draft, const Paths* paths = nullptr, const int* position = nullptr) {
     if (position) pos = *position;
     constexpr int warps = 8;
     const int lane = threadIdx.x, warp = threadIdx.y;
-    const int start = (blockIdx.y * queries + blockIdx.x * head) + 4 * lane;
-    const int col = blockIdx.x / (queries / kv) * head + 4 * lane;
+    const int start = (blockIdx.y * queries + blockIdx.x * Heads * head) + 4 * lane;
+    const int col = (blockIdx.x * Heads) / (queries / kv) * head + 4 * lane;
     const int row = pos + (paths ? paths->depth[blockIdx.y] : blockIdx.y);
     const int end = draft ? pos + gridDim.y : row + 1;
     const int begin = local ? max(0, row + 1 - window) : 0;
-    float maximum = -INFINITY, total = 0, acc[4] = {};
+    struct State {
+        float maximum = -INFINITY, total = 0, acc[4] = {};
+    } sums[Heads];
     // A window plus temporary siblings fits within one ring revolution.
     const int base = begin - begin % capacity;
     struct alignas(8) Vector {
@@ -118,49 +122,68 @@ __global__ void attend(const float* q, const half* cache, const float* gate, flo
         const half* k = cache + (offset < capacity ? offset : offset - capacity) * kv + col;
         const auto key = *reinterpret_cast<const Vector*>(k);
         const auto value = *reinterpret_cast<const Vector*>(k + capacity * kv);
-        float score = 0;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) score += q[start + j] * __half2float(key.v[j]);
-        for (int d = 16; d; d >>= 1) score += __shfl_xor_sync(0xffffffff, score, d);
-        score *= rsqrtf(float(head));
-        const float next = fmaxf(maximum, score);
-        const float decay = __expf(maximum - next), weight = __expf(score - next);
-        total = decay * total + weight;
+        for (int r = 0; r < Heads; ++r) {
+            auto& [maximum, total, acc] = sums[r];
+            float score = 0;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[j] = decay * acc[j] + weight * __half2float(value.v[j]);
-        maximum = next;
+            for (int j = 0; j < 4; ++j) score += q[start + r * head + j] * __half2float(key.v[j]);
+            for (int d = 16; d; d >>= 1) score += __shfl_xor_sync(0xffffffff, score, d);
+            score *= rsqrtf(float(head));
+            const float next = fmaxf(maximum, score);
+            const float decay = __expf(maximum - next), weight = __expf(score - next);
+            total = decay * total + weight;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+                // Preserve the original single-head rounding. Otherwise the
+                // compiler can choose a different product to fuse per head.
+                acc[j] = fmaf(decay, acc[j], weight * __half2float(value.v[j]));
+#else
+                acc[j] = decay * acc[j] + weight * __half2float(value.v[j]);
+#endif
+            }
+            maximum = next;
+        }
     };
     int p = begin + warp;
 #if defined(STRATA_USE_HIP) && defined(__gfx1201__)
     // History is contiguous in logical order. Keep tree lookups out of
-    // these loads so a wave can fetch four KV pairs concurrently.
+    // these loads so a wave can fetch several KV pairs concurrently.
     const int history_end = paths ? pos : end;
-    for (; p + 3 * warps < history_end; p += 4 * warps) {
+    constexpr int steps = Heads == 2 ? 8 : 4;
+    for (; p + (steps - 1) * warps < history_end; p += steps * warps) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) consume(p + j * warps);
+        for (int j = 0; j < steps; ++j) consume(p + j * warps);
     }
 #else
 #pragma unroll 4
 #endif
     for (; p < end; p += warps)
         consume(paths && p >= pos ? pos + paths->slot[blockIdx.y][p - pos] : p);
-    __shared__ float parts[warps][head + 2];
-    if (!lane) {
-        parts[warp][head] = maximum;
-        parts[warp][head + 1] = total;
+    __shared__ float shared[Heads][warps][head + 2];
+#pragma unroll
+    for (int r = 0; r < Heads; ++r) {
+        auto& parts = shared[r][warp];
+        if (!lane) {
+            parts[head] = sums[r].maximum;
+            parts[head + 1] = sums[r].total;
+        }
+        for (int j = 0; j < 4; ++j) parts[4 * lane + j] = sums[r].acc[j];
     }
-    for (int j = 0; j < 4; ++j) parts[warp][4 * lane + j] = acc[j];
     __syncthreads();
-    if (warp != 0) return;
+    if (warp >= Heads) return;
+    auto& parts = shared[warp];
+    float maximum = parts[0][head], total = 0;
     for (int i = 1; i < warps; ++i) maximum = fmaxf(maximum, parts[i][head]);
-    total = 0;
     float out[4] = {};
     for (int i = 0; i < warps; ++i) {
         const float weight = __expf(parts[i][head] - maximum);
         total += weight * parts[i][head + 1];
         for (int j = 0; j < 4; ++j) out[j] += weight * parts[i][4 * lane + j];
     }
-    for (int j = 0; j < 4; ++j) y[start + j] = out[j] / total / (gate ? 1.f + __expf(-gate[start + j]) : 1.f);
+    const int dst = start + warp * head;
+    for (int j = 0; j < 4; ++j) y[dst + j] = out[j] / total / (gate ? 1.f + __expf(-gate[dst + j]) : 1.f);
 }
 
 __device__ __forceinline__ float swiglu_value(float x, float up) {
@@ -172,9 +195,13 @@ __global__ void swiglu(float* x, const float* up) {
     x[i] = swiglu_value(x[i], up[i]);
 }
 
+__device__ __forceinline__ float capped_logit(float value, float scale, float cap) {
+    return cap * tanhf(value * (scale / cap));
+}
+
 __global__ void softcap(float* logits, float scale, float cap, int size) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < size) logits[i] = cap * tanhf(logits[i] * (scale / cap));
+    if (i < size) logits[i] = capped_logit(logits[i], scale, cap);
 }
 
 // Two output rows share each activation. Preserve the FP32 reduction order
@@ -207,7 +234,8 @@ __global__ void project_bf16(const __nv_bfloat16* __restrict__ w, const float* _
 
 // Target verification only consumes the top token. Keep the same tie and
 // invalid-value ordering as the draft's shortlist.
-template <bool first> __global__ void best_token(const float* logits, uint64_t* keys, int* out) {
+template <bool first, bool cap_logits = false>
+__global__ void best_token(const float* logits, uint64_t* keys, int* out, float scale = 1.f, float cap = 1.f) {
     constexpr int tiles = (vocab + qwen4::top_tile - 1) / qwen4::top_tile;
     static_assert(tiles <= 256);
     using Max = cub::BlockReduce<uint64_t, 256>;
@@ -218,7 +246,9 @@ template <bool first> __global__ void best_token(const float* logits, uint64_t* 
         for (int j = threadIdx.x; j < qwen4::top_tile; j += 256) {
             int id = blockIdx.x * qwen4::top_tile + j;
             if (id < vocab) {
-                uint64_t k = qwen4::rank_logit(logits[t * vocab + id], id);
+                float value = logits[t * vocab + id];
+                if constexpr (cap_logits) value = capped_logit(value, scale, cap);
+                uint64_t k = qwen4::rank_logit(value, id);
                 if (k > best) best = k;
             }
         }

@@ -3,7 +3,7 @@ import argparse
 import json
 import subprocess
 
-from glimmer import CASES, GGUFFile, GlimmerTemplate, Tokenizer
+from glimmer import CASES, GGUFFile, GlimmerTemplate, Tokenizer, draft_metrics
 
 
 def main():
@@ -41,6 +41,8 @@ def main():
                 raise RuntimeError("engine did not complete the requested benchmark mode")
             if not index:
                 continue
+            if args.draft:
+                row.update(draft_metrics([row]))
             row.update(length=length, zero_prefix=prefix, prompt_tokens=len(ids),
                        prefill_tps=1000 * len(ids) / row["prompt_ms"],
                        decode_tps=1000 * row["decode_tokens"] / row["decode_ms"])

@@ -125,7 +125,7 @@ __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups
     tintero::q4k::store_q8_1_value(value, dst, q, scales);
 }
 
-// Single-token decode streams each packed weight once. Keep cache space
+// Decode streams each packed weight once. Keep cache space
 // for the activations shared across output rows.
 __device__ __forceinline__ uint4 stream(const uint4* p) {
 #ifdef GLIMMER_RDNA4_WMMA
@@ -193,35 +193,18 @@ struct Projections {
     int count;
 };
 
-// Every tile size uses the same four K splits and FP32 sum order so
-// verification agrees with greedy decoding. Consecutive CTAs reuse the
-// same weights across prompt chunks. Wider tiles need more registers.
-template <int N, bool StageWeights = (N >= 32)>
-__global__ __launch_bounds__(128, (N > 32   ? 3
-                                   : N > 16 ? 4
-                                            : 8)) void projection(const __grid_constant__ Projections jobs,
-                                                                  const int8_t* __restrict__ x,
-                                                                  const Scale<N>* __restrict__ ds, int k, int chunks) {
+enum class ProjectionSchedule { Default, Stream, StreamStaged, Vocabulary };
+
+#ifdef GLIMMER_RDNA4_WMMA
+// One wave accumulates one of the four K splits for 16 output rows.
+template <int N, ProjectionSchedule Schedule>
+__device__ __forceinline__ void project_split(const PackedTile* w, int tile_id, int warp, const int8_t* x,
+                                              const half2* scales, int k, float* sum) {
     const int lane = threadIdx.x;
-#ifdef GLIMMER_RDNA4_WMMA
-    // The (32, 4) block assigns a whole wave to each K split. Keep its
-    // index uniform so the compiler can use scalar registers for offsets.
-    const int warp = N >= 32 ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y;
-#else
-    const int warp = threadIdx.y;
-#endif
-    const int chunk = blockIdx.x % chunks;
-    int tile_id = blockIdx.x / chunks;
-    int part = 0;
-    while (part + 1 < jobs.count && tile_id >= jobs.parts[part].rows / 16) {
-        tile_id -= jobs.parts[part].rows / 16;
-        ++part;
-    }
-    const auto [w, output, rows] = jobs.parts[part];
-    float* out = output + chunk * N * rows;
-    x += chunk * N * k;
-#ifdef GLIMMER_RDNA4_WMMA
-    const auto* scales = reinterpret_cast<const half2*>(ds) + chunk * N * (k / 32);
+    constexpr bool stream_tile = Schedule == ProjectionSchedule::Stream || Schedule == ProjectionSchedule::StreamStaged;
+    constexpr bool stage_weights = N >= 32 || Schedule == ProjectionSchedule::StreamStaged;
+    // The wide vocabulary projection benefits from keeping fewer fragments live.
+    constexpr bool late_input = N >= 32 || Schedule == ProjectionSchedule::Vocabulary;
     // For N < 16 both half-waves participate, but only the first stores results.
     using Bytes = int __attribute__((ext_vector_type(2)));
     using Sums = int __attribute__((ext_vector_type(8)));
@@ -235,18 +218,14 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
         return reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
     };
     const int blocks = k / 256;
-    // Let each lane transfer four adjacent token sums per LDS access
-    // on prefill tiles. Each wave still reduces the four K splits in order.
-    constexpr int pack = N >= 32 ? 4 : 1;
-    __shared__ float partial[4][groups * count / pack][32][pack];
-    float sum[groups * count] = {};
     for (int b = warp; b < blocks; b += 4) {
         const auto& tile = w[tile_id * blocks + b];
-        const uint4 header = N == 1 ? stream(&tile.header[row]) : tile.header[row];
+        const uint4 header = N == 1 || stream_tile ? stream(&tile.header[row]) : tile.header[row];
         uint4 weights[4];
-        if constexpr (StageWeights) {
+        if constexpr (stage_weights) {
 #pragma unroll
-            for (int p = 0; p < 4; ++p) weights[p] = tile.weights[p][lane];
+            for (int p = 0; p < 4; ++p)
+                weights[p] = stream_tile ? stream(&tile.weights[p][lane]) : tile.weights[p][lane];
         }
         // Unpack all eight Q4_K scales and minima four bytes at a time.
         // The high two bits of each low-group byte belong to groups 4..7.
@@ -271,7 +250,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
 #pragma unroll
             for (int g = 0; g < groups; ++g) {
                 Bytes input[2];
-                if constexpr (N >= 32 && J % 2) {
+                if constexpr (late_input && J % 2) {
                     // Load the high nibble's activations at use. Only the
                     // 64-token tile needs a scheduling barrier between nibbles.
                     const int idx = (8 * b + J) * N + g * stride;
@@ -307,9 +286,9 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
             // live fragments without synchronizing waves.
             if constexpr (N >= 32) __builtin_amdgcn_sched_barrier(0);
             uint4 words;
-            if constexpr (StageWeights)
+            if constexpr (stage_weights)
                 words = weights[P];
-            else if constexpr (N == 1)
+            else if constexpr (N == 1 || stream_tile)
                 words = stream(&tile.weights[P][lane]);
             else
                 words = tile.weights[P][lane];
@@ -321,7 +300,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                     auto& frag = frags[j][g];
                     const int group = 8 * b + P * 2 + j;
                     const int idx = group * N + g * stride;
-                    if (N < 32 || j == 0) __builtin_memcpy(frag.x, input_at(idx), sizeof(frag.x));
+                    if (!late_input || j == 0) __builtin_memcpy(frag.x, input_at(idx), sizeof(frag.x));
                     const int first = stride == 16 ? half_wave * 8 : 0;
                     __builtin_memcpy(frag.ds, scales + idx + first, sizeof(frag.ds));
                 }
@@ -336,6 +315,85 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
         pair.template operator()<2>();
         pair.template operator()<3>();
     }
+}
+#endif
+
+#ifdef STRATA_USE_HIP
+// Four 16-row tiles cover gate and up for one complete Q8_1 group.
+// Each of the 16 waves first computes one tile and K split, then owns
+// one token and quantizes all 32 SwiGLU results directly for down.
+template <int N>
+__global__ __launch_bounds__(512, 2) void gate_up_pack(const PackedTile* gate, const PackedTile* up,
+                                                       const int8_t* x, const half2* scales, int k, int n,
+                                                       int8_t* q_out, half2* ds_out) {
+#ifdef GLIMMER_RDNA4_WMMA
+    static_assert(N == 1 || N == 8 || N == 16);
+    constexpr int count = N == 1 ? 1 : 8;
+    const int lane = threadIdx.x, wave = threadIdx.y;
+    const int tile = blockIdx.x * 2 + wave / 4 % 2;
+    float sum[count] = {};
+    project_split<N, ProjectionSchedule::Stream>(wave < 8 ? gate : up, tile, wave % 4, x, scales, k, sum);
+    __shared__ float partial[16][count][32];
+    for (int i = 0; i < count; ++i) partial[wave][i][lane] = sum[i];
+    __syncthreads();
+    if (wave >= n) return;
+
+    // Match pack_input's K16 interleave and projection's FP32 sum order.
+    const int col = (lane & 7) + (lane & 8) * 2 + (lane >> 4) * 8;
+    const int source = col % 16 + (wave / 8) * 16;
+    float g = 0, u = 0;
+    for (int split = 0; split < 4; ++split) {
+        const int row = col / 16 * 4 + split;
+        g += partial[row][wave % count][source];
+        u += partial[row + 8][wave % count][source];
+    }
+    tintero::q4k::store_q8_1_value(swiglu_value(g, u), blockIdx.x * N + wave, q_out, ds_out);
+#endif
+}
+#endif
+
+// Every tile size uses the same four K splits and FP32 sum order so
+// verification agrees with greedy decoding. Consecutive CTAs reuse the
+// same weights across prompt chunks. Wider tiles need more registers.
+// Streaming schedules use a single token tile. The packed matrix is read once,
+// so keep the cache available for quantized activations and their scales.
+template <int N, ProjectionSchedule Schedule = ProjectionSchedule::Default>
+__global__ __launch_bounds__(128, (N > 32   ? 3
+                                   : N > 16 ? 4
+                                            : 8)) void projection(const __grid_constant__ Projections jobs,
+                                                                  const int8_t* __restrict__ x,
+                                                                  const Scale<N>* __restrict__ ds, int k, int chunks) {
+    const int lane = threadIdx.x;
+#ifdef GLIMMER_RDNA4_WMMA
+    // The (32, 4) block assigns a whole wave to each K split. Keep its
+    // index uniform so the compiler can use scalar registers for offsets.
+    const int warp = N >= 32 ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y;
+#else
+    const int warp = threadIdx.y;
+#endif
+    constexpr bool stream_tile = Schedule == ProjectionSchedule::Stream || Schedule == ProjectionSchedule::StreamStaged;
+    const int chunk = stream_tile ? 0 : blockIdx.x % chunks;
+    int tile_id = stream_tile ? blockIdx.x : blockIdx.x / chunks;
+    int part = 0;
+    while (part + 1 < jobs.count && tile_id >= jobs.parts[part].rows / 16) {
+        tile_id -= jobs.parts[part].rows / 16;
+        ++part;
+    }
+    const auto [w, output, rows] = jobs.parts[part];
+    float* out = output + chunk * N * rows;
+    x += chunk * N * k;
+#ifdef GLIMMER_RDNA4_WMMA
+    const auto* scales = reinterpret_cast<const half2*>(ds) + chunk * N * (k / 32);
+    constexpr int stride = N < 16 ? N : 16;
+    constexpr int count = N == 1 ? 1 : 8;
+    constexpr int groups = N / stride;
+    const int row = lane % 16, half_wave = lane / 16;
+    // Let each lane transfer four adjacent token sums per LDS access
+    // on prefill tiles. Each wave still reduces the four K splits in order.
+    constexpr int pack = N >= 32 ? 4 : 1;
+    __shared__ float partial[4][groups * count / pack][32][pack];
+    float sum[groups * count] = {};
+    project_split<N, Schedule>(w, tile_id, warp, x, scales, k, sum);
     for (int i = 0; i < count * groups; ++i) partial[warp][i / pack][lane][i % pack] = sum[i];
     __syncthreads();
     if (half_wave * 8 < stride) {
