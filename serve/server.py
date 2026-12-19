@@ -3969,6 +3969,7 @@ class Service:
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
         flat = array.array("i", new)
+        part = None                                   # (seq, end in seq, end in new, k): a copy the client changed
         for seq in getattr(self, "_written", None) or []:
             m = min(len(new), len(seq))
             k = 0
@@ -3991,13 +3992,60 @@ class Service:
             while j < len(new) and got < len(want):
                 got += len(tb(new[j]))
                 j += 1
-            if got != len(want) or b"".join(tb(t) for t in new[k:j]) != want:
-                continue
+            have = b"".join(tb(t) for t in new[k:j])
             sp = self._special_ids()
-            if [t for t in seq[k:] if t in sp] != [t for t in new[k:j] if t in sp]:
-                continue
-            return seq.tolist() + new[j:]
+            if got == len(want) and have == want and \
+                    [t for t in seq[k:] if t in sp] == [t for t in new[k:j] if t in sp]:
+                return seq.tolist() + new[j:]
+            # The client's copy leaves the remembered text further on (a loop guard's cut, an answer it edited): the
+            # model's ids still go in up to there - all or nothing left the history at the first OLD answer the model
+            # wrote in other ids, and the engine read every answer since again (29K and 167K of a 186K and a 209K).
+            cut = self._written_cut(seq, new, k, want, have, sp)
+            if cut and (part is None or cut[1] > part[2]):
+                part = (seq, cut[0], cut[1], k)
+        if part is not None:
+            seq, s_end, n_end, k = part
+            print(f"[tintero] the history's own ids up to token {n_end}: there the client's copy leaves the answer "
+                  f"remembered ({len(seq)} tokens; the ids part at {k})", flush=True)
+            return seq[:s_end].tolist() + new[n_end:]
         return new
+
+    def _written_cut(self, seq, new, k, want: bytes, have: bytes, sp) -> tuple[int, int] | None:
+        """(end in seq, end in new) of the longest stretch from k where both hold the same bytes, ending where a token
+        ends in both and with the same special tokens at the same places; None when it is empty."""
+        a, b = memoryview(want), memoryview(have)
+        n = min(len(a), len(b))
+        lo, hi = 0, n
+        if a[:n] != b[:n]:
+            while hi - lo > 1:                        # (a[:lo] == b[:lo] and a[:hi] != b[:hi])
+                mid = (lo + hi) // 2
+                if a[:mid] == b[:mid]:
+                    lo = mid
+                else:
+                    hi = mid
+            n = lo
+        tb = self.tok.token_bytes
+
+        def ends(ids):                                # {byte offset where a token ends: index after it}, specials
+            out, special, off = {}, {}, 0
+            for i in range(k, len(ids)):
+                if ids[i] in sp:
+                    special[off] = ids[i]
+                off += len(tb(ids[i]))
+                if off > n:
+                    break
+                out[off] = i + 1
+            return out, special
+
+        s_ends, s_sp = ends(seq)
+        n_ends, n_sp = ends(new)
+        apart = [o for o in set(s_sp) ^ set(n_sp) | {o for o in set(s_sp) & set(n_sp) if s_sp[o] != n_sp[o]}]
+        limit = min(apart, default=n)                 # (a cut at a special token keeps it out of both)
+        common = [o for o in s_ends if o in n_ends and o <= limit]
+        if not common:
+            return None
+        o = max(common)
+        return s_ends[o], n_ends[o]
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
