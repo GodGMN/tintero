@@ -168,6 +168,8 @@ public:
     int expert_lora_rank() const;
     // Nonzero when the routed experts did not fit: the GPU memory left for a cache of them.
     size_t expert_cache_bytes() const;
+    // True when no reserve candidate left the room a long prompt borrows from the expert cache.
+    bool reserve_tight() const;
     int gpu_expert_layers() const;
     int total_expert_layers() const;
     const std::vector<std::string>& shard_paths() const;

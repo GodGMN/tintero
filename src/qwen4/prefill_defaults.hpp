@@ -64,16 +64,18 @@ constexpr std::size_t elastic_pool_keep_free_bytes(std::size_t headroom_bytes,
 
 // Low-VRAM fallbacks for the fixed reserve, tried in order until the dense
 // weights and the smallest expert cache fit. Step 0 is the configuration as
-// given. Later steps shrink the prompt buffers first (overriding
-// TINTERO_QWEN4_PREFILL_CHUNK / _WINDOW), then the free-VRAM headroom unless
-// `keep_headroom` (an explicit TINTERO_QWEN4_VRAM_RESERVE_MIB, or WDDM).
+// given. Step 1 shrinks the prompt buffers, overriding
+// TINTERO_QWEN4_PREFILL_CHUNK / _WINDOW. Step 2 also cuts the free-VRAM
+// headroom unless `keep_headroom` (an explicit
+// TINTERO_QWEN4_VRAM_RESERVE_MIB, or WDDM): that lets the model load, but a
+// long prompt can still run out of memory.
 struct ReserveStep {
     int chunk;
     int window;
     std::size_t headroom;
 };
 
-constexpr int kReserveSteps = 4;
+constexpr int kReserveSteps = 3;
 
 constexpr ReserveStep reserve_step(int step, int chunk, int window, std::size_t headroom,
                                    bool keep_headroom) {
@@ -81,27 +83,33 @@ constexpr ReserveStep reserve_step(int step, int chunk, int window, std::size_t 
         if (chunk > 256) chunk = 256;
         if (window > 1024) window = 1024;
     }
-    if (!keep_headroom) {
-        const std::size_t cap = step >= 3 ? std::size_t(256) << 20
-                              : step == 2 ? std::size_t(384) << 20 : headroom;
-        if (headroom > cap) headroom = cap;
-    }
+    if (step >= 2 && !keep_headroom && headroom > (std::size_t(256) << 20)) headroom = std::size_t(256) << 20;
     return {chunk, window, headroom};
 }
 
-// Prompt scratch the elastic reserve leaves out: the engine takes it back from
-// the expert cache while it reads a prompt, so the cache needs this much above
-// its one-layer floor. Zero without elastic VMM, where the reserve covers it.
-constexpr std::size_t prefill_borrow_bytes(int chunk, std::size_t window_bytes, bool elastic) {
+// Room the expert cache needs above one layer of experts so a long prompt can
+// take its scratch back from it. The elastic reserve leaves that scratch out,
+// and the headroom covers part of it. Zero without elastic VMM, where the
+// reserve holds all of it. Measured on a T4 with the IQ3_XXS preset: at 256
+// tokens per chunk and a 1,024-token window, 813 MiB of cache above one layer
+// plus headroom read a 20K-token prompt and 613 MiB ran out of memory.
+constexpr std::size_t prefill_borrow_bytes(int chunk, std::size_t window_bytes, std::size_t headroom,
+                                           bool elastic) {
     if (!elastic) return 0;
-    return (std::size_t(370) << 20) + std::size_t(chunk) * (std::size_t(290) << 10) + window_bytes;
+    const std::size_t peak = (std::size_t(700) << 20) + std::size_t(chunk) * (std::size_t(290) << 10) + window_bytes;
+    return peak > headroom ? peak - headroom : 0;
+}
+
+// Whether `reserve` leaves room for `need`.
+constexpr bool reserve_fits(std::size_t free_bytes, std::size_t reserve, std::size_t need) {
+    return free_bytes >= reserve && free_bytes - reserve >= need;
 }
 
 // First step whose reserve leaves room for `need[step]`; the last step when none does.
 constexpr int pick_reserve_step(std::size_t free_bytes, const std::size_t* reserve,
                                 const std::size_t* need, int steps) {
     for (int i = 0; i < steps; ++i) {
-        if (free_bytes >= reserve[i] && free_bytes - reserve[i] >= need[i]) return i;
+        if (reserve_fits(free_bytes, reserve[i], need[i])) return i;
     }
     return steps - 1;
 }

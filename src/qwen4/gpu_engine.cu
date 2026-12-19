@@ -13904,7 +13904,7 @@ struct GpuModel::Impl {
             if (s.window > s.chunk) s.window = (s.window / s.chunk) * s.chunk;
             reserve_steps[i] = s;
             reserve_bytes[i] = reserve_for(s);
-            borrow_bytes[i] = prefill_borrow_bytes(s.chunk, win_res_for(s.chunk, s.window), elastic_enabled);
+            borrow_bytes[i] = prefill_borrow_bytes(s.chunk, win_res_for(s.chunk, s.window), s.headroom, elastic_enabled);
         }
 
         const int req_batch = batch_env && *batch_env ? std::clamp(std::atoi(batch_env), 1, GpuModel::kMaxActiveSlots) : 1;
@@ -13970,6 +13970,10 @@ struct GpuModel::Impl {
             prefill_chunk = s.chunk;
             prefill_window = s.window;
             vram_headroom = s.headroom;
+        }
+        if (w.expert_cache_bytes() && w.reserve_tight()) {
+            std::fprintf(stderr, "tintero: Qwen4 low VRAM: the expert cache has little room to lend, so a long prompt "
+                                 "may run out of GPU memory\n");
         }
 
         token_embd = w.view("token_embd.weight");

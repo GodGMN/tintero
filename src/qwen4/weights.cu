@@ -582,6 +582,7 @@ struct Weights::Impl {
         std::vector<size_t> need(borrow.begin(), borrow.end());
         for (size_t& n : need) n = min_dense_bytes + (max_layer_bytes ? max_layer_bytes + n : 0);
         reserve_step = pick_reserve_step(free_mem, reserve.data(), need.data(), static_cast<int>(reserve.size()));
+        reserve_tight = !reserve_fits(free_mem, reserve[reserve_step], need[reserve_step]);
         const size_t reserve_bytes = reserve[reserve_step];
         size_t budget = free_mem > reserve_bytes ? (free_mem - reserve_bytes) : 0;
 
@@ -779,6 +780,7 @@ struct Weights::Impl {
     bool initialized = false;
     bool gpu_prepared = false;
     int reserve_step = 0;
+    bool reserve_tight = false;
     size_t cache_left = 0;
     size_t gpu_bytes = 0;
     int gpu_exp_layers = 0;
@@ -979,6 +981,7 @@ size_t Weights::gpu_bytes_used() const { return impl_->gpu_bytes; }
 int Weights::dense_lora_rank() const { return impl_->active_lora->host.dense_rank; }
 int Weights::expert_lora_rank() const { return impl_->active_lora->host.expert_rank; }
 size_t Weights::expert_cache_bytes() const { return impl_->expert_cache; }
+bool Weights::reserve_tight() const { return impl_->reserve_tight; }
 int Weights::gpu_expert_layers() const { return impl_->gpu_exp_layers; }
 int Weights::total_expert_layers() const { return impl_->total_exp_layers; }
 const std::vector<std::string>& Weights::shard_paths() const { return impl_->file_paths; }
