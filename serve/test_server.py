@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
@@ -1778,6 +1779,35 @@ class RequestSettings(unittest.TestCase):
     def chat(self, **extra):
         return self.req("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}], **extra})
 
+    @contextlib.contextmanager
+    def _family_server(self, tok, template, script="</think>\n\nhello"):
+        class Sampled(RecordingEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                self.last_sampling = dict(sampling or {})
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+        engine = Sampled(tok, script, max_context=CTX)
+        svc = Service(engine, tok, template)
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def chat(**extra):
+            body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], **extra}
+            r = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                       headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(r, timeout=30) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+
+        try:
+            yield svc, engine, chat
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_ablate_follows_engine_info(self):
         with unittest.mock.patch.dict(self.engine.info, {"ablate": 1}):
             with urllib.request.urlopen(self.base + "/health", timeout=10) as resp:
@@ -1835,41 +1865,94 @@ class RequestSettings(unittest.TestCase):
 
     def test_published_presets_apply_model_defaults_and_allow_request_overrides(self):
         from serve.server import checked_config_effort, sampling_defaults_from_config
+        from serve.test_inkling2_frontend import InkTok
 
+        inkling_efforts = {"high": "Thinking effort level: 0.9", "none": "Thinking effort level: 0"}
         profiles = {
-            "inkling2-mini": (ChatTemplate(ROOT / "tools/ik2/chat_template.jinja"),
-                              {"temperature": 1.0, "top_p": 1.0},
-                              "Thinking effort level: 0.9", "Thinking effort level: 0.2"),
-            "qwen4": (ChatTemplate(source="effort={{ reasoning_effort | default('auto') if enable_thinking else 'none' }}",
+            "inkling2-mini": (InkTok(), ChatTemplate(ROOT / "tools/ik2/chat_template.jinja"),
+                              {"temperature": 1.0, "top_p": 1.0}, "Thinking effort level: 0.2"),
+            "qwen4": (ByteTokenizer(),
+                      ChatTemplate(source="effort={{ reasoning_effort | default('auto') if enable_thinking else 'none' }}",
                                    tokenizer_pre="qwen4"),
                       {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
-                       "presence_penalty": 0.0, "repetition_penalty": 1.0}, "effort=high", "effort=low"),
+                       "presence_penalty": 0.0, "repetition_penalty": 1.0}, "effort=low"),
         }
         # The B50 benchmarks use greedy decoding. Only the resident presets disable thinking.
         b50_effort = {"sycl-b50.json": "auto", "sycl-b50-resident.json": "none", "sycl-b50-32k.json": "none"}
-        for family, (template, expected, high, low) in profiles.items():
+        for family, (tok, template, expected, low) in profiles.items():
             presets = sorted((ROOT / "docs" / family).glob("*.json"))
             self.assertTrue(presets, family)
-            for preset in presets:
-                with self.subTest(preset=preset.name):
-                    cfg = checked_config_effort(json.loads(preset.read_text()), template, maya=True)
-                    with unittest.mock.patch.multiple(self.svc, template=template, default_effort=cfg["reasoning_effort"],
-                                                      sampling_defaults=sampling_defaults_from_config(cfg)):
-                        self.assertEqual(self.chat()[0], 200)
-                        if preset.name in b50_effort:
-                            effort = "effort=" + b50_effort[preset.name]
-                            defaults = {"temperature": 0.0}
-                            self.assertEqual(cfg["sampling"], defaults)
-                        else:
-                            effort = high
-                            repro = preset.name == "ik2-mini-gfx1201-dflash2-repro.json"
-                            defaults = dict(expected, temperature=0.0) if repro else expected
-                        self.assertIn(effort, self.engine.tok.decode(self.engine.last_prompt))
-                        self.assertEqual({k: self.engine.last_sampling.get(k) for k in defaults}, defaults)
-                        override = 1.0 if defaults["temperature"] == 0.0 else 0.0
-                        self.assertEqual(self.chat(temperature=override, reasoning_effort="low")[0], 200)
-                        self.assertEqual(self.engine.last_sampling["temperature"], override)
-                        self.assertIn(low, self.engine.tok.decode(self.engine.last_prompt))
+            with self._family_server(tok, template) as (svc, engine, chat):
+                if family == "inkling2-mini":
+                    self.assertTrue(svc.native_inkling_guard)
+                for preset in presets:
+                    with self.subTest(preset=preset.name):
+                        cfg = checked_config_effort(json.loads(preset.read_text()), template, maya=True)
+                        sampling_defaults = sampling_defaults_from_config(cfg)
+                        with unittest.mock.patch.multiple(svc, default_effort=cfg["reasoning_effort"],
+                                                          sampling_defaults=sampling_defaults):
+                            self.assertEqual(chat()[0], 200)
+                            prompt = engine.tok.decode(engine.last_prompt)
+                            if family == "inkling2-mini":
+                                self.assertIn(cfg["reasoning_effort"], inkling_efforts)
+                                effort = inkling_efforts[cfg["reasoning_effort"]]
+                                greedy = sampling_defaults.get("temperature") == 0.0
+                                defaults = dict(expected, temperature=0.0) if greedy else expected
+                                self.assertEqual(sampling_defaults, defaults)
+                                if cfg["reasoning_effort"] == "none":
+                                    self.assertTrue(prompt.endswith("<|message_model|><|content_text|>"))
+                            elif preset.name in b50_effort:
+                                effort = "effort=" + b50_effort[preset.name]
+                                defaults = {"temperature": 0.0}
+                                self.assertEqual(cfg["sampling"], defaults)
+                            else:
+                                effort = "effort=high"
+                                defaults = expected
+                            self.assertIn(effort, prompt)
+                            self.assertEqual({k: engine.last_sampling.get(k) for k in defaults}, defaults)
+                            override = 1.0 if defaults["temperature"] == 0.0 else 0.0
+                            self.assertEqual(chat(temperature=override, reasoning_effort="low")[0], 200)
+                            self.assertEqual(engine.last_sampling["temperature"], override)
+                            override_prompt = engine.tok.decode(engine.last_prompt)
+                            self.assertIn(low, override_prompt)
+                            if family == "inkling2-mini":
+                                self.assertFalse(override_prompt.endswith("<|message_model|><|content_text|>"))
+
+    def test_inkling_preset_with_reasoning_none_and_greedy_defaults(self):
+        from serve.server import checked_config_effort, sampling_defaults_from_config
+        from serve.test_inkling2_frontend import InkTok
+
+        template = ChatTemplate(ROOT / "tools/ik2/chat_template.jinja")
+        preset_cfg = checked_config_effort(
+            {"reasoning_effort": "none", "sampling": {"temperature": 0.0, "top_p": 1.0}},
+            template, maya=True,
+        )
+        with self._family_server(InkTok(), template) as (svc, engine, chat):
+            self.assertTrue(svc.native_inkling_guard)
+            with unittest.mock.patch.multiple(svc, default_effort=preset_cfg["reasoning_effort"],
+                                              sampling_defaults=sampling_defaults_from_config(preset_cfg)):
+                status, body = chat()
+                self.assertEqual(status, 200, body)
+                prompt = engine.tok.decode(engine.last_prompt)
+                self.assertIn("Thinking effort level: 0", prompt)
+                self.assertTrue(prompt.endswith("<|message_model|><|content_text|>"))
+                self.assertEqual(engine.last_sampling["temperature"], 0.0)
+                self.assertEqual(engine.last_sampling["top_p"], 1.0)
+
+                status, body = chat(temperature=1.0, reasoning_effort="low")
+                self.assertEqual(status, 200, body)
+                override_prompt = engine.tok.decode(engine.last_prompt)
+                self.assertIn("Thinking effort level: 0.2", override_prompt)
+                self.assertFalse(override_prompt.endswith("<|message_model|><|content_text|>"))
+                self.assertEqual(engine.last_sampling["temperature"], 1.0)
+
+            with unittest.mock.patch.multiple(svc, default_effort="high",
+                                              sampling_defaults={"temperature": 1.0, "top_p": 1.0}):
+                status, body = chat(reasoning_effort="none")
+                self.assertEqual(status, 200, body)
+                none_prompt = engine.tok.decode(engine.last_prompt)
+                self.assertIn("Thinking effort level: 0", none_prompt)
+                self.assertTrue(none_prompt.endswith("<|message_model|><|content_text|>"))
 
     def test_inkling_cuda_presets_enable_decode_perf_flags(self):
         presets = sorted((ROOT / "docs/inkling2-mini").glob("*.json"))
