@@ -183,7 +183,10 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     static_assert(groups * stride == N);
     const int row = lane % 16, half_wave = lane / 16;
     const int blocks = k / 256;
-    __shared__ float partial[4][groups * count][32];
+    // Let each lane transfer four adjacent token sums per LDS access
+    // on the wide tile. Each wave still reduces the four K splits in order.
+    constexpr int pack = N == 64 ? 4 : 1;
+    __shared__ float partial[4][groups * count / pack][32][pack];
     float sum[groups * count] = {};
     for (int b = warp; b < blocks; b += 4) {
         const auto& tile = w[tile_id * blocks + b];
@@ -263,13 +266,18 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
         pair.template operator()<2>();
         pair.template operator()<3>();
     }
-    for (int i = 0; i < count * groups; ++i) partial[warp][i][lane] = sum[i];
+    for (int i = 0; i < count * groups; ++i) partial[warp][i / pack][lane][i % pack] = sum[i];
     __syncthreads();
     if (half_wave * 8 < stride) {
-        for (int i = warp; i < count * groups; i += 4) {
-            float total = 0;
-            for (int j = 0; j < 4; ++j) total += partial[j][i][lane];
-            out[(half_wave * 8 + (i / count) * stride + i % count) * rows + tile_id * 16 + row] = total;
+#pragma unroll
+        for (int u = warp; u < count * groups / pack; u += 4) {
+#pragma unroll
+            for (int v = 0; v < pack; ++v) {
+                const int i = u * pack + v;
+                float total = 0;
+                for (int j = 0; j < 4; ++j) total += partial[j][u][lane][v];
+                out[(half_wave * 8 + (i / count) * stride + i % count) * rows + tile_id * 16 + row] = total;
+            }
         }
     }
 #else
