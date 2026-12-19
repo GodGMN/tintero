@@ -61,6 +61,9 @@ template <int N> __global__ void pack_input(const float* src, int8_t* q, Scale<N
 #ifdef GLIMMER_RDNA4_WMMA
     constexpr int stride = N < 16 ? N : 16;
     const int dst = (t / stride * groups + j) * stride + t % stride;
+    // Use only half of the float2 scratch space for wide tiles. Q8_1
+    // already rounds to half, so expanding after the load is lossless.
+    auto* scales = reinterpret_cast<half2*>(ds);
     // Put the two K16 halves consumed by one lane next to each other.
     const int i = (threadIdx.x & 7) + (threadIdx.x & 8) * 2 + (threadIdx.x >> 4) * 8;
 #else
@@ -68,8 +71,9 @@ template <int N> __global__ void pack_input(const float* src, int8_t* q, Scale<N
     // Pair the two words consumed by the same lane of mma.m16n8k32.
     const int lane = threadIdx.x;
     const int i = lane % 4 + lane / 8 * 4 + (lane / 4 % 2) * 16;
+    auto* scales = ds;
 #endif
-    tintero::q4k::store_q8_1_value(src[g * 32 + i], dst, q, ds);
+    tintero::q4k::store_q8_1_value(src[g * 32 + i], dst, q, scales);
 }
 
 // Each packed tile is read once, so keep it out of the cache where the
@@ -156,8 +160,8 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     const auto [w, output, rows] = jobs.parts[part];
     float* out = output + chunk * N * rows;
     x += chunk * N * k;
-    ds += chunk * N * (k / 32);
 #ifdef GLIMMER_RDNA4_WMMA
+    const auto* scales = reinterpret_cast<const half2*>(ds) + chunk * N * (k / 32);
     // For N < 16 both half-waves participate, but only the first stores results.
     using Bytes = int __attribute__((ext_vector_type(2)));
     using Sums = int __attribute__((ext_vector_type(8)));
@@ -200,11 +204,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
 #pragma unroll
                     for (int i = 0; i < count; ++i) {
                         const int token = (half_wave * 8 + i) % stride;
-                        float2 d;
-                        if constexpr (N > 16)
-                            d = ds[idx + token];
-                        else
-                            d = __half22float2(ds[idx + token]);
+                        const float2 d = __half22float2(scales[idx + token]);
                         float& acc = sum[g * count + i];
                         acc = fmaf(s.x * d.x, float(dot[i]), fmaf(-s.y, d.y, acc));
                     }
@@ -233,6 +233,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
         }
     }
 #else
+    ds += chunk * N * (k / 32);
     constexpr int tiles = N > 8 ? N / 8 : 1;
     const int row = tile_id * 16 + lane / 4, col = lane % 4;
     const int blocks = k / 256;
