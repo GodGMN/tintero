@@ -1,0 +1,122 @@
+"""Split a profile_hip capture by request and engine chunk, excluding startup."""
+import argparse
+import csv
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from statistics import median
+
+
+def requests(directory):
+    controls = [json.loads(line) for line in (directory / "control.jsonl").read_text().splitlines()]
+    traced = [json.loads(line) for line in (directory / "trace.jsonl").read_text().splitlines()]
+    if [t["case"] for t in traced] != ["warm", "code", "long", "sparse"]:
+        raise ValueError("Incomplete trace")
+    for t in traced:
+        refs = [row for row in controls if row["case"] == t["case"]]
+        if len(refs) != (1 if t["case"] == "warm" else 3):
+            raise ValueError("Incomplete controls")
+        for r in [t, *refs]:
+            if (r["prompt"], r["output"]) != (t["prompt"], t["output"]):
+                raise ValueError(f'Token mismatch for {t["case"]}')
+            if int(r["done"][8]) or r["done"][9] != r["done"][10] or float(r["done"][11]):
+                raise ValueError("Unexpected prefix reuse or expert uploads")
+        for phase, key, tokens in (("prefill", "pp_ms", t["prompt"]),
+                                   ("decode", "tg_ms", len(t["output"]) - 1)):
+            sizes = [min(512, tokens-i) for i in range(0, tokens, 512)] if phase == "prefill" else [1]*tokens
+            yield t["case"], phase, sizes, median(r[key] for r in refs), t[key]
+
+
+def group(name, rows):
+    project = re.fullmatch(r"project<(\d+),\s*(\d+)>", name)
+    if not project:
+        return name
+    # project launches one wave per output row. Only routed weights
+    # use the four low-bit formats accepted by model.cpp.
+    kind = {8: "Q8_0", 10: "Q2_K", 14: "Q6_K", 16: "IQ2_XXS",
+            17: "IQ2_XS", 18: "IQ3_XXS"}[int(project[1])]
+    if rows == 262144:
+        return "head " + kind
+    if kind in ("Q8_0", "Q6_K"):
+        return "dense " + kind
+    return "expert " + {4096: "up ", 768: "down "}[rows] + kind
+
+
+def chunks(path):
+    events = []
+    with path.open() as f:
+        for r in csv.DictReader(f):
+            match = re.search(r"nemo::([^()]+)", r["Kernel_Name"])
+            if not match:
+                continue
+            grid = int(r["Grid_Size_X"])
+            blocks = grid // int(r["Workgroup_Size_X"])
+            rows = blocks * int(r["Workgroup_Size_Y"])
+            name = group(match[1], rows)
+            extent = rows
+            if name == "embed":
+                extent = blocks
+            elif name == "quantize":
+                extent = grid
+            events.append((int(r["Start_Timestamp"]), int(r["End_Timestamp"]), name, extent))
+    chunk = []
+    for event in sorted(events):
+        if event[2] == "embed" and chunk:
+            yield chunk
+            chunk = []
+        chunk.append(event)
+    if chunk:
+        yield chunk
+
+
+def breakdown(times, counts, total):
+    return [dict(name=k, count=counts[k], ms=ns/1e6, pct=round(100*ns/total, 3))
+            for k, ns in times.most_common()]
+
+
+def analyze(directory):
+    path, = directory.rglob("*kernel_trace.csv")
+    batches = chunks(path)
+    launches = 0
+    for case, phase, sizes, control_ms, traced_ms in requests(directory):
+        counts, times = Counter(), Counter()
+        shapes, calls = Counter(), Counter()
+        for i, size in enumerate(sizes):
+            batch = next(batches, None)
+            if not batch or batch[0][2:] != ("embed", size):
+                raise ValueError(f"Missing or misaligned dispatches in {case} {phase} batch {i}")
+            head = phase == "decode" or i == len(sizes)-1
+            if (sum(name.startswith("head ") for _, _, name, _ in batch) != int(head)
+                    or sum(name.startswith("expert ") for _, _, name, _ in batch) != 56):
+                raise ValueError("Unexpected projection count")
+            for j, (start, end, name, extent) in enumerate(batch):
+                if name in ("dense Q6_K", "head Q6_K"):
+                    # The immediately preceding quantize grid covers cols * tokens.
+                    n = 1 if name == "head Q6_K" else size
+                    _, _, prev, elements = batch[j-1]
+                    if prev != "quantize" or elements % n:
+                        raise ValueError("Unexpected Q6_K input layout")
+                    shape = f"{elements//n}x{extent}"
+                    shapes[shape] += end-start
+                    calls[shape] += 1
+                counts[name] += 1
+                times[name] += end-start
+        launches += counts.total()
+        total = sum(times.values())
+        yield dict(case=case, phase=phase, tokens=sum(sizes), control_ms=control_ms,
+                   traced_ms=traced_ms, kernel_ms=total/1e6, launches=counts.total(),
+                   groups=breakdown(times, counts, total),
+                   q6_shapes=breakdown(shapes, calls, total))
+    if next(batches, None):
+        raise ValueError("Unaccounted dispatches")
+    api, = directory.rglob("*hip_api_trace.csv")
+    with api.open() as f:
+        if sum(r["Function"] == "hipLaunchKernel" for r in csv.DictReader(f)) != launches:
+            raise ValueError("NemoChonk dispatch count differs from HIP kernel launches")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    print(json.dumps(list(analyze(parser.parse_args().directory)), indent=2))
