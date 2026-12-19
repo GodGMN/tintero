@@ -249,9 +249,6 @@ struct Engine::Impl {
     }
 
     void gdp(const Layer& b, State& s, int n) {
-        w.mv(b.gate, w.x, w.gate, n);
-        w.mv(b.alpha, w.x, w.alpha, n);
-        w.mv(b.beta, w.x, w.beta, n);
         convolution<<<channels/256,256>>>(s.history, b.conv.f32(), w.q, w.k, w.v, w.mixed, n);
         l2_queries_keys<<<dim3(heads*4,n),128>>>(w.mixed);
         recurrent<<<dim3(heads,16), dim3(32,4)>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
@@ -260,12 +257,11 @@ struct Engine::Impl {
     }
 
     void mqa(const Layer& b, State& s, int n) {
-        w.mv(b.index_k, w.x, w.mixed, n);
         layer_norm<<<n,128>>>(w.mixed, b.k_norm.f32(), b.k_bias.f32(), 128);
         store_kv<<<n,256>>>(s.kv, w.k, w.v, w.mixed, pos);
         if (pos+n > index_limit) {
-            w.mv(b.index_proj, w.x, w.alpha, n);
             layer_norm<<<n,256>>>(w.x, b.q_norm.f32(), b.q_bias.f32(), width);
+            // Layer normalization changed x, so index_q needs fresh scales.
             w.mv(b.index_q, w.x, w.mixed, n);
             index_scores<<<dim3((pos+n+7)/8,n),dim3(32,8)>>>(w.mixed, w.alpha, s.kv, w.scores, pos, context);
             index_keys<<<n,256>>>(w.scores, w.indices, pos, context);
@@ -355,11 +351,20 @@ struct Engine::Impl {
                 read(w.streams, b.read, b.pre_norm, w.routed, n);
                 route(b, s, n);
             }
-            w.mv(b.q, w.x, w.q, n);
-            w.mv(b.k, w.x, w.k, n);
-            w.mv(b.v, w.x, w.v, n);
-            if (b.recurrent()) gdp(b, s, n);
-            else mqa(b, s, n);
+            auto input = w.mv.prepare(w.x, width, n);
+            input(b.q, w.q);
+            input(b.k, w.k);
+            input(b.v, w.v);
+            if (b.recurrent()) {
+                input(b.gate, w.gate);
+                input(b.alpha, w.alpha);
+                input(b.beta, w.beta);
+                gdp(b, s, n);
+            } else {
+                input(b.index_k, w.mixed);
+                if (pos+n > index_limit) input(b.index_proj, w.alpha);
+                mqa(b, s, n);
+            }
             w.mv(b.out, w.out, w.x, n);
             write(w.streams, b.attn, w.x, nullptr, n);
             if (!b.ffn.read.data) continue;

@@ -138,6 +138,22 @@ struct Projections {
                     const uint8_t* const* routes = nullptr, int fanout = 1) const {
         int n = tokens / fanout * w.cols;
         quantize<<<n / 256, 256>>>(x, q, scales, n);
+        apply(w, y, tokens, routes, fanout);
+    }
+
+    // The returned view borrows the quantization workspace until the next input.
+    // Quantization depends on the activation, not on the weight format.
+    auto prepare(const float* x, int cols, int tokens) const {
+        const int n = tokens * cols;
+        quantize<<<n / 256, 256>>>(x, q, scales, n);
+        return [this, cols, tokens](const Weight& w, float* y) {
+            if (w.cols != cols) throw std::invalid_argument("mismatched shared projection width");
+            apply(w, y, tokens, nullptr, 1);
+        };
+    }
+
+private:
+    void apply(Weight w, float* y, int tokens, const uint8_t* const* routes, int fanout) const {
         auto launch = [&]<int Type, int Tile>() {
             project<Type, Tile><<<dim3((w.rows + 3) / 4, (tokens + Tile - 1) / Tile), dim3(32, 4)>>>(
                 w.data, w.cols, w.rows, w.stride / w.rows, q, scales, y, tokens, routes, fanout);

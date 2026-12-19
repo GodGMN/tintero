@@ -90,12 +90,14 @@ def analyze(directory):
             if (sum(name.startswith("head ") for _, _, name, _ in batch) != int(head)
                     or sum(name.startswith("expert ") for _, _, name, _ in batch) != 56):
                 raise ValueError("Unexpected projection count")
-            for j, (start, end, name, extent) in enumerate(batch):
+            elements = 0
+            for start, end, name, extent in batch:
+                if name == "quantize":
+                    elements = extent
                 if name in ("dense Q6_K", "head Q6_K"):
-                    # The immediately preceding quantize grid covers cols * tokens.
+                    # Several projections may share the last quantized input.
                     n = 1 if name == "head Q6_K" else size
-                    _, _, prev, elements = batch[j-1]
-                    if prev != "quantize" or elements % n:
+                    if not elements or elements % n:
                         raise ValueError("Unexpected Q6_K input layout")
                     shape = f"{elements//n}x{extent}"
                     shapes[shape] += end-start
