@@ -39,7 +39,7 @@ The following values are milliseconds per decode step from the trace.
 
 Across the two extremes, attention and indexing account for 4.79 ms of the 4.98 ms increase in summed kernel time. The 2,713-token request crosses the 2,048-key threshold. Only its last two prefill chunks and subsequent decode steps use index selection. Further lengths need separate measurements.
 
-## Experiments in priority order
+## Experiments in priority order at the baseline
 
 1. **Reuse input quantization and target Q6_K decode.** In [engine.cu](../../src/nemochonk/engine.cu), Q, K, V, gate, alpha and beta consume the same input in 32 recurrent layers. Q, K, V and index K do so in eight attention layers. Sharing one quantization within each group could remove 32 × 5 + 8 × 3 = 184 of 441 quantize launches per short decode step. All 441 together cost 0.670 ms in the trace. Measure reuse independently from changes to [project](../../src/nemochonk/projections.cuh). Start Q6_K microbenchmarks with 3,072 → 9,216 (32 calls, 1.338 ms per step) and 3,072 → 262,144 (one call, 1.077 ms). Compare weight access patterns and instruction counts before changing packing.
 2. **Reduce the cost of attention at longer contexts.** The [attention kernel](../../src/nemochonk/kernels.cuh) assigns one block per head and token. Test splitting the key dimension during decode. Benchmark at 2,047, 2,048, 2,049 and near 4,096 positions with the same continuation. Keep selection tie breaks and check logits for changes in reduction order. At 2,713 tokens the attention kernel alone costs 4.265 ms versus 0.607 ms for index selection.
@@ -47,6 +47,40 @@ Across the two extremes, attention and indexing account for 4.79 ms of the 4.98 
 4. **Evaluate HIP Graphs after reducing launch count.** Compare uninstrumented latency with eager execution using the same inputs. Trace gaps include profiler overhead. A graph must handle changing KV positions and the transition to sparse attention.
 
 For each experiment keep the same resident model, alternate baseline and candidate runs, compare generated IDs and report medians for both phases. Any accuracy differences require a separate numerical check.
+
+## Phase 2 · activation reuse and Q6_K decode
+
+The [projection code](../../src/nemochonk/projections.cuh) now quantizes a common activation once. In sparse attention, index K and the index projection use the original input. Index Q still quantizes after in-place layer normalization. On gfx1201, the single-vector Q6_K kernel unrolls four blocks while preserving the original per-lane accumulation and Wave32 reduction order. It reads the existing 210-byte GGUF blocks directly.
+
+### Uninstrumented comparison
+
+We ran the baseline, reuse alone and the combined version in that order and then in reverse. Each process loaded the resident DMix model, warmed up once and ran two rounds. Values are median rates over four rounds per variant. The [standard suite](../../tools/nemochonk/bench.py) covers arithmetic, JSON, code and record retrieval (988 prompt tokens and 347 decode steps per round). Each round also included the separate 2,713-token retrieval case from [profile_hip.py](../../tools/nemochonk/profile_hip.py) with 21 decode steps. The first generated token is excluded from decode throughput.
+
+| Variant | Suite prefill (tok/s) | Suite decode (tok/s) | 2,713 prefill (tok/s) | 2,713 decode (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline · `0aa3852d` | 277.52 | 64.47 | 275.26 | 48.85 |
+| Reuse · `d51d45bb` | 277.34 | 67.33 | 275.46 | 50.79 |
+| Reuse and Q6_K · `dcfaf980` | 278.26 | 71.75 | 276.58 | 53.02 |
+
+The combined change improved median decode throughput by 11.3% on the suite and 8.5% on the sparse case. Suite decode ranged from 64.26 to 64.74 tok/s at baseline and 71.68 to 71.81 tok/s with both changes. Prefill shifts were under 0.5%, within the observed variation. Median summed prompt and generation time on the suite fell from 8.94 to 8.39 seconds.
+
+Both variants matched the baseline input and output IDs, stop reasons and lengths across 22 requests each (1,516 generated IDs per variant including repeated cases and warm-ups). All requests used greedy decoding, with zero prefix reuse and zero reported expert uploads. These measurements cover the R9700 with DMix-Q2_K.
+
+### Verification
+
+The [GPU test](../../tests/nemochonk_cuda_test.cu) compares shared Q6_K and Q8_0 inputs with independently quantized projections for 1 and 9 tokens. It also checks the single-vector Q6_K result bit for bit against the generic tiled projection at 768, 1,536, 3,072, 4,096 and 12,288 input columns.
+
+A second rocprofv3 capture of the combined version matched the baseline control tokens and all Q6_K shape counts. The table shows launches and summed kernel durations per decode token. Q6_K includes the vocabulary projection.
+
+| Prompt | Quantize launches | All launches | Quantize ms | Q6_K ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 42 | 441 → 257 | 1,380 → 1,196 | 0.670 → 0.400 | 6.937 → 6.069 |
+| 870 | 441 → 257 | 1,380 → 1,196 | 0.673 → 0.401 | 6.941 → 6.072 |
+| 2,713 | 457 → 265 | 1,436 → 1,244 | 0.702 → 0.411 | 6.946 → 6.076 |
+
+The extra eight eliminated launches in sparse decode come from sharing the input with the index projection in each attention layer. In the 42-token case the 3,072 → 4,096 projections fell from 0.939 to 0.701 ms per step, the 3,072 → 9,216 group from 1.338 to 1.243 ms and the vocabulary head from 1.077 to 1.044 ms. At 2,713 tokens the attention kernel still took 4.274 ms per step. It remains a priority for longer contexts.
+
+The two NemoChonk CTests, five Python tests with the GGUF tokenizer and eight HTTP smoke checks passed on the HIP build. CUDA was not tested.
 
 ## Reproduce
 
@@ -58,4 +92,4 @@ python3 tools/nemochonk/profile_hip.py "$GGUF" --exe build-hip/tintero --out "$o
 python3 tools/nemochonk/summarize_hip.py "$out" > "$out/summary.json"
 ```
 
-The runner uses the server protocol with QUIT so the profiler can flush its CSV files. The summarizer separates chunks at `embed`, validates grid sizes, projection counts, control tokens and HIP launch counts, and infers Q6_K shapes from the preceding quantization grid. It assumes the dispatch layout at this revision. Update the shape and count checks if a future experiment fuses kernels or reuses quantization.
+The runner uses the server protocol with QUIT so the profiler can flush its CSV files. The summarizer separates chunks at `embed`, validates grid sizes, projection counts, control tokens and HIP launch counts, and infers Q6_K shapes from the most recent quantization grid within each chunk. This handles both the baseline and shared inputs. Revisit these checks if a future experiment fuses kernels or changes the workspace layout.
