@@ -20,6 +20,15 @@ struct Paths {
     int slot[batch][batch] = {};
 };
 
+// Near the output limit, spend up to four spare slots on siblings instead
+// of requiring a single unbroken chain to finish in one pass. Keep tail
+// batches below 16 so the global attention split count stays unchanged.
+inline int verification_size(int proposals, int remaining, int available) {
+    if (remaining == 1) return 1;
+    const int budget = remaining < batch ? std::min(batch - 1, remaining + 4) : batch;
+    return std::min({proposals + 1, budget, available});
+}
+
 struct Tree {
     Paths paths;
     int parent[batch] = {};
@@ -33,7 +42,7 @@ struct Tree {
 
     // Expand the most probable unfinished path, normalizing each conditional
     // distribution independently. The target decides every committed token.
-    void build(const Transitions& lattice, int anchor, int n) {
+    void build(const Transitions& lattice, int anchor, int n, int max_depth = batch - 1) {
         // Slightly flatten draft probabilities to explore alternatives earlier.
         constexpr float temperature = 1.3f;
         struct Edge {
@@ -47,13 +56,18 @@ struct Tree {
         for (int i = 1; i < n; ++i) {
             const int node = i - 1;
             const int next = paths.depth[node] + 1;
-            const auto& row = lattice.scores[next][current.col];
-            const float max = *std::max_element(row, row + candidates);
-            float sum = 0;
-            for (float v : row) sum += std::exp((v - max) / temperature);
-            if (!std::isfinite(sum)) throw std::runtime_error("non-finite draft logits");
-            const float base = current.score - std::log(sum);
-            for (int j = 0; j < candidates; ++j) queue.push({base + (row[j] - max) / temperature, node, j});
+            // The final target prediction needs no child. The root alone
+            // supplies enough alternatives to fill the verification batch.
+            static_assert(candidates >= batch - 1);
+            if (next <= max_depth) {
+                const auto& row = lattice.scores[next][current.col];
+                const float max = *std::max_element(row, row + candidates);
+                float sum = 0;
+                for (float v : row) sum += std::exp((v - max) / temperature);
+                if (!std::isfinite(sum)) throw std::runtime_error("non-finite draft logits");
+                const float base = current.score - std::log(sum);
+                for (int j = 0; j < candidates; ++j) queue.push({base + (row[j] - max) / temperature, node, j});
+            }
             current = queue.top();
             queue.pop();
             const int p = parent[i] = current.parent;

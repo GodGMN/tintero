@@ -116,6 +116,22 @@ Tree branching_tree() {
 }
 
 void test_tree() {
+    if (verification_size(15, 1, 200) != 1 || verification_size(0, 7, 100) != 1 ||
+        verification_size(15, 2, 100) != 6 || verification_size(15, 2, 3) != 3 ||
+        verification_size(7, 7, 100) != 8 || verification_size(15, 15, 100) != 15 ||
+        verification_size(15, 16, 17) != 16)
+        throw std::runtime_error("incorrect verification budget");
+    Transitions lattice{};
+    for (int j = 0; j < candidates; ++j) {
+        lattice.ids[1][j] = j;
+        lattice.scores[1][0][j] = -float(j);
+    }
+    Tree tail;
+    tail.build(lattice, 42, 6, 1);
+    for (int i = 1; i < 6; ++i)
+        if (tail.child(0, i - 1, 6) != i || tail.paths.depth[i] != 1)
+            throw std::runtime_error("proposal exceeded the output limit");
+
     constexpr int capacity = window + batch, kv = 256, pos = capacity - 2;
     Managed<Paths> paths(1);
     *paths.p = branching_tree().paths;

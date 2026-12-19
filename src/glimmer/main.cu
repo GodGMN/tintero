@@ -84,6 +84,7 @@ struct Model {
 
 struct Engine {
     Model target;
+    const int capacity;
     bool tensor_cores = false;
     bool rdna4 = false;
     std::unique_ptr<Model> draft;
@@ -102,7 +103,8 @@ struct Engine {
     Buffer<uint64_t> keys{batch * 4096}, reduced{batch * 128};
     Buffer<qwen4::RankedLogit> top{batch * qwen4::shortlist};
 
-    Engine(const char* path, int context, const char* assistant) : target(strata::GgufFile(path), false, context) {
+    Engine(const char* path, int context, const char* assistant)
+        : target(strata::GgufFile(path), false, context), capacity(context) {
         for (int i = 0; i < layers; ++i) {
             map.offsets[i] = target.layout.blocks[i].cache;
             map.capacities[i] = target.layout.blocks[i].capacity;
@@ -521,7 +523,8 @@ struct Engine {
             int block[batch];
             std::fill_n(block, batch, mask_token);
             block[0] = tokens.back();
-            int n = std::min(1 + proposals, limit - int(tokens.size()));
+            const int remaining = limit - int(tokens.size());
+            int n = verification_size(proposals, remaining, capacity - pos);
             check(cudaMemcpy(ids.p, block, batch * sizeof(int), cudaMemcpyHostToDevice));
             Tree tree;
             if (n > 1) {
@@ -536,7 +539,7 @@ struct Engine {
                     block[0], lattice.p);
                 Transitions scores;
                 check(cudaMemcpy(&scores, lattice.p, sizeof(scores), cudaMemcpyDeviceToHost));
-                tree.build(scores, block[0], n);
+                tree.build(scores, block[0], n, remaining - 1);
                 check(cudaMemcpy(ids.p, tree.ids, n * sizeof(int), cudaMemcpyHostToDevice));
                 check(cudaMemcpy(paths.p, &tree.paths, sizeof(Paths), cudaMemcpyHostToDevice));
             }
