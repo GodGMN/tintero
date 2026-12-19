@@ -43,13 +43,14 @@ def group(name, rows):
     return "expert " + {4096: "up ", 768: "down "}[rows] + kind
 
 
-def chunks(path):
+def chunks(path, dispatches):
     events = []
     with path.open() as f:
         for r in csv.DictReader(f):
             match = re.search(r"nemo::([^()]+)", r["Kernel_Name"])
             if not match:
                 continue
+            dispatches[r["Correlation_Id"]] += 1
             grid = int(r["Grid_Size_X"])
             blocks = grid // int(r["Workgroup_Size_X"])
             rows = blocks * int(r["Workgroup_Size_Y"])
@@ -66,7 +67,7 @@ def chunks(path):
             extent = rows
             if name == "embed":
                 extent = blocks
-            elif name == "quantize":
+            elif name in ("quantize", "relu_quantize"):
                 extent = grid
             events.append((int(r["Start_Timestamp"]), int(r["End_Timestamp"]), name, extent))
     chunk = []
@@ -86,8 +87,8 @@ def breakdown(times, counts, total):
 
 def analyze(directory):
     path, = directory.rglob("*kernel_trace.csv")
-    batches = chunks(path)
-    launches = 0
+    dispatches = Counter()
+    batches = chunks(path, dispatches)
     for case, phase, sizes, control_ms, traced_ms in requests(directory):
         counts, times = Counter(), Counter()
         shapes, calls = Counter(), Counter()
@@ -101,7 +102,7 @@ def analyze(directory):
                 raise ValueError("Unexpected projection count")
             elements = 0
             for start, end, name, extent in batch:
-                if name == "quantize":
+                if name in ("quantize", "relu_quantize"):
                     elements = extent
                 if name in ("dense Q6_K", "head Q6_K"):
                     # Several projections may share the last quantized input.
@@ -113,7 +114,6 @@ def analyze(directory):
                     calls[shape] += 1
                 counts[name] += 1
                 times[name] += end-start
-        launches += counts.total()
         total = sum(times.values())
         yield dict(case=case, phase=phase, tokens=sum(sizes), control_ms=control_ms,
                    traced_ms=traced_ms, kernel_ms=total/1e6, launches=counts.total(),
@@ -122,9 +122,24 @@ def analyze(directory):
     if next(batches, None):
         raise ValueError("Unaccounted dispatches")
     api, = directory.rglob("*hip_api_trace.csv")
+    # Recording a graph only describes its nodes. At replay rocprofv3
+    # attributes every dispatched node to the same hipGraphLaunch call.
+    capturing = False
     with api.open() as f:
-        if sum(r["Function"] == "hipLaunchKernel" for r in csv.DictReader(f)) != launches:
-            raise ValueError("NemoChonk dispatch count differs from HIP kernel launches")
+        for r in csv.DictReader(f):
+            op = r["Function"]
+            if op == "hipStreamBeginCapture":
+                capturing = True
+            elif op == "hipStreamEndCapture":
+                capturing = False
+            elif op == "hipLaunchKernel" and not capturing:
+                if dispatches.pop(r["Correlation_Id"], 0) != 1:
+                    raise ValueError("Expected one dispatch per direct HIP launch")
+            elif op == "hipGraphLaunch":
+                if not dispatches.pop(r["Correlation_Id"], 0):
+                    raise ValueError("Missing HIP graph dispatches")
+    if capturing or dispatches:
+        raise ValueError("Incomplete capture or unmatched NemoChonk dispatches")
 
 
 if __name__ == "__main__":

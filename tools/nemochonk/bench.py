@@ -48,7 +48,7 @@ def read_line(proc):
     return line.split()
 
 
-def native(proc, ids, limit):
+def native(proc, ids, limit, *, expected_reuse=0):
     proc.stdin.write(f"GEN {limit} temperature=0 " + ",".join(map(str, ids)) + "\n")
     proc.stdin.flush()
     tokens = []
@@ -57,7 +57,7 @@ def native(proc, ids, limit):
         if row[0] == "T":
             tokens.append(int(row[1]))
         elif row[0] == "DONE":
-            if int(row[8]) or int(row[2]) != len(ids) or int(row[1]) != len(tokens):
+            if int(row[8]) != expected_reuse or int(row[2]) != len(ids) or int(row[1]) != len(tokens):
                 raise ValueError(f"unexpected reuse or token count {row}")
             return tokens, float(row[3]), float(row[4]), {"done": row}
 

@@ -172,6 +172,44 @@ We also linked [logits.cpp](../../tools/nemochonk/logits.cpp) to each build's Ne
 
 Both NemoChonk CTests, five Python tests with the GGUF tokenizer and eight HTTP smoke checks passed on the R9700. The gfx1100 path passed a syntax check only. CUDA was not tested.
 
+## HIP graphs and kernel fusion
+
+Revision `e8ad8520` records the resident single-token layer stack on gfx1201. It captures three graphs on demand for 32–256, 257–2,048 and 2,049–4,096 visible positions. Each grid covers its range's upper bound. The embedding upload carries the live position so a replay can follow a reset or prefix restore. The last range uses sparse selection. Multi-token batches, on-demand experts and lengths outside these ranges keep direct launches.
+
+The activation kernel writes quantized values and scales directly for the dense and routed down projections. In decode, the two normalized reads in a routed layer share a launch. Each block keeps intermediate values in registers. Explicit fused multiply-add operations preserve the reference order for both the stream mixture and the sum of squares. An earlier unrolled variant changed the rounding and failed the code prompt. The [GPU test](../../tests/nemochonk_cuda_test.cu) checks this case as well as fused quantization and varying the position between graph replays.
+
+### Measurements against the Q6_K and index revision
+
+Use the [comparison commands above](#reproduce-the-comparison) with `776e3026` as the base and `e8ad8520` as the optimized engine. Add `--check-prefix` to the second optimized run. This repeats the final sparse prompt outside the timed rounds. To isolate fusion, use the same executable with graph replay disabled.
+
+```sh
+NEMO_HIP_GRAPHS=0 python3 "$bench" "$GGUF" --exe "$NEW" --out "$out/fused.jsonl" \
+  --reference "$out/base2.jsonl" --check-prefix
+```
+
+We used the R9700 with all DMix-Q2_K experts resident, 4,096 context, 512-token chunks and greedy decoding. The table reports uninstrumented median decode rates in tokens per second. The base and optimized runs each cover four rounds with reversed order in the second pair. The fusion-only run covers two additional rounds. First use includes any capture cost.
+
+| Prompt tokens | Previous | Fusion only | Fusion and graphs | Combined gain |
+| ---: | ---: | ---: | ---: | ---: |
+| Standard suite | 75.47 | 78.81 | 82.31 | +9.1% |
+| 42 | 75.51 | 78.87 | 82.38 | +9.1% |
+| 870 | 74.76 | 77.85 | 80.86 | +8.2% |
+| 2,713 | 71.20 | 73.92 | 76.88 | +8.0% |
+
+Repeating the 2,713-token prompt restored the full prefix and reproduced the same 22 output IDs, stop reason and expert counts with graphs both enabled and disabled.
+
+Both NemoChonk CTests, five Python tests and eight HTTP smoke checks passed on the R9700. The gfx1100 path passed a syntax check only. CUDA was not tested.
+
+The standard suite's prefill rate went from 350.83 to 354.19 tokens/s (+1.0%). Single probes at 2,046 through 2,049 prompt tokens gained 7.9–8.3% in decode. At 4,032 tokens the single probe went from 71.08 to 76.61 tokens/s (+7.8%).
+
+Across 27 paired requests, all 1,836 generated IDs, input IDs and stop reasons matched the previous engine. Timed runs had zero prefix reuse and zero expert uploads. The expert counters recorded 280 lookups per decode step even on graph replay. We repeated the [full-vocabulary comparison](../../tools/nemochonk/logits.cpp) described above with 128-token chunks. All 7,077,888 FP32 logits were finite and byte-identical to the saved output of the previous revision.
+
+### Dispatch accounting
+
+The rocprofv3 trace recorded three captures and 76 graph replays. In dense decode each replay dispatched 1,001 kernels. In sparse decode it dispatched 1,049. Three direct launches per step read and normalize the final state, quantize it and compute vocabulary logits. The first nine warm-up steps ran directly below 32 visible positions.
+
+For the 2,713-token prompt the fusions reduced GPU dispatches per step from 1,140 to 1,052. Combining activation and quantization saved 60 and grouping stream reads saved 28. After capture, host submission takes one graph launch and three direct kernel launches per step. The summed duration of normalized stream reads fell from 0.693 to 0.307 ms per step. The Q6_K shapes and counts matched the previous trace.
+
 ## Reproduce the kernel profile
 
 Use the [HIP build instructions](README.md), select the dedicated GPU using its UUID and stop other workloads on that device. Put rocprofv3 on PATH. Use a fresh output directory for each capture.
@@ -182,4 +220,4 @@ python3 tools/nemochonk/profile_hip.py "$GGUF" --exe build-hip/tintero --out "$o
 python3 tools/nemochonk/summarize_hip.py "$out" > "$out/summary.json"
 ```
 
-The runner uses the server protocol with QUIT so the profiler can flush its CSV files. The summarizer separates chunks at `embed`, validates grid sizes, projection counts, control tokens and HIP launch counts, and infers Q6_K shapes from the most recent quantization grid within each chunk. This handles both the baseline and shared inputs. Revisit these checks if a future experiment fuses kernels or changes the workspace layout.
+The runner uses the server protocol with QUIT so the profiler can flush its CSV files. The summarizer separates chunks at `embed`, validates grid sizes, projection counts and control tokens, and infers Q6_K shapes from the most recent quantization grid within each chunk. It uses correlation IDs to match GPU dispatches to direct launches or graph replays. Launch calls recorded during capture have no corresponding GPU dispatch.

@@ -54,6 +54,13 @@ def run(args):
                     index += 1
             if ref is not None and len(ref) != index:
                 raise ValueError("Reference has extra requests")
+            if args.check_prefix:
+                # The last measured request is the sparse retrieval prompt.
+                # Restore its checkpoint after decode has advanced the KV position.
+                replay, _, _, info = native(proc, ids, limit, expected_reuse=len(ids))
+                if replay != tokens or info["done"][5] != row["done"][5] or info["done"][9:11] != row["done"][9:11]:
+                    raise ValueError(f"Prefix restore changed the output or expert traffic for {name}")
+                print("Verified prefix restore", name, len(ids), len(replay), flush=True)
         finally:
             if proc.poll() is None:
                 proc.stdin.write("QUIT\n")
@@ -69,4 +76,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--boundaries", action="store_true")
+    parser.add_argument("--check-prefix", action="store_true",
+                        help="repeat the final sparse prompt outside the timed rounds and verify full reuse")
     run(parser.parse_args())
