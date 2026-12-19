@@ -2,6 +2,11 @@
 
 #include "../ik2/ik2_cuda_mma.cuh"
 #include "../q4k.cuh"
+// RDNA has no mma.sync. The HIP build runs the Wave32 emulation shared with
+// Qwen4, which returns the same integer sums in the same lanes.
+#ifdef STRATA_USE_HIP
+#include "../qwen4/mma_emulation.cuh"
+#endif
 
 namespace glimmer {
 
@@ -43,6 +48,16 @@ template <int N> __global__ void pack_input(const float* src, int8_t* q, Scale<N
     const int lane = threadIdx.x;
     const int i = lane % 4 + lane / 8 * 4 + (lane / 4 % 2) * 16;
     tintero::q4k::store_q8_1_value(src[g * 32 + i], dst, q, ds);
+}
+
+// Each packed tile is read once, so keep it out of the cache where the
+// hardware allows.
+template <class T> __device__ __forceinline__ T stream(const T* p) {
+#ifdef STRATA_USE_HIP
+    return *p;
+#else
+    return __ldcs(p);
+#endif
 }
 
 template <int J> __device__ __forceinline__ float2 factors(uint4 h) {
@@ -126,9 +141,9 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     float sum[tiles][4] = {};
     for (int b = warp; b < blocks; b += 4) {
         const auto& tile = w[tile_id * blocks + b];
-        const uint4 lo = __ldcs(&tile.header[lane / 4]), hi = __ldcs(&tile.header[lane / 4 + 8]);
+        const uint4 lo = stream(&tile.header[lane / 4]), hi = stream(&tile.header[lane / 4 + 8]);
         auto pair = [&]<int P>() {
-            const uint4 words = __ldcs(&tile.weights[P][lane]);
+            const uint4 words = stream(&tile.weights[P][lane]);
             accumulate<N, P * 2>(sum, words, lo, hi, x, ds, k, b, lane);
             accumulate<N, P * 2 + 1>(sum, words, lo, hi, x, ds, k, b, lane);
         };

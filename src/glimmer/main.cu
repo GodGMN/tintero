@@ -16,12 +16,24 @@ void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
+// The packed path needs mma.sync on NVIDIA (sm_80+). HIP always takes it
+// through the Wave32 emulation.
+bool packed_path_supported() {
+#ifdef STRATA_USE_HIP
+    return true;
+#else
+    cudaFuncAttributes kernel{};
+    check(cudaFuncGetAttributes(&kernel, projection<8>));
+    return kernel.ptxVersion >= 80;
+#endif
+}
+
 template <class T> struct Buffer {
     T* p = nullptr;
     explicit Buffer(size_t size) { check(cudaMalloc(&p, size * sizeof(T))); }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
-    ~Buffer() { cudaFree(p); }
+    ~Buffer() { (void)cudaFree(p); }
 };
 
 struct Model {
@@ -87,9 +99,7 @@ struct Engine {
             map.offsets[i] = target.layout.blocks[i].cache;
             map.capacities[i] = target.layout.blocks[i].capacity;
         }
-        cudaFuncAttributes kernel{};
-        check(cudaFuncGetAttributes(&kernel, projection<8>));
-        tensor_cores = kernel.ptxVersion >= 80 && !std::getenv("TINTERO_GLIMMER_DP4A");
+        tensor_cores = packed_path_supported() && !std::getenv("TINTERO_GLIMMER_DP4A");
         if (tensor_cores) target.pack(false);
         if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context);
         if (draft && tensor_cores) draft->pack(true);
