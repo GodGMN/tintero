@@ -100,6 +100,7 @@ def main():
         cmd = [args.exe or "build/tintero", "--model", args.model, "--serve", "--max-context", "4096"]
         if args.chunk:
             cmd += ["--chunk", str(args.chunk)]
+    launched = time.monotonic()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=sys.stderr if is_ref else subprocess.PIPE, text=True)
     try:
         if is_ref:
@@ -115,6 +116,7 @@ def main():
         else:
             while read_line(proc)[0] != "READY":
                 pass
+        ready_s = time.monotonic() - launched
         for iteration in range(args.rounds):
             for label, ids, limit in prompts:
                 if iteration and label == "warm":
@@ -127,7 +129,7 @@ def main():
                 if before is not None and after is not None:
                     extra["read_bytes"] = after - before
                 print(json.dumps(dict(engine=args.engine, model=args.model.name, case=label, iteration=iteration,
-                                      ids=ids, output=tokens, pp_ms=pp, tg_ms=tg, wall_s=wall,
+                                      ids=ids, output=tokens, pp_ms=pp, tg_ms=tg, wall_s=wall, ready_s=ready_s,
                                       text=tok.decode(tokens), **extra), ensure_ascii=False), flush=True)
     finally:
         proc.terminate()

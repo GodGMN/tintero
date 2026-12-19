@@ -3,6 +3,7 @@
 #include "kernels.cuh"
 
 #include <cstdio>
+#include <thread>
 
 namespace nemo {
 namespace {
@@ -101,6 +102,41 @@ struct State {
 constexpr size_t recurrent_bytes = 32 * size_t(state_size + channels * 3) * sizeof(float);
 constexpr size_t MiB = 1u << 20;
 
+// HIP can retain mappings for pageable host transfers until the process exits.
+// Reuse one pinned buffer so the OS can release model pages as we advance.
+struct WeightLoader {
+    const strata::GgufFile& file;
+#ifdef STRATA_USE_HIP
+    static constexpr size_t chunk = 64 * MiB;
+    uint8_t* staging = nullptr;
+    ~WeightLoader() { if (staging) (void)cudaFreeHost(staging); }
+#endif
+
+    void load(uint8_t* dst, const Weight& w) {
+#ifdef STRATA_USE_HIP
+        if (!staging) check(cudaMallocHost(&staging, chunk));
+        for (size_t offset = 0; offset < w.bytes(); offset += chunk) {
+            const size_t bytes = std::min(chunk, w.bytes() - offset);
+            if (bytes == chunk) {
+                // Fault independent ranges concurrently to keep the NVMe busy.
+                constexpr size_t stripe = chunk / 4;
+                auto read = [&](size_t i) {
+                    std::memcpy(staging + i*stripe, w.data + offset + i*stripe, stripe);
+                };
+                std::jthread a(read, 1), b(read, 2), c(read, 3);
+                read(0);
+            } else {
+                std::memcpy(staging, w.data + offset, bytes);
+            }
+            check(cudaMemcpy(dst + offset, staging, bytes, cudaMemcpyHostToDevice));
+        }
+#else
+        check(cudaMemcpy(dst, w.data, w.bytes(), cudaMemcpyHostToDevice));
+#endif
+        file.release_pages(w.file_offset, w.bytes());
+    }
+};
+
 void upload(void* dst, const void* src, size_t n) {
     check(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice));
 }
@@ -123,6 +159,7 @@ struct Engine::Impl {
     Workspace w;
     std::array<State, layers> states;
     std::vector<uint8_t> embeddings;
+    bool resident = false;
     Transfers copy;
     size_t slot_bytes = 0;
     int host_rows = experts;
@@ -137,18 +174,17 @@ struct Engine::Impl {
         embeddings.resize(batch * width/32 * 34);
         rows.resize(batch*selected);
         pointers.resize(rows.size()*2);
-        copy.init(batch*selected);
         const size_t kv_bytes = size_t(ctx)*8*640*sizeof(half);
         const size_t work_bytes = w.layout(nullptr, batch, ctx);
         const size_t required = model.fixed_bytes + 2*recurrent_bytes + kv_bytes + work_bytes;
         if (required > limits.vram) throw std::runtime_error("NemoChonk fixed weights and state exceed --vram-gb");
         host_rows = int(std::min<size_t>(experts, limits.ram / model.expert_set_bytes));
         dense.allocate(model.fixed_bytes);
+        WeightLoader loader{file};
         Arena a{dense.as<uint8_t>()};
         model.visit_dense([&](Weight& weight) {
             uint8_t* dst = a.take<uint8_t>(weight.bytes());
-            check(cudaMemcpy(dst, weight.data, weight.bytes(), cudaMemcpyHostToDevice));
-            file.release_pages(weight.file_offset, weight.bytes());
+            loader.load(dst, weight);
             weight.data = dst;
         });
         rec.allocate(recurrent_bytes);
@@ -168,6 +204,8 @@ struct Engine::Impl {
                size_t(std::max(0, max_unique-capacity))*max_pair + reserve > free) --capacity;
         if (capacity < selected) throw std::runtime_error("insufficient VRAM for NemoChonk expert cache");
         slot_bytes = capacity*model.expert_set_bytes;
+        resident = capacity == experts;
+        if (!resident) copy.init(batch*selected);
         slots.allocate(slot_bytes);
         scratch.allocate(std::max(0, max_unique-capacity)*max_pair);
         auto* current = slots.as<uint8_t>();
@@ -188,11 +226,19 @@ struct Engine::Impl {
                 s.cache = Cache(capacity);
                 s.host = Cache(host_rows);
                 s.slots = current;
-                current += capacity*b.pair_size();
+                if (resident) {
+                    // Keep the GGUF layout in the existing slot allocation.
+                    for (const Weight* tensor : {&b.up_exps, &b.down_exps}) {
+                        loader.load(current, *tensor);
+                        current += tensor->bytes();
+                    }
+                } else {
+                    current += capacity*b.pair_size();
+                }
             }
         }
-        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB\n",
-                     ctx, batch, capacity, double(slot_bytes)/MiB);
+        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB mode=%s\n",
+                     ctx, batch, capacity, double(slot_bytes)/MiB, resident ? "resident" : "on-demand");
         reset();
     }
 
@@ -227,9 +273,16 @@ struct Engine::Impl {
         attention<<<dim3(16,n),256>>>(w.q, s.kv, w.indices, pos, w.out);
     }
 
-    void route(const Layer& b, int n) {
+    void route(const Layer& b, const State& s, int n) {
         route_logits<<<dim3(experts/4,n),dim3(32,4)>>>(w.routed, b.router.f32(), w.scores);
         choose<<<n,experts>>>(w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights);
+        if (resident) {
+            const int count = n*selected;
+            resident_routes<<<(count+127)/128,128>>>(w.ids, w.pointers, s.slots, b.up_exps.stride,
+                                                      b.down_exps.stride, count);
+            stats.lookups += count;
+            return;
+        }
         check(cudaMemcpyAsync(copy.ids, w.ids, n*selected*sizeof(int), cudaMemcpyDeviceToHost));
         check(cudaEventRecord(copy.routed));
     }
@@ -278,7 +331,7 @@ struct Engine::Impl {
 
     void moe(const Layer& b, State& s, int n) {
         w.mv(b.compress, w.routed, w.x, n);
-        stage(b, s, n);
+        if (!resident) stage(b, s, n);
         int count = n*selected;
         w.mv(b.up_exps, w.x, w.up, count, w.pointers, selected);
         relu_squared<<<count*hidden/256,256>>>(w.up);
@@ -300,7 +353,7 @@ struct Engine::Impl {
             read(w.streams, b.attn.read, b.attn.norm, w.x, n);
             if (b.routed()) {
                 read(w.streams, b.read, b.pre_norm, w.routed, n);
-                route(b, n);
+                route(b, s, n);
             }
             w.mv(b.q, w.x, w.q, n);
             w.mv(b.k, w.x, w.k, n);

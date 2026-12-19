@@ -27,7 +27,7 @@ The HIP build uses the same Wave32 reductions and packed signed dot products thr
 
 #### R9700 validation
 
-Tested on 2026-12-19 with ROCm 10.0, HIP 7.15, a 32 GB R9700, Ryzen 9 9900X, 32 GB DDR5 and local NVMe. The DMix-Q2_K SHA-256 matched the table above. At 4,096 context and 512-token chunks the engine allocated 25,008 MiB of expert cache for 512 experts per routed layer. This is capacity, with weights uploaded on demand.
+Tested on 2026-12-19 with ROCm 10.0, HIP 7.15, a 32 GB R9700, Ryzen 9 9900X, 32 GB DDR5 and local NVMe. The DMix-Q2_K SHA-256 matched the table above. At 4,096 context and 512-token chunks the engine allocated 25,008 MiB of expert cache for 512 experts per routed layer. The engine preloads all 14,336 expert pairs before reporting READY when they fit.
 
 ```sh
 NEMO_GGUF="$GGUF" python3 -m unittest serve.test_nemochonk
@@ -39,10 +39,21 @@ Run the benchmark with the server stopped. Each round aggregates 988 prompt and 
 
 | Round | Prompt (tok/s) | Decode (tok/s) | Wall (s) |
 | --- | ---: | ---: | ---: |
-| First pass after short warm-up | 23.74 | 31.18 | 52.76 |
-| Repeated prompts | 276.76 | 53.46 | 10.17 |
+| First pass after short warm-up | 277.28 | 63.72 | 9.01 |
+| Repeated prompts | 277.91 | 64.45 | 8.94 |
 
-Generated token IDs matched across rounds. The repeated cases had 100% expert cache hits. Expect different throughput on new prompts. Arithmetic, JSON and record retrieval returned the expected answers. The benchmark capped the code case at 192 tokens. The separate HTTP smoke test finished it in 197 tokens and passed all eight checks, including tool calls and streaming. Both CTests and all five Python tests passed. These checks cover DMix-Q2_K on HIP and do not measure quality loss against full precision.
+All nine generated sequences matched the earlier on-demand run at `f3f441b8` token for token. Expert uploads during inference were zero. A separate 16 GiB cache test selected 335 experts per layer and matched all four reference prefixes tested (48-token cap).
+
+For a cold comparison on the same host we requested Linux page-cache eviction for this GGUF alone before each launch. Each column below is one run. The first request is the 12-token warm-up. The four requests include that warm-up, arithmetic, JSON and code. Times include process startup only where stated.
+
+| Elapsed seconds | On demand (f3f441b8) | Resident |
+| --- | ---: | ---: |
+| Launch to READY | 6.26 | 15.91 |
+| First request after READY | 6.57 | 0.27 |
+| Launch through first request | 12.83 | 16.18 |
+| Launch through four requests | 28.43 | 21.70 |
+
+Arithmetic, JSON and record retrieval returned the expected answers. The benchmark capped the code case at 192 tokens. The separate HTTP smoke test finished it in 197 tokens and passed all eight checks, including tool calls and streaming. Both CTests and all five Python tests passed. These checks cover DMix-Q2_K on HIP and do not measure quality loss against full precision.
 
 ### NVIDIA (CUDA)
 
@@ -57,15 +68,16 @@ With the server running, use `python3 tools/nemochonk/smoke.py` to check chat, t
 
 ## Memory and features
 
-- A single GPU stores dense projections, recurrent state, a prompt checkpoint, KV and index keys, and an LRU cache of paired expert projections per routed layer. A shared area holds a prompt batch's overflow. Expert selection can overlap attention and the shared FFN.
-- The model file is mapped read-only. Experts enter VRAM on demand. The OS caches file pages in RAM and reads evicted pages from storage. Use a local SSD. On Linux the disk figure in `DONE` is the change in the process's physical read counter during the request, including embeddings. Other platforms currently report zero.
+- A single GPU stores dense projections, recurrent state, a prompt checkpoint, KV and index keys. When all 512 experts per routed layer fit within the available VRAM and configured limits, startup reports `mode=resident`. The GPU resolves expert addresses directly, skipping CPU routing transfers and LRU updates. HIP stages weights through a reusable 64 MiB pinned buffer, reading full blocks in four parallel 16 MiB stripes.
+- With less space, `mode=on-demand` retains an LRU cache of paired expert projections per layer and a shared overflow area. A smaller `--cache-gb` can select this path for shorter startup at the cost of transfers during inference.
+- The model file is mapped read-only. Input embeddings still come from the mapping in both modes. The OS caches file pages in RAM and reads evicted pages from storage. Use a local SSD. On Linux the disk figure in `DONE` is the change in the process's physical read counter during the request, including embeddings. Other platforms currently report zero.
 - Set `--vram-gb`, `--cache-gb` or `--ram-gb` in the preset's `args`. These respectively cap engine allocations on the GPU, persistent GPU expert slots, and the model's target working set of mapped expert pairs. The RAM setting excludes the file header, embeddings, staging buffers, page boundaries and unrelated OS cache. Without a RAM limit the OS manages eviction. Reserve memory for the driver, desktop and other applications.
 - `--chunk` sets the prefill batch (up to 512). Increasing it uses more workspace. Context length also consumes memory. The GGUF's training context is not a guarantee of available memory or tested accuracy.
 - One active conversation, streaming, STOP, exact prompt-prefix reuse, seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No vision, multi-GPU, simultaneous slots, adapters or draft model support.
 
 ## Reproducing comparisons
 
-Run the two commands sequentially on an otherwise idle machine with identical free GPU memory and RAM. Use llama.cpp b13468. Both evaluate the same token IDs, use one sequence, greedy decoding and a fresh prompt for each case. The first request warms the engine. JSONL includes time in milliseconds to evaluate the prompt, generation time, wall time and complete token sequences. A different continuation can change both token count and expert traffic.
+Run the two commands sequentially on an otherwise idle machine with identical free GPU memory and RAM. Use llama.cpp b13468. Both evaluate the same token IDs, use one sequence, greedy decoding and a fresh prompt for each case. The first request warms the engine. The `ready_s` field is process launch to readiness in seconds, repeated on each row. JSONL includes time in milliseconds to evaluate the prompt, generation time, wall time and complete token sequences. A different continuation can change both token count and expert traffic.
 
 ```sh
 NEMO_GGUF="$GGUF" python3 -m unittest serve.test_nemochonk

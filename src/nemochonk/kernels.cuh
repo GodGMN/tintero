@@ -96,6 +96,17 @@ __global__ void choose(const float* logits, const float* bias, float scale, int*
     }
 }
 
+// Full layers keep each GGUF projection contiguous. Resolve both addresses
+// on the GPU so routing needs no host synchronization or pointer upload.
+__global__ void resident_routes(const int* ids, const uint8_t** pointers, const uint8_t* base,
+                                size_t up, size_t down, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int id = ids[i];
+    pointers[i] = base + id * up;
+    pointers[count+i] = base + experts * up + id * down;
+}
+
 __global__ void combine(const float* x, const float* weights, const float* norm, float* y) {
     int t = blockIdx.x;
     float ss = 0;

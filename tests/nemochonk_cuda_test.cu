@@ -89,6 +89,22 @@ void route_test() {
             throw std::runtime_error("incorrect router tie break or biased probability");
 }
 
+void resident_test() {
+    constexpr int count = 13*nemo::selected;
+    Buffer<int> ids(count);
+    Buffer<uint8_t> slots(nemo::experts*12);
+    Buffer<const uint8_t*> pointers(2*count);
+    for (int i = 0; i < count; ++i) ids.data[i] = (i*511) % nemo::experts;
+    nemo::resident_routes<<<2,128>>>(ids.data, pointers.data, slots.data, 4, 8, count);
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < count; ++i) {
+        const int id = ids.data[i];
+        if (pointers.data[i] != slots.data + id*4 ||
+            pointers.data[count+i] != slots.data + nemo::experts*4 + id*8)
+            throw std::runtime_error("incorrect resident expert addresses");
+    }
+}
+
 void recurrent_test() {
     constexpr int n = 7;
     Buffer<float> state(nemo::state_size), mixed(n*nemo::channels), a(n*nemo::heads), b(n*nemo::heads*3);
@@ -147,6 +163,7 @@ int main() {
     projection(18, 98, 0, {35.578857421875, -167.6884765625, 36.265625, 17.4365234375, -525.431640625, -226.208984375});
     index_test();
     route_test();
+    resident_test();
     recurrent_test();
     std::cout << "NemoChonk GPU tests passed\n";
 }
