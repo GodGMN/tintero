@@ -160,9 +160,6 @@ struct Engine::Impl {
     std::array<State, layers> states;
     std::vector<uint8_t> embeddings;
     bool resident = false;
-#ifdef STRATA_USE_HIP
-    bool use_split_kv = false;
-#endif
     Transfers copy;
     size_t slot_bytes = 0;
     int host_rows = experts;
@@ -179,7 +176,7 @@ struct Engine::Impl {
         check(cudaGetDevice(&device));
         check(cudaGetDeviceProperties(&props, device));
         const std::string arch(props.gcnArchName);
-        use_split_kv = arch.substr(0, arch.find(':')) == "gfx1201";
+        w.mv.gfx1201 = arch.substr(0, arch.find(':')) == "gfx1201";
 #endif
         batch = std::min(batch, ctx);
         embeddings.resize(batch * width/32 * 34);
@@ -275,10 +272,14 @@ struct Engine::Impl {
             // Layer normalization changed x, so index_q needs fresh scales.
             w.mv(b.index_q, w.x, w.mixed, n);
             index_scores<<<dim3((pos+n+7)/8,n),dim3(32,8)>>>(w.mixed, w.alpha, s.kv, w.scores, pos, context);
-            index_keys<<<n,256>>>(w.scores, w.indices, pos, context);
+#ifdef STRATA_USE_HIP
+            if (w.mv.gfx1201) select_keys(w.scores, w.indices, pos, context, n);
+            else
+#endif
+                index_keys<<<n,256>>>(w.scores, w.indices, pos, context);
         }
 #ifdef STRATA_USE_HIP
-        if (use_split_kv && n == 1 && pos+1 >= 32) {
+        if (w.mv.gfx1201 && n == 1 && pos+1 >= 32) {
             // Neither the expert expansion nor the final logits are live here.
             static_assert(hidden * selected >= 16 * index_limit);
             static_assert(vocab * sizeof(float) >= index_limit * 256 * sizeof(half));
@@ -372,11 +373,16 @@ struct Engine::Impl {
                 route(b, s, n);
             }
             auto input = w.mv.prepare(w.x, width, n);
-            input(b.q, w.q);
-            input(b.k, w.k);
-            input(b.v, w.v);
+#ifdef STRATA_USE_HIP
+            if (!w.mv.grouped_decode(b, n, w.q, w.k, w.v, w.gate))
+#endif
+            {
+                input(b.q, w.q);
+                input(b.k, w.k);
+                input(b.v, w.v);
+                if (b.recurrent()) input(b.gate, w.gate);
+            }
             if (b.recurrent()) {
-                input(b.gate, w.gate);
                 input(b.alpha, w.alpha);
                 input(b.beta, w.beta);
                 gdp(b, s, n);

@@ -53,10 +53,45 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
     }
 }
 
+#ifdef STRATA_USE_HIP
+// Split the reference projection into four matrices with different row counts.
+// The prepared single-token input is still live in mv.
+void grouped_projection_test(const nemo::Projections& mv, nemo::Weight q6, const float* ref, float* result) {
+    auto slice = [&](int start, int count) {
+        auto part = q6;
+        part.data += start * (q6.stride/q6.rows);
+        part.rows = count;
+        part.stride = count * (q6.stride/q6.rows);
+        return part;
+    };
+    nemo::Layer b;
+    b.q = slice(0, 8);
+    b.k = slice(8, 12);
+    b.v = slice(20, 4);
+    auto grouped = [&](int tokens) {
+        return mv.grouped_decode(b, tokens, result, result+8, result+20, result+24);
+    };
+    for (bool recurrent : {false, true}) {
+        if (recurrent) {
+            b.conv.data = q6.data;
+            b.gate = slice(24, 8);
+        }
+        std::fill_n(result, q6.rows, 0.f);
+        if (!grouped(1)) throw std::runtime_error("expected grouped Q6_K");
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref, result, (recurrent ? 32 : 24)*sizeof(float)))
+            throw std::runtime_error("grouped Q6_K differs");
+    }
+    if (grouped(2)) throw std::runtime_error("grouped decode accepted multiple tokens");
+    b.gate.type = 8;
+    if (grouped(1)) throw std::runtime_error("grouped mixed weight types");
+}
+#endif
+
 // Shared Q6_K / Q8_0 inputs, including a partial tile and a six-block Q6_K
 // row. Compare every output bit with a fresh quantization for each projection.
 void shared_input_test(int cols) {
-    constexpr int rows = 12, batch = 9;
+    constexpr int rows = 32, batch = 17;
     const size_t q6_bytes = size_t(rows)*cols/256*210, q8_bytes = size_t(rows)*cols/32*34;
     Buffer<uint8_t> data(q6_bytes + q8_bytes);
     Buffer<float> x(cols*batch), ref(rows*batch*2), result(rows*batch*2);
@@ -72,9 +107,15 @@ void shared_input_test(int cols) {
     nemo::Weight q6{data.data, 14, cols, rows, 1, q6_bytes};
     nemo::Weight q8{data.data + q6_bytes, 8, cols, rows, 1, q8_bytes};
     nemo::Projections mv{q.data, scales.data};
-    for (int n : {1, batch}) {
+    for (int n : {1, 7, 8, 9, 16, batch}) {
+#ifdef STRATA_USE_HIP
+        mv.gfx1201 = false;
+#endif
         mv(q6, x.data, ref.data, n);
         mv(q8, x.data, ref.data + n*rows, n);
+#ifdef STRATA_USE_HIP
+        mv.gfx1201 = true;
+#endif
         auto input = mv.prepare(x.data, cols, n);
         input(q6, result.data);
         input(q8, result.data + n*rows);
@@ -88,6 +129,9 @@ void shared_input_test(int cols) {
             check(cudaDeviceSynchronize());
             if (std::memcmp(ref.data, result.data, rows*sizeof(float)))
                 throw std::runtime_error("Q6_K decode differs from generic projection");
+#ifdef STRATA_USE_HIP
+            if (cols == nemo::width) grouped_projection_test(mv, q6, ref.data, result.data);
+#endif
         }
     }
 }
@@ -116,6 +160,31 @@ void index_test() {
 }
 
 #ifdef STRATA_USE_HIP
+void cached_index_test() {
+    constexpr int stride = 16385, batch = 5;
+    Buffer<float> scores(batch*stride);
+    Buffer<int> ref(batch*nemo::index_limit), result(batch*nemo::index_limit);
+    std::mt19937 rng(37);
+    for (int bins : {1, 17, 1000000}) {
+        for (int i = 0; i < batch*stride; ++i)
+            scores.data[i] = int(rng()%bins) - bins/2;
+        // Include ties across the cutoff, both signed zeros and incomplete rows.
+        for (int i = 0; i < stride; i += 29) scores.data[i] = -0.f;
+        for (int n : {2049, 2053, 2713, 4096, 4097, 8192, 8193, 16384, stride}) {
+            for (int tokens : {1, batch}) {
+                const int size = tokens*nemo::index_limit;
+                std::fill_n(ref.data, size, -1);
+                std::fill_n(result.data, size, -1);
+                nemo::index_keys<<<tokens,256>>>(scores.data, ref.data, n-tokens, stride);
+                nemo::select_keys(scores.data, result.data, n-tokens, stride, tokens);
+                check(cudaDeviceSynchronize());
+                if (!std::equal(ref.data, ref.data+size, result.data))
+                    throw std::runtime_error("cached index selection differs at " + std::to_string(n));
+            }
+        }
+    }
+}
+
 void split_kv_test() {
     constexpr int context = 4096, channels = 16*256;
     Buffer<float> query(channels), dots(16*nemo::index_limit), ref(channels), result(channels);
@@ -229,6 +298,7 @@ int main() {
     for (int cols : {768, 1536, 3072, 4096, 12288}) shared_input_test(cols);
     index_test();
 #ifdef STRATA_USE_HIP
+    cached_index_test();
     split_kv_test();
 #endif
     route_test();

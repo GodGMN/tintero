@@ -56,7 +56,7 @@ __device__ __forceinline__ void unpack_q6(const uint8_t* p, int lane, int offset
     dc = d * int8_t(p[196 + offset / 16]);
 }
 
-#if defined(__gfx1201__)
+#ifdef STRATA_USE_HIP
 // Overlap loads from four blocks without changing the order of the two
 // products per lane, the accumulation across blocks or the Wave32 reduction.
 __device__ __forceinline__ float q6_gemv(const uint8_t* p, int cols, const int8_t* x, const half* scales) {
@@ -72,6 +72,35 @@ __device__ __forceinline__ float q6_gemv(const uint8_t* p, int cols, const int8_
         sum += (dc * __half2float(scales[j / 32])) * dot4(c, x + j);
     }
     return sum_warp(sum);
+}
+
+struct Q6Target {
+    const uint8_t* weights;
+    float* output;
+    int rows;
+};
+
+// All matrices use the same quantized input and row stride. Scheduling their
+// rows together avoids draining the GPU between short projections.
+__global__ void project_q6_group(const int8_t* x, const half* scales,
+                                 Q6Target q, Q6Target k, Q6Target v, Q6Target gate) {
+    int row = blockIdx.x * 4 + threadIdx.y;
+    Q6Target target;
+    if (row < q.rows) {
+        target = q;
+    } else if (row < q.rows + k.rows) {
+        row -= q.rows;
+        target = k;
+    } else if (row < q.rows + k.rows + v.rows) {
+        row -= q.rows + k.rows;
+        target = v;
+    } else {
+        row -= q.rows + k.rows + v.rows;
+        target = gate;
+    }
+    constexpr int stride = width/256 * 210;
+    const float value = q6_gemv(target.weights + row*stride, width, x, scales);
+    if (!threadIdx.x) target.output[row] = value;
 }
 #endif
 
@@ -167,9 +196,61 @@ __global__ void route_logits(const float* x, const float* w, float* result) {
     if (!threadIdx.x) result[t * experts + r] = f;
 }
 
+#ifdef STRATA_USE_HIP
+// Reuse each activation across adjacent rows and each Q6_K block across
+// eight tokens. Keep the two dot products per lane in GGUF block order.
+__global__ void project_q6_tile(const uint8_t* __restrict__ w, int cols, int rows, int stride,
+                                const int8_t* __restrict__ x, const half* __restrict__ scales,
+                                float* __restrict__ y, int tokens) {
+    const int row = (blockIdx.x * blockDim.y + threadIdx.y) * 4;
+    const int first = blockIdx.y * 8, lane = threadIdx.x, offset = q6_offset(lane);
+    const uint8_t* p = w + size_t(row) * stride;
+    float sums[4][8] = {};
+    #pragma unroll 1
+    for (int b = 0; b < cols; b += 256, p += 210) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            uint32_t a, c;
+            float da, dc;
+            unpack_q6(p + r*stride, lane, offset, a, c, da, dc);
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                // Repeat the last valid input in unused tokens of the final tile.
+                const int i = min(first+t, tokens-1)*cols + b + offset;
+                sums[r][t] += (da * __half2float(scales[i/32])) * dot4(a, x+i);
+                sums[r][t] += (dc * __half2float(scales[i/32+2])) * dot4(c, x+i+64);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const float value = sum_warp(sums[r][t]);
+            if (!lane && first+t < tokens) y[(first+t)*rows + row+r] = value;
+        }
+    }
+}
+#endif
+
 struct Projections {
     int8_t* q;
     half* scales;
+#ifdef STRATA_USE_HIP
+    bool gfx1201 = false;
+
+    // Called after prepare(). Model validation fixes every input width at
+    // 3072 and every output size here is a multiple of four.
+    bool grouped_decode(const Layer& b, int tokens, float* query, float* key, float* value, float* gate) const {
+        if (!gfx1201 || tokens != 1 || b.q.type != 14 || b.k.type != 14 || b.v.type != 14 ||
+            (b.recurrent() && b.gate.type != 14)) return false;
+        const int rows = b.q.rows + b.k.rows + b.v.rows + b.gate.rows;
+        project_q6_group<<<rows/4, dim3(32,4)>>>(q, scales, Q6Target{b.q.data, query, b.q.rows},
+            Q6Target{b.k.data, key, b.k.rows}, Q6Target{b.v.data, value, b.v.rows},
+            Q6Target{b.gate.data, gate, b.gate.rows});
+        return true;
+    }
+#endif
 
     void operator()(Weight w, const float* x, float* y, int tokens,
                     const uint8_t* const* routes = nullptr, int fanout = 1) const {
@@ -201,6 +282,13 @@ private:
             else launch.template operator()<8, 8>();
             break;
         case 14:
+#ifdef STRATA_USE_HIP
+            if (gfx1201 && tokens >= 8 && w.rows % 16 == 0 && !routes && fanout == 1) {
+                project_q6_tile<<<dim3(w.rows/16, (tokens+7)/8), dim3(32,4)>>>(
+                    w.data, w.cols, w.rows, w.stride/w.rows, q, scales, y, tokens);
+                break;
+            }
+#endif
             if (tokens == 1) launch.template operator()<14, 1>();
             else launch.template operator()<14, 8>();
             break;

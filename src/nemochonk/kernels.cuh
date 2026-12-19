@@ -274,6 +274,80 @@ __global__ void index_keys(const float* scores, int* output, int pos, int stride
     }
 }
 
+#ifdef STRATA_USE_HIP
+// Count preceding entries across a block of whole Wave32 groups.
+__device__ int exclusive_count(int count) {
+    __shared__ int totals[32];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x / 32;
+    int inclusive = count;
+    for (int step = 1; step < 32; step *= 2) {
+        int prior = __shfl_up_sync(0xffffffff, inclusive, step);
+        if (lane >= step) inclusive += prior;
+    }
+    if (lane == 31) totals[wave] = inclusive;
+    __syncthreads();
+    int offset = int(sum_warp(lane < wave ? totals[lane] : 0));
+    __syncthreads();
+    return offset + inclusive - count;
+}
+
+// Each thread keeps a consecutive slice of the ordered keys in registers
+// through all 32 radix decisions. Two scans preserve ties and position order.
+template<int Items>
+__global__ void index_keys_cached(const float* scores, int* output, int pos, int stride) {
+    const int n = pos + blockIdx.x + 1;
+    if (n <= index_limit) return;
+    const int base = threadIdx.x * Items;
+    scores += blockIdx.x * stride;
+    output += blockIdx.x * index_limit;
+    // Padding sorts last, even if a real key is zero, because earlier
+    // positions win ties and n > index_limit.
+    unsigned keys[Items];
+    #pragma unroll
+    for (int i = 0; i < Items; ++i)
+        keys[i] = base+i < n ? ordered(scores[base+i]) : 0;
+
+    unsigned prefix = 0;
+    for (unsigned bit = 1u << 31; bit; bit >>= 1) {
+        int count = 0;
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) count += keys[i] >= (prefix | bit);
+        if (sum_block(float(count)) >= index_limit) prefix |= bit;
+    }
+
+    int greater = 0, equal = 0;
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        greater += keys[i] > prefix;
+        equal += keys[i] == prefix;
+    }
+    const int ties = index_limit - int(sum_block(float(greater)));
+    int rank = exclusive_count(equal);
+    unsigned mask = 0;
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        if (keys[i] > prefix || (keys[i] == prefix && rank < ties)) mask |= 1u << i;
+        rank += keys[i] == prefix;
+    }
+    int dst = exclusive_count(__popc(mask));
+    #pragma unroll
+    for (int i = 0; i < Items; ++i)
+        if (mask & (1u << i)) output[dst++] = base+i;
+}
+
+inline void select_keys(const float* scores, int* output, int pos, int stride, int tokens) {
+    const int n = pos + tokens;
+    // More waves shorten a single query. In prefill many queries run in parallel.
+    if (tokens == 1 && n <= 8192) {
+        index_keys_cached<8><<<tokens, n <= 4096 ? 512 : 1024>>>(scores, output, pos, stride);
+    } else if (n <= 16384) {
+        index_keys_cached<16><<<tokens, n <= 4096 ? 256 : n <= 8192 ? 512 : 1024>>>(scores, output, pos, stride);
+    } else {
+        index_keys<<<tokens,256>>>(scores, output, pos, stride);
+    }
+}
+#endif
+
 __global__ void attention(const float* q, const half* kv, const int* indices, int pos, float* out) {
     __shared__ float scores[index_limit], peaks[8];
     const int t = blockIdx.y, h = blockIdx.x, j = threadIdx.x;

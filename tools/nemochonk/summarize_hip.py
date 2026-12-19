@@ -53,7 +53,16 @@ def chunks(path):
             grid = int(r["Grid_Size_X"])
             blocks = grid // int(r["Workgroup_Size_X"])
             rows = blocks * int(r["Workgroup_Size_Y"])
-            name = group(match[1], rows)
+            kernel = match[1]
+            if kernel == "project_q6_tile":
+                rows *= 4  # Four adjacent output rows per wave.
+                name = "dense Q6_K"
+            elif kernel == "project_q6_group":
+                name = "dense Q6_K"
+            elif kernel.startswith("index_keys_cached<"):
+                name = "index_keys"
+            else:
+                name = group(kernel, rows)
             extent = rows
             if name == "embed":
                 extent = blocks
