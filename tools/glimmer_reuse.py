@@ -36,14 +36,16 @@ def main():
     parser.add_argument("--cancel-after", type=float, help="interrupt initial prefill after this many seconds and resume")
     parser.add_argument("--quick", action="store_true", help="skip additional cold controls for long prompts")
     args = parser.parse_args()
-    if args.length < 256 or args.tokens < 1:
-        parser.error("use at least 256 prompt tokens and one output token")
+    if args.length < 256 or args.tokens < 1 or args.length + args.tokens + 47 > 1048576:
+        parser.error("use at least 256 prompt tokens and leave room for the extension and output")
+    if args.cancel_after is not None and args.cancel_after <= 0:
+        parser.error("--cancel-after must be positive")
     meta = GGUFFile(args.model).metadata
     tokenizer = Tokenizer.from_metadata(meta)
     text = GlimmerTemplate(meta, tokenizer).render([{"role": "user", "content": CASES["python"]}])
     seed = tokenizer.encode(text, parse_special=True)
     ids = (seed * (args.length // len(seed) + 1))[:args.length]
-    cmd = [args.exe, "--serve", args.model, str(args.length + args.tokens + 1024)]
+    cmd = [args.exe, "--serve", args.model, str(min(1048576, args.length + args.tokens + 1024))]
     if args.draft:
         cmd.extend([args.draft, str(args.width)])
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as engine:
@@ -67,33 +69,42 @@ def main():
                 print(f"repeat n={len(ids)} reused={used} first_ms={ms:.2f}", flush=True)
                 if warm != cold or used != len(ids):
                     raise RuntimeError("repeated prompt mismatch")
-            # Force an unrelated request before each control so the next
-            # generation must read the entire prompt again.
+
+            # An unrelated one-token prompt forces a cold control.
+            def check_cold(prompt, expected):
+                generate(engine, [(prompt[0] + 1) % len(tokenizer.tokens)], 1)
+                control, baseline, _ = generate(engine, prompt, args.tokens)
+                if expected != control or baseline:
+                    raise RuntimeError("cold generation mismatch")
+
             def compare(name, prompt, minimum):
                 warm, used, ms = generate(engine, prompt, args.tokens)
                 print(f"{name} n={len(prompt)} reused={used} first_ms={ms:.2f}", flush=True)
-                if used < minimum or (name == "unrelated" and used):
-                    raise RuntimeError(f"{name} reused too few tokens")
-                if args.quick:
-                    return
-                generate(engine, [(prompt[0] + 1) % len(tokenizer.tokens)], 1)
-                control, baseline, _ = generate(engine, prompt, args.tokens)
-                if warm != control or baseline != 0:
-                    raise RuntimeError(f"{name} cache mismatch")
+                if used < minimum or (not minimum and used):
+                    raise RuntimeError(f"{name} unexpected reuse count")
+                if not args.quick:
+                    check_cold(prompt, warm)
 
             if args.cancel_after is not None and not args.quick:
-                generate(engine, [(ids[0] + 1) % len(tokenizer.tokens)], 1)
-                control, baseline, _ = generate(engine, ids, args.tokens)
-                if cold != control or baseline:
-                    raise RuntimeError("resumed prompt mismatch")
+                check_cold(ids, cold)
             extended = ids + seed[:47]
             compare("append", extended, len(ids) // 128 * 128)
             changed = extended.copy()
             changed[-1] = (changed[-1] + 1) % len(tokenizer.tokens)
             compare("edit", changed, (len(changed) - 1) // 128 * 128)
             compare("truncate", changed[:-1], (len(changed) - 2) // 128 * 128)
-            changed[0] = (changed[0] + 1) % len(tokenizer.tokens)
             if not args.quick:
+                if len(changed) > 2432:
+                    # Rewind in small steps. Each individual change fits the
+                    # ring slack, but together they exceed the retained history.
+                    aligned = changed[:len(changed) // 128 * 128]
+                    generate(engine, [(aligned[0] + 1) % len(tokenizer.tokens)], 1)
+                    generate(engine, aligned, 1)
+                    _, kept, _ = generate(engine, aligned[:-64], 1)
+                    if not kept:
+                        raise RuntimeError("expected first rewind to fit")
+                    compare("evicted", aligned[:-128], 0)
+                changed[0] = (changed[0] + 1) % len(tokenizer.tokens)
                 compare("unrelated", changed, 0)
         finally:
             print("QUIT", file=engine.stdin, flush=True)

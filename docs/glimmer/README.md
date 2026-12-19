@@ -32,6 +32,24 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -d '{"model":"glimmer","messages":[{"role":"user","content":"Name the capital of France."}],"temperature":0,"max_tokens":512,"stream":true}'
 ```
 
+## Resident prompt reuse
+
+The server keeps one in-memory checkpoint of the most recent prompt. It compares token IDs after chat formatting. A repeat restores the checkpoint and the first prediction, then generates the rest of the answer normally. A continuation or edit reuses complete prefill blocks from the common prefix. The engine reprocesses a partial block so its attention shape matches a cold run. Generated tokens are not part of this checkpoint.
+
+Global attention keeps its prefix in place. The engine saves the target and optional draft sliding-window rings before decoding can overwrite them. This costs about 83 MiB of extra VRAM without DFlash or 125 MiB with it, independent of prompt length. If the checkpoint allocation fails or an edit needs evicted history, the server runs a cold prefill. Cancelling during prefill preserves the completed blocks for a retry.
+
+The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
+
+The chat API reports `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`. Start the native verification tool with the same model variables as above. It compares responses with cold controls and tests repeated prompts, extensions, edits, truncation and unrelated inputs.
+
+```sh
+python3 tools/glimmer_reuse.py "models/$model" --exe build-hip/tintero-glimmer --draft "models/$draft"
+```
+
+Omit `--draft` to test target-only generation. To test cancellation, use `--cancel-after 1` with a prompt long enough to interrupt during prefill. For long prompts, `--quick` still checks the exact repeats but skips cold controls for the edited prompts. Times include token ID serialization and the engine pipe round trip up to the first token. They exclude tokenization and HTTP.
+
+On the R9700 with DFlash width 15, global and local WMMA enabled and HIP graphs off, `--length 250000 --tokens 96 --quick` measured 468.86 s to the first token cold and 63.49 / 63.38 ms on two exact repeats. Both repeats matched the cold output. Appending 47 tokens reused 249,984 IDs and took 227.92 ms. The remaining 63 inputs include 16 replayed tokens from the previous partial block.
+
 ## AMD RDNA (HIP)
 
 Use `gfx1100` for the RX 7900 XTX or `gfx1201` for the Radeon AI PRO R9700. The 17.57 GB of weights need a 24 GB card, which also leaves room for the KV cache at the default context.
