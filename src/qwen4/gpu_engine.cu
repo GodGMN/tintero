@@ -45,6 +45,7 @@
 #include "../ik2/ik2_iq_tables.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -13842,8 +13843,9 @@ struct GpuModel::Impl {
 
         const size_t kv_init_bytes = size_t(n_attn) * kv_total_bytes_per_layer(kv_mapped_ctx);
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
-        const size_t win_res_bytes = (!has_dflash && prefill_window > prefill_chunk)
-            ? size_t(prefill_window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
+        const auto win_res_for = [&](int chunk, int window) -> size_t {
+            return (!has_dflash && window > chunk) ? size_t(window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
+        };
         vram_headroom = size_t(defaults.reserve_mib) << 20;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_VRAM_RESERVE_MIB", parsed)) {
             vram_headroom = parsed;
@@ -13880,14 +13882,30 @@ struct GpuModel::Impl {
         const bool auto_split = split_compatible && (initial_total >> 20) >= 30 * 1024 &&
             ff_dim == 512 && arch.ple && arch.qsa && iq3_experts && !mixed_gate_up_layers &&
             kv_mode == KvMode::F16 && !has_dflash && !dense_lora_rank && !expert_lora_rank;
-        const auto candidate = prefill_plan(prefill_chunk, chunk_override != nullptr, split_override,
-                                            split_compatible, auto_split);
         // Elastic VMM reclaims transient prefill scratch for the expert pool during decode.
-        const size_t scratch = elastic_enabled
-            ? ((size_t(180) << 20) + size_t(candidate.chunk) * (size_t(260) << 10) + spec_snap_bytes + proxy_reserve + vram_headroom)
-            : ((size_t(550) << 20) + size_t(candidate.chunk) * (size_t(550) << 10) + win_res_bytes + spec_snap_bytes + proxy_reserve + vram_headroom);
-        const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes +
-                               lora_scratch_bytes(std::max(prefill_chunk, kMaxVerifyTokens));
+        const auto scratch_for = [&](const ReserveStep& s) -> size_t {
+            const auto candidate = prefill_plan(s.chunk, chunk_override != nullptr, split_override,
+                                                split_compatible, auto_split);
+            return elastic_enabled
+                ? ((size_t(180) << 20) + size_t(candidate.chunk) * (size_t(260) << 10))
+                : ((size_t(550) << 20) + size_t(candidate.chunk) * (size_t(550) << 10) + win_res_for(s.chunk, s.window));
+        };
+        const auto reserve_for = [&](const ReserveStep& s) -> size_t {
+            return kv_init_bytes + rec_bytes + scratch_for(s) + spec_snap_bytes + proxy_reserve + s.headroom +
+                   prefix_bytes + lora_scratch_bytes(std::max(s.chunk, kMaxVerifyTokens));
+        };
+        // A card too small for the configured reserve gets smaller prompt buffers, then less headroom.
+        // WDDM keeps its headroom: below it the driver pages allocations to system RAM.
+        std::array<ReserveStep, kReserveSteps> reserve_steps;
+        std::array<size_t, kReserveSteps> reserve_bytes, borrow_bytes;
+        for (int i = 0; i < kReserveSteps; ++i) {
+            ReserveStep s = reserve_step(i, prefill_chunk, prefill_window, vram_headroom,
+                                         explicit_vram_reserve || windows_wddm);
+            if (s.window > s.chunk) s.window = (s.window / s.chunk) * s.chunk;
+            reserve_steps[i] = s;
+            reserve_bytes[i] = reserve_for(s);
+            borrow_bytes[i] = prefill_borrow_bytes(s.chunk, win_res_for(s.chunk, s.window), elastic_enabled);
+        }
 
         const int req_batch = batch_env && *batch_env ? std::clamp(std::atoi(batch_env), 1, GpuModel::kMaxActiveSlots) : 1;
         const size_t est_checkpoint_bytes = 2 * rec_bytes + (size_t(32) << 20);
@@ -13908,7 +13926,51 @@ struct GpuModel::Impl {
         // Under elastic VMM only the KV floor is reserved. Resident experts could never give memory back, so they are
         // made resident only when the KV for the whole context and any extra batch/live-LoRA headroom still fit
         // beside them; otherwise the expert cache takes them and shrinks as needed.
-        w.prepare_gpu(reserve, elastic_kv_extra + batch_slot_reserve + live_lora_reserve, has_dflash || !enable_mtp);
+        int reserve_idx = 0;
+        try {
+            reserve_idx = w.prepare_gpu(reserve_bytes, borrow_bytes,
+                                        elastic_kv_extra + batch_slot_reserve + live_lora_reserve,
+                                        has_dflash || !enable_mtp);
+        } catch (const GpuBudgetError& e) {
+            const ReserveStep& s = reserve_steps[kReserveSteps - 1];
+            const auto mib = [](size_t b) { return (b + (size_t(1) << 20) - 1) >> 20; };
+            const size_t draft_bytes = spec_snap_bytes + proxy_reserve;
+            const size_t other_bytes = e.reserve_bytes - kv_init_bytes - s.headroom - draft_bytes - prefix_bytes;
+            std::string msg = "Qwen4 GPU: not enough GPU memory. This model needs " +
+                std::to_string(mib(e.dense_bytes + e.layer_bytes + e.reserve_bytes)) + " MiB free and the card has " +
+                std::to_string(e.free_bytes >> 20) + " MiB free of " + std::to_string(e.total_bytes >> 20) + " MiB" +
+                (e.capped ? " (limited by TINTERO_QWEN4_VRAM_CAP_MIB)" : "") + ". Needed: " +
+                std::to_string(mib(e.dense_bytes)) + " MiB dense weights, " +
+                std::to_string(mib(e.layer_bytes)) + " MiB for one layer of experts, " +
+                std::to_string(mib(kv_init_bytes)) + " MiB KV cache, " +
+                (draft_bytes ? std::to_string(mib(draft_bytes)) + " MiB draft head state, " : std::string()) +
+                (prefix_bytes ? std::to_string(mib(prefix_bytes)) + " MiB prefix checkpoints, " : std::string()) +
+                std::to_string(mib(other_bytes)) + " MiB scratch and " +
+                std::to_string(mib(s.headroom)) + " MiB headroom. To fit:";
+            const size_t in_use = e.total_bytes > e.free_bytes ? e.total_bytes - e.free_bytes : 0;
+            if (!e.capped && in_use > (size_t(768) << 20))
+                msg += " close other programs on this GPU (" + std::to_string(in_use >> 20) + " MiB in use);";
+            if (!elastic_enabled && kv_init_bytes > (size_t(256) << 20)) msg += " lower --max-context;";
+            if (kv_mode == KvMode::F16 && kv_init_bytes > (size_t(256) << 20)) msg += " set TINTERO_QWEN4_KV=q8;";
+            if (has_mtp) msg += " set TINTERO_QWEN4_MTP=0;";
+            if (prefix_bytes) msg += " set TINTERO_QWEN4_PREFIX=0;";
+            if (explicit_vram_reserve && s.headroom > (size_t(256) << 20)) msg += " lower TINTERO_QWEN4_VRAM_RESERVE_MIB;";
+            if (msg.back() == ':') msg += " use a smaller quantization.";
+            else msg.back() = '.';
+            throw std::runtime_error(msg);
+        }
+        if (reserve_idx > 0) {
+            const ReserveStep& s = reserve_steps[reserve_idx];
+            if (s.chunk != prefill_chunk || s.window != prefill_window || s.headroom != vram_headroom) {
+                std::fprintf(stderr,
+                             "tintero: Qwen4 low VRAM: prefill chunk %d (was %d), window %d (was %d), headroom %zu MiB "
+                             "(was %zu)\n",
+                             s.chunk, prefill_chunk, s.window, prefill_window, s.headroom >> 20, vram_headroom >> 20);
+            }
+            prefill_chunk = s.chunk;
+            prefill_window = s.window;
+            vram_headroom = s.headroom;
+        }
 
         token_embd = w.view("token_embd.weight");
         output_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
@@ -20056,6 +20118,7 @@ struct GpuModel::Impl {
             if (!L.down_exps.on_gpu) { cache.first_offloaded = L.id; break; }
         }
         if (size_t cap = 0; parse_env_mib("TINTERO_QWEN4_EXPERT_CACHE_MIB", cap) && cap > 0) cache.cap_bytes = cap;
+        // `bytes` was already sized under TINTERO_QWEN4_VRAM_CAP_MIB. Growing past it would break that limit.
         if (size_t vcap = 0; parse_env_mib("TINTERO_QWEN4_VRAM_CAP_MIB", vcap) && vcap > 0) {
             cache.cap_bytes = std::min(cache.cap_bytes, bytes);
         }
@@ -20251,7 +20314,10 @@ struct GpuModel::Impl {
             cache.pools[0].n_layers = n_offloaded;
             cache.pools[0].rows = static_cast<int>(std::min<size_t>(bytes / max_sb, size_t(n_offloaded) * n_experts));
             if (cache.pools[0].rows < n_experts) {
-                throw std::runtime_error("Qwen4 GPU: not enough GPU memory for one layer of experts");
+                // Weights::prepare_gpu rejects this first. Kept for a cache sized some other way.
+                throw std::runtime_error("Qwen4 GPU: not enough GPU memory for one layer of experts: the expert cache has " +
+                                         std::to_string(bytes >> 20) + " MiB and one layer needs " +
+                                         std::to_string((size_t(n_experts) * max_sb + (size_t(1) << 20) - 1) >> 20) + " MiB");
             }
             for (GpuLayer& L : layers) {
                 if (!L.down_exps.on_gpu) cache.layer_pool[L.id] = 0;

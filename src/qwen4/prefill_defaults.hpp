@@ -62,4 +62,48 @@ constexpr std::size_t elastic_pool_keep_free_bytes(std::size_t headroom_bytes,
     return headroom_bytes < cap ? headroom_bytes : cap;
 }
 
+// Low-VRAM fallbacks for the fixed reserve, tried in order until the dense
+// weights and the smallest expert cache fit. Step 0 is the configuration as
+// given. Later steps shrink the prompt buffers first (overriding
+// TINTERO_QWEN4_PREFILL_CHUNK / _WINDOW), then the free-VRAM headroom unless
+// `keep_headroom` (an explicit TINTERO_QWEN4_VRAM_RESERVE_MIB, or WDDM).
+struct ReserveStep {
+    int chunk;
+    int window;
+    std::size_t headroom;
+};
+
+constexpr int kReserveSteps = 4;
+
+constexpr ReserveStep reserve_step(int step, int chunk, int window, std::size_t headroom,
+                                   bool keep_headroom) {
+    if (step >= 1) {
+        if (chunk > 256) chunk = 256;
+        if (window > 1024) window = 1024;
+    }
+    if (!keep_headroom) {
+        const std::size_t cap = step >= 3 ? std::size_t(256) << 20
+                              : step == 2 ? std::size_t(384) << 20 : headroom;
+        if (headroom > cap) headroom = cap;
+    }
+    return {chunk, window, headroom};
+}
+
+// Prompt scratch the elastic reserve leaves out: the engine takes it back from
+// the expert cache while it reads a prompt, so the cache needs this much above
+// its one-layer floor. Zero without elastic VMM, where the reserve covers it.
+constexpr std::size_t prefill_borrow_bytes(int chunk, std::size_t window_bytes, bool elastic) {
+    if (!elastic) return 0;
+    return (std::size_t(370) << 20) + std::size_t(chunk) * (std::size_t(290) << 10) + window_bytes;
+}
+
+// First step whose reserve leaves room for `need[step]`; the last step when none does.
+constexpr int pick_reserve_step(std::size_t free_bytes, const std::size_t* reserve,
+                                const std::size_t* need, int steps) {
+    for (int i = 0; i < steps; ++i) {
+        if (free_bytes >= reserve[i] && free_bytes - reserve[i] >= need[i]) return i;
+    }
+    return steps - 1;
+}
+
 } // namespace qwen4
