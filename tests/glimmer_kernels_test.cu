@@ -320,6 +320,44 @@ template <int N> void test_swiglu_pack() {
     }
 }
 
+void test_paired_attention() {
+    int device;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
+    constexpr int n = batch, capacity = window + prefill;
+    Managed<half> cache(2 * capacity * 1024);
+    Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
+    Managed<Paths> paths(1);
+    *paths.p = {};
+    for (int i = 1; i < n; ++i) {
+        paths.p->depth[i] = 1;
+        paths.p->slot[i][1] = i;
+    }
+    std::mt19937 gen(344);
+    auto value = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+    for (int i = 0; i < 2 * capacity * 1024; ++i) cache.p[i] = half(value());
+    for (int i = 0; i < n * queries; ++i) {
+        q.p[i] = value();
+        gate.p[i] = value();
+    }
+    for (bool draft : {false, true}) {
+        for (int pos : {137, 3 * capacity - 7}) {
+            auto run = [&]<int Heads>(float* out) {
+                attend<Heads><<<dim3(32 / Heads, n), dim3(32, 8)>>>(
+                    q.p, cache.p, draft ? nullptr : gate.p, out, pos, capacity, draft ? 1024 : 256, true, draft,
+                    draft ? nullptr : paths.p);
+            };
+            run.template operator()<1>(expected.p);
+            run.template operator()<2>(actual.p);
+            check(cudaDeviceSynchronize());
+            if (memcmp(expected.p, actual.p, n * queries * sizeof(float)))
+                throw std::runtime_error("paired attention changed the FP32 output");
+        }
+    }
+}
+
 template <bool Local> void test_attention_tiles(int splits, int pos) {
     int device;
     cudaDeviceProp prop{};
@@ -395,6 +433,7 @@ int main(int argc, char** argv) try {
     test_swiglu_pack<16>();
     test_swiglu_pack<32>();
     test_swiglu_pack<64>();
+    test_paired_attention();
     // Cover partially filled tiles, empty splits and every merge width.
     for (int splits = 16; splits <= max_splits; splits *= 2)
         test_attention_tiles<false>(splits, 1031);

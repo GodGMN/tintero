@@ -314,6 +314,10 @@ struct Engine {
                 if (l.local) launch.operator()<true>();
                 else launch.operator()<false>();
                 merge_tiles<<<32 * n, head, 0, stream>>>(partial->p, gate.p, attention.p, splits);
+            } else if (rdna4 && l.local && n > 1 && n <= batch) {
+                attend<2><<<dim3(queries / head / 2, n), dim3(32, 8), 0, stream>>>(
+                    q.p, model.cache.p + l.cache, proposing ? nullptr : gate.p, attention.p, pos, l.capacity, l.k.rows,
+                    true, proposing, tree, position);
             } else
 #endif
                 attend<<<dim3(queries / head, n), dim3(32, 8), 0, stream>>>(
