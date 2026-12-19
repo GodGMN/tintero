@@ -53,6 +53,7 @@ class ChatTemplate:
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", GenerationBlock])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
+        self.nemochonk = tokenizer_pre == "tekken-num3"
         self.qwen4 = tokenizer_pre == "qwen4"
         self.source = source if source is not None else Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
@@ -82,6 +83,10 @@ class ChatTemplate:
         if kwargs.get("reasoning_effort") == AUTO:   # "auto": the model's own default - the template is told nothing
             kwargs.pop("reasoning_effort")
             name = None
+        if self.nemochonk:
+            from serve.nemochonk import render
+            effort = "low" if kwargs.get("enable_thinking") is False else kwargs.get("reasoning_effort", "high")
+            return render(messages, tools, effort)
         if self.inkling:
             # thinking off is effort "none" (the template's 0); a level it knows by name goes as it is; none named:
             # the template's default (0.9, its "high")
