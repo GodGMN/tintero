@@ -525,9 +525,12 @@ struct Engine {
             check(cudaMemcpy(ids.p, block, batch * sizeof(int), cudaMemcpyHostToDevice));
             Tree tree;
             if (n > 1) {
-                forward(*draft, pos, n, n);
+                // The non-causal draft sees all 15 masks even when the
+                // verifier has fewer slots. Its local rings have prefill
+                // slots of slack, and only committed positions survive.
+                forward(*draft, pos, batch, batch);
                 const auto& d = draft->layout;
-                bf16(d.selector, norm.p, hidden.p, n);
+                bf16(d.selector, norm.p, hidden.p, batch);
                 score_transitions<<<dim3(n - 1, candidates), dim3(32, candidates)>>>(
                     top.p, hidden.p, draft->get<__nv_bfloat16>(d.predecessor), draft->get<__nv_bfloat16>(d.successor),
                     block[0], lattice.p);
