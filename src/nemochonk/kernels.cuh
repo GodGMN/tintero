@@ -404,6 +404,102 @@ __global__ void index_keys_cached(const float* scores, int* output, int pos, int
         if (mask & (1u << i)) output[dst++] = base+i;
 }
 
+// Reuse a key across several adjacent queries during long prefill.
+// Keep each 128-element dot in the same Wave32 order as index_scores.
+template<int Tile>
+__global__ void index_scores_tile(const float* q, const float* weights, const half* kv,
+                                  float* scores, int pos, int stride, int queries) {
+    const int first = blockIdx.y*Tile, p = blockIdx.x*8 + threadIdx.y;
+    if (p >= pos + min(first+Tile, queries)) return;
+    float key[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) key[j] = __half2float(kv[p*640+512+j*32+threadIdx.x]);
+    float sum[Tile] = {};
+    for (int h = 0; h < 4; ++h) {
+        #pragma unroll
+        for (int t = 0; t < Tile; ++t) {
+            const int i = min(first+t, queries-1)*4+h;
+            float dot = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) dot += q[i*128+j*32+threadIdx.x]*key[j];
+            sum[t] += fmaxf(0.0f, sum_warp(dot)) * weights[i];
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < Tile; ++t)
+        if (!threadIdx.x && first+t < queries && p <= pos+first+t)
+            scores[(first+t)*stride+p] = sum[t];
+}
+
+// Select the exact cutoff a byte at a time without retaining every key
+// in registers. Rank the final ties in increasing position order.
+__global__ void index_keys_long(const float* scores, int* output, int pos, int stride) {
+    constexpr int threads = 1024, items = 16;
+    const int n = pos + blockIdx.x + 1, tid = threadIdx.x;
+    scores += blockIdx.x*stride;
+    output += blockIdx.x*index_limit;
+    __shared__ int bins[256], rank, used;
+    __shared__ unsigned prefix;
+    if (!tid) {
+        prefix = 0;
+        rank = index_limit;
+        used = 0;
+    }
+    unsigned mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) bins[tid] = 0;
+        __syncthreads();
+        const unsigned target = prefix;
+        const int remaining = rank;
+        for (int j = tid; j < n; j += threads) {
+            unsigned key = ordered(scores[j]);
+            if ((key & mask) == target) atomicAdd(&bins[(key>>shift)&255], 1);
+        }
+        __syncthreads();
+        const int count = tid < 256 ? bins[255-tid] : 0;
+        const int before = exclusive_count(count);
+        if (before < remaining && before+count >= remaining) {
+            prefix = target | (unsigned(255-tid)<<shift);
+            rank = remaining-before;
+        }
+        mask |= 255u<<shift;
+        __syncthreads();
+    }
+    const unsigned cutoff = prefix;
+    for (int base = 0; base < n; base += threads*items) {
+        const int start = base + tid*items;
+        unsigned greater = 0, equal = 0;
+        #pragma unroll
+        for (int j = 0; j < items; ++j) {
+            if (start+j < n) {
+                const unsigned key = ordered(scores[start+j]);
+                if (key > cutoff) greater |= 1u<<j;
+                if (key == cutoff) equal |= 1u<<j;
+            }
+        }
+        const int ties = rank, offset = used;
+        const int ties_here = __popc(equal);
+        const int preceding = exclusive_count(ties_here);
+        const int take = min(items, max(0, ties-preceding));
+        unsigned keep = greater;
+        for (int j = 0; j < take && equal; ++j) {
+            keep |= equal & -equal;
+            equal &= equal-1;
+        }
+        const int dst = offset + exclusive_count(__popc(keep));
+        if (tid == threads-1) {
+            rank = max(0, ties - preceding - ties_here);
+            used = dst + __popc(keep);
+        }
+        for (int j = dst; keep; ++j) {
+            output[j] = start + __ffs(keep)-1;
+            keep &= keep-1;
+        }
+        __syncthreads();
+        if (used == index_limit) break;
+    }
+}
+
 inline void select_keys(const float* scores, int* output, int pos, int stride, int tokens,
                         cudaStream_t stream = nullptr, const int* position = nullptr) {
     const int n = pos + tokens;
@@ -413,7 +509,7 @@ inline void select_keys(const float* scores, int* output, int pos, int stride, i
     } else if (n <= 16384) {
         index_keys_cached<16><<<tokens, n <= 4096 ? 256 : n <= 8192 ? 512 : 1024, 0, stream>>>(scores, output, pos, stride, position);
     } else {
-        index_keys<<<tokens,256, 0, stream>>>(scores, output, pos, stride);
+        index_keys_long<<<tokens,1024, 0, stream>>>(scores, output, pos, stride);
     }
 }
 #endif

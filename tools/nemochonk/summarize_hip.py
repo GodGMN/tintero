@@ -33,6 +33,9 @@ def group(name, rows):
     if name.startswith("project_expert<"):
         project = re.fullmatch(r"project_expert<(\d+),\s*\d+,\s*\d+>", name)
         rows *= 4  # Four adjacent output rows per wave.
+    elif name.startswith("project_iq_wmma<"):
+        project = re.fullmatch(r"project_iq_wmma<(\d+),\s*\d+>", name)
+        rows *= 4  # Four waves per 16 rows.
     if not project:
         return name
     # Only routed weights use the four low-bit formats accepted by model.cpp.

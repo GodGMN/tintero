@@ -91,7 +91,7 @@ void grouped_projection_test(int type, int block) {
     const size_t stride = rows*Cols/256*block;
     Buffer<uint8_t> data(bins*stride);
     Buffer<const uint8_t*> routes(count);
-    Buffer<int> ids(count), groups(1+count*8);
+    Buffer<int> ids(count), groups(1+count*16);
     Buffer<int8_t> q(inputs);
     Buffer<half> scales(inputs/32);
     Buffer<float> ref(count*rows), out(count*rows);
@@ -122,6 +122,14 @@ void grouped_projection_test(int type, int block) {
     compare.template operator()<2>();
     compare.template operator()<4>();
     compare.template operator()<8>();
+    int device = 0;
+    cudaDeviceProp props{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&props, device));
+    if (type != 10 && std::string(props.gcnArchName).starts_with("gfx1201")) {
+        mv.gfx1201 = true;
+        compare.template operator()<16>();
+    }
 }
 
 void fusion_test() {
@@ -299,8 +307,31 @@ void index_test() {
 }
 
 #ifdef STRATA_USE_HIP
+void index_score_test() {
+    // A partial query tile, a partial key tile and a nonzero query offset.
+    constexpr int stride = 16417, queries = 13, first = 5, pos = stride-queries;
+    Buffer<float> q((queries+first)*512), weights((queries+first)*4);
+    Buffer<half> kv(stride*640);
+    Buffer<float> reference(queries*stride), tiled(queries*stride);
+    std::mt19937 rng(71);
+    auto sample = [&] { return (int(rng()%2049)-1024)/317.f; };
+    for (int i = 0; i < (queries+first)*512; ++i) q.data[i] = sample();
+    for (int i = 0; i < (queries+first)*4; ++i) weights.data[i] = sample();
+    for (int i = 0; i < stride; ++i)
+        for (int j = 512; j < 640; ++j) kv.data[i*640+j] = __float2half(sample());
+    check(cudaMemset(reference.data, 0xff, queries*stride*sizeof(float)));
+    check(cudaMemset(tiled.data, 0xff, queries*stride*sizeof(float)));
+    nemo::index_scores<<<dim3((stride+7)/8,queries),dim3(32,8)>>>(
+        q.data+first*512, weights.data+first*4, kv.data, reference.data, pos, stride);
+    nemo::index_scores_tile<8><<<dim3((stride+7)/8,(queries+7)/8),dim3(32,8)>>>(
+        q.data+first*512, weights.data+first*4, kv.data, tiled.data, pos, stride, queries);
+    check(cudaDeviceSynchronize());
+    if (std::memcmp(reference.data, tiled.data, queries*stride*sizeof(float)))
+        throw std::runtime_error("tiled index scores differ");
+}
+
 void cached_index_test() {
-    constexpr int stride = 16385, batch = 5;
+    constexpr int stride = 332800, batch = 5;
     Buffer<float> scores(batch*stride);
     Buffer<int> ref(batch*nemo::index_limit), result(batch*nemo::index_limit);
     std::mt19937 rng(37);
@@ -309,7 +340,7 @@ void cached_index_test() {
             scores.data[i] = int(rng()%bins) - bins/2;
         // Include ties across the cutoff, both signed zeros and incomplete rows.
         for (int i = 0; i < stride; i += 29) scores.data[i] = -0.f;
-        for (int n : {2049, 2053, 2713, 4096, 4097, 8192, 8193, 16384, stride}) {
+        for (int n : {2049, 2053, 2713, 4096, 4097, 8192, 8193, 16384, 16385, 49120, stride}) {
             for (int tokens : {1, batch}) {
                 const int size = tokens*nemo::index_limit;
                 std::fill_n(ref.data, size, -1);
@@ -461,11 +492,13 @@ int main() {
     schedule_test<2>(32);
     schedule_test<4>(129);
     schedule_test<8>(512);
+    schedule_test<16>(512);
     for (auto [type, block] : {std::pair{10,84}, {16,66}, {17,74}, {18,98}}) {
         grouped_projection_test<nemo::latent>(type, block);
         grouped_projection_test<nemo::hidden>(type, block);
     }
     fusion_test();
+    index_score_test();
     cached_index_test();
     split_kv_test();
 #endif

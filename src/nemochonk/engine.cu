@@ -64,6 +64,7 @@ struct Workspace {
     uint8_t* embeddings;
     float *x, *routed, *q, *k, *v, *mixed, *out, *gate, *alpha, *beta, *ff, *extra;
     float *scores, *up, *down, *weights, *logits;
+    int score_capacity;
     int *ids, *indices;
     const uint8_t** pointers;
     Projections mv;
@@ -78,8 +79,12 @@ struct Workspace {
         mixed = rows(channels); out = rows(4096); gate = rows(1536);
         alpha = rows(heads); beta = rows(heads*3);
         ff = rows(12288); extra = rows(width);
-        scores = rows(std::max(context, experts));
-        up = rows(hidden * selected); down = rows(latent * selected);
+        // Router scores and sparse key selection finish before the expert
+        // expansion on the same stream. Even a one-token batch needs room
+        // to score every visible key for one query.
+        score_capacity = std::max(context, batch*hidden*selected);
+        scores = up = a.take<float>(score_capacity);
+        down = rows(latent * selected);
         weights = rows(selected);
         logits = a.take<float>(vocab);
         ids = a.take<int>(batch*selected);
@@ -340,12 +345,27 @@ struct Engine::Impl {
             layer_norm<<<n,256, 0, w.mv.stream>>>(w.x, b.q_norm.f32(), b.q_bias.f32(), width);
             // Layer normalization changed x, so index_q needs fresh scales.
             w.mv(b.index_q, w.x, w.mixed, n);
-            index_scores<<<dim3((visible+7)/8,n),dim3(32,8), 0, w.mv.stream>>>(w.mixed, w.alpha, s.kv, w.scores, pos, context, position);
+            // Split queries only. Each still ranks its entire causal prefix.
+            const int queries = w.score_capacity / visible;
+            for (int first = 0; first < n; first += queries) {
+                const int count = std::min(n-first, queries);
+                int* indices = w.indices + first*index_limit;
+                const float* q = w.mixed + first*512;
+                const float* weights = w.alpha + first*4;
 #ifdef STRATA_USE_HIP
-            if (w.mv.gfx1201) select_keys(w.scores, w.indices, pos, context, n, w.mv.stream, position);
-            else
+                if (w.mv.gfx1201 && count >= 8 && visible > 16384) {
+                    index_scores_tile<8><<<dim3((visible+7)/8,(count+7)/8),dim3(32,8),0,w.mv.stream>>>(
+                        q, weights, s.kv, w.scores, pos+first, visible, count);
+                } else
 #endif
-                index_keys<<<n,256, 0, w.mv.stream>>>(w.scores, w.indices, pos, context);
+                    index_scores<<<dim3((visible+7)/8,count),dim3(32,8),0,w.mv.stream>>>(
+                        q, weights, s.kv, w.scores, pos+first, visible, position);
+#ifdef STRATA_USE_HIP
+                if (w.mv.gfx1201) select_keys(w.scores, indices, pos+first, visible, count, w.mv.stream, position);
+                else
+#endif
+                    index_keys<<<count,256, 0, w.mv.stream>>>(w.scores, indices, pos+first, visible);
+            }
         }
 #ifdef STRATA_USE_HIP
         if (w.mv.gfx1201 && n == 1 && visible >= 32) {
@@ -451,6 +471,7 @@ struct Engine::Impl {
             // Short chunks share fewer experts. Limit work on padded slots.
             if (n <= 64) grouped_moe<2>(b, n);
             else if (n <= 256) grouped_moe<4>(b, n);
+            else if (n >= 384 && b.up_exps.type != 10 && b.down_exps.type != 10) grouped_moe<16>(b, n);
             else grouped_moe<8>(b, n);
         } else
 #endif

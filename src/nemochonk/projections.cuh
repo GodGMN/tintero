@@ -8,6 +8,10 @@
 #include "../qwen4/iq_lowbit.cuh"
 
 namespace nemo {
+#if defined(__gfx1201__)
+using WmmaBytes = int __attribute__((ext_vector_type(2)));
+using WmmaDots = int __attribute__((ext_vector_type(8)));
+#endif
 namespace iq = qwen4::iq_lowbit;
 static __device__ const uint32_t grid3[256] = {IK2_IQ3XXS_GRID};
 
@@ -138,6 +142,70 @@ __device__ __forceinline__ void unpack_expert(const uint8_t* p, int lane, uint32
 }
 
 #ifdef STRATA_USE_HIP
+// Four Wave32 groups cover sixteen rows and sixteen routes of one expert.
+// Split K16 into two masked products so the original eight-element integer
+// dots are scaled separately. All supported IQ formats share each weight
+// scale across at least 16 consecutive values.
+template<int Type, int Cols>
+__global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
+                                const int8_t* x, const half* scales, float* y) {
+#if defined(__gfx1201__)
+    if (blockIdx.y >= groups[0]) return;
+    constexpr int rows = Cols == latent ? hidden : latent;
+    constexpr int fanout = Cols == latent ? selected : 1;
+    constexpr int stride = Cols/256*expert_block<Type>;
+    const int lane = threadIdx.x, wave = threadIdx.y, half_wave = lane/16;
+    const int row = blockIdx.x*16 + lane%16;
+    const int* slots = groups + 1 + 16*blockIdx.y;
+    const uint8_t* p = routed[slots[0]] + row*stride;
+    const int input = max(0, slots[lane%16])/fanout*Cols;
+    float sum[4][2][8] = {};
+    #pragma unroll 1
+    for (int b = 0; b < Cols; b += 256, p += expert_block<Type>) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int k = wave*2 + half_wave + g*8;
+            uint32_t a, c;
+            float d, minus = 0;
+            unpack_expert<Type>(p, k, a, c, d, minus);
+            WmmaBytes act;
+            const int i = input + b + k*8;
+            __builtin_memcpy(&act, x+i, 8);
+            const float scale = __half2float(scales[i/32]);
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const WmmaBytes masked = half_wave == r ? act : WmmaBytes{};
+                const WmmaDots dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, masked, true, WmmaBytes{int(a), int(c)}, WmmaDots{}, false);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t)
+                    sum[g][r][t] += __shfl_sync(0xffffffff, scale, t+half_wave*8) * (d * dots[t]);
+            }
+        }
+    }
+
+    // Reproduce sum_warp's XOR distances 16 and 8 in registers, then
+    // exchange partial sums across waves for distances 4, 2 and 1.
+    __shared__ float part[4][2][8][32];
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        #pragma unroll
+        for (int t = 0; t < 8; ++t)
+            part[wave][r][t][lane] = (sum[0][r][t]+sum[2][r][t]) + (sum[1][r][t]+sum[3][r][t]);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int t = wave; t < 8; t += 4) {
+        float z[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r)
+            z[r] = (part[0][r][t][lane]+part[2][r][t][lane]) + (part[1][r][t][lane]+part[3][r][t][lane]);
+        const int slot = slots[t+half_wave*8];
+        if (slot >= 0) y[slot*rows+row] = z[0]+z[1];
+    }
+#endif
+}
+
 // A wave shares four output rows across Tile routes to the same expert.
 // Reuse each unpacked weight across routes and each activation across rows.
 // Keep the original accumulator order within each (row, route).
@@ -270,22 +338,19 @@ __global__ void pack_q6_input(const int8_t* q, const half* scales, int8_t* packe
 }
 
 #if defined(__gfx1201__)
-using Q6Bytes = int __attribute__((ext_vector_type(2)));
-using Q6Dots = int __attribute__((ext_vector_type(8)));
-
 // One unmasked K16 product would round differently when scaled. Isolate
 // the four original dot4s and keep a separate FP32 accumulator for each.
-__device__ __forceinline__ void q6_wmma_step(Q6Bytes x, Q6Bytes w, float d, const half* scales,
+__device__ __forceinline__ void q6_wmma_step(WmmaBytes x, WmmaBytes w, float d, const half* scales,
                                               float (&sum)[4][8]) {
     float factors[8];
     #pragma unroll
     for (int t = 0; t < 8; ++t) factors[t] = d * __half2float(scales[t]);
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        const Q6Bytes masked = threadIdx.x/16 == r/2
-            ? Q6Bytes{r%2 ? 0 : w[0], r%2 ? w[1] : 0} : Q6Bytes{};
-        const Q6Dots dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-            true, x, true, masked, Q6Dots{}, false);
+        const WmmaBytes masked = threadIdx.x/16 == r/2
+            ? WmmaBytes{r%2 ? 0 : w[0], r%2 ? w[1] : 0} : WmmaBytes{};
+        const WmmaDots dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            true, x, true, masked, WmmaDots{}, false);
         #pragma unroll
         for (int t = 0; t < 8; ++t) sum[r][t] += factors[t] * dots[t];
     }
@@ -305,7 +370,7 @@ __global__ void project_q6_wmma(const uint8_t* __restrict__ w, int cols, int row
     float sum[4][8] = {};
     #pragma unroll 1
     for (int b = 0; b < cols; b += 256, p += 210) {
-        Q6Bytes a, c;
+        WmmaBytes a, c;
         float da, dc;
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -316,7 +381,7 @@ __global__ void project_q6_wmma(const uint8_t* __restrict__ w, int cols, int row
             c[j] = hi;
         }
         const int i = first*cols + (b+k)*16 + lane*8;
-        Q6Bytes x0, x1;
+        WmmaBytes x0, x1;
         __builtin_memcpy(&x0, x+i, 8);
         __builtin_memcpy(&x1, x+i+64*16, 8);
         const half* ds = scales + first*(cols/32) + ((b+k)/32)*16 + half_wave*8;
@@ -402,8 +467,13 @@ struct Projections {
         constexpr int rows = Cols == latent ? hidden : latent;
         const int tiles = std::min(count, (count + experts*(Tile-1))/Tile);
         auto launch = [&]<int Type>() {
-            project_expert<Type, Tile, Cols><<<dim3(rows/16, tiles), dim3(32,4), 0, stream>>>(
-                groups, routes, q, scales, y);
+            if constexpr (Tile == 16 && Type != 10) {
+                project_iq_wmma<Type, Cols><<<dim3(rows/16,tiles),dim3(32,4),0,stream>>>(
+                    groups, routes, q, scales, y);
+            } else {
+                project_expert<Type, Tile, Cols><<<dim3(rows/16,tiles),dim3(32,4),0,stream>>>(
+                    groups, routes, q, scales, y);
+            }
         };
         switch (type) {
         case 10: launch.template operator()<10>(); break;
