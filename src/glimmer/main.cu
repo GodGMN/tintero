@@ -290,12 +290,11 @@ struct Engine {
         pack_input<N, true><<<n * width / 512, dim3(32, 4), 0, stream>>>(input, quant.p, scales.p, width / 32, n);
         gate_up_pack<N><<<ffn / 32, dim3(32, 16), 0, stream>>>(
             model.get<PackedTile>(l.gate), model.get<PackedTile>(l.up), quant.p, scales.p, width, n, down, factors);
-        // Stream only one side of the FFN, gate/up at 8 rows and down at 16.
-        constexpr auto schedule = N == 16 ? ProjectionSchedule::Stream : ProjectionSchedule::Default;
+        // Both projections read their weights once. Keep the packed activations cached.
         Projections jobs{};
         jobs.count = 1;
         jobs.parts[0] = {model.get<PackedTile>(l.down), tmp.p, width};
-        projection<N, schedule><<<width / 16, dim3(32, 4), 0, stream>>>(jobs, down, factors, ffn, 1);
+        projection<N, ProjectionSchedule::Stream><<<width / 16, dim3(32, 4), 0, stream>>>(jobs, down, factors, ffn, 1);
     }
 #endif
 

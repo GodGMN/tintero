@@ -330,9 +330,8 @@ __global__ __launch_bounds__(512, 2) void gate_up_pack(const PackedTile* gate, c
     static_assert(N == 8 || N == 16);
     const int lane = threadIdx.x, wave = threadIdx.y;
     const int tile = blockIdx.x * 2 + wave / 4 % 2;
-    constexpr auto schedule = N == 8 ? ProjectionSchedule::Stream : ProjectionSchedule::Default;
     float sum[8] = {};
-    project_split<N, schedule>(wave < 8 ? gate : up, tile, wave % 4, x, scales, k, sum);
+    project_split<N, ProjectionSchedule::Stream>(wave < 8 ? gate : up, tile, wave % 4, x, scales, k, sum);
     __shared__ float partial[16][8][32];
     for (int i = 0; i < 8; ++i) partial[wave][i][lane] = sum[i];
     __syncthreads();
