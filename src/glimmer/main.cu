@@ -201,16 +201,11 @@ struct Engine {
                     if (rdna4) {
                         pack_input<N, true><<<(blocks + 15) / 16, dim3(32, 4), 0, stream>>>(
                             input, quant.p, factors, cols / 32, n, swiglu_up);
-                        // Streaming both large FFN projections back to back
-                        // slows the next read. Stream gate/up at 8 tokens and
-                        // down at 16, keeping the other projection cached.
                         using Schedule = ProjectionSchedule;
-                        const bool stream_pair = jobs.count == 2 && (N == 8 || jobs.parts[0].rows != ffn);
-                        const bool stream_down = N == 16 && (cols == ffn || cols == taps * width);
                         if (cols == queries || jobs.count == 4)
                             projection<N, Schedule::StreamStaged><<<tiles, dim3(32, 4), 0, stream>>>(
                                 jobs, quant.p, factors, cols, 1);
-                        else if (jobs.count == 3 || stream_pair || stream_down)
+                        else if (jobs.count == 3 || jobs.count == 2 || (N == 16 && cols == taps * width))
                             projection<N, Schedule::Stream><<<tiles, dim3(32, 4), 0, stream>>>(
                                 jobs, quant.p, factors, cols, 1);
                         else if (jobs.parts[0].rows == vocab)
@@ -286,6 +281,24 @@ struct Engine {
                                                                                 out, m.rows, n);
     }
 
+#ifdef STRATA_USE_HIP
+    template <int N> void verify_ffn(const Model& model, const Layer& l, const float* input, int n) {
+        // Keep the packed input live while each block writes its down group.
+        static_assert(width % 512 == 0 && width + ffn <= taps * width);
+        auto* down = quant.p + batch * width;
+        auto* factors = scales.p + batch * width / 32;
+        pack_input<N, true><<<n * width / 512, dim3(32, 4), 0, stream>>>(input, quant.p, scales.p, width / 32, n);
+        gate_up_pack<N><<<ffn / 32, dim3(32, 16), 0, stream>>>(
+            model.get<PackedTile>(l.gate), model.get<PackedTile>(l.up), quant.p, scales.p, width, n, down, factors);
+        // Stream only one side of the FFN, gate/up at 8 rows and down at 16.
+        constexpr auto schedule = N == 16 ? ProjectionSchedule::Stream : ProjectionSchedule::Default;
+        Projections jobs{};
+        jobs.count = 1;
+        jobs.parts[0] = {model.get<PackedTile>(l.down), tmp.p, width};
+        projection<N, schedule><<<width / 16, dim3(32, 4), 0, stream>>>(jobs, down, factors, ffn, 1);
+    }
+#endif
+
     void forward(Model& model, int pos, int n, int outputs, const Paths* tree = nullptr) {
         const bool proposing = &model != &target;
         embed<<<dim3(width / 256, n), 256, 0, stream>>>(target.get<uint8_t>(target.layout.embedding), ids.p, x.p);
@@ -341,6 +354,14 @@ struct Engine {
             linear(model, l.out, attention.p, tmp.p, n);
             post(l.post_attn, l.attn_base);
             input = pre(l.ffn_norm, l.ffn_conv, l.ffn_base);
+#ifdef STRATA_USE_HIP
+            if (rdna4 && tensor_cores && n > 1 && n <= batch) {
+                if (n <= 8) verify_ffn<8>(model, l, input, n);
+                else verify_ffn<16>(model, l, input, n);
+                post(l.post_ffn, l.ffn_base);
+                continue;
+            }
+#endif
             project(model, input, n, {{l.gate, act.p}, {l.up, up.p}});
             if (rdna4 && tensor_cores) {
                 // Consume gate and up directly while packing the down projection.

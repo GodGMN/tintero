@@ -94,6 +94,37 @@ void test_projection(int cols) {
     check_group.operator()<8>();
     check_group.operator()<16>();
 #ifdef STRATA_USE_HIP
+    int device;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (std::string(prop.gcnArchName).starts_with("gfx1201")) {
+        // Swap the two 16-row tiles for up so a gate/up mix-up is observable.
+        Managed<PackedTile> other(2 * blocks);
+        std::copy_n(packed.p + blocks, blocks, other.p);
+        std::copy_n(packed.p, blocks, other.p + blocks);
+        auto check_ffn = [&]<int N>(int n) {
+            Managed<float> up(N * rows);
+            Managed<int8_t> fused(N * rows), separate(N * rows);
+            Managed<half2> scales(N), reference(N);
+            check(cudaMemset(fused.p, 0, N * rows));
+            check(cudaMemset(separate.p, 0, N * rows));
+            check(cudaMemset(scales.p, 0, N * sizeof(half2)));
+            check(cudaMemset(reference.p, 0, N * sizeof(half2)));
+            pack_input<N, true><<<(n * cols + 511) / 512, dim3(32, 4)>>>(input.p, quant.p, ds.p, cols / 32, n);
+            gate_up_pack<N><<<1, dim3(32, 16)>>>(packed.p, other.p, quant.p, ds.p, cols, n, fused.p, scales.p);
+            jobs.count = 2;
+            jobs.parts[0] = {packed.p, actual.p, rows};
+            jobs.parts[1] = {other.p, up.p, rows};
+            projection<N><<<4, dim3(32, 4)>>>(jobs, quant.p, ds.p, cols, 1);
+            pack_input<N, true><<<1, dim3(32, 4)>>>(actual.p, separate.p, reference.p, 1, n, up.p);
+            check(cudaDeviceSynchronize());
+            if (memcmp(fused.p, separate.p, N * rows) || memcmp(scales.p, reference.p, N * sizeof(half2)))
+                throw std::runtime_error("fused gate/up changed down input");
+        };
+        for (int n : {2, 7, 8}) check_ffn.operator()<8>(n);
+        for (int n : {9, 15, 16}) check_ffn.operator()<16>(n);
+    }
     check_group.operator()<8, Schedule::Vocabulary>();
     check_group.operator()<16, Schedule::Vocabulary>();
     check_group.operator()<8, Schedule::Stream>();
