@@ -12,7 +12,8 @@ if(NOT EXISTS "${LLAMA_DIR}/include/llama.h")
 endif()
 
 set(BUILD_SHARED_LIBS OFF)
-set(LLAMA_BUILD_COMMON OFF)
+set(LLAMA_BUILD_COMMON ON)
+set(LLAMA_OPENSSL OFF)
 set(LLAMA_BUILD_TOOLS OFF)
 set(LLAMA_BUILD_TESTS OFF)
 set(LLAMA_BUILD_EXAMPLES OFF)
@@ -30,8 +31,11 @@ if(NOT llama_version OR llama_version VERSION_LESS "1.1.0")
 endif()
 
 add_executable(tintero src/ik2/ik2_metal.cpp)
-target_link_libraries(tintero PRIVATE llama Threads::Threads)
+target_link_libraries(tintero PRIVATE llama-common Threads::Threads)
 
 add_executable(qwen4_cpu_smoke EXCLUDE_FROM_ALL src/ik2/ik2_metal.cpp)
 target_compile_definitions(qwen4_cpu_smoke PRIVATE TINTERO_TEST_LLAMA_CPU)
-target_link_libraries(qwen4_cpu_smoke PRIVATE llama Threads::Threads)
+target_link_libraries(qwen4_cpu_smoke PRIVATE llama-common Threads::Threads)
+
+add_executable(ik2-draft-policy-test EXCLUDE_FROM_ALL tests/ik2_draft_policy_test.cpp)
+target_compile_options(ik2-draft-policy-test PRIVATE -UNDEBUG)
