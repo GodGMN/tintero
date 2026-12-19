@@ -303,7 +303,7 @@ struct Engine {
             post(l.post_attn, l.attn_base);
             input = pre(l.ffn_norm, l.ffn_conv, l.ffn_base);
             project(model, input, n, {{l.gate, act.p}, {l.up, up.p}});
-            if (rdna4 && tensor_cores && n > batch) {
+            if (rdna4 && tensor_cores) {
                 // Consume gate and up directly while packing the down projection.
                 project(model, act.p, n, {{l.down, tmp.p}}, up.p);
             } else {

@@ -213,22 +213,22 @@ template <int N> void test_swiglu_pack() {
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&prop, device));
     if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
-    constexpr int n = 37, cols = 256, padded = 64 * cols;
+    constexpr int n = N > 16 ? 37 : N == 1 ? 1 : N - 1, cols = 256, padded = 64 * cols;
     Managed<float> gate(n * cols), up(n * cols);
     Managed<int8_t> fused(padded), separate(padded);
-    Managed<float2> ds(padded / 32), ref(padded / 32);
+    Managed<Scale<N>> ds(padded / 32), ref(padded / 32);
     std::mt19937 gen(344);
     for (int i = 0; i < n * cols; ++i) {
         gate.p[i] = (int(gen() % 2001) - 1000) * 0.01f;
         up.p[i] = (int(gen() % 2001) - 1000) * 0.002f;
     }
     for (auto* q : {fused.p, separate.p}) check(cudaMemset(q, 0, padded));
-    for (auto* d : {ds.p, ref.p}) check(cudaMemset(d, 0, padded / 32 * sizeof(float2)));
+    for (auto* d : {ds.p, ref.p}) check(cudaMemset(d, 0, padded / 32 * sizeof(Scale<N>)));
     pack_input<N><<<n * cols / 128, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n, up.p);
     swiglu<<<n * cols / 256, 256>>>(gate.p, up.p);
     pack_input<N><<<n * cols / 128, dim3(32, 4)>>>(gate.p, separate.p, ref.p, cols / 32, n);
     check(cudaDeviceSynchronize());
-    if (memcmp(fused.p, separate.p, padded) || memcmp(ds.p, ref.p, padded / 32 * sizeof(float2)))
+    if (memcmp(fused.p, separate.p, padded) || memcmp(ds.p, ref.p, padded / 32 * sizeof(Scale<N>)))
         throw std::runtime_error("fused SwiGLU changed Q8_1 packing");
 }
 
@@ -302,6 +302,9 @@ int main(int argc, char** argv) try {
     test_window();
 #ifdef STRATA_USE_HIP
     test_rms_residual();
+    test_swiglu_pack<1>();
+    test_swiglu_pack<8>();
+    test_swiglu_pack<16>();
     test_swiglu_pack<32>();
     test_swiglu_pack<64>();
     // Cover partially filled tiles, empty splits and every merge width.

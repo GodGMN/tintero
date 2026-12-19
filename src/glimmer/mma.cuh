@@ -78,9 +78,7 @@ __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups
     const int index = g * 32 + i;
     float value = src[index];
 #ifdef GLIMMER_RDNA4_WMMA
-    if constexpr (N >= 32) {
-        if (up) value = swiglu_value(value, up[index]);
-    }
+    if (up) value = swiglu_value(value, up[index]);
 #endif
     tintero::q4k::store_q8_1_value(value, dst, q, scales);
 }
