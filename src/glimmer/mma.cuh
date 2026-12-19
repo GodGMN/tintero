@@ -160,7 +160,14 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                                             : 8)) void projection(const __grid_constant__ Projections jobs,
                                                                   const int8_t* __restrict__ x,
                                                                   const Scale<N>* __restrict__ ds, int k, int chunks) {
-    const int lane = threadIdx.x, warp = threadIdx.y;
+    const int lane = threadIdx.x;
+#ifdef GLIMMER_RDNA4_WMMA
+    // The (32, 4) block assigns a whole wave to each K split. Keep its
+    // index uniform so the compiler can use scalar registers for offsets.
+    const int warp = N == 64 ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y;
+#else
+    const int warp = threadIdx.y;
+#endif
     const int chunk = blockIdx.x % chunks;
     int tile_id = blockIdx.x / chunks;
     int part = 0;
