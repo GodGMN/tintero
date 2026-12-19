@@ -186,6 +186,12 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
         for (int b = warp; b < blocks; b += 4) {
             const auto& tile = w[tile_id * blocks + b];
             const uint4 header = tile.header[row];
+            // Unpack all eight Q4_K scales and minima four bytes at a time.
+            // The high two bits of each low-group byte belong to groups 4..7.
+            const uint32_t scales_lo = header.y & 0x3f3f3f3f;
+            const uint32_t minima_lo = header.z & 0x3f3f3f3f;
+            const uint32_t scales_hi = (header.w & 0x0f0f0f0f) | ((header.y >> 2) & 0x30303030);
+            const uint32_t minima_hi = ((header.w >> 4) & 0x0f0f0f0f) | ((header.z >> 2) & 0x30303030);
             struct Fragment {
                 Bytes x[2];
                 half2 ds[count];
@@ -195,7 +201,11 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                 constexpr unsigned mask = 0x0f0f0f0f;
                 const Bytes w0{int(words.x >> shift & mask), int(words.y >> shift & mask)};
                 const Bytes w1{int(words.z >> shift & mask), int(words.w >> shift & mask)};
-                const float2 s = factors<J>(header);
+                constexpr int offset = (J % 4) * 8;
+                const int scale = ((J < 4 ? scales_lo : scales_hi) >> offset) & 255;
+                const int minimum = ((J < 4 ? minima_lo : minima_hi) >> offset) & 255;
+                const float2 s = make_float2(__half2float(__ushort_as_half(header.x)) * scale,
+                                             __half2float(__ushort_as_half(header.x >> 16)) * minimum);
 #pragma unroll
                 for (int g = 0; g < groups; ++g) {
                     const auto& input = frags[g].x;
