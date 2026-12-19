@@ -170,6 +170,19 @@ Processing 250,000 tokens through the first prediction took 346.24 s, down from 
 
 At `b6145c3b`, a final chunk of 33–63 or 97–127 tokens also uses 64-token tiles because both tile widths require the same padding. With default attention and the target alone, median time through the first prediction over three runs fell from 59.67 to 56.49 ms for 48 tokens and from 116.22 to 105.16 ms for 127 tokens versus `281f3235`. First-token logits matched exactly at 11 lengths around the tile boundaries. The full-prompt lengths above keep the same dispatch.
 
+### Inspect projection resources
+
+Run `build-hip/glimmer_kernels_test --resources` to print a CSV for the five projection tile sizes. This mode queries the compiled kernels with the engine's 128-thread launch shape. Run the test without arguments for numerical checks. The block count is a theoretical residency limit from the runtime. Actual occupancy depends on the work supplied and on hardware scheduling.
+
+On the R9700, the 64-token kernel keeps the K split index uniform across each wave, loads four packed weight vectors together and delays the high nibble's activation loads. The 32-token kernel allows more overlap between nibbles. These choices favor measured prefill speed. Splitting the wide reduction into two passes cut LDS usage to 8 KiB and raised the predicted block limit to eight, but added synchronization and took slightly longer on both 2,048 and 4,096 tokens.
+
+| Tile | VGPRs per thread at `93cfbfc5` | VGPRs at `63fe5b42` | LDS per block | Max blocks per multiprocessor |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 122 | 133 | 8 KiB | 8 |
+| 64 | 175 | 164 | 16 KiB | 4 |
+
+Neither tile spilled registers. With a 4,096-token prompt, DFlash width 15, both WMMA attention options, graphs off and one output token, ROCprofiler recorded 6,848 wide projection calls. Mean kernel time fell from 409.03 to 402.23 microseconds. The corresponding share of kernel time fell from 81.51% to 81.21%. The `SQ_WAVE_CYCLES` counter returned zero on this setup, so the trace provides no measured occupancy percentage.
+
 ## Reproduce the measurements
 
 ```sh

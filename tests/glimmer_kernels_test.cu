@@ -4,6 +4,7 @@
 
 #include <iostream>
 #include <random>
+#include <string_view>
 
 using namespace glimmer;
 
@@ -248,7 +249,17 @@ template <bool Local> void test_attention_tiles(int splits, int pos) {
 }
 #endif
 
-int main() try {
+// Query the same 32 x 4 block used by Engine::project. The occupancy API
+// gives a residency limit, independent of how much work a launch supplies.
+template <int N> void projection_resources() {
+    cudaFuncAttributes attr{};
+    int blocks = 0;
+    check(cudaFuncGetAttributes(&attr, projection<N>));
+    check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, projection<N>, 32 * 4, 0));
+    std::cout << N << ',' << attr.numRegs << ',' << attr.sharedSizeBytes << ',' << blocks << '\n';
+}
+
+int main(int argc, char** argv) try {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
 #ifndef STRATA_USE_HIP
@@ -256,6 +267,15 @@ int main() try {
     check(cudaFuncGetAttributes(&attr, projection<8>));
     if (attr.ptxVersion < 80) return 77;
 #endif
+    if (argc == 2 && std::string_view(argv[1]) == "--resources") {
+        std::cout << "tile_tokens,registers_per_thread,shared_bytes_per_block,max_blocks_per_multiprocessor\n";
+        projection_resources<1>();
+        projection_resources<8>();
+        projection_resources<16>();
+        projection_resources<32>();
+        projection_resources<64>();
+        return 0;
+    }
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
 #ifdef STRATA_USE_HIP
