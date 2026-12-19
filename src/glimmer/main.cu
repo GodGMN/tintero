@@ -282,7 +282,7 @@ struct Engine {
     }
 
 #ifdef STRATA_USE_HIP
-    template <int N> void verify_ffn(const Model& model, const Layer& l, const float* input, int n) {
+    template <int N> void small_ffn(const Model& model, const Layer& l, const float* input, int n) {
         // Keep the packed input live while each block writes its down group.
         static_assert(width % 512 == 0 && width + ffn <= taps * width);
         auto* down = quant.p + batch * width;
@@ -354,9 +354,10 @@ struct Engine {
             post(l.post_attn, l.attn_base);
             input = pre(l.ffn_norm, l.ffn_conv, l.ffn_base);
 #ifdef STRATA_USE_HIP
-            if (rdna4 && tensor_cores && n > 1 && n <= batch) {
-                if (n <= 8) verify_ffn<8>(model, l, input, n);
-                else verify_ffn<16>(model, l, input, n);
+            if (rdna4 && tensor_cores && n <= batch) {
+                if (n == 1) small_ffn<1>(model, l, input, n);
+                else if (n <= 8) small_ffn<8>(model, l, input, n);
+                else small_ffn<16>(model, l, input, n);
                 post(l.post_ffn, l.ffn_base);
                 continue;
             }

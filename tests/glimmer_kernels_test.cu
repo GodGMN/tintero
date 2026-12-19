@@ -122,6 +122,7 @@ void test_projection(int cols) {
             if (memcmp(fused.p, separate.p, N * rows) || memcmp(scales.p, reference.p, N * sizeof(half2)))
                 throw std::runtime_error("fused gate/up changed down input");
         };
+        check_ffn.operator()<1>(1);
         for (int n : {2, 7, 8}) check_ffn.operator()<8>(n);
         for (int n : {9, 15, 16}) check_ffn.operator()<16>(n);
     }
@@ -361,7 +362,7 @@ template <int N> void test_swiglu_pack() {
     check(cudaDeviceSynchronize());
     if (memcmp(fused.p, separate.p, padded) || memcmp(ds.p, ref.p, padded / 32 * sizeof(Scale<N>)))
         throw std::runtime_error("fused SwiGLU changed Q8_1 packing");
-    if constexpr (N == 8 || N == 16) {
+    if constexpr (N == 1 || N == 8 || N == 16) {
         check(cudaMemset(fused.p, 0, padded));
         check(cudaMemset(ds.p, 0, padded / 32 * sizeof(Scale<N>)));
         pack_input<N, true><<<(n * cols + 511) / 512, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n);

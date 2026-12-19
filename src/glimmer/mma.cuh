@@ -327,13 +327,14 @@ __global__ __launch_bounds__(512, 2) void gate_up_pack(const PackedTile* gate, c
                                                        const int8_t* x, const half2* scales, int k, int n,
                                                        int8_t* q_out, half2* ds_out) {
 #ifdef GLIMMER_RDNA4_WMMA
-    static_assert(N == 8 || N == 16);
+    static_assert(N == 1 || N == 8 || N == 16);
+    constexpr int count = N == 1 ? 1 : 8;
     const int lane = threadIdx.x, wave = threadIdx.y;
     const int tile = blockIdx.x * 2 + wave / 4 % 2;
-    float sum[8] = {};
+    float sum[count] = {};
     project_split<N, ProjectionSchedule::Stream>(wave < 8 ? gate : up, tile, wave % 4, x, scales, k, sum);
-    __shared__ float partial[16][8][32];
-    for (int i = 0; i < 8; ++i) partial[wave][i][lane] = sum[i];
+    __shared__ float partial[16][count][32];
+    for (int i = 0; i < count; ++i) partial[wave][i][lane] = sum[i];
     __syncthreads();
     if (wave >= n) return;
 
@@ -343,8 +344,8 @@ __global__ __launch_bounds__(512, 2) void gate_up_pack(const PackedTile* gate, c
     float g = 0, u = 0;
     for (int split = 0; split < 4; ++split) {
         const int row = col / 16 * 4 + split;
-        g += partial[row][wave % 8][source];
-        u += partial[row + 8][wave % 8][source];
+        g += partial[row][wave % count][source];
+        u += partial[row + 8][wave % count][source];
     }
     tintero::q4k::store_q8_1_value(swiglu_value(g, u), blockIdx.x * N + wave, q_out, ds_out);
 #endif
