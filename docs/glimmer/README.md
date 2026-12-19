@@ -77,7 +77,7 @@ Use the same model variables and HIP build as above. The context benchmark repea
 ```sh
 TINTERO_GLIMMER_FLASH=1 python3 tools/glimmer_context.py "models/$model" \
   --exe build-hip/tintero-glimmer --draft "models/$draft" --width 15 \
-  --context 1048576 --lengths 128 2048 8192 16384 32768
+  --context 1048576 --lengths 128 2048 8192 16384 32768 65536 131072 250000
 TINTERO_GLIMMER_FLASH=1 python3 tools/glimmer_context.py "models/$model" \
   --exe build-hip/tintero-glimmer --draft "models/$draft" --width 15 \
   --context 1048576 --tail --tokens 64 \
@@ -87,6 +87,14 @@ TINTERO_GLIMMER_FLASH=1 python3 tools/glimmer_context.py "models/$model" \
 With `--tail`, the engine zeroes the KV cache before timing, skips the synthetic prefix and processes only the last 128 input tokens. This measures the cost at a given position. It cannot measure whole-prompt latency, retrieval accuracy or draft acceptance on real long documents. The last case reserves 64 output tokens within the model's 1,048,576-token limit.
 
 In one R9700 run with DFlash-2 width 15 and 96 output tokens, the full 16,384-token prompt took 38.65 s at `0c62c453` and 28.64 s with WMMA attention. Decode measured 99.2 and 134.5 tokens/s respectively. At 32,768 tokens the optimized engine processed the full input in 60.41 s and decoded at 112.8 tokens/s. At 8,192 and 16,384 tokens, output diverged from the original attention after 41 and 56 matching tokens respectively.
+
+The extended runs processed every input token with WMMA attention, DFlash-2 width 15 and HIP graphs disabled. Each length was measured once with 96 output tokens. Repeating the code prompt measures throughput and does not test retrieval quality.
+
+| Input tokens | Time to first prediction (s) | Prefill (tokens/s) | Decode (tokens/s) |
+| ---: | ---: | ---: | ---: |
+| 65,536 | 129.87 | 504.64 | 104.03 |
+| 131,072 | 298.03 | 439.80 | 91.03 |
+| 250,000 | 678.46 | 368.48 | 88.69 |
 
 For the synthetic sweep, the final 128 input tokens at position 1,048,512 ran at 10.2 tokens/s with standard attention and 121.2 with WMMA. Decode over the 63 subsequent steps measured 3.0 and 22.5 tokens/s respectively. The 1M allocation with DFlash and WMMA used about 30.3 GiB of VRAM on this machine.
 
