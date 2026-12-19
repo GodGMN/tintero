@@ -1223,6 +1223,8 @@ class StrataEngine:
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 13:                                  # the experts' MiB uploaded to VRAM and read from disk
             self.last.update(upload_mib=float(f[11]), disk_mib=float(f[12]))
+        if len(f) >= 14:                                  # the rounds the doorbell stall guard repeated
+            self.last.update(doorbell_stalls=int(f[13]))
 
     def _asked_end(self) -> int:
         """How many times the server told the engine to cut whatever runs (STOP for all, QUIT, WRAP): a request
@@ -2739,6 +2741,7 @@ class Service:
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        # the expert cache over the requests whose engine reported it (DONE fields 9-12)
                        "expert_hits": 0, "expert_lookups": 0, "expert_upload_mib": 0.0, "expert_disk_mib": 0.0,
+                       "doorbell_stalls": 0,           # (DONE field 13: the Qwen4 doorbell rounds repeated after a stall)
                        "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
@@ -3394,6 +3397,8 @@ class Service:
              t["expert_lookups"]),
             ("tintero:expert_upload_mib_total", "counter", "Expert MiB uploaded to VRAM", t["expert_upload_mib"]),
             ("tintero:expert_disk_read_mib_total", "counter", "Expert MiB read from disk", t["expert_disk_mib"]),
+            ("tintero:doorbell_stalls_total", "counter", "Qwen4 doorbell rounds repeated after a stall",
+             t["doorbell_stalls"]),
             ("tintero:decode_peak_tokens_seconds", "gauge",
              f"The fastest answer's generation throughput in tokens/s ({PEAK_MIN_TOKENS} tokens or more)",
              (t.get("peak_decode") or {}).get("tok_s") or 0),
@@ -4700,6 +4705,7 @@ class Service:
                         # the experts' MiB this request moved into VRAM and read from disk (None: not reported)
                         "expert_upload_mib": round(upload_mib, 1) if upload_mib is not None else None,
                         "expert_disk_mib": round(disk_mib, 1) if disk_mib is not None else None,
+                        "doorbell_stalls": last.get("doorbell_stalls"),
                         # the drafts offered and kept (the engine's DONE line; None: it reported none)
                         "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
@@ -4717,6 +4723,7 @@ class Service:
                         t["expert_lookups"] += last["lookups"]
                     t["expert_upload_mib"] += upload_mib or 0.0
                     t["expert_disk_mib"] += disk_mib or 0.0
+                    t["doorbell_stalls"] += last.get("doorbell_stalls") or 0
                     if calls:
                         timings = request_timings(len(ids), n, last)
                         self.last_timings = dict(timings, at=int(time.time())) if timings else None
@@ -4748,7 +4755,8 @@ class Service:
                        "timings": timings, "stop_sequence": matched if finish == "stop" else None}
 
 
-CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib")
+CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib",
+             "doorbell_stalls")
 
 
 def merge_calls(calls: list[dict]) -> dict:
