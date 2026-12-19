@@ -1722,7 +1722,8 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, engine_model: Path | None = None,
                  start: bool = True):
         """start=False (start_unloaded): the encoder process starts with the model (load), or with the first image."""
-        args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]]
+        args = [self.local_path(cfg["exe"], program=True), "--mmproj", self.local_path(cfg["mmproj"]),
+                "--model", self.local_path(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
         if cfg.get("threads"):
@@ -1745,6 +1746,7 @@ class Vision:
         self.shutdown = threading.Event()
         self.cache: dict[str, tuple[Path, int | list[int]]] = {}
         self.ready_line = ""
+        self.projection_id, self.projection_width = None, 0
         if not start:
             return
         try:
@@ -1752,6 +1754,17 @@ class Vision:
         except BaseException:
             self._workdir.cleanup()
             raise
+
+    @staticmethod
+    def local_path(value: str, program: bool = False) -> str:
+        """The encoder runs in its work directory, so the config's relative paths are made absolute here (a bare
+        program name stays a PATH lookup). On Windows a preset's `build-vision/bin/tintero-vision` is the .exe."""
+        if not value or program and not os.path.dirname(value):
+            return value
+        path = Path(value)
+        if program and os.name == "nt" and not path.suffix and path.with_suffix(".exe").is_file():
+            path = path.with_suffix(".exe")
+        return str(path.absolute())
 
     @property
     def loaded(self) -> bool:
@@ -1794,7 +1807,7 @@ class Vision:
         self._check_cancel(cancel)
         self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
-                                     bufsize=1, env=env, start_new_session=os.name != "nt")
+                                     bufsize=1, env=env, cwd=self.dir, start_new_session=os.name != "nt")
         # A pipe can hold half a line indefinitely. Each process owns its reader and replies.
         stdout, replies = self.proc.stdout, queue.Queue()
 
@@ -1870,7 +1883,9 @@ class Vision:
     def _encode(self, command, source, out, kind, cancel):
         self._ensure_encoder(cancel)
         try:
-            self.proc.stdin.write(f"{command} {source} {out}\n")
+            # Bare names in the encoder's work directory: a Windows %TEMP% can hold spaces or non-ASCII letters,
+            # which the line's last-space split and the encoder's fopen do not survive.
+            self.proc.stdin.write(f"{command} {source.name} {out.name}\n")
             self.proc.stdin.flush()
             line = self._reply(cancel)
         except OSError:
