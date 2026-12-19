@@ -183,6 +183,22 @@ On the R9700, the 64-token kernel keeps the K split index uniform across each wa
 
 Neither tile spilled registers. With a 4,096-token prompt, DFlash width 15, both WMMA attention options, graphs off and one output token, ROCprofiler recorded 6,848 wide projection calls. Mean kernel time fell from 409.03 to 402.23 microseconds. The corresponding share of kernel time fell from 81.51% to 81.21%. The `SQ_WAVE_CYCLES` counter returned zero on this setup, so the trace provides no measured occupancy percentage.
 
+### R9700 decode
+
+On gfx1201, RMSNorm stages each lane's columns before the in-place residual update. This lets loads overlap while preserving the original rounding before the addition. The down projection packs the result of SwiGLU directly into Q8_1 for all batch sizes. Attention reads four KV pairs at a time from the confirmed history and resolves tree slots only for speculative positions.
+
+The following measurements compare the engine at `7ff08372` and `c1f197dd` on the same R9700. The four coding prompts used the benchmark below with `TINTERO_GLIMMER_FLASH=1`, local WMMA and graphs off, context 8,192 and one warmup. Each rate counts 764 decode tokens. All 2,304 generated IDs matched across revisions, as did the acceptance counts and the first-prediction logits for each prompt.
+
+| Mode | Before (tokens/s) | After (tokens/s) | Change |
+| --- | ---: | ---: | ---: |
+| Target only | 32.45 | 36.59 | +12.8% |
+| DFlash width 7 | 92.48 | 102.56 | +10.9% |
+| DFlash width 15 | 105.98 | 116.98 | +10.4% |
+
+With both WMMA attention options enabled, DFlash width 15 and 96 output tokens, decode on full prompts increased from 131.16 to 148.91 tokens/s at 2,048 input tokens, from 136.03 to 154.44 at 8,192 and from 120.20 to 136.49 at 16,384. All 288 IDs matched. These are single runs per setting. Throughput varies with the fraction of proposals accepted.
+
+In separate ROCprofiler traces of the 159-token Python prompt with 128 output tokens, mean RMSNorm time dropped from 17.43 to 3.13 microseconds without a draft and from 17.74 to 3.67 with width 15. Mean attention time fell from 12.70 to 6.78 and from 28.67 to 23.21 microseconds respectively. The traces include initialization and prompt processing.
+
 ## Reproduce the measurements
 
 ```sh
