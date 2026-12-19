@@ -198,8 +198,9 @@ struct Engine {
                 multiply.operator()<8>();
             else if (n <= 16)
                 multiply.operator()<16>();
-            // Use full 64-token tiles on gfx1201 and keep the smaller tile for tails.
-            else if (n <= 32 || (rdna4 && n % 64 != 0))
+            // On gfx1201 use 64-token tiles whenever rounding up to 32
+            // would process the same number of columns.
+            else if (n <= 32 || (rdna4 && (n - 1) % 64 < 32))
                 multiply.operator()<32>();
             else
                 multiply.operator()<64>();
