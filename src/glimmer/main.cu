@@ -100,7 +100,11 @@ struct Engine {
     Buffer<int8_t> quant{prefill * taps * width};
     Buffer<float2> packed_scales{prefill * taps * width / 32};
     Buffer<half2> scales{batch * taps * width / 32};
-    Buffer<uint64_t> keys{batch * 4096}, reduced{batch * 128};
+    // The Wave32 shortlist merges groups of 16 tiles into a second buffer.
+    // Each group writes 20 keys, including the final partial group.
+    static constexpr int vocab_tiles = (vocab + qwen4::top_tile - 1) / qwen4::top_tile;
+    Buffer<uint64_t> keys{batch * vocab_tiles * qwen4::shortlist};
+    Buffer<uint64_t> reduced{batch * ((vocab_tiles + 15) / 16) * qwen4::shortlist};
     Buffer<qwen4::RankedLogit> top{batch * qwen4::shortlist};
 
     Engine(const char* path, int context, const char* assistant)
@@ -342,19 +346,18 @@ struct Engine {
         rms<<<outputs, 256, 0, stream>>>(x.p + (n - outputs) * width, model.get(model.layout.norm), norm.p, epsilon);
         linear(target, target.layout.output, norm.p, logits.p, outputs);
         using namespace qwen4;
-        constexpr int tiles = (vocab + top_tile - 1) / top_tile;
         if (proposing) {
-            select_top20(logits.p, outputs, vocab, keys.p, reduced.p, top.p, nullptr);
+            select_top20(logits.p, outputs, vocab, keys.p, reduced.p, top.p, nullptr, rdna4);
         } else {
             // Only the first prediction can be exported as a full logit dump.
             // Verification can cap each logit directly in the first reduction.
             if (rdna4 && outputs > 1) {
-                best_token<true, true><<<dim3(tiles, outputs), 256, 0, stream>>>(
+                best_token<true, true><<<dim3(vocab_tiles, outputs), 256, 0, stream>>>(
                     logits.p, keys.p, winners.p, target.layout.scale, target.layout.cap);
             } else {
                 softcap<<<(outputs * vocab + 255) / 256, 256, 0, stream>>>(
                     logits.p, target.layout.scale, target.layout.cap, outputs * vocab);
-                best_token<true><<<dim3(tiles, outputs), 256, 0, stream>>>(logits.p, keys.p, winners.p);
+                best_token<true><<<dim3(vocab_tiles, outputs), 256, 0, stream>>>(logits.p, keys.p, winners.p);
             }
             best_token<false><<<dim3(1, outputs), 256, 0, stream>>>(nullptr, keys.p, winners.p);
         }
