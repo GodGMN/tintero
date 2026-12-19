@@ -1,0 +1,44 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 47a1b7c..d47b91b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-impl.h"
+
+ #include <cassert>
++#include <cstdlib>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -1567,6 +1568,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+             }
+     };
+
++    // Inkling-2-Mini verification on M5. Reuse each input vector across
++    // more output rows without changing the order of the dot products.
++    if (tsrc0 == GGML_TYPE_NVFP4 && tsrc1 == GGML_TYPE_F32 &&
++        ne02 == 128 && ne01 == 2304 && (ne00 == 1152 || ne00 == 2304) &&
++        op->src[2]->ne[0] == 8 && op->src[2]->ne[1] >= 2 && op->src[2]->ne[1] <= 4) {
++        const char * tune = std::getenv("TINTERO_NVFP4");
++        if (tune && tune[0] == '1' && tune[1] == 0) {
++            nr0 = ne00 == 1152 ? 6 : 4;
++            suffix = nr0 == 6 ? "_r6" : "_r4";
++        }
++    }
++
+     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+     snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
+
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 0887350..5b7e69c 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -3534,6 +3534,8 @@ template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t
+
+ template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>>>;
+ template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4>>>;
++template [[host_name("kernel_mul_mv_id_nvfp4_f32_r6")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<6>>>;
++template [[host_name("kernel_mul_mv_id_nvfp4_f32_r4")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<4>>>;
+
+ template [[host_name("kernel_mul_mv_id_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
+ template [[host_name("kernel_mul_mv_id_q3_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q3_K_f32_impl   <N_R0_Q3_K>>>;

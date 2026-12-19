@@ -35,3 +35,9 @@ target_link_libraries(tintero PRIVATE llama Threads::Threads)
 add_executable(qwen4_cpu_smoke EXCLUDE_FROM_ALL src/ik2/ik2_metal.cpp)
 target_compile_definitions(qwen4_cpu_smoke PRIVATE TINTERO_TEST_LLAMA_CPU)
 target_link_libraries(qwen4_cpu_smoke PRIVATE llama Threads::Threads)
+
+# Optional numerical checks for the llama.cpp patches in docs/METAL.md.
+add_executable(ik2-metal-fusion-test EXCLUDE_FROM_ALL tests/ik2_metal_fusion.cpp)
+target_link_libraries(ik2-metal-fusion-test PRIVATE ggml ggml-metal)
+add_executable(ik2-metal-quant-test EXCLUDE_FROM_ALL tests/ik2_metal_quant.cpp)
+target_link_libraries(ik2-metal-quant-test PRIVATE ggml ggml-metal)

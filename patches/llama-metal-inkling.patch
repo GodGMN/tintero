@@ -1,0 +1,136 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 7b55a30..38a7391 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstring>
++#include <cstdlib>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -862,7 +863,31 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
+
+ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+
++// Opt in per process. Leave views, broadcasts and mixed precision to stock kernels.
++static bool check_inkling_pair(const ggml_metal_fusion * fusion, const ggml_tensor * const * nodes,
++                               const ggml_cgraph *, const int *, int, ggml_metal_fusion_mode) {
++    static const bool enabled = [] {
++        const char * flag = std::getenv("TINTERO_METAL_FUSE");
++        return flag && std::strcmp(flag, "1") == 0;
++    }();
++    if (!enabled) return false;
++
++    const auto * a = nodes[0];
++    const auto * b = nodes[1];
++    const bool gate = fusion->id == GGML_METAL_FUSION_SIGMOID_MUL;
++    if (gate && (ggml_get_unary_op(a) != GGML_UNARY_OP_SIGMOID || b->src[1] != a)) return false;
++    if (!gate && (b->src[0] != a || ggml_get_op_params_f32(b, 1) != 0.0f)) return false;
++    const auto * y = gate ? b->src[0] : a->src[1];
++    if (y == a || ggml_nelements(b) > INT32_MAX) return false;
++    for (const auto * t : {a, b, (const ggml_tensor *) a->src[0], (const ggml_tensor *) y}) {
++        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(b, t)) return false;
++    }
++    return true;
++}
++
+ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
++    { GGML_METAL_FUSION_ADD_SCALE,   {GGML_OP_ADD, GGML_OP_SCALE}, {}, false, check_inkling_pair },
++    { GGML_METAL_FUSION_SIGMOID_MUL, {GGML_OP_UNARY, GGML_OP_MUL}, {}, false, check_inkling_pair },
+     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
+     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
+     { GGML_METAL_FUSION_NORM_SCALE,   ops_norm_scale,       {}, false, ggml_metal_fusion_check_norm },
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 5d994c2..d2449bb 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -37,6 +37,8 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_NORM_MUL_ADD, // NORM/RMS_NORM + MUL + ADD
+     GGML_METAL_FUSION_NORM_SCALE,   // NORM/RMS_NORM + SCALE
+     GGML_METAL_FUSION_ADD_CHAIN,    // ADD x N (N in [2, 7])
++    GGML_METAL_FUSION_ADD_SCALE,
++    GGML_METAL_FUSION_SIGMOID_MUL,
+     GGML_METAL_FUSION_SNAKE,        // MUL + SIN + SQR + MUL + ADD
+     GGML_METAL_FUSION_GDN_CACHE,    // GATED_DELTA_NET + CPY (write snapshots into the recurrent cache)
+     GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index c4c4f94..98a8ce3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -818,6 +818,30 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+
++static int encode_inkling_pair(ggml_metal_op_t ctx, int idx, const ggml_metal_fusion * fusion) {
++    const auto * a = ctx->node(idx);
++    const auto * b = ctx->node(idx + 1);
++    const bool gate = ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SIGMOID_MUL;
++    const char * name = gate ? "kernel_inkling_sigmoid_mul" : "kernel_inkling_add_scale";
++    auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
++    if (!pipeline.pipeline) {
++        pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
++    }
++    if (!ggml_metal_op_concurrency_check(ctx, b)) ggml_metal_op_concurrency_reset(ctx);
++    ctx->count_fusions(fusion);
++    uint32_t count = (uint32_t) ggml_nelements(b);
++    float scale = gate ? 1.0f : ggml_get_op_params_f32(b, 0);
++    auto enc = ctx->enc;
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes(enc, &count, sizeof(count), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(a->src[0]), 1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(gate ? b->src[0] : a->src[1]), 2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(b), 3);
++    if (!gate) ggml_metal_encoder_set_bytes(enc, &scale, sizeof(scale), 4);
++    ggml_metal_encoder_dispatch_threadgroups(enc, (count + 255) / 256, 1, 1, 256, 1, 1);
++    return 2;
++}
++
+ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+
+@@ -826,6 +850,9 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+         (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
+         int n = 1;
+         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SIGMOID_MUL) {
++            return encode_inkling_pair(ctx, idx, fusion);
++        }
+         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
+             return ggml_metal_op_topk_moe(ctx, idx);
+         }
+@@ -4380,6 +4407,10 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+         fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+         n_fuse = n;
+
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ADD_SCALE) {
++            return encode_inkling_pair(ctx, idx, fusion);
++        }
++
+         // snake activation autofuse: mul -> sin -> sqr -> mul -> add
+         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SNAKE) {
+             ctx->count_fusions(fusion);
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 51b435a..b547c28 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -1008,3 +1008,18 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
+
+ template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
+ template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
++
++kernel void kernel_inkling_add_scale(constant uint & count, device const float * x,
++                                     device const float * y, device float * out,
++                                     constant float & scale, uint i [[thread_position_in_grid]]) {
++    if (i < count) out[i] = (x[i] + y[i]) * scale;
++}
++
++kernel void kernel_inkling_sigmoid_mul(constant uint & count, device const float * x,
++                                       device const float * y, device float * out,
++                                       uint i [[thread_position_in_grid]]) {
++    if (i < count) {
++        float gate = 1.0f / (1.0f + exp(-x[i]));
++        out[i] = y[i] * gate;
++    }
++}
