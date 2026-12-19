@@ -83,10 +83,14 @@ __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups
     tintero::q4k::store_q8_1_value(value, dst, q, scales);
 }
 
-// Each packed tile is read once, so keep it out of the cache where the
-// hardware allows.
-template <class T> __device__ __forceinline__ T stream(const T* p) {
-#ifdef STRATA_USE_HIP
+// Single-token decode streams each packed weight once. Keep cache space
+// for the activations shared across output rows.
+__device__ __forceinline__ uint4 stream(const uint4* p) {
+#ifdef GLIMMER_RDNA4_WMMA
+    // Clang's non-temporal load takes a native vector.
+    using Words = unsigned __attribute__((ext_vector_type(4)));
+    return __builtin_bit_cast(uint4, __builtin_nontemporal_load(reinterpret_cast<const Words*>(p)));
+#elif defined(STRATA_USE_HIP)
     return *p;
 #else
     return __ldcs(p);
@@ -196,7 +200,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     float sum[groups * count] = {};
     for (int b = warp; b < blocks; b += 4) {
         const auto& tile = w[tile_id * blocks + b];
-        const uint4 header = tile.header[row];
+        const uint4 header = N == 1 ? stream(&tile.header[row]) : tile.header[row];
         uint4 weights[4];
         if constexpr (N >= 32) {
 #pragma unroll
@@ -260,7 +264,13 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
             // Stage both sets of Q8_1 scales. The compiler barriers limit
             // live fragments without synchronizing waves.
             if constexpr (N >= 32) __builtin_amdgcn_sched_barrier(0);
-            const uint4 words = N >= 32 ? weights[P] : tile.weights[P][lane];
+            uint4 words;
+            if constexpr (N >= 32)
+                words = weights[P];
+            else if constexpr (N == 1)
+                words = stream(&tile.weights[P][lane]);
+            else
+                words = tile.weights[P][lane];
             Fragment frags[2][groups];
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
