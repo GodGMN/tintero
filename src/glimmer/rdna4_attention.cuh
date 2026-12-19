@@ -78,26 +78,31 @@ __global__ void attention_tiles(const float* q, const half* cache, float* partia
             sum[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(values, weights, sum[d] * decay);
         }
     }
-    float* out = partial + ((token * 32 + h) * gridDim.z + blockIdx.z) * partial_stride;
+    // Keep each 128-float vector aligned and group the softmax statistics
+    // at the end of the row. The total scratch size stays unchanged.
+    float* row = partial + (token * 32 + h) * gridDim.z * partial_stride;
+    float* out = row + blockIdx.z * head;
+#pragma unroll
     for (int d = 0; d < 8; ++d)
-        for (int i = 0; i < 8; ++i) out[d * 16 + side * 8 + i] = sum[d][i];
-    out[head + side] = side ? total : maximum;
+        __builtin_memcpy(out + d * 16 + side * 8, &sum[d], sizeof(F));
+    row[gridDim.z * head + blockIdx.z * 2 + side] = side ? total : maximum;
 #endif
 }
 
 __global__ void merge_tiles(const float* partial, const float* gate, float* output, int splits) {
     const int row = blockIdx.x;
     const float* src = partial + row * splits * partial_stride;
+    const float* stats = src + splits * head;
     float maximum = -INFINITY;
     // Overlap loads from independent splits while keeping the FP32 reduction order.
 #pragma unroll 8
-    for (int i = 0; i < splits; ++i) maximum = fmaxf(maximum, src[i * partial_stride + head]);
+    for (int i = 0; i < splits; ++i) maximum = fmaxf(maximum, stats[i * 2]);
     float sum = 0, total = 0;
 #pragma unroll 8
-    for (int i = 0; i < splits; ++i, src += partial_stride) {
-        const float scale = __expf(src[head] - maximum);
+    for (int i = 0; i < splits; ++i, src += head) {
+        const float scale = __expf(stats[i * 2] - maximum);
         sum += scale * src[threadIdx.x];
-        total += scale * src[head + 1];
+        total += scale * stats[i * 2 + 1];
     }
     const int j = row * head + threadIdx.x;
     output[j] = sum / total / (1.f + __expf(-gate[j]));
