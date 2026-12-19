@@ -39,10 +39,14 @@ __global__ void attention_tiles(const float* q, const half* cache, float* partia
         };
         const half* key = cache + slot(p + lane) * kv + side * 8;
         const half* value = key + capacity * kv;
+        // Issue the next V loads before waiting to reuse the transpose buffer.
+        // Only the LDS writes must wait for the previous iteration's reads.
+        H v[8];
+#pragma unroll
+        for (int d = 0; d < 8; ++d) __builtin_memcpy(&v[d], value + d * 16, sizeof(H));
         __syncwarp();
 #pragma unroll
-        for (int d = 0; d < 8; ++d)
-            __builtin_memcpy(&transposed[lane][d * 2 + side], value + d * 16, sizeof(H));
+        for (int d = 0; d < 8; ++d) transposed[lane][d * 2 + side] = v[d];
         __syncwarp();
         F scores{};
 #pragma unroll
