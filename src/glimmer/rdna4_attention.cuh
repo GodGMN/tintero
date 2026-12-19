@@ -3,12 +3,13 @@
 #ifdef STRATA_USE_HIP
 namespace glimmer {
 
-// One wave shares K and V across the 16 query heads of a global KV head.
+// One wave shares K and V across the 16 query heads of a target KV head.
 // Partition the history so even one decode token can occupy the GPU.
 constexpr int max_splits = 256;
 constexpr int partial_stride = head + 2;
-__global__ void global_tiles(const float* q, const half* cache, float* partial, int pos, int capacity,
-                             const Paths* paths, const int* position) {
+template <bool Local>
+__global__ void attention_tiles(const float* q, const half* cache, float* partial, int pos, int capacity,
+                                const Paths* paths, const int* position) {
 #ifdef __gfx1201__
     using H = _Float16 __attribute__((ext_vector_type(8)));
     using F = float __attribute__((ext_vector_type(8)));
@@ -16,6 +17,8 @@ __global__ void global_tiles(const float* q, const half* cache, float* partial, 
     const int lane = threadIdx.x % 16, side = threadIdx.x / 16;
     const int token = blockIdx.y, h = blockIdx.x * 16 + lane;
     const int end = pos + (paths ? paths->depth[token] : token) + 1;
+    const int begin = Local ? max(0, end - window) : 0;
+    const int ring = Local ? begin - begin % capacity : 0;
     const int base = (token * 32 + h) * head;
     constexpr int kv = 2 * head;
     cache += blockIdx.x * head;
@@ -28,10 +31,11 @@ __global__ void global_tiles(const float* q, const half* cache, float* partial, 
     for (int d = 0; d < 8; ++d)
         for (int i = 0; i < 8; ++i) query[d][i] = q[base + d * 16 + side * 8 + i];
     float maximum = -INFINITY, total = 0;
-    for (int p = blockIdx.z * 16; p < end; p += gridDim.z * 16) {
+    for (int p = begin + blockIdx.z * 16; p < end; p += gridDim.z * 16) {
         auto slot = [&](int j) {
             if (j >= end) return 0;
-            return paths && j >= pos ? pos + paths->slot[token][j - pos] : j;
+            const int slot = (paths && j >= pos ? pos + paths->slot[token][j - pos] : j) - ring;
+            return Local && slot >= capacity ? slot - capacity : slot;
         };
         const half* key = cache + slot(p + lane) * kv + side * 8;
         const half* value = key + capacity * kv;

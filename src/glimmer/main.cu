@@ -103,14 +103,14 @@ struct Engine {
         }
         tensor_cores = packed_path_supported() && !std::getenv("TINTERO_GLIMMER_DP4A");
 #ifdef STRATA_USE_HIP
-        if (tensor_cores || enabled("TINTERO_GLIMMER_FLASH")) {
+        if (tensor_cores || local_flash || global_flash) {
             int device;
             cudaDeviceProp prop{};
             check(cudaGetDevice(&device));
             check(cudaGetDeviceProperties(&prop, device));
             rdna4 = std::string(prop.gcnArchName).starts_with("gfx1201");
-            if (rdna4 && context > 1024 && enabled("TINTERO_GLIMMER_FLASH"))
-                partial = std::make_unique<Buffer<float>>(prefill * 32 * std::max(32, splits_for(context, prefill)) *
+            if (rdna4 && (local_flash || (context > 1024 && global_flash)))
+                partial = std::make_unique<Buffer<float>>(prefill * 32 * std::max(32, global_splits(context, prefill)) *
                                                           partial_stride);
         }
 #endif
@@ -136,10 +136,13 @@ struct Engine {
         return value && std::string(value) == "1";
     }
 
+    const bool local_flash = enabled("TINTERO_GLIMMER_LOCAL_FLASH");
+    const bool global_flash = enabled("TINTERO_GLIMMER_FLASH");
+
     // Round up to stable launch shapes for graph replay. For a fixed context
     // allow up to 4096 tiles for short prompts with a partial final chunk.
-    static int splits_for(int pos, int n) {
-        if (pos < 1024) return 0;
+    int global_splits(int pos, int n) const {
+        if (!global_flash || pos < 1024) return 0;
         int splits = 16;
         while (splits < max_splits && (splits * n < 2048 || splits * 512 < pos)) splits *= 2;
         return splits;
@@ -271,9 +274,16 @@ struct Engine {
             norm_rope<<<dim3(queries / head, n), head / 2, 0, stream>>>(q.p, model.get(l.q_norm), pos, l.local,
                                                                         proposing, nullptr, 0, nullptr, tree, position);
 #ifdef STRATA_USE_HIP
-            if (const int splits = splits_for(pos, n); partial && !l.local && splits) {
-                global_tiles<<<dim3(2, n, splits), 32, 0, stream>>>(q.p, model.cache.p + l.cache, partial->p, pos,
-                                                                    l.capacity, tree, position);
+            // The local ring has at most 2048 entries. Its split count stays
+            // independent of the total context and the global graph buckets.
+            const int splits = l.local ? (local_flash && !proposing && n > batch ? 16 : 0) : global_splits(pos, n);
+            if (partial && splits) {
+                auto launch = [&]<bool Local>() {
+                    attention_tiles<Local><<<dim3(2, n, splits), 32, 0, stream>>>(
+                        q.p, model.cache.p + l.cache, partial->p, pos, l.capacity, tree, position);
+                };
+                if (l.local) launch.operator()<true>();
+                else launch.operator()<false>();
                 merge_tiles<<<32 * n, head, 0, stream>>>(partial->p, gate.p, attention.p, splits);
             } else
 #endif
@@ -313,7 +323,7 @@ struct Engine {
 #ifdef STRATA_USE_HIP
         if (graphs && replay) {
             Replay& graph = outputs ? decode_graph : prompt_graph;
-            const int splits = partial ? splits_for(pos, n) : 0;
+            const int splits = partial ? global_splits(pos, n) : 0;
             if (graph.splits != splits) {
                 if (graph.exec) {
                     check(cudaGraphExecDestroy(graph.exec));

@@ -184,13 +184,14 @@ void test_window() {
 }
 
 #ifdef STRATA_USE_HIP
-void test_global_tiles() {
+template <bool Local> void test_attention_tiles() {
     int device;
     cudaDeviceProp prop{};
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&prop, device));
     if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
-    constexpr int n = 7, pos = 1031, capacity = pos + n, kv = 256, splits = 128;
+    constexpr int n = Local ? 37 : 7, pos = Local ? 3 * (window + prefill) - 13 : 1031;
+    constexpr int capacity = Local ? window + prefill : pos + n, kv = 256, splits = Local ? 16 : 128;
     Managed<half> cache(2 * capacity * kv);
     Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
     Managed<float> partial(n * 32 * splits * partial_stride);
@@ -205,18 +206,19 @@ void test_global_tiles() {
         q.p[i] = value();
         gate.p[i] = value();
     }
-    for (int t = 1; t < n; ++t) {
+    for (int t = 1; t < std::min(n, batch); ++t) {
         paths.p->depth[t] = 1;
         paths.p->slot[t][1] = t;
     }
     for (const Paths* tree : {static_cast<Paths*>(nullptr), paths.p}) {
-        attend<<<dim3(32, n), dim3(32, 8)>>>(q.p, cache.p, gate.p, expected.p, pos, capacity, kv, false, false, tree);
-        global_tiles<<<dim3(2, n, splits), 32>>>(q.p, cache.p, partial.p, 0, capacity, tree, position.p);
+        if (Local && tree) continue;
+        attend<<<dim3(32, n), dim3(32, 8)>>>(q.p, cache.p, gate.p, expected.p, pos, capacity, kv, Local, false, tree);
+        attention_tiles<Local><<<dim3(2, n, splits), 32>>>(q.p, cache.p, partial.p, 0, capacity, tree, position.p);
         merge_tiles<<<32 * n, head>>>(partial.p, gate.p, actual.p, splits);
         check(cudaDeviceSynchronize());
         for (int i = 0; i < n * queries; ++i)
             if (!(std::abs(expected.p[i] - actual.p[i]) < 0.002f))
-                throw std::runtime_error("RDNA4 global attention differs from reference at " + std::to_string(i));
+                throw std::runtime_error("RDNA4 attention differs from reference at " + std::to_string(i));
     }
 }
 #endif
@@ -232,7 +234,8 @@ int main() try {
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
 #ifdef STRATA_USE_HIP
-    test_global_tiles();
+    test_attention_tiles<false>();
+    test_attention_tiles<true>();
 #endif
     test_tree();
     test_winners();
