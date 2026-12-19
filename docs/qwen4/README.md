@@ -122,7 +122,11 @@ On an L4 with 10,600 MiB free, distributing IQ expert work across token tiles ra
 
 The IQ3_XXS preset groups up to 8,192 tokens for routed experts and processes all 256 experts in one slice. Attention and recurrent layers still process 1,024 tokens at a time. The larger batch adds about 348 MiB of temporary buffers for a full window on SM89. To restore the smaller memory footprint, remove both `TINTERO_QWEN4_WIN_MOE_BM` and `TINTERO_QWEN4_WIN_MOE_SLICE` from the preset.
 
+### Prefill window size
+
 When testing `TINTERO_QWEN4_PREFILL_WINDOW=16384`, keep `TINTERO_QWEN4_WIN_MOE_BM=8192` on memory-constrained cards. On an L4 starting with 10,600 MiB free, setting both to 16,384 exhausted VRAM on two 16K prompts and one 131,040-token prompt. Increasing only the window cut expert uploads from 152.18 to 79.41 GiB on the long prompt while preserving the final prompt logits byte for byte and all 32 greedy output IDs with strict MTP. The traffic reduction had little effect on latency. Across four different 16K prompts with 128 output tokens each, median per-process mean response time was 6.73 s with the default window (four processes) and 6.70 s with the larger window (two processes). Prefix reuse was disabled.
+
+On an [RTX 3080 Ti with 12 GB on PCIe 3.0 x16](https://github.com/GodGMN/tintero/issues/174), joanproductivo kept `TINTERO_QWEN4_WIN_MOE_BM=8192` and raised `TINTERO_QWEN4_PREFILL_WINDOW` from 8,192 to 16,384. Cold prefill throughput rose 48–54% on prompts of 32,766 to 112,639 tokens. The longest prompt took 35.4 s instead of 54.7 s. On this Windows setup the first 8K prompt after warmup took longer with the larger window (6.4 s vs 2.5 s), though a separate test did not reproduce that slowdown. Check both short and long prompts on your system before changing the preset.
 
 Keep `TINTERO_QWEN4_PREFILL_CHUNK` fixed when testing bitwise parity. On one L4 with 10,600 MiB free, an 8,192-token prompt produced the same 32 greedy IDs with 512, 1,024 and 2,048-token chunks. The final prompt logits differed, and each alternative shared 19 of its top 20 candidates with the 1,024-token run. Median warm prefill rates with CUDA timing events were 3,037, 3,209 and 3,075 tokens/s respectively, with prefix reuse disabled.
 

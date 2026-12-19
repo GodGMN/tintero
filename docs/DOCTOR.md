@@ -23,7 +23,7 @@ If Tintero is already serving Qwen4 (for example on `http://127.0.0.1:19257` wit
 
 This writes two local files in the current directory:
 
-- `tintero-doctor-qwen4.md` — Markdown summary ready to paste into a GitHub issue.
+- `tintero-doctor-qwen4.md` — Markdown summary ready to paste into a [Speed report](https://github.com/GodGMN/tintero/issues/new?template=speed_report.yml).
 - `tintero-doctor-qwen4.json` — full anonymized JSON report with per-phase telemetry.
 
 Passing `--model` is optional when attaching to `--url`, but recommended: it lets `doctor` inspect the GGUF header (quant mix, shards, trained context, MTP/PLE tensors) and size prompts with the exact embedded tokenizer instead of character calibration. If your server writes an engine log, you can also pass `--log path\to\engine.log` to parse aggregate expert-cache and host-store counters without exporting any raw log lines.

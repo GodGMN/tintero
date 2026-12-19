@@ -21,6 +21,8 @@ SERIF, SANS, MONO = "P052:style=Bold", "Lato:style=Bold", "Noto Sans Mono:style=
 def read_tables():
     groups = defaultdict(list)
     for line in (ROOT / "docs/RESULTS.md").read_text(encoding="utf-8").splitlines():
+        if line == "---":
+            break
         if line.startswith("## "):
             model = line[3:]
         if not line.startswith("| ") or line.startswith(("| GPU |", "| ---")):
