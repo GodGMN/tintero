@@ -184,14 +184,14 @@ void test_window() {
 }
 
 #ifdef STRATA_USE_HIP
-template <bool Local> void test_attention_tiles() {
+template <bool Local> void test_attention_tiles(int splits, int pos) {
     int device;
     cudaDeviceProp prop{};
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&prop, device));
     if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
-    constexpr int n = Local ? 37 : 7, pos = Local ? 3 * (window + prefill) - 13 : 1031;
-    constexpr int capacity = Local ? window + prefill : pos + n, kv = 256, splits = Local ? 16 : 128;
+    constexpr int n = Local ? 37 : 7, kv = 256;
+    const int capacity = Local ? window + prefill : pos + n;
     Managed<half> cache(2 * capacity * kv);
     Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
     Managed<float> partial(n * 32 * splits * partial_stride);
@@ -234,8 +234,11 @@ int main() try {
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
 #ifdef STRATA_USE_HIP
-    test_attention_tiles<false>();
-    test_attention_tiles<true>();
+    // Cover partially filled tiles, empty splits and every merge width.
+    for (int splits = 16; splits <= max_splits; splits *= 2)
+        test_attention_tiles<false>(splits, 1031);
+    test_attention_tiles<false>(max_splits, max_splits * 16 + 7);
+    test_attention_tiles<true>(16, 3 * (window + prefill) - 13);
 #endif
     test_tree();
     test_winners();
