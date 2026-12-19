@@ -125,7 +125,7 @@ __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups
     tintero::q4k::store_q8_1_value(value, dst, q, scales);
 }
 
-// Single-token decode streams each packed weight once. Keep cache space
+// Decode streams each packed weight once. Keep cache space
 // for the activations shared across output rows.
 __device__ __forceinline__ uint4 stream(const uint4* p) {
 #ifdef GLIMMER_RDNA4_WMMA
@@ -196,7 +196,9 @@ struct Projections {
 // Every tile size uses the same four K splits and FP32 sum order so
 // verification agrees with greedy decoding. Consecutive CTAs reuse the
 // same weights across prompt chunks. Wider tiles need more registers.
-template <int N, bool StageWeights = (N >= 32)>
+// StreamTile is for a single token tile. The packed matrix is read once,
+// so keep the cache available for quantized activations and their scales.
+template <int N, bool StageWeights = (N >= 32), bool StreamTile = false>
 __global__ __launch_bounds__(128, (N > 32   ? 3
                                    : N > 16 ? 4
                                             : 8)) void projection(const __grid_constant__ Projections jobs,
@@ -210,8 +212,8 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
 #else
     const int warp = threadIdx.y;
 #endif
-    const int chunk = blockIdx.x % chunks;
-    int tile_id = blockIdx.x / chunks;
+    const int chunk = StreamTile ? 0 : blockIdx.x % chunks;
+    int tile_id = StreamTile ? blockIdx.x : blockIdx.x / chunks;
     int part = 0;
     while (part + 1 < jobs.count && tile_id >= jobs.parts[part].rows / 16) {
         tile_id -= jobs.parts[part].rows / 16;
@@ -242,11 +244,12 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     float sum[groups * count] = {};
     for (int b = warp; b < blocks; b += 4) {
         const auto& tile = w[tile_id * blocks + b];
-        const uint4 header = N == 1 ? stream(&tile.header[row]) : tile.header[row];
+        const uint4 header = N == 1 || StreamTile ? stream(&tile.header[row]) : tile.header[row];
         uint4 weights[4];
         if constexpr (StageWeights) {
 #pragma unroll
-            for (int p = 0; p < 4; ++p) weights[p] = tile.weights[p][lane];
+            for (int p = 0; p < 4; ++p)
+                weights[p] = StreamTile ? stream(&tile.weights[p][lane]) : tile.weights[p][lane];
         }
         // Unpack all eight Q4_K scales and minima four bytes at a time.
         // The high two bits of each low-group byte belong to groups 4..7.
@@ -309,7 +312,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
             uint4 words;
             if constexpr (StageWeights)
                 words = weights[P];
-            else if constexpr (N == 1)
+            else if constexpr (N == 1 || StreamTile)
                 words = stream(&tile.weights[P][lane]);
             else
                 words = tile.weights[P][lane];

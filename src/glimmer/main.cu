@@ -201,13 +201,17 @@ struct Engine {
                     if (rdna4) {
                         pack_input<N, true><<<(blocks + 15) / 16, dim3(32, 4), 0, stream>>>(
                             input, quant.p, factors, cols / 32, n, swiglu_up);
-                        // Stage all four vectors for target attention and the
-                        // vocabulary head. FFN projections prefer fewer live VGPRs.
-                        if (cols == queries || jobs.count == 4 || jobs.parts[0].rows == vocab)
-                            projection<N, true><<<tiles * chunks, dim3(32, 4), 0, stream>>>(
-                                jobs, quant.p, factors, cols, chunks);
+                        // The 8/16-token dispatch fits in one tile. Stream
+                        // attention weights and stage the target's four-way
+                        // projection and attention output in registers.
+                        if (cols == queries || jobs.count == 4)
+                            projection<N, true, true><<<tiles, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, 1);
+                        else if (jobs.count == 3 || (jobs.count == 2 && jobs.parts[0].rows != ffn))
+                            projection<N, false, true><<<tiles, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, 1);
+                        else if (jobs.parts[0].rows == vocab)
+                            projection<N, true><<<tiles, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, 1);
                         else
-                            projection<N><<<tiles * chunks, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, chunks);
+                            projection<N><<<tiles, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, 1);
                         return;
                     }
                 }
