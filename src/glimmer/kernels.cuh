@@ -28,6 +28,10 @@ __global__ void rms(const float* x, const float* w, float* y, float eps, const f
     __shared__ float factor;
     const int start = blockIdx.x * width;
     float sum = 0;
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+    // Two groups of 13 independent loads keep the 26-term sum in lane order.
+#pragma unroll 13
+#endif
     for (int j = threadIdx.x; j < width; j += 256) sum += x[start + j] * x[start + j];
     sum = Sum(storage).Sum(sum);
     if (!threadIdx.x) factor = rsqrtf(sum / width + eps);
