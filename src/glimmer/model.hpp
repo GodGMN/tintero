@@ -10,6 +10,7 @@ namespace glimmer {
 
 constexpr int width = 6656, ffn = 19968, head = 128, queries = 4096, vocab = 202048;
 constexpr int layers = 52, taps = 5, window = 2048, batch = 16, group = 16, rank = 256;
+constexpr int prefill = 128;
 constexpr int mask_token = 201818, eos = 200001, eot = 200008;
 constexpr float epsilon = 1e-5f, theta = 500000.f;
 constexpr int tap_layers[taps] = {2, 14, 26, 38, 50};
@@ -115,8 +116,8 @@ struct Layout {
             Layer l{};
             l.local = pattern.items[i].u;
             if (l.local != (draft || i % 4 != 3)) throw std::runtime_error("unexpected " + prefix + "window");
-            // Leave room for a full speculative block without evicting any committed prefix.
-            l.capacity = l.local ? window + batch : context;
+            // Leave room for a full prompt chunk without evicting any committed prefix.
+            l.capacity = l.local ? window + prefill : context;
             l.cache = cache_size;
             cache_size += size_t(2) * kv * l.capacity;
             l.q = tensor(prefix + "attn_q.weight", width, queries, 12);

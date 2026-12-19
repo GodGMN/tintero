@@ -37,6 +37,29 @@ struct Model {
         check(cudaMemcpy(weights.p, start, bytes, cudaMemcpyHostToDevice));
     }
 
+    void pack(bool assistant) {
+        // Repack one chunk at a time so the output head needs no second full copy.
+        const size_t scratch = size_t(width) * (assistant ? taps * width : ffn) / 256 * 144;
+        Buffer<PackedTile> tmp(scratch / sizeof(PackedTile));
+        auto convert = [&](Matrix m) {
+            if (m.offset % alignof(PackedTile)) throw std::runtime_error("unaligned Q4_K matrix");
+            const int blocks = m.cols / 256;
+            const int per_chunk = int(scratch / (blocks * 144)) / 16 * 16;
+            for (int i = 0; i < m.rows; i += per_chunk) {
+                const int rows = std::min(per_chunk, m.rows - i);
+                auto* data = weights.p + m.offset + size_t(i) * blocks * 144;
+                pack_weights<<<rows / 16 * blocks, 32>>>(reinterpret_cast<uint32_t*>(data), tmp.p, blocks);
+                check(cudaMemcpyAsync(data, tmp.p, size_t(rows) * blocks * 144, cudaMemcpyDeviceToDevice));
+            }
+        };
+        convert(assistant ? layout.fc : layout.output);
+        for (const auto& layer : layout.blocks) {
+            for (auto m : {layer.q, layer.k, layer.v, layer.out, layer.gate, layer.up, layer.down}) convert(m);
+            if (!assistant) convert(layer.attn_gate);
+        }
+        check(cudaDeviceSynchronize());
+    }
+
     template <class T = float> const T* get(Matrix m) const { return reinterpret_cast<const T*>(weights.p + m.offset); }
 };
 
@@ -44,48 +67,87 @@ struct Engine {
     Model target;
     bool tensor_cores = false;
     std::unique_ptr<Model> draft;
-    Buffer<int> ids{batch};
-    Buffer<float> x{batch * width}, norm{batch * width}, tmp{batch * width}, conv{batch * width};
-    Buffer<float> q{batch * queries}, k{batch * 1024}, v{batch * 1024}, gate{batch * queries},
-        attention{batch * queries};
-    Buffer<float> up{batch * ffn}, act{batch * ffn}, logits{batch * vocab}, features{batch * taps * width};
+    Buffer<int> ids{prefill}, winners{batch};
+    Buffer<Transitions> lattice{1};
+    Buffer<Paths> paths{1};
+    CacheMap map;
+    Buffer<float> x{prefill * width}, norm{prefill * width}, tmp{prefill * width}, conv{prefill * width};
+    Buffer<float> q{prefill * queries}, k{prefill * 1024}, v{prefill * 1024}, gate{prefill * queries},
+        attention{prefill * queries};
+    Buffer<float> up{prefill * ffn}, act{prefill * ffn}, logits{batch * vocab}, features{prefill * taps * width};
     Buffer<float> dynamic{batch * 4 * width / group}, hidden{batch * rank};
-    Buffer<int8_t> quant{batch * taps * width};
+    Buffer<int8_t> quant{prefill * taps * width};
+    Buffer<float2> packed_scales{prefill * taps * width / 32};
     Buffer<half2> scales{batch * taps * width / 32};
     Buffer<uint64_t> keys{batch * 4096}, reduced{batch * 128};
     Buffer<qwen4::RankedLogit> top{batch * qwen4::shortlist};
 
     Engine(const char* path, int context, const char* assistant) : target(strata::GgufFile(path), false, context) {
+        for (int i = 0; i < layers; ++i) {
+            map.offsets[i] = target.layout.blocks[i].cache;
+            map.capacities[i] = target.layout.blocks[i].capacity;
+        }
         cudaFuncAttributes kernel{};
         check(cudaFuncGetAttributes(&kernel, projection<8>));
         tensor_cores = kernel.ptxVersion >= 80 && !std::getenv("TINTERO_GLIMMER_DP4A");
+        if (tensor_cores) target.pack(false);
         if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context);
+        if (draft && tensor_cores) draft->pack(true);
+        check(cudaMemset(lattice.p, 0, sizeof(Transitions)));
+        check(cudaMemset(quant.p, 0, prefill * taps * width));
+        check(cudaMemset(packed_scales.p, 0, prefill * taps * width / 32 * sizeof(float2)));
+        check(cudaMemset(scales.p, 0, batch * taps * width / 32 * sizeof(half2)));
     }
 
-    void linear(const Model& model, Matrix m, const float* input, float* output, int n) {
-        using namespace tintero::q4k;
-        const int blocks = n * m.cols / 32;
-        quantize_to_q8_1_kernel<float><<<(blocks + 3) / 4, dim3(32, 4)>>>(input, quant.p, scales.p, blocks);
+    struct Product {
+        Matrix m;
+        float* output;
+    };
+
+    void project(const Model& model, const float* input, int n, std::initializer_list<Product> products) {
+        if (products.size() == 0 || products.size() > 4) throw std::logic_error("invalid projection group");
+        const int cols = products.begin()->m.cols;
+        const int blocks = n * cols / 32;
+        if (tensor_cores) {
+            Projections jobs{};
+            int tiles = 0;
+            for (auto [m, output] : products) {
+                if (m.cols != cols) throw std::logic_error("inconsistent projection input widths");
+                jobs.parts[jobs.count++] = {model.get<PackedTile>(m), output, m.rows};
+                tiles += m.rows / 16;
+            }
+            auto multiply = [&]<int N>() {
+                const int chunks = (n + N - 1) / N;
+                Scale<N>* factors;
+                if constexpr (N > 16)
+                    factors = packed_scales.p;
+                else
+                    factors = scales.p;
+                pack_input<N><<<(blocks + 3) / 4, dim3(32, 4)>>>(input, quant.p, factors, cols / 32, n);
+                projection<N><<<tiles * chunks, dim3(32, 4)>>>(jobs, quant.p, factors, cols, chunks);
+            };
+            if (n == 1)
+                multiply.operator()<1>();
+            else if (n <= 8)
+                multiply.operator()<8>();
+            else if (n <= 16)
+                multiply.operator()<16>();
+            else if (n <= 32)
+                multiply.operator()<32>();
+            else
+                multiply.operator()<64>();
+            return;
+        }
+        tintero::q4k::quantize_to_q8_1_kernel<float>
+            <<<(blocks + 3) / 4, dim3(32, 4)>>>(input, quant.p, scales.p, blocks);
         auto multiply = [&]<int N>() {
-            if (n < N) {
-                check(cudaMemsetAsync(quant.p + n * m.cols, 0, (N - n) * m.cols));
-                check(cudaMemsetAsync(scales.p + blocks, 0, (N - n) * m.cols / 32 * sizeof(half2)));
-            }
-            if constexpr (N >= 8) {
-                if (tensor_cores) {
-                    projection<N><<<m.rows / 16, dim3(32, 4)>>>(model.get<uint8_t>(m), quant.p, scales.p, output,
-                                                                m.cols, m.rows);
-                    return;
-                }
-            }
-            gemv_q4k_q8_1_multi_rows_kernel<N><<<(m.rows + 7) / 8, dim3(32, 8)>>>(
-                model.get<uint8_t>(m), m.cols / 256 * 144, quant.p, scales.p, output, m.cols, m.rows);
+            for (auto [m, output] : products)
+                tintero::q4k::gemv_q4k_q8_1_multi_rows_kernel<N><<<(m.rows + 7) / 8, dim3(32, 8)>>>(
+                    model.get<uint8_t>(m), m.cols / 256 * 144, quant.p, scales.p, output, m.cols, m.rows);
         };
-        if (tensor_cores && n == 1)
-            single_projection<<<m.rows / 8, dim3(32, 8)>>>(model.get<uint8_t>(m), quant.p, scales.p, output, m.cols);
-        else if (n == 1)
+        if (n == 1)
             multiply.operator()<1>();
-        else if (n <= 4 && !tensor_cores)
+        else if (n <= 4)
             multiply.operator()<4>();
         else if (n <= 8)
             multiply.operator()<8>();
@@ -93,25 +155,35 @@ struct Engine {
             multiply.operator()<16>();
     }
 
-    void write_kv(Model& model, const Layer& l, const float* input, int pos, int n) {
-        linear(model, l.k, input, k.p, n);
-        linear(model, l.v, input, v.p, n);
+    void linear(const Model& model, Matrix m, const float* input, float* output, int n) {
+        project(model, input, n, {{m, output}});
+    }
+
+    void project_attention(Model& model, const Layer& l, const float* input, int pos, int n,
+                           const Paths* tree = nullptr, bool only_kv = false) {
+        if (only_kv)
+            project(model, input, n, {{l.k, k.p}, {l.v, v.p}});
+        else if (&model == &target)
+            project(model, input, n, {{l.k, k.p}, {l.v, v.p}, {l.q, q.p}, {l.attn_gate, gate.p}});
+        else
+            project(model, input, n, {{l.k, k.p}, {l.v, v.p}, {l.q, q.p}});
         norm_rope<<<dim3(l.k.rows / head, n), head / 2>>>(k.p, model.get(l.k_norm), pos, l.local, &model != &target,
-                                                          model.cache.p + l.cache, l.capacity, v.p);
+                                                          model.cache.p + l.cache, l.capacity, v.p, tree);
     }
 
     void inject(int pos, int n) {
         const auto& layout = draft->layout;
         linear(*draft, layout.fc, features.p, tmp.p, n);
         rms<<<n, 256>>>(tmp.p, draft->get(layout.enc_norm), norm.p, epsilon);
-        for (const auto& layer : layout.blocks) write_kv(*draft, layer, norm.p, pos, n);
+        for (const auto& layer : layout.blocks) project_attention(*draft, layer, norm.p, pos, n, nullptr, true);
     }
 
     void bf16(Matrix m, const float* input, float* out, int n) {
-        project_bf16<<<dim3(m.rows / 8, n), dim3(32, 8)>>>(draft->get<__nv_bfloat16>(m), input, out, m.rows);
+        project_bf16<<<dim3(m.rows / 4, (n + 7) / 8), dim3(32, 2)>>>(draft->get<__nv_bfloat16>(m), input, out, m.rows,
+                                                                     n);
     }
 
-    void forward(Model& model, int pos, int n, int outputs) {
+    void forward(Model& model, int pos, int n, int outputs, const Paths* tree = nullptr) {
         const bool proposing = &model != &target;
         embed<<<dim3(width / 256, n), 256>>>(target.get<uint8_t>(target.layout.embedding), ids.p, x.p);
         if (!proposing) rms<<<n, 256>>>(x.p, nullptr, x.p, epsilon);
@@ -137,19 +209,16 @@ struct Engine {
                     rms<<<n, 256>>>(tmp.p, model.get(weight), x.p, 1e-8f, x.p);
             };
             const float* input = pre(l.attn_norm, l.attn_conv, l.attn_base);
-            write_kv(model, l, input, pos, n);
-            linear(model, l.q, input, q.p, n);
+            project_attention(model, l, input, pos, n, tree);
             norm_rope<<<dim3(queries / head, n), head / 2>>>(q.p, model.get(l.q_norm), pos, l.local, proposing, nullptr,
-                                                             0, nullptr);
-            if (!proposing) linear(model, l.attn_gate, input, gate.p, n);
+                                                             0, nullptr, tree);
             attend<<<dim3(queries / head, n), dim3(32, 8)>>>(q.p, model.cache.p + l.cache, proposing ? nullptr : gate.p,
-                                                             attention.p, pos, l.capacity, l.k.rows, l.local,
-                                                             proposing);
+                                                             attention.p, pos, l.capacity, l.k.rows, l.local, proposing,
+                                                             tree);
             linear(model, l.out, attention.p, tmp.p, n);
             post(l.post_attn, l.attn_base);
             input = pre(l.ffn_norm, l.ffn_conv, l.ffn_base);
-            linear(model, l.gate, input, act.p, n);
-            linear(model, l.up, input, up.p, n);
+            project(model, input, n, {{l.gate, act.p}, {l.up, up.p}});
             swiglu<<<n * ffn / 256, 256>>>(act.p, up.p);
             linear(model, l.down, act.p, tmp.p, n);
             post(l.post_ffn, l.ffn_base);
@@ -164,23 +233,20 @@ struct Engine {
 
         using namespace qwen4;
         constexpr int tiles = (vocab + top_tile - 1) / top_tile;
-        constexpr int groups = (tiles * shortlist + top_tile - 1) / top_tile;
-        reduce_top20<true><<<dim3(tiles, outputs), 128>>>(logits.p, nullptr, vocab, keys.p);
-        reduce_top20<false><<<dim3(groups, outputs), 128>>>(nullptr, keys.p, tiles * shortlist, reduced.p);
-        reduce_top20<false><<<dim3(1, outputs), 128>>>(nullptr, reduced.p, groups * shortlist, keys.p);
-        gather_top20<<<outputs, shortlist>>>(logits.p, vocab, keys.p, top.p);
+        if (proposing) {
+            select_top20(logits.p, outputs, vocab, keys.p, reduced.p, top.p, nullptr);
+        } else {
+            best_token<true><<<dim3(tiles, outputs), 256>>>(logits.p, keys.p, winners.p);
+            best_token<false><<<dim3(1, outputs), 256>>>(nullptr, keys.p, winners.p);
+        }
         check(cudaGetLastError());
     }
 
     std::vector<int> predict(int n) {
-        std::vector<qwen4::RankedLogit> result(n * qwen4::shortlist);
-        check(cudaMemcpy(result.data(), top.p, result.size() * sizeof(result[0]), cudaMemcpyDeviceToHost));
-        std::vector<int> tokens;
-        for (int i = 0; i < n; ++i) {
-            int id = result[i * qwen4::shortlist].id;
+        std::vector<int> tokens(n);
+        check(cudaMemcpy(tokens.data(), winners.p, n * sizeof(int), cudaMemcpyDeviceToHost));
+        for (int id : tokens)
             if (id < 0) throw std::runtime_error("non-finite logits");
-            tokens.push_back(id);
-        }
         return tokens;
     }
 
@@ -204,7 +270,7 @@ struct Engine {
                 std::cout << "DONE 0 " << prompt.size() << " 0 0 cancel 0 0 0" << std::endl;
                 return;
             }
-            int n = std::min(batch, int(prompt.size()) - pos);
+            int n = std::min(tensor_cores ? prefill : batch, int(prompt.size()) - pos);
             check(cudaMemcpy(ids.p, prompt.data() + pos, n * sizeof(int), cudaMemcpyHostToDevice));
             forward(target, pos, n, pos + n == int(prompt.size()));
             if (draft) inject(pos, n);
@@ -229,29 +295,41 @@ struct Engine {
             block[0] = tokens.back();
             int n = std::min(1 + proposals, limit - int(tokens.size()));
             check(cudaMemcpy(ids.p, block, batch * sizeof(int), cudaMemcpyHostToDevice));
+            Tree tree;
             if (n > 1) {
-                forward(*draft, pos, batch, batch);
+                forward(*draft, pos, n, n);
                 const auto& d = draft->layout;
-                bf16(d.selector, norm.p, hidden.p, batch);
-                select_draft<<<1, dim3(32, 16)>>>(top.p, hidden.p, draft->get<__nv_bfloat16>(d.predecessor),
-                                                  draft->get<__nv_bfloat16>(d.successor), ids.p, n);
-                check(cudaMemcpy(block, ids.p, n * sizeof(int), cudaMemcpyDeviceToHost));
-                for (int j = 1; j < n; ++j)
-                    if (block[j] < 0) throw std::runtime_error("non-finite draft logits");
+                bf16(d.selector, norm.p, hidden.p, n);
+                score_transitions<<<dim3(n - 1, candidates), dim3(32, candidates)>>>(
+                    top.p, hidden.p, draft->get<__nv_bfloat16>(d.predecessor), draft->get<__nv_bfloat16>(d.successor),
+                    block[0], lattice.p);
+                Transitions scores;
+                check(cudaMemcpy(&scores, lattice.p, sizeof(scores), cudaMemcpyDeviceToHost));
+                tree.build(scores, block[0], n);
+                check(cudaMemcpy(ids.p, tree.ids, n * sizeof(int), cudaMemcpyHostToDevice));
+                check(cudaMemcpy(paths.p, &tree.paths, sizeof(Paths), cudaMemcpyHostToDevice));
             }
-            forward(target, pos, n, n);
+            forward(target, pos, n, n, n > 1 ? paths.p : nullptr);
             auto predictions = predict(n);
             offered += n - 1;
-            int committed = 0;
-            for (int j = 0; j < n; ++j) {
-                tokens.push_back(predictions[j]);
-                if (serving) std::cout << "T " << predictions[j] << std::endl;
+            int committed = 0, node = 0;
+            while (true) {
+                const int id = predictions[node];
+                tokens.push_back(id);
+                if (serving) std::cout << "T " << id << std::endl;
                 ++committed;
-                if (j + 1 == n || predictions[j] != block[j + 1]) break;
+                const int next = tree.child(node, id, n);
+                if (next < 0) break;
                 ++accepted;
                 if (done()) break;
+                node = next;
             }
-            if (draft && !done()) inject(pos, committed);
+            if (draft && !done()) {
+                if (node != committed - 1)
+                    commit_path<<<layers + taps * width / 256, 256>>>(paths.p, node, pos, map, target.cache.p,
+                                                                      features.p);
+                inject(pos, committed);
+            }
             pos += committed;
         }
         const auto end = Clock::now();

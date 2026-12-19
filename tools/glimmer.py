@@ -97,7 +97,7 @@ def main(argv=None, prog=None):
     parser.add_argument("--tokens", type=int, default=192)
     parser.add_argument("--context", type=int, default=8192)
     parser.add_argument("--draft")
-    parser.add_argument("--width", type=int, choices=range(1, 16), default=7)
+    parser.add_argument("--width", type=int, choices=range(1, 16), default=15)
     backend = parser.add_mutually_exclusive_group()
     backend.add_argument("--server", help="llama-server binary for reference benchmarks")
     backend.add_argument("--exe", default="build/tintero-glimmer")

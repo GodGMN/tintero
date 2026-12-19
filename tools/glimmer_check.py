@@ -17,6 +17,7 @@ def main():
     parser.add_argument("--reference", required=True, help="compiled tests/glimmer_logits.cpp")
     parser.add_argument("--exe", default="build/tintero-glimmer")
     parser.add_argument("--draft")
+    parser.add_argument("--width", type=int, choices=range(1, 16), default=15)
     parser.add_argument("--long", action="store_true", help="cross the 2048-token local attention window")
     args = parser.parse_args()
     metadata = GGUFFile(args.model).metadata
@@ -36,7 +37,7 @@ def main():
     def evaluate(draft, dump):
         cmd = [args.exe, args.model, "8192"]
         if draft:
-            cmd.extend([draft, "7"])
+            cmd.extend([draft, str(args.width)])
         requests = "".join("32 1 " + line for line in lines)
         result = subprocess.check_output(cmd, input=requests, text=True,
                                          env=dict(os.environ, TINTERO_GLIMMER_LOGITS=str(dump)))

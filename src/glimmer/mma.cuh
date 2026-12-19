@@ -5,94 +5,143 @@
 
 namespace glimmer {
 
-// Match the tensor-core reduction order for one token. A lane owns one
-// 32-column dot, and each set of eight lanes walks one of the four K splits.
-__global__ void single_projection(const uint8_t* w, const int8_t* x, const half2* ds, float* out, int k) {
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
-    const int lane = threadIdx.x, j = lane % 8;
-    const int blocks = k / 256;
-    float sum = 0;
-    for (int start = 0; start < blocks; start += 4) {
-        const int b = start + lane / 8;
-        const int idx = min(b, blocks - 1);
-        const auto* block = w + (size_t(row) * blocks + idx) * 144;
-        const auto* s = block + 4;
-        const auto* packed = reinterpret_cast<const uint32_t*>(block + 16 + (j / 2) * 32);
-        const auto* input = reinterpret_cast<const int*>(x + idx * 256 + j * 32);
-        int dot = 0;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) dot = __dp4a(int((packed[i] >> ((j % 2) * 4)) & 0x0f0f0f0f), input[i], dot);
-        const float2 d = __half22float2(ds[idx * 8 + j]);
-        float scale =
-            tintero::q4k::load_half_u8(block) * (j < 4 ? s[j] & 63 : (s[j + 4] & 15) | ((s[j - 4] >> 6) << 4));
-        float bias =
-            tintero::q4k::load_half_u8(block + 2) * (j < 4 ? s[j + 4] & 63 : (s[j + 4] >> 4) | ((s[j] >> 6) << 4));
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float dx = __shfl_sync(0xffffffff, scale * d.x, i, 8);
-            const float m = __shfl_sync(0xffffffff, bias, i, 8);
-            const float sy = __shfl_sync(0xffffffff, d.y, i, 8);
-            const float val = __shfl_sync(0xffffffff, float(dot), i, 8);
-            if (b < blocks) sum = fmaf(dx, val, fmaf(-m, sy, sum));
-        }
+// Reorder the GGUF bytes once at load time. Each MMA warp reads a
+// 16-by-256 tile, with all four registers of an A fragment in one vector.
+struct PackedTile {
+    uint4 header[16];
+    uint4 weights[4][32];
+};
+static_assert(sizeof(PackedTile) == 16 * 144);
+
+__global__ void pack_weights(const uint32_t* src, PackedTile* dst, int blocks) {
+    const int lane = threadIdx.x, row = lane / 4;
+    const int b = blockIdx.x % blocks;
+    const auto* lo = src + ((blockIdx.x / blocks * 16 + row) * blocks + b) * 36;
+    const auto* hi = lo + 8 * blocks * 36;
+    auto& tile = dst[blockIdx.x];
+    if (lane % 4 == 0) {
+        tile.header[row] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        tile.header[row + 8] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
     }
-    float total = 0;
-    for (int i = 0; i < 4; ++i) total += __shfl_sync(0xffffffff, sum, 8 * i);
-    if (!lane) out[row] = total;
+    for (int p = 0; p < 4; ++p) {
+        const int j = 4 + p * 8 + lane % 4;
+        tile.weights[p][lane] = make_uint4(lo[j], hi[j], lo[j + 4], hi[j + 4]);
+    }
 }
 
-// Four warps share the K dimension. Each warp covers 16 rows and 8 or 16
-// tokens, with one signed INT8 tensor-core operation per 32-column group.
+// Keep the Q8_1 rounding for every tile size. Large prompt tiles amortize
+// conversion by expanding the rounded scales once when packing activations.
+template <int N> using Scale = std::conditional_t<(N > 16), float2, half2>;
+
+// Only the live columns of each MMA result are consumed.
+template <int N> __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups, int n) {
+    const int g = blockIdx.x * blockDim.y + threadIdx.y;
+    if (g >= groups * n) return;
+    const int t = g / groups, j = g % groups;
+    const int dst = (t / 8 * groups + j) * (N == 1 ? 1 : 8) + t % 8;
+    // Pair the two words consumed by the same lane of mma.m16n8k32.
+    const int lane = threadIdx.x;
+    const int i = lane % 4 + lane / 8 * 4 + (lane / 4 % 2) * 16;
+    tintero::q4k::store_q8_1_value(src[g * 32 + i], dst, q, ds);
+}
+
+template <int J> __device__ __forceinline__ float2 factors(uint4 h) {
+    const int lo = 8 * (J % 4);
+    const int s = J < 4 ? (h.y >> lo) & 63 : ((h.w >> lo) & 15) | (((h.y >> lo) >> 6 & 3) << 4);
+    const int m = J < 4 ? (h.z >> lo) & 63 : ((h.w >> (lo + 4)) & 15) | (((h.z >> lo) >> 6 & 3) << 4);
+    return make_float2(__half2float(__ushort_as_half(h.x)) * s, __half2float(__ushort_as_half(h.x >> 16)) * m);
+}
+
+template <int N, int J>
+__device__ __forceinline__ void accumulate(float (&sum)[N > 8 ? N / 8 : 1][4], uint4 words, uint4 low, uint4 high,
+                                           const int8_t* x, const Scale<N>* ds, int k, int b, int lane) {
+    constexpr int shift = (J % 2) * 4;
+    constexpr uint32_t mask = 0x0f0f0f0f;
+    const uint32_t a[] = {(words.x >> shift) & mask, (words.y >> shift) & mask, (words.z >> shift) & mask,
+                          (words.w >> shift) & mask};
+    const float2 s[] = {factors<J>(low), factors<J>(high)};
+#pragma unroll
+    for (int t = 0; t < (N > 8 ? N / 8 : 1); ++t) {
+        const int idx = (t * (k / 32) + 8 * b + J) * (N == 1 ? 1 : 8);
+        const auto input = reinterpret_cast<const uint2*>(x)[(idx + (N == 1 ? 0 : lane / 4)) * 4 + lane % 4];
+        int32_t dot[4] = {};
+        ik2::k::mma16832_s8(dot, a, input.x, input.y);
+        struct alignas(2 * sizeof(Scale<N>)) Pair {
+            Scale<N> values[2];
+        };
+        Pair scales;
+        if constexpr (N == 1)
+            scales.values[0] = ds[idx];
+        else
+            scales = reinterpret_cast<const Pair*>(ds + idx)[lane % 4];
+#pragma unroll
+        for (int c = 0; c < (N == 1 ? 1 : 2); ++c) {
+            float2 d;
+            if constexpr (N > 16)
+                d = scales.values[c];
+            else
+                d = __half22float2(scales.values[c]);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                auto& acc = sum[t][2 * r + c];
+                acc = fmaf(s[r].x * d.x, float(dot[2 * r + c]), fmaf(-s[r].y, d.y, acc));
+            }
+        }
+    }
+}
+
+struct Projections {
+    struct Part {
+        const PackedTile* weights;
+        float* output;
+        int rows;
+    } parts[4];
+    int count;
+};
+
+// Every tile size uses the same four K splits and FP32 sum order so
+// verification agrees with greedy decoding. Consecutive CTAs reuse the
+// same weights across prompt chunks. Wider tiles need more registers.
 template <int N>
-__global__ void projection(const uint8_t* w, const int8_t* x, const half2* ds, float* out, int k, int rows) {
-    constexpr int tiles = N / 8;
+__global__ __launch_bounds__(128, (N > 32   ? 3
+                                   : N > 16 ? 4
+                                            : 8)) void projection(const __grid_constant__ Projections jobs,
+                                                                  const int8_t* __restrict__ x,
+                                                                  const Scale<N>* __restrict__ ds, int k, int chunks) {
+    constexpr int tiles = N > 8 ? N / 8 : 1;
     const int lane = threadIdx.x, warp = threadIdx.y;
-    const int row = blockIdx.x * 16 + lane / 4, col = lane % 4;
+    const int chunk = blockIdx.x % chunks;
+    int tile_id = blockIdx.x / chunks;
+    int part = 0;
+    while (part + 1 < jobs.count && tile_id >= jobs.parts[part].rows / 16) {
+        tile_id -= jobs.parts[part].rows / 16;
+        ++part;
+    }
+    const auto [w, output, rows] = jobs.parts[part];
+    float* out = output + chunk * N * rows;
+    x += chunk * N * k;
+    ds += chunk * N * (k / 32);
+    const int row = tile_id * 16 + lane / 4, col = lane % 4;
     const int blocks = k / 256;
     float sum[tiles][4] = {};
     for (int b = warp; b < blocks; b += 4) {
-        const auto* lo = w + (size_t(row) * blocks + b) * 144;
-        const auto* hi = lo + 8 * blocks * 144;
-        const float delta[2] = {tintero::q4k::load_half_u8(lo), tintero::q4k::load_half_u8(hi)};
-        const float offset[2] = {tintero::q4k::load_half_u8(lo + 2), tintero::q4k::load_half_u8(hi + 2)};
-#pragma unroll
-        for (int pair = 0; pair < 4; ++pair) {
-            const int index = 4 + 8 * pair + col;
-            const auto* first = reinterpret_cast<const uint32_t*>(lo) + index;
-            const auto* second = reinterpret_cast<const uint32_t*>(hi) + index;
-            const uint32_t words[4] = {first[0], second[0], first[4], second[4]};
-#pragma unroll
-            for (int high = 0; high < 2; ++high) {
-                const int j = pair * 2 + high;
-                uint32_t a[4];
-                for (int r = 0; r < 4; ++r) a[r] = (words[r] >> (high * 4)) & 0x0f0f0f0f;
-                float scale[2], bias[2];
-                for (int r = 0; r < 2; ++r) {
-                    const auto* s = (r ? hi : lo) + 4;
-                    scale[r] = delta[r] * (j < 4 ? s[j] & 63 : (s[j + 4] & 15) | ((s[j - 4] >> 6) << 4));
-                    bias[r] = offset[r] * (j < 4 ? s[j + 4] & 63 : (s[j + 4] >> 4) | ((s[j] >> 6) << 4));
-                }
-#pragma unroll
-                for (int t = 0; t < tiles; ++t) {
-                    const auto* input =
-                        reinterpret_cast<const uint32_t*>(x + (8 * t + lane / 4) * k + 256 * b + 32 * j) + col;
-                    int32_t dot[4] = {};
-                    ik2::k::mma16832_s8(dot, a, input[0], input[4]);
-                    for (int c = 0; c < 2; ++c) {
-                        float2 d = __half22float2(ds[(8 * t + 2 * col + c) * (k / 32) + 8 * b + j]);
-                        for (int r = 0; r < 2; ++r) {
-                            auto& acc = sum[t][2 * r + c];
-                            acc = fmaf(scale[r] * d.x, float(dot[2 * r + c]), fmaf(-bias[r], d.y, acc));
-                        }
-                    }
-                }
-            }
-        }
+        const auto& tile = w[tile_id * blocks + b];
+        const uint4 lo = __ldcs(&tile.header[lane / 4]), hi = __ldcs(&tile.header[lane / 4 + 8]);
+        auto pair = [&]<int P>() {
+            const uint4 words = __ldcs(&tile.weights[P][lane]);
+            accumulate<N, P * 2>(sum, words, lo, hi, x, ds, k, b, lane);
+            accumulate<N, P * 2 + 1>(sum, words, lo, hi, x, ds, k, b, lane);
+        };
+        pair.template operator()<0>();
+        pair.template operator()<1>();
+        pair.template operator()<2>();
+        pair.template operator()<3>();
     }
     __shared__ float partial[4][tiles][4][32];
     for (int t = 0; t < tiles; ++t)
         for (int i = 0; i < 4; ++i) partial[warp][t][i][lane] = sum[t][i];
     __syncthreads();
+    if (N == 1 && (col || warp % 2)) return;
     for (int t = 0; t < tiles; ++t) {
         float total = 0;
         for (int i = 0; i < 4; ++i) total += partial[i][t][warp][lane];

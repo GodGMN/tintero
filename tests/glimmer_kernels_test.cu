@@ -36,24 +36,132 @@ void test_projection(int cols) {
     quantize_to_q8_1_kernel<float><<<cols * batch / 128, dim3(32, 4)>>>(input.p, quant.p, ds.p, cols * batch / 32);
     gemv_q4k_q8_1_multi_rows_kernel<16>
         <<<rows / 8, dim3(32, 8)>>>(weights.p, blocks * 144, quant.p, ds.p, ref.p, cols, rows);
-    projection<16><<<rows / 16, dim3(32, 4)>>>(weights.p, quant.p, ds.p, actual.p, cols, rows);
+    Managed<PackedTile> packed(rows / 16 * blocks);
+    pack_weights<<<rows / 16 * blocks, 32>>>(reinterpret_cast<uint32_t*>(weights.p), packed.p, blocks);
+    pack_input<16><<<cols * batch / 128, dim3(32, 4)>>>(input.p, quant.p, ds.p, cols / 32, batch);
+    Projections jobs{};
+    jobs.count = 1;
+    jobs.parts[0] = {packed.p, actual.p, rows};
+    projection<16><<<rows / 16, dim3(32, 4)>>>(jobs, quant.p, ds.p, cols, 1);
     check(cudaDeviceSynchronize());
     for (int i = 0; i < batch * rows; ++i) {
         if (!(std::abs(ref.p[i] - actual.p[i]) < 0.002f))
             throw std::runtime_error("MMA differs from DP4A at " + std::to_string(i));
     }
     std::vector<float> expected(actual.p, actual.p + batch * rows);
-    projection<8><<<rows / 16, dim3(32, 4)>>>(weights.p, quant.p, ds.p, actual.p, cols, rows);
+    pack_input<8><<<cols * 8 / 128, dim3(32, 4)>>>(input.p, quant.p, ds.p, cols / 32, 8);
+    projection<8><<<rows / 16, dim3(32, 4)>>>(jobs, quant.p, ds.p, cols, 1);
     check(cudaDeviceSynchronize());
     if (!std::equal(actual.p, actual.p + 8 * rows, expected.begin()))
         throw std::runtime_error("8 and 16 token projections differ");
     for (int i = 0; i < batch; ++i) {
-        single_projection<<<rows / 8, dim3(32, 8)>>>(weights.p, quant.p + i * cols, ds.p + i * cols / 32,
-                                                     actual.p + i * rows, cols);
+        pack_input<1><<<cols / 128, dim3(32, 4)>>>(input.p + i * cols, quant.p, ds.p, cols / 32, 1);
+        jobs.parts[0].output = actual.p + i * rows;
+        projection<1><<<rows / 16, dim3(32, 4)>>>(jobs, quant.p, ds.p, cols, 1);
     }
     check(cudaDeviceSynchronize());
     if (!std::equal(actual.p, actual.p + batch * rows, expected.begin()))
         throw std::runtime_error("single and batched projections differ");
+
+    // Two token chunks and a pair of matrices, including a partial final chunk.
+    auto check_group = [&]<int N>() {
+        constexpr int n = 2 * N - 9;
+        Managed<float> input2(2 * N * cols), out2(2 * N * rows), second(2 * N * rows);
+        Managed<int8_t> quant2(2 * N * cols);
+        Managed<Scale<N>> ds2(2 * N * cols / 32);
+        for (int i = 0; i < 2 * N; ++i)
+            std::copy_n(input.p + ((i + i / batch) % batch) * cols, cols, input2.p + i * cols);
+        check(cudaMemset(quant2.p, 0, 2 * N * cols));
+        check(cudaMemset(ds2.p, 0, 2 * N * cols / 32 * sizeof(Scale<N>)));
+        pack_input<N><<<cols * n / 128, dim3(32, 4)>>>(input2.p, quant2.p, ds2.p, cols / 32, n);
+        jobs.count = 2;
+        jobs.parts[0] = {packed.p, out2.p, rows};
+        jobs.parts[1] = {packed.p + blocks, second.p, rows / 2};
+        projection<N><<<6, dim3(32, 4)>>>(jobs, quant2.p, ds2.p, cols, 2);
+        check(cudaDeviceSynchronize());
+        for (int i = 0; i < n; ++i) {
+            const auto* ref_row = expected.data() + ((i + i / batch) % batch) * rows;
+            if (!std::equal(ref_row, ref_row + rows, out2.p + i * rows) ||
+                !std::equal(ref_row + rows / 2, ref_row + rows, second.p + i * rows / 2))
+                throw std::runtime_error("grouped prefill mismatch");
+        }
+    };
+    check_group.operator()<16>();
+    check_group.operator()<32>();
+    check_group.operator()<64>();
+}
+
+Tree branching_tree() {
+    Transitions lattice{};
+    for (int d = 0; d < batch; ++d)
+        for (int j = 0; j < candidates; ++j) lattice.ids[d][j] = 100 * d + j;
+    lattice.scores[1][0][0] = 21;
+    lattice.scores[1][0][1] = 20;
+    // The second child has a nearly certain continuation. The first is uniform.
+    lattice.scores[2][1][5] = 20;
+    Tree tree;
+    tree.build(lattice, 42, 4);
+    if (tree.ids[0] != 42 || tree.child(0, 100, 4) != 1 || tree.child(0, 101, 4) != 2 || tree.child(1, 205, 4) != -1 ||
+        tree.child(2, 205, 4) != 3 || tree.paths.depth[3] != 2 || tree.paths.slot[3][1] != 2 ||
+        tree.paths.slot[3][2] != 3)
+        throw std::runtime_error("incorrect proposal tree");
+    return tree;
+}
+
+void test_tree() {
+    constexpr int capacity = window + batch, kv = 256, pos = capacity - 2;
+    Managed<Paths> paths(1);
+    *paths.p = branching_tree().paths;
+    Managed<half> cache(2 * capacity * kv * layers);
+    Managed<float> query(batch * queries), output(batch * queries), features(4 * taps * width);
+    std::fill_n(query.p, batch * queries, 0.f);
+    std::fill_n(cache.p, 2 * capacity * kv, half(0.f));
+    for (int j = 0; j < 4; ++j) {
+        const int row = (pos + j) % capacity;
+        std::fill_n(cache.p + row * kv, kv, half(j));
+        std::fill_n(cache.p + (row + capacity) * kv, kv, half(float(1 << j)));
+        std::fill_n(features.p + j * taps * width, taps * width, float(j));
+    }
+    attend<<<dim3(queries / head, 4), dim3(32, 8)>>>(query.p, cache.p, nullptr, output.p, pos, capacity, kv, true,
+                                                     false, paths.p);
+    check(cudaDeviceSynchronize());
+    constexpr int numerators[] = {1, 3, 5, 13};
+    for (int j = 0; j < 4 * queries; ++j)
+        if (output.p[j] != float(numerators[j / queries]) / window)
+            throw std::runtime_error("attention crossed branches");
+
+    CacheMap map{};
+    for (int i = 0; i < layers; ++i) {
+        map.capacities[i] = capacity;
+        map.offsets[i] = 2 * capacity * kv * i;
+    }
+    check(cudaMemset(cache.p + 2 * capacity * kv, 0, (layers - 1) * 2 * capacity * kv * sizeof(half)));
+    commit_path<<<layers + taps * width / 256, 256>>>(paths.p, 3, pos, map, cache.p, features.p);
+    check(cudaDeviceSynchronize());
+    for (int j = 1; j <= 2; ++j) {
+        for (int c = 0; c < taps * width; ++c)
+            if (features.p[j * taps * width + c] != j + 1) throw std::runtime_error("incorrect draft feature path");
+        const int row = (pos + j) % capacity;
+        for (int c = 0; c < kv; ++c)
+            if (float(cache.p[row * kv + c]) != j + 1 || float(cache.p[(row + capacity) * kv + c]) != (1 << (j + 1)))
+                throw std::runtime_error("incorrect branch after KV ring wrap");
+    }
+}
+
+void test_winners() {
+    constexpr int tiles = (vocab + qwen4::top_tile - 1) / qwen4::top_tile;
+    Managed<float> logits(3 * vocab);
+    Managed<uint64_t> keys(3 * tiles);
+    Managed<int> winners(3);
+    std::fill_n(logits.p, 3 * vocab, -10.f);
+    logits.p[23] = logits.p[vocab - 2] = 4.f;
+    logits.p[2 * vocab - 1] = -1.f;
+    logits.p[3 * vocab - 1] = NAN;
+    best_token<true><<<dim3(tiles, 3), 256>>>(logits.p, keys.p, winners.p);
+    best_token<false><<<dim3(1, 3), 256>>>(nullptr, keys.p, winners.p);
+    check(cudaDeviceSynchronize());
+    if (winners.p[0] != 23 || winners.p[1] != vocab - 1 || winners.p[2] != -1)
+        throw std::runtime_error("incorrect target tie, tail or invalid logit");
 }
 
 void test_window() {
@@ -81,7 +189,9 @@ int main() try {
     if (attr.ptxVersion < 80) return 77;
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
-    std::cout << "Glimmer projections and wrapped local attention passed\n";
+    test_tree();
+    test_winners();
+    std::cout << "Glimmer projections, branch selection, KV compaction and local attention passed\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

@@ -92,7 +92,8 @@ __device__ __forceinline__ void dot_q4k_q8_1_rows(const uint8_t* __restrict__ ro
 
 // One wave owns a Q8_1 block. Keep the same rounding and scaled sum for
 // stored activations and values produced in registers by the shared expert.
-__device__ __forceinline__ void store_q8_1_value(float v, int b, int8_t* q_out, __half2* ds_out) {
+template <typename Scale>
+__device__ __forceinline__ void store_q8_1_value(float v, int b, int8_t* q_out, Scale* ds_out) {
     const int lane = threadIdx.x;
     const size_t base = size_t(b) * 32 + lane;
     float amax = fabsf(v);
@@ -106,7 +107,12 @@ __device__ __forceinline__ void store_q8_1_value(float v, int b, int8_t* q_out, 
     int qsum = q;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xffffffff, qsum, off);
-    if (lane == 0) ds_out[b] = __floats2half2_rn(d, d * float(qsum));
+    if (lane == 0) {
+        const auto scale = __floats2half2_rn(d, d * float(qsum));
+        // Large prompt tiles reuse each rounded scale across many dot products.
+        if constexpr (std::is_same_v<Scale, float2>) ds_out[b] = __half22float2(scale);
+        else ds_out[b] = scale;
+    }
 }
 
 template <typename T>

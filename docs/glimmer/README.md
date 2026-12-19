@@ -21,10 +21,10 @@ mkdir -p models
 curl -fL --retry 3 "$base/$model" -o "models/$model"
 curl -fL --retry 3 "$base/$draft" -o "models/$draft"
 python3 tintero.py glimmer "models/$model" --prompt 'How much is 7 times 6?' --tokens 512
-python3 tintero.py glimmer "models/$model" --serve --draft "models/$draft" --width 7
+python3 tintero.py glimmer "models/$model" --serve --draft "models/$draft" --width 15
 ```
 
-The server listens on loopback. Omit `--draft` to run the target alone. Set `--context` to change the 8,192-token limit, which includes the prompt and the answer. Set `--port` to change the listening port.
+The server listens on loopback. Omit `--draft` to run the target alone. With DFlash-2, `--width` sets the number of proposed tokens per verification step (1 to 15, default 15). Set `--context` to change the 8,192-token limit, which includes the prompt and the answer. Set `--port` to change the listening port.
 
 ```sh
 curl -sS http://127.0.0.1:8085/v1/chat/completions \
@@ -38,12 +38,22 @@ The default reasoning effort is `low`. The chat template also understands `mediu
 
 ```sh
 python3 tintero.py glimmer "models/$model" --bench --save plain.json
-python3 tintero.py glimmer "models/$model" --bench --draft "models/$draft" --width 7 --save draft.json
+for width in 7 15; do
+    python3 tintero.py glimmer "models/$model" --bench --draft "models/$draft" --width "$width" --save "draft-$width.json"
+done
 ```
 
-Each process warms up on the Python prompt, then generates 192 tokens per case on four coding prompts with a fresh context. The benchmark ignores end tokens to keep lengths fixed. The output files include raw input and generated token IDs for comparison. Decode speed counts 191 tokens per case after the first token and divides their sum by total decode time. The prompt measurement includes the first prediction. These short runs measure throughput, not whether the generated code passes tests.
+Each process warms up on the Python prompt, then generates 192 tokens per case on four coding prompts with a fresh context. The benchmark ignores end tokens to keep lengths fixed. The output files include raw input and generated token IDs for comparison. Decode speed counts 191 tokens per case after the first token and divides their sum by total decode time. The prompt measurement includes the first prediction. The benchmark measures throughput. It does not execute the generated code.
 
-The target stores keys and values in FP16. The 39 local attention layers rotate positions and retain a 2,048-token window plus room for a verification block. The 13 global layers use the full context without rotation. DFlash-2 reads the inputs to layers 2, 14, 26, 38 and 50. Only the verified prefix enters its persistent cache. The single-token and batched projections use the same reduction order on the L4. Set `TINTERO_GLIMMER_DP4A=1` to test the alternative Q4_K kernels shared with Qwen4.
+## How verification works
+
+The CUDA engine repacks the Q4_K weights once on the GPU. Each warp can then read a contiguous 16-row tile. The on-disk GGUF stays unchanged. Attention projections share a quantized input, as do the gate and up projections. Prompt processing handles up to 128 tokens per chunk. The tensor-core kernels use the same FP32 reduction order for every tile size. Set `TINTERO_GLIMMER_DP4A=1` to test the alternative Q4_K kernels shared with Qwen4.
+
+DFlash-2 reads the inputs to layers 2, 14, 26, 38 and 50. It scores the transitions between the top 16 candidates at successive positions. Tintero expands the highest-probability paths into a tree with up to 15 proposed tokens in total. The draft uses a temperature of 1.3 to give alternatives more weight. The target still picks the highest-scoring token at each step.
+
+Each proposal attends to the committed prefix, its ancestors and itself. The target verifies the tree in one pass. Tintero follows the target's predictions until the next token has no matching child, then compacts the accepted path in the KV cache and sends only those features to the draft. The reported accepted count excludes the target's extra token. The offered count includes all branches, so acceptance percentages alone do not measure throughput.
+
+Keys and values use FP16. The 39 local attention layers rotate positions and retain a 2,048-token window plus room for one prompt chunk. The 13 global layers use the full context without rotation.
 
 ## Compare with llama.cpp
 
@@ -60,38 +70,28 @@ bin="$PWD/$ref/build/bin"
 c++ -std=c++17 -I"$ref/include" -I"$ref/ggml/include" tests/glimmer_logits.cpp -L"$bin" -Wl,-rpath,"$bin" -lllama -o build/glimmer-reference
 python3 tools/glimmer_check.py "models/$model" --reference build/glimmer-reference --draft "models/$draft" --long
 python3 tintero.py glimmer "models/$model" --bench --server "$bin/llama-server" --save reference.json
-python3 tintero.py glimmer "models/$model" --bench --server "$bin/llama-server" --draft "models/$draft" --width 7 --save reference-draft.json
+for width in 7 15; do
+    python3 tintero.py glimmer "models/$model" --bench --server "$bin/llama-server" --draft "models/$draft" --width "$width" --save "reference-draft-$width.json"
+done
 ```
 
 The parity check compares all 202,048 next-token logits. It reports the highest-scoring token, cosine similarity and largest absolute error for each input. It also checks 32 greedy tokens per input with and without speculation. The optional long case crosses the local attention window.
 
 ## L4 results
 
-### Draft width
-
-One NVIDIA L4 with 23,034 MiB, driver 580.82.07, CUDA 13.0 and an 8,192-token context. One run per setting, 633 prompt tokens and 768 generated tokens across the four cases. Compilation jobs ran on the host during the native sweep. Small differences between widths may be timing noise.
+One NVIDIA L4 with 23,034 MiB, driver 580.82.07, CUDA 13.0.88 and an 8,192-token context. One warmed run per configuration after both builds finished. The two engines received identical prompt IDs (633 tokens total) and generated 768 tokens per run. Timings exclude loading the models. Total time is the sum of input processing and generation across all four cases.
 
 | Engine | Proposals | Prompt tokens/s | Decode tokens/s | Accepted / offered | Total seconds |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Tintero | 0 | 122.96 | 13.82 | — | 60.45 |
-| Tintero | 3 | 115.02 | 16.69 | 470 / 870 | 51.28 |
-| Tintero | 7 | 111.70 | 19.56 | 515 / 1,710 | 44.73 |
-| Tintero | 11 | 115.18 | 19.36 | 527 / 2,530 | 44.95 |
-| Tintero | 15 | 112.55 | 18.80 | 528 / 3,398 | 46.25 |
+| Tintero | 0 | 528.89 | 16.09 | — | 48.68 |
+| llama.cpp | 0 | 543.44 | 15.73 | — | 49.72 |
+| Tintero | 7 | 530.27 | 44.85 | 538 / 1,542 | 18.23 |
+| llama.cpp | 7 | 549.30 | 40.38 | 536 / 1,580 | 20.07 |
+| Tintero | 15 | 560.41 | 51.26 | 576 / 2,673 | 16.03 |
+| llama.cpp | 15 | 558.45 | 38.26 | 552 / 3,099 | 21.10 |
 
-Seven proposals gave the best observed decode speed. All four widths reproduced all 768 tokens of native greedy decoding. Increasing the width from 7 to 15 added 13 accepted tokens and 1,688 proposals.
+Tintero verifies a tree, while llama.cpp verifies a linear sequence. The proposal count in both cases is an upper bound per step. The previous Tintero engine at `a0e894a5` measured 13.69 tokens/s alone and 19.62 with seven linear proposals in an earlier L4 session. All three current Tintero runs reproduced the original 768 greedy tokens exactly. Sequences can differ across engines.
 
-### Comparing engines
+The separate logit comparison matched the highest-scoring token for all seven inputs. The lowest cosine similarity was 0.999603 and the largest absolute difference was 1.16066, both on the 2,226-token case. With and without speculation, Tintero also matched all 224 generated tokens in this check. These tests cover one local window wrap. They do not establish full-context accuracy or capacity.
 
-The runs below used the same GPU after the builds finished. The two engines received identical prompt IDs. Timings include the same number of generated tokens, but the sequences can differ across engines. With llama.cpp, two of four greedy completions changed when speculation was enabled.
-
-| Engine | Proposals | Prompt tokens/s | Decode tokens/s | Accepted / offered | Total seconds |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Tintero | 0 | 116.91 | 13.69 | — | 61.23 |
-| Tintero | 7 | 113.69 | 19.62 | 515 / 1,710 | 44.51 |
-| llama.cpp | 0 | 523.90 | 15.66 | — | 50.01 |
-| llama.cpp | 7 | 523.18 | 40.02 | 536 / 1,580 | 20.30 |
-
-DFlash-2 increased Tintero decode speed by 43% and preserved all 768 generated tokens in this run. With seven proposals, llama.cpp decoded about twice as fast as Tintero.
-
-In the separate logit comparison, Tintero and llama.cpp chose the same first token for all seven inputs. The lowest cosine similarity was 0.999603 and the largest absolute difference was 1.16066, both on the 2,226-token case. These results cover a single local window wrap. They do not establish full-context accuracy or capacity.
+A second set of prompts in Go, C++, Java and JavaScript was held out during tuning. Each produced 128 tokens. With 15 proposals Tintero generated 57.66 tokens/s and matched all 512 of its greedy tokens. On the same inputs llama.cpp generated 40.96 tokens/s with seven proposals and 39.42 with 15. Workload and draft acceptance affect the results.

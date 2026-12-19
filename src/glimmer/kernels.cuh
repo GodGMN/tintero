@@ -1,6 +1,6 @@
 #pragma once
 
-#include "model.hpp"
+#include "tree.hpp"
 #include "../q4k.cuh"
 #include "../qwen4/top20.cuh"
 
@@ -37,7 +37,7 @@ __global__ void rms(const float* x, const float* w, float* y, float eps, const f
 }
 
 __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool draft, half* cache, int capacity,
-                          const float* v) {
+                          const float* v, const Paths* paths = nullptr) {
     const int t = blockIdx.y, j = threadIdx.x;
     const int a = draft ? j : 2 * j, b = draft ? j + head / 2 : 2 * j + 1;
     const int stride = gridDim.x * head;
@@ -53,7 +53,7 @@ __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool dr
     z *= factor * w[b];
     if (local) {
         float s, c;
-        sincosf((pos + t) * powf(theta, -2.f * j / head), &s, &c);
+        sincosf((pos + (paths ? paths->depth[t] : t)) * powf(theta, -2.f * j / head), &s, &c);
         float temp = c * u - s * z;
         z = c * z + s * u;
         u = temp;
@@ -72,27 +72,37 @@ __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool dr
 
 // Each warp accumulates one eighth of the sequence with its own online softmax.
 __global__ void attend(const float* q, const half* cache, const float* gate, float* y, int pos, int capacity, int kv,
-                       bool local, bool draft) {
+                       bool local, bool draft, const Paths* paths = nullptr) {
     constexpr int warps = 8;
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int start = (blockIdx.y * queries + blockIdx.x * head) + 4 * lane;
     const int col = blockIdx.x / (queries / kv) * head + 4 * lane;
-    const int row = pos + blockIdx.y;
+    const int row = pos + (paths ? paths->depth[blockIdx.y] : blockIdx.y);
     const int end = draft ? pos + gridDim.y : row + 1;
     const int begin = local ? max(0, row + 1 - window) : 0;
     float maximum = -INFINITY, total = 0, acc[4] = {};
+    // A window plus temporary siblings fits within one ring revolution.
+    const int base = begin - begin % capacity;
+    struct alignas(8) Vector {
+        half v[4];
+    };
+#pragma unroll 4
     for (int p = begin + warp; p < end; p += warps) {
-        const half* k = cache + (p % capacity) * kv + col;
+        const int slot = paths && p >= pos ? pos + paths->slot[blockIdx.y][p - pos] : p;
+        const int offset = slot - base;
+        const half* k = cache + (offset < capacity ? offset : offset - capacity) * kv + col;
+        const auto key = *reinterpret_cast<const Vector*>(k);
+        const auto value = *reinterpret_cast<const Vector*>(k + capacity * kv);
         float score = 0;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) score += q[start + j] * __half2float(k[j]);
+        for (int j = 0; j < 4; ++j) score += q[start + j] * __half2float(key.v[j]);
         for (int d = 16; d; d >>= 1) score += __shfl_xor_sync(0xffffffff, score, d);
         score *= rsqrtf(float(head));
         const float next = fmaxf(maximum, score);
         const float decay = __expf(maximum - next), weight = __expf(score - next);
         total = decay * total + weight;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[j] = decay * acc[j] + weight * __half2float(k[capacity * kv + j]);
+        for (int j = 0; j < 4; ++j) acc[j] = decay * acc[j] + weight * __half2float(value.v[j]);
         maximum = next;
     }
     __shared__ float parts[warps][head + 2];
@@ -124,13 +134,59 @@ __global__ void softcap(float* logits, float scale, float cap, int size) {
     if (i < size) logits[i] = cap * tanhf(logits[i] * (scale / cap));
 }
 
-__global__ void project_bf16(const __nv_bfloat16* w, const float* x, float* y, int rows) {
+// Two output rows share each activation. Preserve the FP32 reduction order
+// of one warp per row for the draft's dynamic convolutions and selector.
+__global__ void project_bf16(const __nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* y, int rows,
+                             int n) {
+    constexpr int tokens = 8;
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
-    float sum = 0;
-    for (int i = threadIdx.x; i < width; i += 32)
-        sum += __bfloat162float(w[row * width + i]) * x[blockIdx.y * width + i];
-    sum = tintero::q4k::warp_reduce_sum(sum);
-    if (threadIdx.x == 0) y[blockIdx.y * rows + row] = sum;
+    const int start = blockIdx.y * tokens;
+    float sum[2][tokens] = {};
+#pragma unroll 4
+    for (int i = threadIdx.x; i < width; i += 32) {
+        const float w0 = __bfloat162float(w[row * width + i]);
+        const float w1 = __bfloat162float(w[(row + rows / 2) * width + i]);
+#pragma unroll
+        for (int j = 0; j < tokens; ++j) {
+            const float activation = x[min(start + j, n - 1) * width + i];
+            sum[0][j] += w0 * activation;
+            sum[1][j] += w1 * activation;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < tokens; ++j) {
+        for (int r = 0; r < 2; ++r) {
+            const float val = tintero::q4k::warp_reduce_sum(sum[r][j]);
+            if (threadIdx.x == 0 && start + j < n) y[(start + j) * rows + row + r * (rows / 2)] = val;
+        }
+    }
+}
+
+// Target verification only consumes the top token. Keep the same tie and
+// invalid-value ordering as the draft's shortlist.
+template <bool first> __global__ void best_token(const float* logits, uint64_t* keys, int* out) {
+    constexpr int tiles = (vocab + qwen4::top_tile - 1) / qwen4::top_tile;
+    static_assert(tiles <= 256);
+    using Max = cub::BlockReduce<uint64_t, 256>;
+    __shared__ typename Max::TempStorage storage;
+    const int t = blockIdx.y;
+    uint64_t best = 0;
+    if constexpr (first) {
+        for (int j = threadIdx.x; j < qwen4::top_tile; j += 256) {
+            int id = blockIdx.x * qwen4::top_tile + j;
+            if (id < vocab) {
+                uint64_t k = qwen4::rank_logit(logits[t * vocab + id], id);
+                if (k > best) best = k;
+            }
+        }
+    } else if (threadIdx.x < tiles)
+        best = keys[t * tiles + threadIdx.x];
+    best = Max(storage).Reduce(best, [](uint64_t a, uint64_t b) { return a > b ? a : b; });
+    if (threadIdx.x != 0) return;
+    if constexpr (first)
+        keys[t * tiles + blockIdx.x] = best;
+    else
+        out[t] = best == UINT64_MAX ? -1 : int(~unsigned(best));
 }
 
 __global__ void convolve(const float* x, const float* dynamic, const float* base, int side, float* y,
@@ -144,29 +200,53 @@ __global__ void convolve(const float* x, const float* dynamic, const float* base
     y[i] = value + (residual ? residual[i] : 0.f);
 }
 
-__global__ void select_draft(const qwen4::RankedLogit* top, const float* hidden, const __nv_bfloat16* prev,
-                             const __nv_bfloat16* next, int* ids, int n) {
+// Each warp scores one possible transition between consecutive positions.
+__global__ void score_transitions(const qwen4::RankedLogit* top, const float* hidden, const __nv_bfloat16* prev,
+                                  const __nv_bfloat16* next, int anchor, Transitions* out) {
     const int lane = threadIdx.x, candidate = threadIdx.y;
-    __shared__ float scores[16];
-    for (int t = 1; t < n; ++t) {
-        const auto choice = top[t * qwen4::shortlist + candidate];
-        const int previous = ids[t - 1];
-        float score = 0;
-        if (previous >= 0 && choice.id >= 0) {
-            for (int j = lane; j < rank; j += 32)
-                score += __bfloat162float(prev[previous * rank + j]) * hidden[t * rank + j] *
-                         __bfloat162float(next[choice.id * rank + j]);
+    const int t = blockIdx.x + 1, pred = blockIdx.y;
+    if (t == 1 && pred) return;
+    const auto choice = top[t * qwen4::shortlist + candidate];
+    const int previous = t == 1 ? anchor : top[(t - 1) * qwen4::shortlist + pred].id;
+    float score = 0;
+    if (previous >= 0 && choice.id >= 0) {
+        for (int j = lane; j < rank; j += 32)
+            score += __bfloat162float(prev[previous * rank + j]) * hidden[t * rank + j] *
+                     __bfloat162float(next[choice.id * rank + j]);
+    }
+    score = tintero::q4k::warp_reduce_sum(score);
+    if (!lane) {
+        if (!pred) out->ids[t][candidate] = choice.id;
+        out->scores[t][pred][candidate] = choice.id >= 0 ? score + choice.score : NAN;
+    }
+}
+
+struct CacheMap {
+    size_t offsets[layers];
+    int capacities[layers];
+};
+
+// Parents always precede children, so moving a path to the left in order
+// cannot overwrite a later source. Each thread owns one column throughout.
+__global__ void commit_path(const Paths* paths, int node, int pos, const __grid_constant__ CacheMap map, half* cache,
+                            float* features) {
+    const int i = blockIdx.x;
+    const int col = threadIdx.x;
+    for (int t = 1; t <= paths->depth[node]; ++t) {
+        const int from = paths->slot[node][t];
+        if (from == t) continue;
+        if (i < layers) {
+            constexpr int kv = 256;
+            const int capacity = map.capacities[i];
+            half* p = cache + map.offsets[i] + col;
+            const int src = ((pos + from) % capacity) * kv;
+            const int dst = ((pos + t) % capacity) * kv;
+            p[dst] = p[src];
+            p[dst + capacity * kv] = p[src + capacity * kv];
+        } else {
+            const int j = (i - layers) * 256 + col;
+            features[t * taps * width + j] = features[from * taps * width + j];
         }
-        score = tintero::q4k::warp_reduce_sum(score);
-        if (!lane) scores[candidate] = score + choice.score;
-        __syncthreads();
-        if (!lane && !candidate) {
-            int best = 0;
-            for (int i = 1; i < 16; ++i)
-                if (scores[i] > scores[best]) best = i;
-            ids[t] = top[t * qwen4::shortlist + best].id;
-        }
-        __syncthreads();
     }
 }
 
