@@ -65,7 +65,7 @@ void test_projection(int cols) {
 
     // Two token chunks and a pair of matrices, including a partial final chunk.
     auto check_group = [&]<int N>() {
-        constexpr int n = 2 * N - 9;
+        constexpr int n = 2 * N - (N == 8 ? 3 : 9);
         Managed<float> input2(2 * N * cols), out2(2 * N * rows), second(2 * N * rows);
         Managed<int8_t> quant2(2 * N * cols);
         Managed<Scale<N>> ds2(2 * N * cols / 32);
@@ -86,6 +86,7 @@ void test_projection(int cols) {
                 throw std::runtime_error("grouped prefill mismatch");
         }
     };
+    check_group.operator()<8>();
     check_group.operator()<16>();
     check_group.operator()<32>();
     check_group.operator()<64>();

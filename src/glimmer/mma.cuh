@@ -2,10 +2,13 @@
 
 #include "../ik2/ik2_cuda_mma.cuh"
 #include "../q4k.cuh"
-// RDNA has no mma.sync. The HIP build runs the Wave32 emulation shared with
-// Qwen4, which returns the same integer sums in the same lanes.
+// HIP targets without the native path use the Wave32 MMA emulation.
 #ifdef STRATA_USE_HIP
 #include "../qwen4/mma_emulation.cuh"
+#endif
+
+#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+#define GLIMMER_RDNA4_WMMA
 #endif
 
 namespace glimmer {
@@ -19,6 +22,17 @@ struct PackedTile {
 static_assert(sizeof(PackedTile) == 16 * 144);
 
 __global__ void pack_weights(const uint32_t* src, PackedTile* dst, int blocks) {
+#ifdef GLIMMER_RDNA4_WMMA
+    // Each half-wave supplies eight bytes of each K16 fragment per row.
+    const int lane = threadIdx.x, row = lane % 16;
+    const auto* w = src + ((blockIdx.x / blocks * 16 + row) * blocks + blockIdx.x % blocks) * 36;
+    auto& tile = dst[blockIdx.x];
+    if (lane < 16) tile.header[row] = make_uint4(w[0], w[1], w[2], w[3]);
+    for (int p = 0; p < 4; ++p) {
+        const int j = 4 + p * 8 + lane / 16 * 2;
+        tile.weights[p][lane] = make_uint4(w[j], w[j + 1], w[j + 4], w[j + 5]);
+    }
+#else
     const int lane = threadIdx.x, row = lane / 4;
     const int b = blockIdx.x % blocks;
     const auto* lo = src + ((blockIdx.x / blocks * 16 + row) * blocks + b) * 36;
@@ -32,6 +46,7 @@ __global__ void pack_weights(const uint32_t* src, PackedTile* dst, int blocks) {
         const int j = 4 + p * 8 + lane % 4;
         tile.weights[p][lane] = make_uint4(lo[j], hi[j], lo[j + 4], hi[j + 4]);
     }
+#endif
 }
 
 // Keep the Q8_1 rounding for every tile size. Large prompt tiles amortize
@@ -43,10 +58,17 @@ template <int N> __global__ void pack_input(const float* src, int8_t* q, Scale<N
     const int g = blockIdx.x * blockDim.y + threadIdx.y;
     if (g >= groups * n) return;
     const int t = g / groups, j = g % groups;
+#ifdef GLIMMER_RDNA4_WMMA
+    constexpr int stride = N < 16 ? N : 16;
+    const int dst = (t / stride * groups + j) * stride + t % stride;
+    // Put the two K16 halves consumed by one lane next to each other.
+    const int i = (threadIdx.x & 7) + (threadIdx.x & 8) * 2 + (threadIdx.x >> 4) * 8;
+#else
     const int dst = (t / 8 * groups + j) * (N == 1 ? 1 : 8) + t % 8;
     // Pair the two words consumed by the same lane of mma.m16n8k32.
     const int lane = threadIdx.x;
     const int i = lane % 4 + lane / 8 * 4 + (lane / 4 % 2) * 16;
+#endif
     tintero::q4k::store_q8_1_value(src[g * 32 + i], dst, q, ds);
 }
 
@@ -123,7 +145,6 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                                             : 8)) void projection(const __grid_constant__ Projections jobs,
                                                                   const int8_t* __restrict__ x,
                                                                   const Scale<N>* __restrict__ ds, int k, int chunks) {
-    constexpr int tiles = N > 8 ? N / 8 : 1;
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int chunk = blockIdx.x % chunks;
     int tile_id = blockIdx.x / chunks;
@@ -136,6 +157,83 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     float* out = output + chunk * N * rows;
     x += chunk * N * k;
     ds += chunk * N * (k / 32);
+#ifdef GLIMMER_RDNA4_WMMA
+    // For N < 16 both half-waves participate, but only the first stores results.
+    using Bytes = int __attribute__((ext_vector_type(2)));
+    using Sums = int __attribute__((ext_vector_type(8)));
+    constexpr int stride = N < 16 ? N : 16;
+    constexpr int count = N == 1 ? 1 : 8;
+    // Reuse the weights across two token tiles without the register pressure of four.
+    constexpr int groups = N >= 32 ? 2 : 1;
+    const int row = lane % 16, half_wave = lane / 16;
+    const int blocks = k / 256;
+    __shared__ float partial[4][groups * count][32];
+    for (int t = 0; t < N; t += stride * groups) {
+        float sum[groups * count] = {};
+        for (int b = warp; b < blocks; b += 4) {
+            const auto& tile = w[tile_id * blocks + b];
+            const uint4 header = tile.header[row];
+            auto add = [&]<int J>(uint4 words) {
+                constexpr int shift = J % 2 * 4;
+                constexpr unsigned mask = 0x0f0f0f0f;
+                const Bytes w0{int(words.x >> shift & mask), int(words.y >> shift & mask)};
+                const Bytes w1{int(words.z >> shift & mask), int(words.w >> shift & mask)};
+                const float2 s = factors<J>(header);
+#pragma unroll
+                for (int g = 0; g < groups; ++g) {
+                    const int idx = (t + g * stride) * (k / 32) + (8 * b + J) * stride;
+                    const auto* input = reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
+                    Sums dot{};
+                    if constexpr (N == 1) {
+                        int d = __dp4a(w0[0], input[0][0], 0);
+                        d = __dp4a(w0[1], input[0][1], d);
+                        d = __dp4a(w1[0], input[1][0], d);
+                        d = __dp4a(w1[1], input[1][1], d);
+                        dot[0] = d + __shfl_xor(d, 16);
+                    } else {
+                        // Activations on the left give consecutive output rows per token.
+                        const Sums lo = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                            true, input[0], true, w0, Sums{}, false);
+                        dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                            true, input[1], true, w1, lo, false);
+                    }
+#pragma unroll
+                    for (int i = 0; i < count; ++i) {
+                        const int token = (half_wave * 8 + i) % stride;
+                        float2 d;
+                        if constexpr (N > 16)
+                            d = ds[idx + token];
+                        else
+                            d = __half22float2(ds[idx + token]);
+                        float& acc = sum[g * count + i];
+                        acc = fmaf(s.x * d.x, float(dot[i]), fmaf(-s.y, d.y, acc));
+                    }
+                }
+            };
+            auto pair = [&]<int P>() {
+                const uint4 words = tile.weights[P][lane];
+                add.template operator()<2 * P>(words);
+                add.template operator()<2 * P + 1>(words);
+            };
+            pair.template operator()<0>();
+            pair.template operator()<1>();
+            pair.template operator()<2>();
+            pair.template operator()<3>();
+        }
+        // All waves must finish reading the previous tile before reusing LDS.
+        if (t) __syncthreads();
+        for (int i = 0; i < count * groups; ++i) partial[warp][i][lane] = sum[i];
+        __syncthreads();
+        if (half_wave * 8 < stride) {
+            for (int i = warp; i < count * groups; i += 4) {
+                float total = 0;
+                for (int j = 0; j < 4; ++j) total += partial[j][i][lane];
+                out[(t + half_wave * 8 + (i / count) * stride + i % count) * rows + tile_id * 16 + row] = total;
+            }
+        }
+    }
+#else
+    constexpr int tiles = N > 8 ? N / 8 : 1;
     const int row = tile_id * 16 + lane / 4, col = lane % 4;
     const int blocks = k / 256;
     float sum[tiles][4] = {};
@@ -162,6 +260,7 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
         for (int i = 0; i < 4; ++i) total += partial[i][t][warp][lane];
         out[(8 * t + 2 * col + warp % 2) * rows + row + 8 * (warp / 2)] = total;
     }
+#endif
 }
 
 } // namespace glimmer

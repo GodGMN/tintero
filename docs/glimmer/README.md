@@ -34,9 +34,9 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
 
 ## AMD RDNA (HIP)
 
-The HIP build compiles for Wave32 RDNA targets, such as `gfx1100` on the RX 7900 XTX. It has not run on AMD hardware yet. The 17.57 GB of weights need a 24 GB card, which also leaves room for the KV cache at the default context.
+Use `gfx1100` for the RX 7900 XTX or `gfx1201` for the Radeon AI PRO R9700. The 17.57 GB of weights need a 24 GB card, which also leaves room for the KV cache at the default context.
 
-RDNA has no `mma.sync`. The packed projections use the Wave32 emulation from Qwen4 instead. It returns the same integer sums, so the HIP build follows the same reduction order as the CUDA build. Floating-point functions in the HIP runtime can differ from those in CUDA, so greedy sequences can differ from the L4 results. `TINTERO_GLIMMER_DP4A=1` selects the alternative Q4_K kernels on HIP as well.
+On `gfx1201`, packed projections use native INT8 WMMA for batches and integer dot products for single-token decode. Each wave reuses its Q4_K weights for up to 32 tokens. Other HIP targets use Qwen4's Wave32 MMA emulation. Both paths keep the same four K splits and FP32 reduction order. Floating-point functions in the HIP runtime can differ from those in CUDA, so greedy sequences can differ from the L4 results. `TINTERO_GLIMMER_DP4A=1` selects the alternative Q4_K kernels on HIP as well.
 
 ```sh
 export ROCM="${ROCM:-/opt/rocm}"
@@ -49,6 +49,18 @@ cmake --build build-hip --target tintero-glimmer glimmer_kernels_test -j4
 python3 tintero.py glimmer "models/$model" --exe build-hip/tintero-glimmer --prompt 'How much is 7 times 6?' --tokens 512
 python3 tintero.py glimmer "models/$model" --exe build-hip/tintero-glimmer --bench --draft "models/$draft" --width 15 --save hip-draft-15.json
 ```
+
+### Radeon AI PRO R9700 measurements
+
+On a 32 GB R9700 with ROCm 10.0 pre4, the four code prompts below produced identical output token IDs before and after the optimization (768 tokens per configuration). These are single runs at context 8192. Prompt time includes the first prediction and is averaged over the four prompts.
+
+| Configuration | Decode at `cd3964c0` (tokens/s) | Native gfx1201 decode (tokens/s) | Native gfx1201 prompt (ms) |
+| --- | ---: | ---: | ---: |
+| Target only | 31.68 | 32.39 | 195 |
+| DFlash-2 width 7 | 85.90 | 90.26 | 198 |
+| DFlash-2 width 15 | 70.28 | 102.48 | 197 |
+
+To reproduce, build with `-DCMAKE_HIP_ARCHITECTURES=gfx1201` and add `--exe build-hip/tintero-glimmer` to each benchmark command below.
 
 The kernel test compares the emulated projections with the DP4A kernels and checks tree verification and KV compaction. To compare logits with llama.cpp, build the reference with `-DGGML_HIP=ON` and pass `--exe build-hip/tintero-glimmer` to `tools/glimmer_check.py`.
 

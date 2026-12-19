@@ -16,8 +16,8 @@ void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
-// The packed path needs mma.sync on NVIDIA (sm_80+). HIP always takes it
-// through the Wave32 emulation.
+// The packed path needs mma.sync on NVIDIA (sm_80+). HIP uses native
+// WMMA on gfx1201 and Wave32 emulation on other RDNA targets.
 bool packed_path_supported() {
 #ifdef STRATA_USE_HIP
     return true;
