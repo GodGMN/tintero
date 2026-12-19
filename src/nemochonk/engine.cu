@@ -1,0 +1,365 @@
+#include "engine.hpp"
+#include "cache.hpp"
+#include "kernels.cuh"
+
+#include <cstdio>
+
+namespace nemo {
+namespace {
+
+void check(cudaError_t result) {
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("NemoChonk CUDA: ") + cudaGetErrorString(result));
+}
+
+struct Device {
+    void* ptr = nullptr;
+    Device() = default;
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+    ~Device() { if (ptr) (void)cudaFree(ptr); }
+
+    void allocate(size_t size) {
+        if (size) check(cudaMalloc(&ptr, size));
+    }
+    template<class T> T* as() const { return static_cast<T*>(ptr); }
+};
+
+// The router sees the incoming streams, so device work on attention and the shared
+// FFN can proceed while the CPU resolves cache misses and transfers expert pairs.
+struct Transfers {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t routed = nullptr, ready = nullptr;
+    int* ids = nullptr;
+
+    void init(int count) {
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        check(cudaEventCreateWithFlags(&routed, cudaEventDisableTiming));
+        check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+        check(cudaMallocHost(&ids, count*sizeof(int)));
+    }
+    ~Transfers() {
+        if (stream) (void)cudaStreamSynchronize(stream);
+        if (ids) (void)cudaFreeHost(ids);
+        if (routed) (void)cudaEventDestroy(routed);
+        if (ready) (void)cudaEventDestroy(ready);
+        if (stream) (void)cudaStreamDestroy(stream);
+    }
+};
+
+struct Arena {
+    uint8_t* base = nullptr;
+    size_t off = 0;
+    template<class T> T* take(size_t n) {
+        size_t start = off;
+        off += (sizeof(T) * n + 255) & ~size_t(255);
+        return base ? reinterpret_cast<T*>(base + start) : nullptr;
+    }
+};
+
+struct Workspace {
+    float3* streams;
+    uint8_t* embeddings;
+    float *x, *routed, *q, *k, *v, *mixed, *out, *gate, *alpha, *beta, *ff, *extra;
+    float *scores, *up, *down, *weights, *logits;
+    int *ids, *indices;
+    const uint8_t** pointers;
+    Projections mv;
+
+    size_t layout(uint8_t* memory, int batch, int context) {
+        Arena a{memory};
+        auto rows = [&](size_t n) { return a.take<float>(batch*n); };
+        streams = a.take<float3>(batch*width);
+        embeddings = a.take<uint8_t>(batch*width/32*34);
+        x = rows(width); routed = rows(width);
+        q = rows(4096); k = rows(9216); v = rows(4608);
+        mixed = rows(channels); out = rows(4096); gate = rows(1536);
+        alpha = rows(heads); beta = rows(heads*3);
+        ff = rows(12288); extra = rows(width);
+        scores = rows(std::max(context, experts));
+        up = rows(hidden * selected); down = rows(latent * selected);
+        weights = rows(selected);
+        logits = a.take<float>(vocab);
+        ids = a.take<int>(batch*selected);
+        indices = a.take<int>(batch*index_limit);
+        pointers = a.take<const uint8_t*>(batch*selected*2);
+        mv.q = a.take<int8_t>(batch*hidden*selected);
+        mv.scales = a.take<half>(batch*hidden*selected/32);
+        return a.off;
+    }
+};
+
+struct State {
+    float* recurrent = nullptr;
+    float* history = nullptr;
+    half* kv = nullptr;
+    uint8_t* slots = nullptr;
+    Cache cache;
+    Cache host;
+};
+
+constexpr size_t recurrent_bytes = 32 * size_t(state_size + channels * 3) * sizeof(float);
+constexpr size_t MiB = 1u << 20;
+
+void upload(void* dst, const void* src, size_t n) {
+    check(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice));
+}
+
+void read(const float3* streams, Weight selector, Weight gain, float* dst, int n) {
+    read_streams<<<n,256>>>(streams, selector.f32(), gain.f32(), dst);
+}
+
+void write(float3* streams, const Residual& r, float* x, float* add, int n) {
+    write_streams<<<n*width/256,256>>>(streams, reinterpret_cast<const half*>(r.mix.data), r.write.f32(), x, add);
+}
+
+} // namespace
+
+struct Engine::Impl {
+    strata::GgufFile file;
+    Model model;
+    int context, batch, pos = 0, saved = -1;
+    Device dense, workspace, rec, checkpoint, kv, slots, scratch;
+    Workspace w;
+    std::array<State, layers> states;
+    std::vector<uint8_t> embeddings;
+    Transfers copy;
+    size_t slot_bytes = 0;
+    int host_rows = experts;
+    std::vector<int> rows;
+    std::vector<const uint8_t*> pointers;
+    Traffic stats;
+
+    Impl(const std::string& path, int ctx, Limits limits) : file(path), model(file), context(ctx), batch(limits.batch) {
+        if (ctx <= 0 || ctx > model.max_context || batch < 1 || batch > 512)
+            throw std::invalid_argument("invalid NemoChonk context or batch");
+        batch = std::min(batch, ctx);
+        embeddings.resize(batch * width/32 * 34);
+        rows.resize(batch*selected);
+        pointers.resize(rows.size()*2);
+        copy.init(batch*selected);
+        const size_t kv_bytes = size_t(ctx)*8*640*sizeof(half);
+        const size_t work_bytes = w.layout(nullptr, batch, ctx);
+        const size_t required = model.fixed_bytes + 2*recurrent_bytes + kv_bytes + work_bytes;
+        if (required > limits.vram) throw std::runtime_error("NemoChonk fixed weights and state exceed --vram-gb");
+        host_rows = int(std::min<size_t>(experts, limits.ram / model.expert_set_bytes));
+        dense.allocate(model.fixed_bytes);
+        Arena a{dense.as<uint8_t>()};
+        model.visit_dense([&](Weight& weight) {
+            uint8_t* dst = a.take<uint8_t>(weight.bytes());
+            check(cudaMemcpy(dst, weight.data, weight.bytes(), cudaMemcpyHostToDevice));
+            file.release_pages(weight.file_offset, weight.bytes());
+            weight.data = dst;
+        });
+        rec.allocate(recurrent_bytes);
+        checkpoint.allocate(recurrent_bytes);
+        kv.allocate(kv_bytes);
+        workspace.allocate(work_bytes);
+        w.layout(workspace.as<uint8_t>(), batch, ctx);
+
+        size_t max_pair = 0, free = 0, total = 0;
+        for (auto& b : model.block) max_pair = std::max(max_pair, b.pair_size());
+        check(cudaMemGetInfo(&free, &total));
+        const int max_unique = std::min(experts, batch*selected);
+        constexpr size_t reserve = 384 * MiB;
+        free = std::min(free, limits.vram-required);
+        int capacity = int(std::min<size_t>(experts, limits.cache / model.expert_set_bytes));
+        while (capacity >= selected && size_t(capacity)*model.expert_set_bytes +
+               size_t(std::max(0, max_unique-capacity))*max_pair + reserve > free) --capacity;
+        if (capacity < selected) throw std::runtime_error("insufficient VRAM for NemoChonk expert cache");
+        slot_bytes = capacity*model.expert_set_bytes;
+        slots.allocate(slot_bytes);
+        scratch.allocate(std::max(0, max_unique-capacity)*max_pair);
+        auto* current = slots.as<uint8_t>();
+        auto* r = rec.as<float>();
+        auto* keys = kv.as<half>();
+        for (int l = 0; l < layers; ++l) {
+            const Layer& b = model.block[l];
+            auto& s = states[l];
+            if (b.recurrent()) {
+                s.recurrent = r;
+                s.history = r + state_size;
+                r += state_size + channels*3;
+            } else {
+                s.kv = keys;
+                keys += size_t(ctx)*640;
+            }
+            if (b.routed()) {
+                s.cache = Cache(capacity);
+                s.host = Cache(host_rows);
+                s.slots = current;
+                current += capacity*b.pair_size();
+            }
+        }
+        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB\n",
+                     ctx, batch, capacity, double(slot_bytes)/MiB);
+        reset();
+    }
+
+    void reset() {
+        check(cudaMemsetAsync(rec.ptr, 0, recurrent_bytes));
+        pos = 0;
+        saved = -1;
+    }
+
+    void gdp(const Layer& b, State& s, int n) {
+        w.mv(b.gate, w.x, w.gate, n);
+        w.mv(b.alpha, w.x, w.alpha, n);
+        w.mv(b.beta, w.x, w.beta, n);
+        convolution<<<channels/256,256>>>(s.history, b.conv.f32(), w.q, w.k, w.v, w.mixed, n);
+        l2_queries_keys<<<dim3(heads*4,n),128>>>(w.mixed);
+        recurrent<<<dim3(heads,16), dim3(32,4)>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
+                                                  b.decay.f32(), w.gate, w.out, n);
+        norm_heads<<<n*heads,64>>>(w.out, b.norm.f32());
+    }
+
+    void mqa(const Layer& b, State& s, int n) {
+        w.mv(b.index_k, w.x, w.mixed, n);
+        layer_norm<<<n,128>>>(w.mixed, b.k_norm.f32(), b.k_bias.f32(), 128);
+        store_kv<<<n,256>>>(s.kv, w.k, w.v, w.mixed, pos);
+        if (pos+n > index_limit) {
+            w.mv(b.index_proj, w.x, w.alpha, n);
+            layer_norm<<<n,256>>>(w.x, b.q_norm.f32(), b.q_bias.f32(), width);
+            w.mv(b.index_q, w.x, w.mixed, n);
+            index_scores<<<dim3((pos+n+7)/8,n),dim3(32,8)>>>(w.mixed, w.alpha, s.kv, w.scores, pos, context);
+            index_keys<<<n,256>>>(w.scores, w.indices, pos, context);
+        }
+        attention<<<dim3(16,n),256>>>(w.q, s.kv, w.indices, pos, w.out);
+    }
+
+    void route(const Layer& b, int n) {
+        route_logits<<<dim3(experts/4,n),dim3(32,4)>>>(w.routed, b.router.f32(), w.scores);
+        choose<<<n,experts>>>(w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights);
+        check(cudaMemcpyAsync(copy.ids, w.ids, n*selected*sizeof(int), cudaMemcpyDeviceToHost));
+        check(cudaEventRecord(copy.routed));
+    }
+
+    void stage(const Layer& b, State& s, int n) {
+        const int count = n*selected, cap = s.cache.capacity();
+        const size_t up = b.up_exps.stride, down = b.down_exps.stride;
+        auto address = [&](int row) {
+            return row < cap ? s.slots + row*(up+down) : scratch.as<uint8_t>() + (row-cap)*(up+down);
+        };
+        check(cudaEventSynchronize(copy.routed));
+        std::array<int, experts> misses;
+        int nmiss = 0;
+        s.cache.prepare({copy.ids, size_t(count)}, {rows.data(), size_t(count)}, std::max(0, experts-cap),
+                        [&](int id, int row) {
+            auto* p = address(row);
+            check(cudaMemcpyAsync(p, b.up_exps.data + up*id, up, cudaMemcpyHostToDevice, copy.stream));
+            check(cudaMemcpyAsync(p + up, b.down_exps.data + down*id, down, cudaMemcpyHostToDevice, copy.stream));
+            misses[nmiss++] = id;
+            ++stats.uploads;
+            stats.bytes += up + down;
+        });
+        if (nmiss) {
+            check(cudaEventRecord(copy.ready, copy.stream));
+            check(cudaStreamWaitEvent(nullptr, copy.ready));
+            if (host_rows < experts) {
+                check(cudaEventSynchronize(copy.ready));
+                for (int i = 0; i < nmiss; ++i) {
+                    const int id = misses[i];
+                    auto discard = [&](int old) {
+                        file.release_pages(b.up_exps.file_offset + old*up, up);
+                        file.release_pages(b.down_exps.file_offset + old*down, down);
+                    };
+                    if (!host_rows) discard(id);
+                    else s.host.touch(id, discard);
+                }
+            }
+        }
+        stats.lookups += count;
+        for (int i = 0; i < count; ++i) {
+            pointers[i] = address(rows[i]);
+            pointers[count+i] = pointers[i] + up;
+        }
+        upload(w.pointers, pointers.data(), 2*count*sizeof(const uint8_t*));
+    }
+
+    void moe(const Layer& b, State& s, int n) {
+        w.mv(b.compress, w.routed, w.x, n);
+        stage(b, s, n);
+        int count = n*selected;
+        w.mv(b.up_exps, w.x, w.up, count, w.pointers, selected);
+        relu_squared<<<count*hidden/256,256>>>(w.up);
+        w.mv(b.down_exps, w.up, w.down, count, w.pointers+count);
+        combine<<<n,256>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
+        w.mv(b.expand, w.x, w.extra, n);
+    }
+
+    void chunk(std::span<const int> tokens) {
+        const int n = int(tokens.size());
+        const size_t stride = model.input.stride / vocab;
+        for (int t = 0; t < n; ++t)
+            std::memcpy(embeddings.data() + t*stride, model.input.data + tokens[t]*stride, stride);
+        upload(w.embeddings, embeddings.data(), n*stride);
+        embed<<<n,256>>>(w.embeddings, w.streams);
+        for (int l = 0; l < layers; ++l) {
+            const Layer& b = model.block[l];
+            State& s = states[l];
+            read(w.streams, b.attn.read, b.attn.norm, w.x, n);
+            if (b.routed()) {
+                read(w.streams, b.read, b.pre_norm, w.routed, n);
+                route(b, n);
+            }
+            w.mv(b.q, w.x, w.q, n);
+            w.mv(b.k, w.x, w.k, n);
+            w.mv(b.v, w.x, w.v, n);
+            if (b.recurrent()) gdp(b, s, n);
+            else mqa(b, s, n);
+            w.mv(b.out, w.out, w.x, n);
+            write(w.streams, b.attn, w.x, nullptr, n);
+            if (!b.ffn.read.data) continue;
+            read(w.streams, b.ffn.read, b.ffn.norm, w.x, n);
+            w.mv(b.up, w.x, w.ff, n);
+            relu_squared<<<b.up.rows*n/256,256>>>(w.ff);
+            w.mv(b.down, w.ff, w.out, n);
+            if (b.routed()) moe(b, s, n);
+            write(w.streams, b.ffn, w.out, b.routed() ? w.extra : nullptr, n);
+        }
+        check(cudaGetLastError());
+        pos += n;
+    }
+
+    std::vector<float> forward(std::span<const int> tokens, bool logits) {
+        if (tokens.empty() || tokens.size() > size_t(context-pos))
+            throw std::invalid_argument("NemoChonk context exceeded or empty input");
+        for (int token : tokens)
+            if (token < 0 || token >= vocab) throw std::invalid_argument("invalid NemoChonk token");
+        size_t n = 0;
+        while (!tokens.empty()) {
+            n = std::min(tokens.size(), size_t(batch));
+            chunk(tokens.first(n));
+            tokens = tokens.subspan(n);
+        }
+        if (!logits) return {};
+        read(w.streams + (n-1)*width, model.read, model.norm, w.x, 1);
+        w.mv(model.output, w.x, w.logits, 1);
+        std::vector<float> result(vocab);
+        check(cudaMemcpy(result.data(), w.logits, vocab*sizeof(float), cudaMemcpyDeviceToHost));
+        return result;
+    }
+};
+
+Engine::Engine(const std::string& path, int ctx, Limits limits) : impl_(std::make_unique<Impl>(path, ctx, limits)) {}
+Engine::~Engine() = default;
+void Engine::reset() { impl_->reset(); }
+int Engine::position() const { return impl_->pos; }
+int Engine::capacity() const { return impl_->context; }
+int Engine::batch_size() const { return impl_->batch; }
+size_t Engine::cache_bytes() const { return impl_->slot_bytes; }
+Traffic Engine::traffic() const { return impl_->stats; }
+std::vector<float> Engine::forward(std::span<const int> t, bool logits) { return impl_->forward(t, logits); }
+
+void Engine::save_prefix() {
+    check(cudaMemcpyAsync(impl_->checkpoint.ptr, impl_->rec.ptr, recurrent_bytes, cudaMemcpyDeviceToDevice));
+    impl_->saved = impl_->pos;
+}
+
+void Engine::restore_prefix() {
+    if (impl_->saved < 0) throw std::logic_error("no saved NemoChonk prefix");
+    check(cudaMemcpyAsync(impl_->rec.ptr, impl_->checkpoint.ptr, recurrent_bytes, cudaMemcpyDeviceToDevice));
+    impl_->pos = impl_->saved;
+}
+
+} // namespace nemo

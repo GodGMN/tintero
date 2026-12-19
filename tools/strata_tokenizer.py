@@ -75,6 +75,14 @@ QWEN35_PATTERN = (
     r"|\s+"
 )
 
+# Mistral Tekken splits CamelCase and groups numbers from the right.
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
 O200K_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -98,9 +106,9 @@ class Tokenizer:
         self.pre = pre
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
-        if pre not in ("qwen35", "qwen4") + O200K:
-            raise ValueError(f"unsupported pre-tokenizer {pre!r}, expected qwen35, qwen4 or one of {O200K}")
-        self.ignore_merges = pre in ("qwen4",) + O200K
+        if pre not in ("qwen35", "qwen4", "tekken-num3") + O200K:
+            raise ValueError(f"unsupported pre-tokenizer {pre!r}, expected qwen35, qwen4, tekken-num3 or one of {O200K}")
+        self.ignore_merges = pre in ("qwen4", "tekken-num3") + O200K
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -119,7 +127,8 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = regex.compile(O200K_PATTERN if pre in O200K else QWEN35_PATTERN)
+        pattern = O200K_PATTERN if pre in O200K else QWEN35_PATTERN
+        self._re = regex.compile(TEKKEN_NUM3_PATTERN if pre == "tekken-num3" else pattern)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:

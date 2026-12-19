@@ -111,7 +111,7 @@ if(TINTERO_ENABLE_HIP)
     tests/qwen4_router_fp32_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
     tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu tests/qwen4_splitkv_test.cu
     tests/qwen4_hadamard_gpu_test.cu tests/qwen4_tq1_0_test.cu
-    src/glimmer/main.cu tests/glimmer_kernels_test.cu
+    src/glimmer/main.cu tests/glimmer_kernels_test.cu src/nemochonk/engine.cu tests/nemochonk_cuda_test.cu
     PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -177,6 +177,8 @@ if(TINTERO_ENABLE_HIP)
   # engine, not the vendor).
   target_sources(tintero PRIVATE ${qwen4_sources})
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
+  target_sources(tintero PRIVATE src/nemochonk/engine.cu src/nemochonk/model.cpp src/nemochonk/protocol.cpp)
+  target_compile_definitions(tintero PRIVATE TINTERO_NEMOCHONK_CUDA=1)
   # Glimmer takes the shim and HIP runtime from ik2_kernels.
   add_executable(tintero-glimmer EXCLUDE_FROM_ALL src/glimmer/main.cu)
   target_link_libraries(tintero-glimmer PRIVATE ik2_kernels)
@@ -189,6 +191,8 @@ if(TINTERO_ENABLE_HIP)
 else()
   target_sources(tintero PRIVATE ${qwen4_sources})
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
+  target_sources(tintero PRIVATE src/nemochonk/engine.cu src/nemochonk/model.cpp src/nemochonk/protocol.cpp)
+  target_compile_definitions(tintero PRIVATE TINTERO_NEMOCHONK_CUDA=1)
   target_link_libraries(tintero PRIVATE CUDA::cuda_driver)
   if(MSVC)
     # Allow CLI startup on Windows without the NVIDIA driver installed.
@@ -225,6 +229,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILE
 endif()
 
 if(STRATA_BUILD_TESTS)
+  add_executable(nemochonk_cache_test tests/nemochonk_cache_test.cpp)
+  add_test(NAME nemochonk_cache_test COMMAND nemochonk_cache_test)
   add_executable(prefix_store_test tests/prefix_store_test.cpp src/prefix_store.cpp)
   target_link_libraries(prefix_store_test PRIVATE Threads::Threads)
   add_test(NAME prefix_store_test COMMAND prefix_store_test)
@@ -317,6 +323,9 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME ik2_batch_group_moe COMMAND ik2_kernels_test --batch-group)
   endif()
   if(STRATA_ENABLE_CUDA)
+    add_executable(nemochonk_cuda_test tests/nemochonk_cuda_test.cu)
+    add_test(NAME nemochonk_cuda_test COMMAND nemochonk_cuda_test)
+    set_tests_properties(nemochonk_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(qwen4_doorbell_test tests/qwen4_doorbell_test.cu)
     add_test(NAME qwen4_doorbell_test COMMAND qwen4_doorbell_test)
     set_tests_properties(qwen4_doorbell_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -379,6 +388,10 @@ if(STRATA_BUILD_TESTS)
   if(STRATA_ENABLE_HIP)
     # Shared Qwen4 kernel tests through the HIP shim, plus the RDNA 3 WMMA parity checks and the
     # gfx1201 projections, mixer, PLE, recurrent and MoE kernels.
+    add_executable(nemochonk_cuda_test tests/nemochonk_cuda_test.cu)
+    target_link_libraries(nemochonk_cuda_test PRIVATE ik2_kernels)
+    add_test(NAME nemochonk_cuda_test COMMAND nemochonk_cuda_test)
+    set_tests_properties(nemochonk_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
     foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test
                  qwen4_qsa_topk_test qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
                  qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test
