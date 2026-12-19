@@ -1,5 +1,6 @@
 #include "../src/glimmer/kernels.cuh"
 #include "../src/glimmer/mma.cuh"
+#include "../src/glimmer/rdna4_attention.cuh"
 
 #include <iostream>
 #include <random>
@@ -182,6 +183,44 @@ void test_window() {
         if (output.p[j] != 0.5f) throw std::runtime_error("local attention saw stale speculative tokens");
 }
 
+#ifdef STRATA_USE_HIP
+void test_global_tiles() {
+    int device;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
+    constexpr int n = 7, pos = 1031, capacity = pos + n, kv = 256, splits = 128;
+    Managed<half> cache(2 * capacity * kv);
+    Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
+    Managed<float> partial(n * 32 * splits * partial_stride);
+    Managed<Paths> paths(1);
+    Managed<int> position(1);
+    *position.p = pos;
+    *paths.p = {};
+    std::mt19937 gen(344);
+    auto value = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+    for (int i = 0; i < 2 * capacity * kv; ++i) cache.p[i] = half(value());
+    for (int i = 0; i < n * queries; ++i) {
+        q.p[i] = value();
+        gate.p[i] = value();
+    }
+    for (int t = 1; t < n; ++t) {
+        paths.p->depth[t] = 1;
+        paths.p->slot[t][1] = t;
+    }
+    for (const Paths* tree : {static_cast<Paths*>(nullptr), paths.p}) {
+        attend<<<dim3(32, n), dim3(32, 8)>>>(q.p, cache.p, gate.p, expected.p, pos, capacity, kv, false, false, tree);
+        global_tiles<<<dim3(2, n, splits), 32>>>(q.p, cache.p, partial.p, 0, capacity, tree, position.p);
+        merge_tiles<<<32 * n, head>>>(partial.p, gate.p, actual.p, splits);
+        check(cudaDeviceSynchronize());
+        for (int i = 0; i < n * queries; ++i)
+            if (!(std::abs(expected.p[i] - actual.p[i]) < 0.002f))
+                throw std::runtime_error("RDNA4 global attention differs from reference at " + std::to_string(i));
+    }
+}
+#endif
+
 int main() try {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
@@ -192,6 +231,9 @@ int main() try {
 #endif
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
+#ifdef STRATA_USE_HIP
+    test_global_tiles();
+#endif
     test_tree();
     test_winners();
     std::cout << "Glimmer projections, branch selection, KV compaction and local attention passed\n";

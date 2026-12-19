@@ -1,0 +1,90 @@
+#pragma once
+
+#ifdef STRATA_USE_HIP
+namespace glimmer {
+
+// One wave shares K and V across the 16 query heads of a global KV head.
+// Partition the history so even one decode token can occupy the GPU.
+constexpr int max_splits = 256;
+constexpr int partial_stride = head + 2;
+__global__ void global_tiles(const float* q, const half* cache, float* partial, int pos, int capacity,
+                             const Paths* paths, const int* position) {
+#ifdef __gfx1201__
+    using H = _Float16 __attribute__((ext_vector_type(8)));
+    using F = float __attribute__((ext_vector_type(8)));
+    if (position) pos = *position;
+    const int lane = threadIdx.x % 16, side = threadIdx.x / 16;
+    const int token = blockIdx.y, h = blockIdx.x * 16 + lane;
+    const int end = pos + (paths ? paths->depth[token] : token) + 1;
+    const int base = (token * 32 + h) * head;
+    constexpr int kv = 2 * head;
+    cache += blockIdx.x * head;
+    H query[8];
+    F sum[8] = {};
+#pragma unroll
+    for (int d = 0; d < 8; ++d)
+        for (int i = 0; i < 8; ++i) query[d][i] = q[base + d * 16 + side * 8 + i];
+    float maximum = -INFINITY, total = 0;
+    for (int p = blockIdx.z * 16; p < end; p += gridDim.z * 16) {
+        auto slot = [&](int j) {
+            if (j >= end) return 0;
+            return paths && j >= pos ? pos + paths->slot[token][j - pos] : j;
+        };
+        const half* key = cache + slot(p + lane) * kv + side * 8;
+        F scores{};
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            H a;
+            __builtin_memcpy(&a, key + d * 16, sizeof(a));
+            scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, query[d], scores);
+        }
+        float next = maximum;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            scores[i] = p + side * 8 + i < end ? scores[i] * rsqrtf(float(head)) : -INFINITY;
+            next = fmaxf(next, scores[i]);
+        }
+        next = fmaxf(next, __shfl_xor(next, 16));
+        const float decay = __expf(maximum - next);
+        H weights;
+        float subtotal = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float weight = __expf(scores[i] - next);
+            subtotal += weight;
+            weights[i] = weight;
+        }
+        total = total * decay + (subtotal + __shfl_xor(subtotal, 16));
+        maximum = next;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            H values;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                values[i] = __half2float(cache[(capacity + slot(p + side * 8 + i)) * kv + d * 16 + lane]);
+            sum[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(values, weights, sum[d] * decay);
+        }
+    }
+    float* out = partial + ((token * 32 + h) * gridDim.z + blockIdx.z) * partial_stride;
+    for (int d = 0; d < 8; ++d)
+        for (int i = 0; i < 8; ++i) out[d * 16 + side * 8 + i] = sum[d][i];
+    out[head + side] = side ? total : maximum;
+#endif
+}
+
+__global__ void merge_tiles(const float* partial, const float* gate, float* output, int splits) {
+    const int row = blockIdx.x;
+    const float* src = partial + row * splits * partial_stride;
+    float maximum = -INFINITY;
+    for (int i = 0; i < splits; ++i) maximum = fmaxf(maximum, src[i * partial_stride + head]);
+    float sum = 0, total = 0;
+    for (int i = 0; i < splits; ++i, src += partial_stride) {
+        const float scale = __expf(src[head] - maximum);
+        sum += scale * src[threadIdx.x];
+        total += scale * src[head + 1];
+    }
+    const int j = row * head + threadIdx.x;
+    output[j] = sum / total / (1.f + __expf(-gate[j]));
+}
+} // namespace glimmer
+#endif

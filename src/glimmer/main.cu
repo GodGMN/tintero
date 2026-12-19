@@ -1,5 +1,6 @@
 #include "kernels.cuh"
 #include "mma.cuh"
+#include "rdna4_attention.cuh"
 
 #include <chrono>
 #include <fstream>
@@ -100,6 +101,17 @@ struct Engine {
             map.capacities[i] = target.layout.blocks[i].capacity;
         }
         tensor_cores = packed_path_supported() && !std::getenv("TINTERO_GLIMMER_DP4A");
+#ifdef STRATA_USE_HIP
+        if (context > 1024 && enabled("TINTERO_GLIMMER_FLASH")) {
+            int device;
+            cudaDeviceProp prop{};
+            check(cudaGetDevice(&device));
+            check(cudaGetDeviceProperties(&prop, device));
+            if (std::string(prop.gcnArchName).starts_with("gfx1201"))
+                partial = std::make_unique<Buffer<float>>(prefill * 32 * std::max(32, splits_for(context, prefill)) *
+                                                          partial_stride);
+        }
+#endif
         if (tensor_cores) target.pack(false);
         if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context);
         if (draft && tensor_cores) draft->pack(true);
@@ -113,6 +125,37 @@ struct Engine {
         Matrix m;
         float* output;
     };
+
+    cudaStream_t stream = nullptr;
+    const int* position = nullptr;
+#ifdef STRATA_USE_HIP
+    static bool enabled(const char* key) {
+        const auto* value = std::getenv(key);
+        return value && std::string(value) == "1";
+    }
+
+    // Round up to stable launch shapes for graph replay. For a fixed context
+    // allow up to 4096 tiles for short prompts with a partial final chunk.
+    static int splits_for(int pos, int n) {
+        if (pos < 1024) return 0;
+        int splits = 16;
+        while (splits < max_splits && (splits * n < 2048 || splits * 512 < pos)) splits *= 2;
+        return splits;
+    }
+
+    struct Replay {
+        int splits = -1;
+        cudaGraphExec_t exec = nullptr;
+        cudaStream_t capture = nullptr;
+        ~Replay() {
+            if (exec) (void)cudaGraphExecDestroy(exec);
+            if (capture) (void)cudaStreamDestroy(capture);
+        }
+    } prompt_graph, decode_graph;
+    std::unique_ptr<Buffer<float>> partial;
+    Buffer<int> device_pos{1};
+    const bool graphs = enabled("TINTERO_GLIMMER_GRAPHS");
+#endif
 
     void project(const Model& model, const float* input, int n, std::initializer_list<Product> products) {
         if (products.size() == 0 || products.size() > 4) throw std::logic_error("invalid projection group");
@@ -133,8 +176,8 @@ struct Engine {
                     factors = packed_scales.p;
                 else
                     factors = scales.p;
-                pack_input<N><<<(blocks + 3) / 4, dim3(32, 4)>>>(input, quant.p, factors, cols / 32, n);
-                projection<N><<<tiles * chunks, dim3(32, 4)>>>(jobs, quant.p, factors, cols, chunks);
+                pack_input<N><<<(blocks + 3) / 4, dim3(32, 4), 0, stream>>>(input, quant.p, factors, cols / 32, n);
+                projection<N><<<tiles * chunks, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, chunks);
             };
             if (n == 1)
                 multiply.operator()<1>();
@@ -149,10 +192,10 @@ struct Engine {
             return;
         }
         tintero::q4k::quantize_to_q8_1_kernel<float>
-            <<<(blocks + 3) / 4, dim3(32, 4)>>>(input, quant.p, scales.p, blocks);
+            <<<(blocks + 3) / 4, dim3(32, 4), 0, stream>>>(input, quant.p, scales.p, blocks);
         auto multiply = [&]<int N>() {
             for (auto [m, output] : products)
-                tintero::q4k::gemv_q4k_q8_1_multi_rows_kernel<N><<<(m.rows + 7) / 8, dim3(32, 8)>>>(
+                tintero::q4k::gemv_q4k_q8_1_multi_rows_kernel<N><<<(m.rows + 7) / 8, dim3(32, 8), 0, stream>>>(
                     model.get<uint8_t>(m), m.cols / 256 * 144, quant.p, scales.p, output, m.cols, m.rows);
         };
         if (n == 1)
@@ -177,79 +220,122 @@ struct Engine {
             project(model, input, n, {{l.k, k.p}, {l.v, v.p}, {l.q, q.p}, {l.attn_gate, gate.p}});
         else
             project(model, input, n, {{l.k, k.p}, {l.v, v.p}, {l.q, q.p}});
-        norm_rope<<<dim3(l.k.rows / head, n), head / 2>>>(k.p, model.get(l.k_norm), pos, l.local, &model != &target,
-                                                          model.cache.p + l.cache, l.capacity, v.p, tree);
+        norm_rope<<<dim3(l.k.rows / head, n), head / 2, 0, stream>>>(k.p, model.get(l.k_norm), pos, l.local,
+                                                                     &model != &target, model.cache.p + l.cache,
+                                                                     l.capacity, v.p, tree, position);
     }
 
     void inject(int pos, int n) {
         const auto& layout = draft->layout;
         linear(*draft, layout.fc, features.p, tmp.p, n);
-        rms<<<n, 256>>>(tmp.p, draft->get(layout.enc_norm), norm.p, epsilon);
+        rms<<<n, 256, 0, stream>>>(tmp.p, draft->get(layout.enc_norm), norm.p, epsilon);
         for (const auto& layer : layout.blocks) project_attention(*draft, layer, norm.p, pos, n, nullptr, true);
     }
 
     void bf16(Matrix m, const float* input, float* out, int n) {
-        project_bf16<<<dim3(m.rows / 4, (n + 7) / 8), dim3(32, 2)>>>(draft->get<__nv_bfloat16>(m), input, out, m.rows,
-                                                                     n);
+        project_bf16<<<dim3(m.rows / 4, (n + 7) / 8), dim3(32, 2), 0, stream>>>(draft->get<__nv_bfloat16>(m), input,
+                                                                                out, m.rows, n);
     }
 
     void forward(Model& model, int pos, int n, int outputs, const Paths* tree = nullptr) {
         const bool proposing = &model != &target;
-        embed<<<dim3(width / 256, n), 256>>>(target.get<uint8_t>(target.layout.embedding), ids.p, x.p);
-        if (!proposing) rms<<<n, 256>>>(x.p, nullptr, x.p, epsilon);
+        embed<<<dim3(width / 256, n), 256, 0, stream>>>(target.get<uint8_t>(target.layout.embedding), ids.p, x.p);
+        if (!proposing) rms<<<n, 256, 0, stream>>>(x.p, nullptr, x.p, epsilon);
         int tap = 0, i = 0;
         for (const Layer& l : model.layout.blocks) {
             if (!proposing && draft && tap < taps && i == tap_layers[tap]) {
                 check(cudaMemcpy2DAsync(features.p + tap * width, taps * width * sizeof(float), x.p,
-                                        width * sizeof(float), width * sizeof(float), n, cudaMemcpyDeviceToDevice));
+                                        width * sizeof(float), width * sizeof(float), n, cudaMemcpyDeviceToDevice,
+                                        stream));
                 ++tap;
             }
             ++i;
             auto pre = [&](Matrix weight, Matrix proj, Matrix base) {
-                rms<<<n, 256>>>(x.p, model.get(weight), norm.p, epsilon);
+                rms<<<n, 256, 0, stream>>>(x.p, model.get(weight), norm.p, epsilon);
                 if (!proposing) return norm.p;
                 bf16(proj, norm.p, dynamic.p, n);
-                convolve<<<dim3(width / 256, n), 256>>>(norm.p, dynamic.p, model.get(base), 0, conv.p, nullptr);
+                convolve<<<dim3(width / 256, n), 256, 0, stream>>>(norm.p, dynamic.p, model.get(base), 0, conv.p,
+                                                                   nullptr);
                 return conv.p;
             };
             auto post = [&](Matrix weight, Matrix base) {
                 if (proposing)
-                    convolve<<<dim3(width / 256, n), 256>>>(tmp.p, dynamic.p, model.get(base), 1, x.p, x.p);
-                else
-                    rms<<<n, 256>>>(tmp.p, model.get(weight), x.p, 1e-8f, x.p);
+                    convolve<<<dim3(width / 256, n), 256, 0, stream>>>(tmp.p, dynamic.p, model.get(base), 1, x.p, x.p);
+                else rms<<<n, 256, 0, stream>>>(tmp.p, model.get(weight), x.p, 1e-8f, x.p);
             };
             const float* input = pre(l.attn_norm, l.attn_conv, l.attn_base);
             project_attention(model, l, input, pos, n, tree);
-            norm_rope<<<dim3(queries / head, n), head / 2>>>(q.p, model.get(l.q_norm), pos, l.local, proposing, nullptr,
-                                                             0, nullptr, tree);
-            attend<<<dim3(queries / head, n), dim3(32, 8)>>>(q.p, model.cache.p + l.cache, proposing ? nullptr : gate.p,
-                                                             attention.p, pos, l.capacity, l.k.rows, l.local, proposing,
-                                                             tree);
+            norm_rope<<<dim3(queries / head, n), head / 2, 0, stream>>>(q.p, model.get(l.q_norm), pos, l.local,
+                                                                        proposing, nullptr, 0, nullptr, tree, position);
+#ifdef STRATA_USE_HIP
+            if (const int splits = splits_for(pos, n); partial && !l.local && splits) {
+                global_tiles<<<dim3(2, n, splits), 32, 0, stream>>>(q.p, model.cache.p + l.cache, partial->p, pos,
+                                                                    l.capacity, tree, position);
+                merge_tiles<<<32 * n, head, 0, stream>>>(partial->p, gate.p, attention.p, splits);
+            } else
+#endif
+                attend<<<dim3(queries / head, n), dim3(32, 8), 0, stream>>>(
+                    q.p, model.cache.p + l.cache, proposing ? nullptr : gate.p, attention.p, pos, l.capacity, l.k.rows,
+                    l.local, proposing, tree, position);
             linear(model, l.out, attention.p, tmp.p, n);
             post(l.post_attn, l.attn_base);
             input = pre(l.ffn_norm, l.ffn_conv, l.ffn_base);
             project(model, input, n, {{l.gate, act.p}, {l.up, up.p}});
-            swiglu<<<n * ffn / 256, 256>>>(act.p, up.p);
+            swiglu<<<n * ffn / 256, 256, 0, stream>>>(act.p, up.p);
             linear(model, l.down, act.p, tmp.p, n);
             post(l.post_ffn, l.ffn_base);
         }
         check(cudaGetLastError());
         if (!outputs) return;
-        rms<<<outputs, 256>>>(x.p + (n - outputs) * width, model.get(model.layout.norm), norm.p, epsilon);
+        rms<<<outputs, 256, 0, stream>>>(x.p + (n - outputs) * width, model.get(model.layout.norm), norm.p, epsilon);
         linear(target, target.layout.output, norm.p, logits.p, outputs);
         if (!proposing)
-            softcap<<<(outputs * vocab + 255) / 256, 256>>>(logits.p, target.layout.scale, target.layout.cap,
-                                                            outputs * vocab);
+            softcap<<<(outputs * vocab + 255) / 256, 256, 0, stream>>>(logits.p, target.layout.scale, target.layout.cap,
+                                                                       outputs * vocab);
 
         using namespace qwen4;
         constexpr int tiles = (vocab + top_tile - 1) / top_tile;
         if (proposing) {
             select_top20(logits.p, outputs, vocab, keys.p, reduced.p, top.p, nullptr);
         } else {
-            best_token<true><<<dim3(tiles, outputs), 256>>>(logits.p, keys.p, winners.p);
-            best_token<false><<<dim3(1, outputs), 256>>>(nullptr, keys.p, winners.p);
+            best_token<true><<<dim3(tiles, outputs), 256, 0, stream>>>(logits.p, keys.p, winners.p);
+            best_token<false><<<dim3(1, outputs), 256, 0, stream>>>(nullptr, keys.p, winners.p);
         }
         check(cudaGetLastError());
+    }
+
+    // Capture only recurring shapes. Tail batches and the last prompt chunk
+    // have different output counts and use the ordinary launch path.
+    void run_target(int pos, int n, int outputs, const Paths* tree, bool replay) {
+#ifdef STRATA_USE_HIP
+        if (graphs && replay) {
+            Replay& graph = outputs ? decode_graph : prompt_graph;
+            const int splits = partial ? splits_for(pos, n) : 0;
+            if (graph.splits != splits) {
+                if (graph.exec) {
+                    check(cudaGraphExecDestroy(graph.exec));
+                    graph.exec = nullptr;
+                }
+                if (!graph.capture) check(cudaStreamCreateWithFlags(&graph.capture, cudaStreamNonBlocking));
+                stream = graph.capture;
+                position = device_pos.p;
+                check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                forward(target, pos, n, outputs, tree);
+                cudaGraph_t captured = nullptr;
+                check(cudaStreamEndCapture(stream, &captured));
+                stream = nullptr;
+                position = nullptr;
+                auto status = cudaGraphInstantiate(&graph.exec, captured, 0);
+                check(cudaGraphDestroy(captured));
+                check(status);
+                graph.splits = splits;
+            }
+            check(cudaMemcpy(device_pos.p, &pos, sizeof(pos), cudaMemcpyHostToDevice));
+            check(cudaGraphLaunch(graph.exec, nullptr));
+            return;
+        }
+#endif
+        forward(target, pos, n, outputs, tree);
     }
 
     std::vector<int> predict(int n) {
@@ -271,18 +357,28 @@ struct Engine {
         return false;
     }
 
-    void request(const std::vector<int>& prompt, int limit, bool benchmark, int proposals, std::ostream* dump) {
+    void request(const std::vector<int>& prompt, int limit, bool benchmark, int proposals, std::ostream* dump,
+                 int prefix = 0) {
         using Clock = std::chrono::steady_clock;
+        // Benchmark mode only. Measure a tail at a given position without
+        // counting initialization or pretending the prefix was inferred.
+        if (prefix) {
+            check(cudaMemset(target.cache.p, 0, target.layout.cache_size * sizeof(half)));
+            if (draft) check(cudaMemset(draft->cache.p, 0, draft->layout.cache_size * sizeof(half)));
+            check(cudaDeviceSynchronize());
+        }
         const auto begin = Clock::now();
-        int pos = 0;
-        while (pos < int(prompt.size())) {
+        int pos = prefix;
+        const int end_prompt = prefix + int(prompt.size());
+        while (pos < end_prompt) {
             if (stopped()) {
                 std::cout << "DONE 0 " << prompt.size() << " 0 0 cancel 0 0 0" << std::endl;
                 return;
             }
-            int n = std::min(tensor_cores ? prefill : batch, int(prompt.size()) - pos);
-            check(cudaMemcpy(ids.p, prompt.data() + pos, n * sizeof(int), cudaMemcpyHostToDevice));
-            forward(target, pos, n, pos + n == int(prompt.size()));
+            int n = std::min(tensor_cores ? prefill : batch, end_prompt - pos);
+            check(cudaMemcpy(ids.p, prompt.data() + (pos - prefix), n * sizeof(int), cudaMemcpyHostToDevice));
+            const bool last = pos + n == end_prompt;
+            run_target(pos, n, last, nullptr, !last);
             if (draft) inject(pos, n);
             pos += n;
         }
@@ -319,7 +415,7 @@ struct Engine {
                 check(cudaMemcpy(ids.p, tree.ids, n * sizeof(int), cudaMemcpyHostToDevice));
                 check(cudaMemcpy(paths.p, &tree.paths, sizeof(Paths), cudaMemcpyHostToDevice));
             }
-            forward(target, pos, n, n, n > 1 ? paths.p : nullptr);
+            run_target(pos, n, n, n > 1 ? paths.p : nullptr, n == 1 + proposals);
             auto predictions = predict(n);
             offered += n - 1;
             int committed = 0, node = 0;
@@ -353,7 +449,9 @@ struct Engine {
                       << ' ' << accepted << ' ' << offered << " 0" << std::endl;
             return;
         }
-        std::cout << "{\"tokens\":[";
+        std::cout << '{';
+        if (prefix) std::cout << "\"zero_prefix\":" << prefix << ',';
+        std::cout << "\"tokens\":[";
         for (size_t j = 0; j < tokens.size(); ++j) std::cout << (j ? "," : "") << tokens[j];
         std::cout << "],\"prompt_ms\":" << prompt_ms << ",\"decode_ms\":" << decode_ms
                   << ",\"decode_tokens\":" << tokens.size() - 1 << ",\"accepted\":" << accepted
@@ -415,15 +513,19 @@ int main(int argc, char** argv) try {
         int limit, benchmark;
         if (!(input >> limit >> benchmark) || limit < 1 || limit >= context)
             throw std::runtime_error("invalid request");
+        int prefix = 0;
+        if (benchmark == 2 && (!(input >> prefix) || prefix < 0 || prefix >= context - limit))
+            throw std::runtime_error("invalid synthetic prefix");
         std::vector<int> ids;
         while (input >> std::ws && !input.eof()) {
             int id;
             if (!(input >> id)) throw std::runtime_error("expected token IDs");
-            if (id < 0 || id >= vocab || int(ids.size()) >= context - limit) throw std::runtime_error("invalid prompt");
+            if (id < 0 || id >= vocab || int(ids.size()) >= context - limit - prefix)
+                throw std::runtime_error("invalid prompt");
             ids.push_back(id);
         }
         if (!input.eof() || ids.empty()) throw std::runtime_error("expected token IDs");
-        engine.request(ids, limit, benchmark, proposals, dump.is_open() ? &dump : nullptr);
+        engine.request(ids, limit, benchmark, proposals, dump.is_open() ? &dump : nullptr, prefix);
     }
     return 0;
 } catch (const std::exception& e) {

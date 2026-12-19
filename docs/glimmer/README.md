@@ -66,6 +66,30 @@ The kernel test compares the emulated projections with the DP4A kernels and chec
 
 The default reasoning effort is `low`. The chat template also understands `medium`, `high` and `xhigh`. Use `--effort` or the request's `reasoning_effort`. The server emits only text addressed to the user. Generation limits include all tokens, so a response can reach the limit before the answer begins.
 
+### HIP graphs and global attention
+
+Both experiments are opt-in. Set `TINTERO_GLIMMER_GRAPHS=1` to capture recurring target prompt and decode shapes on HIP. The engine updates the position on the GPU before replay. The final prompt chunk, shorter decode tails and the draft model use regular launches. On the R9700, graphs alone gave 99.35 vs 99.20 decode tokens/s at 16,384 input tokens and slightly increased prompt time. All output IDs matched the ordinary path in this test.
+
+Set `TINTERO_GLIMMER_FLASH=1` on gfx1201 to share global keys and values across 16 query heads, starting at position 1024. The kernel partitions the history across waves, uses FP16 WMMA with FP32 accumulators and merges the partial softmax results. Local attention and draft attention stay on the original path. This can change greedy output due to rounding. Leave it off when exact parity is important. With both options enabled, the engine recaptures when the number of partitions changes.
+
+Use the same model variables and HIP build as above. The context benchmark repeats the Python prompt from the code benchmark and writes one JSON record per length after a warmup. Prompt time includes the first prediction. Decode speed depends on how many speculative tokens are accepted. Run again without the environment variable for the control.
+
+```sh
+TINTERO_GLIMMER_FLASH=1 python3 tools/glimmer_context.py "models/$model" \
+  --exe build-hip/tintero-glimmer --draft "models/$draft" --width 15 \
+  --context 1048576 --lengths 128 2048 8192 16384 32768
+TINTERO_GLIMMER_FLASH=1 python3 tools/glimmer_context.py "models/$model" \
+  --exe build-hip/tintero-glimmer --draft "models/$draft" --width 15 \
+  --context 1048576 --tail --tokens 64 \
+  --lengths 2048 8192 16384 32768 65536 131072 262144 524288 1048512
+```
+
+With `--tail`, the engine zeroes the KV cache before timing, skips the synthetic prefix and processes only the last 128 input tokens. This measures the cost at a given position. It cannot measure whole-prompt latency, retrieval accuracy or draft acceptance on real long documents. The last case reserves 64 output tokens within the model's 1,048,576-token limit.
+
+In one R9700 run with DFlash-2 width 15 and 96 output tokens, the full 16,384-token prompt took 38.65 s at `0c62c453` and 28.64 s with WMMA attention. Decode measured 99.2 and 134.5 tokens/s respectively. At 32,768 tokens the optimized engine processed the full input in 60.41 s and decoded at 112.8 tokens/s. At 8,192 and 16,384 tokens, output diverged from the original attention after 41 and 56 matching tokens respectively.
+
+For the synthetic sweep, the final 128 input tokens at position 1,048,512 ran at 10.2 tokens/s with standard attention and 121.2 with WMMA. Decode over the 63 subsequent steps measured 3.0 and 22.5 tokens/s respectively. The 1M allocation with DFlash and WMMA used about 30.3 GiB of VRAM on this machine.
+
 ## Reproduce the measurements
 
 ```sh

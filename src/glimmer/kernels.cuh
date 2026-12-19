@@ -37,7 +37,8 @@ __global__ void rms(const float* x, const float* w, float* y, float eps, const f
 }
 
 __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool draft, half* cache, int capacity,
-                          const float* v, const Paths* paths = nullptr) {
+                          const float* v, const Paths* paths = nullptr, const int* position = nullptr) {
+    if (position) pos = *position;
     const int t = blockIdx.y, j = threadIdx.x;
     const int a = draft ? j : 2 * j, b = draft ? j + head / 2 : 2 * j + 1;
     const int stride = gridDim.x * head;
@@ -72,7 +73,8 @@ __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool dr
 
 // Each warp accumulates one eighth of the sequence with its own online softmax.
 __global__ void attend(const float* q, const half* cache, const float* gate, float* y, int pos, int capacity, int kv,
-                       bool local, bool draft, const Paths* paths = nullptr) {
+                       bool local, bool draft, const Paths* paths = nullptr, const int* position = nullptr) {
+    if (position) pos = *position;
     constexpr int warps = 8;
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int start = (blockIdx.y * queries + blockIdx.x * head) + 4 * lane;
