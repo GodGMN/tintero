@@ -61,7 +61,9 @@ __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups
     if (g >= groups * n) return;
     const int t = g / groups, j = g % groups;
 #ifdef GLIMMER_RDNA4_WMMA
-    constexpr int stride = N < 16 ? N : 16;
+    // Interleave all four WMMA fragments for the same K group in a full
+    // prefill tile. Each wave then streams one contiguous activation tile.
+    constexpr int stride = N == 64 ? 64 : (N < 16 ? N : 16);
     const int dst = (t / stride * groups + j) * stride + t % stride;
     // Use only half of the float2 scratch space for wide tiles. Q8_1
     // already rounds to half, so expanding after the load is lossless.
@@ -244,7 +246,8 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
 #pragma unroll
                 for (int g = 0; g < groups; ++g) {
                     auto& frag = frags[j][g];
-                    const int idx = g * stride * (k / 32) + (8 * b + P * 2 + j) * stride;
+                    const int group = 8 * b + P * 2 + j;
+                    const int idx = N == 64 ? group * N + g * stride : (g * (k / 32) + group) * stride;
                     const auto* input = reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
                     __builtin_memcpy(frag.x, input, sizeof(frag.x));
                     const int first = stride == 16 ? half_wave * 8 : 0;
