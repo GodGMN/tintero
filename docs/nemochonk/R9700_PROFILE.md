@@ -82,7 +82,52 @@ The extra eight eliminated launches in sparse decode come from sharing the input
 
 The two NemoChonk CTests, five Python tests with the GGUF tokenizer and eight HTTP smoke checks passed on the HIP build. CUDA was not tested.
 
-## Reproduce
+## Split-KV with ordered accumulation
+
+On gfx1201, revision `72a12da3` splits a single query across groups of eight KV positions once at least 32 positions are visible. Multi-token batches, shorter contexts and other architectures retain the previous attention kernel. The sparse selector is unchanged and supplies up to 2,048 positions in the original order.
+
+Each block computes eight raw scores for a head. The first eight heads also gather the shared values into groups of eight consecutive positions per channel. The second kernel normalizes the full score vector, using the original 256-thread softmax sum and accumulating values in position order. This avoids rounding partial weighted sums at split boundaries. Scores borrow 128 KiB from the expert workspace and packed values borrow 1 MiB from the logits buffer. Both are unused at this point, so the engine needs no extra VRAM allocation.
+
+### Comparison against phase 2
+
+We used the R9700 with DMix-Q2_K, a 4,096-token context and 512-token chunks. The phase 2 executable was the candidate measured above (`dcfaf980`, unchanged engine at `c8768716`). We ran baseline then Split-KV with boundary probes, followed by Split-KV then baseline without them. The standard suite and 870- and 2,713-token results are medians over four rounds per variant. The boundary probes have one sample each and use repeated filler with a common coding instruction. Each generates 64 tokens, giving 63 timed decode steps. A 2,046-token prompt starts decode at 2,047 visible positions and crosses the selection threshold during the answer.
+
+| Prompt tokens | Phase 2 decode (tok/s) | Split-KV decode (tok/s) | Change |
+| ---: | ---: | ---: | ---: |
+| Standard suite | 71.70 | 72.96 | +1.8% |
+| 42 | 71.97 | 73.00 | +1.4% |
+| 870 | 64.96 | 72.16 | +11.1% |
+| 2,713 | 53.05 | 66.59 | +25.5% |
+| 2,046 | 53.48 | 67.27 | +25.8% |
+| 2,047 | 53.53 | 67.14 | +25.4% |
+| 2,048 | 53.17 | 67.10 | +26.2% |
+| 2,049 | 53.54 | 67.15 | +25.4% |
+| 4,032 | 52.63 | 65.71 | +24.8% |
+
+The standard suite weights the four tasks by their decode steps. The 42- and 870-token cases are part of that suite. Median prefill was 277.45 → 277.75 tok/s on the suite and 275.78 → 276.02 tok/s on the 2,713-token case. These small shifts are within run variation. Prompt IDs, all 1,836 generated IDs and stop reasons matched across 27 paired requests including warm-ups and repeated cases. Each run reported zero prefix reuse and zero expert uploads.
+
+### Correctness and profiling
+
+The HIP CTest compares all 4,096 FP32 output elements bit for bit with the original attention kernel at 15 lengths from 32 to 4,096. Cases cover partial groups, equal scores, non-contiguous selected rows and both sides of the 2,048-position boundary.
+
+In rocprofv3 the two Split-KV kernels together took 0.055, 0.172 and 0.442 ms per decode step for the 42-, 870- and 2,713-token prompts. The phase 2 attention kernel took 0.136, 1.755 and 4.274 ms respectively. The extra merge adds eight launches per step. On the 2,713-token prompt, the separate index selection and scoring kernels still took 0.634 ms per step. The trace matched the original control token IDs. All throughput figures above come from uninstrumented runs.
+
+Both NemoChonk CTests, five Python tests with the GGUF tokenizer and eight HTTP smoke checks passed on the R9700. The gfx1100 build passed a syntax check only. CUDA was not tested.
+
+### Reproduce the comparison
+
+Save the phase 2 executable as `$BASE` and set `$NEW` to the new HIP executable. Use a fresh directory, the R9700 UUID and the same GGUF for both. The benchmark checks prompt and generated IDs, stop reasons and zero prefix reuse. The JSONL output includes warm-up requests. Exclude them from throughput and divide the generated count minus one by decode time in seconds.
+
+```sh
+out=$(mktemp -d)
+bench=tools/nemochonk/bench_splitkv.py
+python3 "$bench" "$GGUF" --exe "$BASE" --out "$out/base1.jsonl" --boundaries
+python3 "$bench" "$GGUF" --exe "$NEW" --out "$out/split1.jsonl" --boundaries --reference "$out/base1.jsonl"
+python3 "$bench" "$GGUF" --exe "$NEW" --out "$out/split2.jsonl"
+python3 "$bench" "$GGUF" --exe "$BASE" --out "$out/base2.jsonl" --reference "$out/split2.jsonl"
+```
+
+## Reproduce the kernel profile
 
 Use the [HIP build instructions](README.md), select the dedicated GPU using its UUID and stop other workloads on that device. Put rocprofv3 on PATH. Use a fresh output directory for each capture.
 

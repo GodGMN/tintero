@@ -13,10 +13,14 @@ def prompts(model):
     for name, text, limit in cases():
         if name in ("warm", "code", "long"):
             yield name, tok.encode(chat(text), parse_special=True), min(limit, 33)
+    yield sparse_prompt(tok)
+
+
+def sparse_prompt(tok):
     # Same retrieval task, with enough records to trigger index_keys.
     records = [f"El registro {i:03d} contiene el número {i*11+23}." for i in range(252)]
     text = "\n".join(records) + "\n¿Qué número contiene el registro 052? Responde solo con el número."
-    yield "sparse", tok.encode(chat(text), parse_special=True), 33
+    return "sparse", tok.encode(chat(text), parse_special=True), 33
 
 
 def run(args, inputs, trace):
