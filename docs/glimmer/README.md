@@ -238,6 +238,35 @@ Each proposal attends to the committed prefix, its ancestors and itself. The tar
 
 Keys and values use FP16. The 39 local attention layers rotate positions and retain a 2,048-token window plus room for one prompt chunk. The 13 global layers use the full context without rotation.
 
+### DFlash acceptance and adaptive verification
+
+The draft uses the complete non-causal block (one anchor and 15 masks) even when `--width` limits the number of proposals. The verification tree never exceeds that limit or the available target KV capacity. Near the output limit, up to four additional siblings can fill unused slots. Those extra paths need at least 1% draft probability and cannot extend past the last token that needs a proposal.
+
+Native fixed-length benchmarks report `verification_rounds`, `tokens_per_round` and `acceptance_per_proposal`. Each round adds one target token plus the accepted proposals. The first prediction belongs to prompt processing. Acceptance is the fraction of all proposed nodes that the target accepted, including alternatives in the denominator. With zero proposals the rate is null. Compare throughput as well as acceptance.
+
+On the R9700 with width 15, global WMMA only and graphs off, the default changes gave these single-run results against `533ed432`. The 16 prompts covered code, prose, math and structured output. The short runs used six of those prompts with output limits of 3, 7, 11 and 15 tokens. All output IDs matched.
+
+| Workload | Verification rounds | Tokens per round | Proposal acceptance | Decode tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| 24 short responses | 35 → 29 | 5.49 → 6.62 | 83.07% → 66.26% | 164.12 → 191.48 |
+| 16 × 192 tokens | 781 → 775 | 3.91 → 3.94 | 20.36% → 20.10% | 109.25 → 109.73 |
+
+At width 7, six held-out prompts of 192 output tokens each needed 308 rounds, down from 315. Acceptance rose from 38.60% to 39.05% and throughput from 106.83 to 107.40 tokens/s. All 1,152 output IDs matched.
+
+On gfx1201, set `TINTERO_GLIMMER_ADAPTIVE=1` together with `TINTERO_GLIMMER_FLASH=1` and a draft to try adaptive verification. It is off by default. From position 131,072, the engine compares the probability of the next path with the estimated cost of verifying one more position. It stops adding branches when the expected tokens per unit time would decrease. The estimate is calibrated for the R9700. The target still makes every token decision. A shortened verification batch uses ordinary launches even when HIP graphs are enabled.
+
+```sh
+for adaptive in 0 1; do
+    TINTERO_GLIMMER_ADAPTIVE=$adaptive TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 \
+        python3 tools/glimmer_context.py "models/$model" --exe build-hip/tintero-glimmer \
+        --draft "models/$draft" --width 15 --lengths 131072 --tokens 192
+done
+```
+
+With nine synthetic KV prefixes from 65,536 to 1,048,352 positions and 96 output tokens each, enabling adaptive verification increased aggregate acceptance from 22.05% to 29.38% and decode from 60.13 to 64.99 tokens/s. It verified 2,158 proposals instead of 2,948 and needed 221 rounds instead of 205. All 864 IDs matched. Gains varied by prompt. One case at 1,024,000 positions slowed from 68.27 to 65.56 tokens/s. Synthetic prefixes measure position-dependent cost with zero-filled history.
+
+With all 131,072 input tokens processed (a repeated code prompt), both WMMA attention paths enabled and graphs off, both modes accepted 163 proposals in 28 rounds and generated the same 192 IDs. Adaptive verification reduced proposals from 419 to 406 (38.90% → 40.15% acceptance). Decode measured 132.89 → 134.16 tokens/s. This small difference comes from one run per setting.
+
 ## Compare with llama.cpp
 
 Use a separate [llama.cpp checkout](https://github.com/ggml-org/llama.cpp/tree/e922afc6eaafefa3aafe1ef5a806643171b46841) at the revision below. Tintero uses it only for comparison. Run the commands in the same shell as the download commands.
