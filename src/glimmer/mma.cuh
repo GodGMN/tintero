@@ -78,7 +78,7 @@ __global__ void pack_input(const float* src, int8_t* q, Scale<N>* ds, int groups
     const int index = g * 32 + i;
     float value = src[index];
 #ifdef GLIMMER_RDNA4_WMMA
-    if constexpr (N == 32) {
+    if constexpr (N >= 32) {
         if (up) value = swiglu_value(value, up[index]);
     }
 #endif
@@ -176,100 +176,97 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     using Sums = int __attribute__((ext_vector_type(8)));
     constexpr int stride = N < 16 ? N : 16;
     constexpr int count = N == 1 ? 1 : 8;
-    // Reuse the weights across two token tiles without the register pressure of four.
-    constexpr int groups = N >= 32 ? 2 : 1;
+    // Reuse each weight fragment across all 16-token groups in the tile.
+    constexpr int groups = N / stride;
+    static_assert(groups * stride == N);
     const int row = lane % 16, half_wave = lane / 16;
     const int blocks = k / 256;
     __shared__ float partial[4][groups * count][32];
-    for (int t = 0; t < N; t += stride * groups) {
-        float sum[groups * count] = {};
-        for (int b = warp; b < blocks; b += 4) {
-            const auto& tile = w[tile_id * blocks + b];
-            const uint4 header = tile.header[row];
-            // Unpack all eight Q4_K scales and minima four bytes at a time.
-            // The high two bits of each low-group byte belong to groups 4..7.
-            const uint32_t scales_lo = header.y & 0x3f3f3f3f;
-            const uint32_t minima_lo = header.z & 0x3f3f3f3f;
-            const uint32_t scales_hi = (header.w & 0x0f0f0f0f) | ((header.y >> 2) & 0x30303030);
-            const uint32_t minima_hi = ((header.w >> 4) & 0x0f0f0f0f) | ((header.z >> 2) & 0x30303030);
-            struct Fragment {
-                Bytes x[2];
-                half2 ds[count];
-            };
-            auto add = [&]<int J>(uint4 words, const Fragment (&frags)[groups]) {
-                constexpr int shift = J % 2 * 4;
-                constexpr unsigned mask = 0x0f0f0f0f;
-                const Bytes w0{int(words.x >> shift & mask), int(words.y >> shift & mask)};
-                const Bytes w1{int(words.z >> shift & mask), int(words.w >> shift & mask)};
-                constexpr int offset = (J % 4) * 8;
-                const int scale = ((J < 4 ? scales_lo : scales_hi) >> offset) & 255;
-                const int minimum = ((J < 4 ? minima_lo : minima_hi) >> offset) & 255;
-                const float2 s = make_float2(__half2float(__ushort_as_half(header.x)) * scale,
-                                             __half2float(__ushort_as_half(header.x >> 16)) * minimum);
+    float sum[groups * count] = {};
+    for (int b = warp; b < blocks; b += 4) {
+        const auto& tile = w[tile_id * blocks + b];
+        const uint4 header = tile.header[row];
+        // Unpack all eight Q4_K scales and minima four bytes at a time.
+        // The high two bits of each low-group byte belong to groups 4..7.
+        const uint32_t scales_lo = header.y & 0x3f3f3f3f;
+        const uint32_t minima_lo = header.z & 0x3f3f3f3f;
+        const uint32_t scales_hi = (header.w & 0x0f0f0f0f) | ((header.y >> 2) & 0x30303030);
+        const uint32_t minima_hi = ((header.w >> 4) & 0x0f0f0f0f) | ((header.z >> 2) & 0x30303030);
+        struct Fragment {
+            Bytes x[2];
+            half2 ds[count];
+        };
+        auto add = [&]<int J>(uint4 words, const Fragment (&frags)[groups]) {
+            constexpr int shift = J % 2 * 4;
+            constexpr unsigned mask = 0x0f0f0f0f;
+            const Bytes w0{int(words.x >> shift & mask), int(words.y >> shift & mask)};
+            const Bytes w1{int(words.z >> shift & mask), int(words.w >> shift & mask)};
+            constexpr int offset = (J % 4) * 8;
+            const int scale = ((J < 4 ? scales_lo : scales_hi) >> offset) & 255;
+            const int minimum = ((J < 4 ? minima_lo : minima_hi) >> offset) & 255;
+            const float2 s = make_float2(__half2float(__ushort_as_half(header.x)) * scale,
+                                         __half2float(__ushort_as_half(header.x >> 16)) * minimum);
+#pragma unroll
+            for (int g = 0; g < groups; ++g) {
+                const auto& input = frags[g].x;
+                const auto& ds_tile = frags[g].ds;
+                Sums dot{};
+                if constexpr (N == 1) {
+                    int d = __dp4a(w0[0], input[0][0], 0);
+                    d = __dp4a(w0[1], input[0][1], d);
+                    d = __dp4a(w1[0], input[1][0], d);
+                    d = __dp4a(w1[1], input[1][1], d);
+                    dot[0] = d + __shfl_xor(d, 16);
+                } else {
+                    // Activations on the left give consecutive output rows per token.
+                    const Sums lo = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, input[0], true, w0, Sums{}, false);
+                    dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, input[1], true, w1, lo, false);
+                }
+#pragma unroll
+                for (int i = 0; i < count; ++i) {
+                    const float2 d = __half22float2(ds_tile[i]);
+                    float& acc = sum[g * count + i];
+                    acc = fmaf(s.x * d.x, float(dot[i]), fmaf(-s.y, d.y, acc));
+                }
+            }
+        };
+        auto pair = [&]<int P>() {
+            // Stage both Q8_1 fragments before either nibble is consumed.
+            // Bound the compiler's load scheduling to one pair at a time
+            // for wide prefill tiles. No wave synchronization is needed.
+            if constexpr (N >= 32) __builtin_amdgcn_sched_barrier(0);
+            const uint4 words = tile.weights[P][lane];
+            Fragment frags[2][groups];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
 #pragma unroll
                 for (int g = 0; g < groups; ++g) {
-                    const auto& input = frags[g].x;
-                    const auto& ds_tile = frags[g].ds;
-                    Sums dot{};
-                    if constexpr (N == 1) {
-                        int d = __dp4a(w0[0], input[0][0], 0);
-                        d = __dp4a(w0[1], input[0][1], d);
-                        d = __dp4a(w1[0], input[1][0], d);
-                        d = __dp4a(w1[1], input[1][1], d);
-                        dot[0] = d + __shfl_xor(d, 16);
-                    } else {
-                        // Activations on the left give consecutive output rows per token.
-                        const Sums lo = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                            true, input[0], true, w0, Sums{}, false);
-                        dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                            true, input[1], true, w1, lo, false);
-                    }
-#pragma unroll
-                    for (int i = 0; i < count; ++i) {
-                        const float2 d = __half22float2(ds_tile[i]);
-                        float& acc = sum[g * count + i];
-                        acc = fmaf(s.x * d.x, float(dot[i]), fmaf(-s.y, d.y, acc));
-                    }
+                    auto& frag = frags[j][g];
+                    const int idx = g * stride * (k / 32) + (8 * b + P * 2 + j) * stride;
+                    const auto* input = reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
+                    __builtin_memcpy(frag.x, input, sizeof(frag.x));
+                    const int first = stride == 16 ? half_wave * 8 : 0;
+                    __builtin_memcpy(frag.ds, scales + idx + first, sizeof(frag.ds));
                 }
-            };
-            auto pair = [&]<int P>() {
-                // Stage both Q8_1 fragments before either nibble is consumed.
-                // Bound the compiler's load scheduling to one pair at a time
-                // for the two-group prefill tile. No wave synchronization is needed.
-                if constexpr (N == 32) __builtin_amdgcn_sched_barrier(0);
-                const uint4 words = tile.weights[P][lane];
-                Fragment frags[2][groups];
-#pragma unroll
-                for (int j = 0; j < 2; ++j) {
-#pragma unroll
-                    for (int g = 0; g < groups; ++g) {
-                        auto& frag = frags[j][g];
-                        const int idx = (t + g * stride) * (k / 32) + (8 * b + P * 2 + j) * stride;
-                        const auto* input = reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
-                        __builtin_memcpy(frag.x, input, sizeof(frag.x));
-                        const int first = stride == 16 ? half_wave * 8 : 0;
-                        __builtin_memcpy(frag.ds, scales + idx + first, sizeof(frag.ds));
-                    }
-                }
-                if constexpr (N == 32) __builtin_amdgcn_sched_barrier(0);
-                add.template operator()<2 * P>(words, frags[0]);
-                add.template operator()<2 * P + 1>(words, frags[1]);
-            };
-            pair.template operator()<0>();
-            pair.template operator()<1>();
-            pair.template operator()<2>();
-            pair.template operator()<3>();
-        }
-        // All waves must finish reading the previous tile before reusing LDS.
-        if (t) __syncthreads();
-        for (int i = 0; i < count * groups; ++i) partial[warp][i][lane] = sum[i];
-        __syncthreads();
-        if (half_wave * 8 < stride) {
-            for (int i = warp; i < count * groups; i += 4) {
-                float total = 0;
-                for (int j = 0; j < 4; ++j) total += partial[j][i][lane];
-                out[(t + half_wave * 8 + (i / count) * stride + i % count) * rows + tile_id * 16 + row] = total;
             }
+            if constexpr (N >= 32) __builtin_amdgcn_sched_barrier(0);
+            add.template operator()<2 * P>(words, frags[0]);
+            add.template operator()<2 * P + 1>(words, frags[1]);
+        };
+        pair.template operator()<0>();
+        pair.template operator()<1>();
+        pair.template operator()<2>();
+        pair.template operator()<3>();
+    }
+    for (int i = 0; i < count * groups; ++i) partial[warp][i][lane] = sum[i];
+    __syncthreads();
+    if (half_wave * 8 < stride) {
+        for (int i = warp; i < count * groups; i += 4) {
+            float total = 0;
+            for (int j = 0; j < 4; ++j) total += partial[j][i][lane];
+            out[(half_wave * 8 + (i / count) * stride + i % count) * rows + tile_id * 16 + row] = total;
         }
     }
 #else

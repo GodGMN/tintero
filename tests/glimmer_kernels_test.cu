@@ -184,7 +184,7 @@ void test_window() {
 }
 
 #ifdef STRATA_USE_HIP
-void test_swiglu_pack() {
+template <int N> void test_swiglu_pack() {
     int device;
     cudaDeviceProp prop{};
     check(cudaGetDevice(&device));
@@ -201,9 +201,9 @@ void test_swiglu_pack() {
     }
     for (auto* q : {fused.p, separate.p}) check(cudaMemset(q, 0, padded));
     for (auto* d : {ds.p, ref.p}) check(cudaMemset(d, 0, padded / 32 * sizeof(float2)));
-    pack_input<32><<<n * cols / 128, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n, up.p);
+    pack_input<N><<<n * cols / 128, dim3(32, 4)>>>(gate.p, fused.p, ds.p, cols / 32, n, up.p);
     swiglu<<<n * cols / 256, 256>>>(gate.p, up.p);
-    pack_input<32><<<n * cols / 128, dim3(32, 4)>>>(gate.p, separate.p, ref.p, cols / 32, n);
+    pack_input<N><<<n * cols / 128, dim3(32, 4)>>>(gate.p, separate.p, ref.p, cols / 32, n);
     check(cudaDeviceSynchronize());
     if (memcmp(fused.p, separate.p, padded) || memcmp(ds.p, ref.p, padded / 32 * sizeof(float2)))
         throw std::runtime_error("fused SwiGLU changed Q8_1 packing");
@@ -259,7 +259,8 @@ int main() try {
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
 #ifdef STRATA_USE_HIP
-    test_swiglu_pack();
+    test_swiglu_pack<32>();
+    test_swiglu_pack<64>();
     // Cover partially filled tiles, empty splits and every merge width.
     for (int splits = 16; splits <= max_splits; splits *= 2)
         test_attention_tiles<false>(splits, 1031);

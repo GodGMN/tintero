@@ -198,8 +198,8 @@ struct Engine {
                 multiply.operator()<8>();
             else if (n <= 16)
                 multiply.operator()<16>();
-            // On gfx1201 a wave handles 32 tokens. Schedule the next tile independently.
-            else if (n <= 32 || rdna4)
+            // Use full 64-token tiles on gfx1201 and keep the smaller tile for tails.
+            else if (n <= 32 || (rdna4 && n % 64 != 0))
                 multiply.operator()<32>();
             else
                 multiply.operator()<64>();
