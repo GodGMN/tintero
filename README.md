@@ -41,7 +41,7 @@ On an **RTX 4070 with 12 GB of VRAM**, Qwen4 generated **190.6 tokens/s** across
 
 [![Generation speed in tokens per second for Qwen4 and Inkling on tested GPUs. Open the results table for values and test conditions.](assets/performance.png)](docs/RESULTS.md)
 
-[Results and test conditions](docs/RESULTS.md) · [Benchmark your GPU](docs/DOCTOR.md) · [Update the chart](scripts/readme/README.md)
+[Results and test conditions](docs/RESULTS.md) · [Community benchmarks](docs/RESULTS.md#community-benchmarks) · [All speed reports](https://github.com/GodGMN/tintero/issues?q=is%3Aissue%20label%3Aspeed-report) · [Benchmark your GPU](docs/DOCTOR.md) · [Update the chart](scripts/readme/README.md)
 
 ## Guides
 
