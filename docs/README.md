@@ -4,6 +4,7 @@
 
 - [Guided installer](INSTALLER.md) and [HTTP API](API.md)
 - [Qwen4 on NVIDIA](qwen4/README.md) and [experimental AMD builds](qwen4/HIP.md)
+- [Muse Glimmer 1.5 on NVIDIA L4 (experimental)](glimmer/README.md)
 - [Inkling with Docker or from source](INKLING-SETUP.md), [12 GB CUDA cards](PRESETS.md#12-gb-cuda-cards), [Windows](INKLING2-MINI.md#native-windows-startup) and [Apple Silicon](METAL.md)
 - [Build the HIP engine and tests](HIP-PORT.md#build-the-hip-engine)
 - [Export the tokenizer and start the API server](HIP-PORT.md#serve-the-iq4_nl-model-on-gfx1100)
