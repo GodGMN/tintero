@@ -1,5 +1,6 @@
 """Verify Glimmer resident cache hits against cold greedy generation."""
 import argparse
+import os
 import subprocess
 import time
 
@@ -48,7 +49,8 @@ def main():
     cmd = [args.exe, "--serve", args.model, str(min(1048576, args.length + args.tokens + 1024))]
     if args.draft:
         cmd.extend([args.draft, str(args.width)])
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as engine:
+    env = {**os.environ, "TINTERO_GLIMMER_REUSE": "1"}  # CUDA builds reuse only on request
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as engine:
         if not engine.stdout.readline().startswith("READY "):
             raise RuntimeError("startup failed")
         try:

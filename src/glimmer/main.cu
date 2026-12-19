@@ -435,6 +435,19 @@ struct Engine {
         }
     } saved;
     bool serving = false;
+    // Verified on HIP only, so other builds ask for it with TINTERO_GLIMMER_REUSE=1.
+    static bool reuse_enabled() {
+        const auto set = [](const char* key) {
+            const char* value = std::getenv(key);
+            return value && std::string(value) == "1";
+        };
+        if (set("TINTERO_GLIMMER_NO_REUSE")) return false;
+#ifdef STRATA_USE_HIP
+        return true;
+#else
+        return set("TINTERO_GLIMMER_REUSE");
+#endif
+    }
     bool stopped() const {
 #ifndef _WIN32
         if (serving) {
@@ -456,8 +469,7 @@ struct Engine {
             check(cudaDeviceSynchronize());
         }
         const auto begin = Clock::now();
-        const bool cache = serving && !dump && !std::getenv("TINTERO_GLIMMER_NO_REUSE") &&
-                           saved.prepare(target, draft.get());
+        const bool cache = serving && !dump && reuse_enabled() && saved.prepare(target, draft.get());
         const int chunk = tensor_cores ? prefill : batch;
         const int reused = cache ? saved.match(prompt, chunk) : 0;
         const bool repeat = reused == int(prompt.size());
