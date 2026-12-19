@@ -4,6 +4,7 @@
 #include "hadamard.hpp"
 #include "weight_file.hpp"
 #include "lora.hpp"
+#include "prefill_defaults.hpp"
 #include "../ik2/gguf_reader.hpp"
 #include "../ik2/ik2_host_store.hpp"
 
@@ -488,23 +489,23 @@ struct Weights::Impl {
         }
     }
 
-    void prepare_gpu(size_t reserve_bytes, size_t resident_extra, bool skip_mtp) {
-        if (gpu_prepared) return;
+    int prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra,
+                    bool skip_mtp) {
+        if (gpu_prepared) return reserve_step;
+        if (reserve.empty() || reserve.size() != borrow.size())
+            throw std::invalid_argument("Qwen4: prepare_gpu needs one borrow size per reserve candidate");
         size_t free_mem = 0, total_mem = 0;
         check(cudaMemGetInfo(&free_mem, &total_mem), "query available GPU memory");
+        bool vram_capped = false;
         if (const char* vcap = std::getenv("TINTERO_QWEN4_VRAM_CAP_MIB"); vcap && *vcap) {
             char* end = nullptr;
             const double cap_bytes = std::strtod(vcap, &end) * double(1 << 20);
             if (end != vcap && *end == '\0' && std::isfinite(cap_bytes) && cap_bytes > 0 &&
                 cap_bytes < static_cast<double>(std::numeric_limits<size_t>::max())) {
+                vram_capped = static_cast<size_t>(cap_bytes) < free_mem;
                 free_mem = std::min<size_t>(free_mem, static_cast<size_t>(cap_bytes));
             }
         }
-        size_t budget = free_mem > reserve_bytes ? (free_mem - reserve_bytes) : 0;
-
-        const size_t initial_budget = budget;
-        upload_lora(startup_lora, budget);
-        gpu_bytes += initial_budget - budget;
 
         const auto* nextn = files[0]->get(arch.key("nextn_predict_layers"));
         const int embedded_draft = (nextn && nextn->is_num()) ? static_cast<int>(nextn->u) : 0;
@@ -559,6 +560,35 @@ struct Weights::Impl {
                 total_dense_bytes += kv.second.total_bytes;
             }
         }
+
+        // The expert cache holds whole experts in rows as wide as the largest one, and never fewer rows than one
+        // layer has experts.
+        const auto layer_floor = [&](const std::vector<std::string>& names) {
+            size_t expert = 0, experts = 0;
+            for (const auto& n : names) {
+                const Tensor& t = get(n);
+                experts = std::max(experts, size_t(std::max(t.shape2, 1)));
+                expert += t.total_bytes / size_t(std::max(t.shape2, 1));
+            }
+            return experts * ((expert + 255) & ~size_t(255));
+        };
+        size_t max_layer_bytes = layer_floor(mtp_expert_names);
+        for (const auto& names : expert_by_layer) max_layer_bytes = std::max(max_layer_bytes, layer_floor(names));
+
+        // Pick the reserve before placing anything. A card that holds every expert passes the first test too.
+        const bool embd_may_stay_on_host = !host_embd_force_off && has_separate_output &&
+            (host_embd_force_on || token_embd_bytes >= (size_t(64) << 20));
+        const size_t min_dense_bytes = total_dense_bytes - (embd_may_stay_on_host ? token_embd_bytes : 0);
+        std::vector<size_t> need(borrow.begin(), borrow.end());
+        for (size_t& n : need) n = min_dense_bytes + (max_layer_bytes ? max_layer_bytes + n : 0);
+        reserve_step = pick_reserve_step(free_mem, reserve.data(), need.data(), static_cast<int>(reserve.size()));
+        reserve_tight = !reserve_fits(free_mem, reserve[reserve_step], need[reserve_step]);
+        const size_t reserve_bytes = reserve[reserve_step];
+        size_t budget = free_mem > reserve_bytes ? (free_mem - reserve_bytes) : 0;
+
+        const size_t initial_budget = budget;
+        upload_lora(startup_lora, budget);
+        gpu_bytes += initial_budget - budget;
 
         // Check whether routed experts will overflow VRAM into the expert cache.
         size_t cache_limit = std::numeric_limits<size_t>::max();
@@ -654,9 +684,23 @@ struct Weights::Impl {
                 if (!expert_by_layer[blk].empty()) ++gpu_exp_layers;
             }
         } else {
+            size_t cache_floor = 0;
+            for (const auto& layer : expert_by_layer) cache_floor = std::max(cache_floor, layer_floor(layer));
+            if (budget < cache_floor) {
+                throw GpuBudgetError(free_mem, total_mem, reserve_bytes, dense_bytes_actual, cache_floor, vram_capped);
+            }
+            if (cache_limit < cache_floor) {
+                throw std::runtime_error("TINTERO_QWEN4_EXPERT_CACHE_MIB is below one layer of experts (" +
+                                         std::to_string((cache_floor + (size_t(1) << 20) - 1) >> 20) +
+                                         " MiB for this model). Raise it or unset it for automatic sizing.");
+            }
             expert_cache = std::min(budget, cache_limit);
-            if (!expert_cache) throw std::runtime_error("Qwen4: no VRAM left for offloaded experts");
             budget -= expert_cache;
+            std::fprintf(stderr,
+                         "tintero: Qwen4 VRAM budget: %zu MiB free%s, %zu MiB reserved, %zu MiB expert cache "
+                         "(one layer of experts is %zu MiB)\n",
+                         free_mem >> 20, vram_capped ? " (TINTERO_QWEN4_VRAM_CAP_MIB)" : "", reserve_bytes >> 20,
+                         expert_cache >> 20, cache_floor >> 20);
         }
 
         // Priority 3: upload the PLE table only if plenty of headroom (> 8 GiB) remains.
@@ -676,6 +720,7 @@ struct Weights::Impl {
                      (tensors.count("token_embd.weight") && get("token_embd.weight").gpu_data != nullptr) ? "GPU" : "host",
                      (!ple_embd_name.empty() && get(ple_embd_name).gpu_data != nullptr) ? "GPU" : "host-mmap",
                      (drop_mtp && embedded_draft > 0) ? ", embedded MTP skipped" : "");
+        return reserve_step;
     }
 
     const float* device_f32(const std::string& name) {
@@ -734,6 +779,8 @@ struct Weights::Impl {
     DeviceBuffer staging, input, output;
     bool initialized = false;
     bool gpu_prepared = false;
+    int reserve_step = 0;
+    bool reserve_tight = false;
     size_t cache_left = 0;
     size_t gpu_bytes = 0;
     int gpu_exp_layers = 0;
@@ -862,8 +909,9 @@ Vec Weights::mul(const std::string& name, const Vec& input, int expert) {
     return result;
 }
 
-void Weights::prepare_gpu(size_t reserve_bytes, size_t resident_extra, bool skip_mtp) {
-    impl_->prepare_gpu(reserve_bytes, resident_extra, skip_mtp);
+int Weights::prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra,
+                         bool skip_mtp) {
+    return impl_->prepare_gpu(reserve, borrow, resident_extra, skip_mtp);
 }
 
 TensorView Weights::view(const std::string& name) const {
@@ -933,6 +981,7 @@ size_t Weights::gpu_bytes_used() const { return impl_->gpu_bytes; }
 int Weights::dense_lora_rank() const { return impl_->active_lora->host.dense_rank; }
 int Weights::expert_lora_rank() const { return impl_->active_lora->host.expert_rank; }
 size_t Weights::expert_cache_bytes() const { return impl_->expert_cache; }
+bool Weights::reserve_tight() const { return impl_->reserve_tight; }
 int Weights::gpu_expert_layers() const { return impl_->gpu_exp_layers; }
 int Weights::total_expert_layers() const { return impl_->total_exp_layers; }
 const std::vector<std::string>& Weights::shard_paths() const { return impl_->file_paths; }
