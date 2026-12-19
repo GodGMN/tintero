@@ -89,8 +89,11 @@ __global__ void merge_tiles(const float* partial, const float* gate, float* outp
     const int row = blockIdx.x;
     const float* src = partial + row * splits * partial_stride;
     float maximum = -INFINITY;
+    // Overlap loads from independent splits while keeping the FP32 reduction order.
+#pragma unroll 8
     for (int i = 0; i < splits; ++i) maximum = fmaxf(maximum, src[i * partial_stride + head]);
     float sum = 0, total = 0;
+#pragma unroll 8
     for (int i = 0; i < splits; ++i, src += partial_stride) {
         const float scale = __expf(src[head] - maximum);
         sum += scale * src[threadIdx.x];
