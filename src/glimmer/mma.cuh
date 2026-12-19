@@ -177,7 +177,11 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
         for (int b = warp; b < blocks; b += 4) {
             const auto& tile = w[tile_id * blocks + b];
             const uint4 header = tile.header[row];
-            auto add = [&]<int J>(uint4 words) {
+            struct Fragment {
+                Bytes x[2];
+                half2 ds[count];
+            };
+            auto add = [&]<int J>(uint4 words, const Fragment (&frags)[groups]) {
                 constexpr int shift = J % 2 * 4;
                 constexpr unsigned mask = 0x0f0f0f0f;
                 const Bytes w0{int(words.x >> shift & mask), int(words.y >> shift & mask)};
@@ -185,13 +189,8 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                 const float2 s = factors<J>(header);
 #pragma unroll
                 for (int g = 0; g < groups; ++g) {
-                    const int idx = (t + g * stride) * (k / 32) + (8 * b + J) * stride;
-                    const auto* input = reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
-                    // Load the contiguous Q8_1 scales as a single fragment. Per-token
-                    // indexing can leave scalar global loads between the WMMA and FMAs.
-                    half2 ds_tile[count];
-                    const int first = stride == 16 ? half_wave * 8 : 0;
-                    __builtin_memcpy(ds_tile, scales + idx + first, sizeof(ds_tile));
+                    const auto& input = frags[g].x;
+                    const auto& ds_tile = frags[g].ds;
                     Sums dot{};
                     if constexpr (N == 1) {
                         int d = __dp4a(w0[0], input[0][0], 0);
@@ -215,9 +214,27 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
                 }
             };
             auto pair = [&]<int P>() {
+                // Stage both Q8_1 fragments before either nibble is consumed.
+                // Bound the compiler's load scheduling to one pair at a time
+                // for the two-group prefill tile. No wave synchronization is needed.
+                if constexpr (N == 32) __builtin_amdgcn_sched_barrier(0);
                 const uint4 words = tile.weights[P][lane];
-                add.template operator()<2 * P>(words);
-                add.template operator()<2 * P + 1>(words);
+                Fragment frags[2][groups];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                    for (int g = 0; g < groups; ++g) {
+                        auto& frag = frags[j][g];
+                        const int idx = (t + g * stride) * (k / 32) + (8 * b + P * 2 + j) * stride;
+                        const auto* input = reinterpret_cast<const Bytes*>(x) + (idx + row % stride) * 4 + half_wave * 2;
+                        __builtin_memcpy(frag.x, input, sizeof(frag.x));
+                        const int first = stride == 16 ? half_wave * 8 : 0;
+                        __builtin_memcpy(frag.ds, scales + idx + first, sizeof(frag.ds));
+                    }
+                }
+                if constexpr (N == 32) __builtin_amdgcn_sched_barrier(0);
+                add.template operator()<2 * P>(words, frags[0]);
+                add.template operator()<2 * P + 1>(words, frags[1]);
             };
             pair.template operator()<0>();
             pair.template operator()<1>();
