@@ -1,4 +1,4 @@
-# NemoChonk Nano on CUDA
+# NemoChonk Nano
 
 [L4 checks and benchmark results](RESULTS.md)
 
@@ -19,6 +19,32 @@ python3 serve/server.py --engine tintero --config docs/nemochonk/dmix.json --mod
 ```
 
 With the server running, use `python3 tools/nemochonk/smoke.py` to check chat, tool calls and results, streamed output, Responses, Messages and a complete Python answer. It checks generated text without executing it.
+
+## AMD RDNA (HIP)
+
+The HIP build compiles the same engine for Wave32 RDNA targets, such as `gfx1100` on the RX 7900 XTX or `gfx1201` on the R9700. It has not run on AMD hardware yet. The kernels use DP4A, warp shuffles and ballots, which the HIP shim maps to the RDNA dot-product instructions and Wave32 cross-lane operations. No kernel needs tensor cores.
+
+```sh
+export ROCM="${ROCM:-/opt/rocm}"
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=ON \
+  -DCMAKE_PREFIX_PATH="$ROCM" -DCMAKE_HIP_COMPILER="$ROCM/llvm/bin/clang++" \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100
+cmake --build build-hip --target tintero nemochonk_cache_test nemochonk_cuda_test
+ctest --test-dir build-hip -R nemochonk --output-on-failure
+python3 serve/server.py --engine tintero --config docs/nemochonk/dmix-hip.json --model "$GGUF"
+```
+
+[`dmix-hip.json`](dmix-hip.json) is the DMix preset with `build-hip/tintero` and the AMD GPU monitor. `nemochonk_cuda_test` checks the projections against ggml dequantization and runs the routing, recurrent and sparse-attention kernels. To compare logits with llama.cpp, build the native helper with the HIP compiler and the shim in place of `nvcc`:
+
+```sh
+"$ROCM/llvm/bin/clang++" -x hip --offload-arch=gfx1100 -O3 -std=c++20 -DSTRATA_USE_HIP=1 \
+  -Iinclude/strata/hip_compat -include include/strata/hip_compat/cuda_runtime.h \
+  tools/nemochonk/logits.cpp src/nemochonk/engine.cu src/nemochonk/model.cpp \
+  -L"$ROCM/lib" -lamdhip64 -o build/nemo-logits
+```
+
+`tools/nemochonk/limit.py` only works with CUDA.
 
 ## Memory and features
 

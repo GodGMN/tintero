@@ -17,7 +17,7 @@ struct Device {
     Device() = default;
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
-    ~Device() { if (ptr) cudaFree(ptr); }
+    ~Device() { if (ptr) (void)cudaFree(ptr); }
 
     void allocate(size_t size) {
         if (size) check(cudaMalloc(&ptr, size));
@@ -39,11 +39,11 @@ struct Transfers {
         check(cudaMallocHost(&ids, count*sizeof(int)));
     }
     ~Transfers() {
-        if (stream) cudaStreamSynchronize(stream);
-        if (ids) cudaFreeHost(ids);
-        if (routed) cudaEventDestroy(routed);
-        if (ready) cudaEventDestroy(ready);
-        if (stream) cudaStreamDestroy(stream);
+        if (stream) (void)cudaStreamSynchronize(stream);
+        if (ids) (void)cudaFreeHost(ids);
+        if (routed) (void)cudaEventDestroy(routed);
+        if (ready) (void)cudaEventDestroy(ready);
+        if (stream) (void)cudaStreamDestroy(stream);
     }
 };
 

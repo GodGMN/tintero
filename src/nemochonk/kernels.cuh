@@ -1,7 +1,12 @@
 #pragma once
 
 #include "projections.cuh"
+#ifdef STRATA_USE_HIP
+#include <hip/hip_math_constants.h>
+#define CUDART_INF_F HIP_INF_F
+#else
 #include <math_constants.h>
+#endif
 
 namespace nemo {
 
