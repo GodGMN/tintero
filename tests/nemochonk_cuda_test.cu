@@ -146,6 +146,65 @@ void grouped_projection_test(int type, int block) {
     }
 }
 
+__global__ void select_test_scores(const float* scores, nemo::GreedyKey* winner) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    atomicMax(winner, nemo::greedy_key(scores[i], i));
+}
+
+void greedy_test() {
+    Buffer<float> scores(nemo::vocab);
+    Buffer<nemo::GreedyKey> winner(1);
+    auto compare = [&](int expected) {
+        check(cudaMemset(winner.data, 0, sizeof(nemo::GreedyKey)));
+        select_test_scores<<<nemo::vocab/256,256>>>(scores.data, winner.data);
+        check(cudaDeviceSynchronize());
+        if (~unsigned(*winner.data) != unsigned(expected))
+            throw std::runtime_error("greedy token ordering differs");
+    };
+    std::fill_n(scores.data, nemo::vocab, -INFINITY);
+    compare(0);
+    scores.data[nemo::vocab-1] = -1.f;
+    compare(nemo::vocab-1);
+    scores.data[33] = -1.f;
+    compare(33);
+    scores.data[32] = -0.f;
+    scores.data[256] = 0.f;
+    compare(32);
+    scores.data[1] = NAN;
+    scores.data[513] = scores.data[nemo::vocab-1] = INFINITY;
+    compare(513);
+    scores.data[0] = NAN;
+    compare(0);
+
+    constexpr int n = nemo::width, rows = 256, stride = n/256*210;
+    Buffer<uint8_t> data(rows*stride);
+    Buffer<float3> streams(n);
+    Buffer<float> gains(n), read(3), x(n);
+    Buffer<int8_t> q(n);
+    Buffer<half> scales(n/32);
+    std::mt19937 rng(26);
+    for (int i = 0; i < rows*stride; ++i) data.data[i] = rng();
+    for (int i = 208; i < rows*stride; i += 210)
+        *reinterpret_cast<half*>(data.data+i) = __float2half((1+rng()%127)/4096.f);
+    std::fill_n(gains.data, n, 1.f);
+    std::fill_n(read.data, 3, 0.25f);
+    nemo::Projections mv{q.data, scales.data};
+    for (float scale : {1.f, 0.f}) {
+        for (int i = 0; i < n; ++i)
+            streams.data[i] = make_float3(scale*(int(rng()%2049)-1024), scale*i, -scale);
+        nemo::read_streams<<<1,256>>>(streams.data, read.data, gains.data, x.data);
+        mv({data.data, 14, n, rows, 1, rows*stride}, x.data, scores.data, 1);
+        check(cudaMemset(winner.data, 0xff, sizeof(nemo::GreedyKey)));
+        nemo::read_decode<true><<<1,256>>>(streams.data, read.data, gains.data, nullptr,
+            nullptr, nullptr, nullptr, q.data, scales.data, nullptr, nullptr, winner.data);
+        nemo::project_q6_greedy<<<rows/4,dim3(32,4)>>>(data.data, q.data, scales.data, winner.data);
+        check(cudaDeviceSynchronize());
+        const auto best = std::max_element(scores.data, scores.data+rows);
+        if (~unsigned(*winner.data) != unsigned(best-scores.data))
+            throw std::runtime_error("fused vocabulary projection differs");
+    }
+}
+
 void fusion_test() {
     constexpr int n = nemo::width;
     Buffer<float3> streams(n);
@@ -863,6 +922,7 @@ int main() {
         grouped_projection_test<nemo::latent>(type, block);
         grouped_projection_test<nemo::hidden>(type, block);
     }
+    greedy_test();
     fusion_test();
     decode_outputs_test();
     route_decode_test();

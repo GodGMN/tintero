@@ -66,6 +66,11 @@ def run(args):
                 if replay != tokens or info["done"][5] != row["done"][5] or info["done"][9:11] != row["done"][9:11]:
                     raise ValueError(f"Prefix restore changed the output or expert traffic for {name}")
                 print("Verified prefix restore", name, len(ids), len(replay), flush=True)
+                for force_logits in (True, False):
+                    replay, _, _, info = native(proc, ids, limit, expected_reuse=len(ids), force_logits=force_logits)
+                    if replay != tokens or info["done"][5] != row["done"][5]:
+                        raise ValueError("Switching between full logits and greedy selection changed the output")
+                print("Verified full logits and greedy selection on the same prefix", flush=True)
         finally:
             if proc.poll() is None:
                 proc.stdin.write("QUIT\n")

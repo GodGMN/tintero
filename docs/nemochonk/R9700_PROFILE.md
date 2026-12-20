@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For 64 Ki inputs, see [combined Q6_K and Q8_0 decode](#combined-q6_k-and-q8_0-decode), [IQ2 and IQ3 expert projections in decode](#iq2-and-iq3-expert-projections-in-decode), [expert routing during decode](#expert-routing-during-decode), [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
+For 64 Ki inputs, see [Q6_K vocabulary projection and greedy selection](#q6_k-vocabulary-projection-and-greedy-selection), [combined Q6_K and Q8_0 decode](#combined-q6_k-and-q8_0-decode), [IQ2 and IQ3 expert projections in decode](#iq2-and-iq3-expert-projections-in-decode), [expert routing during decode](#expert-routing-during-decode), [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -713,8 +713,9 @@ print(*prompt(Tokenizer.from_gguf(sys.argv[1]), 256000))
 PY
 build-hip/nemochonk_graphs_check "$GGUF" <"$out/ids.txt" 2>&1 | tee "$out/check.log"
 for n in 1 4; do
-  grep -Fq "captured HIP graph up to 256000 positions (rows=$n)" "$out/check.log"
+  grep -Fxq "NemoChonk: captured HIP graph up to 256000 positions (rows=$n)" "$out/check.log"
 done
+grep -Fq "captured HIP graph up to 256000 positions (rows=1) greedy" "$out/check.log"
 if grep -q 'disabling HIP graphs' "$out/check.log"; then exit 1; fi
 ```
 
@@ -895,6 +896,47 @@ To reproduce, use the [boundary comparison](#reproduce-the-comparison) with `--c
 The [GPU tests](../../tests/nemochonk_cuda_test.cu) compare quantized inputs, scales, FP32 router inputs and projection outputs byte for byte. They also check four convolution history updates and KV entries with direct and device-supplied positions. All three native tests and five Python tests passed on the R9700 host. The gfx1100 path received a syntax check only.
 
 The [forced-input test](#reproduce-long-graph-verification) compared single-token decode, four-row verification and rollback with direct two-row verification at six checkpoints through 256,000 positions. All 120 vocabulary rows matched byte for byte (31,457,280 finite FP32 logits), and all 48 GPU greedy winners matched the reference argmax. The B50 worker was off.
+
+## Q6_K vocabulary projection and greedy selection
+
+On gfx1201 with a Q6_K output matrix, the [protocol](../../src/nemochonk/protocol.cpp) uses `decode_greedy` for single-token steps at zero temperature with no active penalties or logit bias. The first output still uses the saved prompt logits, which permits prefix reuse with different sampling options. Requests that need modified logits or sampling probabilities keep full FP32 outputs. MTP verification keeps its multi-row implementation.
+
+The [greedy HIP graph](../../src/nemochonk/engine.cu) has a separate cache entry from ordinary single-row execution. Its last two dispatches perform the following work.
+
+1. The final stream read normalizes and quantizes 3,072 values while clearing an eight-byte result in the idle logits workspace. The clear runs on every replay.
+2. The [vocabulary kernel](../../src/nemochonk/kernels.cuh) evaluates all 262,144 rows in the original Q6_K layout with the same dot products and FP32 addition order. One lane per wave submits a 64-bit unsigned atomic maximum. The high bits encode the ordered logit and the low bits encode the complemented token ID. Equal scores select the lowest ID, with both signed zeros treated as equal.
+
+The host retrieves just this eight-byte result. The previous path copied a 1 MiB FP32 row and scanned it on the CPU. The model weights, context allocation and workspace sizes are unchanged.
+
+### Single-token vocabulary measurements
+
+On 2026-12-20 we compared the saved `d8167c3b` runs with fused selection on the R9700. The DMix-Q2_K runs used greedy decoding, 512-token chunks and HIP graphs with B50 drafting off. All 14,336 expert pairs stayed resident and the measured requests uploaded no experts.
+
+| Metric | CPU selection | Fused selection |
+| --- | ---: | ---: |
+| 16-request suite tok/s | 96.51 | 98.38 |
+| 64 Ki control tok/s | 89.08 | 90.63 |
+| 64 Ki control ms/step | 11.226 | 11.034 |
+| 64 Ki ten warm replays tok/s | 89.21 | 90.77 |
+| Output bytes copied to host per step | 1,048,576 | 8 |
+| 64 Ki GPU dispatches/step | 724 | 723 |
+| 64 Ki direct kernel launches outside the graph per step | 3 | 0 |
+| Vocabulary projection GPU ms/step | 1.044 | 1.034 |
+| Final read, quantization and projection GPU ms/step | 1.052 | 1.040 |
+
+Uninstrumented decode throughput rose **1.94%** on the short suite and **1.74%** at 64 Ki. Each build used one control process per workload. The short suite includes warm-up and 1,062 timed decode steps. The 64 Ki control reserved 256,000 positions and included graph capture. The first pass and ten replays covered the same 28 positions each, for 308 timed steps in total.
+
+The separate rocprofv3 traces recorded 308 graph launches in each build. The previous build also issued 924 direct kernel launches. The new projection duration includes selection. The previous duration excludes the CPU scan. The small change in projection time accounts for little of the 0.192 ms reduction per control step. The previous trace recorded 308 full vocabulary transfers averaging 0.042 ms each. The new trace shows synchronous HIP copy calls but no separate DMA events for the eight-byte reads. Transfer sizes come from the engine's copy arguments.
+
+### Greedy parity checks
+
+Use the [boundary comparison](#reproduce-the-comparison) with `--check-prefix` and the [repeated profile procedure](#reproduce-the-repeated-decode-profile), using `d8167c3b` as the reference. The 16 requests matched all 1,078 greedy output IDs and stop reasons. On the 2,713-token prefix the [boundary test](../../tools/nemochonk/bench_splitkv.py) requests full logits with a neutral bias and then returns to greedy selection. Both replays reproduced all 22 IDs. At 64 Ki the control and trace matched the reference prompt digest, all 29 output IDs and the stop reason on every pass.
+
+The [GPU tests](../../tests/nemochonk_cuda_test.cu) check negative scores, cross-block ties, signed zeros, infinities, NaNs, stale winner data and a zero input. All three native tests and five Python tests passed on the R9700 host. The gfx1100 path received a syntax check only.
+
+The [forced-input test](#reproduce-long-graph-verification) checked six windows through 256,000 positions against uncaptured two-row verification. All 48 single-token greedy winners and 48 four-row verification winners matched the reference argmax. The independent full-logit, verification and rollback checks matched all 120 vocabulary rows byte for byte (31,457,280 finite FP32 logits). The B50 worker was off.
+
+We also replayed the same 41-token JSON prompt with a 48-token cap in six successive requests. The sequence covered greedy selection, a +99 bias on ID 7, repetition/frequency/presence penalties of 1.3/0.4/0.2, temperature 0.8 with top-p 0.88 and seed 421, a two-token thinking budget and greedy selection again. With graphs enabled and disabled, each run matched all 264 reference IDs and six stop reasons.
 
 ## Reproduce the kernel profile
 

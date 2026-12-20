@@ -41,13 +41,17 @@ __global__ void read_streams(const float3* streams, const float* read, const flo
 }
 
 #ifdef STRATA_USE_HIP
+using GreedyKey = unsigned long long;
+
 // Decode one or both normalized reads of the same stream state. Each block
 // retains its 12 values per lane across the original 256-thread reduction.
 template<bool Quantize = false>
 __global__ void read_decode(const float3* streams, const float* read, const float* gain, float* dst,
                             const float* read2, const float* gain2, float* dst2,
                             int8_t* q = nullptr, half* scales = nullptr,
-                            const float* norm = nullptr, const float* bias = nullptr) {
+                            const float* norm = nullptr, const float* bias = nullptr,
+                            GreedyKey* winner = nullptr) {
+    if (winner && !blockIdx.x && !threadIdx.x) *winner = 0;
     if (blockIdx.x) {
         read = read2;
         gain = gain2;
@@ -418,6 +422,23 @@ __device__ unsigned ordered(float f) {
     unsigned bits = __float_as_uint(f);
     return bits ^ ((bits >> 31) ? ~0u : 0x80000000u);
 }
+
+#ifdef STRATA_USE_HIP
+// Match the left-to-right max_element scan. Equal logits (including
+// signed zeros) prefer the lowest token ID. A NaN in row zero stays
+// first, while later NaNs never replace the running maximum.
+__device__ __forceinline__ GreedyKey greedy_key(float score, unsigned row) {
+    const unsigned rank = isnan(score) ? (row == 0 ? ~0u : 0u) : ordered(score == 0.f ? 0.f : score);
+    return (GreedyKey(rank) << 32) | ~row;
+}
+
+__global__ void project_q6_greedy(const uint8_t* weights, const int8_t* x, const half* scales,
+                                  GreedyKey* winner) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const float score = q6_gemv(weights + row*(width/256*210), width, x, scales);
+    if (!threadIdx.x) atomicMax(winner, greedy_key(score, row));
+}
+#endif
 
 // Exclusive rank and total within a 256-thread block, in position order.
 __device__ int rank_selected(bool selected_row, int& total) {

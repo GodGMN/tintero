@@ -31,6 +31,8 @@ public:
     Traffic traffic() const;
     std::vector<float> forward(std::span<const int> tokens, bool logits = true,
                                std::span<float> states = {});
+    // Consume one token and return the first maximum of the unmodified logits.
+    int decode_greedy(int token);
     // Window starts with the last emitted token. Keep the agreed prefix
     // and discard the speculative suffix on the first mismatch.
     std::vector<float> verify(std::span<const int> window, std::span<float> states);

@@ -99,6 +99,8 @@ def chunks(path, dispatches):
                 name = "dense Q6_K + route selection"
             elif kernel == "project_q6_q8_group":
                 name = "dense Q6_K + Q8_0"
+            elif kernel == "project_q6_greedy":
+                name = "head Q6_K + argmax"
             elif kernel in ("combine<false>", "norm_heads<false>", "read_decode<false>", "convolution<false>"):
                 name = kernel.split("<")[0]
             elif kernel == "convolution<true>":
@@ -167,9 +169,9 @@ def analyze(directory):
                 if name in ("quantize", "relu_quantize", "quantize_pair", "norm_heads_quantize",
                             "combine_quantize", "read_decode_quantize"):
                     elements = extent
-                if name.startswith("dense Q6_K") or name == "head Q6_K":
+                if name.startswith(("dense Q6_K", "head Q6_K")):
                     # Several projections may share the last quantized input.
-                    n = 1 if name == "head Q6_K" else size
+                    n = 1 if name.startswith("head ") else size
                     if not elements or elements % n:
                         raise ValueError("Unexpected Q6_K input layout")
                     shape = f"{elements//n}x{extent}"

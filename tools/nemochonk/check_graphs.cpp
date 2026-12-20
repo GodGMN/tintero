@@ -43,6 +43,15 @@ int main(int argc, char** argv) {
         gpu.restore_prefix();
         for (int i = 0; i < 8; ++i) check(i, 1, gpu.forward(window.subspan(i, 1)));
         gpu.restore_prefix();
+        for (int i = 0; i < 8; ++i) {
+            auto row = ref.begin()+i*vocab;
+            const int id = gpu.decode_greedy(window[i]);
+            if (gpu.position() != start+i+1 || id != std::max_element(row, row+vocab)-row) {
+                std::cerr << "single-token greedy mismatch at " << start+i << "\n";
+                return 1;
+            }
+        }
+        gpu.restore_prefix();
         for (int i = 0; i < 8; i += 4) check(i, 4, gpu.verify(window.subspan(i, 4), states));
 
         gpu.restore_prefix();

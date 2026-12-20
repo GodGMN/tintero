@@ -188,6 +188,8 @@ struct Session {
                         mtp->read_drafts(std::span(next).first(input.size()));
                         ++launched;
                     }
+                } else if (greedy) {
+                    winners[0] = gpu.decode_greedy(output.back());
                 } else {
                     logits = gpu.forward(std::span(output).last(1));
                 }
@@ -197,7 +199,7 @@ struct Session {
             int id;
             if (thinking && req.think_budget > 0 && thought >= req.think_budget) {
                 id = req.think_end;
-            } else if (drafts && greedy) {
+            } else if (i && greedy) {
                 id = winners[row];
             } else {
                 auto scores = std::span(logits).subspan(row*vocab, vocab);

@@ -174,7 +174,9 @@ struct DecodeGraphs {
     // to parallel selection above 32 Ki visible positions.
     static constexpr std::array limits{256, index_limit, 4096, 8192, 16384,
                                        IndexScratch::threshold, IndexScratch::limit};
-    cudaGraphExec_t exec[4][limits.size()]{};
+    // Single-token greedy replay includes the head. Full-logit calls
+    // and verification windows of one to four rows keep their own graphs.
+    cudaGraphExec_t exec[5][limits.size()]{};
     cudaStream_t stream = nullptr;
     bool enabled = false;
 
@@ -184,14 +186,14 @@ struct DecodeGraphs {
         if (stream) (void)cudaStreamDestroy(stream);
     }
 
-    template<class F> bool replay(int visible, int rows, cudaStream_t& launch_stream, F capture) {
+    template<class F> bool replay(int visible, int rows, bool greedy, cudaStream_t& launch_stream, F capture) {
         if (!enabled || visible < 32 || visible > limits.back()) return false;
         // A window crossing the sparse threshold requires a mix of dense
         // and indexed rows. Launch it directly once at the transition.
         if (visible > index_limit && visible-rows < index_limit) return false;
         int slot = 0;
         while (visible > limits[slot]) ++slot;
-        auto& executable = exec[rows-1][slot];
+        auto& executable = exec[greedy ? 4 : rows-1][slot];
         if (!executable) {
             cudaGraph_t graph = nullptr;
             auto status = stream ? cudaSuccess : cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
@@ -218,7 +220,8 @@ struct DecodeGraphs {
                 enabled = false;
                 return false;
             }
-            std::fprintf(stderr, "NemoChonk: captured HIP graph up to %d positions (rows=%d)\n", limits[slot], rows);
+            std::fprintf(stderr, "NemoChonk: captured HIP graph up to %d positions (rows=%d)%s\n",
+                         limits[slot], rows, greedy ? " greedy" : "");
         }
         // Never retry after submission. Replaying a partial update would
         // advance the recurrent state twice.
@@ -231,6 +234,7 @@ struct DecodeGraphs {
 } // namespace
 
 struct Engine::Impl {
+    enum class Pass { forward, verify, greedy };
     strata::GgufFile file;
     Model model;
     int context, batch, pos = 0, saved = -1;
@@ -575,13 +579,14 @@ struct Engine::Impl {
         w.mv(b.expand, w.x, w.extra, n);
     }
 
-    void chunk(std::span<const int> tokens, bool verify) {
+    void chunk(std::span<const int> tokens, Pass pass) {
         const int n = int(tokens.size());
         const size_t stride = model.input.stride / vocab;
         for (int t = 0; t < n; ++t)
             std::memcpy(embeddings.data() + t*stride, model.input.data + tokens[t]*stride, stride);
         size_t bytes = n*stride;
 #ifdef STRATA_USE_HIP
+        const bool verify = pass == Pass::verify;
         w.mv.verifying = verify;
         // Transfer per-row positions alongside the embeddings. Only capture
         // the configured window width, avoiding extra graphs for short tails.
@@ -599,17 +604,18 @@ struct Engine::Impl {
 #ifdef STRATA_USE_HIP
         auto capture = [&](int bound) {
             // Even a one-token workspace must fit one row at the captured stride.
-            compute(n, std::min(bound, context), reinterpret_cast<const int*>(w.embeddings+n*stride), verify);
+            compute(n, std::min(bound, context), reinterpret_cast<const int*>(w.embeddings+n*stride), pass);
         };
-        if (!graph || !graphs.replay(pos+n, n, w.mv.stream, capture))
+        if (!graph || !graphs.replay(pos+n, n, pass == Pass::greedy, w.mv.stream, capture))
 #endif
-            compute(n, pos+n, nullptr, verify);
+            compute(n, pos+n, nullptr, pass);
         pos += n;
     }
 
     // During capture visible bounds the grid. Kernels read the actual
     // zero-based position from the upload, including after prefix restore.
-    void compute(int n, int visible, const int* position, bool verify = false) {
+    void compute(int n, int visible, const int* position, Pass pass) {
+        const bool verify = pass == Pass::verify;
         embed<<<n,256, 0, w.mv.stream>>>(w.embeddings, w.streams);
         for (int l = 0; l < layers; ++l) {
             const Layer& b = model.block[l];
@@ -693,6 +699,16 @@ struct Engine::Impl {
             if (b.routed()) moe(b, s, n, compressed);
             write(w.streams, b.ffn, w.out, b.routed() ? w.extra : nullptr, n, w.mv.stream);
         }
+#ifdef STRATA_USE_HIP
+        if (pass == Pass::greedy) {
+            // After attention the aligned logits workspace is free. Reset
+            // its first word on every replay, before any projection wave.
+            auto* winner = reinterpret_cast<GreedyKey*>(w.logits);
+            read_decode<true><<<1,256,0,w.mv.stream>>>(w.streams, model.read.f32(), model.norm.f32(),
+                nullptr, nullptr, nullptr, nullptr, w.mv.q, w.mv.scales, nullptr, nullptr, winner);
+            project_q6_greedy<<<vocab/4,dim3(32,4),0,w.mv.stream>>>(model.output.data, w.mv.q, w.mv.scales, winner);
+        }
+#endif
         if (verify) {
             read(w.streams, model.read, model.norm, w.x, n, w.mv.stream);
             w.mv(model.output, w.x, w.logits, n);
@@ -706,7 +722,8 @@ struct Engine::Impl {
     }
 
     std::vector<float> forward(std::span<const int> tokens, bool logits, std::span<float> hidden_rows,
-                               bool verify = false) {
+                               Pass pass = Pass::forward) {
+        const bool verify = pass == Pass::verify;
         pending = 0;
         if (!hidden_rows.empty() && hidden_rows.size() != tokens.size()*width)
             throw std::invalid_argument("invalid target hidden state buffer");
@@ -720,7 +737,7 @@ struct Engine::Impl {
         size_t n = 0;
         while (!tokens.empty()) {
             n = std::min(tokens.size(), size_t(batch));
-            chunk(tokens.first(n), verify);
+            chunk(tokens.first(n), pass);
             if (!hidden_rows.empty()) {
                 if (!verify) read(w.streams, model.read, model.norm, w.x, n);
                 check(cudaMemcpy(hidden_rows.data(), w.x, n*width*sizeof(float), cudaMemcpyDeviceToHost));
@@ -753,14 +770,30 @@ std::vector<float> Engine::forward(std::span<const int> t, bool logits, std::spa
     return impl_->forward(t, logits, states);
 }
 
+int Engine::decode_greedy(int token) {
+    const std::span<const int> input(&token, 1);
+#ifdef STRATA_USE_HIP
+    if (impl_->w.mv.gfx1201 && impl_->model.output.type == 14) {
+        impl_->forward(input, false, {}, Impl::Pass::greedy);
+        GreedyKey winner;
+        check(cudaMemcpy(&winner, impl_->w.logits, sizeof(winner), cudaMemcpyDeviceToHost));
+        const unsigned id = ~unsigned(winner);
+        if (id >= vocab) throw std::runtime_error("invalid greedy prediction");
+        return int(id);
+    }
+#endif
+    const auto logits = forward(input);
+    return int(std::max_element(logits.begin(), logits.end()) - logits.begin());
+}
+
 std::vector<float> Engine::verify(std::span<const int> window, std::span<float> states) {
-    return impl_->forward(window, true, states, true);
+    return impl_->forward(window, true, states, Impl::Pass::verify);
 }
 
 void Engine::verify_greedy(std::span<const int> window, std::span<float> states, std::span<int> winners) {
 #ifdef STRATA_USE_HIP
     if (winners.size() != window.size()) throw std::invalid_argument("invalid MTP winners buffer");
-    impl_->forward(window, false, states, true);
+    impl_->forward(window, false, states, Impl::Pass::verify);
     check(cudaMemcpy(winners.data(), impl_->w.ids, winners.size_bytes(), cudaMemcpyDeviceToHost));
     for (int id : winners)
         if (id < 0 || id >= vocab) throw std::runtime_error("invalid target prediction");

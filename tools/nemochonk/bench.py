@@ -48,8 +48,10 @@ def read_line(proc):
     return line.split()
 
 
-def native(proc, ids, limit, *, expected_reuse=0, progress=None):
-    proc.stdin.write(f"GEN {limit} temperature=0 " + ",".join(map(str, ids)) + "\n")
+def native(proc, ids, limit, *, expected_reuse=0, progress=None, force_logits=False):
+    # A neutral bias exercises full-logit sampling with the same greedy result.
+    bias = "logit_bias=0:0 " if force_logits else ""
+    proc.stdin.write(f"GEN {limit} temperature=0 {bias}" + ",".join(map(str, ids)) + "\n")
     proc.stdin.flush()
     tokens = []
     while True:
