@@ -1865,12 +1865,12 @@ class RequestSettings(unittest.TestCase):
 
     def test_published_presets_apply_model_defaults_and_allow_request_overrides(self):
         from serve.server import checked_config_effort, sampling_defaults_from_config
-        from serve.test_inkling2_frontend import InkTok
+        from serve.test_inkling2_frontend import EFFORT, END, InkTok
 
-        inkling_efforts = {"high": "Thinking effort level: 0.9", "none": "Thinking effort level: 0"}
+        inkling_efforts = {"high": EFFORT + "0.9" + END, "none": EFFORT + "0" + END}
         profiles = {
             "inkling2-mini": (InkTok(), ChatTemplate(ROOT / "tools/ik2/chat_template.jinja"),
-                              {"temperature": 1.0, "top_p": 1.0}, "Thinking effort level: 0.2"),
+                              {"temperature": 1.0, "top_p": 1.0}, EFFORT + "0.2" + END),
             "qwen4": (ByteTokenizer(),
                       ChatTemplate(source="effort={{ reasoning_effort | default('auto') if enable_thinking else 'none' }}",
                                    tokenizer_pre="qwen4"),
@@ -1920,7 +1920,7 @@ class RequestSettings(unittest.TestCase):
 
     def test_inkling_preset_with_reasoning_none_and_greedy_defaults(self):
         from serve.server import checked_config_effort, sampling_defaults_from_config
-        from serve.test_inkling2_frontend import InkTok
+        from serve.test_inkling2_frontend import EFFORT, END, InkTok
 
         template = ChatTemplate(ROOT / "tools/ik2/chat_template.jinja")
         preset_cfg = checked_config_effort(
@@ -1934,7 +1934,7 @@ class RequestSettings(unittest.TestCase):
                 status, body = chat()
                 self.assertEqual(status, 200, body)
                 prompt = engine.tok.decode(engine.last_prompt)
-                self.assertIn("Thinking effort level: 0", prompt)
+                self.assertIn(EFFORT + "0" + END, prompt)
                 self.assertTrue(prompt.endswith("<|message_model|><|content_text|>"))
                 self.assertEqual(engine.last_sampling["temperature"], 0.0)
                 self.assertEqual(engine.last_sampling["top_p"], 1.0)
@@ -1942,7 +1942,7 @@ class RequestSettings(unittest.TestCase):
                 status, body = chat(temperature=1.0, reasoning_effort="low")
                 self.assertEqual(status, 200, body)
                 override_prompt = engine.tok.decode(engine.last_prompt)
-                self.assertIn("Thinking effort level: 0.2", override_prompt)
+                self.assertIn(EFFORT + "0.2" + END, override_prompt)
                 self.assertFalse(override_prompt.endswith("<|message_model|><|content_text|>"))
                 self.assertEqual(engine.last_sampling["temperature"], 1.0)
 
@@ -1951,7 +1951,7 @@ class RequestSettings(unittest.TestCase):
                 status, body = chat(reasoning_effort="none")
                 self.assertEqual(status, 200, body)
                 none_prompt = engine.tok.decode(engine.last_prompt)
-                self.assertIn("Thinking effort level: 0", none_prompt)
+                self.assertIn(EFFORT + "0" + END, none_prompt)
                 self.assertTrue(none_prompt.endswith("<|message_model|><|content_text|>"))
 
     def test_inkling_cuda_presets_enable_decode_perf_flags(self):
