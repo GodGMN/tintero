@@ -12,7 +12,7 @@ void check(cudaError_t result) {
 template<class T> struct Buffer {
     T* data;
     explicit Buffer(size_t size) { check(cudaMallocManaged(&data, size*sizeof(T))); }
-    ~Buffer() { cudaFree(data); }
+    ~Buffer() { (void)cudaFree(data); }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
 };
@@ -138,7 +138,15 @@ void recurrent_test() {
 
 int main() {
     int devices = 0;
-    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+    const auto status = cudaGetDeviceCount(&devices);
+    if (status != cudaSuccess || !devices) {
+        std::cerr << "NemoChonk GPU test skipped: "
+                  << (status == cudaSuccess ? "no visible GPU" : cudaGetErrorString(status)) << '\n';
+        return 77;
+    }
+    cudaDeviceProp gpu{};
+    check(cudaGetDeviceProperties(&gpu, 0));
+    std::cout << "GPU: " << gpu.name << " (" << gpu.totalGlobalMem / (1024 * 1024) << " MiB)" << std::endl;
     projection(8, 34, 0, {81.69482421875, 84.83984375, 30.7197265625, -94.904296875, -176.009765625, -374.826171875});
     projection(14, 210, 208, {739.18896484375, 294.58740234375, 885.0263671875, -2053.0908203125, 3320.615234375, 803.310546875});
     projection(10, 84, 80, {-3.54736328125, 3.29638671875, 39.162109375, 4.125, 38.85546875, 53.6171875});
@@ -148,5 +156,5 @@ int main() {
     index_test();
     route_test();
     recurrent_test();
-    std::cout << "NemoChonk CUDA tests passed\n";
+    std::cout << "NemoChonk GPU tests passed\n";
 }

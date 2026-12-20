@@ -9,7 +9,7 @@ namespace {
 
 void check(cudaError_t result) {
     if (result != cudaSuccess)
-        throw std::runtime_error(std::string("NemoChonk CUDA: ") + cudaGetErrorString(result));
+        throw std::runtime_error(std::string("NemoChonk GPU: ") + cudaGetErrorString(result));
 }
 
 struct Device {

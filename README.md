@@ -7,7 +7,7 @@
 
 Chat in your browser or connect your coding assistant. Tintero runs [Qwen4-35B-A3B](docs/qwen4/README.md) and [Inkling-2-Mini](docs/INKLING-SETUP.md) locally, one model at a time.
 
-CUDA builds from source also include experimental [Mistral 5 Nano support](docs/nemochonk/README.md) for DMix and IQ2_XXS GGUFs.
+Source builds include experimental [Mistral 5 Nano support](docs/nemochonk/README.md) for DMix and IQ2_XXS GGUFs on CUDA. The [HIP port](docs/nemochonk/README.md#amd-rdna-hip) is ready for hardware testing.
 
 | Your hardware | What to run |
 | --- | --- |
