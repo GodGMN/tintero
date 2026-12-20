@@ -16079,6 +16079,29 @@ struct GpuModel::Impl {
         check_cuda(cudaStreamSynchronize(stream), "sync LoRA prefix");
     }
 
+    std::vector<size_t> kv_pieces(int position) {
+        std::vector<size_t> sizes;
+        prefix_kv(position, [&](void*, size_t bytes) { sizes.push_back(bytes); });
+        return sizes;
+    }
+
+    std::vector<uint8_t> download_rows(int from, int to) {
+        if (from < 0 || to < from || to > pos) throw std::logic_error("Qwen4 GPU: invalid KV rows");
+        const auto start = kv_pieces(from);
+        std::vector<uint8_t> data(checkpoint_bytes(to) - checkpoint_bytes(from));
+        auto* out = data.data();
+        size_t i = 0;
+        prefix_kv(to, [&](void* device, size_t bytes) {
+            const size_t skip = start.at(i++);
+            if (bytes <= skip) return;
+            check_cuda(cudaMemcpyAsync(out, static_cast<const uint8_t*>(device) + skip, bytes - skip,
+                                       cudaMemcpyDeviceToHost, stream), "download KV rows");
+            out += bytes - skip;
+        });
+        check_cuda(cudaStreamSynchronize(stream), "finish downloading KV rows");
+        return data;
+    }
+
     PrefixSnapshot snapshot_prefix(int boundary) {
         PrefixSnapshot snapshot;
         snapshot.position = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)].position;
@@ -26098,6 +26121,8 @@ size_t GpuModel::snapshot_bytes(int boundary) { return impl_->snapshot_bytes(bou
 size_t GpuModel::checkpoint_bytes(int position) { return impl_->checkpoint_bytes(position); }
 GpuModel::PrefixSnapshot GpuModel::snapshot_prefix(int boundary) { return impl_->snapshot_prefix(boundary); }
 void GpuModel::import_prefix(const PrefixSnapshot& snapshot) { impl_->import_prefix(snapshot); }
+std::vector<size_t> GpuModel::kv_pieces(int position) { return impl_->kv_pieces(position); }
+std::vector<uint8_t> GpuModel::download_rows(int from, int to) { return impl_->download_rows(from, to); }
 void GpuModel::load_lora(uint64_t generation, const std::string& spec) { impl_->load_lora(generation, spec); }
 void GpuModel::select_lora(uint64_t generation) { impl_->select_lora(generation); }
 void GpuModel::unload_lora(uint64_t generation) { impl_->unload_lora(generation); }

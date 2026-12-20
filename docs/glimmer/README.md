@@ -201,7 +201,7 @@ In separate ROCprofiler traces of the 159-token Python prompt with 128 output to
 
 ### R9700 Q4_K decode projections
 
-The single-token kernel uses non-temporal loads for the packed Q4_K header and weights. With DFlash, the 8- and 16-token kernels stage four weight vectors per lane for target QKV plus gate, attention output and vocabulary projections. FFN projections keep their lower-register schedule. The staged kernels used 151 and 140 VGPRs per thread respectively on this build, compared with 74 and 77 for the standard kernels reported by `--resources`. Neither schedule spilled registers.
+At `b7433d25`, the single-token kernel used non-temporal loads for the packed Q4_K header and weights. With DFlash, the 8- and 16-token kernels staged four weight vectors per lane for target QKV plus gate, attention output and vocabulary projections. FFN projections kept their lower-register schedule. The staged kernels used 151 and 140 VGPRs per thread respectively on this build, compared with 74 and 77 for the standard kernels reported by `--resources`. Neither schedule spilled registers.
 
 For the 8- and 16-token paths, each wave now packs four Q8_1 groups. Each group uses eight lanes and preserves the same quantized bytes and rounded scales as the original 32-lane reduction. The 16 × 4,096 attention output now needs 128 blocks, superseding the temporary 513-block launch used to avoid a slow 512-block dispatch.
 
@@ -237,6 +237,138 @@ DFlash-2 reads the inputs to layers 2, 14, 26, 38 and 50. It scores the transiti
 Each proposal attends to the committed prefix, its ancestors and itself. The target verifies the tree in one pass. Tintero follows the target's predictions until the next token has no matching child, then compacts the accepted path in the KV cache and sends only those features to the draft. The reported accepted count excludes the target's extra token. The offered count includes all branches, so acceptance percentages alone do not measure throughput.
 
 Keys and values use FP16. The 39 local attention layers rotate positions and retain a 2,048-token window plus room for one prompt chunk. The 13 global layers use the full context without rotation.
+
+### DFlash acceptance and adaptive verification
+
+The draft uses the complete non-causal block (one anchor and 15 masks) even when `--width` limits the number of proposals. The verification tree never exceeds that limit or the available target KV capacity. Near the output limit, up to four additional siblings can fill unused slots. Those extra paths need at least 1% draft probability and cannot extend past the last token that needs a proposal.
+
+Native fixed-length benchmarks report `verification_rounds`, `tokens_per_round` and `acceptance_per_proposal`. Each round adds one target token plus the accepted proposals. The first prediction belongs to prompt processing. Acceptance is the fraction of all proposed nodes that the target accepted, including alternatives in the denominator. With zero proposals the rate is null. Compare throughput as well as acceptance.
+
+On the R9700 with width 15, global WMMA only and graphs off, the default changes gave these single-run results against `533ed432`. The 16 prompts covered code, prose, math and structured output. The short runs used six of those prompts with output limits of 3, 7, 11 and 15 tokens. All output IDs matched.
+
+| Workload | Verification rounds | Tokens per round | Proposal acceptance | Decode tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| 24 short responses | 35 → 29 | 5.49 → 6.62 | 83.07% → 66.26% | 164.12 → 191.48 |
+| 16 × 192 tokens | 781 → 775 | 3.91 → 3.94 | 20.36% → 20.10% | 109.25 → 109.73 |
+
+At width 7, six held-out prompts of 192 output tokens each needed 308 rounds, down from 315. Acceptance rose from 38.60% to 39.05% and throughput from 106.83 to 107.40 tokens/s. All 1,152 output IDs matched.
+
+On gfx1201, set `TINTERO_GLIMMER_ADAPTIVE=1` together with `TINTERO_GLIMMER_FLASH=1` and a draft to try adaptive verification. It is off by default. From position 131,072, the engine compares the probability of the next path with the estimated cost of verifying one more position. It stops adding branches when the expected tokens per unit time would decrease. The estimate is calibrated for the R9700. The target still makes every token decision. A shortened verification batch uses ordinary launches even when HIP graphs are enabled.
+
+```sh
+for adaptive in 0 1; do
+    TINTERO_GLIMMER_ADAPTIVE=$adaptive TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 \
+        python3 tools/glimmer_context.py "models/$model" --exe build-hip/tintero-glimmer \
+        --draft "models/$draft" --width 15 --lengths 131072 --tokens 192
+done
+```
+
+With nine synthetic KV prefixes from 65,536 to 1,048,352 positions and 96 output tokens each, enabling adaptive verification increased aggregate acceptance from 22.05% to 29.38% and decode from 60.13 to 64.99 tokens/s. It verified 2,158 proposals instead of 2,948 and needed 221 rounds instead of 205. All 864 IDs matched. Gains varied by prompt. One case at 1,024,000 positions slowed from 68.27 to 65.56 tokens/s. Synthetic prefixes measure position-dependent cost with zero-filled history.
+
+With all 131,072 input tokens processed (a repeated code prompt), both WMMA attention paths enabled and graphs off, both modes accepted 163 proposals in 28 rounds and generated the same 192 IDs. Adaptive verification reduced proposals from 419 to 406 (38.90% → 40.15% acceptance). Decode measured 132.89 → 134.16 tokens/s. This small difference comes from one run per setting.
+
+### Feedback from accepted DFlash proposals
+
+On gfx1201 with a draft and `TINTERO_GLIMMER_FLASH=1`, set `TINTERO_GLIMMER_FEEDBACK=1` to try an experimental policy that learns from each verification round. This includes the context policy above. Leave feedback off and use `TINTERO_GLIMMER_ADAPTIVE=1` for context-only verification. Both switches default to off.
+
+The engine starts each generation with neutral feedback, including after a KV cache hit. The target stays greedy. The draft uses two signals.
+
+- Below position 131,072, the engine tracks the accepted fraction of each round's proposals. The moving average starts at 20% and gives the latest round a weight of 1/8. Below 20%, the next tree uses a draft temperature of 1.6 to explore more alternatives. It returns to 1.3 when acceptance recovers.
+- From position 131,072, the draft uses 1.3. The engine tracks the last accepted node in probability order. When all matches fall in the first half of the proposed nodes, or none match, the cost multiplier moves halfway toward 2.5. Accepting a node in the second half immediately resets the multiplier to 1 for the next round. The existing probability cutoff uses this adjusted cost. The width and KV limits still apply.
+
+Native benchmark JSON with feedback enabled includes `exploration_rounds` (higher draft temperature) and `penalty_rounds` (higher verification cost). A higher cost can leave the verification width unchanged on a confident path.
+
+```sh
+for feedback in 0 1; do
+    TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_ADAPTIVE=1 TINTERO_GLIMMER_FEEDBACK=$feedback \
+        python3 tools/glimmer_context.py "models/$model" --exe build-hip/tintero-glimmer \
+        --draft "models/$draft" --width 15 --tokens 96 --tail --lengths 65536 250000 1048352
+done
+```
+
+The following R9700 measurements compare context-only verification at `d1ef8475` with feedback, width 15, global WMMA enabled and graphs off. Each setting ran once. All 7,648 output IDs matched. The short prompts included code, prose, math and structured output. Seven synthetic prefixes used 96 output tokens each and ten used 160 each.
+
+| Workload | Accepted / offered | Rounds | Decode tokens/s |
+| --- | ---: | ---: | ---: |
+| 28 short prompts × 192 tokens | 3,979 / 19,942 → 3,985 / 19,841 | 1,369 → 1,363 | 108.68 → 109.42 |
+| 17 synthetic prefixes from 131,072 to 1,048,352 | 1,621 / 5,225 → 1,588 / 4,336 | 634 → 667 | 57.20 → 57.39 |
+
+On the long synthetic cases, feedback reduced proposals by 17% and raised acceptance from 31.02% to 36.62%. Extra rounds consumed most of the time saved. The ten additional long cases alone measured 55.95 → 55.86 tokens/s, including a 5.4% slowdown at 900,000 positions. The twelve additional short prompts took 594 rounds in both modes. These results do not establish a consistent throughput gain.
+
+With all 131,072 tokens of the repeated code prompt processed and both WMMA attention paths enabled, feedback adjusted the verification cost on 16 of 28 rounds. Both modes accepted 163 tokens and produced the same 192 IDs. Proposals fell from 406 to 377 and acceptance rose from 40.15% to 43.24%. Decode measured 134.16 tokens/s in the earlier context-only run and 136.94 with feedback. To repeat this comparison, use the full-prompt command above with `TINTERO_GLIMMER_FEEDBACK=0` and `1`, keeping `TINTERO_GLIMMER_ADAPTIVE=1` in both runs.
+
+### R9700 verification cost
+
+On gfx1201 the engine shares local KV loads across pairs of adjacent query heads in small batches. It explicitly preserves the FP32 rounding of the single-head accumulator. Global WMMA attention stages key fragments before transposing values when verifying a tree. The target caps logits during the first ranking reduction for multi-token verification, and the draft selects its top 20 candidates with the Wave32 kernels.
+
+ROCprofiler measured 324.5 → 88.5 µs for draft shortlist selection across 50 draft calls. For 19 full verification batches of 16 rows, the target logit cap and first ranking reduction together took 54.0 → 30.0 µs. These are per-call kernel times. The measurements below use unprofiled wall time and include the draft, tree construction, verification and KV updates. Time per round is total decode time divided by total verification rounds.
+
+The comparison used `06ac0ddd` and `a51af6ea`, width 15, feedback enabled, global WMMA enabled and HIP graphs off. Both runs generated 192 tokens on each of the four code prompts and 96 tokens per longer input. The full prompts also enabled local WMMA. The synthetic rows used a zero-filled KV prefix followed by 128 input tokens. All 1,344 output IDs, accepted and offered counts matched. Initial logits for the four code and three synthetic cases matched byte for byte.
+
+| Input | Rounds | ms/round | Decode tokens/s |
+| --- | ---: | ---: | ---: |
+| Four code prompts | 175 | 35.91 → 35.39 | 121.57 → 123.35 |
+| 2,048 full | 14 | 42.39 → 40.99 | 160.07 → 165.55 |
+| 8,192 full | 14 | 43.27 → 41.83 | 156.83 → 162.21 |
+| 16,384 full | 16 | 42.72 → 41.37 | 139.00 → 143.53 |
+| 65,536 synthetic | 28 | 46.50 → 45.28 | 72.96 → 74.92 |
+| 250,000 synthetic | 27 | 48.42 → 47.61 | 72.67 → 73.90 |
+| 1,048,352 synthetic | 33 | 72.60 → 69.25 | 39.65 → 41.57 |
+
+Each row is a single comparison. Small differences can vary with GPU clocks. To repeat the full-prompt cases on each revision, run the following command.
+
+```sh
+TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 TINTERO_GLIMMER_FEEDBACK=1 \
+    python3 tools/glimmer_context.py "models/$model" --exe build-hip/tintero-glimmer \
+    --draft "models/$draft" --width 15 --tokens 96 --lengths 2048 8192 16384
+```
+
+### R9700 Q4_K projections during DFlash verification
+
+On gfx1201, a batch of 2 to 16 tokens fits in one projection tile. The attention kernels use non-temporal reads for the packed header and weights and skip the tile division. At `46f13097` the 8-row FFN kernel streamed gate and up, while the 16-row kernel streamed down. The 16-row draft feature projection also streams its weights. The vocabulary kernel keeps ordinary reads and loads the high nibble's activations at use. Single-token decode and tiles of 32 and 64 kept their previous schedules in this comparison.
+
+ROCprofiler measured these median kernel times in microseconds on the same R9700 at `69411c2e` and `46f13097`. The trace covered 51 rounds across two short prompts and three synthetic prefixes. The two FFN projections traded time at each width. Summed over the trace, all 8- and 16-row projection kernels took 1,437.72 → 1,422.03 ms (−1.09%). The vocabulary kernel used 152 → 72 VGPRs at 8 rows and 144 → 80 at 16, with no scratch allocation.
+
+| Projection | 8 rows (µs) | 16 rows (µs) |
+| --- | ---: | ---: |
+| Target QKV and gate | 57.16 → 54.32 | 59.08 → 55.68 |
+| Attention output | 27.68 → 27.48 | 29.56 → 29.04 |
+| FFN gate and up | 243.60 → 237.40 | 248.20 → 250.60 |
+| FFN down | 121.88 → 125.36 | 123.32 → 120.32 |
+| Vocabulary | 1,232.88 → 1,218.48 | 1,260.44 → 1,239.72 |
+
+The unprofiled comparison used the four code prompts from `--bench`, 192 tokens each, context 8,192, global WMMA, adaptive verification and feedback. Local WMMA and HIP graphs were off. Each process warmed up on the Python prompt, then ran the four prompts twice. The second pair of processes reversed the revision order. Both pairs improved at both widths. All 6,144 measured output IDs and the accepted and offered counts matched. Initial logits matched byte for byte.
+
+| Maximum proposals | Rounds | ms/round | Decode tokens/s | Throughput change |
+| ---: | ---: | ---: | ---: | ---: |
+| 7 | 836 | 34.18 → 33.71 | 106.95 → 108.43 | +1.39% |
+| 15 | 700 | 35.44 → 35.14 | 123.20 → 124.24 | +0.85% |
+
+Five additional width-15 cases generated 96 tokens each. With local WMMA also enabled, full prompts of 2,048 and 8,192 tokens measured 163.94 → 164.73 decode tokens/s in aggregate. With HIP graphs enabled and local WMMA off, zero-filled KV prefixes of 65,536, 250,000 and 1,048,352 positions followed by 128 input tokens measured 58.92 → 59.19 tokens/s in aggregate. All 480 IDs and proposal counts matched. Each case ran once, so these smaller differences may reflect clock variation.
+
+### Fused R9700 FFN verification
+
+At `73375f3b`, each gfx1201 block computes 32 gate and 32 up rows for a tile of 8 or 16 tokens. Sixteen waves share the four K splits through 16 KiB of LDS. After the barrier, each active wave reduces its token in the original FP32 order, applies SwiGLU and packs one Q8_1 group for down. This removes one kernel launch and avoids writing and reading two FP32 matrices per layer. At 16 tokens that saves 5,111,808 bytes of global memory traffic per layer. The packed input and output occupy separate regions of the existing scratch buffers.
+
+At `b3df1bd2`, both stages use non-temporal weight reads. The table shows median elapsed microseconds from the start of gate/up through the end of down, including dispatch gaps under ROCprofiler. Each revision ran the Python prompt for 112 output tokens at both proposal limits. The trace contained 1,300 FFN calls with 8-row tiles at width 7 and 1,088 calls with 16-row tiles at width 15.
+
+| Tile | Separate (`8aa525bd`) | Fused (`73375f3b`) | Fused with both weight reads streamed (`b3df1bd2`) |
+| --- | ---: | ---: | ---: |
+| 8 | 374.56 µs | 366.00 µs | 361.84 µs |
+| 16 | 383.68 µs | 371.12 µs | 374.60 µs |
+
+For end-to-end decode, run the four `--bench` prompts with 192 tokens each, context 8,192, global WMMA, adaptive verification and feedback enabled. Leave local WMMA and HIP graphs off. Each process warmed up on the Python prompt. The second pass reversed the revision order. Rates below use total decode tokens divided by total unprofiled decode time across both passes.
+
+| Maximum proposals | Rounds | Separate (tokens/s) | Fused (tokens/s) | Both streamed (tokens/s) | Total gain |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 | 418 | 108.47 | 108.98 | 109.74 | +1.18% |
+| 15 | 350 | 124.28 | 126.48 | 127.46 | +2.56% |
+
+Streaming both weight sets gave the highest decode throughput in both passes, even though the profiled 16-row FFN alone was faster with ordinary gate/up reads. All three builds agreed on 3,072 measured output IDs, accepted and offered counts, and byte-exact initial logits.
+
+At width 15, `8aa525bd` and `b3df1bd2` also matched all 480 IDs and proposal counts on five longer cases with 96 output tokens each. With both WMMA attention paths enabled, the full 2,048 and 8,192-token prompts measured 164.87 → 169.70 decode tokens/s in aggregate. With HIP graphs and global WMMA, the synthetic 65,536, 250,000 and 1,048,352-position prefixes measured 59.22 → 59.92 tokens/s in aggregate. Each case ran once. The synthetic cases processed 128 prompt tokens after a zero-filled KV history.
+
+At `a8d87704`, single-token decode uses the same fusion with DP4A and 2 KiB of LDS. Without a draft, the four code prompts at 96 tokens each measured 37.07 → 37.35 tokens/s against `b3df1bd2` and 37.75 → 38.00 with HIP graphs. Each configuration ran once after warmup. All 768 IDs matched. A separate DFlash check at widths 7 and 15 matched the original `8aa525bd` build on 1,536 IDs, proposal counts and initial logits.
 
 ## Compare with llama.cpp
 
