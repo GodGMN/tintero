@@ -65,9 +65,35 @@ Resident gfx1201 targets cache separate graphs by window width and [visible posi
 
 The native handshake reports `gpus=2` and the requested depth in `mtp`. The two fields after the stop reason in `DONE` count accepted and proposed tokens. Proposed tokens include any discarded suffix. Any worker startup or protocol failure raises an error. Remove `NEMO_MTP_B50` and restart to use the target alone.
 
+## Two-row verification on gfx1201
+
+The [target](../../src/nemochonk/engine.cu) verifies the anchor and one proposal together. Both rows share unpacked Q6_K and Q8_0 weights and FP32 router reads. They keep separate accumulators, expert lists, normalization factors and causal attention bounds. IQ kernels use the input belonging to each group of ten routes. The two index selectors reuse the idle vocabulary workspace. The convolution still consumes one sample at a time and saves the anchor history before processing the draft. Ordinary two-token prefill keeps its original path.
+
+On 2026-12-20 we compared against `d1306cc8` with resident DMix-Q2_K weights, 512-token chunks and HIP graphs. For an isolated measurement, we saved a 512-token prefix in a 4,096-position context and passed the next 512 forced IDs to `verify_greedy` in 256 pairs. We restored the prefix for each pass, excluded the first pass and averaged three timed passes. This includes returning both normalized states and winners to the host. The B50 was idle. Mean latency fell from **16.59 to 11.49 ms per pair** (30.8%). All 512 winners matched across builds and repetitions.
+
+With the B50 drafting one token, the [16-request suite](R9700_PROFILE.md#reproduce-the-comparison) gave the following results. Each mode used one process. Rates use 1,062 decode steps, excluding the first ID of each response.
+
+| Mode | Previous tok/s | New tok/s | Accepted / proposed | Prefill + decode |
+| --- | ---: | ---: | ---: | ---: |
+| R9700 alone | 102.40 | 102.06 | — | 26.44 s |
+| Fixed overlap | 90.33 | 121.35 | 444 / 619 | 25.92 s |
+| Adaptive overlap | 90.32 | 121.17 | 446 / 617 | 25.98 s |
+
+Fixed overlap improved decode by 18.9% over the new standalone target. It added 1.13 s to prefill and saved 1.65 s in decode. Both overlap modes reproduced all 1,078 emitted IDs, stop reasons and per-request acceptance counts from the previous runs. Prefix replay and switching between greedy selection and full logits also passed. The [forced-window test](../../tools/nemochonk/check_mtp.cpp) matched all 144 vocabulary rows across six prefix lengths, including rejection and acceptance.
+
+### Long prompts
+
+The [64 Ki retrieval control](R9700_PROFILE.md#reproduce-the-repeated-decode-profile) reserved 256,000 positions and populated 65,536. We ran one fresh generation and ten full-prefix replays. Every pass matched the previous 29 IDs and stop reason. These are 11 repetitions of the same 28 decode steps. Adaptive MTP rose from 68.53 to 87.80 tok/s with the same 110 of 198 proposals accepted. Plain HIP reached 93.69 tok/s. Fresh prefill took 54.81 s with the B50 and 51.95 s without it.
+
+For a longer response, we replaced the last 29 IDs of the same prompt with the encoded newline, [code instruction](../../tools/nemochonk/bench.py) and `[/INST]`. We capped output at 192 tokens and used three passes per mode. The outputs and length stops matched on every pass. Adaptive overlap accepted 82 of 109 proposals per pass. Across 573 decode steps, it reached **102.89 tok/s** against **93.67 tok/s** on the target alone. With a cached prefix it saved about 175 ms per response. On a fresh prefix, prefill plus decode took 56.86 s with MTP and 53.98 s without it.
+
+Keep drafting off by default for fresh long prompts. One proposal with adaptive overlap is worth testing for repeated code generation from a cached prefix. These two examples have different acceptance rates, so prompt length alone cannot predict a speedup.
+
+The [full-context test](R9700_PROFILE.md#reproduce-long-graph-verification) separately filled the cache through 256,000 positions. At six checkpoints, direct two-row verification matched single- and four-row graphs. The test also rejected a changed proposal in each window width and checked subsequent logits. Across 132 row comparisons, all 34,603,008 FP32 logits matched bitwise, along with 48 normalized states for the draft worker and 96 greedy winners. This test runs the target alone. The [HIP tests](../../tests/nemochonk_cuda_test.cu) separately exercised two-row graph replay with changing causal bounds, tied index scores and distinct expert lists.
+
 ## After Q6_K residual fusion
 
-On 2026-12-20 we retested the B50 with the [optimized R9700 target](R9700_PROFILE.md#q6_k-residual-writes-and-expert-normalization). For these workloads, leave `NEMO_MTP_B50` unset for the highest throughput. The new single-token kernels accelerate plain decode. One-step speculation still verifies two rows together and spends time on proposal generation and state transfer.
+On 2026-12-20 we retested the B50 with the [optimized R9700 target](R9700_PROFILE.md#q6_k-residual-writes-and-expert-normalization) before extending the single-token kernels to two-row verification. Plain decode was fastest at that revision.
 
 | Workload | Target alone tok/s | Fixed overlap tok/s | Adaptive overlap tok/s | Adaptive accepted / proposed |
 | --- | ---: | ---: | ---: | ---: |

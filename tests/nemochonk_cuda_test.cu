@@ -133,16 +133,20 @@ void grouped_projection_test(int type, int block) {
     if (type != 10 && std::string(props.gcnArchName).starts_with("gfx1201")) {
         mv.gfx1201 = true;
         compare.template operator()<16>();
-        check(cudaMemset(out.data, 0xff, count*rows*sizeof(float)));
-        for (int first = 0; first < count; first += nemo::selected) {
-            const int offset = first/fanout*Cols;
-            mv.q = q.data + offset;
-            mv.scales = scales.data + offset/32;
-            mv.apply(w, out.data + first*rows, nemo::selected, routes.data + first, fanout);
+        for (int batch : {1, 2}) {
+            mv.verifying = batch == 2;
+            check(cudaMemset(out.data, 0xff, count*rows*sizeof(float)));
+            for (int first = 0; first < count; first += batch*nemo::selected) {
+                const int offset = first/fanout*Cols;
+                mv.q = q.data + offset;
+                mv.scales = scales.data + offset/32;
+                const int size = std::min(count-first, batch*nemo::selected);
+                mv.apply(w, out.data + first*rows, size, routes.data + first, fanout);
+            }
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(ref.data, out.data, count*rows*sizeof(float)))
+                throw std::runtime_error("decode expert projection differs");
         }
-        check(cudaDeviceSynchronize());
-        if (std::memcmp(ref.data, out.data, count*rows*sizeof(float)))
-            throw std::runtime_error("single-token expert projection differs");
     }
 }
 
@@ -261,14 +265,14 @@ void fusion_test() {
     nemo::norm_heads<<<nemo::heads,64>>>(ref.data, gains.data);
     nemo::norm_heads<true><<<nemo::heads,64>>>(result.data, gains.data, fused.data, fused_scales.data);
     check_quantized(64*nemo::heads);
-    Buffer<float> down(nemo::latent*nemo::selected), weights(nemo::selected);
+    Buffer<float> down(2*nemo::latent*nemo::selected), weights(2*nemo::selected);
     for (int trial = 0; trial < 64; ++trial) {
-        std::generate_n(down.data, nemo::latent*nemo::selected, sample);
-        std::generate_n(weights.data, nemo::selected, sample);
+        std::generate_n(down.data, 2*nemo::latent*nemo::selected, sample);
+        std::generate_n(weights.data, 2*nemo::selected, sample);
         if (!trial) std::fill_n(weights.data, nemo::selected, 0.f);
-        nemo::combine<<<1,256>>>(down.data, weights.data, gains.data, ref.data);
-        nemo::combine_decode<<<1,256>>>(down.data, weights.data, gains.data, fused.data, fused_scales.data);
-        check_quantized(nemo::latent);
+        nemo::combine<<<2,256>>>(down.data, weights.data, gains.data, ref.data);
+        nemo::combine_decode<<<2,256>>>(down.data, weights.data, gains.data, fused.data, fused_scales.data);
+        check_quantized(2*nemo::latent);
     }
 
     // Make every lane sensitive to which of the first two squares is
@@ -436,18 +440,20 @@ void shared_input_test(int cols) {
     nemo::Weight q6{data.data, 14, cols, rows, 1, q6_bytes};
     nemo::Weight q8{data.data + q6_bytes, 8, cols, rows, 1, q8_bytes};
     nemo::Projections mv{q.data, scales.data};
-    for (int n : {1, 7, 8, 9, 15, 16, 17, 32, 33
+    for (int n : {1, 2, 7, 8, 9, 15, 16, 17, 32, 33
 #ifdef STRATA_USE_HIP
                   , 383, 384, 385, 401, 495, 511, batch
 #endif
                   }) {
 #ifdef STRATA_USE_HIP
         mv.gfx1201 = false;
+        mv.verifying = false;
 #endif
         mv(q6, x.data, ref.data, n);
         mv(q8, x.data, ref.data + n*rows, n);
 #ifdef STRATA_USE_HIP
         mv.gfx1201 = true;
+        mv.verifying = n == 2;
 #endif
         auto input = mv.prepare(x.data, cols, n);
         input(q6, result.data);
@@ -610,42 +616,42 @@ void cached_index_test() {
     }
 }
 
-void decode_index_test() {
+void decode_index_test(int rows) {
     constexpr int stride = nemo::IndexScratch::limit;
     Buffer<half> kv(stride*640);
-    Buffer<float> query(512), weights(4), scores(stride), reference(stride);
-    Buffer<int> ids(nemo::index_limit), ref(nemo::index_limit), position(1);
-    Buffer<nemo::IndexScratch> scratch(1);
+    Buffer<float> query(rows*512), weights(rows*4), scores(rows*stride), reference(rows*stride);
+    Buffer<int> ids(rows*nemo::index_limit), ref(rows*nemo::index_limit), position(rows);
+    Buffer<nemo::IndexScratch> scratch(rows);
     std::mt19937 rng(217);
     auto sample = [&] { return (int(rng()%2049)-1024)/317.f; };
     for (int i = 0; i < stride; ++i)
         for (int j = 512; j < 640; ++j) kv.data[i*640+j] = __float2half(sample());
-    std::generate_n(query.data, 512, sample);
-    std::generate_n(weights.data, 4, sample);
+    std::generate_n(query.data, rows*512, sample);
+    std::generate_n(weights.data, rows*4, sample);
 
     cudaStream_t stream;
     cudaGraph_t graph;
     cudaGraphExec_t exec;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-    nemo::index_scores_decode<<<512,256,0,stream>>>(query.data, weights.data, kv.data,
+    nemo::index_scores_decode<<<dim3(512,rows),256,0,stream>>>(query.data, weights.data, kv.data,
                                                    scores.data, stride, position.data);
-    nemo::select_decode(scores.data, ids.data, scratch.data, stride, stream, position.data);
+    nemo::select_decode(scores.data, ids.data, scratch.data, stride, stream, position.data, rows);
     check(cudaStreamEndCapture(stream, &graph));
     check(cudaGraphInstantiate(&exec, graph, 0));
     check(cudaGraphDestroy(graph));
     for (int n : {32769, 65536, 65537, stride, 32771}) {
-        *position.data = n-1;
+        for (int i = 0; i < rows; ++i) position.data[i] = n-rows+i;
         // A shorter replay must ignore stale histograms and out-of-range keys.
-        if (n == 32771) std::fill_n(weights.data, 4, 0.f);
-        std::fill_n(scores.data, stride, 1.e30f);
-        std::fill_n(reference.data, stride, 1.e30f);
+        if (n == 32771) std::fill_n(weights.data, rows*4, 0.f);
+        std::fill_n(scores.data, rows*stride, 1.e30f);
+        std::fill_n(reference.data, rows*stride, 1.e30f);
         check(cudaGraphLaunch(exec, nullptr));
-        nemo::score_index_rows(query.data, weights.data, kv.data, reference.data, n-1, stride, 1, nullptr, nullptr);
-        nemo::index_keys<<<1,256>>>(reference.data, ref.data, n-1, stride);
+        nemo::score_index_rows(query.data, weights.data, kv.data, reference.data, n-rows, stride, rows, nullptr, nullptr);
+        nemo::index_keys<<<rows,256>>>(reference.data, ref.data, n-rows, stride);
         check(cudaDeviceSynchronize());
-        if (std::memcmp(scores.data, reference.data, stride*sizeof(float)) ||
-            !std::equal(ref.data, ref.data+nemo::index_limit, ids.data))
+        if (std::memcmp(scores.data, reference.data, rows*stride*sizeof(float)) ||
+            !std::equal(ref.data, ref.data+rows*nemo::index_limit, ids.data))
             throw std::runtime_error("decode index graph differs at " + std::to_string(n));
     }
     check(cudaGraphExecDestroy(exec));
@@ -768,24 +774,26 @@ void split_kv_test() {
     check(cudaStreamDestroy(stream));
 }
 
+template<int N>
 void route_decode_test() {
     using namespace nemo;
     constexpr int stride = hidden/256*210;
     Buffer<uint8_t> slots(experts*12), down(width*stride);
-    Buffer<float> scores(experts), bias(experts), ref(width), result(width);
-    Buffer<float> weights(selected), expected_weights(selected);
-    Buffer<int> ids(selected), expected_ids(selected);
-    Buffer<const uint8_t*> pointers(2*selected), expected_ptrs(2*selected);
-    Buffer<int8_t> q(hidden);
-    Buffer<half> scales(hidden/32);
+    Buffer<float> scores(N*experts), bias(experts), ref(N*width), result(N*width);
+    Buffer<float> weights(N*selected), expected_weights(N*selected);
+    Buffer<int> ids(N*selected), expected_ids(N*selected);
+    Buffer<const uint8_t*> pointers(2*N*selected), expected_ptrs(2*N*selected);
+    Buffer<int8_t> q(N*hidden);
+    Buffer<half> scales(N*hidden/32);
     std::mt19937 rng(77);
     for (int i = 0; i < width*stride; ++i) down.data[i] = rng();
     for (int j = 208; j < width*stride; j += 210)
         *reinterpret_cast<half*>(down.data+j) = __float2half((rng()%127+1)/4096.f);
-    for (int i = 0; i < hidden; ++i) q.data[i] = int(rng()%255)-127;
-    for (int i = 0; i < hidden/32; ++i) scales.data[i] = __float2half((rng()%127+1)/512.f);
-    project<14,1><<<width/4,dim3(32,4)>>>(down.data, hidden, width, stride, q.data, scales.data,
-                                         ref.data, 1, nullptr, 1);
+    for (int i = 0; i < N*hidden; ++i) q.data[i] = int(rng()%255)-127;
+    for (int i = 0; i < N*hidden/32; ++i) scales.data[i] = __float2half((rng()%127+1)/512.f);
+    for (int t = 0; t < N; ++t)
+        project<14,1><<<width/4,dim3(32,4)>>>(down.data, hidden, width, stride, q.data+t*hidden,
+            scales.data+t*hidden/32, ref.data+t*width, 1, nullptr, 1);
     check(cudaDeviceSynchronize());
     DecodeRoutes routes{scores.data, bias.data, 3.16f, ids.data, weights.data, pointers.data, slots.data, 4, 8};
     for (int trial = 0; trial < 32; ++trial) {
@@ -804,14 +812,15 @@ void route_decode_test() {
                 bias.data[i] = i%2 ? -.5f : 0.f;
             }
         }
-        choose<<<1,experts>>>(scores.data, bias.data, routes.scale, expected_ids.data, expected_weights.data);
-        resident_routes<<<1,128>>>(expected_ids.data, expected_ptrs.data, slots.data, 4, 8, selected);
-        project_router_down<<<1+width/4,dim3(32,4)>>>(down.data, q.data, scales.data, result.data, routes);
+        for (int i = experts; i < N*experts; ++i) scores.data[i] = (int(rng()%2049)-1024)/317.f;
+        choose<<<N,experts>>>(scores.data, bias.data, routes.scale, expected_ids.data, expected_weights.data);
+        resident_routes<<<1,128>>>(expected_ids.data, expected_ptrs.data, slots.data, 4, 8, N*selected);
+        project_router_down<N><<<N+width/4,dim3(32,4)>>>(down.data, q.data, scales.data, result.data, routes);
         check(cudaDeviceSynchronize());
-        if (std::memcmp(ref.data, result.data, width*sizeof(float)) ||
-            std::memcmp(ids.data, expected_ids.data, selected*sizeof(int)) ||
-            std::memcmp(weights.data, expected_weights.data, selected*sizeof(float)) ||
-            !std::equal(pointers.data, pointers.data+2*selected, expected_ptrs.data))
+        if (std::memcmp(ref.data, result.data, N*width*sizeof(float)) ||
+            std::memcmp(ids.data, expected_ids.data, N*selected*sizeof(int)) ||
+            std::memcmp(weights.data, expected_weights.data, N*selected*sizeof(float)) ||
+            !std::equal(pointers.data, pointers.data+2*N*selected, expected_ptrs.data))
             throw std::runtime_error("decode router differs at trial " + std::to_string(trial));
     }
 }
@@ -949,11 +958,12 @@ int main() {
     greedy_test();
     fusion_test();
     decode_outputs_test();
-    route_decode_test();
+    route_decode_test<1>();
+    route_decode_test<2>();
     route_prefill_test();
     index_score_test();
     cached_index_test();
-    decode_index_test();
+    for (int rows : {1, 2}) decode_index_test(rows);
     graph_index_test();
     sparse_prefill_test();
     split_kv_test();

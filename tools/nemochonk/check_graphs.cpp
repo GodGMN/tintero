@@ -26,9 +26,9 @@ int main(int argc, char** argv) {
         }
         gpu.save_prefix();
         auto window = input.subspan(start, 8);
-        std::vector<float> ref;
+        std::vector<float> ref, pair_states(8*width);
         for (int i = 0; i < 8; i += 2) {
-            auto rows = gpu.verify(window.subspan(i, 2), std::span(states).first(2*width));
+            auto rows = gpu.verify(window.subspan(i, 2), std::span(pair_states).subspan(i*width, 2*width));
             ref.insert(ref.end(), rows.begin(), rows.end());
         }
         if (ref.size() != 8*vocab ||
@@ -41,7 +41,21 @@ int main(int argc, char** argv) {
             }
         };
         gpu.restore_prefix();
-        for (int i = 0; i < 8; ++i) check(i, 1, gpu.forward(window.subspan(i, 1)));
+        for (int i = 0; i < 8; ++i) {
+            check(i, 1, gpu.forward(window.subspan(i, 1), true, std::span(states).first(width)));
+            if (std::memcmp(states.data(), pair_states.data()+i*width, width*sizeof(float))) {
+                std::cerr << "draft input mismatch at " << start+i << "\n";
+                return 1;
+            }
+        }
+        // A rejected second row must leave the anchor's GDP and convolution
+        // history intact when the next pair overwrites the rejected KV entry.
+        gpu.restore_prefix();
+        std::array<int, 2> rejected{window[0], (window[1]+1) % vocab};
+        auto pair = std::span(states).first(2*width);
+        gpu.verify(rejected, pair);
+        gpu.reject_draft(0);
+        check(1, 2, gpu.verify(window.subspan(1, 2), pair));
         gpu.restore_prefix();
         for (int i = 0; i < 8; ++i) {
             auto row = ref.begin()+i*vocab;

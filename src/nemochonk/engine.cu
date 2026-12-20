@@ -359,10 +359,14 @@ struct Engine::Impl {
 #ifdef STRATA_USE_HIP
     // The model loader validates the four input sizes and width output rows.
     template<int Cols>
-    void project_residual(const Weight& weight, const Residual& residual) {
-        project_q6_residual<Cols><<<width/4,dim3(32,4),0,w.mv.stream>>>(weight.data, w.mv.q, w.mv.scales,
-            w.streams, reinterpret_cast<const half*>(residual.mix.data), residual.write.f32(),
-            Cols == latent ? w.out : nullptr);
+    void project_residual(const Weight& weight, const Residual& residual, int n) {
+        auto run = [&]<int N>() {
+            project_q6_residual<Cols,N><<<width/4,dim3(32,4),0,w.mv.stream>>>(weight.data, w.mv.q, w.mv.scales,
+                w.streams, reinterpret_cast<const half*>(residual.mix.data), residual.write.f32(),
+                Cols == latent ? w.out : nullptr);
+        };
+        if (n == 2) run.template operator()<2>();
+        else run.template operator()<1>();
     }
 #endif
 
@@ -372,8 +376,16 @@ struct Engine::Impl {
         // Match single-token decode and retain each possible rollback point.
         constexpr int stride = recurrent_bytes / sizeof(float);
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201 && n == 1) {
-            convolution<true><<<channels/128,128,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q, w.k, w.v, w.mixed, 1);
+        if (w.mv.decode_rows(n)) {
+            // Keep each convolution identical to single-token decode.
+            // Save the anchor before the draft can overwrite its history.
+            for (int i = 0; i < n; ++i) {
+                convolution<true><<<channels/128,128,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q+i*width,
+                    w.k+i*9216, w.v+i*4608, w.mixed+i*channels, 1);
+                if (i+1 < n)
+                    check(cudaMemcpyAsync(snapshot+state_size, s.history, channels*3*sizeof(float),
+                                          cudaMemcpyDeviceToDevice, w.mv.stream));
+            }
         } else
 #endif
         {
@@ -389,9 +401,9 @@ struct Engine::Impl {
         recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
                                                   b.decay.f32(), w.gate, w.out, n, snapshot, stride);
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201 && n == 1 && b.out.type == 14) {
-            norm_heads<true><<<heads,64,0,w.mv.stream>>>(w.out, b.norm.f32(), w.mv.q, w.mv.scales);
-            project_residual<1536>(b.out, b.attn);
+        if (w.mv.decode_rows(n) && b.out.type == 14) {
+            norm_heads<true><<<n*heads,64,0,w.mv.stream>>>(w.out, b.norm.f32(), w.mv.q, w.mv.scales);
+            project_residual<1536>(b.out, b.attn, n);
             return;
         }
 #endif
@@ -403,7 +415,7 @@ struct Engine::Impl {
     void mqa(const Layer& b, State& s, int n, int visible, const int* position, bool verify, bool grouped) {
 #ifdef STRATA_USE_HIP
         if (grouped) {
-            store_kv_decode<<<1,128,0,w.mv.stream>>>(s.kv, w.k, w.v, w.extra, b.k_norm.f32(), b.k_bias.f32(),
+            store_kv_decode<<<n,128,0,w.mv.stream>>>(s.kv, w.k, w.v, w.extra, b.k_norm.f32(), b.k_bias.f32(),
                                                      pos, position);
         } else
 #endif
@@ -426,13 +438,13 @@ struct Engine::Impl {
                 const float* weights = w.alpha + first*4;
                 const int* start = position ? position+first : nullptr;
 #ifdef STRATA_USE_HIP
-                if (w.mv.gfx1201 && n == 1 && visible > 16384) {
-                    index_scores_decode<<<512,256,0,w.mv.stream>>>(q, weights, s.kv, w.scores, visible, start);
+                if (w.mv.decode_rows(n) && count == n && visible > 16384) {
+                    index_scores_decode<<<dim3(512,n),256,0,w.mv.stream>>>(q, weights, s.kv, w.scores, visible, start);
                     if (visible > IndexScratch::threshold && visible <= IndexScratch::limit) {
                         select_decode(w.scores, indices, reinterpret_cast<IndexScratch*>(w.logits),
-                                      visible, w.mv.stream, start);
+                                      visible, w.mv.stream, start, n);
                     } else {
-                        select_keys(w.scores, indices, pos, visible, 1, w.mv.stream, start);
+                        select_keys(w.scores, indices, pos, visible, n, w.mv.stream, start);
                     }
                     continue;
                 }
@@ -579,9 +591,9 @@ struct Engine::Impl {
             down(b.down_exps, w.up, w.down, count, w.pointers+count);
         }
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201 && n == 1 && b.expand.type == 14) {
-            combine_decode<<<1,256,0,w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.mv.q, w.mv.scales);
-            project_residual<latent>(b.expand, b.ffn);
+        if (w.mv.decode_rows(n) && b.expand.type == 14) {
+            combine_decode<<<n,256,0,w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.mv.q, w.mv.scales);
+            project_residual<latent>(b.expand, b.ffn, n);
             return;
         }
 #endif
@@ -636,11 +648,11 @@ struct Engine::Impl {
             const bool sparse = !b.recurrent() && visible > index_limit;
             grouped = w.mv.can_group(b, n, sparse);
             if (grouped) {
-                read_decode<true><<<b.routed() ? 2 : 1,256,0,w.mv.stream>>>(w.streams, b.attn.read.f32(),
+                read_decode<true><<<dim3(b.routed() ? 2 : 1,n),256,0,w.mv.stream>>>(w.streams, b.attn.read.f32(),
                     b.attn.norm.f32(), nullptr, b.read.f32(), b.pre_norm.f32(), w.routed, w.mv.q, w.mv.scales,
                     sparse ? b.q_norm.f32() : nullptr, sparse ? b.q_bias.f32() : nullptr);
-            } else if (w.mv.gfx1201 && n == 1) {
-                read_decode<<<b.routed() ? 2 : 1,256,0,w.mv.stream>>>(w.streams, b.attn.read.f32(),
+            } else if (w.mv.decode_rows(n)) {
+                read_decode<<<dim3(b.routed() ? 2 : 1,n),256,0,w.mv.stream>>>(w.streams, b.attn.read.f32(),
                     b.attn.norm.f32(), w.x, b.read.f32(), b.pre_norm.f32(), w.routed);
             } else
 #endif
@@ -659,8 +671,12 @@ struct Engine::Impl {
             if (grouped) {
                 // Keep index K in the idle FFN workspace so index Q can
                 // write directly to the score kernel's input in this launch.
-                w.mv.grouped_decode(b, w.q, w.k, w.v, w.gate, b.recurrent() ? w.alpha : w.extra,
-                                    b.recurrent() ? w.beta : (sparse ? w.alpha : nullptr), sparse ? w.mixed : nullptr);
+                auto project = [&]<int N>() {
+                    w.mv.grouped_decode<N>(b, w.q, w.k, w.v, w.gate, b.recurrent() ? w.alpha : w.extra,
+                                           b.recurrent() ? w.beta : (sparse ? w.alpha : nullptr), sparse ? w.mixed : nullptr);
+                };
+                if (n == 2) project.template operator()<2>();
+                else project.template operator()<1>();
             } else
 #endif
             {
@@ -682,9 +698,9 @@ struct Engine::Impl {
             } else {
                 mqa(b, s, n, visible, position, verify, grouped);
 #ifdef STRATA_USE_HIP
-                if (w.mv.gfx1201 && n == 1 && b.out.type == 14) {
-                    quantize<<<hidden/256,256,0,w.mv.stream>>>(w.out, w.mv.q, w.mv.scales, hidden);
-                    project_residual<hidden>(b.out, b.attn);
+                if (w.mv.decode_rows(n) && b.out.type == 14) {
+                    quantize<<<n*hidden/256,256,0,w.mv.stream>>>(w.out, w.mv.q, w.mv.scales, n*hidden);
+                    project_residual<hidden>(b.out, b.attn, n);
                 } else
 #endif
                 {
@@ -694,16 +710,16 @@ struct Engine::Impl {
             }
             if (!b.ffn.read.data) continue;
 #ifdef STRATA_USE_HIP
-            if (w.mv.gfx1201 && n == 1 && !b.routed() && b.up.type == 14 && b.down.type == 14) {
-                read_decode<true><<<1,256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
+            if (w.mv.decode_rows(n) && !b.routed() && b.up.type == 14 && b.down.type == 14) {
+                read_decode<true><<<dim3(1,n),256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
                     nullptr, nullptr, nullptr, nullptr, w.mv.q, w.mv.scales);
-                w.mv.apply(b.up, w.ff, 1, nullptr, 1);
-                relu_quantize<<<12288/256,256,0,w.mv.stream>>>(w.ff, w.mv.q, w.mv.scales);
-                project_residual<12288>(b.down, b.ffn);
+                w.mv.apply(b.up, w.ff, n, nullptr, 1);
+                relu_quantize<<<n*12288/256,256,0,w.mv.stream>>>(w.ff, w.mv.q, w.mv.scales);
+                project_residual<12288>(b.down, b.ffn, n);
                 continue;
             }
-            if (w.mv.gfx1201 && n == 1)
-                read_decode<<<1,256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
+            if (w.mv.decode_rows(n))
+                read_decode<<<dim3(1,n),256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
                                                      w.x, nullptr, nullptr, nullptr);
             else
 #endif
@@ -715,11 +731,15 @@ struct Engine::Impl {
             if (!compressed) w.mv(b.up, w.x, w.ff, n);
 #ifdef STRATA_USE_HIP
             if (deferred) {
-                relu_quantize<<<hidden/256,256,0,w.mv.stream>>>(w.ff, w.mv.q, w.mv.scales);
+                relu_quantize<<<n*hidden/256,256,0,w.mv.stream>>>(w.ff, w.mv.q, w.mv.scales);
                 DecodeRoutes routes{w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights,
                                     w.pointers, s.slots, b.up_exps.stride, b.down_exps.stride};
-                project_router_down<<<1+width/4,dim3(32,4),0,w.mv.stream>>>(
-                    b.down.data, w.mv.q, w.mv.scales, w.out, routes);
+                auto down_router = [&]<int N>() {
+                    project_router_down<N><<<N+width/4,dim3(32,4),0,w.mv.stream>>>(
+                        b.down.data, w.mv.q, w.mv.scales, w.out, routes);
+                };
+                if (n == 2) down_router.template operator()<2>();
+                else down_router.template operator()<1>();
             } else
 #endif
                 down(b.down, w.ff, w.out, n);

@@ -67,19 +67,47 @@ __device__ __forceinline__ void unpack_q6(const uint8_t* p, int lane, int offset
 #ifdef STRATA_USE_HIP
 // Overlap loads from four blocks without changing the order of the two
 // products per lane, the accumulation across blocks or the Wave32 reduction.
-__device__ __forceinline__ float q6_gemv(const uint8_t* p, int cols, const int8_t* x, const half* scales) {
+// A verification pair shares unpacked weights, never accumulators.
+template<int N>
+__device__ __forceinline__ void q6_rows(const uint8_t* p, int cols, const int8_t* x, const half* scales,
+                                         float (&sum)[N]) {
     const int lane = threadIdx.x, offset = q6_offset(lane);
-    float sum = 0;
     #pragma unroll 4
     for (int b = 0; b < cols; b += 256, p += 210) {
         uint32_t a, c;
         float da, dc;
         unpack_q6(p, lane, offset, a, c, da, dc);
-        const int i = b + offset, j = i + 64;
-        sum += (da * __half2float(scales[i / 32])) * dot4(a, x + i);
-        sum += (dc * __half2float(scales[j / 32])) * dot4(c, x + j);
+        #pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const int i = t*cols + b + offset, j = i + 64;
+            sum[t] += (da * __half2float(scales[i / 32])) * dot4(a, x + i);
+            sum[t] += (dc * __half2float(scales[j / 32])) * dot4(c, x + j);
+        }
     }
-    return sum_warp(sum);
+    #pragma unroll
+    for (int t = 0; t < N; ++t) sum[t] = sum_warp(sum[t]);
+}
+
+__device__ __forceinline__ float q6_gemv(const uint8_t* p, int cols, const int8_t* x, const half* scales) {
+    float sum[1] = {};
+    q6_rows(p, cols, x, scales, sum);
+    return sum[0];
+}
+
+template<int N>
+__device__ __forceinline__ void q6_store(const uint8_t* w, int cols, const int8_t* x, const half* scales,
+                                          float* y, int rows, int row) {
+    float sum[N] = {};
+    q6_rows(w + row*(cols/256*210), cols, x, scales, sum);
+    #pragma unroll
+    for (int t = 0; t < N; ++t)
+        if (!threadIdx.x) y[t*rows + row] = sum[t];
+}
+
+__global__ void project_q6_verify(const uint8_t* w, int cols, const int8_t* x, const half* scales,
+                                  float* y, int rows) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row < rows) q6_store<2>(w, cols, x, scales, y, rows, row);
 }
 
 struct DecodeTarget {
@@ -90,6 +118,7 @@ struct DecodeTarget {
 
 // The small Q8_0 matrices share the Q6_K input. Run them first so that
 // their latency overlaps the much larger Q/K/V and gate projections.
+template<int N>
 __global__ void project_q6_q8_group(const int8_t* x, const half* scales,
                                  DecodeTarget q, DecodeTarget k, DecodeTarget v, DecodeTarget gate,
                                  DecodeTarget aux, DecodeTarget second, DecodeTarget index) {
@@ -97,8 +126,8 @@ __global__ void project_q6_q8_group(const int8_t* x, const half* scales,
     // The sparse index query has its own layer-normalized input.
     if (row < index.rows) {
         aux = index;
-        x += width;
-        scales += width/32;
+        x += N*width;
+        scales += N*width/32;
     } else {
         row -= index.rows;
     }
@@ -108,15 +137,24 @@ __global__ void project_q6_q8_group(const int8_t* x, const half* scales,
         if (!first) row -= aux.rows;
         const int lane = threadIdx.x;
         const uint8_t* p = target.weights + row*(width/32*34) + (lane>>2)*34;
-        float sum = 0;
+        float sum[N] = {};
         #pragma unroll 4
         for (int i = lane*8; i < width; i += 256, p += 272) {
             const uint8_t* bytes = p + 2 + (lane&3)*8;
-            const int dot = dot4(load4(bytes+4), x+i+4, dot4(load4(bytes), x+i));
-            sum += __half2float(scales[i/32]) * (iq::ld_half_aligned2(p) * dot);
+            const auto a = load4(bytes), c = load4(bytes+4);
+            const float d = iq::ld_half_aligned2(p);
+            #pragma unroll
+            for (int t = 0; t < N; ++t) {
+                const int j = t*width + i;
+                const int dot = dot4(c, x+j+4, dot4(a, x+j));
+                sum[t] += __half2float(scales[j/32]) * (d * dot);
+            }
         }
-        sum = sum_warp(sum);
-        if (!lane) target.output[row] = sum;
+        #pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const float value = sum_warp(sum[t]);
+            if (!lane) target.output[t*target.rows + row] = value;
+        }
         return;
     }
     row -= aux.rows + second.rows;
@@ -133,18 +171,17 @@ __global__ void project_q6_q8_group(const int8_t* x, const half* scales,
         row -= q.rows + k.rows + v.rows;
         target = gate;
     }
-    constexpr int stride = width/256 * 210;
-    const float value = q6_gemv(target.weights + row*stride, width, x, scales);
-    if (!threadIdx.x) target.output[row] = value;
+    q6_store<N>(target.weights, width, x, scales, target.output, target.rows, row);
 }
 
 // Shared FFN and latent compression use different inputs of equal width.
+template<int N>
 __global__ void quantize_pair(const float* shared, const float* routed, int8_t* q, half* scales) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    quantize_value(i < width ? shared[i] : routed[i-width], q, scales, i);
+    quantize_value(i < N*width ? shared[i] : routed[i-N*width], q, scales, i);
 }
 
-template<bool Router>
+template<bool Router, int N>
 __global__ void project_q6_pair(const int8_t* x, const half* scales, DecodeTarget up, DecodeTarget compress,
                                 const float* routed_input, const float* router, float* logits) {
     int row = blockIdx.x * 4 + threadIdx.y;
@@ -152,12 +189,18 @@ __global__ void project_q6_pair(const int8_t* x, const half* scales, DecodeTarge
         // Start the longer FP32 dots first. Keep the 96 FMAs per lane
         // and the XOR reduction of route_logits, including the FP32 input.
         if (row < experts) {
-            float sum = 0;
+            float sum[N] = {};
             #pragma unroll 16
-            for (int k = threadIdx.x; k < width; k += 32)
-                sum = fmaf(router[row*width+k], routed_input[k], sum);
-            sum = sum_warp(sum);
-            if (!threadIdx.x) logits[row] = sum;
+            for (int k = threadIdx.x; k < width; k += 32) {
+                #pragma unroll
+                for (int t = 0; t < N; ++t)
+                    sum[t] = fmaf(router[row*width+k], routed_input[t*width+k], sum[t]);
+            }
+            #pragma unroll
+            for (int t = 0; t < N; ++t) {
+                const float value = sum_warp(sum[t]);
+                if (!threadIdx.x) logits[t*experts+row] = value;
+            }
             return;
         }
         row -= experts;
@@ -165,9 +208,8 @@ __global__ void project_q6_pair(const int8_t* x, const half* scales, DecodeTarge
     const bool routed = row >= up.rows;
     const auto target = routed ? compress : up;
     if (routed) row -= up.rows;
-    const int offset = routed ? width : 0;
-    const float value = q6_gemv(target.weights + row*(width/256*210), width, x+offset, scales+offset/32);
-    if (!threadIdx.x) target.output[row] = value;
+    const int offset = routed ? N*width : 0;
+    q6_store<N>(target.weights, width, x+offset, scales+offset/32, target.output, target.rows, row);
 }
 #endif
 
@@ -201,7 +243,7 @@ __device__ __forceinline__ void unpack_expert(const uint8_t* p, int lane, uint32
 }
 
 #ifdef STRATA_USE_HIP
-// One token, one grid slice per selected expert. Each physical lane
+// One grid slice per (token, selected expert). Each physical lane
 // accumulates adjacent logical lanes from project<Type, 1> independently.
 template<int Type, int Cols>
 __global__ void project_iq_decode(const uint8_t* const* routes, const int8_t* x, const half* scales, float* y) {
@@ -209,7 +251,7 @@ __global__ void project_iq_decode(const uint8_t* const* routes, const int8_t* x,
     constexpr int parts = Cols == latent ? 2 : 4;
     constexpr int blocks_per_iteration = Cols == latent ? 3 : 2;
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
-    const int slot = blockIdx.y, start = Cols == latent ? 0 : slot * Cols;
+    const int slot = blockIdx.y, start = Cols == latent ? (slot/selected)*Cols : slot*Cols;
     const auto* p = routes[slot] + row * (Cols/256 * expert_block<Type>);
     float sum[parts] = {};
     #pragma unroll blocks_per_iteration
@@ -710,22 +752,27 @@ struct Projections {
         }
     }
 
-    bool can_group(const Layer& b, int tokens, bool sparse) const {
-        if (!gfx1201 || tokens != 1 || b.q.type != 14 || b.k.type != 14 || b.v.type != 14) return false;
-        if (b.recurrent()) return b.gate.type == 14 && b.alpha.type == 8 && b.beta.type == 8;
-        return b.index_k.type == 8 && (!sparse ||
-            (b.index_proj.type == 8 && b.index_q.type == 8 && q_capacity >= 2*width));
+    bool decode_rows(int n) const {
+        return gfx1201 && (n == 1 || (verifying && n == 2));
     }
 
-    // read_decode has filled one or two width-sized quantized vectors.
+    bool can_group(const Layer& b, int tokens, bool sparse) const {
+        if (!decode_rows(tokens) || b.q.type != 14 || b.k.type != 14 || b.v.type != 14) return false;
+        if (b.recurrent()) return b.gate.type == 14 && b.alpha.type == 8 && b.beta.type == 8;
+        return b.index_k.type == 8 && (!sparse ||
+            (b.index_proj.type == 8 && b.index_q.type == 8 && q_capacity >= 2*width*size_t(tokens)));
+    }
+
+    // The optional normalized query follows all N attention inputs.
     // Model validation fixes every output size here at a multiple of four.
+    template<int N = 1>
     void grouped_decode(const Layer& b, float* query, float* key, float* value, float* gate,
                         float* aux, float* second, float* index) const {
         const Weight& a = b.recurrent() ? b.alpha : b.index_k;
         const Weight& z = b.recurrent() ? b.beta : b.index_proj;
         const int rows = b.q.rows + b.k.rows + b.v.rows + b.gate.rows + a.rows +
                          (second ? z.rows : 0) + (index ? b.index_q.rows : 0);
-        project_q6_q8_group<<<rows/4, dim3(32,4), 0, stream>>>(q, scales, DecodeTarget{b.q.data, query, b.q.rows},
+        project_q6_q8_group<N><<<rows/4, dim3(32,4), 0, stream>>>(q, scales, DecodeTarget{b.q.data, query, b.q.rows},
             DecodeTarget{b.k.data, key, b.k.rows}, DecodeTarget{b.v.data, value, b.v.rows},
             DecodeTarget{b.gate.data, gate, b.gate.rows}, DecodeTarget{a.data, aux, a.rows},
             DecodeTarget{z.data, second, second ? z.rows : 0},
@@ -733,23 +780,27 @@ struct Projections {
     }
 
     bool can_pair(const Layer& b, int tokens) const {
-        return gfx1201 && tokens == 1 && b.routed() && b.up.type == 14 && b.compress.type == 14 &&
-               q_capacity >= 2*width;
+        return decode_rows(tokens) && b.routed() && b.up.type == 14 && b.compress.type == 14 &&
+               q_capacity >= 2*width*size_t(tokens);
     }
 
     bool paired_decode(const Layer& b, int tokens, float* x, const float* routed, float* ff,
                        float* logits = nullptr) const {
         if (!can_pair(b, tokens)) return false;
-        quantize_pair<<<2*width/256,256,0,stream>>>(x, routed, q, scales);
-        // Both inputs are now in the quantization workspace. Reuse x for
-        // the latent vector, which stays live through the shared down pass.
-        const int rows = b.up.rows + b.compress.rows;
-        const DecodeTarget up{b.up.data, ff, b.up.rows}, compress{b.compress.data, x, b.compress.rows};
-        if (logits)
-            project_q6_pair<true><<<(rows+experts)/4,dim3(32,4),0,stream>>>(
-                q, scales, up, compress, routed, b.router.f32(), logits);
-        else
-            project_q6_pair<false><<<rows/4,dim3(32,4),0,stream>>>(q, scales, up, compress, nullptr, nullptr, nullptr);
+        auto run = [&]<int N>() {
+            quantize_pair<N><<<2*N*width/256,256,0,stream>>>(x, routed, q, scales);
+            // Both inputs are now in the quantization workspace. Reuse x for
+            // the latent vector, which stays live through the shared down pass.
+            const int rows = b.up.rows + b.compress.rows;
+            const DecodeTarget up{b.up.data, ff, b.up.rows}, compress{b.compress.data, x, b.compress.rows};
+            if (logits)
+                project_q6_pair<true,N><<<(rows+experts)/4,dim3(32,4),0,stream>>>(
+                    q, scales, up, compress, routed, b.router.f32(), logits);
+            else
+                project_q6_pair<false,N><<<rows/4,dim3(32,4),0,stream>>>(q, scales, up, compress, nullptr, nullptr, nullptr);
+        };
+        if (tokens == 2) run.template operator()<2>();
+        else run.template operator()<1>();
         return true;
     }
 #endif
@@ -778,14 +829,14 @@ struct Projections {
         auto launch = [&]<int Type, int Tile>() {
 #ifdef STRATA_USE_HIP
             if constexpr (Type == 16 || Type == 17 || Type == 18) {
-                if (gfx1201 && routes && tokens == selected) {
+                if (gfx1201 && routes && (tokens == selected || (verifying && tokens == 2*selected))) {
                     if (w.cols == latent && w.rows == hidden && fanout == selected) {
-                        project_iq_decode<Type, latent><<<dim3(hidden/8,selected),dim3(16,8),0,stream>>>(
+                        project_iq_decode<Type, latent><<<dim3(hidden/8,tokens),dim3(16,8),0,stream>>>(
                             routes, q, scales, y);
                         return;
                     }
                     if (w.cols == hidden && w.rows == latent && fanout == 1) {
-                        project_iq_decode<Type, hidden><<<dim3(latent/16,selected),dim3(8,16),0,stream>>>(
+                        project_iq_decode<Type, hidden><<<dim3(latent/16,tokens),dim3(8,16),0,stream>>>(
                             routes, q, scales, y);
                         return;
                     }
@@ -806,6 +857,10 @@ struct Projections {
             break;
         case 14:
 #ifdef STRATA_USE_HIP
+            if (gfx1201 && verifying && tokens == 2 && !routes && fanout == 1 && w.stride == size_t(w.rows)*(w.cols/256*210)) {
+                project_q6_verify<<<(w.rows+3)/4,dim3(32,4),0,stream>>>(w.data, w.cols, q, scales, y, w.rows);
+                break;
+            }
             if (gfx1201 && tokens >= 8 && w.rows % 16 == 0 && !routes && fanout == 1) {
                 // Keep the original layout for mixed Q8/Q6 projections.
                 // The MoE workspace has room for a padded second view.

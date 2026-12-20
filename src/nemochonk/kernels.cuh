@@ -57,6 +57,8 @@ __global__ void read_decode(const float3* streams, const float* read, const floa
         gain = gain2;
         dst = dst2;
     }
+    const int base = blockIdx.y*width;
+    streams += base;
     constexpr int items = width/256;
     float values[items], ss = 0;
     #pragma unroll
@@ -74,8 +76,8 @@ __global__ void read_decode(const float3* streams, const float* read, const floa
     for (int i = 0; i < items; ++i) {
         const int j = threadIdx.x + 256*i;
         values[i] *= r * gain[j];
-        if (Quantize && !blockIdx.x) quantize_value(values[i], q, scales, j);
-        else dst[j] = values[i];
+        if (Quantize && !blockIdx.x) quantize_value(values[i], q, scales, base+j);
+        else dst[base+j] = values[i];
     }
     if constexpr (Quantize) {
         // Only the attention read feeds the mixed projection. The router
@@ -94,7 +96,7 @@ __global__ void read_decode(const float3* streams, const float* read, const floa
         #pragma unroll
         for (int i = 0; i < items; ++i) {
             const int j = threadIdx.x + 256*i;
-            quantize_value(values[i] * inv * norm[j] + bias[j], q, scales, width+j);
+            quantize_value(values[i] * inv * norm[j] + bias[j], q, scales, gridDim.y*width+base+j);
         }
     }
 }
@@ -118,14 +120,19 @@ __global__ void write_streams(float3* streams, const half* mix, const float* wri
 #ifdef STRATA_USE_HIP
 // Each output row owns one stream triplet. Only the latent expansion
 // adds the shared FFN output, in the same order as write_streams.
-template<int Cols>
+template<int Cols, int N = 1>
 __global__ void project_q6_residual(const uint8_t* w, const int8_t* x, const half* scales,
                                     float3* streams, const half* mix, const float* write, const float* shared) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
-    const float value = q6_gemv(w + row*(Cols/256*210), Cols, x, scales);
-    if (!threadIdx.x) {
-        const float u = Cols == latent ? shared[row] + value : value + 0.0f;
-        streams[row] = mix_streams(streams[row], mix, write, u);
+    float values[N] = {};
+    q6_rows(w + row*(Cols/256*210), Cols, x, scales, values);
+    #pragma unroll
+    for (int t = 0; t < N; ++t) {
+        if (!threadIdx.x) {
+            const int j = t*width + row;
+            const float u = Cols == latent ? shared[j] + values[t] : values[t] + 0.0f;
+            streams[j] = mix_streams(streams[j], mix, write, u);
+        }
     }
 }
 #endif
@@ -208,6 +215,7 @@ struct DecodeRoutes {
 
 // Four consecutive experts per lane. Resolve ties in increasing wave,
 // lane and slot order without a serial search over all 512 experts.
+template<int N>
 __device__ void choose_decode(DecodeRoutes routes) {
     static_assert(experts == 4*32*4);
     const int wave = threadIdx.y, lane = threadIdx.x, tid = wave*32+lane;
@@ -250,21 +258,26 @@ __device__ void choose_decode(DecodeRoutes routes) {
         const int id = ids[tid];
         routes.ids[tid] = id;
         routes.pointers[tid] = routes.base + id*routes.up;
-        routes.pointers[selected+tid] = routes.base + experts*routes.up + id*routes.down;
+        routes.pointers[N*selected+tid] = routes.base + experts*routes.up + id*routes.down;
     }
 }
 
 // The shared FFN is independent of the router. Its down projection can
 // run alongside selection, before the next dispatch reads expert pointers.
+template<int N = 1>
 __global__ void project_router_down(const uint8_t* w, const int8_t* x, const half* scales,
                                     float* output, DecodeRoutes routes) {
-    if (!blockIdx.x) {
-        choose_decode(routes);
+    if (blockIdx.x < N) {
+        // Up pointers for all tokens precede all down pointers.
+        routes.logits += blockIdx.x*experts;
+        routes.ids += blockIdx.x*selected;
+        routes.weights += blockIdx.x*selected;
+        routes.pointers += blockIdx.x*selected;
+        choose_decode<N>(routes);
         return;
     }
-    const int row = (blockIdx.x-1)*4 + threadIdx.y;
-    const float value = q6_gemv(w + row*(hidden/256*210), hidden, x, scales);
-    if (!threadIdx.x) output[row] = value;
+    const int row = (blockIdx.x-N)*4 + threadIdx.y;
+    q6_store<N>(w, hidden, x, scales, output, width, row);
 }
 #endif
 
@@ -288,6 +301,10 @@ __global__ void combine(const float* x, const float* weights, const float* norm,
 // Each lane owns the same three coordinates as combine. Interleave
 // independent coordinates, preserving both the expert and square order.
 __global__ void combine_decode(const float* x, const float* weights, const float* norm, int8_t* q, half* scales) {
+    x += blockIdx.x*selected*latent;
+    weights += blockIdx.x*selected;
+    q += blockIdx.x*latent;
+    scales += blockIdx.x*(latent/32);
     constexpr int items = latent/256;
     float sums[items] = {};
     #pragma unroll
@@ -409,7 +426,11 @@ __global__ void layer_norm(float* x, const float* w, const float* b, int n) {
 // stay live until this block writes the normalized index into the cache.
 __global__ void store_kv_decode(half* kv, const float* k, const float* v, float* index,
                                 const float* norm, const float* bias, int pos, const int* position) {
-    half* dst = kv + (position ? *position : pos) * 640;
+    const int t = blockIdx.x;
+    half* dst = kv + (position ? position[t] : pos+t) * 640;
+    k += t*256;
+    v += t*256;
+    index += t*128;
     const int j = threadIdx.x;
     for (int i = j; i < 256; i += 128) {
         dst[i] = __float2half(k[i]);
@@ -653,11 +674,20 @@ inline void score_index_tile(const float* q, const float* weights, const half* k
     index_scores_tile<tile><<<grid,threads,0,stream>>>(q, weights, kv, scores, pos, stride, queries);
 }
 
-// A single long query has no query-level parallelism. Cooperating lanes
+// Direct dispatch ends at the last row. A graph may cover a much
+// larger bucket, so read each query's actual causal bound on replay.
+__device__ __forceinline__ int index_length(int stride, const int* position) {
+    return position ? position[blockIdx.y]+1 : stride - int(gridDim.y) + int(blockIdx.y) + 1;
+}
+
+// For one or two long queries, cooperating lanes
 // reproduce the original 32 lane dot products and XOR reduction tree.
 __global__ void index_scores_decode(const float* __restrict__ q, const float* __restrict__ weights,
                                     const half* __restrict__ kv, float* scores, int n, const int* position) {
-    if (position) n = *position+1;
+    scores += blockIdx.y*n;
+    q += blockIdx.y*512;
+    weights += blockIdx.y*4;
+    n = index_length(n, position);
     constexpr int Lanes = 8;
     const int lane = threadIdx.x % Lanes;
     constexpr int parts = 32/Lanes;
@@ -697,7 +727,9 @@ static_assert(sizeof(IndexScratch) <= vocab*sizeof(float));
 
 template<int Shift>
 __global__ void index_histogram(const float* scores, IndexScratch* scratch, int n, const int* position) {
-    if (position) n = *position+1;
+    scores += blockIdx.y*n;
+    scratch += blockIdx.y;
+    n = index_length(n, position);
     const int start = blockIdx.x*4096;
     if (start >= n) return;
     constexpr int size = Shift == 0 ? 1024 : 2048;
@@ -718,7 +750,8 @@ __global__ void index_histogram(const float* scores, IndexScratch* scratch, int 
 // ties to take at the cutoff. Each thread handles two descending bins.
 template<int Shift>
 __global__ void index_cutoff(IndexScratch* scratch, int n, const int* position) {
-    if (position) n = *position+1;
+    scratch += blockIdx.y;
+    n = index_length(n, position);
     const int rank = Shift == 21 ? index_limit : scratch->rank;
     const int hi = (Shift == 0 ? 1023 : 2047)-2*threadIdx.x;
     int a = 0, b = 0;
@@ -739,7 +772,10 @@ __global__ void index_cutoff(IndexScratch* scratch, int n, const int* position) 
 template<bool Emit>
 __global__ void index_compact(const float* scores, int* output, IndexScratch* scratch,
                               int n, const int* position) {
-    if (position) n = *position+1;
+    output += blockIdx.y*index_limit;
+    scores += blockIdx.y*n;
+    scratch += blockIdx.y;
+    n = index_length(n, position);
     const int block = blockIdx.x, first = block*1024+threadIdx.x*4;
     if (block*1024 >= n) return;
     unsigned gt = 0, eq = 0;
@@ -779,16 +815,16 @@ __global__ void index_compact(const float* scores, int* output, IndexScratch* sc
 }
 
 inline void select_decode(const float* scores, int* output, IndexScratch* scratch,
-                          int n, cudaStream_t stream, const int* position) {
+                          int n, cudaStream_t stream, const int* position, int rows = 1) {
     auto pass = [&]<int Shift>() {
-        index_histogram<Shift><<<(n+4095)/4096,256,0,stream>>>(scores, scratch, n, position);
-        index_cutoff<Shift><<<1,Shift == 0 ? 512 : 1024,0,stream>>>(scratch, n, position);
+        index_histogram<Shift><<<dim3((n+4095)/4096,rows),256,0,stream>>>(scores, scratch, n, position);
+        index_cutoff<Shift><<<dim3(1,rows),Shift == 0 ? 512 : 1024,0,stream>>>(scratch, n, position);
     };
     pass.template operator()<21>();
     pass.template operator()<10>();
     pass.template operator()<0>();
-    index_compact<false><<<(n+1023)/1024,256,0,stream>>>(scores, output, scratch, n, position);
-    index_compact<true><<<(n+1023)/1024,256,0,stream>>>(scores, output, scratch, n, position);
+    index_compact<false><<<dim3((n+1023)/1024,rows),256,0,stream>>>(scores, output, scratch, n, position);
+    index_compact<true><<<dim3((n+1023)/1024,rows),256,0,stream>>>(scores, output, scratch, n, position);
 }
 
 // Select the exact cutoff a byte at a time without retaining every key
