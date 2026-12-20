@@ -414,13 +414,14 @@ void cached_index_test() {
     constexpr int stride = 332800, batch = 5;
     Buffer<float> scores(batch*stride);
     Buffer<int> ref(batch*nemo::index_limit), result(batch*nemo::index_limit);
+    Buffer<nemo::IndexScratch> scratch(1);
     std::mt19937 rng(37);
     for (int bins : {1, 17, 1000000}) {
         for (int i = 0; i < batch*stride; ++i)
             scores.data[i] = int(rng()%bins) - bins/2;
         // Include ties across the cutoff, both signed zeros and incomplete rows.
         for (int i = 0; i < stride; i += 29) scores.data[i] = -0.f;
-        for (int n : {2049, 2053, 2713, 4096, 4097, 8192, 8193, 16384, 16385, 49120, stride}) {
+        for (int n : {2049, 2053, 2713, 4096, 4097, 8192, 8193, 16384, 16385, 32769, 49120, 256000, stride}) {
             for (int tokens : {1, batch}) {
                 const int size = tokens*nemo::index_limit;
                 std::fill_n(ref.data, size, -1);
@@ -430,9 +431,58 @@ void cached_index_test() {
                 check(cudaDeviceSynchronize());
                 if (!std::equal(ref.data, ref.data+size, result.data))
                     throw std::runtime_error("cached index selection differs at " + std::to_string(n));
+                if (tokens == 1 && n > nemo::IndexScratch::threshold && n <= nemo::IndexScratch::limit) {
+                    std::fill_n(result.data, size, -1);
+                    nemo::select_decode(scores.data, result.data, scratch.data, n, nullptr, nullptr);
+                    check(cudaDeviceSynchronize());
+                    if (!std::equal(ref.data, ref.data+size, result.data))
+                        throw std::runtime_error("parallel index selection differs at " + std::to_string(n));
+                }
             }
         }
     }
+}
+
+void decode_index_test() {
+    constexpr int stride = nemo::IndexScratch::limit;
+    Buffer<half> kv(stride*640);
+    Buffer<float> query(512), weights(4), scores(stride), reference(stride);
+    Buffer<int> ids(nemo::index_limit), ref(nemo::index_limit), position(1);
+    Buffer<nemo::IndexScratch> scratch(1);
+    std::mt19937 rng(217);
+    auto sample = [&] { return (int(rng()%2049)-1024)/317.f; };
+    for (int i = 0; i < stride; ++i)
+        for (int j = 512; j < 640; ++j) kv.data[i*640+j] = __float2half(sample());
+    std::generate_n(query.data, 512, sample);
+    std::generate_n(weights.data, 4, sample);
+
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    nemo::index_scores_decode<<<512,256,0,stream>>>(query.data, weights.data, kv.data,
+                                                   scores.data, stride, position.data);
+    nemo::select_decode(scores.data, ids.data, scratch.data, stride, stream, position.data);
+    check(cudaStreamEndCapture(stream, &graph));
+    check(cudaGraphInstantiate(&exec, graph, 0));
+    check(cudaGraphDestroy(graph));
+    for (int n : {32769, 65536, 65537, stride, 32771}) {
+        *position.data = n-1;
+        // A shorter replay must ignore stale histograms and out-of-range keys.
+        if (n == 32771) std::fill_n(weights.data, 4, 0.f);
+        std::fill_n(scores.data, stride, 1.e30f);
+        std::fill_n(reference.data, stride, 1.e30f);
+        check(cudaGraphLaunch(exec, nullptr));
+        nemo::score_index_rows(query.data, weights.data, kv.data, reference.data, n-1, stride, 1, nullptr, nullptr);
+        nemo::index_keys<<<1,256>>>(reference.data, ref.data, n-1, stride);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(scores.data, reference.data, stride*sizeof(float)) ||
+            !std::equal(ref.data, ref.data+nemo::index_limit, ids.data))
+            throw std::runtime_error("decode index graph differs at " + std::to_string(n));
+    }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaStreamDestroy(stream));
 }
 
 void graph_index_test() {
@@ -685,6 +735,7 @@ int main() {
     route_prefill_test();
     index_score_test();
     cached_index_test();
+    decode_index_test();
     graph_index_test();
     sparse_prefill_test();
     split_kv_test();

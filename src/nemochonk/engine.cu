@@ -170,9 +170,10 @@ void write(float3* streams, const Residual& r, float* x, float* add, int n, cuda
 // Capture on a private stream, then replay on the engine's default stream
 // after embedding upload. Verification includes the vocabulary projection.
 struct DecodeGraphs {
-    // Keep distinct graphs for dense attention and each cached index
-    // selector. Above 16 Ki one grid-stride scorer covers the long range.
-    static constexpr std::array limits{256, index_limit, 4096, 8192, 16384, 256000};
+    // Keep distinct graphs for each index selector, including the switch
+    // to parallel selection above 32 Ki visible positions.
+    static constexpr std::array limits{256, index_limit, 4096, 8192, 16384,
+                                       IndexScratch::threshold, IndexScratch::limit};
     cudaGraphExec_t exec[4][limits.size()]{};
     cudaStream_t stream = nullptr;
     bool enabled = false;
@@ -393,6 +394,16 @@ struct Engine::Impl {
                 const float* weights = w.alpha + first*4;
                 const int* start = position ? position+first : nullptr;
 #ifdef STRATA_USE_HIP
+                if (w.mv.gfx1201 && n == 1 && visible > 16384) {
+                    index_scores_decode<<<512,256,0,w.mv.stream>>>(q, weights, s.kv, w.scores, visible, start);
+                    if (visible > IndexScratch::threshold && visible <= IndexScratch::limit) {
+                        select_decode(w.scores, indices, reinterpret_cast<IndexScratch*>(w.logits),
+                                      visible, w.mv.stream, start);
+                    } else {
+                        select_keys(w.scores, indices, pos, visible, 1, w.mv.stream, start);
+                    }
+                    continue;
+                }
                 if (w.mv.gfx1201 && count >= index_query_tile) {
                     score_index_tile(q, weights, s.kv, w.scores, pos+first, visible, count, w.mv.stream);
                 } else

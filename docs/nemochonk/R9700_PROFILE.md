@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For 64 Ki inputs, see [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
+For 64 Ki inputs, see [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -669,7 +669,7 @@ Follow the [long profile procedure](#reproduce-the-long-profile) with a fresh di
 
 ## HIP graphs through 250 Ki positions
 
-On resident gfx1201 targets, [decode and full verification windows](../../src/nemochonk/engine.cu) capture graphs on first use for each row count. The ranges start at 32 visible positions and end at 256, 2,048, 4,096, 8,192, 16,384 and 256,000. Each capture uses a score stride bounded by the configured context. Windows crossing from dense to sparse attention, partial verification windows and steps beyond 256,000 positions use direct launches.
+On resident gfx1201 targets, [decode and full verification windows](../../src/nemochonk/engine.cu) capture graphs on first use for each row count. The ranges start at 32 visible positions and end at 256, 2,048, 4,096, 8,192, 16,384, 32,768 and 256,000. The [parallel index selector](#sparse-index-scoring-and-selection-in-decode) introduced the 32,768 boundary after the original measurements below. Each capture uses a score stride bounded by the configured context. Windows crossing from dense to sparse attention, partial verification windows and steps beyond 256,000 positions use direct launches.
 
 The [index scorer](../../src/nemochonk/kernels.cuh) launches at most 2,048 blocks of eight waves per query during replay. Each wave advances by the grid width until the live causal limit. Long key selection reads that same limit on device, including the starting offset of each slice of a verification window. The captured stride determines which selector can handle every replay. The order of dot products and the position order of tied keys are unchanged.
 
@@ -760,6 +760,35 @@ To reproduce, use the first two [boundary comparison commands](#reproduce-the-co
 The [GPU tests](../../tests/nemochonk_cuda_test.cu) compare mixed and paired projections with independent results, including the dense and sparse index paths. They compare quantized bytes and FP16 scales with separate normalization and quantization. All three NemoChonk CTests and five Python tests passed on the HIP test host. The gfx1100 build received a syntax check only.
 
 We repeated the [forced-input check](#reproduce-long-graph-verification) with the optimized single-row path and direct two-row verification as the reference. All five checkpoints through 256,000 positions passed. Across single-row decode, four-row verification and rollback, all 100 vocabulary rows matched bit for bit (26,214,400 FP32 logits), and all 40 GPU greedy winners matched. This checks correctness at full capacity without running the B50 worker.
+
+## Sparse index scoring and selection in decode
+
+The [gfx1201 single-token path](../../src/nemochonk/engine.cu) switches to eight lanes per index key above 16,384 visible positions. Each lane loads 16 FP16 elements once and reuses them across the four index heads. Four accumulators per lane reproduce the original 32 FP32 partial dots. The first two XOR reduction steps use registers and the remaining three use lane shuffles. Batched prefill and multi-row verification keep their previous paths.
+
+From 32,769 through 256,000 visible positions the [selector](../../src/nemochonk/kernels.cuh) distributes each radix pass across blocks of 4,096 keys. Three passes over 11, 11 and 10 bits find the exact ordered FP32 cutoff. A count and a scatter pass use groups of 1,024 positions. Counts of greater and equal keys in earlier groups determine each output offset, so ties favor earlier positions and the 2,048 selected indices remain in causal order. Every stage reads the live position during graph replay. The histogram and counts reuse 518,104 bytes of the idle logits buffer before split-KV uses it. The previous selector still handles longer contexts.
+
+The [GPU tests](../../tests/nemochonk_cuda_test.cu) compare every score bit and every selected index with the original scorer and reference radix selection. Coverage includes partial groups, ties, signed zeros, and graph replay from 256,000 back to 32,771 positions with sentinel values beyond the live prefix. The three NemoChonk CTests and five Python tests passed. The gfx1100 path received a syntax check.
+
+### Measurements with 65,536 positions occupied
+
+On 2026-12-20 we repeated the [64 Ki profile](#reproduce-the-repeated-decode-profile) against the saved `696adb5d` runs on the R9700 with DMix-Q2_K, 256,000 positions reserved, 512-token chunks, HIP graphs enabled and B50 drafting off. Each process generated one answer followed by ten replays of the same prefix. The initial capture is included in the control. The 308 steps cover the same 28 positions 11 times.
+
+| Metric | Previous | Parallel selection and scoring |
+| --- | ---: | ---: |
+| Uninstrumented decode tok/s | 75.76 | 79.22 |
+| Uninstrumented ms/step | 13.199 | 12.623 |
+| Ten warm replays tok/s | 75.88 | 79.32 |
+| Scoring GPU ms/step | 0.472 | 0.239 |
+| Selection GPU ms/step | 0.626 | 0.201 |
+| Combined GPU ms/step | 1.098 | 0.440 |
+| Combined share of kernel time | 10.04% | 4.28% |
+| GPU dispatches/step | 856 | 912 |
+
+Uninstrumented decode improved **4.56%**. In the separate rocprofv3 traces, scoring and selection took **59.91% less GPU time** across eight attention layers. The new selector replaces one kernel with eight per layer. Its time sums all `index_histogram`, `index_cutoff` and `index_compact` variants in the decode summary. The extra dispatches stay inside the HIP graph. We confirmed one graph launch and three direct kernel launches per step.
+
+Both processes matched the baseline prompt digest, all 29 greedy output IDs and stop reason on every pass, including full prefix reuse on all replays. There were no expert uploads. The [short boundary suite](#reproduce-the-comparison) also reproduced all 1,078 IDs and stop reasons across 16 requests and passed the extra prefix restore check. Those inputs stay below the optimization thresholds.
+
+The [full-context check](#reproduce-long-graph-verification) now includes an eight-token window straddling 32,768 positions. All six checkpoints through 256,000 passed against the unchanged two-row reference path. Single-token decode, four-row verification and rollback together matched 120 full vocabulary rows (31,457,280 finite FP32 logits) byte for byte. All 48 greedy GPU winners matched the reference argmax. This test checks parity at capacity with forced inputs. The throughput measurements use the 64 Ki prefix.
 
 ## Reproduce the kernel profile
 

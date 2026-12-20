@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
     std::span<const int> input(ids);
     Engine gpu(argv[1], context, {.batch = 512, .mtp_steps = 3});
     std::vector<float> states(4*width);
-    for (int end : {4100, 8196, 16388, 65540, context}) {
+    for (int end : {4100, 8196, 16388, 32772, 65540, context}) {
         const int start = end-8;
         while (gpu.position() < start) {
             int n = std::min(16384, start-gpu.position());

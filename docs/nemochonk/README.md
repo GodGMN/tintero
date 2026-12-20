@@ -47,6 +47,8 @@ With all experts resident on gfx1201, the engine automatically reuses [HIP graph
 
 Single-token [Q6_K decode](R9700_PROFILE.md#grouping-projections-for-q6_k-decode) on gfx1201 groups the auxiliary Q8_0 projections with Q/K/V and pairs the shared FFN input projection with latent compression. The recurrent and expert outputs feed Q6_K directly from fused normalization and quantization. These paths work with direct launches and HIP graphs.
 
+For single-token [sparse attention](R9700_PROFILE.md#sparse-index-scoring-and-selection-in-decode) on gfx1201, eight lanes share each index key above 16,384 visible positions. From 32,769 through 256,000 positions the engine also distributes exact top-2,048 selection across GPU blocks, reusing existing VRAM.
+
 Tested on 2026-12-19 with ROCm 10.0, HIP 7.15, a 32 GB R9700, Ryzen 9 9900X, 32 GB DDR5 and local NVMe. The DMix-Q2_K SHA-256 matched the table above. At 4,096 context and 512-token chunks the engine allocated 25,008 MiB of expert cache for 512 experts per routed layer. The engine preloads all 14,336 expert pairs before reporting READY when they fit.
 
 ```sh

@@ -472,6 +472,144 @@ inline void score_index_tile(const float* q, const float* weights, const half* k
     index_scores_tile<tile><<<grid,threads,0,stream>>>(q, weights, kv, scores, pos, stride, queries);
 }
 
+// A single long query has no query-level parallelism. Cooperating lanes
+// reproduce the original 32 lane dot products and XOR reduction tree.
+__global__ void index_scores_decode(const float* __restrict__ q, const float* __restrict__ weights,
+                                    const half* __restrict__ kv, float* scores, int n, const int* position) {
+    if (position) n = *position+1;
+    constexpr int Lanes = 8;
+    const int lane = threadIdx.x % Lanes;
+    constexpr int parts = 32/Lanes;
+    for (int p = (blockIdx.x*blockDim.x+threadIdx.x)/Lanes; p < n; p += gridDim.x*blockDim.x/Lanes) {
+        float key[128/Lanes];
+        #pragma unroll
+        for (int i = 0; i < 128/Lanes; ++i) key[i] = __half2float(kv[p*640+512+i*Lanes+lane]);
+        float sum = 0;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float dot[parts] = {};
+            #pragma unroll
+            for (int i = 0; i < 128/Lanes; ++i)
+                dot[i%parts] = fmaf(q[h*128+i*Lanes+lane], key[i], dot[i%parts]);
+            #pragma unroll
+            for (int d = parts/2; d; d >>= 1)
+                for (int i = 0; i < d; ++i) dot[i] += dot[i+d];
+            float value = dot[0];
+            #pragma unroll
+            for (int d = Lanes/2; d; d >>= 1) value += __shfl_xor_sync(0xffffffff, value, d);
+            sum += fmaxf(0.f, value)*weights[h];
+        }
+        if (!lane) scores[p] = sum;
+    }
+}
+
+// One histogram per 4096 positions. Reuse the idle vocabulary buffer
+// until split-KV starts, including when a graph replays a shorter prefix.
+struct IndexScratch {
+    static constexpr int threshold = 32768, limit = 256000;
+    int bins[(limit+4095)/4096][2048];
+    unsigned prefix;
+    int rank;
+    int greater[(limit+1023)/1024], equal[(limit+1023)/1024];
+};
+static_assert(sizeof(IndexScratch) <= vocab*sizeof(float));
+
+template<int Shift>
+__global__ void index_histogram(const float* scores, IndexScratch* scratch, int n, const int* position) {
+    if (position) n = *position+1;
+    const int start = blockIdx.x*4096;
+    if (start >= n) return;
+    constexpr int size = Shift == 0 ? 1024 : 2048;
+    constexpr unsigned mask = Shift == 21 ? 0u : ~((unsigned(size) << Shift)-1u);
+    const unsigned prefix = Shift == 21 ? 0u : scratch->prefix;
+    __shared__ int bins[size];
+    for (int i = threadIdx.x; i < size; i += blockDim.x) bins[i] = 0;
+    __syncthreads();
+    for (int i = start+threadIdx.x; i < min(n,start+4096); i += blockDim.x) {
+        unsigned key = ordered(scores[i]);
+        if ((key & mask) == prefix) atomicAdd(&bins[(key>>Shift)&(size-1)], 1);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < size; i += blockDim.x) scratch->bins[blockIdx.x][i] = bins[i];
+}
+
+// Refine the exact 2048th ordered FP32 key, then retain the number of
+// ties to take at the cutoff. Each thread handles two descending bins.
+template<int Shift>
+__global__ void index_cutoff(IndexScratch* scratch, int n, const int* position) {
+    if (position) n = *position+1;
+    const int rank = Shift == 21 ? index_limit : scratch->rank;
+    const int hi = (Shift == 0 ? 1023 : 2047)-2*threadIdx.x;
+    int a = 0, b = 0;
+    #pragma unroll 4
+    for (int i = 0; i < (n+4095)/4096; ++i) {
+        a += scratch->bins[i][hi];
+        b += scratch->bins[i][hi-1];
+    }
+    const int left = rank-exclusive_count(a+b);
+    __syncthreads(); // All waves must read rank before the winner updates it.
+    if (left > 0 && left <= a+b) {
+        const unsigned digit = hi-(left > a);
+        scratch->prefix = (Shift == 21 ? 0u : scratch->prefix) | (digit<<Shift);
+        scratch->rank = left > a ? left-a : left;
+    }
+}
+
+template<bool Emit>
+__global__ void index_compact(const float* scores, int* output, IndexScratch* scratch,
+                              int n, const int* position) {
+    if (position) n = *position+1;
+    const int block = blockIdx.x, first = block*1024+threadIdx.x*4;
+    if (block*1024 >= n) return;
+    unsigned gt = 0, eq = 0;
+    const unsigned cutoff = scratch->prefix;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (first+i < n) {
+            unsigned key = ordered(scores[first+i]);
+            if (key > cutoff) gt |= 1u<<i;
+            if (key == cutoff) eq |= 1u<<i;
+        }
+    }
+    int greater = exclusive_count(__popc(gt)), equal = exclusive_count(__popc(eq));
+    if constexpr (!Emit) {
+        if (threadIdx.x == 255) {
+            scratch->greater[block] = greater+__popc(gt);
+            scratch->equal[block] = equal+__popc(eq);
+        }
+    } else {
+        // Prefix counts, not block completion order, determine each output slot.
+        int g = 0, e = 0;
+        for (int i = threadIdx.x & 31; i < block; i += 32) {
+            g += scratch->greater[i];
+            e += scratch->equal[i];
+        }
+        greater += int(sum_warp(float(g)));
+        equal += int(sum_warp(float(e)));
+        const int ties = scratch->rank;
+        int dst = greater+min(equal,ties);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const bool tied = eq & (1u<<i);
+            if ((gt & (1u<<i)) || (tied && equal < ties)) output[dst++] = first+i;
+            equal += tied;
+        }
+    }
+}
+
+inline void select_decode(const float* scores, int* output, IndexScratch* scratch,
+                          int n, cudaStream_t stream, const int* position) {
+    auto pass = [&]<int Shift>() {
+        index_histogram<Shift><<<(n+4095)/4096,256,0,stream>>>(scores, scratch, n, position);
+        index_cutoff<Shift><<<1,Shift == 0 ? 512 : 1024,0,stream>>>(scratch, n, position);
+    };
+    pass.template operator()<21>();
+    pass.template operator()<10>();
+    pass.template operator()<0>();
+    index_compact<false><<<(n+1023)/1024,256,0,stream>>>(scores, output, scratch, n, position);
+    index_compact<true><<<(n+1023)/1024,256,0,stream>>>(scores, output, scratch, n, position);
+}
+
 // Select the exact cutoff a byte at a time without retaining every key
 // in registers. Rank the final ties in increasing position order.
 __global__ void index_keys_long(const float* scores, int* output, int pos, int stride,
