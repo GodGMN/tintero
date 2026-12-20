@@ -3,6 +3,8 @@
 #include "kernels.cuh"
 
 #include <cstdio>
+#include <cstdlib>
+#include <memory>
 
 namespace nemo {
 namespace {
@@ -120,6 +122,7 @@ struct Engine::Impl {
     Model model;
     int context, batch, pos = 0, saved = -1;
     Device dense, workspace, rec, checkpoint, kv, slots, scratch;
+    std::unique_ptr<void, decltype(&cudaFreeHost)> host_output{nullptr, cudaFreeHost};
     Workspace w;
     std::array<State, layers> states;
     std::vector<uint8_t> embeddings;
@@ -140,12 +143,27 @@ struct Engine::Impl {
         copy.init(batch*selected);
         const size_t kv_bytes = size_t(ctx)*8*640*sizeof(half);
         const size_t work_bytes = w.layout(nullptr, batch, ctx);
-        const size_t required = model.fixed_bytes + 2*recurrent_bytes + kv_bytes + work_bytes;
+        // The output projection is read once per sampled token, never for intermediate prompt rows.
+        const char* mapped = std::getenv("TINTERO_NANO_HOST_OUTPUT");
+        const size_t output_bytes = mapped && std::string(mapped) == "1" ? model.output.bytes() : 0;
+        const size_t dense_bytes = model.fixed_bytes - ((output_bytes + 255) & ~size_t(255));
+        const size_t required = dense_bytes + 2*recurrent_bytes + kv_bytes + work_bytes;
         if (required > limits.vram) throw std::runtime_error("NemoChonk fixed weights and state exceed --vram-gb");
         host_rows = int(std::min<size_t>(experts, limits.ram / model.expert_set_bytes));
-        dense.allocate(model.fixed_bytes);
+        dense.allocate(dense_bytes);
         Arena a{dense.as<uint8_t>()};
         model.visit_dense([&](Weight& weight) {
+            if (output_bytes && &weight == &model.output) {
+                void* host;
+                check(cudaHostAlloc(&host, output_bytes, cudaHostAllocMapped));
+                host_output.reset(host);
+                std::memcpy(host, weight.data, output_bytes);
+                file.release_pages(weight.file_offset, output_bytes);
+                void* device;
+                check(cudaHostGetDevicePointer(&device, host, 0));
+                weight.data = static_cast<const uint8_t*>(device);
+                return;
+            }
             uint8_t* dst = a.take<uint8_t>(weight.bytes());
             check(cudaMemcpy(dst, weight.data, weight.bytes(), cudaMemcpyHostToDevice));
             file.release_pages(weight.file_offset, weight.bytes());
@@ -166,6 +184,8 @@ struct Engine::Impl {
         int capacity = int(std::min<size_t>(experts, limits.cache / model.expert_set_bytes));
         while (capacity >= selected && size_t(capacity)*model.expert_set_bytes +
                size_t(std::max(0, max_unique-capacity))*max_pair + reserve > free) --capacity;
+        std::fprintf(stderr, "NemoChonk: dense %.1f MiB, host output %.1f MiB, KV %.1f MiB, available cache+scratch %.1f MiB\n",
+                     double(dense_bytes)/MiB, double(output_bytes)/MiB, double(kv_bytes)/MiB, double(free)/MiB);
         if (capacity < selected) throw std::runtime_error("insufficient VRAM for NemoChonk expert cache");
         slot_bytes = capacity*model.expert_set_bytes;
         slots.allocate(slot_bytes);
