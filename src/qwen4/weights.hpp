@@ -5,10 +5,11 @@
 #include <cstddef>
 #ifdef TINTERO_SYCL
 #include <functional>
-#include <span>
 #endif
+#include <span>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,6 +62,20 @@ struct TensorView {
 };
 
 // GGUF dimensions are returned in file order. Dimension zero varies fastest.
+// The card cannot hold the dense weights and one layer of routed experts beside the reserve.
+struct GpuBudgetError : std::runtime_error {
+    GpuBudgetError(size_t free_b, size_t total_b, size_t reserve_b, size_t dense_b, size_t layer_b, bool capped_)
+        : std::runtime_error("Qwen4 GPU: not enough GPU memory for the dense weights and one layer of experts"),
+          free_bytes(free_b), total_bytes(total_b), reserve_bytes(reserve_b), dense_bytes(dense_b),
+          layer_bytes(layer_b), capped(capped_) {}
+    size_t free_bytes;      // free VRAM at load, after TINTERO_QWEN4_VRAM_CAP_MIB
+    size_t total_bytes;
+    size_t reserve_bytes;   // smallest reserve candidate
+    size_t dense_bytes;
+    size_t layer_bytes;     // largest single layer of routed experts
+    bool capped;            // free_bytes comes from TINTERO_QWEN4_VRAM_CAP_MIB
+};
+
 class Weights {
 public:
 #ifdef TINTERO_SYCL
@@ -133,7 +148,12 @@ public:
     // Uploads model weights to VRAM in priority order, leaving at least `reserve_bytes` free.
     // `resident_extra`: memory that must stay free beside fully resident routed experts (the elastic KV growth up to
     // the context limit); when it does not fit, the experts go to the VRAM expert cache, which can give memory back.
-    void prepare_gpu(size_t reserve_bytes, size_t resident_extra = 0, bool skip_mtp = false);
+    // `reserve` holds one or more candidates, largest first, and `borrow` the room each one needs in the expert
+    // cache above a single layer of experts. The first candidate that leaves room for the dense weights and that
+    // cache is used, or the last one when none does. Returns its index. Throws GpuBudgetError when the experts
+    // need the cache and not even one layer of them fits.
+    int prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra = 0,
+                    bool skip_mtp = false);
     // Returns descriptor for a tensor (data is a GPU pointer when on_gpu is true).
     TensorView view(const std::string& name) const;
     // Uploads a small tensor unpacked to FP32 on GPU (cached by name).
@@ -148,6 +168,8 @@ public:
     int expert_lora_rank() const;
     // Nonzero when the routed experts did not fit: the GPU memory left for a cache of them.
     size_t expert_cache_bytes() const;
+    // True when no reserve candidate left the room a long prompt borrows from the expert cache.
+    bool reserve_tight() const;
     int gpu_expert_layers() const;
     int total_expert_layers() const;
     const std::vector<std::string>& shard_paths() const;

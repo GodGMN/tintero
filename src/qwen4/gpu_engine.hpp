@@ -105,6 +105,10 @@ public:
     size_t checkpoint_bytes(int position);
     PrefixSnapshot snapshot_prefix(int boundary);
     void import_prefix(const PrefixSnapshot& snapshot);
+    // Bytes of each KV piece of a snapshot that holds rows [0, position), in snapshot order.
+    std::vector<size_t> kv_pieces(int position);
+    // Rows [from, to) of every KV piece, back to back: what a snapshot at `to` adds to one at `from`.
+    std::vector<uint8_t> download_rows(int from, int to);
     void load_lora(uint64_t generation, const std::string& spec);
     void select_lora(uint64_t generation);
     void unload_lora(uint64_t generation);
@@ -147,9 +151,11 @@ public:
     ExpertResidency expert_residency() const;
     // Running expert-cache totals since load. Callers take differences around a request.
     // Lookups count only the layers that go through the cache, so resident layers add nothing.
+    // doorbell_stalls counts the rounds the doorbell stall guard released and repeated.
     struct ExpertCounters {
         long decode_hits = 0, decode_lookups = 0;
         size_t upload_bytes = 0, disk_bytes = 0;
+        long doorbell_stalls = 0;
     };
     ExpertCounters expert_counters() const;
 

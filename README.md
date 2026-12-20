@@ -7,6 +7,8 @@
 
 Chat in your browser or connect your coding assistant. Tintero runs [Qwen4-35B-A3B](docs/qwen4/README.md) and [Inkling-2-Mini](docs/INKLING-SETUP.md) locally, one model at a time.
 
+CUDA builds from source also include experimental [Mistral 5 Nano support](docs/nemochonk/README.md) for DMix and IQ2_XXS GGUFs.
+
 | Your hardware | What to run |
 | --- | --- |
 | NVIDIA RTX 30/40/50 series · 12–16 GB VRAM | **Qwen4** or Inkling with 32 GB of system RAM |
@@ -39,7 +41,7 @@ On an **RTX 4070 with 12 GB of VRAM**, Qwen4 generated **190.6 tokens/s** across
 
 [![Generation speed in tokens per second for Qwen4 and Inkling on tested GPUs. Open the results table for values and test conditions.](assets/performance.png)](docs/RESULTS.md)
 
-[Results and test conditions](docs/RESULTS.md) · [Benchmark your GPU](docs/DOCTOR.md) · [Update the chart](scripts/readme/README.md)
+[Results and test conditions](docs/RESULTS.md) · [Community benchmarks](docs/RESULTS.md#community-benchmarks) · [All speed reports](https://github.com/GodGMN/tintero/issues?q=is%3Aissue%20label%3Aspeed-report) · [Benchmark your GPU](docs/DOCTOR.md) · [Update the chart](scripts/readme/README.md)
 
 ## Guides
 

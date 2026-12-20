@@ -67,6 +67,8 @@ jobs:
           build-check/prefix_store_test
           c++ -std=c++20 -O2 -pthread tests/persistent_prefix_test.cpp src/persistent_prefix.cpp -o build-check/persistent_prefix_test
           build-check/persistent_prefix_test
+          c++ -std=c++20 -O2 -pthread tests/prefix_archive_test.cpp src/prefix_archive.cpp -o build-check/prefix_archive_test
+          build-check/prefix_archive_test
       - name: Q8_ROW loop-controller quantization and memory plan tests
         run: |
           c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_loop_q8_test.cpp -o build-check/ik2_loop_q8_test
@@ -90,7 +92,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m unittest \
             tools.test_ablate_fit tools.test_hip_compat tools.test_ik2_ablate_packaging \
             tools.test_maya_names tools.test_qwen4_native_check tools.test_spec_metrics tools.test_strata_tokenizer tools.test_tintero_settings \
-            tools.test_tokenizer_inkling
+            tools.test_tokenizer_inkling tools.test_prefix_disk_bench
       - name: Docker startup and Compose profiles
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/docker_startup_test.py
@@ -128,7 +130,9 @@ jobs:
           cmake --build build-cuda --parallel 2 --target \
             tintero ik2_kernels_test ik2_dflash2_test ik2_host_ref_test \
             ik2_served_policy_test ik2_host_store_test ik2_memory_plan_test ik2_coda_transcode_test ik2_loop_q8_test ik2_sampler_test \
-            head_bitplane_test qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test
+            head_bitplane_test qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test \
+            qwen4_doorbell_guard_test
+          build-cuda/qwen4_doorbell_guard_test
           build-cuda/ik2_sampler_test
           build-cuda/ik2_served_policy_test
           build-cuda/ik2_host_store_test
@@ -161,6 +165,8 @@ jobs:
           ik2_host_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\prefix_store_test.cpp src\prefix_store.cpp /Fe:prefix_store_test.exe || exit /b 1
           prefix_store_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\prefix_archive_test.cpp src\prefix_archive.cpp /Fe:prefix_archive_test.exe || exit /b 1
+          prefix_archive_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_memory_plan_test.cpp /Fe:ik2_memory_plan_test.exe || exit /b 1
           ik2_memory_plan_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc tests\head_bitplane_test.cpp /Fe:head_bitplane_test.exe || exit /b 1

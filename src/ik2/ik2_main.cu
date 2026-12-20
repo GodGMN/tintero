@@ -33,6 +33,9 @@
 #ifdef TINTERO_QWEN4_CUDA
 #include "../qwen4/protocol.hpp"
 #endif
+#ifdef TINTERO_NEMOCHONK_CUDA
+#include "../nemochonk/protocol.hpp"
+#endif
 
 namespace ik2::engine {
 
@@ -1705,6 +1708,7 @@ int main(int argc, char** argv) {
 
     std::string model, toks, dump, draft_path;
     std::vector<std::string> lora_args;
+    bool explicit_ctx = false, explicit_chunk = false;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int cache_slots = getenv("IK2_CACHE_SLOTS") ? std::atoi(getenv("IK2_CACHE_SLOTS")) : 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
@@ -1749,8 +1753,8 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--gen") gen = std::atoi(next().c_str());
-        else if (a == "--chunk") chunk = std::atoi(next().c_str());
-        else if (a == "--ctx" || a == "--max-context") ctx = std::atoi(next().c_str());   // (--max-context: serve/server.py's name)
+        else if (a == "--chunk") chunk = std::atoi(next().c_str()), explicit_chunk = true;
+        else if (a == "--ctx" || a == "--max-context") ctx = std::atoi(next().c_str()), explicit_ctx = true;   // (--max-context: serve/server.py's name)
         else if (a == "--cache-slots") cache_slots = std::atoi(next().c_str());
         else if (a == "--cache-gb") cache_limit = gib(next());
         else if (a == "--vram-gb") vram_limit = gib(next());
@@ -1880,6 +1884,17 @@ int main(int argc, char** argv) {
     const double t_start = now();
     Shards S(model);
     const auto* arch = S.get("general.architecture");
+    if (arch && arch->s == "nemochonk") {
+#ifdef TINTERO_NEMOCHONK_CUDA
+        if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty() ||
+            !draft_path.empty() || !lora_args.empty())
+            die("NemoChonk requires one CUDA stream and a text model without draft or LoRA");
+        return nemo::run(model, toks, gen, explicit_ctx ? ctx : 4096, serve, eos_ids,
+                         {vram_limit, cache_limit, ram_limit, explicit_chunk ? std::min(chunk, 512) : 128});
+#else
+        die("native NemoChonk requires a CUDA build");
+#endif
+    }
     // qwen35 is the same engine without hyper-connections, experts, PLE or sparse attention.
     if (arch && (arch->s == "qwen4exp" || arch->s == "qwen35")) {
 #ifdef TINTERO_QWEN4_CUDA

@@ -135,7 +135,9 @@ class ServerClose(unittest.TestCase):
         self.assertEqual(svc._as_written(edited), edited)
         other = {**a1, "content": answer + " Then a dog."}
         changed = svc.render_ids(*openai_to_messages({"messages": [u1, other, u2]}))
-        self.assertEqual(svc._as_written(changed), changed)
+        out = svc._as_written(changed)                                # (the model's ids up to where the copy goes on)
+        self.assertEqual(tok.decode(out), tok.decode(changed))
+        self.assertEqual(out[:len(ids) + len(own) - 1], ids + own[:-1])
 
     def test_other_templates_and_prompts_keep_the_bare_close(self):
         svc, tok = self.svc("qwen")

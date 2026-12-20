@@ -16,6 +16,7 @@ stdin/stdout; `MockEngine` is a scripted stand-in that makes every API path test
 from __future__ import annotations
 
 import argparse
+import array
 import collections
 import contextlib
 import dataclasses
@@ -1223,6 +1224,8 @@ class StrataEngine:
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 13:                                  # the experts' MiB uploaded to VRAM and read from disk
             self.last.update(upload_mib=float(f[11]), disk_mib=float(f[12]))
+        if len(f) >= 14:                                  # the rounds the doorbell stall guard repeated
+            self.last.update(doorbell_stalls=int(f[13]))
 
     def _asked_end(self) -> int:
         """How many times the server told the engine to cut whatever runs (STOP for all, QUIT, WRAP): a request
@@ -2739,6 +2742,7 @@ class Service:
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        # the expert cache over the requests whose engine reported it (DONE fields 9-12)
                        "expert_hits": 0, "expert_lookups": 0, "expert_upload_mib": 0.0, "expert_disk_mib": 0.0,
+                       "doorbell_stalls": 0,           # (DONE field 13: the Qwen4 doorbell rounds repeated after a stall)
                        "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
@@ -2785,7 +2789,9 @@ class Service:
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows
         self.think_budget = 0
-        end = _special_ids("</think>")
+        if getattr(template, "nemochonk", False):
+            self.stop_ids.update(_special_ids("</s>"))
+        end = _special_ids("[/THINK]" if getattr(template, "nemochonk", False) else "</think>")
         self.think_end_id = end[0] if end and not getattr(template, "inkling", False) else None
         self.inkling_marks = {}
         self.native_inkling_guard = False
@@ -3394,6 +3400,8 @@ class Service:
              t["expert_lookups"]),
             ("tintero:expert_upload_mib_total", "counter", "Expert MiB uploaded to VRAM", t["expert_upload_mib"]),
             ("tintero:expert_disk_read_mib_total", "counter", "Expert MiB read from disk", t["expert_disk_mib"]),
+            ("tintero:doorbell_stalls_total", "counter", "Qwen4 doorbell rounds repeated after a stall",
+             t["doorbell_stalls"]),
             ("tintero:decode_peak_tokens_seconds", "gauge",
              f"The fastest answer's generation throughput in tokens/s ({PEAK_MIN_TOKENS} tokens or more)",
              (t.get("peak_decode") or {}).get("tok_s") or 0),
@@ -3517,7 +3525,9 @@ class Service:
             )
         prefill = ""
         if force is not None and tools and not required_any:
-            if inkling:
+            if getattr(self.template, "nemochonk", False):
+                prefill = "[TOOL_CALLS]" + (force + "[ARGS]" if force else "")
+            elif inkling:
                 # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
                 # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
                 prefill = "<|message_model|>" + force + "<|content_invoke_tool_json|>"
@@ -3936,13 +3946,17 @@ class Service:
 
     def _note_written(self, ids, produced, emb) -> None:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
-        for _as_written: Qwen3.x templates, text prompts, answers that ended at a stop token.  The last 4 kept."""
+        for _as_written: Qwen3.x templates, text prompts, answers that ended at a stop token.  One per conversation (a
+        remembered answer this one goes on from is at its start, so it goes), the last 12 kept - as many as the engine
+        parks: with 4 answers, a few turns of another conversation (Pi and Hermes taking turns) left a parked one
+        tokenized again, the engine's parked copy no longer matched and the whole conversation was read again."""
         if not getattr(self.template, "qwen", False) or emb or not produced or produced[-1] not in self.stop_ids or \
                 not hasattr(self.tok, "token_bytes"):
             return
-        seq = list(ids) + list(produced)
-        kept = [w for w in (getattr(self, "_written", None) or []) if w != seq]
-        self._written = [seq] + kept[:3]
+        seq = array.array("i", ids)
+        seq.extend(produced)
+        kept = [w for w in (getattr(self, "_written", None) or []) if len(w) > len(seq) or seq[:len(w)] != w]
+        self._written = [seq] + kept[:11]
 
     def _as_written(self, new: list[int]) -> list[int]:
         """THE HISTORY IN THE MODEL'S OWN TOKENS.  A model does not always write the ids its tokenizer would give its
@@ -3958,9 +3972,14 @@ class Service:
             return new
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
+        flat = array.array("i", new)
+        part = None                                   # (seq, end in seq, end in new, k): a copy the client changed
         for seq in getattr(self, "_written", None) or []:
             m = min(len(new), len(seq))
             k = 0
+            while k < m and seq[k:k + 4096] == flat[k:k + 4096]:   # (whole blocks compared in C, then id by id)
+                k += 4096
+            k = min(k, m)
             while k < m and new[k] == seq[k]:
                 k += 1
             if k == len(seq):
@@ -3968,18 +3987,69 @@ class Service:
             # (k can be in an OLDER answer, one no longer kept on its own: seq still has the ids it was written in,
             #  new has them tokenized again; so the text is compared from there, not only from the last answer on)
             tb = self.tok.token_bytes
+            # (another conversation's answer: its text leaves this one's at once - skip it before joining all of it)
+            head_s, head_n = b"".join(tb(t) for t in seq[k:k + 32]), b"".join(tb(t) for t in new[k:k + 32])
+            if head_s[:len(head_n)] != head_n[:len(head_s)]:
+                continue
             want = b"".join(tb(t) for t in seq[k:])
             got, j = 0, k
             while j < len(new) and got < len(want):
                 got += len(tb(new[j]))
                 j += 1
-            if got != len(want) or b"".join(tb(t) for t in new[k:j]) != want:
-                continue
+            have = b"".join(tb(t) for t in new[k:j])
             sp = self._special_ids()
-            if [t for t in seq[k:] if t in sp] != [t for t in new[k:j] if t in sp]:
-                continue
-            return seq + new[j:]
+            if got == len(want) and have == want and \
+                    [t for t in seq[k:] if t in sp] == [t for t in new[k:j] if t in sp]:
+                return seq.tolist() + new[j:]
+            # The client's copy leaves the remembered text further on (a loop guard's cut, an answer it edited): the
+            # model's ids still go in up to there - all or nothing left the history at the first OLD answer the model
+            # wrote in other ids, and the engine read every answer since again (29K and 167K of a 186K and a 209K).
+            cut = self._written_cut(seq, new, k, want, have, sp)
+            if cut and (part is None or cut[1] > part[2]):
+                part = (seq, cut[0], cut[1], k)
+        if part is not None:
+            seq, s_end, n_end, k = part
+            print(f"[tintero] the history's own ids up to token {n_end}: there the client's copy leaves the answer "
+                  f"remembered ({len(seq)} tokens; the ids part at {k})", flush=True)
+            return seq[:s_end].tolist() + new[n_end:]
         return new
+
+    def _written_cut(self, seq, new, k, want: bytes, have: bytes, sp) -> tuple[int, int] | None:
+        """(end in seq, end in new) of the longest stretch from k where both hold the same bytes, ending where a token
+        ends in both and with the same special tokens at the same places; None when it is empty."""
+        a, b = memoryview(want), memoryview(have)
+        n = min(len(a), len(b))
+        lo, hi = 0, n
+        if a[:n] != b[:n]:
+            while hi - lo > 1:                        # (a[:lo] == b[:lo] and a[:hi] != b[:hi])
+                mid = (lo + hi) // 2
+                if a[:mid] == b[:mid]:
+                    lo = mid
+                else:
+                    hi = mid
+            n = lo
+        tb = self.tok.token_bytes
+
+        def ends(ids):                                # {byte offset where a token ends: index after it}, specials
+            out, special, off = {}, {}, 0
+            for i in range(k, len(ids)):
+                if ids[i] in sp:
+                    special[off] = ids[i]
+                off += len(tb(ids[i]))
+                if off > n:
+                    break
+                out[off] = i + 1
+            return out, special
+
+        s_ends, s_sp = ends(seq)
+        n_ends, n_sp = ends(new)
+        apart = [o for o in set(s_sp) ^ set(n_sp) | {o for o in set(s_sp) & set(n_sp) if s_sp[o] != n_sp[o]}]
+        limit = min(apart, default=n)                 # (a cut at a special token keeps it out of both)
+        common = [o for o in s_ends if o in n_ends and o <= limit]
+        if not common:
+            return None
+        o = max(common)
+        return s_ends[o], n_ends[o]
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
@@ -4298,6 +4368,9 @@ class Service:
                 return self.template.output_parser()
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
+            if getattr(self.template, "nemochonk", False):
+                from serve.nemochonk import NemoParser
+                return NemoParser(tools=tools, stream_tools=True, strict_tools=responses, single_tool=single_tool)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True,
                                 inkling=getattr(self.template, "inkling", False),
@@ -4702,6 +4775,7 @@ class Service:
                         # the experts' MiB this request moved into VRAM and read from disk (None: not reported)
                         "expert_upload_mib": round(upload_mib, 1) if upload_mib is not None else None,
                         "expert_disk_mib": round(disk_mib, 1) if disk_mib is not None else None,
+                        "doorbell_stalls": last.get("doorbell_stalls"),
                         # the drafts offered and kept (the engine's DONE line; None: it reported none)
                         "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
@@ -4719,6 +4793,7 @@ class Service:
                         t["expert_lookups"] += last["lookups"]
                     t["expert_upload_mib"] += upload_mib or 0.0
                     t["expert_disk_mib"] += disk_mib or 0.0
+                    t["doorbell_stalls"] += last.get("doorbell_stalls") or 0
                     if calls:
                         timings = request_timings(len(ids), n, last)
                         self.last_timings = dict(timings, at=int(time.time())) if timings else None
@@ -4750,7 +4825,8 @@ class Service:
                        "timings": timings, "stop_sequence": matched if finish == "stop" else None}
 
 
-CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib")
+CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib",
+             "doorbell_stalls")
 
 
 def merge_calls(calls: list[dict]) -> dict:

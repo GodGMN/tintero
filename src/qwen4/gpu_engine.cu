@@ -7,6 +7,7 @@
 #include "dense_rdna3_wmma.cuh"
 #include "dflash2.cuh"
 #include "doorbell.cuh"
+#include "doorbell_guard.hpp"
 #include "elastic_vmm.hpp"
 #include "allocation_retry.hpp"
 #include "prefill_defaults.hpp"
@@ -46,6 +47,7 @@
 #include "../ik2/ik2_iq_tables.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -908,7 +910,7 @@ __device__ __forceinline__ void for_quant_blocks(int start, int count, int strid
 
 // The dot products of one weight row with NT activation vectors, reading the row once.
 // The lane-0 results are complete. Formats without a multi-vector loop read the row NT times.
-template <Quant Q, int NT, int BlocksPerStep = 1>
+template <Quant Q, int NT, int BlocksPerStep = 1, bool Permute = false>
 __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, const float* const* __restrict__ xs,
                                                int K, int lane, int start_b, int stride_b, float out[NT]) {
     float sum[NT];
@@ -1146,7 +1148,7 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
         for_quant_blocks<BlocksPerStep>(start_b, nb, stride_b, [&](int b) {
             const uint8_t* blk = row + size_t(b) * iq_lowbit::block_bytes(Q);
             float db, w[8];
-            iq_lowbit::decode8<Q>(blk, lane, db, w);
+            iq_lowbit::decode8<Q, Permute>(blk, lane, db, w);
             const int x_off = (b << 8) + lane_off;
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
@@ -1172,8 +1174,8 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
             const uint32_t g0 = __ldg(kIQ3XXSGrid + (qp & 0xFFu));
             const uint32_t g1 = __ldg(kIQ3XXSGrid + (qp >> 8));
             float w[8];
-            iq_lowbit::unpack_u8x4_signed_f32(g0, signs, w);
-            iq_lowbit::unpack_u8x4_signed_f32(g1, signs >> 4, w + 4);
+            iq_lowbit::unpack_u8x4_signed_f32<Permute>(g0, signs, w);
+            iq_lowbit::unpack_u8x4_signed_f32<Permute>(g1, signs >> 4, w + 4);
             const int x_off = (b << 8) + lane_off;
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
@@ -1220,19 +1222,19 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
 
 // One row with one vector. With start_b and stride_b, the warps of a block share the row:
 // warp w of n passes (w, n). The lane-0 result is complete.
-template <Quant Q, int BlocksPerStep = 1>
+template <Quant Q, int BlocksPerStep = 1, bool Permute = false>
 __device__ __forceinline__ float dot_quant_row_strided(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                        int K, int lane, int start_b, int stride_b) {
     const float* xs[1] = {x};
     float out[1];
-    dot_quant_rows<Q, 1, BlocksPerStep>(row, xs, K, lane, start_b, stride_b, out);
+    dot_quant_rows<Q, 1, BlocksPerStep, Permute>(row, xs, K, lane, start_b, stride_b, out);
     return out[0];
 }
 
-template <Quant Q, int BlocksPerStep = 1>
+template <Quant Q, int BlocksPerStep = 1, bool Permute = false>
 __device__ __forceinline__ float dot_quant_row_warp(const uint8_t* __restrict__ row, const float* __restrict__ x,
                                                     int K, int lane) {
-    return dot_quant_row_strided<Q, BlocksPerStep>(row, x, K, lane, 0, 1);
+    return dot_quant_row_strided<Q, BlocksPerStep, Permute>(row, x, K, lane, 0, 1);
 }
 
 // A routed row uses the original expert ID for LoRA and the cache row for a base tensor.
@@ -1942,8 +1944,19 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
         const uint4 header = make_uint4(words[0], words[1], words[2], words[3]);
         const uint32_t shift = (pair & 1) * 16;
         const unsigned a = header.y >> shift, c = header.z >> shift, e = header.w >> shift;
-        const unsigned ss = pair < 2 ? a & 0x3f3f : (e & 0xf0f) | ((a >> 2) & 0x3030);
-        const unsigned mm = pair < 2 ? c & 0x3f3f : ((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030);
+        unsigned ss, mm;
+#if defined(__gfx1201__)
+        if constexpr (Width == 4096 || (Width == 2048 && NT == 4)) {
+            // Select the header layout without splitting Wave32 into two execution masks.
+            const unsigned mask = -unsigned(pair >= 2);
+            ss = (~mask & a & 0x3f3f) | (mask & ((e & 0xf0f) | ((a >> 2) & 0x3030)));
+            mm = (~mask & c & 0x3f3f) | (mask & (((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030)));
+        } else
+#endif
+        {
+            ss = pair < 2 ? a & 0x3f3f : (e & 0xf0f) | ((a >> 2) & 0x3030);
+            mm = pair < 2 ? c & 0x3f3f : ((e >> 4) & 0xf0f) | ((c >> 2) & 0x3030);
+        }
         const int s_lo = ss & 63, s_hi = ss >> 8, m_lo = mm & 63, m_hi = mm >> 8;
         const float d = __half2float(__ushort_as_half(header.x));
         const float dmin = __half2float(__ushort_as_half(header.x >> 16));
@@ -2027,8 +2040,20 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
             const __half2* xds_t = xds_base + size_t(t) * K_blks;
             const int x1 = *reinterpret_cast<const int*>(xq_t + off1);
             const int x2 = *reinterpret_cast<const int*>(xq_t + off2);
-            const float dx1 = __low2float(xds_t[sb1]);
-            const float dx2 = __low2float(xds_t[sb2]);
+            float dx1, dx2;
+#if defined(__gfx1201__)
+            if constexpr (Width == 4096 && NT <= 3) {
+                // Both subgroups use the same four Q8_1 scale/sum pairs.
+                uint4 vals;
+                __builtin_memcpy(&vals, xds_t + sb1 - sub, sizeof(vals));
+                dx1 = __half2float(__ushort_as_half(sub ? vals.y : vals.x));
+                dx2 = __half2float(__ushort_as_half(sub ? vals.w : vals.z));
+            } else
+#endif
+            {
+                dx1 = __low2float(xds_t[sb1]);
+                dx2 = __low2float(xds_t[sb2]);
+            }
             sum[t] = fmaf(ds1 * dx1, static_cast<float>(__dp4a(q1, x1, 0)), sum[t]);
             sum[t] = fmaf(ds2 * dx2, static_cast<float>(__dp4a(q2, x2, 0)), sum[t]);
         }
@@ -4418,7 +4443,7 @@ __device__ __forceinline__ uint32_t wy_pack_h2(__half a, __half b) {
 // Chunkwise WY Tensor-Core GatedDeltaNet (BT=32, dim=128):
 // Pass 1 (100% parallel across all sub-chunks & heads): computes exact FP32 T = (I + L)^{-1},
 // WY factors W, U, causal intra-chunk matrix M_causal, and decay-scaled Qs, Ks.
-template<bool WavePrep>
+template<bool WavePrep, bool Full = false>
 __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, size_t qkv_stride,
                                          const float* __restrict__ beta_base, size_t ba_stride,
                                          const float* __restrict__ alpha_base, size_t alpha_stride,
@@ -4429,13 +4454,14 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
                                          int key_heads, int value_heads, int M, int n_chunks) {
     constexpr int BT = 32;
     constexpr int D = 128;
-    const int c = blockIdx.x;
+    static_assert(!Full || WavePrep);
+    const int c = Full ? blockIdx.z * gridDim.x + blockIdx.x : blockIdx.x;
     const int head = blockIdx.y;
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
 
     const int m0 = c * BT;
-    const int len = min(BT, M - m0);
+    const int len = Full ? BT : min(BT, M - m0);
     const int kh = head % key_heads;
     const int key_width = key_heads * D;
     const float a_h = ssm_a[head];
@@ -4506,6 +4532,11 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
         const int r0 = r_base + group;
         const __half (*lhs)[136] = is_qk ? s_qv : s_k;
         float acc[4][4] = {};
+#ifdef STRATA_USE_HIP
+        if constexpr (Full) {
+            wy_gram_rdna4(acc, lhs, s_k, r0, tig);
+        } else
+#endif
         for (int k = 0; k < D; k += 16) {
             const uint32_t a[4] = {
                 wy_pair(&lhs[r0][k + 2 * tig]),
@@ -4589,6 +4620,12 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     }
     __syncthreads();
 
+#ifdef STRATA_USE_HIP
+    if constexpr (Full) {
+        wy_transform_rdna4(s_Th, s_k, s_qv, wy_W + hc_off, wy_U + hc_off);
+        return;
+    }
+#endif
     // Compute W = T @ B_k and U = T @ B_v (32 x 32 x 128) via mma16816.
     const int warp_r = warp >> 1;
     const int warp_c = warp & 1;
@@ -6204,8 +6241,8 @@ __global__ void moe_sep_gate_up_swiglu_kernel(const uint8_t* __restrict__ gate_e
     const size_t expert = slot_of ? slot_of[exp] : exp;
     const auto* gate = gate_exps + expert * g_exp_bytes + size_t(row) * g_row_bytes;
     const auto* up = up_exps + expert * u_exp_bytes + size_t(row) * u_row_bytes;
-    const float g = dot_quant_row_warp<Q, step>(gate, hidden, K, threadIdx.x);
-    const float u = dot_quant_row_warp<Q, step>(up, hidden, K, threadIdx.x);
+    const float g = dot_quant_row_warp<Q, step, Decode2048>(gate, hidden, K, threadIdx.x);
+    const float u = dot_quant_row_warp<Q, step, Decode2048>(up, hidden, K, threadIdx.x);
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
@@ -6234,7 +6271,7 @@ __global__ void moe_down_reduce_kernel(const uint8_t* __restrict__ down_exps,
     for (int slot = 0; slot < k_used; ++slot) {
         const int exp = exp_ids[slot];
         const uint8_t* w_row = down_exps + size_t(slot_of ? slot_of[exp] : exp) * expert_bytes + size_t(row) * row_bytes;
-        const float v = dot_quant_row_warp<Q>(w_row, moe_mid + size_t(slot) * ff_dim, ff_dim, threadIdx.x);
+        const float v = dot_quant_row_warp<Q, 1, Decode2048>(w_row, moe_mid + size_t(slot) * ff_dim, ff_dim, threadIdx.x);
         if (threadIdx.x == 0) acc = fmaf(v, exp_weights[slot], acc);
     }
     if (threadIdx.x == 0) {
@@ -6978,11 +7015,11 @@ __host__ __device__ constexpr int iq_dp4a_block_bytes(uint32_t q) {
 
 using iq_lowbit::pack_iq4nl_4;
 
-template <Quant Q>
+template <Quant Q, bool Permute = false>
 __device__ __forceinline__ void decode8_iq_i8(const uint8_t* __restrict__ blk, int g8,
                                               float& db, int32_t& w0, int32_t& w1, float& delta) {
     if constexpr (iq_lowbit::is_type(Q)) {
-        iq_lowbit::decode8_i8<Q>(blk, g8, db, w0, w1, delta);
+        iq_lowbit::decode8_i8<Q, Permute>(blk, g8, db, w0, w1, delta);
     } else if constexpr (Q == QUANT_IQ4_XS) {
         const int ib32 = g8 >> 2, l = g8 & 3;
         const float d = iq_lowbit::ld_half_aligned2(blk);
@@ -7007,8 +7044,8 @@ __device__ __forceinline__ void decode8_iq_i8(const uint8_t* __restrict__ blk, i
         db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
         const uint32_t signs = iq_signs8_dev((aux >> (7 * l)) & 127u);
         const uint32_t qp = iq_lowbit::ld_u16_aligned2(blk + 2 + 2 * g8);
-        w0 = iq_lowbit::sign_u8x4_i8(__ldg(kIQ3XXSGrid + (qp & 0xFFu)), signs);
-        w1 = iq_lowbit::sign_u8x4_i8(__ldg(kIQ3XXSGrid + (qp >> 8)), signs >> 4);
+        w0 = iq_lowbit::sign_u8x4_i8<Permute>(__ldg(kIQ3XXSGrid + (qp & 0xFFu)), signs);
+        w1 = iq_lowbit::sign_u8x4_i8<Permute>(__ldg(kIQ3XXSGrid + (qp >> 8)), signs >> 4);
         delta = 0.0f;
     }
 }
@@ -7078,7 +7115,9 @@ __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restri
     constexpr int bb = iq_dp4a_block_bytes(Q);
 
     // Only the fixed 2048-wide verification path groups four of its
-    // eight blocks. Preserve the FP32 accumulation order within each lane.
+    // eight blocks. Use byte permutations on those short expert groups
+    // and preserve the FP32 accumulation order within each lane.
+    constexpr bool permute = BlocksPerStep == 4;
     for (int first = 0; first < nb; first += BlocksPerStep) {
         #pragma unroll
         for (int j = 0; j < BlocksPerStep; ++j) {
@@ -7101,7 +7140,7 @@ __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restri
             {
                 float db, delta;
                 int32_t w0, w1;
-                decode8_iq_i8<Q>(g_row + size_t(b) * bb, lane, db, w0, w1, delta);
+                decode8_iq_i8<Q, permute>(g_row + size_t(b) * bb, lane, db, w0, w1, delta);
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     int acc = __dp4a(w0, xv[t].x, 0);
@@ -7116,7 +7155,7 @@ __device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restri
             {
                 float db, delta;
                 int32_t w0, w1;
-                decode8_iq_i8<Q>(u_row + size_t(b) * bb, lane, db, w0, w1, delta);
+                decode8_iq_i8<Q, permute>(u_row + size_t(b) * bb, lane, db, w0, w1, delta);
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     int acc = __dp4a(w0, xv[t].x, 0);
@@ -9300,6 +9339,14 @@ template <Quant Q>
 __device__ __forceinline__ IqWeightGroup decode_iq_group(const uint8_t* blk, int ib32, bool live) {
     IqWeightGroup g{};
     if (!live) return g;
+#if QWEN4_DEVICE_RDNA4_WMMA
+    if constexpr (Q == QUANT_IQ3_S) {
+        const auto group = iq_lowbit::decode32_iq3_s(blk, ib32);
+        __builtin_memcpy(g.w, group.w, sizeof(g.w));
+        g.d[0] = g.d[1] = group.scale;
+        return g;
+    }
+#endif
     #pragma unroll
     for (int l = 0; l < 4; ++l) {
         float db, delta;
@@ -12068,7 +12115,10 @@ template <int NT, int Width>
 __global__ void gemv_q5k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+#if defined(__gfx1201__)
+    if constexpr (Width == 2048 && NT == 3) row = __builtin_amdgcn_readfirstlane(row);
+#endif
     if (row >= N) return;
     float out[NT];
     dot_q5k_q8_1_rows<NT, Width>(w + size_t(row) * row_bytes, xq, xds, Width ? Width : K, threadIdx.x, out);
@@ -12924,6 +12974,43 @@ struct GpuModel::Impl {
     HostDoorbell* d_doorbell = nullptr;
     uint32_t doorbell_seq = 0;
 
+    // Stall guard for the spinning doorbell (GodGMN/tintero#155). Under WDDM a miss upload can
+    // stay queued while the doorbell kernel spins waiting for it, and neither side ever moves.
+    // With the guard on, a watch thread releases the kernel when a round stops moving, the
+    // state the round overwrote is put back and the round is repeated on the host-driven path.
+    // TINTERO_QWEN4_DOORBELL_GUARD=0/1 overrides the default (on under WDDM, off elsewhere).
+    struct DoorbellStall : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+    bool doorbell_guard = false;
+    int doorbell_stall_ms = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_DOORBELL_STALL_MS");
+        return (v && *v) ? std::clamp(std::atoi(v), 200, 600000) : 3000;
+    }();
+    // Test hook: every Nth miss upload is treated as one that never completes.
+    int doorbell_test_stall = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_DOORBELL_TEST_STALL");
+        return (v && *v) ? std::max(0, std::atoi(v)) : 0;
+    }();
+    long doorbell_test_uploads = 0;
+    qwen4::DoorbellWatch doorbell_watch;
+    qwen4::DoorbellStallPolicy doorbell_stall_policy;
+    std::atomic<uint32_t> doorbell_watch_round{0};
+    std::atomic<int> doorbell_watch_uploads{0};
+    std::atomic<long long> doorbell_free_mib{-1};
+    GpuBuf d_doorbell_state, d_doorbell_ple_prev;
+    // Free VRAM floor for starting a doorbell round, and how the last check went.
+    size_t doorbell_min_free = 0;
+    bool doorbell_low_vram = false;
+    std::chrono::steady_clock::time_point doorbell_vram_checked{};
+    long doorbell_stalls = 0, doorbell_low_vram_rounds = 0, doorbell_vram_shrinks = 0;
+    ik2::tier::Win32NvmlFreeVram nvml_vram;
+    // Test hook: MiB of VRAM to count as held by another process.
+    size_t doorbell_test_held = []() {
+        size_t b = 0;
+        return parse_env_mib("TINTERO_QWEN4_DOORBELL_TEST_HELD_MIB", b) ? b : size_t(0);
+    }();
+
     // Decode graphs over the expert cache (TINTERO_QWEN4_CACHE_GRAPH=0 turns them off). A graph step is a bet
     // that every routed expert is already in VRAM: it saves the state a step overwrites, runs
     // without the host and reports misses in d_graph_status[0]. On a miss the host restores the
@@ -13167,6 +13254,7 @@ struct GpuModel::Impl {
     bool gfx1201 = false;
     bool rdna4_fp16 = false;
     bool rdna4_mixer = false;
+    bool split_mixer = false;
     bool rdna4_hc_sum = false;
     bool rdna4_recurrent = false;
     bool rdna4_recurrent_decode = false;
@@ -13330,7 +13418,8 @@ struct GpuModel::Impl {
 
     GpuModel::ExpertCounters expert_counters() const {
         return {cache.decode_hits, cache.decode_hits + cache.decode_misses,
-                cache.upload_bytes[0] + cache.upload_bytes[1], cache.disk_bytes[0] + cache.disk_bytes[1]};
+                cache.upload_bytes[0] + cache.upload_bytes[1], cache.disk_bytes[0] + cache.disk_bytes[1],
+                doorbell_stalls};
     }
 
     void report_ple_stats() const {
@@ -13379,6 +13468,11 @@ struct GpuModel::Impl {
             if (!cpu_check[i].n) continue;
             std::fprintf(stderr, "qwen4 host experts check, %s: %ld rows, relative difference mean %.2e, max %.2e\n",
                          check_names[i], cpu_check[i].n, cpu_check[i].sum / double(cpu_check[i].n), cpu_check[i].max);
+        }
+        if (doorbell_guard && (doorbell_stalls || doorbell_low_vram_rounds || doorbell_vram_shrinks)) {
+            std::fprintf(stderr, "qwen4 doorbell guard: %ld stalled rounds repeated, %ld rounds without the doorbell "
+                                 "for low VRAM, %ld times the expert cache gave VRAM back\n",
+                         doorbell_stalls, doorbell_low_vram_rounds, doorbell_vram_shrinks);
         }
         if (cache_graph && (graph_steps || graph_fallbacks)) {
             std::fprintf(stderr, "qwen4 cache graph: %ld graph steps, %ld repeated after a miss, %ld captures\n",
@@ -13488,6 +13582,7 @@ struct GpuModel::Impl {
             rdna4_grouped_moe = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_GROUPED_MOE");
             rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
             rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
+            split_mixer = rdna4_mixer && env_flag("TINTERO_QWEN4_RDNA4_SPLIT_MIXER");
             rdna4_hc_sum = rdna4_mixer && env_flag_default_on("TINTERO_QWEN4_RDNA4_HC_SUM");
 #ifndef QWEN4_NO_RDNA4_WMMA
             rdna4_moe_down = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_DOWN");
@@ -13603,6 +13698,14 @@ struct GpuModel::Impl {
         int tcc_driver = 0;
         cudaDeviceGetAttribute(&tcc_driver, cudaDevAttrTccDriver, device_id);
         windows_wddm = (tcc_driver == 0);
+        if (windows_wddm) {
+            char pci_id[64] = {};
+            if (cudaDeviceGetPCIBusId(pci_id, sizeof(pci_id), device_id) != cudaSuccess) {
+                pci_id[0] = '\0';
+                cudaGetLastError();
+            }
+            nvml_vram.open(pci_id, static_cast<unsigned int>(device_id));
+        }
 #endif
         const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b, windows_wddm);
         prefill_chunk = defaults.chunk;
@@ -13724,8 +13827,9 @@ struct GpuModel::Impl {
 
         const size_t kv_init_bytes = size_t(n_attn) * kv_total_bytes_per_layer(kv_mapped_ctx);
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
-        const size_t win_res_bytes = (!has_dflash && prefill_window > prefill_chunk)
-            ? size_t(prefill_window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
+        const auto win_res_for = [&](int chunk, int window) -> size_t {
+            return (!has_dflash && window > chunk) ? size_t(window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
+        };
         vram_headroom = size_t(defaults.reserve_mib) << 20;
         if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_VRAM_RESERVE_MIB", parsed)) {
             vram_headroom = parsed;
@@ -13762,14 +13866,30 @@ struct GpuModel::Impl {
         const bool auto_split = split_compatible && (initial_total >> 20) >= 30 * 1024 &&
             ff_dim == 512 && arch.ple && arch.qsa && iq3_experts && !mixed_gate_up_layers &&
             kv_mode == KvMode::F16 && !has_dflash && !dense_lora_rank && !expert_lora_rank;
-        const auto candidate = prefill_plan(prefill_chunk, chunk_override != nullptr, split_override,
-                                            split_compatible, auto_split);
         // Elastic VMM reclaims transient prefill scratch for the expert pool during decode.
-        const size_t scratch = elastic_enabled
-            ? ((size_t(180) << 20) + size_t(candidate.chunk) * (size_t(260) << 10) + spec_snap_bytes + proxy_reserve + vram_headroom)
-            : ((size_t(550) << 20) + size_t(candidate.chunk) * (size_t(550) << 10) + win_res_bytes + spec_snap_bytes + proxy_reserve + vram_headroom);
-        const size_t reserve = kv_init_bytes + rec_bytes + scratch + prefix_bytes +
-                               lora_scratch_bytes(std::max(prefill_chunk, kMaxVerifyTokens));
+        const auto scratch_for = [&](const ReserveStep& s) -> size_t {
+            const auto candidate = prefill_plan(s.chunk, chunk_override != nullptr, split_override,
+                                                split_compatible, auto_split);
+            return elastic_enabled
+                ? ((size_t(180) << 20) + size_t(candidate.chunk) * (size_t(260) << 10))
+                : ((size_t(550) << 20) + size_t(candidate.chunk) * (size_t(550) << 10) + win_res_for(s.chunk, s.window));
+        };
+        const auto reserve_for = [&](const ReserveStep& s) -> size_t {
+            return kv_init_bytes + rec_bytes + scratch_for(s) + spec_snap_bytes + proxy_reserve + s.headroom +
+                   prefix_bytes + lora_scratch_bytes(std::max(s.chunk, kMaxVerifyTokens));
+        };
+        // A card too small for the configured reserve gets smaller prompt buffers, then less headroom.
+        // WDDM keeps its headroom: below it the driver pages allocations to system RAM.
+        std::array<ReserveStep, kReserveSteps> reserve_steps;
+        std::array<size_t, kReserveSteps> reserve_bytes, borrow_bytes;
+        for (int i = 0; i < kReserveSteps; ++i) {
+            ReserveStep s = reserve_step(i, prefill_chunk, prefill_window, vram_headroom,
+                                         explicit_vram_reserve || windows_wddm);
+            if (s.window > s.chunk) s.window = (s.window / s.chunk) * s.chunk;
+            reserve_steps[i] = s;
+            reserve_bytes[i] = reserve_for(s);
+            borrow_bytes[i] = prefill_borrow_bytes(s.chunk, win_res_for(s.chunk, s.window), s.headroom, elastic_enabled);
+        }
 
         const int req_batch = batch_env && *batch_env ? std::clamp(std::atoi(batch_env), 1, GpuModel::kMaxActiveSlots) : 1;
         const size_t est_checkpoint_bytes = 2 * rec_bytes + (size_t(32) << 20);
@@ -13790,7 +13910,55 @@ struct GpuModel::Impl {
         // Under elastic VMM only the KV floor is reserved. Resident experts could never give memory back, so they are
         // made resident only when the KV for the whole context and any extra batch/live-LoRA headroom still fit
         // beside them; otherwise the expert cache takes them and shrinks as needed.
-        w.prepare_gpu(reserve, elastic_kv_extra + batch_slot_reserve + live_lora_reserve, has_dflash || !enable_mtp);
+        int reserve_idx = 0;
+        try {
+            reserve_idx = w.prepare_gpu(reserve_bytes, borrow_bytes,
+                                        elastic_kv_extra + batch_slot_reserve + live_lora_reserve,
+                                        has_dflash || !enable_mtp);
+        } catch (const GpuBudgetError& e) {
+            const ReserveStep& s = reserve_steps[kReserveSteps - 1];
+            const auto mib = [](size_t b) { return (b + (size_t(1) << 20) - 1) >> 20; };
+            const size_t draft_bytes = spec_snap_bytes + proxy_reserve;
+            const size_t other_bytes = e.reserve_bytes - kv_init_bytes - s.headroom - draft_bytes - prefix_bytes;
+            std::string msg = "Qwen4 GPU: not enough GPU memory. This model needs " +
+                std::to_string(mib(e.dense_bytes + e.layer_bytes + e.reserve_bytes)) + " MiB free and the card has " +
+                std::to_string(e.free_bytes >> 20) + " MiB free of " + std::to_string(e.total_bytes >> 20) + " MiB" +
+                (e.capped ? " (limited by TINTERO_QWEN4_VRAM_CAP_MIB)" : "") + ". Needed: " +
+                std::to_string(mib(e.dense_bytes)) + " MiB dense weights, " +
+                std::to_string(mib(e.layer_bytes)) + " MiB for one layer of experts, " +
+                std::to_string(mib(kv_init_bytes)) + " MiB KV cache, " +
+                (draft_bytes ? std::to_string(mib(draft_bytes)) + " MiB draft head state, " : std::string()) +
+                (prefix_bytes ? std::to_string(mib(prefix_bytes)) + " MiB prefix checkpoints, " : std::string()) +
+                std::to_string(mib(other_bytes)) + " MiB scratch and " +
+                std::to_string(mib(s.headroom)) + " MiB headroom. To fit:";
+            const size_t in_use = e.total_bytes > e.free_bytes ? e.total_bytes - e.free_bytes : 0;
+            if (!e.capped && in_use > (size_t(768) << 20))
+                msg += " close other programs on this GPU (" + std::to_string(in_use >> 20) + " MiB in use);";
+            if (!elastic_enabled && kv_init_bytes > (size_t(256) << 20)) msg += " lower --max-context;";
+            if (kv_mode == KvMode::F16 && kv_init_bytes > (size_t(256) << 20)) msg += " set TINTERO_QWEN4_KV=q8;";
+            if (has_mtp) msg += " set TINTERO_QWEN4_MTP=0;";
+            if (prefix_bytes) msg += " set TINTERO_QWEN4_PREFIX=0;";
+            if (explicit_vram_reserve && s.headroom > (size_t(256) << 20)) msg += " lower TINTERO_QWEN4_VRAM_RESERVE_MIB;";
+            if (msg.back() == ':') msg += " use a smaller quantization.";
+            else msg.back() = '.';
+            throw std::runtime_error(msg);
+        }
+        if (reserve_idx > 0) {
+            const ReserveStep& s = reserve_steps[reserve_idx];
+            if (s.chunk != prefill_chunk || s.window != prefill_window || s.headroom != vram_headroom) {
+                std::fprintf(stderr,
+                             "tintero: Qwen4 low VRAM: prefill chunk %d (was %d), window %d (was %d), headroom %zu MiB "
+                             "(was %zu)\n",
+                             s.chunk, prefill_chunk, s.window, prefill_window, s.headroom >> 20, vram_headroom >> 20);
+            }
+            prefill_chunk = s.chunk;
+            prefill_window = s.window;
+            vram_headroom = s.headroom;
+        }
+        if (w.expert_cache_bytes() && w.reserve_tight()) {
+            std::fprintf(stderr, "tintero: Qwen4 low VRAM: the expert cache has little room to lend, so a long prompt "
+                                 "may run out of GPU memory\n");
+        }
 
         token_embd = w.view("token_embd.weight");
         output_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
@@ -14357,6 +14525,21 @@ struct GpuModel::Impl {
             } else if (!tcc) {
                 use_doorbell_opt = false;
                 std::fprintf(stderr, "tintero: Qwen4 doorbell verify off under WDDM (set TINTERO_QWEN4_DOORBELL=1 to force)\n");
+                // Without the doorbell, decode keeps its speed only through zero-copy slabs,
+                // and those need every offloaded expert in pinned RAM.
+                if (cache.total_rows > 0 && !zero_copy_slabs_ready) {
+                    const int total_exp = static_cast<int>(cache.offload_to_layer.size()) * n_experts;
+                    char fit[96] = "";
+                    if (host_store.active) {
+                        std::snprintf(fit, sizeof fit, " (%d of %d fit)", host_store.total_ram_slots(), total_exp);
+                    }
+                    std::fprintf(stderr,
+                                 "tintero: Qwen4 decode will be slower here: zero-copy slabs are off too, because not every "
+                                 "offloaded expert fits in pinned RAM%s. Expect about 25-30%% lower decode speed "
+                                 "(measured on an RTX 3080 Ti with 16 GB of RAM). More free RAM brings the slabs back; "
+                                 "TINTERO_QWEN4_DOORBELL=1 turns the doorbell on with its stall guard.\n",
+                                 fit);
+                }
             }
         }
 #endif
@@ -14378,6 +14561,16 @@ struct GpuModel::Impl {
                     break;
                 }
             }
+        }
+        if (const int guard_env = env_tristate("TINTERO_QWEN4_DOORBELL_GUARD");
+            can_use_cached_verify_graph && (guard_env < 0 ? windows_wddm : guard_env > 0)) {
+            doorbell_guard = true;
+            doorbell_min_free = qwen4::doorbell_min_free_bytes(vram_headroom);
+            if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_DOORBELL_MIN_FREE_MIB", parsed)) doorbell_min_free = parsed;
+            doorbell_watch.start(doorbell_stall_ms, [this](long long idle_ms, bool first) { on_doorbell_trip(idle_ms, first); });
+            std::fprintf(stderr, "tintero: Qwen4 doorbell stall guard on (a round is released after %d ms without progress; "
+                                 "no doorbell rounds start under %zu MiB of free VRAM)\n",
+                         doorbell_stall_ms, doorbell_min_free >> 20);
         }
         if (zero_copy_slabs_ready) {
             check_cuda(cudaEventCreateWithFlags(&adapt_done_ev, cudaEventDisableTiming), "create adapt_done_ev");
@@ -15408,6 +15601,7 @@ struct GpuModel::Impl {
             h_mtp_embd_reg_base = nullptr;
             d_mtp_embd_mapped = nullptr;
         }
+        doorbell_watch.stop();
         if (h_doorbell) cudaFreeHost(h_doorbell);
         if (h_db_hidden) cudaFreeHost(h_db_hidden);
         if (h_db_cpu_parts) cudaFreeHost(h_db_cpu_parts);
@@ -15885,6 +16079,29 @@ struct GpuModel::Impl {
         check_cuda(cudaStreamSynchronize(stream), "sync LoRA prefix");
     }
 
+    std::vector<size_t> kv_pieces(int position) {
+        std::vector<size_t> sizes;
+        prefix_kv(position, [&](void*, size_t bytes) { sizes.push_back(bytes); });
+        return sizes;
+    }
+
+    std::vector<uint8_t> download_rows(int from, int to) {
+        if (from < 0 || to < from || to > pos) throw std::logic_error("Qwen4 GPU: invalid KV rows");
+        const auto start = kv_pieces(from);
+        std::vector<uint8_t> data(checkpoint_bytes(to) - checkpoint_bytes(from));
+        auto* out = data.data();
+        size_t i = 0;
+        prefix_kv(to, [&](void* device, size_t bytes) {
+            const size_t skip = start.at(i++);
+            if (bytes <= skip) return;
+            check_cuda(cudaMemcpyAsync(out, static_cast<const uint8_t*>(device) + skip, bytes - skip,
+                                       cudaMemcpyDeviceToHost, stream), "download KV rows");
+            out += bytes - skip;
+        });
+        check_cuda(cudaStreamSynchronize(stream), "finish downloading KV rows");
+        return data;
+    }
+
     PrefixSnapshot snapshot_prefix(int boundary) {
         PrefixSnapshot snapshot;
         snapshot.position = prefix_states[static_cast<int>(PrefixPoint::PromptEnd)].position;
@@ -16252,6 +16469,40 @@ struct GpuModel::Impl {
 #ifdef STRATA_USE_HIP
             const bool mixer_fp16 = rdna4_mixer && reading_prompt && width == 2048 && streams == 4 &&
                                     norm_16_mode == 1 && gate_16_mode == 1;
+            // Finish both projections and the reduction while each half's
+            // norm and gate are still hot. Scratch is reused on the same stream.
+            if (split_mixer && split_prompt_gemm && M == 2048 && mixer_fp16 && rdna4_fp16 &&
+                combine_pending && !verifying && d_hidden_f16.bytes >= size_t(M) * width * sizeof(__half)) {
+                constexpr int rows = 1024;
+                const int ch = streams * width;
+                const float alpha = 1.0f, beta = 0.0f;
+                d_linear_half.alloc(size_t(rows) * rank * sizeof(__half));
+                for (int first = 0; first < M; first += rows) {
+                    float* scatter = d_scatter.as<float>() + first * streams;
+                    launch_mixer_rmsnorm_fp16(
+                        d_residual.as<float4>() + first * ch / 4, reinterpret_cast<const float4*>(mx.d_gamma),
+                        d_norm.as<__half>(), eps, d_block_out.as<float4>() + first * width / 4, scatter, rows, stream);
+                    const void* down = get_f16_weight(mx.down);
+                    if (!(in_prefill_mode && dense_wmma_enabled() &&
+                          qwen4::dense_wmma::launch_gemm(down, d_norm.ptr, d_down_out.as<float>(), rows, down_rows, ch, stream))) {
+                        gemm_16_f32_rows(cublas, down_rows, rows, ch, down, ch, d_norm.ptr, ch, d_down_out.as<float>(),
+                                         CUDA_R_16F, false, "cublasGemmEx fp16 hc_down");
+                    }
+                    hc_low_act_kernel<<<(rows * down_rows + 255) / 256, 256, 0, stream>>>(
+                        d_down_out.as<float>(), d_linear_half.as<__half>(), scatter, rank, streams, down_rows, mx.merged, rows);
+                    const void* up = get_f16_weight(mx.up);
+                    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, ch, rows, rank, &alpha,
+                                              up, CUDA_R_16F, rank, d_linear_half.ptr, CUDA_R_16F, rank,
+                                              &beta, d_gate.ptr, CUDA_R_16F, ch, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP), "cublasGemmEx fp16 hc_up");
+                    mixer_reduce_fp16_kernel<<<rows * 16, 64, 0, stream>>>(
+                        d_norm.as<__half>(), d_gate.as<__half>(), d_hidden.as<float>() + first * width,
+                        d_hidden_f16.as<__half>() + first * width);
+                }
+                combine_pending = false;
+                hidden_f16_rows = M;
+                return;
+            }
             if (mixer_fp16 && combine_pending) {
                 launch_mixer_rmsnorm_fp16(
                     d_residual.as<float4>(), reinterpret_cast<const float4*>(mx.d_gamma), d_norm.as<__half>(),
@@ -16626,8 +16877,9 @@ struct GpuModel::Impl {
         if (batch != 1 || live_lora) return ignored("requires one sequence and no live LoRA");
         if (!ple_auto_window || !ple_rows.enabled()) return ignored("requires automatic buffered PLE reads");
         // Only formats with a matching packed gather and host unpack path.
+        const bool cache_bf16 = ple_table.type == QUANT_BF16 && env_flag("TINTERO_QWEN4_RDNA4_PLE_BF16");
         if (ple_table.type != QUANT_Q8_0 && ple_table.type != QUANT_IQ4_NL &&
-            ple_table.type != QUANT_Q5_0) return ignored("unsupported PLE format");
+            ple_table.type != QUANT_Q5_0 && !cache_bf16) return ignored("unsupported PLE format");
         const size_t stride = ple_table.row_bytes;
         if (ple_table.width != ple_head_dim || ple_head_dim < 32 || ple_head_dim % 32 ||
             stride + 8 > size_t(ple_head_dim) * sizeof(float)) return ignored("unsupported PLE row layout");
@@ -16975,8 +17227,13 @@ struct GpuModel::Impl {
                 d_wy_M.alloc(m_elems * sizeof(__half));
                 d_wy_g_end.alloc(size_t(ssm_val_heads) * n_chunks * sizeof(float));
 #ifdef STRATA_USE_HIP
-                const auto prep = wave_prep ? recurrent_wy_prep_kernel<true> : recurrent_wy_prep_kernel<false>;
-                prep<<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
+                // Visit two adjacent 32-token tiles across heads before moving on.
+                // Keep the masked path for any incomplete pair.
+                const bool full = wave_prep && M % 64 == 0;
+                const dim3 grid = full ? dim3(2, ssm_val_heads, n_chunks / 2) : dim3(n_chunks, ssm_val_heads);
+                const auto prep = full ? recurrent_wy_prep_kernel<true, true> :
+                                  wave_prep ? recurrent_wy_prep_kernel<true> : recurrent_wy_prep_kernel<false>;
+                prep<<<grid, 128, 0, stream>>>(
 #else
                 recurrent_wy_prep_kernel<false><<<dim3(n_chunks, ssm_val_heads), 128, 0, stream>>>(
 #endif
@@ -19850,10 +20107,23 @@ struct GpuModel::Impl {
         }
     }
 
+    // Free VRAM on the device. Under WDDM cudaMemGetInfo can leave out what other processes
+    // hold, and growing into that memory makes the driver page, so NVML's figure caps it there.
+    bool device_free_bytes(size_t& free_b) {
+        size_t total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (size_t physical = 0; windows_wddm && nvml_vram.free_bytes(physical) && physical < free_b) free_b = physical;
+        free_b -= std::min(free_b, doorbell_test_held);
+        return true;
+    }
+
     void grow_vram_pools() {
         if (!elastic_enabled || cache.pools.empty()) return;
-        size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
+        size_t free_b = 0;
+        if (!device_free_bytes(free_b)) return;
         const size_t keep_free = elastic_pool_keep_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
         if (free_b <= keep_free) return;
         size_t spare = free_b - keep_free;
@@ -19938,6 +20208,7 @@ struct GpuModel::Impl {
             if (!L.down_exps.on_gpu) { cache.first_offloaded = L.id; break; }
         }
         if (size_t cap = 0; parse_env_mib("TINTERO_QWEN4_EXPERT_CACHE_MIB", cap) && cap > 0) cache.cap_bytes = cap;
+        // `bytes` was already sized under TINTERO_QWEN4_VRAM_CAP_MIB. Growing past it would break that limit.
         if (size_t vcap = 0; parse_env_mib("TINTERO_QWEN4_VRAM_CAP_MIB", vcap) && vcap > 0) {
             cache.cap_bytes = std::min(cache.cap_bytes, bytes);
         }
@@ -20133,7 +20404,10 @@ struct GpuModel::Impl {
             cache.pools[0].n_layers = n_offloaded;
             cache.pools[0].rows = static_cast<int>(std::min<size_t>(bytes / max_sb, size_t(n_offloaded) * n_experts));
             if (cache.pools[0].rows < n_experts) {
-                throw std::runtime_error("Qwen4 GPU: not enough GPU memory for one layer of experts");
+                // Weights::prepare_gpu rejects this first. Kept for a cache sized some other way.
+                throw std::runtime_error("Qwen4 GPU: not enough GPU memory for one layer of experts: the expert cache has " +
+                                         std::to_string(bytes >> 20) + " MiB and one layer needs " +
+                                         std::to_string((size_t(n_experts) * max_sb + (size_t(1) << 20) - 1) >> 20) + " MiB");
             }
             for (GpuLayer& L : layers) {
                 if (!L.down_exps.on_gpu) cache.layer_pool[L.id] = 0;
@@ -21660,8 +21934,12 @@ struct GpuModel::Impl {
         int db_cpu_rows = 0;
         const int M_cur = slot.all_count / k_used;
         stamp_routed_hits(L, M_cur, slot.all_experts);
+        using Phase = qwen4::DoorbellPhase;
 
         try {
+            // A released round only has to drain: the kernels no longer wait for an answer.
+            if (doorbell_tripped()) throw DoorbellStall("Qwen4 GPU: doorbell round released by the stall guard");
+            doorbell_touch(Phase::Plan, layer_id);
             // Pass 2: count occurrences + EMA usage for misses, then partition between GPU PCIe and CPU AVX2.
             const int nm = slot.n_misses;
             bool run_on_cpu[kMaxMoePlanSlots] = {};
@@ -21956,6 +22234,8 @@ struct GpuModel::Impl {
                             };
                         }
                         if (!cache.demotes.empty()) {
+                            // reserve_demote can wait for a DMA fence on the copy stream.
+                            doorbell_touch(Phase::StageSync, layer_id);
                             const uint64_t batch_tick = host_store.next_tick();
                             for (const auto& dm : cache.demotes) {
                                 auto res = host_store.reserve_demote(
@@ -21991,8 +22271,10 @@ struct GpuModel::Impl {
                             for (size_t i = 0; i < n; ++i) items[i] = {ol, cache.missed[first + i].expert};
                             const int bank = cache.stage_buf_idx;
                             if (!host_store.all_in_ram && cache.stage_ev[bank]) {
+                                doorbell_touch(Phase::StageSync, layer_id);
                                 check_cuda(cudaEventSynchronize(cache.stage_ev[bank]), "sync host stage bank");
                             }
+                            doorbell_touch(Phase::Fetch, layer_id);
                             const uint64_t seq = ++dma_fence_seq;
                             const uint64_t disk_b0 = host_store.disk_bytes, disk_n0 = host_store.disk_hits;
                             const bool used_stage = host_store.fetch_batch(
@@ -22024,7 +22306,9 @@ struct GpuModel::Impl {
                     for (size_t first = 0; first < cache.missed.size(); first += batch) {
                         const int buf_id = cache.stage_buf_idx;
                         cache.stage_buf_idx ^= 1;
+                        doorbell_touch(Phase::StageSync, layer_id);
                         check_cuda(cudaEventSynchronize(cache.stage_ev[buf_id]), "sync doorbell stage");
+                        doorbell_touch(Phase::Fetch, layer_id);
                         const size_t n = std::min(batch, cache.missed.size() - first);
                         constexpr size_t kPiece = size_t(256) << 10;
                         const size_t pieces = (exact_bytes + kPiece - 1) / kPiece;
@@ -22070,16 +22354,19 @@ struct GpuModel::Impl {
             double d2h_us = 0.0;
             double cpu_run_us = 0.0;
             if (!cpu_jobs.empty()) {
+                doorbell_touch(Phase::HiddenD2H, layer_id);
                 if (doorbell_spin_sync && route_d2h_ev) {
                     while (true) {
                         const auto st = cudaEventQuery(route_d2h_ev);
                         if (st == cudaSuccess) break;
                         if (st != cudaErrorNotReady) check_cuda(st, "spin doorbell hidden D2H");
+                        if (doorbell_tripped()) throw DoorbellStall("Qwen4 GPU: doorbell hidden D2H did not complete");
                         cpu_spin_pause();
                     }
                 } else {
                     check_cuda(cudaEventSynchronize(route_d2h_ev), "sync doorbell hidden D2H");
                 }
+                doorbell_touch(Phase::CpuExperts, layer_id);
                 const auto t0 = std::chrono::steady_clock::now();
                 if (doorbell_stats) d2h_us = std::chrono::duration<double, std::micro>(t0 - t_overlap0).count();
                 qwen4::cpu::run_layer(cpu_layer_desc(L), cpu_jobs.data(), static_cast<int>(cpu_jobs.size()),
@@ -22094,11 +22381,16 @@ struct GpuModel::Impl {
             double wait_end_us = 0.0;
             if (!cache.missed.empty()) {
                 const auto t_wait0 = doorbell_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                doorbell_watch_uploads.store(static_cast<int>(cache.missed.size()), std::memory_order_relaxed);
+                doorbell_touch(Phase::UploadWait, layer_id);
                 if (doorbell_spin_sync && upload_done_ev) {
+                    const bool never_done = doorbell_guard && doorbell_test_stall > 0 &&
+                                            (++doorbell_test_uploads % doorbell_test_stall) == 0;
                     while (true) {
                         const auto st = cudaEventQuery(upload_done_ev);
-                        if (st == cudaSuccess) break;
-                        if (st != cudaErrorNotReady) check_cuda(st, "spin doorbell upload_done");
+                        if (st == cudaSuccess && !never_done) break;
+                        if (st != cudaSuccess && st != cudaErrorNotReady) check_cuda(st, "spin doorbell upload_done");
+                        if (doorbell_tripped()) throw DoorbellStall("Qwen4 GPU: doorbell miss upload did not complete");
                         cpu_spin_pause();
                     }
                 } else {
@@ -22146,13 +22438,19 @@ struct GpuModel::Impl {
                     db_stat_prep_us = db_stat_d2h_us = db_stat_cpu_us = db_stat_wait_us = db_stat_total_us = db_stat_max_us = 0.0;
                 }
             }
+            // The kernel of this layer may already have left on the release value.
+            if (doorbell_tripped()) throw DoorbellStall("Qwen4 GPU: doorbell round released by the stall guard");
             std::atomic_ref(slot.host_done).store(round_seq, std::memory_order_release);
+            doorbell_touch(Phase::WaitGpu, layer_id);
         } catch (...) {
             // Subsequent layers in the already queued graph must also be able to leave their wait.
             for (auto& layer : h_doorbell->layers)
                 std::atomic_ref(layer.host_done).store(kDoorbellError, std::memory_order_release);
+            // Keep the watch armed while the streams drain: if they never do, it keeps reporting.
+            if (doorbell_guard) doorbell_watch.touch(Phase::Drain, layer_id);
             cudaStreamSynchronize(copy_stream);
             cudaStreamSynchronize(stream);
+            if (doorbell_guard) doorbell_watch.disarm();
             for (const auto& res : cache.reserved_demotes) {
                 host_store.abort_demote(res);
             }
@@ -22185,32 +22483,194 @@ struct GpuModel::Impl {
         bool serviced[kMaxDoorbellLayers] = {};
         unsigned polls = 0;
         int scan_from = start_layer;
-        while (true) {
-            bool handled = false;
-            for (int l = scan_from; l < end_layer; ++l) {
-                if (std::atomic_ref(h_doorbell->layers[l].gpu_seq).load(std::memory_order_acquire) == round_seq) {
-                    service_doorbell_misses_layer(l, round_seq);
-                    serviced[l] = true;
-                    scan_from = l + 1;
-                    handled = true;
-                    break;
+        if (doorbell_guard) {
+            doorbell_watch_round.store(round_seq, std::memory_order_relaxed);
+            doorbell_watch_uploads.store(0, std::memory_order_relaxed);
+            doorbell_watch.arm();
+        }
+        try {
+            while (true) {
+                bool handled = false;
+                for (int l = scan_from; l < end_layer; ++l) {
+                    if (std::atomic_ref(h_doorbell->layers[l].gpu_seq).load(std::memory_order_acquire) == round_seq) {
+                        service_doorbell_misses_layer(l, round_seq);
+                        serviced[l] = true;
+                        scan_from = l + 1;
+                        handled = true;
+                        break;
+                    }
                 }
-            }
-            if (handled) continue;
-            if (std::atomic_ref(h_doorbell->finish_seq).load(std::memory_order_acquire) == round_seq) {
-                for (int l = start_layer; l < end_layer; ++l) {
-                    if (!serviced[l]) account_doorbell_hits_layer(l, count_slots);
+                if (handled) continue;
+                if (std::atomic_ref(h_doorbell->finish_seq).load(std::memory_order_acquire) == round_seq) break;
+                // Surface asynchronous launch failures even if no device flag can be written.
+                if ((++polls & 0x3fffu) == 0) {
+                    const auto status = cudaStreamQuery(stream);
+                    if (status != cudaErrorNotReady) check_cuda(status, "wait for routed experts");
                 }
-                break;
+                cpu_spin_pause();
             }
-            // Surface asynchronous launch failures even if no device flag can be written.
-            if ((++polls & 0x3fffu) == 0) {
-                const auto status = cudaStreamQuery(stream);
-                if (status != cudaErrorNotReady) check_cuda(status, "wait for routed experts");
-            }
-            cpu_spin_pause();
+        } catch (...) {
+            if (doorbell_guard) doorbell_watch.disarm();
+            moe_done_recorded = false;
+            throw;
         }
         moe_done_recorded = false;
+        if (doorbell_guard) {
+            doorbell_watch.disarm();
+            if (doorbell_watch.tripped()) {
+                // The graph ran to its end, but a released kernel skipped its misses and the
+                // row updates the host had already made for that layer.
+                check_cuda(cudaStreamSynchronize(copy_stream), "drain copy stream after doorbell stall");
+                check_cuda(cudaStreamSynchronize(stream), "drain stream after doorbell stall");
+                sync_d_row_of_full();
+                std::memset(h_doorbell, 0, sizeof(HostDoorbell));
+                throw DoorbellStall("Qwen4 GPU: doorbell round released by the stall guard");
+            }
+        }
+        for (int l = start_layer; l < end_layer; ++l) {
+            if (!serviced[l]) account_doorbell_hits_layer(l, count_slots);
+        }
+    }
+
+    void doorbell_touch(qwen4::DoorbellPhase phase, int layer) {
+        if (doorbell_guard) doorbell_watch.touch(phase, layer);
+    }
+
+    bool doorbell_tripped() const { return doorbell_guard && doorbell_watch.tripped(); }
+
+    // Runs on the watch thread. No CUDA calls: the driver may be what is stuck.
+    void on_doorbell_trip(long long idle_ms, bool first) {
+        const uint32_t round = doorbell_watch_round.load(std::memory_order_relaxed);
+        int rung = 0, last_rung = -1, answered = 0;
+        for (int l = 0; l < kMaxDoorbellLayers; ++l) {
+            DoorbellLayerSlot& slot = h_doorbell->layers[l];
+            if (std::atomic_ref(slot.gpu_seq).load(std::memory_order_acquire) == round) {
+                ++rung;
+                last_rung = l;
+            }
+            if (std::atomic_ref(slot.host_done).load(std::memory_order_acquire) == round) ++answered;
+        }
+        const bool finished = std::atomic_ref(h_doorbell->finish_seq).load(std::memory_order_acquire) == round;
+        if (first) {
+            for (auto& layer : h_doorbell->layers)
+                std::atomic_ref(layer.host_done).store(kDoorbellError, std::memory_order_release);
+        }
+        std::fprintf(stderr,
+                     "tintero: Qwen4 doorbell %s: round=%u host_phase=%s host_layer=%d idle_ms=%lld layers_rung=%d "
+                     "last_rung=%d%s graph_finished=%d uploads=%d free_vram_mib=%lld%s\n",
+                     first ? "stalled" : "still not drained", round,
+                     qwen4::doorbell_phase_name(doorbell_watch.phase()), doorbell_watch.layer(), idle_ms, rung, last_rung,
+                     first ? (" layers_answered=" + std::to_string(answered)).c_str() : "",
+                     finished ? 1 : 0, doorbell_watch_uploads.load(std::memory_order_relaxed),
+                     doorbell_free_mib.load(std::memory_order_relaxed),
+                     first ? "; releasing the GPU wait" : "");
+        std::fflush(stderr);
+    }
+
+    static double steady_seconds() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    // True when the next round may use the doorbell. With the guard on it rests after a stall,
+    // and it does not start while free VRAM is under the floor: the engine first gives pool
+    // rows back so the driver does not have to page for whoever needs the memory.
+    bool doorbell_round_ok() {
+        if (!doorbell_guard) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (doorbell_min_free > 0 && now - doorbell_vram_checked >= std::chrono::milliseconds(200)) {
+            doorbell_vram_checked = now;
+            size_t free_b = 0;
+            if (device_free_bytes(free_b)) {
+                if (free_b < doorbell_min_free && elastic_enabled && cache.total_rows > 0) {
+                    const int rows_before = cache.total_rows;
+                    shrink_vram_pools(qwen4::doorbell_restore_free_bytes(doorbell_min_free) - free_b);
+                    if (cache.total_rows < rows_before) {
+                        ++doorbell_vram_shrinks;
+                        std::fprintf(stderr, "tintero: Qwen4 expert cache gave back %d rows: %zu MiB of VRAM were free\n",
+                                     rows_before - cache.total_rows, free_b >> 20);
+                        if (!device_free_bytes(free_b)) free_b = 0;
+                    }
+                }
+                doorbell_free_mib.store(static_cast<long long>(free_b >> 20), std::memory_order_relaxed);
+                const bool low = free_b < doorbell_min_free;
+                if (low != doorbell_low_vram) {
+                    doorbell_low_vram = low;
+                    std::fprintf(stderr, low
+                                     ? "tintero: Qwen4 doorbell paused: %zu MiB of VRAM free, under the %zu MiB floor\n"
+                                     : "tintero: Qwen4 doorbell resumed: %zu MiB of VRAM free (floor %zu MiB)\n",
+                                 free_b >> 20, doorbell_min_free >> 20);
+                }
+            }
+        }
+        if (doorbell_low_vram) {
+            ++doorbell_low_vram_rounds;
+            return false;
+        }
+        return doorbell_stall_policy.usable(steady_seconds());
+    }
+
+    // The same answer from the last check, for callers that must not move pool rows.
+    bool doorbell_round_ok_cached() const {
+        return !doorbell_guard || (!doorbell_low_vram && doorbell_stall_policy.usable(steady_seconds()));
+    }
+
+    // Buffers the guard saves a round's state into. Allocated before the graph is captured.
+    void ensure_doorbell_guard_state() {
+        if (!doorbell_guard) return;
+        size_t bytes = 0;
+        graph_state_buffers([&](void*, size_t n) { bytes += n; });
+        d_doorbell_state.alloc(bytes);
+        d_doorbell_ple_prev.alloc(d_ple_prev.bytes);
+    }
+
+    // Before the round's PLE gather: the window it advances.
+    void save_doorbell_ple_prev() {
+        if (!doorbell_guard || !d_ple_prev.bytes) return;
+        check_cuda(cudaMemcpyAsync(d_doorbell_ple_prev.ptr, d_ple_prev.ptr, d_ple_prev.bytes,
+                                   cudaMemcpyDeviceToDevice, stream), "save PLE window for doorbell round");
+    }
+
+    // First nodes of a guarded doorbell graph (save), or the way back after a stall.
+    void copy_doorbell_guard_state(bool save) {
+        if (!doorbell_guard) return;
+        size_t offset = 0;
+        graph_state_buffers([&](void* live, size_t bytes) {
+            if (!bytes) return;
+            void* kept = d_doorbell_state.as<uint8_t>() + offset;
+            check_cuda(cudaMemcpyAsync(save ? kept : live, save ? live : kept, bytes,
+                                       cudaMemcpyDeviceToDevice, stream), "copy doorbell round state");
+            offset += bytes;
+        });
+    }
+
+    void note_doorbell_stall(const char* what) {
+        ++doorbell_stalls;
+        doorbell_stall_policy.note_stall(steady_seconds());
+        std::fprintf(stderr, "tintero: Qwen4 doorbell stall %ld recovered (%s); %s\n", doorbell_stalls, what,
+                     doorbell_stall_policy.off()
+                         ? "too many in a short time, the doorbell stays off until the engine restarts"
+                         : "repeating the round without the doorbell, which rests for 60 s");
+    }
+
+    // Waits for a decode or verify doorbell round. False when the guard released it: the state
+    // is back to where the round started and the host-driven path must repeat it.
+    bool finish_doorbell_round(uint32_t round_seq, int count_slots) {
+        try {
+            run_doorbell_loop(round_seq, count_slots);
+            return true;
+        } catch (const DoorbellStall& e) {
+            copy_doorbell_guard_state(false);
+            if (d_ple_prev.bytes) {
+                check_cuda(cudaMemcpyAsync(d_ple_prev.ptr, d_doorbell_ple_prev.ptr, d_ple_prev.bytes,
+                                           cudaMemcpyDeviceToDevice, stream), "restore PLE window after doorbell stall");
+            }
+            d_pos_dirty = true;
+            combine_pending = false;
+            invalidate_hidden_cache();
+            cache_clean_steps = 0;
+            note_doorbell_stall(e.what());
+            return false;
+        }
     }
 
     void run_doorbell_loop(uint32_t round_seq, int count_slots) {
@@ -24098,7 +24558,7 @@ struct GpuModel::Impl {
         const bool can_doorbell_decode = !can_slab_decode && can_use_cached_verify_graph && image_prompt.images.empty() && !ablate &&
                                          !active_lora_generation && sequences.size() <= 1 && !per_tensor_moe() &&
                                          (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) &&
-                                         !use_proxy;
+                                         !use_proxy && doorbell_round_ok();
         if (can_slab_decode) {
             const bool inline_top20 = !use_bp && (compact != nullptr) && (h_ranked_pinned != nullptr);
             if (inline_top20) {
@@ -24167,6 +24627,7 @@ struct GpuModel::Impl {
                 top_keys[1].alloc(scratch);
                 ranked.alloc(size_t(kMaxVerifyTokens) * shortlist * sizeof(RankedLogit));
             }
+            ensure_doorbell_guard_state();
             if (host_step_generation[1] == GpuBuf::generation + 1) {
                 ++doorbell_seq;
                 if (doorbell_seq == 0 || doorbell_seq == kDoorbellError) doorbell_seq = 1;
@@ -24178,9 +24639,11 @@ struct GpuModel::Impl {
                 }
                 check_cuda(cudaMemcpyAsync(d_tokens.ptr, &token, sizeof(int), cudaMemcpyHostToDevice, stream), "upload token");
                 stage_token_embd(token_embd, &token, 1);
+                save_doorbell_ple_prev();
                 if (ple_on_host) gather_ple(1);
                 check_cuda(cudaMemcpyAsync(d_round_seq.ptr, &round_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "upload round_seq");
                 auto emit_doorbell_decode = [&]() {
+                    copy_doorbell_guard_state(true);
                     doorbell_active_pass = true;
                     launch_decode_body_gpu(use_bp);
                     doorbell_active_pass = false;
@@ -24201,24 +24664,25 @@ struct GpuModel::Impl {
                 };
                 const int db_mode = use_bp ? 2 : (inline_top20 ? 1 : 0);
                 launch_graph(doorbell_verify_graph[db_mode][1], emit_doorbell_decode, true);
-                run_doorbell_loop(round_seq, k_used);
-                ++pos;
-                if (use_bp) {
-                    unpack_bitplane_greedy(1, compact);
-                    return {};
-                }
-                if (inline_top20) {
-                    compact->assign(1, {});
-                    if (h_ranked_pinned[0].id >= 0) {
-                        for (int j = 0; j < std::min(vocab, shortlist); ++j) {
-                            const auto entry = h_ranked_pinned[j];
-                            if (entry.id < 0) break;
-                            (*compact)[0].emplace_back(entry.score, entry.id);
-                        }
+                if (finish_doorbell_round(round_seq, k_used)) {
+                    ++pos;
+                    if (use_bp) {
+                        unpack_bitplane_greedy(1, compact);
+                        return {};
                     }
-                    return {};
+                    if (inline_top20) {
+                        compact->assign(1, {});
+                        if (h_ranked_pinned[0].id >= 0) {
+                            for (int j = 0; j < std::min(vocab, shortlist); ++j) {
+                                const auto entry = h_ranked_pinned[j];
+                                if (entry.id < 0) break;
+                                (*compact)[0].emplace_back(entry.score, entry.id);
+                            }
+                        }
+                        return {};
+                    }
+                    return read_logits(1, compact);
                 }
-                return read_logits(1, compact);
             }
         }
 
@@ -24571,6 +25035,7 @@ struct GpuModel::Impl {
         const bool can_mtp_graph = want_draft && (M >= 1 && M <= kGemvMaxTokens) &&
                                    use_mtp_graph_opt &&
                                    (can_use_cached_verify_graph || (can_use_slab_verify_graph && mtp_is_resident)) &&
+                                   (mtp_is_resident || doorbell_round_ok_cached()) &&
                                    (mtp_warm_gen[M] == GpuBuf::generation + 1) &&
                                    (h_draft_pick_pinned != nullptr) &&
                                    active_draft_proxy && active_draft_proxy->ready() && mtp_output.on_gpu &&
@@ -24645,7 +25110,14 @@ struct GpuModel::Impl {
             if (mtp_is_resident) {
                 check_cuda(cudaStreamSynchronize(stream), "sync resident MTP graph");
             } else {
-                run_doorbell_loop_range(round_seq, M * k_used, n_layers, n_layers + 1);
+                try {
+                    run_doorbell_loop_range(round_seq, M * k_used, n_layers, n_layers + 1);
+                } catch (const DoorbellStall& e) {
+                    // The block's KV and pooled index were written before its experts ran, so
+                    // only the draft is lost. The target model verifies nothing this step.
+                    note_doorbell_stall(e.what());
+                    return {-1, 0.0f};
+                }
             }
             mtp_warm_gen[M] = GpuBuf::generation + 1;
             return *h_draft_pick_pinned;
@@ -24982,7 +25454,7 @@ struct GpuModel::Impl {
         const bool can_doorbell_verify = !can_slab_verify && (count >= 2) && can_use_cached_verify_graph && has_snaps &&
                                          !range_has_images(pos, count) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
                                          !per_tensor_moe() &&
-                                         (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
+                                         (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f) && doorbell_round_ok();
         if (can_slab_verify) {
             const bool inline_top20 = !use_bp && (compact != nullptr) && (h_ranked_pinned != nullptr);
             if (inline_top20) {
@@ -25086,6 +25558,7 @@ struct GpuModel::Impl {
                 top_keys[1].alloc(scratch);
                 ranked.alloc(size_t(kMaxVerifyTokens) * shortlist * sizeof(RankedLogit));
             }
+            ensure_doorbell_guard_state();
             if (host_step_generation[count] == GpuBuf::generation + 1) {
                 ++doorbell_seq;
                 if (doorbell_seq == 0 || doorbell_seq == kDoorbellError) doorbell_seq = 1;
@@ -25094,9 +25567,11 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(d_pos.ptr, &pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify pos");
                 check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(count) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify tokens");
                 stage_token_embd(token_embd, tokens, count);
+                save_doorbell_ple_prev();
                 if (ple_on_host) gather_ple(count);
                 check_cuda(cudaMemcpyAsync(d_round_seq.ptr, &round_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "upload round_seq");
                 auto emit_doorbell_body = [&]() {
+                    copy_doorbell_guard_state(true);
                     doorbell_active_pass = true;
                     launch_verify_body_gpu(count, use_bp);
                     doorbell_active_pass = false;
@@ -25117,28 +25592,29 @@ struct GpuModel::Impl {
                 };
                 const int db_mode = use_bp ? 2 : (inline_top20 ? 1 : 0);
                 launch_graph(doorbell_verify_graph[db_mode][count], emit_doorbell_body, true);
-                run_doorbell_loop(round_seq, count * k_used);
-                cache.doorbell_verify_round = true;
-                pos += count;
-                d_pos_dirty = true;
-                verifying = false;
-                if (use_bp) {
-                    unpack_bitplane_greedy(count, compact);
-                    return {};
-                }
-                if (inline_top20) {
-                    compact->assign(count, {});
-                    for (int row = 0; row < count; ++row) {
-                        if (h_ranked_pinned[size_t(row) * shortlist].id < 0) continue;
-                        for (int j = 0; j < std::min(vocab, shortlist); ++j) {
-                            const auto entry = h_ranked_pinned[size_t(row) * shortlist + j];
-                            if (entry.id < 0) break;
-                            (*compact)[row].emplace_back(entry.score, entry.id);
-                        }
+                if (finish_doorbell_round(round_seq, count * k_used)) {
+                    cache.doorbell_verify_round = true;
+                    pos += count;
+                    d_pos_dirty = true;
+                    verifying = false;
+                    if (use_bp) {
+                        unpack_bitplane_greedy(count, compact);
+                        return {};
                     }
-                    return {};
+                    if (inline_top20) {
+                        compact->assign(count, {});
+                        for (int row = 0; row < count; ++row) {
+                            if (h_ranked_pinned[size_t(row) * shortlist].id < 0) continue;
+                            for (int j = 0; j < std::min(vocab, shortlist); ++j) {
+                                const auto entry = h_ranked_pinned[size_t(row) * shortlist + j];
+                                if (entry.id < 0) break;
+                                (*compact)[row].emplace_back(entry.score, entry.id);
+                            }
+                        }
+                        return {};
+                    }
+                    return read_logits(count, compact);
                 }
-                return read_logits(count, compact);
             }
         }
         if (count > 1 && !has_snaps) {
@@ -25645,6 +26121,8 @@ size_t GpuModel::snapshot_bytes(int boundary) { return impl_->snapshot_bytes(bou
 size_t GpuModel::checkpoint_bytes(int position) { return impl_->checkpoint_bytes(position); }
 GpuModel::PrefixSnapshot GpuModel::snapshot_prefix(int boundary) { return impl_->snapshot_prefix(boundary); }
 void GpuModel::import_prefix(const PrefixSnapshot& snapshot) { impl_->import_prefix(snapshot); }
+std::vector<size_t> GpuModel::kv_pieces(int position) { return impl_->kv_pieces(position); }
+std::vector<uint8_t> GpuModel::download_rows(int from, int to) { return impl_->download_rows(from, to); }
 void GpuModel::load_lora(uint64_t generation, const std::string& spec) { impl_->load_lora(generation, spec); }
 void GpuModel::select_lora(uint64_t generation) { impl_->select_lora(generation); }
 void GpuModel::unload_lora(uint64_t generation) { impl_->unload_lora(generation); }
