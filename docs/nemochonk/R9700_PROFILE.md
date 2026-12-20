@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For the latest 64 Ki prefill results, see [Q6_K reuse across WMMA blocks](#q6_k-reuse-across-wmma-blocks).
+For the latest 64 Ki prefill results, see [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -581,6 +581,51 @@ On 2026-12-20 we compared the [previous build at `ed198b27`](#batched-expert-rou
 The control saved 0.298 seconds per prompt, a 0.55% throughput increase. In separate rocprofv3 traces, combined Q6_K duration fell 1.37% with 225,443 total prefill launches on each build. These figures come from one control and one trace per build. Small changes in end-to-end throughput may vary between runs.
 
 The control, prefix replay and trace matched all 29 reference output IDs and the stop reason. All 14,336 expert pairs stayed resident with zero uploads during inference. The [logits comparison](#packing-q6_k-weights-for-long-prefill) with 512-token chunks matched all 9,437,184 finite FP32 logits byte for byte. The [GPU test](../../tests/nemochonk_cuda_test.cu) covers even and odd tile counts, partially filled last tiles and the fallback with insufficient workspace. Three native tests and five Python tests passed. The gfx1100 build received a syntax check only.
+
+## Adaptive IQ2 and IQ3 expert tiles
+
+On gfx1201 with all experts resident, chunks of 32 to 512 tokens use one 16-slot schedule for both projections when the two matrices use IQ2_XXS, IQ2_XS or IQ3_XXS. Full groups run on [INT8 WMMA](#iq2-and-iq3-expert-wmma-and-long-context). In each expert's last group the first unused slot and all subsequent slots contain `-1`. Every thread in the block takes the same branch before any WMMA barrier.
+
+| Live routes in the group | Computation |
+| ---: | --- |
+| 1 | Direct, one route |
+| 2 | Direct, two routes |
+| 3–4 | Direct, four routes |
+| 5–16 | WMMA, sixteen routes |
+
+For example, 18 routes to one expert use a full WMMA tile and a direct two-route tile. Both paths scatter to the original token and top-k rank, so the final summation order stays fixed. The existing index workspace holds the schedule. There are no extra launches, host readbacks or device allocations. Layers containing Q2_K keep their fixed tile sizes. Short chunks below 32 tokens, on-demand caches and single-token decode keep their original code paths.
+
+### Choosing the cutoffs
+
+An instrumented build timed the up and down projections with HIP events on the first two 512-token chunks of the long retrieval input. Across 56 routed layer calls, 7,607 of 27,058 groups had at most four live routes. The adaptive paths reduced unused arithmetic slots from 146,208 to 41,015 per projection direction in this sample. The schedule still stores 16 entries per group.
+
+The timing probe rotated six variants over six measured rounds after warm-up, sharing the same inputs and expert weights. Direct tiles of 1, 2 and 4 routes followed by WMMA gave the best combined projection time at each tested chunk size. Savings on 32, 64, 128, 256, 320 and 512 tokens were 4.6%, 26.2%, 27.9%, 37.5%, 32.5% and 11.3% against the previous chunk-based dispatch. These measurements exclude scheduling, quantization and the rest of the model.
+
+### Parity and shorter inputs
+
+The [GPU projection test](../../tests/nemochonk_cuda_test.cu) compares both directions bit for bit with the original per-route projection for IQ2_XXS, IQ2_XS and IQ3_XXS. Shuffled groups of 1 through 9, 15, 16 and 17 routes cover the direct paths, the first WMMA group and a singleton following a full tile. All three native tests and five Python tests passed. The gfx1100 build received a syntax check only.
+
+Both [logits probes](../../tools/nemochonk/logits.cpp) used `{.batch = 512}`. The four existing inputs (2,046, 2,049, 2,713 and 4,032 tokens) each used eight forced continuation steps. Twelve prefixes of the long retrieval input used two forced steps each at lengths 32, 63, 64, 65, 128, 255, 256, 257, 320, 383, 384 and 385. All 18,874,368 finite FP32 vocabulary logits matched byte for byte.
+
+In the same probe the 128-token prefill fell from 142.0 to 119.2 ms and the 256-token prefill from 267.7 to 226.2 ms. Each short input was timed once per build.
+
+### Long prefill
+
+On 2026-12-20 we compared against [the previous run at `3d0d4758`](#q6_k-reuse-across-wmma-blocks) using the [long profile procedure](#reproduce-the-long-profile) on the same R9700 with DMix-Q2_K, MTP off, 65,536 tokens from position zero, 512-token chunks and 256,000 positions reserved. Each build had one control and one rocprofv3 capture.
+
+| Metric | Previous | Adaptive |
+| --- | ---: | ---: |
+| Control prefill seconds | 53.791 | 51.747 |
+| Control prefill tokens/s | 1218.34 | 1266.46 |
+| Control decode tokens/s | 68.79 | 68.61 |
+| IQ2_XS up GPU seconds | 5.819 | 5.249 |
+| IQ2_XXS up GPU seconds | 2.749 | 2.445 |
+| IQ2_XXS down GPU seconds | 4.905 | 4.224 |
+| IQ3_XXS down GPU seconds | 2.863 | 2.487 |
+| All expert projections GPU seconds | 16.335 | 14.404 |
+| Route grouping GPU ms | 27.05 | 27.01 |
+
+Prefill throughput improved 3.95% in the controls. In the separate traces the expert projections took 11.82% less GPU time, with 225,443 total prefill launches on each build. Decode uses the same path and the small difference over 28 steps is inconclusive. The control, full prefix replay and trace matched all 29 reference output IDs and the stop reason. All 14,336 expert pairs stayed resident with zero uploads during inference.
 
 ## Reproduce the kernel profile
 

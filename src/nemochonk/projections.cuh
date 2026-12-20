@@ -142,6 +142,10 @@ __device__ __forceinline__ void unpack_expert(const uint8_t* p, int lane, uint32
 }
 
 #ifdef STRATA_USE_HIP
+template<int Type, int Tile, int Cols>
+__device__ __forceinline__ void project_expert_tile(const int* group, const uint8_t* const* routed,
+                                                    const int8_t* x, const half* scales, float* y);
+
 // Four Wave32 groups cover sixteen rows and sixteen routes of one expert.
 // Split K16 into two masked products so the original eight-element integer
 // dots are scaled separately. All supported IQ formats share each weight
@@ -157,6 +161,15 @@ __global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
     const int lane = threadIdx.x, wave = threadIdx.y, half_wave = lane/16;
     const int row = blockIdx.x*16 + lane%16;
     const int* slots = groups + 1 + 16*blockIdx.y;
+    // Each expert's last group has a contiguous -1 suffix. Choose the
+    // smallest direct tile for short tails, uniformly across the block
+    // before any WMMA barriers. Both paths write the original route slots.
+    if (slots[4] < 0) {
+        if (slots[1] < 0) project_expert_tile<Type, 1, Cols>(slots, routed, x, scales, y);
+        else if (slots[2] < 0) project_expert_tile<Type, 2, Cols>(slots, routed, x, scales, y);
+        else project_expert_tile<Type, 4, Cols>(slots, routed, x, scales, y);
+        return;
+    }
     const uint8_t* p = routed[slots[0]] + row*stride;
     const int input = max(0, slots[lane%16])/fanout*Cols;
     float sum[4][2][8] = {};
@@ -210,16 +223,15 @@ __global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
 // Reuse each unpacked weight across routes and each activation across rows.
 // Keep the original accumulator order within each (row, route).
 template<int Type, int Tile, int Cols>
-__global__ void project_expert(const int* groups, const uint8_t* const* routed,
-                               const int8_t* x, const half* scales, float* y) {
-    if (blockIdx.y >= groups[0]) return;
+__device__ __forceinline__ void project_expert_tile(const int* group, const uint8_t* const* routed,
+                                                    const int8_t* x, const half* scales, float* y) {
     constexpr int rows = Cols == latent ? hidden : latent;
     constexpr int fanout = Cols == latent ? selected : 1;
     constexpr int stride = Cols/256 * expert_block<Type>;
     const int lane = threadIdx.x, row = (blockIdx.x*4 + threadIdx.y)*4;
     int slots[Tile];
     #pragma unroll
-    for (int t = 0; t < Tile; ++t) slots[t] = groups[1 + blockIdx.y*Tile + t];
+    for (int t = 0; t < Tile; ++t) slots[t] = group[t];
     const uint8_t* p = routed[slots[0]] + row*stride;
     float sum[4][Tile] = {};
     #pragma unroll 1
@@ -249,6 +261,13 @@ __global__ void project_expert(const int* groups, const uint8_t* const* routed,
             if (!lane) y[slots[t]*rows + row + r] = v;
         }
     }
+}
+
+template<int Type, int Tile, int Cols>
+__global__ void project_expert(const int* groups, const uint8_t* const* routed,
+                               const int8_t* x, const half* scales, float* y) {
+    if (blockIdx.y >= groups[0]) return;
+    project_expert_tile<Type, Tile, Cols>(groups + 1 + blockIdx.y*Tile, routed, x, scales, y);
 }
 #endif
 

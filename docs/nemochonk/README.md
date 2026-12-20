@@ -39,7 +39,7 @@ On gfx1201 the [batched expert router](R9700_PROFILE.md#batched-expert-routing) 
 
 With all experts resident on gfx1201, [grouped MoE prefill](R9700_PROFILE.md#grouped-moe-prefill) starts automatically at 32 tokens per chunk. Shorter chunks and on-demand expert caches use the original expert projections.
 
-For chunks of at least 384 tokens, the grouped path uses [INT8 WMMA for IQ2 and IQ3 experts](R9700_PROFILE.md#iq2-and-iq3-expert-wmma-and-long-context) when both expert matrices use supported IQ formats.
+When both expert matrices use IQ2_XXS, IQ2_XS or IQ3_XXS, the [adaptive scheduler](R9700_PROFILE.md#adaptive-iq2-and-iq3-expert-tiles) handles groups of up to four routes with direct dot products and groups of five to sixteen with INT8 WMMA. Each expert can use both paths in the same chunk.
 
 Dense [Q6_K prefill with WMMA](R9700_PROFILE.md#q6_k-prefill-with-wmma) activates automatically on gfx1201 for eligible chunks of at least eight tokens. It uses the existing quantization workspace and preserves the accumulation order of the four-element dots. At 384 tokens or more, [weight packing](R9700_PROFILE.md#packing-q6_k-weights-for-long-prefill) shares unpacked weights across token tiles when the matrix fits in the existing expert workspace. The packed kernel [groups token tiles](R9700_PROFILE.md#q6_k-reuse-across-wmma-blocks) to reduce the activation working set.
 

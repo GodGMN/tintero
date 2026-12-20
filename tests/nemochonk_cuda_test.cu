@@ -104,10 +104,14 @@ void grouped_projection_test(int type, int block) {
     }
     for (int i = 0; i < inputs; ++i) q.data[i] = int(rng()%255)-127;
     for (int i = 0; i < inputs/32; ++i) scales.data[i] = __float2half((1+rng()%100)/317.f);
-    for (int i = 0; i < count; ++i) {
-        ids.data[i] = i*7%bins;
-        routes.data[i] = data.data + ids.data[i]*stride;
-    }
+    // Exercise every adaptive boundary, including singletons after full
+    // WMMA tiles. Scatter slots so output order differs from tile order.
+    constexpr int sizes[bins] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 17};
+    static_assert(std::accumulate(sizes, sizes+bins, 0) == count);
+    int* next = ids.data;
+    for (int i = 0; i < bins; ++i) next = std::fill_n(next, sizes[i], i);
+    std::shuffle(ids.data, ids.data+count, rng);
+    for (int i = 0; i < count; ++i) routes.data[i] = data.data + ids.data[i]*stride;
     nemo::Weight w{data.data, type, Cols, rows, bins, stride};
     nemo::Projections mv{q.data, scales.data};
     mv.apply(w, ref.data, count, routes.data, fanout);

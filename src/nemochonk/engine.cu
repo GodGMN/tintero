@@ -510,10 +510,11 @@ struct Engine::Impl {
         w.mv(b.compress, w.routed, w.x, n);
 #ifdef STRATA_USE_HIP
         if (w.mv.gfx1201 && resident && n >= 32) {
-            // Short chunks share fewer experts. Limit work on padded slots.
-            if (n <= 64) grouped_moe<2>(b, n);
+            // IQ projections adapt to each expert's live routes inside
+            // the 16-slot schedule. Q2_K layers retain fixed-size tiles.
+            if (b.up_exps.type != 10 && b.down_exps.type != 10) grouped_moe<16>(b, n);
+            else if (n <= 64) grouped_moe<2>(b, n);
             else if (n <= 256) grouped_moe<4>(b, n);
-            else if (n >= 384 && b.up_exps.type != 10 && b.down_exps.type != 10) grouped_moe<16>(b, n);
             else grouped_moe<8>(b, n);
         } else
 #endif
