@@ -377,9 +377,8 @@ struct Engine::Impl {
                 const float* q = w.mixed + first*512;
                 const float* weights = w.alpha + first*4;
 #ifdef STRATA_USE_HIP
-                if (w.mv.gfx1201 && count >= 8 && visible > 16384) {
-                    index_scores_tile<8><<<dim3((visible+7)/8,(count+7)/8),dim3(32,8),0,w.mv.stream>>>(
-                        q, weights, s.kv, w.scores, pos+first, visible, count);
+                if (w.mv.gfx1201 && count >= index_query_tile) {
+                    score_index_tile(q, weights, s.kv, w.scores, pos+first, visible, count, w.mv.stream);
                 } else
 #endif
                     index_scores<<<dim3((visible+7)/8,count),dim3(32,8),0,w.mv.stream>>>(

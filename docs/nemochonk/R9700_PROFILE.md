@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For the current long-prompt baseline, see [64 Ki prefill with 250 Ki reserved](#64-ki-prefill-with-250-ki-reserved).
+For the latest 64 Ki prefill results, see [reusing index keys during sparse prefill](#reusing-index-keys-during-sparse-prefill).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -400,6 +400,44 @@ python3 tools/nemochonk/profile_hip.py "$GGUF" --exe build-hip/tintero \
   --context 256000 --prompt-size 65536 --out "$out"
 python3 tools/nemochonk/summarize_hip.py "$out" > "$out/summary.json"
 ```
+
+## Reusing index keys during sparse prefill
+
+On 2026-12-20 we compared the new gfx1201 path against the [64 Ki baseline](#64-ki-prefill-with-250-ki-reserved) using the same R9700, DMix-Q2_K file, resident experts, context, prompt digest and sampling settings. Both controls started from position zero. The 256,000 positions are allocated capacity. The prompt occupies 65,536 positions.
+
+### Kernel design
+
+The earlier `index_scores_tile<8>` split one key over a Wave32. The new `index_scores_tile<6>` assigns one key to each thread in a 64-thread block. Threads read the same query elements and reuse each key across four heads and six consecutive queries. One thread reconstructs the original 32 FP32 partial dots and reduces them locally in the same XOR order (16, 8, 4, 2, 1). The last tile clamps excess query reads and masks writes beyond the causal prefix. The grid for a split batch ends at the last key visible to that batch, even when the score buffer has a longer row stride.
+
+The new kernel runs for sparse prefill with at least six queries in the batch, including positions below the previous 16,384 cutoff. Single-token decode, MTP verification, smaller batches and other devices retain the existing fallback. The change needs no new KV storage or scratch allocation.
+
+### Control and trace
+
+| Uninstrumented metric | Previous | New |
+| --- | ---: | ---: |
+| Prefill seconds | 83.649 | 75.586 |
+| Prefill tokens/s | 783.46 | 867.04 |
+| Decode tokens/s | 68.64 | 68.60 |
+
+Prefill throughput rose 10.7% in this paired workload. Each control ran once, with the original control taken from phase one. The 28 decode steps exclude the first output token. Small decode differences can reflect run-to-run variation.
+
+Across 1,376 index scoring launches, summed GPU time fell from 9.534 s to 1.615 s (−83.1%). This includes the former untiled path below the long-context threshold. The share of prefill kernel time fell from 11.39% to 2.14%. The trace reported 168 VGPRs per thread and zero scratch bytes for the new kernel. The batched attention kernel now accounts for 19.36% of prefill kernel time, and dense Q6_K with input packing accounts for 34.68%.
+
+| Prompt span | Previous index scoring (s) | New index scoring (s) |
+| --- | ---: | ---: |
+| 0–16 Ki | 1.160 | 0.104 |
+| 16–32 Ki | 1.659 | 0.296 |
+| 32–48 Ki | 2.779 | 0.556 |
+| 48–64 Ki | 3.936 | 0.659 |
+
+Use the [long profile procedure](#reproduce-the-long-profile) for each build and sum the `index_scores` and `index_scores_tile` entries per span. Compare prompt digests, output IDs and stop reasons across builds as well as within each run.
+
+### Parity checks
+
+- The fresh control, full-prefix replay and rocprofv3 capture reproduced the 29 output IDs and stop reason of the original engine. All experts stayed resident.
+- The [GPU test](../../tests/nemochonk_cuda_test.cu) compares the tiled and Wave32 score buffers byte for byte at strides 2,051, 16,417, 65,536 and 256,000, including masked positions, partial tiles and a split batch. The last case tests the kernel alone.
+- The [forced logits check](../../tools/nemochonk/logits.cpp) used 128-token chunks, four prompts (2,046, 2,049, 2,713 and 4,032 tokens) and eight continuation IDs per prompt. All 36 vocabulary rows, or 9,437,184 finite FP32 logits, matched byte for byte.
+- All three NemoChonk CTests and five Python tests passed. The gfx1100 path received a syntax check only.
 
 ## Reproduce the kernel profile
 

@@ -409,31 +409,47 @@ __global__ void index_keys_cached(const float* scores, int* output, int pos, int
         if (mask & (1u << i)) output[dst++] = base+i;
 }
 
-// Reuse a key across several adjacent queries during long prefill.
-// Keep each 128-element dot in the same Wave32 order as index_scores.
+// One thread owns one key. All threads read the same query elements,
+// and reuse their key across the four heads and adjacent queries.
 template<int Tile>
-__global__ void index_scores_tile(const float* q, const float* weights, const half* kv,
-                                  float* scores, int pos, int stride, int queries) {
-    const int first = blockIdx.y*Tile, p = blockIdx.x*8 + threadIdx.y;
-    if (p >= pos + min(first+Tile, queries)) return;
-    float key[4];
+__global__ void index_scores_tile(const float* __restrict__ q, const float* __restrict__ weights,
+                                  const half* __restrict__ kv, float* __restrict__ scores,
+                                  int pos, int stride, int queries) {
+    const int first = blockIdx.y * Tile;
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= pos + min(first + Tile, queries)) return;
+    float key[128];
     #pragma unroll
-    for (int j = 0; j < 4; ++j) key[j] = __half2float(kv[p*640+512+j*32+threadIdx.x]);
+    for (int j = 0; j < 128; ++j) key[j] = __half2float(kv[p*640 + 512 + j]);
+
     float sum[Tile] = {};
     for (int h = 0; h < 4; ++h) {
         #pragma unroll
         for (int t = 0; t < Tile; ++t) {
             const int i = min(first+t, queries-1)*4+h;
-            float dot = 0;
+            // Recreate the 32 lane accumulators, then the original XOR
+            // tree at distances 16, 8, 4, 2 and 1 without lane shuffles.
+            float dot[32] = {};
             #pragma unroll
-            for (int j = 0; j < 4; ++j) dot += q[i*128+j*32+threadIdx.x]*key[j];
-            sum[t] += fmaxf(0.0f, sum_warp(dot)) * weights[i];
+            for (int j = 0; j < 128; ++j)
+                dot[j%32] = fmaf(q[i*128+j], key[j], dot[j%32]);
+            #pragma unroll
+            for (int d = 16; d; d >>= 1)
+                for (int j = 0; j < d; ++j) dot[j] += dot[j+d];
+            sum[t] += fmaxf(0.0f, dot[0]) * weights[i];
         }
     }
     #pragma unroll
     for (int t = 0; t < Tile; ++t)
-        if (!threadIdx.x && first+t < queries && p <= pos+first+t)
-            scores[(first+t)*stride+p] = sum[t];
+        if (first+t < queries && p <= pos+first+t) scores[(first+t)*stride+p] = sum[t];
+}
+
+constexpr int index_query_tile = 6;
+inline void score_index_tile(const float* q, const float* weights, const half* kv, float* scores,
+                             int pos, int stride, int queries, cudaStream_t stream) {
+    constexpr int tile = index_query_tile, threads = 64;
+    const dim3 grid((pos+queries+threads-1)/threads, (queries+tile-1)/tile);
+    index_scores_tile<tile><<<grid,threads,0,stream>>>(q, weights, kv, scores, pos, stride, queries);
 }
 
 // Select the exact cutoff a byte at a time without retaining every key

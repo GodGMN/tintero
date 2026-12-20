@@ -307,9 +307,9 @@ void index_test() {
 }
 
 #ifdef STRATA_USE_HIP
-void index_score_test() {
-    // A partial query tile, a partial key tile and a nonzero query offset.
-    constexpr int stride = 16417, queries = 13, first = 5, pos = stride-queries;
+void check_index_scores(int stride, int queries, int tail) {
+    constexpr int first = 5;
+    const int pos = stride-queries-tail;
     Buffer<float> q((queries+first)*512), weights((queries+first)*4);
     Buffer<half> kv(stride*640);
     Buffer<float> reference(queries*stride), tiled(queries*stride);
@@ -323,11 +323,20 @@ void index_score_test() {
     check(cudaMemset(tiled.data, 0xff, queries*stride*sizeof(float)));
     nemo::index_scores<<<dim3((stride+7)/8,queries),dim3(32,8)>>>(
         q.data+first*512, weights.data+first*4, kv.data, reference.data, pos, stride);
-    nemo::index_scores_tile<8><<<dim3((stride+7)/8,(queries+7)/8),dim3(32,8)>>>(
-        q.data+first*512, weights.data+first*4, kv.data, tiled.data, pos, stride, queries);
+    nemo::score_index_tile(q.data+first*512, weights.data+first*4, kv.data, tiled.data,
+                           pos, stride, queries, nullptr);
     check(cudaDeviceSynchronize());
     if (std::memcmp(reference.data, tiled.data, queries*stride*sizeof(float)))
         throw std::runtime_error("tiled index scores differ");
+}
+
+void index_score_test() {
+    // Include a split batch whose visible prefix ends before its stride.
+    // The byte comparison also checks untouched causal and tail sentinels.
+    check_index_scores(2051, 6, 0);
+    check_index_scores(16417, 13, 0);
+    check_index_scores(65536, 320, 192);
+    check_index_scores(256000, 81, 0);
 }
 
 void cached_index_test() {
