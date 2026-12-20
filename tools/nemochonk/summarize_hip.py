@@ -89,8 +89,14 @@ def chunks(path, dispatches):
             elif kernel == "project_q6_tile":
                 rows *= 4  # Four adjacent output rows per wave.
                 name = "dense Q6_K"
-            elif kernel in ("project_q6_group", "project_q6_pair"):
+            elif kernel in ("project_q6_group", "project_q6_pair", "project_q6_pair<false>"):
                 name = "dense Q6_K"
+            elif kernel == "project_q6_pair<true>":
+                rows -= 512  # Exclude the FP32 router rows from the Q6_K shape.
+                name = "dense Q6_K + router logits"
+            elif kernel == "project_router_down":
+                rows -= int(r["Workgroup_Size_Y"])  # First block selects routes.
+                name = "dense Q6_K + route selection"
             elif kernel == "project_q6_q8_group":
                 name = "dense Q6_K + Q8_0"
             elif kernel in ("combine<false>", "norm_heads<false>"):
@@ -156,7 +162,7 @@ def analyze(directory):
             for start, end, name, extent in batch:
                 if name in ("quantize", "relu_quantize", "quantize_pair", "norm_heads_quantize", "combine_quantize"):
                     elements = extent
-                if name in ("dense Q6_K", "head Q6_K", "dense Q6_K + Q8_0"):
+                if name.startswith("dense Q6_K") or name == "head Q6_K":
                     # Several projections may share the last quantized input.
                     n = 1 if name == "head Q6_K" else size
                     if not elements or elements % n:
@@ -164,6 +170,8 @@ def analyze(directory):
                     shape = f"{elements//n}x{extent}"
                     if name == "dense Q6_K + Q8_0":
                         shape += " (includes Q8_0)"
+                    elif name.startswith("dense Q6_K + "):
+                        shape += f" (with {name.split(' + ')[1]})"
                     shapes[shape] += end-start
                     calls[shape] += 1
                 counts[name] += 1

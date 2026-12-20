@@ -607,7 +607,13 @@ struct Engine::Impl {
                 read(w.streams, b.attn.read, b.attn.norm, w.x, n, w.mv.stream);
                 if (b.routed()) read(w.streams, b.read, b.pre_norm, w.routed, n, w.mv.stream);
             }
-            if (b.routed()) route(b, s, n);
+            // Resident decode can defer routing until the shared FFN.
+            // On-demand layers still start transfers before attention.
+            bool deferred = false;
+#ifdef STRATA_USE_HIP
+            deferred = resident && w.mv.can_pair(b, n) && b.down.type == 14;
+#endif
+            if (b.routed() && !deferred) route(b, s, n);
             auto input = w.mv.prepare(w.x, width, n);
 #ifdef STRATA_USE_HIP
             if (!w.mv.grouped_decode(b, n, w.q, w.k, w.v, w.gate, b.recurrent() ? w.alpha : w.mixed,
@@ -643,10 +649,19 @@ struct Engine::Impl {
                 read(w.streams, b.ffn.read, b.ffn.norm, w.x, n, w.mv.stream);
             bool compressed = false;
 #ifdef STRATA_USE_HIP
-            compressed = w.mv.paired_decode(b, n, w.x, w.routed, w.ff);
+            compressed = w.mv.paired_decode(b, n, w.x, w.routed, w.ff, deferred ? w.scores : nullptr);
 #endif
             if (!compressed) w.mv(b.up, w.x, w.ff, n);
-            down(b.down, w.ff, w.out, n);
+#ifdef STRATA_USE_HIP
+            if (deferred) {
+                relu_quantize<<<hidden/256,256,0,w.mv.stream>>>(w.ff, w.mv.q, w.mv.scales);
+                DecodeRoutes routes{w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights,
+                                    w.pointers, s.slots, b.up_exps.stride, b.down_exps.stride};
+                project_router_down<<<1+width/4,dim3(32,4),0,w.mv.stream>>>(
+                    b.down.data, w.mv.q, w.mv.scales, w.out, routes);
+            } else
+#endif
+                down(b.down, w.ff, w.out, n);
             if (b.routed()) moe(b, s, n, compressed);
             write(w.streams, b.ffn, w.out, b.routed() ? w.extra : nullptr, n, w.mv.stream);
         }

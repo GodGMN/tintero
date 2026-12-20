@@ -149,6 +149,79 @@ __global__ void resident_routes(const int* ids, const uint8_t** pointers, const 
     pointers[count+i] = base + experts * up + id * down;
 }
 
+#ifdef STRATA_USE_HIP
+struct DecodeRoutes {
+    const float *logits, *bias;
+    float scale;
+    int* ids;
+    float* weights;
+    const uint8_t** pointers;
+    const uint8_t* base;
+    size_t up, down;
+};
+
+// Four consecutive experts per lane. Resolve ties in increasing wave,
+// lane and slot order without a serial search over all 512 experts.
+__device__ void choose_decode(DecodeRoutes routes) {
+    static_assert(experts == 4*32*4);
+    const int wave = threadIdx.y, lane = threadIdx.x, tid = wave*32+lane;
+    __shared__ float peaks[4], wg[selected];
+    __shared__ int ids[selected];
+    float prob[4], score[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        prob[j] = sigmoid(routes.logits[tid*4+j]);
+        score[j] = prob[j] + routes.bias[tid*4+j];
+    }
+    for (int k = 0; k < selected; ++k) {
+        float local = fmaxf(fmaxf(score[0], score[1]), fmaxf(score[2], score[3]));
+        float peak = max_warp(local);
+        const int first = __ffs(__ballot_sync(0xffffffff, local == peak))-1;
+        if (!lane) peaks[wave] = peak;
+        __syncthreads();
+        int winner = 0;
+        #pragma unroll
+        for (int j = 1; j < 4; ++j)
+            if (peaks[j] > peaks[winner]) winner = j;
+        if (wave == winner && lane == first) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (score[j] == peak) {
+                    const int id = tid*4+j;
+                    ids[k] = id;
+                    wg[k] = prob[j];
+                    score[j] = -INFINITY;
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid < selected) {
+        float total = 0;
+        for (int j = 0; j < selected; ++j) total += wg[j];
+        routes.weights[tid] = routes.scale * wg[tid] / fmaxf(total, 6.103515625e-5f);
+        const int id = ids[tid];
+        routes.ids[tid] = id;
+        routes.pointers[tid] = routes.base + id*routes.up;
+        routes.pointers[selected+tid] = routes.base + experts*routes.up + id*routes.down;
+    }
+}
+
+// The shared FFN is independent of the router. Its down projection can
+// run alongside selection, before the next dispatch reads expert pointers.
+__global__ void project_router_down(const uint8_t* w, const int8_t* x, const half* scales,
+                                    float* output, DecodeRoutes routes) {
+    if (!blockIdx.x) {
+        choose_decode(routes);
+        return;
+    }
+    const int row = (blockIdx.x-1)*4 + threadIdx.y;
+    const float value = q6_gemv(w + row*(hidden/256*210), hidden, x, scales);
+    if (!threadIdx.x) output[row] = value;
+}
+#endif
+
 template<bool Quantize = false>
 __global__ void combine(const float* x, const float* weights, const float* norm, float* y,
                         int8_t* q = nullptr, half* scales = nullptr) {

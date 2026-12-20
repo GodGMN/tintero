@@ -232,25 +232,33 @@ void grouped_projection_test(nemo::Projections mv, nemo::Weight q6, nemo::Weight
     b.gate.type = 8;
     if (grouped(1)) throw std::runtime_error("grouped mixed weight types");
 
-    b.router.data = q6.data;
+    Buffer<float> router(nemo::experts*nemo::width), logits(nemo::experts), scores(nemo::experts);
+    std::mt19937 rng(315);
+    for (int i = 0; i < nemo::experts*nemo::width; ++i) router.data[i] = (int(rng()%2049)-1024)/7373.f;
+    b.router.data = reinterpret_cast<const uint8_t*>(router.data);
     b.up = slice(q6, 0, 24);
     b.compress = slice(q6, 24, 8);
     Buffer<float> routed(nemo::width), expected(8), shared(nemo::width);
-    std::copy_n(x, nemo::width, shared.data);
     for (int i = 0; i < nemo::width; ++i) routed.data[i] = x[nemo::width-1-i];
     mv(b.compress, routed.data, expected.data, 1);
-    check(cudaMemset(result, 0xff, 24*sizeof(float)));
     mv.q_capacity = 2*nemo::width-1;
     if (mv.paired_decode(b, 1, shared.data, routed.data, result))
         throw std::runtime_error("paired FFN accepted a short workspace");
     mv.q_capacity = 2*nemo::width;
     if (mv.paired_decode(b, 2, shared.data, routed.data, result))
         throw std::runtime_error("paired FFN accepted multiple tokens");
-    if (!mv.paired_decode(b, 1, shared.data, routed.data, result))
-        throw std::runtime_error("expected paired FFN");
+    nemo::route_logits<<<nemo::experts/4,dim3(32,4)>>>(routed.data, router.data, logits.data);
     check(cudaDeviceSynchronize());
-    if (std::memcmp(ref, result, 24*sizeof(float)) || std::memcmp(expected.data, shared.data, 8*sizeof(float)))
-        throw std::runtime_error("paired FFN differs");
+    for (bool route : {false, true}) {
+        std::copy_n(x, nemo::width, shared.data);
+        check(cudaMemset(result, 0xff, 24*sizeof(float)));
+        if (!mv.paired_decode(b, 1, shared.data, routed.data, result, route ? scores.data : nullptr))
+            throw std::runtime_error("expected paired FFN");
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref, result, 24*sizeof(float)) || std::memcmp(expected.data, shared.data, 8*sizeof(float)) ||
+            (route && std::memcmp(logits.data, scores.data, nemo::experts*sizeof(float))))
+            throw std::runtime_error("paired FFN or router logits differ");
+    }
     b.compress.type = 8;
     if (mv.paired_decode(b, 1, x, routed.data, result)) throw std::runtime_error("paired mixed FFN");
 }
@@ -601,6 +609,54 @@ void split_kv_test() {
     check(cudaStreamDestroy(stream));
 }
 
+void route_decode_test() {
+    using namespace nemo;
+    constexpr int stride = hidden/256*210;
+    Buffer<uint8_t> slots(experts*12), down(width*stride);
+    Buffer<float> scores(experts), bias(experts), ref(width), result(width);
+    Buffer<float> weights(selected), expected_weights(selected);
+    Buffer<int> ids(selected), expected_ids(selected);
+    Buffer<const uint8_t*> pointers(2*selected), expected_ptrs(2*selected);
+    Buffer<int8_t> q(hidden);
+    Buffer<half> scales(hidden/32);
+    std::mt19937 rng(77);
+    for (int i = 0; i < width*stride; ++i) down.data[i] = rng();
+    for (int j = 208; j < width*stride; j += 210)
+        *reinterpret_cast<half*>(down.data+j) = __float2half((rng()%127+1)/4096.f);
+    for (int i = 0; i < hidden; ++i) q.data[i] = int(rng()%255)-127;
+    for (int i = 0; i < hidden/32; ++i) scales.data[i] = __float2half((rng()%127+1)/512.f);
+    project<14,1><<<width/4,dim3(32,4)>>>(down.data, hidden, width, stride, q.data, scales.data,
+                                         ref.data, 1, nullptr, 1);
+    check(cudaDeviceSynchronize());
+    DecodeRoutes routes{scores.data, bias.data, 3.16f, ids.data, weights.data, pointers.data, slots.data, 4, 8};
+    for (int trial = 0; trial < 32; ++trial) {
+        for (int i = 0; i < experts; ++i) {
+            scores.data[i] = (int(rng()%2049)-1024)/317.f;
+            bias.data[i] = (int(rng()%513)-256)/1024.f;
+            // Ties within a lane, across waves, and with distinct unbiased probabilities.
+            if (trial == 0) scores.data[i] = bias.data[i] = 0;
+            if (trial == 1) {
+                scores.data[i] = 0.f;
+                bias.data[i] = i%47 ? -2.f : 2.f; // Eleven tied winners across all four waves.
+            }
+            if (trial == 2) scores.data[i] = -20.f; // Exercise the normalization floor.
+            if (trial == 3) {
+                scores.data[i] = i%2 ? 100.f : 0.f;
+                bias.data[i] = i%2 ? -.5f : 0.f;
+            }
+        }
+        choose<<<1,experts>>>(scores.data, bias.data, routes.scale, expected_ids.data, expected_weights.data);
+        resident_routes<<<1,128>>>(expected_ids.data, expected_ptrs.data, slots.data, 4, 8, selected);
+        project_router_down<<<1+width/4,dim3(32,4)>>>(down.data, q.data, scales.data, result.data, routes);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref.data, result.data, width*sizeof(float)) ||
+            std::memcmp(ids.data, expected_ids.data, selected*sizeof(int)) ||
+            std::memcmp(weights.data, expected_weights.data, selected*sizeof(float)) ||
+            !std::equal(pointers.data, pointers.data+2*selected, expected_ptrs.data))
+            throw std::runtime_error("decode router differs at trial " + std::to_string(trial));
+    }
+}
+
 void route_prefill_test() {
     using namespace nemo;
     constexpr int batch = 512;
@@ -732,6 +788,7 @@ int main() {
         grouped_projection_test<nemo::hidden>(type, block);
     }
     fusion_test();
+    route_decode_test();
     route_prefill_test();
     index_score_test();
     cached_index_test();

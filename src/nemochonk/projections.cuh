@@ -136,8 +136,24 @@ __global__ void quantize_pair(const float* shared, const float* routed, int8_t* 
     quantize_value(i < width ? shared[i] : routed[i-width], q, scales, i);
 }
 
-__global__ void project_q6_pair(const int8_t* x, const half* scales, DecodeTarget up, DecodeTarget compress) {
+template<bool Router>
+__global__ void project_q6_pair(const int8_t* x, const half* scales, DecodeTarget up, DecodeTarget compress,
+                                const float* routed_input, const float* router, float* logits) {
     int row = blockIdx.x * 4 + threadIdx.y;
+    if constexpr (Router) {
+        // Start the longer FP32 dots first. Keep the 96 FMAs per lane
+        // and the XOR reduction of route_logits, including the FP32 input.
+        if (row < experts) {
+            float sum = 0;
+            #pragma unroll 16
+            for (int k = threadIdx.x; k < width; k += 32)
+                sum = fmaf(router[row*width+k], routed_input[k], sum);
+            sum = sum_warp(sum);
+            if (!threadIdx.x) logits[row] = sum;
+            return;
+        }
+        row -= experts;
+    }
     const bool routed = row >= up.rows;
     const auto target = routed ? compress : up;
     if (routed) row -= up.rows;
@@ -662,14 +678,24 @@ struct Projections {
         return true;
     }
 
-    bool paired_decode(const Layer& b, int tokens, float* x, const float* routed, float* ff) const {
-        if (!gfx1201 || tokens != 1 || !b.routed() || b.up.type != 14 || b.compress.type != 14 ||
-            q_capacity < 2*width) return false;
+    bool can_pair(const Layer& b, int tokens) const {
+        return gfx1201 && tokens == 1 && b.routed() && b.up.type == 14 && b.compress.type == 14 &&
+               q_capacity >= 2*width;
+    }
+
+    bool paired_decode(const Layer& b, int tokens, float* x, const float* routed, float* ff,
+                       float* logits = nullptr) const {
+        if (!can_pair(b, tokens)) return false;
         quantize_pair<<<2*width/256,256,0,stream>>>(x, routed, q, scales);
         // Both inputs are now in the quantization workspace. Reuse x for
         // the latent vector, which stays live through the shared down pass.
-        project_q6_pair<<<(b.up.rows+b.compress.rows)/4,dim3(32,4),0,stream>>>(q, scales,
-            DecodeTarget{b.up.data, ff, b.up.rows}, DecodeTarget{b.compress.data, x, b.compress.rows});
+        const int rows = b.up.rows + b.compress.rows;
+        const DecodeTarget up{b.up.data, ff, b.up.rows}, compress{b.compress.data, x, b.compress.rows};
+        if (logits)
+            project_q6_pair<true><<<(rows+experts)/4,dim3(32,4),0,stream>>>(
+                q, scales, up, compress, routed, b.router.f32(), logits);
+        else
+            project_q6_pair<false><<<rows/4,dim3(32,4),0,stream>>>(q, scales, up, compress, nullptr, nullptr, nullptr);
         return true;
     }
 #endif

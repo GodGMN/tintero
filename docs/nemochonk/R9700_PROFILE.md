@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For 64 Ki inputs, see [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
+For 64 Ki inputs, see [expert routing during decode](#expert-routing-during-decode), [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -516,7 +516,7 @@ The router multiplies an input matrix with 3,072 columns by the transpose of the
 
 | Tokens in chunk | Tokens × experts per wave | Data layout |
 | ---: | ---: | --- |
-| 1–7 | 1 × 1 | Original, including single-token decode |
+| 1–7 | 1 × 1 | Original at this revision. See the [single-token update](#expert-routing-during-decode). |
 | 8–31 | 4 × 2 | Original |
 | 32–127 | 4 × 4 | Original |
 | 128–512 | 8 × 8 | Four interleaved rows per vector load |
@@ -789,6 +789,38 @@ Uninstrumented decode improved **4.56%**. In the separate rocprofv3 traces, scor
 Both processes matched the baseline prompt digest, all 29 greedy output IDs and stop reason on every pass, including full prefix reuse on all replays. There were no expert uploads. The [short boundary suite](#reproduce-the-comparison) also reproduced all 1,078 IDs and stop reasons across 16 requests and passed the extra prefix restore check. Those inputs stay below the optimization thresholds.
 
 The [full-context check](#reproduce-long-graph-verification) now includes an eight-token window straddling 32,768 positions. All six checkpoints through 256,000 passed against the unchanged two-row reference path. Single-token decode, four-row verification and rollback together matched 120 full vocabulary rows (31,457,280 finite FP32 logits) byte for byte. All 48 greedy GPU winners matched the reference argmax. This test checks parity at capacity with forced inputs. The throughput measurements use the 64 Ki prefix.
+
+## Expert routing during decode
+
+On gfx1201 with all experts resident and Q6_K weights for the shared FFN and latent compression, the [engine](../../src/nemochonk/engine.cu) defers single-token routing until after attention. This keeps the original normalized router input live and reuses the score buffer once sparse attention has finished. On-demand layers retain early routing for overlap with host transfers. Multi-row verification and prefill keep their previous routing paths.
+
+- The [paired Q6_K projection](../../src/nemochonk/projections.cuh) adds 512 waves to compute the router logits from the original FP32 inputs and weights. Each lane keeps its original sequence of 96 FP32 FMAs, followed by the same five XOR reductions.
+- The [shared down projection](../../src/nemochonk/kernels.cuh) adds one block of four waves to select ten experts and write both sets of resident pointers. Each lane owns four consecutive experts. The first matching wave, lane and slot resolve ties in ascending expert ID order. Bias affects selection only. Normalization sums the unbiased sigmoid probabilities in selection order.
+
+### Router measurements
+
+On 2026-12-20 we compared the saved `6ae45625` runs with the fused version on the R9700. Both used DMix-Q2_K, 512-token chunks, HIP graphs and greedy decoding with B50 drafting off. All 14,336 expert pairs stayed resident with zero uploads during the measured requests.
+
+| Metric | Previous | Fused |
+| --- | ---: | ---: |
+| 16-request suite tok/s | 85.74 | 90.26 |
+| 64 Ki control tok/s | 79.22 | 83.24 |
+| 64 Ki control ms/step | 12.623 | 12.014 |
+| 64 Ki ten warm replays tok/s | 79.32 | 83.36 |
+| 64 Ki router and shared projections GPU ms/step | 1.892 | 1.417 |
+| 64 Ki GPU dispatches/step | 912 | 828 |
+
+Uninstrumented throughput rose **5.28%** over the short suite and **5.07%** at 64 Ki. The short suite includes warm-up and 1,062 timed decode steps. The long control includes capture and covers 308 steps over the same 28 positions, using one initial answer and ten full-prefix replays with 256,000 positions reserved. Each build had one control process per workload.
+
+In the separate rocprofv3 traces the combined GPU duration fell **25.07%**. The baseline sums `route_logits`, `choose`, `resident_routes`, `project_q6_pair` and the shared down projection after each pair. The fused sum covers `project_q6_pair<true>` and `project_router_down`. The latter two include the router work, so its individual duration cannot be isolated. Each of the 28 routed layers removes three GPU dispatches. The host still submits one graph and three direct launches per step.
+
+### Router verification
+
+The [GPU tests](../../tests/nemochonk_cuda_test.cu) check all 512 logits and the paired projection outputs against the original kernels. They compare ten expert IDs, normalized weights, twenty pointers and the complete shared down output. Cases include eleven experts tied across four waves, identical scores with different unbiased probabilities and probabilities below the normalization floor. All three native tests and five Python tests passed. The gfx1100 path received a syntax check.
+
+To reproduce, use the [boundary comparison](#reproduce-the-comparison) with `--check-prefix` and the [repeated profile procedure](#reproduce-the-repeated-decode-profile), using `6ae45625` for the previous executable. The 16 requests matched all 1,078 greedy output IDs and stop reasons. Restoring the 2,713-token prefix reproduced the same 22 IDs. At 64 Ki the control and trace matched the previous prompt digest, all 29 output IDs and stop reason on every pass.
+
+The [forced-input check](#reproduce-long-graph-verification) used the original two-row router as its reference at six checkpoints through 256,000 positions. Single-token decode, four-row verification and rollback together matched all 120 vocabulary rows byte for byte (31,457,280 finite FP32 logits). All 48 greedy GPU winners matched the reference argmax. This checks correctness at full capacity without the B50 worker.
 
 ## Reproduce the kernel profile
 

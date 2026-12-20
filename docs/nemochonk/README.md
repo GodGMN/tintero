@@ -37,6 +37,8 @@ The [long-context test](R9700_PROFILE.md#long-context-memory-and-verification) u
 
 On gfx1201 the [batched expert router](R9700_PROFILE.md#batched-expert-routing) computes scores for multiple tokens and experts together starting at eight tokens per chunk. It preserves the FP32 accumulation order and uses the existing workspace.
 
+During [single-token decode](R9700_PROFILE.md#expert-routing-during-decode), resident gfx1201 layers with Q6_K shared FFN and latent compression weights run the FP32 router alongside the shared FFN. They select ten experts and resolve their addresses on the GPU. On-demand layers start routing before attention so that they can overlap expert transfers with computation.
+
 With all experts resident on gfx1201, [grouped MoE prefill](R9700_PROFILE.md#grouped-moe-prefill) starts automatically at 32 tokens per chunk. Shorter chunks and on-demand expert caches use the original expert projections.
 
 When both expert matrices use IQ2_XXS, IQ2_XS or IQ3_XXS, the [adaptive scheduler](R9700_PROFILE.md#adaptive-iq2-and-iq3-expert-tiles) handles groups of up to four routes with direct dot products and groups of five to sixteen with INT8 WMMA. Each expert can use both paths in the same chunk.
