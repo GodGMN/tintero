@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B
 
-This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. The model stays in VRAM and needs additional space for the KV cache and working buffers.
+This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. By default the model stays in VRAM. You can move part of the target weights to pinned host RAM. The draft, KV cache and working buffers still need VRAM.
 
 The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, images, video, sampling and concurrent decode are not supported.
 
@@ -48,6 +48,19 @@ server's actual one-call limit. A malformed, unknown or truncated call is not re
 Run the CPU tests with `python3 -m unittest serve.test_glimmer`. To also use the pinned model's actual tokenizer
 and template with the scripted engine, set `TINTERO_GLIMMER_GGUF_HEADER` to the GGUF or its first 32 MiB.
 
+## Running on a 12 GB GPU
+
+On a Linux RTX 4070 with 32 GiB of system RAM and about 9,600 MiB of free VRAM, use the same files and build as above.
+
+```sh
+TINTERO_GLIMMER_HOST_MIB=8448 python3 tintero.py glimmer "models/$model" \
+  --serve --context 4096 --draft "models/$draft" --width 15
+```
+
+`TINTERO_GLIMMER_HOST_MIB` specifies the minimum amount of target weights to keep in mapped host memory, rounded up to a tensor boundary. Unset it or use 0 for fully resident weights. The GPU reads these weights over PCIe on each target pass. With the Meta file, this setting puts the input embedding and late layers in RAM and keeps the output matrix in VRAM for both models. Check the actual split on stderr. Pinned memory cannot swap out. Leave RAM for the OS and VRAM for the desktop, context and runtime. For target-only generation on the same machine, omit `--draft` and use 6,656 MiB as a starting point.
+
+On this RTX 4070 (PCIe 4.0 ×16, CUDA 13.5), 8,466 MiB of target weights were in RAM and 6,480 MiB were in VRAM. With DFlash width 15 the four code prompts at 96 tokens each reached 11.54 decode tokens/s in aggregate after warmup. A first version that also mapped the output matrix reached 10.65 tokens/s with 8,454 MiB in RAM. All 384 generated IDs matched. These are single runs. To reproduce the final configuration, use the command above with `--bench --tokens 96` in place of `--serve`.
+
 ## Resident prompt reuse
 
 The server keeps one in-memory checkpoint of the most recent prompt. It compares token IDs after chat formatting. A repeat restores the checkpoint and the first prediction, then generates the rest of the answer normally. A continuation or edit reuses complete prefill blocks from the common prefix. The engine reprocesses a partial block so its attention shape matches a cold run. Generated tokens are not part of this checkpoint.
@@ -70,7 +83,7 @@ On an L4 (sm_89, 23034 MiB, driver 580.82.07, CUDA 13.0) with DFlash width 15, `
 
 ## AMD RDNA (HIP)
 
-Use `gfx1100` for the RX 7900 XTX or `gfx1201` for the Radeon AI PRO R9700. The 17.57 GB of weights need a 24 GB card, which also leaves room for the KV cache at the default context.
+Use `gfx1100` for the RX 7900 XTX or `gfx1201` for the Radeon AI PRO R9700. For fully resident weights, a 24 GB card also leaves room for the KV cache at the default context. Host mapping has only been tested on CUDA.
 
 On `gfx1201`, packed projections use native INT8 WMMA for batches and integer dot products for single-token decode. Each wave reuses its Q4_K weights for up to 64 tokens. Other HIP targets use Qwen4's Wave32 MMA emulation. Both paths keep the same four K splits and FP32 reduction order. Floating-point functions in the HIP runtime can differ from those in CUDA, so greedy sequences can differ from the L4 results. `TINTERO_GLIMMER_DP4A=1` selects the alternative Q4_K kernels on HIP as well.
 

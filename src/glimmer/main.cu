@@ -3,7 +3,9 @@
 #include "rdna4_attention.cuh"
 #include "../hip_wmma_probe.cuh"
 
+#include <charconv>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -44,17 +46,55 @@ template <class T> struct Buffer {
     ~Buffer() { (void)cudaFree(p); }
 };
 
+WeightPlacement placement_for(const strata::GgufFile& file, bool draft) {
+    const size_t bytes = file.file_size() - file.data_start();
+    const char* value = std::getenv("TINTERO_GLIMMER_HOST_MIB");
+    if (draft || !value || !*value) return {0, bytes};
+    size_t mib = 0;
+    const auto* end = value + std::strlen(value);
+    const auto result = std::from_chars(value, end, mib);
+    if (result.ec != std::errc{} || result.ptr != end || mib > bytes / (1 << 20))
+        throw std::runtime_error("invalid TINTERO_GLIMMER_HOST_MIB");
+    if (!mib) return {0, bytes};
+    const size_t host = mib << 20;
+    const auto* output = file.find("output.weight");
+    const size_t first = output && output->offset <= host ? output->offset : 0;
+    size_t last = first;
+    for (const auto& t : file.tensors())
+        if (t.offset <= bytes - host + first) last = std::max(last, size_t(t.offset));
+    if (last == first || first % alignof(PackedTile) || last % alignof(PackedTile))
+        throw std::runtime_error("no aligned tensor boundary for TINTERO_GLIMMER_HOST_MIB");
+    return {first, last};
+}
+
 struct Model {
+    const WeightPlacement placement;
     Layout layout;
+    std::unique_ptr<void, decltype(&cudaFreeHost)> host{nullptr, cudaFreeHost};
+    uint8_t* mapped = nullptr;
     Buffer<uint8_t> weights;
     Buffer<half> cache;
 
     Model(const strata::GgufFile& file, bool draft, int context)
-        : layout(file, draft, context), weights(file.file_size() - file.data_start()), cache(layout.cache_size) {
-        const size_t bytes = file.file_size() - file.data_start();
+        : placement(placement_for(file, draft)), layout(file, draft, context, placement),
+          weights(placement.device_bytes()), cache(layout.cache_size) {
         const auto& first = *file.find("output_norm.weight");
         const auto* start = file.tensor_data(first) - first.offset;
-        check(cudaMemcpy(weights.p, start, bytes, cudaMemcpyHostToDevice));
+        const size_t bytes = file.file_size() - file.data_start();
+        const size_t offload = bytes - placement.device_bytes();
+        check(cudaMemcpy(weights.p, start + placement.begin, placement.device_bytes(), cudaMemcpyHostToDevice));
+        if (offload) {
+            void* ptr;
+            check(cudaHostAlloc(&ptr, offload, cudaHostAllocMapped));
+            host.reset(ptr);
+            void* device;
+            check(cudaHostGetDevicePointer(&device, ptr, 0));
+            mapped = static_cast<uint8_t*>(device);
+            std::memcpy(ptr, start, placement.begin);
+            std::memcpy(static_cast<uint8_t*>(ptr) + placement.begin, start + placement.end, bytes - placement.end);
+            std::cerr << "glimmer: target weights " << (offload >> 20) << " MiB mapped host, "
+                      << (placement.device_bytes() >> 20) << " MiB device\n";
+        }
     }
 
     void pack(bool assistant) {
@@ -67,9 +107,16 @@ struct Model {
             const int per_chunk = int(scratch / (blocks * 144)) / 16 * 16;
             for (int i = 0; i < m.rows; i += per_chunk) {
                 const int rows = std::min(per_chunk, m.rows - i);
-                auto* data = weights.p + m.offset + size_t(i) * blocks * 144;
+                const size_t offset = m.offset + size_t(i) * blocks * 144;
+                auto* data = address(offset);
                 pack_weights<<<rows / 16 * blocks, 32>>>(reinterpret_cast<uint32_t*>(data), tmp.p, blocks);
-                check(cudaMemcpyAsync(data, tmp.p, size_t(rows) * blocks * 144, cudaMemcpyDeviceToDevice));
+                const size_t bytes = size_t(rows) * blocks * 144;
+                if (placement.resident(offset)) {
+                    check(cudaMemcpyAsync(data, tmp.p, bytes, cudaMemcpyDeviceToDevice));
+                } else {
+                    auto* dest = static_cast<uint8_t*>(host.get()) + placement.host_offset(offset);
+                    check(cudaMemcpyAsync(dest, tmp.p, bytes, cudaMemcpyDeviceToHost));
+                }
             }
         };
         convert(assistant ? layout.fc : layout.output);
@@ -80,7 +127,12 @@ struct Model {
         check(cudaDeviceSynchronize());
     }
 
-    template <class T = float> const T* get(Matrix m) const { return reinterpret_cast<const T*>(weights.p + m.offset); }
+    uint8_t* address(size_t offset) const {
+        return placement.resident(offset) ? weights.p + (offset - placement.begin)
+                                          : mapped + placement.host_offset(offset);
+    }
+
+    template <class T = float> const T* get(Matrix m) const { return reinterpret_cast<const T*>(address(m.offset)); }
 };
 
 struct Engine {
