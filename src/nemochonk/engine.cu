@@ -128,7 +128,7 @@ struct Engine::Impl {
     std::vector<uint8_t> embeddings;
     Transfers copy;
     size_t slot_bytes = 0;
-    int host_rows = experts;
+    int host_rows = experts, scratch_rows = 0;
     std::vector<int> rows;
     std::vector<const uint8_t*> pointers;
     Traffic stats;
@@ -182,14 +182,16 @@ struct Engine::Impl {
         constexpr size_t reserve = 384 * MiB;
         free = std::min(free, limits.vram-required);
         int capacity = int(std::min<size_t>(experts, limits.cache / model.expert_set_bytes));
-        while (capacity >= selected && size_t(capacity)*model.expert_set_bytes +
+        while (capacity > selected && size_t(capacity)*model.expert_set_bytes +
                size_t(std::max(0, max_unique-capacity))*max_pair + reserve > free) --capacity;
         std::fprintf(stderr, "NemoChonk: dense %.1f MiB, host output %.1f MiB, KV %.1f MiB, available cache+scratch %.1f MiB\n",
                      double(dense_bytes)/MiB, double(output_bytes)/MiB, double(kv_bytes)/MiB, double(free)/MiB);
-        if (capacity < selected) throw std::runtime_error("insufficient VRAM for NemoChonk expert cache");
+        if (capacity < selected || size_t(capacity)*model.expert_set_bytes + reserve > free)
+            throw std::runtime_error("insufficient VRAM for NemoChonk expert cache");
         slot_bytes = capacity*model.expert_set_bytes;
         slots.allocate(slot_bytes);
-        scratch.allocate(std::max(0, max_unique-capacity)*max_pair);
+        scratch_rows = int(std::min<size_t>(std::max(0, max_unique-capacity), (free-reserve-slot_bytes)/max_pair));
+        scratch.allocate(scratch_rows*max_pair);
         auto* current = slots.as<uint8_t>();
         auto* r = rec.as<float>();
         auto* keys = kv.as<half>();
@@ -211,8 +213,8 @@ struct Engine::Impl {
                 current += capacity*b.pair_size();
             }
         }
-        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB\n",
-                     ctx, batch, capacity, double(slot_bytes)/MiB);
+        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB scratch_rows=%d\n",
+                     ctx, batch, capacity, double(slot_bytes)/MiB, scratch_rows);
         reset();
     }
 
@@ -254,16 +256,15 @@ struct Engine::Impl {
         check(cudaEventRecord(copy.routed));
     }
 
-    void stage(const Layer& b, State& s, int n) {
-        const int count = n*selected, cap = s.cache.capacity();
+    void stage(const Layer& b, State& s, std::span<const int> ids) {
+        const int count = int(ids.size()), cap = s.cache.capacity();
         const size_t up = b.up_exps.stride, down = b.down_exps.stride;
         auto address = [&](int row) {
             return row < cap ? s.slots + row*(up+down) : scratch.as<uint8_t>() + (row-cap)*(up+down);
         };
-        check(cudaEventSynchronize(copy.routed));
         std::array<int, experts> misses;
         int nmiss = 0;
-        s.cache.prepare({copy.ids, size_t(count)}, {rows.data(), size_t(count)}, std::max(0, experts-cap),
+        s.cache.prepare(ids, {rows.data(), ids.size()}, scratch_rows,
                         [&](int id, int row) {
             auto* p = address(row);
             check(cudaMemcpyAsync(p, b.up_exps.data + up*id, up, cudaMemcpyHostToDevice, copy.stream));
@@ -298,11 +299,20 @@ struct Engine::Impl {
 
     void moe(const Layer& b, State& s, int n) {
         w.mv(b.compress, w.routed, w.x, n);
-        stage(b, s, n);
-        int count = n*selected;
-        w.mv(b.up_exps, w.x, w.up, count, w.pointers, selected);
-        relu_squared<<<count*hidden/256,256>>>(w.up);
-        w.mv(b.down_exps, w.up, w.down, count, w.pointers+count);
+        check(cudaEventSynchronize(copy.routed));
+        std::span<const int> ids(copy.ids, size_t(n)*selected);
+        for (int first = 0; first < n;) {
+            const int group = fitting_tokens(ids, s.cache.capacity()+scratch_rows);
+            const int count = group*selected;
+            // The copy stream may overwrite expert rows only after the previous group has consumed them.
+            if (first) check(cudaStreamSynchronize(nullptr));
+            stage(b, s, ids.first(count));
+            w.mv(b.up_exps, w.x + first*latent, w.up, count, w.pointers, selected);
+            relu_squared<<<count*hidden/256,256>>>(w.up);
+            w.mv(b.down_exps, w.up, w.down + first*selected*latent, count, w.pointers+count);
+            first += group;
+            ids = ids.subspan(count);
+        }
         combine<<<n,256>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
         w.mv(b.expand, w.x, w.extra, n);
     }
