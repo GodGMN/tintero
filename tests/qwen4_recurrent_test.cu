@@ -200,6 +200,65 @@ static __device__ float dot16(const __half* a, const __half* b, int stride = 1) 
     return sum;
 }
 
+// Check the full-tile preparation products before masking or decay.
+template<bool Reference>
+static __global__ void prep_products(const __half* a, const __half* b, const __half* t,
+                                     float* gram, __half* out) {
+    const int tid = threadIdx.x;
+    if constexpr (Reference) {
+        for (int i = tid; i < 32 * 32; i += 128) {
+            float sum = 0.0f;
+            for (int d = 0; d < 128; d += 16)
+                sum += dot16(a + (i / 32) * 128 + d, b + (i % 32) * 128 + d);
+            gram[i] = sum;
+        }
+        for (int i = tid; i < 2 * 32 * 128; i += 128) {
+            const __half* rhs = (i < 32 * 128 ? a : b) + i % 128;
+            const __half* row = t + (i / 128 % 32) * 32;
+            float sum = 0.0f;
+            for (int d = 0; d < 32; d += 16) sum += dot16(row + d, rhs + d * 128, 128);
+            out[i] = __float2half_rn(sum);
+        }
+        return;
+    }
+    __shared__ __half x[32][136], y[32][136], z[32][40];
+    for (int i = 0; i < 32; ++i) {
+        x[i][tid] = a[i * 128 + tid];
+        y[i][tid] = b[i * 128 + tid];
+        if (tid < 32) z[i][tid] = t[i * 32 + tid];
+    }
+    __syncthreads();
+    if (tid < 64) {
+        const int row = (tid / 32) * 16 + (tid % 32) / 4;
+        float acc[4][4] = {};
+        qwen4::wy_gram_rdna4(acc, x, y, row, tid % 4);
+        for (int g = 0; g < 4; ++g)
+            for (int i = 0; i < 4; ++i)
+                gram[(row + (i / 2) * 8) * 32 + g * 8 + (tid % 4) * 2 + i % 2] = acc[g][i];
+    }
+    qwen4::wy_transform_rdna4(z, x, y, out, out + 32 * 128);
+}
+
+static void test_prep(std::mt19937& rng) {
+    std::uniform_real_distribution<float> sample(-0.15f, 0.15f);
+    std::vector<__half> data(2 * 32 * 128 + 32 * 32), out(2 * 32 * 128);
+    std::vector<float> gram(32 * 32);
+    for (auto& x : data) x = __float2half_rn(sample(rng));
+    auto a = upload(data), b = a + 32 * 128, t = b + 32 * 128;
+    auto ref = upload(out), actual = upload(out);
+    auto ref_g = upload(gram), actual_g = upload(gram);
+    prep_products<true><<<1, 128>>>(a, b, t, ref_g, ref);
+    check(hipGetLastError());
+    prep_products<false><<<1, 128>>>(a, b, t, actual_g, actual);
+    check(hipGetLastError());
+    check(hipMemcpy(gram.data(), ref_g, gram.size() * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(out.data(), ref, out.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    compare("WY Gram", actual_g, gram);
+    compare("WY transforms", actual, out);
+    for (auto p : {a, ref, actual}) check(hipFree(p));
+    for (auto p : {ref_g, actual_g}) check(hipFree(p));
+}
+
 template<bool Reference>
 static __global__ void scan(const __half* w, const __half* u, const __half* q, const __half* k,
                             const __half* mat, const float* decay, float* state, float* out,
@@ -270,6 +329,7 @@ int main() {
     test_conv(rng);
     test_solve(rng);
     test_scan(rng);
-    std::puts("gfx1201 recurrent convolution, WY solve and scan match the references");
+    test_prep(rng);
+    std::puts("gfx1201 recurrent convolution, WY solve, preparation and scan match the references");
     return 0;
 }

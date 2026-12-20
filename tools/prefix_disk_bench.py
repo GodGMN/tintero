@@ -67,6 +67,11 @@ def restart(args, directory, prompt):
                TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_MTP="0", TINTERO_QWEN4_BATCH="1",
                TINTERO_QWEN4_CACHE_SLOTS="1", TINTERO_QWEN4_SLOT_PARK_MIB="0", TINTERO_QWEN4_SLOT_DISK_MIB="0")
     config = ["--model", str(args.model), "--max-context", str(args.context), "--eos", "999999"]
+    qwen = args.arch in ("qwen4exp", "qwen35")
+    if qwen:
+        # Allow the default 4096-token smoke test to save a checkpoint.
+        env.setdefault("TINTERO_PREFIX_PERSIST_STEP", "1024")
+    saved = args.depth
     extended = prompt + [101, 102, 103, 104]
     refs = {}
     for mode, ids in (("save", prompt), ("resume", prompt), ("append", extended), ("cold_append", extended)):
@@ -83,14 +88,18 @@ def restart(args, directory, prompt):
         if result["tokens"] != args.tokens or result["finish"] != "length":
             raise RuntimeError(f"incomplete {mode} generation")
         trace = log.read_text(errors="replace")
-        hit = re.search(r"persistent prefix: loaded_tokens=(\d+) bytes=(\d+) read_ms=([\d.]+)", trace)
-        restored = mode in ("resume", "append")
-        if restored != bool(hit) or (hit and int(hit[1]) != args.depth):
+        if qwen and mode == "save":
+            ends = re.findall(r"prefix archive: saved_tokens=\d+\.\.(\d+) bytes=", trace)
+            if not ends or not 0 < int(ends[-1]) < args.depth:
+                raise RuntimeError(f"no Qwen4 checkpoint before the prompt end, check depth, step and budget: {trace[-800:]}")
+            saved = int(ends[-1])
+        label = "prefix archive" if qwen else "persistent prefix"
+        hit = re.search(label + r": loaded_tokens=(\d+) bytes=(\d+) read_ms=([\d.]+)", trace)
+        expected = saved if mode in ("resume", "append") else 0
+        if bool(hit) != bool(expected) or (hit and int(hit[1]) != expected):
             raise RuntimeError(f"unexpected {mode} persistence trace: {trace[-800:]}")
-        if (restored and not 0 < result["reused"] <= args.depth) or (not restored and result["reused"]):
-            raise RuntimeError(f"unexpected {mode} reuse of {result['reused']} tokens")
-        if mode == "resume" and result["reused"] != args.depth:
-            raise RuntimeError("incomplete prompt restoration")
+        if result["reused"] != expected:
+            raise RuntimeError(f"unexpected {mode} reuse of {result['reused']} tokens, expected {expected}")
         if len(ids) in refs:
             parity(result, refs[len(ids)])
         refs[len(ids)] = result

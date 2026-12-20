@@ -90,14 +90,17 @@ static __global__ void mixer_up_q8_decode_kernel(
 
 // A block shares gamma across tokens and each block output across
 // streams. Adjacent blocks cover the remaining streams of the same tile.
-template<int Streams, int Tokens = 1>
+template<int Streams, int Tokens = 1, bool Reverse = false>
 static __global__ void mixer_rmsnorm_fp16_kernel(
         float4* __restrict__ residual, const float4* __restrict__ gamma, __half* __restrict__ norm,
         float eps, const float4* __restrict__ block, const float* __restrict__ scatter) {
     static_assert((Tokens == 1 && (Streams == 1 || Streams == 4)) || (Tokens == 4 && Streams == 2));
     constexpr int rows = Streams * Tokens;
+    // At 2,048 tokens visit the end of the block output first, leaving
+    // the first normalized rows for the first 1,024-row down GEMM.
+    const int tile = Reverse ? gridDim.x - 1 - blockIdx.x : blockIdx.x;
     // With four tokens, each pair of blocks starts at stream 0 or 2.
-    const int row = Tokens == 1 ? blockIdx.x * Streams : (blockIdx.x / 2) * 16 + (blockIdx.x % 2) * 2;
+    const int row = Tokens == 1 ? tile * Streams : (tile / 2) * 16 + (tile % 2) * 2;
     const int token = row / 4;
     const int tid = threadIdx.x;
     const int base = row * 512;
@@ -179,6 +182,8 @@ inline void launch_mixer_rmsnorm_fp16(float4* residual, const float4* gamma, __h
     // Four-token tiles hurt the following GEMM on large chunks.
     if (tokens >= 256 && tokens < 512 && tokens % 4 == 0) {
         mixer_rmsnorm_fp16_kernel<2, 4><<<tokens / 2, 256, 0, stream>>>(residual, gamma, norm, eps, block, scatter);
+    } else if (tokens == 2048) {
+        mixer_rmsnorm_fp16_kernel<4, 1, true><<<tokens, 256, 0, stream>>>(residual, gamma, norm, eps, block, scatter);
     } else if (tokens >= 512 && tokens <= 1024) {
         mixer_rmsnorm_fp16_kernel<4><<<tokens, 256, 0, stream>>>(residual, gamma, norm, eps, block, scatter);
     } else {

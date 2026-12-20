@@ -334,13 +334,72 @@ class HistoryInTheModelsIds(unittest.TestCase):
             self.svc._note_written([6] * n, [self.PLAIN, self.END], False)
         self.assertEqual(self.svc._as_written(history), [self.ASK, self.PLAIN, *self.SPLIT, self.END, self.ASK])
 
+    def test_a_conversation_back_after_others(self):
+        """Two clients taking turns: a conversation the engine parked comes back after several answers of others (each
+        a conversation of its own, several turns long) and still starts with the ids the engine holds."""
+        history = [self.ASK, self.PLAIN, self.ANSWER, self.END, self.ASK]
+        held = [self.ASK, self.PLAIN, *self.SPLIT, self.END]
+        self.svc._note_written([self.ASK], held[1:], False)
+        for n in range(2, 7):                                          # 5 other conversations, 4 turns each
+            other = [6] * n
+            for _ in range(4):
+                ids = self.svc._as_written(other + [self.ASK])
+                self.svc._note_written(ids, [self.PLAIN, self.END], False)
+                other = ids + [self.PLAIN, self.END]
+        self.assertEqual(len(self.svc._written), 6)                    # (one each: a turn replaces the one before)
+        self.assertEqual(self.svc._as_written(history), held + [self.ASK])
+
+    def test_the_oldest_conversation_goes_after_twelve(self):
+        self.svc._note_written([self.ASK], [self.PLAIN, *self.SPLIT, self.END], False)
+        for n in range(2, 14):
+            self.svc._note_written([6] * n, [self.PLAIN, self.END], False)
+        self.assertEqual(len(self.svc._written), 12)
+        history = [self.ASK, self.PLAIN, self.ANSWER, self.END, self.ASK]
+        self.assertEqual(self.svc._as_written(list(history)), history)
+
     def test_changed_text_is_left_as_rendered(self):
         self.svc._note_written([self.ASK], [self.PLAIN, *self.SPLIT, self.END], False)
         for new in ([6, self.PLAIN, self.ANSWER, self.END, self.ASK],          # (another question)
-                    [self.ASK, self.PLAIN, self.ANSWER, 6, self.END],          # (the answer goes on)
-                    [self.ASK, self.PLAIN, self.ANSWER]):                      # (the answer is cut short)
+                    [self.ASK, self.PLAIN, self.ANSWER, 6, self.END]):         # (the answer goes on at once)
             with self.subTest(new=new):
                 self.assertEqual(self.svc._as_written(list(new)), new)
+
+    def test_an_answer_cut_short_keeps_the_ids_it_still_has(self):
+        self.svc._note_written([self.ASK], [self.PLAIN, *self.SPLIT, self.END], False)
+        self.assertEqual(self.svc._as_written([self.ASK, self.PLAIN, self.ANSWER]), [self.ASK, self.PLAIN, *self.SPLIT])
+
+    def text(self, ids):
+        return b"".join(self.Tok.pieces[i] for i in ids)
+
+    def two_turns(self, last):
+        """An old answer in other ids, then a long one; `last`: the client's copy of the long one's ending."""
+        self.svc._note_written([self.ASK], [self.PLAIN, *self.SPLIT, self.END], False)
+        ids = self.svc._as_written([self.ASK, self.PLAIN, self.ANSWER, self.END, self.ASK])
+        self.assertEqual(ids, [self.ASK, self.PLAIN, *self.SPLIT, self.END, self.ASK])
+        self.svc._note_written(ids, [self.PLAIN] * 40 + [self.ANSWER, self.END], False)
+        return [self.ASK, self.PLAIN, self.ANSWER, self.END, self.ASK] + [self.PLAIN] * 40 + last + [self.ASK]
+
+    def test_a_copy_changed_at_its_end_keeps_the_ids_before(self):
+        """A loop guard's cut or an edit late in the last answer: the history keeps the model's ids up to there, the
+        old answer's included (before, the engine left at the old answer and read everything since again)."""
+        new = self.two_turns([6, self.END])
+        out = self.svc._as_written(list(new))
+        self.assertEqual(out, [self.ASK, self.PLAIN, *self.SPLIT, self.END, self.ASK] + [self.PLAIN] * 40 +
+                         [6, self.END, self.ASK])
+        self.assertEqual(self.text(out), self.text(new))                       # the same text
+
+    def test_a_special_token_written_as_text_ends_the_ids_there(self):
+        self.Tok.pieces[7] = b"<end>"                                         # ('<end>' as plain text)
+        self.Tok.token_types = [3, 1, 1, 1, 1, 1, 1, 1]
+        try:
+            new = self.two_turns([self.ANSWER, 7])
+            out = self.svc._as_written(list(new))
+            self.assertEqual(out[:47], [self.ASK, self.PLAIN, *self.SPLIT, self.END, self.ASK] + [self.PLAIN] * 40 +
+                             [self.ANSWER])
+            self.assertEqual(out[47:], [7, self.ASK])                          # (the client's text token, kept)
+        finally:
+            del self.Tok.pieces[7]
+            self.Tok.token_types = [3, 1, 1, 1, 1, 1, 1]
 
 
 if __name__ == "__main__":
