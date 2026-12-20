@@ -8,6 +8,10 @@ from pathlib import Path
 from statistics import median
 
 
+def decode_ms(row):
+    return row["tg_ms"] + sum(float(s["done"][4]) for s in row.get("decode_replays", []))
+
+
 def requests(directory):
     controls = [json.loads(line) for line in (directory / "control.jsonl").read_text().splitlines()]
     traced = [json.loads(line) for line in (directory / "trace.jsonl").read_text().splitlines()]
@@ -26,10 +30,22 @@ def requests(directory):
                 raise ValueError(f'Token mismatch for {t["case"]}')
             if int(r["done"][8]) or r["done"][9] != r["done"][10] or float(r["done"][11]):
                 raise ValueError("Unexpected prefix reuse or expert uploads")
-        for phase, key, tokens in (("prefill", "pp_ms", t["prompt"]),
-                                   ("decode", "tg_ms", len(t["output"]) - 1)):
-            sizes = [min(512, tokens-i) for i in range(0, tokens, 512)] if phase == "prefill" else [1]*tokens
-            yield t["case"], phase, sizes, median(r[key] for r in refs), t[key]
+            replays = r.get("decode_replays", [])
+            if (len(replays) != len(t.get("decode_replays", []))
+                    or (replays and (t["case"] != "context" or len(t["output"]) < 2))):
+                raise ValueError("Decode replay count mismatch")
+            for replay in replays:
+                done = replay["done"]
+                if (replay["output"] != t["output"] or done[5] != t["done"][5]
+                        or int(done[1]) != len(t["output"]) or int(done[2]) != t["prompt"]
+                        or int(done[8]) != t["prompt"] or done[9] != done[10] or float(done[11])):
+                    raise ValueError("Invalid decode replay")
+        # Full-prefix restores issue no prefill kernels. Each run samples
+        # the first output directly from the saved prompt logits.
+        sizes = [min(512, t["prompt"]-i) for i in range(0, t["prompt"], 512)]
+        yield t["case"], "prefill", sizes, median(r["pp_ms"] for r in refs), t["pp_ms"]
+        steps = (len(t["output"])-1) * (1 + len(t.get("decode_replays", [])))
+        yield t["case"], "decode", [1]*steps, median(map(decode_ms, refs)), decode_ms(t)
 
 
 def group(name, rows):
@@ -111,6 +127,7 @@ def analyze(directory):
         shapes, calls = Counter(), Counter()
         spans = []
         span_counts, span_times = Counter(), Counter()
+        step_ns = []
         for i, size in enumerate(sizes):
             batch = next(batches, None)
             if not batch or batch[0][2:] != ("embed", size):
@@ -119,6 +136,10 @@ def analyze(directory):
             if (sum(name.startswith("head ") for _, _, name, _ in batch) != int(head)
                     or sum(name.startswith("expert ") for _, _, name, _ in batch) != 56):
                 raise ValueError("Unexpected projection count")
+            if phase == "decode" and case == "context":
+                # The single-GPU decode stream runs in order. Exclude the
+                # gaps between requests and between successive output tokens.
+                step_ns.append(batch[-1][1] - batch[0][0])
             elements = 0
             for start, end, name, extent in batch:
                 if name in ("quantize", "relu_quantize"):
@@ -144,10 +165,15 @@ def analyze(directory):
                 span_counts.clear()
                 span_times.clear()
         total = sum(times.values())
+        timing = {}
+        if step_ns:
+            timing = dict(kernel_span_ms=sum(step_ns)/1e6,
+                          median_step_span_ms=median(step_ns)/1e6,
+                          launches_per_step=counts.total()/len(step_ns))
         yield dict(case=case, phase=phase, tokens=sum(sizes), control_ms=control_ms,
                    traced_ms=traced_ms, kernel_ms=total/1e6, launches=counts.total(),
                    groups=breakdown(times, counts, total),
-                   q6_shapes=breakdown(shapes, calls, total), **({"spans": spans} if spans else {}))
+                   q6_shapes=breakdown(shapes, calls, total), **timing, **({"spans": spans} if spans else {}))
     if next(batches, None):
         raise ValueError("Unaccounted dispatches")
     api, = directory.rglob("*hip_api_trace.csv")

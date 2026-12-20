@@ -51,10 +51,15 @@ def run(args, inputs, trace):
                     tokens, pp, tg, extra = native(proc, ids, limit, progress=progress)
                     if not tokens or extra["done"][5] == "cancel":
                         raise ValueError(f"Incomplete generation for {name}")
-                    if args.prompt_size and not trace:
-                        replay, _, _, info = native(proc, ids, limit, expected_reuse=len(ids))
-                        if replay != tokens or info["done"][5] != extra["done"][5]:
-                            raise ValueError("Prefix replay changed output IDs or stop reason")
+                    if args.prompt_size and (not trace or args.decode_runs > 1):
+                        # The default control has one unmeasured parity check.
+                        # For repeated decode, log each timed replay on both sides.
+                        for _ in range(max(1, args.decode_runs-1)):
+                            replay, _, _, info = native(proc, ids, limit, expected_reuse=len(ids))
+                            if replay != tokens or info["done"][5] != extra["done"][5]:
+                                raise ValueError("Prefix replay changed output IDs or stop reason")
+                            if args.decode_runs > 1:
+                                extra.setdefault("decode_replays", []).append(dict(output=replay, **info))
                         extra["replay"] = True
                     digest = hashlib.sha256(",".join(map(str, ids)).encode()).hexdigest()
                     row = dict(case=name, iteration=iteration, ready_s=load, prompt=len(ids),
@@ -80,11 +85,15 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--context", type=int, default=4096)
     parser.add_argument("--prompt-size", type=int, help="profile one exact-length retrieval prompt and check replay")
+    parser.add_argument("--decode-runs", type=int, default=1,
+                        help="decode passes per process including the first, reusing the full --prompt-size prefix")
     args = parser.parse_args()
     if os.getenv("NEMO_MTP_B50"):
         parser.error("unset NEMO_MTP_B50 for the single-GPU profile")
     if args.prompt_size is not None and not 1 <= args.prompt_size <= args.context - 128:
         parser.error("leave 128 positions for generation")
+    if args.decode_runs < 1 or (args.decode_runs > 1 and not args.prompt_size):
+        parser.error("--decode-runs must be positive and repeats require --prompt-size")
     args.out.mkdir(parents=True, exist_ok=True)
     if args.prompt_size:
         ids = prompt(Tokenizer.from_gguf(args.model), args.prompt_size)
@@ -95,4 +104,5 @@ if __name__ == "__main__":
         run(args, inputs, trace)
     for case, phase, sizes, _, _ in validated_requests(args.out):
         if phase == "decode":
-            print(f"{case}: matched {len(sizes)+1} output IDs and stop reason")
+            repeats = f"{args.decode_runs} x " if args.decode_runs > 1 else ""
+            print(f"{case}: matched {repeats}{len(sizes)//args.decode_runs+1} output IDs and stop reason")

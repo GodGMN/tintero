@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For the latest 64 Ki prefill results, see [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
+For 64 Ki inputs, see [decode with a populated prefix](#decode-with-a-populated-64-ki-prefix) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -626,6 +626,46 @@ On 2026-12-20 we compared against [the previous run at `3d0d4758`](#q6_k-reuse-a
 | Route grouping GPU ms | 27.05 | 27.01 |
 
 Prefill throughput improved 3.95% in the controls. In the separate traces the expert projections took 11.82% less GPU time, with 225,443 total prefill launches on each build. Decode uses the same path and the small difference over 28 steps is inconclusive. The control, full prefix replay and trace matched all 29 reference output IDs and the stop reason. All 14,336 expert pairs stayed resident with zero uploads during inference.
+
+## Decode with a populated 64 Ki prefix
+
+On 2026-12-20 we profiled the unchanged `bb14f648` engine on the R9700 at 250 W with DMix-Q2_K, MTP off, greedy sampling, 512-token prefill chunks and 256,000 positions reserved. Each process first processed 65,536 tokens from position zero. It then generated the same answer 11 times in total, restoring all 65,536 prefix positions before each of ten replays. All 14,336 expert pairs stayed resident and no experts were uploaded during inference.
+
+The control and rocprofv3 processes each matched the [previous run](#adaptive-iq2-and-iq3-expert-tiles) on the prompt digest, all 29 output IDs and the stop reason. Each pass sampled its first token from the prompt logits and executed 28 single-token forwards. The sample covers 308 decode steps per process over the same positions. It measures repeatability on one retrieval task and does not establish performance over a 308-token continuation.
+
+| Metric | Control | rocprofv3 |
+| --- | ---: | ---: |
+| Aggregate decode seconds | 4.476 | 5.000 |
+| Mean ms per decode step | 14.534 | 16.234 |
+| Aggregate decode tokens/s | 68.80 | 61.60 |
+| Median pass tokens/s | 68.77 | 61.89 |
+| Slowest–fastest pass tokens/s | 68.69–68.98 | 58.96–61.97 |
+
+Use the control for throughput. Instrumentation increased elapsed decode time by 11.7%. The server's decode timer includes sampling and streaming, while the step count excludes the first output. The 51.370 s control prefill is excluded.
+
+### Decode kernel costs
+
+| Group | GPU ms per step | Share of kernel time |
+| --- | ---: | ---: |
+| Dense Q6_K | 4.807 | 40.59% |
+| Vocabulary Q6_K | 1.044 | 8.81% |
+| Routed IQ2 and IQ3 projections | 1.626 | 13.73% |
+| Index scores, key selection and Split-KV | 1.563 | 13.20% |
+| Router logits and top-10 selection | 0.762 | 6.43% |
+| Dense Q8_0 | 0.430 | 3.63% |
+| Remaining kernels | 1.610 | 13.59% |
+
+All 324,016 decode dispatches matched direct HIP launches, exactly 1,052 per step. In the trace, kernel execution averaged 11.842 ms within a 15.681 ms interval from the first kernel start to the last kernel end per step. The 3.838 ms of gaps include profiler effects and cannot be treated as recoverable launch time. Device-to-host transfers of the 262,144 FP32 logits averaged 0.041 ms across 308 copies. The copy duration excludes CPU sampling and waiting for earlier kernels.
+
+### Optimization candidates
+
+1. Benchmark the [grouped Q6_K decode](../../src/nemochonk/projections.cuh) separately. The 32 grouped 3,072 × 18,432 launches per step account for 2.423 ms, or 20.46% of all kernel time. That shape combines several projections sharing a quantized input. The vocabulary projection adds 1.044 ms. A duration trace alone cannot establish memory bandwidth saturation.
+2. Measure a long-context HIP graph against direct launches using the same output IDs and uninstrumented controls. [Graph replay](../../src/nemochonk/engine.cu) currently stops at 4,096 positions. Extending it requires handling the live causal length in [long key selection](../../src/nemochonk/kernels.cuh) and checking exact tie order. Simply increasing the replay limit would risk selecting future positions.
+3. Within attention, prioritize `index_keys_long` (0.619 ms) and `index_scores` (0.513 ms). Split-KV and its merge together take 0.431 ms. No engine behavior changed in this profiling pass.
+
+### Reproduce the repeated decode profile
+
+Follow the [long profile procedure](#reproduce-the-long-profile) with a fresh directory and add `--decode-runs 11` to the profiler command. This count includes the initial pass. The JSONL records contain the initial timing and the output IDs and DONE fields for each timed replay. The summarizer checks parity and full reuse, counts prefill once and sums all decode passes. For decode, divide `control_ms`, `traced_ms`, `kernel_ms` and `kernel_span_ms` by `tokens` for per-step averages. The default single-run mode retains the extra untimed control parity check.
 
 ## Reproduce the kernel profile
 
