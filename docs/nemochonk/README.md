@@ -41,7 +41,7 @@ With all experts resident on gfx1201, [grouped MoE prefill](R9700_PROFILE.md#gro
 
 For chunks of at least 384 tokens, the grouped path uses [INT8 WMMA for IQ2 and IQ3 experts](R9700_PROFILE.md#iq2-and-iq3-expert-wmma-and-long-context) when both expert matrices use supported IQ formats.
 
-Dense [Q6_K prefill with WMMA](R9700_PROFILE.md#q6_k-prefill-with-wmma) activates automatically on gfx1201 for eligible chunks of at least eight tokens. It uses the existing quantization workspace and preserves the accumulation order of the four-element dots. At 384 tokens or more, [weight packing](R9700_PROFILE.md#packing-q6_k-weights-for-long-prefill) shares unpacked weights across token tiles when the matrix fits in the existing expert workspace.
+Dense [Q6_K prefill with WMMA](R9700_PROFILE.md#q6_k-prefill-with-wmma) activates automatically on gfx1201 for eligible chunks of at least eight tokens. It uses the existing quantization workspace and preserves the accumulation order of the four-element dots. At 384 tokens or more, [weight packing](R9700_PROFILE.md#packing-q6_k-weights-for-long-prefill) shares unpacked weights across token tiles when the matrix fits in the existing expert workspace. The packed kernel [groups token tiles](R9700_PROFILE.md#q6_k-reuse-across-wmma-blocks) to reduce the activation working set.
 
 With all experts resident on gfx1201, the engine automatically reuses [HIP graphs](R9700_PROFILE.md#hip-graphs-and-kernel-fusion) for single-token steps with 32 through 4,096 visible positions. The first step in each range includes graph creation. Set `NEMO_HIP_GRAPHS=0` before starting the process to run the same fused kernels with direct launches.
 

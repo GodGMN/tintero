@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For the latest 64 Ki prefill results, see [batched expert routing](#batched-expert-routing).
+For the latest 64 Ki prefill results, see [Q6_K reuse across WMMA blocks](#q6_k-reuse-across-wmma-blocks).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -547,6 +547,40 @@ The 65,536-token control, full prefix replay and trace matched all 29 reference 
 The [GPU test](../../tests/nemochonk_cuda_test.cu) compares all 512 logits per token, the ten ordered expert IDs and their normalized weights bit for bit with the original kernel. The inputs include a zero vector, identical expert rows across a tile boundary and partial tiles. The test covers 8, 11, 31, 32, 37, 127, 128, 129, 135 and 512 tokens with both full and logits-only workspace. The three native tests and five Python tests passed. The gfx1100 build received a syntax check only.
 
 The [logits probe](../../tools/nemochonk/logits.cpp) used `{.batch = 512}` on both builds with 2,046, 2,049, 2,713 and 4,032 input tokens and eight forced continuation steps per case. All 9,437,184 finite FP32 vocabulary logits matched byte for byte.
+
+## Q6_K reuse across WMMA blocks
+
+The packed gfx1201 kernel now traverses two groups of token tiles. At 512 tokens each group has 16 tiles of 16 tokens, so adjacent blocks still access the same 16 packed rows while successive row tiles revisit a smaller set of activations. For a width of 3,072 this reduces the activation bytes per group from 1.5 MiB to 768 KiB, excluding scales. Cache residency depends on the hardware scheduler. An odd tile count leaves one extra block per row tile in the second group, which exits before any shared memory operations.
+
+Each of the four masked WMMA instructions now reads the same weight fragment. Masking the activation at the corresponding K positions gives the same integer dot4. The FP32 scales, accumulation order and XOR reduction stay unchanged. This also applies to the direct WMMA path with unpacked-on-demand weights. Decode, workspace size and the number of kernel launches are unchanged.
+
+### Isolated measurements
+
+On the R9700 we compared three variants using the 12 dense Q6_K shapes of DMix-Q2_K at 512 tokens. HIP events timed three consecutive weight packs and projections per sample, rotating the order of variants. We discarded four warm-up rounds and used the median of 27 rounds per shape. Each variant matched the original projection bit for bit. Pairing two output tiles within a workgroup and converting integer operands to FP16 did not give consistent gains.
+
+| Variant | Shape-weighted GPU seconds |
+| --- | ---: |
+| Previous kernel | 23.571 |
+| Mask activations, one group | 23.293 |
+| Mask activations, two groups | 23.314 |
+
+These are sums of synthetic medians weighted by the 39,936 observed projection counts. They exclude input packing. Both activation-mask variants were about 1% faster than the original. The 0.09% gap between them does not establish a separate speedup from cache reuse.
+
+### Long prefill and parity
+
+On 2026-12-20 we compared the [previous build at `ed198b27`](#batched-expert-routing) with the two-group kernel on the same R9700. The [long profile](#reproduce-the-long-profile) used DMix-Q2_K, a 65,536-token prompt, 256,000 positions reserved, 512-token chunks and MTP off.
+
+| Metric | Previous | Two groups and activation masks |
+| --- | ---: | ---: |
+| Control prefill seconds | 54.089 | 53.791 |
+| Control prefill tokens/s | 1211.63 | 1218.34 |
+| Control decode tokens/s | 68.90 | 68.79 |
+| Dense Q6_K projection GPU seconds | 22.510 | 22.186 |
+| Dense Q6_K including weight and input packing, GPU seconds | 23.949 | 23.620 |
+
+The control saved 0.298 seconds per prompt, a 0.55% throughput increase. In separate rocprofv3 traces, combined Q6_K duration fell 1.37% with 225,443 total prefill launches on each build. These figures come from one control and one trace per build. Small changes in end-to-end throughput may vary between runs.
+
+The control, prefix replay and trace matched all 29 reference output IDs and the stop reason. All 14,336 expert pairs stayed resident with zero uploads during inference. The [logits comparison](#packing-q6_k-weights-for-long-prefill) with 512-token chunks matched all 9,437,184 finite FP32 logits byte for byte. The [GPU test](../../tests/nemochonk_cuda_test.cu) covers even and odd tile counts, partially filled last tiles and the fallback with insufficient workspace. Three native tests and five Python tests passed. The gfx1100 build received a syntax check only.
 
 ## Reproduce the kernel profile
 

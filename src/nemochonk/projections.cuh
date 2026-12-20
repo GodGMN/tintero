@@ -429,6 +429,7 @@ __global__ void pack_q6_weights(const uint8_t* w, int stride, uint4* packed, flo
 #if defined(__gfx1201__)
 // One unmasked K16 product would round differently when scaled. Isolate
 // the four original dot4s and keep a separate FP32 accumulator for each.
+// Mask the activation so all four instructions use the same weight fragment.
 __device__ __forceinline__ void q6_wmma_step(WmmaBytes x, WmmaBytes w, float d, const half* scales,
                                               float (&sum)[4][8]) {
     float factors[8];
@@ -437,9 +438,9 @@ __device__ __forceinline__ void q6_wmma_step(WmmaBytes x, WmmaBytes w, float d, 
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const WmmaBytes masked = threadIdx.x/16 == r/2
-            ? WmmaBytes{r%2 ? 0 : w[0], r%2 ? w[1] : 0} : WmmaBytes{};
+            ? WmmaBytes{r%2 ? 0 : x[0], r%2 ? x[1] : 0} : WmmaBytes{};
         const WmmaDots dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-            true, x, true, masked, WmmaDots{}, false);
+            true, masked, true, w, WmmaDots{}, false);
         #pragma unroll
         for (int t = 0; t < 8; ++t) sum[r][t] += factors[t] * dots[t];
     }
@@ -454,8 +455,10 @@ __global__ void project_q6_wmma(const uint8_t* __restrict__ w, int cols, int row
                                 float* __restrict__ y, int tokens, const float2* __restrict__ factors) {
 #if defined(__gfx1201__)
     const int lane = threadIdx.x, wave = threadIdx.y, half_wave = lane/16;
-    // Visit adjacent token tiles together to reuse a packed row tile in cache.
-    const int first = (Packed ? blockIdx.x : blockIdx.y)*16;
+    // Within each stripe, consecutive blocks reuse a packed weight tile.
+    // Limit the activation working set as the grid advances through rows.
+    const int first = (Packed ? blockIdx.z*gridDim.x + blockIdx.x : blockIdx.y)*16;
+    if (Packed && first >= tokens) return;
     const int row = (Packed ? blockIdx.y : blockIdx.x)*16 + lane%16;
     const int k = q6_offset(4*wave);
     float sum[4][8] = {};
@@ -656,7 +659,8 @@ struct Projections {
                         auto* factors = reinterpret_cast<float2*>(weight_scratch + count);
                         pack_q6_weights<<<dim3(w.cols/256,w.rows/16),dim3(32,8),0,stream>>>(
                             w.data, w.stride/w.rows, reinterpret_cast<uint4*>(weight_scratch), factors);
-                        project_q6_wmma<true><<<dim3(tiles,w.rows/16),dim3(32,8),0,stream>>>(
+                        const dim3 grid((tiles+1)/2, w.rows/16, 2);
+                        project_q6_wmma<true><<<grid,dim3(32,8),0,stream>>>(
                             weight_scratch, w.cols, w.rows, 0, q+n, scales+n/32, y, tokens, factors);
                     } else {
                         project_q6_wmma<false><<<dim3(w.rows/16,tiles),dim3(32,8),0,stream>>>(

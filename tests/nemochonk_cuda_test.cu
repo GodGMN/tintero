@@ -243,7 +243,7 @@ void shared_input_test(int cols) {
     nemo::Projections mv{q.data, scales.data};
     for (int n : {1, 7, 8, 9, 15, 16, 17, 32, 33
 #ifdef STRATA_USE_HIP
-                  , 383, 384, 385, batch
+                  , 383, 384, 385, 401, 495, 511, batch
 #endif
                   }) {
 #ifdef STRATA_USE_HIP
