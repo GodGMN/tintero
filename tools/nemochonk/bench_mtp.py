@@ -34,15 +34,16 @@ def throughput_cases(model):
             yield f"{name}-{iteration}", ids, cap, "temperature=0", 0
 
 
-def run(exe, model, cases, head=None, depth=0, graphs=True):
+def run(exe, model, cases, head=None, depth=0, graphs=True, overlap=False):
     env = os.environ.copy()
     env.pop("NEMO_MTP_B50", None)
     env["NEMO_HIP_GRAPHS"] = str(int(graphs))
+    env["NEMO_MTP_OVERLAP"] = str(int(overlap))
     if head:
         env["NEMO_MTP_STEPS"] = str(depth)
         env["NEMO_MTP_B50"] = str(head.resolve())
     cmd = [exe.resolve(), "--model", model, "--serve", "--max-context", "8192", "--chunk", "512"]
-    print("depth", depth, "graphs", int(graphs), flush=True)
+    print("depth", depth, "graphs", int(graphs), "overlap", int(overlap), flush=True)
     results = {}
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
         try:
@@ -95,6 +96,7 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, nargs="+", choices=(1, 2, 3), default=[1])
     parser.add_argument("--throughput", action="store_true", help="include greedy cases and sparse boundaries")
     parser.add_argument("--compare-graphs", action="store_true", help="also measure direct launches on greedy cases")
+    parser.add_argument("--compare-overlap", action="store_true", help="also run with B50 lookahead during verification")
     parser.add_argument("--out", type=Path, help="write one JSON line per run")
     args = parser.parse_args()
     if args.compare_graphs and not args.throughput:
@@ -105,19 +107,23 @@ if __name__ == "__main__":
     cases = greedy + list(requests(args.model))
     ref = run(args.baseline or args.exe, args.model, cases)
 
-    def record(depth, graphs, rows):
+    def record(depth, graphs, rows, overlap=False):
         for name, row in rows.items():
             if any(row[key] != ref[name][key] for key in ("output", "stop")):
-                raise ValueError(f"Parity failure for {name} with depth {depth}, graphs={graphs}")
+                raise ValueError(f"Parity failure for {name} with depth {depth}, graphs={graphs}, overlap={overlap}")
         if args.out:
             with args.out.open("a") as out:
-                print(json.dumps(dict(depth=depth, graphs=graphs, results=rows)), file=out)
+                print(json.dumps(dict(depth=depth, graphs=graphs, overlap=overlap,
+                                      vocab=os.getenv("NEMO_MTP_VOCAB", "shortlist") if depth else None,
+                                      results=rows)), file=out)
         print("Matched output tokens", sum(len(row["output"]) for row in rows.values()), flush=True)
 
     record(0, True, ref)
     for depth in args.steps:
         draft = run(args.exe, args.model, cases, args.head, depth)
         record(depth, True, draft)
+        if args.compare_overlap:
+            record(depth, True, run(args.exe, args.model, cases, args.head, depth, overlap=True), True)
         if args.compare_graphs:
             direct = run(args.exe, args.model, greedy, args.head, depth, False)
             for name, row in direct.items():

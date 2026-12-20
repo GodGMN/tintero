@@ -115,7 +115,7 @@ struct Session {
             prefix_logits = gpu.forward(ids, pos+count == req.prompt.size(), rows);
             if (mtp) {
                 // At position p, MTP consumes token p and the target state at p-1.
-                mtp->update(pos, ids, std::span(states).first(count*width), {}, pos+count < req.prompt.size());
+                mtp->update(pos, ids, std::span(states).first(count*width), 0, pos+count < req.prompt.size());
                 prefix_state.assign(states.end()-width, states.end());
             }
             pos += count;
@@ -143,23 +143,47 @@ struct Session {
         auto previous = prefix_state;
         int accepted = 0, proposed = 0;
         const bool greedy = req.sampling.temp == 0 && !req.sampling.penalizes() && req.bias.empty();
-        std::array<int,4> window{}, winners{};
+        std::array<int,4> window{}, winners{}, next{};
+        bool ahead = false, reuse_window = false;
+        int launched = 0, reused = 0;
         int row = 0, drafts = 0;
         for (int i = 0; i < req.limit && !stop; ++i) {
             if (i && !drafts) {
                 if (mtp && i+1 < req.limit) {
                     // Rebuild speculative KV entries from the accepted target
                     // states and append the new anchor in the same update.
-                    int count = int(previous.size()/width);
                     drafts = std::min(steps, req.limit-i-1);
-                    window[0] = output.back();
-                    mtp->update(gpu.position()+1-count, std::span(output).last(count), previous,
-                                std::span(window).subspan(1,drafts));
+                    // A one-step window leaves time for a fresh three-token
+                    // chain during verification, even on a lookahead hit.
+                    ahead = mtp->overlap && (!reuse_window || steps == 1) && req.limit-i >= 2*(steps+1);
+                    if (reuse_window) {
+                        window = next;
+                        ++reused;
+                    }
+                    if (!reuse_window || ahead) {
+                        int count = int(previous.size()/width);
+                        window[0] = output.back();
+                        mtp->update(gpu.position()+1-count, std::span(output).last(count), previous,
+                                    ahead ? -drafts : drafts);
+                        previous.clear();
+                        if (!reuse_window) mtp->read_drafts(std::span(window).subspan(1,drafts));
+                    }
                     proposed += drafts;
                     states.resize((1+drafts)*width);
                     auto input = std::span(window).first(1+drafts);
                     if (greedy) gpu.verify_greedy(input, states, std::span(winners).first(input.size()));
                     else logits = gpu.verify(input, states);
+                    // Drain before a stop, cancellation or prefix replay can
+                    // leave the second reply on the socket.
+                    if (ahead) {
+                        if (reuse_window) {
+                            int fresh;
+                            mtp->read_drafts(std::span(&fresh, 1));
+                            ahead = fresh == window[1];
+                        }
+                        mtp->read_drafts(std::span(next).first(input.size()));
+                        ++launched;
+                    }
                 } else {
                     logits = gpu.forward(std::span(output).last(1));
                 }
@@ -187,7 +211,11 @@ struct Session {
                     ++row;
                 } else {
                     if (row < drafts) gpu.reject_draft(row);
-                    previous.assign(states.begin(), states.begin()+(row+1)*width);
+                    // Reuse only if the entire window and predicted anchor
+                    // agree with the target. Retain all states since the
+                    // last worker update for the next KV repair.
+                    reuse_window = ahead && row == drafts && id == next[0];
+                    previous.insert(previous.end(), states.begin(), states.begin()+(row+1)*width);
                     row = drafts = 0;
                 }
             }
@@ -207,6 +235,8 @@ struct Session {
         }
         if (stop) reason = "cancel";
         double prompt_ms = ms(start,prefilled), decode_ms = ms(prefilled,Clock::now());
+        if (mtp && mtp->overlap && std::getenv("NEMO_MTP_STATS"))
+            std::fprintf(stderr, "MTP lookahead reused=%d launched=%d\n", reused, launched);
         auto after = gpu.traffic();
         size_t lookup = after.lookups - pp.lookups, hits = lookup - (after.uploads - pp.uploads);
         if (stream) {
@@ -273,6 +303,11 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
                 throw std::invalid_argument("NEMO_MTP_STEPS must be 1, 2 or 3");
             if (std::min(limits.batch, context) <= limits.mtp_steps)
                 throw std::invalid_argument("MTP needs chunk and context larger than draft depth");
+            if (auto flag = std::getenv("NEMO_MTP_OVERLAP")) {
+                if (std::string_view(flag) != "0" && std::string_view(flag) != "1")
+                    throw std::invalid_argument("NEMO_MTP_OVERLAP must be 0 or 1");
+                worker.overlap = flag[0] == '1';
+            }
             worker.start(head, context, limits.mtp_steps);
         }
         Engine gpu(path, context, limits);

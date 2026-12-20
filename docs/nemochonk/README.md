@@ -29,7 +29,7 @@ The HIP build uses the same Wave32 reductions and packed signed dot products thr
 
 [Kernel profile, control timings and optimization priorities](R9700_PROFILE.md)
 
-An optional [MTP worker on Intel Arc Pro B50](B50_MTP.md) can propose one, two or three tokens for the R9700 to verify in a single pass. It requires separate head weights and a Linux SYCL build. The standard presets keep drafting off.
+An optional [MTP worker on Intel Arc Pro B50](B50_MTP.md) can propose one, two or three tokens for the R9700 to verify in a single pass. It requires separate head weights and a Linux SYCL build. The standard presets keep drafting off. With the head enabled, one step and `NEMO_MTP_OVERLAP=1` gave the fastest aggregate decode in the [shortlist benchmarks](B50_MTP.md#shortlist-and-overlap-measurements).
 
 For long prompts on a dedicated R9700, use [dmix-hip-325k.json](dmix-hip-325k.json) in the server command above. It sets **332,800 total positions** including the chat template, prompt, reasoning and answer. For example, reserve 4,096 positions for generation by keeping the formatted input within 328,704 tokens. The standard preset remains at 4,096.
 

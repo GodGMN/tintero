@@ -2,6 +2,8 @@
 // sampling, stop conditions, and all decisions about which tokens to emit.
 #include "model.hpp"
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/dot_product.hpp>
+#include <cstdlib>
 #include <numeric>
 #include <iostream>
 
@@ -110,12 +112,13 @@ struct Head : Device {
 
     // One subgroup per output row. The router and index projection are F32.
     void mv(Matrix m, const float* x, float* y, int n = 1, const int* ids = nullptr, const float* f32 = nullptr,
-            bool activation = false) {
+            bool activation = false, const int* row_ids = nullptr) {
         q.parallel_for(s::nd_range<1>(n * m.rows * 16, 64),
                        [=](s::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
             int row = item.get_global_linear_id() / 16, lane = item.get_local_linear_id() % 16;
             int t = row / m.rows;
-            int off = ((ids ? ids[t] * m.rows : 0) + row % m.rows) * m.cols;
+            int r = row_ids ? row_ids[row] : row % m.rows;
+            int off = ((ids ? ids[t] * m.rows : 0) + r) * m.cols;
             auto in = x + (ids && m.cols == latent ? 0 : t * m.cols);
             float sum = 0;
             if (m.bytes) {
@@ -226,7 +229,16 @@ struct Head : Device {
         ln = fp("ffn_routed_norm", latent);
         on = fp("nextn.shared_head_norm", width);
         tokens = alloc<int>(batch);
-        proposals = alloc<int>(3);
+        proposals = alloc<int>(7);
+        shortlist = alloc<int>(bins);
+        const char* mode = std::getenv("NEMO_MTP_VOCAB");
+        if (!mode || std::string_view(mode) == "shortlist") {
+            quant = alloc<int>(width/4);
+            deltas = alloc<float>(width/32);
+            pack_output();
+        } else if (std::string_view(mode) != "q8") {
+            throw std::runtime_error("NEMO_MTP_VOCAB must be shortlist or q8");
+        }
         routes = alloc<int>(selected);
         indices = alloc<int>(index_limit);
         states = alloc<float>(batch * width);
@@ -367,40 +379,131 @@ struct Head : Device {
         q.parallel_for(s::range<1>(width), [=](s::id<1> j) { residual[j[0]] += routed[j[0]] + logits[j[0]]; });
     }
 
+    // Eight weights per word. Low nibbles hold the first four, high
+    // nibbles the next four, so each unpack gives a signed byte dot.
+    // Keep the original matrix for the final scoring pass.
+    void pack_output() {
+        auto dst = packed_output = alloc<uint32_t>(vocab * width / 8);
+        auto src = output.bytes;
+        q.parallel_for(s::range<1>(vocab * width / 8), [=](s::id<1> id) {
+            uint32_t bits = 0;
+            for (int j = 0; j < 8; ++j) {
+                int w = src[id[0]*8+j];
+                int v = (w*7 + (w < 0 ? -63 : 63))/127;
+                bits |= uint32_t(v & 15) << ((j%4)*8 + (j/4)*4);
+            }
+            dst[id[0]] = bits;
+        }).wait_and_throw();
+    }
+
+    static constexpr int bins = 2048;
+    static_assert(vocab == bins * 128 && bins % 128 == 0 && width % (32 * 16) == 0);
+    uint32_t* packed_output = nullptr;
+    int* shortlist = nullptr;
+
+    // Quantize only the shortlist query. One lane handles one 32-weight
+    // block per iteration. The common factor of 16 from shifting both
+    // nibbles to the high bits does not affect the ranking.
+    int* quant = nullptr;
+    float* deltas = nullptr;
+    void coarse_project(const float* in) {
+        auto vec = quant;
+        auto gain = deltas;
+        q.parallel_for(s::nd_range<1>(width, 32), [=](s::nd_item<1> it) {
+            int i = it.get_global_linear_id();
+            float peak = s::reduce_over_group(it.get_group(), s::fabs(in[i]), s::maximum<float>());
+            float d = s::fmax(peak, 1.e-12f)/127;
+            reinterpret_cast<int8_t*>(vec)[i] = int8_t(s::rint(in[i]/d));
+            if (i%32 == 0) gain[i/32] = d;
+        });
+        auto scales = output.scales;
+        auto packed = packed_output;
+        auto out = scratch;
+        q.parallel_for(s::nd_range<1>(vocab*16, 128),
+                       [=](s::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int row = it.get_global_linear_id()/16, lane = it.get_local_linear_id()%16;
+            int off = row*width/32;
+            float sum = 0;
+#pragma unroll 3
+            for (int i = lane; i < width/32; i += 16) {
+                auto p = reinterpret_cast<const s::uint4*>(packed)[off+i];
+                auto x = reinterpret_cast<const s::int8*>(vec)[i];
+                int dot = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int lo = (p[j] << 4) & 0xf0f0f0f0u, hi = p[j] & 0xf0f0f0f0u;
+                    dot = s::ext::oneapi::dot_acc(lo, int(x[2*j]), dot);
+                    dot = s::ext::oneapi::dot_acc(hi, int(x[2*j+1]), dot);
+                }
+                sum += float(dot)*gain[i]*float(scales[off+i]);
+            }
+            sum = s::reduce_over_group(it.get_sub_group(), sum, s::plus<float>());
+            if (!lane) out[row] = sum;
+        });
+    }
+
+    // Interleave vocabulary IDs to spread related tokens across bins.
+    void winners(int count, int groups, int* dst, const int* ids = nullptr) {
+        auto logits = scratch;
+        q.parallel_for(s::nd_range<1>(groups*128, 128), [=](s::nd_item<1> it) {
+            int j = it.get_local_linear_id(), g = it.get_group_linear_id();
+            int top = g + groups*j;
+            for (int i = top+groups*128; i < count; i += groups*128) {
+                if (logits[i] > logits[top] ||
+                    (ids && logits[i] == logits[top] && ids[i] < ids[top])) top = i;
+            }
+            float peak = s::reduce_over_group(it.get_group(), logits[top], s::maximum<float>());
+            int token = ids ? ids[top] : top;
+            int id = s::reduce_over_group(it.get_group(), logits[top] == peak ? token : vocab, s::minimum<int>());
+            // A non-finite bin must never index past the weight matrix.
+            if (!j) dst[g] = !ids && id == vocab ? g : id;
+        });
+    }
+
+    void vocabulary(const float* in, int* best) {
+        if (packed_output) coarse_project(in);
+        else mv(output, in, scratch);
+        winners(vocab, bins, shortlist);
+        Matrix candidates = output;
+        candidates.rows = bins;
+        mv(candidates, in, scratch, 1, nullptr, nullptr, false, shortlist);
+        winners(bins, 1, best, shortlist);
+    }
+
     void predict(int pos, int n, int step) {
         auto in = a + (n - 1) * width, shortcut = x + (n - 1) * width;
         attend(in, pos + n);
         q.parallel_for(s::range<1>(width), [=](s::id<1> j) { in[j[0]] += shortcut[j[0]]; });
         moe(in, shortcut);
         norm(in, on, width);
-        mv(output, in, scratch);
-        auto logits = scratch;
-        auto best = proposals + step;
-        q.parallel_for(s::nd_range<1>(256, 256), [=](s::nd_item<1> it) {
-            int j = it.get_local_linear_id(), top = j;
-            for (int i = j + 256; i < vocab; i += 256)
-                if (logits[i] > logits[top]) top = i;
-            float peak = s::reduce_over_group(it.get_group(), logits[top], s::maximum<float>());
-            int id = s::reduce_over_group(it.get_group(), logits[top] == peak ? top : vocab, s::minimum<int>());
-            if (!j) *best = id;
-        });
+        vocabulary(in, proposals + step);
+    }
+
+    void reply(int start, int count) {
+        int ids[4];
+        q.memcpy(ids, proposals + start, count*sizeof(int)).wait_and_throw();
+        for (int i = 0; i < count; ++i)
+            if (ids[i] < 0 || ids[i] >= vocab) throw std::runtime_error("invalid MTP prediction");
+        if (std::fwrite(ids, sizeof(int), count, stdout) != size_t(count) || std::fflush(stdout))
+            throw std::runtime_error("cannot send MTP predictions");
     }
 
     // Only the first proposal consumes target states. Reuse the normalized
     // head output and the predicted ID directly on the B50 for later steps.
-    void chain(int pos, int n, int depth, int* reply) {
-        for (int step = 0; step < depth; ++step) {
+    void chain(int pos, int n, int depth, bool ahead) {
+        int total = ahead ? 2*depth+1 : depth;
+        for (int step = 0; step < total; ++step) {
             predict(pos, n, step);
-            if (step + 1 == depth) break;
+            // Flush immediately so HIP can verify while the B50 continues.
+            if (step + 1 == depth) reply(0, depth);
+            if (step + 1 == total) break;
             q.memcpy(tokens, proposals + step, sizeof(int));
             q.memcpy(states, a + (n-1)*width, width*sizeof(float));
             pos += n;
             n = 1;
             ingest(pos, n);
         }
-        q.memcpy(reply, proposals, depth*sizeof(int)).wait_and_throw();
-        for (int i = 0; i < depth; ++i)
-            if (reply[i] < 0 || reply[i] >= vocab) throw std::runtime_error("invalid MTP prediction");
+        if (ahead) reply(depth, depth+1);
     }
 };
 } // namespace
@@ -410,27 +513,32 @@ int main(int argc, char** argv) try {
     int ctx = std::stoi(argv[2]);
     if (ctx < 1 || ctx > 1048576) throw std::runtime_error("invalid MTP context");
     Head head(argv[1], ctx);
-    // Advertise the maximum number of proposals as a negative startup ID.
-    int msg[3], reply[3] = {-3}, end = 0;
-    size_t replies = 1;
+    // Protocol -4 supports a second, asynchronous lookahead reply.
+    int msg[3], end = 0;
+    auto status = [](int code) {
+        if (std::fwrite(&code, sizeof(int), 1, stdout) != 1 || std::fflush(stdout))
+            throw std::runtime_error("cannot send MTP status");
+    };
+    status(-4);
     std::vector<int> ids(batch);
     std::vector<float> states(batch * width);
-    while (std::fwrite(reply, sizeof(int), replies, stdout) == replies && !std::fflush(stdout) &&
-           std::fread(msg, sizeof(msg), 1, stdin) == 1) {
-        auto [pos, n, depth] = msg;
+    while (std::fread(msg, sizeof(msg), 1, stdin) == 1) {
+        auto [pos, n, request] = msg;
+        if (request < -3 || request > 3) throw std::runtime_error("invalid MTP depth");
+        bool ahead = request < 0;
+        int depth = std::abs(request);
         if (n < 1 || n > batch || pos < 0 || pos > end || pos > ctx - n ||
-            depth < 0 || depth > 3 || depth > ctx - pos - n ||
+            (ahead ? 2*depth+1 : depth) > ctx - pos - n ||
             std::fread(ids.data(), sizeof(int), n, stdin) != size_t(n) ||
             std::fread(states.data(), sizeof(float) * width, n, stdin) != size_t(n))
             throw std::runtime_error("invalid MTP update");
         for (int i = 0; i < n; ++i)
             if (ids[i] < 0 || ids[i] >= vocab) throw std::runtime_error("invalid MTP id");
         head.update(pos, n, ids.data(), states.data());
-        replies = std::max(1, depth);
-        if (depth) head.chain(pos, n, depth, reply);
+        if (depth) head.chain(pos, n, depth, ahead);
         else {
             head.q.wait_and_throw();
-            reply[0] = -1;
+            status(-1);
         }
         // Later requests replace every speculative KV entry with a target
         // state, starting at or before this boundary.

@@ -19,13 +19,19 @@ export ONEAPI_DEVICE_SELECTOR=level_zero:gpu SYCL_CACHE_PERSISTENT=1
 sycl-ls
 head="$PWD/models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
 printf '%s  %s\n' 634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce "$head" | sha256sum -c -
-NEMO_MTP_B50="$head" NEMO_MTP_STEPS=2 python3 -m serve.server --engine tintero \
+NEMO_MTP_B50="$head" NEMO_MTP_STEPS=1 NEMO_MTP_OVERLAP=1 python3 -m serve.server --engine tintero \
   --config docs/nemochonk/dmix-hip.json --model "$GGUF" --host 127.0.0.1 --port 8085
 ```
 
-Set `NEMO_MTP_STEPS` to `1` (default), `2` or `3`. Both context and chunk size must exceed the selected depth. Rebuild both binaries for chaining. An older worker only supports one proposal. With the head disabled, the depth setting has no effect.
+Set `NEMO_MTP_STEPS` to `1` (default), `2` or `3`. Both context and chunk size must exceed the selected depth. Rebuild both binaries for overlap. With the head disabled, the draft settings have no effect.
 
 The head has Q8_0 projections and MXFP4 routed experts. The worker expands the expert weights once into FP16 and keeps the entire head resident. A 4,096-position run reported 7.81 GiB resident in the B50 driver's process counters. Each step adds a 30.19 MiB recurrent checkpoint and a 1 MiB logits row on the R9700, before driver and graph overhead. The [325 Ki capacity measurement](R9700_PROFILE.md#long-context-memory-and-verification) applies to plain HIP. Test available memory again before increasing context with MTP.
+
+## Vocabulary projection
+
+`NEMO_MTP_VOCAB=shortlist` (default) keeps the original Q8_0 output matrix and adds a 384 MiB packed copy on the B50. The worker rounds each block of 32 weights to signed four-bit values once during loading. Each prediction quantizes the query to signed bytes per block and uses integer dot products to score 262,144 IDs. Each of 2,048 groups selects one candidate from 128 interleaved IDs. The worker rescores those candidates with the original Q8_0 weights and FP32 query, breaking ties by lowest ID.
+
+The shortlist can omit the best Q8_0 draft. Set `NEMO_MTP_VOCAB=q8` to score every ID with the original weights and skip the packed copy. Both modes use the same HIP target for every emitted token.
 
 ## Verification
 
@@ -37,13 +43,35 @@ The B50 runs the same trained head recursively. Each step after the first uses t
 
 The first disagreement ends verification. The R9700 restores the convolution and GDP checkpoint just after the accepted prefix and emits the target correction. If all drafts agree, the last target row supplies the next token. The next update overwrites speculative B50 cache entries with target states. The prompt checkpoint stays independent. The engine clips draft depth near the output limit. A stop token ends the request even in the middle of a window.
 
+### Overlap during decode
+
+Set `NEMO_MTP_OVERLAP=1` to enable speculative work on the B50 while the R9700 verifies a window. With the default `0`, the worker waits for the next update. The private worker handshake advertises overlap with `-4`. A negative depth requests two replies. The first contains the current drafts. The second predicts the next anchor and its drafts. HIP starts verifying after the first reply. The client drains the second before checking stop conditions, including cancellation.
+
+The next window is usable only when every draft and the next anchor match the target. Otherwise the engine discards the extra predictions. The next worker update repairs speculative KV entries with all target states since the previous update. Lookahead stops when the output budget cannot fit both windows. `NEMO_MTP_STATS=1` reports reused and launched windows to stderr. The public `DONE` counters only include drafts submitted to HIP.
+
 ### HIP Graphs
 
 Resident gfx1201 targets cache separate graphs by window width and visible position range (32–256, 257–2,048 and 2,049–4,096). Each replay receives the actual positions alongside the embeddings. Verification graphs cover the transformer, checkpoints, vocabulary projection and greedy selection. Short final windows, windows crossing into sparse attention, and positions outside the graph ranges use direct launches. Convolution runs one sample at a time to preserve FP32 rounding. Set `NEMO_HIP_GRAPHS=0` to disable capture and replay.
 
 The native handshake reports `gpus=2` and the requested depth in `mtp`. The two fields after the stop reason in `DONE` count accepted and proposed tokens. Proposed tokens include any discarded suffix. Any worker startup or protocol failure raises an error. Remove `NEMO_MTP_B50` and restart to use the target alone.
 
-## Chained verification on 2026-12-20
+## Shortlist and overlap measurements
+
+The fastest decode on this pair of GPUs used one proposal, the shortlist and overlap. It reached **90.74 tok/s** on the 16 greedy requests, 12.1% above plain HIP (80.97 tok/s) and 24.9% above the original Q8_0 one-step implementation. Prefill dropped from 978.53 to 917.52 tok/s. For long prompts with short responses, prompt ingestion can outweigh the decode savings.
+
+| Depth | Previous Q8 tok/s | Shortlist tok/s | With overlap tok/s | Serial hits / offered | Overlap hits / offered | Windows reused / launched |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 72.67 | 80.72 | 90.74 | 460 / 603 | 444 / 619 | 313 / 610 |
+| 2 | 66.97 | 76.44 | 82.58 | 593 / 937 | 581 / 959 | 122 / 348 |
+| 3 | 60.38 | 71.21 | 73.43 | 653 / 1221 | 637 / 1273 | 81 / 332 |
+
+All runs used HIP Graphs, DMix-Q2_K, 512-token chunks and 8,192 context positions. The previous Q8 column comes from the earlier run at `74a9d24f`. The new runs measured plain HIP followed by each depth in ascending order, serial first. We then repeated depth one with continuous lookahead, which replaced the initial 86.67 tok/s result in the table. On a hit, the worker refreshes the chain from the latest target states during verification. The refreshed first draft must agree with the reused draft before another window can be used. Depths two and three refresh after the reused window. Each number represents one suite. The 1,078 greedy outputs include the first token of each request, which is excluded from decode throughput.
+
+The separate 8,160-token input and its prefix replay generated 29 tokens each. Plain HIP reached 73.90 tok/s across the two decode phases. One serial proposal reached 77.51 tok/s and one with overlap reached 70.93 tok/s. These short outputs provide limited evidence for long contexts.
+
+Every configuration matched all 1,351 output IDs and stop reasons across 24 requests against plain HIP. The three serial shortlist runs retained the earlier Q8 acceptance counts. The [isolated B50 check](../../tools/nemochonk/check_b50.py) measured 6.240 ms/step with full Q8 and 3.762 ms/step with shortlisting over 180 timed steps on synthetic inputs. All 199 first-reply draft IDs matched, including warmup. This agreement is workload-dependent. Only the target decides what to emit.
+
+## Earlier chained verification at `74a9d24f`
 
 We used one build for the R9700 and B50 with DMix-Q2_K, 512-token chunks, 8,192 context positions and all experts resident. Plain HIP with graphs reached **80.53 tok/s**. The table covers the same 16 greedy requests (1,078 output tokens) in every mode. Rates divide all decode steps by total decode time, excluding startup, prefill and each first token. Capture time is included when incurred during decode.
 
@@ -57,7 +85,7 @@ For each depth the direct run disables all HIP graphs and retains the same chain
 
 Every MTP graph run matched all IDs and stop reasons across 24 requests (1,351 output tokens per depth), including the eight sampling and reuse checks below. Each direct run repeated the 16 greedy requests and matched all IDs, stop reasons and per-request acceptance counters. The plain greedy control also matched the saved IDs and stop reasons from the previous single-step revision. The forced tests exercised rejection at every index and full acceptance for each depth. All 216 vocabulary rows (56,623,104 finite FP32 logits) matched single-token decode byte for byte. Both HIP CTests and five Python tests passed. The HTTP smoke suite passed with three proposals.
 
-Plain HIP remains the fastest configuration on this machine. With MTP enabled, one step gave the best throughput. The third step produced 284 additional proposals and only 60 additional accepted tokens compared with two steps. The extra sequential B50 predictions and wider verification windows cost more time than those hits saved.
+Plain HIP was fastest in that run. With MTP enabled, one step gave the best throughput. The third step produced 284 additional proposals and only 60 additional accepted tokens compared with two steps. The extra sequential B50 predictions and wider verification windows cost more time than those hits saved.
 
 ## Original single-step measurements at 4ca53b68
 
@@ -82,10 +110,11 @@ Stop the test server first. Use the same binary for the plain and MTP runs, or p
 
 ```bash
 out=$(mktemp -d)
-unset NEMO_MTP_B50 NEMO_MTP_STEPS NEMO_HIP_GRAPHS
+unset NEMO_MTP_B50 NEMO_MTP_STEPS NEMO_MTP_VOCAB NEMO_MTP_OVERLAP NEMO_HIP_GRAPHS
 BASE=${BASE:-build-hip/tintero}
-python3 tools/nemochonk/bench_mtp.py "$GGUF" --baseline "$BASE" --exe build-hip/tintero --head "$head" \
-  --steps 2 3 1 --throughput --compare-graphs --out "$out/paired.jsonl"
+python3 tools/nemochonk/check_b50.py "$head" --exe build-hip/nemo-mtp-b50
+NEMO_MTP_STATS=1 python3 tools/nemochonk/bench_mtp.py "$GGUF" --baseline "$BASE" --exe build-hip/tintero --head "$head" \
+  --steps 1 2 3 --throughput --compare-overlap --out "$out/paired.jsonl"
 python3 tools/nemochonk/bench_splitkv.py "$GGUF" --exe "$BASE" --boundaries --out "$out/base.jsonl"
 python3 - "$out/base.jsonl" >"$out/cases.txt" <<'PY'
 import json, sys
