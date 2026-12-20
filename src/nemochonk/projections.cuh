@@ -166,7 +166,7 @@ __global__ void project_q6_pair(const int8_t* x, const half* scales, DecodeTarge
 template<int Type>
 constexpr int expert_block = Type == 10 ? 84 : Type == 16 ? 66 : Type == 17 ? 74 : 98;
 
-template<int Type>
+template<int Type, bool Permute = false>
 __device__ __forceinline__ void unpack_expert(const uint8_t* p, int lane, uint32_t& a, uint32_t& c,
                                                float& da, float& minus) {
     if constexpr (Type == 10) {
@@ -180,19 +180,59 @@ __device__ __forceinline__ void unpack_expert(const uint8_t* p, int lane, uint32
     } else if constexpr (Type == 18) {
         const uint32_t aux = load4(p + 66 + (lane >> 2) * 4);
         const uint32_t signs = iq::signs8((aux >> ((lane & 3) * 7)) & 127);
-        a = iq::sign_u8x4_i8(grid3[p[2 + 2 * lane]], signs);
-        c = iq::sign_u8x4_i8(grid3[p[3 + 2 * lane]], signs >> 4);
+        a = iq::sign_u8x4_i8<Permute>(grid3[p[2 + 2 * lane]], signs);
+        c = iq::sign_u8x4_i8<Permute>(grid3[p[3 + 2 * lane]], signs >> 4);
         da = iq::ld_half_aligned2(p) * (.5f + float(aux >> 28)) * .5f;
     } else {
         int32_t lo, hi;
         float delta;
-        iq::decode8_i8<Type>(p, lane, da, lo, hi, delta);
+        iq::decode8_i8<Type, Permute>(p, lane, da, lo, hi, delta);
         a = lo;
         c = hi;
     }
 }
 
 #ifdef STRATA_USE_HIP
+// One token, one grid slice per selected expert. Each physical lane
+// accumulates adjacent logical lanes from project<Type, 1> independently.
+template<int Type, int Cols>
+__global__ void project_iq_decode(const uint8_t* const* routes, const int8_t* x, const half* scales, float* y) {
+    constexpr int rows = Cols == latent ? hidden : latent;
+    constexpr int parts = Cols == latent ? 2 : 4;
+    constexpr int blocks_per_iteration = Cols == latent ? 3 : 2;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int slot = blockIdx.y, start = Cols == latent ? 0 : slot * Cols;
+    const auto* p = routes[slot] + row * (Cols/256 * expert_block<Type>);
+    float sum[parts] = {};
+    #pragma unroll blocks_per_iteration
+    for (int b = 0; b < Cols; b += 256, p += expert_block<Type>) {
+        #pragma unroll
+        for (int j = 0; j < parts; ++j) {
+            const int g = threadIdx.x * parts + j;
+            uint32_t a, c;
+            float d, minus = 0;
+            unpack_expert<Type, true>(p, g, a, c, d, minus);
+            const int i = start + b + 8*g;
+            const float value = d * dot4(c, x+i+4, dot4(a, x+i));
+            sum[j] += __half2float(scales[i/32]) * value;
+        }
+    }
+    // Keep the 16, 8, 4, 2, 1 XOR tree. The low bits of the original
+    // lane number are now register indices, so the final adds are local.
+    #pragma unroll
+    for (int dist = 16/parts; dist; dist /= 2) {
+        #pragma unroll
+        for (int j = 0; j < parts; ++j)
+            sum[j] += __shfl_xor_sync(0xffffffff, sum[j], dist);
+    }
+    #pragma unroll
+    for (int dist = parts/2; dist; dist /= 2) {
+        #pragma unroll
+        for (int j = 0; j < dist; ++j) sum[j] += sum[j+dist];
+    }
+    if (!threadIdx.x) y[slot*rows + row] = sum[0];
+}
+
 template<int Type, int Tile, int Cols>
 __device__ __forceinline__ void project_expert_tile(const int* group, const uint8_t* const* routed,
                                                     const int8_t* x, const half* scales, float* y);
@@ -722,6 +762,22 @@ struct Projections {
     void apply(Weight w, float* y, int tokens, const uint8_t* const* routes, int fanout,
                bool* packed = nullptr) const {
         auto launch = [&]<int Type, int Tile>() {
+#ifdef STRATA_USE_HIP
+            if constexpr (Type == 16 || Type == 17 || Type == 18) {
+                if (gfx1201 && routes && tokens == selected) {
+                    if (w.cols == latent && w.rows == hidden && fanout == selected) {
+                        project_iq_decode<Type, latent><<<dim3(hidden/8,selected),dim3(16,8),0,stream>>>(
+                            routes, q, scales, y);
+                        return;
+                    }
+                    if (w.cols == hidden && w.rows == latent && fanout == 1) {
+                        project_iq_decode<Type, hidden><<<dim3(latent/16,selected),dim3(8,16),0,stream>>>(
+                            routes, q, scales, y);
+                        return;
+                    }
+                }
+            }
+#endif
             project<Type, Tile><<<dim3((w.rows + 3) / 4, (tokens + Tile - 1) / Tile), dim3(32, 4), 0, stream>>>(
                 w.data, w.cols, w.rows, w.stride / w.rows, q, scales, y, tokens, routes, fanout);
         };

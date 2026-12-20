@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For 64 Ki inputs, see [expert routing during decode](#expert-routing-during-decode), [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
+For 64 Ki inputs, see [IQ2 and IQ3 expert projections in decode](#iq2-and-iq3-expert-projections-in-decode), [expert routing during decode](#expert-routing-during-decode), [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -821,6 +821,43 @@ The [GPU tests](../../tests/nemochonk_cuda_test.cu) check all 512 logits and the
 To reproduce, use the [boundary comparison](#reproduce-the-comparison) with `--check-prefix` and the [repeated profile procedure](#reproduce-the-repeated-decode-profile), using `6ae45625` for the previous executable. The 16 requests matched all 1,078 greedy output IDs and stop reasons. Restoring the 2,713-token prefix reproduced the same 22 IDs. At 64 Ki the control and trace matched the previous prompt digest, all 29 output IDs and stop reason on every pass.
 
 The [forced-input check](#reproduce-long-graph-verification) used the original two-row router as its reference at six checkpoints through 256,000 positions. Single-token decode, four-row verification and rollback together matched all 120 vocabulary rows byte for byte (31,457,280 finite FP32 logits). All 48 greedy GPU winners matched the reference argmax. This checks correctness at full capacity without the B50 worker.
+
+## IQ2 and IQ3 expert projections in decode
+
+The [single-token kernel](../../src/nemochonk/projections.cuh) handles ten routed vectors on gfx1201 for IQ2_XXS, IQ2_XS and IQ3_XXS. The up projection shares a 768-element activation across the ten experts and computes two output rows per Wave32. The down projection reads a separate 4,096-element activation per expert and computes four rows per wave. Both use the existing GGUF layout and the RDNA4 byte permutation for grid signs. There are no additional weight copies or workspace allocations.
+
+Each lane keeps two or four independent FP32 accumulators. Each accumulator visits the same eight-weight groups in the same block order as one lane of the generic projection. Wave shuffles combine the high bits of the original lane index, then register additions combine the low bits. This preserves the original XOR reduction order down to the last addition. Q2_K and multi-token calls keep their existing paths.
+
+The [GPU test](../../tests/nemochonk_cuda_test.cu) compares both directions for each format against the generic projection. Eleven single-token calls use shuffled expert pointers and independent quantized inputs. The test compares every FP32 output byte, covering 1,605,120 values across the six shapes.
+
+### Single-token expert measurements
+
+On 2026-12-20 we compared the saved `583ec8ae` results with the specialized kernel on the same R9700. The DMix-Q2_K runs used greedy decoding, 512-token chunks and HIP graphs with B50 drafting off. All 14,336 expert pairs were resident and the measured requests uploaded no experts.
+
+| Uninstrumented metric | Generic | Specialized |
+| --- | ---: | ---: |
+| 16-request suite tok/s | 90.26 | 95.16 |
+| 64 Ki control tok/s | 83.24 | 87.45 |
+| 64 Ki control ms/step | 12.014 | 11.435 |
+| 64 Ki ten warm replays tok/s | 83.36 | 87.57 |
+
+Decode throughput rose **5.43%** on the short suite and **5.06%** at 64 Ki. Each build used one control process per workload. The first row includes warm-up and 1,062 timed steps. The 64 Ki control reserved 256,000 positions and included graph capture. The first pass and ten replays covered the same 28 decode positions each, for 308 timed steps in total.
+
+The separate rocprofv3 captures measured the following GPU durations in milliseconds per decode step with 65,536 tokens of input.
+
+| Projection | Calls/step | Generic | Specialized | Time saved |
+| --- | ---: | ---: | ---: | ---: |
+| IQ2_XS up | 19 | 0.580 | 0.349 | 39.87% |
+| IQ2_XXS up | 9 | 0.274 | 0.151 | 44.81% |
+| IQ2_XXS down | 18 | 0.451 | 0.330 | 26.77% |
+| IQ3_XXS down | 10 | 0.322 | 0.246 | 23.70% |
+| All routed projections | 56 | 1.627 | 1.076 | 33.87% |
+
+The specialized projections saved 0.551 ms of GPU time per step. Both traces recorded 828 GPU dispatches per step. The [trace analyzer](../../tools/nemochonk/summarize_hip.py) uses the number of output rows to classify the new kernels alongside the generic projections.
+
+To reproduce, use the [boundary comparison](#reproduce-the-comparison) with `--check-prefix` and the [repeated profile procedure](#reproduce-the-repeated-decode-profile), using `583ec8ae` as the reference. The 16 requests matched all 1,078 greedy output IDs and stop reasons. Restoring the 2,713-token prefix reproduced the same 22 IDs. At 64 Ki the control and trace matched the reference prompt digest, all 29 output IDs and the stop reason on every pass.
+
+The [forced-input test](#reproduce-long-graph-verification) used generic two-row projections as the reference at six checkpoints through 256,000 positions. Single-token decode, four-row verification and rollback matched all 120 vocabulary rows byte for byte (31,457,280 finite FP32 logits). All 48 greedy GPU winners matched. This test ran without the B50 worker. All three native tests and five Python tests passed on the R9700 host. The gfx1100 path received a syntax check only.
 
 ## Reproduce the kernel profile
 

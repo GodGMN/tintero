@@ -49,7 +49,7 @@ def requests(directory):
 
 
 def group(name, rows):
-    project = re.fullmatch(r"project<(\d+),\s*(\d+)>", name)
+    project = re.fullmatch(r"project(?:_iq_decode)?<(\d+),\s*(\d+)>", name)
     if name.startswith("project_expert<"):
         project = re.fullmatch(r"project_expert<(\d+),\s*\d+,\s*\d+>", name)
         rows *= 4  # Four adjacent output rows per wave.

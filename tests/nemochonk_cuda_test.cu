@@ -133,6 +133,16 @@ void grouped_projection_test(int type, int block) {
     if (type != 10 && std::string(props.gcnArchName).starts_with("gfx1201")) {
         mv.gfx1201 = true;
         compare.template operator()<16>();
+        check(cudaMemset(out.data, 0xff, count*rows*sizeof(float)));
+        for (int first = 0; first < count; first += nemo::selected) {
+            const int offset = first/fanout*Cols;
+            mv.q = q.data + offset;
+            mv.scales = scales.data + offset/32;
+            mv.apply(w, out.data + first*rows, nemo::selected, routes.data + first, fanout);
+        }
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref.data, out.data, count*rows*sizeof(float)))
+            throw std::runtime_error("single-token expert projection differs");
     }
 }
 
