@@ -89,8 +89,14 @@ def chunks(path, dispatches):
             elif kernel == "project_q6_tile":
                 rows *= 4  # Four adjacent output rows per wave.
                 name = "dense Q6_K"
-            elif kernel == "project_q6_group":
+            elif kernel in ("project_q6_group", "project_q6_pair"):
                 name = "dense Q6_K"
+            elif kernel == "project_q6_q8_group":
+                name = "dense Q6_K + Q8_0"
+            elif kernel in ("combine<false>", "norm_heads<false>"):
+                name = kernel.split("<")[0]
+            elif kernel in ("combine<true>", "norm_heads<true>"):
+                name = kernel.split("<")[0] + "_quantize"
             elif kernel.startswith("route_logits_tile<"):
                 name = "route_logits"
             elif kernel.startswith("index_keys_cached<"):
@@ -102,6 +108,12 @@ def chunks(path, dispatches):
                 extent = blocks
             elif name in ("quantize", "relu_quantize"):
                 extent = grid
+            elif name == "quantize_pair":
+                extent = grid // 2  # Two distinct inputs of the same width.
+            elif name == "norm_heads_quantize":
+                extent = grid
+            elif name == "combine_quantize":
+                extent = 768  # The latent vector spans three 256-thread passes.
             events.append((int(r["Start_Timestamp"]), int(r["End_Timestamp"]), name, extent))
     chunk = []
     for event in sorted(events):
@@ -142,14 +154,16 @@ def analyze(directory):
                 step_ns.append(batch[-1][1] - batch[0][0])
             elements = 0
             for start, end, name, extent in batch:
-                if name in ("quantize", "relu_quantize"):
+                if name in ("quantize", "relu_quantize", "quantize_pair", "norm_heads_quantize", "combine_quantize"):
                     elements = extent
-                if name in ("dense Q6_K", "head Q6_K"):
+                if name in ("dense Q6_K", "head Q6_K", "dense Q6_K + Q8_0"):
                     # Several projections may share the last quantized input.
                     n = 1 if name == "head Q6_K" else size
                     if not elements or elements % n:
                         raise ValueError("Unexpected Q6_K input layout")
                     shape = f"{elements//n}x{extent}"
+                    if name == "dense Q6_K + Q8_0":
+                        shape += " (includes Q8_0)"
                     shapes[shape] += end-start
                     calls[shape] += 1
                 counts[name] += 1

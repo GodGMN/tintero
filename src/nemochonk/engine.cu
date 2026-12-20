@@ -366,7 +366,15 @@ struct Engine::Impl {
         l2_queries_keys<<<dim3(heads*4,n),128, 0, w.mv.stream>>>(w.mixed);
         recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
                                                   b.decay.f32(), w.gate, w.out, n, snapshot, stride);
+#ifdef STRATA_USE_HIP
+        if (w.mv.gfx1201 && n == 1 && b.out.type == 14) {
+            norm_heads<true><<<heads,64,0,w.mv.stream>>>(w.out, b.norm.f32(), w.mv.q, w.mv.scales);
+            w.mv.apply(b.out, w.x, 1, nullptr, 1);
+            return;
+        }
+#endif
         norm_heads<<<n*heads,64, 0, w.mv.stream>>>(w.out, b.norm.f32());
+        w.mv(b.out, w.out, w.x, n);
     }
 
     void mqa(const Layer& b, State& s, int n, int visible, const int* position, bool verify) {
@@ -509,8 +517,8 @@ struct Engine::Impl {
     }
 #endif
 
-    void moe(const Layer& b, State& s, int n) {
-        w.mv(b.compress, w.routed, w.x, n);
+    void moe(const Layer& b, State& s, int n, bool compressed) {
+        if (!compressed) w.mv(b.compress, w.routed, w.x, n);
 #ifdef STRATA_USE_HIP
         if (w.mv.gfx1201 && resident && n >= 32) {
             // IQ projections adapt to each expert's live routes inside
@@ -527,6 +535,14 @@ struct Engine::Impl {
             w.mv(b.up_exps, w.x, w.up, count, w.pointers, selected);
             down(b.down_exps, w.up, w.down, count, w.pointers+count);
         }
+#ifdef STRATA_USE_HIP
+        if (w.mv.gfx1201 && n == 1 && b.expand.type == 14) {
+            combine<true><<<1,256,0,w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.x,
+                                                  w.mv.q, w.mv.scales);
+            w.mv.apply(b.expand, w.extra, 1, nullptr, 1);
+            return;
+        }
+#endif
         combine<<<n,256, 0, w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
         w.mv(b.expand, w.x, w.extra, n);
     }
@@ -583,24 +599,28 @@ struct Engine::Impl {
             if (b.routed()) route(b, s, n);
             auto input = w.mv.prepare(w.x, width, n);
 #ifdef STRATA_USE_HIP
-            if (!w.mv.grouped_decode(b, n, w.q, w.k, w.v, w.gate))
+            if (!w.mv.grouped_decode(b, n, w.q, w.k, w.v, w.gate, b.recurrent() ? w.alpha : w.mixed,
+                                     b.recurrent() ? w.beta : (visible > index_limit ? w.alpha : nullptr)))
 #endif
             {
                 input(b.q, w.q);
                 input(b.k, w.k);
                 input(b.v, w.v);
-                if (b.recurrent()) input(b.gate, w.gate);
+                if (b.recurrent()) {
+                    input(b.gate, w.gate);
+                    input(b.alpha, w.alpha);
+                    input(b.beta, w.beta);
+                } else {
+                    input(b.index_k, w.mixed);
+                    if (visible > index_limit) input(b.index_proj, w.alpha);
+                }
             }
             if (b.recurrent()) {
-                input(b.alpha, w.alpha);
-                input(b.beta, w.beta);
                 gdp(b, s, n, verify);
             } else {
-                input(b.index_k, w.mixed);
-                if (visible > index_limit) input(b.index_proj, w.alpha);
                 mqa(b, s, n, visible, position, verify);
+                w.mv(b.out, w.out, w.x, n);
             }
-            w.mv(b.out, w.out, w.x, n);
             write(w.streams, b.attn, w.x, nullptr, n, w.mv.stream);
             if (!b.ffn.read.data) continue;
 #ifdef STRATA_USE_HIP
@@ -610,9 +630,13 @@ struct Engine::Impl {
             else
 #endif
                 read(w.streams, b.ffn.read, b.ffn.norm, w.x, n, w.mv.stream);
-            w.mv(b.up, w.x, w.ff, n);
+            bool compressed = false;
+#ifdef STRATA_USE_HIP
+            compressed = w.mv.paired_decode(b, n, w.x, w.routed, w.ff);
+#endif
+            if (!compressed) w.mv(b.up, w.x, w.ff, n);
             down(b.down, w.ff, w.out, n);
-            if (b.routed()) moe(b, s, n);
+            if (b.routed()) moe(b, s, n, compressed);
             write(w.streams, b.ffn, w.out, b.routed() ? w.extra : nullptr, n, w.mv.stream);
         }
         if (verify) {

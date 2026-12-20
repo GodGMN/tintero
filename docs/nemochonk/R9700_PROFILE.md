@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For 64 Ki inputs, see [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions), [the direct decode profile](#decode-with-a-populated-64-ki-prefix) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
+For 64 Ki inputs, see [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -717,6 +717,49 @@ for n in 1 4; do
 done
 if grep -q 'disabling HIP graphs' "$out/check.log"; then exit 1; fi
 ```
+
+## Grouping projections for Q6_K decode
+
+The [single-token kernels](../../src/nemochonk/projections.cuh) keep the 210-byte Q6_K blocks, the two ordered products per lane and the Wave32 reduction. They use the existing quantization buffer. The vocabulary projection, multi-row verification and batched prefill retain their previous projection kernels.
+
+- In recurrent layers one dispatch computes Q/K/V, the gate and the two small Q8_0 projections for alpha and beta. In attention layers it computes Q/K/V and index K, adding the index projection only for sparse attention. Each wave computes one output row. All matrices share one input.
+- In the 28 routed layers the shared FFN and the latent compression each use a different 3,072-element input. We quantize both into separate slices in one dispatch and project both in a second dispatch. Quantization frees the FFN input buffer to hold the latent vector until the expert pass.
+- The [normalization kernels](../../src/nemochonk/kernels.cuh) for recurrent heads and combined expert results quantize their outputs before writing them to the projection workspace. This saves one dispatch for each following Q6_K projection. Other formats retain separate quantization.
+
+### Single-token controls
+
+On 2026-12-20 we compared `f6431a4d`, grouping alone and the complete change on the R9700 with DMix-Q2_K, 512-token chunks, HIP graphs enabled and B50 drafting off. Each build ran the [boundary suite](../../tools/nemochonk/bench_splitkv.py) once in that order. The 16 requests include warm-up, two rounds of arithmetic, JSON, code and retrieval, and five boundary prompts. Rates cover 1,062 decode steps after excluding each request's first output token.
+
+| Variant | Decode tok/s |
+| --- | ---: |
+| Previous HIP graphs | 80.91 |
+| Grouped attention and paired FFN projections | 84.71 |
+| Grouping plus fused quantization | 85.75 |
+
+Both variants matched the previous build on all 1,078 greedy output IDs and stop reasons. Restoring the 2,713-token prefix also reproduced the same 22 IDs. All experts remained resident. The final change improved aggregate throughput by 5.98% on this suite.
+
+### Populated 64 Ki prefix
+
+We compared the [previous HIP graph control](#hip-graphs-through-250-ki-positions) with the complete change using the same prompt digest and 256,000 positions reserved. Each process generated the same 29 IDs and stop reason 11 times. The control and rocprofv3 processes both reused all 65,536 prefix positions for each replay with zero expert uploads. Each rate covers 308 decode steps at the same 28 positions.
+
+| Metric | Previous | Grouped and fused |
+| --- | ---: | ---: |
+| Control decode tok/s | 71.78 | 75.76 |
+| Control ms/step | 13.931 | 13.199 |
+| Control tok/s on ten replays | 71.89 | 75.88 |
+| GPU dispatches/step | 1,052 | 856 |
+| Traced Q6_K and Q8_0 ms/step including vocabulary | 6.168 | 5.801 |
+| Traced vocabulary ms/step | 1.044 | 1.044 |
+
+Uninstrumented decode improved **5.54%** including graph creation. The [trace summary](../../tools/nemochonk/summarize_hip.py) counts mixed projections separately and includes the auxiliary rows in their shapes. Grouping Q8_0 with Q6_K removed 80 dispatches, pairing the FFN projections and their quantizations removed 56, and fusing normalization with quantization removed 60. These are GPU dispatches inside a step. Each step still submits one HIP graph and three direct kernel launches. The control prefill took 51.82 s versus 51.39 s previously. Each build had only one full prefill per control process.
+
+To reproduce, use the first two [boundary comparison commands](#reproduce-the-comparison) with `--check-prefix` and the [repeated profile procedure](#reproduce-the-repeated-decode-profile) with graphs enabled. Use `f6431a4d` for the previous executable. Include the warm-up in the 16-request aggregate above.
+
+### Q6_K parity checks
+
+The [GPU tests](../../tests/nemochonk_cuda_test.cu) compare mixed and paired projections with independent results, including the dense and sparse index paths. They compare quantized bytes and FP16 scales with separate normalization and quantization. All three NemoChonk CTests and five Python tests passed on the HIP test host. The gfx1100 build received a syntax check only.
+
+We repeated the [forced-input check](#reproduce-long-graph-verification) with the optimized single-row path and direct two-row verification as the reference. All five checkpoints through 256,000 positions passed. Across single-row decode, four-row verification and rollback, all 100 vocabulary rows matched bit for bit (26,214,400 FP32 logits), and all 40 GPU greedy winners matched. This checks correctness at full capacity without running the B50 worker.
 
 ## Reproduce the kernel profile
 

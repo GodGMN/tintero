@@ -45,6 +45,8 @@ Dense [Q6_K prefill with WMMA](R9700_PROFILE.md#q6_k-prefill-with-wmma) activate
 
 With all experts resident on gfx1201, the engine automatically reuses [HIP graphs](R9700_PROFILE.md#hip-graphs-through-250-ki-positions) for single-token steps with 32 through 256,000 visible positions. The first step in each range includes graph creation. For a 250 Ki session use `--max-context 256000`. Larger sessions switch to direct launches above that position. Set `NEMO_HIP_GRAPHS=0` before starting the process to run the same fused kernels with direct launches throughout.
 
+Single-token [Q6_K decode](R9700_PROFILE.md#grouping-projections-for-q6_k-decode) on gfx1201 groups the auxiliary Q8_0 projections with Q/K/V and pairs the shared FFN input projection with latent compression. The recurrent and expert outputs feed Q6_K directly from fused normalization and quantization. These paths work with direct launches and HIP graphs.
+
 Tested on 2026-12-19 with ROCm 10.0, HIP 7.15, a 32 GB R9700, Ryzen 9 9900X, 32 GB DDR5 and local NVMe. The DMix-Q2_K SHA-256 matched the table above. At 4,096 context and 512-token chunks the engine allocated 25,008 MiB of expert cache for 512 experts per routed layer. The engine preloads all 14,336 expert pairs before reporting READY when they fit.
 
 ```sh

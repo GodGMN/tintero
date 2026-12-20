@@ -149,7 +149,9 @@ __global__ void resident_routes(const int* ids, const uint8_t** pointers, const 
     pointers[count+i] = base + experts * up + id * down;
 }
 
-__global__ void combine(const float* x, const float* weights, const float* norm, float* y) {
+template<bool Quantize = false>
+__global__ void combine(const float* x, const float* weights, const float* norm, float* y,
+                        int8_t* q = nullptr, half* scales = nullptr) {
     int t = blockIdx.x;
     float ss = 0;
     for (int j = threadIdx.x; j < latent; j += blockDim.x) {
@@ -159,7 +161,12 @@ __global__ void combine(const float* x, const float* weights, const float* norm,
         ss += f * f;
     }
     float r = rsqrtf(sum_block(ss) / latent + 1e-5f);
-    for (int j = threadIdx.x; j < latent; j += blockDim.x) y[t * latent + j] *= r * norm[j];
+    for (int j = threadIdx.x; j < latent; j += blockDim.x) {
+        const int i = t * latent + j;
+        const float value = y[i] * (r * norm[j]);
+        if constexpr (Quantize) quantize_value(value, q, scales, i);
+        else y[i] = value;
+    }
 }
 
 // Three previous unfiltered samples per channel persist between chunks.
@@ -226,10 +233,13 @@ __global__ void recurrent(float* state, const float* mixed, const float* alpha, 
     for (int i = 0; i < 4; ++i) state[idx * 128 + i * 32 + lane] = s[i];
 }
 
-__global__ void norm_heads(float* x, const float* weight) {
+template<bool Quantize = false>
+__global__ void norm_heads(float* x, const float* weight, int8_t* q = nullptr, half* scales = nullptr) {
     const int i = blockIdx.x * 64 + threadIdx.x;
     float f = x[i];
-    x[i] = f * rsqrtf(sum_block(f*f) / 64 + 1e-5f) * weight[i % 1536];
+    const float value = f * rsqrtf(sum_block(f*f) / 64 + 1e-5f) * weight[i % 1536];
+    if constexpr (Quantize) quantize_value(value, q, scales, i);
+    else x[i] = value;
 }
 
 __global__ void layer_norm(float* x, const float* w, const float* b, int n) {

@@ -162,6 +162,24 @@ void fusion_test() {
         std::memcmp(scales.data, fused_scales.data, 2*n/32*sizeof(half)))
         throw std::runtime_error("fused activation quantization differs");
 
+    auto check_quantized = [&](int count) {
+        nemo::quantize<<<count/256,256>>>(ref.data, q.data, scales.data, count);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(q.data, fused.data, count) ||
+            std::memcmp(scales.data, fused_scales.data, count/32*sizeof(half)))
+            throw std::runtime_error("fused Q6_K input differs");
+    };
+    for (int i = 0; i < 64*nemo::heads; ++i) ref.data[i] = result.data[i] = sample();
+    nemo::norm_heads<<<nemo::heads,64>>>(ref.data, gains.data);
+    nemo::norm_heads<true><<<nemo::heads,64>>>(result.data, gains.data, fused.data, fused_scales.data);
+    check_quantized(64*nemo::heads);
+    Buffer<float> down(nemo::latent*nemo::selected), weights(nemo::selected);
+    std::generate_n(down.data, nemo::latent*nemo::selected, sample);
+    std::generate_n(weights.data, nemo::selected, sample);
+    nemo::combine<<<1,256>>>(down.data, weights.data, gains.data, ref.data);
+    nemo::combine<true><<<1,256>>>(down.data, weights.data, gains.data, result.data, fused.data, fused_scales.data);
+    check_quantized(nemo::latent);
+
     // Make every lane sensitive to which of the first two squares is
     // rounded before the FMA. Random inputs can hide this in the block sum.
     for (int i = 0; i < n; ++i) {
@@ -177,37 +195,64 @@ void fusion_test() {
         throw std::runtime_error("stream reduction order differs");
 }
 
-// Split the reference projection into four matrices with different row counts.
-// The prepared single-token input is still live in mv.
-void grouped_projection_test(const nemo::Projections& mv, nemo::Weight q6, const float* ref, float* result) {
-    auto slice = [&](int start, int count) {
-        auto part = q6;
-        part.data += start * (q6.stride/q6.rows);
+// Split the independent Q6_K and Q8_0 projections into uneven groups.
+void grouped_projection_test(nemo::Projections mv, nemo::Weight q6, nemo::Weight q8,
+                             float* x, const float* ref, float* result) {
+    auto slice = [](nemo::Weight part, int start, int count) {
+        part.data += start * (part.stride/part.rows);
+        part.stride = count * (part.stride/part.rows);
         part.rows = count;
-        part.stride = count * (q6.stride/q6.rows);
         return part;
     };
     nemo::Layer b;
-    b.q = slice(0, 8);
-    b.k = slice(8, 12);
-    b.v = slice(20, 4);
-    auto grouped = [&](int tokens) {
-        return mv.grouped_decode(b, tokens, result, result+8, result+20, result+24);
+    b.q = slice(q6, 0, 8);
+    b.k = slice(q6, 8, 12);
+    b.v = slice(q6, 20, 4);
+    b.index_k = b.alpha = slice(q8, 0, 24);
+    b.index_proj = b.beta = slice(q8, 24, 8);
+    auto grouped = [&](int tokens, bool second = true) {
+        return mv.grouped_decode(b, tokens, result, result+8, result+20, result+24,
+                                 result+32, second ? result+56 : nullptr);
     };
-    for (bool recurrent : {false, true}) {
-        if (recurrent) {
+    enum Mode { dense, sparse, recurrent };
+    for (Mode mode : {dense, sparse, recurrent}) {
+        if (mode == recurrent) {
             b.conv.data = q6.data;
-            b.gate = slice(24, 8);
+            b.gate = slice(q6, 24, 8);
         }
-        std::fill_n(result, q6.rows, 0.f);
-        if (!grouped(1)) throw std::runtime_error("expected grouped Q6_K");
+        std::fill_n(result, 64, 0.f);
+        if (!grouped(1, mode != dense)) throw std::runtime_error("expected grouped Q6_K");
         check(cudaDeviceSynchronize());
-        if (std::memcmp(ref, result, (recurrent ? 32 : 24)*sizeof(float)))
-            throw std::runtime_error("grouped Q6_K differs");
+        if (std::memcmp(ref, result, (mode == recurrent ? 32 : 24)*sizeof(float)) ||
+            std::memcmp(ref+32, result+32, (mode == dense ? 24 : 32)*sizeof(float)) ||
+            (mode == dense && !std::all_of(result+56, result+64, [](float f) { return f == 0; })))
+            throw std::runtime_error("grouped Q6_K and Q8_0 differ");
     }
     if (grouped(2)) throw std::runtime_error("grouped decode accepted multiple tokens");
     b.gate.type = 8;
     if (grouped(1)) throw std::runtime_error("grouped mixed weight types");
+
+    b.router.data = q6.data;
+    b.up = slice(q6, 0, 24);
+    b.compress = slice(q6, 24, 8);
+    Buffer<float> routed(nemo::width), expected(8), shared(nemo::width);
+    std::copy_n(x, nemo::width, shared.data);
+    for (int i = 0; i < nemo::width; ++i) routed.data[i] = x[nemo::width-1-i];
+    mv(b.compress, routed.data, expected.data, 1);
+    check(cudaMemset(result, 0xff, 24*sizeof(float)));
+    mv.q_capacity = 2*nemo::width-1;
+    if (mv.paired_decode(b, 1, shared.data, routed.data, result))
+        throw std::runtime_error("paired FFN accepted a short workspace");
+    mv.q_capacity = 2*nemo::width;
+    if (mv.paired_decode(b, 2, shared.data, routed.data, result))
+        throw std::runtime_error("paired FFN accepted multiple tokens");
+    if (!mv.paired_decode(b, 1, shared.data, routed.data, result))
+        throw std::runtime_error("expected paired FFN");
+    check(cudaDeviceSynchronize());
+    if (std::memcmp(ref, result, 24*sizeof(float)) || std::memcmp(expected.data, shared.data, 8*sizeof(float)))
+        throw std::runtime_error("paired FFN differs");
+    b.compress.type = 8;
+    if (mv.paired_decode(b, 1, x, routed.data, result)) throw std::runtime_error("paired mixed FFN");
 }
 #endif
 
@@ -303,7 +348,7 @@ void shared_input_test(int cols) {
             if (std::memcmp(ref.data, result.data, rows*sizeof(float)))
                 throw std::runtime_error("Q6_K decode differs from generic projection");
 #ifdef STRATA_USE_HIP
-            if (cols == nemo::width) grouped_projection_test(mv, q6, ref.data, result.data);
+            if (cols == nemo::width) grouped_projection_test(mv, q6, q8, x.data, ref.data, result.data);
 #endif
         }
     }

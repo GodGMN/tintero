@@ -82,18 +82,37 @@ __device__ __forceinline__ float q6_gemv(const uint8_t* p, int cols, const int8_
     return sum_warp(sum);
 }
 
-struct Q6Target {
+struct DecodeTarget {
     const uint8_t* weights;
     float* output;
     int rows;
 };
 
-// All matrices use the same quantized input and row stride. Scheduling their
-// rows together avoids draining the GPU between short projections.
-__global__ void project_q6_group(const int8_t* x, const half* scales,
-                                 Q6Target q, Q6Target k, Q6Target v, Q6Target gate) {
+// The small Q8_0 matrices share the Q6_K input. Run them first so that
+// their latency overlaps the much larger Q/K/V and gate projections.
+__global__ void project_q6_q8_group(const int8_t* x, const half* scales,
+                                 DecodeTarget q, DecodeTarget k, DecodeTarget v, DecodeTarget gate,
+                                 DecodeTarget aux, DecodeTarget second) {
     int row = blockIdx.x * 4 + threadIdx.y;
-    Q6Target target;
+    if (row < aux.rows + second.rows) {
+        const bool first = row < aux.rows;
+        const auto target = first ? aux : second;
+        if (!first) row -= aux.rows;
+        const int lane = threadIdx.x;
+        const uint8_t* p = target.weights + row*(width/32*34) + (lane>>2)*34;
+        float sum = 0;
+        #pragma unroll 4
+        for (int i = lane*8; i < width; i += 256, p += 272) {
+            const uint8_t* bytes = p + 2 + (lane&3)*8;
+            const int dot = dot4(load4(bytes+4), x+i+4, dot4(load4(bytes), x+i));
+            sum += __half2float(scales[i/32]) * (iq::ld_half_aligned2(p) * dot);
+        }
+        sum = sum_warp(sum);
+        if (!lane) target.output[row] = sum;
+        return;
+    }
+    row -= aux.rows + second.rows;
+    DecodeTarget target;
     if (row < q.rows) {
         target = q;
     } else if (row < q.rows + k.rows) {
@@ -108,6 +127,22 @@ __global__ void project_q6_group(const int8_t* x, const half* scales,
     }
     constexpr int stride = width/256 * 210;
     const float value = q6_gemv(target.weights + row*stride, width, x, scales);
+    if (!threadIdx.x) target.output[row] = value;
+}
+
+// Shared FFN and latent compression use different inputs of equal width.
+__global__ void quantize_pair(const float* shared, const float* routed, int8_t* q, half* scales) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    quantize_value(i < width ? shared[i] : routed[i-width], q, scales, i);
+}
+
+__global__ void project_q6_pair(const int8_t* x, const half* scales, DecodeTarget up, DecodeTarget compress) {
+    int row = blockIdx.x * 4 + threadIdx.y;
+    const bool routed = row >= up.rows;
+    const auto target = routed ? compress : up;
+    if (routed) row -= up.rows;
+    const int offset = routed ? width : 0;
+    const float value = q6_gemv(target.weights + row*(width/256*210), width, x+offset, scales+offset/32);
     if (!threadIdx.x) target.output[row] = value;
 }
 #endif
@@ -613,13 +648,28 @@ struct Projections {
 
     // Called after prepare(). Model validation fixes every input width at
     // 3072 and every output size here is a multiple of four.
-    bool grouped_decode(const Layer& b, int tokens, float* query, float* key, float* value, float* gate) const {
+    bool grouped_decode(const Layer& b, int tokens, float* query, float* key, float* value, float* gate,
+                        float* aux, float* second) const {
+        const Weight& a = b.recurrent() ? b.alpha : b.index_k;
+        const Weight& z = b.recurrent() ? b.beta : b.index_proj;
         if (!gfx1201 || tokens != 1 || b.q.type != 14 || b.k.type != 14 || b.v.type != 14 ||
-            (b.recurrent() && b.gate.type != 14)) return false;
-        const int rows = b.q.rows + b.k.rows + b.v.rows + b.gate.rows;
-        project_q6_group<<<rows/4, dim3(32,4), 0, stream>>>(q, scales, Q6Target{b.q.data, query, b.q.rows},
-            Q6Target{b.k.data, key, b.k.rows}, Q6Target{b.v.data, value, b.v.rows},
-            Q6Target{b.gate.data, gate, b.gate.rows});
+            (b.recurrent() && b.gate.type != 14) || a.type != 8 || (second && z.type != 8)) return false;
+        const int rows = b.q.rows + b.k.rows + b.v.rows + b.gate.rows + a.rows + (second ? z.rows : 0);
+        project_q6_q8_group<<<rows/4, dim3(32,4), 0, stream>>>(q, scales, DecodeTarget{b.q.data, query, b.q.rows},
+            DecodeTarget{b.k.data, key, b.k.rows}, DecodeTarget{b.v.data, value, b.v.rows},
+            DecodeTarget{b.gate.data, gate, b.gate.rows}, DecodeTarget{a.data, aux, a.rows},
+            DecodeTarget{z.data, second, second ? z.rows : 0});
+        return true;
+    }
+
+    bool paired_decode(const Layer& b, int tokens, float* x, const float* routed, float* ff) const {
+        if (!gfx1201 || tokens != 1 || !b.routed() || b.up.type != 14 || b.compress.type != 14 ||
+            q_capacity < 2*width) return false;
+        quantize_pair<<<2*width/256,256,0,stream>>>(x, routed, q, scales);
+        // Both inputs are now in the quantization workspace. Reuse x for
+        // the latent vector, which stays live through the shared down pass.
+        project_q6_pair<<<(b.up.rows+b.compress.rows)/4,dim3(32,4),0,stream>>>(q, scales,
+            DecodeTarget{b.up.data, ff, b.up.rows}, DecodeTarget{b.compress.data, x, b.compress.rows});
         return true;
     }
 #endif
