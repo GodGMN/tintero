@@ -86,6 +86,18 @@ def native(args, cases):
             raise RuntimeError(f"native engine stopped with {engine.returncode}")
 
 
+def draft_metrics(rows):
+    """Fixed-length native benchmarks commit one target token per verification round."""
+    decoded = accepted = offered = 0
+    for row in rows:
+        decoded += row["decode_tokens"]
+        accepted += row["accepted"]
+        offered += row["offered"]
+    rounds = decoded - accepted
+    return dict(verification_rounds=rounds, tokens_per_round=decoded / rounds if rounds else None,
+                acceptance_per_proposal=accepted / offered if offered else None)
+
+
 def main(argv=None, prog=None):
     parser = argparse.ArgumentParser(description=__doc__, prog=prog)
     parser.add_argument("model")
@@ -138,12 +150,20 @@ def main(argv=None, prog=None):
         elif name != "warmup":
             if len(row["tokens"]) != args.tokens:
                 raise RuntimeError(f"incomplete generation for {name}")
+            if args.draft and not args.server:
+                row.update(draft_metrics([row]))
             row["prompt"] = dict(cases)[name]
             rows[name] = row
             print(name, {k: v for k, v in row.items() if k not in ("tokens", "prompt")}, flush=True)
     if rows:
         speed = 1000 * sum(r["decode_tokens"] for r in rows.values()) / sum(r["decode_ms"] for r in rows.values())
         print(f"Decode {speed:.2f} tokens/s")
+        if args.draft and not args.server:
+            metrics = draft_metrics(rows.values())
+            acceptance = metrics["acceptance_per_proposal"]
+            rate = f"{acceptance:.2%}" if acceptance is not None else "n/a"
+            print(f"DFlash {metrics['verification_rounds']} rounds, "
+                  f"{metrics['tokens_per_round']:.3f} tokens/round, {rate} accepted")
         if args.save:
             args.save.write_text(json.dumps(rows, indent=2) + "\n")
 

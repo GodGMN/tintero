@@ -205,6 +205,62 @@ __device__ __forceinline__ float wy_dot16(const WyTile16& a, const WyTile16& b) 
     return sum;
 }
 
+// Full WY preparation tiles use the same dot order as the scan. Keep
+// the MMA output layout so the causal masks and decay stay identical.
+__device__ __forceinline__ void wy_gram_rdna4(float (&acc)[4][4], const __half lhs[32][136],
+                                              const __half keys[32][136], int r0, int tig) {
+    #pragma unroll 1
+    for (int k = 0; k < 128; k += 16) {
+        const auto a0 = wy_load16(&lhs[r0][k]);
+        const auto a1 = wy_load16(&lhs[r0 + 8][k]);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const auto b = wy_load16(&keys[g * 8 + 2 * tig + i][k]);
+                acc[g][i] += wy_dot16(a0, b);
+                acc[g][i + 2] += wy_dot16(a1, b);
+            }
+        }
+    }
+}
+
+// Each wave computes eight rows of W and U. Reuse four adjacent
+// columns of the right operand across all eight rows in a lane.
+__device__ __forceinline__ void wy_transform_rdna4(const __half t[32][40], const __half bk[32][136],
+                                                   const __half bv[32][136], __half* w, __half* u) {
+    const int r0 = (threadIdx.x >> 5) * 8, col = (threadIdx.x & 31) * 4;
+    for (int pass = 0; pass < 2; ++pass) {
+        const __half (*rhs)[136] = pass == 0 ? bk : bv;
+        __half* dst = pass == 0 ? w : u;
+        float acc[8][4] = {};
+        // Keep one K16 slice live at a time to avoid scratch spills on gfx1201.
+        #pragma unroll 1
+        for (int k = 0; k < 32; k += 16) {
+            WyTile16 b[4];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const __half2 pair = __halves2half2(rhs[k + 2 * j][col + i], rhs[k + 2 * j + 1][col + i]);
+                    __builtin_memcpy(&b[i].pair[j], &pair, sizeof(pair));
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const auto a = wy_load16(&t[r0 + r][k]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) acc[r][i] += wy_dot16(a, b[i]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) dst[(r0 + r) * 128 + col + i] = __float2half_rn(acc[r][i]);
+        }
+    }
+}
+
 // One 128-thread block owns 32 value rows of a 128-wide state.
 // Read full K16 operands from LDS instead of shuffling MMA fragments.
 __device__ __forceinline__ void recurrent_wy_scan_rdna4(

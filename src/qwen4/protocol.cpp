@@ -327,7 +327,9 @@ struct Session {
                 break;
             }
         }
-        if (gpu_model && gpu_model->has_draft() && prefix.images.empty() != images.empty()) return 0;
+        // DFlash2 skips prompts with pictures, so its rows exist only in text-only checkpoints.
+        // The MTP block reads every prompt, with picture rows overlaid, so its text rows agree.
+        if (gpu_model && gpu_model->has_dflash() && prefix.images.empty() != images.empty()) return 0;
         // Pictures are in prompt order, so the first one that differs ends the shared part.
         for (size_t k = 0; k < std::max(prefix.images.size(), images.size()); ++k) {
             const ImageKey* a = k < prefix.images.size() ? &prefix.images[k] : nullptr;
