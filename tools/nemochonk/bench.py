@@ -48,13 +48,15 @@ def read_line(proc):
     return line.split()
 
 
-def native(proc, ids, limit, *, expected_reuse=0):
+def native(proc, ids, limit, *, expected_reuse=0, progress=None):
     proc.stdin.write(f"GEN {limit} temperature=0 " + ",".join(map(str, ids)) + "\n")
     proc.stdin.flush()
     tokens = []
     while True:
         row = read_line(proc)
-        if row[0] == "T":
+        if row[0] == "PP" and progress is not None:
+            progress.append((int(row[1]), float(row[3])))
+        elif row[0] == "T":
             tokens.append(int(row[1]))
         elif row[0] == "DONE":
             if int(row[8]) != expected_reuse or int(row[2]) != len(ids) or int(row[1]) != len(tokens):

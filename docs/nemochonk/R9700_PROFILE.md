@@ -1,5 +1,7 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
+For the current long-prompt baseline, see [64 Ki prefill with 250 Ki reserved](#64-ki-prefill-with-250-ki-reserved).
+
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
 ## Uninstrumented throughput
@@ -358,6 +360,45 @@ python3 "$bench" "$GGUF" --exe "$NEW" --context 332800 --sizes 8160 49120 \
 python3 "$bench" "$GGUF" --exe "$NEW" --context 332800 --sizes 332768 --out "$out/max.jsonl"
 python3 "$bench" "$GGUF" --exe "$LONG_CONTROL" --context 332800 --sizes 332768 \
   --reference "$out/max.jsonl" --out "$out/maxref.jsonl"
+```
+
+## 64 Ki prefill with 250 Ki reserved
+
+On 2026-12-20 we profiled the HIP engine from `0b315e63` with rocprofv3 1.3.5 on the R9700. The DMix-Q2_K model used 512-token chunks and 25,008 MiB of resident experts. MTP was off. The request contained 65,536 tokens with a fresh prefix, 256,000 positions reserved and a 128-token output cap. The extra positions were empty. This measures a 64 Ki input from position zero. It does not measure decode with 250 Ki of history.
+
+The uninstrumented control reached **783.46 tokens/s** in prefill (83.649 s) and **68.64 tokens/s** in decode (407.899 ms for 28 steps after the first token). Startup took 17.54 s separately. The control, full-prefix replay and instrumented run matched all 29 generated IDs and the stop reason. The retrieved value was 595. Neither fresh run uploaded experts or reused a prefix. The trace took 84.455 s for prefill and 454.287 ms for decode. This is one control and one capture with the same executable. Use the control for throughput and the capture to attribute GPU work.
+
+### Prefill costs
+
+All times below are summed NemoChonk kernel durations in seconds. Each column covers 32 consecutive chunks. The last column gives the share of the 83.699 s total across 180,931 dispatches.
+
+| Work | 0–16 Ki | 16–32 Ki | 32–48 Ki | 48–64 Ki | Share |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Dense Q6_K and input packing | 6.494 | 6.532 | 6.545 | 6.552 | 31.21% |
+| Expert up and down projections | 4.088 | 4.112 | 4.126 | 4.105 | 19.63% |
+| Attention | 3.358 | 3.771 | 3.881 | 3.925 | 17.84% |
+| Index scores | 1.160 | 1.659 | 2.779 | 3.936 | 11.39% |
+| Router, selection and route grouping | 1.925 | 1.932 | 1.936 | 1.938 | 9.24% |
+| Index selection | 0.035 | 0.099 | 0.177 | 0.266 | 0.69% |
+| Other, including final logits | 2.078 | 2.095 | 2.098 | 2.100 | 10.00% |
+| Total | 19.136 | 20.198 | 21.542 | 22.823 | 100% |
+
+Dense Q6_K is the largest aggregate cost. Its 3,072 × 9,216 projection alone took 7.058 s. The largest increase with length came from scoring index keys, which accounted for 75.3% of the additional kernel time from the first to the last span. Attention and indexing together reached 35.6% in the final span. For long inputs, profile changes to `index_scores_tile<8>` and the batched attention kernel first. Keep the existing causal ranking, tie order and FP32 reductions as parity controls. Optimizing index selection alone addresses only 0.69% of total prefill time.
+
+### Decode at 64 Ki
+
+All 28 decode steps used direct launches above the 4,096-position graph limit. The 29,456 dispatches took 332.819 ms in total. Dense Q6_K accounted for 40.46% and the Q6_K vocabulary projection another 8.78%. Expert projections took 13.74% and attention with indexing took 13.30%. Across both phases, all 210,387 NemoChonk dispatches matched their HIP launch IDs. The totals exclude runtime copy and fill kernels.
+
+### Reproduce the long profile
+
+Use the GPU selection and environment described below. Keep the output directory separate from the short suite. The profiler verifies matching prompt digests, output IDs, stop reasons and expert residency. The summary includes the per-span breakdown under `spans`.
+
+```sh
+unset NEMO_MTP_B50 NEMO_HIP_GRAPHS
+out=$(mktemp -d)
+python3 tools/nemochonk/profile_hip.py "$GGUF" --exe build-hip/tintero \
+  --context 256000 --prompt-size 65536 --out "$out"
+python3 tools/nemochonk/summarize_hip.py "$out" > "$out/summary.json"
 ```
 
 ## Reproduce the kernel profile

@@ -1,11 +1,15 @@
 """Collect uninstrumented controls and a rocprofv3 trace for the resident engine."""
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
 
 from bench import Tokenizer, cases, chat, native, read_line
+from bench_context import prompt
+from summarize_hip import requests as validated_requests
 
 
 def prompts(model):
@@ -24,7 +28,8 @@ def sparse_prompt(tok):
 
 
 def run(args, inputs, trace):
-    cmd = [str(args.exe.resolve()), "--model", str(args.model), "--serve", "--max-context", "4096", "--chunk", "512"]
+    cmd = [str(args.exe.resolve()), "--model", str(args.model), "--serve", "--max-context", str(args.context),
+           "--chunk", "512"]
     if trace:
         cmd = ["rocprofv3", "--kernel-trace", "--memory-copy-trace", "--hip-runtime-trace",
                "-d", str(args.out), "-o", "nemo", "-f", "csv", "--", *cmd]
@@ -38,12 +43,22 @@ def run(args, inputs, trace):
                 if fields[0] == "READY":
                     break
             load = time.monotonic() - start
-            for iteration in range(1 if trace else 3):
+            for iteration in range(1 if trace or args.prompt_size else 3):
                 for name, ids, limit in inputs:
                     if iteration and name == "warm":
                         continue
-                    tokens, pp, tg, extra = native(proc, ids, limit)
+                    progress = []
+                    tokens, pp, tg, extra = native(proc, ids, limit, progress=progress)
+                    if not tokens or extra["done"][5] == "cancel":
+                        raise ValueError(f"Incomplete generation for {name}")
+                    if args.prompt_size and not trace:
+                        replay, _, _, info = native(proc, ids, limit, expected_reuse=len(ids))
+                        if replay != tokens or info["done"][5] != extra["done"][5]:
+                            raise ValueError("Prefix replay changed output IDs or stop reason")
+                        extra["replay"] = True
+                    digest = hashlib.sha256(",".join(map(str, ids)).encode()).hexdigest()
                     row = dict(case=name, iteration=iteration, ready_s=load, prompt=len(ids),
+                               context=args.context, prompt_sha256=digest, progress=progress,
                                output=tokens, pp_ms=pp, tg_ms=tg, **extra)
                     print(json.dumps(row), file=log, flush=True)
                     print(label, iteration, name, len(ids), len(tokens), pp, tg, flush=True)
@@ -63,8 +78,21 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--context", type=int, default=4096)
+    parser.add_argument("--prompt-size", type=int, help="profile one exact-length retrieval prompt and check replay")
     args = parser.parse_args()
+    if os.getenv("NEMO_MTP_B50"):
+        parser.error("unset NEMO_MTP_B50 for the single-GPU profile")
+    if args.prompt_size is not None and not 1 <= args.prompt_size <= args.context - 128:
+        parser.error("leave 128 positions for generation")
     args.out.mkdir(parents=True, exist_ok=True)
-    inputs = list(prompts(args.model))
+    if args.prompt_size:
+        ids = prompt(Tokenizer.from_gguf(args.model), args.prompt_size)
+        inputs = [("context", ids, 128)]
+    else:
+        inputs = list(prompts(args.model))
     for trace in (False, True):
         run(args, inputs, trace)
+    for case, phase, sizes, _, _ in validated_requests(args.out):
+        if phase == "decode":
+            print(f"{case}: matched {len(sizes)+1} output IDs and stop reason")

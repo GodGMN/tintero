@@ -11,14 +11,18 @@ from statistics import median
 def requests(directory):
     controls = [json.loads(line) for line in (directory / "control.jsonl").read_text().splitlines()]
     traced = [json.loads(line) for line in (directory / "trace.jsonl").read_text().splitlines()]
-    if [t["case"] for t in traced] != ["warm", "code", "long", "sparse"]:
+    cases = [t["case"] for t in traced]
+    if cases not in (["context"], ["warm", "code", "long", "sparse"]):
         raise ValueError("Incomplete trace")
     for t in traced:
         refs = [row for row in controls if row["case"] == t["case"]]
-        if len(refs) != (1 if t["case"] == "warm" else 3):
+        if len(refs) != (1 if t["case"] in ("warm", "context") else 3):
             raise ValueError("Incomplete controls")
+        if t["case"] == "context" and (not refs[0].get("replay") or not t.get("prompt_sha256")):
+            raise ValueError("Missing context digest or prefix replay")
         for r in [t, *refs]:
-            if (r["prompt"], r["output"]) != (t["prompt"], t["output"]):
+            if (any(r.get(key) != t.get(key) for key in ("prompt", "prompt_sha256", "context", "output"))
+                    or not r["output"] or r["done"][5] == "cancel" or r["done"][5] != t["done"][5]):
                 raise ValueError(f'Token mismatch for {t["case"]}')
             if int(r["done"][8]) or r["done"][9] != r["done"][10] or float(r["done"][11]):
                 raise ValueError("Unexpected prefix reuse or expert uploads")
@@ -100,6 +104,8 @@ def analyze(directory):
     for case, phase, sizes, control_ms, traced_ms in requests(directory):
         counts, times = Counter(), Counter()
         shapes, calls = Counter(), Counter()
+        spans = []
+        span_counts, span_times = Counter(), Counter()
         for i, size in enumerate(sizes):
             batch = next(batches, None)
             if not batch or batch[0][2:] != ("embed", size):
@@ -122,11 +128,21 @@ def analyze(directory):
                     calls[shape] += 1
                 counts[name] += 1
                 times[name] += end-start
+                if case == "context" and phase == "prefill":
+                    span_counts[name] += 1
+                    span_times[name] += end-start
+            # Compare the same number of full chunks as the causal prefix grows.
+            if span_counts and ((i+1) % 32 == 0 or i == len(sizes)-1):
+                subtotal = sum(span_times.values())
+                spans.append(dict(through=sum(sizes[:i+1]), kernel_ms=subtotal/1e6,
+                                  groups=breakdown(span_times, span_counts, subtotal)))
+                span_counts.clear()
+                span_times.clear()
         total = sum(times.values())
         yield dict(case=case, phase=phase, tokens=sum(sizes), control_ms=control_ms,
                    traced_ms=traced_ms, kernel_ms=total/1e6, launches=counts.total(),
                    groups=breakdown(times, counts, total),
-                   q6_shapes=breakdown(shapes, calls, total))
+                   q6_shapes=breakdown(shapes, calls, total), **({"spans": spans} if spans else {}))
     if next(batches, None):
         raise ValueError("Unaccounted dispatches")
     api, = directory.rglob("*hip_api_trace.csv")
