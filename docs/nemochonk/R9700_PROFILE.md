@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For 64 Ki inputs, see [IQ2 and IQ3 expert projections in decode](#iq2-and-iq3-expert-projections-in-decode), [expert routing during decode](#expert-routing-during-decode), [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
+For 64 Ki inputs, see [combined Q6_K and Q8_0 decode](#combined-q6_k-and-q8_0-decode), [IQ2 and IQ3 expert projections in decode](#iq2-and-iq3-expert-projections-in-decode), [expert routing during decode](#expert-routing-during-decode), [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -858,6 +858,43 @@ The specialized projections saved 0.551 ms of GPU time per step. Both traces rec
 To reproduce, use the [boundary comparison](#reproduce-the-comparison) with `--check-prefix` and the [repeated profile procedure](#reproduce-the-repeated-decode-profile), using `583ec8ae` as the reference. The 16 requests matched all 1,078 greedy output IDs and stop reasons. Restoring the 2,713-token prefix reproduced the same 22 IDs. At 64 Ki the control and trace matched the reference prompt digest, all 29 output IDs and the stop reason on every pass.
 
 The [forced-input test](#reproduce-long-graph-verification) used generic two-row projections as the reference at six checkpoints through 256,000 positions. Single-token decode, four-row verification and rollback matched all 120 vocabulary rows byte for byte (31,457,280 finite FP32 logits). All 48 greedy GPU winners matched. This test ran without the B50 worker. All three native tests and five Python tests passed on the R9700 host. The gfx1100 path received a syntax check only.
+
+## Combined Q6_K and Q8_0 decode
+
+The [mixed projection](../../src/nemochonk/projections.cuh) keeps one output row per Wave32 and the original dot products and FP32 reduction order. Trials with two and four rows per wave showed no consistent improvement on the R9700. The updated [decode path](../../src/nemochonk/engine.cu) instead combines work around the projection.
+
+- The normalized stream read quantizes the first input directly. The second stream read for the router stays in FP32.
+- In sparse attention the same block also computes the index query input from the normalized FP32 values in registers. It repeats the original 256-thread mean and variance reductions and writes a second 3,072-byte vector with independent FP16 scales. The mixed kernel uses this vector only for the 512 Q8_0 index query rows. The Q6_K rows and other Q8_0 rows use the first vector.
+- The index key stays in the idle FFN workspace until a single block normalizes it and stores the KV entry. The index query can therefore write directly to the score kernel's input. The [cache write](../../src/nemochonk/kernels.cuh) reads the live position during graph replay.
+- For recurrent layers, a 128-thread convolution block normalizes one Q or K head before storing it. V channels skip normalization. Multi-token convolution and verification retain their separate normalization step.
+
+### Measurements with the index query included
+
+On 2026-12-20 we compared the saved `3b9d6718` results with this version on the R9700. The DMix-Q2_K runs used greedy decoding, 512-token chunks and HIP graphs with B50 drafting off. All 14,336 expert pairs stayed resident with zero uploads during the measured requests.
+
+| Metric | Previous | Fused |
+| --- | ---: | ---: |
+| 16-request suite tok/s | 95.16 | 96.51 |
+| 64 Ki control tok/s | 87.45 | 89.08 |
+| 64 Ki control ms/step | 11.435 | 11.226 |
+| 64 Ki ten warm replays tok/s | 87.57 | 89.21 |
+| 64 Ki GPU dispatches/step | 828 | 724 |
+| Mixed kernel alone, GPU ms/step | 2.611 | 2.633 |
+| All mixed projections including index Q, GPU ms/step | 2.654 | 2.633 |
+| Projections with input and output processing, GPU ms/step | 3.069 | 3.026 |
+| Same processing including traced gaps, ms/step | 3.728 | 3.314 |
+
+Uninstrumented decode throughput rose **1.41%** on the short suite and **1.87%** at 64 Ki. Each build used one control process per workload. The short suite includes warm-up and 1,062 timed decode steps. The 64 Ki control reserved 256,000 positions and included graph capture. The first pass and ten replays covered the same 28 positions each, for 308 timed steps in total.
+
+The separate rocprofv3 traces show an increase in the mixed kernel's duration as it takes on 512 more output rows in each of the eight sparse attention layers. Including the previously separate Q8_0 index query, projection time fell **0.76%**. The larger gain comes from eliminating 104 dispatches per step. Each recurrent layer saves two and each sparse attention layer saves five.
+
+The final two rows cover 40 intervals per step. Each starts at the attention stream read and ends after Q/K normalization in recurrent layers or after the last of the cache write and index query in attention layers. The first measure sums kernel durations. The second sums elapsed intervals, including profiler overhead between launches. The latter overstates the saving seen in the uninstrumented control.
+
+To reproduce, use the [boundary comparison](#reproduce-the-comparison) with `--check-prefix` and the [repeated profile procedure](#reproduce-the-repeated-decode-profile), using `3b9d6718` as the reference. The 16 requests matched all 1,078 greedy output IDs and stop reasons. Restoring the 2,713-token prefix reproduced the same 22 IDs. At 64 Ki the control and trace matched the reference prompt digest, all 29 output IDs and the stop reason on every pass.
+
+The [GPU tests](../../tests/nemochonk_cuda_test.cu) compare quantized inputs, scales, FP32 router inputs and projection outputs byte for byte. They also check four convolution history updates and KV entries with direct and device-supplied positions. All three native tests and five Python tests passed on the R9700 host. The gfx1100 path received a syntax check only.
+
+The [forced-input test](#reproduce-long-graph-verification) compared single-token decode, four-row verification and rollback with direct two-row verification at six checkpoints through 256,000 positions. All 120 vocabulary rows matched byte for byte (31,457,280 finite FP32 logits), and all 48 GPU greedy winners matched the reference argmax. The B50 worker was off.
 
 ## Reproduce the kernel profile
 

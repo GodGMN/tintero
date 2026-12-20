@@ -357,14 +357,21 @@ struct Engine::Impl {
         // A batched convolution can contract later samples differently.
         // Match single-token decode and retain each possible rollback point.
         constexpr int stride = recurrent_bytes / sizeof(float);
-        for (int i = 0; i < (verify ? n : 1); ++i) {
-            convolution<<<channels/256,256,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q+i*width, w.k+i*9216,
-                                                           w.v+i*4608, w.mixed+i*channels, verify ? 1 : n);
-            if (verify && i+1 < n)
-                check(cudaMemcpyAsync(snapshot+i*stride+state_size, s.history, channels*3*sizeof(float),
-                                      cudaMemcpyDeviceToDevice, w.mv.stream));
+#ifdef STRATA_USE_HIP
+        if (w.mv.gfx1201 && n == 1) {
+            convolution<true><<<channels/128,128,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q, w.k, w.v, w.mixed, 1);
+        } else
+#endif
+        {
+            for (int i = 0; i < (verify ? n : 1); ++i) {
+                convolution<<<channels/256,256,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q+i*width, w.k+i*9216,
+                                                               w.v+i*4608, w.mixed+i*channels, verify ? 1 : n);
+                if (verify && i+1 < n)
+                    check(cudaMemcpyAsync(snapshot+i*stride+state_size, s.history, channels*3*sizeof(float),
+                                          cudaMemcpyDeviceToDevice, w.mv.stream));
+            }
+            l2_queries_keys<<<dim3(heads*4,n),128, 0, w.mv.stream>>>(w.mixed);
         }
-        l2_queries_keys<<<dim3(heads*4,n),128, 0, w.mv.stream>>>(w.mixed);
         recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
                                                   b.decay.f32(), w.gate, w.out, n, snapshot, stride);
 #ifdef STRATA_USE_HIP
@@ -378,13 +385,23 @@ struct Engine::Impl {
         w.mv(b.out, w.out, w.x, n);
     }
 
-    void mqa(const Layer& b, State& s, int n, int visible, const int* position, bool verify) {
-        layer_norm<<<n,128, 0, w.mv.stream>>>(w.mixed, b.k_norm.f32(), b.k_bias.f32(), 128);
-        store_kv<<<n,256, 0, w.mv.stream>>>(s.kv, w.k, w.v, w.mixed, pos, position);
+    void mqa(const Layer& b, State& s, int n, int visible, const int* position, bool verify, bool grouped) {
+#ifdef STRATA_USE_HIP
+        if (grouped) {
+            store_kv_decode<<<1,128,0,w.mv.stream>>>(s.kv, w.k, w.v, w.extra, b.k_norm.f32(), b.k_bias.f32(),
+                                                     pos, position);
+        } else
+#endif
+        {
+            layer_norm<<<n,128, 0, w.mv.stream>>>(w.mixed, b.k_norm.f32(), b.k_bias.f32(), 128);
+            store_kv<<<n,256, 0, w.mv.stream>>>(s.kv, w.k, w.v, w.mixed, pos, position);
+            if (visible > index_limit) {
+                layer_norm<<<n,256, 0, w.mv.stream>>>(w.x, b.q_norm.f32(), b.q_bias.f32(), width);
+                // Layer normalization changed x, so index_q needs fresh scales.
+                w.mv(b.index_q, w.x, w.mixed, n);
+            }
+        }
         if (visible > index_limit) {
-            layer_norm<<<n,256, 0, w.mv.stream>>>(w.x, b.q_norm.f32(), b.q_bias.f32(), width);
-            // Layer normalization changed x, so index_q needs fresh scales.
-            w.mv(b.index_q, w.x, w.mixed, n);
             // Split queries only. Each still ranks its entire causal prefix.
             const int queries = w.score_capacity / visible;
             for (int first = 0; first < n; first += queries) {
@@ -597,8 +614,15 @@ struct Engine::Impl {
         for (int l = 0; l < layers; ++l) {
             const Layer& b = model.block[l];
             State& s = states[l];
+            bool grouped = false;
 #ifdef STRATA_USE_HIP
-            if (w.mv.gfx1201 && n == 1) {
+            const bool sparse = !b.recurrent() && visible > index_limit;
+            grouped = w.mv.can_group(b, n, sparse);
+            if (grouped) {
+                read_decode<true><<<b.routed() ? 2 : 1,256,0,w.mv.stream>>>(w.streams, b.attn.read.f32(),
+                    b.attn.norm.f32(), nullptr, b.read.f32(), b.pre_norm.f32(), w.routed, w.mv.q, w.mv.scales,
+                    sparse ? b.q_norm.f32() : nullptr, sparse ? b.q_bias.f32() : nullptr);
+            } else if (w.mv.gfx1201 && n == 1) {
                 read_decode<<<b.routed() ? 2 : 1,256,0,w.mv.stream>>>(w.streams, b.attn.read.f32(),
                     b.attn.norm.f32(), w.x, b.read.f32(), b.pre_norm.f32(), w.routed);
             } else
@@ -614,12 +638,16 @@ struct Engine::Impl {
             deferred = resident && w.mv.can_pair(b, n) && b.down.type == 14;
 #endif
             if (b.routed() && !deferred) route(b, s, n);
-            auto input = w.mv.prepare(w.x, width, n);
 #ifdef STRATA_USE_HIP
-            if (!w.mv.grouped_decode(b, n, w.q, w.k, w.v, w.gate, b.recurrent() ? w.alpha : w.mixed,
-                                     b.recurrent() ? w.beta : (visible > index_limit ? w.alpha : nullptr)))
+            if (grouped) {
+                // Keep index K in the idle FFN workspace so index Q can
+                // write directly to the score kernel's input in this launch.
+                w.mv.grouped_decode(b, w.q, w.k, w.v, w.gate, b.recurrent() ? w.alpha : w.extra,
+                                    b.recurrent() ? w.beta : (sparse ? w.alpha : nullptr), sparse ? w.mixed : nullptr);
+            } else
 #endif
             {
+                auto input = w.mv.prepare(w.x, width, n);
                 input(b.q, w.q);
                 input(b.k, w.k);
                 input(b.v, w.v);
@@ -635,7 +663,7 @@ struct Engine::Impl {
             if (b.recurrent()) {
                 gdp(b, s, n, verify);
             } else {
-                mqa(b, s, n, visible, position, verify);
+                mqa(b, s, n, visible, position, verify, grouped);
                 w.mv(b.out, w.out, w.x, n);
             }
             write(w.streams, b.attn, w.x, nullptr, n, w.mv.stream);

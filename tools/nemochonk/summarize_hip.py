@@ -99,9 +99,11 @@ def chunks(path, dispatches):
                 name = "dense Q6_K + route selection"
             elif kernel == "project_q6_q8_group":
                 name = "dense Q6_K + Q8_0"
-            elif kernel in ("combine<false>", "norm_heads<false>"):
+            elif kernel in ("combine<false>", "norm_heads<false>", "read_decode<false>", "convolution<false>"):
                 name = kernel.split("<")[0]
-            elif kernel in ("combine<true>", "norm_heads<true>"):
+            elif kernel == "convolution<true>":
+                name = "convolution_l2"
+            elif kernel in ("combine<true>", "norm_heads<true>", "read_decode<true>"):
                 name = kernel.split("<")[0] + "_quantize"
             elif kernel.startswith("route_logits_tile<"):
                 name = "route_logits"
@@ -120,6 +122,8 @@ def chunks(path, dispatches):
                 extent = grid
             elif name == "combine_quantize":
                 extent = 768  # The latent vector spans three 256-thread passes.
+            elif name == "read_decode_quantize":
+                extent = 3072  # Each mixed projection input has the model width.
             events.append((int(r["Start_Timestamp"]), int(r["End_Timestamp"]), name, extent))
     chunk = []
     for event in sorted(events):
@@ -160,7 +164,8 @@ def analyze(directory):
                 step_ns.append(batch[-1][1] - batch[0][0])
             elements = 0
             for start, end, name, extent in batch:
-                if name in ("quantize", "relu_quantize", "quantize_pair", "norm_heads_quantize", "combine_quantize"):
+                if name in ("quantize", "relu_quantize", "quantize_pair", "norm_heads_quantize",
+                            "combine_quantize", "read_decode_quantize"):
                     elements = extent
                 if name.startswith("dense Q6_K") or name == "head Q6_K":
                     # Several projections may share the last quantized input.

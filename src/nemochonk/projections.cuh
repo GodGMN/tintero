@@ -92,8 +92,16 @@ struct DecodeTarget {
 // their latency overlaps the much larger Q/K/V and gate projections.
 __global__ void project_q6_q8_group(const int8_t* x, const half* scales,
                                  DecodeTarget q, DecodeTarget k, DecodeTarget v, DecodeTarget gate,
-                                 DecodeTarget aux, DecodeTarget second) {
+                                 DecodeTarget aux, DecodeTarget second, DecodeTarget index) {
     int row = blockIdx.x * 4 + threadIdx.y;
+    // The sparse index query has its own layer-normalized input.
+    if (row < index.rows) {
+        aux = index;
+        x += width;
+        scales += width/32;
+    } else {
+        row -= index.rows;
+    }
     if (row < aux.rows + second.rows) {
         const bool first = row < aux.rows;
         const auto target = first ? aux : second;
@@ -702,20 +710,26 @@ struct Projections {
         }
     }
 
-    // Called after prepare(). Model validation fixes every input width at
-    // 3072 and every output size here is a multiple of four.
-    bool grouped_decode(const Layer& b, int tokens, float* query, float* key, float* value, float* gate,
-                        float* aux, float* second) const {
+    bool can_group(const Layer& b, int tokens, bool sparse) const {
+        if (!gfx1201 || tokens != 1 || b.q.type != 14 || b.k.type != 14 || b.v.type != 14) return false;
+        if (b.recurrent()) return b.gate.type == 14 && b.alpha.type == 8 && b.beta.type == 8;
+        return b.index_k.type == 8 && (!sparse ||
+            (b.index_proj.type == 8 && b.index_q.type == 8 && q_capacity >= 2*width));
+    }
+
+    // read_decode has filled one or two width-sized quantized vectors.
+    // Model validation fixes every output size here at a multiple of four.
+    void grouped_decode(const Layer& b, float* query, float* key, float* value, float* gate,
+                        float* aux, float* second, float* index) const {
         const Weight& a = b.recurrent() ? b.alpha : b.index_k;
         const Weight& z = b.recurrent() ? b.beta : b.index_proj;
-        if (!gfx1201 || tokens != 1 || b.q.type != 14 || b.k.type != 14 || b.v.type != 14 ||
-            (b.recurrent() && b.gate.type != 14) || a.type != 8 || (second && z.type != 8)) return false;
-        const int rows = b.q.rows + b.k.rows + b.v.rows + b.gate.rows + a.rows + (second ? z.rows : 0);
+        const int rows = b.q.rows + b.k.rows + b.v.rows + b.gate.rows + a.rows +
+                         (second ? z.rows : 0) + (index ? b.index_q.rows : 0);
         project_q6_q8_group<<<rows/4, dim3(32,4), 0, stream>>>(q, scales, DecodeTarget{b.q.data, query, b.q.rows},
             DecodeTarget{b.k.data, key, b.k.rows}, DecodeTarget{b.v.data, value, b.v.rows},
             DecodeTarget{b.gate.data, gate, b.gate.rows}, DecodeTarget{a.data, aux, a.rows},
-            DecodeTarget{z.data, second, second ? z.rows : 0});
-        return true;
+            DecodeTarget{z.data, second, second ? z.rows : 0},
+            DecodeTarget{b.index_q.data, index, index ? b.index_q.rows : 0});
     }
 
     bool can_pair(const Layer& b, int tokens) const {

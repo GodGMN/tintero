@@ -43,8 +43,11 @@ __global__ void read_streams(const float3* streams, const float* read, const flo
 #ifdef STRATA_USE_HIP
 // Decode one or both normalized reads of the same stream state. Each block
 // retains its 12 values per lane across the original 256-thread reduction.
+template<bool Quantize = false>
 __global__ void read_decode(const float3* streams, const float* read, const float* gain, float* dst,
-                            const float* read2, const float* gain2, float* dst2) {
+                            const float* read2, const float* gain2, float* dst2,
+                            int8_t* q = nullptr, half* scales = nullptr,
+                            const float* norm = nullptr, const float* bias = nullptr) {
     if (blockIdx.x) {
         read = read2;
         gain = gain2;
@@ -66,7 +69,29 @@ __global__ void read_decode(const float3* streams, const float* read, const floa
     #pragma unroll
     for (int i = 0; i < items; ++i) {
         const int j = threadIdx.x + 256*i;
-        dst[j] = values[i] * (r * gain[j]);
+        values[i] *= r * gain[j];
+        if (Quantize && !blockIdx.x) quantize_value(values[i], q, scales, j);
+        else dst[j] = values[i];
+    }
+    if constexpr (Quantize) {
+        // Only the attention read feeds the mixed projection. The router
+        // still consumes the second read in FP32. Match layer_norm's two
+        // 256-thread reductions before quantizing the sparse query input.
+        if (blockIdx.x || !norm) return;
+        float s = 0;
+        for (float f : values) s += f;
+        const float mean = sum_block(s) / width;
+        s = 0;
+        for (float& f : values) {
+            f -= mean;
+            s += f*f;
+        }
+        const float inv = rsqrtf(sum_block(s) / width + 1e-6f);
+        #pragma unroll
+        for (int i = 0; i < items; ++i) {
+            const int j = threadIdx.x + 256*i;
+            quantize_value(values[i] * inv * norm[j] + bias[j], q, scales, width+j);
+        }
     }
 }
 #endif
@@ -243,6 +268,7 @@ __global__ void combine(const float* x, const float* weights, const float* norm,
 }
 
 // Three previous unfiltered samples per channel persist between chunks.
+template<bool Normalize = false>
 __global__ void convolution(float* history, const float* filter, const float* q, const float* k,
                             const float* v, float* mixed, int tokens) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -252,7 +278,12 @@ __global__ void convolution(float* history, const float* filter, const float* q,
         float f = c < width ? q[t*width+c] :
                   c < 4*width ? k[t*9216+c-width] : v[t*4608+c-4*width];
         float s = w.x * a + w.y * b + w.z * d + w.w * f;
-        mixed[t*channels+c] = s * sigmoid(s);
+        float value = s * sigmoid(s);
+        if constexpr (Normalize) {
+            // One 128-channel Q/K head per block, just like l2_queries_keys.
+            if (c < 4*width) value *= rsqrtf(sum_block(value*value) + 1e-6f);
+        }
+        mixed[t*channels+c] = value;
         a = b; b = d; d = f;
     }
     history[c] = a; history[channels+c] = b; history[2*channels+c] = d;
@@ -315,8 +346,7 @@ __global__ void norm_heads(float* x, const float* weight, int8_t* q = nullptr, h
     else x[i] = value;
 }
 
-__global__ void layer_norm(float* x, const float* w, const float* b, int n) {
-    x += blockIdx.x * n;
+__device__ __forceinline__ void normalize_layer(float* x, const float* w, const float* b, int n) {
     float s = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x) s += x[i];
     float mean = sum_block(s) / n;
@@ -328,6 +358,26 @@ __global__ void layer_norm(float* x, const float* w, const float* b, int n) {
     float r = rsqrtf(sum_block(s) / n + 1e-6f);
     for (int i = threadIdx.x; i < n; i += blockDim.x) x[i] = (x[i] - mean) * r * w[i] + b[i];
 }
+
+__global__ void layer_norm(float* x, const float* w, const float* b, int n) {
+    normalize_layer(x + blockIdx.x*n, w, b, n);
+}
+
+#ifdef STRATA_USE_HIP
+// The grouped query projection uses a separate output so the key can
+// stay live until this block writes the normalized index into the cache.
+__global__ void store_kv_decode(half* kv, const float* k, const float* v, float* index,
+                                const float* norm, const float* bias, int pos, const int* position) {
+    half* dst = kv + (position ? *position : pos) * 640;
+    const int j = threadIdx.x;
+    for (int i = j; i < 256; i += 128) {
+        dst[i] = __float2half(k[i]);
+        dst[256+i] = __float2half(v[i]);
+    }
+    normalize_layer(index, norm, bias, 128);
+    dst[512+j] = __float2half(index[j]);
+}
+#endif
 
 __global__ void store_kv(half* kv, const float* k, const float* v, const float* index, int pos,
                          const int* position = nullptr) {
