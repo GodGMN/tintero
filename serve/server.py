@@ -1996,7 +1996,8 @@ class Vision:
             check_cancel()
             if self.projections is not None:
                 self._ensure_encoder(cancel)
-            persistent = self.projection_id is not None and self._projection_assets_match()
+            persistent = (self.projections is not None and self.projection_id is not None
+                          and self._projection_assets_match())
             key = image_key(self.projection_id, original, data) if persistent else hashlib.sha256(data).hexdigest()
             if key in self.cache:
                 return self.cache[key]
