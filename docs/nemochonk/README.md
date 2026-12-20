@@ -33,7 +33,7 @@ An optional [MTP worker on Intel Arc Pro B50](B50_MTP.md) can propose one, two o
 
 For long prompts on a dedicated R9700, use [dmix-hip-325k.json](dmix-hip-325k.json) in the server command above. It sets **332,800 total positions** including the chat template, prompt, reasoning and answer. For example, reserve 4,096 positions for generation by keeping the formatted input within 328,704 tokens. The standard preset remains at 4,096.
 
-The [long-context test](R9700_PROFILE.md#long-context-memory-and-verification) used nearly all device memory. Check for `experts/layer=512` and `mode=resident` at startup. Other GPU users, driver versions and different weights can reduce the usable context. Lower `--max-context` if experts spill into on-demand mode. A larger context does not extend the graph replay range.
+The [long-context test](R9700_PROFILE.md#long-context-memory-and-verification) used nearly all device memory. Check for `experts/layer=512` and `mode=resident` at startup. Other GPU users, driver versions and different weights can reduce the usable context. Lower `--max-context` if experts spill into on-demand mode.
 
 On gfx1201 the [batched expert router](R9700_PROFILE.md#batched-expert-routing) computes scores for multiple tokens and experts together starting at eight tokens per chunk. It preserves the FP32 accumulation order and uses the existing workspace.
 
@@ -43,7 +43,7 @@ When both expert matrices use IQ2_XXS, IQ2_XS or IQ3_XXS, the [adaptive schedule
 
 Dense [Q6_K prefill with WMMA](R9700_PROFILE.md#q6_k-prefill-with-wmma) activates automatically on gfx1201 for eligible chunks of at least eight tokens. It uses the existing quantization workspace and preserves the accumulation order of the four-element dots. At 384 tokens or more, [weight packing](R9700_PROFILE.md#packing-q6_k-weights-for-long-prefill) shares unpacked weights across token tiles when the matrix fits in the existing expert workspace. The packed kernel [groups token tiles](R9700_PROFILE.md#q6_k-reuse-across-wmma-blocks) to reduce the activation working set.
 
-With all experts resident on gfx1201, the engine automatically reuses [HIP graphs](R9700_PROFILE.md#hip-graphs-and-kernel-fusion) for single-token steps with 32 through 4,096 visible positions. The first step in each range includes graph creation. Set `NEMO_HIP_GRAPHS=0` before starting the process to run the same fused kernels with direct launches.
+With all experts resident on gfx1201, the engine automatically reuses [HIP graphs](R9700_PROFILE.md#hip-graphs-through-250-ki-positions) for single-token steps with 32 through 256,000 visible positions. The first step in each range includes graph creation. For a 250 Ki session use `--max-context 256000`. Larger sessions switch to direct launches above that position. Set `NEMO_HIP_GRAPHS=0` before starting the process to run the same fused kernels with direct launches throughout.
 
 Tested on 2026-12-19 with ROCm 10.0, HIP 7.15, a 32 GB R9700, Ryzen 9 9900X, 32 GB DDR5 and local NVMe. The DMix-Q2_K SHA-256 matched the table above. At 4,096 context and 512-token chunks the engine allocated 25,008 MiB of expert cache for 512 experts per routed layer. The engine preloads all 14,336 expert pairs before reporting READY when they fit.
 

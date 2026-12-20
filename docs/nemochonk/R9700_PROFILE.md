@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For 64 Ki inputs, see [decode with a populated prefix](#decode-with-a-populated-64-ki-prefix) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
+For 64 Ki inputs, see [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions), [the direct decode profile](#decode-with-a-populated-64-ki-prefix) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -660,12 +660,63 @@ All 324,016 decode dispatches matched direct HIP launches, exactly 1,052 per ste
 ### Optimization candidates
 
 1. Benchmark the [grouped Q6_K decode](../../src/nemochonk/projections.cuh) separately. The 32 grouped 3,072 × 18,432 launches per step account for 2.423 ms, or 20.46% of all kernel time. That shape combines several projections sharing a quantized input. The vocabulary projection adds 1.044 ms. A duration trace alone cannot establish memory bandwidth saturation.
-2. Measure a long-context HIP graph against direct launches using the same output IDs and uninstrumented controls. [Graph replay](../../src/nemochonk/engine.cu) currently stops at 4,096 positions. Extending it requires handling the live causal length in [long key selection](../../src/nemochonk/kernels.cuh) and checking exact tie order. Simply increasing the replay limit would risk selecting future positions.
+2. Measure a long-context HIP graph against direct launches using the same output IDs and uninstrumented controls. At `bb14f648`, graph replay stopped at 4,096 positions. See the [extension and comparison](#hip-graphs-through-250-ki-positions) below.
 3. Within attention, prioritize `index_keys_long` (0.619 ms) and `index_scores` (0.513 ms). Split-KV and its merge together take 0.431 ms. No engine behavior changed in this profiling pass.
 
 ### Reproduce the repeated decode profile
 
 Follow the [long profile procedure](#reproduce-the-long-profile) with a fresh directory and add `--decode-runs 11` to the profiler command. This count includes the initial pass. The JSONL records contain the initial timing and the output IDs and DONE fields for each timed replay. The summarizer checks parity and full reuse, counts prefill once and sums all decode passes. For decode, divide `control_ms`, `traced_ms`, `kernel_ms` and `kernel_span_ms` by `tokens` for per-step averages. The default single-run mode retains the extra untimed control parity check.
+
+## HIP graphs through 250 Ki positions
+
+On resident gfx1201 targets, [decode and full verification windows](../../src/nemochonk/engine.cu) capture graphs on first use for each row count. The ranges start at 32 visible positions and end at 256, 2,048, 4,096, 8,192, 16,384 and 256,000. Each capture uses a score stride bounded by the configured context. Windows crossing from dense to sparse attention, partial verification windows and steps beyond 256,000 positions use direct launches.
+
+The [index scorer](../../src/nemochonk/kernels.cuh) launches at most 2,048 blocks of eight waves per query during replay. Each wave advances by the grid width until the live causal limit. Long key selection reads that same limit on device, including the starting offset of each slice of a verification window. The captured stride determines which selector can handle every replay. The order of dot products and the position order of tied keys are unchanged.
+
+### Decode at 64 Ki
+
+On 2026-12-20 we repeated the [64 Ki retrieval task](#decode-with-a-populated-64-ki-prefix) with DMix-Q2_K, a 256,000-position context, 512-token chunks and MTP off. Each process generated one answer and ten full-prefix replays, covering the same 28 decode positions each time. The first output ID comes from the prefill logits.
+
+| Uninstrumented control | Direct | HIP graphs |
+| --- | ---: | ---: |
+| Decode time for 308 steps (ms) | 4,471.768 | 4,290.639 |
+| Mean ms per step | 14.519 | 13.931 |
+| First pass tok/s | 68.80 | 70.79 |
+| Ten replays tok/s | 68.88 | 71.89 |
+| All passes tok/s | 68.88 | 71.78 |
+
+The same executable ran with graphs first and with `NEMO_HIP_GRAPHS=0` later. Throughput rose **4.22%** including capture. The first graph pass took 6.03 ms longer than the mean replay, which includes any other first-pass effects. Both controls and the graph trace matched the previous direct run's prompt digest, all 29 output IDs and stop reason on every pass. All 14,336 expert pairs stayed resident with zero uploads.
+
+With graphs, rocprofv3 recorded 308 calls to `hipGraphLaunch` and 924 direct kernel launches for decode. Each step submitted a graph and three direct launches, still executing 1,052 kernels in total. The traced run reached 62.95 tok/s. Dense Q6_K accounted for 41.78% of kernel time and the vocabulary projection for another 9.21%.
+
+### Parity at the context limit
+
+The [target check](../../tools/nemochonk/check_graphs.cpp) filled the KV cache through position 256,000 with forced inputs. It saved the prefix before eight-token windows ending at 4,100, 8,196, 16,388, 65,540 and 256,000 visible positions. With depth three configured, two-row verification always uses direct launches and provides the reference for each window.
+
+At each checkpoint we compared eight single-row outputs, eight rows from full four-row verification and four more rows after rejecting a deliberately altered proposal. All 100 vocabulary rows (26,214,400 finite FP32 logits) matched byte for byte. All 40 GPU greedy winners matched the reference argmax. Both widths reused their long graph from the 16 Ki boundary through the final position. This check exercised the R9700 verifier without a B50 draft worker. It measures correctness at the limit. The throughput measurements above use the 64 Ki prefix.
+
+All three NemoChonk CTests and five Python tests passed. The [GPU test](../../tests/nemochonk_cuda_test.cu) replays two slices of a four-row window with tied scores and sentinel values for future keys, then checks every score and selected index after moving forward and backward in the context.
+
+### Reproduce long graph verification
+
+Follow the [repeated profile procedure](#reproduce-the-repeated-decode-profile) with graphs enabled and with `NEMO_HIP_GRAPHS=0` in separate directories. Compare the control files for throughput. For the full-context check, use the [HIP test build](README.md#radeon-ai-pro-r9700-hip) and the same GGUF.
+
+```bash
+set -eo pipefail
+unset NEMO_HIP_GRAPHS NEMO_MTP_B50
+cmake --build build-hip --target nemochonk_graphs_check
+out=$(mktemp -d)
+PYTHONPATH=tools/nemochonk python3 - "$GGUF" >"$out/ids.txt" <<'PY'
+import sys
+from bench_context import Tokenizer, prompt
+print(*prompt(Tokenizer.from_gguf(sys.argv[1]), 256000))
+PY
+build-hip/nemochonk_graphs_check "$GGUF" <"$out/ids.txt" 2>&1 | tee "$out/check.log"
+for n in 1 4; do
+  grep -Fq "captured HIP graph up to 256000 positions (rows=$n)" "$out/check.log"
+done
+if grep -q 'disabling HIP graphs' "$out/check.log"; then exit 1; fi
+```
 
 ## Reproduce the kernel profile
 

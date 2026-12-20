@@ -30,7 +30,7 @@ public:
 
     bool launch(int visible, int remaining, int depth) const {
         if (mode != OverlapMode::adaptive) return mode == OverlapMode::on;
-        // Beyond the last HIP graph range, avoid starting a new probe
+        // Beyond 4 Ki positions, avoid starting a new probe
         // without room for two feedback cycles of full-sized windows.
         // Keep a productive chain running even across the boundary.
         constexpr int probe_windows = 2 * (miss_limit + recovery_hits);

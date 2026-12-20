@@ -390,6 +390,52 @@ void cached_index_test() {
     }
 }
 
+void graph_index_test() {
+    constexpr int stride = 256000, rows = 4;
+    Buffer<half> kv(stride*640);
+    Buffer<float> query(rows*512), weights(rows*4), scores(rows*stride);
+    Buffer<int> ids(rows*nemo::index_limit), ref(rows*nemo::index_limit), position(rows);
+    std::fill_n(query.data, rows*512, 0.f);
+    std::fill_n(weights.data, rows*4, 1.f);
+    check(cudaMemset(kv.data, 0, stride*640*sizeof(half)));
+    check(cudaDeviceSynchronize());
+    // Include repeated scores at the cutoff and a fully tied query.
+    for (int i = 0; i < stride; ++i) kv.data[i*640+512] = __float2half(float(i%31));
+    for (int i = 1; i < rows; ++i) query.data[i*512] = float(i);
+
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    // Simulate a workspace that can process only two verification rows at once.
+    for (int i = 0; i < rows; i += 2) {
+        nemo::score_index_rows(query.data+i*512, weights.data+i*4, kv.data, scores.data+i*stride,
+                               0, stride, 2, stream, position.data+i);
+        nemo::select_keys(scores.data+i*stride, ids.data+i*nemo::index_limit,
+                          0, stride, 2, stream, position.data+i);
+    }
+    check(cudaStreamEndCapture(stream, &graph));
+    check(cudaGraphInstantiate(&exec, graph, 0));
+    check(cudaGraphDestroy(graph));
+    for (int n : {16385, 65537, stride, 32771}) {
+        std::iota(position.data, position.data+rows, n-rows);
+        // Future keys would win selection if replay used the captured bound.
+        std::fill_n(scores.data, rows*stride, 1000.f);
+        check(cudaGraphLaunch(exec, nullptr));
+        nemo::index_keys<<<rows,256>>>(scores.data, ref.data, n-rows, stride);
+        check(cudaDeviceSynchronize());
+        for (int t = 0; t < rows; ++t)
+            for (int p = 0; p < stride; ++p)
+                if (scores.data[t*stride+p] != (p <= position.data[t] ? float(t*(p%31)) : 1000.f))
+                    throw std::runtime_error("graph score outside causal prefix");
+        if (!std::equal(ref.data, ref.data+rows*nemo::index_limit, ids.data))
+            throw std::runtime_error("graph index selection differs at " + std::to_string(n));
+    }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaStreamDestroy(stream));
+}
+
 void sparse_prefill_test() {
     constexpr int context = 65536, batch = 512, channels = 16*256;
     Buffer<float> query(batch*channels), ref(batch*channels), result(batch*channels);
@@ -594,6 +640,7 @@ int main() {
     route_prefill_test();
     index_score_test();
     cached_index_test();
+    graph_index_test();
     sparse_prefill_test();
     split_kv_test();
 #endif

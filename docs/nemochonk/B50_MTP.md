@@ -55,13 +55,13 @@ The next window is usable only when every draft and the next anchor match the ta
 
 - Start with lookahead enabled. Pause it after six consecutive extra predictions fail to produce a reusable window. A verification without an extra prediction does not count as a miss.
 - During serial execution, two consecutive windows with all drafts accepted allow a new attempt.
-- Beyond 4,096 visible positions, the end of the HIP graph range, a new attempt needs room for 16 full windows. This means at least 32, 48 or 64 remaining output tokens for depths one, two or three. A chain that already produced a usable window can continue across that boundary until it hits the miss limit.
+- Beyond 4,096 visible positions, a new attempt needs room for 16 full windows. This means at least 32, 48 or 64 remaining output tokens for depths one, two or three. A chain that already produced a usable window can continue across that boundary until it hits the miss limit.
 
 These are deterministic heuristics for the tested R9700 and B50. The output budget is the remaining request limit. The engine cannot predict an early stop. Use `0` or `1` to force either strategy.
 
 ### HIP Graphs
 
-Resident gfx1201 targets cache separate graphs by window width and visible position range (32–256, 257–2,048 and 2,049–4,096). Each replay receives the actual positions alongside the embeddings. Verification graphs cover the transformer, checkpoints, vocabulary projection and greedy selection. Short final windows, windows crossing into sparse attention, and positions outside the graph ranges use direct launches. Convolution runs one sample at a time to preserve FP32 rounding. Set `NEMO_HIP_GRAPHS=0` to disable capture and replay.
+Resident gfx1201 targets cache separate graphs by window width and [visible position range](R9700_PROFILE.md#hip-graphs-through-250-ki-positions) from 32 through 256,000 positions. Each replay receives the actual positions alongside the embeddings. Verification graphs cover the transformer, checkpoints, vocabulary projection and greedy selection. Short final windows, windows crossing into sparse attention, and positions outside the graph ranges use direct launches. Convolution runs one sample at a time to preserve FP32 rounding. Set `NEMO_HIP_GRAPHS=0` to disable capture and replay.
 
 The native handshake reports `gpus=2` and the requested depth in `mtp`. The two fields after the stop reason in `DONE` count accepted and proposed tokens. Proposed tokens include any discarded suffix. Any worker startup or protocol failure raises an error. Remove `NEMO_MTP_B50` and restart to use the target alone.
 

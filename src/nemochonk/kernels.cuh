@@ -259,16 +259,26 @@ __global__ void store_kv(half* kv, const float* k, const float* v, const float* 
 __global__ void index_scores(const float* q, const float* weights, const half* kv,
                              float* scores, int pos, int stride, const int* position = nullptr) {
     if (position) pos = *position;
-    const int t = blockIdx.y, p = blockIdx.x * 8 + threadIdx.y;
-    if (p > pos+t) return;
-    float sum = 0;
-    for (int h = 0; h < 4; ++h) {
-        float dot = 0;
-        for (int i = threadIdx.x; i < 128; i += 32)
-            dot += q[(t*4+h)*128+i] * __half2float(kv[p*640+512+i]);
-        sum += fmaxf(0.0f, sum_warp(dot)) * weights[t*4+h];
+    const int t = blockIdx.y;
+    for (int p = blockIdx.x*8 + threadIdx.y; p <= pos+t; p += gridDim.x*8) {
+        float sum = 0;
+        for (int h = 0; h < 4; ++h) {
+            float dot = 0;
+            for (int i = threadIdx.x; i < 128; i += 32)
+                dot += q[(t*4+h)*128+i] * __half2float(kv[p*640+512+i]);
+            sum += fmaxf(0.0f, sum_warp(dot)) * weights[t*4+h];
+        }
+        if (!threadIdx.x) scores[t*stride+p] = sum;
     }
-    if (!threadIdx.x) scores[t*stride+p] = sum;
+}
+
+inline void score_index_rows(const float* q, const float* weights, const half* kv, float* scores,
+                             int pos, int stride, int tokens, cudaStream_t stream, const int* position) {
+    // A replay can start anywhere in the long bucket. Bound the fixed grid
+    // and let each wave score more keys as the live prefix grows.
+    const int keys = position ? std::min(stride, 16384) : stride;
+    index_scores<<<dim3((keys+7)/8,tokens),dim3(32,8),0,stream>>>(
+        q, weights, kv, scores, pos, stride, position);
 }
 
 __device__ unsigned ordered(float f) {
@@ -454,7 +464,9 @@ inline void score_index_tile(const float* q, const float* weights, const half* k
 
 // Select the exact cutoff a byte at a time without retaining every key
 // in registers. Rank the final ties in increasing position order.
-__global__ void index_keys_long(const float* scores, int* output, int pos, int stride) {
+__global__ void index_keys_long(const float* scores, int* output, int pos, int stride,
+                                const int* position = nullptr) {
+    if (position) pos = *position;
     constexpr int threads = 1024, items = 16;
     const int n = pos + blockIdx.x + 1, tid = threadIdx.x;
     scores += blockIdx.x*stride;
@@ -523,14 +535,16 @@ __global__ void index_keys_long(const float* scores, int* output, int pos, int s
 
 inline void select_keys(const float* scores, int* output, int pos, int stride, int tokens,
                         cudaStream_t stream = nullptr, const int* position = nullptr) {
-    const int n = pos + tokens;
+    // Choose a kernel large enough for every replay, including when the
+    // first slice of a verification window starts below the bucket boundary.
+    const int n = position ? stride : pos + tokens;
     // More waves shorten a single query. In prefill many queries run in parallel.
     if (tokens == 1 && n <= 8192) {
         index_keys_cached<8><<<tokens, n <= 4096 ? 512 : 1024, 0, stream>>>(scores, output, pos, stride, position);
     } else if (n <= 16384) {
         index_keys_cached<16><<<tokens, n <= 4096 ? 256 : n <= 8192 ? 512 : 1024, 0, stream>>>(scores, output, pos, stride, position);
     } else {
-        index_keys_long<<<tokens,1024, 0, stream>>>(scores, output, pos, stride);
+        index_keys_long<<<tokens,1024, 0, stream>>>(scores, output, pos, stride, position);
     }
 }
 #endif

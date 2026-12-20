@@ -170,7 +170,10 @@ void write(float3* streams, const Residual& r, float* x, float* add, int n, cuda
 // Capture on a private stream, then replay on the engine's default stream
 // after embedding upload. Verification includes the vocabulary projection.
 struct DecodeGraphs {
-    cudaGraphExec_t exec[4][3]{};
+    // Keep distinct graphs for dense attention and each cached index
+    // selector. Above 16 Ki one grid-stride scorer covers the long range.
+    static constexpr std::array limits{256, index_limit, 4096, 8192, 16384, 256000};
+    cudaGraphExec_t exec[4][limits.size()]{};
     cudaStream_t stream = nullptr;
     bool enabled = false;
 
@@ -181,12 +184,12 @@ struct DecodeGraphs {
     }
 
     template<class F> bool replay(int visible, int rows, cudaStream_t& launch_stream, F capture) {
-        if (!enabled || visible < 32 || visible > 4096) return false;
+        if (!enabled || visible < 32 || visible > limits.back()) return false;
         // A window crossing the sparse threshold requires a mix of dense
         // and indexed rows. Launch it directly once at the transition.
         if (visible > index_limit && visible-rows < index_limit) return false;
-        const int slot = visible <= 256 ? 0 : visible <= index_limit ? 1 : 2;
-        constexpr int limits[] = {256, index_limit, 4096};
+        int slot = 0;
+        while (visible > limits[slot]) ++slot;
         auto& executable = exec[rows-1][slot];
         if (!executable) {
             cudaGraph_t graph = nullptr;
@@ -380,15 +383,15 @@ struct Engine::Impl {
                 int* indices = w.indices + first*index_limit;
                 const float* q = w.mixed + first*512;
                 const float* weights = w.alpha + first*4;
+                const int* start = position ? position+first : nullptr;
 #ifdef STRATA_USE_HIP
                 if (w.mv.gfx1201 && count >= index_query_tile) {
                     score_index_tile(q, weights, s.kv, w.scores, pos+first, visible, count, w.mv.stream);
                 } else
 #endif
-                    index_scores<<<dim3((visible+7)/8,count),dim3(32,8),0,w.mv.stream>>>(
-                        q, weights, s.kv, w.scores, pos+first, visible, position);
+                    score_index_rows(q, weights, s.kv, w.scores, pos+first, visible, count, w.mv.stream, start);
 #ifdef STRATA_USE_HIP
-                if (w.mv.gfx1201) select_keys(w.scores, indices, pos+first, visible, count, w.mv.stream, position);
+                if (w.mv.gfx1201) select_keys(w.scores, indices, pos+first, visible, count, w.mv.stream, start);
                 else
 #endif
                     index_keys<<<count,256, 0, w.mv.stream>>>(w.scores, indices, pos+first, visible);
@@ -551,7 +554,8 @@ struct Engine::Impl {
         stats.lookups += resident_lookups * n;
 #ifdef STRATA_USE_HIP
         auto capture = [&](int bound) {
-            compute(n, bound, reinterpret_cast<const int*>(w.embeddings+n*stride), verify);
+            // Even a one-token workspace must fit one row at the captured stride.
+            compute(n, std::min(bound, context), reinterpret_cast<const int*>(w.embeddings+n*stride), verify);
         };
         if (!graph || !graphs.replay(pos+n, n, w.mv.stream, capture))
 #endif
