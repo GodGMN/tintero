@@ -296,6 +296,70 @@ The two rocprofv3 traces have identical Q6_K shapes and projection counts. Dense
 
 The trace recorded 3,120 WMMA projections and 2,000 input transposes across ten prefill chunks including warm-up. Neither kernel ran in decode. At 2,713 tokens, dense Q6_K including packing fell from 53.0% to 35.6% of summed prefill kernel time. The 3,072 × 9,216 projection alone took 291.6 ms over 192 calls, down from 612.5 ms. The trace used the original control outputs for parity checks only.
 
+## IQ2 and IQ3 expert WMMA and long context
+
+On 2026-12-20 we compared `7de900e9` with `20ad7ee5` on the same R9700 with DMix-Q2_K, 512-token chunks and all 14,336 expert pairs resident. The Q6_K WMMA path is active in both builds.
+
+### Expert projections
+
+For chunks of 384 to 512 tokens, resident gfx1201 layers with IQ2_XXS, IQ2_XS or IQ3_XXS weights in both projections use tiles of 16 routes by 16 output rows. Shorter chunks and layers containing Q2_K retain the previous dispatch rules. The 16-route schedule still fits the attention index workspace. The kernel zeroes one half of each K16 input in turn to obtain two independent dot8 products. Each has the same scale, FP32 accumulator order and final reduction tree as the original projection. Results go to the original route slots.
+
+The rocprofv3 trace recorded 336 WMMA expert projections over six eligible chunks in the 870- and 2,713-token requests. A first experiment with eight-route WMMA tiles sped up the up projection but increased down projection time. The 16-route implementation improved both. The following times sum the routed projections over the 2,713-token prefill, excluding routing, quantization and scheduling.
+
+| Projection | Previous ms | WMMA ms | Time saved |
+| --- | ---: | ---: | ---: |
+| IQ2_XS up | 363.6 | 248.0 | 31.8% |
+| IQ2_XXS up | 172.5 | 117.5 | 31.9% |
+| IQ2_XXS down | 248.4 | 209.6 | 15.6% |
+| IQ3_XXS down | 140.7 | 117.2 | 16.7% |
+| All routed projections | 925.2 | 692.3 | 25.2% |
+
+### Uninstrumented measurements
+
+The [paired comparison](#reproduce-the-comparison) used 4,096 context and greedy sampling. The second pair reversed the order and added `--check-prefix` to the optimized run. Rates are medians over four rounds, except for the single 4,032-token probe. Startup is excluded.
+
+| Prompt tokens | Previous prefill tok/s | New prefill tok/s | Prefill gain | Previous decode tok/s | New decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard suite | 883.34 | 921.13 | +4.3% | 82.40 | 82.43 |
+| 870 | 934.80 | 983.83 | +5.2% | 81.12 | 81.04 |
+| 2,713 | 882.68 | 957.03 | +8.4% | 76.92 | 77.01 |
+| 4,032 | 871.07 | 950.22 | +9.1% | 77.02 | 76.88 |
+
+All 27 paired requests had matching input IDs, stop reasons and 1,836 output IDs. There was no timed prefix reuse or expert traffic. A separate replay of the 2,713-token prefix reproduced all 22 outputs. The [forced continuation check](../../tools/nemochonk/logits.cpp) matched all 7,077,888 finite FP32 logits byte for byte with both 128- and 512-token chunks. The latter exercises expert WMMA. Both CTests, five Python tests and eight HTTP smoke checks passed on the R9700. The gfx1100 path received a syntax check only. CUDA was untested.
+
+### Long-context memory and verification
+
+The eight attention layers store 640 FP16 values per position each, or 10 KiB per position in total. Previously the index scores also needed one FP32 value per chunk token per context position. The new implementation reuses the expert expansion buffer for scores and splits queries into batches that fit. Each query still searches its complete causal prefix. At 332,800 positions and a batch of 512, this removes a separate 650 MiB score allocation. The KV cache occupies 3,250 MiB and the expert cache occupies 25,008 MiB.
+
+Beyond 16,384 visible positions, the gfx1201 indexer scores up to eight queries per key load and selects the 2,048th ordered key with four byte histograms. It emits ties in position order. GPU tests compare scores bit for bit and check selected indices against the original implementation, including equal scores, signed zeros and 332,800 positions.
+
+The [325 Ki preset](dmix-hip-325k.json) reserves 332,800 total positions. We looked for the largest whole 512-token chunk count with all experts resident and at least the engine's 384 MiB reserve still free in a HIP allocation probe after graph creation. At 332,800 positions HIP reported 388 MiB free. At 333,312 it reported 382 MiB. Both probes loaded all experts and exercised 4,096 positions. Only the former ran a full-length prompt. A separate one-second DRM sample during the long prompt tests peaked at 31.51 GiB in use, leaving about 354 MiB by that counter. These measurements apply to the dedicated test machine.
+
+Each long test used a fresh prefill without prefix reuse and reserved 32 output tokens. After generation the engine restored the full prompt and repeated the same output. There were no expert uploads. The long preset also passed all eight HTTP smoke checks.
+
+| Input tokens | Reference prefill s | New prefill s | New prefill tok/s | New decode tok/s | Output IDs |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,160 | 9.81 | 9.12 | 894.6 | 73.9 | 29 |
+| 49,120 | 70.89 | 61.31 | 801.2 | 69.7 | 29 |
+| 332,768 | 675.13 | 644.42 | 516.4 | 52.8 | 32 |
+
+The first two rows compare the original build at 49,152 context to the optimized build at 332,800. Both returned the correct record value (595), with identical IDs and stop reasons. The 49,120-token gain includes the long-index changes. For 332,768 inputs we held the long-context changes constant and switched just the expert kernels. WMMA improved prefill throughput by 4.8%. All 32 output IDs, the length stop and the full prefix replay matched, bringing the total to 1,926 matching output IDs across 30 paired requests. The output budget ran out before the final answer in the largest case. This tests capacity and reproducibility only. Leave more space for generation in actual use.
+
+### Reproduce the long-context checks
+
+Use a fresh output directory and set `BASE`, `NEW` and `GGUF` to the original executable, optimized executable and DMix-Q2_K file. For the largest comparison, set `LONG_CONTROL` to a separate build of `7de900e9` with only the `else if` line that calls `grouped_moe<16>` removed from `src/nemochonk/engine.cu`. This selects the previous eight-route projections for large chunks. Run on an otherwise idle R9700. The [context probe](../../tools/nemochonk/bench_context.py) builds exact-length prompts, checks expert traffic and verifies a full prefix replay. Each JSONL row includes a prompt digest, generated IDs and stop reason. Use the same tokenizer and model on both sides.
+
+```sh
+out=$(mktemp -d)
+bench=tools/nemochonk/bench_context.py
+python3 "$bench" "$GGUF" --exe "$BASE" --context 49152 --sizes 8160 49120 --out "$out/base.jsonl"
+python3 "$bench" "$GGUF" --exe "$NEW" --context 332800 --sizes 8160 49120 \
+  --reference "$out/base.jsonl" --out "$out/new.jsonl"
+python3 "$bench" "$GGUF" --exe "$NEW" --context 332800 --sizes 332768 --out "$out/max.jsonl"
+python3 "$bench" "$GGUF" --exe "$LONG_CONTROL" --context 332800 --sizes 332768 \
+  --reference "$out/max.jsonl" --out "$out/maxref.jsonl"
+```
+
 ## Reproduce the kernel profile
 
 Use the [HIP build instructions](README.md), select the dedicated GPU using its UUID and stop other workloads on that device. Put rocprofv3 on PATH. Use a fresh output directory for each capture.

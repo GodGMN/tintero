@@ -2,7 +2,7 @@
 
 [L4 checks and benchmark results](RESULTS.md)
 
-Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. Both presets load the tokenizer from the GGUF and use the same Mistral v15 conversation format, including tool calls on IQ2_XXS. The presets select low reasoning effort, greedy decoding, 512-token prefill chunks and a 4,096-token context.
+Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. The presets load the tokenizer from the GGUF and use the same Mistral v15 conversation format, including tool calls on IQ2_XXS. They select low reasoning effort, greedy decoding and 512-token prefill chunks. The standard context is 4,096 tokens.
 
 | Preset | GGUF | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
@@ -29,7 +29,13 @@ The HIP build uses the same Wave32 reductions and packed signed dot products thr
 
 [Kernel profile, control timings and optimization priorities](R9700_PROFILE.md)
 
+For long prompts on a dedicated R9700, use [dmix-hip-325k.json](dmix-hip-325k.json) in the server command above. It sets **332,800 total positions** including the chat template, prompt, reasoning and answer. For example, reserve 4,096 positions for generation by keeping the formatted input within 328,704 tokens. The standard preset remains at 4,096.
+
+The [long-context test](R9700_PROFILE.md#long-context-memory-and-verification) used nearly all device memory. Check for `experts/layer=512` and `mode=resident` at startup. Other GPU users, driver versions and different weights can reduce the usable context. Lower `--max-context` if experts spill into on-demand mode. A larger context does not extend the graph replay range.
+
 On gfx1201 with all experts resident, [grouped MoE prefill](R9700_PROFILE.md#grouped-moe-prefill) starts automatically at 32 tokens per chunk. Shorter chunks and on-demand expert caches use the original projections.
+
+For chunks of at least 384 tokens, the grouped path uses [INT8 WMMA for IQ2 and IQ3 experts](R9700_PROFILE.md#iq2-and-iq3-expert-wmma-and-long-context) when both expert matrices use supported IQ formats.
 
 Dense [Q6_K prefill with WMMA](R9700_PROFILE.md#q6_k-prefill-with-wmma) activates automatically on gfx1201 for eligible chunks of at least eight tokens. It uses the existing quantization workspace and preserves the accumulation order of the four-element dots.
 
