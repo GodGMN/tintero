@@ -455,6 +455,38 @@ void split_kv_test() {
     check(cudaGraphExecDestroy(exec));
     check(cudaStreamDestroy(stream));
 }
+
+void route_prefill_test() {
+    using namespace nemo;
+    constexpr int batch = 512;
+    Buffer<float> x(batch*width), w(experts*width), bias(experts);
+    Buffer<float> ref(batch*experts), result(batch*experts + (experts+batch)*width + 1);
+    Buffer<int> ids(batch*selected), expected_ids(batch*selected);
+    Buffer<float> weights(batch*selected), expected_weights(batch*selected);
+    std::mt19937 rng(37);
+    for (int i = 0; i < batch*width; ++i) x.data[i] = (int(rng()%2049)-1024)/1997.f;
+    for (int i = 0; i < experts*width; ++i) w.data[i] = (int(rng()%2049)-1024)/7373.f;
+    // Include a tied token and identical rows on opposite sides of a tile.
+    std::fill_n(x.data, width, 0.f);
+    std::copy_n(w.data + 7*width, width, w.data + 8*width);
+    for (int i = 0; i < experts; ++i) bias.data[i] = i == 7 || i == 8 ? 1.f : 0.f;
+    for (int n : {8, 11, 31, 32, 37, 127, 128, 129, 135, 512}) {
+        route_logits<<<dim3(experts/4,n),dim3(32,4)>>>(x.data, w.data, ref.data);
+        choose<<<n,experts>>>(ref.data, bias.data, 3.16f, expected_ids.data, expected_weights.data);
+        const int capacity = n*experts + (experts+(n+7)/8*8)*width;
+        for (int limit : {capacity, n*experts}) {
+            check(cudaMemset(result.data, 0xff, (limit+1)*sizeof(float)));
+            route_prefill(x.data, w.data, result.data, limit, n, nullptr);
+            choose<<<n,experts>>>(result.data, bias.data, 3.16f, ids.data, weights.data);
+            check(cudaDeviceSynchronize());
+            if (!std::isnan(result.data[limit]) ||
+                std::memcmp(result.data, ref.data, n*experts*sizeof(float)) ||
+                std::memcmp(ids.data, expected_ids.data, n*selected*sizeof(int)) ||
+                std::memcmp(weights.data, expected_weights.data, n*selected*sizeof(float)))
+                throw std::runtime_error("batched routing differs at " + std::to_string(n));
+        }
+    }
+}
 #endif
 
 void route_test() {
@@ -555,6 +587,7 @@ int main() {
         grouped_projection_test<nemo::hidden>(type, block);
     }
     fusion_test();
+    route_prefill_test();
     index_score_test();
     cached_index_test();
     sparse_prefill_test();

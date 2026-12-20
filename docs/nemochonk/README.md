@@ -35,7 +35,9 @@ For long prompts on a dedicated R9700, use [dmix-hip-325k.json](dmix-hip-325k.js
 
 The [long-context test](R9700_PROFILE.md#long-context-memory-and-verification) used nearly all device memory. Check for `experts/layer=512` and `mode=resident` at startup. Other GPU users, driver versions and different weights can reduce the usable context. Lower `--max-context` if experts spill into on-demand mode. A larger context does not extend the graph replay range.
 
-On gfx1201 with all experts resident, [grouped MoE prefill](R9700_PROFILE.md#grouped-moe-prefill) starts automatically at 32 tokens per chunk. Shorter chunks and on-demand expert caches use the original projections.
+On gfx1201 the [batched expert router](R9700_PROFILE.md#batched-expert-routing) computes scores for multiple tokens and experts together starting at eight tokens per chunk. It preserves the FP32 accumulation order and uses the existing workspace.
+
+With all experts resident on gfx1201, [grouped MoE prefill](R9700_PROFILE.md#grouped-moe-prefill) starts automatically at 32 tokens per chunk. Shorter chunks and on-demand expert caches use the original expert projections.
 
 For chunks of at least 384 tokens, the grouped path uses [INT8 WMMA for IQ2 and IQ3 experts](R9700_PROFILE.md#iq2-and-iq3-expert-wmma-and-long-context) when both expert matrices use supported IQ formats.
 

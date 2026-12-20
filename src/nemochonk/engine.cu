@@ -418,7 +418,12 @@ struct Engine::Impl {
     }
 
     void route(const Layer& b, const State& s, int n) {
-        route_logits<<<dim3(experts/4,n),dim3(32,4), 0, w.mv.stream>>>(w.routed, b.router.f32(), w.scores);
+#ifdef STRATA_USE_HIP
+        if (w.mv.gfx1201 && n >= 8)
+            route_prefill(w.routed, b.router.f32(), w.scores, w.score_capacity, n, w.mv.stream);
+        else
+#endif
+            route_logits<<<dim3(experts/4,n),dim3(32,4), 0, w.mv.stream>>>(w.routed, b.router.f32(), w.scores);
         choose<<<n,experts, 0, w.mv.stream>>>(w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights);
         if (resident) {
             const int count = n*selected;

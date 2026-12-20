@@ -75,6 +75,8 @@ def chunks(path, dispatches):
                 name = "dense Q6_K"
             elif kernel == "project_q6_group":
                 name = "dense Q6_K"
+            elif kernel.startswith("route_logits_tile<"):
+                name = "route_logits"
             elif kernel.startswith("index_keys_cached<"):
                 name = "index_keys"
             else:

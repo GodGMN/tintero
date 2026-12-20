@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For the latest 64 Ki prefill results, see [packing Q6_K weights for long prefill](#packing-q6_k-weights-for-long-prefill).
+For the latest 64 Ki prefill results, see [batched expert routing](#batched-expert-routing).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -509,6 +509,44 @@ The control, prefix replay and trace matched all 29 reference output IDs and the
 The [GPU projection test](../../tests/nemochonk_cuda_test.cu) compares all output bits with fresh quantization for input widths 768, 1,536, 3,072, 4,096 and 12,288. It covers mixed Q6_K and Q8_0 projections, 383, 384, 385 and 512 tokens, and a workspace one byte too small. The three native tests and five Python tests passed. The gfx1100 build received a syntax check only.
 
 For both builds of [the logits probe](../../tools/nemochonk/logits.cpp), set the third argument of the Tintero engine constructor to `{.batch = 512}` to exercise weight packing. Four prompts of 2,046, 2,049, 2,713 and 4,032 tokens each continued for eight forced steps. All 9,437,184 finite FP32 logits matched byte for byte.
+
+## Batched expert routing
+
+The router multiplies an input matrix with 3,072 columns by the transpose of the 512 expert rows. The original kernel assigned one Wave32 to each token and expert pair. On gfx1201 each wave now shares input and weight loads across several dot products. Each output still follows the original 96 FP32 fused multiply-adds per lane and the same five XOR reduction steps. The sigmoid, bias, tie breaking, top-10 selection and normalization in `choose` are unchanged.
+
+| Tokens in chunk | Tokens × experts per wave | Data layout |
+| ---: | ---: | --- |
+| 1–7 | 1 × 1 | Original, including single-token decode |
+| 8–31 | 4 × 2 | Original |
+| 32–127 | 4 × 4 | Original |
+| 128–512 | 8 × 8 | Four interleaved rows per vector load |
+
+For 512 tokens, `pack_router` interleaves the weights and activations in 12 MiB after the 1 MiB of logits in the existing 80 MiB workspace. The last valid token fills incomplete tiles and only valid outputs are stored. The 4 × 4 kernel handles insufficient workspace. Other architectures keep the original router.
+
+### Measurements
+
+On 2026-12-20 we compared the [previous build at `7dcf1e1c`](#packing-q6_k-weights-for-long-prefill) and the batched router on the same R9700 with DMix-Q2_K and MTP off. Both used the [long profile procedure](#reproduce-the-long-profile) with 65,536 tokens from position zero, 256,000 positions reserved, 512-token chunks and all 14,336 expert pairs resident. Each build had one uninstrumented control and one rocprofv3 trace.
+
+| Metric | Previous | Batched |
+| --- | ---: | ---: |
+| Control prefill seconds | 60.605 | 54.089 |
+| Control prefill tokens/s | 1081.36 | 1211.63 |
+| Control decode tokens/s | 68.49 | 68.90 |
+| Router projection GPU ms | 7440.37 | 397.42 |
+| Router packing GPU ms | 0 | 91.19 |
+| Projection and packing share of prefill GPU time | 12.37% | 0.91% |
+| Top-10 selection GPU ms | 137.49 | 138.63 |
+| Total prefill kernel launches | 221,859 | 225,443 |
+
+Across 3,584 calls, router score computation including packing was 15.2 times faster. The separate top-10 selection was unchanged. The control saved 6.52 seconds per prompt and gained 12.0% in prefill throughput. GPU durations come from separate traces and other kernels varied between runs. The 28 decode steps still used the original router. The small decode difference is inconclusive.
+
+### Parity checks
+
+The 65,536-token control, full prefix replay and trace matched all 29 reference output IDs and the stop reason. There were no expert uploads during inference.
+
+The [GPU test](../../tests/nemochonk_cuda_test.cu) compares all 512 logits per token, the ten ordered expert IDs and their normalized weights bit for bit with the original kernel. The inputs include a zero vector, identical expert rows across a tile boundary and partial tiles. The test covers 8, 11, 31, 32, 37, 127, 128, 129, 135 and 512 tokens with both full and logits-only workspace. The three native tests and five Python tests passed. The gfx1100 build received a syntax check only.
+
+The [logits probe](../../tools/nemochonk/logits.cpp) used `{.batch = 512}` on both builds with 2,046, 2,049, 2,713 and 4,032 input tokens and eight forced continuation steps per case. All 9,437,184 finite FP32 vocabulary logits matched byte for byte.
 
 ## Reproduce the kernel profile
 

@@ -324,6 +324,79 @@ __global__ void route_logits(const float* x, const float* w, float* result) {
 }
 
 #ifdef STRATA_USE_HIP
+// Interleave four expert or token rows so a lane can load them at the
+// same K with a single float4. Pad the final token tile with its last row.
+__global__ void pack_router(const float* x, const float* w, float4* packed, int tokens) {
+    const int k = blockIdx.x*256 + threadIdx.x, row = blockIdx.y*4;
+    const float* src = row < experts ? w : x;
+    const int first = row < experts ? row : row-experts;
+    const int last = row < experts ? experts-1 : tokens-1;
+    packed[blockIdx.y*width + k] = make_float4(
+        src[min(first, last)*width + k],   src[min(first+1, last)*width + k],
+        src[min(first+2, last)*width + k], src[min(first+3, last)*width + k]);
+}
+
+// Each Wave32 computes a token-by-expert tile. Preserve the lane's sequence
+// of 96 FP32 FMAs and the XOR tree of route_logits for every output.
+template<int Rows, int Tokens, bool Packed>
+__global__ void route_logits_tile(const float* __restrict__ x, const float* __restrict__ w,
+                                  float* __restrict__ result, int tokens) {
+    const int row = (blockIdx.x*4 + threadIdx.y)*Rows, first = blockIdx.y*Tokens;
+    float sum[Tokens][Rows] = {};
+    #pragma unroll 2
+    for (int k = threadIdx.x; k < width; k += 32) {
+        float a[Rows], b[Tokens];
+        if constexpr (Packed) {
+            static_assert(Rows%4 == 0 && Tokens%4 == 0);
+            #pragma unroll
+            for (int i = 0; i < Rows; i += 4)
+                __builtin_memcpy(a+i, w + (row+i)*width + 4*k, sizeof(float4));
+            #pragma unroll
+            for (int i = 0; i < Tokens; i += 4)
+                __builtin_memcpy(b+i, x + (first+i)*width + 4*k, sizeof(float4));
+        } else {
+            #pragma unroll
+            for (int i = 0; i < Rows; ++i) a[i] = w[(row+i)*width + k];
+            #pragma unroll
+            for (int i = 0; i < Tokens; ++i) b[i] = x[min(first+i,tokens-1)*width + k];
+        }
+        #pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) sum[t][r] = fmaf(a[r], b[t], sum[t][r]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        if (first+t >= tokens) break;
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            float value = sum_warp(sum[t][r]);
+            if (!threadIdx.x) result[(first+t)*experts + row+r] = value;
+        }
+    }
+}
+
+inline void route_prefill(const float* x, const float* w, float* scores, int capacity, int tokens,
+                          cudaStream_t stream) {
+    // The part of the score workspace beyond the logits is free until
+    // selection completes. A later projection can reuse it on this stream.
+    const int padded = (tokens+7)/8*8;
+    if (tokens >= 128 && tokens*experts + (experts+padded)*width <= capacity) {
+        float* packed = scores + tokens*experts;
+        pack_router<<<dim3(width/256,(experts+padded)/4),256,0,stream>>>(
+            x, w, reinterpret_cast<float4*>(packed), tokens);
+        route_logits_tile<8,8,true><<<dim3(experts/32,padded/8),dim3(32,4),0,stream>>>(
+            packed + experts*width, packed, scores, tokens);
+    } else if (tokens >= 32) {
+        route_logits_tile<4,4,false><<<dim3(experts/16,(tokens+3)/4),dim3(32,4),0,stream>>>(
+            x, w, scores, tokens);
+    } else {
+        route_logits_tile<2,4,false><<<dim3(experts/8,(tokens+3)/4),dim3(32,4),0,stream>>>(
+            x, w, scores, tokens);
+    }
+}
+
 // Transpose each group of 16 tokens into the native gfx1201 WMMA layout.
 // Each half-wave supplies eight consecutive K bytes per token. Keep scales
 // contiguous across tokens, repeating the last valid token for tail lanes.
