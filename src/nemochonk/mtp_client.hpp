@@ -1,0 +1,111 @@
+#pragma once
+
+#include "model.hpp"
+
+#include <cerrno>
+#include <cstdlib>
+#include <span>
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+#include <filesystem>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#endif
+
+namespace nemo {
+
+// Keep the SYCL runtime out of the HIP process. One private full-duplex
+// socket carries [position, count, predict], token IDs, FP32 states and
+// one reply (-1 for a KV-only update, otherwise the draft token).
+class MtpClient {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    int fd = -1;
+    pid_t pid = -1;
+    bool pending = false;
+
+    void send_all(const void* data, size_t bytes) {
+        auto p = static_cast<const char*>(data);
+        while (bytes) {
+            auto n = ::send(fd, p, bytes, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) throw std::runtime_error("MTP worker disconnected");
+            bytes -= n;
+            p += n;
+        }
+    }
+
+    int receive() {
+        int result;
+        for (size_t offset = 0; offset < sizeof(result);) {
+            auto n = ::recv(fd, reinterpret_cast<char*>(&result) + offset, sizeof(result) - offset, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) throw std::runtime_error("MTP worker failed");
+            offset += n;
+        }
+        return result;
+    }
+#endif
+public:
+    MtpClient() = default;
+    MtpClient(const MtpClient&) = delete;
+    MtpClient& operator=(const MtpClient&) = delete;
+    ~MtpClient() {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (fd >= 0) close(fd);
+        if (pid > 0)
+            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+            }
+#endif
+    }
+
+    void start(const char* model, int context) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        auto dir = std::filesystem::read_symlink("/proc/self/exe").parent_path();
+        auto path = (dir / "nemo-mtp-b50").string();
+        std::string file = model, size = std::to_string(context);
+        char* args[] = {path.data(), file.data(), size.data(), nullptr};
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair))
+            throw std::runtime_error("cannot open MTP socket");
+        fd = pair[0];
+        posix_spawn_file_actions_t actions;
+        int rc = posix_spawn_file_actions_init(&actions);
+        if (!rc) {
+            rc = posix_spawn_file_actions_adddup2(&actions, pair[1], STDIN_FILENO);
+            if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, pair[1], STDOUT_FILENO);
+            if (!rc) rc = posix_spawn(&pid, path.c_str(), &actions, nullptr, args, environ);
+            posix_spawn_file_actions_destroy(&actions);
+        }
+        close(pair[1]);
+        if (rc) throw std::runtime_error("cannot start " + path + ": " + std::strerror(rc));
+        if (receive() != -1) throw std::runtime_error("invalid MTP startup");
+#else
+        throw std::runtime_error("B50 MTP requires a Linux HIP build");
+#endif
+    }
+
+    int update(int pos, std::span<const int> ids, std::span<const float> states, bool predict, bool defer = false) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (states.size() != ids.size() * width) throw std::logic_error("wrong MTP state size");
+        // Overlap KV construction with the next HIP prefill chunk. The worker
+        // reads a private copy and never has more than one outstanding reply.
+        if (pending && receive() != -1) throw std::runtime_error("invalid MTP prefill response");
+        pending = false;
+        int msg[] = {pos, int(ids.size()), predict};
+        send_all(msg, sizeof(msg));
+        send_all(ids.data(), ids.size_bytes());
+        send_all(states.data(), states.size_bytes());
+        if (!predict && defer) {
+            pending = true;
+            return -1;
+        }
+        int result = receive();
+        if (predict ? result < 0 || result >= vocab : result != -1) throw std::runtime_error("invalid MTP response");
+        return result;
+#else
+        throw std::logic_error("MTP not available");
+#endif
+    }
+};
+} // namespace nemo

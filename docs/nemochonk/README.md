@@ -29,6 +29,8 @@ The HIP build uses the same Wave32 reductions and packed signed dot products thr
 
 [Kernel profile, control timings and optimization priorities](R9700_PROFILE.md)
 
+An optional [MTP worker on Intel Arc Pro B50](B50_MTP.md) drafts one token at a time for the R9700 to verify. It requires separate head weights and a Linux SYCL build. The standard presets keep drafting off.
+
 For long prompts on a dedicated R9700, use [dmix-hip-325k.json](dmix-hip-325k.json) in the server command above. It sets **332,800 total positions** including the chat template, prompt, reasoning and answer. For example, reserve 4,096 positions for generation by keeping the formatted input within 328,704 tokens. The standard preset remains at 4,096.
 
 The [long-context test](R9700_PROFILE.md#long-context-memory-and-verification) used nearly all device memory. Check for `experts/layer=512` and `mode=resident` at startup. Other GPU users, driver versions and different weights can reduce the usable context. Lower `--max-context` if experts spill into on-demand mode. A larger context does not extend the graph replay range.
@@ -87,7 +89,7 @@ With the server running, use `python3 tools/nemochonk/smoke.py` to check chat, t
 - The model file is mapped read-only. Input embeddings still come from the mapping in both modes. The OS caches file pages in RAM and reads evicted pages from storage. Use a local SSD. On Linux the disk figure in `DONE` is the change in the process's physical read counter during the request, including embeddings. Other platforms currently report zero.
 - Set `--vram-gb`, `--cache-gb` or `--ram-gb` in the preset's `args`. These respectively cap engine allocations on the GPU, persistent GPU expert slots, and the model's target working set of mapped expert pairs. The RAM setting excludes the file header, embeddings, staging buffers, page boundaries and unrelated OS cache. Without a RAM limit the OS manages eviction. Reserve memory for the driver, desktop and other applications.
 - `--chunk` sets the prefill batch (up to 512). Increasing it uses more workspace. Context length also consumes memory. The GGUF's training context is not a guarantee of available memory or tested accuracy.
-- One active conversation, streaming, STOP, exact prompt-prefix reuse, seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No vision, multi-GPU, simultaneous slots, adapters or draft model support.
+- One active conversation, streaming, STOP, exact prompt-prefix reuse, seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No vision, target sharding, simultaneous slots or adapters.
 
 ## Reproducing comparisons
 

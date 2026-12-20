@@ -57,6 +57,10 @@ def run(args):
             if args.check_prefix:
                 # The last measured request is the sparse retrieval prompt.
                 # Restore its checkpoint after decode has advanced the KV position.
+                # Skipped boundary cases still update the loop variables.
+                ids = row["ids"]
+                name = row["case"]
+                limit = next(cap for label, _, cap in examples if label == name)
                 replay, _, _, info = native(proc, ids, limit, expected_reuse=len(ids))
                 if replay != tokens or info["done"][5] != row["done"][5] or info["done"][9:11] != row["done"][9:11]:
                     raise ValueError(f"Prefix restore changed the output or expert traffic for {name}")

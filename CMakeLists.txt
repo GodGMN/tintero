@@ -330,6 +330,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(${nemo_test} tests/nemochonk_cuda_test.cu)
   if(STRATA_ENABLE_HIP)
     target_link_libraries(${nemo_test} PRIVATE ik2_kernels)
+    # Requires real model weights and forced continuations, outside CTest.
+    add_executable(nemochonk_mtp_check EXCLUDE_FROM_ALL tools/nemochonk/check_mtp.cpp
+      src/nemochonk/engine.cu src/nemochonk/model.cpp)
+    target_link_libraries(nemochonk_mtp_check PRIVATE ik2_kernels)
   endif()
   add_test(NAME ${nemo_test} COMMAND ${nemo_test})
   set_tests_properties(${nemo_test} PROPERTIES SKIP_RETURN_CODE 77)

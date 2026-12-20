@@ -185,7 +185,8 @@ __global__ void l2_queries_keys(float* mixed) {
 }
 
 __global__ void recurrent(float* state, const float* mixed, const float* alpha, const float* beta,
-                          const float* bias, const float* decay, const float* gate, float* out, int tokens) {
+                          const float* bias, const float* decay, const float* gate, float* out, int tokens,
+                          float* anchor = nullptr) {
     const int lane = threadIdx.x, h = blockIdx.x, col = blockIdx.y * 4 + threadIdx.y;
     const int idx = h * 64 + col;
     float s[4];
@@ -207,6 +208,10 @@ __global__ void recurrent(float* state, const float* mixed, const float* alpha, 
             float delta = (v - factor * sum_warp(dot)) * sigmoid(beta[(3*t + step) * heads + h]);
             #pragma unroll
             for (int i = 0; i < 4; ++i) s[i] = factor * s[i] + delta * k[i * 32 + lane];
+        }
+        if (anchor && !t) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) anchor[idx * 128 + i * 32 + lane] = s[i];
         }
         float dot = 0;
         #pragma unroll

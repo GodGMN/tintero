@@ -69,7 +69,7 @@ struct Workspace {
     const uint8_t** pointers;
     Projections mv;
 
-    size_t layout(uint8_t* memory, int batch, int context) {
+    size_t layout(uint8_t* memory, int batch, int context, bool mtp) {
         Arena a{memory};
         auto rows = [&](size_t n) { return a.take<float>(batch*n); };
         streams = a.take<float3>(batch*width);
@@ -86,7 +86,7 @@ struct Workspace {
         scores = up = a.take<float>(score_capacity);
         down = rows(latent * selected);
         weights = rows(selected);
-        logits = a.take<float>(vocab);
+        logits = a.take<float>(mtp ? 2*vocab : vocab);
         ids = a.take<int>(batch*selected);
         indices = a.take<int>(batch*index_limit);
         pointers = a.take<const uint8_t*>(batch*selected*2);
@@ -219,7 +219,8 @@ struct Engine::Impl {
     strata::GgufFile file;
     Model model;
     int context, batch, pos = 0, saved = -1;
-    Device dense, workspace, rec, checkpoint, kv, slots, scratch;
+    Device dense, workspace, rec, checkpoint, kv, slots, scratch, anchor;
+    bool can_reject = false;
     Workspace w;
     std::array<State, layers> states;
     std::vector<uint8_t> embeddings;
@@ -245,14 +246,15 @@ struct Engine::Impl {
         check(cudaGetDeviceProperties(&props, device));
         const std::string arch(props.gcnArchName);
         w.mv.gfx1201 = arch.substr(0, arch.find(':')) == "gfx1201";
+        if (limits.mtp && !w.mv.gfx1201) throw std::invalid_argument("B50 MTP requires a gfx1201 target");
 #endif
         batch = std::min(batch, ctx);
         embeddings.resize(batch * width/32 * 34);
         rows.resize(batch*selected);
         pointers.resize(rows.size()*2);
         const size_t kv_bytes = size_t(ctx)*8*640*sizeof(half);
-        const size_t work_bytes = w.layout(nullptr, batch, ctx);
-        const size_t required = model.fixed_bytes + 2*recurrent_bytes + kv_bytes + work_bytes;
+        const size_t work_bytes = w.layout(nullptr, batch, ctx, limits.mtp);
+        const size_t required = model.fixed_bytes + (2+limits.mtp)*recurrent_bytes + kv_bytes + work_bytes;
         if (required > limits.vram) throw std::runtime_error("NemoChonk fixed weights and state exceed --vram-gb");
         host_rows = int(std::min<size_t>(experts, limits.ram / model.expert_set_bytes));
         dense.allocate(model.fixed_bytes);
@@ -265,9 +267,10 @@ struct Engine::Impl {
         });
         rec.allocate(recurrent_bytes);
         checkpoint.allocate(recurrent_bytes);
+        if (limits.mtp) anchor.allocate(recurrent_bytes);
         kv.allocate(kv_bytes);
         workspace.allocate(work_bytes);
-        w.layout(workspace.as<uint8_t>(), batch, ctx);
+        w.layout(workspace.as<uint8_t>(), batch, ctx, limits.mtp);
 
         size_t max_pair = 0, free = 0, total = 0;
         for (auto& b : model.block) max_pair = std::max(max_pair, b.pair_size());
@@ -328,17 +331,28 @@ struct Engine::Impl {
         check(cudaMemsetAsync(rec.ptr, 0, recurrent_bytes));
         pos = 0;
         saved = -1;
+        can_reject = false;
     }
 
-    void gdp(const Layer& b, State& s, int n) {
-        convolution<<<channels/256,256, 0, w.mv.stream>>>(s.history, b.conv.f32(), w.q, w.k, w.v, w.mixed, n);
+    void gdp(const Layer& b, State& s, int n, bool verify) {
+        float* snapshot = verify ? anchor.as<float>() + (s.recurrent - rec.as<float>()) : nullptr;
+        // A two-token convolution can contract the second sample differently.
+        // Match single-token decode and retain the history at the draft boundary.
+        convolution<<<channels/256,256,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q, w.k, w.v,
+                                                       w.mixed, verify ? 1 : n);
+        if (verify) {
+            check(cudaMemcpyAsync(snapshot+state_size, s.history, channels*3*sizeof(float),
+                                  cudaMemcpyDeviceToDevice, w.mv.stream));
+            convolution<<<channels/256,256,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q+width, w.k+9216,
+                                                           w.v+4608, w.mixed+channels, 1);
+        }
         l2_queries_keys<<<dim3(heads*4,n),128, 0, w.mv.stream>>>(w.mixed);
         recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
-                                                  b.decay.f32(), w.gate, w.out, n);
+                                                  b.decay.f32(), w.gate, w.out, n, snapshot);
         norm_heads<<<n*heads,64, 0, w.mv.stream>>>(w.out, b.norm.f32());
     }
 
-    void mqa(const Layer& b, State& s, int n, int visible, const int* position) {
+    void mqa(const Layer& b, State& s, int n, int visible, const int* position, bool verify) {
         layer_norm<<<n,128, 0, w.mv.stream>>>(w.mixed, b.k_norm.f32(), b.k_bias.f32(), 128);
         store_kv<<<n,256, 0, w.mv.stream>>>(s.kv, w.k, w.v, w.mixed, pos, position);
         if (visible > index_limit) {
@@ -368,12 +382,16 @@ struct Engine::Impl {
             }
         }
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201 && n == 1 && visible >= 32) {
+        if (w.mv.gfx1201 && (n == 1 || verify) && visible >= 32) {
             // Neither the expert expansion nor the final logits are live here.
             static_assert(hidden * selected >= 16 * index_limit);
             static_assert(vocab * sizeof(float) >= index_limit * 256 * sizeof(half));
-            split_kv_decode(w.q, s.kv, w.indices, visible, w.up, reinterpret_cast<half*>(w.logits), w.out,
-                            w.mv.stream, visible <= index_limit ? position : nullptr);
+            for (int i = 0; i < n; ++i) {
+                int count = visible-n+i+1;
+                split_kv_decode(w.q+i*4096, s.kv, w.indices+i*index_limit, count, w.up,
+                                reinterpret_cast<half*>(w.logits), w.out+i*4096,
+                                w.mv.stream, count <= index_limit ? position : nullptr);
+            }
             return;
         }
 #endif
@@ -485,13 +503,14 @@ struct Engine::Impl {
         w.mv(b.expand, w.x, w.extra, n);
     }
 
-    void chunk(std::span<const int> tokens) {
+    void chunk(std::span<const int> tokens, bool verify) {
         const int n = int(tokens.size());
         const size_t stride = model.input.stride / vocab;
         for (int t = 0; t < n; ++t)
             std::memcpy(embeddings.data() + t*stride, model.input.data + tokens[t]*stride, stride);
         size_t bytes = n*stride;
 #ifdef STRATA_USE_HIP
+        w.mv.verify_pair = verify;
         // A single Q8_0 row leaves 64 bytes of alignment padding even when
         // batch == 1. Send the live position with the row in the same copy.
         if (graphs.enabled && n == 1) {
@@ -507,13 +526,13 @@ struct Engine::Impl {
         };
         if (n != 1 || !graphs.replay(pos+1, w.mv.stream, capture))
 #endif
-            compute(n, pos+n, nullptr);
+            compute(n, pos+n, nullptr, verify);
         pos += n;
     }
 
     // During capture visible bounds the grid. Kernels read the actual
     // zero-based position from the upload, including after prefix restore.
-    void compute(int n, int visible, const int* position) {
+    void compute(int n, int visible, const int* position, bool verify = false) {
         embed<<<n,256, 0, w.mv.stream>>>(w.embeddings, w.streams);
         for (int l = 0; l < layers; ++l) {
             const Layer& b = model.block[l];
@@ -542,11 +561,11 @@ struct Engine::Impl {
             if (b.recurrent()) {
                 input(b.alpha, w.alpha);
                 input(b.beta, w.beta);
-                gdp(b, s, n);
+                gdp(b, s, n, verify);
             } else {
                 input(b.index_k, w.mixed);
                 if (visible > index_limit) input(b.index_proj, w.alpha);
-                mqa(b, s, n, visible, position);
+                mqa(b, s, n, visible, position, verify);
             }
             w.mv(b.out, w.out, w.x, n);
             write(w.streams, b.attn, w.x, nullptr, n, w.mv.stream);
@@ -566,22 +585,36 @@ struct Engine::Impl {
         check(cudaGetLastError());
     }
 
-    std::vector<float> forward(std::span<const int> tokens, bool logits) {
+    std::vector<float> forward(std::span<const int> tokens, bool logits, std::span<float> hidden_rows,
+                               bool verify = false) {
+        can_reject = false;
+        if (!hidden_rows.empty() && hidden_rows.size() != tokens.size()*width)
+            throw std::invalid_argument("invalid target hidden state buffer");
+        if (verify && (!anchor.ptr || tokens.size() != 2 || batch < 2))
+            throw std::invalid_argument("MTP needs a two-token target batch and rollback storage");
         if (tokens.empty() || tokens.size() > size_t(context-pos))
             throw std::invalid_argument("NemoChonk context exceeded or empty input");
         for (int token : tokens)
             if (token < 0 || token >= vocab) throw std::invalid_argument("invalid NemoChonk token");
+        const bool got_states = !hidden_rows.empty();
         size_t n = 0;
         while (!tokens.empty()) {
             n = std::min(tokens.size(), size_t(batch));
-            chunk(tokens.first(n));
+            chunk(tokens.first(n), verify);
+            if (!hidden_rows.empty()) {
+                read(w.streams, model.read, model.norm, w.x, n);
+                check(cudaMemcpy(hidden_rows.data(), w.x, n*width*sizeof(float), cudaMemcpyDeviceToHost));
+                hidden_rows = hidden_rows.subspan(n*width);
+            }
             tokens = tokens.subspan(n);
         }
         if (!logits) return {};
-        read(w.streams + (n-1)*width, model.read, model.norm, w.x, 1);
-        w.mv(model.output, w.x, w.logits, 1);
-        std::vector<float> result(vocab);
-        check(cudaMemcpy(result.data(), w.logits, vocab*sizeof(float), cudaMemcpyDeviceToHost));
+        int rows = verify ? 2 : 1;
+        if (!got_states) read(w.streams + (n-rows)*width, model.read, model.norm, w.x, rows);
+        w.mv(model.output, got_states ? w.x + (n-rows)*width : w.x, w.logits, rows);
+        std::vector<float> result(rows*vocab);
+        check(cudaMemcpy(result.data(), w.logits, result.size()*sizeof(float), cudaMemcpyDeviceToHost));
+        can_reject = verify;
         return result;
     }
 };
@@ -594,7 +627,22 @@ int Engine::capacity() const { return impl_->context; }
 int Engine::batch_size() const { return impl_->batch; }
 size_t Engine::cache_bytes() const { return impl_->slot_bytes; }
 Traffic Engine::traffic() const { return impl_->stats; }
-std::vector<float> Engine::forward(std::span<const int> t, bool logits) { return impl_->forward(t, logits); }
+std::vector<float> Engine::forward(std::span<const int> t, bool logits, std::span<float> states) {
+    return impl_->forward(t, logits, states);
+}
+
+std::vector<float> Engine::verify(int first, int draft, std::span<float> states) {
+    int pair[] = {first, draft};
+    return impl_->forward(pair, true, states, true);
+}
+
+void Engine::reject_draft() {
+    if (!impl_->can_reject) throw std::logic_error("no verified draft to reject");
+    check(cudaMemcpyAsync(impl_->rec.ptr, impl_->anchor.ptr, recurrent_bytes, cudaMemcpyDeviceToDevice));
+    // The following step overwrites the rejected KV row in every attention layer.
+    --impl_->pos;
+    impl_->can_reject = false;
+}
 
 void Engine::save_prefix() {
     check(cudaMemcpyAsync(impl_->checkpoint.ptr, impl_->rec.ptr, recurrent_bytes, cudaMemcpyDeviceToDevice));
@@ -605,6 +653,7 @@ void Engine::restore_prefix() {
     if (impl_->saved < 0) throw std::logic_error("no saved NemoChonk prefix");
     check(cudaMemcpyAsync(impl_->rec.ptr, impl_->checkpoint.ptr, recurrent_bytes, cudaMemcpyDeviceToDevice));
     impl_->pos = impl_->saved;
+    impl_->can_reject = false;
 }
 
 } // namespace nemo

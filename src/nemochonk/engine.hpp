@@ -11,6 +11,7 @@ namespace nemo {
 struct Limits {
     size_t vram = SIZE_MAX, cache = SIZE_MAX, ram = SIZE_MAX;
     int batch = 128;
+    bool mtp = false;
 };
 
 struct Traffic {
@@ -28,7 +29,12 @@ public:
     int batch_size() const;
     size_t cache_bytes() const;
     Traffic traffic() const;
-    std::vector<float> forward(std::span<const int> tokens, bool logits = true);
+    std::vector<float> forward(std::span<const int> tokens, bool logits = true,
+                               std::span<float> states = {});
+    // One target pass for the anchor and one draft. Reject restores the
+    // recurrent state after the anchor without touching the prompt checkpoint.
+    std::vector<float> verify(int anchor, int draft, std::span<float> states);
+    void reject_draft();
     void save_prefix();
     void restore_prefix();
 
