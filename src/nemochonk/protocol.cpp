@@ -144,8 +144,9 @@ struct Session {
         int accepted = 0, proposed = 0;
         const bool greedy = req.sampling.temp == 0 && !req.sampling.penalizes() && req.bias.empty();
         std::array<int,4> window{}, winners{}, next{};
-        bool ahead = false, reuse_window = false;
-        int launched = 0, reused = 0;
+        MtpOverlap overlap(mtp ? mtp->overlap : OverlapMode::off);
+        bool ahead = false, aligned = false, reuse_window = false;
+        int launched = 0, reused = 0, skipped = 0;
         int row = 0, drafts = 0;
         for (int i = 0; i < req.limit && !stop; ++i) {
             if (i && !drafts) {
@@ -155,7 +156,10 @@ struct Session {
                     drafts = std::min(steps, req.limit-i-1);
                     // A one-step window leaves time for a fresh three-token
                     // chain during verification, even on a lookahead hit.
-                    ahead = mtp->overlap && (!reuse_window || steps == 1) && req.limit-i >= 2*(steps+1);
+                    bool eligible = (!reuse_window || steps == 1) && req.limit-i >= 2*(steps+1);
+                    ahead = eligible && overlap.launch(gpu.position()+1+drafts, req.limit-i, steps);
+                    if (eligible && !ahead) ++skipped;
+                    aligned = true;
                     if (reuse_window) {
                         window = next;
                         ++reused;
@@ -179,7 +183,7 @@ struct Session {
                         if (reuse_window) {
                             int fresh;
                             mtp->read_drafts(std::span(&fresh, 1));
-                            ahead = fresh == window[1];
+                            aligned = fresh == window[1];
                         }
                         mtp->read_drafts(std::span(next).first(input.size()));
                         ++launched;
@@ -214,7 +218,8 @@ struct Session {
                     // Reuse only if the entire window and predicted anchor
                     // agree with the target. Retain all states since the
                     // last worker update for the next KV repair.
-                    reuse_window = ahead && row == drafts && id == next[0];
+                    reuse_window = ahead && aligned && row == drafts && id == next[0];
+                    overlap.observe(ahead, reuse_window, row == drafts);
                     previous.insert(previous.end(), states.begin(), states.begin()+(row+1)*width);
                     row = drafts = 0;
                 }
@@ -235,8 +240,8 @@ struct Session {
         }
         if (stop) reason = "cancel";
         double prompt_ms = ms(start,prefilled), decode_ms = ms(prefilled,Clock::now());
-        if (mtp && mtp->overlap && std::getenv("NEMO_MTP_STATS"))
-            std::fprintf(stderr, "MTP lookahead reused=%d launched=%d\n", reused, launched);
+        if (mtp && mtp->overlap != OverlapMode::off && std::getenv("NEMO_MTP_STATS"))
+            std::fprintf(stderr, "MTP lookahead reused=%d launched=%d skipped=%d\n", reused, launched, skipped);
         auto after = gpu.traffic();
         size_t lookup = after.lookups - pp.lookups, hits = lookup - (after.uploads - pp.uploads);
         if (stream) {
@@ -303,11 +308,7 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
                 throw std::invalid_argument("NEMO_MTP_STEPS must be 1, 2 or 3");
             if (std::min(limits.batch, context) <= limits.mtp_steps)
                 throw std::invalid_argument("MTP needs chunk and context larger than draft depth");
-            if (auto flag = std::getenv("NEMO_MTP_OVERLAP")) {
-                if (std::string_view(flag) != "0" && std::string_view(flag) != "1")
-                    throw std::invalid_argument("NEMO_MTP_OVERLAP must be 0 or 1");
-                worker.overlap = flag[0] == '1';
-            }
+            if (auto flag = std::getenv("NEMO_MTP_OVERLAP")) worker.overlap = parse_overlap(flag);
             worker.start(head, context, limits.mtp_steps);
         }
         Engine gpu(path, context, limits);

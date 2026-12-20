@@ -19,7 +19,7 @@ export ONEAPI_DEVICE_SELECTOR=level_zero:gpu SYCL_CACHE_PERSISTENT=1
 sycl-ls
 head="$PWD/models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
 printf '%s  %s\n' 634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce "$head" | sha256sum -c -
-NEMO_MTP_B50="$head" NEMO_MTP_STEPS=1 NEMO_MTP_OVERLAP=1 python3 -m serve.server --engine tintero \
+NEMO_MTP_B50="$head" NEMO_MTP_STEPS=1 NEMO_MTP_OVERLAP=auto python3 -m serve.server --engine tintero \
   --config docs/nemochonk/dmix-hip.json --model "$GGUF" --host 127.0.0.1 --port 8085
 ```
 
@@ -47,7 +47,17 @@ The first disagreement ends verification. The R9700 restores the convolution and
 
 Set `NEMO_MTP_OVERLAP=1` to enable speculative work on the B50 while the R9700 verifies a window. With the default `0`, the worker waits for the next update. The private worker handshake advertises overlap with `-4`. A negative depth requests two replies. The first contains the current drafts. The second predicts the next anchor and its drafts. HIP starts verifying after the first reply. The client drains the second before checking stop conditions, including cancellation.
 
-The next window is usable only when every draft and the next anchor match the target. Otherwise the engine discards the extra predictions. The next worker update repairs speculative KV entries with all target states since the previous update. Lookahead stops when the output budget cannot fit both windows. `NEMO_MTP_STATS=1` reports reused and launched windows to stderr. The public `DONE` counters only include drafts submitted to HIP.
+The next window is usable only when every draft and the next anchor match the target. Otherwise the engine discards the extra predictions. The next worker update repairs speculative KV entries with all target states since the previous update. Lookahead stops when the output budget cannot fit both windows. `NEMO_MTP_STATS=1` reports reused and launched windows to stderr, plus eligible launches skipped by the policy. The public `DONE` counters only include drafts submitted to HIP.
+
+### Adaptive overlap
+
+`NEMO_MTP_OVERLAP=auto` chooses whether to request the extra prediction window at each verification step. The [policy](../../src/nemochonk/mtp_overlap.hpp) resets for every request, including prefix replay. It leaves the draft depth, verification, sampling and rollback unchanged.
+
+- Start with lookahead enabled. Pause it after six consecutive extra predictions fail to produce a reusable window. A verification without an extra prediction does not count as a miss.
+- During serial execution, two consecutive windows with all drafts accepted allow a new attempt.
+- Beyond 4,096 visible positions, the end of the HIP graph range, a new attempt needs room for 16 full windows. This means at least 32, 48 or 64 remaining output tokens for depths one, two or three. A chain that already produced a usable window can continue across that boundary until it hits the miss limit.
+
+These are deterministic heuristics for the tested R9700 and B50. The output budget is the remaining request limit. The engine cannot predict an early stop. Use `0` or `1` to force either strategy.
 
 ### HIP Graphs
 
@@ -55,9 +65,25 @@ Resident gfx1201 targets cache separate graphs by window width and visible posit
 
 The native handshake reports `gpus=2` and the requested depth in `mtp`. The two fields after the stop reason in `DONE` count accepted and proposed tokens. Proposed tokens include any discarded suffix. Any worker startup or protocol failure raises an error. Remove `NEMO_MTP_B50` and restart to use the target alone.
 
+## Adaptive measurements
+
+The one-step adaptive run matched the 1,735 output IDs and stop reasons of the plain HIP control across 27 requests. It launched 829 extra windows, down 18.5% from 1,017 with fixed overlap. That measures lookahead requests only. We did not measure energy use. Aggregate decode was 0.3% below fixed overlap. The largest gain over fixed overlap came from serial verification on the short response to the 8,160-token input.
+
+| Decode workload | HIP alone | Serial | Fixed overlap | Adaptive |
+| --- | ---: | ---: | ---: | ---: |
+| Original 16 greedy requests | 80.78 | 80.81 | 90.28 | 90.12 |
+| 4,064 input tokens, 128 generated | 74.00 | 78.33 | 92.18 | 92.13 |
+| 6,144 and 8,064 input tokens, 128 generated each | 73.02 | 71.62 | 77.64 | 76.59 |
+| 8,160 input tokens and replay, 29 generated each | 73.86 | 77.57 | 70.51 | 77.51 |
+| All 27, including sampling and generation controls | 78.76 | 76.43 | 83.82 | 83.59 |
+
+Adaptive depths two and three also matched all 1,735 IDs and stop reasons. They reached 73.95 and 65.52 tokens/s respectively across all 27 requests, compared with 83.59 for one proposal.
+
+Rates in tokens/s divide total decode steps by total decode time. They exclude prefill and each first token. Hardware and model settings match the shortlist tests below. The plain control used `c96b88eb`. We measured serial and fixed overlap during tuning, then reran the revised policy on the same inputs. These are single runs on the tuning suite. Small differences may reflect run-to-run variation.
+
 ## Shortlist and overlap measurements
 
-The fastest decode on this pair of GPUs used one proposal, the shortlist and overlap. It reached **90.74 tok/s** on the 16 greedy requests, 12.1% above plain HIP (80.97 tok/s) and 24.9% above the original Q8_0 one-step implementation. Prefill dropped from 978.53 to 917.52 tok/s. For long prompts with short responses, prompt ingestion can outweigh the decode savings.
+The fastest decode in the earlier shortlist comparison used one proposal and fixed overlap. It reached **90.74 tok/s** on the 16 greedy requests, 12.1% above plain HIP (80.97 tok/s) and 24.9% above the original Q8_0 one-step implementation. Prefill dropped from 978.53 to 917.52 tok/s. For long prompts with short responses, prompt ingestion can outweigh the decode savings.
 
 | Depth | Previous Q8 tok/s | Shortlist tok/s | With overlap tok/s | Serial hits / offered | Overlap hits / offered | Windows reused / launched |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -114,7 +140,7 @@ unset NEMO_MTP_B50 NEMO_MTP_STEPS NEMO_MTP_VOCAB NEMO_MTP_OVERLAP NEMO_HIP_GRAPH
 BASE=${BASE:-build-hip/tintero}
 python3 tools/nemochonk/check_b50.py "$head" --exe build-hip/nemo-mtp-b50
 NEMO_MTP_STATS=1 python3 tools/nemochonk/bench_mtp.py "$GGUF" --baseline "$BASE" --exe build-hip/tintero --head "$head" \
-  --steps 1 2 3 --throughput --compare-overlap --out "$out/paired.jsonl"
+  --steps 1 2 3 --throughput --extended --adaptive --compare-overlap --out "$out/paired.jsonl"
 python3 tools/nemochonk/bench_splitkv.py "$GGUF" --exe "$BASE" --boundaries --out "$out/base.jsonl"
 python3 - "$out/base.jsonl" >"$out/cases.txt" <<'PY'
 import json, sys

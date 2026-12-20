@@ -8,7 +8,7 @@ from bench import Tokenizer, cases, chat, native, read_line
 from profile_hip import sparse_prompt
 
 
-def inputs(model, boundaries):
+def inputs(model, boundaries, extra=()):
     tok = Tokenizer.from_gguf(model)
     for name, text, limit in cases():
         yield name, tok.encode(chat(text), parse_special=True), limit
@@ -20,11 +20,12 @@ def inputs(model, boundaries):
         start = tok.encode(prefix, parse_special=True)
         end = tok.encode("\n" + code + "[/INST]", parse_special=True)
         filler = tok.encode(" Datos de prueba." * 4096, parse_special=False)
-        for size in (2046, 2047, 2048, 2049, 4032):
+        sizes = [(n, 64) for n in (2046, 2047, 2048, 2049, 4032)]
+        for size, limit in [*sizes, *extra]:
             ids = start + filler[:size-len(start)-len(end)] + end
             if len(ids) != size:
                 raise ValueError("Unexpected prompt length")
-            yield f"ctx{size}", ids, 64
+            yield f"ctx{size}", ids, limit
 
 
 def run(args):

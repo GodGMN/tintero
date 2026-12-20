@@ -25,8 +25,9 @@ def requests(model):
     yield "replay", long_ids, 32, "temperature=0", len(long_ids)
 
 
-def throughput_cases(model):
-    examples = list(inputs(model, True))
+def throughput_cases(model, extended=False):
+    extra = [(4064, 128), (6144, 128), (8064, 128)] if extended else []
+    examples = list(inputs(model, True, extra))
     for iteration in range(2):
         for name, ids, cap in examples:
             if iteration and (name == "warm" or name.startswith("ctx")):
@@ -38,12 +39,12 @@ def run(exe, model, cases, head=None, depth=0, graphs=True, overlap=False):
     env = os.environ.copy()
     env.pop("NEMO_MTP_B50", None)
     env["NEMO_HIP_GRAPHS"] = str(int(graphs))
-    env["NEMO_MTP_OVERLAP"] = str(int(overlap))
+    env["NEMO_MTP_OVERLAP"] = "auto" if overlap == "auto" else str(int(overlap))
     if head:
         env["NEMO_MTP_STEPS"] = str(depth)
         env["NEMO_MTP_B50"] = str(head.resolve())
     cmd = [exe.resolve(), "--model", model, "--serve", "--max-context", "8192", "--chunk", "512"]
-    print("depth", depth, "graphs", int(graphs), "overlap", int(overlap), flush=True)
+    print("depth", depth, "graphs", int(graphs), "overlap", env["NEMO_MTP_OVERLAP"], flush=True)
     results = {}
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
         try:
@@ -97,13 +98,17 @@ if __name__ == "__main__":
     parser.add_argument("--throughput", action="store_true", help="include greedy cases and sparse boundaries")
     parser.add_argument("--compare-graphs", action="store_true", help="also measure direct launches on greedy cases")
     parser.add_argument("--compare-overlap", action="store_true", help="also run with B50 lookahead during verification")
+    parser.add_argument("--adaptive", action="store_true", help="run adaptive overlap instead of serial")
+    parser.add_argument("--extended", action="store_true", help="include the 4096 crossing and longer code prompts")
     parser.add_argument("--out", type=Path, help="write one JSON line per run")
     args = parser.parse_args()
+    if args.extended and not args.throughput:
+        parser.error("--extended requires --throughput")
     if args.compare_graphs and not args.throughput:
         parser.error("--compare-graphs requires --throughput")
     if args.out:
         args.out.touch(exist_ok=False)
-    greedy = list(throughput_cases(args.model)) if args.throughput else []
+    greedy = list(throughput_cases(args.model, args.extended)) if args.throughput else []
     cases = greedy + list(requests(args.model))
     ref = run(args.baseline or args.exe, args.model, cases)
 
@@ -120,13 +125,16 @@ if __name__ == "__main__":
 
     record(0, True, ref)
     for depth in args.steps:
-        draft = run(args.exe, args.model, cases, args.head, depth)
-        record(depth, True, draft)
+        mode = "auto" if args.adaptive else False
+        draft = run(args.exe, args.model, cases, args.head, depth, overlap=mode)
+        record(depth, True, draft, mode)
         if args.compare_overlap:
+            if args.adaptive:
+                record(depth, True, run(args.exe, args.model, cases, args.head, depth))
             record(depth, True, run(args.exe, args.model, cases, args.head, depth, overlap=True), True)
         if args.compare_graphs:
-            direct = run(args.exe, args.model, greedy, args.head, depth, False)
+            direct = run(args.exe, args.model, greedy, args.head, depth, False, mode)
             for name, row in direct.items():
                 if any(row[key] != draft[name][key] for key in ("accepted", "offered")):
                     raise ValueError(f"Draft counters changed for {name}, depth {depth}")
-            record(depth, False, direct)
+            record(depth, False, direct, mode)

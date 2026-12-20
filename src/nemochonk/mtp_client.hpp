@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model.hpp"
+#include "mtp_overlap.hpp"
 
 #include <cerrno>
 #include <cstdlib>
@@ -48,7 +49,7 @@ class MtpClient {
     }
 #endif
 public:
-    bool overlap = false;
+    OverlapMode overlap = OverlapMode::off;
     MtpClient() = default;
     MtpClient(const MtpClient&) = delete;
     MtpClient& operator=(const MtpClient&) = delete;
@@ -84,7 +85,7 @@ public:
         // The original one-step worker sends -1 and would otherwise leave
         // the client waiting indefinitely for a second token.
         int ready = receive();
-        if (ready != -4 && (overlap || (ready != -3 && !(ready == -1 && steps == 1))))
+        if (ready != -4 && (overlap != OverlapMode::off || (ready != -3 && !(ready == -1 && steps == 1))))
             throw std::runtime_error("incompatible MTP worker, rebuild nemo-mtp-b50");
 #else
         throw std::runtime_error("B50 MTP requires a Linux HIP build");
