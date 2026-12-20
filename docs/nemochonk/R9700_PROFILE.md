@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For the latest 64 Ki prefill results, see [sharing KV across heads](#sharing-kv-across-heads-in-sparse-prefill).
+For the latest 64 Ki prefill results, see [packing Q6_K weights for long prefill](#packing-q6_k-weights-for-long-prefill).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -478,6 +478,37 @@ The sum of attention kernel durations fell by 84.6%. The new trace contained 992
 The original and optimized controls, prefix replays and traces produced the same 29 output IDs and stop reason. There were no expert uploads during generation. The [GPU test](../../tests/nemochonk_cuda_test.cu) compared every attention output bit with the original kernel for 8, 37 and 512 queries, including a zero head, non-contiguous selected rows and a final visible position of 65,536. Four forced continuations at 2,046, 2,049, 2,713 and 4,032 input tokens matched all 9,437,184 finite FP32 logits byte for byte with 128-token chunks. All three native NemoChonk tests and five Python tests passed. The gfx1100 build received a syntax check only.
 
 Use the [long profile procedure](#reproduce-the-long-profile) on both builds. Include the dense `attention` kernel and both `attention_prefill_*` kernels when comparing per-span GPU time. Index scoring and selection are separate.
+
+## Packing Q6_K weights for long prefill
+
+The gfx1201 WMMA kernel previously unpacked the same Q6_K weights in every 16-token tile. With 512 tokens, each matrix now unpacks once per chunk and feeds 32 tiles. Adjacent workgroups process different tokens for the same 16 rows. The packed view stores signed bytes in Wave32 order and one pair of FP32 scale products per 32 weights. Both paths use the same masked dot4 operations and reduction tree.
+
+The temporary view shares the router and expert activation workspace on the same stream. The largest dense matrix in this run (3,072 × 12,288) uses 45 MiB of the 80 MiB already allocated for a 512-token chunk. The next matrix can overwrite it immediately. This leaves the original GGUF weights available for decode and keeps the expert and KV budgets unchanged. Chunks below 384 tokens and matrices that exceed the workspace keep the direct path. The threshold is conservative because the cost of unpacking was close to the savings in some 256-token microbenchmarks.
+
+### Timings
+
+On 2026-12-20 we compared against the [previous run at `97cee585`](#sharing-kv-across-heads-in-sparse-prefill) on the same R9700 with DMix-Q2_K, resident experts and MTP off. Each build used one control and one rocprofv3 capture of the [long profile](#reproduce-the-long-profile) with 65,536 input tokens, 256,000 positions reserved and 512-token chunks.
+
+| Metric | Previous | Packed |
+| --- | ---: | ---: |
+| Control prefill seconds | 63.402 | 60.605 |
+| Control prefill tokens/s | 1033.66 | 1081.36 |
+| Control decode tokens/s | 68.71 | 68.49 |
+| Dense Q6_K WMMA GPU seconds | 25.890 | 22.380 |
+| Weight packing GPU seconds | 0 | 1.138 |
+| Input packing GPU seconds | 0.296 | 0.294 |
+| Dense Q6_K including both packing steps, GPU seconds | 26.186 | 23.813 |
+| Total prefill kernel launches | 181,923 | 221,859 |
+
+Across 39,936 projections, the combined dense Q6_K time fell 9.1% including packing, excluding the vocabulary head. The control improved 4.6% in prefill throughput. Other kernels also varied between runs. The 28 decode steps use the existing path and this single pair of runs cannot establish a change in decode speed.
+
+### Validation
+
+The control, prefix replay and trace matched all 29 reference output IDs and the stop reason. There were no expert uploads during inference. The profiler reported the same projection counts by matrix shape on both builds.
+
+The [GPU projection test](../../tests/nemochonk_cuda_test.cu) compares all output bits with fresh quantization for input widths 768, 1,536, 3,072, 4,096 and 12,288. It covers mixed Q6_K and Q8_0 projections, 383, 384, 385 and 512 tokens, and a workspace one byte too small. The three native tests and five Python tests passed. The gfx1100 build received a syntax check only.
+
+For both builds of [the logits probe](../../tools/nemochonk/logits.cpp), set the third argument of the Tintero engine constructor to `{.batch = 512}` to exercise weight packing. Four prompts of 2,046, 2,049, 2,713 and 4,032 tokens each continued for eight forced steps. All 9,437,184 finite FP32 logits matched byte for byte.
 
 ## Reproduce the kernel profile
 

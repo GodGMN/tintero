@@ -210,7 +210,12 @@ void grouped_projection_test(const nemo::Projections& mv, nemo::Weight q6, const
 // Shared Q6_K / Q8_0 inputs, including a partial tile and a six-block Q6_K
 // row. Compare every output bit with a fresh quantization for each projection.
 void shared_input_test(int cols) {
-    constexpr int rows = 32, batch = 33;
+    constexpr int rows = 32;
+#ifdef STRATA_USE_HIP
+    constexpr int batch = 512;
+#else
+    constexpr int batch = 33;
+#endif
     const size_t q6_bytes = size_t(rows)*cols/256*210, q8_bytes = size_t(rows)*cols/32*34;
     Buffer<uint8_t> data(q6_bytes + q8_bytes);
     Buffer<float> x(cols*batch), ref(rows*batch*2), result(rows*batch*2);
@@ -223,6 +228,8 @@ void shared_input_test(int cols) {
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&props, device));
     const bool wmma = std::string(props.gcnArchName).starts_with("gfx1201");
+    const size_t weight_bytes = size_t(rows)*cols*5/4;
+    Buffer<uint8_t> scratch(weight_bytes);
 #endif
     std::mt19937 rng(71);
     for (size_t j = 0; j < q6_bytes + q8_bytes; ++j) data.data[j] = rng();
@@ -234,7 +241,11 @@ void shared_input_test(int cols) {
     nemo::Weight q6{data.data, 14, cols, rows, 1, q6_bytes};
     nemo::Weight q8{data.data + q6_bytes, 8, cols, rows, 1, q8_bytes};
     nemo::Projections mv{q.data, scales.data};
-    for (int n : {1, 7, 8, 9, 15, 16, 17, 32, batch}) {
+    for (int n : {1, 7, 8, 9, 15, 16, 17, 32, 33
+#ifdef STRATA_USE_HIP
+                  , 383, 384, 385, batch
+#endif
+                  }) {
 #ifdef STRATA_USE_HIP
         mv.gfx1201 = false;
 #endif
@@ -254,6 +265,9 @@ void shared_input_test(int cols) {
             // Exact fit for the original and transposed views. The intervening
             // Q8_0 uses the original view and the second Q6_K reuses the tile.
             mv.q_capacity = size_t(cols)*(n + (n+15)/16*16);
+            mv.weight_scratch = scratch.data;
+            mv.weight_capacity = weight_bytes;
+            check(cudaMemset(scratch.data, 0xff, weight_bytes));
             auto tiled = mv.prepare(x.data, cols, n);
             check(cudaMemset(result.data, 0xff, 2*n*rows*sizeof(float)));
             tiled(q6, result.data);
@@ -261,10 +275,18 @@ void shared_input_test(int cols) {
             check(cudaDeviceSynchronize());
             if (std::memcmp(ref.data, result.data, 2*n*rows*sizeof(float)))
                 throw std::runtime_error("WMMA mixed projection differs");
+            auto untouched = [&] {
+                return std::all_of(scratch.data, scratch.data+weight_bytes, [](uint8_t v) { return v == 255; });
+            };
+            if (untouched() != (n < 384)) throw std::runtime_error("unexpected Q6_K packing decision");
+            // A one-byte short workspace must use the original weight layout
+            // even when the transposed activation is already available.
+            mv.weight_capacity = weight_bytes-1;
+            check(cudaMemset(scratch.data, 0xff, weight_bytes));
             check(cudaMemset(result.data, 0xff, n*rows*sizeof(float)));
             tiled(q6, result.data);
             check(cudaDeviceSynchronize());
-            if (std::memcmp(ref.data, result.data, n*rows*sizeof(float)))
+            if (!untouched() || std::memcmp(ref.data, result.data, n*rows*sizeof(float)))
                 throw std::runtime_error("WMMA shared projection differs");
             mv.q_capacity = 0;
         }

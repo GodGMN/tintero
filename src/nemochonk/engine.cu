@@ -97,6 +97,10 @@ struct Workspace {
         mv.scales = a.take<half>(batch*hidden*selected/32);
 #ifdef STRATA_USE_HIP
         mv.q_capacity = batch*hidden*selected;
+        // Dense projections run outside the lifetimes of scores and routed
+        // expert activations on this stream. Stage one Q6_K matrix at a time.
+        mv.weight_scratch = reinterpret_cast<uint8_t*>(up);
+        mv.weight_capacity = size_t(score_capacity)*sizeof(float);
 #endif
         return a.off;
     }

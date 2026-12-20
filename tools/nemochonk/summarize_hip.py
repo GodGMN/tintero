@@ -64,7 +64,10 @@ def chunks(path, dispatches):
             blocks = grid // int(r["Workgroup_Size_X"])
             rows = blocks * int(r["Workgroup_Size_Y"])
             kernel = match[1]
-            if kernel == "project_q6_wmma":
+            if kernel == "project_q6_wmma<true>":
+                rows = int(r["Grid_Size_Y"]) // int(r["Workgroup_Size_Y"]) * 16
+                name = "dense Q6_K"
+            elif kernel in ("project_q6_wmma", "project_q6_wmma<false>"):
                 rows = blocks * 16  # Eight waves cooperate on the same 16 rows.
                 name = "dense Q6_K"
             elif kernel == "project_q6_tile":

@@ -337,6 +337,22 @@ __global__ void pack_q6_input(const int8_t* q, const half* scales, int8_t* packe
     if (threadIdx.x%4 == 0) ds[first*(cols/32) + (k/32)*16 + t] = scales[i/32];
 }
 
+// One tile per wave and K block. The two half-waves share 16 pairs of
+// FP32 factors. Keep these separate from the signed bytes for vector loads.
+__global__ void pack_q6_weights(const uint8_t* w, int stride, uint4* packed, float2* scales) {
+    const int lane = threadIdx.x, wave = threadIdx.y;
+    const int row = blockIdx.y*16 + lane%16;
+    const uint8_t* p = w + size_t(row)*stride + blockIdx.x*210;
+    uint4 v;
+    float2 factors;
+    const int src = wave*4 + (lane/16)*2;
+    unpack_q6(p, src, q6_offset(src), v.x, v.z, factors.x, factors.y);
+    unpack_q6(p, src+1, q6_offset(src), v.y, v.w, factors.x, factors.y);
+    const int tile = (blockIdx.y*gridDim.x + blockIdx.x)*8 + wave;
+    packed[tile*32 + lane] = v;
+    if (lane < 16) scales[tile*16 + lane] = factors;
+}
+
 #if defined(__gfx1201__)
 // One unmasked K16 product would round differently when scaled. Isolate
 // the four original dot4s and keep a separate FP32 accumulator for each.
@@ -359,26 +375,39 @@ __device__ __forceinline__ void q6_wmma_step(WmmaBytes x, WmmaBytes w, float d, 
 
 // Eight waves cover 16 rows by 16 tokens. Wave v owns the partial sums
 // of lanes 4*v through 4*v+3 in project_q6_tile.
+template<bool Packed>
 __global__ void project_q6_wmma(const uint8_t* __restrict__ w, int cols, int rows, int stride,
                                 const int8_t* __restrict__ x, const half* __restrict__ scales,
-                                float* __restrict__ y, int tokens) {
+                                float* __restrict__ y, int tokens, const float2* __restrict__ factors) {
 #if defined(__gfx1201__)
     const int lane = threadIdx.x, wave = threadIdx.y, half_wave = lane/16;
-    const int first = blockIdx.y*16, row = blockIdx.x*16 + lane%16;
+    // Visit adjacent token tiles together to reuse a packed row tile in cache.
+    const int first = (Packed ? blockIdx.x : blockIdx.y)*16;
+    const int row = (Packed ? blockIdx.y : blockIdx.x)*16 + lane%16;
     const int k = q6_offset(4*wave);
-    const uint8_t* p = w + size_t(row)*stride;
     float sum[4][8] = {};
     #pragma unroll 1
-    for (int b = 0; b < cols; b += 256, p += 210) {
+    for (int b = 0; b < cols; b += 256) {
         WmmaBytes a, c;
         float da, dc;
-        #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            uint32_t lo, hi;
-            const int src = wave*4 + half_wave*2 + j;
-            unpack_q6(p, src, q6_offset(src), lo, hi, da, dc);
-            a[j] = lo;
-            c[j] = hi;
+        if constexpr (Packed) {
+            const int tile = (blockIdx.y*(cols/256) + b/256)*8 + wave;
+            const uint4 v = reinterpret_cast<const uint4*>(w)[tile*32 + lane];
+            a = WmmaBytes{int(v.x), int(v.y)};
+            c = WmmaBytes{int(v.z), int(v.w)};
+            const float2 f = factors[tile*16 + lane%16];
+            da = f.x;
+            dc = f.y;
+        } else {
+            const uint8_t* p = w + size_t(row)*stride + (b/256)*210;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                uint32_t lo, hi;
+                const int src = wave*4 + half_wave*2 + j;
+                unpack_q6(p, src, q6_offset(src), lo, hi, da, dc);
+                a[j] = lo;
+                c[j] = hi;
+            }
         }
         const int i = first*cols + (b+k)*16 + lane*8;
         WmmaBytes x0, x1;
@@ -460,6 +489,8 @@ struct Projections {
     bool gfx1201 = false;
     bool verifying = false;
     size_t q_capacity = 0;  // q elements, with one scale per 32 elements
+    uint8_t* weight_scratch = nullptr;
+    size_t weight_capacity = 0;  // bytes
 
     // The device schedule contains at most one tile per route, with at
     // most Tile-1 padding slots per expert. Avoid a host read of its size.
@@ -545,8 +576,19 @@ struct Projections {
                             q, scales, q+n, scales+n/32, w.cols, tokens);
                         if (packed) *packed = true;
                     }
-                    project_q6_wmma<<<dim3(w.rows/16,tiles),dim3(32,8),0,stream>>>(
-                        w.data, w.cols, w.rows, w.stride/w.rows, q+n, scales+n/32, y, tokens);
+                    // Amortize unpacking across long chunks only. One signed
+                    // byte per weight plus two FP32 factors per 32 weights.
+                    const size_t count = size_t(w.rows)*w.cols;
+                    if (tokens >= 384 && weight_scratch && count + count/32*sizeof(float2) <= weight_capacity) {
+                        auto* factors = reinterpret_cast<float2*>(weight_scratch + count);
+                        pack_q6_weights<<<dim3(w.cols/256,w.rows/16),dim3(32,8),0,stream>>>(
+                            w.data, w.stride/w.rows, reinterpret_cast<uint4*>(weight_scratch), factors);
+                        project_q6_wmma<true><<<dim3(tiles,w.rows/16),dim3(32,8),0,stream>>>(
+                            weight_scratch, w.cols, w.rows, 0, q+n, scales+n/32, y, tokens, factors);
+                    } else {
+                        project_q6_wmma<false><<<dim3(w.rows/16,tiles),dim3(32,8),0,stream>>>(
+                            w.data, w.cols, w.rows, w.stride/w.rows, q+n, scales+n/32, y, tokens, nullptr);
+                    }
                     break;
                 }
                 project_q6_tile<<<dim3(w.rows/16, (tokens+7)/8), dim3(32,4), 0, stream>>>(
