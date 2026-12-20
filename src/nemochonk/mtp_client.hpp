@@ -92,22 +92,24 @@ public:
 #endif
     }
 
-    void update(int pos, std::span<const int> ids, std::span<const float> states,
-                int depth, bool defer_prefill = false) {
+    void finish_prefill() {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (pending && receive() != -1) throw std::runtime_error("invalid MTP prefill response");
+        pending = false;
+#endif
+    }
+
+    void update(int pos, std::span<const int> ids, std::span<const float> states, int depth) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         if (states.size() != ids.size() * width) throw std::logic_error("wrong MTP state size");
         // Overlap KV construction with the next HIP prefill chunk. The worker
         // reads a private copy. Drain the previous chunk before sending more.
-        if (pending && receive() != -1) throw std::runtime_error("invalid MTP prefill response");
-        pending = false;
+        finish_prefill();
         int msg[] = {pos, int(ids.size()), depth};
         send_all(msg, sizeof(msg));
         send_all(ids.data(), ids.size_bytes());
         send_all(states.data(), states.size_bytes());
-        if (!depth) {
-            pending = defer_prefill;
-            if (!pending && receive() != -1) throw std::runtime_error("invalid MTP prefill response");
-        }
+        pending = !depth;
 #else
         throw std::logic_error("MTP not available");
 #endif

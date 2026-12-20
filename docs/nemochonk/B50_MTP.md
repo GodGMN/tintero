@@ -65,6 +65,27 @@ Resident gfx1201 targets cache separate graphs by window width and [visible posi
 
 The native handshake reports `gpus=2` and the requested depth in `mtp`. The two fields after the stop reason in `DONE` count accepted and proposed tokens. Proposed tokens include any discarded suffix. Any worker startup or protocol failure raises an error. Remove `NEMO_MTP_B50` and restart to use the target alone.
 
+## Asynchronous prefill
+
+When MTP is enabled, the [HIP engine](../../src/nemochonk/engine.cu) queues a copy of each chunk's normalized FP32 states into pinned host memory and records an event. It submits the next chunk before waiting for that event. The CPU can then send the completed states to the B50 while the R9700 computes the next chunk. The same HIP stream orders all reads and writes of the device workspace.
+
+The host slot holds one chunk plus one carry row, about 6 MiB at 512 tokens. Row zero supplies the state preceding the first token. The last row becomes the carry for the next chunk, prefix extension or decode. The socket takes a copy before the slot is reused. The [client](../../src/nemochonk/mtp_client.hpp) allows one outstanding KV update and drains the final acknowledgment before timing decode, including on cancellation. A single-chunk prompt still pays for the final update. The SYCL worker, wire format and decode overlap settings are unchanged.
+
+On 2026-12-20 we compared against `ef3f5a95` with resident DMix-Q2_K weights, 512-token chunks, HIP graphs and a single B50 draft. Both [long prompts](#long-prompts) used a fresh 65,536-token prefix with 256,000 positions reserved. The [short suite](#reproduce) sums prefill times across 16 requests. The long measurements exclude prefix replays.
+
+| Prefill workload | Previous | Asynchronous | Time saved |
+| --- | ---: | ---: | ---: |
+| 64 Ki retrieval, adaptive | 54.81 s | 51.61 s | 3.20 s |
+| 64 Ki code, adaptive | 54.99 s | 52.00 s | 3.00 s |
+| Short suite, adaptive | 17.22 s | 16.32 s | 0.90 s |
+| Short suite, fixed | 17.17 s | 16.30 s | 0.87 s |
+
+For code, all three passes matched 192 IDs and the length stop. The R9700 accepted 82 of 109 B50 proposals per pass. Across 573 decode steps, adaptive MTP delivered 103.02 tok/s against 94.16 tok/s for plain HIP. The first request including prefill took 53.85 s and 53.83 s respectively. Treat these as a tie given one fresh run per configuration. Each full-prefix replay saved about 173 ms with MTP. Drafting remains opt-in.
+
+Both short runs reproduced all 1,078 IDs, stop reasons and per-request acceptance counts. Adaptive decode reached 121.03 tok/s and fixed overlap reached 121.25 tok/s. All eleven retrieval passes matched 29 output IDs each, with 110 of 198 proposals accepted in total. The eight sampling cases matched all 273 IDs and stop reasons against plain HIP at depths one and three.
+
+The [target check](../../tools/nemochonk/check_mtp.cpp) compared the shifted state stream, final carry and prompt logits bitwise with synchronous readback for 12 prefix lengths from 1 to 4,080, including 511, 512 and 513. It also checked 288 verification rows. An integration run extended a 512-token prefix to 1,537 tokens, cancelled a later prefill after the first progress message and verified fresh generation and full replay in the same process.
+
 ## Two-row verification on gfx1201
 
 The [target](../../src/nemochonk/engine.cu) verifies the anchor and one proposal together. Both rows share unpacked Q6_K and Q8_0 weights and FP32 router reads. They keep separate accumulators, expert lists, normalization factors and causal attention bounds. IQ kernels use the input belonging to each group of ten routes. The two index selectors reuse the idle vocabulary workspace. The convolution still consumes one sample at a time and saves the anchor history before processing the draft. Ordinary two-token prefill keeps its original path.
@@ -87,7 +108,7 @@ The [64 Ki retrieval control](R9700_PROFILE.md#reproduce-the-repeated-decode-pro
 
 For a longer response, we replaced the last 29 IDs of the same prompt with the encoded newline, [code instruction](../../tools/nemochonk/bench.py) and `[/INST]`. We capped output at 192 tokens and used three passes per mode. The outputs and length stops matched on every pass. Adaptive overlap accepted 82 of 109 proposals per pass. Across 573 decode steps, it reached **102.89 tok/s** against **93.67 tok/s** on the target alone. With a cached prefix it saved about 175 ms per response. On a fresh prefix, prefill plus decode took 56.86 s with MTP and 53.98 s without it.
 
-Keep drafting off by default for fresh long prompts. One proposal with adaptive overlap is worth testing for repeated code generation from a cached prefix. These two examples have different acceptance rates, so prompt length alone cannot predict a speedup.
+These measurements predate [asynchronous prefill](#asynchronous-prefill). The two examples have different acceptance rates, so prompt length alone cannot predict a decode speedup.
 
 The [full-context test](R9700_PROFILE.md#reproduce-long-graph-verification) separately filled the cache through 256,000 positions. At six checkpoints, direct two-row verification matched single- and four-row graphs. The test also rejected a changed proposal in each window width and checked subsequent logits. Across 132 row comparisons, all 34,603,008 FP32 logits matched bitwise, along with 48 normalized states for the draft worker and 96 greedy winners. This test runs the target alone. The [HIP tests](../../tests/nemochonk_cuda_test.cu) separately exercised two-row graph replay with changing causal bounds, tied index scores and distinct expert lists.
 

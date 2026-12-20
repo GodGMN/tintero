@@ -20,8 +20,30 @@ int main(int argc, char** argv) {
         std::vector<int> ids;
         while (input >> token) ids.push_back(token);
         if (!input.eof() || ids.size() < size_t(prefix) + depth + 2) return 2;
+        auto prompt = std::span(ids).first(prefix);
         gpu.reset();
-        gpu.forward(std::span(ids).first(prefix), false);
+        // Compare every shifted state sent to the worker with synchronous
+        // readback, including the first carry and the final decode input.
+        std::vector<float> expected((prefix+1)*width), previous(width);
+        auto logits = gpu.forward(prompt, true, std::span(expected).subspan(width));
+        gpu.reset();
+        std::atomic_bool stop{false};
+        size_t sent = 0;
+        auto actual = gpu.prefill_mtp(prompt, previous, stop,
+            [&](std::span<const int> chunk, std::span<const float> states) {
+                if (chunk.empty() || sent+chunk.size() > prompt.size() ||
+                    !std::equal(chunk.begin(), chunk.end(), prompt.begin()+sent) ||
+                    states.size() != chunk.size()*width ||
+                    std::memcmp(states.data(), expected.data()+sent*width, states.size_bytes()))
+                    throw std::runtime_error("MTP prefill chunk mismatch");
+                sent += chunk.size();
+            });
+        if (sent != prompt.size() || gpu.position() != prefix ||
+            std::memcmp(previous.data(), expected.data()+prefix*width, width*sizeof(float)) ||
+            actual.size() != vocab || std::memcmp(actual.data(), logits.data(), vocab*sizeof(float))) {
+            std::cerr << "prefill mismatch at " << prefix << "\n";
+            return 1;
+        }
         gpu.save_prefix();
         auto forced = std::span(ids).subspan(prefix);
         std::vector<std::vector<float>> ref;

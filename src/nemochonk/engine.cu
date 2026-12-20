@@ -52,6 +52,23 @@ struct Transfers {
     }
 };
 
+// A single pinned slot suffices. The next chunk can use the device
+// workspace while the CPU sends the previous slot to the B50.
+struct PrefillSlot {
+    float* rows = nullptr;
+    cudaEvent_t ready = nullptr;
+
+    void init(int batch) {
+        check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+        check(cudaMallocHost(&rows, (batch+1)*width*sizeof(float)));
+    }
+    ~PrefillSlot() {
+        if (ready) (void)cudaEventSynchronize(ready);
+        if (rows) (void)cudaFreeHost(rows);
+        if (ready) (void)cudaEventDestroy(ready);
+    }
+};
+
 struct Arena {
     uint8_t* base = nullptr;
     size_t off = 0;
@@ -246,6 +263,7 @@ struct Engine::Impl {
     bool resident = false;
     int resident_lookups = 0;
     Transfers copy;
+    PrefillSlot prefill;
     size_t slot_bytes = 0;
     int host_rows = experts;
     std::vector<int> rows;
@@ -271,6 +289,7 @@ struct Engine::Impl {
         if (steps && !w.mv.gfx1201) throw std::invalid_argument("B50 MTP requires a gfx1201 target");
 #endif
         batch = std::min(batch, ctx);
+        if (steps) prefill.init(batch);
         embeddings.resize(batch * width/32 * 34);
         rows.resize(batch*selected);
         pointers.resize(rows.size()*2);
@@ -768,6 +787,53 @@ struct Engine::Impl {
         check(cudaGetLastError());
     }
 
+    void validate(std::span<const int> tokens) const {
+        if (tokens.empty() || tokens.size() > size_t(context-pos))
+            throw std::invalid_argument("NemoChonk context exceeded or empty input");
+        for (int token : tokens)
+            if (token < 0 || token >= vocab) throw std::invalid_argument("invalid NemoChonk token");
+    }
+
+    std::vector<float> download_logits(int rows) {
+        std::vector<float> result(rows*vocab);
+        check(cudaMemcpy(result.data(), w.logits, result.size()*sizeof(float), cudaMemcpyDeviceToHost));
+        return result;
+    }
+
+    std::vector<float> prefill_mtp(std::span<const int> tokens, std::span<float> previous,
+                                   const std::atomic_bool& stop, const PrefillSink& sink) {
+        if (!steps || previous.size() != width) throw std::invalid_argument("invalid MTP prefill state");
+        validate(tokens);
+        pending = 0;
+        std::span<const int> queued;
+        auto drain = [&] {
+            if (queued.empty()) return;
+            check(cudaEventSynchronize(prefill.ready));
+            if (stop) return;
+            // Token p consumes state p-1. Reserve row zero for the carry,
+            // then save the last unshifted row for the next chunk or decode.
+            const size_t count = queued.size()*width;
+            std::copy_n(previous.data(), width, prefill.rows);
+            sink(queued, {prefill.rows, count});
+            std::copy_n(prefill.rows+count, width, previous.data());
+        };
+        while (!tokens.empty() && !stop) {
+            const size_t n = std::min(tokens.size(), size_t(batch));
+            chunk(tokens.first(n), Pass::forward);
+            // Submit compute before waiting for the earlier D2H copy. The
+            // default stream orders that copy before any reuse of w.x.
+            drain();
+            queued = tokens.first(n);
+            tokens = tokens.subspan(n);
+            read(w.streams, model.read, model.norm, w.x, n);
+            check(cudaMemcpyAsync(prefill.rows+width, w.x, n*width*sizeof(float), cudaMemcpyDeviceToHost));
+            check(cudaEventRecord(prefill.ready));
+            if (tokens.empty()) w.mv(model.output, w.x+(n-1)*width, w.logits, 1);
+        }
+        drain();
+        return stop ? std::vector<float>{} : download_logits(1);
+    }
+
     std::vector<float> forward(std::span<const int> tokens, bool logits, std::span<float> hidden_rows,
                                Pass pass = Pass::forward) {
         const bool verify = pass == Pass::verify;
@@ -776,10 +842,7 @@ struct Engine::Impl {
             throw std::invalid_argument("invalid target hidden state buffer");
         if (verify && (tokens.size() < 2 || tokens.size() > size_t(steps+1)))
             throw std::invalid_argument("invalid MTP window");
-        if (tokens.empty() || tokens.size() > size_t(context-pos))
-            throw std::invalid_argument("NemoChonk context exceeded or empty input");
-        for (int token : tokens)
-            if (token < 0 || token >= vocab) throw std::invalid_argument("invalid NemoChonk token");
+        validate(tokens);
         const bool got_states = !hidden_rows.empty();
         size_t n = 0;
         while (!tokens.empty()) {
@@ -799,9 +862,7 @@ struct Engine::Impl {
             if (!got_states) read(w.streams + (n-1)*width, model.read, model.norm, w.x, 1);
             w.mv(model.output, got_states ? w.x + (n-1)*width : w.x, w.logits, 1);
         }
-        std::vector<float> result(rows*vocab);
-        check(cudaMemcpy(result.data(), w.logits, result.size()*sizeof(float), cudaMemcpyDeviceToHost));
-        return result;
+        return download_logits(rows);
     }
 };
 
@@ -815,6 +876,10 @@ size_t Engine::cache_bytes() const { return impl_->slot_bytes; }
 Traffic Engine::traffic() const { return impl_->stats; }
 std::vector<float> Engine::forward(std::span<const int> t, bool logits, std::span<float> states) {
     return impl_->forward(t, logits, states);
+}
+std::vector<float> Engine::prefill_mtp(std::span<const int> tokens, std::span<float> previous,
+                                       const std::atomic_bool& stop, const PrefillSink& sink) {
+    return impl_->prefill_mtp(tokens, previous, stop, sink);
 }
 
 int Engine::decode_greedy(int token) {

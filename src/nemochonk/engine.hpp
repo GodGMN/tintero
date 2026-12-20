@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -31,6 +33,11 @@ public:
     Traffic traffic() const;
     std::vector<float> forward(std::span<const int> tokens, bool logits = true,
                                std::span<float> states = {});
+    // The sink borrows one chunk of IDs and their preceding target states
+    // until it returns. previous carries the last state across prefix reuse.
+    using PrefillSink = std::function<void(std::span<const int>, std::span<const float>)>;
+    std::vector<float> prefill_mtp(std::span<const int> tokens, std::span<float> previous,
+                                   const std::atomic_bool& stop, const PrefillSink& sink);
     // Consume one token and return the first maximum of the unmodified logits.
     int decode_greedy(int token);
     // Window starts with the last emitted token. Keep the agreed prefix

@@ -103,27 +103,29 @@ struct Session {
         prefix.clear();
         size_t pos = reuse;
         if (mtp && !reuse) prefix_state.assign(width, 0.f);
-        std::vector<float> states;
-        while (pos < req.prompt.size() && !stop) {
-            const size_t count = std::min(size_t(gpu.batch_size()), req.prompt.size()-pos);
-            auto ids = std::span(req.prompt).subspan(pos,count);
-            if (mtp) {
-                states.resize((count+1)*width);
-                std::copy(prefix_state.begin(), prefix_state.end(), states.begin());
-            }
-            auto rows = mtp ? std::span(states).subspan(width) : std::span<float>{};
-            prefix_logits = gpu.forward(ids, pos+count == req.prompt.size(), rows);
-            if (mtp) {
-                // At position p, MTP consumes token p and the target state at p-1.
-                mtp->update(pos, ids, std::span(states).first(count*width), 0, pos+count < req.prompt.size());
-                prefix_state.assign(states.end()-width, states.end());
-            }
+        auto progress = [&](size_t count) {
             pos += count;
             if (stream) {
                 double elapsed = std::max(.001, ms(start, Clock::now()));
                 std::printf("PP %zu %zu %.3f %.1f %zu\n", pos, req.prompt.size(), elapsed,
                             (pos-reuse)*1000.0/elapsed, reuse);
                 std::fflush(stdout);
+            }
+        };
+        if (mtp && pos < req.prompt.size()) {
+            prefix_logits = gpu.prefill_mtp(std::span(req.prompt).subspan(pos), prefix_state, stop,
+                [&](std::span<const int> ids, std::span<const float> rows) {
+                    mtp->update(pos, ids, rows, 0);
+                    progress(ids.size());
+                });
+            // Include the last KV update in prefill time and drain even on STOP.
+            mtp->finish_prefill();
+        } else {
+            while (pos < req.prompt.size() && !stop) {
+                const size_t count = std::min(size_t(gpu.batch_size()), req.prompt.size()-pos);
+                auto ids = std::span(req.prompt).subspan(pos,count);
+                prefix_logits = gpu.forward(ids, pos+count == req.prompt.size());
+                progress(count);
             }
         }
         if (!stop && stream) {
@@ -141,6 +143,7 @@ struct Session {
         bool thinking = false;
         int thought = 0;
         auto previous = prefix_state;
+        std::vector<float> states;
         int accepted = 0, proposed = 0;
         const bool greedy = req.sampling.temp == 0 && !req.sampling.penalizes() && req.bias.empty();
         std::array<int,4> window{}, winners{}, next{};
