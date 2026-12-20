@@ -10,7 +10,7 @@ from bench_context import prompt
 from bench_splitkv import inputs
 
 
-def requests(model):
+def requests(model, check_policy=False):
     tok = Tokenizer.from_gguf(model)
     ids = tok.encode(chat("Escribe un relato breve sobre un faro."), parse_special=True)
     yield "one", ids, 1, "temperature=0", 0
@@ -20,6 +20,13 @@ def requests(model):
     yield "stop", ids, 32, "temperature=0 think_budget=2 stop_token=35", len(ids)
     more = ids + tok.encode("El faro", parse_special=False)
     yield "extend", more, 48, "temperature=0", len(ids)
+    if check_policy:
+        # A seeded choice among unrelated IDs keeps acceptance low enough
+        # to exercise multiple pauses and KV repairs on the same prefix.
+        bias = ",".join(f"{i}:80" for i in range(12000, 12032))
+        options = f"temperature=2 seed=348 top_k=32 top_p=1 logit_bias={bias}"
+        for name in ("probe", "probe_replay"):
+            yield name, more, 192, options, len(more)
     long_ids = prompt(tok, 8160)
     yield "long", long_ids, 32, "temperature=0", 0
     yield "replay", long_ids, 32, "temperature=0", len(long_ids)
@@ -35,16 +42,19 @@ def throughput_cases(model, extended=False):
             yield f"{name}-{iteration}", ids, cap, "temperature=0", 0
 
 
-def run(exe, model, cases, head=None, depth=0, graphs=True, overlap=False):
+def run(exe, model, cases, head=None, depth=0, graphs=True, overlap=False, policy=None):
     env = os.environ.copy()
     env.pop("NEMO_MTP_B50", None)
     env["NEMO_HIP_GRAPHS"] = str(int(graphs))
     env["NEMO_MTP_OVERLAP"] = "auto" if overlap == "auto" else str(int(overlap))
     if head:
+        if policy:
+            env["NEMO_MTP_POLICY"] = policy
         env["NEMO_MTP_STEPS"] = str(depth)
         env["NEMO_MTP_B50"] = str(head.resolve())
     cmd = [exe.resolve(), "--model", model, "--serve", "--max-context", "8192", "--chunk", "512"]
-    print("depth", depth, "graphs", int(graphs), "overlap", env["NEMO_MTP_OVERLAP"], flush=True)
+    print("depth", depth, "graphs", int(graphs), "overlap", env["NEMO_MTP_OVERLAP"],
+          "policy", env.get("NEMO_MTP_POLICY", "always"), flush=True)
     results = {}
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
         try:
@@ -85,6 +95,9 @@ def run(exe, model, cases, head=None, depth=0, graphs=True, overlap=False):
         if (any(results["long"][k] != results["replay"][k] for k in ("output", "stop", "accepted", "offered"))
                 or results["stop"]["stop"] != "stop"):
             raise ValueError("Unexpected prefix replay or stop behavior")
+    if "probe" in results and any(results["probe"][k] != results["probe_replay"][k]
+                                  for k in ("output", "stop", "accepted", "offered")):
+        raise ValueError("Policy changed on prefix replay")
     return results
 
 
@@ -99,6 +112,8 @@ if __name__ == "__main__":
     parser.add_argument("--compare-graphs", action="store_true", help="also measure direct launches on greedy cases")
     parser.add_argument("--compare-overlap", action="store_true", help="also run with B50 lookahead during verification")
     parser.add_argument("--adaptive", action="store_true", help="run adaptive overlap instead of serial")
+    parser.add_argument("--check-policy", action="store_true",
+                        help="compare always-on and acceptance-based drafting, including low-acceptance replays")
     parser.add_argument("--extended", action="store_true", help="include the 4096 crossing and longer code prompts")
     parser.add_argument("--out", type=Path, help="write one JSON line per run")
     args = parser.parse_args()
@@ -109,16 +124,19 @@ if __name__ == "__main__":
     if args.out:
         args.out.touch(exist_ok=False)
     greedy = list(throughput_cases(args.model, args.extended)) if args.throughput else []
-    cases = greedy + list(requests(args.model))
+    cases = greedy + list(requests(args.model, args.check_policy))
     ref = run(args.baseline or args.exe, args.model, cases)
 
-    def record(depth, graphs, rows, overlap=False):
+    selected = "auto" if args.check_policy else os.getenv("NEMO_MTP_POLICY", "always")
+
+    def record(depth, graphs, rows, overlap=False, policy=selected):
         for name, row in rows.items():
             if any(row[key] != ref[name][key] for key in ("output", "stop")):
                 raise ValueError(f"Parity failure for {name} with depth {depth}, graphs={graphs}, overlap={overlap}")
         if args.out:
             with args.out.open("a") as out:
                 print(json.dumps(dict(depth=depth, graphs=graphs, overlap=overlap,
+                                      policy=policy if depth else None,
                                       vocab=os.getenv("NEMO_MTP_VOCAB", "shortlist") if depth else None,
                                       results=rows)), file=out)
         print("Matched output tokens", sum(len(row["output"]) for row in rows.values()), flush=True)
@@ -126,14 +144,19 @@ if __name__ == "__main__":
     record(0, True, ref)
     for depth in args.steps:
         mode = "auto" if args.adaptive else False
-        draft = run(args.exe, args.model, cases, args.head, depth, overlap=mode)
+        if args.check_policy:
+            fixed = run(args.exe, args.model, cases, args.head, depth, overlap=mode, policy="always")
+            record(depth, True, fixed, mode, "always")
+        draft = run(args.exe, args.model, cases, args.head, depth, overlap=mode, policy=selected)
         record(depth, True, draft, mode)
+        if args.check_policy and not 4*depth < draft["probe"]["offered"] < fixed["probe"]["offered"]:
+            raise ValueError("Expected drafting to pause and retry on the low-acceptance request")
         if args.compare_overlap:
             if args.adaptive:
-                record(depth, True, run(args.exe, args.model, cases, args.head, depth))
-            record(depth, True, run(args.exe, args.model, cases, args.head, depth, overlap=True), True)
+                record(depth, True, run(args.exe, args.model, cases, args.head, depth, policy=selected))
+            record(depth, True, run(args.exe, args.model, cases, args.head, depth, overlap=True, policy=selected), True)
         if args.compare_graphs:
-            direct = run(args.exe, args.model, greedy, args.head, depth, False, mode)
+            direct = run(args.exe, args.model, greedy, args.head, depth, False, mode, policy=selected)
             for name, row in direct.items():
                 if any(row[key] != draft[name][key] for key in ("accepted", "offered")):
                     raise ValueError(f"Draft counters changed for {name}, depth {depth}")

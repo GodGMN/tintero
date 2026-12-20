@@ -59,6 +59,44 @@ The next window is usable only when every draft and the next anchor match the ta
 
 These are deterministic heuristics for the tested R9700 and B50. The output budget is the remaining request limit. The engine cannot predict an early stop. Use `0` or `1` to force either strategy.
 
+### Acceptance-based drafting
+
+Set `NEMO_MTP_POLICY=auto` alongside `NEMO_MTP_B50` to let the R9700 pause and retry drafting during decode. `NEMO_MTP_POLICY=always` is the default when a head is loaded. The independent `NEMO_MTP_OVERLAP` setting controls lookahead while drafting is active. The B50 stays resident and still ingests the prompt. Leave `NEMO_MTP_B50` unset to run entirely on the R9700.
+
+The [policy](../../src/nemochonk/mtp_overlap.hpp) starts fresh on every request, including a prefix replay. It divides accepted tokens by all proposals submitted for verification, including rejected suffixes. It ignores unused lookahead predictions and wall-clock timings.
+
+- Probe for eight verification windows. Pause early if the first four windows have zero hits. The minimum acceptance rate is 50% through 16,384 visible positions and 62.5% beyond that point.
+- After a successful probe, evaluate successive groups of 16 windows. Pause after two consecutive groups below the threshold or one group below 37.5%.
+- Run 32 single-token steps before retrying. Failed probes double this interval up to 128 steps. A successful probe resets it to 32. If fewer than nine output positions would remain, finish on the R9700.
+
+Before switching, the engine drains any lookahead reply, rolls back rejected proposals and drops the predicted next window. When a retry fits, single-token decode retains normalized states. The next update sends the missing tokens and states together to repair the B50 cache. The target still owns sampling, RNG consumption, history and stop decisions. Set `NEMO_MTP_STATS=1` to log pauses, skipped draft opportunities, retries and acceptance counts.
+
+To compare against plain HIP and continuous drafting, run the following after the [build](#build-and-launch). The seeded stress case biases sampling toward 32 unrelated IDs to exercise pauses and retries. Its throughput is specific to that artificial distribution.
+
+```bash
+NEMO_MTP_STATS=1 python3 tools/nemochonk/bench_mtp.py "$GGUF" --exe build-hip/tintero \
+  --head "$head" --steps 1 3 --throughput --adaptive --check-policy --out policy.jsonl
+```
+
+On 2026-12-20 the command above reproduced all 1,735 target IDs and stop reasons across 26 requests with both policies and both draft depths. Each configuration ran in one process with an 8,192-position context. Rates exclude prefill and the first output token.
+
+| Decode workload | R9700 alone | One continuous | One adaptive | Three continuous | Three adaptive |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 standard requests, tok/s | 101.85 | 121.28 | 119.12 | 73.36 | 76.92 |
+| 8 sampling and prefix checks, tok/s | 99.63 | 88.77 | 98.19 | 45.39 | 72.05 |
+| 2 low-acceptance stress passes, tok/s | 97.86 | 76.03 | 94.39 | 38.36 | 71.70 |
+
+With one draft, each stress pass submitted 64 proposals instead of 157, paused three times and retried twice. The policy also paused prematurely on some short code prompts. Continuous drafting was 1.8% faster on the standard suite. Extending an ambiguous initial sample to 16 windows reduced throughput to 118.94 tok/s on that suite and 96.05 tok/s on the sampling checks, so we retained the eight-window probe.
+
+For the [64 Ki workloads](#long-prompts), we compared adaptive drafting with the continuous runs from `5c7f0f00`. Both used adaptive lookahead, a single draft, 512-token chunks and 256,000 positions reserved. All IDs and stop reasons matched on every pass.
+
+| Workload | Continuous tok/s | Adaptive tok/s | Adaptive behavior per pass |
+| --- | ---: | ---: | --- |
+| Retrieval, 11 passes of 29 IDs | 88.08 | 89.69 | Accepted 4 of 8, then ran 16 target steps |
+| Code, 3 passes of 192 IDs | 103.02 | 102.91 | Accepted 82 of 109, stayed active |
+
+Retrieval was still faster on the [standalone target](#long-prompts) at 93.69 tok/s. The initial probe costs time even when it correctly suspends drafting. An earlier policy that paused after a single weak group interrupted code generation for 32 steps and delivered 99.92 tok/s. We used those runs to tune the policy, so these results describe the tested prompts.
+
 ### HIP Graphs
 
 Resident gfx1201 targets cache separate graphs by window width and [visible position range](R9700_PROFILE.md#hip-graphs-through-250-ki-positions) from 32 through 256,000 positions. Each replay receives the actual positions alongside the embeddings. Verification graphs cover the transformer, checkpoints, vocabulary projection and greedy selection. Short final windows, windows crossing into sparse attention, and positions outside the graph ranges use direct launches. Convolution runs one sample at a time to preserve FP32 rounding. Set `NEMO_HIP_GRAPHS=0` to disable capture and replay.

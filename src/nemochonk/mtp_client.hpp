@@ -50,6 +50,7 @@ class MtpClient {
 #endif
 public:
     OverlapMode overlap = OverlapMode::off;
+    DraftPolicy policy = DraftPolicy::always;
     MtpClient() = default;
     MtpClient(const MtpClient&) = delete;
     MtpClient& operator=(const MtpClient&) = delete;

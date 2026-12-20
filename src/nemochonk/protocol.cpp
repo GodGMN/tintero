@@ -148,12 +148,15 @@ struct Session {
         const bool greedy = req.sampling.temp == 0 && !req.sampling.penalizes() && req.bias.empty();
         std::array<int,4> window{}, winners{}, next{};
         MtpOverlap overlap(mtp ? mtp->overlap : OverlapMode::off);
+        MtpSelection selection(mtp ? mtp->policy : DraftPolicy::always);
         bool ahead = false, aligned = false, reuse_window = false;
         int launched = 0, reused = 0, skipped = 0;
         int row = 0, drafts = 0;
         for (int i = 0; i < req.limit && !stop; ++i) {
             if (i && !drafts) {
-                if (mtp && i+1 < req.limit) {
+                const auto action = mtp && i+1 < req.limit ? selection.next(req.limit-i)
+                                                           : MtpSelection::Action::target;
+                if (action == MtpSelection::Action::draft) {
                     // Rebuild speculative KV entries from the accepted target
                     // states and append the new anchor in the same update.
                     drafts = std::min(steps, req.limit-i-1);
@@ -191,10 +194,16 @@ struct Session {
                         mtp->read_drafts(std::span(next).first(input.size()));
                         ++launched;
                     }
-                } else if (greedy) {
-                    winners[0] = gpu.decode_greedy(output.back());
                 } else {
-                    logits = gpu.forward(std::span(output).last(1));
+                    // While paused, collect exactly the shifted target states
+                    // needed to rebuild the missing B50 KV range in one update.
+                    std::span<float> state;
+                    if (action == MtpSelection::Action::retain_state) {
+                        previous.resize(previous.size()+width);
+                        state = std::span(previous).last(width);
+                    }
+                    if (greedy) winners[0] = gpu.decode_greedy(output.back(), state);
+                    else logits = gpu.forward(std::span(output).last(1), true, state);
                 }
             }
             // Only target rows are sampled. The row after the last accepted
@@ -225,6 +234,10 @@ struct Session {
                     // last worker update for the next KV repair.
                     reuse_window = ahead && aligned && row == drafts && id == next[0];
                     overlap.observe(ahead, reuse_window, row == drafts);
+                    if (selection.observe(row, drafts, gpu.position())) {
+                        reuse_window = false;
+                        overlap = MtpOverlap(mtp->overlap);
+                    }
                     previous.insert(previous.end(), states.begin(), states.begin()+(row+1)*width);
                     row = drafts = 0;
                 }
@@ -247,6 +260,9 @@ struct Session {
         double prompt_ms = ms(start,prefilled), decode_ms = ms(prefilled,Clock::now());
         if (mtp && mtp->overlap != OverlapMode::off && std::getenv("NEMO_MTP_STATS"))
             std::fprintf(stderr, "MTP lookahead reused=%d launched=%d skipped=%d\n", reused, launched, skipped);
+        if (mtp && mtp->policy == DraftPolicy::adaptive && std::getenv("NEMO_MTP_STATS"))
+            std::fprintf(stderr, "MTP policy pauses=%d skipped=%d retries=%d accepted=%d proposed=%d\n",
+                         selection.pauses, selection.skipped, selection.retries, accepted, proposed);
         auto after = gpu.traffic();
         size_t lookup = after.lookups - pp.lookups, hits = lookup - (after.uploads - pp.uploads);
         if (stream) {
@@ -314,6 +330,7 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
             if (std::min(limits.batch, context) <= limits.mtp_steps)
                 throw std::invalid_argument("MTP needs chunk and context larger than draft depth");
             if (auto flag = std::getenv("NEMO_MTP_OVERLAP")) worker.overlap = parse_overlap(flag);
+            if (auto flag = std::getenv("NEMO_MTP_POLICY")) worker.policy = parse_draft_policy(flag);
             worker.start(head, context, limits.mtp_steps);
         }
         Engine gpu(path, context, limits);

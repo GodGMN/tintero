@@ -882,11 +882,11 @@ std::vector<float> Engine::prefill_mtp(std::span<const int> tokens, std::span<fl
     return impl_->prefill_mtp(tokens, previous, stop, sink);
 }
 
-int Engine::decode_greedy(int token) {
+int Engine::decode_greedy(int token, std::span<float> state) {
     const std::span<const int> input(&token, 1);
 #ifdef STRATA_USE_HIP
     if (impl_->w.mv.gfx1201 && impl_->model.output.type == 14) {
-        impl_->forward(input, false, {}, Impl::Pass::greedy);
+        impl_->forward(input, false, state, Impl::Pass::greedy);
         GreedyKey winner;
         check(cudaMemcpy(&winner, impl_->w.logits, sizeof(winner), cudaMemcpyDeviceToHost));
         const unsigned id = ~unsigned(winner);
@@ -894,7 +894,7 @@ int Engine::decode_greedy(int token) {
         return int(id);
     }
 #endif
-    const auto logits = forward(input);
+    const auto logits = forward(input, true, state);
     return int(std::max_element(logits.begin(), logits.end()) - logits.begin());
 }
 

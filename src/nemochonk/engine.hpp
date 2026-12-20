@@ -39,7 +39,7 @@ public:
     std::vector<float> prefill_mtp(std::span<const int> tokens, std::span<float> previous,
                                    const std::atomic_bool& stop, const PrefillSink& sink);
     // Consume one token and return the first maximum of the unmodified logits.
-    int decode_greedy(int token);
+    int decode_greedy(int token, std::span<float> state = {});
     // Window starts with the last emitted token. Keep the agreed prefix
     // and discard the speculative suffix on the first mismatch.
     std::vector<float> verify(std::span<const int> window, std::span<float> states);

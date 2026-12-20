@@ -6,6 +6,70 @@
 namespace nemo {
 
 enum class OverlapMode { off, on, adaptive };
+enum class DraftPolicy { always, adaptive };
+
+inline DraftPolicy parse_draft_policy(std::string_view value) {
+    if (value == "always") return DraftPolicy::always;
+    if (value == "auto") return DraftPolicy::adaptive;
+    throw std::invalid_argument("NEMO_MTP_POLICY must be always or auto");
+}
+
+// Decide only at a window boundary. Every submitted draft costs verification,
+// including the discarded suffix after a rejection. Lookahead guesses that
+// never reached the target do not enter the acceptance rate.
+class MtpSelection {
+    static constexpr int probe_windows = 8;
+    DraftPolicy policy;
+    int windows = 0, hits = 0, offered = 0;
+    int cooldown = 0, next_pause = 32;
+    bool probing = true, weak = false;
+
+public:
+    enum class Action { draft, retain_state, target };
+    int pauses = 0, skipped = 0, retries = 0;
+
+    explicit MtpSelection(DraftPolicy policy) : policy(policy) {}
+
+    Action next(int remaining) {
+        if (!cooldown) {
+            if (probing && !windows && pauses) ++retries;
+            return Action::draft;
+        }
+        ++skipped;
+        // Avoid collecting states when the budget cannot fit another probe.
+        if (remaining < cooldown + probe_windows + 1) return Action::target;
+        --cooldown;
+        return Action::retain_state;
+    }
+
+    bool observe(int accepted, int proposed, int visible) {
+        if (policy == DraftPolicy::always) return false;
+        hits += accepted;
+        offered += proposed;
+        ++windows;
+        // Use a short probe, then longer samples to avoid oscillation on
+        // isolated misses. Long sparse contexts cost more on the B50.
+        if (windows < (probing ? probe_windows : 16) && !(probing && windows == 4 && !hits)) return false;
+        const int threshold = visible > 16384 ? 5 : 4;
+        // After a successful probe tolerate one marginal sample. A collapse
+        // below 3/8 still stops drafting at the first sample boundary.
+        const bool low = hits*8 < threshold*offered;
+        const bool pause = low && (probing || weak || hits*8 < 3*offered);
+        weak = low && !pause;
+        windows = hits = offered = 0;
+        probing = pause;
+        if (pause) {
+            ++pauses;
+            cooldown = next_pause;
+            // Even with two unreported four-row windows the next update
+            // fits in the worker's 512-row ingest buffer.
+            if (next_pause < 128) next_pause *= 2;
+        } else {
+            next_pause = 32;
+        }
+        return pause;
+    }
+};
 
 inline OverlapMode parse_overlap(std::string_view value) {
     if (value == "0") return OverlapMode::off;
