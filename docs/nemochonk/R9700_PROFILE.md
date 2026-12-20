@@ -1,6 +1,6 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-For the latest 64 Ki prefill results, see [reusing index keys during sparse prefill](#reusing-index-keys-during-sparse-prefill).
+For the latest 64 Ki prefill results, see [sharing KV across heads](#sharing-kv-across-heads-in-sparse-prefill).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
 
@@ -438,6 +438,46 @@ Use the [long profile procedure](#reproduce-the-long-profile) for each build and
 - The [GPU test](../../tests/nemochonk_cuda_test.cu) compares the tiled and Wave32 score buffers byte for byte at strides 2,051, 16,417, 65,536 and 256,000, including masked positions, partial tiles and a split batch. The last case tests the kernel alone.
 - The [forced logits check](../../tools/nemochonk/logits.cpp) used 128-token chunks, four prompts (2,046, 2,049, 2,713 and 4,032 tokens) and eight continuation IDs per prompt. All 36 vocabulary rows, or 9,437,184 finite FP32 logits, matched byte for byte.
 - All three NemoChonk CTests and five Python tests passed. The gfx1100 path received a syntax check only.
+
+## Sharing KV across heads in sparse prefill
+
+On 2026-12-20 we compared the new gfx1201 path against `b2669d0f` on the same R9700. The DMix-Q2_K input contained 65,536 tokens from position zero. Both builds reserved 256,000 positions, ran 512-token chunks with resident experts and used greedy sampling with MTP off. Each measurement used one fresh control and one rocprofv3 capture. The previous measurements come from the [index optimization](#reusing-index-keys-during-sparse-prefill).
+
+### Execution and storage
+
+All 16 attention heads of a query share a selected list of 2,048 KV positions. For a fully sparse prefill batch of at least eight tokens, two kernels replace the per-head kernel.
+
+1. `attention_prefill_scores` reads each key once per four heads. Eight lanes cooperate on each key. The first two XOR reduction steps use registers and the remaining three use lane permutations. Each head keeps the original 256-thread softmax reduction. The kernel saves exponentials and their sums separately.
+2. `attention_prefill_values` reads each selected value component once for all 16 heads. Each output keeps the original sequence of 2,048 FP32 multiply-adds, followed by one division. Normalizing the weights before the accumulation would change rounding.
+
+The intermediate buffer uses 32,784 floats per token in the existing index workspace, which has at least 40,960 floats per token. There is no additional VRAM allocation. The original batched kernel still handles dense and mixed batches, short tails and other GPUs. Single-token decode and MTP verification keep their existing paths.
+
+### Timings
+
+| Metric | Previous | New |
+| --- | ---: | ---: |
+| Control prefill seconds | 75.586 | 63.402 |
+| Control prefill tokens/s | 867.04 | 1033.66 |
+| Control decode tokens/s | 68.60 | 68.71 |
+| Attention GPU seconds | 14.588 | 2.250 |
+| Attention share of prefill GPU time | 19.36% | 3.57% |
+
+Prefill throughput improved by 19.2%, saving 12.18 seconds per input in this comparison. The 28 decode steps exclude the first output token. Small differences in decode are within the uncertainty of a single run.
+
+The sum of attention kernel durations fell by 84.6%. The new trace contained 992 launches of `attention_prefill_scores`, 992 launches of `attention_prefill_values`, 32 launches of `attention`. These times exclude CPU work, transfers and gaps between dispatches.
+
+| Prompt span | Previous attention (s) | New attention (s) |
+| --- | ---: | ---: |
+| 0–16 Ki | 3.377 | 0.674 |
+| 16–32 Ki | 3.708 | 0.526 |
+| 32–48 Ki | 3.736 | 0.525 |
+| 48–64 Ki | 3.768 | 0.524 |
+
+### Validation
+
+The original and optimized controls, prefix replays and traces produced the same 29 output IDs and stop reason. There were no expert uploads during generation. The [GPU test](../../tests/nemochonk_cuda_test.cu) compared every attention output bit with the original kernel for 8, 37 and 512 queries, including a zero head, non-contiguous selected rows and a final visible position of 65,536. Four forced continuations at 2,046, 2,049, 2,713 and 4,032 input tokens matched all 9,437,184 finite FP32 logits byte for byte with 128-token chunks. All three native NemoChonk tests and five Python tests passed. The gfx1100 build received a syntax check only.
+
+Use the [long profile procedure](#reproduce-the-long-profile) on both builds. Include the dense `attention` kernel and both `attention_prefill_*` kernels when comparing per-span GPU time. Index scoring and selection are separate.
 
 ## Reproduce the kernel profile
 

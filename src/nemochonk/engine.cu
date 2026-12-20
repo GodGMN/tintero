@@ -391,6 +391,12 @@ struct Engine::Impl {
             }
         }
 #ifdef STRATA_USE_HIP
+        // All rows must have a complete sparse list. Mixed batches at the
+        // dense boundary still use the per-row attention path below.
+        if (w.mv.gfx1201 && !verify && n >= 8 && pos >= index_limit) {
+            sparse_prefill(w.q, s.kv, w.indices, n, w.scores, w.out, w.mv.stream);
+            return;
+        }
         if (w.mv.gfx1201 && (n == 1 || verify) && visible >= 32) {
             // Neither the expert expansion nor the final logits are live here.
             static_assert(hidden * selected >= 16 * index_limit);

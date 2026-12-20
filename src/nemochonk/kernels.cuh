@@ -568,6 +568,89 @@ __global__ void attention(const float* q, const half* kv, const int* indices, in
 }
 
 #ifdef STRATA_USE_HIP
+// Sparse prefill shares a selected KV list across all 16 heads. Each
+// eight-lane group loads a key once and computes four heads' dot products.
+__global__ void attention_prefill_scores(const float* __restrict__ q, const half* __restrict__ kv,
+                                         const int* __restrict__ indices, float* __restrict__ weights,
+                                         float* __restrict__ totals) {
+    constexpr int tile = 4;
+    __shared__ float scores[tile][index_limit], peaks[tile][8];
+    const int t = blockIdx.y, h = t*16 + blockIdx.x*tile;
+    const int j = threadIdx.x, lane = j&7;
+    float peak[tile];
+    for (int a = 0; a < tile; ++a) peak[a] = -INFINITY;
+    for (int k = j/8; k < index_limit; k += 32) {
+        const half* row = kv + indices[t*index_limit+k]*640;
+        float key[32];
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) key[i] = __half2float(row[i*8+lane]);
+        #pragma unroll
+        for (int a = 0; a < tile; ++a) {
+            // Recover the Wave32 reduction tree. Lanes separated by 16
+            // and 8 are now registers of the same thread.
+            float dot[4] = {};
+            #pragma unroll
+            for (int i = 0; i < 32; ++i)
+                dot[i%4] = fmaf(q[(h+a)*256+i*8+lane], key[i], dot[i%4]);
+            float s = (dot[0]+dot[2]) + (dot[1]+dot[3]);
+#if defined(__gfx1201__)
+            // XOR distances 4, 2 and 1 within each eight-lane group.
+            s += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(s), 31 | (4 << 10)));
+            s += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s), 0x4e, 15, 15, false));
+            s += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s), 0xb1, 15, 15, false));
+#else
+            for (int d = 4; d; d >>= 1) s += __shfl_xor_sync(0xffffffff, s, d);
+#endif
+            s *= .0625f;
+            if (!lane) scores[a][k] = s;
+            peak[a] = fmaxf(peak[a], s);
+        }
+    }
+    #pragma unroll
+    for (int a = 0; a < tile; ++a) {
+        float m = max_warp(peak[a]);
+        if (!(j&31)) peaks[a][j/32] = m;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int a = 0; a < tile; ++a) {
+        float m = max_warp((j&31) < 8 ? peaks[a][j&31] : -INFINITY);
+        float total = 0;
+        for (int k = j; k < index_limit; k += 256) {
+            float e = expf(scores[a][k]-m);
+            weights[(h+a)*index_limit+k] = e;
+            total += e;
+        }
+        total = sum_block(total);
+        if (!j) totals[h+a] = total;
+    }
+}
+
+// Read each value once for all heads. Keep the 2,048 FMAs per output
+// channel in position order and divide only after the last accumulation.
+__global__ void attention_prefill_values(const half* __restrict__ kv, const int* __restrict__ indices,
+                                         const float* __restrict__ weights, const float* __restrict__ totals,
+                                         float* __restrict__ out) {
+    const int t = blockIdx.x, j = threadIdx.x;
+    float sum[16] = {};
+    #pragma unroll 8
+    for (int k = 0; k < index_limit; ++k) {
+        float v = __half2float(kv[indices[t*index_limit+k]*640+256+j]);
+        #pragma unroll
+        for (int h = 0; h < 16; ++h) sum[h] = fmaf(weights[(t*16+h)*index_limit+k], v, sum[h]);
+    }
+    for (int h = 0; h < 16; ++h) out[(t*16+h)*256+j] = sum[h] / totals[t*16+h];
+}
+
+inline void sparse_prefill(const float* q, const half* kv, const int* indices, int n,
+                           float* scratch, float* out, cudaStream_t stream) {
+    // Reuse the index scores after selection, before expert expansion.
+    static_assert(16*(index_limit+1) <= hidden*selected);
+    float* totals = scratch + n*16*index_limit;
+    attention_prefill_scores<<<dim3(4,n),256,0,stream>>>(q, kv, indices, scratch, totals);
+    attention_prefill_values<<<n,256,0,stream>>>(kv, indices, scratch, totals, out);
+}
+
 // Decode only. Each block handles eight KV positions for one query head.
 // Keep raw scores and values in position order instead of merging rounded
 // partial outputs. All 16 heads share the same K/V and sparse selection.

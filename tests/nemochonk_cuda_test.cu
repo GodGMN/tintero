@@ -364,6 +364,32 @@ void cached_index_test() {
     }
 }
 
+void sparse_prefill_test() {
+    constexpr int context = 65536, batch = 512, channels = 16*256;
+    Buffer<float> query(batch*channels), ref(batch*channels), result(batch*channels);
+    Buffer<float> scratch(batch*16*(nemo::index_limit+1));
+    Buffer<half> kv(context*640);
+    Buffer<int> ids(batch*nemo::index_limit);
+    std::mt19937 rng(113);
+    auto sample = [&] { return (int(rng()%2049)-1024)/317.f; };
+    for (int i = 0; i < context*640; ++i) kv.data[i] = __float2half(sample());
+    for (int i = 0; i < batch*channels; ++i)
+        query.data[i] = i%channels < 256 ? 0.f : sample();
+    for (auto [pos, n] : {std::pair{2048,8}, {2713,37}, {context-batch,batch}}) {
+        for (int t = 0; t < n; ++t) {
+            // Select a different sorted subset per query including its last key.
+            int visible = pos+t+1;
+            for (int k = 0; k < nemo::index_limit; ++k)
+                ids.data[t*nemo::index_limit+k] = (k+1)*visible/nemo::index_limit-1;
+        }
+        nemo::attention<<<dim3(16,n),256>>>(query.data, kv.data, ids.data, pos, ref.data);
+        nemo::sparse_prefill(query.data, kv.data, ids.data, n, scratch.data, result.data, nullptr);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref.data, result.data, n*channels*sizeof(float)))
+            throw std::runtime_error("sparse prefill differs at " + std::to_string(pos));
+    }
+}
+
 void split_kv_test() {
     constexpr int context = 4096, channels = 16*256;
     Buffer<float> query(channels), dots(16*nemo::index_limit), ref(channels), result(channels);
@@ -509,6 +535,7 @@ int main() {
     fusion_test();
     index_score_test();
     cached_index_test();
+    sparse_prefill_test();
     split_kv_test();
 #endif
     route_test();
