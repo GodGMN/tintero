@@ -26,6 +26,9 @@ void test_placement() {
         layout.crosses(0, 256) || layout.crosses(256, 768) || layout.crosses(1024, 256) ||
         !layout.crosses(0, 257) || !layout.crosses(1023, 2))
         throw std::runtime_error("invalid Glimmer weight placement");
+    const WeightPlacement host{};
+    if (host.device_bytes() || host.resident(0) || host.host_offset(512) != 512 || host.crosses(0, 512))
+        throw std::runtime_error("invalid all-host Glimmer placement");
 }
 
 void test_projection(int cols) {
@@ -478,6 +481,7 @@ template <int N> void projection_resources() {
 }
 
 int main(int argc, char** argv) try {
+    test_placement();
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
 #ifndef STRATA_USE_HIP
@@ -494,7 +498,6 @@ int main(int argc, char** argv) try {
         projection_resources<64>();
         return 0;
     }
-    test_placement();
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
 #ifdef STRATA_USE_HIP

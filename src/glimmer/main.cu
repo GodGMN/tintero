@@ -35,6 +35,7 @@ bool packed_path_supported() {
 template <class T> struct Buffer {
     T* p = nullptr;
     explicit Buffer(size_t size, bool optional = false) {
+        if (!size) return;
         auto status = cudaMalloc(&p, size * sizeof(T));
         if (optional && status == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
@@ -62,6 +63,8 @@ WeightPlacement placement_for(const strata::GgufFile& file, bool draft) {
     size_t last = first;
     for (const auto& t : file.tensors())
         if (t.offset <= bytes - host + first) last = std::max(last, size_t(t.offset));
+    // With less than one output matrix available, keep all target weights on the host.
+    if (last == first && first) return {};
     if (last == first || first % alignof(PackedTile) || last % alignof(PackedTile))
         throw std::runtime_error("no aligned tensor boundary for TINTERO_GLIMMER_HOST_MIB");
     return {first, last};
@@ -82,7 +85,8 @@ struct Model {
         const auto* start = file.tensor_data(first) - first.offset;
         const size_t bytes = file.file_size() - file.data_start();
         const size_t offload = bytes - placement.device_bytes();
-        check(cudaMemcpy(weights.p, start + placement.begin, placement.device_bytes(), cudaMemcpyHostToDevice));
+        if (placement.device_bytes())
+            check(cudaMemcpy(weights.p, start + placement.begin, placement.device_bytes(), cudaMemcpyHostToDevice));
         if (offload) {
             void* ptr;
             check(cudaHostAlloc(&ptr, offload, cudaHostAllocMapped));
