@@ -12827,7 +12827,7 @@ struct GpuModel::Impl {
     bool use_doorbell_opt = env_flag_default_on("TINTERO_QWEN4_DOORBELL") && !cpu_miss_opt;
     bool use_verify_graph_opt = env_flag_default_on("TINTERO_QWEN4_VERIFY_GRAPH");
     bool use_mtp_graph_opt = env_flag_default_on("TINTERO_QWEN4_MTP_GRAPH");
-    bool use_mtp_cond_graph_opt = env_flag_default_on("TINTERO_QWEN4_MTP_COND_GRAPH");
+    bool use_mtp_cond_graph_opt = false;
 #if defined(_WIN32) && !defined(STRATA_USE_HIP)
     // On Windows CUDA the doorbell verify path is off under WDDM, so reading missed experts
     // straight from mapped host RAM is the faster default there.
@@ -13705,6 +13705,12 @@ struct GpuModel::Impl {
                 cudaGetLastError();
             }
             nvml_vram.open(pci_id, static_cast<unsigned int>(device_id));
+        }
+#endif
+#if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+        use_mtp_cond_graph_opt = mtp_cond_graph_enabled(windows_wddm, std::getenv("TINTERO_QWEN4_MTP_COND_GRAPH"));
+        if (windows_wddm && has_mtp && mtp_steps > 1 && use_mtp_graph_opt && !use_mtp_cond_graph_opt) {
+            std::fprintf(stderr, "tintero: Qwen4 MTP conditional graph off under WDDM, chaining drafts on the host\n");
         }
 #endif
         const auto defaults = prefill_defaults(initial_free >> 20, initial_total >> 20, desktop_35b, windows_wddm);
