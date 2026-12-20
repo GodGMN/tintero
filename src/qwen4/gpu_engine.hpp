@@ -51,7 +51,7 @@ struct DraftBatch {
 
 class GpuModel {
 public:
-    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true);
+    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true, int gpus = 1);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;

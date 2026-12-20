@@ -1898,9 +1898,11 @@ int main(int argc, char** argv) {
     // qwen35 is the same engine without hyper-connections, experts, PLE or sparse attention.
     if (arch && (arch->s == "qwen4exp" || arch->s == "qwen35")) {
 #ifdef TINTERO_QWEN4_CUDA
-        if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty())
-            die("native Qwen4 requires a single CUDA stream and does not support layer dumps");
-        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args);
+        if (!serve_maya || cache_slots != 1 || batch_width != 1 || !dump.empty())
+            die("native Qwen4 does not support IK2 serving options or layer dumps");
+        if (n_gpu != 1 && !(n_gpu == 2 && arch->s == "qwen4exp"))
+            die("only Qwen4 MoE supports --gpus 2, other Qwen models require --gpus 1");
+        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu);
 #else
         die("native Qwen4 requires a CUDA build");
 #endif

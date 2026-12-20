@@ -1,5 +1,8 @@
 #include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
+#ifndef STRATA_USE_HIP
+#include "expert_device.cuh"
+#endif
 #include "block_projection.hpp"
 #include "hadamard.cuh"
 #include "cache_decay.hpp"
@@ -6246,7 +6249,7 @@ __global__ void moe_sep_gate_up_swiglu_kernel(const uint8_t* __restrict__ gate_e
     if (threadIdx.x == 0) moe_mid[size_t(slot) * ff_dim + row] = (g * d_sigmoid(g)) * u;
 }
 
-template <Quant Q, bool Decode2048 = false>
+template <Quant Q, bool Decode2048 = false, bool RoutedOnly = false>
 __global__ void moe_down_reduce_kernel(const uint8_t* __restrict__ down_exps,
                                        size_t row_bytes, size_t expert_bytes,
                                        const float* __restrict__ moe_mid,
@@ -6275,10 +6278,20 @@ __global__ void moe_down_reduce_kernel(const uint8_t* __restrict__ down_exps,
         if (threadIdx.x == 0) acc = fmaf(v, exp_weights[slot], acc);
     }
     if (threadIdx.x == 0) {
-        const float sg = d_sigmoid(shexp_logit[m]);
-        out[size_t(m) * width + row] = fmaf(shexp_out[size_t(m) * width + row], sg, acc);
+        const size_t i = size_t(m) * width + row;
+        if constexpr (RoutedOnly) out[i] = acc;
+        else out[i] = fmaf(shexp_out[i], d_sigmoid(shexp_logit[m]), acc);
     }
 }
+
+#ifndef STRATA_USE_HIP
+__global__ void add_shared_expert_kernel(float* out, const float* shared, const float* logits, int width) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= width) return;
+    const size_t i = size_t(blockIdx.y) * width + row;
+    out[i] = fmaf(shared[i], d_sigmoid(logits[blockIdx.y]), out[i]);
+}
+#endif
 
 // Latch VRAM cache row indices for a decode batch before copy_stream updates d_row_of.
 __global__ void moe_snapshot_hits_kernel(const int* __restrict__ exp_ids,
@@ -12742,6 +12755,7 @@ struct GpuLayer {
 
     TensorView gate_inp;
     bool moe_fused = false;
+    bool remote = false;
     TensorView gate_up_exps, gate_exps, up_exps, down_exps;
     // The SwiGLU every token goes through: the shared expert of a MoE block, or the whole
     // feed-forward of a block without experts (which has no gate_inp_shexp).
@@ -13181,6 +13195,10 @@ struct GpuModel::Impl {
         return false;
     }
     std::vector<GpuLayer> layers;
+#ifndef STRATA_USE_HIP
+    std::unique_ptr<ExpertDevice> secondary;
+#endif
+    const int gpu_count;
 
     // LM-head shortlist proxies (opt-in 2-bit/4096 for target decode; default 1-bit/2048 lossless for MTP draft)
     HeadProxy decode_proxy;
@@ -13529,7 +13547,17 @@ struct GpuModel::Impl {
         }
     }
 
-    Impl(Weights& w, int requested_ctx, bool enable_mtp) : weights(w) {
+    Impl(Weights& w, int requested_ctx, bool enable_mtp, int gpus) : weights(w), gpu_count(gpus) {
+        if (gpus != 1 && gpus != 2) throw std::invalid_argument("Qwen4 supports one or two CUDA devices");
+        if (gpus == 2) {
+#ifdef STRATA_USE_HIP
+            throw std::invalid_argument("Qwen4 --gpus 2 requires CUDA");
+#endif
+            int visible = 0;
+            check_cuda(cudaGetDeviceCount(&visible), "count visible GPUs");
+            if (visible < 2) throw std::invalid_argument("Qwen4 --gpus 2 requires two visible CUDA devices");
+            use_doorbell_opt = use_verify_graph_opt = false;
+        }
         width = static_cast<int>(w.integer(w.key("embedding_length")));
         n_layers = static_cast<int>(w.integer(w.key("block_count")));
         if (w.has(w.key("nextn_predict_layers"))) {
@@ -13929,11 +13957,28 @@ struct GpuModel::Impl {
         // Under elastic VMM only the KV floor is reserved. Resident experts could never give memory back, so they are
         // made resident only when the KV for the whole context and any extra batch/live-LoRA headroom still fit
         // beside them; otherwise the expert cache takes them and shrinks as needed.
+        size_t secondary_budget = 0;
+#ifndef STRATA_USE_HIP
+        if (gpus == 2) {
+            if (device_id != 0 || !arch.moe || n_experts < 1 || n_experts > 256 ||
+                k_used < 1 || k_used > std::min(n_experts, int(kMaxTopExperts)) || width < 1 || ff_dim < 1 ||
+                has_mtp || has_dflash || dense_lora_rank || expert_lora_rank)
+                throw std::invalid_argument("Qwen4 --gpus 2 requires a supported MoE on logical device 0 without drafts or LoRA");
+            secondary = std::make_unique<ExpertDevice>();
+            secondary_budget = secondary->init(width, ff_dim, k_used, vram_headroom,
+                                               env_flag("TINTERO_QWEN4_GPU1_HOST"));
+            size_t cap = 0;
+            if (parse_env_mib("TINTERO_QWEN4_GPU1_MIB", cap)) {
+                if (!cap) throw std::invalid_argument("TINTERO_QWEN4_GPU1_MIB must be positive");
+                secondary_budget = std::min(cap, secondary_budget);
+            }
+        }
+#endif
         int reserve_idx = 0;
         try {
             reserve_idx = w.prepare_gpu(reserve_bytes, borrow_bytes,
                                         elastic_kv_extra + batch_slot_reserve + live_lora_reserve,
-                                        has_dflash || !enable_mtp);
+                                        has_dflash || !enable_mtp, secondary_budget);
         } catch (const GpuBudgetError& e) {
             const ReserveStep& s = reserve_steps[kReserveSteps - 1];
             const auto mib = [](size_t b) { return (b + (size_t(1) << 20) - 1) >> 20; };
@@ -14203,18 +14248,34 @@ struct GpuModel::Impl {
             L.moe_fused = w.has(p + "ffn_gate_up_exps.weight");
             if (L.moe_fused) {
                 L.gate_up_exps = w.view(p + "ffn_gate_up_exps.weight");
-                experts_gpu = experts_gpu && L.gate_up_exps.on_gpu;
             } else {
                 L.gate_exps = w.view(p + "ffn_gate_exps.weight");
                 L.up_exps = w.view(p + "ffn_up_exps.weight");
-                experts_gpu = experts_gpu && L.gate_exps.on_gpu && L.up_exps.on_gpu;
             }
             L.down_exps = w.view(p + "ffn_down_exps.weight");
             L.gate_shexp = w.view(p + "ffn_gate_shexp.weight");
             L.up_shexp = w.view(p + "ffn_up_shexp.weight");
             L.gate_inp_shexp = w.view(p + "ffn_gate_inp_shexp.weight");
             L.down_shexp = w.view(p + "ffn_down_shexp.weight");
-            experts_gpu = experts_gpu && L.down_exps.on_gpu;
+#ifndef STRATA_USE_HIP
+            L.remote = secondary && w.secondary_experts(L.id);
+            if (L.remote) {
+                size_t bytes = 0;
+                for (auto* view : expert_tensors(L)) {
+                    const bool down = view == &L.down_exps;
+                    const int rows = down ? width : (L.moe_fused ? 2 * ff_dim : ff_dim);
+                    if (view->on_gpu || view->experts != n_experts || view->lora ||
+                        view->rows != rows || view->width != (down ? ff_dim : width))
+                        throw std::runtime_error("Qwen4: unexpected routed expert layout on GPU 1");
+                    view->data = secondary->upload(view->host, view->total_bytes);
+                    view->on_gpu = true;
+                    bytes += view->total_bytes;
+                }
+                std::fprintf(stderr, "Qwen4 GPU 1: layer %d, %d resident experts (%zu bytes)\n", i, n_experts, bytes);
+            }
+#endif
+            experts_gpu = experts_gpu && L.down_exps.on_gpu &&
+                (L.moe_fused ? L.gate_up_exps.on_gpu : L.gate_exps.on_gpu && L.up_exps.on_gpu);
             all_gpu = all_gpu && L.gate_inp.on_gpu
                               && L.gate_shexp.on_gpu && L.up_shexp.on_gpu
                               && L.gate_inp_shexp.on_gpu && L.down_shexp.on_gpu;
@@ -14423,7 +14484,7 @@ struct GpuModel::Impl {
             }
             ple_on_host = !(ple_table.on_gpu && d_ple_table);
         }
-        can_use_graph = all_gpu && experts_gpu && !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH");
+        can_use_graph = gpu_count == 1 && all_gpu && experts_gpu && !profile && !env_flag("TINTERO_QWEN4_NO_GRAPH");
         cache_graph = cache_graph && can_use_graph;
         if (cache_graph) {
             const size_t status_bytes = (1 + size_t(n_layers) * kGraphRouteStride) * sizeof(int);
@@ -18340,6 +18401,46 @@ struct GpuModel::Impl {
         }
         route_experts(M, d_exp_ids.as<int>(), d_exp_w.as<float>());
 
+        auto shared_expert = [&] {
+            if (!fuse_router_shexp)
+                project(L.gate_inp_shexp, d_hidden.as<float>(), d_shexp_logit.as<float>());
+            run_swiglu_ffn(L, M, batch_decode, batch_verify, d_shexp_out.as<float>());
+        };
+#ifndef STRATA_USE_HIP
+        if (L.remote) {
+            auto routed = [&](const ExpertDevice::Rows& rows, int n, cudaStream_t worker) {
+                const int slots = n * k_used;
+                auto gate_up = [&](const TensorView& t, int offset) {
+                    const size_t blocks = ((size_t(t.rows) + 3) / 4) * slots;
+                    dispatch_quant(t.type, [&](auto tag) {
+                        projection_rows_kernel<decltype(tag)::value, false><<<blocks, dim3(32, 4), 0, worker>>>(
+                            t.data, t.row_bytes, t.expert_bytes, rows.hidden, rows.gate_up + offset,
+                            width, t.rows, 2 * ff_dim, k_used, rows.ids, nullptr, 1.0f);
+                    });
+                };
+                if (L.moe_fused) gate_up(L.gate_up_exps, 0);
+                else {
+                    gate_up(L.gate_exps, 0);
+                    gate_up(L.up_exps, ff_dim);
+                }
+                const size_t values = size_t(slots) * ff_dim;
+                lora_moe_swiglu_kernel<<<(values + 255) / 256, 256, 0, worker>>>(rows.gate_up, rows.mid, ff_dim, values);
+                const auto& down = L.down_exps;
+                dispatch_quant(down.type, [&](auto tag) {
+                    moe_down_reduce_kernel<decltype(tag)::value, false, true>
+                        <<<dim3((width + 3) / 4, n), dim3(32, 4), 0, worker>>>(
+                            down.data, down.row_bytes, down.expert_bytes, rows.mid, rows.ids, rows.weights,
+                            nullptr, nullptr, rows.output, ff_dim, width, k_used, nullptr);
+                });
+            };
+            secondary->run(stream, M, reading_prompt, d_hidden.as<float>(), d_exp_ids.as<int>(),
+                           d_exp_w.as<float>(), d_block_out.as<float>(), routed, shared_expert);
+            add_shared_expert_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
+                d_block_out.as<float>(), d_shexp_out.as<float>(), d_shexp_logit.as<float>(), width);
+            return;
+        }
+#endif
+
         const size_t count = size_t(M) * k_used;
         if (graph_rows) {
             moe_graph_rows_kernel<<<1, static_cast<int>(((count + 31) / 32) * 32), 0, stream>>>(
@@ -18401,10 +18502,7 @@ struct GpuModel::Impl {
             check_cuda(cudaEventRecord(route_d2h_ev, copy_stream), "record route_d2h");
         }
 
-        if (!fuse_router_shexp) {
-            project(L.gate_inp_shexp, d_hidden.as<float>(), d_shexp_logit.as<float>());
-        }
-        run_swiglu_ffn(L, M, batch_decode, batch_verify, d_shexp_out.as<float>());
+        shared_expert();
 
         const TensorView& gate_tv = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up_tv = L.moe_fused ? L.gate_up_exps : L.up_exps;
@@ -26019,7 +26117,7 @@ struct GpuModel::Impl {
             const int w_full = (W / M) * M;
             const int bm_step = std::min(w_full, std::max(M, (bm_max / M) * M));
             int sub_rem = 0;
-            if ((layer_prefetched || !L.slot_of()) && M >= 32 && w_full >= 2 * M && bm_step >= 2 * M) {
+            if (!L.remote && (layer_prefetched || !L.slot_of()) && M >= 32 && w_full >= 2 * M && bm_step >= 2 * M) {
                 for (int bm_off = 0; bm_off < w_full; bm_off += bm_step) {
                     const int bm = std::min(bm_step, w_full - bm_off);
                     if (!run_moe_window_batched(L, bm_off, bm, M, fused, defer)) {
@@ -26118,8 +26216,8 @@ struct GpuModel::Impl {
     }
 };
 
-GpuModel::GpuModel(Weights& weights, int max_context, bool enable_mtp)
-    : impl_(std::make_unique<Impl>(weights, max_context, enable_mtp)) {}
+GpuModel::GpuModel(Weights& weights, int max_context, bool enable_mtp, int gpus)
+    : impl_(std::make_unique<Impl>(weights, max_context, enable_mtp, gpus)) {}
 int GpuModel::configure_slots(int requested) { return impl_->configure_slots(requested); }
 void GpuModel::select_slot(int slot) { impl_->select_slot(slot); }
 void GpuModel::decode_batch(const std::vector<DecodeRow>& rows) { impl_->decode_batch(rows); }
@@ -26154,7 +26252,7 @@ void GpuModel::select_lora(uint64_t generation) { impl_->select_lora(generation)
 void GpuModel::unload_lora(uint64_t generation) { impl_->unload_lora(generation); }
 bool GpuModel::supports_images() const {
     const auto& m = *impl_;
-    return m.width == 2048 && m.rope_pairs == 32 &&
+    return m.gpu_count == 1 && m.width == 2048 && m.rope_pairs == 32 &&
            m.weights.has(m.weights.key("rope.dimension_sections")) &&
            m.weights.integers(m.weights.key("rope.dimension_sections")) == std::vector<int64_t>{11, 11, 10, 0} &&
            m.weights.has(m.weights.key("ple.image_token_id")) && m.weights.integer(m.weights.key("ple.image_token_id")) == 248056;
