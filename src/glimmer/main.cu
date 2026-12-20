@@ -135,6 +135,42 @@ struct Model {
     template <class T = float> const T* get(Matrix m) const { return reinterpret_cast<const T*>(address(m.offset)); }
 };
 
+struct ImageRows {
+    static constexpr int patch = 200092;
+    struct Span { int pos, count; size_t offset; };
+    std::vector<Span> spans;
+    std::vector<float> data;
+
+    bool read(const std::string& path, const std::vector<int>& prompt) {
+        std::ifstream file(path, std::ios::binary);
+        if (!file) return false;
+        for (int i = 0; i < int(prompt.size()); ++i) {
+            if (prompt[i] != patch) continue;
+            int32_t h[5];
+            if (!file.read(reinterpret_cast<char*>(h), sizeof(h)) || h[0] != 0x31455653 ||
+                h[1] <= 0 || h[1] > int(prompt.size()) - i || h[4] != width ||
+                h[2] <= 0 || h[3] <= 0 || int64_t(h[2]) * h[3] != h[1]) return false;
+            const int n = h[1];
+            for (int j = 0; j < n; ++j) if (prompt[i + j] != patch) return false;
+            const size_t offset = data.size(), count = size_t(n) * width;
+            spans.push_back({i, n, offset});
+            data.resize(offset + count);
+            if (!file.read(reinterpret_cast<char*>(data.data() + offset), count * sizeof(float))) return false;
+            i += n - 1;
+        }
+        return !spans.empty() && file.peek() == EOF;
+    }
+
+    void apply(float* x, int pos, int n, cudaStream_t stream) const {
+        for (const auto& span : spans) {
+            const int start = std::max(pos, span.pos), end = std::min(pos + n, span.pos + span.count);
+            if (end <= start) continue;
+            check(cudaMemcpyAsync(x + (start - pos) * width, data.data() + span.offset + (start - span.pos) * width,
+                                  size_t(end - start) * width * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+    }
+};
+
 struct Engine {
     Model target;
     const int capacity;
@@ -351,9 +387,11 @@ struct Engine {
     }
 #endif
 
-    void forward(Model& model, int pos, int n, int outputs, const Paths* tree = nullptr) {
+    void forward(Model& model, int pos, int n, int outputs, const Paths* tree = nullptr,
+                 const ImageRows* images = nullptr) {
         const bool proposing = &model != &target;
         embed<<<dim3(width / 256, n), 256, 0, stream>>>(target.get<uint8_t>(target.layout.embedding), ids.p, x.p);
+        if (images) images->apply(x.p, pos, n, stream);
         if (!proposing) rms<<<n, 256, 0, stream>>>(x.p, nullptr, x.p, epsilon);
         int tap = 0, i = 0;
         for (const Layer& l : model.layout.blocks) {
@@ -493,6 +531,7 @@ struct Engine {
     // A single resident prompt. Decode appends to global KV, but overwrites
     // the local rings (including DFlash), so keep just those rings on device.
     struct PromptCache {
+        std::vector<float> image_data;
         std::vector<int> ids;
         int first = -1;
         int earliest = 0;
@@ -555,7 +594,7 @@ struct Engine {
     }
 
     void request(const std::vector<int>& prompt, int limit, bool benchmark, int proposals, std::ostream* dump,
-                 int prefix = 0) {
+                 int prefix, ImageRows& images) {
         using Clock = std::chrono::steady_clock;
         // Benchmark mode only. Measure a tail at a given position without
         // counting initialization or pretending the prefix was inferred.
@@ -567,6 +606,11 @@ struct Engine {
         const auto begin = Clock::now();
         const bool cache = serving && !dump && reuse_enabled() && saved.prepare(target, draft.get());
         const int chunk = tensor_cores ? prefill : batch;
+        // Identical patch IDs can refer to completely different pictures.
+        if (cache && saved.image_data != images.data) {
+            saved.ids.clear();
+            saved.first = -1;
+        }
         const int reused = cache ? saved.match(prompt, chunk) : 0;
         const bool repeat = reused == int(prompt.size());
         if (reused) {
@@ -580,6 +624,7 @@ struct Engine {
             saved.earliest = std::max(reused ? saved.earliest : 0, length - (window + prefill));
             saved.ids.assign(prompt.begin(), prompt.begin() + length);
             saved.first = -1;
+            saved.image_data = std::move(images.data);
         };
         int pos = prefix + reused;
         const int end_prompt = prefix + int(prompt.size());
@@ -594,7 +639,8 @@ struct Engine {
             int n = std::min(chunk, end_prompt - pos);
             check(cudaMemcpy(ids.p, prompt.data() + (pos - prefix), n * sizeof(int), cudaMemcpyHostToDevice));
             const bool last = pos + n == end_prompt;
-            run_target(pos, n, last, nullptr, !last);
+            if (images.spans.empty()) run_target(pos, n, last, nullptr, !last);
+            else forward(target, pos, n, last, nullptr, &images);
             if (draft) inject(pos, n);
             pos += n;
         }
@@ -750,20 +796,23 @@ int main(int argc, char** argv) try {
         if (!dump) throw std::runtime_error("cannot open logit dump");
     }
     for (std::string line; std::getline(std::cin, line);) {
+        std::string image_path;
         if (serving) {
             if (line == "QUIT") break;
             if (line == "STOP") continue;
             std::istringstream request(line);
             std::string op, field, tokens;
             int length;
-            if (!(request >> op >> length) || op != "GEN") throw std::runtime_error("expected GEN");
+            if (!(request >> op >> length) || (op != "GEN" && op != "GENI"))
+                throw std::runtime_error("expected GEN or GENI");
             while (request >> field) {
                 if (field == "temperature=0") continue;
                 if (field.find('=') != std::string::npos) {
                     tokens.clear();
                     break;
                 }
-                tokens = field;
+                if (op == "GENI" && image_path.empty()) image_path = field;
+                else tokens = field;
             }
             if (tokens.empty()) {
                 std::cout << "ERR unsupported Glimmer generation options" << std::endl;
@@ -788,7 +837,12 @@ int main(int argc, char** argv) try {
             ids.push_back(id);
         }
         if (!input.eof() || ids.empty()) throw std::runtime_error("expected token IDs");
-        engine.request(ids, limit, benchmark, proposals, dump.is_open() ? &dump : nullptr, prefix);
+        ImageRows images;
+        if (!image_path.empty() && !images.read(image_path, ids)) {
+            std::cout << "ERR invalid Glimmer image embeddings" << std::endl;
+            continue;
+        }
+        engine.request(ids, limit, benchmark, proposals, dump.is_open() ? &dump : nullptr, prefix, images);
     }
     return 0;
 } catch (const std::exception& e) {

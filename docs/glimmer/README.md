@@ -1,8 +1,8 @@
 # Muse Glimmer 1.5 30B
 
-This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. By default the model stays in VRAM. You can move part of the target weights to pinned host RAM. The draft, KV cache and working buffers still need VRAM.
+This experimental engine runs greedy chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. By default the model stays in VRAM. You can move part of the target weights to pinned host RAM. The draft, KV cache and working buffers still need VRAM.
 
-The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, images, video, sampling and concurrent decode are not supported.
+The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, video, sampling and concurrent decode are not supported.
 
 ## Build and run
 
@@ -31,6 +31,21 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"glimmer","messages":[{"role":"user","content":"Name the capital of France."}],"temperature":0,"max_tokens":512,"stream":true}'
 ```
+
+## Images
+
+To accept images in OpenAI chat messages, build the optional CPU encoder against a llama.cpp checkout with Muse Glimmer support. The following example uses the model variables above and a checkout at `third_party/llama.cpp` (tested at `80d05b1e6341d6b2c40833417e9b9ce9ea82d3b7`).
+
+```sh
+cmake -S tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release
+cmake --build build-vision --target tintero-vision -j4
+projector=mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
+curl -fL --retry 3 "$base/$projector" -o "models/$projector"
+python3 tintero.py glimmer "models/$model" --serve --draft "models/$draft" \
+  --mmproj "models/$projector" --vision-exe build-vision/bin/tintero-vision
+```
+
+The first `image_url` starts the encoder. It uses six CPU threads and requests up to 512 image tokens per picture. Image rows and their delimiters count toward the context. Changing the image embeddings invalidates the prompt checkpoint even if the image dimensions stay the same. Without `--mmproj` the server accepts text only.
 
 ## Function tools
 
