@@ -356,6 +356,16 @@ struct Engine::Impl {
         pending = 0;
     }
 
+#ifdef STRATA_USE_HIP
+    // The model loader validates the four input sizes and width output rows.
+    template<int Cols>
+    void project_residual(const Weight& weight, const Residual& residual) {
+        project_q6_residual<Cols><<<width/4,dim3(32,4),0,w.mv.stream>>>(weight.data, w.mv.q, w.mv.scales,
+            w.streams, reinterpret_cast<const half*>(residual.mix.data), residual.write.f32(),
+            Cols == latent ? w.out : nullptr);
+    }
+#endif
+
     void gdp(const Layer& b, State& s, int n, bool verify) {
         float* snapshot = verify ? anchor.as<float>() + (s.recurrent - rec.as<float>()) : nullptr;
         // A batched convolution can contract later samples differently.
@@ -381,12 +391,13 @@ struct Engine::Impl {
 #ifdef STRATA_USE_HIP
         if (w.mv.gfx1201 && n == 1 && b.out.type == 14) {
             norm_heads<true><<<heads,64,0,w.mv.stream>>>(w.out, b.norm.f32(), w.mv.q, w.mv.scales);
-            w.mv.apply(b.out, w.x, 1, nullptr, 1);
+            project_residual<1536>(b.out, b.attn);
             return;
         }
 #endif
         norm_heads<<<n*heads,64, 0, w.mv.stream>>>(w.out, b.norm.f32());
         w.mv(b.out, w.out, w.x, n);
+        write(w.streams, b.attn, w.x, nullptr, n, w.mv.stream);
     }
 
     void mqa(const Layer& b, State& s, int n, int visible, const int* position, bool verify, bool grouped) {
@@ -569,14 +580,14 @@ struct Engine::Impl {
         }
 #ifdef STRATA_USE_HIP
         if (w.mv.gfx1201 && n == 1 && b.expand.type == 14) {
-            combine<true><<<1,256,0,w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.x,
-                                                  w.mv.q, w.mv.scales);
-            w.mv.apply(b.expand, w.extra, 1, nullptr, 1);
+            combine_decode<<<1,256,0,w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.mv.q, w.mv.scales);
+            project_residual<latent>(b.expand, b.ffn);
             return;
         }
 #endif
         combine<<<n,256, 0, w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
         w.mv(b.expand, w.x, w.extra, n);
+        write(w.streams, b.ffn, w.out, w.extra, n, w.mv.stream);
     }
 
     void chunk(std::span<const int> tokens, Pass pass) {
@@ -670,11 +681,27 @@ struct Engine::Impl {
                 gdp(b, s, n, verify);
             } else {
                 mqa(b, s, n, visible, position, verify, grouped);
-                w.mv(b.out, w.out, w.x, n);
+#ifdef STRATA_USE_HIP
+                if (w.mv.gfx1201 && n == 1 && b.out.type == 14) {
+                    quantize<<<hidden/256,256,0,w.mv.stream>>>(w.out, w.mv.q, w.mv.scales, hidden);
+                    project_residual<hidden>(b.out, b.attn);
+                } else
+#endif
+                {
+                    w.mv(b.out, w.out, w.x, n);
+                    write(w.streams, b.attn, w.x, nullptr, n, w.mv.stream);
+                }
             }
-            write(w.streams, b.attn, w.x, nullptr, n, w.mv.stream);
             if (!b.ffn.read.data) continue;
 #ifdef STRATA_USE_HIP
+            if (w.mv.gfx1201 && n == 1 && !b.routed() && b.up.type == 14 && b.down.type == 14) {
+                read_decode<true><<<1,256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
+                    nullptr, nullptr, nullptr, nullptr, w.mv.q, w.mv.scales);
+                w.mv.apply(b.up, w.ff, 1, nullptr, 1);
+                relu_quantize<<<12288/256,256,0,w.mv.stream>>>(w.ff, w.mv.q, w.mv.scales);
+                project_residual<12288>(b.down, b.ffn);
+                continue;
+            }
             if (w.mv.gfx1201 && n == 1)
                 read_decode<<<1,256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
                                                      w.x, nullptr, nullptr, nullptr);
@@ -697,7 +724,7 @@ struct Engine::Impl {
 #endif
                 down(b.down, w.ff, w.out, n);
             if (b.routed()) moe(b, s, n, compressed);
-            write(w.streams, b.ffn, w.out, b.routed() ? w.extra : nullptr, n, w.mv.stream);
+            else write(w.streams, b.ffn, w.out, nullptr, n, w.mv.stream);
         }
 #ifdef STRATA_USE_HIP
         if (pass == Pass::greedy) {

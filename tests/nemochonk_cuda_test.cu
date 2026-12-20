@@ -262,11 +262,14 @@ void fusion_test() {
     nemo::norm_heads<true><<<nemo::heads,64>>>(result.data, gains.data, fused.data, fused_scales.data);
     check_quantized(64*nemo::heads);
     Buffer<float> down(nemo::latent*nemo::selected), weights(nemo::selected);
-    std::generate_n(down.data, nemo::latent*nemo::selected, sample);
-    std::generate_n(weights.data, nemo::selected, sample);
-    nemo::combine<<<1,256>>>(down.data, weights.data, gains.data, ref.data);
-    nemo::combine<true><<<1,256>>>(down.data, weights.data, gains.data, result.data, fused.data, fused_scales.data);
-    check_quantized(nemo::latent);
+    for (int trial = 0; trial < 64; ++trial) {
+        std::generate_n(down.data, nemo::latent*nemo::selected, sample);
+        std::generate_n(weights.data, nemo::selected, sample);
+        if (!trial) std::fill_n(weights.data, nemo::selected, 0.f);
+        nemo::combine<<<1,256>>>(down.data, weights.data, gains.data, ref.data);
+        nemo::combine_decode<<<1,256>>>(down.data, weights.data, gains.data, fused.data, fused_scales.data);
+        check_quantized(nemo::latent);
+    }
 
     // Make every lane sensitive to which of the first two squares is
     // rounded before the FMA. Random inputs can hide this in the block sum.
@@ -492,6 +495,27 @@ void shared_input_test(int cols) {
                 throw std::runtime_error("Q6_K decode differs from generic projection");
 #ifdef STRATA_USE_HIP
             if (cols == nemo::width) grouped_projection_test(mv, q6, q8, x.data, ref.data, result.data);
+            auto residual = [&]<int Cols>() {
+                if (!wmma || cols != Cols) return;
+                Buffer<float3> separate(rows), fused(rows);
+                Buffer<half> mix(9);
+                auto sample = [&] { return (int(rng()%2049)-1024)/317.f; };
+                for (int i = 0; i < 9; ++i) mix.data[i] = __float2half(sample());
+                for (int i = 0; i < rows; ++i)
+                    separate.data[i] = fused.data[i] = make_float3(sample(),sample(),sample());
+                const float* shared = Cols == nemo::latent ? x.data+3 : nullptr;
+                nemo::write_streams<<<1,rows>>>(separate.data, mix.data, x.data,
+                    shared ? shared : ref.data, shared ? ref.data : nullptr);
+                nemo::project_q6_residual<Cols><<<rows/4,dim3(32,4)>>>(
+                    q6.data, q.data, scales.data, fused.data, mix.data, x.data, shared);
+                check(cudaDeviceSynchronize());
+                if (std::memcmp(separate.data, fused.data, rows*sizeof(float3)))
+                    throw std::runtime_error("fused Q6_K residual differs");
+            };
+            residual.template operator()<nemo::latent>();
+            residual.template operator()<1536>();
+            residual.template operator()<nemo::hidden>();
+            residual.template operator()<12288>();
 #endif
         }
     }

@@ -65,6 +65,19 @@ Resident gfx1201 targets cache separate graphs by window width and [visible posi
 
 The native handshake reports `gpus=2` and the requested depth in `mtp`. The two fields after the stop reason in `DONE` count accepted and proposed tokens. Proposed tokens include any discarded suffix. Any worker startup or protocol failure raises an error. Remove `NEMO_MTP_B50` and restart to use the target alone.
 
+## After Q6_K residual fusion
+
+On 2026-12-20 we retested the B50 with the [optimized R9700 target](R9700_PROFILE.md#q6_k-residual-writes-and-expert-normalization). For these workloads, leave `NEMO_MTP_B50` unset for the highest throughput. The new single-token kernels accelerate plain decode. One-step speculation still verifies two rows together and spends time on proposal generation and state transfer.
+
+| Workload | Target alone tok/s | Fixed overlap tok/s | Adaptive overlap tok/s | Adaptive accepted / proposed |
+| --- | ---: | ---: | ---: | ---: |
+| 16 greedy requests, 4,096 context | 102.40 | 90.33 | 90.32 | 446 / 617 |
+| 65,536 input tokens, 256,000 context | 94.20 | Unmeasured | 68.53 | 110 / 198 |
+
+All runs used the same target executable, resident DMix-Q2_K weights, 512-token chunks and HIP graphs. Each B50 run used one draft token with the default shortlist. Fixed overlap accepted 444 of 619 proposals on the short suite. Both overlap modes matched the 1,078 target IDs and stop reasons. Both also passed the additional prefix checks outside the timed suite. At 64 Ki, adaptive overlap matched all 29 IDs and the stop reason on each of 11 passes over the same prompt. Prefill took 51.76 seconds on the R9700 alone and 54.89 seconds with drafting. Each configuration used one process. These results cover a 64 Ki prefix with space reserved for 250 Ki total positions.
+
+For the short suite, rerun the [boundary comparison](R9700_PROFILE.md#reproduce-the-comparison) with `--check-prefix` and the plain run as reference, setting `NEMO_MTP_B50` to the head, `NEMO_MTP_STEPS=1` and `NEMO_MTP_OVERLAP` to `1` or `auto`. For the 64 Ki adaptive run, use the uninstrumented control function from [profile_hip.py](../../tools/nemochonk/profile_hip.py) with the same inputs as the [repeated profile](R9700_PROFILE.md#reproduce-the-repeated-decode-profile). The profiler CLI itself requires plain HIP.
+
 ## Adaptive measurements
 
 The one-step adaptive run matched the 1,735 output IDs and stop reasons of the plain HIP control across 27 requests. It launched 829 extra windows, down 18.5% from 1,017 with fixed overlap. That measures lookahead requests only. We did not measure energy use. Aggregate decode was 0.3% below fixed overlap. The largest gain over fixed overlap came from serial verification on the short response to the 8,160-token input.
@@ -128,7 +141,7 @@ Acceptance was 76.3%. Decode throughput fell by 14.7%. The worker waits for the 
 
 All 1,078 greedy output IDs and stop reasons matched the same executable with MTP disabled and the saved plain HIP run from before this change. Restoring the 2,713-token prompt reproduced its 22 outputs. There were no expert uploads during timed requests. The forced check compared 48 full vocabulary rows, or 12,582,912 finite FP32 logits, byte for byte against single-token decode, with no mismatches.
 
-An additional eight requests matched 273 output IDs and stop reasons against the original `acc46de8` build. They covered one- and two-token caps, seeded sampling with penalties, a reasoning budget with logit bias, a custom stop, prefix extension, an 8,160-token input and its replay. The total is 1,351 IDs across 24 paired requests. Larger contexts have not been validated with this worker. Both HIP CTests and five Python tests passed. The HTTP service also passed all eight smoke checks with MTP enabled.
+An additional eight requests matched 273 output IDs and stop reasons against the original `acc46de8` build. They covered one- and two-token caps, seeded sampling with penalties, a reasoning budget with logit bias, a custom stop, prefix extension, an 8,160-token input and its replay. The total is 1,351 IDs across 24 paired requests. That run covered up to 8,192 positions. Both HIP CTests and five Python tests passed. The HTTP service also passed all eight smoke checks with MTP enabled.
 
 ## Reproduce
 

@@ -100,18 +100,35 @@ __global__ void read_decode(const float3* streams, const float* read, const floa
 }
 #endif
 
-__global__ void write_streams(float3* streams, const half* mix, const float* write, const float* x,
-                              const float* add) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    const float u = x[j] + (add ? add[j] : 0.0f);
-    const float3 v = streams[j];
+__device__ __forceinline__ float3 mix_streams(float3 v, const half* mix, const float* write, float u) {
     float y[3];
     #pragma unroll
     for (int k = 0; k < 3; ++k)
         y[k] = v.x * __half2float(mix[3*k]) + v.y * __half2float(mix[3*k+1]) +
                v.z * __half2float(mix[3*k+2]) + u * write[k];
-    streams[j] = make_float3(y[0], y[1], y[2]);
+    return make_float3(y[0], y[1], y[2]);
 }
+
+__global__ void write_streams(float3* streams, const half* mix, const float* write, const float* x,
+                              const float* add) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    streams[j] = mix_streams(streams[j], mix, write, x[j] + (add ? add[j] : 0.0f));
+}
+
+#ifdef STRATA_USE_HIP
+// Each output row owns one stream triplet. Only the latent expansion
+// adds the shared FFN output, in the same order as write_streams.
+template<int Cols>
+__global__ void project_q6_residual(const uint8_t* w, const int8_t* x, const half* scales,
+                                    float3* streams, const half* mix, const float* write, const float* shared) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const float value = q6_gemv(w + row*(Cols/256*210), Cols, x, scales);
+    if (!threadIdx.x) {
+        const float u = Cols == latent ? shared[row] + value : value + 0.0f;
+        streams[row] = mix_streams(streams[row], mix, write, u);
+    }
+}
+#endif
 
 __device__ __forceinline__ float activation(float value) {
     const float f = 16.0f * tanhf(fmaxf(value, 0.0f) / 16.0f);
@@ -251,9 +268,7 @@ __global__ void project_router_down(const uint8_t* w, const int8_t* x, const hal
 }
 #endif
 
-template<bool Quantize = false>
-__global__ void combine(const float* x, const float* weights, const float* norm, float* y,
-                        int8_t* q = nullptr, half* scales = nullptr) {
+__global__ void combine(const float* x, const float* weights, const float* norm, float* y) {
     int t = blockIdx.x;
     float ss = 0;
     for (int j = threadIdx.x; j < latent; j += blockDim.x) {
@@ -265,11 +280,33 @@ __global__ void combine(const float* x, const float* weights, const float* norm,
     float r = rsqrtf(sum_block(ss) / latent + 1e-5f);
     for (int j = threadIdx.x; j < latent; j += blockDim.x) {
         const int i = t * latent + j;
-        const float value = y[i] * (r * norm[j]);
-        if constexpr (Quantize) quantize_value(value, q, scales, i);
-        else y[i] = value;
+        y[i] *= r * norm[j];
     }
 }
+
+#ifdef STRATA_USE_HIP
+// Each lane owns the same three coordinates as combine. Interleave
+// independent coordinates, preserving both the expert and square order.
+__global__ void combine_decode(const float* x, const float* weights, const float* norm, int8_t* q, half* scales) {
+    constexpr int items = latent/256;
+    float sums[items] = {};
+    #pragma unroll
+    for (int e = 0; e < selected; ++e) {
+        #pragma unroll
+        for (int i = 0; i < items; ++i)
+            sums[i] = fmaf(x[e*latent + threadIdx.x + 256*i], weights[e], sums[i]);
+    }
+    float ss = 0;
+    #pragma unroll
+    for (int i = 0; i < items; ++i) ss = fmaf(sums[i], sums[i], ss);
+    const float r = rsqrtf(sum_block(ss) / latent + 1e-5f);
+    #pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const int j = threadIdx.x + 256*i;
+        quantize_value(sums[i] * (r * norm[j]), q, scales, j);
+    }
+}
+#endif
 
 // Three previous unfiltered samples per channel persist between chunks.
 template<bool Normalize = false>

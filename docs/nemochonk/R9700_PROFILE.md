@@ -1,5 +1,7 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
+The latest [Q6_K residual writes and expert normalization](#q6_k-residual-writes-and-expert-normalization) measurements include short requests and a populated 64 Ki prefix.
+
 For 64 Ki inputs, see [Q6_K vocabulary projection and greedy selection](#q6_k-vocabulary-projection-and-greedy-selection), [combined Q6_K and Q8_0 decode](#combined-q6_k-and-q8_0-decode), [IQ2 and IQ3 expert projections in decode](#iq2-and-iq3-expert-projections-in-decode), [expert routing during decode](#expert-routing-during-decode), [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 
 Measured on 2026-12-19 at `11879b46` with the [DMix-Q2_K preset](README.md), 4,096 context, 512-token chunks and greedy decoding. The 32 GB gfx1201 ran at its existing 250 W limit with all 14,336 expert pairs resident. Host hardware was a Ryzen 9 9900X with 32 GB DDR5. Software was ROCm 10.0, HIP 7.15 and rocprofv3 1.3.5. The engine sources and binary were unchanged throughout.
@@ -937,6 +939,43 @@ The [GPU tests](../../tests/nemochonk_cuda_test.cu) check negative scores, cross
 The [forced-input test](#reproduce-long-graph-verification) checked six windows through 256,000 positions against uncaptured two-row verification. All 48 single-token greedy winners and 48 four-row verification winners matched the reference argmax. The independent full-logit, verification and rollback checks matched all 120 vocabulary rows byte for byte (31,457,280 finite FP32 logits). The B50 worker was off.
 
 We also replayed the same 41-token JSON prompt with a 48-token cap in six successive requests. The sequence covered greedy selection, a +99 bias on ID 7, repetition/frequency/presence penalties of 1.3/0.4/0.2, temperature 0.8 with top-p 0.88 and seed 421, a two-token thinking budget and greedy selection again. With graphs enabled and disabled, each run matched all 264 reference IDs and six stop reasons.
+
+## Q6_K residual writes and expert normalization
+
+During single-token decode on gfx1201, the [Q6_K output kernel](../../src/nemochonk/kernels.cuh) assigns each output row to one Wave32. The first lane mixes that row directly into its three residual streams. The 768-column expansion adds the shared FFN output before mixing. The recurrent, attention and dense FFN outputs use the projected value alone. All four variants retain the original ordered dot products, reduction tree and stream mixing expression.
+
+The 28 routed layers combine ten expert outputs each. Every thread accumulates three independent coordinates in registers, keeping the expert order within each coordinate and the original order of the three squares. The 256-thread RMS reduction and per-wave quantization keep their previous grouping. This eliminates the intermediate FP32 store and reload. The four dense FFNs also quantize the normalized input during the stream read. The [engine](../../src/nemochonk/engine.cu) reuses the existing workspace. Multi-row prefill and verification continue to use separate operations.
+
+### Single-token results
+
+On 2026-12-20 we compared the saved `35360818` runs with the updated R9700 kernels. Both builds used DMix-Q2_K, 512-token chunks, HIP graphs and greedy decoding with B50 drafting off. All 14,336 expert pairs stayed resident and the measured requests uploaded no experts.
+
+| Metric | Previous | Fused |
+| --- | ---: | ---: |
+| 16-request suite tok/s | 98.38 | 102.40 |
+| 64 Ki control tok/s | 90.63 | 94.20 |
+| 64 Ki control ms/step | 11.034 | 10.615 |
+| 64 Ki ten warm replays tok/s | 90.77 | 94.31 |
+| 64 Ki GPU dispatches/step | 723 | 647 |
+
+Uninstrumented decode throughput rose **4.09%** on the short suite and **3.94%** at 64 Ki. Each build used one control process per workload. The short suite includes warm-up and 1,062 timed decode steps. The 64 Ki control reserved 256,000 positions and included graph capture. The first pass and ten replays covered the same 28 positions each, for 308 timed steps in total.
+
+Separate rocprofv3 traces measured the following GPU milliseconds per step. The previous projection times include the immediately following `write_streams` dispatch. The fused times include the equivalent residual write inside the projection. All times exclude gaps between kernels.
+
+| Operation | Calls per step | Previous | Fused | Time saved |
+| --- | ---: | ---: | ---: | ---: |
+| Recurrent output, 1,536 columns | 32 | 0.3052 | 0.2632 | 13.77% |
+| Attention output, 4,096 columns | 8 | 0.1728 | 0.1663 | 3.75% |
+| Dense FFN down, 12,288 columns | 4 | 0.2093 | 0.2059 | 1.59% |
+| Expert expansion, 768 columns | 28 | 0.1812 | 0.1356 | 25.19% |
+| All four output projections | 72 | 0.8684 | 0.7710 | 11.22% |
+| Expert combination, normalization and quantization | 28 | 0.2651 | 0.0722 | 72.78% |
+
+To reproduce, use the [boundary comparison](#reproduce-the-comparison) with `--check-prefix` and the [repeated profile procedure](#reproduce-the-repeated-decode-profile), using `35360818` as the reference. The 16 requests matched all 1,078 greedy output IDs and stop reasons. Full logits and greedy selection both reproduced the same 22 IDs on the restored 2,713-token prefix. At 64 Ki the control and trace matched the reference prompt digest, all 29 output IDs and the stop reason on every pass.
+
+The [GPU tests](../../tests/nemochonk_cuda_test.cu) compare every FP32 residual stream value for all four shapes and check 64 combinations of expert inputs against separate normalization and quantization, including all-zero weights. All three native tests and five Python tests passed on the R9700 host. The gfx1100 path received a syntax check only.
+
+The [forced-input test](#reproduce-long-graph-verification) compared six windows through 256,000 positions with direct two-row verification. Single-token decode, four-row verification and rollback matched all 120 vocabulary rows byte for byte (31,457,280 finite FP32 logits). The 48 single-token winners and 48 verification winners matched the reference argmax. This check ran without a B50 worker.
 
 ## Reproduce the kernel profile
 

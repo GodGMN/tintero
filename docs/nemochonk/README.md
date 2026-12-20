@@ -37,6 +37,8 @@ The [long-context test](R9700_PROFILE.md#long-context-memory-and-verification) u
 
 On gfx1201 the [batched expert router](R9700_PROFILE.md#batched-expert-routing) computes scores for multiple tokens and experts together starting at eight tokens per chunk. It preserves the FP32 accumulation order and uses the existing workspace.
 
+Single-token [Q6_K output projections](R9700_PROFILE.md#q6_k-residual-writes-and-expert-normalization) on gfx1201 update the three residual streams directly. For routed layers, the kernel that combines the ten experts keeps three sums per thread in registers through RMS normalization and quantizes the result for the latent expansion.
+
 For single-token decode on gfx1201, the [combined Q6_K and Q8_0 projection](R9700_PROFILE.md#combined-q6_k-and-q8_0-decode) quantizes the attention input during the normalized stream read. Sparse attention adds the index query to the same launch using its own layer-normalized input and scales. This path uses the existing workspace and runs automatically for compatible weights.
 
 With a Q6_K vocabulary matrix on gfx1201, [greedy decode](R9700_PROFILE.md#q6_k-vocabulary-projection-and-greedy-selection) selects the next token on the GPU at zero temperature with no active penalties or logit bias. Each step transfers an eight-byte result to the host. The first token still uses the saved prompt logits, so a later request can reuse the prefix with different sampling settings.

@@ -99,6 +99,10 @@ def chunks(path, dispatches):
                 name = "dense Q6_K + route selection"
             elif kernel == "project_q6_q8_group":
                 name = "dense Q6_K + Q8_0"
+            elif kernel.startswith("project_q6_residual<"):
+                name = "dense Q6_K + residual"
+            elif kernel == "combine_decode":
+                name = "combine_quantize"
             elif kernel == "project_q6_greedy":
                 name = "head Q6_K + argmax"
             elif kernel in ("combine<false>", "norm_heads<false>", "read_decode<false>", "convolution<false>"):
