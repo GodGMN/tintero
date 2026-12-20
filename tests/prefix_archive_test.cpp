@@ -140,17 +140,17 @@ int main() {
             CHECK(!busy);
             a.save(first, 7, pieces, engine.capture());              // shorter than a step: nothing
             CHECK(files().empty());
-            a.save(first, 32, pieces, engine.capture());
+            auto source = a.save(first, 32, pieces, engine.capture());
             CHECK(engine.largest == 8);                                // in segments of a step
             auto hit = a.load(join(first, {99}), 0, pieces);
             CHECK(hit.length == 32 && hit.data == engine.expected(32));
             CHECK(!a.load(tokens(32), 0, pieces).length);             // never the whole prompt
             CHECK(!a.load(join(first, {99}), 32, pieces).length);     // nothing past what the engine has
             CHECK(!a.load(tokens(40, 2), 0, pieces).length);
-            // The next turn compares the last segment and appends only its new rows.
+            // The live session appends without downloading any old rows.
             engine.captured = 0;
-            a.save(second, 56, pieces, engine.capture());
-            CHECK(engine.captured == rows(24, 32) + rows(32, 56));
+            a.save(second, 56, pieces, engine.capture(), source);
+            CHECK(engine.captured == rows(32, 56));
             CHECK(files().size() == 1);
             hit = a.load(join(second, {7}), 0, pieces);
             CHECK(hit.length == 56 && hit.data == engine.expected(56));
@@ -169,8 +169,10 @@ int main() {
             // A new engine that holds the same rows (it loaded them) goes on in the same file.
             const auto third = join(second, tokens(20, 800));
             engine.captured = 0;
-            a.save(third, 72, pieces, engine.capture());
-            CHECK(engine.captured == rows(48, 56) + rows(56, 72));
+            auto restored = a.load(third, 0, pieces);
+            CHECK(restored.source && restored.source->length == 56);
+            a.save(third, 72, pieces, engine.capture(), restored.source);
+            CHECK(engine.captured == rows(56, 72));
             CHECK(files().size() == 1);
             CHECK(a.load(third, 0, pieces).data == engine.expected(72));
             // The engine read the same tokens again (other bytes): a new file, never mixed, and the
@@ -181,19 +183,25 @@ int main() {
             CHECK(files().size() == 1);
             auto hit = a.load(fourth, 0, pieces);
             CHECK(hit.length == 96 && hit.data == engine.expected(96));
-            // Read again from token 60 (a reply read as a prompt): the file goes on from the last
-            // segment before it.
+            // A replay differs in the middle but converges in the last segment. Sampling
+            // only that segment would append to the wrong rows.
             engine.read_again(60, 3);
+            engine.read_again(88, 2);
             engine.captured = 0;
             a.save(fourth, 104, pieces, engine.capture());
             CHECK(files().size() == 1);
-            CHECK(engine.captured < rows(0, 104));
+            CHECK(engine.captured == rows(0, 104));
             hit = a.load(fourth, 0, pieces);
             CHECK(hit.length == 104 && hit.data == engine.expected(104));
-            // A changed message near the end: the file keeps what is before it and goes on from there.
+            // A near-end edit replaces the old file only after publication.
             auto edited = fourth;
             edited[100] = -5;
             engine.read_again(100, 4);
+            engine.fail_from = 104;
+            a.save(edited, 108, pieces, engine.capture());
+            CHECK(a.load(fourth, 0, pieces).data == hit.data);
+            CHECK(files().size() == 1);
+            engine.fail_from = SIZE_MAX;
             a.save(edited, 108, pieces, engine.capture());
             CHECK(files().size() == 1);
             hit = a.load(edited, 0, pieces);
@@ -252,7 +260,7 @@ int main() {
             Archive a;
             open(a);
             CHECK(!a.load(probe, 0, pieces).length);
-            CHECK(fs::file_size(file) < size);
+            CHECK(!fs::exists(file));
             CHECK(!a.load(probe, 0, pieces).length);
         }
         std::puts("PASS unfinished files, torn and corrupt segments");
@@ -281,6 +289,20 @@ int main() {
             Archive a;
             open(a);
             CHECK(a.load(probe, 0, pieces).length == 40);
+        }
+        // Replace a shard without changing path, size or modification time.
+        const auto mtime = fs::last_write_time(model);
+        const auto replacement = dir / "replacement";
+        std::ofstream(replacement) << "another";
+        fs::last_write_time(replacement, mtime);
+        CHECK(fs::file_size(replacement) == fs::file_size(model));
+        fs::rename(replacement, model);
+        CHECK(fs::last_write_time(model) == mtime);
+        {
+            Archive a;
+            open(a);
+            CHECK(a && !a.load(probe, 0, pieces).length);
+            a.save(probe, 40, pieces, engine.capture());
         }
         std::ofstream(model, std::ios::app) << "changed";
         {
@@ -321,6 +343,34 @@ int main() {
             CHECK(a.load(tokens(50001, 300000), 0, pieces).length == 50000);
         }
         live.clear();
+        // A reduced budget applies before the first load, even without any new saves.
+        set_env("TINTERO_PREFIX_PERSIST_MIB", "2");
+        const auto large = tokens(124929, 850000);
+        {
+            Archive a;
+            open(a, "test", 262144);
+            a.save(large, 124928, pieces, engine.capture());
+            CHECK(a.load(large, 0, pieces).length == 124928);
+            // The replacement and its predecessor cannot both fit. Keep the original.
+            auto edit = large;
+            edit[124000] = 0;
+            a.save(edit, 124928, pieces, engine.capture());
+            CHECK(a.load(large, 0, pieces).length == 124928);
+            CHECK(!a.load(edit, 0, pieces).length);
+        }
+        set_env("TINTERO_PREFIX_PERSIST_MIB", "1");
+        {
+            Archive a;
+            open(a, "test", 262144);
+            CHECK(a && !a.load(large, 0, pieces).length);
+            uint64_t total = 0;
+            for (const auto& f : files()) total += fs::file_size(f);
+            CHECK(total <= (1u << 20));
+        }
+        live.clear();
+        for (const auto& f : files()) fs::remove(f);
+        std::puts("PASS reduced budget on restart");
+
         // A state every step, copied and written in segments of at most 4096 tokens.
         set_env("TINTERO_PREFIX_PERSIST_STEP", "8192");
         {
@@ -328,14 +378,40 @@ int main() {
             open(a, "test", 65536);
             const auto c = tokens(30001, 2000000);
             engine.largest = 0;
-            a.save(c, 20000, pieces, engine.capture());
+            auto source = a.save(c, 20000, pieces, engine.capture());
             CHECK(engine.largest == 4096);
-            a.save(c, 30000, pieces, engine.capture());
+            const auto path = files().front();
+            const auto committed = fs::file_size(path);
+            engine.fail_from = 28192;
+            source = a.save(c, 30000, pieces, engine.capture(), source);
+            CHECK(fs::file_size(path) == committed);
+            CHECK(a.load(c, 0, pieces).length == 20000);
+            engine.fail_from = SIZE_MAX;
+            engine.captured = 0;
+            a.save(c, 30000, pieces, engine.capture(), source);
+            CHECK(engine.captured == rows(20000, 30000));
             auto hit = a.load(c, 0, pieces);
             CHECK(hit.length == 30000 && hit.data == engine.expected(30000));
             CHECK(a.load(std::vector<int>(c.begin(), c.begin() + 25000), 0, pieces).length == 20000);
         }
         live.clear();
+        // Kill during the final state-bearing segment. Complete row-only segments
+        // preceding the torn write must not inhibit a retry of the same turn.
+        const auto c = tokens(30001, 2000000);
+        const auto path = files().front();
+        fs::resize_file(path, fs::file_size(path) - 1);
+        {
+            Archive a;
+            open(a, "test", 65536);
+            auto hit = a.load(c, 0, pieces);
+            CHECK(hit.length == 20000 && hit.source);
+            engine.captured = 0;
+            a.save(c, 30000, pieces, engine.capture(), hit.source);
+            CHECK(engine.captured == rows(20000, 30000));
+            CHECK(a.load(c, 0, pieces).data == engine.expected(30000));
+        }
+        live.clear();
+        std::puts("PASS retry after interrupted append and torn final checkpoint");
         // Files unused for a week go.
         for (const auto& f : files())
             fs::last_write_time(f, fs::file_time_type::clock::now() - std::chrono::hours(24 * 8));

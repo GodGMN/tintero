@@ -226,6 +226,7 @@ struct Session {
     using PrefixWindows = std::map<size_t, std::vector<uint8_t>>;
     struct Prefix {
         PrefixWindows windows;
+        tintero::PrefixArchive::Source disk_source;
         std::vector<uint8_t> tail;
         size_t tail_at = 0;
         std::vector<int> tokens;
@@ -479,6 +480,7 @@ struct Session {
                 gpu_model->import_prefix({std::move(hit.data), int(hit.length), 0});
                 prefix = {};
                 prefix.tokens.assign(req.prompt.begin(), req.prompt.begin() + hit.length);
+                prefix.disk_source = std::move(hit.source);
                 prefix_ablate = false;
                 prefix_lora_generation = 0;
                 shared = hit.length;
@@ -547,6 +549,7 @@ struct Session {
             const size_t saved_tail = prefix.tail_at;
             if (from_tail) tail = std::move(prefix.tail);
             resident_prefix.reset();
+            auto disk_source = std::move(prefix.disk_source);
             prefix = {};
             if (from_system) {
                 const auto t0 = Clock::now();
@@ -566,6 +569,8 @@ struct Session {
                 if (!rid.empty()) gpu_model->forget_prefix();
                 reset_model();
             }
+            if (!from_system && disk_source && disk_source->length <= reused)
+                prefix.disk_source = std::move(disk_source);
             const bool keep_device_boundary = !from_system && (same_tail || from_turn || from_end);
             if (keep_device_boundary) saved_boundary = prev_boundary;
             if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
@@ -676,12 +681,14 @@ struct Session {
                 prefix.logits = logits;
                 // On disk: the rows up to the chunk boundary and the state saved there.
                 if (persist_text && saved_boundary && saved_boundary % chunk_sz == 0) {
-                    persistent->save(prefix.tokens, saved_boundary, kv_pieces, [&](size_t from, size_t to, bool state) {
+                    const auto capture_rows = [&](size_t from, size_t to, bool state) {
                         tintero::PrefixArchive::Rows rows;
                         if (state) rows.state = gpu_model->download_prompt_state(int(to), Point::ChunkBoundary);
                         rows.rows = gpu_model->download_rows(int(from), int(to));
                         return rows;
-                    });
+                    };
+                    prefix.disk_source = persistent->save(prefix.tokens, saved_boundary, kv_pieces, capture_rows,
+                                                          prefix.disk_source);
                 }
                 std::fprintf(stderr, "qwen4 prefix: %zu tokens, %zu reused, %zu images, %zu device bytes\n", total, reused,
                              prefix.images.size(), bytes);

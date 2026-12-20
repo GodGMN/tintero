@@ -24,10 +24,15 @@ public:
         Bytes rows;   // rows [from, to) of every piece, back to back
     };
     using Capture = std::function<Rows(size_t from, size_t to, bool state)>;
+    // A session keeps this handle only while it retains all rows through length.
+    // The archive compares handle identity, never just token IDs or a sample of KV.
+    struct Checkpoint { size_t length; };
+    using Source = std::shared_ptr<const Checkpoint>;
     // The state at `length`, then every piece's rows [0, length).
     struct Hit {
         size_t length = 0;
         Bytes data;
+        Source source;
     };
 
     PrefixArchive();
@@ -39,8 +44,9 @@ public:
     // The longest saved start of `prompt` past `reused`, shorter than the prompt.
     Hit load(const std::vector<int>& prompt, size_t reused, const Pieces& pieces);
     // After reading `prompt`: the engine holds the recurrent state at `position` and the rows before
-    // it. A file of this conversation grows only where its rows are the engine's (Capture compares).
-    void save(const std::vector<int>& prompt, size_t position, const Pieces& pieces, const Capture& capture);
+    // it. Pass the retained source to append and keep the returned handle for subsequent turns.
+    Source save(const std::vector<int>& prompt, size_t position, const Pieces& pieces, const Capture& capture,
+                Source source = {});
     // Until the last write is on disk (the destructor waits too).
     void wait();
 

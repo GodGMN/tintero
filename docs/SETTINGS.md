@@ -305,22 +305,22 @@ export TINTERO_PREFIX_PERSIST_DIR="$HOME/.local/share/tintero/prefixes"
 export TINTERO_PREFIX_PERSIST_MIB=8192
 ```
 
-**Qwen4** (Linux and Windows) keeps one file per conversation. The first prompt of at least
-`TINTERO_PREFIX_PERSIST_STEP` tokens (default 16384) writes its KV rows up to the last chunk boundary
-and the recurrent state there. A later turn appends only its new rows and the state at their end, once
-it adds at least that many tokens, so disk writes grow with what is read rather than with the length of
-the conversation. After a restart the engine loads the longest saved start of a prompt (at most one step
-short of it) and reads on from there. Before appending, the engine compares its own rows of the file's last
-matching segment with the file, so a file only grows on rows the engine actually holds: tokens read again
-(with other bytes) go on from the last segment before them, or start a new file. A change near the end of
-a conversation cuts its file back; a prompt that leaves a file well before its end (another conversation
-with the same start, a rewritten history) gets a file of its own. An older file whose tokens all start a
-newer one goes once the newer one is on disk. A conversation larger than the whole budget is not saved.
+**Qwen4** (Linux and Windows) saves KV rows and recurrent state at the last complete chunk
+boundary strictly before the prompt ends. The first checkpoint needs at least
+`TINTERO_PREFIX_PERSIST_STEP` rows (default 16384). Subsequent checkpoints need at least that many
+additional rows since the last matching checkpoint. After a restart the engine loads the longest
+matching checkpoint and reads the remaining tokens to compute the logits.
+
+A session that still holds the rows it saved or loaded appends only the new rows and state. If the
+engine has recomputed those rows or the conversation was edited near the end, it writes a replacement
+file and retires the previous one only after publication. Both files must fit the budget during this
+operation. A prompt that branches well before the end gets a separate file. Reducing the budget evicts
+older files as soon as the engine opens the cache.
 
 - Requires `TINTERO_QWEN4_PREFIX=1`. DFlash and LoRA engines are excluded, and so are ablated requests,
   image requests and requests with system-prefix hints.
 - Saving copies the new rows from the GPU once the prompt is read, before the reply, in segments of at
-  most 4096 tokens (about 50 MB for Qwen4 35B): host memory holds at most two of them, and the reply waits
+  most 4096 tokens (about 50 MB for Qwen4 35B): host memory holds one segment at a time, and the reply waits
   for all but the last write. Loading needs host memory for the whole prefix.
 
 **Inkling** (Linux) saves each completed text prompt, including its KV, recurrent state and final logits,
@@ -337,16 +337,17 @@ For both:
   clear the cache, stop the engine and remove the dedicated directory. Unsetting the variables stops
   future use and leaves existing files on disk.
 - At most 64 files share the budget. The engine evicts the least recently used and removes files unused
-  for seven days. A write interrupted by a stopped engine loses at most its last segment (Qwen4) or the
-  newest prompt (Inkling).
-- Matching requires the same executable and GGUF files (path, size and modification time), context size,
+  for seven days. After an interruption Qwen4 discards unfinished appends back to the last complete
+  checkpoint. Inkling can lose the newest prompt.
+- Matching requires the same executable and GGUF files (file identity, size and timestamps), context size,
   compatible engine settings and matching token IDs. Changing builds or moving weights invalidates the
   entries. A missing, incompatible or damaged entry falls back to prompt processing.
 
 To test with synthetic prompts, add `--restart` to the benchmark. It uses a private temporary directory,
 starts a new engine for each request and checks greedy output for the original prompt and a four-token
-extension against cold runs. It reports engine startup separately from time to first token. Use a depth
-aligned to the Qwen4 prefill chunk to measure full reuse.
+extension against cold runs. It reports engine startup separately from time to first token. For Qwen4 the benchmark
+defaults to a 1024-token save interval unless `TINTERO_PREFIX_PERSIST_STEP` is set. It checks reuse
+against the last saved boundary. Inkling restores the entire original prompt.
 
 ```sh
 python3 tools/prefix_disk_bench.py --restart --engine build/tintero --model /path/to/model.gguf --directory /path/to/ssd --depth 32768 --context 36864

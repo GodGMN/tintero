@@ -220,14 +220,33 @@ fs::path executable() {
 // The engine, the weights and the settings that shape the saved state.
 uint64_t fingerprint(const std::vector<std::string>& shards, std::string config) {
     auto add_file = [&](const fs::path& path) {
-        std::error_code ec;
-        const auto size = fs::file_size(path, ec);
-        const auto time = ec ? fs::file_time_type{} : fs::last_write_time(path, ec);
-        if (ec || !fs::is_regular_file(path)) throw std::runtime_error("cannot identify model or binary");
         const auto name = fs::absolute(path).u8string();
         config += '/';
         config.append(name.begin(), name.end());
-        config += '/' + std::to_string(size) + '/' + std::to_string(time.time_since_epoch().count());
+#ifdef _WIN32
+        HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open model or binary");
+        BY_HANDLE_FILE_INFORMATION info{};
+        FILE_BASIC_INFO times{};
+        const bool ok = GetFileInformationByHandle(file, &info) &&
+                        GetFileInformationByHandleEx(file, FileBasicInfo, &times, sizeof times);
+        CloseHandle(file);
+        if (!ok || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            throw std::runtime_error("cannot identify model or binary");
+        for (auto v : {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+                       info.nFileSizeHigh, info.nFileSizeLow})
+            config += "/" + std::to_string(v);
+        config += "/" + std::to_string(times.LastWriteTime.QuadPart) + "/" + std::to_string(times.ChangeTime.QuadPart);
+#else
+        struct stat st{};
+        if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) throw std::runtime_error("cannot identify model or binary");
+        for (auto v : {uint64_t(st.st_dev), uint64_t(st.st_ino), uint64_t(st.st_size),
+                       uint64_t(st.st_mtim.tv_sec), uint64_t(st.st_mtim.tv_nsec),
+                       uint64_t(st.st_ctim.tv_sec), uint64_t(st.st_ctim.tv_nsec)})
+            config += "/" + std::to_string(v);
+#endif
     };
     add_file(executable());
     for (const auto& path : shards) add_file(fs::path(path));
@@ -283,6 +302,7 @@ struct Entry {
     uint64_t pieces = 0;
     std::vector<int> ids;
     std::vector<Segment> segments;
+    PrefixArchive::Source source;
     uint64_t end() const { return segments.empty() ? 0 : segments.back().to; }
 };
 
@@ -366,7 +386,7 @@ struct PrefixArchive::Impl {
         return nullptr;
     }
 
-    void drop(const std::string& name) {
+    void drop(std::string name) {
         std::error_code ec;
         fs::remove(dir / name, ec);
         fs::remove(dir / (name + std::string(pending_suffix)), ec);
@@ -424,12 +444,19 @@ struct PrefixArchive::Impl {
             e.segments.push_back({s.from, s.to, at, end, s.state_check, s.rows_check, s.state == 1, std::move(parts)});
             at = end;
         }
+        // A complete row segment is not a checkpoint until its turn's state is on disk.
+        while (!e.segments.empty() && !e.segments.back().state) {
+            at = e.segments.back().offset;
+            e.ids.resize(e.segments.back().from);
+            e.segments.pop_back();
+        }
         if (at < e.size) {
             file.reset();
             std::error_code ec;
             fs::resize_file(dir / e.name, at, ec);
+            if (ec) throw std::system_error(ec, "cannot trim unfinished archive");
             e.size = at;
-            if (!ec) std::fprintf(stderr, "prefix archive: cut an unfinished segment\n");
+            std::fprintf(stderr, "prefix archive: cut an unfinished segment\n");
         }
     }
 
@@ -470,15 +497,15 @@ struct PrefixArchive::Impl {
     // Room for `incoming` more bytes in `keep` (or a new file): the least recently used others go.
     bool make_room(uint64_t incoming, const std::string& keep) {
         const Entry* kept = find(keep);
-        if (incoming + (kept ? kept->size : 0) > budget) return false;
+        if (incoming > budget || (kept && kept->size > budget - incoming)) return false;
         std::vector<const Entry*> order;
         for (const auto& e : entries) if (&e != kept) order.push_back(&e);
         std::sort(order.begin(), order.end(), [](const Entry* a, const Entry* b) { return a->used > b->used; });
         uint64_t used = incoming + (kept ? kept->size : 0);
-        size_t files = 1;
+        size_t files = (kept || incoming) ? 1 : 0;
         std::vector<std::string> gone;
         for (const Entry* e : order) {
-            if (files < max_files && used + e->size <= budget) {
+            if (files < max_files && e->size <= budget - used) {
                 used += e->size;
                 ++files;
             } else {
@@ -545,6 +572,10 @@ struct PrefixArchive::Impl {
             }
         }
         if (filled != full) return {};
+        if (length == best->end()) {
+            if (!best->source) best->source = std::make_shared<Checkpoint>(Checkpoint{length});
+            hit.source = best->source;
+        }
         file.reset();
         std::error_code ec;
         best->used = fs::file_time_type::clock::now();
@@ -557,6 +588,7 @@ struct PrefixArchive::Impl {
     // Keep the first `k` segments of a file.
     void cut(Entry& e, size_t k) {
         if (k >= e.segments.size()) return;
+        while (k && !e.segments[k - 1].state) --k;
         if (!k) {
             drop(e.name);
             return;
@@ -570,76 +602,39 @@ struct PrefixArchive::Impl {
         }
         e.ids.resize(size_t(e.segments[k].from));
         e.segments.resize(k);
+        if (e.source && e.source->length != e.end()) e.source.reset();
         e.size = at;
     }
 
-    void save(const std::vector<int>& prompt, size_t position, const Pieces& pieces, const Capture& capture) {
+    void save(const std::vector<int>& prompt, size_t position, const Pieces& pieces, const Capture& capture,
+              Source& source) {
         drain();
         if (position < step || position > prompt.size() || position > context) return;
         const auto zero = pieces(0);
-        // Files holding a start of this prompt, at their last segment inside it; the longest first.
-        struct Candidate {
-            std::string name;
-            size_t keep, at;
-        };
-        std::vector<Candidate> candidates;
+        // Only a session retaining this exact checkpoint can extend it in place. A replay
+        // can produce different earlier KV even when its last segment happens to match.
+        const Entry* base = nullptr;
+        std::string replace;
+        size_t best_shared = 0;
         for (const auto& e : entries) {
             if (!e.ours || e.pieces != zero.size()) continue;
             const size_t shared = common(e.ids, prompt, position);
-            size_t k = e.segments.size();
-            while (k && e.segments[k - 1].to > shared) --k;
-            if (k) candidates.push_back({e.name, k, size_t(e.segments[k - 1].to)});
-        }
-        std::sort(candidates.begin(), candidates.end(), [](const auto& x, const auto& y) { return x.at > y.at; });
-        if (!candidates.empty() && position - candidates.front().at < step) return;
-        // A file goes on only where its rows are the engine's own, byte for byte. A row depends on
-        // every row before it, so a segment the engine holds unchanged means the same reading up to
-        // there; the same tokens read again (a reply read as a prompt, say) give other bytes and are
-        // never mixed into one file. The last such segment is found by halving: once a row differs,
-        // every later one does.
-        std::string name;
-        size_t from = 0, keep = 0;
-        int checks = 0;
-        auto same = [&](const Entry& e, size_t k) {
-            const auto& s = e.segments[k - 1];
-            ++checks;
-            const auto rows = capture(size_t(s.from), size_t(s.to), false).rows;
-            uint64_t bytes = 0;
-            for (uint64_t n : s.parts) bytes += n;
-            return rows.size() == bytes && rows_digest(rows, s.parts) == s.rows_check;
-        };
-        for (const auto& c : candidates) {
-            if (c.at <= from || checks >= 12) break;
-            const Entry& e = *find(c.name);
-            size_t good = 0;           // segments known to match
-            if (same(e, c.keep)) {
-                good = c.keep;
-            } else {
-                for (size_t hi = c.keep - 1; good < hi && checks < 12;) {
-                    const size_t mid = (good + hi + 1) / 2;
-                    if (same(e, mid)) good = mid;
-                    else hi = mid - 1;
+            for (auto it = e.segments.rbegin(); it != e.segments.rend(); ++it) {
+                if (it->state && it->to <= shared) {
+                    if (position - it->to < step) return;
+                    break;
                 }
             }
-            if (good && e.segments[good - 1].to > from) {
-                name = c.name;
-                keep = good;
-                from = size_t(e.segments[good - 1].to);
+            if (source && source == e.source && shared == e.end() && source->length == shared)
+                base = &e;
+            if (shared > best_shared && shared >= e.segments.front().to && e.end() - shared <= 2 * step) {
+                best_shared = shared;
+                replace = e.name;
             }
         }
-        Entry* base = name.empty() ? nullptr : find(name);
-        // A prompt that leaves the file well before its end is another conversation (or one written
-        // anew): it gets a file of its own and this one stays. A change near the end cuts it back.
-        if (base) {
-            const size_t shared = common(base->ids, prompt, size_t(base->end()));
-            if (shared < base->end() && base->end() - shared > 2 * step) {
-                base = nullptr;
-                name.clear();
-                from = keep = 0;
-            }
-        }
-        if (position - from < step) return;
         const bool fresh = !base;
+        const size_t from = base ? size_t(base->end()) : 0;
+        std::string name = base ? base->name : std::string();
         // Everything this save writes, checked against the budget before anything changes.
         std::vector<size_t> before = pieces(from);
         const auto all = pieces(position);
@@ -650,7 +645,7 @@ struct PrefixArchive::Impl {
                          segments * (sizeof(SegmentHeader) + zero.size() * sizeof(uint64_t)) +
                          (position - from) * sizeof(int) + state_bytes;
         for (size_t i = 0; i < all.size(); ++i) bytes += all[i] - before[i];
-        if ((fresh ? 0 : base->segments[keep - 1].end) + bytes > budget) {
+        if ((fresh ? 0 : base->size) + bytes > budget) {
             std::fprintf(stderr, "prefix archive: %zu tokens do not fit the budget, not saving them\n", position);
             return;
         }
@@ -661,18 +656,33 @@ struct PrefixArchive::Impl {
             std::snprintf(text, sizeof text, "%016llx", (unsigned long long)digest(key, sizeof key));
             name = std::string(file_prefix) + text + std::string(file_suffix);
             if (find(name) || fs::exists(dir / name)) return;
-        } else {
-            cut(*base, keep);
-            if (!find(name)) return;
         }
-        if (!make_room(bytes, fresh ? std::string() : name)) return;
-        // Segments of at most `span` tokens, so a long read never needs all its rows in memory at once.
-        // Only the last one carries the state: the engine has it only there. A new file is written
-        // under another name and published with its last segment.
+        // Never evict the previous checkpoint to make space for its pending replacement.
+        if (!make_room(bytes, fresh ? replace : name)) return;
+        const size_t committed = fresh ? 0 : find(name)->segments.size();
+        try {
+            write_turn(prompt, position, pieces, capture, source, name, from, span, std::move(before), replace);
+        } catch (...) {
+            superseded.clear();
+            if (auto* e = find(name)) {
+                if (fresh) drop(name);
+                else cut(*e, committed);
+            }
+            throw;
+        }
+    }
+
+    // Only the last segment has a state. Earlier segments must finish before the
+    // next capture, so only the last write needs a background thread.
+    void write_turn(const std::vector<int>& prompt, size_t position, const Pieces& pieces, const Capture& capture,
+                    Source& source, const std::string& name, size_t from, size_t span,
+                    std::vector<size_t> before, const std::string& replace) {
+        const bool fresh = from == 0;
         for (size_t a = from; a < position;) {
             const size_t b = std::min(position, a + span);
             const bool last = b == position, first = fresh && a == from;
-            const auto after = pieces(b);
+            auto after = pieces(b);
+            if (after.size() != before.size()) throw std::runtime_error("inconsistent KV layout");
             Job job;
             job.head = {segment_magic, a, b, last ? 1u : 0u, 0, 0, 0, 0};
             uint64_t rows = 0;
@@ -681,28 +691,17 @@ struct PrefixArchive::Impl {
                 rows += after[i] - before[i];
             }
             job.ids.assign(prompt.begin() + a, prompt.begin() + b);
-            drain();
-            if (!first) {
-                const Entry* e = find(name);
-                if (!e || e->end() != a) return;    // (the writer failed: the file went, or was cut back)
-            }
-            try { job.rows = capture(a, b, last); } catch (...) {
-                if (fresh && !first) drop(name);
-                throw;
-            }
-            if (job.rows.rows.size() != rows || job.rows.state.size() != (last ? state_bytes : 0)) {
-                std::fprintf(stderr, "prefix archive: the engine gave other sizes, not saving\n");
-                if (fresh && !first) drop(name);
-                return;
-            }
+            job.rows = capture(a, b, last);
+            if (job.rows.rows.size() != rows || job.rows.state.size() != (last ? state_bytes : 0))
+                throw std::runtime_error("the engine gave other sizes, not saving");
             if (first) {
                 Entry e;
                 e.name = name;
                 e.ours = true;
-                e.pieces = zero.size();
+                e.pieces = before.size();
                 entries.push_back(std::move(e));
                 job.create = true;
-                job.file = {file_magic, identity, state_bytes, zero.size(), 0};
+                job.file = {file_magic, identity, state_bytes, before.size(), 0};
                 job.file.check = header_check(job.file);
             }
             job.path = dir / (fresh ? name + std::string(pending_suffix) : name);
@@ -717,16 +716,24 @@ struct PrefixArchive::Impl {
             e->size = offset + size;
             e->used = fs::file_time_type::clock::now();
             if (last) {
-                // Earlier copies of this conversation: their tokens all start this one.
+                e->source = std::make_shared<Checkpoint>(Checkpoint{position});
+                source = e->source;
+                // Earlier copies and near-end edits retire only after the new file is published.
                 for (const auto& o : entries)
-                    if (o.ours && o.name != name && o.end() <= position && common(o.ids, prompt, position) == o.end())
+                    if (o.ours && o.name != name && ((fresh && o.name == replace) ||
+                        (o.end() <= position && common(o.ids, prompt, position) == o.end())))
                         superseded.push_back(o.name);
+                writing = name;
+                writing_segment = e->segments.size() - 1;
+                writing_fresh = fresh;
+                writer = std::async(std::launch::async, [job = std::move(job)]() mutable { return write_segment(job); });
+                return;
             }
-            writing = name;
-            writing_segment = e->segments.size() - 1;
-            writing_fresh = fresh;
-            writer = std::async(std::launch::async, [job = std::move(job)]() mutable { return write_segment(job); });
-            before = after;
+            const auto w = write_segment(job);
+            if (!w.ok) throw std::runtime_error("cannot write intermediate segment");
+            e->segments.back().rows_check = w.rows_check;
+            e->segments.back().state_check = w.state_check;
+            before = std::move(after);
             a = b;
         }
     }
@@ -757,6 +764,7 @@ void PrefixArchive::open(const std::vector<std::string>& shards, const std::stri
         if (!p->lock.take(p->dir)) throw std::runtime_error("cache directory busy");
         p->identity = fingerprint(shards, layout + "/" + std::to_string(context) + "/" + std::to_string(state_bytes));
         p->scan();
+        p->make_room(0, {});
         size_t ours = 0;
         for (const auto& e : p->entries) ours += e.ours;
         std::fprintf(stderr, "prefix archive: %zu conversation(s) on disk, budget %zu MiB, a state every %zu tokens\n",
@@ -792,16 +800,17 @@ void PrefixArchive::wait() {
 #endif
 }
 
-void PrefixArchive::save(const std::vector<int>& prompt, size_t position, const Pieces& pieces,
-                         const Capture& capture) {
+PrefixArchive::Source PrefixArchive::save(const std::vector<int>& prompt, size_t position, const Pieces& pieces,
+                                          const Capture& capture, Source source) {
 #if defined(_WIN32) || defined(__linux__)
     if (impl) {
-        try { impl->save(prompt, position, pieces, capture); }
+        try { impl->save(prompt, position, pieces, capture, source); }
         catch (const std::exception& e) { std::fprintf(stderr, "prefix archive: %s\n", e.what()); }
     }
 #else
     (void)prompt, (void)position, (void)pieces, (void)capture;
 #endif
+    return source;
 }
 
 } // namespace tintero
