@@ -11,7 +11,7 @@ namespace nemo {
 struct Limits {
     size_t vram = SIZE_MAX, cache = SIZE_MAX, ram = SIZE_MAX;
     int batch = 128;
-    bool mtp = false;
+    int mtp_steps = 0;
 };
 
 struct Traffic {
@@ -31,10 +31,11 @@ public:
     Traffic traffic() const;
     std::vector<float> forward(std::span<const int> tokens, bool logits = true,
                                std::span<float> states = {});
-    // One target pass for the anchor and one draft. Reject restores the
-    // recurrent state after the anchor without touching the prompt checkpoint.
-    std::vector<float> verify(int anchor, int draft, std::span<float> states);
-    void reject_draft();
+    // Window starts with the last emitted token. Keep the agreed prefix
+    // and discard the speculative suffix on the first mismatch.
+    std::vector<float> verify(std::span<const int> window, std::span<float> states);
+    void verify_greedy(std::span<const int> window, std::span<float> states, std::span<int> winners);
+    void reject_draft(int accepted);
     void save_prefix();
     void restore_prefix();
 

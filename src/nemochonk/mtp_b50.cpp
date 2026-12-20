@@ -165,7 +165,7 @@ struct Head : Device {
 
     Matrix emb, eh, key, value, query, proj, idx_k, idx_q, up, down, compress, expand, up_ex, down_ex, output;
     float *en, *hn, *an, *kn, *kb, *qn, *qb, *iw, *fn, *rn, *router, *bias, *ln, *on;
-    int *tokens, *routes, *indices;
+    int *tokens, *routes, *indices, *proposals;
     float *states, *concat, *x, *a, *keys, *values, *index, *scores, *scratch, *temp, *weights;
 
     Head(const char* path, int ctx) : file(path) {
@@ -226,6 +226,7 @@ struct Head : Device {
         ln = fp("ffn_routed_norm", latent);
         on = fp("nextn.shared_head_norm", width);
         tokens = alloc<int>(batch);
+        proposals = alloc<int>(3);
         routes = alloc<int>(selected);
         indices = alloc<int>(index_limit);
         states = alloc<float>(batch * width);
@@ -246,12 +247,16 @@ struct Head : Device {
     void update(int pos, int n, const int* ids, const float* h) {
         q.memcpy(tokens, ids, n * sizeof(int));
         q.memcpy(states, h, n * width * sizeof(float));
+        ingest(pos, n);
+    }
+
+    void ingest(int pos, int n) {
         auto e = emb;
         auto dst = concat;
         auto src = states;
         auto tok = tokens;
         q.parallel_for(s::range<1>(n * width), [=](s::id<1> id) {
-            int j = id[0], row = j / width, i = tok[row] * width + j % width;
+            int j = id[0], row = j / width, i = s::min(tok[row], vocab - 1) * width + j % width;
             dst[row * width + j] = float(e.bytes[i]) * float(e.scales[i / 32]);
             dst[row * width + j + width] = src[j];
         });
@@ -362,7 +367,7 @@ struct Head : Device {
         q.parallel_for(s::range<1>(width), [=](s::id<1> j) { residual[j[0]] += routed[j[0]] + logits[j[0]]; });
     }
 
-    int predict(int pos, int n) {
+    void predict(int pos, int n, int step) {
         auto in = a + (n - 1) * width, shortcut = x + (n - 1) * width;
         attend(in, pos + n);
         q.parallel_for(s::range<1>(width), [=](s::id<1> j) { in[j[0]] += shortcut[j[0]]; });
@@ -370,7 +375,7 @@ struct Head : Device {
         norm(in, on, width);
         mv(output, in, scratch);
         auto logits = scratch;
-        auto best = routes;
+        auto best = proposals + step;
         q.parallel_for(s::nd_range<1>(256, 256), [=](s::nd_item<1> it) {
             int j = it.get_local_linear_id(), top = j;
             for (int i = j + 256; i < vocab; i += 256)
@@ -379,10 +384,23 @@ struct Head : Device {
             int id = s::reduce_over_group(it.get_group(), logits[top] == peak ? top : vocab, s::minimum<int>());
             if (!j) *best = id;
         });
-        int token;
-        q.memcpy(&token, best, sizeof(token)).wait_and_throw();
-        if (token < 0 || token >= vocab) throw std::runtime_error("invalid MTP prediction");
-        return token;
+    }
+
+    // Only the first proposal consumes target states. Reuse the normalized
+    // head output and the predicted ID directly on the B50 for later steps.
+    void chain(int pos, int n, int depth, int* reply) {
+        for (int step = 0; step < depth; ++step) {
+            predict(pos, n, step);
+            if (step + 1 == depth) break;
+            q.memcpy(tokens, proposals + step, sizeof(int));
+            q.memcpy(states, a + (n-1)*width, width*sizeof(float));
+            pos += n;
+            n = 1;
+            ingest(pos, n);
+        }
+        q.memcpy(reply, proposals, depth*sizeof(int)).wait_and_throw();
+        for (int i = 0; i < depth; ++i)
+            if (reply[i] < 0 || reply[i] >= vocab) throw std::runtime_error("invalid MTP prediction");
     }
 };
 } // namespace
@@ -392,21 +410,30 @@ int main(int argc, char** argv) try {
     int ctx = std::stoi(argv[2]);
     if (ctx < 1 || ctx > 1048576) throw std::runtime_error("invalid MTP context");
     Head head(argv[1], ctx);
-    int msg[3], reply = -1, end = 0;
+    // Advertise the maximum number of proposals as a negative startup ID.
+    int msg[3], reply[3] = {-3}, end = 0;
+    size_t replies = 1;
     std::vector<int> ids(batch);
     std::vector<float> states(batch * width);
-    while (std::fwrite(&reply, sizeof(int), 1, stdout) == 1 && !std::fflush(stdout) &&
+    while (std::fwrite(reply, sizeof(int), replies, stdout) == replies && !std::fflush(stdout) &&
            std::fread(msg, sizeof(msg), 1, stdin) == 1) {
-        auto [pos, n, draft] = msg;
+        auto [pos, n, depth] = msg;
         if (n < 1 || n > batch || pos < 0 || pos > end || pos > ctx - n ||
+            depth < 0 || depth > 3 || depth > ctx - pos - n ||
             std::fread(ids.data(), sizeof(int), n, stdin) != size_t(n) ||
             std::fread(states.data(), sizeof(float) * width, n, stdin) != size_t(n))
             throw std::runtime_error("invalid MTP update");
         for (int i = 0; i < n; ++i)
             if (ids[i] < 0 || ids[i] >= vocab) throw std::runtime_error("invalid MTP id");
         head.update(pos, n, ids.data(), states.data());
-        reply = draft ? head.predict(pos, n) : -1;
-        head.q.wait_and_throw();
+        replies = std::max(1, depth);
+        if (depth) head.chain(pos, n, depth, reply);
+        else {
+            head.q.wait_and_throw();
+            reply[0] = -1;
+        }
+        // Later requests replace every speculative KV entry with a target
+        // state, starting at or before this boundary.
         end = pos + n;
     }
     return 0;

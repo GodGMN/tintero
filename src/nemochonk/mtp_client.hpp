@@ -16,8 +16,8 @@
 namespace nemo {
 
 // Keep the SYCL runtime out of the HIP process. One private full-duplex
-// socket carries [position, count, predict], token IDs, FP32 states and
-// one reply (-1 for a KV-only update, otherwise the draft token).
+// socket carries [position, count, depth], token IDs, FP32 states and
+// one reply (-1 for a KV-only update, otherwise one ID per step).
 class MtpClient {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     int fd = -1;
@@ -59,7 +59,7 @@ public:
 #endif
     }
 
-    void start(const char* model, int context) {
+    void start(const char* model, int context, int steps) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         auto dir = std::filesystem::read_symlink("/proc/self/exe").parent_path();
         auto path = (dir / "nemo-mtp-b50").string();
@@ -79,30 +79,36 @@ public:
         }
         close(pair[1]);
         if (rc) throw std::runtime_error("cannot start " + path + ": " + std::strerror(rc));
-        if (receive() != -1) throw std::runtime_error("invalid MTP startup");
+        // The original one-step worker sends -1 and would otherwise leave
+        // the client waiting indefinitely for a second token.
+        int ready = receive();
+        if (ready != -3 && !(ready == -1 && steps == 1))
+            throw std::runtime_error("incompatible MTP worker, rebuild nemo-mtp-b50");
 #else
         throw std::runtime_error("B50 MTP requires a Linux HIP build");
 #endif
     }
 
-    int update(int pos, std::span<const int> ids, std::span<const float> states, bool predict, bool defer = false) {
+    void update(int pos, std::span<const int> ids, std::span<const float> states,
+                std::span<int> drafts, bool defer = false) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         if (states.size() != ids.size() * width) throw std::logic_error("wrong MTP state size");
         // Overlap KV construction with the next HIP prefill chunk. The worker
         // reads a private copy and never has more than one outstanding reply.
         if (pending && receive() != -1) throw std::runtime_error("invalid MTP prefill response");
         pending = false;
-        int msg[] = {pos, int(ids.size()), predict};
+        int msg[] = {pos, int(ids.size()), int(drafts.size())};
         send_all(msg, sizeof(msg));
         send_all(ids.data(), ids.size_bytes());
         send_all(states.data(), states.size_bytes());
-        if (!predict && defer) {
-            pending = true;
-            return -1;
+        if (drafts.empty()) {
+            pending = defer;
+            if (!defer && receive() != -1) throw std::runtime_error("invalid MTP prefill response");
         }
-        int result = receive();
-        if (predict ? result < 0 || result >= vocab : result != -1) throw std::runtime_error("invalid MTP response");
-        return result;
+        for (int& token : drafts) {
+            token = receive();
+            if (token < 0 || token >= vocab) throw std::runtime_error("invalid MTP response");
+        }
 #else
         throw std::logic_error("MTP not available");
 #endif

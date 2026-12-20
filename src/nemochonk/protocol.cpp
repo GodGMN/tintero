@@ -78,13 +78,14 @@ struct Session {
     std::vector<float> prefix_logits;
 
     MtpClient* mtp;
+    int steps;
     std::vector<float> prefix_state;
 
     void ready() {
         std::printf("INFO engine=nemochonk-native engine_kind=nemochonk model=NemoChonk gpus=%d "
                     "cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=%d logit_bias=1 "
                     "experts_total=14336 expert_cache_mib=%zu ctx=%d\n"
-                    "READY %d stop\n", mtp ? 2 : 1, mtp ? 1 : 0, gpu.cache_bytes() >> 20, gpu.capacity(), gpu.capacity());
+                    "READY %d stop\n", mtp ? 2 : 1, steps, gpu.cache_bytes() >> 20, gpu.capacity(), gpu.capacity());
         std::fflush(stdout);
     }
 
@@ -114,7 +115,7 @@ struct Session {
             prefix_logits = gpu.forward(ids, pos+count == req.prompt.size(), rows);
             if (mtp) {
                 // At position p, MTP consumes token p and the target state at p-1.
-                mtp->update(pos, ids, std::span(states).first(count*width), false, pos+count < req.prompt.size());
+                mtp->update(pos, ids, std::span(states).first(count*width), {}, pos+count < req.prompt.size());
                 prefix_state.assign(states.end()-width, states.end());
             }
             pos += count;
@@ -141,43 +142,53 @@ struct Session {
         int thought = 0;
         auto previous = prefix_state;
         int accepted = 0, proposed = 0;
-        std::vector<float> bonus;
+        const bool greedy = req.sampling.temp == 0 && !req.sampling.penalizes() && req.bias.empty();
+        std::array<int,4> window{}, winners{};
+        int row = 0, drafts = 0;
         for (int i = 0; i < req.limit && !stop; ++i) {
-            int draft = -1;
-            if (!bonus.empty()) {
-                logits = std::move(bonus);
-                bonus.clear();
-            } else if (i && mtp && i+1 < req.limit) {
-                // After a hit, append the accepted token and the new anchor
-                // together. Only the last row needs the draft LM head.
-                int count = int(previous.size()/width);
-                draft = mtp->update(gpu.position()+1-count, std::span(output).last(count), previous, true);
-                ++proposed;
-                states.resize(2*width);
-                logits = gpu.verify(output.back(), draft, states);
-            } else if (i) {
-                logits = gpu.forward(std::span(output).last(1));
+            if (i && !drafts) {
+                if (mtp && i+1 < req.limit) {
+                    // Rebuild speculative KV entries from the accepted target
+                    // states and append the new anchor in the same update.
+                    int count = int(previous.size()/width);
+                    drafts = std::min(steps, req.limit-i-1);
+                    window[0] = output.back();
+                    mtp->update(gpu.position()+1-count, std::span(output).last(count), previous,
+                                std::span(window).subspan(1,drafts));
+                    proposed += drafts;
+                    states.resize((1+drafts)*width);
+                    auto input = std::span(window).first(1+drafts);
+                    if (greedy) gpu.verify_greedy(input, states, std::span(winners).first(input.size()));
+                    else logits = gpu.verify(input, states);
+                } else {
+                    logits = gpu.forward(std::span(output).last(1));
+                }
             }
-            for (auto [token, bias] : req.bias) logits[token] += bias;
+            // Only target rows are sampled. The row after the last accepted
+            // draft also supplies the next anchor without another GPU pass.
             int id;
             if (thinking && req.think_budget > 0 && thought >= req.think_budget) {
                 id = req.think_end;
-            } else if (req.sampling.temp == 0 && !req.sampling.penalizes()) {
-                id = int(std::max_element(logits.begin(), logits.begin()+vocab) - logits.begin());
+            } else if (drafts && greedy) {
+                id = winners[row];
             } else {
-                auto candidates = ik2::engine::logit_candidates(logits.data(), vocab, req.sampling, history);
-                id = ik2::engine::pick_weighted(candidates, req.sampling, rng);
-            }
-            // Sample only from the target, exactly once per output. A hit makes
-            // the second row available to the next iteration of this same loop.
-            if (draft >= 0) {
-                if (id == draft) {
-                    ++accepted;
-                    bonus.assign(logits.begin()+vocab, logits.end());
-                    previous = states;
+                auto scores = std::span(logits).subspan(row*vocab, vocab);
+                for (auto [token, bias] : req.bias) scores[token] += bias;
+                if (req.sampling.temp == 0 && !req.sampling.penalizes()) {
+                    id = int(std::max_element(scores.begin(), scores.end()) - scores.begin());
                 } else {
-                    gpu.reject_draft();
-                    previous.assign(states.begin(), states.begin()+width);
+                    auto candidates = ik2::engine::logit_candidates(scores.data(), vocab, req.sampling, history);
+                    id = ik2::engine::pick_weighted(candidates, req.sampling, rng);
+                }
+            }
+            if (drafts) {
+                if (row < drafts && id == window[row+1]) {
+                    ++accepted;
+                    ++row;
+                } else {
+                    if (row < drafts) gpu.reject_draft(row);
+                    previous.assign(states.begin(), states.begin()+(row+1)*width);
+                    row = drafts = 0;
                 }
             }
             if (id == 34) thinking = true;
@@ -255,14 +266,18 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
     try {
         MtpClient worker;
         const char* head = std::getenv("NEMO_MTP_B50");
-        limits.mtp = head && *head;
-        if (limits.mtp) {
-            if (limits.batch < 2 || context < 2) throw std::invalid_argument("MTP requires chunk and context >= 2");
-            worker.start(head, context);
+        if (head && *head) {
+            auto depth = std::getenv("NEMO_MTP_STEPS");
+            limits.mtp_steps = depth ? number(depth) : 1;
+            if (limits.mtp_steps < 1 || limits.mtp_steps > 3)
+                throw std::invalid_argument("NEMO_MTP_STEPS must be 1, 2 or 3");
+            if (std::min(limits.batch, context) <= limits.mtp_steps)
+                throw std::invalid_argument("MTP needs chunk and context larger than draft depth");
+            worker.start(head, context, limits.mtp_steps);
         }
         Engine gpu(path, context, limits);
         if (eos.empty()) eos.push_back(2);
-        Session session{gpu, std::move(eos), {}, {}, limits.mtp ? &worker : nullptr, {}};
+        Session session{gpu, std::move(eos), {}, {}, limits.mtp_steps ? &worker : nullptr, limits.mtp_steps, {}};
         if (serve) ik2_metal::serve(session, std::cin);
         else session.generate({generate, parse_ids(tokens),session.eos}, std::atomic_bool{false},false);
         return 0;

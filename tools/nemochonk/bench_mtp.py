@@ -1,11 +1,13 @@
 """Compare the B50 draft path with a plain HIP target under identical sampling."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
 
 from bench import Tokenizer, chat, read_line
 from bench_context import prompt
+from bench_splitkv import inputs
 
 
 def requests(model):
@@ -23,17 +25,36 @@ def requests(model):
     yield "replay", long_ids, 32, "temperature=0", len(long_ids)
 
 
-def run(exe, model, cases, head=None):
+def throughput_cases(model):
+    examples = list(inputs(model, True))
+    for iteration in range(2):
+        for name, ids, cap in examples:
+            if iteration and (name == "warm" or name.startswith("ctx")):
+                continue
+            yield f"{name}-{iteration}", ids, cap, "temperature=0", 0
+
+
+def run(exe, model, cases, head=None, depth=0, graphs=True):
     env = os.environ.copy()
     env.pop("NEMO_MTP_B50", None)
+    env["NEMO_HIP_GRAPHS"] = str(int(graphs))
     if head:
+        env["NEMO_MTP_STEPS"] = str(depth)
         env["NEMO_MTP_B50"] = str(head.resolve())
     cmd = [exe.resolve(), "--model", model, "--serve", "--max-context", "8192", "--chunk", "512"]
+    print("depth", depth, "graphs", int(graphs), flush=True)
     results = {}
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
         try:
-            while read_line(proc)[0] != "READY":
-                pass
+            info = {}
+            while True:
+                line = read_line(proc)
+                if line[0] == "INFO":
+                    info.update(item.split("=", 1) for item in line[1:] if "=" in item)
+                if line[0] == "READY":
+                    break
+            if int(info.get("mtp", "0")) != depth:
+                raise ValueError(f"Expected MTP depth {depth}, got {info}")
             for name, ids, cap, options, reuse in cases:
                 proc.stdin.write(f"GEN {cap} {options} " + ",".join(map(str, ids)) + "\n")
                 proc.stdin.flush()
@@ -49,7 +70,8 @@ def run(exe, model, cases, head=None):
                         or row[5] == "cancel" or int(row[8]) != reuse or float(row[11])
                         or not 0 <= accepted <= offered or bool(offered) != bool(head and cap > 2)):
                     raise ValueError(f"{name} invalid result {row}")
-                results[name] = (tokens, row[5])
+                results[name] = dict(output=tokens, stop=row[5], accepted=accepted, offered=offered,
+                                     size=len(ids), pp_ms=float(row[3]), tg_ms=float(row[4]))
                 print(name, len(tokens), row[5], accepted, offered, row[3], row[4], flush=True)
         finally:
             if proc.poll() is None:
@@ -57,8 +79,10 @@ def run(exe, model, cases, head=None):
                 proc.stdin.flush()
         if proc.wait():
             raise RuntimeError(f"Engine exited with status {proc.returncode}")
-    if results["long"] != results["replay"] or results["stop"][1] != "stop":
-        raise ValueError("Unexpected prefix replay or stop behavior")
+    if "replay" in results:
+        if (any(results["long"][k] != results["replay"][k] for k in ("output", "stop", "accepted", "offered"))
+                or results["stop"]["stop"] != "stop"):
+            raise ValueError("Unexpected prefix replay or stop behavior")
     return results
 
 
@@ -68,11 +92,35 @@ if __name__ == "__main__":
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--head", type=Path, required=True)
+    parser.add_argument("--steps", type=int, nargs="+", choices=(1, 2, 3), default=[1])
+    parser.add_argument("--throughput", action="store_true", help="include greedy cases and sparse boundaries")
+    parser.add_argument("--compare-graphs", action="store_true", help="also measure direct launches on greedy cases")
+    parser.add_argument("--out", type=Path, help="write one JSON line per run")
     args = parser.parse_args()
-    cases = list(requests(args.model))
+    if args.compare_graphs and not args.throughput:
+        parser.error("--compare-graphs requires --throughput")
+    if args.out:
+        args.out.touch(exist_ok=False)
+    greedy = list(throughput_cases(args.model)) if args.throughput else []
+    cases = greedy + list(requests(args.model))
     ref = run(args.baseline or args.exe, args.model, cases)
-    draft = run(args.exe, args.model, cases, args.head)
-    for name in ref:
-        if ref[name] != draft[name]:
-            raise ValueError(f"Parity failure for {name}")
-    print("Matching output tokens", sum(len(ids) for ids, _ in ref.values()))
+
+    def record(depth, graphs, rows):
+        for name, row in rows.items():
+            if any(row[key] != ref[name][key] for key in ("output", "stop")):
+                raise ValueError(f"Parity failure for {name} with depth {depth}, graphs={graphs}")
+        if args.out:
+            with args.out.open("a") as out:
+                print(json.dumps(dict(depth=depth, graphs=graphs, results=rows)), file=out)
+        print("Matched output tokens", sum(len(row["output"]) for row in rows.values()), flush=True)
+
+    record(0, True, ref)
+    for depth in args.steps:
+        draft = run(args.exe, args.model, cases, args.head, depth)
+        record(depth, True, draft)
+        if args.compare_graphs:
+            direct = run(args.exe, args.model, greedy, args.head, depth, False)
+            for name, row in direct.items():
+                if any(row[key] != draft[name][key] for key in ("accepted", "offered")):
+                    raise ValueError(f"Draft counters changed for {name}, depth {depth}")
+            record(depth, False, direct)

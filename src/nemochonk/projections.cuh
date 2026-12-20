@@ -458,7 +458,7 @@ struct Projections {
     cudaStream_t stream = nullptr;
 #ifdef STRATA_USE_HIP
     bool gfx1201 = false;
-    bool verify_pair = false;
+    bool verifying = false;
     size_t q_capacity = 0;  // q elements, with one scale per 32 elements
 
     // The device schedule contains at most one tile per route, with at
@@ -527,7 +527,8 @@ struct Projections {
         case 8:
             if (tokens == 1) launch.template operator()<8, 1>();
 #ifdef STRATA_USE_HIP
-            else if (verify_pair && tokens == 2) launch.template operator()<8, 2>();
+            else if (verifying && tokens == 2) launch.template operator()<8, 2>();
+            else if (verifying) launch.template operator()<8, 4>();
 #endif
             else launch.template operator()<8, 8>();
             break;
@@ -555,7 +556,8 @@ struct Projections {
 #endif
             if (tokens == 1) launch.template operator()<14, 1>();
 #ifdef STRATA_USE_HIP
-            else if (verify_pair && tokens == 2) launch.template operator()<14, 2>();
+            else if (verifying && tokens == 2) launch.template operator()<14, 2>();
+            else if (verifying) launch.template operator()<14, 4>();
 #endif
             else launch.template operator()<14, 8>();
             break;
