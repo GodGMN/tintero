@@ -1,6 +1,29 @@
 # NemoChonk on Radeon AI PRO R9700 · HIP profile
 
-The latest [Q6_K residual writes and expert normalization](#q6_k-residual-writes-and-expert-normalization) measurements include short requests and a populated 64 Ki prefix.
+## Resident HIP comparison
+
+Both builds ran the same 16 greedy requests on the R9700 with DMix-Q2_K, 4,096 positions, chunks of 512, all 14,336 expert pairs resident and MTP off. The baseline is the saved boundary run from the [Split-KV comparison](#comparison-against-phase-2). We replayed the same inputs on 2026-12-20 after merging `main` at `8fc83aac`.
+
+| Metric | Resident baseline `c8768716` | Optimized `d69318de` | Change |
+| --- | ---: | ---: | ---: |
+| Prefill, tok/s | 277.28 | 1,226.58 | 4.42× |
+| Decode, tok/s | 64.25 | 101.73 | 1.58× |
+| Summed prefill + decode, seconds | 87.38 | 26.46 | −69.7% |
+
+All 19,646 input IDs, 1,078 emitted IDs and 16 stop reasons matched. Both runs reported zero expert uploads and zero prefix reuse during measurement. We summed tokens and engine times across one process per build, including the warm-up request. Decode counts 1,062 steps because the first output token of each request comes from prefill. Rates exclude loading and HTTP overhead.
+
+For reproduction, set `BASE_EXE` to a Release HIP build from `c8768716` and use the [boundary benchmark](../../tools/nemochonk/bench_splitkv.py) from the optimized checkout. Leave MTP and graph overrides unset.
+
+```bash
+python3 tools/nemochonk/bench_splitkv.py "$GGUF" --exe "$BASE_EXE" \
+  --boundaries --out baseline.jsonl
+python3 tools/nemochonk/bench_splitkv.py "$GGUF" --exe build-hip/tintero \
+  --boundaries --check-prefix --reference baseline.jsonl --out candidate.jsonl
+```
+
+## Profiling history
+
+The [Q6_K residual writes and expert normalization](#q6_k-residual-writes-and-expert-normalization) measurements include short requests and a populated 64 Ki prefix.
 
 For 64 Ki inputs, see [Q6_K vocabulary projection and greedy selection](#q6_k-vocabulary-projection-and-greedy-selection), [combined Q6_K and Q8_0 decode](#combined-q6_k-and-q8_0-decode), [IQ2 and IQ3 expert projections in decode](#iq2-and-iq3-expert-projections-in-decode), [expert routing during decode](#expert-routing-during-decode), [sparse index scoring and selection](#sparse-index-scoring-and-selection-in-decode), [grouping projections for Q6_K decode](#grouping-projections-for-q6_k-decode), [HIP graphs through 250 Ki positions](#hip-graphs-through-250-ki-positions) and [adaptive IQ2 and IQ3 expert tiles](#adaptive-iq2-and-iq3-expert-tiles).
 

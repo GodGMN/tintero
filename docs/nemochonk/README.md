@@ -18,7 +18,7 @@ Use ROCm with hipBLAS and select the dedicated GPU before running the tests or t
 ```sh
 cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_HIP=ON \
   -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_PREFIX_PATH=/opt/rocm -DTINTERO_BUILD_TESTS=ON
-cmake --build build-hip --target tintero nemochonk_cache_test nemochonk_hip_test
+cmake --build build-hip --target tintero nemochonk_cache_test nemochonk_overlap_test nemochonk_hip_test
 ctest --test-dir build-hip -R nemochonk --output-on-failure
 python3 -m serve.server --engine tintero --config docs/nemochonk/dmix-hip.json --model "$GGUF"
 ```
@@ -91,7 +91,7 @@ Arithmetic, JSON and record retrieval returned the expected answers. The benchma
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
-cmake --build build --target tintero nemochonk_cache_test nemochonk_cuda_test
+cmake --build build --target tintero nemochonk_cache_test nemochonk_overlap_test nemochonk_cuda_test
 ctest --test-dir build -R nemochonk --output-on-failure
 python3 serve/server.py --engine tintero --config docs/nemochonk/dmix.json --model "$GGUF"
 ```
