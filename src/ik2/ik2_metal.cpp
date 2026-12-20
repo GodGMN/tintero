@@ -6,7 +6,9 @@
 #include <ggml-metal.h>
 #include <gguf.h>
 #include <llama-cpp.h>
+#ifdef TINTERO_METAL_DSPARK
 #include <speculative.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -28,7 +30,12 @@
 namespace {
 
 constexpr const char* usage =
-    "usage: tintero --serve --model FIRST.gguf [--max-context 8192] [--chunk 128] [--threads N] [--cpu-moe] [--lookup N | --dspark GGUF [--draft-max N] [--adaptive]]";
+    "usage: tintero --serve --model FIRST.gguf [--max-context 8192] [--chunk 128] [--threads N] [--cpu-moe]"
+#ifdef TINTERO_METAL_DSPARK
+    " [--lookup N | --dspark GGUF [--draft-max N] [--adaptive]]";
+#else
+    " [--lookup N]";
+#endif
 
 std::atomic_bool backend_error{false};
 
@@ -67,6 +74,10 @@ Options parse_options(int argc, char** argv) {
     bool serve = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
+#ifndef TINTERO_METAL_DSPARK
+        if (flag == "--dspark" || flag == "--adaptive" || flag == "--draft-max")
+            throw std::runtime_error("DSpark requires building with -DTINTERO_METAL_DSPARK=ON");
+#endif
         if (flag == "--cpu-moe") {
             options.cpu_moe = true;
             continue;
@@ -215,7 +226,7 @@ bool needs_qwen4_pre_override(const std::string& path) {
 
 class Engine {
 public:
-    explicit Engine(const Options& options) : adaptive_(options.adaptive) {
+    explicit Engine(const Options& options) : lookup_(options.lookup > 0), adaptive_(options.adaptive) {
         auto model_params = llama_model_default_params();
 #ifdef TINTERO_TEST_LLAMA_CPU
         model_params.n_gpu_layers = 0;
@@ -274,8 +285,9 @@ public:
         memory_ = llama_get_memory(ctx_.get());
         context_ = int(std::min(uint32_t(options.context), llama_n_ctx_seq(ctx_.get())));
         chunk_ = std::min(ctx_params.n_batch, llama_n_batch(ctx_.get()));
-        batch_ = common_batch(ctx_.get());
+#ifdef TINTERO_METAL_DSPARK
         if (!options.dspark.empty()) {
+            dspark_batch_ = common_batch(ctx_.get());
             draft_model_.reset(llama_model_load_from_file(options.dspark.c_str(), model_params));
             if (!draft_model_ || llama_model_dflash_variant(draft_model_.get()) != LLAMA_DFLASH_VARIANT_DSPARK ||
                 llama_model_n_embd(draft_model_.get()) != llama_model_n_embd(model_.get()) ||
@@ -305,6 +317,8 @@ public:
             spec_.reset(common_speculative_init(config, 1));
             if (!spec_) throw std::runtime_error("could not initialize DSpark drafter");
         }
+#endif
+        if (options.dspark.empty()) batch_.reset(llama_batch_ext_init(ctx_.get()));
         history_.reserve(context_);
     }
 
@@ -335,20 +349,65 @@ public:
 private:
     void clear_history() {
         llama_memory_clear(memory_, false);
+#ifdef TINTERO_METAL_DSPARK
         if (draft_ctx_) llama_memory_clear(llama_get_memory(draft_ctx_.get()), false);
+#endif
         history_.clear();
+        logits_row_ = -1;
+    }
+
+    void discard_pending(int pending) {
+        const auto pos = llama_pos(history_.size() - pending);
+        bool ok = llama_memory_seq_rm(memory_, 0, pos, -1);
+#ifdef TINTERO_METAL_DSPARK
+        if (spec_) {
+            ok = ok && llama_memory_seq_rm(llama_get_memory(draft_ctx_.get()), 0, pos, -1);
+            // DSpark indexes its feature ring by absolute position. The next
+            // draft reads pos - 1, and new injections overwrite discarded rows.
+            if (ok) common_speculative_accept(spec_.get(), 0, logits_row_);
+        }
+#endif
+        if (!ok) {
+            clear_history();
+            throw std::runtime_error("Metal draft rollback failed");
+        }
+        history_.resize(pos);
+        // Keep logits_row_ at the last verified input. On an exact repeat,
+        // row -1 would sample the discarded tail of the verification batch.
+    }
+
+    llama_batch_ext* prepare_batch(std::span<const llama_token> tokens, bool verify) {
+#ifdef TINTERO_METAL_DSPARK
+        if (spec_) {
+            dspark_batch_.clear();
+            for (size_t i = 0; i < tokens.size(); ++i)
+                dspark_batch_.add(tokens[i], llama_pos(history_.size() + i), 0, verify || i + 1 == tokens.size());
+            return dspark_batch_.get();
+        }
+#endif
+        llama_batch_ext_clear(batch_.get());
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            const auto pos = llama_pos(history_.size() + i);
+            const auto idx = llama_batch_ext_add_token(batch_.get(), 0, tokens[i]);
+            if (idx < 0 || !llama_batch_ext_set_pos(batch_.get(), idx, &pos) ||
+                !llama_batch_ext_set_output_logits(batch_.get(), idx, verify || i + 1 == tokens.size()))
+                throw std::runtime_error("could not prepare a batch for Metal");
+        }
+        return batch_.get();
     }
 
     bool evaluate(std::span<const llama_token> tokens, bool verify = false) {
-        batch_.clear();
-        for (size_t i = 0; i < tokens.size(); ++i)
-            batch_.add(tokens[i], llama_pos(history_.size() + i), 0, verify || i + 1 == tokens.size());
-        const auto status = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+        const auto status = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, prepare_batch(tokens, verify));
         llama_synchronize(ctx_.get());
-        if (status != 0 || !common_speculative_process(spec_.get(), batch_) || backend_error.load()) {
+        bool ok = status == 0;
+#ifdef TINTERO_METAL_DSPARK
+        if (ok && spec_) ok = common_speculative_process(spec_.get(), dspark_batch_);
+#endif
+        if (!ok || backend_error.load()) {
             std::fprintf(stderr, "tintero Metal: inference failed (libllama status %d)\n", status);
             return false;
         }
+        logits_row_ = verify ? 0 : -1;
         history_.insert(history_.end(), tokens.begin(), tokens.end());
         return true;
     }
@@ -368,6 +427,7 @@ private:
         }
     }
 
+#ifdef TINTERO_METAL_DSPARK
     void predict(std::vector<llama_token>& batch, int limit) {
         // llama.cpp builds the full noise block even for a shorter output limit.
         if (history_.size() + draft_limit_ + 1 > size_t(context_)) return;
@@ -398,6 +458,7 @@ private:
             batch.push_back(draft[i]);
         }
     }
+#endif
 
     void generate(const Request& request, const std::atomic_bool& stop) {
         const std::span<const llama_token> prompt(request.tokens);
@@ -421,16 +482,18 @@ private:
         const auto decode_start = Clock::now();
         const char* finish = "length";
         int generated = 0, accepted = 0, offered = 0;
-        int pending = 0, row = -1;
+        int pending = 0;
         DraftPolicy policy;
         if (healthy && request.max_new && !stop.load()) {
+#ifdef TINTERO_METAL_DSPARK
             if (spec_) common_speculative_begin(spec_.get(), 0, history_);
+#endif
             auto sampler = make_sampler(request, vocab_size_);
             std::vector<llama_token> batch;
             batch.reserve(draft_limit_ + 1);
             int cooldown = 0;
             while (generated < request.max_new && !stop.load()) {
-                const auto token = llama_sampler_sample(sampler.get(), ctx_.get(), row);
+                const auto token = llama_sampler_sample(sampler.get(), ctx_.get(), logits_row_);
                 ++generated;
                 std::printf("T %d\n", token);
                 std::fflush(stdout);
@@ -445,45 +508,40 @@ private:
                     if (token == history_[pos]) {
                         ++accepted;
                         --pending;
-                        ++row;
+                        ++logits_row_;
+#ifdef TINTERO_METAL_DSPARK
                         if (!pending && spec_) {
-                            common_speculative_accept(spec_.get(), 0, row);
-                            if (adaptive_) policy.observe(row);
+                            common_speculative_accept(spec_.get(), 0, logits_row_);
+                            if (adaptive_) policy.observe(logits_row_);
                         }
+#endif
                         continue;
                     }
-                    // Roll back the unverified suffix, including the recurrent convolution state.
-                    if (!llama_memory_seq_rm(memory_, 0, llama_pos(pos), -1) ||
-                        (draft_ctx_ && !llama_memory_seq_rm(llama_get_memory(draft_ctx_.get()), 0, llama_pos(pos), -1))) {
-                        clear_history();
-                        throw std::runtime_error("Metal draft rollback failed");
-                    }
-                    history_.resize(pos);
-                    if (spec_) {
-                        common_speculative_accept(spec_.get(), 0, row);
-                        if (adaptive_) policy.observe(row);
-                    } else if (row < 2) cooldown = 8;
+                    discard_pending(pending);
+                    if (adaptive_) policy.observe(logits_row_);
+                    if (lookup_ && logits_row_ < 2) cooldown = 8;
                     pending = 0;
                 }
                 batch.assign(1, token);
                 if (cooldown > 0) --cooldown;
                 else if (draft_limit_ && request.temperature == 0) {
                     const int limit = std::min(draft_limit_, request.max_new - generated - 1);
-                    if (!spec_) propose(prompt, batch, limit);
+                    if (lookup_) propose(prompt, batch, limit);
+#ifdef TINTERO_METAL_DSPARK
                     else if (limit > 0 && (!adaptive_ || !policy.skip())) {
                         predict(batch, limit);
                         if (adaptive_ && batch.size() == 1) policy.observe(0);
                     }
+#endif
                 }
                 pending = int(batch.size()) - 1;
                 offered += pending;
-                row = pending ? 0 : -1;
                 healthy = evaluate(batch, pending > 0);
                 if (!healthy) break;
             }
         }
-        // A stop or cancellation may leave unverified tokens and stale logits.
-        if (pending || (draft_limit_ && stop.load())) clear_history();
+        if (!healthy || (draft_limit_ && stop.load())) clear_history();
+        else if (pending) discard_pending(pending);
         if (adaptive_ && policy.skipped())
             std::fprintf(stderr, "DSpark skipped %d draft calls in this request\n", policy.skipped());
         if (!healthy)
@@ -495,13 +553,17 @@ private:
     }
 
     bool qwen4_ = false;
-    bool adaptive_;
+    bool lookup_, adaptive_;
     llama_model_ptr model_;
     llama_context_ptr ctx_;
-    common_batch batch_;
+    llama_batch_ext_ptr batch_;
+#ifdef TINTERO_METAL_DSPARK
+    common_batch dspark_batch_;
     llama_model_ptr draft_model_;
     llama_context_ptr draft_ctx_;
     common_speculative_ptr spec_;
+#endif
+    int logits_row_ = -1;
     llama_memory_t memory_ = nullptr;
     const llama_vocab* vocab_ = nullptr;
     int context_ = 0, chunk_ = 0, vocab_size_ = 0, draft_limit_ = 0;

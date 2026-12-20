@@ -148,7 +148,18 @@ weights, recurrent state and compute buffers.
 
 ## Learned drafting for new content
 
-Build from source and use the experimental [DSpark preset](inkling2-mini/metal-apple-silicon-dspark.json)
+The default build supports ordinary decoding and prompt lookup with plain
+`llama`. To enable experimental DSpark, reconfigure the source build above.
+DSpark uses the `llama-common` speculative API from llama.cpp v1.1.0
+(`171527522610996f5f0acf12334e185156ca8f44`). The `qwen4_cpu_smoke` target
+always links only the core library.
+
+```sh
+cmake -S . -B build-metal -DTINTERO_ENABLE_METAL=ON -DTINTERO_METAL_DSPARK=ON
+cmake --build build-metal --target tintero --parallel
+```
+
+Use the [DSpark preset](inkling2-mini/metal-apple-silicon-dspark.json)
 with the same Inkling-2-Mini target. Download the matching 504 MB draft file.
 Older conversions with a different vocabulary size are incompatible.
 
@@ -171,7 +182,7 @@ preset for sampling. Speed depends on how often guesses match and can regress
 on prose. Set `--draft-max` from 1 to 7 (default 3), leaving at least two slots
 free in the chunk and context. Use either `--dspark FILE` or `--lookup N`.
 
-## Adaptive drafting
+## Experimental adaptive drafting
 
 The [adaptive preset](inkling2-mini/metal-apple-silicon-adaptive.json) adds
 `--adaptive` to DSpark. Every six draft calls it counts accepted tokens,
@@ -224,5 +235,7 @@ python tests/ik2_metal_smoke.py models/Inkling-2-Mini-UD-Q3_K_XL.gguf
 
 Add `--check-window` to compare a cached continuation with a cold replay
 after the local cache wraps. This check uses a 2,048-token context.
-Use `--check-lookup` to test prompt lookup, stops and sampled requests.
-Use `--dspark models/dspark-Inkling-2-Mini-Q8_0.gguf` to compare learned drafting with undrafted top-k 1 generation and test early stops.
+Use `--check-lookup` to test prompt lookup and sampled requests. With a DSpark
+build, use `--dspark models/dspark-Inkling-2-Mini-Q8_0.gguf` to compare learned
+drafting with undrafted top-k 1 generation. Both checks stop mid-draft, compare
+exact and extended prefix reuse with cold runs, and cancel during decode.

@@ -53,6 +53,47 @@ def check(exe, model, check_window=False, check_lookup=False, dspark=None, adapt
                 if line.startswith(prefix):
                     return seen
 
+        def check_rollback(prompt, expected):
+            # Stop before consuming the current proposal. The stop token is
+            # emitted to the client but is not part of the retained history.
+            kept = ",".join([prompt, *map(str, expected[:-1])])
+            reused = str(len(kept.split(",")))
+            for continuation in (kept, f"{kept},{expected[-1]}"):
+                send(f"GEN 32 stop_token={expected[-1]} {prompt}")
+                stopped = until("DONE ")
+                finish, accepted, offered = stopped[-1].split()[5:8]
+                assert finish == "stop" and tokens(stopped) == expected, stopped
+                assert int(offered) > int(accepted), stopped
+
+                send(f"GEN 6 {continuation}")
+                warm = until("DONE ")
+                assert warm[-1].split()[-1] == reused, warm
+                if continuation == kept:
+                    assert tokens(warm)[0] == expected[-1], warm
+
+                # Force a cold prefill and check the target and the drafter.
+                send("GEN 1 198")
+                until("DONE ")
+                send(f"GEN 6 {continuation}")
+                cold = until("DONE ")
+                assert cold[-1].split()[-1] == "0", cold
+                assert tokens(warm) and tokens(warm) == tokens(cold), (warm, cold)
+                if dspark:
+                    assert warm[-1].split()[6:8] == cold[-1].split()[6:8], (warm, cold)
+                    assert int(warm[-1].split()[7]) > 0, warm
+
+            # Cancel during decode and replay a matching prefix. A cancelled
+            # draft must not leave even a partially reusable batch behind.
+            send(f"GEN 32 {prompt}")
+            first = until("T ")
+            send("STOP")
+            cancelled = until("DONE ")
+            assert cancelled[-1].split()[5] == "cancel", cancelled
+            emitted = tokens(first + cancelled)
+            send(f"GEN 1 {prompt}," + ",".join(map(str, emitted)))
+            replay = until("DONE ")
+            assert tokens(replay) and replay[-1].split()[-1] == "0", replay
+
         try:
             ready = until("READY ")
             assert any(line.startswith("INFO ") and "backend=metal" in line.split() for line in ready), ready
@@ -113,10 +154,7 @@ def check(exe, model, check_window=False, check_lookup=False, dspark=None, adapt
                 assert tokens(result)[:2] == EXPECTED, result
                 assert result[-1].split()[6:8] == ["1", "1"], result
 
-                # Stop inside a proposal and ensure the unverified suffix is discarded.
-                send(f"GEN 6 stop_token=13 {repeated}")
-                result = until("DONE ")
-                assert tokens(result) == EXPECTED and result[-1].split()[5] == "stop", result
+                check_rollback(repeated, EXPECTED)
                 send(f"GEN 3 temperature=0.7 top_k=1 seed=42 {repeated}")
                 result = until("DONE ")
                 assert tokens(result)[:2] == EXPECTED, result
@@ -134,9 +172,8 @@ def check(exe, model, check_window=False, check_lookup=False, dspark=None, adapt
                 assert len(tokens(result)) == 32 and tokens(result) == tokens(reference), result
                 accepted, offered = map(int, result[-1].split()[6:8])
                 assert 0 < accepted <= offered, result
-                send(f"GEN 32 stop_token={tokens(result)[1]} {code}")
-                stopped = until("DONE ")
-                assert tokens(stopped) == tokens(result)[:2] and stopped[-1].split()[5] == "stop", stopped
+                # The sixth token falls inside a multi-token DSpark proposal.
+                check_rollback(code, tokens(reference)[:6])
                 send(f"GEN 2 {PROMPT}")
                 assert tokens(until("DONE ")) == EXPECTED
             send("QUIT")
