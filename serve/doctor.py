@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import csv
 import hashlib
 import json
 import math
@@ -709,6 +710,13 @@ def probe_memory() -> dict[str, Any]:
     }, ALLOWED_MEMORY_KEYS)
 
 
+def _clean_arch(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    return s if re.fullmatch(r"\d+\.\d+", s) else None
+
+
 def _nvidia_smi_probe() -> tuple[str | None, list[dict[str, Any]]]:
     """Probe NVIDIA GPU, driver and optional compute capability using nvidia-smi."""
     fields = (
@@ -746,8 +754,8 @@ def _nvidia_smi_probe() -> tuple[str | None, list[dict[str, Any]]]:
 
     driver = None
     gpus: list[dict[str, Any]] = []
-    for line in res.stdout.splitlines():
-        cols = [c.strip() for c in line.split(",")]
+    for row in csv.reader(res.stdout.splitlines(), skipinitialspace=True):
+        cols = [c.strip() for c in row]
         if len(cols) < 14:
             continue
         if driver is None and cols[2] and cols[2].lower() not in ("n/a", "[n/a]"):
@@ -758,7 +766,7 @@ def _nvidia_smi_probe() -> tuple[str | None, list[dict[str, Any]]]:
             "index": idx if idx is not None else len(gpus),
             "name": cols[1] or None,
             "vendor": "nvidia",
-            "arch": cap if re.fullmatch(r"\d+\.\d+", cap) else None,
+            "arch": _clean_arch(cap),
             "vram_total_mib": clean_float(num(cols[3]), 1),
             "vram_used_mib": clean_float(num(cols[4]), 1),
             "vram_free_mib": clean_float(num(cols[5]), 1),
@@ -861,6 +869,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                 "index": clean_int(g.get("index")),
                 "name": g.get("name"),
                 "vendor": "nvidia",
+                "arch": _clean_arch(g.get("arch")),
                 "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
                 "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
                 "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
@@ -878,8 +887,8 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                 "pcie_tx_mb_s": clean_float(v.get("pcie_tx_mb"), 2),
             }, ALLOWED_GPU_KEYS))
         if allow_nvidia_smi and (nvidia_driver is None or any(g.get("arch") is None for g in gpus)):
-            # NVML does not surface compute capability; nvidia-smi does (SM 8.9 vs
-            # 8.6 is not derivable from the GPU name alone in a shared report).
+            # Fall back to nvidia-smi if driver version or compute capability was
+            # unavailable via NVML (e.g. older driver/NVML call skipped).
             smi_drv, smi_gpus = _nvidia_smi_probe()
             if nvidia_driver is None and smi_drv:
                 nvidia_driver = smi_drv
@@ -908,6 +917,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                     "index": idx,
                     "name": card.name(),
                     "vendor": "amd",
+                    "arch": None,
                     "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
                     "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
                     "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
@@ -944,6 +954,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                 "index": 0,
                 "name": name,
                 "vendor": vendor,
+                "arch": None,
                 "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
                 "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
                 "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
