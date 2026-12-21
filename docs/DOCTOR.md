@@ -105,6 +105,12 @@ From a release container or tarball entrypoint:
      - `prefix_reuse` — follow-up sharing the exact cold prompt prefix plus a short deterministic suffix, measuring reused tokens, reuse ratio, delta prefill latency, and warm decode tok/s.
      - `decode` — summary table across depths separating cold and warm/reused decode, speculative draft acceptance, per-request expert-cache hit rate (when emitted), GPU utilization, PCIe RX/TX, and peak VRAM. On multi-GPU hosts, live telemetry polls all visible GPUs and records per-GPU utilization, PCIe RX/TX, link state, and peak VRAM alongside the primary GPU summary.
 
+## Incomplete measurements
+
+A measured depth is `ok` when all attempted cold and reuse requests succeed. A request with zero output tokens fails with `empty_output`, even when the engine reports timings. When the token count is missing, streamed text or reasoning provides evidence of output.
+
+If no cold request succeeds, the depth is `error`. Mixed results are `partial`. The table shows how many attempts passed in each phase. Failed cold requests skip their reuse follow-up. Throughput medians use successful requests only. Memory peaks include failed attempts to help diagnose capacity limits. Only complete depths appear in `decode_summary`.
+
 ## Interpreting `N/A` vs `0` and comparing runs
 
 - **`null` / `N/A` means unavailable, never zero.** A numeric `0` or `0.0` is an actual measured zero.

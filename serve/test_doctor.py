@@ -848,6 +848,47 @@ class DoctorEndToEndAndPrivacyTests(unittest.TestCase):
         self.assertEqual(agg["peak_vram_used_mib"], 12163.0)
         self.assertEqual(agg["cold_prompt_tokens_median"], 130838.0)
 
+    def test_empty_output_even_with_timings_and_stream_without_counts(self):
+        for usage, chunks, expected in [
+            ({"completion_tokens": 0}, 0, "empty_output"),
+            ({}, 0, "empty_output"),
+            ({}, 2, None),
+        ]:
+            with self.subTest(usage=usage, chunks=chunks):
+                res = D._extract_request_result(
+                    "prefill_cold", 1, 1024,
+                    {"usage": usage, "delta_chunks": chunks, "timings": {"prompt_ms": 10, "decode_ms": 3}},
+                    None, {}, {}, {},
+                )
+                self.assertEqual(res["error_code"], expected)
+                self.assertEqual(res["status"], "error" if expected else "ok")
+
+    def test_partial_depth_reports_cold_and_reuse_failures(self):
+        state = _FakeTinteroState(max_context=4096)
+        httpd, url = start_fake_server(state)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        execute = D._execute_measured_request
+
+        def measured(*args, **kwargs):
+            phase, rep = kwargs["phase"], kwargs["repeat"]
+            if (phase == "prefill_cold" and rep > 1) or phase == "prefix_reuse":
+                return D._error_request_result(phase, rep, kwargs["target_prompt_tokens"], "engine_error"), None
+            return execute(*args, **kwargs)
+
+        for repeats in (1, 3):
+            with self.subTest(repeats=repeats), mock.patch.object(D, "_execute_measured_request", measured):
+                report = D.run_doctor(
+                    url=url, depths=[1024], gen_tokens=64, repeats=repeats, warmup_runs=0,
+                    run_prefix_reuse=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False,
+                )
+                depth = report["benchmark"]["depths"][0]
+                self.assertEqual(depth["status"], "partial")
+                self.assertEqual(len(depth["reuse_runs"]), 1)
+                self.assertIsNotNone(depth["summary"]["cold_prefill_tok_s_median"])
+                self.assertEqual(report["benchmark"]["decode_summary"], [])
+                self.assertIn(f"**PARTIAL** (cold 1/{repeats}, reuse 0/1 passed, engine_error)", D.render_markdown(report))
+
     def test_overflow_auto_recalibration_recovers_cleanly(self):
         state = _FakeTinteroState(max_context=2048, overflow_first_call=True)
         httpd, url = start_fake_server(state)
