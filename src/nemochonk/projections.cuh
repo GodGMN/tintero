@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include "model.hpp"
+#include "mxfp4.cuh"
 #include "../ik2/ik2_iq_tables.h"
 #include "../qwen4/iq_lowbit.cuh"
 
@@ -87,6 +88,13 @@ __global__ void project(const uint8_t* w, int cols, int rows, size_t stride, con
             c = iq::sign_u8x4_i8(grid3[p[3 + 2 * lane]], signs >> 4);
             da = dc = iq::ld_half_aligned2(p) * (.5f + float(aux >> 28)) * .5f;
             p += 98;
+        } else if constexpr (Type == 39) {
+            const int blk = lane >> 2, sub = lane & 3;
+            mxfp4::decode_sub4(p + blk * mxfp4::kBlockBytes, sub, a, c, da);
+            dc = da;
+            i = b + blk * 32 + sub * 4;
+            j = i + 16;
+            p += 8 * mxfp4::kBlockBytes;
         } else {
             int32_t lo, hi;
             float delta;
@@ -130,12 +138,32 @@ __global__ void route_logits(const float* x, const float* w, float* result) {
     if (!threadIdx.x) result[t * experts + r] = f;
 }
 
+__global__ void project_bf16(const uint16_t* w, int cols, int rows, const float* x, float* y, int tokens) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    const int t = blockIdx.y;
+    if (row >= rows || t >= tokens) return;
+    const uint16_t* wr = w + static_cast<size_t>(row) * cols;
+    const float* xt = x + static_cast<size_t>(t) * cols;
+    float sum = 0.0f;
+    for (int k = threadIdx.x; k < cols; k += 32) {
+        const float wf = __uint_as_float(static_cast<uint32_t>(wr[k]) << 16);
+        sum = fmaf(wf, xt[k], sum);
+    }
+    sum = sum_warp(sum);
+    if (!threadIdx.x) y[static_cast<size_t>(t) * rows + row] = sum;
+}
+
 struct Projections {
     int8_t* q;
     half* scales;
 
     void operator()(Weight w, const float* x, float* y, int tokens,
                     const uint8_t* const* routes = nullptr, int fanout = 1) const {
+        if (w.type == 30 && !routes) {
+            project_bf16<<<dim3((w.rows + 3) / 4, tokens), dim3(32, 4)>>>(
+                reinterpret_cast<const uint16_t*>(w.data), w.cols, w.rows, x, y, tokens);
+            return;
+        }
         int n = tokens / fanout * w.cols;
         quantize<<<n / 256, 256>>>(x, q, scales, n);
         auto launch = [&]<int Type, int Tile>() {
@@ -155,6 +183,10 @@ struct Projections {
         case 16: launch.template operator()<16, 1>(); break;
         case 17: launch.template operator()<17, 1>(); break;
         case 18: launch.template operator()<18, 1>(); break;
+        case 39:
+            if (routes || tokens == 1) launch.template operator()<39, 1>();
+            else launch.template operator()<39, 8>();
+            break;
         default: throw std::invalid_argument("unsupported Nano projection");
         }
     }

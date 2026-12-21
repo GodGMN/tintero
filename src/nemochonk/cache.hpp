@@ -7,6 +7,20 @@
 
 namespace nemo {
 
+// Keep all selected experts for each token together. Repeated routes cost a single row.
+inline int fitting_tokens(std::span<const int> ids, int available) {
+    if (available < selected || ids.size() % selected) throw std::invalid_argument("invalid expert group");
+    if (available >= experts || ids.size() <= size_t(available)) return int(ids.size()) / selected;
+    std::array<bool, experts> seen{};
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const int id = ids[i];
+        if (id < 0 || id >= experts) throw std::out_of_range("invalid routed expert");
+        if (!seen[id] && --available < 0) return int(i) / selected;
+        seen[id] = true;
+    }
+    return int(ids.size()) / selected;
+}
+
 // One cache per routed layer. A row holds both projections, including when their types differ.
 // A prefill batch may visit more experts than fit. Its extra rows live in a shared scratch area.
 class Cache {

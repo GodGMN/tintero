@@ -1,7 +1,14 @@
 #pragma once
 
 #include "projections.cuh"
+#include "sparse_w2.cuh"
+#ifndef STRATA_USE_HIP
 #include <math_constants.h>
+#else
+#ifndef CUDART_INF_F
+#define CUDART_INF_F (__builtin_huge_valf())
+#endif
+#endif
 
 namespace nemo {
 
@@ -40,16 +47,22 @@ __global__ void read_streams(const float3* streams, const float* read, const flo
     for (int j = threadIdx.x; j < width; j += blockDim.x) dst[base + j] *= r * gain[j];
 }
 
-__global__ void write_streams(float3* streams, const half* mix, const float* write, const float* x,
-                              const float* add) {
+__device__ __forceinline__ float load_mix(const uint8_t* p, int type, int idx) {
+    if (type == 0) return reinterpret_cast<const float*>(p)[idx];
+    if (type == 30) return __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(p)[idx]) << 16);
+    return __half2float(reinterpret_cast<const half*>(p)[idx]);
+}
+
+__global__ void write_streams(float3* streams, const uint8_t* mix, int mix_type, const float* write,
+                              const float* x, const float* add) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const float u = x[j] + (add ? add[j] : 0.0f);
     const float3 v = streams[j];
     float y[3];
     #pragma unroll
     for (int k = 0; k < 3; ++k)
-        y[k] = v.x * __half2float(mix[3*k]) + v.y * __half2float(mix[3*k+1]) +
-               v.z * __half2float(mix[3*k+2]) + u * write[k];
+        y[k] = v.x * load_mix(mix, mix_type, 3*k) + v.y * load_mix(mix, mix_type, 3*k+1) +
+               v.z * load_mix(mix, mix_type, 3*k+2) + u * write[k];
     streams[j] = make_float3(y[0], y[1], y[2]);
 }
 

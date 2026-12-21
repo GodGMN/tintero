@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include "deep_spec.hpp"
 #include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
 #include "model.hpp"
@@ -153,7 +154,7 @@ constexpr int kMaxVerifyTokens = 16;
 constexpr int kMaxMtpDrafts = kMaxVerifyTokens - 1;
 
 struct BatchYield {
-    enum class Kind { Prefill, Decode, Verify };
+    enum class Kind { Prefill, Decode, Draft, Verify };
     Kind kind = Kind::Prefill;
     int slot = -1;
     uint64_t lora_generation = 0;
@@ -162,6 +163,8 @@ struct BatchYield {
     Vec* logits = nullptr;
     CandidateRows* candidates = nullptr;
     bool greedy = false;
+
+    GpuModel::DraftRow draft{};
 
     static BatchYield prefill(int slot, uint64_t lora_gen) {
         return {Kind::Prefill, slot, lora_gen, {}, 0, nullptr, nullptr, false};
@@ -224,6 +227,7 @@ struct Session {
     int context;
     std::vector<int> eos;
     int gpu_count = 1;
+    int prefill_limit = env_int("TINTERO_QWEN4_MAX_PREFILL", 0, 2147483647);
     std::mt19937_64 rng{std::random_device{}()};
     std::mt19937_64 draft_rng{std::random_device{}()};
 
@@ -375,6 +379,7 @@ struct Session {
                     systems.budget ? gpu_model->prefill_chunk_size() : 0,
                     is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
         if (is_mtp) std::printf(" mtp_verify=%s", gpu_model->strict_draft_verify() ? "exact" : "fast");
+        if (prefill_limit) std::printf(" max_prefill=%d", prefill_limit);
         if (disk_mib) std::printf(" slot_disk_mib=%d", disk_mib);
         if (gpu_model) {
             // Where the routed experts are at startup (GpuModel::expert_residency).
@@ -615,6 +620,10 @@ struct Session {
             if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
                 gpu_model->replace_prefix(static_cast<int>(total), keep_device_boundary);
         }
+        // Only a restored checkpoint guarantees reuse. A shared token prefix
+        // alone can still require replaying an entire incomplete chunk.
+        if (prefill_limit && total - reused > size_t(prefill_limit))
+            throw std::invalid_argument("Qwen4 uncached prompt exceeds TINTERO_QWEN4_MAX_PREFILL");
         const bool has_images = !images.empty();
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
         if (req.seed >= 0) {
@@ -802,19 +811,27 @@ struct Session {
         const int suffix_min_prompt = std::max(0, env_int("TINTERO_QWEN4_SUFFIX_MIN_PROMPT", 256));
         const bool suffix_only = gpu_model && !gpu_model->has_draft() && rid.empty() && !has_images &&
                                  env_flag("TINTERO_QWEN4_SUFFIX_ONLY");
-        const bool use_suffix = (suffix_only || (drafting && !dflash_drafting && env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT"))) &&
+        const bool dflash_look_on = dflash_drafting && (req.sampling.temp <= 0.0 || coupled) &&
+                                    env_flag("TINTERO_QWEN4_DFLASH_LOOK");
+        const bool use_suffix = (suffix_only || (drafting && (!dflash_drafting || dflash_look_on) &&
+                                                 env_flag_default_on("TINTERO_QWEN4_SUFFIX_DRAFT"))) &&
                                 static_cast<int>(req.prompt.size()) >= suffix_min_prompt;
         const int suffix_min_confirm = std::max(4, env_int("TINTERO_QWEN4_SUFFIX_MIN_CONFIRM", 6));
         const int suffix_min_direct = env_int("TINTERO_QWEN4_SUFFIX_MIN_DIRECT", 7);
         const int suffix_limit = use_suffix && fast_verify && rid.empty() ? gpu_model->suffix_limit() : 7;
         const int suffix_max_extra = std::clamp(env_int("TINTERO_QWEN4_SUFFIX_MAX_EXTRA", 2), 1, suffix_limit - 1);
-        const bool suffix_first = use_suffix && suffix_min_direct >= 4 && env_flag("TINTERO_QWEN4_SUFFIX_FIRST");
+        const bool suffix_first = use_suffix && suffix_min_direct >= 4 &&
+                                  (env_flag("TINTERO_QWEN4_SUFFIX_FIRST") || dflash_look_on);
+        const bool deep_spec_on = dflash_drafting && (req.sampling.temp <= 0.0 || coupled) &&
+                                  env_flag("TINTERO_QWEN4_DEEP_SPEC");
+        DeepSpec deep_spec;
         SuffixDraft suffix;
         int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
         if (use_suffix) {
             suffix.reserve(req.prompt.size() + static_cast<size_t>(std::max(0, req.limit)));
             for (int tok : req.prompt) suffix.append(tok);
-            if (suffix_first && env_flag("TINTERO_QWEN4_SUFFIX_EDIT")) suffix.enable_edit_tracking();
+            if (suffix_first && (env_flag("TINTERO_QWEN4_SUFFIX_EDIT") || dflash_look_on))
+                suffix.enable_edit_tracking();
         }
         int drafted = 0, accepted = 0;
         int spec_rounds = 0;
@@ -1010,25 +1027,80 @@ struct Session {
                     continue;
                 }
                 const bool sample_draft = (req.sampling.temp > 0.0) && !env_flag("TINTERO_QWEN4_DFLASH_GREEDY");
-                double uniforms[kMaxDflashVerify] = {};
-                if (sample_draft) {
-                    std::uniform_real_distribution<double> udist(0.0, 1.0);
-                    if (coupled) {
-                        // Preview the target draws. Only verified tokens advance the request RNG.
-                        auto preview = rng;
-                        for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(preview);
-                    } else {
-                        for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(draft_rng);
-                    }
-                }
-                const auto t_d0 = Clock::now();
-                const DraftBatch batch = gpu_model->draft_block(
-                    id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
-                const auto t_d1 = Clock::now();
-                const int got = batch.verify_count(draft_cutoff);
+                const int look_cap = std::min({gpu_model->suffix_limit(), kMaxDflashVerify - 1, ctx_room, lim_room});
                 int seq[kMaxDflashVerify + 1];
                 seq[0] = id;
-                for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
+                DraftBatch batch;
+                int got = 0;
+                int df2_n = 0;
+                bool from_look = false;
+                double pred_sum_df2 = 0.0;
+                const auto t_d0 = Clock::now();
+                const int direct = (dflash_look_on && use_suffix && suffix_first && look_cap > 1)
+                    ? suffix.propose_direct(seq + 1, look_cap, suffix_min_direct) : 0;
+                if (direct > 1) {
+                    got = direct;
+                    from_look = true;
+                    ++suffix_direct_wins;
+                    suffix_extra_proposed += direct - 1;
+                } else {
+                    double uniforms[kMaxDflashVerify] = {};
+                    if (sample_draft) {
+                        std::uniform_real_distribution<double> udist(0.0, 1.0);
+                        if (coupled) {
+                            // Preview the target draws. Only verified tokens advance the request RNG.
+                            auto preview = rng;
+                            for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(preview);
+                        } else {
+                            for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(draft_rng);
+                        }
+                    }
+                    batch = gpu_model->draft_block(
+                        id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
+                    got = batch.verify_count(draft_cutoff);
+                    df2_n = got;
+                    for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
+                    if (dflash_look_on && use_suffix && got > 0 && got < look_cap) {
+                        const int room = std::min(suffix_max_extra, look_cap - got);
+                        int ext[kMaxDflashVerify];
+                        const int extra = suffix.extend_after(seq + 1, got, ext, room, suffix_min_confirm);
+                        int added = 0;
+                        for (int j = 0; j < extra; ++j) {
+                            if (ext[j] < 0 || ext[j] >= vocab) break;
+                            seq[1 + got + added] = ext[j];
+                            ++added;
+                        }
+                        if (added > 0) {
+                            got += added;
+                            ++suffix_confirm_wins;
+                            suffix_extra_proposed += added;
+                        }
+                    }
+                }
+                const auto t_d1 = Clock::now();
+                const double draft_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+                if (deep_spec_on && !from_look && got > 1) {
+                    double step_probs[kMaxDflashVerify] = {};
+                    for (int k = 0; k < got; ++k) {
+                        if (k < df2_n) {
+                            double pk = deep_spec.acc_ema;
+                            const auto& st = batch.steps[k];
+                            for (int c = 0; c < st.n_candidates; ++c) {
+                                if (st.cand_ids[c] == st.token) { pk = st.cand_probs[c]; break; }
+                            }
+                            step_probs[k] = std::clamp(pk, 0.05, 0.995);
+                        } else {
+                            step_probs[k] = 0.92;
+                        }
+                    }
+                    const int chosen = deep_spec.choose_k(step_probs, got, df2_n, look_cap + 1, draft_ms);
+                    if (chosen >= 1 && chosen < got) got = chosen;
+                    double surv = 1.0;
+                    for (int k = 0; k < std::min(got, df2_n); ++k) {
+                        surv *= std::clamp(step_probs[k] * deep_spec.cal_df2, 0.0, 0.995);
+                        pred_sum_df2 += surv;
+                    }
+                }
                 if (rid.empty()) verify_rows = gpu_model->verify(seq, got + 1, compact, greedy_only);
                 else {
                     co_yield BatchYield::verify(slot, req.lora_generation, seq, got + 1, &verify_rows, compact, greedy_only);
@@ -1119,8 +1191,14 @@ struct Session {
                 const auto t_k1 = Clock::now();
                 ++spec_rounds;
                 if (acc_this < kMaxDflashVerify) ++acc_hist[acc_this];
-                const double draft_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
                 const double verify_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+                if (from_look) suffix_extra_accepted += std::max(0, acc_this - 1);
+                else if (got > df2_n) suffix_extra_accepted += std::max(0, acc_this - df2_n);
+                if (deep_spec_on) {
+                    if (!from_look) deep_spec.observe_draft(draft_ms);
+                    deep_spec.observe_verify(got + 1, verify_ms);
+                    deep_spec.observe_outcome(got, acc_this, from_look, pred_sum_df2, std::min(got, df2_n));
+                }
                 spec_draft_ms += draft_ms;
                 spec_verify_ms += verify_ms;
                 spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
@@ -1158,9 +1236,23 @@ struct Session {
             // Keep the MTP backlog current even when the prompt supplies the entire draft.
             const int direct = !suffix_only && suffix_first && want_total > 1
                 ? suffix.propose_direct(batch + 1, want_total, suffix_min_direct) : 0;
-            const auto proposed = suffix_only ? std::vector<int>{}
-                : gpu_model->draft_multi(id, direct ? 1 : std::max(1, want_mtp),
-                                         limit_vocab, direct && fast_verify && rid.empty(), &out);
+            std::vector<int> proposed;
+            if (!suffix_only) {
+                const int count = direct ? 1 : std::max(1, want_mtp);
+                if (!rid.empty() && !fifo && !limit_vocab && !req.lora_generation && !live_lora &&
+                    gpu_model->can_group_drafts()) {
+                    // Both vectors live in this suspended coroutine until the scheduler
+                    // has filled proposals and resumed the slot for verification.
+                    BatchYield y;
+                    y.kind = BatchYield::Kind::Draft;
+                    y.slot = slot;
+                    y.draft = {slot, id, count, &out, &proposed};
+                    co_yield y;
+                    if (stop) break;
+                } else {
+                    proposed = gpu_model->draft_multi(id, count, limit_vocab, direct && fast_verify && rid.empty(), &out);
+                }
+            }
             const auto t_d1 = Clock::now();
             if (!suffix_only) usable_drafts = direct;
             if (direct) ++suffix_direct_wins;
@@ -1535,6 +1627,8 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     };
     std::vector<GpuModel::DecodeRow> decode_rows;
     std::vector<GpuModel::VerifyRow> verify_rows;
+    std::vector<GpuModel::DraftRow> draft_rows;
+    draft_rows.reserve(active);
     decode_rows.reserve(active);
     verify_rows.reserve(active);
     prototype.ready(active, cached, park_mib, true, disk_mib);
@@ -1640,12 +1734,12 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
         decode_rows.clear();
         verify_rows.clear();
         bool prefilled = false;
-        for (int offset = 0; offset < active; ++offset) {
-            const int slot = (prefill_cursor + offset) % active;
+        draft_rows.clear();
+        auto advance = [&](int slot) {
             auto& job = running[slot];
-            if (!job) continue;
+            if (!job) return;
             const auto before = job->generation.task.promise().step;
-            if (before.kind == BatchYield::Kind::Prefill && prefilled && !*job->command.stop) continue;
+            if (before.kind == BatchYield::Kind::Prefill && prefilled && !*job->command.stop) return;
             try {
                 gpu.select_slot(slot);
                 if (prototype.live_lora) gpu.select_lora(job->lora_generation);
@@ -1660,6 +1754,8 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                     if (step.kind == BatchYield::Kind::Decode) {
                         decode_rows.push_back(GpuModel::DecodeRow{
                             step.slot, step.tokens[0], step.logits, step.candidates, step.lora_generation, step.greedy});
+                    } else if (step.kind == BatchYield::Kind::Draft) {
+                        draft_rows.push_back(step.draft);
                     } else if (step.kind == BatchYield::Kind::Verify) {
                         verify_rows.push_back(GpuModel::VerifyRow{
                             step.slot, step.tokens, step.count, step.logits, step.candidates, step.lora_generation, step.greedy});
@@ -1672,6 +1768,25 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 forget(slot);
                 --jobs;
             }
+        };
+        for (int offset = 0; offset < active; ++offset) advance((prefill_cursor + offset) % active);
+        // Keep verification in this same scheduler turn. A draft can only
+        // yield verification or finish before another draft is requested.
+        if (!draft_rows.empty()) {
+            try {
+                gpu.draft_batch(draft_rows);
+            } catch (const std::exception& e) {
+                for (const auto& row : draft_rows) {
+                    auto& job = running[row.slot];
+                    write_line("ERR", job->command.rid, "%s", e.what());
+                    release(job->command.rid);
+                    job.reset();
+                    forget(row.slot);
+                    --jobs;
+                }
+                draft_rows.clear();
+            }
+            for (const auto& row : draft_rows) advance(row.slot);
         }
         prefill_cursor = (prefill_cursor + 1) % active;
         decode_rows.erase(std::remove_if(decode_rows.begin(), decode_rows.end(), [&](const auto& row) {

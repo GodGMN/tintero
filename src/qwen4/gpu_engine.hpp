@@ -66,6 +66,13 @@ public:
         uint64_t lora_generation = 0;
         bool greedy = false;
     };
+    struct DraftRow {
+        int slot, token, count;
+        const std::vector<int>* output;
+        std::vector<int>* proposals;
+    };
+    bool can_group_drafts() const;
+    void draft_batch(const std::vector<DraftRow>& rows);
     struct VerifyRow {
         int slot;
         const int* tokens;
@@ -77,7 +84,7 @@ public:
     };
     // Maximum concurrent active sequences admitted on one GPU, independent of the
     // per-sequence speculative verification window (16 tokens).
-    static constexpr int kMaxActiveSlots = 32;
+    static constexpr int kMaxActiveSlots = 64;
     int configure_slots(int requested);
     void select_slot(int slot);
     void decode_batch(const std::vector<DecodeRow>& rows);

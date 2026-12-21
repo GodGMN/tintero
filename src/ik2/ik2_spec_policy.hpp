@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../spec_pace.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -231,6 +233,8 @@ struct SpecCtl {
     double c_ok_[kChanceBins] = {}, c_n_[kChanceBins] = {};
     double lk_ok_[kBuckets] = {}, lk_bad_[kBuckets] = {};
     SuffixIndex suffix;
+    tintero::SuffixDraft edit_suffix;
+    tintero::SpecPace pace{tintero::SpecPaceConfig::from_env()};
 
     static constexpr double shape_prior(int t) {
 #ifdef STRATA_USE_HIP
@@ -259,6 +263,7 @@ struct SpecCtl {
             base_[b] = shape_prior(b);
             c[b] = init_scale() * shape_prior(b);
         }
+        pace.config().timing_enabled = !deterministic;
     }
 
     void reset_request(bool stochastic = false) {
@@ -268,13 +273,51 @@ struct SpecCtl {
         steps = plain = drafted = accepted = 0;
         suf_steps = suf_skip = suf_drafted = suf_accepted = 0;
         std::fill_n(hist, kBlockMax, 0);
-        if (deterministic || stochastic != last_stochastic) {
+        edit_suffix.reset();
+        const bool clear_cal = deterministic || stochastic != last_stochastic;
+        pace.config().timing_enabled = !deterministic;
+        pace.reset_request(clear_cal, /*keep_timing=*/!deterministic);
+        if (clear_cal) {
             std::fill_n(c_ok_, kChanceBins, 0.0);
             std::fill_n(c_n_, kChanceBins, 0.0);
             std::fill_n(lk_ok_, kBuckets, 0.0);
             std::fill_n(lk_bad_, kBuckets, 0.0);
             last_stochastic = stochastic;
         }
+    }
+
+    void sync_suffix(const int* tokens, size_t n, bool verify_prefix = false, bool is_prompt = false) {
+        suffix.sync(tokens, n, verify_prefix);
+        if (is_prompt) {
+            edit_suffix.reset();
+            edit_suffix.append(tokens, n);
+            edit_suffix.enable_edit_tracking();
+        } else {
+            const size_t prompt_len = edit_suffix.empty() ? n : 0;
+            edit_suffix.sync(tokens, n, verify_prefix, prompt_len);
+        }
+    }
+
+    int propose_suffix(int anchor, int max_k, int* out, int& match_out) const {
+        match_out = 0;
+        if (max_k <= 0) return 0;
+        int edit_out[kBlockMax] = {};
+        int edit_match = 0;
+        const int edit_k = edit_suffix.propose_after(anchor, edit_out, std::min(max_k, kBlockMax), 6, &edit_match);
+        if (edit_k > 0 && edit_suffix.has_active_edit()) {
+            std::copy_n(edit_out, edit_k, out);
+            match_out = edit_match;
+            return edit_k;
+        }
+        int exact_match = 0;
+        const int exact_k = suffix.propose_after(anchor, max_k, out, exact_match);
+        if (edit_k > 0 && (exact_k == 0 || (edit_suffix.edit_count() > 0 && edit_match >= exact_match))) {
+            std::copy_n(edit_out, edit_k, out);
+            match_out = edit_match;
+            return edit_k;
+        }
+        match_out = exact_match;
+        return exact_k;
     }
 
     static int bucket(int match) { return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3; }
@@ -290,6 +333,10 @@ struct SpecCtl {
         const int b = chance_bin(chance);
         const double ch = std::clamp((double) chance, 0.0, 1.0);
         return (c_ok_[b] + kChancePriorN * ch) / (c_n_[b] + kChancePriorN);
+    }
+
+    double pos_chance_rate(int pos, float chance) const {
+        return pace.trust(pos, chance);
     }
 
     double lookup_rate(int match) const {
@@ -339,18 +386,15 @@ struct SpecCtl {
     }
 
     double drafter_tokens(const float* conf, int t) const {
-        double e = 1.0, all = 1.0;
-        for (int i = 0; i + 1 < t; ++i) {
-            all *= chance_rate(conf[i]);
-            e += all;
-        }
-        return e;
+        return pace.expected_tokens(conf, t);
     }
 
     int choose(int room) {   // room: the widest a step may be (1: plain)
         const int bmax = std::min(wmax, room);
         if (bmax < 2) return 1;
         if (!adapt) return bmax;
+        pace.config().timing_enabled = !deterministic;
+        if (!deterministic && !pace.should_speculate()) return 1;
         const double a = std::min(0.98, (S + 0.5) / (S + F + 1.0));
         int best = 1;
         double vb = 1.0 / c_plain;
@@ -358,19 +402,22 @@ struct SpecCtl {
             const double e = (1.0 - std::pow(a, b)) / (1.0 - a), v = e / cost(b);
             if (v > vb) vb = v, best = b;
         }
-        if (best == 1 && plain_run >= probe) best = std::min(probe_w, bmax);   // (a look at the acceptance again)
+        if (best == 1 && (plain_run >= probe || (!deterministic && pace.is_probing())))
+            best = std::min(probe_w, bmax);   // (a look at the acceptance again)
         return best;
     }
 
     int choose_window(const float* conf, int n_drafts, int room, bool prefix_stop = false) const {
-        const int most = std::min({n_drafts + 1, wmax, room});
-        if (most < 2) return 1;
-        if (!adapt) return most;
-        double e = 1.0 + chance_rate(conf[0]), all = chance_rate(conf[0]);
+        const int avail_drafts = std::min({n_drafts, wmax - 1, room - 1});
+        if (avail_drafts < 1) return 1;
+        if (!adapt) return avail_drafts + 1;
+        const int trimmed = pace.trim_depth(conf, avail_drafts);
+        const int most = std::max(2, trimmed + 1);
+        double e = 1.0 + pos_chance_rate(0, conf[0]), all = pos_chance_rate(0, conf[0]);
         double best = e / cost(2);
         int best_t = 2;
         for (int t = 3; t <= most; ++t) {
-            all *= chance_rate(conf[t - 2]);
+            all *= pos_chance_rate(t - 2, conf[t - 2]);
             e += all;
             const double r = e / cost(t);
             if (r > best) {
@@ -384,7 +431,7 @@ struct SpecCtl {
         }
         if (best_t < most && unmeasured(best_t + 1)) {
             double joint = 1.0;
-            for (int i = 0; i < best_t; ++i) joint *= chance_rate(conf[i]);
+            for (int i = 0; i < best_t; ++i) joint *= pos_chance_rate(i, conf[i]);
             if (joint >= kProbeChance) ++best_t;
         }
         return best_t;
@@ -449,7 +496,9 @@ struct SpecCtl {
     }
 
     void took_plain(double t) {
+        pace.config().timing_enabled = !deterministic;
         if (!deterministic) update_plain_cost(t);
+        pace.observe_serial(t * 1e3);
         ++plain, ++plain_run;
     }
 
@@ -464,6 +513,7 @@ struct SpecCtl {
 
     void took_spec(int B, int acc, double t, const float* conf = nullptr, bool from_lookup = false, int match = 0,
                    bool skipped_draft = false, bool captured = false) {
+        pace.config().timing_enabled = !deterministic;
         if (!captured) observe_cost(B, skipped_draft ? (t + draft_s) : t);
         if (from_lookup) {
             const int b = bucket(match);
@@ -476,6 +526,7 @@ struct SpecCtl {
         } else {
             observe_chances(conf, B, acc);
         }
+        pace.observe_spec(B - 1, acc, t * 1e3, from_lookup ? nullptr : conf, from_lookup, captured);
         S = decay * S + acc, F = decay * F + (acc < B - 1 ? 1 : 0);
         ++steps, drafted += B - 1, accepted += acc, ++hist[acc];
         plain_run = 0;

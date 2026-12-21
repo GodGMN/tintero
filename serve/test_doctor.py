@@ -606,6 +606,58 @@ class DoctorGgufAndLogTests(unittest.TestCase):
             write_synthetic_qwen4_gguf(model_nextn, nextn_layers=1)
             self.assertTrue(D.probe_gguf(model_nextn)["has_mtp_tensors"])
 
+    def test_gpu1_profile_log_and_markdown(self):
+        lines = [
+            "Qwen4 GPU 1: 7500 MiB free after scratch (tile 512, cc 7.x), 640 MiB reserved, pinned host copies",
+            "Qwen4 GPU 1: layer 2, 256 resident experts (2097152 bytes)",
+            "Qwen4 GPU 1: layer 7, 256 resident experts (1048576 bytes)",
+            "Qwen4 GPU 1: 8192 prompt and 128 decode expert-layer rows, 832000 bytes transferred",
+            "Qwen4 GPU 1: prefill rows=8192 tiles=16 bytes=819200",
+            "Qwen4 GPU 1: prefill input_ms=0.123456 output_ms=1.500000 compute_ms=2.750000 wait_ms=0.000000",
+            "Qwen4 GPU 1: decode rows=128 tiles=128 bytes=12800",
+            "Qwen4 GPU 1: decode input_ms=0.100000 output_ms=0.200000 compute_ms=1.000000 wait_ms=0.300000",
+            "Qwen4 GPU 1: layer 4, 256 resident experts (1048576 bytes) /private/secret",
+            "Qwen4 GPU 1: exception: /private/secret",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "engine.log"
+            log.write_text("\n".join(lines), encoding="utf-8")
+            report = D.run_doctor(log_path=log, no_bench=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False)
+        D.validate_report_schema(report)
+        gpu = report["engine_diagnostics"]["gpu1"]
+        self.assertEqual(gpu["tile"], 512)
+        self.assertEqual(gpu["copy_path"], "pinned host")
+        self.assertEqual([layer["index"] for layer in gpu["layers"]], [2, 7])
+        self.assertEqual(gpu["bytes"], gpu["prefill"]["bytes"] + gpu["decode"]["bytes"])
+        self.assertEqual(gpu["prefill"]["wait_ms"], 0)
+        self.assertEqual(gpu["decode"]["compute_ms"], 1)
+        md = D.render_markdown(report)
+        self.assertIn("512 resident experts (3.0 MiB)", md)
+        self.assertIn("| prefill | 8192 | 16 | 819200 | 0.123456 | 1.5 | 2.75 | 0.0 |", md)
+        self.assertNotIn("/private/secret", json.dumps(report) + md)
+        gpu["decode"]["raw"] = "private"
+        with self.assertRaises(ValueError):
+            D.validate_report_schema(report)
+
+    def test_gpu1_old_log_restart_and_disabled_timing(self):
+        startup = "Qwen4 GPU 1: 12000 MiB free after scratch (tile 64, cc 8.x), 640 MiB reserved, cudaMemcpyPeerAsync copies"
+        legacy = startup.replace(" (tile 64, cc 8.x)", "")
+        lines = [legacy, "Qwen4 GPU 1: 10 prompt and 0 decode expert-layer rows, 128 bytes transferred"]
+        gpu = D.parse_engine_log(lines)["gpu1"]
+        self.assertEqual(gpu["copy_path"], "cudaMemcpyPeerAsync")
+        self.assertEqual(gpu["decode_rows"], 0)
+        self.assertNotIn("tile", gpu)
+        self.assertNotIn("prefill", gpu)
+        gpu = D.parse_engine_log(lines + [startup, "Qwen4 GPU 1: prefill rows=64 tiles=1 bytes=1024"])["gpu1"]
+        self.assertNotIn("bytes", gpu)
+        self.assertNotIn("input_ms", gpu["prefill"])
+        self.assertIn("| prefill | 64 | 1 | 1024 | N/A | N/A | N/A | N/A |", D._render_gpu1(gpu))
+        self.assertNotIn("gpu1", D.parse_engine_log(["Qwen4 GPU 1: unrelated"]))
+        knobs = {"TINTERO_QWEN4_GPU1_" + k: v for k, v in
+                 (("PROFILE", "1"), ("HOST", "0"), ("MIB", "4096"), ("TILE", "256"))}
+        self.assertEqual(D.safe_runtime_env(knobs), knobs)
+        self.assertEqual(D.safe_runtime_env({"TINTERO_QWEN4_GPU1_HOST": "/private/secret"}), {})
+
     def test_parse_engine_log_extracts_allowlisted_counters_only(self):
         log_lines = [
             "SECRET_RAW_LOG_LINE C:\\Users\\Alice\\secret.gguf Bearer sk-1234567890",
@@ -847,6 +899,47 @@ class DoctorEndToEndAndPrivacyTests(unittest.TestCase):
         agg = D._aggregate_depth([res], [])
         self.assertEqual(agg["peak_vram_used_mib"], 12163.0)
         self.assertEqual(agg["cold_prompt_tokens_median"], 130838.0)
+
+    def test_empty_output_even_with_timings_and_stream_without_counts(self):
+        for usage, chunks, expected in [
+            ({"completion_tokens": 0}, 0, "empty_output"),
+            ({}, 0, "empty_output"),
+            ({}, 2, None),
+        ]:
+            with self.subTest(usage=usage, chunks=chunks):
+                res = D._extract_request_result(
+                    "prefill_cold", 1, 1024,
+                    {"usage": usage, "delta_chunks": chunks, "timings": {"prompt_ms": 10, "decode_ms": 3}},
+                    None, {}, {}, {},
+                )
+                self.assertEqual(res["error_code"], expected)
+                self.assertEqual(res["status"], "error" if expected else "ok")
+
+    def test_partial_depth_reports_cold_and_reuse_failures(self):
+        state = _FakeTinteroState(max_context=4096)
+        httpd, url = start_fake_server(state)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        execute = D._execute_measured_request
+
+        def measured(*args, **kwargs):
+            phase, rep = kwargs["phase"], kwargs["repeat"]
+            if (phase == "prefill_cold" and rep > 1) or phase == "prefix_reuse":
+                return D._error_request_result(phase, rep, kwargs["target_prompt_tokens"], "engine_error"), None
+            return execute(*args, **kwargs)
+
+        for repeats in (1, 3):
+            with self.subTest(repeats=repeats), mock.patch.object(D, "_execute_measured_request", measured):
+                report = D.run_doctor(
+                    url=url, depths=[1024], gen_tokens=64, repeats=repeats, warmup_runs=0,
+                    run_prefix_reuse=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False,
+                )
+                depth = report["benchmark"]["depths"][0]
+                self.assertEqual(depth["status"], "partial")
+                self.assertEqual(len(depth["reuse_runs"]), 1)
+                self.assertIsNotNone(depth["summary"]["cold_prefill_tok_s_median"])
+                self.assertEqual(report["benchmark"]["decode_summary"], [])
+                self.assertIn(f"**PARTIAL** (cold 1/{repeats}, reuse 0/1 passed, engine_error)", D.render_markdown(report))
 
     def test_overflow_auto_recalibration_recovers_cleanly(self):
         state = _FakeTinteroState(max_context=2048, overflow_first_call=True)
@@ -1381,6 +1474,68 @@ class DoctorCliAndPackagingTests(unittest.TestCase):
         self.assertIn("### Per-GPU Telemetry by Depth", md)
         self.assertIn("| 8K | #0 | 22% / 22% |", md)
         self.assertIn("| 8K | #1 | 96% / 96% |", md)
+
+    def test_wmma_probe_binary_parsing_and_doctor_no_bench(self):
+        parsed = D.parse_wmma_probe_line(
+            "WMMA_PROBE status=pass backend=hip arch=gfx1201 f16=6/6 iu8=6/6 elapsed_ms=0.184"
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["status"], "pass")
+        self.assertEqual(parsed["arch"], "gfx1201")
+        self.assertEqual(parsed["f16_passed"], 6)
+        self.assertEqual(parsed["iu8_passed"], 6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "tintero"
+            fake_bin.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"--wmma-probe\" ]; then\n"
+                "  echo 'WMMA_PROBE status=pass backend=hip arch=gfx1201 f16=6/6 iu8=6/6 elapsed_ms=0.210'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+            probe = D.probe_wmma(fake_bin)
+            self.assertEqual(probe["status"], "pass")
+            self.assertEqual(probe["arch"], "gfx1201")
+
+            legacy_bin = Path(tmp) / "tintero-old"
+            legacy_bin.write_text("#!/bin/sh\necho 'tintero: unknown argument --wmma-probe' >&2\nexit 1\n",
+                                  encoding="utf-8")
+            legacy_bin.chmod(0o755)
+            old_probe = D.probe_wmma(legacy_bin)
+            self.assertEqual(old_probe["status"], "unavailable")
+            self.assertEqual(old_probe["reason"], "unsupported_by_binary")
+
+            # Verify --no-bench doctor report includes build.wmma_probe and passes schema validation.
+            cfg = Path(tmp) / "preset.json"
+            cfg.write_text(json.dumps({"exe": str(fake_bin), "backend": "hip", "args": []}), encoding="utf-8")
+            report = D.run_doctor(config_path=cfg, no_bench=True, allow_nvidia_smi=False)
+            D.validate_report_schema(report)
+            self.assertEqual(report["build"]["wmma_probe"]["status"], "pass")
+            self.assertEqual(report["build"]["wmma_probe"]["arch"], "gfx1201")
+            md = D.render_markdown(report)
+            self.assertIn("WMMA probe: `pass` (`gfx1201`, f16 `6/6`, iu8 `6/6`", md)
+
+    def test_parse_engine_log_captures_wmma_probe_lines(self):
+        diag_pass = D.parse_engine_log([
+            "tintero: RDNA 4 WMMA probe PASS (gfx1201, f16=6/6, iu8=6/6, 0.24 ms)",
+        ])
+        self.assertTrue(diag_pass["available"])
+        self.assertEqual(diag_pass["wmma_probe"]["status"], "pass")
+        self.assertEqual(diag_pass["wmma_probe"]["f16_passed"], 6)
+        self.assertEqual(diag_pass["wmma_probe"]["iu8_passed"], 6)
+
+        diag_fail = D.parse_engine_log([
+            "tintero: RDNA 4 WMMA probe FAIL (gfx1201, reason=layout_mismatch)",
+            "  f16 basis[2] A[1][0]*B[0][0]: expected (lane=0,comp=1)=1, observed (lane=16,comp=0)=1",
+        ])
+        self.assertTrue(diag_fail["available"])
+        self.assertEqual(diag_fail["wmma_probe"]["status"], "fail")
+        self.assertEqual(diag_fail["wmma_probe"]["reason"], "layout_mismatch")
+        self.assertNotIn("basis[2]", json.dumps(diag_fail))
 
 
 if __name__ == "__main__":
