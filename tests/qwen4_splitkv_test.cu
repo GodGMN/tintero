@@ -116,7 +116,7 @@ static void test_partials(int splits) {
     auto dk = upload(k), dv = upload(v);
     auto sel = upload(selected), vis = upload(visible), use = upload(indexed);
     qwen4::attn_splitkv_decode_fp16_kernel<DoubleBuffer><<<dim3(2, rows, splits), 256>>>(
-        dq, dk, dv, sel, vis, use, out, out + slots, out + 2 * slots, stride, splits);
+        dq, dk, dv, sel, vis, use, out, out + slots, out + 2 * slots, stride, splits, qwen4::RecentKV{});
     check(hipGetLastError());
     compare(ref, out, expected.size());
     for (auto p : {ref, out, dq}) check(hipFree(p));
@@ -124,9 +124,63 @@ static void test_partials(int splits) {
     for (auto p : {sel, vis, use}) check(hipFree(p));
 }
 
+// The same selected key is recent for the first query and cold for the
+// next. Include both sides of the physical wrap, plus a dense cold row.
+template<bool DoubleBuffer>
+static void test_recent() {
+    constexpr int first = 6200, rows = 3, stride = 8, slots = 16 * rows;
+    constexpr int boundary = first - 4096 + 1;
+    const std::vector<int> selected = {
+        first, 6143, boundary, 6144, 17, boundary - 1, 0, 0,
+        first, 6143, boundary, 6144, 17, boundary - 1, 0, 0};
+    std::vector<__half> ring(qwen4::kRecentKvBytes / sizeof(__half));
+    std::vector<int8_t> k((first + rows) * 512), v(k.size());
+    std::vector<__half> ks(k.size() / 32), vs(ks.size());
+    for (int i = 0; i < int(k.size()); ++i) {
+        const int pos = i / 512, col = i % 512;
+        k[i] = 2;
+        v[i] = (pos + col) % 31;
+        ks[i / 32] = __float2half(0.5f);
+        vs[i / 32] = __float2half(float(1 + col / 32));
+        ring[qwen4::recent_kv_offset(pos, false, col)] = __float2half(1.f);
+        ring[qwen4::recent_kv_offset(pos, true, col)] = __float2half(float(pos % 97 - col));
+    }
+    std::vector<float> expected(slots * 258);
+    for (int h = 0; h < slots; ++h) {
+        const int row = h / 16;
+        expected[h] = 16.f;
+        expected[slots + h] = 6.f;
+        for (int j = 0; j < 6; ++j) {
+            const int pos = row == 2 ? j : selected[row * stride + j];
+            for (int d = 0; d < 256; ++d) {
+                const int col = h % 16 / 8 * 256 + d;
+                expected[2 * slots + h * 256 + d] += pos >= boundary + row
+                    ? pos % 97 - col : (pos + col) % 31 * (1 + col / 32);
+            }
+        }
+    }
+    auto ref = upload(expected), out = upload(std::vector<float>(expected.size()));
+    auto dq = upload(std::vector<float>(slots * 512, 1.f));
+    auto sel = upload(selected), vis = upload<int>({6, 6, 6}), use = upload<int>({1, 1, 0});
+    auto dk = upload(k), dv = upload(v);
+    auto dr = upload(ring), dks = upload(ks), dvs = upload(vs);
+    auto pos = upload<int>({first});
+    qwen4::RecentKV recent{dr, dk, dv, dks, dvs, pos};
+    qwen4::attn_splitkv_decode_fp16_kernel<DoubleBuffer, true><<<dim3(2, rows), 256>>>(
+        dq, nullptr, nullptr, sel, vis, use, out, out + slots, out + 2 * slots, stride, 1, recent);
+    check(hipGetLastError());
+    compare(ref, out, expected.size());
+    for (auto p : {ref, out, dq}) check(hipFree(p));
+    for (auto p : {dk, dv}) check(hipFree(p));
+    for (auto p : {dr, dks, dvs}) check(hipFree(p));
+    for (auto p : {sel, vis, use, pos}) check(hipFree(p));
+}
+
 int main() {
     hipDeviceProp_t prop{};
     if (hipGetDeviceProperties(&prop, 0) != hipSuccess || std::strncmp(prop.gcnArchName, "gfx1201", 7)) return 77;
+    test_recent<false>();
+    test_recent<true>();
     for (int splits : {24, 48}) {
         test_partials<false>(splits);
         test_partials<true>(splits);

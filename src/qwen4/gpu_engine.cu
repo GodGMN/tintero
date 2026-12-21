@@ -74,6 +74,7 @@ namespace qwen4 {
 namespace {
 
 constexpr int kMaxPrefillChunk = 2048;
+static_assert(kRecentKvCapacity >= kRecentKvRows + kMaxPrefillChunk);
 constexpr int kDefaultPrefillChunk = 1024;
 constexpr int kMaxPrefillWindow = 32768;
 constexpr int kDefaultPrefillWindow = 8192;
@@ -5160,7 +5161,8 @@ __global__ void attn_k_store_chunk_q8_kernel(float* __restrict__ k, const float*
                                              int8_t* __restrict__ k_cache, int8_t* __restrict__ v_cache,
                                              __half* __restrict__ k_scales, __half* __restrict__ v_scales,
                                              int kv_heads, int head_dim, int pairs,
-                                             const int* positions, const int* __restrict__ d_pos, float eps) {
+                                             const int* positions, const int* __restrict__ d_pos, float eps,
+                                             __half* __restrict__ recent) {
     const int h = blockIdx.x;
     const int m = blockIdx.y;
     if (h >= kv_heads) return;
@@ -5177,6 +5179,11 @@ __global__ void attn_k_store_chunk_q8_kernel(float* __restrict__ k, const float*
     for (int g = 0; g < n_groups; ++g) {
         const int i = (g << 5) + lane;
         const float kv = kh[i];
+        if (recent) {
+            const int col = h * head_dim + i;
+            recent[recent_kv_offset(pos, false, col)] = __float2half_rn(kv);
+            recent[recent_kv_offset(pos, true, col)] = __float2half_rn(vh[i]);
+        }
         float kamax = fabsf(kv);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) kamax = fmaxf(kamax, __shfl_xor_sync(0xffffffff, kamax, off));
@@ -11200,9 +11207,11 @@ __device__ __forceinline__ float flash_reduce(float value) {
 
 // The gfx1201 FP16 scan assigns two adjacent value columns to each of
 // 128 lanes. Read each pair once for all eight heads, without staging V.
+template<bool Mixed>
 __device__ __forceinline__ void flash_value_pairs(const __half* values, size_t stride, const int* sel,
                                                   int count, int j0, const __half probs[8][40],
-                                                  const float* alpha, float (&acc)[8][2]) {
+                                                  const float* alpha, float (&acc)[8][2],
+                                                  RecentKV recent, int query, int kv_head) {
     #pragma unroll
     for (int h = 0; h < 8; ++h) {
         acc[h][0] *= alpha[h];
@@ -11217,7 +11226,10 @@ __device__ __forceinline__ void flash_value_pairs(const __half* values, size_t s
         for (int i = 0; i < 16; ++i) {
             const int j = j0 + sub + i;
             const int pos = j < count ? (sel ? sel[j] : j) : -1;
-            v[i] = pos >= 0 ? shared_pair(values + size_t(pos) * stride + 2 * threadIdx.x) : 0;
+            if constexpr (Mixed)
+                v[i] = pos >= 0 ? recent.load<true, uint32_t>(pos, kv_head * 256 + 2 * threadIdx.x, query) : 0;
+            else
+                v[i] = pos >= 0 ? shared_pair(values + size_t(pos) * stride + 2 * threadIdx.x) : 0;
         }
         #pragma unroll
         for (int h = 0; h < 8; ++h) {
@@ -11239,7 +11251,7 @@ __device__ __forceinline__ void flash_value_pairs(const __half* values, size_t s
 
 // One 128-thread block per query and KV head. A quad scores one key
 // against eight query heads, then each wave normalizes two heads.
-template <bool Dense>
+template <bool Dense, bool Mixed>
 #if defined(__gfx1201__)
 // Limit register pressure from the unrolled key scan to avoid spills.
 __attribute__((amdgpu_waves_per_eu(16)))
@@ -11248,11 +11260,12 @@ __global__ void attn_flash_rdna4_kernel(const __half* __restrict__ qg_half, cons
                                        const __half* __restrict__ keys, const __half* __restrict__ values,
                                        const int* __restrict__ selected, const int* __restrict__ visible,
                                        const int* __restrict__ use_selected, float* __restrict__ out,
-                                       int heads, int kv_heads, int selected_stride) {
+                                       int heads, int kv_heads, int selected_stride, RecentKV recent) {
 #if defined(__gfx1201__)
     constexpr int dim = 256;
     const int m = blockIdx.x, kv_head = blockIdx.y;
     const int per_kv = heads / kv_heads;
+    const int query = Mixed ? *recent.position + m : 0;
     const int count = visible[m];
     const int* sel = !Dense && use_selected[m] ? selected + size_t(m) * selected_stride : nullptr;
     const size_t stride = size_t(kv_heads) * dim;
@@ -11282,7 +11295,7 @@ __global__ void attn_flash_rdna4_kernel(const __half* __restrict__ qg_half, cons
     for (int j0 = 0; j0 < count; j0 += 32) {
         const int j = j0 + row;
         const int pos = j < count ? (sel ? sel[j] : j) : 0;
-        const __half* key = keys + size_t(pos) * stride + kv_head * dim;
+
         // Match the two original FP32 orders. Dense sums all 16 K16
         // products in sequence. Selected sums two halves independently,
         // even on contiguous rows at the start of a selected chunk.
@@ -11293,7 +11306,13 @@ __global__ void attn_flash_rdna4_kernel(const __half* __restrict__ qg_half, cons
             // The four lanes fetch one contiguous 64-byte segment. Each
             // lane pair supplies one K16 product in mma16816 pair order.
             uint32_t pairs[4];
-            memcpy(pairs, key + k + 8 * part, sizeof(pairs));
+            const int offset = kv_head * dim + k + 8 * part;
+            if constexpr (Mixed) {
+                const uint4 raw = recent.load<false, uint4>(pos, offset, query);
+                memcpy(pairs, &raw, sizeof(pairs));
+            } else {
+                memcpy(pairs, keys + size_t(pos) * stride + offset, sizeof(pairs));
+            }
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 const int col = k + 16 * p;
@@ -11344,7 +11363,8 @@ __global__ void attn_flash_rdna4_kernel(const __half* __restrict__ qg_half, cons
             }
         }
         __syncthreads();
-        flash_value_pairs(values + kv_head * dim, stride, sel, count, j0, s_probs, s_alpha, acc);
+        flash_value_pairs<Mixed>(Mixed ? nullptr : values + kv_head * dim, stride, sel, count, j0,
+                                 s_probs, s_alpha, acc, recent, query, kv_head);
         __syncthreads();
     }
 
@@ -12730,6 +12750,13 @@ struct GpuLayer {
     ElasticBuf d_v_scales;
     ElasticBuf d_pooled_keys;
     GpuBuf d_pool_sum;
+    GpuBuf d_recent_kv;
+
+    // Unlike the append-only Q8 rows, the ring can wrap after a checkpoint.
+    std::array<GpuBuf*, 5> prefix_buffers() {
+        return {&d_ple_hist, &d_conv_state, &d_ssm_state, &d_pool_sum, &d_recent_kv};
+    }
+
     GpuBuf d_pool_sum_first;    // after each token 0..M-2 of a verified block (DFlash2 / MTP)
 
     TensorView ple_key, ple_value;
@@ -13352,6 +13379,7 @@ struct GpuModel::Impl {
     // rounded to FP16 or TF32. TINTERO_QWEN4_FP32=1 keeps the FP32 kernels.
     bool tensor_cores = !env_flag("TINTERO_QWEN4_FP32");
     KvMode kv_mode = KvMode::F16;
+    bool recent_kv = false;
     double stage_ms[2][kStages] = {};
     long profiled_tokens[2] = {};
     std::chrono::steady_clock::time_point stage_start;
@@ -13394,7 +13422,8 @@ struct GpuModel::Impl {
 
     size_t kv_total_bytes_per_layer(int ctx) const {
         return kv_k_data_bytes_per_layer(ctx) + kv_v_data_bytes_per_layer(ctx) +
-               kv_k_scale_bytes_per_layer(ctx) + kv_v_scale_bytes_per_layer(ctx);
+               kv_k_scale_bytes_per_layer(ctx) + kv_v_scale_bytes_per_layer(ctx) +
+               (recent_kv ? kRecentKvBytes : 0);
     }
 
     void tick(Stage stage) {
@@ -13740,8 +13769,14 @@ struct GpuModel::Impl {
         }
 
         // KV quantization mode: default FP16 (strictly lossless); Q8_0, K8V4 and Q4_0 are opt-in.
-        if (attn_head_dim % 32 == 0) {
-            if (const char* kv_env = std::getenv("TINTERO_QWEN4_KV")) {
+        const char* kv_env = std::getenv("TINTERO_QWEN4_KV");
+        if (kv_env && std::string_view(kv_env) == "q8-recent") {
+            if (!gfx1201 || !tensor_cores || attn_heads != 16 || attn_kv_heads != 2 || attn_head_dim != 256)
+                throw std::invalid_argument("Qwen4 q8-recent requires gfx1201, tensor cores and 16/2 heads of width 256");
+            kv_mode = KvMode::Q8;
+            recent_kv = true;
+        } else if (attn_head_dim % 32 == 0) {
+            if (kv_env) {
                 std::string_view sv(kv_env);
                 if (sv == "k8v4" || sv == "K8V4") kv_mode = KvMode::K8V4;
                 else if (sv == "q4" || sv == "Q4" || sv == "q4_0" || sv == "Q4_0") kv_mode = KvMode::Q4;
@@ -13854,9 +13889,10 @@ struct GpuModel::Impl {
             explicit_vram_reserve = true;
         }
         const size_t df_snap_extra = std::max(size_t(128) << 20, size_t(std::max(1, df_max_n)) * (size_t(12) << 20));
+        const size_t checkpoint_state = rec_bytes + (recent_kv ? size_t(n_attn) * kRecentKvBytes : 0);
         const size_t spec_snap_bytes = has_dflash
-            ? (rec_bytes + df_snap_extra)
-            : (has_mtp ? (rec_bytes + size_t(mtp_snap_slots) * (size_t(6) << 20) + (size_t(4) << 20)) : 0);
+            ? (checkpoint_state + df_snap_extra)
+            : (has_mtp ? (checkpoint_state + size_t(mtp_snap_slots) * (size_t(6) << 20) + (size_t(4) << 20)) : 0);
         size_t proxy_reserve = 0;
         if (want_decode_proxy) proxy_reserve += HeadProxy::estimate_bytes(decode_proxy_bits, width, vocab, decode_proxy_k);
         if (head_bitplane_mode == 1 && bitplane_eligible) proxy_reserve += bitplane_est_bytes;
@@ -13867,7 +13903,7 @@ struct GpuModel::Impl {
             proxy_reserve += HeadProxy::estimate_bytes(1, width, vocab, draft_proxy_k);
         }
         // TINTERO_QWEN4_PREFIX keeps two prompt checkpoints (~128 MiB on 35B-A3B).
-        const size_t prefix_bytes = env_flag("TINTERO_QWEN4_PREFIX") ? 2 * rec_bytes + (size_t(32) << 20) : 0;
+        const size_t prefix_bytes = env_flag("TINTERO_QWEN4_PREFIX") ? 2 * checkpoint_state + (size_t(32) << 20) : 0;
         dense_lora_rank = w.dense_lora_rank();
         expert_lora_rank = w.expert_lora_rank();
         bool iq3_experts = false;
@@ -13910,10 +13946,10 @@ struct GpuModel::Impl {
         }
 
         const int req_batch = batch_env && *batch_env ? std::clamp(std::atoi(batch_env), 1, GpuModel::kMaxActiveSlots) : 1;
-        const size_t est_checkpoint_bytes = 2 * rec_bytes + (size_t(32) << 20);
+        const size_t est_checkpoint_bytes = 2 * checkpoint_state + (size_t(32) << 20);
         const size_t est_slot_bytes = kv_max_bytes + rec_bytes + est_checkpoint_bytes +
-            (has_dflash ? (rec_bytes + df_snap_extra)
-                        : (has_mtp ? (rec_bytes + size_t(mtp_snap_slots) * (size_t(6) << 20) + (size_t(48) << 20)) : 0));
+            (has_dflash ? (checkpoint_state + df_snap_extra)
+                        : (has_mtp ? (checkpoint_state + size_t(mtp_snap_slots) * (size_t(6) << 20) + (size_t(48) << 20)) : 0));
         const int est_per_slot_m = has_dflash ? (df_max_n + 1) : (has_mtp ? (mtp_snap_slots + 1) : 1);
         const int est_max_batch_m = (req_batch > 1) ? std::max(kMaxVerifyTokens, req_batch * est_per_slot_m) : kMaxVerifyTokens;
         const size_t est_batch_work = (req_batch > 1)
@@ -14161,6 +14197,7 @@ struct GpuModel::Impl {
                 const size_t init_ks_b = kv_k_scale_bytes_per_layer(kv_mapped_ctx);
                 const size_t max_vs_b = kv_v_scale_bytes_per_layer(max_ctx);
                 const size_t init_vs_b = kv_v_scale_bytes_per_layer(kv_mapped_ctx);
+                if (recent_kv) L.d_recent_kv.alloc(kRecentKvBytes);
                 init_elastic_kv_buf(L.d_k_cache, max_k_b, init_k_b);
                 init_elastic_kv_buf(L.d_v_cache, max_v_b, init_v_b);
                 if (max_ks_b > 0) init_elastic_kv_buf(L.d_k_scales, max_ks_b, init_ks_b);
@@ -14605,11 +14642,11 @@ struct GpuModel::Impl {
             size_t kv_b = 0;
             for (const GpuLayer& L : layers) {
                 if (!L.is_recurrent) {
-                    kv_b += L.d_k_cache.mapped + L.d_v_cache.mapped + L.d_k_scales.mapped + L.d_v_scales.mapped;
+                    kv_b += L.d_recent_kv.bytes + L.d_k_cache.mapped + L.d_v_cache.mapped + L.d_k_scales.mapped + L.d_v_scales.mapped;
                 }
             }
             std::fprintf(stderr, "tintero: Qwen4 KV cache: %s (%.2f GiB mapped for %d/%d ctx, elastic=%s)\n",
-                         kv_mode_name(kv_mode), double(kv_b) / double(size_t(1) << 30),
+                         recent_kv ? "Q8_0+FP16-4096" : kv_mode_name(kv_mode), double(kv_b) / double(size_t(1) << 30),
                          kv_mapped_ctx, max_ctx, elastic_enabled ? "vmm" : "off");
         }
 
@@ -15684,6 +15721,7 @@ struct GpuModel::Impl {
         visit(live.d_ple_hist, slot.d_ple_hist);
         visit(live.d_ple_hist_snaps, slot.d_ple_hist_snaps);
         visit(live.d_pool_sum, slot.d_pool_sum);
+        visit(live.d_recent_kv, slot.d_recent_kv);
         visit(live.d_pool_sum_first, slot.d_pool_sum_first);
         visit(live.d_k_cache, slot.d_k_cache);
         visit(live.d_v_cache, slot.d_v_cache);
@@ -15916,7 +15954,7 @@ struct GpuModel::Impl {
         // Row 0 is the residual of the last token read, where the next MTP pass starts.
         if (has_mtp) visit(d_mtp_h.ptr, size_t(streams) * width * sizeof(float));
         for (GpuLayer& L : layers) {
-            for (GpuBuf* buf : {&L.d_ple_hist, &L.d_conv_state, &L.d_ssm_state, &L.d_pool_sum})
+            for (GpuBuf* buf : L.prefix_buffers())
                 visit(buf->ptr, buf->bytes);
         }
         if (has_dflash) {
@@ -16181,6 +16219,7 @@ struct GpuModel::Impl {
             } else if (L.pool_size > 0) {
                 L.d_pool_sum.zero(stream);
             }
+            if (L.d_recent_kv.bytes) L.d_recent_kv.zero(stream);
             if (L.has_ple) L.d_ple_hist.zero(stream);
         }
         shrink_kv_to_floor();
@@ -17348,19 +17387,30 @@ struct GpuModel::Impl {
                attn_heads <= 8 * attn_kv_heads && attn_head_dim % 16 == 0;
     }
 
+#ifdef STRATA_USE_HIP
+    RecentKV recent_view(const GpuLayer& L) {
+        return {static_cast<const __half*>(L.d_recent_kv.ptr),
+                static_cast<const int8_t*>(L.d_k_cache.ptr), static_cast<const int8_t*>(L.d_v_cache.ptr),
+                static_cast<const __half*>(L.d_k_scales.ptr), static_cast<const __half*>(L.d_v_scales.ptr),
+                d_pos.as<int>()};
+    }
+#endif
+
     template<KvMode KV>
     void decode_splitkv(const GpuLayer& L, const float* qg, const int* selected, const int* visible,
                         const int* use_selected, float* maxima, float* sums, float* partials,
                         int rows, int selected_stride, int splits) {
         const dim3 grid(attn_kv_heads, rows, splits);
 #ifdef STRATA_USE_HIP
-        if constexpr (KV == KvMode::F16) {
-            if (rdna4_splitkv_decode && attn_heads == 16 && attn_kv_heads == 2 && rows <= 4) {
+        if constexpr (KV == KvMode::F16 || KV == KvMode::Q8) {
+            constexpr bool mixed = KV == KvMode::Q8;
+            if (mixed ? recent_kv : (rdna4_splitkv_decode && attn_heads == 16 && attn_kv_heads == 2 && rows <= 4)) {
                 auto launch = [&](auto double_buffer) {
-                    attn_splitkv_decode_fp16_kernel<decltype(double_buffer)::value><<<grid, 256, 0, stream>>>(
+                    attn_splitkv_decode_fp16_kernel<decltype(double_buffer)::value, mixed><<<grid, 256, 0, stream>>>(
                         qg, static_cast<const __half*>(L.d_k_cache.ptr), static_cast<const __half*>(L.d_v_cache.ptr),
                         selected, visible,
-                        use_selected, maxima, sums, partials, selected_stride, splits);
+                        use_selected, maxima, sums, partials, selected_stride, splits,
+                        mixed ? recent_view(L) : RecentKV{});
                 };
                 if (rows <= 2) launch(std::true_type{});
                 else launch(std::false_type{});
@@ -17738,13 +17788,15 @@ struct GpuModel::Impl {
             if (use_flash) {
                 const bool dense = pools <= L.top_pools && M >= 8;
 #ifdef STRATA_USE_HIP
-                if constexpr (KV == KvMode::F16) {
-                    if (gfx1201 && attn_head_dim == 256) {
+                if constexpr (KV == KvMode::F16 || KV == KvMode::Q8) {
+                    constexpr bool mixed = KV == KvMode::Q8;
+                    if (gfx1201 && attn_head_dim == 256 && (!mixed || recent_kv)) {
                         auto launch = [&](auto mode) {
-                            attn_flash_rdna4_kernel<decltype(mode)::value><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
+                            attn_flash_rdna4_kernel<decltype(mode)::value, mixed><<<dim3(M, attn_kv_heads), 128, 0, stream>>>(
                                 d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.as<__half>(), L.d_v_cache.as<__half>(),
                                 d_chunk_selected.as<int>(), d_chunk_visible.as<int>(), d_chunk_use_selected.as<int>(),
-                                d_attn_in.as<float>(), attn_heads, attn_kv_heads, selected_stride);
+                                d_attn_in.as<float>(), attn_heads, attn_kv_heads, selected_stride,
+                                mixed ? recent_view(L) : RecentKV{});
                         };
                         if (dense) return launch(std::true_type{});
                         return launch(std::false_type{});
@@ -17813,7 +17865,8 @@ struct GpuModel::Impl {
                 k, v, L.d_k_norm, d_rope_freq.as<float>(),
                 L.d_k_cache.as<int8_t>(), L.d_v_cache.as<int8_t>(),
                 L.d_k_scales.as<__half>(), L.d_v_scales.as<__half>(),
-                attn_kv_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps);
+                attn_kv_heads, attn_head_dim, rope_pairs, image_positions(), d_pos.as<int>(), eps,
+                L.d_recent_kv.as<__half>());
         } else {
             attn_k_store_chunk_kernel<<<dim3(attn_kv_heads, M), 32, 0, stream>>>(
                 k, v, L.d_k_norm, d_rope_freq.as<float>(),
@@ -25891,8 +25944,7 @@ struct GpuModel::Impl {
             size_t off = d_ple_prev.bytes + (has_mtp ? row_bytes_f : 0);
             for (size_t i = 0; i < layers.size(); ++i) {
                 layer_ckpt_off[i] = off;
-                for (GpuBuf* buf : {&layers[i].d_ple_hist, &layers[i].d_conv_state,
-                                    &layers[i].d_ssm_state, &layers[i].d_pool_sum}) {
+                for (GpuBuf* buf : layers[i].prefix_buffers()) {
                     off += buf->bytes;
                 }
             }
@@ -25973,7 +26025,7 @@ struct GpuModel::Impl {
                                                        cudaMemcpyDeviceToDevice, stream), "save window ple_prev");
                         }
                         size_t off = layer_ckpt_off[i];
-                        for (GpuBuf* buf : {&L.d_ple_hist, &L.d_conv_state, &L.d_ssm_state, &L.d_pool_sum}) {
+                        for (GpuBuf* buf : L.prefix_buffers()) {
                             if (!buf->bytes) continue;
                             check_cuda(cudaMemcpyAsync(ckpt->data.as<uint8_t>() + off, buf->ptr, buf->bytes,
                                                        cudaMemcpyDeviceToDevice, stream), "save window layer prefix");
@@ -26064,7 +26116,7 @@ struct GpuModel::Impl {
                     check_cuda(cudaMemcpyAsync(ckpt->data.as<uint8_t>() + d_ple_prev.bytes, d_mtp_h.ptr, row_bytes_f,
                                                cudaMemcpyDeviceToDevice, stream), "save window MTP residual");
                     size_t off = layer_ckpt_off[n_layers];
-                    for (GpuBuf* buf : {&L.d_ple_hist, &L.d_conv_state, &L.d_ssm_state, &L.d_pool_sum}) {
+                    for (GpuBuf* buf : L.prefix_buffers()) {
                         if (!buf->bytes) continue;
                         check_cuda(cudaMemcpyAsync(ckpt->data.as<uint8_t>() + off, buf->ptr, buf->bytes,
                                                    cudaMemcpyDeviceToDevice, stream), "save window MTP prefix");
