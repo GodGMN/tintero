@@ -1,6 +1,7 @@
 #pragma once
 
 #ifdef STRATA_USE_HIP
+#include <type_traits>
 #include "mma_emulation.cuh"
 #include "prefill_fp16.cuh"
 #include "recurrent_wmma.cuh"
@@ -49,7 +50,7 @@ static __global__ void recurrent_conv4_decode_kernel(float* __restrict__ qkv,
 // inputs before overwriting QKV and keep each prefix's physical ring
 // layout for rollback. The optional gate after each QKV row is untouched.
 template<int Rows>
-static __global__ void recurrent_verify_conv4_kernel(
+static __device__ __forceinline__ void verify_conv4(
         float* __restrict__ qkv, size_t stride, float* __restrict__ state,
         const float* __restrict__ weights, int channels, const int* __restrict__ pos,
         int qk_channels, float eps, float* __restrict__ snapshots,
@@ -111,6 +112,41 @@ static __global__ void recurrent_verify_conv4_kernel(
             saved_ba[(2 * m + 1) * heads + h] = alpha[m * ba_stride + h];
         }
     }
+}
+
+template<int Rows>
+static __global__ void recurrent_verify_conv4_kernel(
+        float* __restrict__ qkv, size_t stride, float* __restrict__ state,
+        const float* __restrict__ weights, int channels, const int* __restrict__ pos,
+        int qk_channels, float eps, float* __restrict__ snapshots,
+        float* __restrict__ saved_qkv, const float* beta, const float* alpha,
+        size_t ba_stride, int heads, float* __restrict__ saved_ba) {
+    verify_conv4<Rows>(qkv, stride, state, weights, channels, pos, qk_channels, eps,
+                       snapshots, saved_qkv, beta, alpha, ba_stride, heads, saved_ba);
+}
+
+// Kernel arguments capture the pointers for this layer before the host
+// switches slots again. Only the projected inputs and output are contiguous.
+struct VerifyRecurrentBatch {
+    struct Slot {
+        int offset, count;
+        float *conv, *snapshots, *saved_qkv, *saved_ba, *state, *saved_state;
+    } slots[4];
+};
+
+static __global__ void verify_batch_conv4_kernel(VerifyRecurrentBatch batch, float* qkv, int stride,
+                                                 const float* weights, int channels, const int* positions,
+                                                 int qk_channels, float eps, const float* ba, int heads) {
+    const auto& s = batch.slots[blockIdx.y];
+    const auto* beta = ba + s.offset * (2 * heads);
+    auto run = [&](auto rows) {
+        verify_conv4<decltype(rows)::value>(qkv + s.offset * stride, stride, s.conv, weights, channels,
+            positions + blockIdx.y, qk_channels, eps, s.snapshots, s.saved_qkv, beta, beta + heads,
+            2 * heads, heads, s.saved_ba);
+    };
+    if (s.count == 2) run(std::integral_constant<int, 2>{});
+    else if (s.count == 3) run(std::integral_constant<int, 3>{});
+    else run(std::integral_constant<int, 4>{});
 }
 
 // One Wave32 handles four consecutive tokens of one 128-channel head.

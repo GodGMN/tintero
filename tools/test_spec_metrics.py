@@ -35,12 +35,14 @@ class SpecMetricsTest(unittest.TestCase):
                            emitted_accepted=0, emitted_target=0, draft_ms=1, verify_ms=2,
                            proposed=[], accepted=[], first_reject=[])
         result = summarize([line(0, {"mtp": empty_round}, "qwen4"),
-                            line(2, {}, "ik2", "batch")])
+                            line(2, {}, "ik2", "batch"),
+                            line(4, {}, "nemochonk", "serve")])
         mode = result["qwen4/serve"]["modes"]["mtp"]
         self.assertIsNone(mode["acceptance_per_proposal"])
         self.assertIsNone(mode["draft_ms_per_window_token"])
         self.assertIsNone(result["qwen4/serve"]["verify_ms_per_request_token"])
         self.assertEqual(result["ik2/batch"]["verify_ms_per_request_token"], 0)
+        self.assertEqual(result["nemochonk/serve"]["emitted"], 4)
 
     def test_inconsistent_emission_counts_are_rejected(self):
         mode = dict(rounds=1, zero_proposal_rounds=1, full_accept_rounds=0, censored_rounds=0,

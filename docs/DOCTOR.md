@@ -56,6 +56,27 @@ If no server is running, pass `--config` (and optionally `--model` and `--max-co
   --out tintero-doctor-env
 ```
 
+On AMD HIP builds, `--no-bench` also runs `tintero --wmma-probe` without loading model weights and records the result under `build.wmma_probe`.
+
+## RDNA 4 WMMA startup probe
+
+HIP builds of `tintero` and `tintero-glimmer` verify the Wave32 WMMA lane mapping on `gfx12*` GPUs before loading weights. The probe runs 6 single-1 basis products `A[r][k] * B[c][k]` on both `wmma_f32_16x16x16_f16_w32_gfx12` and `wmma_i32_16x16x16_iu8_w32_gfx12` and confirms each 1 lands at the expected `(lane, component)` slot. If a ROCm toolchain or target mismatch alters the layout, startup stops immediately with the expected and observed coordinates.
+
+Run the probe standalone without a model:
+
+```sh
+./build/tintero --wmma-probe
+./build/tintero-glimmer --wmma-probe
+```
+
+A passing RDNA 4 run prints a single structured line and exits 0:
+
+```text
+WMMA_PROBE status=pass backend=hip arch=gfx1201 f16=6/6 iu8=6/6 elapsed_ms=0.180
+```
+
+Non-RDNA 4 GPUs and CUDA builds report `status=skip` and exit 0. Set `TINTERO_SKIP_WMMA_PROBE=1` only if you need to bypass the automatic startup check during debugging; `--wmma-probe` always runs the check. When you pass `--log` to `tintero doctor`, the log parser also extracts the startup `RDNA 4 WMMA probe` line into `engine_diagnostics.wmma_probe`.
+
 ## Linux and Docker
 
 From a repository checkout or extracted Linux tarball:
@@ -70,9 +91,23 @@ From a release container or tarball entrypoint:
 ./entrypoint.sh doctor --url http://127.0.0.1:8085 --quick --out tintero-doctor
 ```
 
+## Qwen4 remote experts on GPU 1
+
+Use a [two-GPU CUDA preset](SETTINGS.md#qwen4-on-two-cuda-gpus-experimental) with `"gpu": [0, 1]`. Run Doctor in managed mode so the engine flushes its counters on shutdown. For a second diagnostic run, add `"TINTERO_QWEN4_GPU1_PROFILE": "1"` to the preset's `env` and change the output name. Keep profiling off for throughput comparisons.
+
+```sh
+./tintero.sh doctor --config cfg-2gpu.json --depths 1k,8k,16k --gen 128 --repeats 3 --out doctor-2gpu
+```
+
+The Markdown report and `engine_diagnostics.gpu1` in JSON include the selected copy path, tile size, remote layer IDs, resident expert counts and weight bytes. With an existing server, use `--log` to read its engine log. A live log may contain only startup information. After a clean shutdown, `./tintero.sh doctor --no-bench --log engine.log --out gpu1` reads the totals.
+
+- Prefill and decode each report tiles, expert-layer rows and logical payload bytes. One token visiting four remote layers counts as four rows. Payload includes activations, routing IDs, routing weights and results. Each payload counts once even when staged through host memory. The copy API alone cannot establish the physical PCIe path.
+- With profiling enabled, input and output times include both legs of a staged copy. Compute covers routed kernels on GPU 1. Wait measures time on the primary GPU 0 stream waiting for results and reusable input slots. Each CUDA event pair uses one device and one stream. The engine reuses bounded event queues and may wait for old measurements when they fill.
+- These intervals overlap. Adding them would overstate elapsed time. Totals cover the whole engine lifetime including warmup and reuse requests. Missing timings appear as `N/A`.
+
 ## What `tintero doctor` measures
 
-1. **Hardware, drivers, PCIe, RAM/VRAM**: OS, CPU cores/threads, RAM and swap/Windows pagefile commit, GPU name, NVIDIA driver and CUDA driver version (via crash-isolated NVML, with `nvidia-smi` fallback; amdgpu sysfs on Linux AMD; DXGI/PDH on Windows AMD), PCIe link generation and width (idle and under load), PCIe RX/TX throughput, temperature, power, and baseline/peak VRAM.
+1. **Hardware, drivers, PCIe, RAM/VRAM**: OS, CPU cores/threads, RAM and swap/Windows pagefile commit, GPU name, GPU architecture / compute capability (NVIDIA, via crash-isolated NVML with `nvidia-smi` fallback), NVIDIA driver and CUDA driver version (via crash-isolated NVML, with `nvidia-smi` fallback; amdgpu sysfs on Linux AMD; DXGI/PDH on Windows AMD), PCIe link generation and width (idle and under load), PCIe RX/TX throughput, temperature, power, and baseline/peak VRAM.
 2. **Build and GGUF**: Tintero `VERSION`, git commit (in source checkouts) or release-archive status, engine binary basename and SHA-256 prefix, bundled CUDA runtime DLL names, and GGUF header metadata (architecture, shard sizes, trained context, routed-expert quant mix, MTP/PLE presence, header SHA-256 prefix).
 3. **Effective engine configuration**: `max_context`, active/cache slots, KV format, elastic VMM status, prefix caching, reasoning default, speculation modes, and allowlisted performance environment variables.
 4. **Reproducible multi-depth benchmark (`tintero-doctor-synthetic-v1`)**:
@@ -82,7 +117,13 @@ From a release container or tarball entrypoint:
      - `warmup` — excluded from measured depth medians (also calibrates characters-per-token when no local GGUF tokenizer is available).
      - `prefill_cold` — fresh uncached prompt with a unique deterministic prefix tag, measuring cold prefill time, tok/s, TTFT, and decode tok/s.
      - `prefix_reuse` — follow-up sharing the exact cold prompt prefix plus a short deterministic suffix, measuring reused tokens, reuse ratio, delta prefill latency, and warm decode tok/s.
-     - `decode` — summary table across depths separating cold and warm/reused decode, speculative draft acceptance, per-request expert-cache hit rate (when emitted), GPU utilization, PCIe RX/TX, and peak VRAM.
+     - `decode` — summary table across depths separating cold and warm/reused decode, speculative draft acceptance, per-request expert-cache hit rate (when emitted), GPU utilization, PCIe RX/TX, and peak VRAM. On multi-GPU hosts, live telemetry polls all visible GPUs and records per-GPU utilization, PCIe RX/TX, link state, and peak VRAM alongside the primary GPU summary.
+
+## Incomplete measurements
+
+A measured depth is `ok` when all attempted cold and reuse requests succeed. A request with zero output tokens fails with `empty_output`, even when the engine reports timings. When the token count is missing, streamed text or reasoning provides evidence of output.
+
+If no cold request succeeds, the depth is `error`. Mixed results are `partial`. The table shows how many attempts passed in each phase. Failed cold requests skip their reuse follow-up. Throughput medians use successful requests only. Memory peaks include failed attempts to help diagnose capacity limits. Only complete depths appear in `decode_summary`.
 
 ## Interpreting `N/A` vs `0` and comparing runs
 

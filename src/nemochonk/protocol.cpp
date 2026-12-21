@@ -1,11 +1,14 @@
 #include "protocol.hpp"
 #include "engine.hpp"
 #include "model.hpp"
+#include "suffix_draft.hpp"
+#include "../spec_metrics.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
 
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -75,12 +78,14 @@ struct Session {
     std::vector<int> eos;
     std::vector<int> prefix;
     std::vector<float> prefix_logits;
+    SpecController spec{};
 
     void ready() {
+        const int lookup = gpu.verify_supported() && spec.config().enabled ? 1 : 0;
         std::printf("INFO engine=nemochonk-native engine_kind=nemochonk model=NemoChonk gpus=1 "
-                    "cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=0 logit_bias=1 "
+                    "cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=0 lookup=%d logit_bias=1 "
                     "experts_total=14336 expert_cache_mib=%zu ctx=%d\n"
-                    "READY %d stop\n", gpu.cache_bytes() >> 20, gpu.capacity(), gpu.capacity());
+                    "READY %d stop\n", lookup, gpu.cache_bytes() >> 20, gpu.capacity(), gpu.capacity());
         std::fflush(stdout);
     }
 
@@ -118,50 +123,122 @@ struct Session {
         std::mt19937_64 rng(req.seed < 0 ? std::random_device{}() : uint64_t(req.seed));
         ik2::engine::PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
+        const bool spec_on = gpu.verify_supported() && spec.config().enabled;
+        const bool spec_metrics_on = std::getenv("TINTERO_SPEC_METRICS") && std::atoi(std::getenv("TINTERO_SPEC_METRICS")) != 0;
+        const bool stats_on = (std::getenv("TINTERO_NEMOCHONK_STATS") && std::atoi(std::getenv("TINTERO_NEMOCHONK_STATS")) != 0) ||
+                              (std::getenv("IK2_STATS") && std::atoi(std::getenv("IK2_STATS")) != 0);
+        if (spec_on) spec.start_request(req.prompt);
+        tintero::SpecMetrics suffix_metrics;
         std::vector<int> output;
         const char* reason = "length";
         bool thinking = false;
         int thought = 0;
-        for (int i = 0; i < req.limit && !stop; ++i) {
-            if (i) logits = gpu.forward(std::span(output).last(1));
-            for (auto [token, bias] : req.bias) logits[token] += bias;
-            int id;
-            if (thinking && req.think_budget > 0 && thought >= req.think_budget) {
-                id = req.think_end;
-            } else if (req.sampling.temp == 0 && !req.sampling.penalizes()) {
-                id = int(std::max_element(logits.begin(), logits.end()) - logits.begin());
-            } else {
-                auto candidates = ik2::engine::logit_candidates(logits.data(), vocab, req.sampling, history);
-                id = ik2::engine::pick_weighted(candidates, req.sampling, rng);
+
+        std::vector<float> biased_row;
+        auto pick_from_row = [&](const float* row) -> int {
+            const float* src = row;
+            if (!req.bias.empty()) {
+                biased_row.assign(row, row + vocab);
+                for (auto [token, bias] : req.bias) biased_row[token] += bias;
+                src = biased_row.data();
             }
+            if (thinking && req.think_budget > 0 && thought >= req.think_budget)
+                return req.think_end;
+            if (req.sampling.temp == 0 && !req.sampling.penalizes())
+                return int(std::max_element(src, src + vocab) - src);
+            auto candidates = ik2::engine::logit_candidates(src, vocab, req.sampling, history);
+            return ik2::engine::pick_weighted(candidates, req.sampling, rng);
+        };
+
+        auto emit_token = [&](int id) -> bool {
             if (id == 34) thinking = true;
             else if (id == req.think_end) thinking = false;
             else if (thinking) ++thought;
             output.push_back(id);
+            if (spec_on) spec.commit_token(id);
             if (stream) {
                 std::printf("T %d\n", id);
                 std::fflush(stdout);
             }
             if (std::find(req.stops.begin(), req.stops.end(), id) != req.stops.end()) {
                 reason = "stop";
-                break;
+                return false;
             }
             history.push(id);
+            return int(output.size()) < req.limit && !stop;
+        };
+
+        if (req.limit > 0 && !stop) {
+            const int first_id = pick_from_row(logits.data());
+            bool keep_going = emit_token(first_id);
+            while (keep_going && int(output.size()) < req.limit && !stop) {
+                const int anchor = output.back();
+                const int rem = req.limit - int(output.size());
+                const int ctx_room = gpu.capacity() - gpu.position();
+                const int max_draft_room = std::min({rem - 1, ctx_room - 1, gpu.verify_max_tokens() - 1});
+                if (spec_on && max_draft_room > 0) {
+                    auto res = spec.run_verify_step(
+                        anchor, max_draft_room, vocab,
+                        [&](std::span<const int> window) { return gpu.verify(window); },
+                        [&](int keep) { gpu.rollback_verify(keep); },
+                        [&](int /*j*/, const float* row) { return pick_from_row(row); },
+                        emit_token);
+                    if (res.proposed > 0) {
+                        if (spec_metrics_on) {
+                            const tintero::SpecWindow win{res.proposed, res.accepted, res.rejected,
+                                                          res.draft_ms, res.verify_ms};
+                            suffix_metrics.record(win);
+                            suffix_metrics.emit_prefix(win, res.keep);
+                        }
+                        if (res.stopped) break;
+                        continue;
+                    }
+                }
+                const auto ts0 = Clock::now();
+                logits = gpu.forward(std::span(output).last(1));
+                const double serial_ms = ms(ts0, Clock::now());
+                if (spec_on) spec.record_serial(serial_ms);
+                keep_going = emit_token(pick_from_row(logits.data()));
+            }
         }
         if (stop) reason = "cancel";
         double prompt_ms = ms(start,prefilled), decode_ms = ms(prefilled,Clock::now());
         auto after = gpu.traffic();
         size_t lookup = after.lookups - pp.lookups, hits = lookup - (after.uploads - pp.uploads);
+        const auto& pst = spec.stats();
+        if (spec_on && stats_on) {
+            std::fprintf(stderr, "nemochonk spec: %llu verify (%llu/%llu suffix accepted), %llu serial; "
+                         "pauses %llu (%llu tok, probes %llu/%llu); pace %.2f vs %.2f ms/tok\n",
+                         (unsigned long long) pst.spec_passes,
+                         (unsigned long long) pst.accepted, (unsigned long long) pst.drafted,
+                         (unsigned long long) pst.serial_passes,
+                         (unsigned long long) pst.pauses_triggered, (unsigned long long) pst.paused_tokens,
+                         (unsigned long long) pst.probes_succeeded, (unsigned long long) pst.probes_started,
+                         spec.pace().spec_ms_per_tok(), spec.pace().serial_ms_per_tok());
+        }
+        if (spec_metrics_on) {
+            tintero::write_spec_metrics(stderr, "nemochonk", stream ? "serve" : "cli", output.size(),
+                                        {{"suffix", &suffix_metrics}});
+            if (spec_on) tintero::write_spec_pace_metrics(stderr, "nemochonk", stream ? "serve" : "cli", spec.pace());
+        }
         if (stream) {
             auto disk = read_bytes();
-            std::printf("DONE %zu %zu %.3f %.3f %s 0 0 %zu %zu %zu %.1f %.1f\n", output.size(),
-                        req.prompt.size(), prompt_ms, decode_ms, reason, reuse, hits, lookup,
+            std::printf("DONE %zu %zu %.3f %.3f %s %llu %llu %zu %zu %zu %.1f %.1f\n", output.size(),
+                        req.prompt.size(), prompt_ms, decode_ms, reason,
+                        (unsigned long long) (spec_on ? pst.accepted : 0),
+                        (unsigned long long) (spec_on ? pst.drafted : 0),
+                        reuse, hits, lookup,
                         double(after.bytes-before.bytes)/(1<<20), double(disk > io ? disk-io : 0)/(1<<20));
         } else {
             std::printf("prompt: %zu tokens in %.3f s (%.1f tok/s)\n", req.prompt.size(), prompt_ms/1000,
                         req.prompt.size()*1000/prompt_ms);
             if (output.size()>1) std::printf("decode: %zu tokens in %.3f s (%.1f tok/s)\n",
                     output.size()-1, decode_ms/1000, (output.size()-1)*1000/decode_ms);
+            if (spec_on && pst.spec_passes)
+                std::printf("spec: %llu verify, %llu/%llu suffix accepted, %llu pauses (%llu tok)\n",
+                            (unsigned long long) pst.spec_passes,
+                            (unsigned long long) pst.accepted, (unsigned long long) pst.drafted,
+                            (unsigned long long) pst.pauses_triggered, (unsigned long long) pst.paused_tokens);
             std::printf("generated:");
             for (int id : output) std::printf(" %d",id);
             std::putchar('\n');
@@ -209,7 +286,7 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
     try {
         Engine gpu(path, context, limits);
         if (eos.empty()) eos.push_back(2);
-        Session session{gpu, std::move(eos), {}, {}};
+        Session session{gpu, std::move(eos), {}, {}, SpecController{}};
         if (serve) ik2_metal::serve(session, std::cin);
         else session.generate({generate, parse_ids(tokens),session.eos}, std::atomic_bool{false},false);
         return 0;
