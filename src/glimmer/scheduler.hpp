@@ -181,6 +181,7 @@ class Scheduler {
             if (slot.cache && last) engine.persist(slot.prompt, s.pos);
             check(cudaMemcpy(engine.ids.p, slot.prompt.data() + s.pos, n * sizeof(int), cudaMemcpyHostToDevice));
             engine.forward(engine.target, s.pos, n, last);
+            engine.advance_kv(engine.target.cache.p, s.pos, n);
             if (engine.draft) engine.inject(s.pos, n);
             s.pos += n;
             if (last) {

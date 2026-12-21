@@ -97,10 +97,11 @@ __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool dr
     }
     if (tiled) {
         const int col = blockIdx.x * head;
-        cache[tile_index<false>(pos + t, col + a)] = u;
-        cache[tile_index<false>(pos + t, col + b)] = z;
-        cache[capacity * stride + tile_index<true>(pos + t, col + a)] = v[start + a];
-        cache[capacity * stride + tile_index<true>(pos + t, col + b)] = v[start + b];
+        const int row = (pos + t) % capacity;
+        cache[tile_index<false>(row, col + a)] = u;
+        cache[tile_index<false>(row, col + b)] = z;
+        cache[capacity * stride + tile_index<true>(row, col + a)] = v[start + a];
+        cache[capacity * stride + tile_index<true>(row, col + b)] = v[start + b];
     } else if (cache) {
         const int row = ((pos + t) % capacity) * stride + blockIdx.x * head;
         cache[row + a] = u;
@@ -341,8 +342,9 @@ __global__ void commit_path(const Paths* paths, int node, int pos, const __grid_
             if (map.tiled[i]) {
                 half* k = cache + map.offsets[i];
                 half* v = k + capacity * kv;
-                k[tile_index<false>(pos + t, col)] = k[tile_index<false>(pos + from, col)];
-                v[tile_index<true>(pos + t, col)] = v[tile_index<true>(pos + from, col)];
+                const int src = (pos + from) % capacity, dst = (pos + t) % capacity;
+                k[tile_index<false>(dst, col)] = k[tile_index<false>(src, col)];
+                v[tile_index<true>(dst, col)] = v[tile_index<true>(src, col)];
                 continue;
             }
             half* p = cache + map.offsets[i] + col;

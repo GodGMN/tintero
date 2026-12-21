@@ -433,7 +433,7 @@ void test_paired_attention() {
 // A branch that begins in one tile and commits across its boundary. Compare
 // every stored channel, including the untouched neighbor rows.
 void test_tiled_commit() {
-    constexpr int pos = 14, n = 4, capacity = 32, kv = 256, plane = capacity * kv;
+    constexpr int pos = 30, n = 4, capacity = 32, kv = 256, plane = capacity * kv;
     Managed<half> packed(layers * 2 * plane), linear(2 * plane);
     Managed<float> k(n * kv), v(n * kv), weight(head), features(n * taps * width);
     Managed<Paths> paths(1);
@@ -459,11 +459,77 @@ void test_tiled_commit() {
     constexpr int source[n] = {0, 2, 3, 3};
     for (int t = 0; t < n; ++t)
         for (int c = 0; c < kv; ++c) {
-            const int j = (pos + source[t]) * kv + c;
-            if (float(linear.p[j]) != float(packed.p[tile_index<false>(pos + t, c)]) ||
-                float(linear.p[plane + j]) != float(packed.p[plane + tile_index<true>(pos + t, c)]))
+            const int j = (pos + source[t]) % capacity * kv + c;
+            if (float(linear.p[j]) != float(packed.p[tile_index<false>((pos + t) % capacity, c)]) ||
+                float(linear.p[plane + j]) != float(packed.p[plane + tile_index<true>((pos + t) % capacity, c)]))
                 throw std::runtime_error("incorrect branch after packed KV compaction");
         }
+}
+
+// Wrap twice, then compare the mixed kernel with a full-size FP16 cache
+// whose cold rows were independently dequantized on the host.
+void test_q8_history() {
+    int device;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
+    constexpr int kv = 256, pos = 2 * recent_ring - 2, n = 8, splits = 32;
+    constexpr int capacity = (pos + n + 15) / 16 * 16;
+    constexpr int cold = cold_rows(pos), plane = capacity * kv, ring = recent_ring * kv;
+    static_assert(cold_rows(recent + prefill - 1) == 0 && cold_rows(recent + prefill) == prefill);
+    Managed<half> packed(2 * plane), mixed(2 * ring + cold * q8_row_halves);
+    Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
+    Managed<float> partial(n * 32 * splits * partial_stride);
+    Managed<Paths> paths(1);
+    *paths.p = branching_tree().paths;
+    std::mt19937 gen(344);
+    auto value = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+    for (int i = 0; i < 2 * plane; ++i) packed.p[i] = half(value());
+    std::fill_n(packed.p, 256, half(0));
+    for (int i = 0; i < n * queries; ++i) {
+        q.p[i] = value();
+        gate.p[i] = value();
+    }
+    CacheMap map{};
+    for (int p = 0; p < cold; p += prefill) {
+        for (int side : {0, 1})
+            check(cudaMemcpy(mixed.p + side * ring + p % recent_ring * kv, packed.p + side * plane + p * kv,
+                             prefill * kv * sizeof(half), cudaMemcpyDeviceToDevice));
+        compress_history<<<dim3(2, prefill / 16, 1), 256>>>(mixed.p, map, p);
+    }
+    check(cudaDeviceSynchronize());
+    const auto* tiles = reinterpret_cast<const Q8Tile*>(mixed.p + 2 * ring);
+    for (int side : {0, 1}) {
+        for (int p = 0; p < cold; p += 16) {
+            const auto& src = side ? tiles[p / 16].v : tiles[p / 16].k;
+            for (int i = 0; i < 16 * kv; ++i) {
+                half& ref = packed.p[side * plane + p * kv + i];
+                const float scale = float(src.scales[i / 256 * 16 + i % 128 / 8]);
+                const half decoded = (int(src.bytes[i]) - 128) * scale;
+                if (!(std::abs(float(decoded) - float(ref)) <= scale * 0.6f))
+                    throw std::runtime_error("invalid global Q8 quantization");
+                ref = decoded;
+            }
+        }
+        for (int p = cold; p < capacity; p += 16)
+            std::copy_n(packed.p + side * plane + p * kv, 16 * kv, mixed.p + side * ring + p % recent_ring * kv);
+    }
+    for (const Paths* tree : {static_cast<Paths*>(nullptr), paths.p}) {
+        const dim3 grid(2, n / 2, splits), block(32, 2);
+        attention_tiles<false, false, KVLoad::Tiled><<<grid, block>>>(q.p, packed.p, partial.p, pos, capacity, tree, nullptr);
+        merge_tiles<<<32 * n, head>>>(partial.p, gate.p, expected.p, splits);
+        auto compare = [&]<KVLoad Load>(int waves) {
+            attention_tiles<false, false, Load><<<dim3(2, n / waves, splits), dim3(32, waves)>>>(
+                q.p, mixed.p, partial.p, pos, recent_ring, tree, nullptr);
+            merge_tiles<<<32 * n, head>>>(partial.p, gate.p, actual.p, splits);
+            check(cudaDeviceSynchronize());
+            if (memcmp(expected.p, actual.p, n * queries * sizeof(float)))
+                throw std::runtime_error("Q8 attention differs from the expanded history");
+        };
+        compare.operator()<KVLoad::Q8>(2);
+        compare.operator()<KVLoad::Q8Shared>(8);
+    }
 }
 
 template <bool Local, int n = Local ? 37 : 7> void test_attention_tiles(int splits, int pos) {
@@ -513,7 +579,7 @@ template <bool Local, int n = Local ? 37 : 7> void test_attention_tiles(int spli
                 throw std::runtime_error("RDNA4 attention differs from reference at " + std::to_string(i));
         if (!Local) {
             const int waves = n % 2 == 0 ? 2 : 1;
-            attention_tiles<false, false, true><<<dim3(2, n / waves, splits), dim3(32, waves)>>>(
+            attention_tiles<false, false, KVLoad::Tiled><<<dim3(2, n / waves, splits), dim3(32, waves)>>>(
                 q.p, packed.p, partial.p, 0, capacity, tree, position.p);
             merge_tiles<<<32 * n, head>>>(partial.p, gate.p, expected.p, splits);
             check(cudaDeviceSynchronize());
@@ -580,6 +646,7 @@ int main(int argc, char** argv) try {
     test_swiglu_pack<64>();
     test_paired_attention();
     test_tiled_commit();
+    test_q8_history();
     // Cover partially filled tiles, empty splits and every merge width.
     for (int splits = 16; splits <= max_splits; splits *= 2)
         test_attention_tiles<false>(splits, 1031);

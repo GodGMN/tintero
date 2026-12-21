@@ -52,8 +52,8 @@ struct Model {
     Buffer<uint8_t> weights;
     Buffer<half> cache;
 
-    Model(const strata::GgufFile& file, bool draft, int context)
-        : layout(file, draft, context), weights(file.file_size() - file.data_start()), cache(layout.cache_size) {
+    Model(const strata::GgufFile& file, bool draft, int context, bool q8 = false)
+        : layout(file, draft, context, q8), weights(file.file_size() - file.data_start()), cache(layout.cache_size) {
         const size_t bytes = file.file_size() - file.data_start();
         const auto& first = *file.find("output_norm.weight");
         const auto* start = file.tensor_data(first) - first.offset;
@@ -111,9 +111,17 @@ struct Engine {
     static constexpr bool rdna4 = false, tiled_kv = false;
 #endif
 
-    // Both the allocation and an exact RAM hit must include the final tile.
+    const bool q8_kv = [this] {
+        const auto* mode = std::getenv("TINTERO_GLIMMER_Q8_KV");
+        if (!mode || std::string_view(mode) == "0") return false;
+        if (std::string_view(mode) != "1" || !tiled_kv)
+            throw std::runtime_error("TINTERO_GLIMMER_Q8_KV=1 requires gfx1201, tiled global flash and context >= 16384");
+        return true;
+    }();
+
+    // Uncompressed tiled KV needs the final tile even on an exact RAM hit.
     // The logical context limit and token counts stay unpadded.
-    size_t cache_rows(size_t n) const { return tiled_kv ? (n + 15) / 16 * 16 : n; }
+    size_t cache_rows(size_t n) const { return tiled_kv && !q8_kv ? (n + 15) / 16 * 16 : n; }
 
     Model target;
     std::unique_ptr<Model> draft;
@@ -139,7 +147,7 @@ struct Engine {
     Buffer<qwen4::RankedLogit> top{batch * qwen4::shortlist};
 
     Engine(const char* path, int context, const char* assistant)
-        : capacity(context), target(strata::GgufFile(path), false, int(cache_rows(context))) {
+        : capacity(context), target(strata::GgufFile(path), false, int(cache_rows(context)), q8_kv) {
         for (int i = 0; i < layers; ++i) {
             map.offsets[i] = target.layout.blocks[i].cache;
             map.capacities[i] = target.layout.blocks[i].capacity;
@@ -279,6 +287,15 @@ struct Engine {
         const Paths* tree;
     };
 
+    // Called outside graph capture, after advancing the committed prefix.
+    // A speculative branch never advances the compression boundary.
+    void advance_kv(half* cache, int pos, int n) {
+#ifdef STRATA_USE_HIP
+        if (q8_kv && cold_rows(pos + n) != cold_rows(pos))
+            compress_history<<<dim3(2, prefill / 16, layers / 4), 256>>>(cache, map, cold_rows(pos));
+#endif
+    }
+
     void write_kv(Model& model, const Layer& l, const Group& group) {
         const auto [cache, pos, first, n, tree] = group;
         const int offset = first * l.k.rows;
@@ -304,9 +321,14 @@ struct Engine {
                     q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
             };
             if (tiled_kv && !l.local) {
-                const int waves = n % 2 == 0 ? 2 : 1;
-                attention_tiles<false, false, true><<<dim3(2, n / waves, splits), dim3(32, waves), 0, stream>>>(
-                    q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
+                auto tiled = [&]<KVLoad Load>() {
+                    const int waves = Load == KVLoad::Q8Shared ? 8 : (n % 2 == 0 ? 2 : 1);
+                    attention_tiles<false, false, Load><<<dim3(2, n / waves, splits), dim3(32, waves), 0, stream>>>(
+                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
+                };
+                if (!q8_kv) tiled.operator()<KVLoad::Tiled>();
+                else if (n % 8 == 0) tiled.operator()<KVLoad::Q8Shared>();
+                else tiled.operator()<KVLoad::Q8>();
             } else if (l.local) launch.operator()<true>();
             else if (tree) launch.operator()<false, true>();
             else launch.operator()<false>();
@@ -481,7 +503,7 @@ struct Engine {
         return tokens;
     }
 
-    // Each slot retains its global KV in place and snapshots its local rings.
+    // Append-only planes stay in place. Snapshot every ring that decode can overwrite.
     using Disk = tintero::PrefixArchive;
     Disk disk;
     struct Prefix {
@@ -510,7 +532,7 @@ struct Engine {
                 for (auto* model : {&target, draft})
                     if (model)
                         for (const auto& layer : model->layout.blocks)
-                            if (layer.local) ring_count += size_t(2) * layer.capacity * layer.k.rows;
+                            if (layer.ring) ring_count += size_t(2) * layer.capacity * layer.k.rows;
                 rings = std::make_unique<Buffer<half>>(ring_count, true);
             }
             return rings->p != nullptr;
@@ -521,7 +543,7 @@ struct Engine {
             for (auto* model : {&target, draft}) {
                 if (!model) continue;
                 for (const auto& layer : model->layout.blocks) {
-                    if (!layer.local) continue;
+                    if (!layer.ring) continue;
                     half* live = model->cache.p + layer.cache;
                     const size_t count = size_t(2) * layer.capacity * layer.k.rows;
                     check(cudaMemcpyAsync(restore ? live : snapshot, restore ? snapshot : live,
@@ -551,13 +573,9 @@ struct Engine {
         };
         // Decode may already have overwritten the live local rings.
         copy(saved.rings->p, saved.ring_count);
-        for (const auto& layer : target.layout.blocks) {
-            if (layer.local) continue;
-            half* keys = target.cache.p + layer.cache;
-            size_t count = cache_rows(entry.ids.size()) * layer.k.rows;
-            copy(keys, count);
-            copy(keys + size_t(layer.capacity) * layer.k.rows, count);
-        }
+        global_planes(0, cache_rows(entry.ids.size()), [&](half* device, size_t bytes) {
+            if (bytes) copy(device, bytes / sizeof(half));
+        });
     }
 
     void archive_prompt(std::list<Archive>::iterator hit) {
@@ -565,8 +583,7 @@ struct Engine {
         // one. Both count against the budget for the duration of a switch.
         if (hit != history.end()) history.splice(history.begin(), history, hit);
         size_t count = saved.ring_count;
-        for (const auto& layer : target.layout.blocks)
-            if (!layer.local) count += 2 * cache_rows(saved.ids.size()) * layer.k.rows;
+        global_planes(0, cache_rows(saved.ids.size()), [&](half*, size_t bytes) { count += bytes / sizeof(half); });
         const size_t bytes = count * sizeof(half) + saved.ids.size() * sizeof(int);
         if (bytes > archive_limit || (hit != history.end() && hit->bytes > archive_limit - bytes)) return;
         while (archive_used > archive_limit - bytes) {
@@ -597,17 +614,24 @@ struct Engine {
 #ifdef STRATA_USE_HIP
         layout += global_flash ? "/flash" : "/plain";
         if (tiled_kv) layout += "/tiles16";
+        if (q8_kv) layout += "/q8-16-recent-" + std::to_string(recent);
         if (local_flash) layout += "/local";
         if (graphs) layout += "/graphs";
 #endif
         disk.open(files, layout, capacity, saved.ring_count * sizeof(half), true);
     }
 
-    // One piece per global K or V plane. The state between segments holds
-    // all local rings (target and draft) at an aligned prefill boundary.
+    // For Q8, only the immutable cold tiles are appended to a segment.
+    // The full-precision tail is checkpointed with the local rings.
     template <class Copy> void global_planes(size_t from, size_t to, Copy copy) {
         for (const auto& layer : target.layout.blocks) {
             if (layer.local) continue;
+            if (q8_kv) {
+                half* cold = target.cache.p + layer.cache + 2 * layer.capacity * layer.k.rows;
+                copy(cold + cold_rows(from) * q8_row_halves,
+                     (cold_rows(to) - cold_rows(from)) * q8_row_halves * sizeof(half));
+                continue;
+            }
             half* keys = target.cache.p + layer.cache + from * layer.k.rows;
             const size_t bytes = (to - from) * layer.k.rows * sizeof(half);
             copy(keys, bytes);
@@ -633,11 +657,11 @@ struct Engine {
                 for (auto* model : {&target, draft.get()}) {
                     if (!model) continue;
                     for (const auto& layer : model->layout.blocks) {
-                        if (!layer.local) continue;
+                        if (!layer.ring) continue;
                         // Never persist unused ring slots. They may belong to a
                         // previous conversation, including after a rewind.
                         const size_t row = layer.k.rows * sizeof(half);
-                        const size_t begin = to - std::min(to, size_t(window - 1));
+                        const size_t begin = layer.local ? to - std::min(to, size_t(window - 1)) : cold_rows(to);
                         for (int plane = 0; plane < 2; ++plane) {
                             for (size_t at = begin; at < to;) {
                                 const size_t slot = at % layer.capacity;
@@ -652,12 +676,12 @@ struct Engine {
                     }
                 }
             }
-            const auto sizes = disk_pieces()(to - from);
             size_t bytes = 0;
-            for (size_t size : sizes) bytes += size;
+            global_planes(from, to, [&](half*, size_t n) { bytes += n; });
             result.rows.resize(bytes);
             size_t offset = 0;
             global_planes(from, to, [&](half* device, size_t n) {
+                if (!n) return;
                 check(cudaMemcpy(result.rows.data() + offset, device, n, cudaMemcpyDeviceToHost));
                 offset += n;
             });
@@ -699,6 +723,7 @@ struct Engine {
             size_t offset = saved.ring_count * sizeof(half);
             check(cudaMemcpy(saved.rings->p, file.data.data(), offset, cudaMemcpyHostToDevice));
             global_planes(0, file.length, [&](half* device, size_t bytes) {
+                if (!bytes) return;
                 check(cudaMemcpy(device, file.data.data() + offset, bytes, cudaMemcpyHostToDevice));
                 offset += bytes;
             });
@@ -889,6 +914,7 @@ struct Engine {
                         tree, node, pos, map, cache, features.p + first * taps * width);
                 inject(pos, committed, first, state.draft_cache);
             }
+            advance_kv(cache, pos, committed);
             state.pos += committed;
         }
     }
@@ -931,6 +957,7 @@ struct Engine {
             const bool last = pos + n == end_prompt;
             if (cache && last) persist(prompt, pos);
             run_target(pos, n, last, nullptr, !last);
+            advance_kv(target.cache.p, pos, n);
             if (draft) inject(pos, n);
             pos += n;
         }

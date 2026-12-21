@@ -36,7 +36,7 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
 
 By default the server keeps one in-memory checkpoint of the most recent prompt. It compares token IDs after chat formatting. A repeat restores the checkpoint and the first prediction, then generates the rest of the answer normally. A continuation or edit reuses complete prefill blocks from the common prefix. The engine reprocesses a partial block so its attention shape matches a cold run. Generated tokens are not part of this checkpoint.
 
-Global attention keeps its prefix in place. The engine saves the target and optional draft sliding-window rings before decoding can overwrite them. This costs about 83 MiB of extra VRAM without DFlash or 125 MiB with it, independent of prompt length. If the checkpoint allocation fails or an edit needs evicted history, the server runs a cold prefill. Cancelling during prefill preserves the completed blocks for a retry.
+With FP16, global attention keeps its prefix in place. The engine saves the target and optional draft sliding-window rings before decoding can overwrite them. This costs about 83 MiB of extra VRAM without DFlash or 125 MiB with it, independent of prompt length. If the checkpoint allocation fails or an edit needs evicted history, the server runs a cold prefill. Cancelling during prefill preserves the completed blocks for a retry.
 
 The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP builds, where it was verified. CUDA builds have not run it yet, so there it starts only with `TINTERO_GLIMMER_REUSE=1`. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
 
@@ -54,13 +54,13 @@ On the R9700 with DFlash width 15, global and local WMMA enabled and HIP graphs 
 
 Set `TINTERO_GLIMMER_ARCHIVE_MIB` to a host RAM budget in MiB to keep inactive prompts between requests. The default is zero. This requires resident reuse. The server selects the longest usable token prefix and evicts the least recently used snapshots first. A growing prompt continues on the GPU. Switching conversations copies the outgoing checkpoint to RAM and restores a matching one when available. The copies are synchronous and included in prompt time. This shares the same cache and timing exposure across clients as resident reuse. Enable it only for trusted clients.
 
-Each snapshot holds the local rings plus 13,312 bytes of global KV and four bytes of token IDs per prompt token. With DFlash, allow about 1.61 GiB per 120,000-token prompt. Both incoming and outgoing snapshots must fit during a switch to preserve both, so use at least 4 GiB for two such prompts. The budget covers snapshot data, excluding allocator and container overhead. Insufficient space can cause cold prefills.
+With FP16, each snapshot holds the local rings plus 13,312 bytes of global KV and four bytes of token IDs per prompt token. With DFlash, allow about 1.61 GiB per 120,000-token prompt. Both incoming and outgoing snapshots must fit during a switch to preserve both, so use at least 4 GiB for two such prompts. The budget covers snapshot data, excluding allocator and container overhead. Insufficient space can cause cold prefills.
 
 `TINTERO_GLIMMER_MAX_PREFILL` optionally caps the number of tokens the engine may actually read per request after reuse. Zero or unset leaves it unlimited within the context. A partial block that needs replay counts against this limit, as do previous answers added to the next prompt. The native server returns an error before prefill if the remaining input exceeds the limit, including on cache eviction. Context still covers the entire history and requested output.
 
 ### Parallel serving and interleaved prefill
 
-On Linux, use `--serve --parallel 2` to admit two conversations. The default is one. The native setting is `TINTERO_GLIMMER_PARALLEL` (1 to 4). Each slot reserves its **own full context** and local rings on the GPU. All slots share the weights and scratch space. At 500,000 positions the global KV alone costs 6.20 GiB per slot. Reduce the slot count or context if startup runs out of memory. Requests beyond the slot count wait in the HTTP FIFO.
+On Linux, use `--serve --parallel 2` to admit two conversations. The default is one. The native setting is `TINTERO_GLIMMER_PARALLEL` (1 to 4). Each slot reserves its **own full context** and local rings on the GPU. All slots share the weights and scratch space. At 500,000 positions the global KV alone costs 6.20 GiB per slot in FP16 or 3.51 GiB with [selective Q8](#selective-q8-global-kv-on-the-r9700). Reduce the slot count or context if startup runs out of memory. Requests beyond the slot count wait in the HTTP FIFO.
 
 ```sh
 TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 TINTERO_GLIMMER_MAX_PREFILL=120000 \
@@ -320,6 +320,38 @@ The [accumulated-context test](#accumulated-context-and-retrieval) reads the ent
 | 499,744 | 250.49 | 214.91 | 14.2% | 464 |
 
 Total prefill time fell from 900.57 to 798.46 s (11.3%). In the fifth turn, throughput rose from 398 to 464 tokens/s (16.6%). The short requests took 389 to 570 ms end to end with tiled KV. These measurements include contention. The repeated filler and short answers limit how well they predict performance on other workloads.
+
+### Selective Q8 global KV on the R9700
+
+Set `TINTERO_GLIMMER_Q8_KV=1` to compress older target K and V. This is experimental and off by default. It requires gfx1201, `TINTERO_GLIMMER_FLASH=1`, tiled KV and a configured context of at least 16,384. Unset `TINTERO_GLIMMER_LINEAR_KV`. Incompatible settings fail at startup. Unset the Q8 switch to return to FP16.
+
+The last **4,096 committed positions** stay in FP16. A 4,352-position ring allows one partially aged chunk and one in-flight chunk. When a full 128-position chunk ages out, the GPU quantizes it once. Each group of 16 values has one FP16 scale. K groups span channels and V groups span positions in the existing WMMA layout. The attention kernel expands fragments in registers. For batches divisible by eight, eight waves share the expanded fragments in LDS. All positions remain visible to global attention. Local attention and DFlash caches stay in FP16.
+
+At 500,000 positions the 13 global layers reserve **3.51 GiB per slot** instead of 6.20 GiB (43.3% less), including the live ring. A resident prompt checkpoint also saves a copy of that ring (55.25 MiB per slot). RAM and disk snapshots store that FP16 tail and 7,488 bytes of compressed KV per cold position across all layers. Switching formats starts a separate disk archive. Changed attention scores can change greedy output even when all recent entries are still in FP16.
+
+```sh
+export TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1
+TINTERO_GLIMMER_Q8_KV=1 python3 tools/glimmer_agents.py "models/$model" \
+  --exe build-hip/tintero-glimmer --draft "models/$draft" --context 500000 \
+  --agents 3 --parallel 3 --mode concurrent --length 5120 --tokens 128 --turns 2
+TINTERO_GLIMMER_Q8_KV=1 GLIMMER_TEST_MODEL="models/$model" GLIMMER_TEST_DRAFT="models/$draft" \
+  GLIMMER_TEST_EXE=build-hip/tintero-glimmer python3 -m unittest tools.test_glimmer_parallel
+```
+
+The three-agent command above reserved 500,000 positions per slot and completed six requests, reusing 15,360 positions. Total device use sampled during prefill was 28.63 GiB. Five of the six output sequences differed from the FP16 control with 32,768 positions per slot. The second turn includes the previous answer, so a change can also affect the next prompt. The three-agent run tests capacity and concurrency with short inputs.
+
+The following decode times in milliseconds are from one warmed pass per configuration on the 32 GB R9700. The target alone generated 64 tokens per prompt and DFlash width 15 generated 96. Timing excludes the first prediction. Use the fixed-tail command above with `TINTERO_GLIMMER_Q8_KV` set to 0 and 1, tiled KV in both runs. The target-only run used `--context 500000 --tokens 64` and omitted the draft. Every generated ID matched within each pair. The zero-filled history isolates read cost and provides little evidence about quality on real text.
+
+| Initial position | Target FP16 | Target Q8 | DFlash FP16 | DFlash Q8 |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 1,792.7 | 1,794.2 | 973.5 | 972.7 |
+| 120,000 | 1,951.3 | 1,882.1 | 1,069.7 | 1,050.7 |
+| 250,000 | 2,121.4 | 1,982.7 | 1,218.2 | 1,213.1 |
+| 499,898 | 2,453.6 | 2,166.4 | 1,469.4 | 1,481.2 |
+
+At 499,898 positions, target-only decode took 11.7% less time. With DFlash it took 0.8% longer, and processing the 128-token tail took 245 ms versus 234 ms. With DFlash the main benefit here is the extra capacity.
+
+For a full-history check, repeat the [accumulated-context test](#accumulated-context-and-retrieval) with `TINTERO_GLIMMER_Q8_KV=1`, both flash paths enabled, `--distinct --probe` and the default 500,000 positions. This run actually processed the input over five turns with a second client active. Each prefill stayed at or below 100,096 tokens. The model retrieved all five codes, all five short probes completed during prefill, and a final one-token request exercised position 500,000. The per-request digests matched the earlier tiled FP16 run above across all 523 generated IDs. The five long prefills took 770.26 s in total versus 798.46 s in the earlier run. Those runs used different engine revisions and repeated filler, so the difference does not isolate the effect of compression.
 
 ### R9700 prefill comparison
 

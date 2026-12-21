@@ -69,6 +69,7 @@ class ArchiveTest(unittest.TestCase):
         env = dict(os.environ, TINTERO_GLIMMER_PARALLEL="1",
                    TINTERO_GLIMMER_ARCHIVE_MIB="350", TINTERO_GLIMMER_MAX_PREFILL="3073",
                    TINTERO_GLIMMER_REUSE="1", TINTERO_GLIMMER_NO_REUSE="0")
+        env.pop("TINTERO_GLIMMER_Q8_KV", None)  # This control uses a 4096-position FP16 allocation.
         env.pop("TINTERO_PREFIX_PERSIST_DIR", None)
         exe = os.getenv("GLIMMER_TEST_EXE", "build/tintero-glimmer")
         with resident(exe, command, env) as engine:

@@ -42,6 +42,9 @@ class GlimmerParallel(unittest.TestCase):
         self.env = dict(os.environ, TINTERO_GLIMMER_PARALLEL="2", TINTERO_GLIMMER_REUSE="1",
                         TINTERO_GLIMMER_NO_REUSE="0", TINTERO_GLIMMER_ARCHIVE_MIB="0")
         self.env["TINTERO_GLIMMER_FLASH"] = "1"
+        # Include both quantized history and a wrapped FP16 ring in Q8 snapshots.
+        self.q8 = self.env.get("TINTERO_GLIMMER_Q8_KV") == "1"
+        self.prefix = 5120 if self.q8 else 3072
         self.env.pop("TINTERO_GLIMMER_LINEAR_KV", None)
         self.env.pop("TINTERO_PREFIX_PERSIST_DIR", None)
         self.env.pop("TINTERO_GLIMMER_MAX_PREFILL", None)
@@ -87,24 +90,24 @@ class GlimmerParallel(unittest.TestCase):
     def test_fall_back_through_all_three_tiers(self):
         # Two resident slots and room for two displaced snapshots in RAM.
         with tempfile.TemporaryDirectory() as directory:
-            self.env.update(TINTERO_GLIMMER_ARCHIVE_MIB="350", TINTERO_PREFIX_PERSIST_DIR=directory,
+            self.env.update(TINTERO_GLIMMER_ARCHIVE_MIB="400" if self.q8 else "350", TINTERO_PREFIX_PERSIST_DIR=directory,
                             TINTERO_PREFIX_PERSIST_MIB="1536", TINTERO_PREFIX_PERSIST_STEP="1024")
             with resident(self.exe, self.cmd, self.env) as engine:
                 fifo = FairLock(2)
 
                 def request(token, tier, reused):
-                    tokens, stats = generate(engine, fifo, [token] * 3073, 32)
+                    tokens, stats = generate(engine, fifo, [token] * (self.prefix + 1), 32)
                     self.assertEqual((stats["cache_tier"], stats["reused"]), (tier, reused))
                     return tokens
 
                 reference = request(10, "none", 0)
-                self.assertEqual(request(10, "gpu", 3073), reference)
+                self.assertEqual(request(10, "gpu", self.prefix + 1), reference)
                 request(20, "none", 0)
                 request(30, "none", 0)
-                self.assertEqual(request(10, "ram", 3073), reference)
+                self.assertEqual(request(10, "ram", self.prefix + 1), reference)
                 for token in (40, 50, 60, 70):
                     request(token, "none", 0)
-                self.assertEqual(request(10, "disk", 3072), reference)
+                self.assertEqual(request(10, "disk", self.prefix), reference)
 
     @unittest.skipIf(os.name == "nt", "parallel mode needs POSIX pipes")
     def test_admit_during_prefill_cancel_and_resume(self):
@@ -152,7 +155,7 @@ class GlimmerParallel(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.env.update(TINTERO_GLIMMER_PARALLEL="1", TINTERO_PREFIX_PERSIST_DIR=directory,
                             TINTERO_PREFIX_PERSIST_MIB="768", TINTERO_PREFIX_PERSIST_STEP="1024")
-            ids = [21, 22, 23] * 1024 + [24]
+            ids = [21, 22, 23, 24] * (self.prefix // 4) + [25]
             extended = ids + [31] * 1024
             fifo = FairLock()
             with resident(self.exe, self.cmd, self.env) as engine:
@@ -162,7 +165,7 @@ class GlimmerParallel(unittest.TestCase):
             first_size = path.stat().st_size
             with resident(self.exe, self.cmd, self.env) as engine:
                 restored, stats = generate(engine, fifo, ids, 32)
-                self.assertEqual(stats["reused"], 3072)
+                self.assertEqual(stats["reused"], self.prefix)
                 self.assertEqual(stats["cache_tier"], "disk")
                 self.assertEqual(reference, restored)
                 expected, _ = generate(engine, fifo, extended, 32)
@@ -171,7 +174,7 @@ class GlimmerParallel(unittest.TestCase):
             self.env["TINTERO_GLIMMER_MAX_PREFILL"] = "1"
             with resident(self.exe, self.cmd, self.env) as engine:
                 actual, stats = generate(engine, fifo, extended, 32)
-                self.assertEqual(stats["reused"], 4096)
+                self.assertEqual(stats["reused"], self.prefix + 1024)
                 self.assertEqual(expected, actual)
                 with self.assertRaisesRegex(ValueError, "prefill limit"):
                     generate(engine, fifo, [99, 98], 1)
