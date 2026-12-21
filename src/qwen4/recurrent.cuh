@@ -3,6 +3,7 @@
 #ifdef STRATA_USE_HIP
 #include "mma_emulation.cuh"
 #include "prefill_fp16.cuh"
+#include "recurrent_wmma.cuh"
 
 namespace qwen4 {
 
