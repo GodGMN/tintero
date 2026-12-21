@@ -218,7 +218,7 @@ void sparse_w2_case(int type, int rows, int cols, int experts_batch) {
                           << " got=" << ye[r] << " ref=" << ref[size_t(r)] << '\n';
                 throw std::runtime_error("sparse W2 GPU parity vs FP64 exceeded 1e-4");
             }
-            if (!(std::abs(ye[r] - host_got[size_t(r)]) < 1e-5f)) {
+            if (!(std::abs(ye[r] - host_got[size_t(r)]) < 1e-4f)) {
                 std::cerr << "sparse_w2 host/gpu delta type=" << type << " got=" << ye[r]
                           << " host=" << host_got[size_t(r)] << '\n';
                 throw std::runtime_error("sparse W2 GPU vs host sparse mismatch");

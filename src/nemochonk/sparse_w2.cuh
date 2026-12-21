@@ -795,11 +795,13 @@ __global__ void repack_w2_col_major_kernel(const uint8_t* __restrict__ src,
     }
 }
 
-// Sparse column-major W2 GEMV kernel (1 warp = 32 lanes per block).
-// Compacts non-zero activation indices per 256-column super-block using __ballot_sync / __popc
-// in strictly ascending column order and accumulates only active columns into thread-owned rows.
+// Sparse column-major W2 GEMV kernel (1 packed weight byte per lane = 32 contiguous bytes/warp,
+// Split-K across NW warps per block). Each warp scans its assigned 256-column super-blocks with
+// __ballot_sync, iterates active columns in strictly ascending order via __ffs + __shfl_sync
+// (zero shared memory in the inner loop), groups scale loads per active 16/32-column sub-group,
+// and reduces partial row sums across warps in fixed ascending warp order in shared memory.
 // Deterministic, zero atomics, full-wave-convergent for all `rows >= 1`.
-template <int Type>
+template <int Type, int NW>
 __global__ void sparse_w2_gemv_kernel(const uint8_t* __restrict__ w_single,
                                       const uint8_t* const* __restrict__ routes,
                                       SparseW2Layout l,
@@ -810,6 +812,7 @@ __global__ void sparse_w2_gemv_kernel(const uint8_t* __restrict__ w_single,
     constexpr int LocalGroups = 256 / GroupCols;
 
     const int lane = int(threadIdx.x); // 0..31
+    const int warp = int(threadIdx.y); // 0..NW-1
     const int tok = int(blockIdx.y);
     const int byte_idx = int(blockIdx.x) * 32 + lane;
     const int r0 = byte_idx * Rpt;
@@ -823,174 +826,214 @@ __global__ void sparse_w2_gemv_kernel(const uint8_t* __restrict__ w_single,
     const float* const x_vec = x + size_t(tok) * size_t(l.cols);
     float* const y_vec = y + size_t(tok) * size_t(rows);
 
-    __shared__ uint8_t s_loc[256];
-    __shared__ float s_val[256];
-    __shared__ uint16_t s_grp_end[LocalGroups];
-
     float acc[Rpt] = {};
-    const unsigned lower_mask = (1u << lane) - 1u;
 
-    for (int b = 0; b < l.n_blk; ++b) {
-        int total_nnz = 0;
-        #pragma unroll
-        for (int ib32 = 0; ib32 < 8; ++ib32) {
-            const int loc = ib32 * 32 + lane;
-            const float xv = x_vec[b * 256 + loc];
-            const bool nz = (xv != 0.0f);
-            const unsigned mask = __ballot_sync(0xffffffffu, nz);
-            if constexpr (GroupCols == 16) {
-                const int lo_nnz = __popc(mask & 0x0000ffffu);
-                const int hi_nnz = __popc(mask >> 16);
-                if (nz) {
-                    const int rank = __popc(mask & lower_mask);
-                    s_loc[total_nnz + rank] = static_cast<uint8_t>(loc);
-                    s_val[total_nnz + rank] = xv;
-                }
-                if (lane == 0) {
-                    s_grp_end[2 * ib32 + 0] = static_cast<uint16_t>(total_nnz + lo_nnz);
-                    s_grp_end[2 * ib32 + 1] = static_cast<uint16_t>(total_nnz + lo_nnz + hi_nnz);
-                }
-                total_nnz += lo_nnz + hi_nnz;
-            } else {
-                const int nnz = __popc(mask);
-                if (nz) {
-                    const int rank = __popc(mask & lower_mask);
-                    s_loc[total_nnz + rank] = static_cast<uint8_t>(loc);
-                    s_val[total_nnz + rank] = xv;
-                }
-                if (lane == 0) s_grp_end[ib32] = static_cast<uint16_t>(total_nnz + nnz);
-                total_nnz += nnz;
-            }
-        }
-        if (total_nnz == 0) continue;
-        __syncwarp();
-
+    for (int b = warp; b < l.n_blk; b += NW) {
+        bool d_loaded = false;
         if constexpr (Type == 10) {
-            const uint32_t* d_ptr = reinterpret_cast<const uint32_t*>(d_sec + size_t(b) * l.d_blk_stride);
             float d_val[4] = {}, dmin_val[4] = {};
+            const uint32_t* d_ptr = reinterpret_cast<const uint32_t*>(d_sec + size_t(b) * l.d_blk_stride);
             #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int r = r0 + k;
-                if (r < rows) {
-                    const uint32_t dd = d_ptr[r];
-                    d_val[k] = __half2float(__ushort_as_half(static_cast<uint16_t>(dd & 0xffffu)));
-                    dmin_val[k] = __half2float(__ushort_as_half(static_cast<uint16_t>(dd >> 16)));
-                }
-            }
-            int start = 0;
-            for (int lg = 0; lg < LocalGroups; ++lg) {
-                const int end = int(s_grp_end[lg]);
-                if (start == end) continue;
-                const uint8_t* sc_ptr = sc_sec + size_t(b * LocalGroups + lg) * l.sc_grp_stride;
-                float s_val_r[4] = {}, m_val_r[4] = {};
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const int r = r0 + k;
-                    if (r < rows) {
-                        const uint8_t sc = sc_ptr[r];
-                        s_val_r[k] = d_val[k] * float(sc & 15u);
-                        m_val_r[k] = dmin_val[k] * float(sc >> 4);
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const int base_c = b * 256 + ib32 * 32;
+                const float xv = x_vec[base_c + lane];
+                const unsigned mask = __ballot_sync(0xffffffffu, xv != 0.0f);
+                if (!mask) continue;
+
+                if (!d_loaded) {
+                    if (r0 + 3 < rows) {
+                        const uint4 dd4 = __ldg(reinterpret_cast<const uint4*>(d_ptr + r0));
+                        const uint32_t dd[4] = {dd4.x, dd4.y, dd4.z, dd4.w};
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            d_val[k] = __half2float(__ushort_as_half(static_cast<uint16_t>(dd[k] & 0xffffu)));
+                            dmin_val[k] = __half2float(__ushort_as_half(static_cast<uint16_t>(dd[k] >> 16)));
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const int r = r0 + k;
+                            if (r < rows) {
+                                const uint32_t dd = __ldg(d_ptr + r);
+                                d_val[k] = __half2float(__ushort_as_half(static_cast<uint16_t>(dd & 0xffffu)));
+                                dmin_val[k] = __half2float(__ushort_as_half(static_cast<uint16_t>(dd >> 16)));
+                            }
+                        }
                     }
+                    d_loaded = true;
                 }
-                float gsum[4] = {};
-                float gx = 0.0f;
-                for (int idx = start; idx < end; ++idx) {
-                    const int col = b * 256 + int(s_loc[idx]);
-                    const float xc = s_val[idx];
-                    gx += xc;
-                    if (valid_byte) {
-                        const uint8_t q4 = qs_sec[size_t(col) * l.qs_col_stride + size_t(byte_idx)];
-                        gsum[0] = fmaf(xc, float(q4 & 3u), gsum[0]);
-                        gsum[1] = fmaf(xc, float((q4 >> 2) & 3u), gsum[1]);
-                        gsum[2] = fmaf(xc, float((q4 >> 4) & 3u), gsum[2]);
-                        gsum[3] = fmaf(xc, float((q4 >> 6) & 3u), gsum[3]);
-                    }
-                }
+
                 #pragma unroll
-                for (int k = 0; k < 4; ++k)
-                    acc[k] = fmaf(s_val_r[k], gsum[k], fmaf(-m_val_r[k], gx, acc[k]));
-                start = end;
+                for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                    unsigned sub = half_idx == 0 ? (mask & 0x0000ffffu) : (mask & 0xffff0000u);
+                    if (!sub) continue;
+                    const int g = b * LocalGroups + 2 * ib32 + half_idx;
+                    const uint8_t* sc_ptr = sc_sec + size_t(g) * l.sc_grp_stride;
+                    float s_val_r[4] = {}, m_val_r[4] = {};
+                    if (r0 + 3 < rows) {
+                        const uint32_t sc4 = __ldg(reinterpret_cast<const uint32_t*>(sc_ptr + r0));
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const uint32_t sc = (sc4 >> (8 * k)) & 0xffu;
+                            s_val_r[k] = d_val[k] * float(sc & 15u);
+                            m_val_r[k] = dmin_val[k] * float(sc >> 4);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const int r = r0 + k;
+                            if (r < rows) {
+                                const uint8_t sc = __ldg(sc_ptr + r);
+                                s_val_r[k] = d_val[k] * float(sc & 15u);
+                                m_val_r[k] = dmin_val[k] * float(sc >> 4);
+                            }
+                        }
+                    }
+                    float gsum[4] = {};
+                    float gx = 0.0f;
+                    while (sub) {
+                        const int bit = __ffs(sub) - 1;
+                        sub &= sub - 1u;
+                        const float xc = __shfl_sync(0xffffffffu, xv, bit);
+                        gx += xc;
+                        if (valid_byte) {
+                            const int col = base_c + bit;
+                            const uint8_t q4 = __ldg(qs_sec + size_t(col) * l.qs_col_stride + size_t(byte_idx));
+                            gsum[0] = fmaf(xc, float(q4 & 3u), gsum[0]);
+                            gsum[1] = fmaf(xc, float((q4 >> 2) & 3u), gsum[1]);
+                            gsum[2] = fmaf(xc, float((q4 >> 4) & 3u), gsum[2]);
+                            gsum[3] = fmaf(xc, float((q4 >> 6) & 3u), gsum[3]);
+                        }
+                    }
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        acc[k] = fmaf(s_val_r[k], gsum[k], fmaf(-m_val_r[k], gx, acc[k]));
+                }
             }
         } else if constexpr (Type == 16 || Type == 17) {
-            const uint16_t* d_ptr = reinterpret_cast<const uint16_t*>(d_sec + size_t(b) * l.d_blk_stride);
             float d_val[3] = {};
+            const uint16_t* d_ptr = reinterpret_cast<const uint16_t*>(d_sec + size_t(b) * l.d_blk_stride);
             #pragma unroll
-            for (int k = 0; k < 3; ++k) {
-                const int r = r0 + k;
-                if (r < rows) d_val[k] = __half2float(__ushort_as_half(d_ptr[r])) * 0.25f;
-            }
-            int start = 0;
-            for (int lg = 0; lg < LocalGroups; ++lg) {
-                const int end = int(s_grp_end[lg]);
-                if (start == end) continue;
-                const uint8_t* sc_ptr = sc_sec + size_t(b * LocalGroups + lg) * l.sc_grp_stride;
-                float eff[3] = {};
-                #pragma unroll
-                for (int k = 0; k < 3; ++k) {
-                    const int r = r0 + k;
-                    if (r < rows) {
-                        const uint32_t sc = (uint32_t(sc_ptr[r >> 1]) >> (4 * (r & 1))) & 15u;
-                        eff[k] = d_val[k] * (0.5f + float(sc));
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const int base_c = b * 256 + ib32 * 32;
+                const float xv = x_vec[base_c + lane];
+                const unsigned mask = __ballot_sync(0xffffffffu, xv != 0.0f);
+                if (!mask) continue;
+
+                if (!d_loaded) {
+                    #pragma unroll
+                    for (int k = 0; k < 3; ++k) {
+                        const int r = r0 + k;
+                        if (r < rows) d_val[k] = __half2float(__ushort_as_half(__ldg(d_ptr + r))) * 0.25f;
                     }
+                    d_loaded = true;
                 }
-                float gsum[3] = {};
-                for (int idx = start; idx < end; ++idx) {
-                    const int col = b * 256 + int(s_loc[idx]);
-                    const float xc = s_val[idx];
-                    if (valid_byte) {
-                        const uint8_t code = qs_sec[size_t(col) * l.qs_col_stride + size_t(byte_idx)];
-                        const uint32_t w3 = __ldg(d_base6_lut + code);
-                        gsum[0] = fmaf(xc, float(static_cast<int8_t>(w3)), gsum[0]);
-                        gsum[1] = fmaf(xc, float(static_cast<int8_t>(w3 >> 8)), gsum[1]);
-                        gsum[2] = fmaf(xc, float(static_cast<int8_t>(w3 >> 16)), gsum[2]);
-                    }
-                }
+
+                constexpr int SubPasses = (Type == 17) ? 2 : 1;
                 #pragma unroll
-                for (int k = 0; k < 3; ++k) acc[k] = fmaf(eff[k], gsum[k], acc[k]);
-                start = end;
+                for (int sp = 0; sp < SubPasses; ++sp) {
+                    unsigned sub = (SubPasses == 1) ? mask : (sp == 0 ? (mask & 0x0000ffffu) : (mask & 0xffff0000u));
+                    if (!sub) continue;
+                    const int g = b * LocalGroups + ib32 * SubPasses + sp;
+                    const uint8_t* sc_ptr = sc_sec + size_t(g) * l.sc_grp_stride;
+                    float eff[3] = {};
+                    #pragma unroll
+                    for (int k = 0; k < 3; ++k) {
+                        const int r = r0 + k;
+                        if (r < rows) {
+                            const uint32_t sc = (uint32_t(__ldg(sc_ptr + (r >> 1))) >> (4 * (r & 1))) & 15u;
+                            eff[k] = d_val[k] * (0.5f + float(sc));
+                        }
+                    }
+                    float gsum[3] = {};
+                    while (sub) {
+                        const int bit = __ffs(sub) - 1;
+                        sub &= sub - 1u;
+                        const float xc = __shfl_sync(0xffffffffu, xv, bit);
+                        if (valid_byte) {
+                            const int col = base_c + bit;
+                            const uint8_t code = __ldg(qs_sec + size_t(col) * l.qs_col_stride + size_t(byte_idx));
+                            const uint32_t w3 = __ldg(d_base6_lut + code);
+                            gsum[0] = fmaf(xc, float(static_cast<int8_t>(w3)), gsum[0]);
+                            gsum[1] = fmaf(xc, float(static_cast<int8_t>(w3 >> 8)), gsum[1]);
+                            gsum[2] = fmaf(xc, float(static_cast<int8_t>(w3 >> 16)), gsum[2]);
+                        }
+                    }
+                    #pragma unroll
+                    for (int k = 0; k < 3; ++k) acc[k] = fmaf(eff[k], gsum[k], acc[k]);
+                }
             }
         } else {
             // type == 18 (IQ3_XXS)
-            const uint16_t* d_ptr = reinterpret_cast<const uint16_t*>(d_sec + size_t(b) * l.d_blk_stride);
             float d_val[2] = {};
+            const uint16_t* d_ptr = reinterpret_cast<const uint16_t*>(d_sec + size_t(b) * l.d_blk_stride);
             #pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                const int r = r0 + k;
-                if (r < rows) d_val[k] = __half2float(__ushort_as_half(d_ptr[r])) * 0.5f;
-            }
-            int start = 0;
-            for (int lg = 0; lg < LocalGroups; ++lg) {
-                const int end = int(s_grp_end[lg]);
-                if (start == end) continue;
-                const uint8_t* sc_ptr = sc_sec + size_t(b * LocalGroups + lg) * l.sc_grp_stride;
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const int base_c = b * 256 + ib32 * 32;
+                const float xv = x_vec[base_c + lane];
+                unsigned sub = __ballot_sync(0xffffffffu, xv != 0.0f);
+                if (!sub) continue;
+
+                if (!d_loaded) {
+                    if (r0 + 1 < rows) {
+                        const uint32_t dd = __ldg(reinterpret_cast<const uint32_t*>(d_ptr + r0));
+                        d_val[0] = __half2float(__ushort_as_half(static_cast<uint16_t>(dd & 0xffffu))) * 0.5f;
+                        d_val[1] = __half2float(__ushort_as_half(static_cast<uint16_t>(dd >> 16))) * 0.5f;
+                    } else if (r0 < rows) {
+                        d_val[0] = __half2float(__ushort_as_half(__ldg(d_ptr + r0))) * 0.5f;
+                    }
+                    d_loaded = true;
+                }
+
+                const int g = b * LocalGroups + ib32;
+                const uint8_t* sc_ptr = sc_sec + size_t(g) * l.sc_grp_stride;
                 float eff[2] = {};
                 if (valid_byte) {
-                    const uint8_t sc_byte = sc_ptr[byte_idx];
+                    const uint8_t sc_byte = __ldg(sc_ptr + byte_idx);
                     eff[0] = d_val[0] * (0.5f + float(sc_byte & 15u));
                     eff[1] = d_val[1] * (0.5f + float(sc_byte >> 4));
                 }
                 float gsum[2] = {};
-                for (int idx = start; idx < end; ++idx) {
-                    const int col = b * 256 + int(s_loc[idx]);
-                    const float xc = s_val[idx];
+                while (sub) {
+                    const int bit = __ffs(sub) - 1;
+                    sub &= sub - 1u;
+                    const float xc = __shfl_sync(0xffffffffu, xv, bit);
                     if (valid_byte) {
-                        const uint8_t packed = qs_sec[size_t(col) * l.qs_col_stride + size_t(byte_idx)];
+                        const int col = base_c + bit;
+                        const uint8_t packed = __ldg(qs_sec + size_t(col) * l.qs_col_stride + size_t(byte_idx));
                         gsum[0] = fmaf(xc, d_decode_iq3_nib_f(packed & 15u), gsum[0]);
                         gsum[1] = fmaf(xc, d_decode_iq3_nib_f(packed >> 4), gsum[1]);
                     }
                 }
                 acc[0] = fmaf(eff[0], gsum[0], acc[0]);
                 acc[1] = fmaf(eff[1], gsum[1], acc[1]);
-                start = end;
             }
         }
-        __syncwarp();
     }
 
-    #pragma unroll
-    for (int k = 0; k < Rpt; ++k) {
-        const int r = r0 + k;
-        if (r < rows) y_vec[r] = acc[k];
+    if constexpr (NW == 1) {
+        #pragma unroll
+        for (int k = 0; k < Rpt; ++k) {
+            const int r = r0 + k;
+            if (r < rows) y_vec[r] = acc[k];
+        }
+    } else {
+        __shared__ float s_part[NW][32 * Rpt];
+        #pragma unroll
+        for (int k = 0; k < Rpt; ++k) s_part[warp][lane * Rpt + k] = acc[k];
+        __syncthreads();
+        if (warp == 0) {
+            #pragma unroll
+            for (int k = 0; k < Rpt; ++k) {
+                const int r = r0 + k;
+                if (r < rows) {
+                    float total = s_part[0][lane * Rpt + k];
+                    #pragma unroll
+                    for (int w = 1; w < NW; ++w) total += s_part[w][lane * Rpt + k];
+                    y_vec[r] = total;
+                }
+            }
+        }
     }
 }
 
@@ -1019,7 +1062,13 @@ inline void sparse_w2_project(Weight w, const float* x, float* y, int tokens,
     auto launch = [&]<int Type, int Rpt>() {
         const int rows_per_block = 32 * Rpt;
         const dim3 grid((w.rows + rows_per_block - 1) / rows_per_block, tokens);
-        sparse_w2_detail::sparse_w2_gemv_kernel<Type><<<grid, 32, 0, stream>>>(w.data, routes, l, x, y);
+        if (tokens <= 32 && l.n_blk >= 16) {
+            sparse_w2_detail::sparse_w2_gemv_kernel<Type, 16><<<grid, dim3(32, 16), 0, stream>>>(w.data, routes, l, x, y);
+        } else if (l.n_blk >= 4) {
+            sparse_w2_detail::sparse_w2_gemv_kernel<Type, 4><<<grid, dim3(32, 4), 0, stream>>>(w.data, routes, l, x, y);
+        } else {
+            sparse_w2_detail::sparse_w2_gemv_kernel<Type, 1><<<grid, dim3(32, 1), 0, stream>>>(w.data, routes, l, x, y);
+        }
     };
     switch (w.type) {
     case 10: launch.template operator()<10, 4>(); break;
