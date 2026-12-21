@@ -198,6 +198,10 @@ int main() {
         // 4 hot misses (heat 1.80) must zero-copy promote; 2 borderline misses (heat 0.30 < 0.50) must NOT promote.
         if (int r = check(promos.size() == 4, "exactly 4 hot misses must zero-copy promote", 17)) return r;
         if (int r = check(restores.size() == 2, "2 below-threshold misses must return cleanly", 18)) return r;
+        for (const auto& rs : restores) {
+            if (int r = check(rs.keep_staged && !rs.restore_weights,
+                              "cold/free below-threshold rows must keep staged weights at score=0", 18)) return r;
+        }
         if (int r = check(bp_clears.size() == 4, "all 4 bypass rows must be cleared", 19)) return r;
         for (const auto& pr : promos) {
             if (int r = check(vram_weight[pr.row] == pr.new_key && owner[pr.row] == pr.new_key,
@@ -318,7 +322,8 @@ int main() {
 
             PrefillStagingRing::PoolSnapshot snap{kBypass, kRows, owner.data(), score.data(),
                                                   stamp.data(), row_usage.data(), call, {}};
-            ring.begin_chunk(0, snap, chunk_tokens, misses, cfg);
+            const bool is_final = (step % 3 == 2);
+            ring.begin_chunk(0, snap, chunk_tokens, misses, cfg, is_final);
 
             // Simulate staging writes into assigned rows (borrowed + bypass).
             for (const auto& a : ring.assignments) {
@@ -355,7 +360,7 @@ int main() {
             std::vector<PrefillStagingRing::Promotion> promos;
             std::vector<PrefillStagingRing::Restore> restores;
             std::vector<PrefillStagingRing::BypassSlot> bp_clears;
-            ring.finish_chunk(cfg, promos, restores, bp_clears);
+            ring.finish_chunk(cfg, promos, restores, bp_clears, is_final);
 
             for (const auto& pr : promos) {
                 score[pr.row] = pr.new_score;
@@ -363,6 +368,7 @@ int main() {
                 ++total_zc_promos;
             }
             for (const auto& rs : restores) {
+                if (rs.keep_staged) continue;
                 if (rs.staged_key >= 0 && row_of[rs.staged_key] == rs.row) row_of[rs.staged_key] = -1;
                 if (rs.restore_weights && rs.orig_key >= 0 && row_of[rs.orig_key] < 0) {
                     owner[rs.row] = rs.orig_key;
@@ -464,6 +470,56 @@ int main() {
             apply_prefill_recency_routes(heat.data(), 4, routes.data(), 16000, 1, true, off);
             if (int r = check(std::fabs(heat[0] - 14000.0f) < 1e-3f && std::fabs(heat[1] - 2000.0f) < 1e-3f,
                               "recency opt-out must fall back to flat counts", 46)) return r;
+        }
+    }
+
+    // 6. Multi-layer cyclic Belady ordering & non-final chunk keep_staged invariant.
+    {
+        constexpr int kLayers = 8;
+        constexpr int kExperts = 16;
+        constexpr int kRows = 16; // 0 bypass, 16 resident rows shared across 8 layers
+        std::vector<int> owner(kRows, -1);
+        std::vector<uint16_t> score(kRows, 0);
+        std::vector<uint32_t> stamp(kRows, 0);
+        std::vector<float> row_usage(kRows, 0.0f);
+        // Layer 6 (L+1, about to run next!) has OLDER stamp (10) than Layer 4 (L-1, just ran, stamp 17).
+        // Cyclic Belady MUST borrow Layer 4 first and preserve Layer 6.
+        for (int l = 0; l < kLayers; ++l) {
+            owner[2 * l]     = l * kExperts + 0;
+            owner[2 * l + 1] = l * kExperts + 1;
+            // Layer 5 is current (stamp 20 -> pinned); Layer 4 ran at 19; Layer 6 ran at 12 (oldest!).
+            const uint32_t st = (l == 5) ? 20u : (l <= 4 ? uint32_t(15 + l) : uint32_t(6 + l));
+            stamp[2 * l] = st;
+            stamp[2 * l + 1] = st;
+        }
+        PrefillStageConfig cfg{};
+        cfg.max_borrow_frac = 0.25f; // 4 slots
+        cfg.min_resident_keep = 4;
+        std::vector<PrefillStagingRing::MissInput> misses = {
+            {2, 5 * kExperts + 2, 2.0f}, {3, 5 * kExperts + 3, 1.8f},
+            {4, 5 * kExperts + 4, 1.5f}, {5, 5 * kExperts + 5, 1.2f},
+        };
+        PrefillStagingRing::PoolSnapshot snap{0, kRows, owner.data(), score.data(),
+                                              stamp.data(), row_usage.data(), 20u, {},
+                                              /*cur_layer=*/5, kLayers, kExperts};
+        PrefillStagingRing ring;
+        ring.begin_chunk(0, snap, 256, misses, cfg, /*is_final_chunk=*/false);
+        if (int r = check(ring.borrowed.size() == 4, "must borrow 4 cold rows", 47)) return r;
+        // Borrowed rows must come from layers 4 and 3 (farthest in future), NEVER layer 6 (L+1).
+        for (const auto& bs : ring.borrowed) {
+            const int orig_layer = bs.orig_key / kExperts;
+            if (int r = check(orig_layer == 4 || orig_layer == 3,
+                              "cyclic Belady must borrow L-1/L-2 before L+1", 48)) return r;
+        }
+        std::vector<PrefillStagingRing::Promotion> promos;
+        std::vector<PrefillStagingRing::Restore> restores;
+        std::vector<PrefillStagingRing::BypassSlot> bp_clears;
+        ring.finish_chunk(cfg, promos, restores, bp_clears, /*is_final_chunk=*/false);
+        if (int r = check(promos.empty() && restores.size() == 4,
+                          "non-final chunk must not lock early-prompt misses at decode-hot score", 49)) return r;
+        for (const auto& rs : restores) {
+            if (int r = check(rs.keep_staged && !rs.restore_weights,
+                              "non-final cold rows must keep staged weights resident at score=0", 50)) return r;
         }
     }
 

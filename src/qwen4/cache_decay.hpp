@@ -237,6 +237,7 @@ struct PrefillStagingRing {
         uint32_t orig_stamp = 0;
         float orig_usage = -1.0f;
         bool restore_weights = false; // true when orig_key >= 0 && orig_score > 0 (hot resident)
+        bool keep_staged = false;     // true when orig was free/cold: keep newly staged expert at score=0
     };
 
     struct MissInput {
@@ -254,6 +255,9 @@ struct PrefillStagingRing {
         const float* row_usage = nullptr;  // [rows]
         uint32_t current_call = 0;
         std::function<bool(int key)> can_borrow_key; // optional filter (e.g. RAM-backed check)
+        int cur_layer = -1;  // optional layer id for cyclic Belady farthest-layer ordering on score==0 rows
+        int n_layers = 0;
+        int n_experts = 0;
     };
 
     int pool_idx = -1;
@@ -279,7 +283,8 @@ struct PrefillStagingRing {
     // - Places the coldest misses into base `[0 .. bypass_rows)` transient slots (0 resident evictions).
     // - Returns any remaining misses in `overflow` for standard pool eviction.
     void begin_chunk(int pool_id, const PoolSnapshot& snap, int chunk_tokens,
-                     std::vector<MissInput> misses, const PrefillStageConfig& cfg = {}) {
+                     std::vector<MissInput> misses, const PrefillStageConfig& cfg = {},
+                     bool is_final_chunk = true) {
         reset();
         if (misses.empty() || snap.rows <= snap.bypass_rows || !snap.owner || !snap.score || !snap.stamp) {
             overflow = std::move(misses);
@@ -305,7 +310,14 @@ struct PrefillStagingRing {
             borrow_cands.push_back(r);
         }
 
-        // Order borrow candidates coldest-first: empty -> score==0 -> lowest usage -> lowest score -> oldest stamp.
+        // Order borrow candidates coldest-first: empty -> score==0 (Belady farthest-layer first
+        // when multi-layer pool metadata is provided, avoiding cyclic LRU thrashing of L+1)
+        // -> lowest usage -> lowest score -> oldest stamp.
+        const bool use_cyclic_belady = (snap.cur_layer >= 0 && snap.n_layers > 1 && snap.n_experts > 0);
+        auto cyclic_back_dist = [&](int r) -> int {
+            const int layer = snap.owner[r] / snap.n_experts;
+            return ((snap.cur_layer - 1 - layer) % snap.n_layers + snap.n_layers) % snap.n_layers;
+        };
         auto row_eff_usage = [&](int r) -> float {
             if (snap.owner[r] < 0) return -1.0f;
             if (snap.score[r] == 0) return 0.0f;
@@ -317,6 +329,11 @@ struct PrefillStagingRing {
             if (ea != eb) return ea;
             const bool ca = (snap.score[a] == 0), cb = (snap.score[b] == 0);
             if (ca != cb) return ca;
+            if (ca && !ea && use_cyclic_belady) {
+                const int da = cyclic_back_dist(a), db = cyclic_back_dist(b);
+                if (da != db) return da < db;
+                return a < b;
+            }
             const float ua = row_eff_usage(a), ub = row_eff_usage(b);
             if (ua != ub) return ua < ub;
             if (snap.score[a] != snap.score[b]) return snap.score[a] < snap.score[b];
@@ -329,9 +346,11 @@ struct PrefillStagingRing {
             chunk_tokens, static_cast<int>(misses.size()), cfg);
 
         // Even when base bypass slots could fit all misses, allow borrowing up to promotable
-        // candidates (still strictly within the safe fraction & keep floor) when both dynamic_ring
-        // and zero_copy_promote are enabled so hot misses land directly in resident rows.
-        if (cfg.dynamic_ring && cfg.zero_copy_promote && borrow_n < static_cast<int>(borrow_cands.size())) {
+        // candidates on the final chunk (still strictly within the safe fraction & keep floor)
+        // when both dynamic_ring and zero_copy_promote are enabled so hot tail misses land
+        // directly in resident rows without a second copy.
+        if (is_final_chunk && cfg.dynamic_ring && cfg.zero_copy_promote &&
+            borrow_n < static_cast<int>(borrow_cands.size())) {
             const float clamped_frac = std::clamp(cfg.max_borrow_frac, 0.0f, 0.50f);
             const int frac_cap = static_cast<int>(std::floor(static_cast<float>(resident_slots) * clamped_frac));
             const int keep_cap = std::max(0, resident_slots - std::max(0, cfg.min_resident_keep));
@@ -400,17 +419,19 @@ struct PrefillStagingRing {
     void finish_chunk(const PrefillStageConfig& cfg,
                       std::vector<Promotion>& promotions_out,
                       std::vector<Restore>& restores_out,
-                      std::vector<BypassSlot>& bypass_clears_out) {
+                      std::vector<BypassSlot>& bypass_clears_out,
+                      bool is_final_chunk = true) {
         promotions_out.clear();
         restores_out.clear();
         bypass_clears_out = bypass_used;
 
         for (auto& bs : borrowed) {
             if (bs.staged_key < 0) continue; // borrowed but unused: original resident untouched
-            const float vic_u = (bs.orig_key < 0 || bs.orig_score == 0)
+            const bool orig_hot = (bs.orig_key >= 0 && bs.orig_score > 0);
+            const float vic_u = !orig_hot
                 ? 0.0f
                 : (bs.orig_usage >= 0.0f ? bs.orig_usage : static_cast<float>(bs.orig_score) / 64.0f);
-            const bool can_promote = cfg.zero_copy_promote && (
+            const bool can_promote = cfg.zero_copy_promote && is_final_chunk && (
                 (bs.orig_key < 0 && bs.staged_heat >= cfg.promote_min) ||
                 should_admit_vram(bs.staged_heat, vic_u, cfg.promote_min, cfg.promote_margin));
             if (can_promote) {
@@ -419,9 +440,11 @@ struct PrefillStagingRing {
                     std::clamp<int>(static_cast<int>(bs.staged_heat * 64.0f), 64, 512));
                 promotions_out.push_back({bs.row, bs.staged_key, bs.orig_key, bs.staged_heat, new_sc});
             } else {
-                const bool need_restore = (bs.orig_key >= 0 && bs.orig_score > 0);
+                const bool need_restore = orig_hot;
+                const bool keep_staged = !orig_hot;
                 restores_out.push_back({
-                    bs.row, bs.staged_key, bs.orig_key, bs.orig_score, bs.orig_stamp, bs.orig_usage, need_restore
+                    bs.row, bs.staged_key, bs.orig_key, bs.orig_score, bs.orig_stamp, bs.orig_usage,
+                    need_restore, keep_staged
                 });
             }
         }

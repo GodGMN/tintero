@@ -21758,13 +21758,18 @@ struct GpuModel::Impl {
                 snap.stamp = P.stamp.data();
                 snap.row_usage = P.row_usage.empty() ? nullptr : P.row_usage.data();
                 snap.current_call = cache.call;
+                snap.cur_layer = L.id;
+                snap.n_layers = static_cast<int>(layers.size());
+                snap.n_experts = n_experts;
                 if (cache.coop_tier && host_store.active && !host_store.all_in_ram) {
                     snap.can_borrow_key = [this](int ok) {
                         const int ol = cache.offload_layer[ok / n_experts];
                         return ol >= 0 && host_store.has_in_ram(ol, ok % n_experts);
                     };
                 }
-                cache.active_prefill_ring.begin_chunk(pi, snap, M, std::move(unique_misses), cache.prefill_stage_cfg);
+                cache.active_prefill_ring.begin_chunk(
+                    pi, snap, M, std::move(unique_misses), cache.prefill_stage_cfg,
+                    cache.is_final_prefill_chunk);
                 cache.prefill_stage_borrowed += static_cast<long>(cache.active_prefill_ring.borrowed.size());
 
                 for (const auto& a : cache.active_prefill_ring.assignments) {
@@ -22122,7 +22127,8 @@ struct GpuModel::Impl {
         std::vector<qwen4::PrefillStagingRing::Promotion> promos;
         std::vector<qwen4::PrefillStagingRing::Restore> restores;
         std::vector<qwen4::PrefillStagingRing::BypassSlot> bypass_clears;
-        cache.active_prefill_ring.finish_chunk(cache.prefill_stage_cfg, promos, restores, bypass_clears);
+        cache.active_prefill_ring.finish_chunk(
+            cache.prefill_stage_cfg, promos, restores, bypass_clears, cache.is_final_prefill_chunk);
 
         std::vector<int2> post_updates;
         post_updates.reserve(bypass_clears.size() + restores.size() * 2);
@@ -22159,10 +22165,9 @@ struct GpuModel::Impl {
         for (const auto& rs : restores) {
             const int r = rs.row;
             if (r < P.bypass_rows || r >= P.rows) continue;
-            if (rs.staged_key >= 0 && cache.row_of[rs.staged_key] == r) {
-                cache.row_of[rs.staged_key] = -1;
-                post_updates.push_back(make_int2(rs.staged_key, -1));
-            }
+            // Free/cold borrowed slots keep the freshly-uploaded expert resident at score=0
+            // (zero wasted PCIe traffic and zero empty VRAM slots left behind).
+            if (rs.keep_staged) continue;
             bool restored_orig = false;
             if (rs.restore_weights && rs.orig_key >= 0 && cache.row_of[rs.orig_key] < 0 && host_store.active) {
                 const int orig_l = rs.orig_key / n_experts;
@@ -22171,6 +22176,10 @@ struct GpuModel::Impl {
                 const int hslot = (ol >= 0) ? host_store.loc[size_t(ol) * n_experts + orig_e] : -1;
                 if (hslot >= 0) {
                     ensure_wait_moe();
+                    if (rs.staged_key >= 0 && cache.row_of[rs.staged_key] == r) {
+                        cache.row_of[rs.staged_key] = -1;
+                        post_updates.push_back(make_int2(rs.staged_key, -1));
+                    }
                     auto& HP = host_store.pools[host_store.layer_pool[ol]];
                     const size_t nbytes = host_store.disk[size_t(ol) * n_experts + orig_e].slot_bytes();
                     const uint8_t* src = HP.slot_ptr(hslot);
@@ -22193,6 +22202,15 @@ struct GpuModel::Impl {
                 }
             }
             if (!restored_orig) {
+                // Host RAM does not hold orig_key; keep the freshly-staged expert resident at score=0
+                // instead of wiping the VRAM row empty.
+                if (rs.staged_key >= 0 && cache.row_of[rs.staged_key] == r && P.owner[r] == rs.staged_key) {
+                    continue;
+                }
+                if (rs.staged_key >= 0 && cache.row_of[rs.staged_key] == r) {
+                    cache.row_of[rs.staged_key] = -1;
+                    post_updates.push_back(make_int2(rs.staged_key, -1));
+                }
                 const int old_b = score_bucket(P.score[r]);
                 if (P.score_buckets[old_b] > 0) --P.score_buckets[old_b];
                 P.owner[r] = -1;
