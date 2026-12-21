@@ -29,6 +29,10 @@ public:
     size_t cache_bytes() const;
     Traffic traffic() const;
     std::vector<float> forward(std::span<const int> tokens, bool logits = true);
+    bool verify_supported() const;
+    int verify_max_tokens() const;
+    std::vector<float> verify(std::span<const int> tokens);
+    void rollback_verify(int keep);
     void save_prefix();
     void restore_prefix();
 
