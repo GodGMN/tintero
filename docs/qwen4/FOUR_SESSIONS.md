@@ -8,6 +8,83 @@ The tested model is Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS with Q8_0 n-grams.
 Single requests, FP16, Q8-recent, DFlash, ablation, live adapters, CPU
 expert caching and unsupported verification widths skip this grouping.
 
+## One, two and four active agents at 256K
+
+Measured on commit `5797bf0e` with the same four-slot HIP engine at
+all three widths. Each active request used 262,144 independent input
+tokens, Q8 KV, three MTP steps and 513 output tokens. Rates are in
+tokens per second. Each row summarizes five synchronized rounds after
+a 33-token warm-up and a serial control for each active request.
+
+| Active agents | Decode per agent, median | Slowest decode | Group incl. TTFT | TTFT, ms | MTP accepted | VRAM, GiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 197.83 | 197.69 | 193.73 | 60.28 | 74.78% | 30.98 |
+| 2 | 142.49 | 139.09 | 274.09 | 84.07 | 78.79% | 31.12 |
+| 4 | 79.15 | 74.74 | 307.05 | 139.65 | 78.75% | 31.38 |
+
+Individual decode measures 512 tokens after the first token. The group
+rate includes the first token and runs from the earliest submission
+to the last completion. The slowest decode is the minimum over every
+request in the five rounds. VRAM is the highest post-round sample.
+The memory figures apply to an engine configured for four slots even
+when some are idle.
+
+The first task implements an LRU cache. Its median decode rates with
+one, two and four agents were 197.83, 139.47, 77.78 tok/s respectively.
+The second task implements a CSV parser. Four agents add shortest paths
+and a merge of sorted iterators. Task mix and concurrency both affect
+the medians. These synthetic coding prompts measure generation speed.
+They do not score code quality.
+
+The two-agent task medians were 139.47 and 145.60 tok/s. With four
+agents they were 77.78, 80.33, 79.56 and 79.14 tok/s. All five rounds
+at one and two agents cleared 80 tok/s for every active request.
+None of the four-agent rounds did. The fourth four-way round dropped
+to 292.05 tok/s in aggregate and 74.74 tok/s for the slowest request.
+It remains in the table. At two and four agents the same tasks run
+serially delivered 199.88 and 195.73 tok/s including TTFT.
+
+All 35 outputs matched their resident serial controls. At each width,
+the token digest and both MTP counts for each task also matched the
+four-way reference. All measured requests reused the entire prompt.
+Fresh staged preparation of the four independent inputs took
+248.04 s in total. The smaller runs loaded 260,096
+positions per active agent from the same archive and read the last
+2,048 before warm-up. These costs are excluded from the table.
+
+### Reproduce the width comparison
+
+Use an idle R9700 with a Release HIP build for gfx1201. Set `MODEL` to
+the first GGUF shard and `VRAM` to the GPU's sysfs `mem_info_vram_used`
+counter. Use the same binary and environment throughout. The driver
+sets a 120,000-token cap per prefill and leaves the engine configured
+for four slots. Allow about 13 GiB of disk for the independent prefixes.
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4
+export TINTERO_QWEN4_MTP_MIN_P=0.55 TINTERO_QWEN4_MTP_STEPS=3
+export TINTERO_QWEN4_RDNA4_GROUP_PROXY=1 TINTERO_QWEN4_RDNA4_PACKED_Q5=1 TINTERO_QWEN4_RDNA4_DIRECT_QSA=1
+export TINTERO_QWEN4_RDNA4_BATCH_IQ=1 TINTERO_QWEN4_RDNA4_BATCH_ROUTER=1 TINTERO_QWEN4_RDNA4_BATCH_DRAFT=1 TINTERO_QWEN4_RDNA4_BATCH_MIXER=1
+export TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 TINTERO_QWEN4_PLE_STATS=1
+export TINTERO_QWEN4_RDNA4_BATCH_PLE=1 TINTERO_QWEN4_RDNA4_BATCH_RECURRENT=1 TINTERO_QWEN4_RDNA4_BATCH_ROLLBACK=1
+export TINTERO_QWEN4_RDNA4_SHARED_HEAD=1
+export TINTERO_QWEN4_RDNA4_BATCH_VERIFY=1
+work=$(mktemp -d)
+for n in 4 1 2; do
+    extra=()
+    if [ "$n" != 4 ]; then
+        extra=(--resume --reference "$work/4.jsonl")
+    fi
+    python3 tools/qwen4_four_bench.py --engine build/tintero --model "$MODEL" \
+        --archive "$work/archive" --log "$work/$n.log" --vram "$VRAM" \
+        --independent --serial --agents "$n" --k 256 --tokens 513 --rounds 5 \
+        "${extra[@]}" > "$work/$n.jsonl" || exit 1
+done
+```
+
+The sections below document earlier development runs. They use
+different revisions, prompt layouts and output lengths.
+
 ## What changes
 
 In each round the host uploads one array of positions. The engine
