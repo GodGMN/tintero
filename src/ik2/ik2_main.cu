@@ -5495,7 +5495,7 @@ int main(int argc, char** argv) {
             };
             if (spec_on) {
                 sctl.reset_request(!greedy);
-                if (sctl.suffix_on) sctl.suffix.sync(hist.data(), hist.size(), /*verify_prefix=*/true);
+                if (sctl.suffix_on) sctl.sync_suffix(hist.data(), hist.size(), /*verify_prefix=*/true, /*is_prompt=*/true);
             }
             size_t next_placement = hist.size() + kPlacementInterval;
             for (int i = 0; i < max_new; ++i) {
@@ -5610,22 +5610,30 @@ int main(int argc, char** argv) {
                              suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
             if (spec_on && env_enabled("IK2_STATS")) {
                 const int wtop = std::min(sctl.wmax, kBlockMax);
-                std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..%d:",
+                const auto& pst = sctl.pace.stats();
+                std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; "
+                             "pauses %llu (%llu tok, probes %llu/%llu); suffix %llu win (%llu skip, %llu/%llu acc); "
+                             "pace %.2f vs %.2f ms/tok; win %.1f ms (2..%d:",
                              (unsigned long long) sctl.steps, (unsigned long long) sctl.accepted,
                              (unsigned long long) sctl.drafted,
                              sctl.steps ? 1.0 + (double) sctl.accepted / sctl.steps : 0.0,
                              (unsigned long long) sctl.plain,
+                             (unsigned long long) pst.pauses_triggered, (unsigned long long) pst.paused_tokens,
+                             (unsigned long long) pst.probes_succeeded, (unsigned long long) pst.probes_started,
                              (unsigned long long) sctl.suf_steps, (unsigned long long) sctl.suf_skip,
                              (unsigned long long) sctl.suf_accepted, (unsigned long long) sctl.suf_drafted,
+                             sctl.pace.spec_ms_per_tok(), sctl.pace.serial_ms_per_tok(),
                              sctl.c[wtop] * 1e3, wtop);
                 for (int b = 2; b <= wtop; ++b) std::fprintf(stderr, " %.1f", sctl.c[b] * 1e3);
                 std::fprintf(stderr, "), plain %.1f ms\n", sctl.c_plain * 1e3);
             }
             const double decode_end = now();
-            if (spec_metrics_on)
+            if (spec_metrics_on) {
                 tintero::write_spec_metrics(stderr, "ik2", "serve", n_out,
                                            {{draft_mode, &draft_metrics}, {"adaptive_suffix", &lookup_metrics},
                                             {"suffix", &suffix_metrics}});
+                if (spec_on) tintero::write_spec_pace_metrics(stderr, "ik2", "serve", sctl.pace);
+            }
             // Fields 6-7: drafts accepted / offered by the drafter (DFlash2 or MTP, its adaptive suffix windows
             // included) plus IK2_SUFFIX's suffix verification; the two never draft the same token.
             // Fields 9-12: the request's expert-cache decode hits and lookups, then the MiB of experts it
@@ -5843,7 +5851,7 @@ int main(int argc, char** argv) {
             ctl.wmax = ik2::plan_served_block(served.max_block_tokens, batch_width, ctl.wmax).clamped_wmax;
         ctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         std::vector<int> spec_hist = prompt;
-        if (ctl.suffix_on) ctl.suffix.sync(spec_hist.data(), spec_hist.size(), /*verify_prefix=*/true);
+        if (ctl.suffix_on) ctl.sync_suffix(spec_hist.data(), spec_hist.size(), /*verify_prefix=*/true, /*is_prompt=*/true);
         int anchor = first_best, P = (int) prompt.size();
         out.push_back(anchor);
         const SampleCfg sc;
@@ -5885,13 +5893,19 @@ int main(int argc, char** argv) {
         }
         if (env_enabled("IK2_STATS")) {
             const int wtop = std::min(ctl.wmax, kBlockMax);
-            std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..%d:",
+            const auto& pst = ctl.pace.stats();
+            std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; "
+                         "pauses %llu (%llu tok, probes %llu/%llu); suffix %llu win (%llu skip, %llu/%llu acc); "
+                         "pace %.2f vs %.2f ms/tok; win %.1f ms (2..%d:",
                          (unsigned long long) ctl.steps, (unsigned long long) ctl.accepted,
                          (unsigned long long) ctl.drafted,
                          ctl.steps ? 1.0 + (double) ctl.accepted / ctl.steps : 0.0,
                          (unsigned long long) ctl.plain,
+                         (unsigned long long) pst.pauses_triggered, (unsigned long long) pst.paused_tokens,
+                         (unsigned long long) pst.probes_succeeded, (unsigned long long) pst.probes_started,
                          (unsigned long long) ctl.suf_steps, (unsigned long long) ctl.suf_skip,
                          (unsigned long long) ctl.suf_accepted, (unsigned long long) ctl.suf_drafted,
+                         ctl.pace.spec_ms_per_tok(), ctl.pace.serial_ms_per_tok(),
                          ctl.c[wtop] * 1e3, wtop);
             for (int b = 2; b <= wtop; ++b) std::fprintf(stderr, " %.1f", ctl.c[b] * 1e3);
             std::fprintf(stderr, "), plain %.1f ms\n", ctl.c_plain * 1e3);
@@ -6033,6 +6047,8 @@ int main(int argc, char** argv) {
         tintero::write_spec_metrics(stderr, "ik2", "cli", out.size(),
                                    {{mode, &draft_metrics},
                                     {"adaptive_suffix", &lookup_metrics}, {"suffix", &suffix_metrics}});
+        if (drafter && (ctl.steps || ctl.plain))
+            tintero::write_spec_pace_metrics(stderr, "ik2", "cli", ctl.pace);
     }
     if (drafter && (ctl.steps || ctl.plain)) {
         const int wtop = std::min(ctl.wmax, kBlockMax);

@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "cache.hpp"
 #include "kernels.cuh"
+#include "suffix_draft.hpp"
 
 #include <cstdio>
 
@@ -98,7 +99,11 @@ struct State {
     Cache host;
 };
 
-constexpr size_t recurrent_bytes = 32 * size_t(state_size + channels * 3) * sizeof(float);
+constexpr size_t recurrent_layers = 32;
+constexpr size_t recurrent_bytes = recurrent_layers * size_t(state_size + channels * 3) * sizeof(float);
+constexpr size_t verify_gdp_stride = size_t(kVerifyMaxTokens) * size_t(channels + heads + heads * 3);
+constexpr size_t verify_gdp_bytes = recurrent_layers * verify_gdp_stride * sizeof(float);
+constexpr size_t verify_logits_bytes = size_t(kVerifyMaxTokens) * size_t(vocab) * sizeof(float);
 constexpr size_t MiB = 1u << 20;
 
 void upload(void* dst, const void* src, size_t n) {
@@ -120,6 +125,9 @@ struct Engine::Impl {
     Model model;
     int context, batch, pos = 0, saved = -1;
     Device dense, workspace, rec, checkpoint, kv, slots, scratch;
+    Device verify_rec, verify_gdp, verify_logits;
+    bool verify_ready = false;
+    int verify_pos0 = -1, verify_len = 0;
     Workspace w;
     std::array<State, layers> states;
     std::vector<uint8_t> embeddings;
@@ -168,8 +176,19 @@ struct Engine::Impl {
                size_t(std::max(0, max_unique-capacity))*max_pair + reserve > free) --capacity;
         if (capacity < selected) throw std::runtime_error("insufficient VRAM for NemoChonk expert cache");
         slot_bytes = capacity*model.expert_set_bytes;
+        const size_t scratch_bytes = std::max(0, max_unique-capacity)*max_pair;
         slots.allocate(slot_bytes);
-        scratch.allocate(std::max(0, max_unique-capacity)*max_pair);
+        scratch.allocate(scratch_bytes);
+        const size_t verify_bytes = recurrent_bytes + verify_gdp_bytes + verify_logits_bytes;
+        size_t free_after = 0, total_after = 0;
+        check(cudaMemGetInfo(&free_after, &total_after));
+        const size_t used_vram = required + slot_bytes + scratch_bytes;
+        if (batch >= 2 && used_vram + verify_bytes <= limits.vram && free_after >= verify_bytes + 64 * MiB) {
+            verify_rec.allocate(recurrent_bytes);
+            verify_gdp.allocate(verify_gdp_bytes);
+            verify_logits.allocate(verify_logits_bytes);
+            verify_ready = true;
+        }
         auto* current = slots.as<uint8_t>();
         auto* r = rec.as<float>();
         auto* keys = kv.as<half>();
@@ -191,8 +210,8 @@ struct Engine::Impl {
                 current += capacity*b.pair_size();
             }
         }
-        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB\n",
-                     ctx, batch, capacity, double(slot_bytes)/MiB);
+        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB spec_verify=%s\n",
+                     ctx, batch, capacity, double(slot_bytes)/MiB, verify_ready ? "on" : "off");
         reset();
     }
 
@@ -200,12 +219,31 @@ struct Engine::Impl {
         check(cudaMemsetAsync(rec.ptr, 0, recurrent_bytes));
         pos = 0;
         saved = -1;
+        verify_pos0 = -1;
+        verify_len = 0;
     }
 
-    void gdp(const Layer& b, State& s, int n) {
+    float* verify_gdp_base(int rec_idx) const {
+        return verify_gdp.as<float>() + size_t(rec_idx) * verify_gdp_stride;
+    }
+
+    void gdp(const Layer& b, State& s, int n, int rec_idx = -1, bool record_verify = false) {
         w.mv(b.gate, w.x, w.gate, n);
         w.mv(b.alpha, w.x, w.alpha, n);
         w.mv(b.beta, w.x, w.beta, n);
+        if (record_verify && rec_idx >= 0) {
+            float* dst = verify_gdp_base(rec_idx);
+            float* rq = dst;
+            float* rk = rq + size_t(kVerifyMaxTokens) * width;
+            float* rv = rk + size_t(kVerifyMaxTokens) * 9216;
+            float* ralpha = rv + size_t(kVerifyMaxTokens) * 4608;
+            float* rbeta = ralpha + size_t(kVerifyMaxTokens) * heads;
+            check(cudaMemcpyAsync(rq, w.q, size_t(n) * width * sizeof(float), cudaMemcpyDeviceToDevice));
+            check(cudaMemcpyAsync(rk, w.k, size_t(n) * 9216 * sizeof(float), cudaMemcpyDeviceToDevice));
+            check(cudaMemcpyAsync(rv, w.v, size_t(n) * 4608 * sizeof(float), cudaMemcpyDeviceToDevice));
+            check(cudaMemcpyAsync(ralpha, w.alpha, size_t(n) * heads * sizeof(float), cudaMemcpyDeviceToDevice));
+            check(cudaMemcpyAsync(rbeta, w.beta, size_t(n) * heads * 3 * sizeof(float), cudaMemcpyDeviceToDevice));
+        }
         convolution<<<channels/256,256>>>(s.history, b.conv.f32(), w.q, w.k, w.v, w.mixed, n);
         l2_queries_keys<<<dim3(heads*4,n),128>>>(w.mixed);
         recurrent<<<dim3(heads,16), dim3(32,4)>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
@@ -287,13 +325,14 @@ struct Engine::Impl {
         w.mv(b.expand, w.x, w.extra, n);
     }
 
-    void chunk(std::span<const int> tokens) {
+    void chunk(std::span<const int> tokens, bool record_verify = false) {
         const int n = int(tokens.size());
         const size_t stride = model.input.stride / vocab;
         for (int t = 0; t < n; ++t)
             std::memcpy(embeddings.data() + t*stride, model.input.data + tokens[t]*stride, stride);
         upload(w.embeddings, embeddings.data(), n*stride);
         embed<<<n,256>>>(w.embeddings, w.streams);
+        int rec_idx = 0;
         for (int l = 0; l < layers; ++l) {
             const Layer& b = model.block[l];
             State& s = states[l];
@@ -305,7 +344,7 @@ struct Engine::Impl {
             w.mv(b.q, w.x, w.q, n);
             w.mv(b.k, w.x, w.k, n);
             w.mv(b.v, w.x, w.v, n);
-            if (b.recurrent()) gdp(b, s, n);
+            if (b.recurrent()) gdp(b, s, n, rec_idx++, record_verify);
             else mqa(b, s, n);
             w.mv(b.out, w.out, w.x, n);
             write(w.streams, b.attn, w.x, nullptr, n);
@@ -326,6 +365,8 @@ struct Engine::Impl {
             throw std::invalid_argument("NemoChonk context exceeded or empty input");
         for (int token : tokens)
             if (token < 0 || token >= vocab) throw std::invalid_argument("invalid NemoChonk token");
+        verify_pos0 = -1;
+        verify_len = 0;
         size_t n = 0;
         while (!tokens.empty()) {
             n = std::min(tokens.size(), size_t(batch));
@@ -339,6 +380,62 @@ struct Engine::Impl {
         check(cudaMemcpy(result.data(), w.logits, vocab*sizeof(float), cudaMemcpyDeviceToHost));
         return result;
     }
+
+    // Speculative verification hook: snapshot recurrent state, run `tokens` in one chunk,
+    // return logits for every position [0..n-1], and record per-layer GDP inputs for exact rollback.
+    std::vector<float> verify(std::span<const int> tokens) {
+        const int max_n = std::min(kVerifyMaxTokens, batch);
+        if (!verify_ready)
+            throw std::logic_error("NemoChonk speculative verify unavailable");
+        if (tokens.empty() || int(tokens.size()) > max_n || tokens.size() > size_t(context - pos))
+            throw std::invalid_argument("NemoChonk verify window out of range");
+        for (int token : tokens)
+            if (token < 0 || token >= vocab) throw std::invalid_argument("invalid NemoChonk token");
+        check(cudaMemcpyAsync(verify_rec.ptr, rec.ptr, recurrent_bytes, cudaMemcpyDeviceToDevice));
+        verify_pos0 = pos;
+        verify_len = int(tokens.size());
+        chunk(tokens, /*record_verify=*/true);
+        const int n = verify_len;
+        read(w.streams, model.read, model.norm, w.x, n);
+        w.mv(model.output, w.x, verify_logits.as<float>(), n);
+        std::vector<float> result(size_t(n) * vocab);
+        check(cudaMemcpy(result.data(), verify_logits.ptr, size_t(n) * vocab * sizeof(float), cudaMemcpyDeviceToHost));
+        return result;
+    }
+
+    // Restore recurrent and KV position state to the exact prefix of `keep` tokens from the last verify().
+    void rollback_verify(int keep) {
+        if (verify_len <= 0 || keep < 0 || keep > verify_len)
+            throw std::logic_error("invalid NemoChonk verify rollback");
+        if (keep == verify_len) {
+            verify_pos0 = -1;
+            verify_len = 0;
+            return;
+        }
+        check(cudaMemcpyAsync(rec.ptr, verify_rec.ptr, recurrent_bytes, cudaMemcpyDeviceToDevice));
+        if (keep > 0) {
+            int rec_idx = 0;
+            for (int l = 0; l < layers; ++l) {
+                const Layer& b = model.block[l];
+                if (!b.recurrent()) continue;
+                State& s = states[l];
+                float* base = verify_gdp_base(rec_idx++);
+                float* rq = base;
+                float* rk = rq + size_t(kVerifyMaxTokens) * width;
+                float* rv = rk + size_t(kVerifyMaxTokens) * 9216;
+                float* ralpha = rv + size_t(kVerifyMaxTokens) * 4608;
+                float* rbeta = ralpha + size_t(kVerifyMaxTokens) * heads;
+                convolution<<<channels/256,256>>>(s.history, b.conv.f32(), rq, rk, rv, w.mixed, keep);
+                l2_queries_keys<<<dim3(heads*4, keep), 128>>>(w.mixed);
+                recurrent<<<dim3(heads,16), dim3(32,4)>>>(s.recurrent, w.mixed, ralpha, rbeta,
+                                                          b.dt.f32(), b.decay.f32(), w.gate, w.out, keep);
+            }
+        }
+        pos = verify_pos0 + keep;
+        verify_pos0 = -1;
+        verify_len = 0;
+        check(cudaGetLastError());
+    }
 };
 
 Engine::Engine(const std::string& path, int ctx, Limits limits) : impl_(std::make_unique<Impl>(path, ctx, limits)) {}
@@ -350,6 +447,10 @@ int Engine::batch_size() const { return impl_->batch; }
 size_t Engine::cache_bytes() const { return impl_->slot_bytes; }
 Traffic Engine::traffic() const { return impl_->stats; }
 std::vector<float> Engine::forward(std::span<const int> t, bool logits) { return impl_->forward(t, logits); }
+bool Engine::verify_supported() const { return impl_->verify_ready; }
+int Engine::verify_max_tokens() const { return impl_->verify_ready ? std::min(kVerifyMaxTokens, impl_->batch) : 1; }
+std::vector<float> Engine::verify(std::span<const int> t) { return impl_->verify(t); }
+void Engine::rollback_verify(int keep) { impl_->rollback_verify(keep); }
 
 void Engine::save_prefix() {
     check(cudaMemcpyAsync(impl_->checkpoint.ptr, impl_->rec.ptr, recurrent_bytes, cudaMemcpyDeviceToDevice));
@@ -360,6 +461,8 @@ void Engine::restore_prefix() {
     if (impl_->saved < 0) throw std::logic_error("no saved NemoChonk prefix");
     check(cudaMemcpyAsync(impl_->rec.ptr, impl_->checkpoint.ptr, recurrent_bytes, cudaMemcpyDeviceToDevice));
     impl_->pos = impl_->saved;
+    impl_->verify_pos0 = -1;
+    impl_->verify_len = 0;
 }
 
 } // namespace nemo

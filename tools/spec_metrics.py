@@ -63,7 +63,7 @@ def summarize(lines):
             if record["version"] != 1:
                 raise ValueError("unsupported schema version")
             engine, path = record["engine"], record["path"]
-            if engine not in ("ik2", "qwen4") or path not in ("batch", "serve", "cli"):
+            if engine not in ("ik2", "qwen4", "nemochonk") or path not in ("batch", "serve", "cli"):
                 raise ValueError("unknown engine or path")
             emitted = record["emitted"]
             if not is_count(emitted):

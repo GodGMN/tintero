@@ -1376,8 +1376,8 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     float conf[kBlockMax] = {};
     int suf_k = 0, suf_match = 0;
     if (ctl && ctl->suffix_on && hist && bmax >= 2) {
-        ctl->suffix.sync(hist->data(), hist->size());
-        suf_k = ctl->suffix.propose_after(anchor, bmax - 1, dr_suf, suf_match);
+        ctl->sync_suffix(hist->data(), hist->size());
+        suf_k = ctl->propose_suffix(anchor, bmax - 1, dr_suf, suf_match);
     }
 
     const bool use_conf = ctl && ctl->adapt && ik2::draft::is_dflash2(drafter);
