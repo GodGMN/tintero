@@ -1,6 +1,7 @@
 #include "kernels.cuh"
 #include "mma.cuh"
 #include "rdna4_attention.cuh"
+#include "../hip_wmma_probe.cuh"
 
 #include <chrono>
 #include <fstream>
@@ -483,18 +484,13 @@ struct Engine {
         }
     } saved;
     bool serving = false;
-    // Verified on HIP only, so other builds ask for it with TINTERO_GLIMMER_REUSE=1.
+    // Verified on HIP and CUDA (L4, sm_89); TINTERO_GLIMMER_NO_REUSE=1 opts out.
     static bool reuse_enabled() {
         const auto set = [](const char* key) {
             const char* value = std::getenv(key);
             return value && std::string(value) == "1";
         };
-        if (set("TINTERO_GLIMMER_NO_REUSE")) return false;
-#ifdef STRATA_USE_HIP
-        return true;
-#else
-        return set("TINTERO_GLIMMER_REUSE");
-#endif
+        return !set("TINTERO_GLIMMER_NO_REUSE");
     }
     bool stopped() const {
 #ifndef _WIN32
@@ -657,6 +653,9 @@ struct Engine {
 
 int main(int argc, char** argv) try {
     using namespace glimmer;
+    if (argc == 2 && std::string(argv[1]) == "--wmma-probe") {
+        return tintero::hip_wmma::run_cli_probe(0);
+    }
     const bool serving = argc > 1 && std::string(argv[1]) == "--serve";
     if (serving) {
         --argc;
@@ -666,6 +665,24 @@ int main(int argc, char** argv) try {
     const int context = std::stoi(argv[2]), proposals = argc == 5 ? std::stoi(argv[4]) : 0;
     if (context < 1 || context > 1048576 || (argc == 5 && proposals < 1) || proposals >= batch)
         throw std::runtime_error("invalid context or draft width");
+#ifdef STRATA_USE_HIP
+    {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            tintero::hip_wmma::is_rdna4_arch(prop.gcnArchName)) {
+            const auto probe = tintero::hip_wmma::run_probe(dev, /*honor_skip_env=*/true);
+            if (probe.status == tintero::hip_wmma::ProbeStatus::Pass) {
+                std::fprintf(stderr, "%s\n", tintero::hip_wmma::format_startup_diagnostic(probe).c_str());
+            } else if (probe.status == tintero::hip_wmma::ProbeStatus::SkippedByEnv) {
+                std::fprintf(stderr, "tintero: RDNA 4 WMMA probe skipped by TINTERO_SKIP_WMMA_PROBE=1 (%s)\n",
+                             probe.arch.c_str());
+            } else if (!probe.ok()) {
+                throw std::runtime_error(tintero::hip_wmma::format_startup_diagnostic(probe));
+            }
+        }
+    }
+#endif
     Engine engine(argv[1], context, argc == 5 ? argv[3] : nullptr);
     engine.serving = serving;
     if (serving) {

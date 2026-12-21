@@ -13,6 +13,7 @@
 #include "ik2_spec_policy.hpp"
 #include "ik2_head_proxy.cuh"
 #include "../head_bitplane.cuh"
+#include "../json_grammar.hpp"
 #include "../spec_metrics.hpp"
 #ifndef STRATA_USE_HIP
 #include "../qwen4/elastic_vmm.hpp"
@@ -1058,10 +1059,20 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
 void destroy_decode_graphs();
 bool block_cands(const int* candidates, int t, std::vector<std::pair<float, int>>& cd);
 void block_rollback(int n);
+struct GrammarHook {
+    tintero::json_grammar::GrammarSession* session = nullptr;
+    uint64_t base_seed = 0;
+    uint64_t pos_offset = 0;
+    const SampleCfg* sampling = nullptr;
+    const PenaltyHistory* penalties = nullptr;
+};
+
+void download_last_logits_row(Model& M, int row, int T, bool was_argmax, std::vector<float>& out);
 ik2::draft::Draws draft_draws(double temperature, int count, std::mt19937_64& rng);
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
                const std::vector<int>& stops, std::vector<int>& next, PenaltyHistory& penalties, SpecCtl* ctl = nullptr,
-               const std::vector<int>* hist = nullptr, int room = 0, SpecStepMetrics* metrics = nullptr);
+               const std::vector<int>* hist = nullptr, int room = 0, SpecStepMetrics* metrics = nullptr,
+               const GrammarHook* grammar = nullptr);
 void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode out_mode, const std::string& dump,
              std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp, bool generation = false);
 int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigScratch& bs);
@@ -1073,7 +1084,7 @@ void replace_expert_pools(Model& M, bool managed);
 void place_decode(Model& M, int depth);
 int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remaining, const std::vector<int>& stops,
                   std::vector<int>& next, double& t_exp, SuffixStats& stats, const RowSampler& sample = {},
-                  tintero::SpecWindow* metrics = nullptr);
+                  tintero::SpecWindow* metrics = nullptr, const GrammarHook* grammar = nullptr);
 void embed_row(Model& M, int t, float* raw, float* out);
 
 }  // namespace ik2::engine

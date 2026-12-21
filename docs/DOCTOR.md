@@ -56,6 +56,27 @@ If no server is running, pass `--config` (and optionally `--model` and `--max-co
   --out tintero-doctor-env
 ```
 
+On AMD HIP builds, `--no-bench` also runs `tintero --wmma-probe` without loading model weights and records the result under `build.wmma_probe`.
+
+## RDNA 4 WMMA startup probe
+
+HIP builds of `tintero` and `tintero-glimmer` verify the Wave32 WMMA lane mapping on `gfx12*` GPUs before loading weights. The probe runs 6 single-1 basis products `A[r][k] * B[c][k]` on both `wmma_f32_16x16x16_f16_w32_gfx12` and `wmma_i32_16x16x16_iu8_w32_gfx12` and confirms each 1 lands at the expected `(lane, component)` slot. If a ROCm toolchain or target mismatch alters the layout, startup stops immediately with the expected and observed coordinates.
+
+Run the probe standalone without a model:
+
+```sh
+./build/tintero --wmma-probe
+./build/tintero-glimmer --wmma-probe
+```
+
+A passing RDNA 4 run prints a single structured line and exits 0:
+
+```text
+WMMA_PROBE status=pass backend=hip arch=gfx1201 f16=6/6 iu8=6/6 elapsed_ms=0.180
+```
+
+Non-RDNA 4 GPUs and CUDA builds report `status=skip` and exit 0. Set `TINTERO_SKIP_WMMA_PROBE=1` only if you need to bypass the automatic startup check during debugging; `--wmma-probe` always runs the check. When you pass `--log` to `tintero doctor`, the log parser also extracts the startup `RDNA 4 WMMA probe` line into `engine_diagnostics.wmma_probe`.
+
 ## Linux and Docker
 
 From a repository checkout or extracted Linux tarball:
@@ -72,7 +93,7 @@ From a release container or tarball entrypoint:
 
 ## What `tintero doctor` measures
 
-1. **Hardware, drivers, PCIe, RAM/VRAM**: OS, CPU cores/threads, RAM and swap/Windows pagefile commit, GPU name, NVIDIA driver and CUDA driver version (via crash-isolated NVML, with `nvidia-smi` fallback; amdgpu sysfs on Linux AMD; DXGI/PDH on Windows AMD), PCIe link generation and width (idle and under load), PCIe RX/TX throughput, temperature, power, and baseline/peak VRAM.
+1. **Hardware, drivers, PCIe, RAM/VRAM**: OS, CPU cores/threads, RAM and swap/Windows pagefile commit, GPU name, GPU architecture / compute capability (NVIDIA, via crash-isolated NVML with `nvidia-smi` fallback), NVIDIA driver and CUDA driver version (via crash-isolated NVML, with `nvidia-smi` fallback; amdgpu sysfs on Linux AMD; DXGI/PDH on Windows AMD), PCIe link generation and width (idle and under load), PCIe RX/TX throughput, temperature, power, and baseline/peak VRAM.
 2. **Build and GGUF**: Tintero `VERSION`, git commit (in source checkouts) or release-archive status, engine binary basename and SHA-256 prefix, bundled CUDA runtime DLL names, and GGUF header metadata (architecture, shard sizes, trained context, routed-expert quant mix, MTP/PLE presence, header SHA-256 prefix).
 3. **Effective engine configuration**: `max_context`, active/cache slots, KV format, elastic VMM status, prefix caching, reasoning default, speculation modes, and allowlisted performance environment variables.
 4. **Reproducible multi-depth benchmark (`tintero-doctor-synthetic-v1`)**:
@@ -82,7 +103,7 @@ From a release container or tarball entrypoint:
      - `warmup` — excluded from measured depth medians (also calibrates characters-per-token when no local GGUF tokenizer is available).
      - `prefill_cold` — fresh uncached prompt with a unique deterministic prefix tag, measuring cold prefill time, tok/s, TTFT, and decode tok/s.
      - `prefix_reuse` — follow-up sharing the exact cold prompt prefix plus a short deterministic suffix, measuring reused tokens, reuse ratio, delta prefill latency, and warm decode tok/s.
-     - `decode` — summary table across depths separating cold and warm/reused decode, speculative draft acceptance, per-request expert-cache hit rate (when emitted), GPU utilization, PCIe RX/TX, and peak VRAM.
+     - `decode` — summary table across depths separating cold and warm/reused decode, speculative draft acceptance, per-request expert-cache hit rate (when emitted), GPU utilization, PCIe RX/TX, and peak VRAM. On multi-GPU hosts, live telemetry polls all visible GPUs and records per-GPU utilization, PCIe RX/TX, link state, and peak VRAM alongside the primary GPU summary.
 
 ## Interpreting `N/A` vs `0` and comparing runs
 

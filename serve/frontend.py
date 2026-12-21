@@ -472,8 +472,10 @@ def _json_format_note(req: dict, messages: list[dict]) -> list[dict]:
     return with_system_note(messages, json_instruction(schema if isinstance(schema, dict) else None))
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, *, tool_links: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     messages = []
+    pending = {}  # when the template correlates tool results with call IDs
+    seen = set()
     for m in req.get("messages", []):
         role = m.get("role")
         if role == "developer":
@@ -488,8 +490,23 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
-                calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
+                if tool_links and args is not None and not isinstance(args, dict):
+                    raise ValueError("tool call arguments must be an object")
+                call = {"function": {"name": fn.get("name"), "arguments": args or {}}}
+                if tool_links:
+                    cid = c.get("id")
+                    if role != "assistant" or not isinstance(cid, str) or not cid or cid in seen:
+                        raise ValueError("tool history needs unique assistant tool call IDs")
+                    seen.add(cid)
+                    pending[cid] = fn.get("name")
+                    call["id"] = cid
+                calls.append(call)
             out["tool_calls"] = calls
+        if tool_links and role == "tool":
+            cid = m.get("tool_call_id")
+            if not isinstance(cid, str) or cid not in pending:
+                raise ValueError("tool result needs a matching assistant tool_call_id")
+            out.update(tool_call_id=cid, name=pending.pop(cid))
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
             continue   # an empty turn is not rendered: a history of them teaches the model to answer with nothing
         messages.append(out)
