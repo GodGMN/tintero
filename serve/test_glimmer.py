@@ -37,6 +37,19 @@ class GlimmerText(unittest.TestCase):
             self.assertEqual(start.call_args.kwargs["env"]["TINTERO_GLIMMER_PARALLEL"], "2")
             start.return_value.shutdown.assert_called_once()
 
+    def test_parallel_slots_reach_the_request_queue(self):
+        args = SimpleNamespace(exe="unused", model="model", context=4096, draft=None, parallel=2, port=0)
+        tok = GlimmerWireTokenizer()
+        engine = MockEngine(tok, [""])
+        engine.multi, engine.shutdown = 2, lambda: None
+        with (patch("serve.glimmer.StrataEngine", return_value=engine), patch("serve.glimmer.serve") as start,
+              patch("serve.glimmer.threading.Event") as event, patch("builtins.print")):
+            event.return_value.wait.side_effect = KeyboardInterrupt
+            run_server(args, tok, self.template)
+        service = start.call_args.args[0]
+        self.assertIsInstance(service, GlimmerService)
+        self.assertEqual(service.fifo.capacity, 2)
+
     def test_shared_pass_metrics(self):
         engine = StrataEngine("unused", [], start=False)
         engine._parse_done("DONE 7 128 9.5 2.5 length 2 4 64 shared=3 tier=disk")
